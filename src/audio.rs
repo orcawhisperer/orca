@@ -4,7 +4,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -15,7 +15,7 @@ use tokio::process::{Child, ChildStdin, Command};
 use tokio::sync::Mutex as AsyncMutex;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
-use tracing::{debug, trace, warn};
+use tracing::{debug, info, trace, warn};
 
 use crate::types::{
     default_audio_level_path, default_ptt_wav_path, AudioConfig, MAX_DUCK_VOLUME_PCT,
@@ -588,6 +588,26 @@ struct PttCapture {
     started_at: Instant,
 }
 
+struct ActivePlaybackSlot {
+    id: u64,
+    token: CancellationToken,
+}
+
+struct PlaybackSlotCleanup {
+    slot: Arc<Mutex<Option<ActivePlaybackSlot>>>,
+    id: u64,
+}
+
+impl PlaybackSlotCleanup {
+    fn clear(self) {
+        if let Ok(mut guard) = self.slot.lock() {
+            if guard.as_ref().is_some_and(|slot| slot.id == self.id) {
+                *guard = None;
+            }
+        }
+    }
+}
+
 /// Streaming `pw-play` audio sink supporting instant `<2ms` barge-in cancellation.
 pub struct StreamingPlayer {
     child: Child,
@@ -595,6 +615,7 @@ pub struct StreamingPlayer {
     cancel: CancellationToken,
     speaking_flag: Arc<AtomicBool>,
     level_meter: AudioLevelWriter,
+    playback_cleanup: Option<PlaybackSlotCleanup>,
     finished: bool,
 }
 
@@ -623,13 +644,31 @@ impl StreamingPlayer {
         speaking_flag: Arc<AtomicBool>,
         level_path: PathBuf,
     ) -> Result<Self, AudioError> {
+        let args = build_pw_play_args(sample_rate_hz, playback_target);
+        debug!(?args, "spawning streaming pw-play");
+        Self::spawn_command_with_level_path(
+            "pw-play",
+            &args,
+            cancel,
+            speaking_flag,
+            level_path,
+            None,
+        )
+    }
+
+    fn spawn_command_with_level_path(
+        program: &str,
+        args: &[String],
+        cancel: CancellationToken,
+        speaking_flag: Arc<AtomicBool>,
+        level_path: PathBuf,
+        playback_cleanup: Option<PlaybackSlotCleanup>,
+    ) -> Result<Self, AudioError> {
         if cancel.is_cancelled() {
             return Err(AudioError::ProcessFailed("cancelled before playback".into()));
         }
-        let args = build_pw_play_args(sample_rate_hz, playback_target);
-        debug!(?args, "spawning streaming pw-play");
-        let mut child = Command::new("pw-play")
-            .args(&args)
+        let mut child = Command::new(program)
+            .args(args)
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -639,7 +678,7 @@ impl StreamingPlayer {
         let stdin = child
             .stdin
             .take()
-            .ok_or_else(|| AudioError::ProcessFailed("pw-play stdin unavailable".into()))?;
+            .ok_or_else(|| AudioError::ProcessFailed(format!("{program} stdin unavailable")))?;
 
         speaking_flag.store(true, Ordering::SeqCst);
 
@@ -649,8 +688,15 @@ impl StreamingPlayer {
             cancel,
             speaking_flag,
             level_meter: AudioLevelWriter::new(level_path),
+            playback_cleanup,
             finished: false,
         })
+    }
+
+    fn clear_playback_slot(&mut self) {
+        if let Some(cleanup) = self.playback_cleanup.take() {
+            cleanup.clear();
+        }
     }
 
     /// Writes a chunk of mono `i16` PCM samples to `pw-play`.
@@ -715,6 +761,7 @@ impl StreamingPlayer {
                 self.finished = true;
                 self.speaking_flag.store(false, Ordering::SeqCst);
                 self.level_meter.reset();
+                self.clear_playback_slot();
                 let _ = status?;
                 Ok(true)
             }
@@ -730,6 +777,7 @@ impl StreamingPlayer {
         self.finished = true;
         self.speaking_flag.store(false, Ordering::SeqCst);
         self.level_meter.reset();
+        self.clear_playback_slot();
     }
 }
 
@@ -741,6 +789,7 @@ impl Drop for StreamingPlayer {
             self.speaking_flag.store(false, Ordering::SeqCst);
             self.level_meter.reset();
         }
+        self.clear_playback_slot();
     }
 }
 
@@ -759,7 +808,8 @@ pub struct AudioManager {
     ptt_state: AsyncMutex<Option<PttCapture>>,
     ptt_active: Arc<AtomicBool>,
     speaking: Arc<AtomicBool>,
-    active_playback_cancel: Mutex<Option<CancellationToken>>,
+    next_playback_id: AtomicU64,
+    active_playback_cancel: Arc<Mutex<Option<ActivePlaybackSlot>>>,
     active_chime_cancel: Arc<Mutex<Option<CancellationToken>>>,
 }
 
@@ -773,7 +823,8 @@ impl AudioManager {
             ptt_state: AsyncMutex::new(None),
             ptt_active: Arc::new(AtomicBool::new(false)),
             speaking: Arc::new(AtomicBool::new(false)),
-            active_playback_cancel: Mutex::new(None),
+            next_playback_id: AtomicU64::new(0),
+            active_playback_cancel: Arc::new(Mutex::new(None)),
             active_chime_cancel: Arc::new(Mutex::new(None)),
         }
     }
@@ -865,19 +916,24 @@ impl AudioManager {
         if clear_hook {
             self.set_playback_start_hook(None);
         }
-        let token = self
+        let slot = self
             .active_playback_cancel
             .lock()
             .ok()
             .and_then(|mut guard| guard.take());
         let was_speaking = self.speaking.swap(false, Ordering::SeqCst);
-        if let Some(tok) = token {
-            tok.cancel();
+        if let Some(slot) = slot {
+            let was_live = !slot.token.is_cancelled();
+            slot.token.cancel();
             if was_speaking {
                 write_zero_audio_level(&self.level_path);
             }
-            trace!("cancelled active TTS playback");
-            true
+            if was_live || was_speaking {
+                trace!("cancelled active TTS playback");
+                true
+            } else {
+                false
+            }
         } else {
             if was_speaking {
                 write_zero_audio_level(&self.level_path);
@@ -892,9 +948,13 @@ impl AudioManager {
         // Cancel any previously active playback before starting a new one, preserving any
         // `playback_start_hook` just installed by the caller for this upcoming playback.
         self.cancel_playback_internal(false);
+        let id = self.next_playback_id.fetch_add(1, Ordering::Relaxed) + 1;
         let child = parent.child_token();
         if let Ok(mut guard) = self.active_playback_cancel.lock() {
-            *guard = Some(child.clone());
+            *guard = Some(ActivePlaybackSlot {
+                id,
+                token: child.clone(),
+            });
         }
         child
     }
@@ -906,13 +966,48 @@ impl AudioManager {
         sample_rate_hz: u32,
         token: CancellationToken,
     ) -> Result<StreamingPlayer, AudioError> {
-        let player = StreamingPlayer::spawn_with_level_path(
-            sample_rate_hz,
-            self.config.playback_target.as_deref(),
+        let args = build_pw_play_args(sample_rate_hz, self.config.playback_target.as_deref());
+        debug!(?args, "spawning streaming pw-play");
+        self.spawn_player_command_with_token("pw-play", &args, token)
+    }
+
+    fn spawn_player_command_with_token(
+        &self,
+        program: &str,
+        args: &[String],
+        token: CancellationToken,
+    ) -> Result<StreamingPlayer, AudioError> {
+        let active_slot_id = self.active_playback_cancel.lock().ok().and_then(|guard| {
+            if token.is_cancelled() {
+                None
+            } else {
+                guard.as_ref().map(|slot| slot.id)
+            }
+        });
+        let playback_cleanup = active_slot_id.map(|id| PlaybackSlotCleanup {
+            slot: Arc::clone(&self.active_playback_cancel),
+            id,
+        });
+        let player = match StreamingPlayer::spawn_command_with_level_path(
+            program,
+            args,
             token,
             Arc::clone(&self.speaking),
             self.level_path.clone(),
-        )?;
+            playback_cleanup,
+        ) {
+            Ok(player) => player,
+            Err(err) => {
+                if let Some(id) = active_slot_id {
+                    PlaybackSlotCleanup {
+                        slot: Arc::clone(&self.active_playback_cancel),
+                        id,
+                    }
+                    .clear();
+                }
+                return Err(err);
+            }
+        };
         let hook = self
             .playback_start_hook
             .lock()
@@ -2405,11 +2500,25 @@ fn unquote_pactl_property(raw: &str) -> String {
 const DUCK_RESTORE_TOLERANCE_PCT: u32 = 3;
 
 /// Maximum age for carrying forward an unresolved ducked app (whose stream vanished completely
-/// before restore) across consecutive voice turns.
-const UNRESOLVED_APP_RESTORE_TTL: Duration = Duration::from_secs(600);
+/// before restore) across idle watcher events or consecutive voice turns (1 hour).
+const UNRESOLVED_APP_RESTORE_TTL: Duration = Duration::from_secs(3600);
 
 /// Hard cap on tracked unresolved app-key carry-overs inside [`AudioDucker`].
 const MAX_UNRESOLVED_APP_RESTORES: usize = 16;
+
+/// Debounce delay for `pactl subscribe` sink-input events before inspecting live volumes.
+/// Gives WirePlumber's `state-stream.lua` time to apply saved `stream-properties` before we
+/// query `pactl list sink-inputs`.
+const PACTL_WATCHER_DEBOUNCE: Duration = Duration::from_millis(120);
+
+/// Upper bound on trailing-edge coalescing so rapid continuous `change` events cannot starve
+/// unresolved volume healing indefinitely.
+const PACTL_WATCHER_MAX_DEBOUNCE: Duration = Duration::from_millis(300);
+
+fn is_sink_input_subscribe_event(line: &str) -> bool {
+    line.contains("on sink-input")
+        && (line.contains("Event 'new'") || line.contains("Event 'change'"))
+}
 
 /// Computes a canonical lowercase application identity key for a PipeWire sink input,
 /// preferring the basename of `application.process.binary` (e.g. `"/usr/lib/brave-bin/brave"` ->
@@ -2535,6 +2644,156 @@ pub fn select_duckable_sink_inputs(inputs: &[PactlSinkInput], duck_pct: u32) -> 
 pub trait SinkInputVolumeBackend: Send + Sync {
     fn list_sink_inputs(&self) -> Option<String>;
     fn set_sink_input_volume(&self, id: u32, pct: u32) -> bool;
+
+    /// Optional event-driven watcher invoked ONLY while `AudioDucker` is idle with unresolved
+    /// vanished apps (e.g. Brave paused while ducked). Returns an opaque RAII handle that stops
+    /// the watcher immediately on drop, calling `on_sink_input_event` whenever a new/changed
+    /// PipeWire sink-input appears.
+    fn spawn_sink_input_watcher(
+        &self,
+        _on_sink_input_event: Arc<dyn Fn() + Send + Sync>,
+    ) -> Option<Box<dyn Send>> {
+        None
+    }
+}
+
+struct PactlSubscribeHandle {
+    stop: Arc<AtomicBool>,
+    child: Arc<Mutex<Option<std::process::Child>>>,
+    reader_thread: Option<std::thread::JoinHandle<()>>,
+    debounce_thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl PactlSubscribeHandle {
+    fn spawn(on_sink_input_event: Arc<dyn Fn() + Send + Sync>) -> Option<Self> {
+        let mut raw_child = std::process::Command::new("pactl")
+            .env("LC_ALL", "C")
+            .arg("subscribe")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .ok()?;
+
+        let Some(stdout) = raw_child.stdout.take() else {
+            let _ = raw_child.kill();
+            let _ = raw_child.wait();
+            return None;
+        };
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let child = Arc::new(Mutex::new(Some(raw_child)));
+        let (event_tx, event_rx) = std::sync::mpsc::channel::<()>();
+
+        let stop_reader = Arc::clone(&stop);
+        let reader_thread = match std::thread::Builder::new()
+            .name("orca-pw-watch".to_string())
+            .spawn(move || {
+                use std::io::BufRead;
+                let mut reader = std::io::BufReader::new(stdout);
+                let mut line = String::new();
+                loop {
+                    line.clear();
+                    match reader.read_line(&mut line) {
+                        Ok(0) | Err(_) => break,
+                        Ok(_) => {
+                            if stop_reader.load(Ordering::Acquire) {
+                                break;
+                            }
+                            if is_sink_input_subscribe_event(&line) && event_tx.send(()).is_err() {
+                                break;
+                            }
+                        }
+                    }
+                }
+            }) {
+            Ok(handle) => handle,
+            Err(err) => {
+                warn!(error = %err, "Failed to spawn pactl subscribe reader thread");
+                if let Some(mut c) = child.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                    let _ = c.kill();
+                    let _ = c.wait();
+                }
+                return None;
+            }
+        };
+
+        let stop_debounce = Arc::clone(&stop);
+        let debounce_thread = match std::thread::Builder::new()
+            .name("orca-pw-debnc".to_string())
+            .spawn(move || {
+                while event_rx.recv().is_ok() {
+                    if stop_debounce.load(Ordering::Acquire) {
+                        return;
+                    }
+                    let first_at = Instant::now();
+                    let mut deadline = first_at + PACTL_WATCHER_DEBOUNCE;
+                    let max_deadline = first_at + PACTL_WATCHER_MAX_DEBOUNCE;
+                    loop {
+                        if stop_debounce.load(Ordering::Acquire) {
+                            return;
+                        }
+                        let now = Instant::now();
+                        if now >= deadline || now >= max_deadline {
+                            break;
+                        }
+                        let wait = deadline.min(max_deadline).saturating_duration_since(now);
+                        match event_rx.recv_timeout(wait) {
+                            Ok(()) => {
+                                deadline =
+                                    (Instant::now() + PACTL_WATCHER_DEBOUNCE).min(max_deadline);
+                            }
+                            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => break,
+                            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return,
+                        }
+                    }
+                    if stop_debounce.load(Ordering::Acquire) {
+                        return;
+                    }
+                    on_sink_input_event();
+                }
+            }) {
+            Ok(handle) => handle,
+            Err(err) => {
+                warn!(error = %err, "Failed to spawn pactl subscribe debounce thread");
+                stop.store(true, Ordering::Release);
+                if let Some(mut c) = child.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                    let _ = c.kill();
+                    let _ = c.wait();
+                }
+                let _ = reader_thread.join();
+                return None;
+            }
+        };
+
+        Some(Self {
+            stop,
+            child,
+            reader_thread: Some(reader_thread),
+            debounce_thread: Some(debounce_thread),
+        })
+    }
+}
+
+impl Drop for PactlSubscribeHandle {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        if let Some(mut child) = self
+            .child
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        if let Some(handle) = self.reader_thread.take() {
+            let _ = handle.join();
+        }
+        if let Some(handle) = self.debounce_thread.take() {
+            let _ = handle.join();
+        }
+    }
 }
 
 struct PactlVolumeBackend;
@@ -2551,6 +2810,13 @@ impl SinkInputVolumeBackend for PactlVolumeBackend {
             &["set-sink-input-volume", &id_arg, &vol_arg],
             DUCK_PACTL_TIMEOUT,
         )
+    }
+
+    fn spawn_sink_input_watcher(
+        &self,
+        on_sink_input_event: Arc<dyn Fn() + Send + Sync>,
+    ) -> Option<Box<dyn Send>> {
+        PactlSubscribeHandle::spawn(on_sink_input_event).map(|h| Box::new(h) as Box<dyn Send>)
     }
 }
 
@@ -2611,27 +2877,37 @@ impl AudioDuckGuard {
     /// Idempotent: clears the saved list immediately so double-restore never happens.
     pub fn restore(&mut self) {
         let mut unused = HashMap::new();
-        self.restore_with_unresolved(&mut unused);
+        self.restore_with_unresolved(&mut unused, false);
     }
 
     fn restore_with_unresolved(
         &mut self,
         unresolved_by_app: &mut HashMap<String, AppRestoreTarget>,
+        is_idle_heal: bool,
     ) {
         let to_restore = std::mem::take(&mut self.saved);
         let preexisting_quiet_ids = std::mem::take(&mut self.preexisting_quiet_ids);
+        let prev_unresolved_count = unresolved_by_app.len();
         let now = Instant::now();
         unresolved_by_app.retain(|_, target| {
             now.saturating_duration_since(target.recorded_at) < UNRESOLVED_APP_RESTORE_TTL
         });
 
         if to_restore.is_empty() && unresolved_by_app.is_empty() {
+            if is_idle_heal && prev_unresolved_count > 0 {
+                info!(
+                    expired = prev_unresolved_count,
+                    "Expired stale unresolved PipeWire duck targets"
+                );
+            }
             return;
         }
 
         let mut app_targets: HashMap<String, AppRestoreTarget> = unresolved_by_app.clone();
         let mut restored_ids = HashSet::with_capacity(to_restore.len());
         let mut resolved_apps: HashSet<String> = HashSet::new();
+        let mut restored_direct: usize = 0;
+        let mut healed_by_app: usize = 0;
 
         // Step 1: Restore every saved stream by its exact sink-input ID.
         for entry in &to_restore {
@@ -2641,6 +2917,7 @@ impl AudioDuckGuard {
                 .backend
                 .set_sink_input_volume(entry.id, entry.original_pct);
             if ok {
+                restored_direct += 1;
                 restored_ids.insert(entry.id);
                 if let Some(ref key) = entry.app_key {
                     resolved_apps.insert(key.clone());
@@ -2708,7 +2985,7 @@ impl AudioDuckGuard {
                     if !(min_stuck_pct..=max_stuck_pct).contains(&live.current_pct) {
                         // Outside the duck-volume band (e.g. user manually raised it to 75% or
                         // set a quiet sibling tab to 10%): never clobber it!
-                        if live.current_pct > max_stuck_pct || target.from_prior_turn {
+                        if live.current_pct > max_stuck_pct {
                             resolved_apps.insert(live_key);
                         }
                         continue;
@@ -2722,18 +2999,37 @@ impl AudioDuckGuard {
                         .backend
                         .set_sink_input_volume(live.id, target.original_pct);
                     if ok {
+                        healed_by_app += 1;
                         restored_ids.insert(live.id);
                         resolved_apps.insert(live_key.clone());
+                        if target.from_prior_turn || is_idle_heal {
+                            info!(
+                                sink_input_id = live.id,
+                                live_pct = live.current_pct,
+                                restored_pct = target.original_pct,
+                                app_key = %live_key,
+                                "Healed unresolved ducked PipeWire sink-input volume"
+                            );
+                        } else {
+                            info!(
+                                sink_input_id = live.id,
+                                live_pct = live.current_pct,
+                                restored_pct = target.original_pct,
+                                app_key = %live_key,
+                                "Restored recreated PipeWire sink-input volume by app_key"
+                            );
+                        }
+                    } else {
+                        debug!(
+                            sink_input_id = live.id,
+                            live_pct = live.current_pct,
+                            restored_pct = target.original_pct,
+                            app_key = %live_key,
+                            from_prior_turn = target.from_prior_turn,
+                            ok,
+                            "Failed to restore recreated PipeWire sink-input volume by app_key"
+                        );
                     }
-                    debug!(
-                        sink_input_id = live.id,
-                        live_pct = live.current_pct,
-                        restored_pct = target.original_pct,
-                        app_key = %live_key,
-                        from_prior_turn = target.from_prior_turn,
-                        ok,
-                        "Restored recreated PipeWire sink-input volume by app_key"
-                    );
                 }
             }
         }
@@ -2747,6 +3043,24 @@ impl AudioDuckGuard {
                 target.from_prior_turn = true;
                 unresolved_by_app.insert(key, target);
             }
+        }
+
+        let unresolved_remaining = unresolved_by_app.len();
+        if !is_idle_heal {
+            if restored_direct > 0 || healed_by_app > 0 || unresolved_remaining > 0 {
+                info!(
+                    restored = restored_direct,
+                    healed = healed_by_app,
+                    unresolved = unresolved_remaining,
+                    "Restored external PipeWire playback volumes"
+                );
+            }
+        } else if healed_by_app > 0 || unresolved_remaining != prev_unresolved_count {
+            info!(
+                healed = healed_by_app,
+                unresolved = unresolved_remaining,
+                "Completed idle PipeWire duck heal pass"
+            );
         }
     }
 }
@@ -2770,7 +3084,21 @@ pub fn duck_external_playback_streams_with_backend(
     duck_pct: u32,
     backend: Arc<dyn SinkInputVolumeBackend>,
 ) -> AudioDuckGuard {
+    let mut unused = HashMap::new();
+    duck_external_playback_streams_with_unresolved(duck_pct, backend, &mut unused)
+}
+
+fn duck_external_playback_streams_with_unresolved(
+    duck_pct: u32,
+    backend: Arc<dyn SinkInputVolumeBackend>,
+    unresolved_by_app: &mut HashMap<String, AppRestoreTarget>,
+) -> AudioDuckGuard {
     let clamped_duck = duck_pct.clamp(MIN_DUCK_VOLUME_PCT, MAX_DUCK_VOLUME_PCT);
+    let now = Instant::now();
+    unresolved_by_app.retain(|_, target| {
+        now.saturating_duration_since(target.recorded_at) < UNRESOLVED_APP_RESTORE_TTL
+    });
+
     let mut saved = Vec::new();
     let mut preexisting_quiet_ids = HashSet::new();
     let Some(stdout) = backend.list_sink_inputs() else {
@@ -2780,29 +3108,98 @@ pub fn duck_external_playback_streams_with_backend(
             backend,
         };
     };
+
     let parsed = parse_pactl_sink_inputs(&stdout);
+    let mut consumed_unresolved_keys: HashSet<String> = HashSet::new();
+    let mut adopted_count: usize = 0;
+
     for input in &parsed {
         if is_duckable_sink_input(input, clamped_duck) {
             if backend.set_sink_input_volume(input.id, clamped_duck) {
                 let app_key = canonical_sink_input_app_key(input);
+                let mut original_pct = input.current_pct;
+                if let Some(ref key) = app_key {
+                    if let Some(target) = unresolved_by_app.get(key) {
+                        let min_stuck = target.duck_pct.saturating_sub(DUCK_RESTORE_TOLERANCE_PCT);
+                        let max_stuck = target.duck_pct.saturating_add(DUCK_RESTORE_TOLERANCE_PCT);
+                        if (min_stuck..=max_stuck).contains(&input.current_pct)
+                            && target.original_pct > original_pct
+                        {
+                            original_pct = target.original_pct;
+                            adopted_count += 1;
+                        }
+                        consumed_unresolved_keys.insert(key.clone());
+                    }
+                }
                 debug!(
                     sink_input_id = input.id,
-                    original_pct = input.current_pct,
+                    original_pct,
                     duck_pct = clamped_duck,
                     app_key = app_key.as_deref().unwrap_or(""),
                     "Ducked external PipeWire playback stream"
                 );
                 saved.push(SavedDuckedStream {
                     id: input.id,
-                    original_pct: input.current_pct,
+                    original_pct,
                     duck_pct: clamped_duck,
                     app_key,
                 });
+            }
+        } else if !input.muted
+            && input.current_pct <= clamped_duck
+            && is_safe_external_playback_stream(input)
+        {
+            let adopted = canonical_sink_input_app_key(input).and_then(|key| {
+                let target = unresolved_by_app.get(&key)?;
+                let min_stuck = target.duck_pct.saturating_sub(DUCK_RESTORE_TOLERANCE_PCT);
+                let max_stuck = target.duck_pct.saturating_add(DUCK_RESTORE_TOLERANCE_PCT);
+                if target.original_pct > clamped_duck
+                    && (min_stuck..=max_stuck).contains(&input.current_pct)
+                {
+                    Some((key, target.original_pct))
+                } else {
+                    None
+                }
+            });
+
+            if let Some((key, original_pct)) = adopted {
+                debug!(
+                    sink_input_id = input.id,
+                    live_pct = input.current_pct,
+                    original_pct,
+                    duck_pct = clamped_duck,
+                    app_key = %key,
+                    "Adopted unresolved PipeWire playback stream into active duck guard"
+                );
+                consumed_unresolved_keys.insert(key.clone());
+                adopted_count += 1;
+                saved.push(SavedDuckedStream {
+                    id: input.id,
+                    original_pct,
+                    duck_pct: clamped_duck,
+                    app_key: Some(key),
+                });
+            } else {
+                preexisting_quiet_ids.insert(input.id);
             }
         } else if input.current_pct <= clamped_duck && is_safe_external_playback_stream(input) {
             preexisting_quiet_ids.insert(input.id);
         }
     }
+
+    for key in consumed_unresolved_keys {
+        unresolved_by_app.remove(&key);
+    }
+
+    if !saved.is_empty() {
+        info!(
+            ducked_streams = saved.len(),
+            adopted_unresolved = adopted_count,
+            duck_pct = clamped_duck,
+            "Ducked external PipeWire playback streams"
+        );
+    }
+
     AudioDuckGuard {
         saved,
         preexisting_quiet_ids,
@@ -2831,7 +3228,9 @@ impl DuckAck {
 enum DuckCommand {
     Duck { duck_pct: u32, ack: Option<DuckAck> },
     Restore { ack: Option<DuckAck> },
+    HealUnresolved,
     Flush { ack: DuckAck },
+    Shutdown,
 }
 
 struct AudioDuckerInner {
@@ -2880,6 +3279,7 @@ impl AudioDucker {
         let unresolved_apps = Arc::new(AtomicUsize::new(0));
         let (tx, worker) = if enabled {
             let (tx, rx) = std::sync::mpsc::channel::<DuckCommand>();
+            let watcher_tx = tx.clone();
             let worker_backend = Arc::clone(&backend);
             let worker_unresolved = Arc::clone(&unresolved_apps);
             match std::thread::Builder::new()
@@ -2887,48 +3287,109 @@ impl AudioDucker {
                 .spawn(move || {
                     let mut active_guard: Option<AudioDuckGuard> = None;
                     let mut unresolved_by_app: HashMap<String, AppRestoreTarget> = HashMap::new();
+                    let mut heal_watcher: Option<Box<dyn Send>> = None;
+
                     let run_restore =
                         |active_guard: &mut Option<AudioDuckGuard>,
-                         unresolved_by_app: &mut HashMap<String, AppRestoreTarget>| {
+                         unresolved_by_app: &mut HashMap<String, AppRestoreTarget>,
+                         is_idle_heal: bool| {
                             if let Some(mut guard) = active_guard.take() {
-                                guard.restore_with_unresolved(unresolved_by_app);
+                                guard.restore_with_unresolved(unresolved_by_app, is_idle_heal);
                             } else if !unresolved_by_app.is_empty() {
                                 let mut guard = AudioDuckGuard {
                                     saved: Vec::new(),
                                     preexisting_quiet_ids: HashSet::new(),
                                     backend: Arc::clone(&worker_backend),
                                 };
-                                guard.restore_with_unresolved(unresolved_by_app);
+                                guard.restore_with_unresolved(unresolved_by_app, is_idle_heal);
                             }
                             worker_unresolved.store(unresolved_by_app.len(), Ordering::Relaxed);
                         };
+
+                    let sync_heal_watcher =
+                        |active_guard: &Option<AudioDuckGuard>,
+                         unresolved_by_app: &HashMap<String, AppRestoreTarget>,
+                         heal_watcher: &mut Option<Box<dyn Send>>| {
+                            if active_guard.is_none() && !unresolved_by_app.is_empty() {
+                                if heal_watcher.is_none() {
+                                    let event_tx = watcher_tx.clone();
+                                    let cb: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+                                        let _ = event_tx.send(DuckCommand::HealUnresolved);
+                                    });
+                                    *heal_watcher = worker_backend.spawn_sink_input_watcher(cb);
+                                    if heal_watcher.is_some() {
+                                        info!(
+                                            unresolved = unresolved_by_app.len(),
+                                            "Started idle PipeWire sink-input watcher for unresolved ducked apps"
+                                        );
+                                    }
+                                }
+                            } else if heal_watcher.take().is_some() {
+                                debug!(
+                                    unresolved = unresolved_by_app.len(),
+                                    active_duck = active_guard.is_some(),
+                                    "Stopped idle PipeWire sink-input watcher"
+                                );
+                            }
+                        };
+
                     while let Ok(cmd) = rx.recv() {
                         match cmd {
                             DuckCommand::Duck { duck_pct, ack } => {
+                                // Stop any idle heal watcher BEFORE ducking so watcher events
+                                // never interfere with an active turn.
+                                if heal_watcher.take().is_some() {
+                                    debug!("Stopped idle PipeWire sink-input watcher on duck start");
+                                }
                                 if active_guard.is_none() {
-                                    active_guard = Some(duck_external_playback_streams_with_backend(
-                                        duck_pct,
-                                        Arc::clone(&worker_backend),
-                                    ));
+                                    active_guard = Some(
+                                        duck_external_playback_streams_with_unresolved(
+                                            duck_pct,
+                                            Arc::clone(&worker_backend),
+                                            &mut unresolved_by_app,
+                                        ),
+                                    );
+                                    worker_unresolved
+                                        .store(unresolved_by_app.len(), Ordering::Relaxed);
                                 }
                                 if let Some(a) = ack {
                                     a.signal();
                                 }
                             }
                             DuckCommand::Restore { ack } => {
-                                run_restore(&mut active_guard, &mut unresolved_by_app);
+                                run_restore(&mut active_guard, &mut unresolved_by_app, false);
+                                sync_heal_watcher(
+                                    &active_guard,
+                                    &unresolved_by_app,
+                                    &mut heal_watcher,
+                                );
                                 if let Some(a) = ack {
                                     a.signal();
+                                }
+                            }
+                            DuckCommand::HealUnresolved => {
+                                if active_guard.is_none() && !unresolved_by_app.is_empty() {
+                                    run_restore(&mut active_guard, &mut unresolved_by_app, true);
+                                    sync_heal_watcher(
+                                        &active_guard,
+                                        &unresolved_by_app,
+                                        &mut heal_watcher,
+                                    );
                                 }
                             }
                             DuckCommand::Flush { ack } => {
                                 ack.signal();
                             }
+                            DuckCommand::Shutdown => {
+                                break;
+                            }
                         }
                     }
-                    // Channel closed on AudioDucker teardown: RAII restore any lingering streams
-                    // and run any unresolved app-key carry-over pass even if `active_guard` is None.
-                    run_restore(&mut active_guard, &mut unresolved_by_app);
+                    // Teardown: drop any active heal watcher first (killing & reaping
+                    // `pactl subscribe` cleanly), then RAII restore any lingering streams and
+                    // run any unresolved app-key carry-over pass even if `active_guard` is None.
+                    drop(heal_watcher);
+                    run_restore(&mut active_guard, &mut unresolved_by_app, true);
                 }) {
                 Ok(handle) => (Some(tx), Some(handle)),
                 Err(err) => {
@@ -3109,8 +3570,12 @@ impl AudioDucker {
 
 impl Drop for AudioDucker {
     fn drop(&mut self) {
-        // Close the command channel first so the worker observes EOF and completes RAII restore.
-        self.tx.take();
+        // Explicitly signal Shutdown before closing the channel so the worker tears down any
+        // active idle heal watcher (whose callback holds a cloned `Sender`) and exits immediately
+        // with zero deadlock.
+        if let Some(tx) = self.tx.take() {
+            let _ = tx.send(DuckCommand::Shutdown);
+        }
         if let Some(handle) = self.worker.take() {
             let _ = handle.join();
         }
@@ -4679,5 +5144,495 @@ Sink Input #487
             *backend_teardown.calls.lock().unwrap(),
             vec![(712, 18), (712, 100), (799, 100)]
         );
+    }
+
+    #[test]
+    fn audio_ducker_heals_vanished_stream_immediately_on_watcher_event() {
+        assert!(is_sink_input_subscribe_event(
+            "Event 'new' on sink-input #1842\n"
+        ));
+        assert!(is_sink_input_subscribe_event(
+            "Event 'change' on sink-input #1842\n"
+        ));
+        assert!(!is_sink_input_subscribe_event(
+            "Event 'remove' on sink-input #1842\n"
+        ));
+        assert!(!is_sink_input_subscribe_event(
+            "Event 'change' on sink #55\n"
+        ));
+        assert!(!is_sink_input_subscribe_event(
+            "Event 'new' on source-output #12\n"
+        ));
+
+        struct MockWatcherHandle {
+            _callback: Arc<dyn Fn() + Send + Sync>,
+            active: Arc<AtomicBool>,
+            drop_count: Arc<AtomicUsize>,
+        }
+
+        impl Drop for MockWatcherHandle {
+            fn drop(&mut self) {
+                self.active.store(false, Ordering::SeqCst);
+                self.drop_count.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+
+        struct WatcherMockBackend {
+            stdout: Mutex<String>,
+            live_ids: Mutex<HashSet<u32>>,
+            calls: Mutex<Vec<(u32, u32)>>,
+            callback: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+            watcher_active: Arc<AtomicBool>,
+            spawn_count: AtomicUsize,
+            drop_count: Arc<AtomicUsize>,
+        }
+
+        impl WatcherMockBackend {
+            fn new(stdout: &str, ids: &[u32]) -> Self {
+                Self {
+                    stdout: Mutex::new(stdout.to_string()),
+                    live_ids: Mutex::new(ids.iter().copied().collect()),
+                    calls: Mutex::new(Vec::new()),
+                    callback: Mutex::new(None),
+                    watcher_active: Arc::new(AtomicBool::new(false)),
+                    spawn_count: AtomicUsize::new(0),
+                    drop_count: Arc::new(AtomicUsize::new(0)),
+                }
+            }
+
+            fn set_state(&self, stdout: &str, ids: &[u32]) {
+                *self.stdout.lock().unwrap() = stdout.to_string();
+                *self.live_ids.lock().unwrap() = ids.iter().copied().collect();
+            }
+
+            fn fire_event(&self) {
+                let cb = self
+                    .callback
+                    .lock()
+                    .unwrap()
+                    .clone()
+                    .expect("watcher callback should be registered");
+                cb();
+            }
+        }
+
+        impl SinkInputVolumeBackend for WatcherMockBackend {
+            fn list_sink_inputs(&self) -> Option<String> {
+                Some(self.stdout.lock().unwrap().clone())
+            }
+
+            fn set_sink_input_volume(&self, id: u32, pct: u32) -> bool {
+                self.calls.lock().unwrap().push((id, pct));
+                self.live_ids.lock().unwrap().contains(&id)
+            }
+
+            fn spawn_sink_input_watcher(
+                &self,
+                on_sink_input_event: Arc<dyn Fn() + Send + Sync>,
+            ) -> Option<Box<dyn Send>> {
+                *self.callback.lock().unwrap() = Some(Arc::clone(&on_sink_input_event));
+                self.watcher_active.store(true, Ordering::SeqCst);
+                self.spawn_count.fetch_add(1, Ordering::SeqCst);
+                Some(Box::new(MockWatcherHandle {
+                    _callback: on_sink_input_event,
+                    active: Arc::clone(&self.watcher_active),
+                    drop_count: Arc::clone(&self.drop_count),
+                }))
+            }
+        }
+
+        let brave_initial = r#"Sink Input #10
+	Mute: no
+	Volume: front-left: 65536 / 100% / 0.00 dB,   front-right: 65536 / 100% / 0.00 dB
+	Properties:
+		media.name = "YouTube"
+		application.name = "Brave"
+		application.process.binary = "brave"
+"#;
+        let mock = Arc::new(WatcherMockBackend::new(brave_initial, &[10]));
+        let ducker = AudioDucker::with_backend(
+            true,
+            18,
+            Arc::clone(&mock) as Arc<dyn SinkInputVolumeBackend>,
+        );
+
+        // Turn 1: duck Brave #10 (100% -> 18%).
+        let lease1 = ducker.acquire();
+        ducker.flush_sync();
+        assert_eq!(*mock.calls.lock().unwrap(), vec![(10, 18)]);
+        assert!(!mock.watcher_active.load(Ordering::SeqCst));
+        assert_eq!(mock.spawn_count.load(Ordering::SeqCst), 0);
+
+        // #10 vanishes (e.g. user paused YouTube) before Turn 1 finishes -> Turn 1 restores,
+        // records `"brave"` as unresolved, and starts the idle sink-input watcher!
+        mock.set_state("", &[]);
+        drop(lease1);
+        ducker.flush_sync();
+        assert!(!ducker.is_ducked());
+        assert_eq!(ducker.unresolved_app_count(), 1);
+        assert!(mock.watcher_active.load(Ordering::SeqCst));
+        assert_eq!(mock.spawn_count.load(Ordering::SeqCst), 1);
+        assert_eq!(mock.drop_count.load(Ordering::SeqCst), 0);
+
+        // While Orca is completely IDLE, Brave spawns #25 at 18% (WirePlumber `stream-properties`
+        // poisoning). Watcher fires -> #25 is IMMEDIATELY healed to 100%, unresolved clears to 0,
+        // and the watcher handle is dropped!
+        let brave_respawned = r#"Sink Input #25
+	Mute: no
+	Volume: front-left: 11796 /  18% / -44.71 dB,   front-right: 11796 /  18% / -44.71 dB
+	Properties:
+		media.name = "YouTube"
+		application.name = "Brave"
+		application.process.binary = "brave"
+"#;
+        mock.set_state(brave_respawned, &[25]);
+        mock.fire_event();
+        ducker.flush_sync();
+
+        assert_eq!(ducker.unresolved_app_count(), 0);
+        assert!(!mock.watcher_active.load(Ordering::SeqCst));
+        assert_eq!(mock.drop_count.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            *mock.calls.lock().unwrap(),
+            vec![(10, 18), (10, 100), (25, 100)]
+        );
+
+        // Secondary check: if the user manually raised the respawned stream above `duck_pct + 3`
+        // (e.g. 80%) while idle, the watcher event cleanly resolves `"brave"` without clobbering
+        // 80% and drops the watcher handle.
+        let brave_turn2 = r#"Sink Input #30
+	Mute: no
+	Volume: front-left: 65536 / 100% / 0.00 dB
+	Properties:
+		media.name = "YouTube"
+		application.name = "Brave"
+		application.process.binary = "brave"
+"#;
+        mock.set_state(brave_turn2, &[30]);
+        let lease2 = ducker.acquire();
+        ducker.flush_sync();
+        mock.set_state("", &[]);
+        drop(lease2);
+        ducker.flush_sync();
+        assert_eq!(ducker.unresolved_app_count(), 1);
+        assert!(mock.watcher_active.load(Ordering::SeqCst));
+        assert_eq!(mock.spawn_count.load(Ordering::SeqCst), 2);
+
+        let brave_manual_80 = r#"Sink Input #35
+	Mute: no
+	Volume: front-left: 52429 /  80% / -5.81 dB
+	Properties:
+		media.name = "YouTube"
+		application.name = "Brave"
+		application.process.binary = "brave"
+"#;
+        mock.set_state(brave_manual_80, &[35]);
+        mock.fire_event();
+        ducker.flush_sync();
+
+        assert_eq!(ducker.unresolved_app_count(), 0);
+        assert!(!mock.watcher_active.load(Ordering::SeqCst));
+        assert_eq!(mock.drop_count.load(Ordering::SeqCst), 2);
+        assert_eq!(
+            *mock.calls.lock().unwrap(),
+            vec![(10, 18), (10, 100), (25, 100), (30, 18), (30, 100)]
+        );
+    }
+
+    #[test]
+    fn audio_ducker_adopts_unresolved_stream_on_next_turn_instead_of_preexisting_quiet_trap() {
+        struct TrapMockBackend {
+            stdout: Mutex<String>,
+            live_ids: Mutex<HashSet<u32>>,
+            calls: Mutex<Vec<(u32, u32)>>,
+        }
+
+        impl TrapMockBackend {
+            fn new(stdout: &str, ids: &[u32]) -> Self {
+                Self {
+                    stdout: Mutex::new(stdout.to_string()),
+                    live_ids: Mutex::new(ids.iter().copied().collect()),
+                    calls: Mutex::new(Vec::new()),
+                }
+            }
+
+            fn set_state(&self, stdout: &str, ids: &[u32]) {
+                *self.stdout.lock().unwrap() = stdout.to_string();
+                *self.live_ids.lock().unwrap() = ids.iter().copied().collect();
+            }
+        }
+
+        impl SinkInputVolumeBackend for TrapMockBackend {
+            fn list_sink_inputs(&self) -> Option<String> {
+                Some(self.stdout.lock().unwrap().clone())
+            }
+
+            fn set_sink_input_volume(&self, id: u32, pct: u32) -> bool {
+                self.calls.lock().unwrap().push((id, pct));
+                self.live_ids.lock().unwrap().contains(&id)
+            }
+        }
+
+        let turn1_state = r#"Sink Input #10
+	Mute: no
+	Volume: front-left: 65536 / 100% / 0.00 dB
+	Properties:
+		media.name = "YouTube"
+		application.name = "Brave"
+		application.process.binary = "brave"
+
+Sink Input #99
+	Mute: no
+	Volume: front-left: 7864 /  12% / -55.27 dB
+	Properties:
+		media.name = "Background Lo-Fi"
+		application.name = "Spotify"
+		application.process.binary = "spotify"
+"#;
+        let mock = Arc::new(TrapMockBackend::new(turn1_state, &[10, 99]));
+        let ducker = AudioDucker::with_backend(
+            true,
+            18,
+            Arc::clone(&mock) as Arc<dyn SinkInputVolumeBackend>,
+        );
+
+        // Turn 1 ducks Brave #10 (100% -> 18%); Spotify #99 (12%) is skipped as quiet.
+        let lease1 = ducker.acquire();
+        ducker.flush_sync();
+        assert_eq!(*mock.calls.lock().unwrap(), vec![(10, 18)]);
+
+        // Brave #10 vanishes before Turn 1 finishes -> Turn 1 ends with `unresolved_app_count == 1`.
+        let only_spotify = r#"Sink Input #99
+	Mute: no
+	Volume: front-left: 7864 /  12% / -55.27 dB
+	Properties:
+		media.name = "Background Lo-Fi"
+		application.name = "Spotify"
+		application.process.binary = "spotify"
+"#;
+        mock.set_state(only_spotify, &[99]);
+        drop(lease1);
+        ducker.flush_sync();
+        assert_eq!(ducker.unresolved_app_count(), 1);
+        assert_eq!(*mock.calls.lock().unwrap(), vec![(10, 18), (10, 100)]);
+
+        // Without any watcher firing, Brave spawns #25 at 18% (WirePlumber-poisoned!),
+        // #26 at 10% (genuinely quiet tab below 18 - 3 = 15%), and #27 at 19% (cubic-rounded
+        // poisoned stream just above 18%), alongside genuine quiet Spotify #99 at 12%.
+        // Now the user starts Turn 2!
+        let turn2_state = r#"Sink Input #25
+	Mute: no
+	Volume: front-left: 11796 /  18% / -44.71 dB
+	Properties:
+		media.name = "YouTube"
+		application.name = "Brave"
+		application.process.binary = "brave"
+
+Sink Input #26
+	Mute: no
+	Volume: front-left: 6554 /  10% / -60.00 dB
+	Properties:
+		media.name = "Quiet Tab"
+		application.name = "Brave"
+		application.process.binary = "brave"
+
+Sink Input #27
+	Mute: no
+	Volume: front-left: 12452 /  19% / -43.20 dB
+	Properties:
+		media.name = "Rounded YouTube"
+		application.name = "Brave"
+		application.process.binary = "brave"
+
+Sink Input #99
+	Mute: no
+	Volume: front-left: 7864 /  12% / -55.27 dB
+	Properties:
+		media.name = "Background Lo-Fi"
+		application.name = "Spotify"
+		application.process.binary = "spotify"
+"#;
+        mock.set_state(turn2_state, &[25, 26, 27, 99]);
+
+        let lease2 = ducker.acquire();
+        ducker.flush_sync();
+        // #25 (18%) was adopted without redundant re-ducking; #27 (19%) was ducked to 18% while
+        // preserving `original_pct = 100%`; #26 (10%) and #99 (12%) were placed in
+        // `preexisting_quiet_ids`.
+        assert_eq!(
+            *mock.calls.lock().unwrap(),
+            vec![(10, 18), (10, 100), (27, 18)]
+        );
+
+        // When Turn 2 ends, BOTH #25 and #27 restore straight back to 100%, unresolved clears to 0,
+        // and genuine quiet streams #26 (10% Brave) and #99 (12% Spotify) remain untouched!
+        drop(lease2);
+        ducker.flush_sync();
+        assert_eq!(ducker.unresolved_app_count(), 0);
+        let calls = mock.calls.lock().unwrap().clone();
+        assert_eq!(
+            calls,
+            vec![(10, 18), (10, 100), (27, 18), (25, 100), (27, 100)]
+        );
+        assert!(
+            !calls.iter().any(|(id, _)| matches!(*id, 26 | 99)),
+            "Genuine pre-existing quiet streams (#26 @ 10% Brave, #99 @ 12% Spotify) must remain untouched"
+        );
+    }
+
+    #[test]
+    fn audio_ducker_clean_drop_tears_down_watcher_without_deadlock() {
+        struct DropTrackHandle {
+            // Intentionally retains the callback (which owns a cloned `Sender<DuckCommand>`) so
+            // dropping `AudioDucker` would deadlock `worker.join()` if `Drop` relied solely on
+            // closing `self.tx` without sending `DuckCommand::Shutdown`!
+            _callback: Arc<dyn Fn() + Send + Sync>,
+            dropped: Arc<AtomicBool>,
+        }
+
+        impl Drop for DropTrackHandle {
+            fn drop(&mut self) {
+                self.dropped.store(true, Ordering::SeqCst);
+            }
+        }
+
+        struct WatcherDropBackend {
+            stdout: Mutex<String>,
+            live_ids: Mutex<HashSet<u32>>,
+            watcher_started: Arc<AtomicBool>,
+            watcher_dropped: Arc<AtomicBool>,
+        }
+
+        impl SinkInputVolumeBackend for WatcherDropBackend {
+            fn list_sink_inputs(&self) -> Option<String> {
+                Some(self.stdout.lock().unwrap().clone())
+            }
+
+            fn set_sink_input_volume(&self, id: u32, _pct: u32) -> bool {
+                self.live_ids.lock().unwrap().contains(&id)
+            }
+
+            fn spawn_sink_input_watcher(
+                &self,
+                on_sink_input_event: Arc<dyn Fn() + Send + Sync>,
+            ) -> Option<Box<dyn Send>> {
+                self.watcher_started.store(true, Ordering::SeqCst);
+                Some(Box::new(DropTrackHandle {
+                    _callback: on_sink_input_event,
+                    dropped: Arc::clone(&self.watcher_dropped),
+                }))
+            }
+        }
+
+        let initial = r#"Sink Input #10
+	Mute: no
+	Volume: front-left: 65536 / 100% / 0.00 dB
+	Properties:
+		media.name = "YouTube"
+		application.name = "Brave"
+		application.process.binary = "brave"
+"#;
+        let backend = Arc::new(WatcherDropBackend {
+            stdout: Mutex::new(initial.to_string()),
+            live_ids: Mutex::new([10].into_iter().collect()),
+            watcher_started: Arc::new(AtomicBool::new(false)),
+            watcher_dropped: Arc::new(AtomicBool::new(false)),
+        });
+
+        let ducker = AudioDucker::with_backend(
+            true,
+            18,
+            Arc::clone(&backend) as Arc<dyn SinkInputVolumeBackend>,
+        );
+        let lease = ducker.acquire();
+        ducker.flush_sync();
+
+        // Vanish stream -> restore starts idle heal watcher holding a cloned `Sender`.
+        *backend.stdout.lock().unwrap() = String::new();
+        backend.live_ids.lock().unwrap().clear();
+        drop(lease);
+        ducker.flush_sync();
+
+        assert_eq!(ducker.unresolved_app_count(), 1);
+        assert!(backend.watcher_started.load(Ordering::SeqCst));
+        assert!(!backend.watcher_dropped.load(Ordering::SeqCst));
+
+        // Dropping `AudioDucker` while the watcher is active MUST drop the watcher handle and
+        // join the worker thread immediately with zero deadlock.
+        let (done_tx, done_rx) = std::sync::mpsc::sync_channel(1);
+        std::thread::spawn(move || {
+            drop(ducker);
+            let _ = done_tx.send(());
+        });
+        done_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("AudioDucker::drop must tear down active heal watcher without deadlocking");
+        assert!(backend.watcher_dropped.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn audio_manager_cancel_playback_returns_false_after_normal_completion() {
+        let level_dir = std::env::temp_dir().join(format!(
+            "orca-audio-playback-clear-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let level_path = level_dir.join("orca").join("level");
+        let mgr = AudioManager::new(AudioConfig::default()).with_level_path(level_path);
+        let root = CancellationToken::new();
+
+        // 1. Normal completion via `StreamingPlayer::finish()` clears `active_playback_cancel` so
+        //    a subsequent `cancel_playback()` while idle returns `false` (no stale `barge_in=true`).
+        let tok1 = mgr.begin_playback_token(&root);
+        let mut player1 = mgr
+            .spawn_player_command_with_token("cat", &[], tok1)
+            .expect("spawn cat sink");
+        assert!(mgr.is_speaking());
+        assert!(player1.write_pcm(&[120, -120, 64, -64]).await.unwrap());
+        assert!(player1.finish().await.unwrap());
+        assert!(!mgr.is_speaking());
+        assert!(
+            !mgr.cancel_playback(),
+            "cancel_playback() must return false after normal playback completion"
+        );
+
+        // 2. Dropping a `StreamingPlayer` without calling `finish()` also clears the slot cleanly.
+        let tok2 = mgr.begin_playback_token(&root);
+        let player2 = mgr
+            .spawn_player_command_with_token("cat", &[], tok2)
+            .expect("spawn cat sink");
+        assert!(mgr.is_speaking());
+        drop(player2);
+        assert!(!mgr.is_speaking());
+        assert!(
+            !mgr.cancel_playback(),
+            "cancel_playback() must return false after StreamingPlayer drops"
+        );
+
+        // 3. Completing/dropping an older player MUST NOT clear a newer session's active token!
+        let tok3_old = mgr.begin_playback_token(&root);
+        let player3_old = mgr
+            .spawn_player_command_with_token("cat", &[], tok3_old.clone())
+            .expect("spawn cat sink");
+        let tok4_new = mgr.begin_playback_token(&root);
+        assert!(tok3_old.is_cancelled());
+        assert!(!tok4_new.is_cancelled());
+        drop(player3_old);
+        assert!(
+            mgr.cancel_playback(),
+            "older player drop must not clear the newer playback session's token"
+        );
+        assert!(tok4_new.is_cancelled());
+        assert!(!mgr.cancel_playback());
+
+        // 4. Failed player spawn clears its registered playback slot cleanly.
+        let tok5 = mgr.begin_playback_token(&root);
+        let err = mgr.spawn_player_command_with_token("/nonexistent-orca-audio-bin", &[], tok5);
+        assert!(err.is_err());
+        assert!(
+            !mgr.cancel_playback(),
+            "cancel_playback() must return false after a failed player spawn"
+        );
+
+        let _ = std::fs::remove_dir_all(&level_dir);
     }
 }

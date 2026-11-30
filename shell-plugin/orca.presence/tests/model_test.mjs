@@ -1,0 +1,1305 @@
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
+import vm from "node:vm";
+
+const pluginDir = path.resolve(path.dirname(new URL(import.meta.url).pathname), "..");
+const modelSrc = fs
+  .readFileSync(path.join(pluginDir, "Model.js"), "utf8")
+  .replace(/^\s*\.pragma\s+library\s*$/m, "");
+
+const ctx = vm.createContext({});
+vm.runInContext(modelSrc, ctx);
+
+// 1. Markup neutralization for shared Omarchy components & tooltips
+const malicious = '<img src="https://example.invalid/x"><b>bold</b>';
+const sanitized = ctx.sanitizeForSharedUi(malicious, 180);
+assert.equal(sanitized.includes("<"), false, "must neutralize '<'");
+assert.equal(sanitized.includes(">"), false, "must neutralize '>'");
+assert.equal(
+  sanitized,
+  '\u2039img src="https://example.invalid/x"\u203A\u2039b\u203Abold\u2039/b\u203A',
+);
+
+// 2. isSafeJobId, isSafeConversationId, isSafeSurfaceId, isSafeActionId, isSafeNonce
+assert.equal(ctx.isSafeJobId("357da612-e935-4e04-bfcc-7ba8bfe1207c"), true);
+assert.equal(ctx.isSafeJobId("job_abc123"), true);
+assert.equal(ctx.isSafeJobId("--help"), false, "must reject leading hyphen flag");
+assert.equal(ctx.isSafeJobId("-r"), false);
+assert.equal(ctx.isSafeJobId("$(rm -rf /)"), false);
+assert.equal(ctx.isSafeJobId("../etc/passwd"), false);
+assert.equal(ctx.isSafeJobId("job id with spaces"), false);
+assert.equal(ctx.isSafeJobId("short"), false, "must reject IDs shorter than 6 chars");
+assert.equal(ctx.isSafeJobId("a".repeat(65)), false, "must reject IDs longer than 64 chars");
+assert.equal(ctx.isSafeJobId(null), false);
+
+assert.equal(ctx.isSafeConversationId("conv-1234_ABCD"), true);
+assert.equal(ctx.isSafeConversationId("abcd"), true);
+assert.equal(ctx.isSafeConversationId("--resume"), false, "must reject leading hyphen");
+assert.equal(ctx.isSafeConversationId("abc"), false, "must reject IDs shorter than 4 chars");
+assert.equal(ctx.isSafeConversationId("a;echo pwn"), false);
+assert.equal(ctx.isSafeConversationId("a".repeat(129)), false);
+
+assert.equal(ctx.isSafeSurfaceId("approval_0123456789ab"), true);
+assert.equal(ctx.isSafeSurfaceId("diff-abc123"), true);
+assert.equal(ctx.isSafeSurfaceId("a"), true);
+assert.equal(ctx.isSafeSurfaceId("Approval_Upper"), false, "must reject uppercase in surface_id");
+assert.equal(ctx.isSafeSurfaceId("-flag"), false, "must reject leading hyphen surface_id");
+assert.equal(ctx.isSafeSurfaceId("_under"), false, "must reject leading underscore surface_id");
+assert.equal(ctx.isSafeSurfaceId("bad/path"), false);
+assert.equal(ctx.isSafeSurfaceId("$(id)"), false);
+assert.equal(ctx.isSafeSurfaceId("a".repeat(65)), false);
+assert.equal(ctx.isSafeSurfaceId(""), false);
+
+assert.equal(ctx.isSafeActionId("approve_execute"), true);
+assert.equal(ctx.isSafeActionId("run_plan_only"), true);
+assert.equal(ctx.isSafeActionId("deny"), true);
+assert.equal(ctx.isSafeActionId("Deny"), false, "must reject uppercase in action_id");
+assert.equal(ctx.isSafeActionId("--force"), false);
+assert.equal(ctx.isSafeActionId("bad action"), false);
+assert.equal(ctx.isSafeActionId("a".repeat(65)), false);
+
+const validNonce = "0123456789abcdef0123456789abcdef";
+assert.equal(ctx.isSafeNonce(validNonce), true);
+assert.equal(ctx.isSafeNonce("0123456789ABCDEF0123456789ABCDEF"), false, "must reject uppercase hex nonce");
+assert.equal(ctx.isSafeNonce("0123456789abcdef"), false, "must reject short nonce");
+assert.equal(ctx.isSafeNonce(validNonce + "0"), false, "must reject 33-char nonce");
+assert.equal(ctx.isSafeNonce("0123456789abcdef0123456789abcdeg"), false, "must reject non-hex char");
+assert.equal(ctx.isSafeNonce("--nonce-injection-00000000000000"), false);
+assert.equal(ctx.isSafeNonce(null), false);
+
+assert.deepEqual(
+  Array.from(ctx.buildUiActionArgv("approval_123", "approve_execute", validNonce)),
+  ["orca-ctl", "ui-action", "approval_123", "approve_execute", validNonce],
+);
+assert.equal(ctx.buildUiActionArgv("--evil", "approve_execute", validNonce), null);
+assert.equal(ctx.buildUiActionArgv("approval_123", "$(evil)", validNonce), null);
+assert.equal(ctx.buildUiActionArgv("approval_123", "approve_execute", "short"), null);
+
+// 2b. Drawer job-open, turn-key, ask-again argv, and process error helpers
+assert.equal(ctx.canOpenJob({ id: "job-done-001", conversation_id: "conv-1234" }), true);
+assert.equal(ctx.canOpenJob({ id: "job-done-001", conversation_id: "", workdir: "/home/user/Work/orca" }), true, "jobs without conversation_id must still be openable in their workdir");
+assert.equal(ctx.canOpenJob({ id: "job-done-001", conversation_id: "", workdir: "" }), true, "persisted jobs with safe id are openable even when ui_state omits raw workdir");
+assert.equal(ctx.canOpenJob({ id: "--evil-flag", conversation_id: "conv-1234" }), false);
+assert.equal(ctx.canOpenJob(null), false);
+assert.equal(ctx.hasResumableSession({ id: "job-done-001", conversation_id: "conv-1234" }), true);
+assert.equal(ctx.hasResumableSession({ id: "job-done-001", conversation_id: "" }), false);
+
+assert.equal(ctx.turnCardKey({ id: "turn-123456", ts_utc: "2026-11-29T00:00:00Z" }, 0), "turn-123456");
+assert.equal(ctx.turnCardKey({ id: "", ts_utc: "2026-11-29T00:00:00Z" }, 2), "2026-11-29T00:00:00Z:2");
+assert.equal(ctx.turnCardKey({ id: "", ts_utc: "" }, 3), "turn:3");
+
+assert.deepEqual(
+  Array.from(ctx.buildAskAgainArgv("  --flag-like prompt\n\u202Eplease  ")),
+  ["orca-ctl", "ask", "--", "--flag-like prompt please"],
+);
+assert.equal(ctx.buildAskAgainArgv("   \n\t  "), null);
+assert.equal(ctx.buildAskAgainArgv(null), null);
+
+assert.equal(
+  ctx.extractProcessError("error: failed to launch terminal\nextra line", "stdout fallback"),
+  "failed to launch terminal",
+);
+assert.equal(
+  ctx.extractProcessError("   \n  ", "Error: job workdir missing\u202E"),
+  "job workdir missing",
+);
+assert.equal(ctx.extractProcessError("", ""), "");
+assert.equal(ctx.extractProcessError("error: " + "x".repeat(300), "").length, 200);
+
+// 3. parseUiState parses turns, jobs (including worktree fields), seq, job_announcement,
+// active_overlay, and drawer_surfaces cleanly while stripping control/bidi chars and preserving
+// literal markup for Text.PlainText.
+const approvalOverlayPayload = {
+  version: 1,
+  surface_id: "approval_aabbccddeeff",
+  placement: "overlay",
+  category: "approval",
+  nonce: validNonce,
+  title: `Approve ${malicious}\n\u202EEdits`,
+  subtitle: `Sub ${malicious}\x07desc`,
+  risk: "medium",
+  components: [
+    {
+      type: "column",
+      spacing: 8,
+      children: [
+        {
+          type: "card",
+          title: `Card ${malicious}`,
+          children: [
+            { type: "key_value", key: `Goal ${malicious}`, value: `Edit ${malicious}\u202E` },
+            { type: "text", text: `Note ${malicious}\x00`, tone: "muted", weight: "bold" },
+            { type: "badge", label: malicious, tone: "medium" },
+          ],
+        },
+        {
+          type: "code_block",
+          text: `+ ${malicious}\r\n-\t\x00\u202Eline2\nline3`,
+          max_lines: 12,
+        },
+        { type: "divider" },
+        {
+          type: "row",
+          spacing: 8,
+          children: [
+            { type: "button", action_id: "approve_execute", label: `Approve ${malicious}`, style: "primary", hotkey: "enter" },
+            { type: "button", action_id: "run_plan_only", label: "Run Plan Only", style: "secondary", hotkey: "2" },
+            { type: "button", action_id: "deny", label: "Deny", style: "danger", hotkey: "escape" },
+          ],
+        },
+      ],
+    },
+  ],
+  created_at_ms: 1764354600000,
+  expires_at_ms: 1764354690000,
+};
+
+const drawerSurfaceFactory = (idx) => ({
+  version: 1,
+  surface_id: idx === 0 ? "diff_112233445566" : `crash_${idx}12233445566`,
+  placement: "drawer",
+  category: idx === 0 ? "job_diff" : "crash_triage",
+  nonce: `${idx}`.repeat(32),
+  title: idx === 0 ? `Review Changes: ${malicious}` : `demo-app crashed (SIGSEGV) ${idx}`,
+  subtitle: "agy · 12345678",
+  risk: idx === 0 ? "medium" : "low",
+  components: [
+    {
+      type: "column",
+      spacing: 8,
+      children: [
+        { type: "badge", label: "SIGSEGV", tone: "error" },
+        { type: "key_value", key: "Executable", value: `/usr/bin/${malicious}` },
+        { type: "code_block", text: `diff --git a/README.md\n+${malicious}`, max_lines: 14 },
+        {
+          type: "row",
+          spacing: 6,
+          children: [
+            { type: "button", action_id: idx === 0 ? "apply_changes" : "diagnose_crash", label: idx === 0 ? "Apply Changes" : "Diagnose (AGY Plan)", style: "primary" },
+            { type: "button", action_id: "dismiss", label: "Dismiss", style: "secondary" },
+          ],
+        },
+      ],
+    },
+  ],
+  created_at_ms: 1764354600000 + idx,
+  expires_at_ms: null,
+});
+
+const payload = JSON.stringify({
+  version: 1,
+  state: "job_done",
+  trigger_mode: "toggle",
+  transcript: malicious + "\n\t\x00\u202E" + "a".repeat(500),
+  reply: malicious + "r".repeat(700),
+  route: "t0_fixed",
+  locality: "local",
+  model_id: "gemini-3.5-flash-lite",
+  tool_name: "delegate_task",
+  error_message: "e".repeat(300),
+  ttfa_ms: 329,
+  total_ms: 1410,
+  tts_engine: "kokoro",
+  wake_enabled: false,
+  wake_available: true,
+  stats_turns_total: 12,
+  stats_t0_hit_rate_pct: 140.5,
+  stats_p50_ttfa_ms: -5,
+  updated_at_ms: 1764354600000,
+  seq: 42,
+  recent_turns: Array.from({ length: 12 }, (_, idx) => ({
+    id: idx === 0 ? "abc12345-dead-beef" : "$(rm -rf /)",
+    ts_utc: "2026-11-28T18:20:00Z",
+    trigger_mode: "ptt",
+    route: "t0_fixed",
+    locality: "local",
+    transcript: malicious,
+    reply: malicious,
+    tool_names: ["t1", "t2", "t3", "t4", "t5", "t6", "t7", "t8"],
+    ttfa_ms: 284,
+    total_ms: 900,
+    ok: true,
+    user_feedback: null,
+  })),
+  active_jobs: Array.from({ length: 14 }, (_, idx) => ({
+    id: idx === 0 ? "job-active-001" : (idx === 1 ? "--evil-flag" : `job-active-00${idx}`),
+    harness: "agy",
+    conversation_id: idx === 0 ? "conv-aaaa-1111" : "$(evil)",
+    title: malicious + "\u202E" + "T".repeat(120),
+    mode: idx % 2 === 0 ? "plan" : "execute",
+    effort: idx === 0 ? "low" : "invalid_effort",
+    status: idx === 0 ? "running" : "bogus_status",
+    current_step: malicious + "\n\x00" + "S".repeat(200),
+    summary: null,
+    error_text: null,
+    created_at_utc: "2026-11-28T18:20:00Z",
+    started_at_utc: "2026-11-28T18:20:01Z",
+    finished_at_utc: null,
+    duration_ms: null,
+    worktree_state: idx === 0 ? "none" : "bogus",
+    diff_stat: null,
+  })),
+  recent_jobs: Array.from({ length: 10 }, (_, idx) => ({
+    id: idx === 0 ? "job-done-001" : (idx === 1 ? "../escape" : `job-done-00${idx}`),
+    harness: idx === 0 ? "agy" : "claude",
+    conversation_id: idx === 0 ? "conv-bbbb-2222" : "--bad-conv",
+    title: malicious + " title",
+    mode: idx === 0 ? "execute" : "bogus_mode",
+    effort: "high",
+    status: idx === 0 ? "completed" : (idx === 1 ? "failed" : "cancelled"),
+    current_step: null,
+    summary: malicious + "M".repeat(300),
+    error_text: malicious + "E".repeat(300),
+    created_at_utc: "2026-11-28T18:10:00Z",
+    started_at_utc: "2026-11-28T18:10:01Z",
+    finished_at_utc: "2026-11-28T18:10:15Z",
+    duration_ms: idx === 0 ? 14200 : 999999999,
+    worktree_state: idx === 0 ? "pending_review" : "applied",
+    diff_stat: idx === 0 ? "2 files changed, 14 insertions(+)" : null,
+  })),
+  job_announcement: {
+    job_id: "job-done-001",
+    title: malicious + " done",
+    status: "completed",
+    message: "Your task " + malicious + " is done — results are ready.",
+  },
+  active_overlay: approvalOverlayPayload,
+  drawer_surfaces: Array.from({ length: 9 }, (_, idx) => drawerSurfaceFactory(idx)),
+  active_thread_turns: 3,
+  discourse_mode: "continue_thread",
+});
+
+const parsed = ctx.parseUiState(payload);
+assert.equal(parsed.state, "job_done");
+assert.equal(parsed.seq, 42);
+assert.equal(parsed.trigger_mode, "toggle");
+assert.equal(parsed.locality, "local");
+assert.equal(parsed.transcript.length, 400);
+assert.equal(parsed.transcript.includes("\n"), false);
+assert.equal(parsed.transcript.includes("\x00"), false);
+assert.equal(parsed.transcript.includes("\u202E"), false, "must strip bidi override chars");
+assert.equal(parsed.transcript.startsWith(malicious), true);
+assert.equal(parsed.reply.length, 600);
+assert.equal(parsed.error_message.length, 240);
+assert.equal(parsed.stats_t0_hit_rate_pct, 100.0);
+assert.equal(parsed.stats_p50_ttfa_ms, 0);
+assert.equal(parsed.recent_turns.length, 8);
+assert.equal(parsed.recent_turns[0].id, "abc12345-dead-beef");
+assert.equal(parsed.recent_turns[0].tool_names.length, 6);
+assert.equal(parsed.recent_turns[1].id, "", "unsafe shell-like turn id must be rejected");
+
+// Active & recent jobs bounds, worktree fields & sanitization
+assert.equal(parsed.active_jobs.length, 10, "active_jobs must cap at 10");
+assert.equal(parsed.active_jobs[0].worktree_state, "none");
+assert.equal(parsed.active_jobs[1].worktree_state, "", "bogus worktree_state clamps to empty");
+assert.equal(parsed.recent_jobs.length, 6, "recent_jobs must cap at 6");
+assert.equal(parsed.recent_jobs[0].worktree_state, "pending_review");
+assert.equal(parsed.recent_jobs[0].diff_stat, "2 files changed, 14 insertions(+)");
+assert.equal(parsed.recent_jobs[1].worktree_state, "applied");
+
+// Active overlay & drawer surfaces normalization + markup-injection checks across every A2UI field
+assert.notEqual(parsed.active_overlay, null);
+assert.equal(parsed.active_overlay.surface_id, "approval_aabbccddeeff");
+assert.equal(parsed.active_overlay.nonce, validNonce);
+assert.equal(parsed.active_overlay.risk, "medium");
+assert.equal(parsed.active_overlay.title.includes("\u202E"), false, "A2UI title must strip bidi chars");
+assert.equal(parsed.active_overlay.title.includes("\n"), false, "A2UI title must strip newlines");
+assert.equal(parsed.active_overlay.title.includes("<img src="), true, "A2UI title keeps literal markup for Text.PlainText");
+assert.equal(parsed.active_overlay.subtitle.includes("\x07"), false, "A2UI subtitle must strip control chars");
+assert.equal(parsed.active_overlay.subtitle.includes("<img src="), true);
+
+const rootCol = parsed.active_overlay.components[0];
+assert.equal(rootCol.type, "column");
+const cardNode = rootCol.children[0];
+assert.equal(cardNode.type, "card");
+assert.equal(cardNode.title.includes("<img src="), true);
+const kvNode = cardNode.children[0];
+assert.equal(kvNode.type, "key_value");
+assert.equal(kvNode.key.includes("<img src="), true);
+assert.equal(kvNode.value.includes("\u202E"), false);
+assert.equal(kvNode.value.includes("<img src="), true);
+const textNode = cardNode.children[1];
+assert.equal(textNode.type, "text");
+assert.equal(textNode.text.includes("\x00"), false);
+assert.equal(textNode.text.includes("<img src="), true);
+const badgeNode = cardNode.children[2];
+assert.equal(badgeNode.type, "badge");
+assert.equal(badgeNode.label.length, 32, "badge label caps at 32 chars");
+assert.equal(badgeNode.label.includes("<img src="), true);
+
+const codeNode = rootCol.children[1];
+assert.equal(codeNode.type, "code_block");
+assert.equal(codeNode.text.includes("\n"), true, "code_block must preserve newlines");
+assert.equal(codeNode.text.includes("\r"), false, "code_block must normalize CR");
+assert.equal(codeNode.text.includes("\x00"), false, "code_block must strip NUL");
+assert.equal(codeNode.text.includes("\u202E"), false, "code_block must strip bidi chars");
+assert.equal(codeNode.text.includes("<img src="), true, "code_block keeps literal markup for PlainText");
+assert.equal(codeNode.text.includes("-  line2"), true, "code_block expands tabs cleanly");
+
+const btnRow = rootCol.children[3];
+assert.equal(btnRow.type, "row");
+assert.equal(btnRow.children[0].label.length, 48, "button label caps at 48 chars");
+assert.equal(btnRow.children[0].label.includes("<img src="), true);
+assert.equal(ctx.findHotkeyAction(parsed.active_overlay, "enter"), "approve_execute");
+assert.equal(ctx.findHotkeyAction(parsed.active_overlay, "2"), "run_plan_only");
+assert.equal(ctx.findHotkeyAction(parsed.active_overlay, "escape"), "deny");
+assert.equal(ctx.findHotkeyAction(parsed.active_overlay, "3"), "");
+assert.equal(ctx.isSurfaceExpired(parsed.active_overlay, 1764354650000), false);
+assert.equal(ctx.isSurfaceExpired(parsed.active_overlay, 1764354690000), true);
+
+assert.equal(parsed.drawer_surfaces.length, 6, "drawer_surfaces must cap at 6");
+assert.equal(parsed.drawer_surfaces[0].surface_id, "diff_112233445566");
+assert.equal(parsed.drawer_surfaces[1].category, "crash_triage");
+assert.equal(parsed.active_thread_turns, 3, "active_thread_turns must parse valid positive int");
+assert.equal(parsed.discourse_mode, "continue_thread", "discourse_mode must parse valid enum");
+assert.equal(ctx.discourseModeLabelKey("new_topic"), "discourse.newTopic");
+assert.equal(ctx.discourseModeLabelKey("continue_thread"), "discourse.continueThread");
+assert.equal(ctx.discourseModeLabelKey("job_followup"), "discourse.jobFollowup");
+assert.equal(ctx.discourseModeLabelKey("ephemeral_t0"), "discourse.ephemeralT0");
+assert.equal(ctx.discourseModeLabelKey(null), "");
+assert.equal(ctx.discourseModeLabelKey("bogus"), "");
+
+// Neutralization of untrusted A2UI / job strings when passed to shared UI/tooltips
+for (const untrusted of [
+  parsed.active_jobs[0].title,
+  parsed.active_jobs[0].current_step,
+  parsed.recent_jobs[0].summary,
+  parsed.recent_jobs[0].error_text,
+  parsed.job_announcement.title,
+  parsed.job_announcement.message,
+  parsed.active_overlay.title,
+  parsed.active_overlay.subtitle,
+  kvNode.value,
+  textNode.text,
+  codeNode.text,
+  btnRow.children[0].label,
+]) {
+  const safeTip = ctx.sanitizeForSharedUi(untrusted, 180);
+  assert.equal(safeTip.includes("<"), false, "shared tooltip/UI must neutralize '<'");
+  assert.equal(safeTip.includes(">"), false, "shared tooltip/UI must neutralize '>'");
+  assert.equal(safeTip.includes("\u2039"), true, "expected angle bracket neutralization marker");
+}
+
+// 4. A2UI security & stability edge cases:
+//    (a) Depth > 6 truncation
+function buildNestedColumns(depth) {
+  if (depth === 1) {
+    return { type: "text", text: "deep-leaf" };
+  }
+  return {
+    type: "column",
+    children: [buildNestedColumns(depth - 1)],
+  };
+}
+const deepSurface = ctx.parseA2UiSurface({
+  version: 1,
+  surface_id: "deep_test",
+  placement: "drawer",
+  category: "info",
+  nonce: validNonce,
+  title: "Depth Test",
+  components: [buildNestedColumns(8)], // depths 1..7 columns + depth 8 leaf text
+}, "drawer");
+assert.notEqual(deepSurface, null);
+function measureMaxDepth(list, currentDepth) {
+  let maxD = 0;
+  for (const node of list) {
+    maxD = Math.max(maxD, currentDepth);
+    if (Array.isArray(node.children) && node.children.length > 0) {
+      maxD = Math.max(maxD, measureMaxDepth(node.children, currentDepth + 1));
+    }
+  }
+  return maxD;
+}
+assert.equal(measureMaxDepth(deepSurface.components, 1), 6, "depth > 6 must be truncated cleanly at depth 6");
+
+//    (b) > 64 component count cap (A2UI v1.1 raised limit from 48 -> 64)
+const hugeSurface = ctx.parseA2UiSurface({
+  version: 1,
+  surface_id: "huge_test",
+  placement: "drawer",
+  category: "info",
+  nonce: validNonce,
+  title: "Component Cap Test",
+  components: [
+    {
+      type: "column",
+      children: Array.from({ length: 80 }, (_, idx) => ({ type: "text", text: `item ${idx}` })),
+    },
+  ],
+}, "drawer");
+assert.notEqual(hugeSurface, null);
+function countComponents(list) {
+  let n = 0;
+  for (const node of list) {
+    n += 1;
+    if (Array.isArray(node.children)) n += countComponents(node.children);
+  }
+  return n;
+}
+assert.equal(ctx.A2UI_MAX_COMPONENTS, 64, "A2UI v1.1 must raise A2UI_MAX_COMPONENTS to 64");
+assert.equal(countComponents(hugeSurface.components), 64, "total components must cap strictly at 64");
+assert.equal(hugeSurface.component_count, 64);
+
+//    (b2) A2UI v1.1 new primitives: progress_bar, metric_tile, list_row, copy_button + categories
+const v11Surface = ctx.parseA2UiSurface({
+  version: 1,
+  surface_id: "usage_metrics_001",
+  placement: "drawer",
+  category: "usage_metrics",
+  nonce: validNonce,
+  title: "Usage Metrics",
+  subtitle: "Today",
+  components: [
+    {
+      type: "row",
+      spacing: 6,
+      children: [
+        {
+          type: "metric_tile",
+          label: "Turns\u202E" + "L".repeat(80),
+          value: "42\x00" + "V".repeat(60),
+          sublabel: "Today\n\u2066" + "S".repeat(80),
+          tone: "accent",
+        },
+        {
+          type: "metric_tile",
+          label: "Cost",
+          value: "$0.01",
+          tone: "bogus_tone",
+        },
+        { type: "metric_tile", label: "", value: "ignored" },
+        { type: "metric_tile", label: "EmptyVal", value: "   " },
+      ],
+    },
+    {
+      type: "progress_bar",
+      label: `Local routing ${malicious}\u202E` + "P".repeat(140),
+      value: 145,
+      value_text: "78% local\x07" + "X".repeat(60),
+      tone: "success",
+    },
+    {
+      type: "progress_bar",
+      label: "Negative clamp",
+      value: -25,
+      tone: "medium",
+    },
+    {
+      type: "progress_bar",
+      label: "Non-number clamp",
+      value: "99",
+      tone: "invalid_tone",
+    },
+    {
+      type: "progress_bar",
+      label: "   ",
+      value: 50,
+    },
+    {
+      type: "list_row",
+      label: `ASR stage ${malicious}\u202E` + "R".repeat(180),
+      sublabel: "Whisper local\n\x00" + "B".repeat(180),
+      value: "184 ms\u2067" + "Q".repeat(100),
+      badge: "FAST\x00" + "Z".repeat(40),
+      tone: "accent",
+    },
+    {
+      type: "list_row",
+      label: "Minimal row",
+    },
+    {
+      type: "list_row",
+      label: "",
+      value: "dropped",
+    },
+    {
+      type: "copy_button",
+      label: "Copy summary\u202E" + "C".repeat(60),
+      copy_text: `--flag line1\r\nline2\x00\u202E${malicious}\n` + "K".repeat(5000),
+      style: "ghost",
+    },
+    {
+      type: "copy_button",
+      label: "Copy fallback style",
+      copy_text: "hello",
+      style: "danger",
+    },
+    {
+      type: "copy_button",
+      label: "Empty copy text",
+      copy_text: "   \n\t ",
+    },
+    {
+      type: "button",
+      action_id: "dismiss",
+      label: "Dismiss",
+      style: "ghost",
+    },
+  ],
+}, "drawer");
+assert.notEqual(v11Surface, null, "A2UI v1.1 surface must parse");
+assert.equal(v11Surface.category, "usage_metrics");
+assert.equal(ctx.surfaceHasAction(v11Surface, "dismiss"), true);
+assert.equal(ctx.surfaceHasAction(v11Surface, "nonexistent"), false);
+
+const tileRow = v11Surface.components[0];
+assert.equal(tileRow.children.length, 2, "invalid metric_tiles with empty label/value must be dropped");
+assert.equal(tileRow.children[0].type, "metric_tile");
+assert.equal(tileRow.children[0].label.length, 60, "metric_tile label caps at 60");
+assert.equal(tileRow.children[0].label.includes("\u202E"), false);
+assert.equal(tileRow.children[0].value.length, 40, "metric_tile value caps at 40");
+assert.equal(tileRow.children[0].value.includes("\x00"), false);
+assert.equal(tileRow.children[0].sublabel.length, 60, "metric_tile sublabel caps at 60");
+assert.equal(tileRow.children[0].sublabel.includes("\n"), false);
+assert.equal(tileRow.children[0].tone, "accent");
+assert.equal(tileRow.children[1].tone, "default", "invalid metric_tile tone clamps to default");
+assert.equal(tileRow.children[1].sublabel, "");
+
+const pbHigh = v11Surface.components[1];
+assert.equal(pbHigh.type, "progress_bar");
+assert.equal(pbHigh.label.length, 120, "progress_bar label caps at 120");
+assert.equal(pbHigh.label.includes("\u202E"), false);
+assert.equal(pbHigh.label.includes("<img src="), true, "progress_bar keeps literal markup for PlainText");
+assert.equal(pbHigh.value, 100, "progress_bar value > 100 clamps to 100");
+assert.equal(pbHigh.value_text.length, 40, "progress_bar value_text caps at 40");
+assert.equal(pbHigh.value_text.includes("\x07"), false);
+assert.equal(pbHigh.tone, "success");
+
+const pbNeg = v11Surface.components[2];
+assert.equal(pbNeg.value, 0, "progress_bar value < 0 clamps to 0");
+assert.equal(pbNeg.tone, "medium");
+
+const pbNan = v11Surface.components[3];
+assert.equal(pbNan.value, 0, "non-number progress_bar value clamps to 0");
+assert.equal(pbNan.tone, "default");
+
+const lrFull = v11Surface.components[4];
+assert.equal(lrFull.type, "list_row");
+assert.equal(lrFull.label.length, 160, "list_row label caps at 160");
+assert.equal(lrFull.label.includes("\u202E"), false);
+assert.equal(lrFull.sublabel.length, 160, "list_row sublabel caps at 160");
+assert.equal(lrFull.sublabel.includes("\x00"), false);
+assert.equal(lrFull.value.length, 80, "list_row value caps at 80");
+assert.equal(lrFull.value.includes("\u2067"), false);
+assert.equal(lrFull.badge.length, 32, "list_row badge caps at 32");
+assert.equal(lrFull.badge.includes("\x00"), false);
+assert.equal(lrFull.tone, "accent");
+
+const lrMin = v11Surface.components[5];
+assert.equal(lrMin.type, "list_row");
+assert.equal(lrMin.label, "Minimal row");
+assert.equal(lrMin.sublabel, "");
+assert.equal(lrMin.value, "");
+assert.equal(lrMin.badge, "");
+assert.equal(lrMin.tone, "default");
+
+const cbGhost = v11Surface.components[6];
+assert.equal(cbGhost.type, "copy_button");
+assert.equal(cbGhost.label.length, 48, "copy_button label caps at 48");
+assert.equal(cbGhost.label.includes("\u202E"), false);
+assert.equal(cbGhost.copy_text.length, 4096, "copy_button copy_text caps at 4096");
+assert.equal(cbGhost.copy_text.includes("\n"), true, "copy_button copy_text preserves newlines");
+assert.equal(cbGhost.copy_text.includes("\r"), false, "copy_button copy_text normalizes CR");
+assert.equal(cbGhost.copy_text.includes("\x00"), false, "copy_button copy_text strips NUL");
+assert.equal(cbGhost.copy_text.includes("\u202E"), false, "copy_button copy_text strips bidi");
+assert.equal(cbGhost.copy_text.includes("<img src="), true, "copy_button preserves literal text");
+assert.equal(cbGhost.style, "ghost");
+
+const cbFallback = v11Surface.components[7];
+assert.equal(cbFallback.type, "copy_button");
+assert.equal(cbFallback.style, "secondary", "copy_button rejects non-secondary/ghost style and clamps to secondary");
+
+const copyArgv = ctx.buildCopyArgv("--leading-flag\n\x00\u202Esecond");
+assert.deepEqual(
+  Array.from(copyArgv),
+  ["wl-copy", "--type", "text/plain;charset=utf-8", "--", "--leading-flag\nsecond"],
+);
+assert.equal(ctx.buildCopyArgv("  \n\t "), null);
+
+// All A2UI v1.1 categories accepted cleanly
+for (const cat of [
+  "approval",
+  "job_diff",
+  "crash_triage",
+  "info",
+  "info_card",
+  "usage_metrics",
+  "quick_control",
+  "timer",
+  "memory",
+]) {
+  const catSurf = ctx.parseA2UiSurface({
+    version: 1,
+    surface_id: `cat_${cat}`,
+    placement: "drawer",
+    category: cat,
+    nonce: validNonce,
+    title: `Category ${cat}`,
+    components: [{ type: "text", text: "ok" }],
+  }, "drawer");
+  assert.notEqual(catSurf, null, `category ${cat} must be accepted`);
+  assert.equal(catSurf.category, cat);
+  assert.notEqual(ctx.a2uiCategoryLabelKey(cat), "", `a2uiCategoryLabelKey(${cat}) must be non-empty`);
+  assert.notEqual(ctx.a2uiCategoryGlyph(cat), "", `a2uiCategoryGlyph(${cat}) must be non-empty`);
+}
+const bogusCatSurf = ctx.parseA2UiSurface({
+  version: 1,
+  surface_id: "cat_bogus",
+  placement: "drawer",
+  category: "malicious_cat",
+  nonce: validNonce,
+  title: "Fallback",
+  components: [{ type: "text", text: "ok" }],
+}, "drawer");
+assert.equal(bogusCatSurf.category, "info", "unknown category must clamp to info");
+assert.equal(ctx.isDismissibleSurfaceCategory("info_card"), true);
+assert.equal(ctx.isDismissibleSurfaceCategory("usage_metrics"), true);
+assert.equal(ctx.isDismissibleSurfaceCategory("quick_control"), true);
+assert.equal(ctx.isDismissibleSurfaceCategory("timer"), true);
+assert.equal(ctx.isDismissibleSurfaceCategory("memory"), true);
+assert.equal(ctx.isDismissibleSurfaceCategory("job_diff"), false);
+
+//    (b3) active_glance & usage_summary parsing in parseUiState
+const glancePayload = {
+  version: 1,
+  surface_id: "glance_weather_01",
+  placement: "glance",
+  category: "info_card",
+  nonce: validNonce,
+  title: "Seattle Weather",
+  subtitle: "Updated just now",
+  components: [
+    {
+      type: "row",
+      children: [
+        { type: "metric_tile", label: "Temp", value: "18°C", tone: "accent" },
+        { type: "metric_tile", label: "Wind", value: "8 km/h" },
+      ],
+    },
+    { type: "copy_button", label: "Copy", copy_text: "Seattle 18°C", style: "secondary" },
+  ],
+  created_at_ms: 1764354600000,
+  expires_at_ms: 1764354612000,
+};
+const stateWithGlanceAndUsage = ctx.parseUiState(JSON.stringify({
+  version: 1,
+  state: "idle",
+  active_glance: glancePayload,
+  usage_summary: {
+    today_turns: 24,
+    today_local_pct: 42,
+    today_est_cost_usd: 0.014,
+    today_tokens: 88120,
+    active_timers: 2,
+  },
+}));
+assert.notEqual(stateWithGlanceAndUsage.active_glance, null, "active_glance with placement=glance must parse");
+assert.equal(stateWithGlanceAndUsage.active_glance.surface_id, "glance_weather_01");
+assert.equal(stateWithGlanceAndUsage.active_glance.category, "info_card");
+assert.equal(stateWithGlanceAndUsage.usage_summary.today_turns, 24);
+assert.equal(stateWithGlanceAndUsage.usage_summary.today_local_pct, 42);
+assert.equal(stateWithGlanceAndUsage.usage_summary.today_est_cost_usd, 0.014);
+assert.equal(stateWithGlanceAndUsage.usage_summary.today_tokens, 88120);
+assert.equal(stateWithGlanceAndUsage.usage_summary.active_timers, 2);
+
+const stateWithDrawerPlacementGlance = ctx.parseUiState(JSON.stringify({
+  version: 1,
+  state: "idle",
+  active_glance: { ...glancePayload, placement: "drawer" },
+}));
+assert.notEqual(stateWithDrawerPlacementGlance.active_glance, null, "active_glance with placement=drawer must also parse");
+
+const stateWithOverlayInGlance = ctx.parseUiState(JSON.stringify({
+  version: 1,
+  state: "idle",
+  active_glance: { ...glancePayload, placement: "overlay" },
+}));
+assert.equal(stateWithOverlayInGlance.active_glance, null, "active_glance must reject overlay placement");
+
+const stateMissingUsage = ctx.parseUiState(JSON.stringify({
+  version: 1,
+  state: "idle",
+  usage_summary: { today_turns: -5, today_local_pct: 150, today_est_cost_usd: "bad", today_tokens: null, active_timers: 9999 },
+}));
+assert.equal(stateMissingUsage.active_glance, null);
+assert.equal(stateMissingUsage.usage_summary.today_turns, 0);
+assert.equal(stateMissingUsage.usage_summary.today_local_pct, 100);
+assert.equal(stateMissingUsage.usage_summary.today_est_cost_usd, 0.0);
+assert.equal(stateMissingUsage.usage_summary.today_tokens, 0);
+assert.equal(stateMissingUsage.usage_summary.active_timers, 999);
+assert.equal(ctx.isSameUsageSummary(stateWithGlanceAndUsage.usage_summary, { ...stateWithGlanceAndUsage.usage_summary }), true);
+assert.equal(ctx.isSameUsageSummary(stateWithGlanceAndUsage.usage_summary, stateMissingUsage.usage_summary), false);
+assert.equal(ctx.formatUsdCost(0), "0.00");
+assert.equal(ctx.formatUsdCost(0.004), "0.004");
+assert.equal(ctx.formatUsdCost(0.014), "0.01");
+assert.equal(ctx.formatUsdCost(1.5), "1.50");
+
+//    (c) Unknown component drop without crashing or dropping valid siblings
+const unknownCompSurface = ctx.parseA2UiSurface({
+  version: 1,
+  surface_id: "unknown_test",
+  placement: "drawer",
+  category: "info",
+  nonce: validNonce,
+  title: "Unknown Drop Test",
+  components: [
+    { type: "script", code: "alert(1)" },
+    { type: "webview", url: "https://evil.invalid" },
+    { type: "text", text: "Safe sibling" },
+    { type: "button", action_id: "--evil-flag", label: "Evil Flag", style: "danger" },
+    { type: "button", action_id: "dismiss", label: "Dismiss", style: "secondary" },
+    { type: "button", action_id: "dismiss", label: "Duplicate", style: "primary" },
+  ],
+}, "drawer");
+assert.notEqual(unknownCompSurface, null);
+assert.equal(unknownCompSurface.components.length, 2, "must drop unknown types, unsafe action_id, and duplicate action_id");
+assert.equal(unknownCompSurface.components[0].type, "text");
+assert.equal(unknownCompSurface.components[1].action_id, "dismiss");
+
+//    (d) Invalid nonce, invalid surface_id, placement mismatch, and empty component tree rejected
+assert.equal(ctx.parseA2UiSurface({ ...approvalOverlayPayload, nonce: "not-a-valid-nonce" }, "overlay"), null, "invalid nonce must reject surface");
+assert.equal(ctx.parseA2UiSurface({ ...approvalOverlayPayload, surface_id: "../escape" }, "overlay"), null, "invalid surface_id must reject surface");
+assert.equal(ctx.parseA2UiSurface({ ...approvalOverlayPayload, placement: "drawer" }, "overlay"), null, "placement mismatch must reject surface");
+assert.equal(ctx.parseA2UiSurface({ ...approvalOverlayPayload, components: [{ type: "unknown_only" }] }, "overlay"), null, "surface with zero valid components must reject");
+
+//    (e) Qt 6 V4Sequence / QVariantList array-like objects (Array.isArray === false) & surface identity
+const qtVariantList = { 0: { type: "text", text: "from-qvariantlist" }, 1: { type: "divider" }, length: 2 };
+assert.equal(Array.isArray(qtVariantList), false, "sanity check: Qt V4Sequence-like object fails Array.isArray");
+const convertedList = ctx.asList(qtVariantList);
+assert.equal(convertedList.length, 2, "asList must convert Qt V4Sequence-like objects");
+assert.equal(convertedList[0].text, "from-qvariantlist");
+assert.equal(ctx.asList(null).length, 0);
+assert.equal(ctx.asList(undefined).length, 0);
+assert.equal(ctx.asList("not-a-list").length, 0);
+
+const qtWrappedSurface = {
+  surface_id: "approval_qt",
+  nonce: validNonce,
+  components: {
+    0: {
+      type: "column",
+      children: {
+        0: {
+          type: "row",
+          children: {
+            0: { type: "button", action_id: "approve_execute", label: "Approve", hotkey: "enter" },
+            1: { type: "button", action_id: "deny", label: "Deny", hotkey: "escape" },
+            length: 2,
+          },
+        },
+        length: 1,
+      },
+    },
+    length: 1,
+  },
+};
+assert.equal(ctx.findHotkeyAction(qtWrappedSurface, "enter"), "approve_execute", "findHotkeyAction must traverse Qt V4Sequence-like child lists");
+assert.equal(ctx.findHotkeyAction(qtWrappedSurface, "escape"), "deny");
+
+const qtActiveJobs = { 0: { id: "job-111111", status: "running" }, length: 1 };
+const qtRecentJobs = { 0: { id: "job-222222", status: "completed" }, length: 1 };
+assert.equal(ctx.combineJobs(qtActiveJobs, qtRecentJobs).length, 2, "combineJobs must handle Qt V4Sequence-like lists");
+
+const sA1 = { surface_id: "approval_1", nonce: validNonce, expires_at_ms: 1764354690000 };
+const sA2 = { surface_id: "approval_1", nonce: validNonce, expires_at_ms: 1764354690000 };
+const sADiffNonce = { surface_id: "approval_1", nonce: "fedcba9876543210fedcba9876543210", expires_at_ms: 1764354690000 };
+assert.equal(ctx.isSameSurface(sA1, sA2), true, "same surface_id + nonce + expires_at_ms must preserve identity");
+assert.equal(ctx.isSameSurface(sA1, sADiffNonce), false, "new nonce must break surface identity");
+assert.equal(ctx.isSameSurface(null, null), true);
+assert.equal(ctx.isSameSurface(sA1, null), false);
+assert.equal(ctx.areSameSurfaceLists({ 0: sA1, length: 1 }, [sA2]), true, "areSameSurfaceLists must handle Qt list equality");
+assert.equal(ctx.areSameSurfaceLists([sA1], [sADiffNonce]), false);
+
+// 5. Stale snapshot rejection (prefers monotonic seq over wall-clock jitter on same run)
+const s1 = { updated_at_ms: 1764354600500, seq: 10 };
+const sOlderTsOlderSeq = { updated_at_ms: 1764354600400, seq: 9 };
+const sOlderTsHigherSeq = { updated_at_ms: 1764354600400, seq: 11 };
+const sSameTsOlderSeq = { updated_at_ms: 1764354600500, seq: 9 };
+const sSameTsNewerSeq = { updated_at_ms: 1764354600500, seq: 11 };
+const sDaemonRestart = { updated_at_ms: 1764354605000, seq: 1 };
+const sLegacyPrev = { updated_at_ms: 1764354600500, seq: 0 };
+const sLegacyOlder = { updated_at_ms: 1764354600400, seq: 0 };
+const sCorruptFallback = { updated_at_ms: 0, seq: 0 };
+
+assert.equal(ctx.shouldApplySnapshot(null, s1, false), true, "initial load always applies");
+assert.equal(ctx.shouldApplySnapshot(s1, sOlderTsOlderSeq, true), false, "must ignore stale lower seq + ts");
+assert.equal(ctx.shouldApplySnapshot(s1, sOlderTsHigherSeq, true), true, "monotonic seq must override wall-clock backward jitter");
+assert.equal(ctx.shouldApplySnapshot(s1, sSameTsOlderSeq, true), false, "must ignore stale lower seq at same ts");
+assert.equal(ctx.shouldApplySnapshot(s1, sSameTsNewerSeq, true), true, "must accept higher seq at same ts");
+assert.equal(ctx.shouldApplySnapshot(s1, sDaemonRestart, true), true, "must accept newer ts after daemon restart");
+assert.equal(ctx.shouldApplySnapshot(sLegacyPrev, sLegacyOlder, true), false, "legacy snapshots without seq reject lower updated_at_ms");
+assert.equal(ctx.shouldApplySnapshot(s1, sCorruptFallback, true), false, "must ignore zero-ts/zero-seq fallback over loaded state");
+
+// 6. Job helper coverage (combineJobs dedup, harness/mode labels, elapsed & duration formatting)
+const combined = ctx.combineJobs(
+  [{ id: "job-111111", status: "running" }],
+  [{ id: "job-111111", status: "completed" }, { id: "job-222222", status: "completed" }],
+);
+assert.equal(combined.length, 2, "combineJobs must deduplicate by job id");
+assert.equal(combined[0].status, "running", "active job takes precedence during transition");
+assert.equal(ctx.formatHarnessName("agy"), "AGY");
+assert.equal(ctx.formatHarnessName("claude"), "Claude");
+assert.equal(ctx.formatHarnessName("codex"), "Codex");
+assert.equal(ctx.jobModeLabelKey("plan"), "job.mode.plan");
+assert.equal(ctx.jobModeLabelKey("execute"), "job.mode.edit");
+assert.equal(ctx.jobStatusLabelKey("running"), "job.status.running");
+assert.equal(ctx.jobStatusLabelKey("completed"), "job.status.done");
+assert.equal(ctx.jobStatusLabelKey("failed"), "job.status.failed");
+assert.equal(ctx.jobStatusLabelKey("cancelled"), "job.status.cancelled");
+assert.equal(ctx.stateLabelKey("job_done"), "state.jobDone");
+assert.equal(ctx.worktreeStateLabelKey("pending_review"), "job.worktree.pendingReview");
+assert.equal(ctx.a2uiRiskLabelKey("high"), "a2ui.risk.high");
+assert.equal(ctx.a2uiHotkeyLabel("enter"), "↵");
+assert.equal(ctx.a2uiHotkeyLabel("escape"), "Esc");
+
+const elapsedLive = ctx.computeJobElapsedMs(
+  { status: "running", started_at_utc: "2026-11-28T18:20:00Z", duration_ms: null },
+  Date.parse("2026-11-28T18:21:24Z"),
+);
+assert.equal(elapsedLive, 84000);
+assert.deepEqual({ ...ctx.decomposeDuration(84000, true) }, { kind: "minSec", primary: 1, secondary: 24 });
+assert.deepEqual({ ...ctx.decomposeDuration(420, false) }, { kind: "ms", primary: 420, secondary: 0 });
+assert.deepEqual({ ...ctx.decomposeDuration(420, true) }, { kind: "sec", primary: 0, secondary: 0 });
+assert.deepEqual({ ...ctx.decomposeDuration(3665000, false) }, { kind: "hrMin", primary: 1, secondary: 1 });
+
+// 7. Invalid / malformed JSON & unknown enum values clamp safely to defaults
+const invalid = ctx.parseUiState("{not json");
+assert.equal(invalid.state, "idle");
+assert.equal(invalid.recent_turns.length, 0);
+assert.equal(invalid.active_jobs.length, 0);
+assert.equal(invalid.recent_jobs.length, 0);
+assert.equal(invalid.job_announcement, null);
+assert.equal(invalid.active_overlay, null);
+assert.equal(invalid.drawer_surfaces.length, 0);
+assert.equal(invalid.active_thread_turns, 0);
+assert.equal(invalid.discourse_mode, null);
+
+const unknownEnums = ctx.parseUiState(
+  JSON.stringify({
+    version: 1,
+    state: "hacked",
+    trigger_mode: "bogus",
+    route: "evil",
+    locality: "mars",
+    active_thread_turns: -7,
+    discourse_mode: "invalid_mode",
+  }),
+);
+assert.equal(unknownEnums.state, "idle");
+assert.equal(unknownEnums.trigger_mode, "");
+assert.equal(unknownEnums.route, "");
+assert.equal(unknownEnums.locality, "");
+assert.equal(unknownEnums.active_thread_turns, 0, "negative active_thread_turns clamps to 0");
+assert.equal(unknownEnums.discourse_mode, null, "unknown discourse_mode clamps to null");
+
+const missingDiscourse = ctx.parseUiState(JSON.stringify({ version: 1, state: "idle", active_thread_turns: true }));
+assert.equal(missingDiscourse.active_thread_turns, 0, "non-number active_thread_turns defaults to 0");
+assert.equal(missingDiscourse.discourse_mode, null, "missing discourse_mode defaults to null");
+assert.equal(missingDiscourse.browser_connected, false, "absent browser_connected defaults to false");
+assert.equal(missingDiscourse.browser_activity, "", "absent browser_activity defaults to empty string");
+
+// 7b. Browser control activity & connection parsing + pill visibility helpers
+const browserNull = ctx.parseUiState(JSON.stringify({
+  version: 1,
+  state: "idle",
+  browser_connected: null,
+  browser_activity: null,
+}));
+assert.equal(browserNull.browser_connected, false, "null browser_connected defaults to false");
+assert.equal(browserNull.browser_activity, "", "null browser_activity defaults to empty string");
+assert.equal(ctx.isBrowserActive(browserNull), false);
+assert.equal(ctx.pillVisible(browserNull), false, "idle + empty browser_activity must hide pill");
+
+const browserBlank = ctx.parseUiState(JSON.stringify({
+  version: 1,
+  state: "idle",
+  browser_connected: true,
+  browser_activity: "   \n\t  ",
+}));
+assert.equal(browserBlank.browser_connected, true, "true browser_connected must parse");
+assert.equal(browserBlank.browser_activity, "", "whitespace-only browser_activity clamps to empty string");
+assert.equal(ctx.isBrowserActive(browserBlank), false);
+assert.equal(ctx.pillVisible(browserBlank), false, "idle + connected without activity must hide pill");
+
+const browserActiveIdle = ctx.parseUiState(JSON.stringify({
+  version: 1,
+  state: "idle",
+  browser_connected: true,
+  browser_activity: "  Clicking 'Copy'…\n\u202E  ",
+}));
+assert.equal(browserActiveIdle.browser_connected, true);
+assert.equal(browserActiveIdle.browser_activity, "Clicking 'Copy'…", "browser_activity must trim and strip control/bidi chars");
+assert.equal(ctx.isBrowserActive(browserActiveIdle), true);
+assert.equal(ctx.pillVisible(browserActiveIdle), true, "idle + active browser_activity must show floating pill");
+
+const browserActiveLong = ctx.parseUiState(JSON.stringify({
+  version: 1,
+  state: "tool_running",
+  browser_connected: true,
+  browser_activity: `Scrolling ${malicious} ` + "x".repeat(300),
+}));
+assert.equal(browserActiveLong.browser_activity.length, 160, "browser_activity caps at 160 chars");
+assert.equal(browserActiveLong.browser_activity.includes("<img src="), true, "browser_activity keeps literal markup for PlainText");
+assert.equal(ctx.isBrowserActive(browserActiveLong), true);
+assert.equal(ctx.pillVisible(browserActiveLong), true);
+
+const browserNonBoolean = ctx.parseUiState(JSON.stringify({
+  version: 1,
+  state: "listening",
+  browser_connected: "yes",
+  browser_activity: 12345,
+}));
+assert.equal(browserNonBoolean.browser_connected, false, "non-boolean browser_connected clamps to false");
+assert.equal(browserNonBoolean.browser_activity, "", "non-string browser_activity clamps to empty string");
+assert.equal(ctx.isBrowserActive(browserNonBoolean), false);
+assert.equal(ctx.pillVisible(browserNonBoolean), true, "active voice state must show pill even without browser_activity");
+
+assert.equal(ctx.isBrowserActive(null), false);
+assert.equal(ctx.isBrowserActive({ browser_activity: "   " }), false);
+assert.equal(ctx.isBrowserActive({ browser_activity: "Scrolling to bottom…" }), true);
+assert.equal(ctx.pillVisible(null), false);
+assert.equal(ctx.pillVisible({ state: "idle", browser_activity: "" }), false);
+assert.equal(ctx.pillVisible({ state: "idle", browser_activity: "Scrolling to bottom…" }), true);
+assert.equal(ctx.pillVisible({ state: "thinking", browser_activity: "" }), true);
+assert.equal(ctx.pillVisible({ state: "speaking", browser_activity: "" }), true);
+assert.equal(ctx.pillVisible({ state: "transcribing", browser_activity: "" }), true);
+assert.equal(ctx.pillVisible({ state: "bogus", browser_activity: "" }), false);
+
+// 7c. Full-duplex conversation mode fields (absent / false / true / non-boolean) + pillVisible
+const duplexAbsent = ctx.parseUiState(JSON.stringify({ version: 1, state: "idle" }));
+assert.equal(duplexAbsent.conversation_mode, false, "absent conversation_mode defaults to false");
+assert.equal(duplexAbsent.duplex_barge_in_armed, false, "absent duplex_barge_in_armed defaults to false");
+assert.equal(duplexAbsent.awaiting_followup, false, "absent awaiting_followup defaults to false");
+assert.equal(ctx.pillVisible(duplexAbsent), false, "idle without awaiting_followup or browser_activity hides pill");
+
+const duplexFalse = ctx.parseUiState(JSON.stringify({
+  version: 1,
+  state: "idle",
+  conversation_mode: false,
+  duplex_barge_in_armed: false,
+  awaiting_followup: false,
+}));
+assert.equal(duplexFalse.conversation_mode, false);
+assert.equal(duplexFalse.duplex_barge_in_armed, false);
+assert.equal(duplexFalse.awaiting_followup, false);
+assert.equal(ctx.pillVisible(duplexFalse), false);
+
+const duplexTrueIdle = ctx.parseUiState(JSON.stringify({
+  version: 1,
+  state: "idle",
+  conversation_mode: true,
+  duplex_barge_in_armed: true,
+  awaiting_followup: true,
+}));
+assert.equal(duplexTrueIdle.conversation_mode, true, "true conversation_mode must parse");
+assert.equal(duplexTrueIdle.duplex_barge_in_armed, true, "true duplex_barge_in_armed must parse");
+assert.equal(duplexTrueIdle.awaiting_followup, true, "true awaiting_followup must parse");
+assert.equal(ctx.pillVisible(duplexTrueIdle), true, "idle + awaiting_followup: true must show pill");
+
+const duplexNonBool = ctx.parseUiState(JSON.stringify({
+  version: 1,
+  state: "idle",
+  conversation_mode: "yes",
+  duplex_barge_in_armed: 1,
+  awaiting_followup: null,
+}));
+assert.equal(duplexNonBool.conversation_mode, false, "non-boolean conversation_mode clamps to false");
+assert.equal(duplexNonBool.duplex_barge_in_armed, false, "non-boolean duplex_barge_in_armed clamps to false");
+assert.equal(duplexNonBool.awaiting_followup, false, "null awaiting_followup clamps to false");
+assert.equal(ctx.pillVisible(duplexNonBool), false);
+assert.equal(ctx.pillVisible({ state: "idle", awaiting_followup: true }), true, "pillVisible returns true when awaiting_followup is true");
+assert.equal(ctx.pillVisible({ state: "listening", awaiting_followup: true }), true);
+assert.equal(ctx.pillVisible({ state: "idle", awaiting_followup: false }), false);
+
+// 8. parseLevel clamps cleanly
+assert.equal(ctx.parseLevel("0.42\n"), 0.42);
+assert.equal(ctx.parseLevel("5.0"), 1.0);
+assert.equal(ctx.parseLevel("-1.0"), 0.0);
+assert.equal(ctx.parseLevel("NaN"), 0.0);
+assert.equal(ctx.parseLevel(""), 0.0);
+
+// 9. Validate i18n/en.json parses cleanly and contains required job & A2UI keys
+const enCatalog = JSON.parse(fs.readFileSync(path.join(pluginDir, "i18n", "en.json"), "utf8"));
+for (const key of [
+  "state.jobDone",
+  "pill.jobDone",
+  "pill.jobFailed",
+  "section.actions",
+  "section.jobs",
+  "label.actionCount",
+  "job.status.running",
+  "job.status.done",
+  "job.status.failed",
+  "job.status.cancelled",
+  "job.mode.plan",
+  "job.mode.edit",
+  "job.harnessMode",
+  "job.action.open",
+  "job.action.opening",
+  "job.action.cancel",
+  "job.openFailed",
+  "job.openTimedOut",
+  "job.worktree.pendingReview",
+  "job.worktree.applied",
+  "job.worktree.discarded",
+  "turn.action.copy",
+  "turn.action.askAgain",
+  "turn.action.asking",
+  "turn.badge.sent",
+  "turn.askFailed",
+  "turn.askTimedOut",
+  "a2ui.risk.low",
+  "a2ui.risk.medium",
+  "a2ui.risk.high",
+  "a2ui.overlay.expiresIn",
+  "tooltip.barApproval",
+  "tooltip.barIdleActions",
+  "tooltip.barIdleJobs",
+  "tooltip.barWithActions",
+  "tooltip.barWithJobs",
+  "tooltip.expandTurn",
+  "tooltip.collapseTurn",
+  "tooltip.askAgain",
+  "tooltip.dismiss",
+  "tooltip.jobOpen",
+  "tooltip.jobOpenFolder",
+  "tooltip.jobCancel",
+  "action.newTopic",
+  "thread.activeTurns",
+  "discourse.newTopic",
+  "discourse.continueThread",
+  "discourse.jobFollowup",
+  "discourse.ephemeralT0",
+  "tooltip.newTopic",
+  "browser.connected",
+  "browser.activity",
+  "tooltip.barBrowserActive",
+  "pill.awaitingFollowup",
+  "pill.duplexListening",
+  "hint.followupListening",
+  "action.conversationOn",
+  "action.conversationOff",
+  "badge.fullDuplexAec",
+  "tooltip.conversationToggle",
+  "action.usage",
+  "tooltip.usageCard",
+  "usage.todaySummary",
+  "usage.activeTimers",
+  "section.cards",
+  "section.actionsAndCards",
+  "label.cardCount",
+  "a2ui.copy.copied",
+  "a2ui.category.approval",
+  "a2ui.category.jobDiff",
+  "a2ui.category.crashTriage",
+  "a2ui.category.infoCard",
+  "a2ui.category.usageMetrics",
+  "a2ui.category.quickControl",
+  "a2ui.category.timer",
+  "a2ui.category.memory",
+]) {
+  assert.ok(key in enCatalog, `i18n/en.json missing required key: ${key}`);
+}
+assert.equal(enCatalog["pill.awaitingFollowup"], "Listening for reply…");
+assert.equal(enCatalog["pill.duplexListening"], "Full-duplex · listening…");
+assert.equal(enCatalog["action.conversationOn"], "Conversation: On");
+assert.equal(enCatalog["action.conversationOff"], "Conversation: Off");
+assert.equal(enCatalog["badge.fullDuplexAec"], "Full-duplex AEC");
+assert.equal(enCatalog["action.usage"], "Usage");
+assert.equal(enCatalog["a2ui.copy.copied"], "Copied!");
+
+// 10. Static safety audit across every QML file in pluginDir
+const qmlFiles = fs
+  .readdirSync(pluginDir)
+  .filter((name) => name.endsWith(".qml"));
+
+assert.equal(qmlFiles.includes("SurfaceRenderer.qml"), true, "SurfaceRenderer.qml must exist");
+assert.equal(qmlFiles.includes("ApprovalOverlay.qml"), true, "ApprovalOverlay.qml must exist");
+assert.equal(qmlFiles.includes("GlanceCard.qml"), true, "GlanceCard.qml must exist");
+
+for (const file of qmlFiles) {
+  const src = fs.readFileSync(path.join(pluginDir, file), "utf8");
+  assert.equal(src.includes("Qt.createQmlObject"), false, `${file}: must not use Qt.createQmlObject`);
+  assert.equal(/\beval\s*\(/.test(src), false, `${file}: must not use eval()`);
+  if (file !== "PlainText.qml") {
+    assert.equal(/(^|[^\w.])Text\s*\{/m.test(src), false, `${file}: must use PlainText instead of raw Text`);
+  } else {
+    assert.equal(src.includes("textFormat: Text.PlainText"), true, "PlainText.qml must enforce Text.PlainText");
+  }
+  const bareDuration = src.match(/duration\s*:\s*\d+/g);
+  assert.equal(bareDuration, null, `${file}: found hardcoded animation duration ${bareDuration}`);
+  assert.equal(/\bconsole\.log\s*\(/.test(src), false, `${file}: must not call console.log`);
+}
+
+// Ensure SurfaceRenderer.qml validates IDs/nonce, avoids Qt 6 V4Sequence Array.isArray bug,
+// invokes argv-only ui-action via Process, and renders all 13 A2UI v1.1 primitives cleanly.
+const rendererSrc = fs.readFileSync(path.join(pluginDir, "SurfaceRenderer.qml"), "utf8");
+assert.equal(rendererSrc.includes("Array.isArray("), false, "SurfaceRenderer must use Model.asList() instead of Array.isArray() for Qt 6 QVariantList/V4Sequence compatibility");
+assert.equal(rendererSrc.includes("Model.asList("), true, "SurfaceRenderer must use Model.asList() for component/children lists");
+assert.equal(rendererSrc.includes("Model.isSafeSurfaceId(surfaceId)"), true, "SurfaceRenderer must validate surfaceId");
+assert.equal(rendererSrc.includes("Model.isSafeActionId(actionId)"), true, "SurfaceRenderer must validate actionId");
+assert.equal(rendererSrc.includes("Model.isSafeNonce(nonce)"), true, "SurfaceRenderer must validate nonce");
+assert.equal(rendererSrc.includes('["orca-ctl", "ui-action", surfaceId, actionId, nonce]'), true, "SurfaceRenderer must use argv-only ui-action");
+assert.equal(rendererSrc.includes("exitCode !== 0"), true, "SurfaceRenderer must reset guard on non-zero exit");
+assert.equal(rendererSrc.includes('nodeType === "progress_bar"'), true, "SurfaceRenderer must render progress_bar");
+assert.equal(rendererSrc.includes('nodeType === "metric_tile"'), true, "SurfaceRenderer must render metric_tile");
+assert.equal(rendererSrc.includes('nodeType === "list_row"'), true, "SurfaceRenderer must render list_row");
+assert.equal(rendererSrc.includes('nodeType === "copy_button"'), true, "SurfaceRenderer must render copy_button");
+assert.equal(rendererSrc.includes("Ui.Button"), true, "SurfaceRenderer copy_button must use themed Ui.Button");
+assert.equal(
+  rendererSrc.includes('Quickshell.execDetached(["wl-copy", "--type", "text/plain;charset=utf-8", "--",'),
+  true,
+  "SurfaceRenderer copy_button must invoke client-side wl-copy with -- separator",
+);
+assert.equal(rendererSrc.includes("interval: 1800"), true, "SurfaceRenderer copy_button must show Copied! for 1.8s");
+
+// Ensure GlanceCard.qml is strictly non-blocking (WlrKeyboardFocus.None), never steals focus,
+// pauses auto-hide on hover, respects activeOverlay/panelOpen/expiry, and renders via SurfaceRenderer.
+const glanceSrc = fs.readFileSync(path.join(pluginDir, "GlanceCard.qml"), "utf8");
+assert.equal(glanceSrc.includes("Ui.OverlayWindow"), true, "GlanceCard must use Ui.OverlayWindow");
+assert.equal(/\bPanelWindow\s*\{/.test(glanceSrc), false, "GlanceCard must NOT use bare PanelWindow");
+assert.equal(glanceSrc.includes("shownKeyboardFocus: WlrKeyboardFocus.None"), true, "GlanceCard MUST use WlrKeyboardFocus.None");
+assert.equal(glanceSrc.includes("WlrKeyboardFocus.Exclusive"), false, "GlanceCard MUST NEVER claim Exclusive keyboard focus");
+assert.equal(glanceSrc.includes("shownLayer: WlrLayer.Overlay"), true, "GlanceCard must render on WlrLayer.Overlay");
+assert.equal(glanceSrc.includes("Model.isSurfaceExpired"), true, "GlanceCard must check Model.isSurfaceExpired");
+assert.equal(glanceSrc.includes("store.activeGlance"), true, "GlanceCard must bind store.activeGlance");
+assert.equal(glanceSrc.includes("store.activeOverlay"), true, "GlanceCard must hide when activeOverlay is active");
+assert.equal(glanceSrc.includes("store.panelOpen"), true, "GlanceCard must hide when Drawer is open");
+assert.equal(glanceSrc.includes("HoverHandler"), true, "GlanceCard must pause auto-hide while hovered via HoverHandler");
+assert.equal(glanceSrc.includes("SurfaceRenderer"), true, "GlanceCard must render body via SurfaceRenderer");
+assert.equal(glanceSrc.includes("Style.space(380)"), true, "GlanceCard must enforce 380px max width");
+assert.equal(glanceSrc.includes("Style.space(340)"), true, "GlanceCard must enforce 340px max height");
+assert.equal(glanceSrc.includes("dismissGlance"), true, "GlanceCard must provide header dismiss button");
+assert.equal(glanceSrc.includes('"orca-ctl", "ui-action"'), true, "GlanceCard dismiss must invoke argv-only ui-action");
+assert.equal(glanceSrc.includes("onHasActiveOverlayChanged"), true, "GlanceCard must cancel exit animation immediately when ApprovalOverlay opens (#8)");
+assert.equal(glanceSrc.includes("onPanelOpenChanged"), true, "GlanceCard must cancel exit animation immediately when Drawer opens (#8)");
+assert.equal(glanceSrc.includes("cancelImmediately"), true, "GlanceCard must immediately clear exitAnimating & displayGlance when preempted (#8)");
+assert.equal(
+  glanceSrc.includes('actionId === "open_workdir" || actionId === "open_terminal"'),
+  true,
+  "GlanceCard must dismissLocally on open_workdir/open_terminal completion even while hovered (#8)",
+);
+assert.equal(glanceSrc.includes("Array.isArray("), false, "GlanceCard must use Model.asList() instead of Array.isArray()");
+
+// Ensure ApprovalOverlay.qml uses Ui.OverlayWindow (not bare PanelWindow) for
+// focused-monitor + live-scale tracking, WlrLayer.Overlay, conditional
+// WlrKeyboardFocus.Exclusive, 500ms anti-accidental-approval arming after
+// contentRevealed + isAutoRepeat filter (H4), local Escape fallback (H6),
+// and identity preservation without flicker (M1).
+const approvalSrc = fs.readFileSync(path.join(pluginDir, "ApprovalOverlay.qml"), "utf8");
+assert.equal(approvalSrc.includes("Ui.OverlayWindow"), true, "ApprovalOverlay must use Ui.OverlayWindow");
+assert.equal(/\bPanelWindow\s*\{/.test(approvalSrc), false, "ApprovalOverlay must NOT use bare PanelWindow");
+assert.equal(approvalSrc.includes("shown: root.overlayActive || root.exitAnimating"), true, "ApprovalOverlay must drive Ui.OverlayWindow.shown");
+assert.equal(approvalSrc.includes("shownLayer: WlrLayer.Overlay"), true, "ApprovalOverlay must set shownLayer: WlrLayer.Overlay");
+assert.equal(
+  approvalSrc.includes("shownKeyboardFocus: root.overlayActive ? WlrKeyboardFocus.Exclusive : WlrKeyboardFocus.None"),
+  true,
+  "ApprovalOverlay must claim Exclusive keyboard focus ONLY when activeOverlay is live",
+);
+assert.equal(approvalSrc.includes("mask: root.overlayActive ? null : emptyMask"), true, "ApprovalOverlay must release input mask immediately when inactive");
+assert.equal(approvalSrc.includes('WlrLayershell.namespace: "orca-approval-overlay"'), true, "ApprovalOverlay must keep orca-approval-overlay namespace");
+assert.equal(approvalSrc.includes("overlay.contentRevealed"), true, "ApprovalOverlay must gate reveal & confirm arming on overlay.contentRevealed");
+assert.equal(approvalSrc.includes("event.isAutoRepeat"), true, "ApprovalOverlay must ignore auto-repeated key events (H4)");
+assert.equal(approvalSrc.includes("confirmArmTimer"), true, "ApprovalOverlay must gate confirm hotkeys behind post-reveal arming timer (H4)");
+assert.equal(approvalSrc.includes("confirmArmed"), true, "ApprovalOverlay must gate Enter/1/2/3 on confirmArmed (H4)");
+assert.equal(approvalSrc.includes("onActionCompleted"), true, "ApprovalOverlay must handle failed Escape/deny to prevent focus traps (H6)");
+assert.equal(approvalSrc.includes("dismissLocally"), true, "ApprovalOverlay must provide local Escape fallback when orcad fails/hangs (H6)");
+assert.equal(approvalSrc.includes("Qt.Key_Return"), true, "ApprovalOverlay must bind Enter/Return");
+assert.equal(approvalSrc.includes("Qt.Key_Escape"), true, "ApprovalOverlay must bind Escape");
+assert.equal(approvalSrc.includes("Qt.Key_1"), true, "ApprovalOverlay must bind hotkey 1");
+assert.equal(approvalSrc.includes("Qt.Key_2"), true, "ApprovalOverlay must bind hotkey 2");
+assert.equal(approvalSrc.includes("Qt.Key_3"), true, "ApprovalOverlay must bind hotkey 3");
+assert.equal(approvalSrc.includes("SurfaceRenderer"), true, "ApprovalOverlay must render via SurfaceRenderer");
+
+// Ensure StateStore.qml preserves surface identity across unrelated ui_state.json snapshots (M1)
+// and exposes activeGlance, usageSummary, panelOpen, activeThreadTurns + discourseMode.
+const storeSrc = fs.readFileSync(path.join(pluginDir, "StateStore.qml"), "utf8");
+assert.equal(storeSrc.includes("Model.isSameSurface"), true, "StateStore must preserve overlay/glance identity across unrelated snapshots");
+assert.equal(storeSrc.includes("Model.areSameSurfaceLists"), true, "StateStore must preserve drawerSurfaces identity across unrelated snapshots");
+assert.equal(storeSrc.includes("property var activeGlance: null"), true, "StateStore must expose activeGlance");
+assert.equal(storeSrc.includes("property var usageSummary:"), true, "StateStore must expose usageSummary");
+assert.equal(storeSrc.includes("Model.isSameUsageSummary"), true, "StateStore must diff usageSummary cleanly");
+assert.equal(storeSrc.includes("panelOpen"), true, "StateStore must expose panelOpen for GlanceCard gating");
+assert.equal(storeSrc.includes("activeThreadTurns"), true, "StateStore must expose activeThreadTurns");
+assert.equal(storeSrc.includes("discourseMode"), true, "StateStore must expose discourseMode");
+assert.equal(storeSrc.includes("browserConnected"), true, "StateStore must expose browserConnected");
+assert.equal(storeSrc.includes("browserActivity"), true, "StateStore must expose browserActivity");
+assert.equal(storeSrc.includes("conversationMode"), true, "StateStore must expose conversationMode");
+assert.equal(storeSrc.includes("duplexBargeInArmed"), true, "StateStore must expose duplexBargeInArmed");
+assert.equal(storeSrc.includes("awaitingFollowup"), true, "StateStore must expose awaitingFollowup");
+assert.equal(storeSrc.includes("Model.isBrowserActive"), true, "StateStore must wire Model.isBrowserActive");
+assert.equal(storeSrc.includes("Model.pillVisible"), true, "StateStore must wire Model.pillVisible");
+
+// Ensure Service.qml hosts ApprovalOverlay and GlanceCard
+const serviceSrc = fs.readFileSync(path.join(pluginDir, "Service.qml"), "utf8");
+assert.equal(serviceSrc.includes("ApprovalOverlay"), true, "Service.qml must host ApprovalOverlay");
+assert.equal(serviceSrc.includes("GlanceCard"), true, "Service.qml must host GlanceCard");
+
+// Ensure Panel.qml guards job-cancel/job-open, renders drawer_surfaces via SurfaceRenderer
+// with a long-lived uiActionProcess (M1), wires usage strip + Usage button, and wires New Topic.
+const panelSrc = fs.readFileSync(path.join(pluginDir, "Panel.qml"), "utf8");
+assert.equal(panelSrc.includes('["orca-ctl", "job-cancel", job.id]'), true, "Panel.qml must wire job-cancel argv");
+assert.equal(panelSrc.includes('["orca-ctl", "job-open", job.id]'), true, "Panel.qml must wire job-open argv");
+assert.equal(panelSrc.includes('Util.execArgv(["orca-ctl", "job-open"'), false, "Panel.qml must NOT fire-and-forget job-open via Util.execArgv");
+assert.equal(panelSrc.includes("id: openJobProcess"), true, "Panel.qml must host openJobProcess inside runtimeHelpers");
+assert.equal(panelSrc.includes("id: openJobStderr"), true, "Panel.qml must capture job-open stderr via StdioCollector");
+assert.equal(panelSrc.includes("id: openJobErrorBanner"), true, "Panel.qml must display inline job-open error banner");
+assert.equal(panelSrc.includes("id: openJobErrorTimer"), true, "Panel.qml must auto-clear job-open error banner after 5s");
+assert.equal(panelSrc.includes("openJobTimedOut"), true, "Panel.qml must track openJobTimedOut so SIGTERM does not overwrite timeout banner (#17)");
+assert.equal(panelSrc.includes("askAgainTimedOut"), true, "Panel.qml must track askAgainTimedOut so SIGTERM does not overwrite timeout banner (#17)");
+assert.equal(panelSrc.includes("job.action.opening"), true, "Panel.qml must show inline Opening… state while launching");
+assert.equal(panelSrc.includes("tooltip.jobOpenFolder"), true, "Panel.qml must show distinct tooltip when opening project folder");
+assert.equal(panelSrc.includes("expandedTurnKey"), true, "Panel.qml must support expanding/collapsing recent turns");
+assert.equal(panelSrc.includes("toggleTurnExpanded"), true, "Panel.qml must toggle expand/collapse when clicking a recent turn");
+assert.equal(panelSrc.includes("id: askAgainProcess"), true, "Panel.qml must host askAgainProcess inside runtimeHelpers");
+assert.equal(panelSrc.includes("Model.buildAskAgainArgv"), true, "Panel.qml must build argv-only Ask Again command");
+assert.equal(panelSrc.includes("Model.turnCardKey"), true, "Panel.qml must key turns via Model.turnCardKey");
+assert.equal(panelSrc.includes("Model.extractProcessError"), true, "Panel.qml must sanitize process error output via Model.extractProcessError");
+assert.equal(panelSrc.includes("Model.asList(turn.tool_names)"), true, "Panel.qml must normalize turn.tool_names via Model.asList()");
+assert.equal(panelSrc.includes('["orca-ctl", "ui-action", surfaceId, actionId, nonce]'), true, "Panel.qml must hoist drawer ui-action Process into runtimeHelpers (M1)");
+assert.equal(panelSrc.includes('["orca-ctl", "new-topic"]'), true, "Panel.qml must wire argv-only new-topic reset Process");
+assert.equal(panelSrc.includes("newTopicProcess"), true, "Panel.qml must host newTopicProcess inside runtimeHelpers");
+assert.equal(panelSrc.includes('["orca-ctl", "usage", "--card"]'), true, "Panel.qml must wire argv-only usage --card trigger");
+assert.equal(panelSrc.includes("id: usageSummaryStrip"), true, "Panel.qml must render compact usageSummaryStrip");
+assert.equal(panelSrc.includes("id: usageCardButton"), true, "Panel.qml must render compact Usage button");
+assert.equal(panelSrc.includes("id: activeTimersPill"), true, "Panel.qml must render optional activeTimersPill");
+assert.equal(panelSrc.includes("id: surfaceDismissButton"), true, "Panel.qml must render crisp dismiss icon on dismissible drawer cards");
+assert.equal(panelSrc.includes("syncPanelOpenToStore"), true, "Panel.qml must sync open state to StateStore for GlanceCard gating");
+assert.equal(panelSrc.includes("activeThreadTurns"), true, "Panel.qml must display thread indicator when activeThreadTurns > 0");
+assert.equal(panelSrc.includes("Model.isSafeJobId(job.id)"), true, "Panel.qml must guard job actions with isSafeJobId");
+assert.equal(panelSrc.includes("Model.isSafeConversationId(job.conversation_id)"), true, "Panel.qml must validate conversation_id");
+assert.equal(panelSrc.includes("clearCancellingId"), true, "Panel.qml must clear localCancellingIds on cancel failure");
+assert.equal(panelSrc.includes("pruneCancellingIds"), true, "Panel.qml must expire localCancellingIds on timeout/state change");
+assert.equal(panelSrc.includes("SurfaceRenderer"), true, "Panel.qml must render drawer_surfaces via SurfaceRenderer");
+
+// Ensure OverlayPill.qml preserves WlrKeyboardFocus.None and empty mask, and wires browser activity
+const pillSrc = fs.readFileSync(path.join(pluginDir, "OverlayPill.qml"), "utf8");
+assert.equal(pillSrc.includes("WlrKeyboardFocus.None"), true, "OverlayPill.qml must never steal focus");
+assert.equal(pillSrc.includes("mask: Region {}"), true, "OverlayPill.qml must keep click-through mask");
+assert.equal(pillSrc.includes("store.pillVisible"), true, "OverlayPill.qml must drive pillActive via store.pillVisible");
+assert.equal(pillSrc.includes("store.awaitingFollowup"), true, "OverlayPill.qml must track store.awaitingFollowup");
+assert.equal(pillSrc.includes("store.duplexBargeInArmed"), true, "OverlayPill.qml must track store.duplexBargeInArmed");
+assert.equal(pillSrc.includes("pill.awaitingFollowup"), true, "OverlayPill.qml must display pill.awaitingFollowup");
+assert.equal(pillSrc.includes("pill.duplexListening"), true, "OverlayPill.qml must display pill.duplexListening");
+assert.equal(pillSrc.includes("browserActivityLine"), true, "OverlayPill.qml must render browserActivityLine");
+assert.equal(pillSrc.includes("elide: Text.ElideRight"), true, "OverlayPill.qml must elide long browser activity text");
+
+// Ensure BarWidget.qml reflects browser activity accent state & sanitizes browser tooltip
+const barSrc = fs.readFileSync(path.join(pluginDir, "BarWidget.qml"), "utf8");
+assert.equal(barSrc.includes("isBrowserActive"), true, "BarWidget.qml must reflect browser activity state");
+assert.equal(barSrc.includes("tooltip.barBrowserActive"), true, "BarWidget.qml must show sanitized browser activity tooltip");
+
+// Ensure Panel.qml renders compact read-only browser status line & Full-Duplex controls
+assert.equal(panelSrc.includes("browserStatusRow"), true, "Panel.qml must render read-only browser status indicator");
+assert.equal(panelSrc.includes("browser.connected"), true, "Panel.qml must show browser.connected label");
+assert.equal(panelSrc.includes("browser.activity"), true, "Panel.qml must show live browser.activity label");
+assert.equal(panelSrc.includes('["orca-ctl", "duplex", "toggle"]'), true, "Panel.qml must wire argv-only duplex toggle");
+assert.equal(panelSrc.includes("conversationModeButton"), true, "Panel.qml must render conversationModeButton");
+assert.equal(panelSrc.includes("duplexAecBadge"), true, "Panel.qml must render duplexAecBadge");
+assert.equal(panelSrc.includes("action.conversationOn"), true, "Panel.qml must use action.conversationOn");
+assert.equal(panelSrc.includes("action.conversationOff"), true, "Panel.qml must use action.conversationOff");
+assert.equal(panelSrc.includes("badge.fullDuplexAec"), true, "Panel.qml must use badge.fullDuplexAec");
+
+console.log(`PASS: ${qmlFiles.length} QML files + Model.js A2UI v1.1/glance/usage/job/browser/duplex/safety/markup/stale-seq tests passed.`);

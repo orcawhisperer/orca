@@ -1,0 +1,113 @@
+# Security Policy
+
+Orca is a local-first desktop voice assistant with access to window management, audio routing, browser automation, clipboard, screen capture, personal memory, and delegated coding agents. Because desktop assistants operate at the intersection of untrusted external inputs (web pages, clipboard text, screenshots, terminal outputs) and local system capabilities, Orca enforces **defense-in-depth** across every process boundary.
+
+---
+
+## Supported Versions
+
+| Version | Supported |
+| --- | --- |
+| `0.1.x` | Yes |
+
+---
+
+## Reporting a Vulnerability
+
+**Please do not report security vulnerabilities through public GitHub issues, discussions, or pull requests.**
+
+Report vulnerabilities privately via GitHub Security Advisories:
+
+- **Advisory URL:** `https://github.com/orcawhisperer/orca/security/advisories/new`
+
+When reporting a vulnerability, please include:
+
+1. Orca version (`orca-ctl --version` or commit SHA) and OS/Hyprland/PipeWire environment.
+2. Affected subsystem (e.g., `bwrap` worker sandbox, `LlmTurnPolicy` taint isolation, A2UI nonce validation, IPC socket auth, MV3 browser bridge, routine/ledger file handling).
+3. Minimal reproduction steps or proof-of-concept payload.
+4. Security impact assessment and any suggested mitigation.
+
+### Disclosure Process
+
+- We aim to acknowledge private reports within **72 hours** and provide an initial triage assessment within **7 days**.
+- Confirmed vulnerabilities are remediated privately with regression tests added to the Rust, QML, or MV3 browser bridge test suites before public disclosure.
+- Coordinated disclosure timelines are agreed upon with the reporter prior to publishing a security advisory and release notes.
+
+---
+
+## Threat Model
+
+Orca's security architecture specifically defends against:
+
+1. **Indirect Prompt Injection:** Malicious instructions embedded in web pages (`browser_*`), search results (`web_search`), screenshots (`screen_inspect`), clipboard contents (`read_clipboard`), window titles, local git/system text (`system_inspect`), or delegated job outputs (`get_job_details`) attempting to hijack subsequent tool calls, poison personal memory, trigger routines, or exfiltrate secrets.
+2. **Over-Privileged LLM Execution:** Model hallucination or manipulation attempting to close windows, lock/suspend the machine, modify files outside allowlisted repositories, or open arbitrary attacker-controlled URLs.
+3. **Compromised Coding-Agent Subprocesses:** Delegated harnesses (`agy`, `claude`, `codex`) attempting to read Orca API keys, local IPC sockets, SSH/GPG/cloud credentials, browser profiles, sibling harness state, or host `.git/hooks` / `.git/config`.
+4. **Local IPC & UI Forgery:** Unprivileged local processes or malformed payloads attempting to forge A2UI approval clicks, replay expired approvals, inject markup/script into desktop cards, or connect to Orca Unix sockets as another UID.
+5. **Symlink & TOCTOU Filesystem Attacks:** Malicious symlinks in config, routine, git worktree admin, or dataset export paths attempting arbitrary file read/overwrite or privilege confusion.
+6. **Acoustic Self-Echo & Unintended Activation:** Laptop speaker playback looping into voice barge-in or silent wake-word fallbacks activating without explicit user opt-in.
+
+---
+
+## Defense-in-Depth Controls
+
+### 1. Zero `sh -c` and Zero `sudo`
+
+- Every external binary invoked by `orcad`, `orca-ctl`, or tool executors uses explicit `Command::new(binary).args([...])` argument vectors, direct MPRIS D-Bus calls (`zbus`), or direct Unix domain sockets (Hyprland IPC).
+- Orca never invokes a shell (`sh -c`, `bash -c`) and never requests or invokes `sudo` or privilege elevation.
+- `systemd/orcad.service` sets `NoNewPrivileges=true`.
+
+### 2. Kernel `bwrap` Worker Sandboxing & Unconditional Env Scrubbing
+
+Delegated coding harnesses (`agy`, `claude`, `codex`) run under kernel-enforced unprivileged `bubblewrap` isolation (`src/harness/sandbox.rs`, `[jobs].worker_sandbox = "auto" | "bwrap" | "off"`):
+
+- **Read-only root & private `/tmp`:** Mounts `/` read-only (`--ro-bind / /`), isolates PID namespace (`--unshare-pid --die-with-parent`), and replaces `/tmp` with a private `--tmpfs /tmp`.
+- **Credential & runtime masking:** Masks `/run/user/<euid>` (hiding `orca.sock` and `browser.sock`), `~/.config/orca`, `~/.local/state/orca`, `~/.local/bin` (with read-only single-binary re-exposure only for non-symlink, non-Orca harness binaries), sensitive credential/keyring/browser/systemd directories (`.ssh`, `.gnupg`, `.aws`, `.kube`, `.docker`, `.pki`, `.password-store`, browser config dirs, `.config/systemd`, `.config/gh`, `.config/gcloud`, `.local/share/keyrings`), sensitive home credential files (`.netrc`, `.git-credentials`, `.cargo/credentials.toml`, `.npmrc`, etc.), and the **other two harnesses' state directories** (`.gemini`, `.claude`/`.claude.json`, `.codex`) before applying narrow writable binds.
+- **Zero ancestor mount shadowing:** Enforces bidirectional overlap checks (`path.starts_with(m) || m.starts_with(path)`) so binding an ancestor directory such as `$HOME`, `~/.config`, or `~/.local/state` can never shadow masked secrets.
+- **`Plan` vs. `Execute` & Ephemeral Git Admin Overlay:**
+  - `JobMode::Plan` keeps `exec_workdir` strictly read-only (`EROFS` on writes).
+  - `JobMode::Execute` binds **only** the assigned isolated git worktree (`~/.local/state/orca/worktrees/<job-id>`), validated against `[jobs].allowed_workdirs`. The worktree admin directory (`<common_dir>/worktrees/<name>`) is verified for mutual linkage, bounded non-symlink pointer files, and absence of injected `config`/`hooks`, then mounted with `--overlay-src <admin> --tmp-overlay <admin>` so `git status` succeeds in tmpfs while host `.git/worktrees/*`, `.git/hooks`, and `.git/config` remain immutable.
+- **Unconditional environment scrubbing:** Strips `GOOGLE_API_KEY`, every `ORCA_*` variable, and `GEMINI_API_KEY` via both `Command::env_remove` and `bwrap --unsetenv` across **all** modes (including `worker_sandbox = "off"`). Under least privilege, `GEMINI_API_KEY` is preserved solely for `agy` when `<home>/.gemini/antigravity-cli/settings.json` is a regular, non-symlink file (`<= 64 KiB`) inside non-symlink directories explicitly configuring `"modelProvider": "gemini"`.
+- **No unsafe harness bypass flags:** Harnesses never receive `--dangerously-skip-permissions` or `--yolo`. `WorkerSandboxMode::Bwrap` fails closed if `bwrap` or `$HOME` resolution is unavailable.
+
+### 3. `O_NOFOLLOW`, Full-Ancestor Symlink Defense & Strict Permissions
+
+- **Routines (`~/.config/orca/routines.toml`):** `RoutineStore::load` walks **all** existing ancestor directories from root down to the leaf rejecting symlinks, opens the file with OS `O_NOFOLLOW`, enforces a `128 KiB` size cap, and writes updates atomically with `0600` permissions. Only 18 allowlisted local tools (`ROUTINE_ALLOWED_TOOLS`, `<= 6` steps) are accepted.
+- **Dataset exports (`orca-ctl export-dataset`):** Refuses symlinks on output paths and writes atomically with `0600` permissions, pseudonymizing and scrubbing secrets/PII by default (`--format training`, `schema_version: 1`).
+- **Private state & config directories:** `orcad` creates `~/.config/orca` and `~/.local/state/orca` with `0700`, and `ledger.db`, `ui_state.json`, `$XDG_RUNTIME_DIR/orca.sock`, and `$XDG_RUNTIME_DIR/orca/browser.sock` with `0600`.
+
+### 4. `SO_PEERCRED` UID Verification & Single-Use 128-Bit A2UI Nonces
+
+- **Socket peer authentication:** Both `$XDG_RUNTIME_DIR/orca.sock` (`src/ipc.rs`) and `$XDG_RUNTIME_DIR/orca/browser.sock` (`src/browser.rs`, `src/bin/orca-browser-host.rs`) verify Linux `SO_PEERCRED` peer UID == daemon effective UID before processing frames, with hard frame limits (`4 MiB` NDJSON, `512 KiB` Chrome Native Messaging stdio).
+- **Declarative A2UI v1.1 ("Data, Not Code"):** Surfaces are constructed solely by trusted Rust builders (`src/a2ui.rs`), restricted to 13 audited primitives (`depth <= 6`, `components <= 64`), validated identically in Rust and `shell-plugin/orca.presence/Model.js`, stripped of control/Unicode bidi characters, and rendered strictly as `Text.PlainText` (never rich text or HTML).
+- **Cryptographic single-use nonces:** Every interactive surface embeds a random 128-bit (32-hex) `nonce`. `SurfaceRegistry` verifies surface ID, registered `action_id`, expiry TTL (`90 s` for `ApprovalOverlay`, `12 s` for `GlanceCard`), and constant-time nonce match, then atomically consumes the surface on action resolution to eliminate replay and cross-surface forgery.
+
+### 5. `RiskClass` Tool Separation & Execution Gates
+
+- `gemini_tool_declarations()` exposes **50** `ReadOnly`/`Safe` tools to the LLM. The 3 destructive/explicit-only tools — `window_close_active` (`ReversibleWarn`), `system_lock` (`ExplicitOnly`), and `system_suspend` (`ExplicitOnly`) — are omitted from declarations and hard-rejected at runtime if invoked by the LLM (including attempts to invoke `system_suspend` via `omarchy_utility`). They execute only from exact local Tier-0 commands (`ToolOrigin::T0Exact`).
+- LLM-initiated `delegate_task(mode="execute")` is deterministically downgraded to read-only `plan` unless **both** the raw user transcript expresses explicit edit intent **and** the `gemini-decision-1` edit-veto gate approves (`requests_file_edits >= 0.20`). Execution workdirs must pass canonicalized `[jobs].allowed_workdirs` jail checks and gate behind a Polkit-style `ApprovalOverlay` (`require_execute_approval = true`).
+- LLM-initiated `open_url` verifies that the target host was explicitly mentioned in user-only transcripts (never assistant or web output) or matches `[gemini].allowed_url_hosts`, rejecting embedded credentials and non-`http(s)` schemes.
+- **No-hallucination approval guard:** Orca guarantees it never tells the user an approval card is displayed unless a live `ApprovalOverlay` was genuinely minted during the turn.
+
+### 6. Untrusted-Data Taint Propagation (`LlmTurnPolicy`)
+
+Every LLM turn runs under an atomic taint state machine (`src/actions.rs::LlmTurnPolicy`) tracking untrusted observations across `read_clipboard`, `browser_*`, `screen_inspect`, `web_search`, `system_inspect`, and `get_job_details`:
+
+- **Anti-Memory-Poisoning & Anti-Routine-Trigger Invariant (Rule 0b):** Whenever **any** untrusted taint is active (`clipboard`, `browser`, `browser_content`, `screen`, `web_search`, `local_content`, or `job_output`), `memory_save`, `memory_forget`, `memory_list`, `routine_run`, and `routine_list` are **hard-blocked** for the remainder of the turn (including parallel function calls in the same round).
+- **Cross-tool exfiltration blocking:**
+  - After `read_clipboard`: blocks `open_url`, `delegate_task`, `control_job`, `write_clipboard`, `screen_inspect`, `web_search`, and all `browser_*` tools.
+  - After `browser_*` tools: blocks `delegate_task`, `control_job`, `open_url`, `browser_navigate`, `read_clipboard`, `write_clipboard`, `screen_inspect`, `web_search`, `browser_badges`, `browser_copy_page`, `browser_switch_tab`, `browser_tab_control`, and mutating OS tools (allowing only a single tab-pinned `browser_act` without `start_url` after user-authorized navigation/switch, never after reading page content).
+  - After `screen_inspect` or `web_search`: blocks `write_clipboard`, `open_url`, `delegate_task`, `control_job`, `read_clipboard`, cross-exfiltration between screen/search, all browser tools, and mutating OS tools; omits raw tainted outputs from sliding conversation history.
+  - After `get_job_details`: wraps job output in `<untrusted_job_output>` (capped at 4 KiB) and blocks delegation, clipboard, browser, vision, web search, `open_url`, and mutating OS tools.
+  - After `system_inspect`: sets `local_content` taint, preventing prompt injection from repository files or git logs from mutating memory, triggering routines, or exfiltrating via external tools.
+- **MV3 Browser Bridge isolation:** Accepts strictly `http://` and `https://` URLs (rejecting `chrome://`, `brave://`, `file://`, `javascript:`, `data:`, `chrome-extension://`); excludes password, file, hidden, and sensitive-autocomplete fields from snapshots and interaction; resolves targets solely via isolated-world handle maps verified against `origin`, `snapshot_epoch`, `page_key`, `node_guard`, and `elementFromPoint` occlusion checks; renders voice badges inside a closed Shadow DOM using `textContent` only; and hard-aborts autonomous runs if `is_prompt_injection >= 0.60`.
+
+### 7. `[ledger].privacy_mode` & Local-vs-Cloud Data Boundary
+
+- **100% Local:** Microphone capture (`pw-record`), Superwhisper offline ASR, Silero VAD / openWakeWord (opt-in, off by default with no silent fallback), Kokoro-82M / Piper TTS, Local `$0` Routines, Tier-0 commands, SQLite WAL ledger, and personal memories.
+- **Cloud Boundary (on Tier-0 / routine misses only):** Sends spoken/typed transcript, bounded active thread history, minimal desktop metadata (`active_workspace`, `active_window_class`, deduplicated `open_apps` class names; `send_window_title = false` by default), and requested grounding tool outputs. Crash triage (`[events].crash_triage_enabled = true`) scrubs hostnames, machine/boot IDs, home paths, command lines, and credentials before scoring; set `crash_triage_enabled = false` to disable completely.
+- **`[ledger].privacy_mode = true`:**
+  - Redacts clipboard payloads before writing to SQLite.
+  - Refuses `screen_inspect` outright.
+  - Suppresses `<user_memory>` prompt injection and sensitive Glance/Drawer cards (`memory_*`, `screen_inspect`, `web_search`, `browser_read_page`, `write_clipboard`, and all `system_inspect` probes).
+  - Strips sensitive tools (including `system_inspect` and `get_job_details`) from `reflex_candidates` aggregation.
+- **API Tier Guidance:** Prefer a **Paid Tier** Gemini API key (under Paid Services terms, prompts and responses are not used to train models) rather than an unbilled Free Tier AI Studio key. Use `[ledger].retention_days` (default `30`) and `orca-ctl purge --older-than N | --all` to control local retention.

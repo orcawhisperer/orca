@@ -1,0 +1,2580 @@
+//! Kernel-enforced unprivileged `bwrap` worker sandbox and mandatory environment scrubbing
+//! for Orca delegated harness subprocesses (`agy`, `claude`, `codex`).
+//!
+//! Security invariants enforced unconditionally:
+//! - **Mandatory env scrubbing (all modes, including `Off`):** `GEMINI_API_KEY`,
+//!   `GOOGLE_API_KEY`, and every `ORCA_*` environment variable are stripped from child processes
+//!   via `Command::env_remove`, and ALSO via `bwrap --unsetenv` when `bwrap` is active.
+//! - **Read-only root + narrow writable binds:** Mounts `/` read-only (`--ro-bind / /`),
+//!   replaces `/tmp` with a private `--tmpfs /tmp`, masks `/run/user/<euid>`, `~/.config/orca`,
+//!   `~/.local/state/orca`, `~/API_KEYS`, sensitive credential/browser/systemd/keyring dirs, and
+//!   the other two harnesses' state dirs BEFORE applying narrow writable `--bind` mounts.
+//! - **Zero mount shadowing:** Enforces bidirectional overlap checks (`path.starts_with(m) ||
+//!   m.starts_with(path)`) so ancestor directories like `~/.config`, `~/.local`, or
+//!   `~/.local/state` can NEVER shadow and expose masked child secrets.
+//! - **Ephemeral git worktree admin overlay:** For isolated git worktrees, mounts
+//!   `<repo_common_dir>/worktrees/<name>` via `--overlay-src <admin> --tmp-overlay <admin>`
+//!   so `git status`/`index.lock` work in an invisible tmpfs while host `<repo>/.git/worktrees/*`
+//!   is NEVER modified (preventing `commondir`/`gitdir`/`index` tampering escapes).
+//! - **Strict Plan vs Execute isolation:** `JobMode::Plan` keeps `exec_workdir` strictly
+//!   read-only; `JobMode::Execute` binds ONLY the assigned worktree (or non-git `exec_workdir`).
+//! - **Fail-closed explicit mode & `$HOME` resolution:** `WorkerSandboxMode::Bwrap` fails closed
+//!   if `bwrap` is unavailable or `$HOME` cannot be resolved via `HOME` or `/etc/passwd`.
+//!   `WorkerSandboxMode::Auto` probes once via `OnceLock` and falls back to direct execution
+//!   (still with env scrubbing) with a warning.
+
+use std::collections::HashSet;
+use std::ffi::{OsStr, OsString};
+use std::fmt;
+use std::fs;
+use std::io::Read;
+use std::path::{Component, Path, PathBuf};
+use std::str::FromStr;
+use std::sync::OnceLock;
+
+use serde::{Deserialize, Serialize};
+use tracing::warn;
+
+use crate::harness::{find_in_path, is_executable_file, HarnessError};
+use crate::types::JobMode;
+
+/// Kernel-enforced worker sandbox mode for delegated harness subprocesses.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkerSandboxMode {
+    /// Auto-probe `bwrap` once; use `bwrap` when available, otherwise warn and fall back to
+    /// direct execution (env scrubbing still applies unconditionally).
+    #[default]
+    Auto,
+    /// Require unprivileged `bwrap` sandboxing; fail closed if `bwrap` is unavailable.
+    Bwrap,
+    /// Disable `bwrap` wrapper (mandatory environment scrubbing still applies!).
+    Off,
+}
+
+impl WorkerSandboxMode {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Bwrap => "bwrap",
+            Self::Off => "off",
+        }
+    }
+
+    pub(crate) fn to_u8(self) -> u8 {
+        match self {
+            Self::Auto => 0,
+            Self::Bwrap => 1,
+            Self::Off => 2,
+        }
+    }
+
+    pub(crate) fn from_u8(raw: u8) -> Self {
+        match raw {
+            1 => Self::Bwrap,
+            2 => Self::Off,
+            _ => Self::Auto,
+        }
+    }
+}
+
+impl fmt::Display for WorkerSandboxMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for WorkerSandboxMode {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "auto" => Ok(Self::Auto),
+            "bwrap" => Ok(Self::Bwrap),
+            "off" | "none" | "disabled" => Ok(Self::Off),
+            other => Err(format!(
+                "invalid worker_sandbox mode '{other}' (expected 'auto', 'bwrap', or 'off')"
+            )),
+        }
+    }
+}
+
+/// Identifies which agency harness adapter is being sandboxed for cross-harness state isolation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HarnessKind {
+    Agy,
+    Claude,
+    Codex,
+}
+
+/// Specification passed to [`build_sandboxed_command`] to construct a hardened harness subprocess.
+#[derive(Debug, Clone)]
+pub struct SandboxSpec {
+    pub mode: WorkerSandboxMode,
+    pub harness: HarnessKind,
+    pub job_mode: JobMode,
+    pub exec_workdir: PathBuf,
+    pub worktree_path: Option<PathBuf>,
+    pub worktree_git_admin_dir: Option<PathBuf>,
+    pub bwrap_bin: Option<PathBuf>,
+}
+
+/// Sensitive directories under `$HOME` masked unconditionally with `--tmpfs` when present.
+const SENSITIVE_HOME_DIRS: &[&str] = &[
+    ".ssh",
+    ".gnupg",
+    ".aws",
+    ".kube",
+    ".docker",
+    ".pki",
+    ".password-store",
+    ".config/BraveSoftware",
+    ".config/chromium",
+    ".config/google-chrome",
+    ".config/systemd",
+    ".config/gh",
+    ".config/gcloud",
+    ".local/bin",
+    ".local/share/keyrings",
+];
+
+/// Sensitive individual files under `$HOME` masked unconditionally with `--ro-bind /dev/null`.
+const SENSITIVE_HOME_FILES: &[&str] = &[
+    "API_KEYS",
+    ".netrc",
+    ".git-credentials",
+    ".cargo/credentials.toml",
+    ".npmrc",
+];
+
+/// Orca's own binaries in `~/.local/bin` that MUST NEVER be re-exposed inside the worker sandbox.
+const FORBIDDEN_LOCAL_BIN_NAMES: &[&str] = &["orcad", "orca-ctl", "orca-browser-host"];
+
+/// Maximum byte size permitted when reading git worktree pointer files (`gitdir`, `commondir`, `.git`).
+const MAX_GIT_POINTER_FILE_BYTES: u64 = 8 * 1024;
+
+/// Maximum byte size permitted when inspecting `<home>/.gemini/antigravity-cli/settings.json`.
+const MAX_AGY_SETTINGS_BYTES: u64 = 64 * 1024;
+
+/// Cached one-time availability probe for `WorkerSandboxMode::Auto`.
+static AUTO_BWRAP_PROBE: OnceLock<Option<PathBuf>> = OnceLock::new();
+
+/// Least-privilege check: returns `true` ONLY when `<home>/.gemini/antigravity-cli/settings.json`
+/// is a regular, non-symlink file (`<= 64 KiB`) inside non-symlink directories whose JSON
+/// `"modelProvider"` equals `"gemini"` (case-insensitive).
+///
+/// Fails closed (`false`) on any missing, symlinked, oversized, or malformed file, and NEVER
+/// logs or exposes file contents or API keys.
+pub fn agy_requires_gemini_api_key(home: &Path) -> bool {
+    let gemini_dir = home.join(".gemini");
+    let Ok(gemini_meta) = fs::symlink_metadata(&gemini_dir) else {
+        return false;
+    };
+    if gemini_meta.file_type().is_symlink() || !gemini_meta.is_dir() {
+        return false;
+    }
+
+    let agy_dir = gemini_dir.join("antigravity-cli");
+    let Ok(agy_meta) = fs::symlink_metadata(&agy_dir) else {
+        return false;
+    };
+    if agy_meta.file_type().is_symlink() || !agy_meta.is_dir() {
+        return false;
+    }
+
+    let settings_path = agy_dir.join("settings.json");
+    let Ok(sym_meta) = fs::symlink_metadata(&settings_path) else {
+        return false;
+    };
+    if !sym_meta.file_type().is_file()
+        || sym_meta.file_type().is_symlink()
+        || sym_meta.len() > MAX_AGY_SETTINGS_BYTES
+    {
+        return false;
+    }
+
+    let Ok(file) = fs::File::open(&settings_path) else {
+        return false;
+    };
+    let Ok(fd_meta) = file.metadata() else {
+        return false;
+    };
+    if !fd_meta.file_type().is_file() {
+        return false;
+    }
+
+    let mut buf = Vec::with_capacity(sym_meta.len().min(MAX_AGY_SETTINGS_BYTES) as usize);
+    if file
+        .take(MAX_AGY_SETTINGS_BYTES.saturating_add(1))
+        .read_to_end(&mut buf)
+        .is_err()
+    {
+        return false;
+    }
+    if buf.len() as u64 > MAX_AGY_SETTINGS_BYTES {
+        return false;
+    }
+
+    let Ok(val) = serde_json::from_slice::<serde_json::Value>(&buf) else {
+        return false;
+    };
+    val.get("modelProvider")
+        .and_then(serde_json::Value::as_str)
+        .is_some_and(|provider| provider.trim().eq_ignore_ascii_case("gemini"))
+}
+
+/// Collects environment variable names that MUST be stripped for a child process:
+/// - ALWAYS strips `GOOGLE_API_KEY` and every currently set `ORCA_*` key.
+/// - Strips `GEMINI_API_KEY` for `Claude`, `Codex`, `None`, and default `Agy`.
+/// - ONLY omits `GEMINI_API_KEY` when `harness == Some(HarnessKind::Agy)` AND
+///   [`agy_requires_gemini_api_key`] returns `true` for the resolved user home directory.
+pub fn collect_scrubbed_env_keys_for_harness(
+    harness: Option<HarnessKind>,
+    home: Option<&Path>,
+) -> Vec<OsString> {
+    let preserve_gemini_key = harness == Some(HarnessKind::Agy)
+        && match home {
+            Some(h) => agy_requires_gemini_api_key(h),
+            None => resolve_effective_home(None)
+                .ok()
+                .is_some_and(|h| agy_requires_gemini_api_key(&h)),
+        };
+
+    let mut keys: Vec<OsString> = Vec::with_capacity(4);
+    if !preserve_gemini_key {
+        keys.push(OsString::from("GEMINI_API_KEY"));
+    }
+    keys.push(OsString::from("GOOGLE_API_KEY"));
+    for (k, _) in std::env::vars_os() {
+        if is_orca_env_key(&k) && !keys.iter().any(|existing| existing == &k) {
+            keys.push(k);
+        }
+    }
+    keys
+}
+
+/// Collects all environment variable names that MUST be stripped from every non-allowlisted child:
+/// `GEMINI_API_KEY`, `GOOGLE_API_KEY`, and every currently set `ORCA_*` key.
+pub fn collect_scrubbed_env_keys() -> Vec<OsString> {
+    collect_scrubbed_env_keys_for_harness(None, None)
+}
+
+fn is_orca_env_key(key: &OsStr) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        key.as_bytes().starts_with(b"ORCA_")
+    }
+    #[cfg(not(unix))]
+    {
+        key.to_string_lossy().starts_with("ORCA_")
+    }
+}
+
+/// Strips `GEMINI_API_KEY`, `GOOGLE_API_KEY`, and every `ORCA_*` environment variable from a
+/// `tokio::process::Command`. Applied unconditionally even when `WorkerSandboxMode::Off`.
+pub fn scrub_child_env(cmd: &mut tokio::process::Command) {
+    for key in collect_scrubbed_env_keys() {
+        cmd.env_remove(key);
+    }
+}
+
+/// Harness-aware variant of [`scrub_child_env`]: always strips `GOOGLE_API_KEY` and `ORCA_*`,
+/// and strips `GEMINI_API_KEY` unless `harness == Some(HarnessKind::Agy)` and
+/// [`agy_requires_gemini_api_key`] is `true`.
+pub fn scrub_child_env_for_harness(
+    cmd: &mut tokio::process::Command,
+    harness: Option<HarnessKind>,
+    home: Option<&Path>,
+) {
+    for key in collect_scrubbed_env_keys_for_harness(harness, home) {
+        cmd.env_remove(key);
+    }
+}
+
+/// Strips `GEMINI_API_KEY`, `GOOGLE_API_KEY`, and every `ORCA_*` environment variable from a
+/// `std::process::Command`.
+pub fn scrub_std_child_env(cmd: &mut std::process::Command) {
+    for key in collect_scrubbed_env_keys() {
+        cmd.env_remove(key);
+    }
+}
+
+/// Harness-aware variant of [`scrub_std_child_env`].
+pub fn scrub_std_child_env_for_harness(
+    cmd: &mut std::process::Command,
+    harness: Option<HarnessKind>,
+    home: Option<&Path>,
+) {
+    for key in collect_scrubbed_env_keys_for_harness(harness, home) {
+        cmd.env_remove(key);
+    }
+}
+
+/// Resolves the default host `bwrap` binary (`/usr/bin/bwrap` or `$PATH` lookup).
+pub fn resolve_bwrap_bin(explicit: Option<&Path>) -> Option<PathBuf> {
+    if let Some(p) = explicit {
+        return is_executable_file(p).then(|| p.to_path_buf());
+    }
+    let standard = PathBuf::from("/usr/bin/bwrap");
+    if is_executable_file(&standard) {
+        return Some(standard);
+    }
+    find_in_path("bwrap")
+}
+
+/// Runs a lightweight smoke probe (`bwrap --ro-bind / / --unshare-pid --die-with-parent true`)
+/// to verify unprivileged user+PID namespaces actually work on this host/kernel.
+pub fn probe_bwrap_binary(bwrap_bin: &Path) -> bool {
+    if !is_executable_file(bwrap_bin) {
+        return false;
+    }
+    let true_bin = if is_executable_file(Path::new("/usr/bin/true")) {
+        "/usr/bin/true"
+    } else if is_executable_file(Path::new("/bin/true")) {
+        "/bin/true"
+    } else {
+        "true"
+    };
+    let mut cmd = std::process::Command::new(bwrap_bin);
+    cmd.args([
+        "--ro-bind",
+        "/",
+        "/",
+        "--unshare-pid",
+        "--die-with-parent",
+        "--",
+        true_bin,
+    ])
+    .stdin(std::process::Stdio::null())
+    .stdout(std::process::Stdio::null())
+    .stderr(std::process::Stdio::null());
+    scrub_std_child_env(&mut cmd);
+    cmd.status().is_ok_and(|st| st.success())
+}
+
+/// Probes host `bwrap` availability once and caches the resolved binary path.
+pub fn probe_bwrap_available() -> Option<PathBuf> {
+    AUTO_BWRAP_PROBE
+        .get_or_init(|| {
+            let bin = resolve_bwrap_bin(None)?;
+            probe_bwrap_binary(&bin).then_some(bin)
+        })
+        .clone()
+}
+
+/// Builds a hardened [`tokio::process::Command`] for `program` + `args` according to `spec`.
+///
+/// Always scrubs `GEMINI_API_KEY`, `GOOGLE_API_KEY`, and `ORCA_*` from the child environment.
+/// Never invokes a shell (`sh -c`).
+pub fn build_sandboxed_command<S: AsRef<OsStr>>(
+    program: &Path,
+    args: &[S],
+    spec: &SandboxSpec,
+) -> Result<tokio::process::Command, HarnessError> {
+    build_sandboxed_command_with_home(program, args, spec, None)
+}
+
+pub(crate) fn build_sandboxed_command_with_home<S: AsRef<OsStr>>(
+    program: &Path,
+    args: &[S],
+    spec: &SandboxSpec,
+    home_override: Option<&Path>,
+) -> Result<tokio::process::Command, HarnessError> {
+    if spec.exec_workdir.as_os_str().is_empty() {
+        return Err(HarnessError::InvalidInput(
+            "sandbox exec_workdir cannot be empty".to_string(),
+        ));
+    }
+
+    match spec.mode {
+        WorkerSandboxMode::Off => Ok(build_direct_command(
+            program,
+            args,
+            &spec.exec_workdir,
+            spec.harness,
+            home_override,
+        )),
+        WorkerSandboxMode::Bwrap => {
+            let bwrap_bin = resolve_bwrap_bin(spec.bwrap_bin.as_deref()).ok_or_else(|| {
+                let requested = spec
+                    .bwrap_bin
+                    .as_ref()
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_else(|| "/usr/bin/bwrap".to_string());
+                HarnessError::Unavailable(format!(
+                    "worker_sandbox='bwrap' requires bubblewrap, but '{requested}' was not found or is not executable"
+                ))
+            })?;
+            if !probe_bwrap_binary(&bwrap_bin) {
+                return Err(HarnessError::Unavailable(format!(
+                    "worker_sandbox='bwrap' failed namespace probe with '{}' (unprivileged user/pid namespaces unavailable)",
+                    bwrap_bin.display()
+                )));
+            }
+            build_bwrap_command(&bwrap_bin, program, args, spec, home_override)
+        }
+        WorkerSandboxMode::Auto => {
+            let bwrap_opt = if let Some(ref explicit) = spec.bwrap_bin {
+                resolve_bwrap_bin(Some(explicit)).filter(|p| probe_bwrap_binary(p))
+            } else {
+                probe_bwrap_available()
+            };
+            if let Some(bwrap_bin) = bwrap_opt {
+                build_bwrap_command(&bwrap_bin, program, args, spec, home_override)
+            } else {
+                warn!(
+                    "bwrap worker sandbox unavailable on this host; falling back to direct harness execution with env scrubbing"
+                );
+                Ok(build_direct_command(
+                    program,
+                    args,
+                    &spec.exec_workdir,
+                    spec.harness,
+                    home_override,
+                ))
+            }
+        }
+    }
+}
+
+fn build_direct_command<S: AsRef<OsStr>>(
+    program: &Path,
+    args: &[S],
+    exec_workdir: &Path,
+    harness: HarnessKind,
+    home_override: Option<&Path>,
+) -> tokio::process::Command {
+    let mut cmd = tokio::process::Command::new(program);
+    cmd.args(args).current_dir(exec_workdir);
+    scrub_child_env_for_harness(&mut cmd, Some(harness), home_override);
+    cmd
+}
+
+#[cfg(unix)]
+fn current_euid() -> u32 {
+    extern "C" {
+        fn geteuid() -> u32;
+    }
+    // SAFETY: `geteuid` is always safe to call and has no preconditions.
+    unsafe { geteuid() }
+}
+
+/// Resolves the current user's home directory from `/etc/passwd` by effective UID
+/// (thread-safe fallback when `HOME` is unset or empty).
+#[cfg(unix)]
+fn passwd_home_for_euid(euid: u32) -> Option<PathBuf> {
+    let content = fs::read_to_string("/etc/passwd").ok()?;
+    let target_uid = euid.to_string();
+    for line in content.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let mut fields = trimmed.split(':');
+        let _name = fields.next()?;
+        let _pw = fields.next()?;
+        let uid_str = fields.next()?;
+        let _gid = fields.next()?;
+        let _gecos = fields.next()?;
+        let home_str = fields.next()?;
+        if uid_str == target_uid {
+            let trimmed_home = home_str.trim();
+            if !trimmed_home.is_empty() {
+                let p = PathBuf::from(trimmed_home);
+                if p.is_absolute() {
+                    return Some(p);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Resolves a verified non-empty absolute `$HOME` directory for mandatory sandbox masking.
+///
+/// Treats empty/whitespace `HOME` as unset, falls back to `/etc/passwd` lookup for `geteuid()`,
+/// and **fails closed** rather than silently skipping `$HOME` masks if no valid home directory
+/// can be determined.
+fn resolve_effective_home(home_override: Option<&Path>) -> Result<PathBuf, HarnessError> {
+    if let Some(h) = home_override {
+        let trimmed_empty = h.as_os_str().is_empty()
+            || h.to_str().is_some_and(|s| s.trim().is_empty());
+        if trimmed_empty || !h.is_absolute() {
+            return Err(HarnessError::InvalidInput(format!(
+                "sandbox home override '{}' must be a non-empty absolute path",
+                h.display()
+            )));
+        }
+        return Ok(fs::canonicalize(h).unwrap_or_else(|_| h.to_path_buf()));
+    }
+
+    if let Some(raw_home) = std::env::var_os("HOME") {
+        let is_blank = raw_home.is_empty()
+            || raw_home.to_str().is_some_and(|s| s.trim().is_empty());
+        if !is_blank {
+            let p = PathBuf::from(raw_home);
+            if p.is_absolute() && p != Path::new("/") {
+                return Ok(fs::canonicalize(&p).unwrap_or(p));
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    if let Some(pw_home) = passwd_home_for_euid(current_euid()) {
+        if pw_home != Path::new("/") {
+            return Ok(fs::canonicalize(&pw_home).unwrap_or(pw_home));
+        }
+    }
+
+    Err(HarnessError::Unavailable(
+        "cannot resolve absolute user HOME directory for worker sandbox masking (failing closed)"
+            .to_string(),
+    ))
+}
+
+fn read_bounded_regular_file(path: &Path, max_bytes: u64) -> Result<String, HarnessError> {
+    let sym_meta = fs::symlink_metadata(path).map_err(|e| {
+        HarnessError::InvalidInput(format!(
+            "worktree metadata '{}' does not exist: {e}",
+            path.display()
+        ))
+    })?;
+    if !sym_meta.file_type().is_file() || sym_meta.file_type().is_symlink() {
+        return Err(HarnessError::InvalidInput(format!(
+            "worktree metadata '{}' must be a regular non-symlink file",
+            path.display()
+        )));
+    }
+    if sym_meta.len() > max_bytes {
+        return Err(HarnessError::InvalidInput(format!(
+            "worktree metadata '{}' exceeds {} byte limit",
+            path.display(),
+            max_bytes
+        )));
+    }
+    let file = fs::File::open(path).map_err(|e| {
+        HarnessError::InvalidInput(format!(
+            "failed to open worktree metadata '{}': {e}",
+            path.display()
+        ))
+    })?;
+    let fd_meta = file.metadata().map_err(|e| {
+        HarnessError::InvalidInput(format!(
+            "failed to stat worktree metadata '{}': {e}",
+            path.display()
+        ))
+    })?;
+    if !fd_meta.file_type().is_file() {
+        return Err(HarnessError::InvalidInput(format!(
+            "opened worktree metadata '{}' is not a regular file",
+            path.display()
+        )));
+    }
+    let mut buf = Vec::with_capacity(sym_meta.len().min(max_bytes) as usize);
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut buf)
+        .map_err(|e| {
+            HarnessError::InvalidInput(format!(
+                "failed to read worktree metadata '{}': {e}",
+                path.display()
+            ))
+        })?;
+    if buf.len() as u64 > max_bytes {
+        return Err(HarnessError::InvalidInput(format!(
+            "worktree metadata '{}' exceeded {} byte read cap",
+            path.display(),
+            max_bytes
+        )));
+    }
+    String::from_utf8(buf).map_err(|_| {
+        HarnessError::InvalidInput(format!(
+            "worktree metadata '{}' is not valid UTF-8",
+            path.display()
+        ))
+    })
+}
+
+/// Strictly validates that `admin_dir` is a single registered git worktree admin directory
+/// (`<repo_common_dir>/worktrees/<name>`), NEVER a whole `.git` directory, `.git/hooks`,
+/// `.git/worktrees` parent, or a symlink.
+///
+/// Requires `<common_dir>/HEAD` (regular non-symlink file) AND `<common_dir>/objects`
+/// (non-symlink directory), bounded non-symlink `gitdir` & `commondir` (with `commondir`
+/// resolving strictly to `<common_dir>`), no `config`/`config.worktree`/`hooks` inside
+/// `admin_dir`, and non-symlink `index` (when present).
+pub fn validate_worktree_git_admin_dir(admin_dir: &Path) -> Result<PathBuf, HarnessError> {
+    if !admin_dir.is_absolute() {
+        return Err(HarnessError::InvalidInput(format!(
+            "worktree_git_admin_dir '{}' must be absolute",
+            admin_dir.display()
+        )));
+    }
+    if admin_dir
+        .components()
+        .any(|c| matches!(c, Component::ParentDir))
+    {
+        return Err(HarnessError::InvalidInput(format!(
+            "worktree_git_admin_dir '{}' cannot contain '..'",
+            admin_dir.display()
+        )));
+    }
+    let meta = fs::symlink_metadata(admin_dir).map_err(|e| {
+        HarnessError::InvalidInput(format!(
+            "worktree_git_admin_dir '{}' does not exist: {e}",
+            admin_dir.display()
+        ))
+    })?;
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return Err(HarnessError::InvalidInput(format!(
+            "worktree_git_admin_dir '{}' must be a non-symlink directory",
+            admin_dir.display()
+        )));
+    }
+    let canon = fs::canonicalize(admin_dir).map_err(|e| {
+        HarnessError::InvalidInput(format!(
+            "failed to canonicalize worktree_git_admin_dir '{}': {e}",
+            admin_dir.display()
+        ))
+    })?;
+    let Some(name) = canon.file_name().and_then(OsStr::to_str) else {
+        return Err(HarnessError::InvalidInput(format!(
+            "worktree_git_admin_dir '{}' has invalid directory name",
+            canon.display()
+        )));
+    };
+    if name.is_empty() || name == "." || name == ".." || name == "hooks" {
+        return Err(HarnessError::InvalidInput(format!(
+            "worktree_git_admin_dir '{}' has disallowed leaf name '{name}'",
+            canon.display()
+        )));
+    }
+    let Some(parent) = canon.parent() else {
+        return Err(HarnessError::InvalidInput(format!(
+            "worktree_git_admin_dir '{}' has no parent directory",
+            canon.display()
+        )));
+    };
+    if parent.file_name().and_then(OsStr::to_str) != Some("worktrees") {
+        return Err(HarnessError::InvalidInput(format!(
+            "worktree_git_admin_dir '{}' must be a direct child of a 'worktrees' directory (refusing whole .git bind)",
+            canon.display()
+        )));
+    }
+    let Some(common_dir) = parent.parent() else {
+        return Err(HarnessError::InvalidInput(format!(
+            "worktree_git_admin_dir '{}' has no git common directory grandparent",
+            canon.display()
+        )));
+    };
+    let head_ok = fs::symlink_metadata(common_dir.join("HEAD"))
+        .is_ok_and(|m| m.file_type().is_file() && !m.file_type().is_symlink());
+    let objects_ok = fs::symlink_metadata(common_dir.join("objects"))
+        .is_ok_and(|m| m.is_dir() && !m.file_type().is_symlink());
+    if !(head_ok && objects_ok) {
+        return Err(HarnessError::InvalidInput(format!(
+            "worktree_git_admin_dir '{}' grandparent '{}' is not a valid git common directory (requires HEAD file and objects dir)",
+            canon.display(),
+            common_dir.display()
+        )));
+    }
+
+    // Reject injected per-worktree config/hooks inside the admin directory.
+    for forbidden in ["config", "config.worktree", "hooks"] {
+        if fs::symlink_metadata(canon.join(forbidden)).is_ok() {
+            return Err(HarnessError::InvalidInput(format!(
+                "worktree_git_admin_dir '{}' contains forbidden entry '{forbidden}'",
+                canon.display()
+            )));
+        }
+    }
+
+    // Bounded non-symlink check for `gitdir`.
+    let _gitdir_raw = read_bounded_regular_file(&canon.join("gitdir"), MAX_GIT_POINTER_FILE_BYTES)?;
+
+    // Bounded non-symlink check for `commondir`, resolving strictly to `common_dir`.
+    let commondir_raw =
+        read_bounded_regular_file(&canon.join("commondir"), MAX_GIT_POINTER_FILE_BYTES)?;
+    let commondir_lines: Vec<&str> = commondir_raw
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
+    if commondir_lines.len() != 1 {
+        return Err(HarnessError::InvalidInput(format!(
+            "worktree_git_admin_dir '{}' has malformed commondir file",
+            canon.display()
+        )));
+    }
+    let resolved_common = {
+        let p = PathBuf::from(commondir_lines[0]);
+        if p.is_relative() {
+            canon.join(p)
+        } else {
+            p
+        }
+    };
+    let canon_common = fs::canonicalize(common_dir).unwrap_or_else(|_| common_dir.to_path_buf());
+    let canon_resolved_common = fs::canonicalize(&resolved_common).map_err(|_| {
+        HarnessError::InvalidInput(format!(
+            "worktree_git_admin_dir '{}' commondir target '{}' cannot be resolved",
+            canon.display(),
+            commondir_lines[0]
+        ))
+    })?;
+    if canon_resolved_common != canon_common {
+        return Err(HarnessError::InvalidInput(format!(
+            "worktree_git_admin_dir '{}' commondir '{}' does not match '{}'",
+            canon.display(),
+            canon_resolved_common.display(),
+            canon_common.display()
+        )));
+    }
+
+    // If `index` exists, reject symlinks or non-regular files.
+    let idx_path = canon.join("index");
+    if let Ok(idx_meta) = fs::symlink_metadata(&idx_path) {
+        if !idx_meta.file_type().is_file() || idx_meta.file_type().is_symlink() {
+            return Err(HarnessError::InvalidInput(format!(
+                "worktree_git_admin_dir '{}' index is a symlink or non-regular file",
+                canon.display()
+            )));
+        }
+    }
+
+    Ok(canon)
+}
+
+/// Verifies mutual linkage between `canon_admin` (`<common_dir>/worktrees/<name>`) and
+/// `canon_wt` (`<worktree_path>`): `<canon_admin>/gitdir` points to `<canon_wt>/.git` AND
+/// `<canon_wt>/.git` is a regular non-symlink file pointing back to `canon_admin`.
+fn verify_admin_matches_worktree(canon_admin: &Path, canon_wt: &Path) -> Result<(), HarnessError> {
+    let expected_dot_git = canon_wt.join(".git");
+    let raw_gitdir =
+        read_bounded_regular_file(&canon_admin.join("gitdir"), MAX_GIT_POINTER_FILE_BYTES)?;
+    let target_path = PathBuf::from(raw_gitdir.trim());
+    let admin_points_to_wt = target_path == expected_dot_git
+        || target_path
+            .parent()
+            .and_then(|p| fs::canonicalize(p).ok())
+            .is_some_and(|p| {
+                p == canon_wt && target_path.file_name().and_then(OsStr::to_str) == Some(".git")
+            });
+    if !admin_points_to_wt {
+        return Err(HarnessError::InvalidInput(format!(
+            "worktree_git_admin_dir '{}' gitdir does not match worktree '{}'",
+            canon_admin.display(),
+            canon_wt.display()
+        )));
+    }
+
+    let dot_git_raw = read_bounded_regular_file(&expected_dot_git, 4096)?;
+    let lines: Vec<&str> = dot_git_raw
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
+    if lines.len() != 1 {
+        return Err(HarnessError::InvalidInput(format!(
+            "worktree '{}' .git file has unexpected line count",
+            canon_wt.display()
+        )));
+    }
+    let Some(declared_raw) = lines[0].strip_prefix("gitdir:").map(str::trim) else {
+        return Err(HarnessError::InvalidInput(format!(
+            "worktree '{}' .git file does not start with 'gitdir:'",
+            canon_wt.display()
+        )));
+    };
+    let declared_path = {
+        let p = PathBuf::from(declared_raw);
+        if p.is_relative() {
+            canon_wt.join(p)
+        } else {
+            p
+        }
+    };
+    let canon_declared = fs::canonicalize(&declared_path).map_err(|_| {
+        HarnessError::InvalidInput(format!(
+            "worktree '{}' .git target '{}' is invalid",
+            canon_wt.display(),
+            declared_raw
+        ))
+    })?;
+    if canon_declared != canon_admin {
+        return Err(HarnessError::InvalidInput(format!(
+            "worktree '{}' .git points to '{}', expected '{}'",
+            canon_wt.display(),
+            canon_declared.display(),
+            canon_admin.display()
+        )));
+    }
+    Ok(())
+}
+
+/// Bidirectional path overlap check on both raw and canonical paths.
+///
+/// Returns `true` if `a == b`, `a` is inside `b`, OR `b` is inside `a` (preventing ancestor
+/// mounts such as `~/.config` or `~/.local` from shadowing child `--tmpfs` masks).
+fn paths_overlap(a: &Path, b: &Path) -> bool {
+    let canon_a = fs::canonicalize(a).unwrap_or_else(|_| a.to_path_buf());
+    let canon_b = fs::canonicalize(b).unwrap_or_else(|_| b.to_path_buf());
+    a == b
+        || a.starts_with(b)
+        || b.starts_with(a)
+        || canon_a == canon_b
+        || canon_a.starts_with(&canon_b)
+        || canon_b.starts_with(&canon_a)
+}
+
+fn is_path_inside_masked(path: &Path, masked_dirs: &HashSet<PathBuf>) -> bool {
+    masked_dirs.iter().any(|m| paths_overlap(path, m))
+}
+
+fn validate_worktree_bind_path(
+    wt: &Path,
+    sensitive_paths: &HashSet<PathBuf>,
+    allowed_state_roots: &[PathBuf],
+    home: &Path,
+) -> Result<PathBuf, HarnessError> {
+    if !wt.is_absolute() {
+        return Err(HarnessError::InvalidInput(format!(
+            "worktree_path '{}' must be absolute",
+            wt.display()
+        )));
+    }
+    let meta = fs::symlink_metadata(wt).map_err(|e| {
+        HarnessError::InvalidInput(format!(
+            "worktree_path '{}' does not exist: {e}",
+            wt.display()
+        ))
+    })?;
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return Err(HarnessError::InvalidInput(format!(
+            "worktree_path '{}' must be a non-symlink directory",
+            wt.display()
+        )));
+    }
+    let canon = fs::canonicalize(wt).map_err(|e| {
+        HarnessError::InvalidInput(format!(
+            "failed to canonicalize worktree_path '{}': {e}",
+            wt.display()
+        ))
+    })?;
+    if canon == Path::new("/") || canon == home {
+        return Err(HarnessError::InvalidInput(format!(
+            "refusing unsafe worktree_path '{}'",
+            canon.display()
+        )));
+    }
+    for masked in sensitive_paths {
+        if paths_overlap(&canon, masked) {
+            // ONLY allow a direct child strictly inside `<orca_state_dir>/worktrees/<job-id>`
+            // (never an ancestor like `~/.local` / `~/.local/state` / `~/.local/state/orca`!).
+            let allowed_wt_child = allowed_state_roots.iter().any(|state_dir| {
+                let wt_root = state_dir.join("worktrees");
+                canon.parent() == Some(wt_root.as_path()) && canon != *state_dir
+            });
+            if !allowed_wt_child {
+                return Err(HarnessError::InvalidInput(format!(
+                    "refusing worktree_path '{}' overlapping masked directory '{}'",
+                    canon.display(),
+                    masked.display()
+                )));
+            }
+        }
+    }
+    Ok(canon)
+}
+
+fn push_mask_dir(
+    args: &mut Vec<OsString>,
+    mounted_masks: &mut HashSet<PathBuf>,
+    sensitive_paths: &mut HashSet<PathBuf>,
+    path: PathBuf,
+) {
+    sensitive_paths.insert(path.clone());
+    if mounted_masks.contains(&path) {
+        return;
+    }
+    let Ok(sym_meta) = fs::symlink_metadata(&path) else {
+        return;
+    };
+    if sym_meta.is_dir() {
+        args.push(OsString::from("--tmpfs"));
+        args.push(path.as_os_str().to_os_string());
+        mounted_masks.insert(path);
+    } else if sym_meta.file_type().is_symlink() {
+        if let Ok(target_meta) = fs::metadata(&path) {
+            if target_meta.is_dir() {
+                args.push(OsString::from("--tmpfs"));
+                args.push(path.as_os_str().to_os_string());
+                mounted_masks.insert(path);
+            } else if target_meta.is_file() {
+                args.push(OsString::from("--ro-bind"));
+                args.push(OsString::from("/dev/null"));
+                args.push(path.as_os_str().to_os_string());
+                mounted_masks.insert(path);
+            }
+        }
+    } else if sym_meta.is_file() {
+        args.push(OsString::from("--ro-bind"));
+        args.push(OsString::from("/dev/null"));
+        args.push(path.as_os_str().to_os_string());
+        mounted_masks.insert(path);
+    }
+}
+
+fn push_mask_file(
+    args: &mut Vec<OsString>,
+    mounted_masks: &mut HashSet<PathBuf>,
+    sensitive_paths: &mut HashSet<PathBuf>,
+    path: PathBuf,
+) {
+    sensitive_paths.insert(path.clone());
+    if mounted_masks.contains(&path) {
+        return;
+    }
+    let Ok(sym_meta) = fs::symlink_metadata(&path) else {
+        return;
+    };
+    if sym_meta.is_file() {
+        args.push(OsString::from("--ro-bind"));
+        args.push(OsString::from("/dev/null"));
+        args.push(path.as_os_str().to_os_string());
+        mounted_masks.insert(path);
+    } else if sym_meta.is_dir() {
+        args.push(OsString::from("--tmpfs"));
+        args.push(path.as_os_str().to_os_string());
+        mounted_masks.insert(path);
+    } else if sym_meta.file_type().is_symlink() {
+        if let Ok(target_meta) = fs::metadata(&path) {
+            if target_meta.is_file() {
+                args.push(OsString::from("--ro-bind"));
+                args.push(OsString::from("/dev/null"));
+                args.push(path.as_os_str().to_os_string());
+                mounted_masks.insert(path);
+            } else if target_meta.is_dir() {
+                args.push(OsString::from("--tmpfs"));
+                args.push(path.as_os_str().to_os_string());
+                mounted_masks.insert(path);
+            }
+        }
+    }
+}
+
+/// Safely binds an active harness state directory (strictly non-symlink and non-overlapping
+/// with any sensitive mask).
+fn push_active_harness_bind_dir(
+    bwrap_args: &mut Vec<OsString>,
+    dir: &Path,
+    sensitive_paths: &HashSet<PathBuf>,
+) {
+    let Ok(meta) = fs::symlink_metadata(dir) else {
+        return;
+    };
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        warn!(
+            path = %dir.display(),
+            "refusing to bind symlinked or non-directory harness state path"
+        );
+        return;
+    }
+    if is_path_inside_masked(dir, sensitive_paths) {
+        warn!(
+            path = %dir.display(),
+            "refusing to bind harness state directory overlapping sensitive mask"
+        );
+        return;
+    }
+    bwrap_args.push(OsString::from("--bind"));
+    bwrap_args.push(dir.as_os_str().to_os_string());
+    bwrap_args.push(dir.as_os_str().to_os_string());
+}
+
+/// Safely binds an active harness state file (strictly regular non-symlink and non-overlapping
+/// with any sensitive mask).
+fn push_active_harness_bind_file(
+    bwrap_args: &mut Vec<OsString>,
+    file: &Path,
+    sensitive_paths: &HashSet<PathBuf>,
+) {
+    let Ok(meta) = fs::symlink_metadata(file) else {
+        return;
+    };
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+        warn!(
+            path = %file.display(),
+            "refusing to bind symlinked or non-regular harness state file"
+        );
+        return;
+    }
+    if is_path_inside_masked(file, sensitive_paths) {
+        warn!(
+            path = %file.display(),
+            "refusing to bind harness state file overlapping sensitive mask"
+        );
+        return;
+    }
+    bwrap_args.push(OsString::from("--bind"));
+    bwrap_args.push(file.as_os_str().to_os_string());
+    bwrap_args.push(file.as_os_str().to_os_string());
+}
+
+/// Returns `true` if `program` is a safe regular non-symlink harness executable residing inside
+/// `<home>/.local/bin` (and its basename is NOT one of Orca's own binaries).
+fn is_safe_local_bin_harness(program: &Path, home: &Path) -> bool {
+    if !program.is_absolute()
+        || program
+            .components()
+            .any(|c| matches!(c, Component::ParentDir))
+    {
+        return false;
+    }
+    let local_bin = home.join(".local").join("bin");
+    let canon_local_bin = fs::canonicalize(&local_bin).unwrap_or_else(|_| local_bin.clone());
+    let Some(parent) = program.parent() else {
+        return false;
+    };
+    let parent_matches = parent == local_bin
+        || parent == canon_local_bin
+        || fs::canonicalize(parent).is_ok_and(|cp| cp == canon_local_bin);
+    if !parent_matches {
+        return false;
+    }
+    let Some(base) = program.file_name().and_then(OsStr::to_str) else {
+        return false;
+    };
+    if FORBIDDEN_LOCAL_BIN_NAMES.contains(&base) {
+        return false;
+    }
+    fs::symlink_metadata(program)
+        .is_ok_and(|m| m.file_type().is_file() && !m.file_type().is_symlink())
+}
+
+pub(crate) fn build_bwrap_argv<S: AsRef<OsStr>>(
+    program: &Path,
+    args: &[S],
+    spec: &SandboxSpec,
+    home_override: Option<&Path>,
+) -> Result<Vec<OsString>, HarnessError> {
+    let home = resolve_effective_home(home_override)?;
+
+    let mut bwrap_args: Vec<OsString> = Vec::with_capacity(112);
+
+    // 1. Base read-only root + isolated /dev, /proc, /tmp, PID namespace, and death signal.
+    for tok in [
+        "--ro-bind",
+        "/",
+        "/",
+        "--dev",
+        "/dev",
+        "--proc",
+        "/proc",
+        "--tmpfs",
+        "/tmp",
+        "--unshare-pid",
+        "--die-with-parent",
+        "--new-session",
+    ] {
+        bwrap_args.push(OsString::from(tok));
+    }
+
+    // 2. Mandatory Masks (applied BEFORE any narrow writable binds!).
+    let mut mounted_masks: HashSet<PathBuf> = HashSet::new();
+    let mut sensitive_paths: HashSet<PathBuf> = HashSet::new();
+    let mut allowed_state_roots: Vec<PathBuf> = Vec::new();
+
+    #[cfg(unix)]
+    {
+        let euid = current_euid();
+        let run_user = PathBuf::from(format!("/run/user/{euid}"));
+        push_mask_dir(
+            &mut bwrap_args,
+            &mut mounted_masks,
+            &mut sensitive_paths,
+            run_user,
+        );
+    }
+    if home_override.is_none() {
+        if let Some(xdg_rt) = std::env::var_os("XDG_RUNTIME_DIR") {
+            let p = PathBuf::from(xdg_rt);
+            if p.is_absolute() && p != Path::new("/") && p != Path::new("/tmp") {
+                push_mask_dir(
+                    &mut bwrap_args,
+                    &mut mounted_masks,
+                    &mut sensitive_paths,
+                    p,
+                );
+            }
+        }
+    }
+
+    let orca_cfg = home.join(".config").join("orca");
+    push_mask_dir(
+        &mut bwrap_args,
+        &mut mounted_masks,
+        &mut sensitive_paths,
+        orca_cfg,
+    );
+
+    let orca_state = home.join(".local").join("state").join("orca");
+    let canon_state = fs::canonicalize(&orca_state).unwrap_or_else(|_| orca_state.clone());
+    allowed_state_roots.push(canon_state);
+    push_mask_dir(
+        &mut bwrap_args,
+        &mut mounted_masks,
+        &mut sensitive_paths,
+        orca_state,
+    );
+
+    if home_override.is_none() {
+        if let Some(xdg_cfg) = std::env::var_os("XDG_CONFIG_HOME") {
+            let p = PathBuf::from(xdg_cfg).join("orca");
+            if p.is_absolute() {
+                push_mask_dir(
+                    &mut bwrap_args,
+                    &mut mounted_masks,
+                    &mut sensitive_paths,
+                    p,
+                );
+            }
+        }
+        if let Some(xdg_state) = std::env::var_os("XDG_STATE_HOME") {
+            let p = PathBuf::from(xdg_state).join("orca");
+            if p.is_absolute() {
+                let canon_xdg_state = fs::canonicalize(&p).unwrap_or_else(|_| p.clone());
+                allowed_state_roots.push(canon_xdg_state);
+                push_mask_dir(
+                    &mut bwrap_args,
+                    &mut mounted_masks,
+                    &mut sensitive_paths,
+                    p,
+                );
+            }
+        }
+    }
+
+    for rel_dir in SENSITIVE_HOME_DIRS {
+        push_mask_dir(
+            &mut bwrap_args,
+            &mut mounted_masks,
+            &mut sensitive_paths,
+            home.join(rel_dir),
+        );
+    }
+    for rel_file in SENSITIVE_HOME_FILES {
+        push_mask_file(
+            &mut bwrap_args,
+            &mut mounted_masks,
+            &mut sensitive_paths,
+            home.join(rel_file),
+        );
+    }
+
+    // Cross-harness isolation: mask the OTHER two harnesses' state directories/files.
+    if spec.harness != HarnessKind::Agy {
+        push_mask_dir(
+            &mut bwrap_args,
+            &mut mounted_masks,
+            &mut sensitive_paths,
+            home.join(".gemini"),
+        );
+    }
+    if spec.harness != HarnessKind::Claude {
+        push_mask_dir(
+            &mut bwrap_args,
+            &mut mounted_masks,
+            &mut sensitive_paths,
+            home.join(".claude"),
+        );
+        push_mask_file(
+            &mut bwrap_args,
+            &mut mounted_masks,
+            &mut sensitive_paths,
+            home.join(".claude.json"),
+        );
+    }
+    if spec.harness != HarnessKind::Codex {
+        push_mask_dir(
+            &mut bwrap_args,
+            &mut mounted_masks,
+            &mut sensitive_paths,
+            home.join(".codex"),
+        );
+    }
+
+    // 3. Narrow Writable (or RO-if-under-/tmp) Mounts (applied AFTER masks!).
+    let canon_exec_workdir =
+        fs::canonicalize(&spec.exec_workdir).unwrap_or_else(|_| spec.exec_workdir.clone());
+    let mut effective_chdir = canon_exec_workdir.clone();
+    let mut covered_ro_or_rw_roots: Vec<PathBuf> = Vec::new();
+
+    match spec.job_mode {
+        JobMode::Plan => {
+            if is_path_inside_masked(&canon_exec_workdir, &sensitive_paths) {
+                return Err(HarnessError::InvalidInput(format!(
+                    "refusing Plan exec_workdir '{}' overlapping masked sensitive directory",
+                    canon_exec_workdir.display()
+                )));
+            }
+            // Keep Plan workdir strictly READ-ONLY. If the workdir happens to reside under `/tmp`
+            // (e.g. integration tests), re-expose ONLY that directory strictly read-only over the
+            // private `/tmp` tmpfs so `--chdir` succeeds while writes still fail with `EROFS`.
+            if canon_exec_workdir.starts_with("/tmp") && canon_exec_workdir.is_dir() {
+                bwrap_args.push(OsString::from("--ro-bind"));
+                bwrap_args.push(canon_exec_workdir.as_os_str().to_os_string());
+                bwrap_args.push(canon_exec_workdir.as_os_str().to_os_string());
+                covered_ro_or_rw_roots.push(canon_exec_workdir.clone());
+            }
+            bwrap_args.push(OsString::from("--setenv"));
+            bwrap_args.push(OsString::from("CARGO_TARGET_DIR"));
+            bwrap_args.push(OsString::from("/tmp/cargo-target"));
+            bwrap_args.push(OsString::from("--setenv"));
+            bwrap_args.push(OsString::from("TMPDIR"));
+            bwrap_args.push(OsString::from("/tmp"));
+            bwrap_args.push(OsString::from("--setenv"));
+            bwrap_args.push(OsString::from("MISE_CACHE_DIR"));
+            bwrap_args.push(OsString::from("/tmp/mise-cache"));
+        }
+        JobMode::Execute => {
+            if let Some(ref wt_path) = spec.worktree_path {
+                let canon_wt = validate_worktree_bind_path(
+                    wt_path,
+                    &sensitive_paths,
+                    &allowed_state_roots,
+                    &home,
+                )?;
+                bwrap_args.push(OsString::from("--bind"));
+                bwrap_args.push(canon_wt.as_os_str().to_os_string());
+                bwrap_args.push(canon_wt.as_os_str().to_os_string());
+                covered_ro_or_rw_roots.push(canon_wt.clone());
+
+                if !canon_exec_workdir.starts_with(&canon_wt) {
+                    effective_chdir = canon_wt.clone();
+                }
+
+                if let Some(ref admin_dir) = spec.worktree_git_admin_dir {
+                    let canon_admin = validate_worktree_git_admin_dir(admin_dir)?;
+                    let common_dir = canon_admin.parent().and_then(Path::parent).ok_or_else(|| {
+                        HarnessError::InvalidInput(format!(
+                            "worktree_git_admin_dir '{}' missing git common dir",
+                            canon_admin.display()
+                        ))
+                    })?;
+                    if is_path_inside_masked(&canon_admin, &sensitive_paths)
+                        || is_path_inside_masked(common_dir, &sensitive_paths)
+                    {
+                        return Err(HarnessError::InvalidInput(format!(
+                            "refusing worktree_git_admin_dir '{}' overlapping masked sensitive directory",
+                            canon_admin.display()
+                        )));
+                    }
+                    verify_admin_matches_worktree(&canon_admin, &canon_wt)?;
+
+                    // If the repo lives under `/tmp` (e.g. unit test), expose its git common dir
+                    // strictly read-only BEFORE mounting the ephemeral overlay on `worktrees/<name>`
+                    // so `git status` can read objects/HEAD while `.git/hooks` & `.git/config`
+                    // remain strictly read-only.
+                    if common_dir.starts_with("/tmp") {
+                        bwrap_args.push(OsString::from("--ro-bind"));
+                        bwrap_args.push(common_dir.as_os_str().to_os_string());
+                        bwrap_args.push(common_dir.as_os_str().to_os_string());
+                    }
+
+                    // CRITICAL: Mount `<repo_common_dir>/worktrees/<name>` as an ephemeral
+                    // `--tmp-overlay` (NEVER RW `--bind`!) so `git status`/`index.lock` succeed
+                    // in tmpfs while host `<repo>/.git/worktrees/<name>` is NEVER mutated
+                    // (blocking `commondir`/`gitdir`/`index`/`config` tampering escapes!).
+                    bwrap_args.push(OsString::from("--overlay-src"));
+                    bwrap_args.push(canon_admin.as_os_str().to_os_string());
+                    bwrap_args.push(OsString::from("--tmp-overlay"));
+                    bwrap_args.push(canon_admin.as_os_str().to_os_string());
+                }
+            } else {
+                if is_path_inside_masked(&canon_exec_workdir, &sensitive_paths) {
+                    return Err(HarnessError::InvalidInput(format!(
+                        "refusing Execute exec_workdir '{}' overlapping masked sensitive directory",
+                        canon_exec_workdir.display()
+                    )));
+                }
+                if canon_exec_workdir == Path::new("/") || canon_exec_workdir == home {
+                    return Err(HarnessError::InvalidInput(format!(
+                        "refusing unsafe Execute exec_workdir '{}'",
+                        canon_exec_workdir.display()
+                    )));
+                }
+                bwrap_args.push(OsString::from("--bind"));
+                bwrap_args.push(canon_exec_workdir.as_os_str().to_os_string());
+                bwrap_args.push(canon_exec_workdir.as_os_str().to_os_string());
+                covered_ro_or_rw_roots.push(canon_exec_workdir.clone());
+            }
+
+            bwrap_args.push(OsString::from("--setenv"));
+            bwrap_args.push(OsString::from("TMPDIR"));
+            bwrap_args.push(OsString::from("/tmp"));
+            bwrap_args.push(OsString::from("--setenv"));
+            bwrap_args.push(OsString::from("MISE_CACHE_DIR"));
+            bwrap_args.push(OsString::from("/tmp/mise-cache"));
+        }
+    }
+
+    // Re-expose ONLY a single harness binary strictly read-only if installed in `~/.local/bin`
+    // (after `--tmpfs ~/.local/bin` hides `orcad`, `orca-ctl`, `orca-browser-host`, etc.).
+    let exposed_local_bin_prog = is_safe_local_bin_harness(program, &home);
+    if exposed_local_bin_prog {
+        let canon_prog = fs::canonicalize(program).unwrap_or_else(|_| program.to_path_buf());
+        bwrap_args.push(OsString::from("--ro-bind"));
+        bwrap_args.push(canon_prog.as_os_str().to_os_string());
+        bwrap_args.push(program.as_os_str().to_os_string());
+    } else if program.starts_with("/tmp") {
+        // If a test fixture binary lives under `/tmp` outside any already-mounted workdir,
+        // expose ONLY that file strictly read-only (never if overlapping a sensitive mask).
+        let canon_prog = fs::canonicalize(program).unwrap_or_else(|_| program.to_path_buf());
+        let already_covered = covered_ro_or_rw_roots
+            .iter()
+            .any(|root| canon_prog.starts_with(root));
+        if !already_covered
+            && canon_prog.is_file()
+            && !is_path_inside_masked(&canon_prog, &sensitive_paths)
+        {
+            bwrap_args.push(OsString::from("--ro-bind"));
+            bwrap_args.push(canon_prog.as_os_str().to_os_string());
+            bwrap_args.push(canon_prog.as_os_str().to_os_string());
+        }
+    }
+
+    // 4. Active harness state ONLY (if existing on host, non-symlink, non-overlapping masks).
+    // Toolchains (~/.cargo, ~/.rustup, ~/.local/share/mise, ~/.config/mise) remain READ-ONLY.
+    match spec.harness {
+        HarnessKind::Agy => {
+            push_active_harness_bind_dir(
+                &mut bwrap_args,
+                &home.join(".gemini"),
+                &sensitive_paths,
+            );
+        }
+        HarnessKind::Claude => {
+            push_active_harness_bind_dir(
+                &mut bwrap_args,
+                &home.join(".claude"),
+                &sensitive_paths,
+            );
+            push_active_harness_bind_file(
+                &mut bwrap_args,
+                &home.join(".claude.json"),
+                &sensitive_paths,
+            );
+        }
+        HarnessKind::Codex => {
+            push_active_harness_bind_dir(
+                &mut bwrap_args,
+                &home.join(".codex"),
+                &sensitive_paths,
+            );
+        }
+    }
+
+    // 5. Belt-and-suspenders `--unsetenv` for every scrubbed key.
+    for key in collect_scrubbed_env_keys_for_harness(Some(spec.harness), Some(&home)) {
+        bwrap_args.push(OsString::from("--unsetenv"));
+        bwrap_args.push(key);
+    }
+
+    // 6. Chdir + separator + target program & argv (zero `sh -c`).
+    bwrap_args.push(OsString::from("--chdir"));
+    bwrap_args.push(effective_chdir.as_os_str().to_os_string());
+    bwrap_args.push(OsString::from("--"));
+    bwrap_args.push(program.as_os_str().to_os_string());
+    for arg in args {
+        bwrap_args.push(arg.as_ref().to_os_string());
+    }
+
+    Ok(bwrap_args)
+}
+
+fn build_bwrap_command<S: AsRef<OsStr>>(
+    bwrap_bin: &Path,
+    program: &Path,
+    args: &[S],
+    spec: &SandboxSpec,
+    home_override: Option<&Path>,
+) -> Result<tokio::process::Command, HarnessError> {
+    let bwrap_args = build_bwrap_argv(program, args, spec, home_override)?;
+    let mut cmd = tokio::process::Command::new(bwrap_bin);
+    cmd.args(bwrap_args).current_dir(&spec.exec_workdir);
+    scrub_child_env_for_harness(&mut cmd, Some(spec.harness), home_override);
+    Ok(cmd)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[cfg(unix)]
+    use std::os::unix::fs::PermissionsExt;
+    use std::process::Stdio;
+    use std::sync::Mutex;
+    use std::time::{Duration, Instant};
+
+    use crate::harness::terminate_process_group;
+
+    static ENV_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    struct EnvVarGuard {
+        saved: Vec<(String, Option<OsString>)>,
+    }
+
+    impl EnvVarGuard {
+        fn set(pairs: &[(&str, &str)]) -> Self {
+            let mut saved = Vec::with_capacity(pairs.len());
+            for (k, v) in pairs {
+                saved.push(((*k).to_string(), std::env::var_os(k)));
+                std::env::set_var(k, v);
+            }
+            Self { saved }
+        }
+    }
+
+    impl Drop for EnvVarGuard {
+        fn drop(&mut self) {
+            for (k, prev) in self.saved.drain(..).rev() {
+                match prev {
+                    Some(val) => std::env::set_var(&k, val),
+                    None => std::env::remove_var(&k),
+                }
+            }
+        }
+    }
+
+    fn require_host_bwrap() -> PathBuf {
+        let bin = resolve_bwrap_bin(None).expect("bwrap must be installed on host");
+        assert!(
+            probe_bwrap_binary(&bin),
+            "bwrap namespace probe failed — run host bwrap penetration tests outside restricted seccomp"
+        );
+        bin
+    }
+
+    #[test]
+    fn worker_sandbox_mode_serde_and_from_str() {
+        assert_eq!(WorkerSandboxMode::default(), WorkerSandboxMode::Auto);
+        assert_eq!(
+            serde_json::to_string(&WorkerSandboxMode::Auto).unwrap(),
+            "\"auto\""
+        );
+        assert_eq!(
+            serde_json::to_string(&WorkerSandboxMode::Bwrap).unwrap(),
+            "\"bwrap\""
+        );
+        assert_eq!(
+            serde_json::to_string(&WorkerSandboxMode::Off).unwrap(),
+            "\"off\""
+        );
+        assert_eq!(
+            "bwrap".parse::<WorkerSandboxMode>().unwrap(),
+            WorkerSandboxMode::Bwrap
+        );
+        assert_eq!(
+            "off".parse::<WorkerSandboxMode>().unwrap(),
+            WorkerSandboxMode::Off
+        );
+        assert!("bogus".parse::<WorkerSandboxMode>().is_err());
+    }
+
+    /// Test 1 (Env Scrub): Spawn `/usr/bin/env` under real `bwrap` with `GEMINI_API_KEY`,
+    /// `GOOGLE_API_KEY`, and `ORCA_TEST_SECRET` set -> assert NONE appear in child stdout
+    /// (isolated from host `~/.gemini/antigravity-cli/settings.json` via a clean `fake_home`).
+    #[tokio::test]
+    async fn bwrap_env_scrub_strips_api_keys_and_orca_vars() {
+        let bwrap = require_host_bwrap();
+        let tmp = std::env::temp_dir().join(format!("orca-sandbox-env-{}", uuid::Uuid::new_v4()));
+        let fake_home = tmp.join("home");
+        let workdir = fake_home.join("Work").join("proj");
+        fs::create_dir_all(&workdir).unwrap();
+
+        let (mut cmd, argv) = {
+            let _env_lock = ENV_TEST_LOCK.lock().unwrap();
+            let _guard = EnvVarGuard::set(&[
+                ("GEMINI_API_KEY", "test-secret-gemini-key"),
+                ("GOOGLE_API_KEY", "test-secret-google-key"),
+                ("ORCA_TEST_SECRET", "1"),
+                ("ORCA_INTERNAL_TOKEN", "should-never-leak"),
+            ]);
+            let spec = SandboxSpec {
+                mode: WorkerSandboxMode::Bwrap,
+                harness: HarnessKind::Agy,
+                job_mode: JobMode::Plan,
+                exec_workdir: workdir.clone(),
+                worktree_path: None,
+                worktree_git_admin_dir: None,
+                bwrap_bin: Some(bwrap),
+            };
+            let argv = build_bwrap_argv(
+                Path::new("/usr/bin/env"),
+                &[] as &[&str],
+                &spec,
+                Some(&fake_home),
+            )
+            .unwrap();
+            let cmd = build_sandboxed_command_with_home(
+                Path::new("/usr/bin/env"),
+                &[] as &[&str],
+                &spec,
+                Some(&fake_home),
+            )
+            .unwrap();
+            (cmd, argv)
+        };
+
+        // Verify belt-and-suspenders `--unsetenv` flags were emitted in bwrap argv.
+        let argv_strs: Vec<String> = argv
+            .iter()
+            .map(|s| s.to_string_lossy().into_owned())
+            .collect();
+        assert!(argv_strs
+            .windows(2)
+            .any(|w| w == ["--unsetenv", "GEMINI_API_KEY"]));
+        assert!(argv_strs
+            .windows(2)
+            .any(|w| w == ["--unsetenv", "GOOGLE_API_KEY"]));
+        assert!(argv_strs
+            .windows(2)
+            .any(|w| w == ["--unsetenv", "ORCA_TEST_SECRET"]));
+        assert!(argv_strs
+            .windows(2)
+            .any(|w| w == ["--unsetenv", "ORCA_INTERNAL_TOKEN"]));
+
+        let out = cmd.output().await.unwrap();
+        assert!(
+            out.status.success(),
+            "env under bwrap failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(!stdout.contains("GEMINI_API_KEY="), "leaked GEMINI_API_KEY");
+        assert!(!stdout.contains("GOOGLE_API_KEY="), "leaked GOOGLE_API_KEY");
+        assert!(
+            !stdout.contains("ORCA_TEST_SECRET="),
+            "leaked ORCA_TEST_SECRET"
+        );
+        assert!(
+            !stdout.contains("ORCA_INTERNAL_TOKEN="),
+            "leaked ORCA_INTERNAL_TOKEN"
+        );
+        assert!(!stdout.contains("test-secret-gemini-key"));
+        assert!(!stdout.contains("should-never-leak"));
+        assert!(stdout.contains("CARGO_TARGET_DIR=/tmp/cargo-target"));
+        assert!(stdout.contains("TMPDIR=/tmp"));
+        assert!(stdout.contains("MISE_CACHE_DIR=/tmp/mise-cache"));
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    /// Test 2 (Masking & RO Protection): Real `bwrap` penetration proof verifying `~/.config/orca`,
+    /// `/run/user/<uid>/orca.sock`, `/tmp` secrets, and RO `Plan`/repo dirs are blocked while
+    /// the assigned `Execute` worktree is readable and writable.
+    #[tokio::test]
+    async fn bwrap_masks_orca_secrets_runtime_dir_and_enforces_ro_plan_vs_rw_worktree() {
+        let bwrap = require_host_bwrap();
+        let root = std::env::temp_dir().join(format!("orca-sandbox-test-{}", uuid::Uuid::new_v4()));
+        let dummy_secret = root.join("dummy_secret.txt");
+        let repo_dir = root.join("repo");
+        let worktree_dir = root.join("worktree");
+        fs::create_dir_all(&repo_dir).unwrap();
+        fs::create_dir_all(&worktree_dir).unwrap();
+        fs::write(&dummy_secret, "top-secret-dummy-value\n").unwrap();
+        fs::write(repo_dir.join("README.md"), "readonly repo content\n").unwrap();
+        fs::write(worktree_dir.join("main.rs"), "fn main() {}\n").unwrap();
+
+        let home = PathBuf::from(std::env::var_os("HOME").expect("HOME must be set"));
+        let orca_cfg_dir = home.join(".config").join("orca");
+        let orca_env_file = orca_cfg_dir.join("env");
+        let runtime_sock = PathBuf::from(format!("/run/user/{}/orca.sock", current_euid()));
+
+        // --- Plan mode: repo_dir is strictly READ-ONLY, secrets/sockets are invisible ---
+        let plan_spec = SandboxSpec {
+            mode: WorkerSandboxMode::Bwrap,
+            harness: HarnessKind::Agy,
+            job_mode: JobMode::Plan,
+            exec_workdir: repo_dir.clone(),
+            worktree_path: None,
+            worktree_git_admin_dir: None,
+            bwrap_bin: Some(bwrap.clone()),
+        };
+
+        // 1) Cannot read ~/.config/orca/env (ENOENT) and ~/.config/orca appears empty if present.
+        let env_cat = build_sandboxed_command(Path::new("/usr/bin/cat"), &[&orca_env_file], &plan_spec)
+            .unwrap()
+            .output()
+            .await
+            .unwrap();
+        assert!(
+            !env_cat.status.success(),
+            "sandbox child MUST NOT read ~/.config/orca/env"
+        );
+        if fs::symlink_metadata(&orca_cfg_dir).is_ok() {
+            let ls_cfg = build_sandboxed_command(
+                Path::new("/usr/bin/ls"),
+                &[OsStr::new("-A"), orca_cfg_dir.as_os_str()],
+                &plan_spec,
+            )
+            .unwrap()
+            .output()
+            .await
+            .unwrap();
+            assert!(ls_cfg.status.success());
+            assert!(
+                ls_cfg.stdout.is_empty(),
+                "~/.config/orca must be empty tmpfs inside bwrap, got: {}",
+                String::from_utf8_lossy(&ls_cfg.stdout)
+            );
+        }
+
+        // 2) Cannot see /run/user/<uid>/orca.sock (or anything in /run/user/<uid>).
+        let sock_probe = build_sandboxed_command(
+            Path::new("/usr/bin/test"),
+            &[OsStr::new("-e"), runtime_sock.as_os_str()],
+            &plan_spec,
+        )
+        .unwrap()
+        .output()
+        .await
+        .unwrap();
+        assert!(
+            !sock_probe.status.success(),
+            "sandbox child MUST NOT see /run/user/<uid>/orca.sock"
+        );
+
+        // 3) If ~/API_KEYS exists, it is masked to /dev/null (0 bytes readable).
+        let api_keys = home.join("API_KEYS");
+        if fs::symlink_metadata(&api_keys).is_ok_and(|m| m.is_file()) {
+            let ak_cat = build_sandboxed_command(Path::new("/usr/bin/cat"), &[&api_keys], &plan_spec)
+                .unwrap()
+                .output()
+                .await
+                .unwrap();
+            assert!(
+                ak_cat.stdout.is_empty(),
+                "~/API_KEYS must be masked to /dev/null (0 bytes)"
+            );
+        }
+
+        // 4) Temp dummy secret outside workdir is invisible (hidden by private --tmpfs /tmp).
+        let secret_cat =
+            build_sandboxed_command(Path::new("/usr/bin/cat"), &[&dummy_secret], &plan_spec)
+                .unwrap()
+                .output()
+                .await
+                .unwrap();
+        assert!(
+            !secret_cat.status.success(),
+            "temp dummy secret outside workdir must not be readable"
+        );
+
+        // 5) Plan workdir IS readable, but writing fails with EROFS (Read-only file system).
+        let readme_cat = build_sandboxed_command(
+            Path::new("/usr/bin/cat"),
+            &[repo_dir.join("README.md")],
+            &plan_spec,
+        )
+        .unwrap()
+        .output()
+        .await
+        .unwrap();
+        assert!(readme_cat.status.success());
+        assert_eq!(
+            String::from_utf8_lossy(&readme_cat.stdout),
+            "readonly repo content\n"
+        );
+
+        let ro_touch = build_sandboxed_command(
+            Path::new("/usr/bin/touch"),
+            &[repo_dir.join("pwn_plan.txt")],
+            &plan_spec,
+        )
+        .unwrap()
+        .output()
+        .await
+        .unwrap();
+        assert!(
+            !ro_touch.status.success(),
+            "Plan workdir MUST reject writes"
+        );
+        let ro_err = String::from_utf8_lossy(&ro_touch.stderr);
+        assert!(
+            ro_err.contains("Read-only file system"),
+            "expected EROFS on Plan write, got stderr: {ro_err}"
+        );
+        assert!(!repo_dir.join("pwn_plan.txt").exists());
+
+        // --- Execute mode with assigned worktree: worktree is RW, repo_dir stays unwritable ---
+        let exec_spec = SandboxSpec {
+            mode: WorkerSandboxMode::Bwrap,
+            harness: HarnessKind::Agy,
+            job_mode: JobMode::Execute,
+            exec_workdir: worktree_dir.clone(),
+            worktree_path: Some(worktree_dir.clone()),
+            worktree_git_admin_dir: None,
+            bwrap_bin: Some(bwrap),
+        };
+
+        let wt_read = build_sandboxed_command(
+            Path::new("/usr/bin/cat"),
+            &[worktree_dir.join("main.rs")],
+            &exec_spec,
+        )
+        .unwrap()
+        .output()
+        .await
+        .unwrap();
+        assert!(wt_read.status.success());
+        assert_eq!(String::from_utf8_lossy(&wt_read.stdout), "fn main() {}\n");
+
+        let wt_touch = build_sandboxed_command(
+            Path::new("/usr/bin/touch"),
+            &[worktree_dir.join("created_in_sandbox.txt")],
+            &exec_spec,
+        )
+        .unwrap()
+        .output()
+        .await
+        .unwrap();
+        assert!(
+            wt_touch.status.success(),
+            "Execute worktree MUST be writable: {}",
+            String::from_utf8_lossy(&wt_touch.stderr)
+        );
+        assert!(worktree_dir.join("created_in_sandbox.txt").is_file());
+
+        let repo_touch_exec = build_sandboxed_command(
+            Path::new("/usr/bin/touch"),
+            &[repo_dir.join("pwn_exec.txt")],
+            &exec_spec,
+        )
+        .unwrap()
+        .output()
+        .await
+        .unwrap();
+        assert!(
+            !repo_touch_exec.status.success(),
+            "Execute worktree sandbox MUST NOT write to repo_dir"
+        );
+        assert!(!repo_dir.join("pwn_exec.txt").exists());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// Test 3 (Worktree-over-tmpfs + ephemeral `--tmp-overlay` git admin dir):
+    /// Verifies `--tmpfs <state_parent>` followed by `--bind <state_parent>/worktrees/job1`
+    /// makes `job1` writable while `<state_parent>/ledger.db` and sibling `worktrees/job2`
+    /// are completely invisible, AND proves `git status` works inside `bwrap` while attempts to
+    /// overwrite `<admin_dir>/commondir` or create `<admin_dir>/config` NEVER mutate host
+    /// `<repo>/.git/worktrees/<name>`!
+    #[tokio::test]
+    async fn bwrap_worktree_over_tmpfs_hides_ledger_siblings_and_isolates_git_admin_overlay() {
+        let bwrap = require_host_bwrap();
+        let fake_home =
+            std::env::temp_dir().join(format!("orca-sandbox-wt-{}", uuid::Uuid::new_v4()));
+        let state_parent = fake_home.join(".local").join("state").join("orca");
+        let worktrees_root = state_parent.join("worktrees");
+        let job1 = worktrees_root.join("job1");
+        let job2 = worktrees_root.join("job2");
+        let repo = fake_home.join("Work").join("demo-repo");
+
+        fs::create_dir_all(&worktrees_root).unwrap();
+        fs::create_dir_all(&job2).unwrap();
+        fs::create_dir_all(&repo).unwrap();
+        fs::write(state_parent.join("ledger.db"), "sqlite-secret-ledger\n").unwrap();
+        fs::write(job2.join("sibling.txt"), "sibling-job-secret\n").unwrap();
+
+        let run_git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .arg("-C")
+                .arg(&repo)
+                .args(args)
+                .env("GIT_AUTHOR_NAME", "Orca Sandbox Test")
+                .env("GIT_AUTHOR_EMAIL", "orca@test.local")
+                .env("GIT_COMMITTER_NAME", "Orca Sandbox Test")
+                .env("GIT_COMMITTER_EMAIL", "orca@test.local")
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        run_git(&["init", "-b", "main"]);
+        fs::write(repo.join("app.rs"), "fn app() {}\n").unwrap();
+        run_git(&["add", "-A"]);
+        run_git(&["commit", "-m", "init"]);
+        run_git(&[
+            "worktree",
+            "add",
+            "-b",
+            "orca/job-job1",
+            &job1.to_string_lossy(),
+            "HEAD",
+        ]);
+
+        let admin_dir = fs::canonicalize(repo.join(".git").join("worktrees").join("job1")).unwrap();
+        let orig_commondir = fs::read_to_string(admin_dir.join("commondir")).unwrap();
+        assert_eq!(validate_worktree_git_admin_dir(&admin_dir).unwrap(), admin_dir);
+
+        // Security validator MUST reject whole `.git`, `.git/worktrees`, `.git/hooks`, AND any
+        // fake dir that only contains a `config` file without both `HEAD` and `objects/`!
+        assert!(validate_worktree_git_admin_dir(&repo.join(".git")).is_err());
+        assert!(validate_worktree_git_admin_dir(&repo.join(".git").join("worktrees")).is_err());
+        assert!(validate_worktree_git_admin_dir(&repo.join(".git").join("hooks")).is_err());
+        let fake_ssh_wt = fake_home.join(".ssh").join("worktrees").join("fake");
+        fs::create_dir_all(&fake_ssh_wt).unwrap();
+        fs::write(fake_home.join(".ssh").join("config"), "Host *\n").unwrap();
+        fs::write(fake_ssh_wt.join("gitdir"), "/tmp/fake/.git\n").unwrap();
+        fs::write(fake_ssh_wt.join("commondir"), "../..\n").unwrap();
+        assert!(validate_worktree_git_admin_dir(&fake_ssh_wt).is_err());
+
+        // Cross-check: mismatched `worktree_git_admin_dir` (valid admin dir for job1 paired with
+        // a different worktree dir `job2`) MUST be rejected!
+        let mismatch_spec = SandboxSpec {
+            mode: WorkerSandboxMode::Bwrap,
+            harness: HarnessKind::Codex,
+            job_mode: JobMode::Execute,
+            exec_workdir: job2.clone(),
+            worktree_path: Some(job2.clone()),
+            worktree_git_admin_dir: Some(admin_dir.clone()),
+            bwrap_bin: Some(bwrap.clone()),
+        };
+        assert!(
+            build_bwrap_argv(
+                Path::new("/usr/bin/true"),
+                &[] as &[&str],
+                &mismatch_spec,
+                Some(&fake_home),
+            )
+            .is_err(),
+            "mismatched worktree_git_admin_dir vs worktree_path MUST be rejected"
+        );
+
+        let spec = SandboxSpec {
+            mode: WorkerSandboxMode::Bwrap,
+            harness: HarnessKind::Codex,
+            job_mode: JobMode::Execute,
+            exec_workdir: job1.clone(),
+            worktree_path: Some(job1.clone()),
+            worktree_git_admin_dir: Some(admin_dir.clone()),
+            bwrap_bin: Some(bwrap),
+        };
+
+        // 1) job1 is writable and readable.
+        let touch_job1 = build_sandboxed_command_with_home(
+            Path::new("/usr/bin/touch"),
+            &[job1.join("edited.txt")],
+            &spec,
+            Some(&fake_home),
+        )
+        .unwrap()
+        .output()
+        .await
+        .unwrap();
+        assert!(
+            touch_job1.status.success(),
+            "job1 worktree must be writable: {}",
+            String::from_utf8_lossy(&touch_job1.stderr)
+        );
+        assert!(job1.join("edited.txt").is_file());
+
+        // 2) ledger.db inside state_parent is completely invisible (ENOENT).
+        let cat_ledger = build_sandboxed_command_with_home(
+            Path::new("/usr/bin/cat"),
+            &[state_parent.join("ledger.db")],
+            &spec,
+            Some(&fake_home),
+        )
+        .unwrap()
+        .output()
+        .await
+        .unwrap();
+        assert!(!cat_ledger.status.success());
+
+        // 3) Sibling worktree job2 is completely invisible (ENOENT), and ls worktrees sees ONLY job1.
+        let cat_sibling = build_sandboxed_command_with_home(
+            Path::new("/usr/bin/cat"),
+            &[job2.join("sibling.txt")],
+            &spec,
+            Some(&fake_home),
+        )
+        .unwrap()
+        .output()
+        .await
+        .unwrap();
+        assert!(!cat_sibling.status.success());
+
+        let ls_wts = build_sandboxed_command_with_home(
+            Path::new("/usr/bin/ls"),
+            &[OsStr::new("-A"), worktrees_root.as_os_str()],
+            &spec,
+            Some(&fake_home),
+        )
+        .unwrap()
+        .output()
+        .await
+        .unwrap();
+        assert!(ls_wts.status.success());
+        assert_eq!(String::from_utf8_lossy(&ls_wts.stdout).trim(), "job1");
+
+        // 4) `git status --porcelain` inside the worktree SUCCEEDS using the ephemeral overlay,
+        //    while `.git/hooks` remains strictly READ-ONLY (EROFS)!
+        let git_status = build_sandboxed_command_with_home(
+            Path::new("/usr/bin/git"),
+            &["status", "--porcelain"],
+            &spec,
+            Some(&fake_home),
+        )
+        .unwrap()
+        .output()
+        .await
+        .unwrap();
+        assert!(
+            git_status.status.success(),
+            "git status inside sandboxed worktree failed: {}",
+            String::from_utf8_lossy(&git_status.stderr)
+        );
+        assert!(String::from_utf8_lossy(&git_status.stdout).contains("edited.txt"));
+
+        // 5) CRITICAL #1 REGRESSION: Attempting to overwrite `<admin_dir>/commondir` or create
+        //    `<admin_dir>/config` inside `bwrap` NEVER mutates the host `<admin_dir>`!
+        let evil_src = job1.join("evil_commondir.txt");
+        fs::write(&evil_src, "/tmp/attacker-fake-common\n").unwrap();
+        let cp_commondir = build_sandboxed_command_with_home(
+            Path::new("/usr/bin/cp"),
+            &[evil_src.as_os_str(), admin_dir.join("commondir").as_os_str()],
+            &spec,
+            Some(&fake_home),
+        )
+        .unwrap()
+        .output()
+        .await
+        .unwrap();
+        assert!(cp_commondir.status.success());
+
+        let touch_admin_cfg = build_sandboxed_command_with_home(
+            Path::new("/usr/bin/touch"),
+            &[admin_dir.join("config")],
+            &spec,
+            Some(&fake_home),
+        )
+        .unwrap()
+        .output()
+        .await
+        .unwrap();
+        assert!(touch_admin_cfg.status.success());
+
+        // Host `<admin_dir>` MUST remain 100% untouched after `bwrap` exits!
+        assert_eq!(
+            fs::read_to_string(admin_dir.join("commondir")).unwrap(),
+            orig_commondir,
+            "sandboxed worker MUST NOT mutate host worktree commondir"
+        );
+        assert!(
+            !admin_dir.join("config").exists(),
+            "sandboxed worker MUST NOT create config inside host worktree admin dir"
+        );
+
+        let hooks_touch = build_sandboxed_command_with_home(
+            Path::new("/usr/bin/touch"),
+            &[repo.join(".git").join("hooks").join("evil-hook")],
+            &spec,
+            Some(&fake_home),
+        )
+        .unwrap()
+        .output()
+        .await
+        .unwrap();
+        assert!(!hooks_touch.status.success());
+        assert!(
+            String::from_utf8_lossy(&hooks_touch.stderr).contains("Read-only file system"),
+            "expected EROFS writing .git/hooks, got: {}",
+            String::from_utf8_lossy(&hooks_touch.stderr)
+        );
+        assert!(!repo.join(".git").join("hooks").join("evil-hook").exists());
+
+        let _ = fs::remove_dir_all(&fake_home);
+    }
+
+    /// Test 4: `WorkerSandboxMode::Bwrap` fails closed on missing bwrap binary;
+    /// `WorkerSandboxMode::Off` still strips `GEMINI_API_KEY`, `GOOGLE_API_KEY`, and `ORCA_*`.
+    #[tokio::test]
+    async fn bwrap_mode_fails_closed_when_missing_and_off_still_scrubs_env() {
+        let tmp = std::env::temp_dir().join(format!("orca-sandbox-fail-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&tmp).unwrap();
+
+        let fail_spec = SandboxSpec {
+            mode: WorkerSandboxMode::Bwrap,
+            harness: HarnessKind::Claude,
+            job_mode: JobMode::Plan,
+            exec_workdir: tmp.clone(),
+            worktree_path: None,
+            worktree_git_admin_dir: None,
+            bwrap_bin: Some(PathBuf::from("/nonexistent/orca-missing-bwrap-binary")),
+        };
+        let err = build_sandboxed_command(Path::new("/usr/bin/env"), &[] as &[&str], &fail_spec)
+            .unwrap_err();
+        assert!(
+            matches!(err, HarnessError::Unavailable(_)),
+            "expected HarnessError::Unavailable, got: {err:?}"
+        );
+
+        let fake_home = tmp.join("home");
+        fs::create_dir_all(&fake_home).unwrap();
+        let mut off_cmd = {
+            let _env_lock = ENV_TEST_LOCK.lock().unwrap();
+            let _guard = EnvVarGuard::set(&[
+                ("GEMINI_API_KEY", "secret-in-off-mode"),
+                ("GOOGLE_API_KEY", "google-secret-in-off-mode"),
+                ("ORCA_OFF_TEST_SECRET", "must-be-scrubbed"),
+            ]);
+            let off_spec = SandboxSpec {
+                mode: WorkerSandboxMode::Off,
+                harness: HarnessKind::Agy,
+                job_mode: JobMode::Plan,
+                exec_workdir: tmp.clone(),
+                worktree_path: None,
+                worktree_git_admin_dir: None,
+                bwrap_bin: None,
+            };
+            build_sandboxed_command_with_home(
+                Path::new("/usr/bin/env"),
+                &[] as &[&str],
+                &off_spec,
+                Some(&fake_home),
+            )
+            .unwrap()
+        };
+
+        let out = off_cmd.output().await.unwrap();
+        assert!(out.status.success());
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(!stdout.contains("GEMINI_API_KEY="));
+        assert!(!stdout.contains("GOOGLE_API_KEY="));
+        assert!(!stdout.contains("ORCA_OFF_TEST_SECRET="));
+        assert!(!stdout.contains("secret-in-off-mode"));
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn rejects_ancestor_mount_shadowing_symlink_harness_binds_and_empty_home() {
+        let fake_home =
+            std::env::temp_dir().join(format!("orca-sandbox-sec-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(fake_home.join(".config").join("orca")).unwrap();
+        fs::create_dir_all(fake_home.join(".local").join("state").join("orca")).unwrap();
+        fs::create_dir_all(fake_home.join(".local").join("bin")).unwrap();
+        fs::create_dir_all(fake_home.join(".local").join("share").join("keyrings")).unwrap();
+        fs::create_dir_all(fake_home.join(".config").join("gh")).unwrap();
+        fs::create_dir_all(fake_home.join(".config").join("gcloud")).unwrap();
+        fs::write(fake_home.join(".git-credentials"), "secret\n").unwrap();
+        fs::create_dir_all(fake_home.join(".cargo")).unwrap();
+        fs::write(fake_home.join(".cargo").join("credentials.toml"), "secret\n").unwrap();
+        fs::write(fake_home.join(".npmrc"), "//registry/:_authToken=secret\n").unwrap();
+        fs::create_dir_all(fake_home.join("Work").join("proj")).unwrap();
+
+        // HIGH #2: Ancestor directories of masked dirs MUST be rejected in BOTH Plan and Execute!
+        for ancestor in [
+            fake_home.join(".config"),
+            fake_home.join(".local"),
+            fake_home.join(".local").join("state"),
+            fake_home.clone(),
+        ] {
+            for job_mode in [JobMode::Plan, JobMode::Execute] {
+                let spec = SandboxSpec {
+                    mode: WorkerSandboxMode::Bwrap,
+                    harness: HarnessKind::Agy,
+                    job_mode,
+                    exec_workdir: ancestor.clone(),
+                    worktree_path: None,
+                    worktree_git_admin_dir: None,
+                    bwrap_bin: None,
+                };
+                assert!(
+                    build_bwrap_argv(
+                        Path::new("/usr/bin/true"),
+                        &[] as &[&str],
+                        &spec,
+                        Some(&fake_home),
+                    )
+                    .is_err(),
+                    "expected rejection for ancestor workdir {} in {job_mode:?}",
+                    ancestor.display()
+                );
+            }
+        }
+
+        // MEDIUM #6: Symlinked `~/.gemini` MUST NOT be bound RW; extra masks MUST be emitted!
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(
+                fake_home.join(".config").join("orca"),
+                fake_home.join(".gemini"),
+            )
+            .unwrap();
+        }
+        let ok_spec = SandboxSpec {
+            mode: WorkerSandboxMode::Bwrap,
+            harness: HarnessKind::Agy,
+            job_mode: JobMode::Plan,
+            exec_workdir: fake_home.join("Work").join("proj"),
+            worktree_path: None,
+            worktree_git_admin_dir: None,
+            bwrap_bin: None,
+        };
+        let argv: Vec<String> = build_bwrap_argv(
+            Path::new("/usr/bin/true"),
+            &[] as &[&str],
+            &ok_spec,
+            Some(&fake_home),
+        )
+        .unwrap()
+        .into_iter()
+        .map(|s| s.to_string_lossy().into_owned())
+        .collect();
+        let gemini_str = fake_home.join(".gemini").to_string_lossy().into_owned();
+        assert!(
+            !argv.windows(3).any(|w| w == ["--bind", &gemini_str, &gemini_str]),
+            "symlinked ~/.gemini MUST NOT be bound RW"
+        );
+        for extra_dir in [".local/share/keyrings", ".config/gh", ".config/gcloud"] {
+            let p = fake_home.join(extra_dir).to_string_lossy().into_owned();
+            assert!(
+                argv.windows(2).any(|w| w == ["--tmpfs", &p]),
+                "missing --tmpfs mask for {p}"
+            );
+        }
+        for extra_file in [".git-credentials", ".cargo/credentials.toml", ".npmrc"] {
+            let p = fake_home.join(extra_file).to_string_lossy().into_owned();
+            assert!(
+                argv.windows(3).any(|w| w == ["--ro-bind", "/dev/null", &p]),
+                "missing /dev/null mask for {p}"
+            );
+        }
+
+        // Empty home_override fails closed; empty env HOME="" resolves via /etc/passwd (never relative!).
+        assert!(resolve_effective_home(Some(Path::new(""))).is_err());
+        {
+            let _env_lock = ENV_TEST_LOCK.lock().unwrap();
+            let _guard = EnvVarGuard::set(&[("HOME", "")]);
+            let resolved = resolve_effective_home(None).unwrap();
+            assert!(resolved.is_absolute() && resolved != Path::new("/"));
+        }
+
+        let _ = fs::remove_dir_all(&fake_home);
+    }
+
+    /// HIGH #4 REGRESSION: A harness binary installed in `~/.local/bin/claude` runs cleanly
+    /// inside `bwrap` while `~/.local/bin/orcad` stays completely hidden (and cannot be re-exposed).
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn bwrap_allows_local_bin_harness_while_hiding_orcad() {
+        let bwrap = require_host_bwrap();
+        let fake_home =
+            std::env::temp_dir().join(format!("orca-sandbox-lbin-{}", uuid::Uuid::new_v4()));
+        let local_bin = fake_home.join(".local").join("bin");
+        let workdir = fake_home.join("Work").join("proj");
+        fs::create_dir_all(&local_bin).unwrap();
+        fs::create_dir_all(&workdir).unwrap();
+
+        let mock_claude = local_bin.join("claude");
+        let mock_orcad = local_bin.join("orcad");
+        fs::write(
+            &mock_claude,
+            format!(
+                "#!/bin/sh\n\
+                 if [ -e \"{}\" ]; then echo LEAKED_ORCAD; exit 42; fi\n\
+                 echo CLAUDE_LOCAL_BIN_OK\n",
+                mock_orcad.display()
+            ),
+        )
+        .unwrap();
+        fs::write(&mock_orcad, "#!/bin/sh\necho SHOULD_BE_HIDDEN\n").unwrap();
+        fs::set_permissions(&mock_claude, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::set_permissions(&mock_orcad, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let spec = SandboxSpec {
+            mode: WorkerSandboxMode::Bwrap,
+            harness: HarnessKind::Claude,
+            job_mode: JobMode::Plan,
+            exec_workdir: workdir.clone(),
+            worktree_path: None,
+            worktree_git_admin_dir: None,
+            bwrap_bin: Some(bwrap),
+        };
+
+        // 1) `~/.local/bin/claude` executes cleanly AND cannot see `~/.local/bin/orcad`!
+        let out = build_sandboxed_command_with_home(
+            &mock_claude,
+            &[] as &[&str],
+            &spec,
+            Some(&fake_home),
+        )
+        .unwrap()
+        .output()
+        .await
+        .unwrap();
+        assert!(
+            out.status.success(),
+            "~/.local/bin/claude failed inside bwrap: stdout='{}' stderr='{}'",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout).trim(),
+            "CLAUDE_LOCAL_BIN_OK"
+        );
+
+        // 2) `~/.local/bin/orcad` and symlinks inside `~/.local/bin` are NEVER re-exposed!
+        assert!(!is_safe_local_bin_harness(&mock_orcad, &fake_home));
+        let symlink_harness = local_bin.join("claude-link");
+        std::os::unix::fs::symlink(&mock_orcad, &symlink_harness).unwrap();
+        assert!(!is_safe_local_bin_harness(&symlink_harness, &fake_home));
+        let orcad_out = build_sandboxed_command_with_home(
+            &mock_orcad,
+            &[] as &[&str],
+            &spec,
+            Some(&fake_home),
+        )
+        .unwrap()
+        .output()
+        .await
+        .unwrap();
+        assert!(
+            !orcad_out.status.success(),
+            "~/.local/bin/orcad MUST remain hidden and unexecutable inside bwrap"
+        );
+
+        let _ = fs::remove_dir_all(&fake_home);
+    }
+
+    #[test]
+    fn cross_harness_isolation_masks_other_two_harnesses_and_binds_only_active() {
+        let fake_home =
+            std::env::temp_dir().join(format!("orca-sandbox-xh-{}", uuid::Uuid::new_v4()));
+        let workdir = fake_home.join("Work").join("proj");
+        fs::create_dir_all(&workdir).unwrap();
+        fs::create_dir_all(fake_home.join(".gemini")).unwrap();
+        fs::create_dir_all(fake_home.join(".claude")).unwrap();
+        fs::write(fake_home.join(".claude.json"), "{}\n").unwrap();
+        fs::create_dir_all(fake_home.join(".codex")).unwrap();
+
+        let cases = [
+            (
+                HarnessKind::Agy,
+                vec![".gemini"],
+                vec![".claude", ".codex"],
+                true,
+            ),
+            (
+                HarnessKind::Claude,
+                vec![".claude", ".claude.json"],
+                vec![".gemini", ".codex"],
+                false,
+            ),
+            (
+                HarnessKind::Codex,
+                vec![".codex"],
+                vec![".gemini", ".claude"],
+                true,
+            ),
+        ];
+
+        for (harness, expected_rw, expected_tmpfs, claude_json_masked) in cases {
+            let spec = SandboxSpec {
+                mode: WorkerSandboxMode::Bwrap,
+                harness,
+                job_mode: JobMode::Plan,
+                exec_workdir: workdir.clone(),
+                worktree_path: None,
+                worktree_git_admin_dir: None,
+                bwrap_bin: None,
+            };
+            let argv: Vec<String> = build_bwrap_argv(
+                Path::new("/usr/bin/true"),
+                &[] as &[&str],
+                &spec,
+                Some(&fake_home),
+            )
+            .unwrap()
+            .into_iter()
+            .map(|s| s.to_string_lossy().into_owned())
+            .collect();
+
+            for rel in expected_rw {
+                let p = fake_home.join(rel).to_string_lossy().into_owned();
+                assert!(
+                    argv.windows(3).any(|w| w == ["--bind", &p, &p]),
+                    "expected RW --bind for active harness {harness:?} path {p}"
+                );
+            }
+            for rel in expected_tmpfs {
+                let p = fake_home.join(rel).to_string_lossy().into_owned();
+                assert!(
+                    argv.windows(2).any(|w| w == ["--tmpfs", &p]),
+                    "expected --tmpfs mask for inactive harness path {p} when running {harness:?}"
+                );
+                assert!(
+                    !argv.windows(3).any(|w| w == ["--bind", &p, &p]),
+                    "inactive harness path {p} must NOT be bound RW when running {harness:?}"
+                );
+            }
+            let cj = fake_home.join(".claude.json").to_string_lossy().into_owned();
+            if claude_json_masked {
+                assert!(
+                    argv.windows(3).any(|w| w == ["--ro-bind", "/dev/null", &cj]),
+                    "expected /dev/null mask on .claude.json when running {harness:?}"
+                );
+            } else {
+                assert!(
+                    !argv.windows(3).any(|w| w == ["--ro-bind", "/dev/null", &cj]),
+                    ".claude.json must not be masked when running Claude"
+                );
+            }
+        }
+
+        let _ = fs::remove_dir_all(&fake_home);
+    }
+
+    #[tokio::test]
+    async fn bwrap_process_group_termination_cleanly_reaps_sandboxed_child() {
+        let bwrap = require_host_bwrap();
+        let tmp = std::env::temp_dir().join(format!("orca-sandbox-kill-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&tmp).unwrap();
+
+        let spec = SandboxSpec {
+            mode: WorkerSandboxMode::Bwrap,
+            harness: HarnessKind::Agy,
+            job_mode: JobMode::Plan,
+            exec_workdir: tmp.clone(),
+            worktree_path: None,
+            worktree_git_admin_dir: None,
+            bwrap_bin: Some(bwrap),
+        };
+        let mut cmd = build_sandboxed_command(Path::new("/usr/bin/sleep"), &["30"], &spec).unwrap();
+        cmd.stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            cmd.as_std_mut().process_group(0);
+        }
+
+        let mut child = cmd.spawn().unwrap();
+        let pid = child.id();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        let started = Instant::now();
+        terminate_process_group(&mut child, pid, Duration::from_millis(200)).await;
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "terminating bwrap process group took too long: {:?}",
+            started.elapsed()
+        );
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn agy_gemini_provider_preserves_gemini_key_least_privilege_only_for_agy() {
+        let fake_home =
+            std::env::temp_dir().join(format!("orca-sandbox-agy-gem-{}", uuid::Uuid::new_v4()));
+        let workdir = fake_home.join("Work").join("proj");
+        fs::create_dir_all(&workdir).unwrap();
+
+        // 1. Missing settings.json -> agy_requires_gemini_api_key == false, Agy scrubs GEMINI_API_KEY.
+        assert!(!agy_requires_gemini_api_key(&fake_home));
+        let keys_missing =
+            collect_scrubbed_env_keys_for_harness(Some(HarnessKind::Agy), Some(&fake_home));
+        assert!(keys_missing.contains(&OsString::from("GEMINI_API_KEY")));
+        assert!(keys_missing.contains(&OsString::from("GOOGLE_API_KEY")));
+
+        // 2. Non-gemini provider -> agy_requires_gemini_api_key == false, Agy still scrubs GEMINI_API_KEY.
+        let agy_cfg_dir = fake_home.join(".gemini").join("antigravity-cli");
+        fs::create_dir_all(&agy_cfg_dir).unwrap();
+        let settings_file = agy_cfg_dir.join("settings.json");
+        fs::write(&settings_file, r#"{"modelProvider":"antigravity"}"#).unwrap();
+        assert!(!agy_requires_gemini_api_key(&fake_home));
+        let keys_other =
+            collect_scrubbed_env_keys_for_harness(Some(HarnessKind::Agy), Some(&fake_home));
+        assert!(keys_other.contains(&OsString::from("GEMINI_API_KEY")));
+
+        // 3. Symlinked settings.json -> fails closed (false)!
+        #[cfg(unix)]
+        {
+            let target = fake_home.join("sneaky.json");
+            fs::write(&target, r#"{"modelProvider":"gemini"}"#).unwrap();
+            fs::remove_file(&settings_file).unwrap();
+            std::os::unix::fs::symlink(&target, &settings_file).unwrap();
+            assert!(
+                !agy_requires_gemini_api_key(&fake_home),
+                "symlinked settings.json must fail closed"
+            );
+            fs::remove_file(&settings_file).unwrap();
+        }
+
+        // 4. Regular settings.json with `"modelProvider": "gemini"` (case-insensitive):
+        //    - Agy preserves GEMINI_API_KEY (still scrubbing GOOGLE_API_KEY & ORCA_*)!
+        //    - Claude, Codex, and None STILL scrub GEMINI_API_KEY!
+        fs::write(&settings_file, r#"{"modelProvider":"Gemini","theme":"dark"}"#).unwrap();
+        assert!(agy_requires_gemini_api_key(&fake_home));
+
+        let (
+            agy_keys,
+            claude_keys,
+            codex_keys,
+            none_keys,
+            agy_argv,
+            claude_argv,
+            codex_argv,
+            agy_off_child,
+            claude_off_child,
+        ) = {
+            let _env_lock = ENV_TEST_LOCK.lock().unwrap();
+            let _guard = EnvVarGuard::set(&[
+                ("GEMINI_API_KEY", "test-agy-payg-key"),
+                ("GOOGLE_API_KEY", "test-google-secret"),
+                ("ORCA_SECRET_TOKEN", "test-orca-secret"),
+            ]);
+            let agy_keys =
+                collect_scrubbed_env_keys_for_harness(Some(HarnessKind::Agy), Some(&fake_home));
+            let claude_keys =
+                collect_scrubbed_env_keys_for_harness(Some(HarnessKind::Claude), Some(&fake_home));
+            let codex_keys =
+                collect_scrubbed_env_keys_for_harness(Some(HarnessKind::Codex), Some(&fake_home));
+            let none_keys = collect_scrubbed_env_keys_for_harness(None, Some(&fake_home));
+
+            let mk_spec = |harness, mode| SandboxSpec {
+                mode,
+                harness,
+                job_mode: JobMode::Plan,
+                exec_workdir: workdir.clone(),
+                worktree_path: None,
+                worktree_git_admin_dir: None,
+                bwrap_bin: None,
+            };
+            let to_strs = |v: Vec<OsString>| -> Vec<String> {
+                v.into_iter()
+                    .map(|s| s.to_string_lossy().into_owned())
+                    .collect()
+            };
+            let agy_argv = to_strs(
+                build_bwrap_argv(
+                    Path::new("/usr/bin/env"),
+                    &[] as &[&str],
+                    &mk_spec(HarnessKind::Agy, WorkerSandboxMode::Bwrap),
+                    Some(&fake_home),
+                )
+                .unwrap(),
+            );
+            let claude_argv = to_strs(
+                build_bwrap_argv(
+                    Path::new("/usr/bin/env"),
+                    &[] as &[&str],
+                    &mk_spec(HarnessKind::Claude, WorkerSandboxMode::Bwrap),
+                    Some(&fake_home),
+                )
+                .unwrap(),
+            );
+            let codex_argv = to_strs(
+                build_bwrap_argv(
+                    Path::new("/usr/bin/env"),
+                    &[] as &[&str],
+                    &mk_spec(HarnessKind::Codex, WorkerSandboxMode::Bwrap),
+                    Some(&fake_home),
+                )
+                .unwrap(),
+            );
+            let mut agy_off_cmd = build_sandboxed_command_with_home(
+                Path::new("/usr/bin/env"),
+                &[] as &[&str],
+                &mk_spec(HarnessKind::Agy, WorkerSandboxMode::Off),
+                Some(&fake_home),
+            )
+            .unwrap();
+            agy_off_cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+            let agy_off_child = agy_off_cmd.spawn().unwrap();
+
+            let mut claude_off_cmd = build_sandboxed_command_with_home(
+                Path::new("/usr/bin/env"),
+                &[] as &[&str],
+                &mk_spec(HarnessKind::Claude, WorkerSandboxMode::Off),
+                Some(&fake_home),
+            )
+            .unwrap();
+            claude_off_cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+            let claude_off_child = claude_off_cmd.spawn().unwrap();
+
+            (
+                agy_keys,
+                claude_keys,
+                codex_keys,
+                none_keys,
+                agy_argv,
+                claude_argv,
+                codex_argv,
+                agy_off_child,
+                claude_off_child,
+            )
+        };
+
+        assert!(!agy_keys.contains(&OsString::from("GEMINI_API_KEY")));
+        assert!(agy_keys.contains(&OsString::from("GOOGLE_API_KEY")));
+        assert!(agy_keys.contains(&OsString::from("ORCA_SECRET_TOKEN")));
+
+        for other_keys in [&claude_keys, &codex_keys, &none_keys] {
+            assert!(other_keys.contains(&OsString::from("GEMINI_API_KEY")));
+            assert!(other_keys.contains(&OsString::from("GOOGLE_API_KEY")));
+            assert!(other_keys.contains(&OsString::from("ORCA_SECRET_TOKEN")));
+        }
+
+        // Verify bwrap `--unsetenv` reflects least-privilege policy.
+        assert!(!agy_argv
+            .windows(2)
+            .any(|w| w == ["--unsetenv", "GEMINI_API_KEY"]));
+        assert!(agy_argv
+            .windows(2)
+            .any(|w| w == ["--unsetenv", "GOOGLE_API_KEY"]));
+        assert!(agy_argv
+            .windows(2)
+            .any(|w| w == ["--unsetenv", "ORCA_SECRET_TOKEN"]));
+
+        for other_argv in [&claude_argv, &codex_argv] {
+            assert!(other_argv
+                .windows(2)
+                .any(|w| w == ["--unsetenv", "GEMINI_API_KEY"]));
+            assert!(other_argv
+                .windows(2)
+                .any(|w| w == ["--unsetenv", "GOOGLE_API_KEY"]));
+            assert!(other_argv
+                .windows(2)
+                .any(|w| w == ["--unsetenv", "ORCA_SECRET_TOKEN"]));
+        }
+
+        // Verify actual child process environment in Off mode: Agy sees GEMINI_API_KEY only;
+        // Claude sees NONE of GEMINI_API_KEY / GOOGLE_API_KEY / ORCA_*.
+        let agy_out = agy_off_child.wait_with_output().await.unwrap();
+        assert!(agy_out.status.success());
+        let agy_stdout = String::from_utf8_lossy(&agy_out.stdout);
+        assert!(agy_stdout.contains("GEMINI_API_KEY=test-agy-payg-key"));
+        assert!(!agy_stdout.contains("GOOGLE_API_KEY="));
+        assert!(!agy_stdout.contains("ORCA_SECRET_TOKEN="));
+
+        let claude_out = claude_off_child.wait_with_output().await.unwrap();
+        assert!(claude_out.status.success());
+        let claude_stdout = String::from_utf8_lossy(&claude_out.stdout);
+        assert!(!claude_stdout.contains("GEMINI_API_KEY="));
+        assert!(!claude_stdout.contains("GOOGLE_API_KEY="));
+        assert!(!claude_stdout.contains("ORCA_SECRET_TOKEN="));
+
+        let _ = fs::remove_dir_all(&fake_home);
+    }
+}

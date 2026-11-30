@@ -1,0 +1,832 @@
+//! Usage Metrics Intelligence & Cost/Latency Reporting for Orca.
+//!
+//! Pure, deterministic analytics built on [`crate::ledger::RawUsageSnapshot`]:
+//! - Exact nearest-rank `p50` / `p95` stage latency percentiles (`StagePercentiles`)
+//! - Configurable, transparent USD cost estimation (`UsagePricing`)
+//! - Rich structured [`UsageReport`] and compact [`UiUsageSummary`] for `ui_state.json`
+//! - Spoken TTS summaries (`format_usage_spoken_summary`) and aligned terminal tables (`format_usage_cli_table`)
+
+use chrono::{DateTime, Duration, TimeZone, Utc};
+use serde::{Deserialize, Serialize};
+
+use crate::ledger::{
+    percentile, HarnessUsageRow, ModelTokenUsage, RawUsageSnapshot, ReflexCandidate,
+};
+
+/// Maximum number of top tools retained in [`UsageReport::top_tools`].
+pub const MAX_REPORT_TOP_TOOLS: usize = 8;
+
+/// Maximum number of reflex promotion candidates retained in [`UsageReport::reflex_candidates`].
+pub const MAX_REPORT_REFLEX_CANDIDATES: usize = 6;
+
+/// Configurable USD pricing model for Orca's cloud API usage estimation.
+///
+/// Rates are deterministic, pure, and default to sensible Gemini Flash-Lite, Gemini Flash,
+/// Gemini Decisions, Search Grounding, and multimodal vision estimates.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct UsagePricing {
+    /// USD per 1,000,000 prompt tokens for Gemini Flash-Lite models (`*lite*`).
+    pub flash_lite_prompt_per_1m: f64,
+    /// USD per 1,000,000 completion tokens for Gemini Flash-Lite models (`*lite*`).
+    pub flash_lite_completion_per_1m: f64,
+    /// USD per 1,000,000 prompt tokens for standard Gemini Flash models (fallback).
+    pub flash_prompt_per_1m: f64,
+    /// USD per 1,000,000 completion tokens for standard Gemini Flash models (fallback).
+    pub flash_completion_per_1m: f64,
+    /// USD per 1,000,000 prompt tokens for Gemini Decisions models (`*decision*`).
+    pub decision_prompt_per_1m: f64,
+    /// USD per 1,000,000 completion tokens for Gemini Decisions models (`*decision*`).
+    pub decision_completion_per_1m: f64,
+    /// Fallback per-call USD estimate for Decisions API calls when token counts are absent.
+    pub decision_per_call_fallback_usd: f64,
+    /// Estimated USD surcharge per `web_search` call (Search Grounding).
+    pub web_search_per_call_usd: f64,
+    /// Estimated USD per-call cost for `screen_inspect` vision calls when tokens are absent.
+    pub screen_inspect_per_call_usd: f64,
+}
+
+impl Default for UsagePricing {
+    fn default() -> Self {
+        Self {
+            flash_lite_prompt_per_1m: 0.10,
+            flash_lite_completion_per_1m: 0.40,
+            flash_prompt_per_1m: 0.30,
+            flash_completion_per_1m: 2.50,
+            decision_prompt_per_1m: 0.10,
+            decision_completion_per_1m: 0.40,
+            decision_per_call_fallback_usd: 0.00005,
+            web_search_per_call_usd: 0.0035,
+            screen_inspect_per_call_usd: 0.0004,
+        }
+    }
+}
+
+impl UsagePricing {
+    /// Estimates total USD cost for a [`RawUsageSnapshot`].
+    pub fn estimate_cost_usd(&self, raw: &RawUsageSnapshot) -> f64 {
+        let mut total = 0.0_f64;
+        let mut saw_decision_model_tokens = false;
+
+        for entry in &raw.tokens_by_model {
+            let model_lower = entry.model_id.to_ascii_lowercase();
+            let (prompt_rate, completion_rate) = if model_lower.contains("decision") {
+                if entry.prompt_tokens > 0 || entry.completion_tokens > 0 {
+                    saw_decision_model_tokens = true;
+                }
+                (self.decision_prompt_per_1m, self.decision_completion_per_1m)
+            } else if model_lower.contains("lite") {
+                (
+                    self.flash_lite_prompt_per_1m,
+                    self.flash_lite_completion_per_1m,
+                )
+            } else {
+                (self.flash_prompt_per_1m, self.flash_completion_per_1m)
+            };
+
+            let prompt_cost =
+                (entry.prompt_tokens as f64 / 1_000_000.0) * sanitize_rate(prompt_rate);
+            let completion_cost =
+                (entry.completion_tokens as f64 / 1_000_000.0) * sanitize_rate(completion_rate);
+            total += prompt_cost + completion_cost;
+        }
+
+        if raw.decision_calls > 0 && !raw.has_decision_tokens && !saw_decision_model_tokens {
+            total += raw.decision_calls as f64 * sanitize_rate(self.decision_per_call_fallback_usd);
+        }
+
+        if raw.web_search_calls > 0 {
+            total += raw.web_search_calls as f64 * sanitize_rate(self.web_search_per_call_usd);
+        }
+
+        if raw.screen_inspect_calls > 0 && !raw.has_screen_inspect_tokens {
+            total +=
+                raw.screen_inspect_calls as f64 * sanitize_rate(self.screen_inspect_per_call_usd);
+        }
+
+        if total.is_finite() && total > 0.0 {
+            total
+        } else {
+            0.0
+        }
+    }
+}
+
+fn sanitize_rate(rate: f64) -> f64 {
+    if rate.is_finite() && rate > 0.0 {
+        rate
+    } else {
+        0.0
+    }
+}
+
+/// Exact nearest-rank `p50` and `p95` latency summary for a pipeline stage.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StagePercentiles {
+    pub count: u64,
+    pub p50_ms: Option<i64>,
+    pub p95_ms: Option<i64>,
+}
+
+/// Computes exact nearest-rank `p50` and `p95` percentiles from raw millisecond samples.
+///
+/// Negative values are ignored defensively so corrupted latency samples cannot skew percentiles.
+pub fn compute_percentiles(samples: &[i64]) -> StagePercentiles {
+    if samples.is_empty() {
+        return StagePercentiles::default();
+    }
+    let mut cleaned: Vec<i64> = samples.iter().copied().filter(|&v| v >= 0).collect();
+    if cleaned.is_empty() {
+        return StagePercentiles::default();
+    }
+    let count = cleaned.len() as u64;
+    let p50_ms = percentile(&mut cleaned, 50);
+    let p95_ms = percentile(&mut cleaned, 95);
+    StagePercentiles {
+        count,
+        p50_ms,
+        p95_ms,
+    }
+}
+
+/// Structured usage intelligence report for CLI, IPC, voice, and A2UI surfaces.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct UsageReport {
+    pub window_label: String,
+    pub window_days: Option<u32>,
+    pub total_turns: u64,
+    pub local_turns: u64,
+    pub decision_turns: u64,
+    pub cloud_turns: u64,
+    pub error_turns: u64,
+    #[serde(default)]
+    pub cancelled_turns: u64,
+    pub bad_feedback_turns: u64,
+    #[serde(default)]
+    pub barge_in_interrupted_turns: u64,
+    pub local_pct: u8,
+    pub prompt_tokens: u64,
+    pub completion_tokens: u64,
+    pub decision_calls: u64,
+    pub web_search_calls: u64,
+    pub screen_inspect_calls: u64,
+    #[serde(default)]
+    pub crash_triage_calls: u64,
+    pub est_cost_usd: f64,
+    pub stage_asr: StagePercentiles,
+    pub stage_route: StagePercentiles,
+    pub stage_exec: StagePercentiles,
+    pub stage_ttfa: StagePercentiles,
+    pub stage_total: StagePercentiles,
+    #[serde(default)]
+    pub stage_decision: StagePercentiles,
+    pub top_tools: Vec<(String, u64)>,
+    #[serde(default)]
+    pub tokens_by_model: Vec<ModelTokenUsage>,
+    pub jobs_by_harness: Vec<HarnessUsageRow>,
+    pub reflex_candidates: Vec<ReflexCandidate>,
+}
+
+/// Compact usage summary strip published in `ui_state.json` (matches `orca.presence` `Model.js`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+pub struct UiUsageSummary {
+    pub today_turns: u64,
+    pub today_local_pct: u8,
+    pub today_est_cost_usd: f64,
+    pub today_tokens: u64,
+    pub active_timers: u32,
+}
+
+impl UiUsageSummary {
+    /// Builds a [`UiUsageSummary`] from a `"Today"` [`UsageReport`] and live active timer count.
+    pub fn from_today_report(report: &UsageReport, active_timers: u32) -> Self {
+        let est = if report.est_cost_usd.is_finite() && report.est_cost_usd > 0.0 {
+            (report.est_cost_usd * 10_000.0).round() / 10_000.0
+        } else {
+            0.0
+        };
+        Self {
+            today_turns: report.total_turns,
+            today_local_pct: report.local_pct,
+            today_est_cost_usd: est,
+            today_tokens: report.prompt_tokens.saturating_add(report.completion_tokens),
+            active_timers,
+        }
+    }
+}
+
+/// Computes an RFC3339 UTC cutoff timestamp for a usage window (`None` = all time,
+/// `Some(1)` = start of today UTC or rolling 24h when `rolling_day` is true).
+pub fn window_since_utc(window_days: Option<u32>, now: DateTime<Utc>) -> Option<String> {
+    let days = window_days?;
+    if days == 0 {
+        return None;
+    }
+    if days == 1 {
+        let start_of_day = Utc
+            .with_ymd_and_hms(
+                now.format("%Y").to_string().parse().unwrap_or(1970),
+                now.format("%m").to_string().parse().unwrap_or(1),
+                now.format("%d").to_string().parse().unwrap_or(1),
+                0,
+                0,
+                0,
+            )
+            .single()
+            .unwrap_or_else(|| now - Duration::days(1));
+        return Some(start_of_day.to_rfc3339());
+    }
+    Some((now - Duration::days(i64::from(days))).to_rfc3339())
+}
+
+/// Returns the canonical human label for a window duration (`Some(1)` -> `"Today"`, etc.).
+pub fn window_label_for_days(window_days: Option<u32>) -> String {
+    match window_days {
+        None | Some(0) => "All time".to_string(),
+        Some(1) => "Today".to_string(),
+        Some(days) => format!("{days} days"),
+    }
+}
+
+/// Transforms a [`RawUsageSnapshot`] into a complete [`UsageReport`].
+pub fn build_usage_report(
+    raw: &RawUsageSnapshot,
+    window_label: &str,
+    window_days: Option<u32>,
+    pricing: &UsagePricing,
+) -> UsageReport {
+    let local_pct = if raw.total_turns == 0 {
+        0
+    } else {
+        ((raw.local_turns as f64 / raw.total_turns as f64) * 100.0)
+            .round()
+            .clamp(0.0, 100.0) as u8
+    };
+
+    let mut prompt_tokens = 0u64;
+    let mut completion_tokens = 0u64;
+    for row in &raw.tokens_by_model {
+        prompt_tokens = prompt_tokens.saturating_add(row.prompt_tokens);
+        completion_tokens = completion_tokens.saturating_add(row.completion_tokens);
+    }
+
+    let est_cost_usd = pricing.estimate_cost_usd(raw);
+
+    let mut top_tools = raw.tool_counts.clone();
+    top_tools.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    top_tools.truncate(MAX_REPORT_TOP_TOOLS);
+
+    let mut reflex_candidates = raw.reflex_candidates.clone();
+    reflex_candidates.sort_by(|a, b| {
+        b.count
+            .cmp(&a.count)
+            .then_with(|| b.avg_latency_ms.cmp(&a.avg_latency_ms))
+            .then_with(|| a.phrase.cmp(&b.phrase))
+    });
+    reflex_candidates.truncate(MAX_REPORT_REFLEX_CANDIDATES);
+
+    let label_trimmed = window_label.trim();
+    let clean_label = if label_trimmed.is_empty() {
+        window_label_for_days(window_days)
+    } else {
+        label_trimmed.to_string()
+    };
+
+    UsageReport {
+        window_label: clean_label,
+        window_days,
+        total_turns: raw.total_turns,
+        local_turns: raw.local_turns,
+        decision_turns: raw.decision_turns,
+        cloud_turns: raw.cloud_turns,
+        error_turns: raw.error_turns,
+        cancelled_turns: raw.cancelled_turns,
+        bad_feedback_turns: raw.bad_feedback_turns,
+        barge_in_interrupted_turns: raw.barge_in_interrupted_turns,
+        local_pct,
+        prompt_tokens,
+        completion_tokens,
+        decision_calls: raw.decision_calls,
+        web_search_calls: raw.web_search_calls,
+        screen_inspect_calls: raw.screen_inspect_calls,
+        crash_triage_calls: raw.crash_triage_calls,
+        est_cost_usd,
+        stage_asr: compute_percentiles(&raw.asr_ms),
+        stage_route: compute_percentiles(&raw.route_ms),
+        stage_exec: compute_percentiles(&raw.exec_ms),
+        stage_ttfa: compute_percentiles(&raw.ttfa_ms),
+        stage_total: compute_percentiles(&raw.total_ms),
+        stage_decision: compute_percentiles(&raw.decision_ms),
+        top_tools,
+        tokens_by_model: raw.tokens_by_model.clone(),
+        jobs_by_harness: raw.jobs_by_harness.clone(),
+        reflex_candidates,
+    }
+}
+
+/// Formats a crisp 1–2 sentence TTS-friendly spoken usage summary.
+///
+/// Example:
+/// `"Today you've run 24 turns, 42 percent handled locally, using about 88 thousand tokens — roughly one cent."`
+pub fn format_usage_spoken_summary(report: &UsageReport) -> String {
+    let prefix = spoken_window_prefix(&report.window_label);
+    if report.total_turns == 0 {
+        return match report.window_label.trim().to_ascii_lowercase().as_str() {
+            "today" => "You haven't run any Orca turns today yet.".to_string(),
+            "all time" => "You haven't run any Orca turns yet.".to_string(),
+            _ => format!("{prefix} you haven't run any Orca turns yet."),
+        };
+    }
+
+    let turn_word = if report.total_turns == 1 {
+        "turn"
+    } else {
+        "turns"
+    };
+    let total_tokens = report.prompt_tokens.saturating_add(report.completion_tokens);
+
+    let first_sentence = if total_tokens == 0 && report.est_cost_usd <= 0.0 {
+        format!(
+            "{prefix} you've run {} {turn_word}, {} percent handled locally, at no cloud cost.",
+            report.total_turns, report.local_pct
+        )
+    } else {
+        let token_phrase = spoken_tokens(total_tokens);
+        let cost_phrase = spoken_cost(report.est_cost_usd);
+        format!(
+            "{prefix} you've run {} {turn_word}, {} percent handled locally, using {token_phrase} — {cost_phrase}.",
+            report.total_turns, report.local_pct
+        )
+    };
+
+    if let Some(ttfa) = report.stage_ttfa.p50_ms {
+        let jobs_total: u64 = report.jobs_by_harness.iter().map(|j| j.total_jobs).sum();
+        if jobs_total > 0 {
+            let job_word = if jobs_total == 1 { "job" } else { "jobs" };
+            return format!(
+                "{first_sentence} Median response time is {ttfa} milliseconds, with {jobs_total} background {job_word}."
+            );
+        }
+    }
+
+    first_sentence
+}
+
+fn spoken_window_prefix(window_label: &str) -> String {
+    let trimmed = window_label.trim();
+    match trimmed.to_ascii_lowercase().as_str() {
+        "today" => "Today".to_string(),
+        "all time" => "All time,".to_string(),
+        s if s.ends_with("days") || s.ends_with("day") => format!("Over the last {trimmed}"),
+        "" => "So far".to_string(),
+        _ => format!("For {trimmed}"),
+    }
+}
+
+fn spoken_tokens(tokens: u64) -> String {
+    if tokens == 0 {
+        "no cloud tokens".to_string()
+    } else if tokens < 1_000 {
+        format!("{tokens} tokens")
+    } else if tokens < 1_000_000 {
+        let thousands = ((tokens as f64) / 1_000.0).round() as u64;
+        format!("about {thousands} thousand tokens")
+    } else {
+        let millions = (tokens as f64) / 1_000_000.0;
+        format!("about {millions:.1} million tokens")
+    }
+}
+
+fn spoken_cost(cost_usd: f64) -> String {
+    if !cost_usd.is_finite() || cost_usd <= 0.0 {
+        return "at no cloud cost".to_string();
+    }
+    if cost_usd < 0.005 {
+        return "less than a cent".to_string();
+    }
+    let cents = (cost_usd * 100.0).round() as u64;
+    if cents == 1 {
+        "roughly one cent".to_string()
+    } else if cents < 100 {
+        format!("roughly {cents} cents")
+    } else {
+        format!("about ${cost_usd:.2}")
+    }
+}
+
+/// Formats an aligned, human-readable terminal table for `orca-ctl usage`.
+pub fn format_usage_cli_table(report: &UsageReport) -> String {
+    let mut out = String::new();
+    let total_tokens = report.prompt_tokens.saturating_add(report.completion_tokens);
+
+    out.push_str(&format!("Orca Usage Report ({})\n", report.window_label));
+    out.push_str("============================================================\n");
+    out.push_str(&format!(
+        "{:<22} {:>10}   {:<20} {:>7}%\n",
+        "Total turns:", report.total_turns, "Local hit rate:", report.local_pct
+    ));
+    out.push_str(&format!(
+        "{:<22} {:>10}   {:<20} {:>8}\n",
+        "Local (T0):", report.local_turns, "Decisions (T0.5):", report.decision_turns
+    ));
+    out.push_str(&format!(
+        "{:<22} {:>10}   {:<20} {:>8}\n",
+        "Cloud (Gemini):", report.cloud_turns, "Errors / Bad:", format!("{}/{}", report.error_turns, report.bad_feedback_turns)
+    ));
+    out.push_str("------------------------------------------------------------\n");
+    out.push_str(&format!(
+        "{:<22} {:>10}   {:<20} {:>8}\n",
+        "Prompt tokens:",
+        format_compact_count(report.prompt_tokens),
+        "Completion tokens:",
+        format_compact_count(report.completion_tokens)
+    ));
+    out.push_str(&format!(
+        "{:<22} {:>10}   {:<20} {:>8}\n",
+        "Total tokens:",
+        format_compact_count(total_tokens),
+        "Est. cost (USD):",
+        format_usd(report.est_cost_usd)
+    ));
+    out.push_str(&format!(
+        "{:<22} {:>10}   {:<20} {:>8}\n",
+        "Decision API calls:",
+        report.decision_calls,
+        "Search / Vision:",
+        format!("{}/{}", report.web_search_calls, report.screen_inspect_calls)
+    ));
+
+    out.push_str("------------------------------------------------------------\n");
+    out.push_str(&format!(
+        "{:<14} {:>8} {:>12} {:>12}\n",
+        "Stage", "Samples", "p50", "p95"
+    ));
+    let mut stages: Vec<(&str, StagePercentiles)> = vec![
+        ("ASR", report.stage_asr),
+        ("Route", report.stage_route),
+        ("Exec", report.stage_exec),
+        ("TTFA", report.stage_ttfa),
+        ("Total", report.stage_total),
+    ];
+    if report.stage_decision.count > 0 {
+        stages.push(("Decision", report.stage_decision));
+    }
+    for (name, st) in stages {
+        out.push_str(&format!(
+            "{:<14} {:>8} {:>12} {:>12}\n",
+            name,
+            st.count,
+            fmt_opt_ms(st.p50_ms),
+            fmt_opt_ms(st.p95_ms)
+        ));
+    }
+
+    if !report.top_tools.is_empty() {
+        out.push_str("------------------------------------------------------------\n");
+        out.push_str("Top Tools:\n");
+        for (tool, count) in &report.top_tools {
+            out.push_str(&format!("  {:<32} {:>8}\n", tool, count));
+        }
+    }
+
+    if !report.jobs_by_harness.is_empty() {
+        out.push_str("------------------------------------------------------------\n");
+        out.push_str(&format!(
+            "{:<12} {:>8} {:>10} {:>8} {:>12}\n",
+            "Harness", "Jobs", "Completed", "Failed", "Duration"
+        ));
+        for row in &report.jobs_by_harness {
+            out.push_str(&format!(
+                "{:<12} {:>8} {:>10} {:>8} {:>12}\n",
+                row.harness,
+                row.total_jobs,
+                row.completed_jobs,
+                row.failed_jobs,
+                format_duration_ms(row.total_duration_ms)
+            ));
+        }
+    }
+
+    if !report.reflex_candidates.is_empty() {
+        out.push_str("------------------------------------------------------------\n");
+        out.push_str("Reflex Promotion Candidates (>= 3 cloud runs):\n");
+        for cand in &report.reflex_candidates {
+            let tool = cand.top_tool.as_deref().unwrap_or("-");
+            out.push_str(&format!(
+                "  \"{}\"  ({}x, avg {} ms, tool: {})\n",
+                cand.phrase, cand.count, cand.avg_latency_ms, tool
+            ));
+        }
+    }
+
+    out
+}
+
+fn fmt_opt_ms(val: Option<i64>) -> String {
+    match val {
+        Some(ms) => format!("{ms} ms"),
+        None => "-".to_string(),
+    }
+}
+
+fn format_usd(cost: f64) -> String {
+    if !cost.is_finite() || cost <= 0.0 {
+        "$0.00".to_string()
+    } else if cost < 0.01 {
+        format!("${cost:.4}")
+    } else {
+        format!("${cost:.2}")
+    }
+}
+
+fn format_compact_count(n: u64) -> String {
+    if n >= 1_000_000 {
+        format!("{:.2}M", n as f64 / 1_000_000.0)
+    } else if n >= 10_000 {
+        format!("{:.1}k", n as f64 / 1_000.0)
+    } else {
+        n.to_string()
+    }
+}
+
+fn format_duration_ms(ms: i64) -> String {
+    if ms <= 0 {
+        return "0s".to_string();
+    }
+    let secs = ms / 1000;
+    if secs < 60 {
+        format!("{secs}s")
+    } else {
+        let mins = secs / 60;
+        let rem = secs % 60;
+        format!("{mins}m {rem}s")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_raw_snapshot() -> RawUsageSnapshot {
+        RawUsageSnapshot {
+            total_turns: 24,
+            local_turns: 10,
+            decision_turns: 4,
+            cloud_turns: 9,
+            error_turns: 1,
+            cancelled_turns: 0,
+            bad_feedback_turns: 1,
+            barge_in_interrupted_turns: 2,
+            tokens_by_model: vec![ModelTokenUsage {
+                model_id: "gemini-3.5-flash-lite".to_string(),
+                prompt_tokens: 70_000,
+                completion_tokens: 18_000,
+            }],
+            decision_calls: 6,
+            web_search_calls: 0,
+            screen_inspect_calls: 0,
+            crash_triage_calls: 0,
+            has_decision_tokens: false,
+            has_screen_inspect_tokens: false,
+            asr_ms: vec![210, 250, 290, 310, 480],
+            route_ms: vec![1, 2, 3, 240, 380],
+            exec_ms: vec![8, 12, 15, 25, 95],
+            ttfa_ms: vec![110, 140, 260, 420, 610],
+            total_ms: vec![340, 420, 690, 980, 1540],
+            decision_ms: vec![160, 190, 230],
+            tool_counts: vec![
+                ("volume_adjust".to_string(), 7),
+                ("workspace_switch".to_string(), 5),
+                ("web_search".to_string(), 2),
+            ],
+            jobs_by_harness: vec![HarnessUsageRow {
+                harness: "agy".to_string(),
+                total_jobs: 3,
+                completed_jobs: 2,
+                failed_jobs: 1,
+                cancelled_jobs: 0,
+                active_jobs: 0,
+                total_duration_ms: 95_000,
+            }],
+            reflex_candidates: vec![ReflexCandidate {
+                phrase: "open github notifications".to_string(),
+                count: 4,
+                avg_latency_ms: 720,
+                top_tool: Some("open_url".to_string()),
+            }],
+        }
+    }
+
+    #[test]
+    fn compute_percentiles_handles_empty_single_exact_and_negative_samples() {
+        assert_eq!(compute_percentiles(&[]), StagePercentiles::default());
+        assert_eq!(compute_percentiles(&[-5, -1]), StagePercentiles::default());
+
+        let single = compute_percentiles(&[125]);
+        assert_eq!(
+            single,
+            StagePercentiles {
+                count: 1,
+                p50_ms: Some(125),
+                p95_ms: Some(125),
+            }
+        );
+
+        let samples: Vec<i64> = (1..=100).collect();
+        let pct = compute_percentiles(&samples);
+        assert_eq!(pct.count, 100);
+        assert_eq!(pct.p50_ms, Some(50));
+        assert_eq!(pct.p95_ms, Some(95));
+
+        let with_neg = compute_percentiles(&[-10, 100, 200, 300, 400]);
+        assert_eq!(with_neg.count, 4);
+        assert_eq!(with_neg.p50_ms, Some(200));
+        assert_eq!(with_neg.p95_ms, Some(400));
+    }
+
+    #[test]
+    fn pricing_estimates_flash_lite_flash_decision_search_and_vision_deterministically() {
+        let pricing = UsagePricing::default();
+        let raw = RawUsageSnapshot {
+            tokens_by_model: vec![
+                ModelTokenUsage {
+                    model_id: "gemini-3.5-flash-lite".to_string(),
+                    prompt_tokens: 1_000_000,
+                    completion_tokens: 500_000,
+                },
+                ModelTokenUsage {
+                    model_id: "gemini-3.8-flash".to_string(),
+                    prompt_tokens: 1_000_000,
+                    completion_tokens: 100_000,
+                },
+            ],
+            decision_calls: 10,
+            web_search_calls: 2,
+            screen_inspect_calls: 1,
+            ..Default::default()
+        };
+
+        // Flash-Lite: 0.10 + 0.20 = 0.30
+        // Flash: 0.30 + 0.25 = 0.55
+        // Decisions fallback (no decision model tokens): 10 * 0.00005 = 0.0005
+        // Search: 2 * 0.0035 = 0.0070
+        // Vision: 1 * 0.0004 = 0.0004
+        // Total = 0.8579
+        let est = pricing.estimate_cost_usd(&raw);
+        assert!((est - 0.8579).abs() < 1e-9, "got {est}");
+
+        // If decision model tokens ARE present, fallback per-call charge is not double-applied.
+        let mut raw_with_dec = raw.clone();
+        raw_with_dec.has_decision_tokens = true;
+        raw_with_dec.tokens_by_model.push(ModelTokenUsage {
+            model_id: "gemini-decision-1".to_string(),
+            prompt_tokens: 100_000,
+            completion_tokens: 10_000,
+        });
+        let est_dec = pricing.estimate_cost_usd(&raw_with_dec);
+        // 0.30 + 0.55 + (0.01 + 0.004) + 0.007 + 0.0004 = 0.8714
+        assert!((est_dec - 0.8714).abs() < 1e-9, "got {est_dec}");
+
+        // Custom decision model name (without "decision" substring) + recorded screen_inspect
+        // tokens must suppress BOTH per-call fallback surcharges cleanly.
+        let custom = RawUsageSnapshot {
+            tokens_by_model: vec![ModelTokenUsage {
+                model_id: "custom-fast-gate-v2".to_string(),
+                prompt_tokens: 1_000_000,
+                completion_tokens: 0,
+            }],
+            decision_calls: 10,
+            screen_inspect_calls: 5,
+            has_decision_tokens: true,
+            has_screen_inspect_tokens: true,
+            ..Default::default()
+        };
+        let est_custom = pricing.estimate_cost_usd(&custom);
+        // Only the 1M prompt tokens at flash_prompt_per_1m ($0.30); zero fallback surcharges.
+        assert!((est_custom - 0.30).abs() < 1e-9, "got {est_custom}");
+    }
+
+    #[test]
+    fn build_report_ui_summary_spoken_and_cli_table_match_contract() {
+        let raw = sample_raw_snapshot();
+        let report = build_usage_report(&raw, "Today", Some(1), &UsagePricing::default());
+
+        assert_eq!(report.window_label, "Today");
+        assert_eq!(report.window_days, Some(1));
+        assert_eq!(report.total_turns, 24);
+        assert_eq!(report.local_turns, 10);
+        assert_eq!(report.decision_turns, 4);
+        assert_eq!(report.cloud_turns, 9);
+        assert_eq!(report.error_turns, 1);
+        assert_eq!(report.bad_feedback_turns, 1);
+        assert_eq!(report.local_pct, 42);
+        assert_eq!(report.prompt_tokens, 70_000);
+        assert_eq!(report.completion_tokens, 18_000);
+        assert_eq!(report.decision_calls, 6);
+        assert_eq!(report.stage_ttfa.p50_ms, Some(260));
+        assert_eq!(report.stage_ttfa.p95_ms, Some(610));
+        assert_eq!(report.top_tools[0], ("volume_adjust".to_string(), 7));
+        assert_eq!(report.jobs_by_harness.len(), 1);
+        assert_eq!(report.reflex_candidates.len(), 1);
+
+        // Spoken summary is crisp, 1-2 sentences, with natural numbers & cost.
+        let spoken = format_usage_spoken_summary(&report);
+        assert!(
+            spoken.contains("Today you've run 24 turns, 42 percent handled locally"),
+            "unexpected spoken summary: {spoken}"
+        );
+        assert!(
+            spoken.contains("about 88 thousand tokens"),
+            "unexpected spoken tokens: {spoken}"
+        );
+        assert!(
+            spoken.contains("roughly one cent"),
+            "unexpected spoken cost: {spoken}"
+        );
+
+        // UiUsageSummary matches shell-plugin wire schema.
+        let ui = UiUsageSummary::from_today_report(&report, 2);
+        assert_eq!(ui.today_turns, 24);
+        assert_eq!(ui.today_local_pct, 42);
+        assert_eq!(ui.today_tokens, 88_000);
+        assert_eq!(ui.active_timers, 2);
+        let serialized = serde_json::to_value(ui).unwrap();
+        assert_eq!(serialized["today_turns"], 24);
+        assert_eq!(serialized["today_local_pct"], 42);
+        assert_eq!(serialized["today_tokens"], 88_000);
+        assert_eq!(serialized["active_timers"], 2);
+        assert!(serialized["today_est_cost_usd"].as_f64().unwrap() > 0.01);
+
+        // CLI table includes all key sections cleanly.
+        let table = format_usage_cli_table(&report);
+        assert!(table.contains("Orca Usage Report (Today)"));
+        assert!(table.contains("Local hit rate:"));
+        assert!(table.contains("42%"));
+        assert!(table.contains("TTFA"));
+        assert!(table.contains("260 ms"));
+        assert!(table.contains("volume_adjust"));
+        assert!(table.contains("agy"));
+        assert!(table.contains("open github notifications"));
+    }
+
+    #[test]
+    fn spoken_summary_handles_empty_zero_cost_and_large_windows() {
+        let empty = build_usage_report(
+            &RawUsageSnapshot::default(),
+            "Today",
+            Some(1),
+            &UsagePricing::default(),
+        );
+        assert_eq!(
+            format_usage_spoken_summary(&empty),
+            "You haven't run any Orca turns today yet."
+        );
+
+        let local_only = RawUsageSnapshot {
+            total_turns: 1,
+            local_turns: 1,
+            ..Default::default()
+        };
+        let local_report =
+            build_usage_report(&local_only, "7 days", Some(7), &UsagePricing::default());
+        assert_eq!(
+            format_usage_spoken_summary(&local_report),
+            "Over the last 7 days you've run 1 turn, 100 percent handled locally, at no cloud cost."
+        );
+
+        let big = RawUsageSnapshot {
+            total_turns: 120,
+            local_turns: 60,
+            cloud_turns: 60,
+            tokens_by_model: vec![ModelTokenUsage {
+                model_id: "gemini-3.8-flash".to_string(),
+                prompt_tokens: 1_500_000,
+                completion_tokens: 400_000,
+            }],
+            ..Default::default()
+        };
+        let big_report =
+            build_usage_report(&big, "30 days", Some(30), &UsagePricing::default());
+        let spoken_big = format_usage_spoken_summary(&big_report);
+        assert!(spoken_big.contains("Over the last 30 days you've run 120 turns"));
+        assert!(spoken_big.contains("about 1.9 million tokens"));
+        assert!(spoken_big.contains("about $1.45"));
+    }
+
+    #[test]
+    fn window_since_utc_computes_today_and_multi_day_cutoffs() {
+        let now = DateTime::parse_from_rfc3339("2026-11-29T15:30:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        assert_eq!(window_since_utc(None, now), None);
+        assert_eq!(window_since_utc(Some(0), now), None);
+        assert_eq!(
+            window_since_utc(Some(1), now).as_deref(),
+            Some("2026-11-29T00:00:00+00:00")
+        );
+        assert_eq!(
+            window_since_utc(Some(7), now).as_deref(),
+            Some("2026-11-22T15:30:00+00:00")
+        );
+    }
+}

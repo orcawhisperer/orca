@@ -1,0 +1,66 @@
+# Maintainer: Orca Contributors <https://github.com/orcawhisperer/orca>
+
+pkgname=orca
+pkgver=0.1.0
+pkgrel=1
+pkgdesc='Local-first, low-latency voice assistant daemon and native Omarchy Linux presence layer'
+arch=('aarch64' 'x86_64')
+url='https://github.com/orcawhisperer/orca'
+license=('Apache-2.0')
+depends=('pipewire' 'bubblewrap')
+makedepends=('cargo')
+optdepends=(
+  'espeak-ng: phonemization support for Kokoro-82M neural TTS'
+  'wl-clipboard: clipboard read/write tools and A2UI copy buttons'
+  'grim: Wayland screenshot capture for screen_inspect vision tool'
+  'brightnessctl: display and keyboard backlight control'
+  'hyprland: window/workspace management and dynamic orca_active submap'
+  'nodejs: running MV3 browser bridge and shell plugin tests'
+)
+options=('!lto')
+source=("$pkgname-$pkgver.tar.gz::$url/archive/refs/tags/v$pkgver.tar.gz")
+# Placeholder before tagging; run `updpkgsums` once the v0.1.0 release archive is published.
+sha256sums=('SKIP')
+
+prepare() {
+  cd "$pkgname-$pkgver"
+  export RUSTUP_TOOLCHAIN=stable
+  cargo fetch --locked --target "$(rustc -vV | sed -n 's/host: //p')"
+}
+
+build() {
+  cd "$pkgname-$pkgver"
+  export RUSTUP_TOOLCHAIN=stable
+  export CARGO_TARGET_DIR=target
+  cargo build --release --frozen
+}
+
+package() {
+  cd "$pkgname-$pkgver"
+
+  # Binaries
+  install -Dm755 target/release/orcad "$pkgdir/usr/bin/orcad"
+  install -Dm755 target/release/orca-ctl "$pkgdir/usr/bin/orca-ctl"
+  install -Dm755 target/release/orca-browser-host "$pkgdir/usr/bin/orca-browser-host"
+
+  # Systemd user service adapted for /usr/bin/orcad
+  install -dm755 "$pkgdir/usr/lib/systemd/user"
+  sed 's|^ExecStart=.*|ExecStart=/usr/bin/orcad|' systemd/orcad.service \
+    > "$pkgdir/usr/lib/systemd/user/orcad.service"
+  chmod 644 "$pkgdir/usr/lib/systemd/user/orcad.service"
+
+  # Native omarchy-shell presence plugin
+  while IFS= read -r -d '' file; do
+    rel="${file#shell-plugin/orca.presence/}"
+    install -Dm644 "$file" "$pkgdir/usr/share/orca/shell-plugin/orca.presence/$rel"
+  done < <(find shell-plugin/orca.presence -type f -print0)
+
+  # Configuration and Hyprland snippet templates
+  install -Dm644 config.example.toml "$pkgdir/usr/share/orca/config.example.toml"
+  install -Dm644 hypr/bindings.snippet.lua "$pkgdir/usr/share/orca/hypr/bindings.snippet.lua"
+
+  # Documentation and Apache-2.0 licenses
+  install -Dm644 README.md "$pkgdir/usr/share/doc/$pkgname/README.md"
+  install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+  install -Dm644 NOTICE "$pkgdir/usr/share/licenses/$pkgname/NOTICE"
+}

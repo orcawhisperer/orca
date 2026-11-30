@@ -1,0 +1,160 @@
+# Orca v0 configuration — copy to ~/.config/orca/config.toml (dir chmod 700)
+# Secrets: prefer exporting GEMINI_API_KEY in ~/.config/orca/env (chmod 600)
+# or your shell environment rather than writing it into this file.
+#
+# PRIVACY NOTE (Gemini Free Tier vs Paid Tier):
+#   - Tier-0 exact commands run 100% locally and never contact Gemini.
+#   - On Tier-0 misses, Orca sends your spoken transcript, recent conversation
+#     turns, and minimal Hyprland metadata (active workspace, active window class,
+#     and open app class names — never window titles by default) to the Gemini API.
+#   - Google AI Studio FREE TIER: prompts/responses may be logged and reviewed
+#     by humans to improve Google products and models.
+#   - Google Cloud / Gemini API PAID TIER (billing enabled): prompts/responses
+#     are NOT used to train Google models under Paid Services terms.
+#   - Strongly prefer a Paid Tier key for desktop voice assistant use.
+
+# Dynamic Hyprland submap activated ONLY while Orca is listening or speaking so
+# Escape cancels Orca without interfering with Escape in apps when idle.
+# Set to "" to disable Hyprland submap switching.
+hyprland_escape_submap = "orca_active"
+
+[gemini]
+# api_key = ""                      # Optional fallback; GEMINI_API_KEY env var takes precedence
+model = "gemini-3.5-flash-lite"     # Fastest tool-capable Flash (~530-555ms TTFT vs ~2027ms on gemini-3.8-flash)
+thinking_level = "MINIMAL"          # Native to gemini-3.5-flash-lite (zero 400 retry; use "BUDGET_0" for gemini-3.8-flash)
+max_history_turns = 6               # Sliding short-term conversation window
+history_idle_reset_secs = 300       # Legacy short-term history fallback timeout
+thread_idle_secs = 120              # Auto-expire active discourse thread to NewTopic after 2 minutes idle
+max_tool_rounds = 4                 # Guard against infinite tool-call loops
+timeout_secs = 20
+api_base_url = "https://generativelanguage.googleapis.com"
+# system_prompt = "..."             # Optional override for Orca's spoken system instruction
+send_window_title = false           # Opt-in: wraps title in <untrusted_window_title> delimiters when true
+send_open_apps = true               # Sends open app class names only (no window titles) so app focus never guesses
+allowed_url_hosts = []              # Optional extra domain allowlist for LLM URLs (built-in spoken brand aliases are also recognized)
+
+[decisions]
+enabled = true                      # Tier-0.5 Gemini Decisions API fast reflex, discourse refinement & edit-veto gate
+model = "gemini-decision-1"         # Zero-output-token calibrated decision model (~230ms warm)
+timeout_ms = 1200                   # Fail open immediately if Decisions API exceeds timeout
+reflex_noul_threshold = 0.70        # Minimum is_direct_os_command probability for instant OS reflex
+reflex_choice_confidence = 0.78     # Minimum os_reflex_action choice confidence for instant OS reflex
+discourse_confidence = 0.80         # Minimum discourse choice confidence to refine active thread boundary
+edit_veto_threshold = 0.20          # Downgrade delegate_task(execute) -> plan when requests_file_edits < 0.20
+
+[audio]
+sample_rate_hz = 16000
+# capture_target = ""               # Optional PipeWire echo-cancel source node name
+# playback_target = ""              # Optional PipeWire playback sink node name
+chimes_enabled = true               # Synthesized start/stop cues (zero external audio files)
+# ptt_wav_path = ""                 # Defaults to $XDG_RUNTIME_DIR/orca/ptt.wav
+min_ptt_duration_ms = 120           # Silently discard tiny accidental Super_R taps (<120ms)
+duck_on_listen = true               # Automatically duck loud external PipeWire playback streams during voice turns
+duck_volume_pct = 18                # Target playback volume % while ducked (clamped 5..=80; original volume always restored)
+
+[asr]
+superwhisper_bin = "superwhisper"   # Always invoked WITHOUT --insert (zero auto-paste)
+timeout_secs = 15
+
+[wake]
+enabled = false                     # Push-to-talk only by default; enable after hey_orca.onnx + PipeWire AEC setup
+models_dir = "~/.local/share/orca/models"
+# ort_dylib_path = ""               # Auto-discovers: ORT_DYLIB_PATH -> /usr/lib/libonnxruntime.so -> ~/.local/share/orca/lib/libonnxruntime.so -> /opt/superwhisper/lib/libonnxruntime.so
+wake_model = "hey_orca.onnx"        # Custom "Hey Orca" openWakeWord ONNX model
+# fallback_wake_model = "hey_jarvis_v0.1.onnx"  # Unset (None) by default; no silent fallback unless explicitly configured
+threshold = 0.90                    # Calibrated threshold for custom hey_orca.onnx (0 false wakes / 10.7 h DiPCo)
+vad_threshold = 0.5
+trailing_silence_ms = 550           # End-of-speech silence window after wake command
+pre_buffer_ms = 1000                # Rolling buffer for one-breath commands ("Hey Orca, mute")
+max_command_ms = 10000
+
+[tts]
+engine = "kokoro"                   # "kokoro" (ONNX) | "piper" (fallback) | "noop"
+models_dir = "~/.local/share/orca/models"
+# ort_dylib_path = ""               # Auto-discovers system/user ORT paths before /opt/superwhisper/lib/libonnxruntime.so
+kokoro_model = "kokoro-v1.0.onnx"   # FP32 is ~4x faster than INT8 on Apple M1 Pro (~254ms short / ~563ms medium)
+kokoro_voices = "voices-v1.0.bin"
+voice = "af_heart"
+speed = 1.05
+intra_threads = 8                   # Tuned for Apple M1 Pro 8 Firestorm performance cores
+piper_bin = "piper"
+piper_model = "en_US-lessac-medium.onnx"
+
+[ipc]
+# Defaults to $XDG_RUNTIME_DIR/orca.sock when omitted (0600 permissions)
+# socket_path = "/run/user/1000/orca.sock"
+
+[ledger]
+db_path = "~/.local/state/orca/ledger.db"  # Created with 0700 dir / 0600 DB permissions
+privacy_mode = false                # When true, clipboard contents are redacted before writing to ledger
+retention_days = 30                 # Auto-prune turns older than N days on startup & periodically (0 = keep forever)
+
+[notifications]
+enabled = true
+replace_id = 91827
+suppress_toasts_when_plugin_present = true  # Auto-suppresses redundant toasts when ~/.config/omarchy/plugins/orca.presence/manifest.json exists
+
+[jobs]
+enabled = true                      # Enable async background job delegation (agy / claude / codex)
+default_harness = "agy"             # Primary execution harness ("agy", "claude", "codex", or "auto")
+max_concurrent = 2                  # Maximum concurrently running background jobs (safe for 16 GiB RAM)
+announce_on_complete = true         # Speak a concise TTS announcement when a background job finishes
+# default_workdir = "~/Work"        # Optional default working directory when omitted
+allowed_workdirs = ["~/Work"]       # Allowlisted root directories permitted for `execute` mode jobs
+job_timeout_secs = 900              # Hard per-job wall-clock timeout (15 minutes)
+idle_timeout_secs = 120             # Stdout idle watchdog timeout before failing a stalled harness process
+require_execute_approval = true     # Gate voice-triggered `execute` jobs behind a Polkit-style A2UI ApprovalOverlay
+isolate_git_worktree = true         # Isolate `execute` jobs in ~/.local/state/orca/worktrees/<id> with 1-click Apply/Discard
+worker_sandbox = "auto"             # Kernel worker sandbox: "auto" (bwrap if available) | "bwrap" (fail-closed) | "off" (env-scrub only)
+# usage_dir = "~/.local/state/omarchy/agents/usage"  # Quota telemetry dir used for `harness = "auto"`
+
+[events]
+crash_triage_enabled = true         # Surface non-intrusive A2UI crash triage cards (never auto-runs paid jobs)
+crash_cooldown_secs = 300           # Per-binary cooldown in seconds before showing another crash card
+
+[browser]
+enabled = true                      # Enable native browser control bridge ($XDG_RUNTIME_DIR/orca/browser.sock)
+# socket_path = ""                  # Defaults to $XDG_RUNTIME_DIR/orca/browser.sock (0600, SO_PEERCRED UID checked)
+rpc_timeout_ms = 10000              # Per-RPC timeout waiting for browser extension responses
+max_steps = 12                      # Maximum autonomous steps per multi-step browser_act goal (hard-capped <= 30)
+approval_threshold = 0.50           # Minimum requires_user_approval probability to gate irreversible actions behind ApprovalOverlay
+injection_threshold = 0.60          # Minimum is_prompt_injection probability to hard-abort browser automation
+screenshot_on_high_risk = true      # Capture low-res screenshot ONLY on high-risk actions for visual safety check
+
+[duplex]
+auto_followup_on_question = true    # Auto-listen briefly whenever Orca asks a direct non-tainted question
+conversation_mode_default = false   # Start with hands-free continuous Conversation Mode off (toggle via voice, drawer, or `orca-ctl duplex toggle`)
+followup_listen_timeout_ms = 8000   # Max silence window waiting for speech onset during follow-up listening
+speech_end_silence_ms = 750         # Continuous silence to endpoint a spoken follow-up or barge-in utterance
+post_tts_decay_ms = 350             # Acoustic decay wait after TTS ends before opening follow-up capture (always applied, even with AEC)
+barge_in_enabled = true             # Allow live speaking-time voice barge-in while Kokoro TTS is speaking
+barge_in_require_aec = true         # Require active PipeWire WebRTC AEC (`orca_aec_source`) before arming speaking-time barge-in
+barge_in_headset_only = true        # Pause speaking-time voice barge-in on built-in laptop speakers to prevent self-echo (PTT/Esc & post-TTS follow-up stay active)
+barge_in_min_speech_ms = 380        # Minimum continuous speech duration during TTS to trigger voice barge-in
+barge_in_pre_roll_ms = 500          # Rolling pre-roll PCM buffer retained so interrupting speech never loses its first syllable
+barge_in_vad_threshold = 0.85       # Stricter speaking-time Silero VAD threshold (clamped 0.50..=0.99) to reject residual speaker echo
+barge_in_min_rms = 0.045            # Near-end PCM RMS energy floor (clamped 0.0..=0.5) required alongside VAD during speaking-time barge-in
+barge_in_aec_warmup_ms = 650        # Grace period after TTS playback starts so PipeWire WebRTC AEC3 converges before arming barge-in
+vad_threshold = 0.55                # Silero VAD speech probability threshold (0.0..=1.0) for post-TTS follow-up listening
+max_continuous_turns = 12           # Hard safety cap on consecutive hands-free follow-up turns per burst
+
+# ----------------------------------------------------------------------------
+# Local $0 Voice Routines (separate file: ~/.config/orca/routines.toml, 0600)
+# ----------------------------------------------------------------------------
+# Orca watches `~/.config/orca/routines.toml` by mtime and matches spoken trigger
+# phrases locally in <20 ms at $0 before Tier-0 / Gemini. Every step is strictly
+# validated against `ROUTINE_ALLOWED_TOOLS` (max 6 steps, zero `sh -c`, zero shell
+# or destructive actions). Example `~/.config/orca/routines.toml`:
+#
+#   [[routines]]
+#   name = "focus_mode"
+#   triggers = ["focus mode", "deep work"]
+#   reply = "Focus mode ready."
+#
+#   [[routines.steps]]
+#   tool = "dnd_toggle"
+#   args = {}
+#
+#   [[routines.steps]]
+#   tool = "brightness_adjust"
+#   args = { value = "70%" }

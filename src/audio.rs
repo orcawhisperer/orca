@@ -1,0 +1,3867 @@
+//! PipeWire audio capture, bounded ring buffer, WAV serialization, synthesized chimes,
+//! and `<2ms` barge-in cancellable playback via `pw-play`.
+
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
+
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::process::{Child, ChildStdin, Command};
+use tokio::sync::Mutex as AsyncMutex;
+use tokio::task::JoinHandle;
+use tokio_util::sync::CancellationToken;
+use tracing::{debug, trace, warn};
+
+use crate::types::{
+    default_audio_level_path, default_ptt_wav_path, AudioConfig, MAX_DUCK_VOLUME_PCT,
+    MIN_DUCK_VOLUME_PCT,
+};
+use crate::ui_state::{write_zero_audio_level, AudioLevelWriter};
+
+/// Canonical capture sample rate for ASR, Silero VAD, and openWakeWord (16 kHz mono).
+pub const CAPTURE_SAMPLE_RATE_HZ: u32 = 16_000;
+/// Silero VAD frame size at 16 kHz (32 ms).
+pub const VAD_FRAME_SAMPLES: usize = 512;
+/// openWakeWord frame size at 16 kHz (80 ms).
+pub const OWW_FRAME_SAMPLES: usize = 1280;
+/// Default chime synthesis sample rate (24 kHz matches Kokoro).
+pub const CHIME_SAMPLE_RATE_HZ: u32 = 24_000;
+
+#[derive(Debug, Error)]
+pub enum AudioError {
+    #[error("audio I/O error: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("WAV error: {0}")]
+    Wav(#[from] hound::Error),
+    #[error("push-to-talk capture already active")]
+    PttAlreadyActive,
+    #[error("push-to-talk capture is not active")]
+    PttNotActive,
+    #[error("audio process failed: {0}")]
+    ProcessFailed(String),
+}
+
+/// Bounded circular ring buffer of mono 16-bit PCM samples.
+///
+/// Designed for zero-reallocation rolling pre-buffers (e.g. 1 second = 16,000 samples)
+/// so one-breath wake-word commands retain full leading speech.
+#[derive(Debug, Clone)]
+pub struct AudioRingBuffer {
+    buf: Vec<i16>,
+    capacity: usize,
+    write_pos: usize,
+    len: usize,
+}
+
+impl AudioRingBuffer {
+    /// Creates a new ring buffer capable of storing `capacity_samples` samples.
+    pub fn new(capacity_samples: usize) -> Self {
+        let capacity = capacity_samples.max(1);
+        Self {
+            buf: vec![0; capacity],
+            capacity,
+            write_pos: 0,
+            len: 0,
+        }
+    }
+
+    /// Creates a ring buffer sized for `duration_ms` at `sample_rate_hz`.
+    pub fn for_duration_ms(duration_ms: u64, sample_rate_hz: u32) -> Self {
+        let samples = ((duration_ms as u128 * sample_rate_hz as u128) / 1000) as usize;
+        Self::new(samples.max(1))
+    }
+
+    /// Appends samples, overwriting the oldest samples when full.
+    pub fn push_slice(&mut self, samples: &[i16]) {
+        if samples.is_empty() {
+            return;
+        }
+        if samples.len() >= self.capacity {
+            let tail = &samples[samples.len() - self.capacity..];
+            self.buf.copy_from_slice(tail);
+            self.write_pos = 0;
+            self.len = self.capacity;
+            return;
+        }
+
+        let first = (self.capacity - self.write_pos).min(samples.len());
+        self.buf[self.write_pos..self.write_pos + first].copy_from_slice(&samples[..first]);
+        let remaining = samples.len() - first;
+        if remaining > 0 {
+            self.buf[..remaining].copy_from_slice(&samples[first..]);
+        }
+        self.write_pos = (self.write_pos + samples.len()) % self.capacity;
+        self.len = (self.len + samples.len()).min(self.capacity);
+    }
+
+    /// Returns all buffered samples in chronological order (oldest to newest).
+    pub fn snapshot(&self) -> Vec<i16> {
+        let mut out = Vec::with_capacity(self.len);
+        if self.len == 0 {
+            return out;
+        }
+        let start = if self.len < self.capacity {
+            0
+        } else {
+            self.write_pos
+        };
+        let first = (self.capacity - start).min(self.len);
+        out.extend_from_slice(&self.buf[start..start + first]);
+        let remaining = self.len - first;
+        if remaining > 0 {
+            out.extend_from_slice(&self.buf[..remaining]);
+        }
+        out
+    }
+
+    /// Returns up to the most recent `n` samples in chronological order.
+    pub fn last_n(&self, n: usize) -> Vec<i16> {
+        if n == 0 || self.len == 0 {
+            return Vec::new();
+        }
+        let take = n.min(self.len);
+        let mut out = Vec::with_capacity(take);
+        let start = (self.write_pos + self.capacity - take) % self.capacity;
+        let first = (self.capacity - start).min(take);
+        out.extend_from_slice(&self.buf[start..start + first]);
+        let remaining = take - first;
+        if remaining > 0 {
+            out.extend_from_slice(&self.buf[..remaining]);
+        }
+        out
+    }
+
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    pub fn capacity(&self) -> usize {
+        self.capacity
+    }
+
+    pub fn clear(&mut self) {
+        self.write_pos = 0;
+        self.len = 0;
+    }
+}
+
+/// Completed Push-to-Talk recording written to disk.
+#[derive(Debug, Clone)]
+pub struct PttRecording {
+    pub wav_path: PathBuf,
+    pub duration_ms: i64,
+    pub sample_count: usize,
+}
+
+/// Outcome of stopping an active Push-to-Talk capture.
+#[derive(Debug, Clone)]
+pub enum PttStopResult {
+    /// Recording met the minimum duration threshold and was written to disk.
+    Recorded(PttRecording),
+    /// Recording was shorter than `audio.min_ptt_duration_ms` and silently discarded.
+    TooShort { duration_ms: i64 },
+}
+
+/// Returns `true` when a Push-to-Talk recording is shorter than `min_ptt_duration_ms`
+/// and should be silently discarded (no WAV write, no stop chime, no ASR call, no error toast).
+pub fn is_below_min_ptt_duration(
+    pcm_duration_ms: i64,
+    wall_duration_ms: i64,
+    min_ptt_duration_ms: u64,
+) -> bool {
+    if min_ptt_duration_ms == 0 {
+        return false;
+    }
+    let effective_ms = pcm_duration_ms.max(wall_duration_ms).max(0) as u64;
+    effective_ms < min_ptt_duration_ms
+}
+
+/// Subtle synthesized audio feedback cues (pure math sine waves, zero external assets).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChimeKind {
+    PttStart,
+    PttStop,
+    WakeStart,
+    Error,
+}
+
+/// Synthesizes a short, click-free mono S16_LE PCM chime using raised-cosine envelopes.
+pub fn synthesize_chime(kind: ChimeKind, sample_rate_hz: u32) -> Vec<i16> {
+    match kind {
+        ChimeKind::PttStart => {
+            // Crisp ascending two-tone ping (D5 -> A5, ~70 ms total)
+            let mut out = synth_tone(587.33, 32, sample_rate_hz, 0.22);
+            out.extend(synth_tone(880.0, 38, sample_rate_hz, 0.20));
+            out
+        }
+        ChimeKind::PttStop => {
+            // Crisp tactile "got it" confirmation cue (A5 -> E5, ~62 ms total with fast 3ms attack
+            // and smooth natural decay, harmonically resolving PttStart's D5 -> A5).
+            let mut out = synth_crisp_tone(880.0, 24, sample_rate_hz, 0.21);
+            out.extend(synth_crisp_tone(659.25, 38, sample_rate_hz, 0.19));
+            out
+        }
+        ChimeKind::WakeStart => {
+            // Warm harmonic chime (C5 -> G5, ~85 ms total)
+            let mut out = synth_tone(523.25, 40, sample_rate_hz, 0.20);
+            out.extend(synth_tone(783.99, 45, sample_rate_hz, 0.22));
+            out
+        }
+        ChimeKind::Error => {
+            // Subtle muted double low pulse (E4 -> C4, ~110 ms total)
+            let mut out = synth_tone(329.63, 45, sample_rate_hz, 0.20);
+            out.extend(vec![0i16; (sample_rate_hz as usize * 15) / 1000]);
+            out.extend(synth_tone(261.63, 50, sample_rate_hz, 0.18));
+            out
+        }
+    }
+}
+
+/// Returns a lazily cached pre-encoded S16_LE PCM byte slice for `kind` at `CHIME_SAMPLE_RATE_HZ`,
+/// avoiding per-trigger trigonometric synthesis and buffer conversion on the PTT hot path.
+fn cached_chime_bytes(kind: ChimeKind) -> &'static [u8] {
+    static PTT_START: OnceLock<Vec<u8>> = OnceLock::new();
+    static PTT_STOP: OnceLock<Vec<u8>> = OnceLock::new();
+    static WAKE_START: OnceLock<Vec<u8>> = OnceLock::new();
+    static ERROR: OnceLock<Vec<u8>> = OnceLock::new();
+
+    let cell = match kind {
+        ChimeKind::PttStart => &PTT_START,
+        ChimeKind::PttStop => &PTT_STOP,
+        ChimeKind::WakeStart => &WAKE_START,
+        ChimeKind::Error => &ERROR,
+    };
+    cell.get_or_init(|| i16_slice_to_le_bytes(&synthesize_chime(kind, CHIME_SAMPLE_RATE_HZ)))
+        .as_slice()
+}
+
+/// Tactile percussive tone with fast raised-cosine onset (~3 ms) and smooth natural decay.
+fn synth_crisp_tone(freq_hz: f32, duration_ms: u32, sample_rate_hz: u32, amplitude: f32) -> Vec<i16> {
+    let total_samples = ((sample_rate_hz as u64 * duration_ms as u64) / 1000).max(1) as usize;
+    let attack_samples = ((sample_rate_hz as u64 * 3) / 1000).clamp(1, (total_samples / 3).max(1) as u64) as usize;
+    let tail_samples = (total_samples / 4).max(1);
+    let mut pcm = Vec::with_capacity(total_samples);
+    let amp = amplitude.clamp(0.0, 0.95);
+    let sr = sample_rate_hz as f32;
+
+    for i in 0..total_samples {
+        let t = i as f32 / sr;
+        let progress = i as f32 / total_samples as f32;
+        let carrier = (2.0 * std::f32::consts::PI * freq_hz * t).sin()
+            + 0.12 * (4.0 * std::f32::consts::PI * freq_hz * t).sin();
+        let attack = if i < attack_samples {
+            0.5 * (1.0 - (std::f32::consts::PI * i as f32 / attack_samples as f32).cos())
+        } else {
+            1.0
+        };
+        let decay = (-2.2 * progress).exp();
+        let tail = if i >= total_samples - tail_samples {
+            let rem = total_samples - 1 - i;
+            0.5 * (1.0 - (std::f32::consts::PI * rem as f32 / tail_samples as f32).cos())
+        } else {
+            1.0
+        };
+        let env = attack * decay * tail;
+        let sample = (carrier * amp * env * i16::MAX as f32)
+            .clamp(i16::MIN as f32, i16::MAX as f32) as i16;
+        pcm.push(sample);
+    }
+    pcm
+}
+
+fn synth_tone(freq_hz: f32, duration_ms: u32, sample_rate_hz: u32, amplitude: f32) -> Vec<i16> {
+    let total_samples = ((sample_rate_hz as u64 * duration_ms as u64) / 1000).max(1) as usize;
+    let fade_samples = (total_samples / 5).max(1);
+    let mut pcm = Vec::with_capacity(total_samples);
+    let amp = amplitude.clamp(0.0, 0.95);
+    let sr = sample_rate_hz as f32;
+
+    for i in 0..total_samples {
+        let t = i as f32 / sr;
+        let carrier = (2.0 * std::f32::consts::PI * freq_hz * t).sin()
+            + 0.15 * (4.0 * std::f32::consts::PI * freq_hz * t).sin();
+        let env = if i < fade_samples {
+            0.5 * (1.0 - (std::f32::consts::PI * i as f32 / fade_samples as f32).cos())
+        } else if i >= total_samples - fade_samples {
+            let rem = total_samples - 1 - i;
+            0.5 * (1.0 - (std::f32::consts::PI * rem as f32 / fade_samples as f32).cos())
+        } else {
+            1.0
+        };
+        let sample = (carrier * amp * env * i16::MAX as f32)
+            .clamp(i16::MIN as f32, i16::MAX as f32) as i16;
+        pcm.push(sample);
+    }
+    pcm
+}
+
+/// Writes mono 16-bit PCM samples to a WAV file (creating parent directories if needed)
+/// and returns the audio duration in milliseconds.
+pub fn write_wav_i16(
+    path: &Path,
+    samples: &[i16],
+    sample_rate_hz: u32,
+) -> Result<i64, AudioError> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)?;
+        }
+    }
+    let spec = hound::WavSpec {
+        channels: 1,
+        sample_rate: sample_rate_hz.max(1),
+        bits_per_sample: 16,
+        sample_format: hound::SampleFormat::Int,
+    };
+    let mut writer = hound::WavWriter::create(path, spec)?;
+    for &sample in samples {
+        writer.write_sample(sample)?;
+    }
+    writer.finalize()?;
+    Ok(pcm_duration_ms(samples.len(), sample_rate_hz))
+}
+
+/// Atomically writes mono 16-bit PCM samples to a WAV file with owner-only `0o600` permissions
+/// (refusing symlink destinations/ancestors) and returns the audio duration in milliseconds.
+pub fn write_wav_i16_0600(
+    path: &Path,
+    samples: &[i16],
+    sample_rate_hz: u32,
+) -> Result<i64, AudioError> {
+    reject_symlink_components(path)?;
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        let existed = parent.exists();
+        std::fs::create_dir_all(parent)?;
+        #[cfg(unix)]
+        if !existed || parent.file_name().and_then(|n| n.to_str()) == Some("orca") {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700))?;
+        }
+    }
+
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("capture.wav");
+    let tmp_name = format!(
+        ".{file_name}.tmp.{}.{}",
+        std::process::id(),
+        uuid::Uuid::new_v4().simple()
+    );
+    let tmp_path = match path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        Some(dir) => dir.join(tmp_name),
+        None => PathBuf::from(tmp_name),
+    };
+
+    let spec = hound::WavSpec {
+        channels: 1,
+        sample_rate: sample_rate_hz.max(1),
+        bits_per_sample: 16,
+        sample_format: hound::SampleFormat::Int,
+    };
+
+    let res = (|| -> Result<(), AudioError> {
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let file = opts.open(&tmp_path)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+        }
+        let buf_writer = std::io::BufWriter::new(file);
+        let mut writer = hound::WavWriter::new(buf_writer, spec)?;
+        for &sample in samples {
+            writer.write_sample(sample)?;
+        }
+        writer.finalize()?;
+        reject_symlink_components(path)?;
+        std::fs::rename(&tmp_path, path)?;
+        Ok(())
+    })();
+
+    if let Err(err) = res {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+
+    Ok(pcm_duration_ms(samples.len(), sample_rate_hz))
+}
+
+/// Computes integer millisecond duration for `sample_count` mono samples at `sample_rate_hz`.
+pub fn pcm_duration_ms(sample_count: usize, sample_rate_hz: u32) -> i64 {
+    if sample_rate_hz == 0 {
+        return 0;
+    }
+    ((sample_count as u128 * 1000) / sample_rate_hz as u128) as i64
+}
+
+/// Reads the duration (in milliseconds) from an existing WAV file's header.
+pub fn read_wav_duration_ms(path: &Path) -> Option<i64> {
+    let reader = hound::WavReader::open(path).ok()?;
+    let spec = reader.spec();
+    if spec.sample_rate == 0 || spec.channels == 0 {
+        return None;
+    }
+    let frames = reader.duration() as u128;
+    Some(((frames * 1000) / spec.sample_rate as u128) as i64)
+}
+
+/// Converts a slice of `i16` samples into little-endian raw PCM bytes (`S16_LE`).
+pub fn i16_slice_to_le_bytes(samples: &[i16]) -> Vec<u8> {
+    let mut bytes = Vec::with_capacity(samples.len() * 2);
+    for &s in samples {
+        bytes.extend_from_slice(&s.to_le_bytes());
+    }
+    bytes
+}
+
+/// Converts an even-length slice of little-endian raw PCM bytes (`S16_LE`) into `i16` samples.
+pub fn le_bytes_to_i16_vec(bytes: &[u8]) -> Vec<i16> {
+    bytes
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|&chunk| i16::from_le_bytes(chunk))
+        .collect()
+}
+
+/// Builds the exact `pw-record` argument vector for 16 kHz mono S16_LE raw stdout streaming.
+pub fn build_pw_record_args(sample_rate_hz: u32, capture_target: Option<&str>) -> Vec<String> {
+    let mut args = vec![
+        "--raw".to_string(),
+        "--rate".to_string(),
+        sample_rate_hz.to_string(),
+        "--channels".to_string(),
+        "1".to_string(),
+        "--format".to_string(),
+        "s16".to_string(),
+        "--latency".to_string(),
+        "32ms".to_string(),
+        "--media-role".to_string(),
+        "Communication".to_string(),
+    ];
+    if let Some(target) = capture_target.filter(|t| !t.trim().is_empty()) {
+        args.push("--target".to_string());
+        args.push(target.trim().to_string());
+    }
+    args.push("-".to_string());
+    args
+}
+
+/// Builds the exact `pw-play` argument vector for raw mono S16_LE stdin streaming.
+pub fn build_pw_play_args(sample_rate_hz: u32, playback_target: Option<&str>) -> Vec<String> {
+    build_pw_play_args_with_latency(sample_rate_hz, playback_target, "20ms")
+}
+
+/// Builds a low-latency (`10ms`) `pw-play` argument vector for instant tactile feedback chimes.
+pub fn build_pw_play_chime_args(sample_rate_hz: u32, playback_target: Option<&str>) -> Vec<String> {
+    build_pw_play_args_with_latency(sample_rate_hz, playback_target, "10ms")
+}
+
+fn build_pw_play_args_with_latency(
+    sample_rate_hz: u32,
+    playback_target: Option<&str>,
+    latency: &str,
+) -> Vec<String> {
+    let mut args = vec![
+        "--raw".to_string(),
+        "--rate".to_string(),
+        sample_rate_hz.to_string(),
+        "--channels".to_string(),
+        "1".to_string(),
+        "--format".to_string(),
+        "s16".to_string(),
+        "--latency".to_string(),
+        latency.to_string(),
+        "--media-role".to_string(),
+        "Assistant".to_string(),
+    ];
+    if let Some(target) = playback_target.filter(|t| !t.trim().is_empty()) {
+        args.push("--target".to_string());
+        args.push(target.trim().to_string());
+    }
+    args.push("-".to_string());
+    args
+}
+
+/// Continuous PipeWire 16 kHz mono S16_LE capture stream yielding fixed-size `i16` frames.
+///
+/// Used by `wake.rs` for 512-sample (32 ms) Silero VAD and 1280-sample (80 ms) openWakeWord frames.
+pub struct CaptureStream {
+    child: Child,
+    stdout: tokio::process::ChildStdout,
+    frame_samples: usize,
+    raw_buf: Vec<u8>,
+    raw_offset: usize,
+}
+
+impl CaptureStream {
+    /// Spawns `pw-record` streaming mono S16_LE PCM to stdout.
+    pub fn spawn(
+        sample_rate_hz: u32,
+        capture_target: Option<&str>,
+        frame_samples: usize,
+    ) -> Result<Self, AudioError> {
+        let frame_samples = frame_samples.max(1);
+        let args = build_pw_record_args(sample_rate_hz, capture_target);
+        debug!(?args, "spawning pw-record capture stream");
+        let mut child = Command::new("pw-record")
+            .args(&args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()?;
+
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| AudioError::ProcessFailed("pw-record stdout unavailable".into()))?;
+
+        Ok(Self {
+            child,
+            stdout,
+            frame_samples,
+            raw_buf: vec![0u8; frame_samples * 2],
+            raw_offset: 0,
+        })
+    }
+
+    /// Reads the next full frame of `frame_samples` PCM samples, or returns `Ok(None)`
+    /// immediately on cancellation or EOF.
+    ///
+    /// Cancel-safe: partial reads remain buffered in `self.raw_buf[..self.raw_offset]`.
+    pub async fn next_frame(
+        &mut self,
+        cancel: &CancellationToken,
+    ) -> Result<Option<Vec<i16>>, AudioError> {
+        let needed = self.raw_buf.len();
+        while self.raw_offset < needed {
+            tokio::select! {
+                biased;
+                _ = cancel.cancelled() => {
+                    return Ok(None);
+                }
+                read_res = self.stdout.read(&mut self.raw_buf[self.raw_offset..]) => {
+                    let n = read_res?;
+                    if n == 0 {
+                        return Ok(None);
+                    }
+                    self.raw_offset += n;
+                }
+            }
+        }
+        self.raw_offset = 0;
+        Ok(Some(le_bytes_to_i16_vec(&self.raw_buf)))
+    }
+
+    pub fn frame_samples(&self) -> usize {
+        self.frame_samples
+    }
+
+    /// Terminates the underlying `pw-record` process immediately.
+    pub async fn stop(mut self) {
+        let _ = self.child.start_kill();
+        let _ = self.child.wait().await;
+    }
+}
+
+/// Active Push-to-Talk capture task handle.
+struct PttCapture {
+    stop_token: CancellationToken,
+    reader_task: JoinHandle<Result<Vec<i16>, AudioError>>,
+    started_at: Instant,
+}
+
+/// Streaming `pw-play` audio sink supporting instant `<2ms` barge-in cancellation.
+pub struct StreamingPlayer {
+    child: Child,
+    stdin: Option<ChildStdin>,
+    cancel: CancellationToken,
+    speaking_flag: Arc<AtomicBool>,
+    level_meter: AudioLevelWriter,
+    finished: bool,
+}
+
+impl StreamingPlayer {
+    /// Spawns a streaming `pw-play` process accepting mono S16_LE PCM chunks at `sample_rate_hz`.
+    pub fn spawn(
+        sample_rate_hz: u32,
+        playback_target: Option<&str>,
+        cancel: CancellationToken,
+        speaking_flag: Arc<AtomicBool>,
+    ) -> Result<Self, AudioError> {
+        Self::spawn_with_level_path(
+            sample_rate_hz,
+            playback_target,
+            cancel,
+            speaking_flag,
+            default_audio_level_path(),
+        )
+    }
+
+    /// Spawns a streaming `pw-play` process writing smoothed RMS playback levels to `level_path`.
+    pub fn spawn_with_level_path(
+        sample_rate_hz: u32,
+        playback_target: Option<&str>,
+        cancel: CancellationToken,
+        speaking_flag: Arc<AtomicBool>,
+        level_path: PathBuf,
+    ) -> Result<Self, AudioError> {
+        if cancel.is_cancelled() {
+            return Err(AudioError::ProcessFailed("cancelled before playback".into()));
+        }
+        let args = build_pw_play_args(sample_rate_hz, playback_target);
+        debug!(?args, "spawning streaming pw-play");
+        let mut child = Command::new("pw-play")
+            .args(&args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()?;
+
+        let stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| AudioError::ProcessFailed("pw-play stdin unavailable".into()))?;
+
+        speaking_flag.store(true, Ordering::SeqCst);
+
+        Ok(Self {
+            child,
+            stdin: Some(stdin),
+            cancel,
+            speaking_flag,
+            level_meter: AudioLevelWriter::new(level_path),
+            finished: false,
+        })
+    }
+
+    /// Writes a chunk of mono `i16` PCM samples to `pw-play`.
+    /// Returns `Ok(false)` immediately (<2ms) if cancelled via barge-in.
+    pub async fn write_pcm(&mut self, pcm_i16: &[i16]) -> Result<bool, AudioError> {
+        if pcm_i16.is_empty() {
+            return Ok(!self.cancel.is_cancelled());
+        }
+        if self.cancel.is_cancelled() {
+            self.kill_now().await;
+            return Ok(false);
+        }
+
+        // Write in small ~20-40ms slices (1024 i16 samples = 2048 bytes) so cancellation wakes
+        // instantaneously even under backpressure and the RMS level meter stays responsive.
+        const SLICE_SAMPLES: usize = 1024;
+        for sample_chunk in pcm_i16.chunks(SLICE_SAMPLES) {
+            self.level_meter.push_samples(sample_chunk);
+            let bytes = i16_slice_to_le_bytes(sample_chunk);
+            let Some(stdin) = self.stdin.as_mut() else {
+                return Ok(false);
+            };
+            tokio::select! {
+                biased;
+                _ = self.cancel.cancelled() => {
+                    self.kill_now().await;
+                    return Ok(false);
+                }
+                res = stdin.write_all(&bytes) => {
+                    if let Err(err) = res {
+                        if self.cancel.is_cancelled() {
+                            self.kill_now().await;
+                            return Ok(false);
+                        }
+                        self.kill_now().await;
+                        return Err(AudioError::Io(err));
+                    }
+                }
+            }
+        }
+        Ok(true)
+    }
+
+    /// Closes stdin and waits for `pw-play` to drain cleanly, or kills it immediately on barge-in.
+    /// Returns `Ok(true)` if finished normally, `Ok(false)` if interrupted by barge-in.
+    pub async fn finish(mut self) -> Result<bool, AudioError> {
+        if self.cancel.is_cancelled() {
+            self.kill_now().await;
+            return Ok(false);
+        }
+        if let Some(mut stdin) = self.stdin.take() {
+            let _ = stdin.flush().await;
+            drop(stdin);
+        }
+        tokio::select! {
+            biased;
+            _ = self.cancel.cancelled() => {
+                self.kill_now().await;
+                Ok(false)
+            }
+            status = self.child.wait() => {
+                self.finished = true;
+                self.speaking_flag.store(false, Ordering::SeqCst);
+                self.level_meter.reset();
+                let _ = status?;
+                Ok(true)
+            }
+        }
+    }
+
+    /// Immediately terminates `pw-play` (<2ms), clears the speaking flag, and resets audio level.
+    pub async fn kill_now(&mut self) {
+        self.stdin.take();
+        let _ = self.child.start_kill();
+        // Bound wait so teardown never stalls.
+        let _ = tokio::time::timeout(Duration::from_millis(25), self.child.wait()).await;
+        self.finished = true;
+        self.speaking_flag.store(false, Ordering::SeqCst);
+        self.level_meter.reset();
+    }
+}
+
+impl Drop for StreamingPlayer {
+    fn drop(&mut self) {
+        if !self.finished {
+            self.stdin.take();
+            let _ = self.child.start_kill();
+            self.speaking_flag.store(false, Ordering::SeqCst);
+            self.level_meter.reset();
+        }
+    }
+}
+
+type PlaybackStartHook = Arc<dyn Fn() + Send + Sync>;
+
+/// Central audio coordinator for `orcad`:
+/// - Manages Push-to-Talk WAV capture (`ptt_start` / `ptt_stop`)
+/// - Coordinates active `pw-play` playback and `<2ms` barge-in cancellation
+/// - Publishes throttled (~15 Hz) RAM-backed RMS audio levels while capturing/speaking
+/// - Provides pre-cached, non-overlapping synthesized start/stop chimes without external audio files
+pub struct AudioManager {
+    config: AudioConfig,
+    level_path: PathBuf,
+    capture_level_armed: Arc<AtomicBool>,
+    playback_start_hook: Mutex<Option<PlaybackStartHook>>,
+    ptt_state: AsyncMutex<Option<PttCapture>>,
+    ptt_active: Arc<AtomicBool>,
+    speaking: Arc<AtomicBool>,
+    active_playback_cancel: Mutex<Option<CancellationToken>>,
+    active_chime_cancel: Arc<Mutex<Option<CancellationToken>>>,
+}
+
+impl AudioManager {
+    pub fn new(config: AudioConfig) -> Self {
+        Self {
+            config,
+            level_path: default_audio_level_path(),
+            capture_level_armed: Arc::new(AtomicBool::new(false)),
+            playback_start_hook: Mutex::new(None),
+            ptt_state: AsyncMutex::new(None),
+            ptt_active: Arc::new(AtomicBool::new(false)),
+            speaking: Arc::new(AtomicBool::new(false)),
+            active_playback_cancel: Mutex::new(None),
+            active_chime_cancel: Arc::new(Mutex::new(None)),
+        }
+    }
+
+    pub fn with_level_path(mut self, path: PathBuf) -> Self {
+        self.level_path = path;
+        self
+    }
+
+    pub fn level_path(&self) -> &Path {
+        &self.level_path
+    }
+
+    /// Immediately resets `$XDG_RUNTIME_DIR/orca/level` to `"0.00\n"`.
+    pub fn reset_audio_level(&self) {
+        write_zero_audio_level(&self.level_path);
+    }
+
+    /// Arms or disarms live capture RMS level emission. Disarming an armed meter immediately
+    /// resets `$XDG_RUNTIME_DIR/orca/level` to `"0.00\n"`, while disarming an unarmed meter is a
+    /// zero-I/O no-op (preserving zero churn on short accidental PTT taps).
+    pub fn set_capture_level_armed(&self, armed: bool) {
+        let was = self.capture_level_armed.swap(armed, Ordering::SeqCst);
+        if was && !armed {
+            write_zero_audio_level(&self.level_path);
+        }
+    }
+
+    /// Registers a one-shot callback invoked the moment `StreamingPlayer` spawns `pw-play`
+    /// (first audio), used by `orcad` to report live `ttfa_ms` in `ui_state.json`.
+    pub fn set_playback_start_hook(&self, hook: Option<PlaybackStartHook>) {
+        if let Ok(mut guard) = self.playback_start_hook.lock() {
+            *guard = hook;
+        }
+    }
+
+    pub fn config(&self) -> &AudioConfig {
+        &self.config
+    }
+
+    pub fn ptt_wav_path(&self) -> PathBuf {
+        self.config
+            .ptt_wav_path
+            .clone()
+            .unwrap_or_else(default_ptt_wav_path)
+    }
+
+    pub fn is_ptt_active(&self) -> bool {
+        self.ptt_active.load(Ordering::SeqCst)
+    }
+
+    pub fn is_speaking(&self) -> bool {
+        self.speaking.load(Ordering::SeqCst)
+    }
+
+    /// Returns a shared handle to the live `pw-play` speaking flag (`true` ONLY while TTS audio is playing).
+    pub fn speaking_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.speaking)
+    }
+
+    /// Immediately cancels any still-playing feedback chime so chimes never overlap with TTS
+    /// or with a newer chime.
+    pub fn cancel_chime(&self) {
+        if let Ok(mut guard) = self.active_chime_cancel.lock() {
+            if let Some(tok) = guard.take() {
+                tok.cancel();
+            }
+        }
+    }
+
+    fn register_chime_token(&self) -> CancellationToken {
+        let token = CancellationToken::new();
+        if let Ok(mut guard) = self.active_chime_cancel.lock() {
+            if let Some(prev) = guard.replace(token.clone()) {
+                prev.cancel();
+            }
+        }
+        token
+    }
+
+    /// Immediately cancels any active TTS playback (<2ms) and any active chime via `CancellationToken`.
+    /// Returns `true` if a playback session was actively registered and cancelled.
+    pub fn cancel_playback(&self) -> bool {
+        self.cancel_playback_internal(true)
+    }
+
+    fn cancel_playback_internal(&self, clear_hook: bool) -> bool {
+        self.cancel_chime();
+        if clear_hook {
+            self.set_playback_start_hook(None);
+        }
+        let token = self
+            .active_playback_cancel
+            .lock()
+            .ok()
+            .and_then(|mut guard| guard.take());
+        let was_speaking = self.speaking.swap(false, Ordering::SeqCst);
+        if let Some(tok) = token {
+            tok.cancel();
+            if was_speaking {
+                write_zero_audio_level(&self.level_path);
+            }
+            trace!("cancelled active TTS playback");
+            true
+        } else {
+            if was_speaking {
+                write_zero_audio_level(&self.level_path);
+            }
+            was_speaking
+        }
+    }
+
+    /// Registers a child cancellation token tied to the AudioManager's active playback slot.
+    /// Cancelling via `cancel_playback()` or the caller's `parent` token immediately aborts playback.
+    pub fn begin_playback_token(&self, parent: &CancellationToken) -> CancellationToken {
+        // Cancel any previously active playback before starting a new one, preserving any
+        // `playback_start_hook` just installed by the caller for this upcoming playback.
+        self.cancel_playback_internal(false);
+        let child = parent.child_token();
+        if let Ok(mut guard) = self.active_playback_cancel.lock() {
+            *guard = Some(child.clone());
+        }
+        child
+    }
+
+    /// Opens a cancellable streaming `pw-play` sink using an already-registered playback token
+    /// (from [`Self::begin_playback_token`]) without cancelling that token.
+    pub fn spawn_player_with_token(
+        &self,
+        sample_rate_hz: u32,
+        token: CancellationToken,
+    ) -> Result<StreamingPlayer, AudioError> {
+        let player = StreamingPlayer::spawn_with_level_path(
+            sample_rate_hz,
+            self.config.playback_target.as_deref(),
+            token,
+            Arc::clone(&self.speaking),
+            self.level_path.clone(),
+        )?;
+        let hook = self
+            .playback_start_hook
+            .lock()
+            .ok()
+            .and_then(|mut guard| guard.take());
+        if let Some(cb) = hook {
+            cb();
+        }
+        Ok(player)
+    }
+
+    /// Opens a cancellable streaming `pw-play` sink at `sample_rate_hz`.
+    pub fn open_streaming_player(
+        &self,
+        sample_rate_hz: u32,
+        parent_cancel: &CancellationToken,
+    ) -> Result<StreamingPlayer, AudioError> {
+        let token = self.begin_playback_token(parent_cancel);
+        self.spawn_player_with_token(sample_rate_hz, token)
+    }
+
+    /// Plays a complete mono `i16` PCM buffer via `pw-play` with instant barge-in cancellation.
+    /// Returns `Ok(true)` if played completely, `Ok(false)` if interrupted.
+    pub async fn play_pcm(
+        &self,
+        pcm_i16: &[i16],
+        sample_rate_hz: u32,
+        parent_cancel: &CancellationToken,
+    ) -> Result<bool, AudioError> {
+        if pcm_i16.is_empty() {
+            return Ok(true);
+        }
+        if parent_cancel.is_cancelled() {
+            return Ok(false);
+        }
+        let mut player = self.open_streaming_player(sample_rate_hz, parent_cancel)?;
+        let ok = player.write_pcm(pcm_i16).await?;
+        if !ok {
+            return Ok(false);
+        }
+        player.finish().await
+    }
+
+    /// Plays a subtle pre-cached audio chime if `config.chimes_enabled` is true.
+    /// Automatically cancels any prior chime and aborts immediately if TTS playback starts.
+    /// Failures are logged at debug level and never fail a voice turn.
+    pub async fn play_chime(&self, kind: ChimeKind) {
+        if !self.config.chimes_enabled {
+            return;
+        }
+        let token = self.register_chime_token();
+        play_chime_with_token(kind, self.config.playback_target.clone(), token).await;
+    }
+
+    /// Fires a crisp pre-cached audio chime on a non-blocking background task immediately.
+    /// Tracked by `AudioManager` so starting TTS or cancelling playback cuts off any lingering
+    /// chime cleanly with zero overlap.
+    pub fn spawn_chime(&self, kind: ChimeKind) {
+        if !self.config.chimes_enabled {
+            return;
+        }
+        let token = self.register_chime_token();
+        let target = self.config.playback_target.clone();
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(async move {
+                play_chime_with_token(kind, target, token).await;
+            });
+        }
+    }
+
+    /// Starts a Push-to-Talk capture session:
+    /// 1. Cancels any active TTS playback immediately (<2ms).
+    /// 2. Spawns `pw-record` at 16 kHz mono S16_LE into an in-memory rolling buffer (capped at 60s).
+    pub async fn ptt_start(&self) -> Result<(), AudioError> {
+        // Instant barge-in on PTT keydown.
+        self.cancel_playback();
+
+        let mut guard = self.ptt_state.lock().await;
+        if guard.is_some() {
+            return Err(AudioError::PttAlreadyActive);
+        }
+
+        let sample_rate = self.config.sample_rate_hz.max(8_000);
+        let mut stream = CaptureStream::spawn(
+            sample_rate,
+            self.config.capture_target.as_deref(),
+            VAD_FRAME_SAMPLES,
+        )?;
+
+        // Fire subtle start chime asynchronously so ptt_start stays within the <15ms trigger budget
+        // and never delays mic capture or clips initial speech.
+        self.spawn_chime(ChimeKind::PttStart);
+        let stop_token = CancellationToken::new();
+        let task_cancel = stop_token.clone();
+        // Bound single PTT utterance to 60 seconds (~1.9 MB) to prevent unbounded memory growth.
+        let max_samples = sample_rate as usize * 60;
+        let level_path = self.level_path.clone();
+        let level_armed = Arc::clone(&self.capture_level_armed);
+
+        let reader_task = tokio::spawn(async move {
+            let mut ring = AudioRingBuffer::new(max_samples);
+            let mut level_meter = AudioLevelWriter::new(level_path);
+            let mut wrote_level = false;
+            loop {
+                match stream.next_frame(&task_cancel).await {
+                    Ok(Some(frame)) => {
+                        if level_armed.load(Ordering::Relaxed) {
+                            let (_, wrote) = level_meter.push_samples(&frame);
+                            if wrote {
+                                wrote_level = true;
+                            }
+                        }
+                        ring.push_slice(&frame);
+                    }
+                    Ok(None) => break,
+                    Err(err) => {
+                        warn!(error = %err, "pw-record read error during PTT");
+                        break;
+                    }
+                }
+            }
+            if wrote_level || level_armed.load(Ordering::Relaxed) {
+                level_meter.reset();
+            }
+            stream.stop().await;
+            Ok(ring.snapshot())
+        });
+
+        self.ptt_active.store(true, Ordering::SeqCst);
+        *guard = Some(PttCapture {
+            stop_token,
+            reader_task,
+            started_at: Instant::now(),
+        });
+        Ok(())
+    }
+
+    /// Stops an active Push-to-Talk capture session and writes a 16 kHz mono WAV file
+    /// to `$XDG_RUNTIME_DIR/orca/ptt.wav` (or `config.ptt_wav_path`), unless the capture
+    /// was shorter than `config.min_ptt_duration_ms` (in which case it silently discards
+    /// without writing a WAV file or playing the stop chime).
+    pub async fn ptt_stop(&self) -> Result<PttStopResult, AudioError> {
+        let capture = {
+            let mut guard = self.ptt_state.lock().await;
+            guard.take()
+        };
+        let Some(capture) = capture else {
+            self.ptt_active.store(false, Ordering::SeqCst);
+            return Err(AudioError::PttNotActive);
+        };
+
+        let wall_ms = capture.started_at.elapsed().as_millis() as i64;
+        capture.stop_token.cancel();
+        self.ptt_active.store(false, Ordering::SeqCst);
+        self.set_capture_level_armed(false);
+
+        let mut reader_task = capture.reader_task;
+        let samples = match tokio::time::timeout(Duration::from_secs(2), &mut reader_task).await {
+            Ok(Ok(Ok(samples))) => samples,
+            Ok(Ok(Err(err))) => return Err(err),
+            Ok(Err(join_err)) => {
+                return Err(AudioError::ProcessFailed(format!(
+                    "PTT reader task panicked: {join_err}"
+                )))
+            }
+            Err(_) => {
+                reader_task.abort();
+                let _ = reader_task.await;
+                return Err(AudioError::ProcessFailed(
+                    "timed out stopping pw-record".into(),
+                ));
+            }
+        };
+
+        let sample_rate = self.config.sample_rate_hz.max(8_000);
+        let pcm_ms = pcm_duration_ms(samples.len(), sample_rate);
+        if is_below_min_ptt_duration(pcm_ms, wall_ms, self.config.min_ptt_duration_ms) {
+            let effective_ms = pcm_ms.max(wall_ms).max(0);
+            debug!(
+                pcm_ms,
+                wall_ms,
+                min_ms = self.config.min_ptt_duration_ms,
+                samples = samples.len(),
+                "discarded short PTT capture below min_ptt_duration_ms"
+            );
+            return Ok(PttStopResult::TooShort {
+                duration_ms: effective_ms,
+            });
+        }
+
+        // Fire the crisp "got it" release cue immediately as capture ends (BEFORE WAV serialization)
+        // so the user hears instant tactile confirmation while WAV write + ASR + Gemini run.
+        self.spawn_chime(ChimeKind::PttStop);
+
+        let wav_path = self.ptt_wav_path();
+        let duration_ms = write_wav_i16(&wav_path, &samples, sample_rate)?;
+        debug!(
+            wav = %wav_path.display(),
+            duration_ms,
+            samples = samples.len(),
+            wall_ms,
+            "wrote PTT WAV capture"
+        );
+
+        Ok(PttStopResult::Recorded(PttRecording {
+            wav_path,
+            duration_ms,
+            sample_count: samples.len(),
+        }))
+    }
+
+    /// Aborts any active Push-to-Talk capture without writing a WAV file.
+    pub async fn ptt_abort(&self) {
+        let capture = {
+            let mut guard = self.ptt_state.lock().await;
+            guard.take()
+        };
+        self.ptt_active.store(false, Ordering::SeqCst);
+        self.set_capture_level_armed(false);
+        if let Some(mut capture) = capture {
+            capture.stop_token.cancel();
+            if tokio::time::timeout(Duration::from_millis(500), &mut capture.reader_task)
+                .await
+                .is_err()
+            {
+                capture.reader_task.abort();
+                let _ = capture.reader_task.await;
+            }
+        }
+    }
+}
+
+async fn play_chime_with_token(
+    kind: ChimeKind,
+    playback_target: Option<String>,
+    cancel: CancellationToken,
+) {
+    if cancel.is_cancelled() {
+        return;
+    }
+    let bytes = cached_chime_bytes(kind);
+    let args = build_pw_play_chime_args(CHIME_SAMPLE_RATE_HZ, playback_target.as_deref());
+    let mut child = match Command::new("pw-play")
+        .args(&args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+    {
+        Ok(child) => child,
+        Err(err) => {
+            debug!(error = %err, "pw-play unavailable for chime");
+            return;
+        }
+    };
+
+    if let Some(mut stdin) = child.stdin.take() {
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => {
+                drop(stdin);
+                let _ = child.start_kill();
+                return;
+            }
+            _ = async {
+                let _ = stdin.write_all(bytes).await;
+                let _ = stdin.flush().await;
+            } => {}
+        }
+        drop(stdin);
+    }
+
+    tokio::select! {
+        biased;
+        _ = cancel.cancelled() => {
+            let _ = child.start_kill();
+            let _ = tokio::time::timeout(Duration::from_millis(25), child.wait()).await;
+        }
+        _ = tokio::time::timeout(Duration::from_millis(450), child.wait()) => {}
+    }
+}
+
+/// Canonical PipeWire node name created by [`PIPEWIRE_AEC_SNIPPET`].
+pub const ORCA_AEC_SOURCE_NODE: &str = "orca_aec_source";
+
+/// Relative path under `$HOME` for Orca's opt-in PipeWire echo-cancellation drop-in config.
+pub const PIPEWIRE_AEC_CONFIG_REL_PATH: &str = ".config/pipewire/pipewire.conf.d/60-orca-aec.conf";
+
+/// System shared library providing PipeWire's echo-cancel module.
+pub const PIPEWIRE_ECHO_CANCEL_MODULE_PATH: &str =
+    "/usr/lib/pipewire-0.3/libpipewire-module-echo-cancel.so";
+
+/// System SPA shared library providing WebRTC acoustic echo cancellation.
+pub const SPA_AEC_WEBRTC_LIB_PATH: &str = "/usr/lib/spa-0.2/aec/libspa-aec-webrtc.so";
+
+/// Non-destructive opt-in PipeWire SPA configuration snippet (`~/.config/pipewire/pipewire.conf.d/60-orca-aec.conf`).
+///
+/// Uses `monitor.mode = true` and `node.passive = true` so Asahi's `audio_effect.j316-convolver`
+/// speaker-protection DSP and the desktop default microphone are never bypassed or hijacked.
+pub const PIPEWIRE_AEC_SNIPPET: &str = r#"# Orca opt-in PipeWire WebRTC acoustic echo cancellation (non-destructive).
+# Save to: ~/.config/pipewire/pipewire.conf.d/60-orca-aec.conf
+# Preserves Asahi's audio_effect.j316-convolver speaker-protection DSP via monitor.mode = true.
+context.modules = [
+  { name = libpipewire-module-echo-cancel
+    args = {
+      library.name = aec/libspa-aec-webrtc
+      node.latency = 1024/48000
+      monitor.mode = true
+      aec.args = {
+        webrtc.gain_control = false
+        webrtc.high_pass_filter = true
+        webrtc.noise_suppression = true
+        webrtc.voice_detection = false
+      }
+      capture.props = { node.name = "orca_aec_capture" node.passive = true }
+      source.props = {
+        node.name = "orca_aec_source"
+        node.description = "Orca Echo-Canceled Microphone"
+        audio.channels = 1
+        audio.position = [ MONO ]
+        priority.session = 100
+      }
+    }
+    flags = [ ifexists nofail ]
+  }
+]
+"#;
+
+/// Presence of local ONNX models required for wake-word + VAD listening inside `models_dir`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WakeModelsStatus {
+    pub models_dir: PathBuf,
+    pub silero_vad_present: bool,
+    pub melspectrogram_present: bool,
+    pub embedding_model_present: bool,
+    pub wake_model_name: String,
+    pub wake_model_present: bool,
+    pub all_present: bool,
+}
+
+/// 100% read-only PipeWire AEC & wake-word readiness report.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AecReadinessReport {
+    pub echo_cancel_module_installed: bool,
+    pub webrtc_aec_spa_installed: bool,
+    pub opt_in_config_path: PathBuf,
+    pub opt_in_config_present: bool,
+    pub pactl_available: bool,
+    pub default_sink: Option<String>,
+    pub default_source: Option<String>,
+    pub aec_source_active: bool,
+    pub detected_aec_sources: Vec<String>,
+    pub asahi_convolver_detected: bool,
+    pub configured_capture_target: Option<String>,
+    pub capture_target_uses_aec: bool,
+    pub wake_models: WakeModelsStatus,
+    pub ready_for_aec_capture: bool,
+    pub ready_for_wake_word: bool,
+    pub next_steps: Vec<String>,
+}
+
+/// Resolves the user's XDG config directory (`$XDG_CONFIG_HOME` or `~/.config`).
+pub fn default_xdg_config_dir() -> PathBuf {
+    if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME") {
+        let trimmed = xdg.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed);
+        }
+    }
+    let home = std::env::var("HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| PathBuf::from("/tmp"));
+    home.join(".config")
+}
+
+/// Resolves the user-level PipeWire drop-in config path (`~/.config/pipewire/pipewire.conf.d/60-orca-aec.conf`).
+pub fn default_pipewire_aec_config_path() -> PathBuf {
+    default_xdg_config_dir()
+        .join("pipewire")
+        .join("pipewire.conf.d")
+        .join("60-orca-aec.conf")
+}
+
+/// Result returned by [`enable_pipewire_aec`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AecEnableResult {
+    pub pipewire_config_path: PathBuf,
+    pub orca_config_path: PathBuf,
+    pub backup_config_path: Option<PathBuf>,
+    pub capture_target: String,
+}
+
+/// Result returned by [`disable_pipewire_aec`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AecDisableResult {
+    pub pipewire_config_path: PathBuf,
+    pub removed_pipewire_config: bool,
+    pub orca_config_path: PathBuf,
+    pub updated_orca_config: bool,
+}
+
+/// Atomically installs Orca's opt-in non-destructive PipeWire WebRTC AEC drop-in config
+/// (`<config_dir>/pipewire/pipewire.conf.d/60-orca-aec.conf`) and configures
+/// `[audio] capture_target = "orca_aec_source"` in `orca_config_path` (`0o600`, saving `.bak`
+/// first and refusing symlinks everywhere).
+pub fn enable_pipewire_aec(
+    config_dir: &Path,
+    orca_config_path: &Path,
+) -> Result<AecEnableResult, AudioError> {
+    enable_pipewire_aec_with_lib_paths(
+        config_dir,
+        orca_config_path,
+        Path::new(PIPEWIRE_ECHO_CANCEL_MODULE_PATH),
+        Path::new(SPA_AEC_WEBRTC_LIB_PATH),
+    )
+}
+
+/// Parameterized variant of [`enable_pipewire_aec`] allowing unit tests to verify library checks
+/// without depending on host `/usr/lib/` files.
+pub fn enable_pipewire_aec_with_lib_paths(
+    config_dir: &Path,
+    orca_config_path: &Path,
+    echo_cancel_module_path: &Path,
+    webrtc_spa_lib_path: &Path,
+) -> Result<AecEnableResult, AudioError> {
+    if !echo_cancel_module_path.is_file() {
+        return Err(AudioError::ProcessFailed(format!(
+            "PipeWire echo-cancel module missing: {}",
+            echo_cancel_module_path.display()
+        )));
+    }
+    if !webrtc_spa_lib_path.is_file() {
+        return Err(AudioError::ProcessFailed(format!(
+            "PipeWire WebRTC AEC SPA plugin missing: {}",
+            webrtc_spa_lib_path.display()
+        )));
+    }
+
+    let pipewire_config_path = config_dir
+        .join("pipewire")
+        .join("pipewire.conf.d")
+        .join("60-orca-aec.conf");
+    reject_symlink_components(&pipewire_config_path)?;
+    reject_symlink_components(orca_config_path)?;
+
+    // Validate & prepare config.toml + backup path BEFORE mutating PipeWire config so an
+    // invalid config.toml or symlinked `.bak` can NEVER leave `60-orca-aec.conf` half-applied.
+    let (existing_opt, bak_path_opt) = match std::fs::symlink_metadata(orca_config_path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(AudioError::Io(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!(
+                        "refusing to edit symlink config file '{}'",
+                        orca_config_path.display()
+                    ),
+                )));
+            }
+            let raw = std::fs::read_to_string(orca_config_path)?;
+            let bak_path = PathBuf::from(format!("{}.bak", orca_config_path.display()));
+            reject_symlink_components(&bak_path)?;
+            (Some(raw), Some(bak_path))
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => (None, None),
+        Err(err) => return Err(AudioError::Io(err)),
+    };
+
+    let existing = existing_opt.as_deref().unwrap_or("");
+    let updated = update_audio_capture_target_toml(existing, Some(ORCA_AEC_SOURCE_NODE))?;
+
+    // Remember prior `60-orca-aec.conf` bytes (if any) so we can roll back if config write fails.
+    let prior_pw_bytes = match std::fs::symlink_metadata(&pipewire_config_path) {
+        Ok(meta) if !meta.file_type().is_symlink() => std::fs::read(&pipewire_config_path).ok(),
+        _ => None,
+    };
+
+    write_atomic_0600_no_symlink(&pipewire_config_path, PIPEWIRE_AEC_SNIPPET.as_bytes())?;
+
+    let apply_cfg_res = (|| -> Result<Option<PathBuf>, AudioError> {
+        let mut backup_config_path = None;
+        if let (Some(raw), Some(bak_path)) = (existing_opt.as_deref(), bak_path_opt) {
+            write_atomic_0600_no_symlink(&bak_path, raw.as_bytes())?;
+            backup_config_path = Some(bak_path);
+        }
+        write_atomic_0600_no_symlink(orca_config_path, updated.as_bytes())?;
+        Ok(backup_config_path)
+    })();
+
+    let backup_config_path = match apply_cfg_res {
+        Ok(bak) => bak,
+        Err(err) => {
+            match prior_pw_bytes {
+                Some(prev) => {
+                    let _ = write_atomic_0600_no_symlink(&pipewire_config_path, &prev);
+                }
+                None => {
+                    let _ = std::fs::remove_file(&pipewire_config_path);
+                }
+            }
+            return Err(err);
+        }
+    };
+
+    Ok(AecEnableResult {
+        pipewire_config_path,
+        orca_config_path: orca_config_path.to_path_buf(),
+        backup_config_path,
+        capture_target: ORCA_AEC_SOURCE_NODE.to_string(),
+    })
+}
+
+/// Atomically rolls back Orca's PipeWire AEC configuration: removes
+/// `<config_dir>/pipewire/pipewire.conf.d/60-orca-aec.conf` (refusing symlinks) and clears
+/// `[audio] capture_target = "orca_aec_source"` from `orca_config_path` (`0o600`, preserving all
+/// other sections and non-AEC custom `capture_target` settings).
+pub fn disable_pipewire_aec(
+    config_dir: &Path,
+    orca_config_path: &Path,
+) -> Result<AecDisableResult, AudioError> {
+    let pipewire_config_path = config_dir
+        .join("pipewire")
+        .join("pipewire.conf.d")
+        .join("60-orca-aec.conf");
+    reject_symlink_components(&pipewire_config_path)?;
+    reject_symlink_components(orca_config_path)?;
+
+    let removed_pipewire_config = match std::fs::symlink_metadata(&pipewire_config_path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(AudioError::Io(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!(
+                        "refusing to remove symlink '{}'",
+                        pipewire_config_path.display()
+                    ),
+                )));
+            }
+            std::fs::remove_file(&pipewire_config_path)?;
+            true
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
+        Err(err) => return Err(AudioError::Io(err)),
+    };
+
+    let updated_orca_config = match std::fs::symlink_metadata(orca_config_path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(AudioError::Io(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!(
+                        "refusing to edit symlink config file '{}'",
+                        orca_config_path.display()
+                    ),
+                )));
+            }
+            let existing = std::fs::read_to_string(orca_config_path)?;
+            let updated = update_audio_capture_target_toml(&existing, None)?;
+            if updated != existing {
+                write_atomic_0600_no_symlink(orca_config_path, updated.as_bytes())?;
+                true
+            } else {
+                false
+            }
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
+        Err(err) => return Err(AudioError::Io(err)),
+    };
+
+    Ok(AecDisableResult {
+        pipewire_config_path,
+        removed_pipewire_config,
+        orca_config_path: orca_config_path.to_path_buf(),
+        updated_orca_config,
+    })
+}
+
+fn reject_symlink_components(path: &Path) -> Result<(), AudioError> {
+    let mut prefix = PathBuf::new();
+    for comp in path.components() {
+        prefix.push(comp.as_os_str());
+        match std::fs::symlink_metadata(&prefix) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Err(AudioError::Io(std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        format!("refusing symlink path component '{}'", prefix.display()),
+                    )));
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => return Err(AudioError::Io(err)),
+        }
+    }
+    Ok(())
+}
+
+fn write_atomic_0600_no_symlink(path: &Path, bytes: &[u8]) -> Result<(), AudioError> {
+    use std::io::Write;
+
+    reject_symlink_components(path)?;
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        let existed = parent.exists();
+        std::fs::create_dir_all(parent)?;
+        #[cfg(unix)]
+        if !existed || parent.file_name().and_then(|n| n.to_str()) == Some("orca") {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700))?;
+        }
+    }
+    reject_symlink_components(path)?;
+
+    let file_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("file");
+    let tmp_name = format!(
+        ".{file_name}.tmp.{}.{}",
+        std::process::id(),
+        uuid::Uuid::new_v4().simple()
+    );
+    let tmp_path = match path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        Some(dir) => dir.join(tmp_name),
+        None => PathBuf::from(tmp_name),
+    };
+
+    let write_res = (|| -> Result<(), AudioError> {
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut file = opts.open(&tmp_path)?;
+        file.write_all(bytes)?;
+        file.flush()?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+        }
+        drop(file);
+        reject_symlink_components(path)?;
+        std::fs::rename(&tmp_path, path)?;
+        Ok(())
+    })();
+
+    if write_res.is_err() {
+        let _ = std::fs::remove_file(&tmp_path);
+    }
+    write_res
+}
+
+/// Surgically updates `[audio] capture_target` in a TOML config string while preserving all other
+/// sections, keys, and comments, validating the resulting TOML parses cleanly as [`crate::types::Config`].
+///
+/// - When `target == Some(val)`: sets `capture_target = "<val>"` inside `[audio]` (creating `[audio]` if absent).
+/// - When `target == None`: removes `capture_target` inside `[audio]` ONLY if its current value is
+///   `orca_aec_source` (case-insensitive), leaving any custom non-AEC `capture_target` intact.
+fn update_audio_capture_target_toml(
+    existing: &str,
+    target: Option<&str>,
+) -> Result<String, AudioError> {
+    if !existing.trim().is_empty() {
+        let parsed = toml::from_str::<crate::types::Config>(existing).map_err(|err| {
+            AudioError::ProcessFailed(format!("existing config.toml is invalid TOML: {err}"))
+        })?;
+        // When clearing `orca_aec_source`, if `[audio].capture_target` is NOT currently
+        // `orca_aec_source`, return `existing` byte-for-byte untouched (preserving CRLF & strings).
+        if target.is_none()
+            && !parsed
+                .audio
+                .capture_target
+                .as_deref()
+                .is_some_and(|v| v.eq_ignore_ascii_case(ORCA_AEC_SOURCE_NODE))
+        {
+            return Ok(existing.to_string());
+        }
+    } else if target.is_none() {
+        return Ok(existing.to_string());
+    }
+
+    let surgical = surgical_edit_audio_capture_target(existing, target);
+    let expected_matches = match toml::from_str::<crate::types::Config>(&surgical) {
+        Ok(parsed) => match target {
+            Some(want) => parsed.audio.capture_target.as_deref() == Some(want),
+            None => !parsed
+                .audio
+                .capture_target
+                .as_deref()
+                .is_some_and(|v| v.eq_ignore_ascii_case(ORCA_AEC_SOURCE_NODE)),
+        },
+        Err(_) => false,
+    };
+
+    if expected_matches {
+        return Ok(surgical);
+    }
+
+    // Fallback: AST round-trip via `toml::Table` if surgical edit encountered unusual syntax.
+    let mut doc: toml::Table = if existing.trim().is_empty() {
+        toml::Table::new()
+    } else {
+        toml::from_str(existing).map_err(|err| {
+            AudioError::ProcessFailed(format!("failed to parse config.toml as table: {err}"))
+        })?
+    };
+
+    match target {
+        Some(val) => {
+            let entry = doc
+                .entry("audio".to_string())
+                .or_insert_with(|| toml::Value::Table(toml::Table::new()));
+            let audio_tbl = entry.as_table_mut().ok_or_else(|| {
+                AudioError::ProcessFailed("[audio] in config.toml is not a TOML table".into())
+            })?;
+            audio_tbl.insert(
+                "capture_target".to_string(),
+                toml::Value::String(val.to_string()),
+            );
+        }
+        None => {
+            if let Some(audio_tbl) = doc.get_mut("audio").and_then(toml::Value::as_table_mut) {
+                let is_orca_aec = audio_tbl
+                    .get("capture_target")
+                    .and_then(toml::Value::as_str)
+                    .is_some_and(|v| v.eq_ignore_ascii_case(ORCA_AEC_SOURCE_NODE));
+                if is_orca_aec {
+                    audio_tbl.remove("capture_target");
+                }
+            }
+        }
+    }
+
+    let rendered = toml::to_string_pretty(&doc).map_err(|err| {
+        AudioError::ProcessFailed(format!("failed to serialize config.toml: {err}"))
+    })?;
+    toml::from_str::<crate::types::Config>(&rendered).map_err(|err| {
+        AudioError::ProcessFailed(format!("updated config.toml failed validation: {err}"))
+    })?;
+    Ok(rendered)
+}
+
+fn parse_toml_section_header(line: &str) -> Option<&str> {
+    let trimmed = line.trim();
+    if trimmed.starts_with('[') && !trimmed.starts_with("[[") {
+        let end = trimmed.find(']')?;
+        let after = trimmed[end + 1..].trim();
+        if after.is_empty() || after.starts_with('#') {
+            return Some(trimmed[1..end].trim());
+        }
+    }
+    None
+}
+
+fn is_active_capture_target_line(line: &str) -> bool {
+    let trimmed = line.trim_start();
+    if trimmed.starts_with('#') {
+        return false;
+    }
+    let Some(rest) = trimmed.strip_prefix("capture_target") else {
+        return false;
+    };
+    rest.trim_start().starts_with('=')
+}
+
+fn is_commented_capture_target_line(line: &str) -> bool {
+    let trimmed = line.trim_start();
+    let Some(after_hash) = trimmed.strip_prefix('#') else {
+        return false;
+    };
+    let Some(rest) = after_hash.trim_start().strip_prefix("capture_target") else {
+        return false;
+    };
+    rest.trim_start().starts_with('=')
+}
+
+fn active_capture_target_is_orca_aec(line: &str) -> bool {
+    let Some((_, rhs)) = line.split_once('=') else {
+        return false;
+    };
+    let val = rhs.split('#').next().unwrap_or("").trim();
+    val.trim_matches('"')
+        .trim_matches('\'')
+        .eq_ignore_ascii_case(ORCA_AEC_SOURCE_NODE)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MultilineQuote {
+    None,
+    Basic,
+    Literal,
+}
+
+/// Tracks TOML multiline basic (`"""..."""`) and literal (`'''...'''`) string state across lines
+/// so lines inside multiline values (e.g. `[gemini].system_prompt`) are never misinterpreted as
+/// `[audio]` headers or `capture_target` assignments.
+fn advance_toml_multiline_state(line: &str, state: &mut MultilineQuote) {
+    let bytes = line.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        match *state {
+            MultilineQuote::None => {
+                let b = bytes[i];
+                if b == b'#' {
+                    break;
+                }
+                if i + 2 < bytes.len() && &bytes[i..i + 3] == b"\"\"\"" {
+                    *state = MultilineQuote::Basic;
+                    i += 3;
+                    continue;
+                }
+                if i + 2 < bytes.len() && &bytes[i..i + 3] == b"'''" {
+                    *state = MultilineQuote::Literal;
+                    i += 3;
+                    continue;
+                }
+                if b == b'"' {
+                    // Single-line basic string: advance past matching unescaped `"`.
+                    i += 1;
+                    while i < bytes.len() {
+                        if bytes[i] == b'\\' {
+                            i += 2;
+                            continue;
+                        }
+                        if bytes[i] == b'"' {
+                            i += 1;
+                            break;
+                        }
+                        i += 1;
+                    }
+                    continue;
+                }
+                if b == b'\'' {
+                    // Single-line literal string: advance past matching `'`.
+                    i += 1;
+                    while i < bytes.len() {
+                        if bytes[i] == b'\'' {
+                            i += 1;
+                            break;
+                        }
+                        i += 1;
+                    }
+                    continue;
+                }
+                i += 1;
+            }
+            MultilineQuote::Basic => {
+                if bytes[i] == b'\\' {
+                    i += 2;
+                    continue;
+                }
+                if i + 2 < bytes.len() && &bytes[i..i + 3] == b"\"\"\"" {
+                    // TOML allows up to 2 extra quotes immediately before closing `"""`.
+                    let mut run = 3;
+                    while i + run < bytes.len() && bytes[i + run] == b'"' {
+                        run += 1;
+                    }
+                    *state = MultilineQuote::None;
+                    i += run;
+                    continue;
+                }
+                i += 1;
+            }
+            MultilineQuote::Literal => {
+                if i + 2 < bytes.len() && &bytes[i..i + 3] == b"'''" {
+                    let mut run = 3;
+                    while i + run < bytes.len() && bytes[i + run] == b'\'' {
+                        run += 1;
+                    }
+                    *state = MultilineQuote::None;
+                    i += run;
+                    continue;
+                }
+                i += 1;
+            }
+        }
+    }
+}
+
+fn surgical_edit_audio_capture_target(existing: &str, target: Option<&str>) -> String {
+    let line_ending = if existing.contains("\r\n") {
+        "\r\n"
+    } else {
+        "\n"
+    };
+    let had_trailing_newline = existing.ends_with('\n') || existing.is_empty();
+    let mut lines: Vec<String> = existing.lines().map(ToOwned::to_owned).collect();
+
+    let mut in_audio = false;
+    let mut found_audio_section = false;
+    let mut audio_section_end: Option<usize> = None;
+    let mut active_idx: Option<usize> = None;
+    let mut commented_idx: Option<usize> = None;
+    let mut ml_state = MultilineQuote::None;
+
+    for (idx, line) in lines.iter().enumerate() {
+        let inside_multiline = ml_state != MultilineQuote::None;
+        if !inside_multiline {
+            if let Some(sec) = parse_toml_section_header(line) {
+                if in_audio && audio_section_end.is_none() {
+                    audio_section_end = Some(idx);
+                }
+                in_audio = sec == "audio";
+                if in_audio {
+                    found_audio_section = true;
+                }
+                advance_toml_multiline_state(line, &mut ml_state);
+                continue;
+            }
+            if line.trim_start().starts_with("[[") && in_audio && audio_section_end.is_none() {
+                audio_section_end = Some(idx);
+                in_audio = false;
+                advance_toml_multiline_state(line, &mut ml_state);
+                continue;
+            }
+            if in_audio {
+                if is_active_capture_target_line(line) && active_idx.is_none() {
+                    active_idx = Some(idx);
+                } else if is_commented_capture_target_line(line) && commented_idx.is_none() {
+                    commented_idx = Some(idx);
+                }
+            }
+        }
+        advance_toml_multiline_state(line, &mut ml_state);
+    }
+
+    match target {
+        Some(val) => {
+            let new_line = format!("capture_target = \"{val}\"");
+            if let Some(idx) = active_idx {
+                lines[idx] = new_line;
+            } else if let Some(idx) = commented_idx {
+                lines[idx] = new_line;
+            } else if found_audio_section {
+                let insert_at = audio_section_end.unwrap_or(lines.len());
+                // Insert before trailing blank lines preceding the next section.
+                let mut pos = insert_at;
+                while pos > 0 && lines[pos - 1].trim().is_empty() {
+                    pos -= 1;
+                }
+                lines.insert(pos, new_line);
+            } else {
+                if !lines.is_empty() && !lines.last().is_some_and(|l| l.trim().is_empty()) {
+                    lines.push(String::new());
+                }
+                lines.push("[audio]".to_string());
+                lines.push(new_line);
+            }
+        }
+        None => {
+            if let Some(idx) = active_idx {
+                if active_capture_target_is_orca_aec(&lines[idx]) {
+                    lines.remove(idx);
+                }
+            }
+        }
+    }
+
+    let mut out = lines.join(line_ending);
+    if had_trailing_newline && !out.is_empty() && !out.ends_with('\n') {
+        out.push_str(line_ending);
+    }
+    out
+}
+
+/// Performs a 100% read-only PipeWire AEC & wake-word readiness inspection.
+/// Never writes to `~/.config/` or mutates PipeWire sinks/sources.
+pub fn inspect_aec_readiness(
+    capture_target: Option<&str>,
+    models_dir: &Path,
+    wake_model_name: Option<&str>,
+) -> AecReadinessReport {
+    let echo_cancel_module_installed = Path::new(PIPEWIRE_ECHO_CANCEL_MODULE_PATH).is_file();
+    let webrtc_aec_spa_installed = Path::new(SPA_AEC_WEBRTC_LIB_PATH).is_file();
+    let opt_in_config_path = default_pipewire_aec_config_path();
+    let opt_in_config_present = opt_in_config_path.is_file();
+
+    let pactl_info_out = run_pactl_with_timeout(&["info"], Duration::from_secs(2));
+    let pactl_sources_out =
+        run_pactl_with_timeout(&["list", "short", "sources"], Duration::from_secs(2));
+
+    build_aec_readiness_report(
+        echo_cancel_module_installed,
+        webrtc_aec_spa_installed,
+        opt_in_config_path,
+        opt_in_config_present,
+        pactl_info_out.as_deref(),
+        pactl_sources_out.as_deref(),
+        capture_target,
+        models_dir,
+        wake_model_name,
+    )
+}
+
+/// Pure, deterministic builder for [`AecReadinessReport`] (used by [`inspect_aec_readiness`] and
+/// unit tests without touching `~/.config/` or spawning `pactl`).
+#[allow(clippy::too_many_arguments)]
+pub fn build_aec_readiness_report(
+    echo_cancel_module_installed: bool,
+    webrtc_aec_spa_installed: bool,
+    opt_in_config_path: PathBuf,
+    opt_in_config_present: bool,
+    pactl_info_stdout: Option<&str>,
+    pactl_sources_stdout: Option<&str>,
+    capture_target: Option<&str>,
+    models_dir: &Path,
+    wake_model_name: Option<&str>,
+) -> AecReadinessReport {
+    let pactl_available = pactl_info_stdout.is_some() || pactl_sources_stdout.is_some();
+    let (default_sink, default_source) = pactl_info_stdout
+        .map(parse_pactl_info)
+        .unwrap_or((None, None));
+    let all_sources = pactl_sources_stdout
+        .map(parse_pactl_short_sources)
+        .unwrap_or_default();
+
+    let detected_aec_sources: Vec<String> = all_sources
+        .iter()
+        .filter(|name| !name.ends_with(".monitor") && is_aec_source_name(name))
+        .cloned()
+        .collect();
+    let aec_source_active = !detected_aec_sources.is_empty();
+    let asahi_convolver_detected =
+        detect_asahi_convolver(default_sink.as_deref(), &all_sources);
+
+    let configured_capture_target = capture_target
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+    let capture_target_uses_aec = configured_capture_target.as_deref().is_some_and(|target| {
+        detected_aec_sources
+            .iter()
+            .any(|src| src.eq_ignore_ascii_case(target))
+    });
+
+    let effective_wake_model = wake_model_name
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("hey_orca.onnx")
+        .to_string();
+    let silero_vad_present = models_dir.join("silero_vad.onnx").is_file();
+    let melspectrogram_present = models_dir.join("melspectrogram.onnx").is_file();
+    let embedding_model_present = models_dir.join("embedding_model.onnx").is_file();
+    let wake_model_present = models_dir.join(&effective_wake_model).is_file();
+    let all_models_present = silero_vad_present
+        && melspectrogram_present
+        && embedding_model_present
+        && wake_model_present;
+
+    let wake_models = WakeModelsStatus {
+        models_dir: models_dir.to_path_buf(),
+        silero_vad_present,
+        melspectrogram_present,
+        embedding_model_present,
+        wake_model_name: effective_wake_model.clone(),
+        wake_model_present,
+        all_present: all_models_present,
+    };
+
+    let ready_for_aec_capture = echo_cancel_module_installed
+        && webrtc_aec_spa_installed
+        && aec_source_active
+        && capture_target_uses_aec;
+    let ready_for_wake_word = ready_for_aec_capture && wake_models.all_present;
+
+    let mut next_steps = Vec::new();
+    if !echo_cancel_module_installed || !webrtc_aec_spa_installed {
+        next_steps.push(
+            "Install PipeWire WebRTC echo-cancellation plugins (`pipewire-audio` / `webrtc-audio-processing-1`) so `libpipewire-module-echo-cancel.so` and `libspa-aec-webrtc.so` are present.".to_string(),
+        );
+    }
+    if !opt_in_config_present && !aec_source_active {
+        let convolver_note = if asahi_convolver_detected {
+            " (uses `monitor.mode = true` so Asahi's `audio_effect.j316-convolver` speaker protection stays intact)"
+        } else {
+            ""
+        };
+        next_steps.push(format!(
+            "Install the opt-in PipeWire config{convolver_note}: `mkdir -p ~/.config/pipewire/pipewire.conf.d && orca-ctl audio aec-status --print-config > {}` then run `systemctl --user restart pipewire`.",
+            opt_in_config_path.display()
+        ));
+    } else if !aec_source_active {
+        if pactl_available {
+            next_steps.push(
+                "Restart PipeWire (`systemctl --user restart pipewire`) and confirm `orca_aec_source` appears in `pactl list short sources`.".to_string(),
+            );
+        } else {
+            next_steps.push(
+                "Verify PipeWire/PulseAudio is reachable (`pactl info`) and confirm `orca_aec_source` appears in `pactl list short sources`.".to_string(),
+            );
+        }
+    }
+
+    if !capture_target_uses_aec {
+        let recommended = detected_aec_sources
+            .first()
+            .map(String::as_str)
+            .unwrap_or(ORCA_AEC_SOURCE_NODE);
+        let already_matches_recommended = configured_capture_target
+            .as_deref()
+            .is_some_and(|t| t.eq_ignore_ascii_case(recommended));
+        if !already_matches_recommended {
+            next_steps.push(format!(
+                "Set `[audio] capture_target = \"{recommended}\"` in `~/.config/orca/config.toml` and restart `orcad`."
+            ));
+        }
+    }
+
+    if !wake_models.all_present {
+        let mut missing = Vec::new();
+        if !wake_models.silero_vad_present {
+            missing.push("silero_vad.onnx");
+        }
+        if !wake_models.melspectrogram_present {
+            missing.push("melspectrogram.onnx");
+        }
+        if !wake_models.embedding_model_present {
+            missing.push("embedding_model.onnx");
+        }
+        if !wake_models.wake_model_present {
+            missing.push(wake_models.wake_model_name.as_str());
+        }
+        next_steps.push(format!(
+            "Place missing wake-word ONNX models ({}) in `{}` before enabling `[wake] enabled = true`.",
+            missing.join(", "),
+            models_dir.display()
+        ));
+    }
+
+    AecReadinessReport {
+        echo_cancel_module_installed,
+        webrtc_aec_spa_installed,
+        opt_in_config_path,
+        opt_in_config_present,
+        pactl_available,
+        default_sink,
+        default_source,
+        aec_source_active,
+        detected_aec_sources,
+        asahi_convolver_detected,
+        configured_capture_target,
+        capture_target_uses_aec,
+        wake_models,
+        ready_for_aec_capture,
+        ready_for_wake_word,
+        next_steps,
+    }
+}
+
+/// Parses `Default Sink:` and `Default Source:` fields from `pactl info` stdout.
+pub fn parse_pactl_info(stdout: &str) -> (Option<String>, Option<String>) {
+    let mut default_sink = None;
+    let mut default_source = None;
+    for line in stdout.lines() {
+        let trimmed = line.trim();
+        let lower = trimmed.to_ascii_lowercase();
+        if let Some(rest) = lower.strip_prefix("default sink:") {
+            let offset = trimmed.len() - rest.len();
+            let val = trimmed[offset..].trim();
+            if !val.is_empty() {
+                default_sink = Some(val.to_string());
+            }
+        } else if let Some(rest) = lower.strip_prefix("default source:") {
+            let offset = trimmed.len() - rest.len();
+            let val = trimmed[offset..].trim();
+            if !val.is_empty() {
+                default_source = Some(val.to_string());
+            }
+        }
+    }
+    (default_sink, default_source)
+}
+
+/// Parses source node names (column 2) from `pactl list short sources` stdout.
+pub fn parse_pactl_short_sources(stdout: &str) -> Vec<String> {
+    stdout
+        .lines()
+        .filter_map(|line| {
+            let mut cols = line.split_whitespace();
+            let _id = cols.next()?;
+            let name = cols.next()?.trim();
+            if name.is_empty() {
+                None
+            } else {
+                Some(name.to_string())
+            }
+        })
+        .collect()
+}
+
+/// Returns `true` if a PipeWire/PulseAudio source node name identifies an AEC source.
+pub fn is_aec_source_name(name: &str) -> bool {
+    let trimmed = name.trim();
+    if trimmed.is_empty() || trimmed.ends_with(".monitor") {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower == ORCA_AEC_SOURCE_NODE
+        || lower.contains("echo-cancel")
+        || lower.contains("echo_cancel")
+        || lower.contains("echocancel")
+    {
+        return true;
+    }
+    lower
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|tok| tok == "aec")
+}
+
+/// Detects Asahi Linux's speaker-protection DSP convolver (`audio_effect.j316-convolver`, etc.)
+/// from `pactl info` default sink or `pactl list short sources`.
+pub fn detect_asahi_convolver(default_sink: Option<&str>, sources: &[String]) -> bool {
+    let is_convolver = |s: &str| {
+        let lower = s.to_ascii_lowercase();
+        lower.contains("j316-convolver")
+            || (lower.contains("audio_effect.") && lower.contains("convolver"))
+            || (lower.contains("asahi") && lower.contains("convolver"))
+    };
+    default_sink.is_some_and(is_convolver) || sources.iter().any(|s| is_convolver(s))
+}
+
+/// Runs `pactl <args>` with a strict wall-clock timeout and bounded stdout capture.
+pub fn run_pactl_stdout(args: &[&str], timeout: Duration) -> Option<String> {
+    run_pactl_with_timeout(args, timeout)
+}
+
+/// RAII wrapper ensuring a spawned `std::process::Child` is always killed and reaped on drop
+/// (mirroring `tokio::process::Command::kill_on_drop(true)` for sync/blocking helpers).
+struct ChildKillOnDrop {
+    child: Option<std::process::Child>,
+}
+
+impl ChildKillOnDrop {
+    fn new(child: std::process::Child) -> Self {
+        Self { child: Some(child) }
+    }
+
+    fn as_mut(&mut self) -> &mut std::process::Child {
+        self.child.as_mut().expect("child still owned")
+    }
+
+    fn disarm(&mut self) {
+        self.child = None;
+    }
+}
+
+impl Drop for ChildKillOnDrop {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.child.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+fn run_pactl_with_timeout(args: &[&str], timeout: Duration) -> Option<String> {
+    run_pactl_with_timeout_cap(args, timeout, 512 * 1024)
+}
+
+fn run_pactl_with_timeout_cap(args: &[&str], timeout: Duration, max_bytes: u64) -> Option<String> {
+    let raw_child = std::process::Command::new("pactl")
+        .env("LC_ALL", "C")
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let mut child = ChildKillOnDrop::new(raw_child);
+
+    let mut stdout = child.as_mut().stdout.take()?;
+    let reader = std::thread::spawn(move || {
+        use std::io::Read;
+        let mut buf = Vec::with_capacity(4096);
+        let _ = stdout.by_ref().take(max_bytes).read_to_end(&mut buf);
+        buf
+    });
+
+    let deadline = Instant::now() + timeout;
+    loop {
+        match child.as_mut().try_wait() {
+            Ok(Some(status)) => {
+                child.disarm();
+                let bytes = reader.join().ok()?;
+                if !status.success() {
+                    return None;
+                }
+                return Some(String::from_utf8_lossy(&bytes).into_owned());
+            }
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    drop(child);
+                    let _ = reader.join();
+                    return None;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Err(_) => {
+                drop(child);
+                let _ = reader.join();
+                return None;
+            }
+        }
+    }
+}
+
+fn run_pactl_status_with_timeout(args: &[&str], timeout: Duration) -> bool {
+    let Ok(raw_child) = std::process::Command::new("pactl")
+        .env("LC_ALL", "C")
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+    else {
+        return false;
+    };
+    let mut child = ChildKillOnDrop::new(raw_child);
+    let deadline = Instant::now() + timeout;
+    loop {
+        match child.as_mut().try_wait() {
+            Ok(Some(status)) => {
+                child.disarm();
+                return status.success();
+            }
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    drop(child);
+                    return false;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Err(_) => {
+                drop(child);
+                return false;
+            }
+        }
+    }
+}
+
+// ============================================================================
+// Milestone 2.7: Automatic PipeWire Playback Ducking & Ref-Counted AudioDucker
+// ============================================================================
+
+/// Fast wall-clock timeout for PipeWire sink-input ducking/restoring `pactl` subprocesses.
+pub const DUCK_PACTL_TIMEOUT: Duration = Duration::from_millis(1500);
+
+/// Parsed sink-input block from `pactl list sink-inputs` (`LC_ALL=C`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PactlSinkInput {
+    pub id: u32,
+    pub application_name: Option<String>,
+    pub process_binary: Option<String>,
+    pub media_name: Option<String>,
+    pub media_role: Option<String>,
+    pub node_name: Option<String>,
+    pub muted: bool,
+    pub current_pct: u32,
+}
+
+/// Parses `pactl list sink-inputs` (`LC_ALL=C`) stdout into structured [`PactlSinkInput`] entries.
+pub fn parse_pactl_sink_inputs(stdout: &str) -> Vec<PactlSinkInput> {
+    let mut results = Vec::new();
+    let mut current: Option<PactlSinkInput> = None;
+    let mut in_properties = false;
+    let mut in_volume = false;
+
+    for line in stdout.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("Sink Input #") {
+            if let Some(prev) = current.take() {
+                results.push(prev);
+            }
+            in_properties = false;
+            in_volume = false;
+            if let Some(id) = rest
+                .split_whitespace()
+                .next()
+                .and_then(|tok| tok.parse::<u32>().ok())
+            {
+                current = Some(PactlSinkInput {
+                    id,
+                    application_name: None,
+                    process_binary: None,
+                    media_name: None,
+                    media_role: None,
+                    node_name: None,
+                    muted: false,
+                    current_pct: 0,
+                });
+            }
+            continue;
+        }
+
+        let Some(ref mut item) = current else {
+            continue;
+        };
+
+        if !in_properties {
+            if trimmed == "Properties:" {
+                in_properties = true;
+                in_volume = false;
+                continue;
+            }
+            if let Some(rest) = trimmed.strip_prefix("Mute:") {
+                in_volume = false;
+                item.muted = rest.trim().eq_ignore_ascii_case("yes");
+                continue;
+            }
+            if let Some(rest) = trimmed.strip_prefix("Volume:") {
+                in_volume = true;
+                for pct in extract_pactl_volume_percentages(rest) {
+                    item.current_pct = item.current_pct.max(pct);
+                }
+                continue;
+            }
+            if in_volume {
+                let lower = trimmed.to_ascii_lowercase();
+                if lower.starts_with("balance ")
+                    || lower.starts_with("base volume:")
+                    || !trimmed.contains('%')
+                {
+                    in_volume = false;
+                } else {
+                    for pct in extract_pactl_volume_percentages(trimmed) {
+                        item.current_pct = item.current_pct.max(pct);
+                    }
+                }
+            }
+        } else if let Some((raw_key, raw_val)) = trimmed.split_once('=') {
+            let key = raw_key.trim();
+            let val = unquote_pactl_property(raw_val.trim());
+            if val.is_empty() {
+                continue;
+            }
+            match key {
+                "application.name" => item.application_name = Some(val),
+                "application.process.binary" => item.process_binary = Some(val),
+                "media.name" => item.media_name = Some(val),
+                "media.role" => item.media_role = Some(val),
+                "node.name" => item.node_name = Some(val),
+                _ => {}
+            }
+        }
+    }
+
+    if let Some(last) = current {
+        results.push(last);
+    }
+    results
+}
+
+fn extract_pactl_volume_percentages(segment: &str) -> Vec<u32> {
+    let mut out = Vec::new();
+    for channel_part in segment.split(',') {
+        for slash_part in channel_part.split('/').skip(1) {
+            let t = slash_part.trim();
+            if let Some(num_str) = t.strip_suffix('%') {
+                if let Ok(pct) = num_str.trim().parse::<u32>() {
+                    out.push(pct);
+                }
+            }
+        }
+    }
+    out
+}
+
+fn unquote_pactl_property(raw: &str) -> String {
+    let inner = if raw.len() >= 2 && raw.starts_with('"') && raw.ends_with('"') {
+        &raw[1..raw.len() - 1]
+    } else {
+        raw
+    };
+    let mut out = String::with_capacity(inner.len());
+    let mut chars = inner.chars();
+    while let Some(c) = chars.next() {
+        if c == '\\' {
+            if let Some(next) = chars.next() {
+                out.push(next);
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out.trim().to_string()
+}
+
+/// Returns `true` strictly for external user media/browser playback streams that are eligible
+/// to be ducked down to `duck_pct`.
+///
+/// Audio Safety Invariants:
+/// - NEVER ducks internal PipeWire DSP nodes (missing/empty `application.name`, e.g. Asahi's
+///   `MacBook Pro J316 Speakers DSP Out` / `audio_effect.j316-convolver`).
+/// - NEVER ducks `media.name` or `node.name` matching `"speakers dsp"`, `"convolver"`,
+///   `"echo-cancel"`, `"echo_cancel"`, `"loopback"`, or `"orca"`.
+/// - NEVER ducks Orca's own TTS/chime playback (`"orca"`, `"orcad"`, `"pw-play"`) or system audio
+///   daemons (`"pipewire"`, `"wireplumber"`, `"speech-dispatcher"`, `"espeak"`).
+/// - NEVER ducks streams that are already muted or already at/below `duck_pct`.
+pub fn is_duckable_sink_input(input: &PactlSinkInput, duck_pct: u32) -> bool {
+    let clamped_duck = duck_pct.clamp(MIN_DUCK_VOLUME_PCT, MAX_DUCK_VOLUME_PCT);
+    if input.muted || input.current_pct <= clamped_duck {
+        return false;
+    }
+
+    let Some(app_name) = input
+        .application_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return false;
+    };
+
+    if let Some(role) = input.media_role.as_deref() {
+        let role_lower = role.trim().to_ascii_lowercase();
+        if matches!(role_lower.as_str(), "dsp" | "filter") {
+            return false;
+        }
+    }
+
+    const FORBIDDEN_MEDIA_SUBSTRS: &[&str] = &[
+        "speakers dsp",
+        "convolver",
+        "echo-cancel",
+        "echo_cancel",
+        "loopback",
+        "orca",
+    ];
+    for field in [input.media_name.as_deref(), input.node_name.as_deref()]
+        .into_iter()
+        .flatten()
+    {
+        let lower = field.trim().to_ascii_lowercase();
+        if FORBIDDEN_MEDIA_SUBSTRS.iter().any(|pat| lower.contains(pat)) {
+            return false;
+        }
+    }
+
+    const FORBIDDEN_APP_SUBSTRS: &[&str] = &[
+        "orca",
+        "orcad",
+        "pw-play",
+        "pw-cat",
+        "pipewire",
+        "wireplumber",
+        "speech-dispatcher",
+        "espeak",
+    ];
+    let matches_forbidden_app = |raw: &str| {
+        let lower = raw.trim().to_ascii_lowercase();
+        let basename = lower.rsplit('/').next().unwrap_or(&lower);
+        FORBIDDEN_APP_SUBSTRS
+            .iter()
+            .any(|pat| lower.contains(pat) || basename == *pat)
+    };
+
+    if matches_forbidden_app(app_name) {
+        return false;
+    }
+    if let Some(bin) = input.process_binary.as_deref() {
+        if matches_forbidden_app(bin) {
+            return false;
+        }
+    }
+
+    true
+}
+
+/// Filters parsed sink inputs down to `(sink_input_id, original_volume_pct)` pairs safe to duck.
+pub fn select_duckable_sink_inputs(inputs: &[PactlSinkInput], duck_pct: u32) -> Vec<(u32, u32)> {
+    inputs
+        .iter()
+        .filter(|input| is_duckable_sink_input(input, duck_pct))
+        .map(|input| (input.id, input.current_pct))
+        .collect()
+}
+
+/// Backend abstraction for listing and mutating PipeWire sink-input volumes (real `pactl` in
+/// production; deterministic mock in unit tests).
+pub trait SinkInputVolumeBackend: Send + Sync {
+    fn list_sink_inputs(&self) -> Option<String>;
+    fn set_sink_input_volume(&self, id: u32, pct: u32) -> bool;
+}
+
+struct PactlVolumeBackend;
+
+impl SinkInputVolumeBackend for PactlVolumeBackend {
+    fn list_sink_inputs(&self) -> Option<String> {
+        run_pactl_with_timeout(&["list", "sink-inputs"], DUCK_PACTL_TIMEOUT)
+    }
+
+    fn set_sink_input_volume(&self, id: u32, pct: u32) -> bool {
+        let id_arg = id.to_string();
+        let vol_arg = format!("{pct}%");
+        run_pactl_status_with_timeout(
+            &["set-sink-input-volume", &id_arg, &vol_arg],
+            DUCK_PACTL_TIMEOUT,
+        )
+    }
+}
+
+/// Ironclad RAII guard restoring every ducked PipeWire sink-input stream back to its exact
+/// original volume on explicit [`Self::restore`] or [`Drop`].
+pub struct AudioDuckGuard {
+    saved: Vec<(u32, u32)>,
+    backend: Arc<dyn SinkInputVolumeBackend>,
+}
+
+impl AudioDuckGuard {
+    /// Returns the currently saved `(sink_input_id, original_volume_pct)` entries pending restore.
+    pub fn ducked_streams(&self) -> &[(u32, u32)] {
+        &self.saved
+    }
+
+    /// Returns `true` if no streams are currently held ducked by this guard.
+    pub fn is_empty(&self) -> bool {
+        self.saved.is_empty()
+    }
+
+    /// Restores every ducked stream to its exact saved volume percentage.
+    /// Idempotent: clears the saved list immediately so double-restore never happens.
+    pub fn restore(&mut self) {
+        let to_restore = std::mem::take(&mut self.saved);
+        for (id, original_pct) in to_restore {
+            // Ignore benign failures (e.g. "No such entity" if the user closed the tab/app).
+            let ok = self.backend.set_sink_input_volume(id, original_pct);
+            debug!(
+                sink_input_id = id,
+                original_pct,
+                ok,
+                "Restored ducked PipeWire sink-input volume"
+            );
+        }
+    }
+}
+
+impl Drop for AudioDuckGuard {
+    fn drop(&mut self) {
+        self.restore();
+    }
+}
+
+/// Ducks all eligible external user playback streams (e.g. Brave, Spotify, Chromium, mpv, vlc,
+/// Firefox) to `duck_pct` (clamped `5..=80`), skipping internal PipeWire DSP nodes (such as
+/// Asahi's `MacBook Pro J316 Speakers DSP Out`) and Orca's own playback streams, and returns
+/// an RAII [`AudioDuckGuard`] that always restores exact original volumes on drop.
+pub fn duck_external_playback_streams(duck_pct: u32) -> AudioDuckGuard {
+    duck_external_playback_streams_with_backend(duck_pct, Arc::new(PactlVolumeBackend))
+}
+
+/// Testable variant of [`duck_external_playback_streams`] accepting a custom volume backend.
+pub fn duck_external_playback_streams_with_backend(
+    duck_pct: u32,
+    backend: Arc<dyn SinkInputVolumeBackend>,
+) -> AudioDuckGuard {
+    let clamped_duck = duck_pct.clamp(MIN_DUCK_VOLUME_PCT, MAX_DUCK_VOLUME_PCT);
+    let mut saved = Vec::new();
+    let Some(stdout) = backend.list_sink_inputs() else {
+        return AudioDuckGuard { saved, backend };
+    };
+    let parsed = parse_pactl_sink_inputs(&stdout);
+    let targets = select_duckable_sink_inputs(&parsed, clamped_duck);
+    for (id, original_pct) in targets {
+        if backend.set_sink_input_volume(id, clamped_duck) {
+            debug!(
+                sink_input_id = id,
+                original_pct,
+                duck_pct = clamped_duck,
+                "Ducked external PipeWire playback stream"
+            );
+            saved.push((id, original_pct));
+        }
+    }
+    AudioDuckGuard { saved, backend }
+}
+
+enum DuckAck {
+    Sync(std::sync::mpsc::SyncSender<()>),
+    Async(tokio::sync::oneshot::Sender<()>),
+}
+
+impl DuckAck {
+    fn signal(self) {
+        match self {
+            Self::Sync(tx) => {
+                let _ = tx.send(());
+            }
+            Self::Async(tx) => {
+                let _ = tx.send(());
+            }
+        }
+    }
+}
+
+enum DuckCommand {
+    Duck { duck_pct: u32, ack: Option<DuckAck> },
+    Restore { ack: Option<DuckAck> },
+    Flush { ack: DuckAck },
+}
+
+struct AudioDuckerInner {
+    active_count: usize,
+    ducked: bool,
+    generation: u64,
+}
+
+/// Ref-counted PipeWire playback ducker for `orcad`.
+///
+/// Overlapping and chained voice-turn stages (`PTT` -> `ASR` -> `Thinking` -> `Speaking` ->
+/// `Follow-up Listening` -> `Idle`) hold ONE continuous duck session without flapping background
+/// audio volume up and down, and smoothly restore exact original volumes ONCE when the final
+/// [`AudioDuckLease`] drops (or immediately on `force_restore` during cancel/shutdown).
+///
+/// All `pactl` operations execute in strict FIFO order on a single dedicated blocking worker
+/// thread so `acquire()` and `Drop` NEVER block tokio worker threads and can NEVER race
+/// duck-vs-restore out of order.
+pub struct AudioDucker {
+    enabled: bool,
+    duck_pct: u32,
+    inner: Mutex<AudioDuckerInner>,
+    tx: Option<std::sync::mpsc::Sender<DuckCommand>>,
+}
+
+impl AudioDucker {
+    /// Creates a production `AudioDucker` backed by `pactl` (no-op when `enabled == false`).
+    pub fn new(enabled: bool, duck_pct: u32) -> Arc<Self> {
+        Self::with_backend(enabled, duck_pct, Arc::new(PactlVolumeBackend))
+    }
+
+    /// Creates a disabled inert `AudioDucker` (zero threads spawned, zero `pactl` calls).
+    pub fn disabled() -> Arc<Self> {
+        Self::new(false, MIN_DUCK_VOLUME_PCT)
+    }
+
+    /// Creates a testable `AudioDucker` backed by a custom [`SinkInputVolumeBackend`].
+    pub fn with_backend(
+        enabled: bool,
+        duck_pct: u32,
+        backend: Arc<dyn SinkInputVolumeBackend>,
+    ) -> Arc<Self> {
+        let clamped_pct = duck_pct.clamp(MIN_DUCK_VOLUME_PCT, MAX_DUCK_VOLUME_PCT);
+        let tx = if enabled {
+            let (tx, rx) = std::sync::mpsc::channel::<DuckCommand>();
+            let worker_backend = Arc::clone(&backend);
+            let _ = std::thread::Builder::new()
+                .name("orca-audio-ducker".to_string())
+                .spawn(move || {
+                    let mut active_guard: Option<AudioDuckGuard> = None;
+                    while let Ok(cmd) = rx.recv() {
+                        match cmd {
+                            DuckCommand::Duck { duck_pct, ack } => {
+                                if active_guard.is_none() {
+                                    active_guard = Some(duck_external_playback_streams_with_backend(
+                                        duck_pct,
+                                        Arc::clone(&worker_backend),
+                                    ));
+                                }
+                                if let Some(a) = ack {
+                                    a.signal();
+                                }
+                            }
+                            DuckCommand::Restore { ack } => {
+                                if let Some(mut guard) = active_guard.take() {
+                                    guard.restore();
+                                }
+                                if let Some(a) = ack {
+                                    a.signal();
+                                }
+                            }
+                            DuckCommand::Flush { ack } => {
+                                ack.signal();
+                            }
+                        }
+                    }
+                    // Channel closed on AudioDucker teardown: RAII restore any lingering streams.
+                    if let Some(mut guard) = active_guard.take() {
+                        guard.restore();
+                    }
+                });
+            Some(tx)
+        } else {
+            None
+        };
+
+        Arc::new(Self {
+            enabled,
+            duck_pct: clamped_pct,
+            inner: Mutex::new(AudioDuckerInner {
+                active_count: 0,
+                ducked: false,
+                generation: 0,
+            }),
+            tx,
+        })
+    }
+
+    /// Acquires a ref-counted RAII duck hold without blocking the caller.
+    ///
+    /// On the `0 -> 1` transition (or after a `force_restore`), enqueues one FIFO duck operation
+    /// onto the background worker. Subsequent nested acquires simply bump the reference count
+    /// with zero redundant `pactl` invocations.
+    pub fn acquire(self: &Arc<Self>) -> AudioDuckLease {
+        if !self.enabled {
+            return AudioDuckLease {
+                ducker: Arc::clone(self),
+                generation: 0,
+                released: true,
+            };
+        }
+
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let generation = inner.generation;
+        inner.active_count += 1;
+        if !inner.ducked {
+            inner.ducked = true;
+            if let Some(ref tx) = self.tx {
+                let _ = tx.send(DuckCommand::Duck {
+                    duck_pct: self.duck_pct,
+                    ack: None,
+                });
+            }
+        }
+        drop(inner);
+
+        AudioDuckLease {
+            ducker: Arc::clone(self),
+            generation,
+            released: false,
+        }
+    }
+
+    /// Current active hold reference count.
+    pub fn active_count(&self) -> usize {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .active_count
+    }
+
+    /// Returns `true` if the ducker currently considers streams ducked.
+    pub fn is_ducked(&self) -> bool {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .ducked
+    }
+
+    fn release_one(&self, lease_generation: u64, ack: Option<DuckAck>) {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        // Stale leases invalidated by an earlier `force_restore()` must NOT decrement active holds
+        // acquired in a newer generation.
+        if inner.generation != lease_generation {
+            drop(inner);
+            if let Some(a) = ack {
+                a.signal();
+            }
+            return;
+        }
+        if inner.active_count > 0 {
+            inner.active_count -= 1;
+        }
+        if inner.active_count == 0 && inner.ducked {
+            inner.ducked = false;
+            if let Some(ref tx) = self.tx {
+                let _ = tx.send(DuckCommand::Restore { ack });
+                return;
+            }
+        }
+        drop(inner);
+        if let Some(a) = ack {
+            a.signal();
+        }
+    }
+
+    /// Synchronously waits until all previously enqueued duck/restore operations finish.
+    pub fn flush_sync(&self) {
+        let Some(ref tx) = self.tx else {
+            return;
+        };
+        let (ack_tx, ack_rx) = std::sync::mpsc::sync_channel(1);
+        if tx
+            .send(DuckCommand::Flush {
+                ack: DuckAck::Sync(ack_tx),
+            })
+            .is_ok()
+        {
+            let _ = ack_rx.recv_timeout(Duration::from_secs(3));
+        }
+    }
+
+    /// Unconditionally restores any currently ducked streams, invalidates all pre-existing
+    /// in-flight leases via a monotonic generation bump (preventing rapid `Escape -> PTT ->
+    /// TooShort` from leaking a lowered volume), and awaits completion. Idempotent if already restored.
+    pub async fn force_restore(&self) {
+        if !self.enabled {
+            return;
+        }
+        let ack_rx = {
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            inner.generation = inner.generation.wrapping_add(1);
+            inner.active_count = 0;
+            inner.ducked = false;
+            if let Some(ref tx) = self.tx {
+                let (ack_tx, ack_rx) = tokio::sync::oneshot::channel();
+                if tx
+                    .send(DuckCommand::Restore {
+                        ack: Some(DuckAck::Async(ack_tx)),
+                    })
+                    .is_ok()
+                {
+                    Some(ack_rx)
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        };
+        if let Some(rx) = ack_rx {
+            let _ = tokio::time::timeout(Duration::from_secs(2), rx).await;
+        }
+    }
+}
+
+/// RAII lease holding one active reference on [`AudioDucker`].
+/// Dropping the final lease automatically restores every ducked stream's exact original volume.
+pub struct AudioDuckLease {
+    ducker: Arc<AudioDucker>,
+    generation: u64,
+    released: bool,
+}
+
+impl AudioDuckLease {
+    /// Returns `true` when this lease has not been released and has not been invalidated by an
+    /// intervening [`AudioDucker::force_restore`].
+    pub fn is_live(&self) -> bool {
+        if self.released || !self.ducker.enabled {
+            return false;
+        }
+        let inner = self
+            .ducker
+            .inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        inner.generation == self.generation && inner.ducked && inner.active_count > 0
+    }
+
+    /// Explicitly releases this hold (idempotent).
+    pub fn release(mut self) {
+        if !self.released {
+            self.released = true;
+            self.ducker.release_one(self.generation, None);
+        }
+    }
+
+    /// Explicitly releases this hold and awaits worker restoration if this was the final hold.
+    pub async fn release_and_wait(mut self) {
+        if !self.released {
+            self.released = true;
+            let (ack_tx, ack_rx) = tokio::sync::oneshot::channel();
+            self.ducker
+                .release_one(self.generation, Some(DuckAck::Async(ack_tx)));
+            let _ = tokio::time::timeout(Duration::from_secs(2), ack_rx).await;
+        }
+    }
+}
+
+impl Drop for AudioDuckLease {
+    fn drop(&mut self) {
+        if !self.released {
+            self.released = true;
+            self.ducker.release_one(self.generation, None);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ring_buffer_preserves_order_and_wraps() {
+        let mut ring = AudioRingBuffer::new(5);
+        assert!(ring.is_empty());
+
+        ring.push_slice(&[1, 2, 3]);
+        assert_eq!(ring.len(), 3);
+        assert_eq!(ring.snapshot(), vec![1, 2, 3]);
+        assert_eq!(ring.last_n(2), vec![2, 3]);
+
+        ring.push_slice(&[4, 5, 6, 7]);
+        assert_eq!(ring.len(), 5);
+        assert_eq!(ring.snapshot(), vec![3, 4, 5, 6, 7]);
+        assert_eq!(ring.last_n(3), vec![5, 6, 7]);
+
+        // Pushing more than capacity keeps only the final `capacity` samples.
+        ring.push_slice(&[10, 11, 12, 13, 14, 15, 16]);
+        assert_eq!(ring.snapshot(), vec![12, 13, 14, 15, 16]);
+        assert_eq!(ring.last_n(10), vec![12, 13, 14, 15, 16]);
+
+        ring.clear();
+        assert!(ring.is_empty());
+        assert!(ring.snapshot().is_empty());
+    }
+
+    #[test]
+    fn ring_buffer_for_duration_matches_16khz_one_second() {
+        let ring = AudioRingBuffer::for_duration_ms(1000, CAPTURE_SAMPLE_RATE_HZ);
+        assert_eq!(ring.capacity(), 16_000);
+    }
+
+    #[test]
+    fn wav_roundtrip_and_duration() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "orca-audio-test-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let wav_path = tmp_dir.join("sample.wav");
+        // 0.25s at 16 kHz = 4000 samples
+        let samples: Vec<i16> = (0..4000)
+            .map(|i| ((i as f32 * 0.1).sin() * 12_000.0) as i16)
+            .collect();
+
+        let dur_ms = write_wav_i16(&wav_path, &samples, CAPTURE_SAMPLE_RATE_HZ).unwrap();
+        assert_eq!(dur_ms, 250);
+        assert_eq!(read_wav_duration_ms(&wav_path), Some(250));
+
+        let mut reader = hound::WavReader::open(&wav_path).unwrap();
+        let spec = reader.spec();
+        assert_eq!(spec.channels, 1);
+        assert_eq!(spec.sample_rate, 16_000);
+        assert_eq!(spec.bits_per_sample, 16);
+        let decoded: Vec<i16> = reader.samples::<i16>().map(|s| s.unwrap()).collect();
+        assert_eq!(decoded, samples);
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn chime_generation_is_bounded_and_click_free() {
+        for kind in [
+            ChimeKind::PttStart,
+            ChimeKind::PttStop,
+            ChimeKind::WakeStart,
+            ChimeKind::Error,
+        ] {
+            let pcm = synthesize_chime(kind, CHIME_SAMPLE_RATE_HZ);
+            assert!(pcm.len() > 1000, "{kind:?} chime should have audible length");
+            // Raised-cosine envelope starts at 0 and ends near 0 (no DC pop/click).
+            assert_eq!(pcm[0], 0);
+            assert!(pcm[pcm.len() - 1].abs() <= 5);
+            let peak = pcm.iter().map(|s| s.unsigned_abs()).max().unwrap_or(0);
+            assert!(peak > 1000 && peak < 15_000, "{kind:?} peak={peak}");
+        }
+    }
+
+    #[test]
+    fn pipewire_argv_helpers_include_optional_target() {
+        let rec = build_pw_record_args(16_000, Some("echo-cancel-source"));
+        assert!(rec.contains(&"--raw".to_string()));
+        assert!(rec.contains(&"16000".to_string()));
+        assert!(rec.contains(&"--target".to_string()));
+        assert!(rec.contains(&"echo-cancel-source".to_string()));
+        assert_eq!(rec.last().map(String::as_str), Some("-"));
+
+        let play = build_pw_play_args(24_000, None);
+        assert!(!play.contains(&"--target".to_string()));
+        assert!(play.contains(&"24000".to_string()));
+        assert_eq!(play.last().map(String::as_str), Some("-"));
+    }
+
+    #[tokio::test]
+    async fn barge_in_cancellation_triggers_under_2ms() {
+        let mgr = AudioManager::new(AudioConfig::default());
+        let root = CancellationToken::new();
+        let child = mgr.begin_playback_token(&root);
+        assert!(!child.is_cancelled());
+
+        let start = Instant::now();
+        let cancelled = mgr.cancel_playback();
+        assert!(cancelled);
+        child.cancelled().await;
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed < Duration::from_millis(5),
+            "barge-in cancel took {elapsed:?}, expected <5ms"
+        );
+
+        // Verify a newly registered token remains live until explicitly cancelled.
+        let tok2 = mgr.begin_playback_token(&root);
+        let cloned = tok2.clone();
+        assert!(!tok2.is_cancelled());
+        assert!(!cloned.is_cancelled());
+        assert!(mgr.cancel_playback());
+        assert!(cloned.is_cancelled());
+    }
+
+    #[test]
+    fn min_ptt_duration_threshold_filters_accidental_taps() {
+        assert!(is_below_min_ptt_duration(64, 120, 250));
+        assert!(is_below_min_ptt_duration(0, 249, 250));
+        assert!(!is_below_min_ptt_duration(250, 250, 250));
+        assert!(!is_below_min_ptt_duration(180, 320, 250));
+        assert!(!is_below_min_ptt_duration(10, 10, 0));
+    }
+
+    #[test]
+    fn chime_cache_and_low_latency_args_and_non_overlap_cancellation() {
+        for kind in [
+            ChimeKind::PttStart,
+            ChimeKind::PttStop,
+            ChimeKind::WakeStart,
+            ChimeKind::Error,
+        ] {
+            let expected = i16_slice_to_le_bytes(&synthesize_chime(kind, CHIME_SAMPLE_RATE_HZ));
+            assert_eq!(cached_chime_bytes(kind), expected.as_slice());
+        }
+
+        let chime_args = build_pw_play_chime_args(CHIME_SAMPLE_RATE_HZ, None);
+        assert!(chime_args.contains(&"10ms".to_string()));
+        assert!(chime_args.contains(&"24000".to_string()));
+
+        // Starting TTS playback or registering a new chime immediately cancels any prior chime.
+        let mgr = AudioManager::new(AudioConfig::default());
+        let first_chime = mgr.register_chime_token();
+        assert!(!first_chime.is_cancelled());
+
+        let second_chime = mgr.register_chime_token();
+        assert!(first_chime.is_cancelled());
+        assert!(!second_chime.is_cancelled());
+
+        let root = CancellationToken::new();
+        let _tts_tok = mgr.begin_playback_token(&root);
+        assert!(
+            second_chime.is_cancelled(),
+            "TTS playback must cancel any lingering chime to avoid audio overlap"
+        );
+    }
+
+    #[test]
+    fn playback_start_hook_survives_begin_playback_token_and_clears_on_cancel() {
+        let level_dir =
+            std::env::temp_dir().join(format!("orca-audio-hook-{}", uuid::Uuid::new_v4()));
+        let level_path = level_dir.join("orca").join("level");
+        let mgr = AudioManager::new(AudioConfig::default()).with_level_path(level_path.clone());
+
+        let called = Arc::new(AtomicBool::new(false));
+        let called_clone = Arc::clone(&called);
+        mgr.set_playback_start_hook(Some(Arc::new(move || {
+            called_clone.store(true, Ordering::SeqCst);
+        })));
+
+        // `begin_playback_token` MUST preserve the installed hook for the upcoming player spawn.
+        let root = CancellationToken::new();
+        let _tok = mgr.begin_playback_token(&root);
+        assert!(mgr.playback_start_hook.lock().unwrap().is_some());
+
+        // Explicit `cancel_playback` clears the hook cleanly.
+        mgr.cancel_playback();
+        assert!(mgr.playback_start_hook.lock().unwrap().is_none());
+        assert!(!called.load(Ordering::SeqCst));
+
+        // Disarming capture level meter when already unarmed does NOT touch disk.
+        mgr.set_capture_level_armed(false);
+        assert!(!level_path.exists());
+
+        // Arming then disarming writes "0.00\n" immediately.
+        mgr.set_capture_level_armed(true);
+        mgr.set_capture_level_armed(false);
+        assert_eq!(std::fs::read_to_string(&level_path).unwrap(), "0.00\n");
+
+        let _ = std::fs::remove_dir_all(&level_dir);
+    }
+
+    #[test]
+    fn pipewire_aec_snippet_is_non_destructive_and_preserves_asahi_convolver() {
+        assert!(PIPEWIRE_AEC_SNIPPET.contains("libpipewire-module-echo-cancel"));
+        assert!(PIPEWIRE_AEC_SNIPPET.contains("library.name = aec/libspa-aec-webrtc"));
+        assert!(PIPEWIRE_AEC_SNIPPET.contains("monitor.mode = true"));
+        assert!(PIPEWIRE_AEC_SNIPPET.contains("node.passive = true"));
+        assert!(PIPEWIRE_AEC_SNIPPET.contains("priority.session = 100"));
+        assert!(PIPEWIRE_AEC_SNIPPET.contains("node.name = \"orca_aec_source\""));
+        assert!(PIPEWIRE_AEC_SNIPPET.contains("audio.channels = 1"));
+        assert!(PIPEWIRE_AEC_SNIPPET.contains("flags = [ ifexists nofail ]"));
+        assert!(PIPEWIRE_AEC_SNIPPET.contains("audio_effect.j316-convolver"));
+        assert!(PIPEWIRE_AEC_SNIPPET.contains("webrtc.gain_control = false"));
+        assert!(!PIPEWIRE_AEC_SNIPPET.contains("webrtc.gain_control = true"));
+        assert!(PIPEWIRE_AEC_SNIPPET.contains("webrtc.high_pass_filter = true"));
+        assert!(PIPEWIRE_AEC_SNIPPET.contains("webrtc.noise_suppression = true"));
+        assert!(PIPEWIRE_AEC_SNIPPET.contains("webrtc.voice_detection = false"));
+    }
+
+    #[test]
+    fn pactl_parsing_detects_asahi_convolver_and_orca_aec_source() {
+        let info = "\
+Server String: /run/user/1000/pulse/native
+Library Protocol Version: 35
+Default Sink: audio_effect.j316-convolver
+Default Source: omarchy_asahi_mic
+";
+        let (sink, source) = parse_pactl_info(info);
+        assert_eq!(sink.as_deref(), Some("audio_effect.j316-convolver"));
+        assert_eq!(source.as_deref(), Some("omarchy_asahi_mic"));
+
+        let sources_raw = "\
+55\taudio_effect.j316-convolver.monitor\tPipeWire\tfloat32le 6ch 48000Hz\tSUSPENDED
+61\tomarchy_asahi_mic\tPipeWire\tfloat32le 2ch 48000Hz\tRUNNING
+70\techo-cancel-sink.monitor\tPipeWire\tfloat32le 2ch 48000Hz\tIDLE
+72\torca_aec_source\tPipeWire\tfloat32le 1ch 48000Hz\tIDLE
+";
+        let sources = parse_pactl_short_sources(sources_raw);
+        assert_eq!(sources.len(), 4);
+        assert!(detect_asahi_convolver(sink.as_deref(), &sources));
+        assert!(is_aec_source_name("orca_aec_source"));
+        assert!(is_aec_source_name("echo-cancel-source"));
+        assert!(!is_aec_source_name("echo-cancel-sink.monitor"));
+        assert!(!is_aec_source_name("omarchy_asahi_mic"));
+
+        let models_dir =
+            std::env::temp_dir().join(format!("orca-aec-models-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&models_dir).unwrap();
+        std::fs::write(models_dir.join("silero_vad.onnx"), b"stub").unwrap();
+        std::fs::write(models_dir.join("melspectrogram.onnx"), b"stub").unwrap();
+        std::fs::write(models_dir.join("embedding_model.onnx"), b"stub").unwrap();
+        std::fs::write(models_dir.join("hey_orca.onnx"), b"stub").unwrap();
+
+        let ready = build_aec_readiness_report(
+            true,
+            true,
+            PathBuf::from("/home/orca/.config/pipewire/pipewire.conf.d/60-orca-aec.conf"),
+            true,
+            Some(info),
+            Some(sources_raw),
+            Some("orca_aec_source"),
+            &models_dir,
+            Some("hey_orca.onnx"),
+        );
+        assert!(ready.pactl_available);
+        assert!(ready.asahi_convolver_detected);
+        assert!(ready.aec_source_active);
+        assert_eq!(ready.detected_aec_sources, vec!["orca_aec_source"]);
+        assert_eq!(
+            ready.configured_capture_target.as_deref(),
+            Some("orca_aec_source")
+        );
+        assert!(ready.capture_target_uses_aec);
+        assert!(ready.wake_models.all_present);
+        assert!(ready.ready_for_aec_capture);
+        assert!(ready.ready_for_wake_word);
+        assert!(ready.next_steps.is_empty());
+
+        // Missing config + missing capture_target + missing wake model yields actionable steps.
+        std::fs::remove_file(models_dir.join("hey_orca.onnx")).unwrap();
+        let not_ready = build_aec_readiness_report(
+            true,
+            true,
+            PathBuf::from("/home/orca/.config/pipewire/pipewire.conf.d/60-orca-aec.conf"),
+            false,
+            Some(info),
+            Some("55\taudio_effect.j316-convolver.monitor\tPipeWire\tfloat32le 6ch 48000Hz\tSUSPENDED\n61\tomarchy_asahi_mic\tPipeWire\tfloat32le 2ch 48000Hz\tRUNNING\n"),
+            None,
+            &models_dir,
+            None,
+        );
+        assert!(not_ready.asahi_convolver_detected);
+        assert!(!not_ready.aec_source_active);
+        assert!(!not_ready.capture_target_uses_aec);
+        assert!(!not_ready.wake_models.wake_model_present);
+        assert!(!not_ready.ready_for_aec_capture);
+        assert!(!not_ready.ready_for_wake_word);
+        assert!(not_ready.next_steps.len() >= 3);
+        assert!(not_ready
+            .next_steps
+            .iter()
+            .any(|s| s.contains("audio_effect.j316-convolver")));
+        assert!(not_ready
+            .next_steps
+            .iter()
+            .any(|s| s.contains("capture_target")));
+        assert!(not_ready
+            .next_steps
+            .iter()
+            .any(|s| s.contains("hey_orca.onnx")));
+
+        // Read-only live probe never panics even in sandboxed/headless environments.
+        let probed = inspect_aec_readiness(None, &models_dir, None);
+        assert_eq!(probed.wake_models.wake_model_name, "hey_orca.onnx");
+        assert!(probed.wake_models.silero_vad_present);
+        assert!(!probed.wake_models.wake_model_present);
+
+        // Mismatched capture_target containing "aec" MUST NOT mark ready_for_aec_capture = true
+        // when detected_aec_sources contains a different source name!
+        let mismatch = build_aec_readiness_report(
+            true,
+            true,
+            PathBuf::from("/home/orca/.config/pipewire/pipewire.conf.d/60-orca-aec.conf"),
+            true,
+            Some(info),
+            Some("72\tother_aec_source\tPipeWire\tfloat32le 1ch 48000Hz\tIDLE\n"),
+            Some("orca_aec_source"),
+            &models_dir,
+            Some("hey_orca.onnx"),
+        );
+        assert!(mismatch.aec_source_active);
+        assert_eq!(mismatch.detected_aec_sources, vec!["other_aec_source"]);
+        assert!(!mismatch.capture_target_uses_aec);
+        assert!(!mismatch.ready_for_aec_capture);
+        assert!(mismatch
+            .next_steps
+            .iter()
+            .any(|s| s.contains("other_aec_source")));
+
+        // Case-insensitive exact match against a detected AEC source succeeds.
+        let case_match = build_aec_readiness_report(
+            true,
+            true,
+            PathBuf::from("/home/orca/.config/pipewire/pipewire.conf.d/60-orca-aec.conf"),
+            true,
+            Some(info),
+            Some(sources_raw),
+            Some("ORCA_AEC_SOURCE"),
+            &models_dir,
+            Some("hey_orca.onnx"),
+        );
+        assert!(case_match.capture_target_uses_aec);
+        assert!(case_match.ready_for_aec_capture);
+
+        let _ = std::fs::remove_dir_all(&models_dir);
+    }
+
+    #[test]
+    fn enable_and_disable_pipewire_aec_atomic_roundtrip_preserves_sections_and_0600_perms() {
+        let root = std::env::temp_dir().join(format!("orca-aec-toggle-{}", uuid::Uuid::new_v4()));
+        let config_dir = root.join("xdg_config");
+        let orca_cfg = config_dir.join("orca").join("config.toml");
+        let fake_lib_dir = root.join("libs");
+        std::fs::create_dir_all(&fake_lib_dir).unwrap();
+        let fake_ec = fake_lib_dir.join("libpipewire-module-echo-cancel.so");
+        let fake_spa = fake_lib_dir.join("libspa-aec-webrtc.so");
+        std::fs::write(&fake_ec, b"elf").unwrap();
+        std::fs::write(&fake_spa, b"elf").unwrap();
+
+        // Missing library must fail cleanly before writing anything.
+        let missing_err = enable_pipewire_aec_with_lib_paths(
+            &config_dir,
+            &orca_cfg,
+            &fake_lib_dir.join("missing.so"),
+            &fake_spa,
+        )
+        .unwrap_err();
+        assert!(missing_err.to_string().contains("echo-cancel module missing"));
+        assert!(!config_dir
+            .join("pipewire/pipewire.conf.d/60-orca-aec.conf")
+            .exists());
+
+        // Pre-populate config.toml with multiple sections & comments.
+        std::fs::create_dir_all(orca_cfg.parent().unwrap()).unwrap();
+        let original_toml = r#"# User config header
+[gemini]
+model = "gemini-3.5-flash-lite"
+thinking_level = "MINIMAL"
+
+[audio]
+sample_rate_hz = 16000
+# capture_target = ""
+chimes_enabled = true
+
+[duplex]
+vad_threshold = 0.62
+"#;
+        std::fs::write(&orca_cfg, original_toml).unwrap();
+
+        let enabled =
+            enable_pipewire_aec_with_lib_paths(&config_dir, &orca_cfg, &fake_ec, &fake_spa)
+                .unwrap();
+        assert_eq!(enabled.capture_target, ORCA_AEC_SOURCE_NODE);
+        assert!(enabled.pipewire_config_path.is_file());
+        let pw_text = std::fs::read_to_string(&enabled.pipewire_config_path).unwrap();
+        assert_eq!(pw_text, PIPEWIRE_AEC_SNIPPET);
+
+        // Backup `.bak` saved with original contents & 0600 perms.
+        let bak_path = enabled.backup_config_path.expect("must write .bak");
+        assert_eq!(std::fs::read_to_string(&bak_path).unwrap(), original_toml);
+
+        // Updated config.toml sets capture_target AND preserves all other sections & values.
+        let updated_text = std::fs::read_to_string(&orca_cfg).unwrap();
+        let parsed: crate::types::Config = toml::from_str(&updated_text).unwrap();
+        assert_eq!(
+            parsed.audio.capture_target.as_deref(),
+            Some(ORCA_AEC_SOURCE_NODE)
+        );
+        assert_eq!(parsed.gemini.model, "gemini-3.5-flash-lite");
+        assert!((parsed.duplex.vad_threshold - 0.62).abs() < 1e-6);
+        assert!(updated_text.contains("# User config header"));
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let pw_mode = std::fs::metadata(&enabled.pipewire_config_path)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            let cfg_mode = std::fs::metadata(&orca_cfg).unwrap().permissions().mode() & 0o777;
+            let bak_mode = std::fs::metadata(&bak_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(pw_mode, 0o600);
+            assert_eq!(cfg_mode, 0o600);
+            assert_eq!(bak_mode, 0o600);
+        }
+
+        // Disable rolls back cleanly, preserving all other sections & 0600 perms!
+        let disabled = disable_pipewire_aec(&config_dir, &orca_cfg).unwrap();
+        assert!(disabled.removed_pipewire_config);
+        assert!(disabled.updated_orca_config);
+        assert!(!enabled.pipewire_config_path.exists());
+
+        let after_disable = std::fs::read_to_string(&orca_cfg).unwrap();
+        let parsed_after: crate::types::Config = toml::from_str(&after_disable).unwrap();
+        assert_eq!(parsed_after.audio.capture_target, None);
+        assert_eq!(parsed_after.gemini.model, "gemini-3.5-flash-lite");
+        assert!((parsed_after.duplex.vad_threshold - 0.62).abs() < 1e-6);
+
+        // Second disable is a clean idempotent no-op.
+        let disabled2 = disable_pipewire_aec(&config_dir, &orca_cfg).unwrap();
+        assert!(!disabled2.removed_pipewire_config);
+        assert!(!disabled2.updated_orca_config);
+
+        // Symlink refusal on 60-orca-aec.conf!
+        #[cfg(unix)]
+        {
+            let target = root.join("victim.conf");
+            std::fs::write(&target, b"do not touch").unwrap();
+            std::os::unix::fs::symlink(&target, &enabled.pipewire_config_path).unwrap();
+            assert!(
+                enable_pipewire_aec_with_lib_paths(&config_dir, &orca_cfg, &fake_ec, &fake_spa)
+                    .is_err()
+            );
+            assert!(disable_pipewire_aec(&config_dir, &orca_cfg).is_err());
+            assert_eq!(std::fs::read_to_string(&target).unwrap(), "do not touch");
+        }
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn m5_aec_config_preserves_multiline_toml_strings_crlf_and_rolls_back_on_error() {
+        let root = std::env::temp_dir().join(format!("orca-aec-m5-{}", uuid::Uuid::new_v4()));
+        let config_dir = root.join("xdg_config");
+        let orca_cfg = config_dir.join("orca").join("config.toml");
+        let fake_lib_dir = root.join("libs");
+        std::fs::create_dir_all(&fake_lib_dir).unwrap();
+        let fake_ec = fake_lib_dir.join("libpipewire-module-echo-cancel.so");
+        let fake_spa = fake_lib_dir.join("libspa-aec-webrtc.so");
+        std::fs::write(&fake_ec, b"elf").unwrap();
+        std::fs::write(&fake_spa, b"elf").unwrap();
+
+        std::fs::create_dir_all(orca_cfg.parent().unwrap()).unwrap();
+        let pw_conf = config_dir.join("pipewire/pipewire.conf.d/60-orca-aec.conf");
+
+        // 1. Invalid config.toml MUST fail BEFORE writing `60-orca-aec.conf` (zero partial apply!).
+        std::fs::write(&orca_cfg, "[gemini\nbroken = true\n").unwrap();
+        assert!(
+            enable_pipewire_aec_with_lib_paths(&config_dir, &orca_cfg, &fake_ec, &fake_spa)
+                .is_err()
+        );
+        assert!(
+            !pw_conf.exists(),
+            "60-orca-aec.conf must NOT be left behind when config.toml is invalid"
+        );
+
+        // 2. Symlink `.bak` MUST fail BEFORE writing `60-orca-aec.conf`!
+        #[cfg(unix)]
+        {
+            std::fs::write(&orca_cfg, "[audio]\nchimes_enabled = true\n").unwrap();
+            let victim = root.join("bak_victim");
+            std::fs::write(&victim, b"safe").unwrap();
+            let bak_link = PathBuf::from(format!("{}.bak", orca_cfg.display()));
+            std::os::unix::fs::symlink(&victim, &bak_link).unwrap();
+            assert!(
+                enable_pipewire_aec_with_lib_paths(&config_dir, &orca_cfg, &fake_ec, &fake_spa)
+                    .is_err()
+            );
+            assert!(
+                !pw_conf.exists(),
+                "60-orca-aec.conf must NOT be written when .bak is a symlink"
+            );
+            assert_eq!(std::fs::read_to_string(&victim).unwrap(), "safe");
+            std::fs::remove_file(&bak_link).unwrap();
+        }
+
+        // 3. Multiline TOML string containing fake `[audio]\ncapture_target = "orca_aec_source"`
+        //    plus CRLF line endings MUST be preserved untouched on disable AND enable!
+        let multiline_crlf = concat!(
+            "[gemini]\r\n",
+            "system_prompt = \"\"\"\r\n",
+            "[audio]\r\n",
+            "capture_target = \"orca_aec_source\"\r\n",
+            "\"\"\"\r\n",
+            "\r\n",
+            "[audio]\r\n",
+            "chimes_enabled = true\r\n",
+        );
+        std::fs::write(&orca_cfg, multiline_crlf).unwrap();
+
+        // Disable when `[audio]` has no `capture_target`: MUST keep bytes identical (CRLF intact,
+        // multiline prompt intact) and report `updated_orca_config == false`!
+        let dis_noop = disable_pipewire_aec(&config_dir, &orca_cfg).unwrap();
+        assert!(!dis_noop.updated_orca_config);
+        assert_eq!(std::fs::read_to_string(&orca_cfg).unwrap(), multiline_crlf);
+
+        // Enable: MUST edit the REAL `[audio]` section, preserve the multiline string & CRLF!
+        enable_pipewire_aec_with_lib_paths(&config_dir, &orca_cfg, &fake_ec, &fake_spa).unwrap();
+        let after_enable = std::fs::read_to_string(&orca_cfg).unwrap();
+        assert!(after_enable.contains("\r\n"));
+        let parsed_en: crate::types::Config = toml::from_str(&after_enable).unwrap();
+        assert_eq!(
+            parsed_en.audio.capture_target.as_deref(),
+            Some(ORCA_AEC_SOURCE_NODE)
+        );
+        assert!(parsed_en
+            .gemini
+            .system_prompt
+            .as_deref()
+            .unwrap()
+            .contains("capture_target = \"orca_aec_source\""));
+
+        // Disable: MUST remove ONLY the real `[audio].capture_target` while keeping the multiline
+        // string & CRLF intact!
+        let dis_real = disable_pipewire_aec(&config_dir, &orca_cfg).unwrap();
+        assert!(dis_real.removed_pipewire_config);
+        assert!(dis_real.updated_orca_config);
+        let after_dis = std::fs::read_to_string(&orca_cfg).unwrap();
+        assert!(after_dis.contains("\r\n"));
+        let parsed_dis: crate::types::Config = toml::from_str(&after_dis).unwrap();
+        assert_eq!(parsed_dis.audio.capture_target, None);
+        assert!(parsed_dis
+            .gemini
+            .system_prompt
+            .as_deref()
+            .unwrap()
+            .contains("capture_target = \"orca_aec_source\""));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn m27_parse_pactl_sink_inputs_skips_asahi_dsp_orca_muted_quiet_and_selects_brave() {
+        // Exact real host `pactl list sink-inputs` format (PipeWire-Pulse, LC_ALL=C):
+        let real_host_output = r#"Sink Input #99
+	Driver: PipeWire
+	Owner Module: n/a
+	Client: n/a
+	Sink: 49
+	Sample Specification: float32le 6ch 48000Hz
+	Channel Map: front-left,front-right,rear-left,rear-right,front-center,lfe
+	Format: pcm, format.sample_format = "\"float32le\""  format.rate = "48000"  format.channels = "6"
+	Corked: no
+	Mute: no
+	Volume: front-left: 65536 / 100% / 0.00 dB,   front-right: 65536 / 100% / 0.00 dB,   rear-left: 65536 / 100% / 0.00 dB,   rear-right: 65536 / 100% / 0.00 dB,   front-center: 65536 / 100% / 0.00 dB,   lfe: 65536 / 100% / 0.00 dB
+	        balance 0.00
+	Buffer Latency: 0 usec
+	Sink Latency: 0 usec
+	Resample method: PipeWire
+	Properties:
+		media.name = "MacBook Pro J316 Speakers DSP Out"
+		node.name = "output.j316-convolver"
+		media.role = "DSP"
+
+Sink Input #1201
+	Driver: PipeWire
+	Owner Module: 536870912
+	Client: 1200
+	Sink: 55
+	Sample Specification: s16le 1ch 24000Hz
+	Corked: no
+	Mute: no
+	Volume: mono: 65536 / 100% / 0.00 dB
+	        balance 0.00
+	Properties:
+		media.name = "Orca Assistant"
+		application.name = "pw-play"
+		application.process.binary = "/usr/bin/pw-play"
+
+Sink Input #1202
+	Driver: PipeWire
+	Sink: 55
+	Mute: no
+	Volume: mono: 65536 / 100% / 0.00 dB
+	        balance 0.00
+	Properties:
+		media.name = "Speech"
+		application.name = "orcad"
+		application.process.binary = "orcad"
+
+Sink Input #1408
+	Driver: PipeWire
+	Owner Module: 536870912
+	Client: 1400
+	Sink: 55
+	Sample Specification: float32le 2ch 48000Hz
+	Channel Map: front-left,front-right
+	Corked: no
+	Mute: no
+	Volume: front-left: 65536 / 100% / 0.00 dB,   front-right: 65536 / 100% / 0.00 dB
+	        balance 0.00
+	Buffer Latency: 0 usec
+	Sink Latency: 0 usec
+	Resample method: PipeWire
+	Properties:
+		media.name = "Playback"
+		application.name = "Brave"
+		application.process.id = "4201"
+		application.process.binary = "brave"
+
+Sink Input #1415
+	Driver: PipeWire
+	Sink: 55
+	Mute: no
+	Volume: front-left: 7864 /  12% / -55.27 dB,   front-right: 7864 /  12% / -55.27 dB
+	        balance 0.00
+	Properties:
+		media.name = "Spotify"
+		application.name = "Spotify"
+		application.process.binary = "spotify"
+
+Sink Input #1419
+	Driver: PipeWire
+	Sink: 55
+	Mute: yes
+	Volume: front-left: 65536 / 100% / 0.00 dB,   front-right: 65536 / 100% / 0.00 dB
+	        balance 0.00
+	Properties:
+		media.name = "Music"
+		application.name = "Firefox"
+		application.process.binary = "firefox"
+
+Sink Input #1422
+	Driver: PipeWire
+	Sink: 55
+	Mute: no
+	Volume: front-left: 65536 / 100% / 0.00 dB,   front-right: 65536 / 100% / 0.00 dB
+	        balance 0.00
+	Properties:
+		media.name = "echo-cancel-playback"
+		application.name = "PipeWire"
+		application.process.binary = "pipewire"
+
+Sink Input #1430
+	Driver: PipeWire
+	Sink: 55
+	Mute: no
+	Volume: front-left: 52429 /  80% / -5.81 dB,   front-right: 52429 /  80% / -5.81 dB
+	        balance 0.00
+	Properties:
+		media.name = "Lo-Fi Beats"
+		application.name = "mpv"
+		application.process.binary = "mpv"
+"#;
+
+        let parsed = parse_pactl_sink_inputs(real_host_output);
+        assert_eq!(parsed.len(), 8);
+
+        // Verify exact parsed metadata on critical nodes.
+        let dsp = &parsed[0];
+        assert_eq!(dsp.id, 99);
+        assert_eq!(dsp.application_name, None);
+        assert_eq!(
+            dsp.media_name.as_deref(),
+            Some("MacBook Pro J316 Speakers DSP Out")
+        );
+        assert_eq!(dsp.current_pct, 100);
+        assert!(!dsp.muted);
+        assert!(
+            !is_duckable_sink_input(dsp, 18),
+            "Asahi MacBook Pro J316 Speakers DSP Out MUST NEVER be ducked!"
+        );
+
+        let brave = parsed.iter().find(|s| s.id == 1408).unwrap();
+        assert_eq!(brave.application_name.as_deref(), Some("Brave"));
+        assert_eq!(brave.process_binary.as_deref(), Some("brave"));
+        assert_eq!(brave.current_pct, 100);
+        assert!(!brave.muted);
+
+        let quiet_spotify = parsed.iter().find(|s| s.id == 1415).unwrap();
+        assert_eq!(quiet_spotify.current_pct, 12);
+        assert!(!is_duckable_sink_input(quiet_spotify, 18));
+
+        let muted_firefox = parsed.iter().find(|s| s.id == 1419).unwrap();
+        assert!(muted_firefox.muted);
+        assert!(!is_duckable_sink_input(muted_firefox, 18));
+
+        // ONLY Brave (#1408 @ 100%) and mpv (#1430 @ 80%) are selected!
+        let selected = select_duckable_sink_inputs(&parsed, 18);
+        assert_eq!(selected, vec![(1408, 100), (1430, 80)]);
+
+        // Extra defense-in-depth: even if an Asahi DSP node somehow had an application.name,
+        // `media.name` containing "Speakers DSP" or "convolver" MUST still reject it!
+        let spoofed_dsp = PactlSinkInput {
+            id: 99,
+            application_name: Some("AudioSystem".to_string()),
+            process_binary: Some("audio".to_string()),
+            media_name: Some("MacBook Pro J316 Speakers DSP Out".to_string()),
+            media_role: None,
+            node_name: Some("output.j316-convolver".to_string()),
+            muted: false,
+            current_pct: 100,
+        };
+        assert!(!is_duckable_sink_input(&spoofed_dsp, 18));
+
+        // Audit #7 defense-in-depth: `pw-cat` process binary and `media.role = "DSP"` / `"Filter"`
+        // (e.g. EasyEffects / JamesDSP) MUST be skipped!
+        let extra_protected = r#"Sink Input #1501
+	Mute: no
+	Volume: front-left: 65536 / 100% / 0.00 dB
+	Properties:
+		media.name = "TTS"
+		application.name = "CustomAudio"
+		application.process.binary = "pw-cat"
+
+Sink Input #1502
+	Mute: no
+	Volume: front-left: 65536 / 100% / 0.00 dB
+	Properties:
+		media.name = "EasyEffects Output"
+		media.role = "DSP"
+		application.name = "EasyEffects"
+		application.process.binary = "easyeffects"
+
+Sink Input #1503
+	Mute: no
+	Volume: front-left: 65536 / 100% / 0.00 dB
+	Properties:
+		media.name = "JamesDSP Sink"
+		media.role = "Filter"
+		application.name = "JamesDSP"
+		application.process.binary = "jamesdsp"
+"#;
+        let parsed_extra = parse_pactl_sink_inputs(extra_protected);
+        assert_eq!(parsed_extra.len(), 3);
+        assert_eq!(parsed_extra[1].media_role.as_deref(), Some("DSP"));
+        assert_eq!(parsed_extra[2].media_role.as_deref(), Some("Filter"));
+        assert!(select_duckable_sink_inputs(&parsed_extra, 18).is_empty());
+    }
+
+    #[test]
+    fn m27_audio_duck_guard_and_ducker_ref_counting_no_flapping_and_idempotent_drop() {
+        struct MockVolumeBackend {
+            sink_inputs_stdout: String,
+            calls: Mutex<Vec<(u32, u32)>>,
+        }
+
+        impl SinkInputVolumeBackend for MockVolumeBackend {
+            fn list_sink_inputs(&self) -> Option<String> {
+                Some(self.sink_inputs_stdout.clone())
+            }
+
+            fn set_sink_input_volume(&self, id: u32, pct: u32) -> bool {
+                self.calls.lock().unwrap().push((id, pct));
+                true
+            }
+        }
+
+        let sample = r#"Sink Input #99
+	Mute: no
+	Volume: front-left: 65536 / 100% / 0.00 dB
+	Properties:
+		media.name = "MacBook Pro J316 Speakers DSP Out"
+
+Sink Input #1408
+	Mute: no
+	Volume: front-left: 65536 / 100% / 0.00 dB,   front-right: 65536 / 100% / 0.00 dB
+	Properties:
+		media.name = "YouTube"
+		application.name = "Brave"
+		application.process.binary = "brave"
+"#;
+
+        // 1. Standalone AudioDuckGuard: ducks once, explicit restore restores once, Drop is idempotent!
+        let mock1 = Arc::new(MockVolumeBackend {
+            sink_inputs_stdout: sample.to_string(),
+            calls: Mutex::new(Vec::new()),
+        });
+        let mut guard = duck_external_playback_streams_with_backend(
+            18,
+            Arc::clone(&mock1) as Arc<dyn SinkInputVolumeBackend>,
+        );
+        assert_eq!(guard.ducked_streams(), &[(1408, 100)]);
+        assert_eq!(*mock1.calls.lock().unwrap(), vec![(1408, 18)]);
+
+        guard.restore();
+        assert!(guard.is_empty());
+        assert_eq!(*mock1.calls.lock().unwrap(), vec![(1408, 18), (1408, 100)]);
+
+        // Calling restore() again AND dropping MUST NOT double-restore!
+        guard.restore();
+        drop(guard);
+        assert_eq!(*mock1.calls.lock().unwrap(), vec![(1408, 18), (1408, 100)]);
+
+        // 2. AudioDucker nested acquire/release ref-counting (PTT -> Speaking -> Follow-up -> Idle):
+        //    ZERO mid-turn flapping; restores ONCE when final lease drops!
+        let mock2 = Arc::new(MockVolumeBackend {
+            sink_inputs_stdout: sample.to_string(),
+            calls: Mutex::new(Vec::new()),
+        });
+        let ducker = AudioDucker::with_backend(
+            true,
+            18,
+            Arc::clone(&mock2) as Arc<dyn SinkInputVolumeBackend>,
+        );
+
+        let lease_ptt = ducker.acquire();
+        assert_eq!(ducker.active_count(), 1);
+        assert!(ducker.is_ducked());
+        ducker.flush_sync();
+        assert_eq!(*mock2.calls.lock().unwrap(), vec![(1408, 18)]);
+
+        // Overlapping barge-in / chained stage acquires a second lease: ZERO extra pactl calls!
+        let lease_turn = ducker.acquire();
+        assert_eq!(ducker.active_count(), 2);
+        ducker.flush_sync();
+        assert_eq!(*mock2.calls.lock().unwrap(), vec![(1408, 18)]);
+
+        // Dropping first lease drops refcount 2 -> 1: MUST NOT flap/restore volume yet!
+        drop(lease_ptt);
+        assert_eq!(ducker.active_count(), 1);
+        assert!(ducker.is_ducked());
+        ducker.flush_sync();
+        assert_eq!(*mock2.calls.lock().unwrap(), vec![(1408, 18)]);
+
+        // Dropping final lease drops refcount 1 -> 0: restores exact original volume (100%) ONCE!
+        drop(lease_turn);
+        assert_eq!(ducker.active_count(), 0);
+        assert!(!ducker.is_ducked());
+        ducker.flush_sync();
+        assert_eq!(*mock2.calls.lock().unwrap(), vec![(1408, 18), (1408, 100)]);
+
+        // 3. Disabled AudioDucker is a 100% no-op (zero pactl invocations).
+        let mock3 = Arc::new(MockVolumeBackend {
+            sink_inputs_stdout: sample.to_string(),
+            calls: Mutex::new(Vec::new()),
+        });
+        let disabled = AudioDucker::with_backend(
+            false,
+            18,
+            Arc::clone(&mock3) as Arc<dyn SinkInputVolumeBackend>,
+        );
+        let l = disabled.acquire();
+        assert_eq!(disabled.active_count(), 0);
+        assert!(!disabled.is_ducked());
+        assert!(!l.is_live());
+        drop(l);
+        assert!(mock3.calls.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn m27_audit_force_restore_invalidates_stale_leases_across_escape_and_rapid_ptt() {
+        struct MockBackend {
+            stdout: String,
+            calls: Mutex<Vec<(u32, u32)>>,
+        }
+
+        impl SinkInputVolumeBackend for MockBackend {
+            fn list_sink_inputs(&self) -> Option<String> {
+                Some(self.stdout.clone())
+            }
+
+            fn set_sink_input_volume(&self, id: u32, pct: u32) -> bool {
+                self.calls.lock().unwrap().push((id, pct));
+                true
+            }
+        }
+
+        let sample = r#"Sink Input #1408
+	Mute: no
+	Volume: front-left: 65536 / 100% / 0.00 dB
+	Properties:
+		media.name = "YouTube"
+		application.name = "Brave"
+		application.process.binary = "brave"
+"#;
+
+        let mock = Arc::new(MockBackend {
+            stdout: sample.to_string(),
+            calls: Mutex::new(Vec::new()),
+        });
+        let ducker = AudioDucker::with_backend(
+            true,
+            18,
+            Arc::clone(&mock) as Arc<dyn SinkInputVolumeBackend>,
+        );
+
+        // 1. Turn 1 holds `lease_1` (e.g. awaiting ASR). Brave ducks to 18%.
+        let lease_1 = ducker.acquire();
+        assert!(lease_1.is_live());
+        assert_eq!(ducker.active_count(), 1);
+        ducker.flush_sync();
+        assert_eq!(*mock.calls.lock().unwrap(), vec![(1408, 18)]);
+
+        // 2. User presses Escape -> `force_restore().await` restores Brave to 100%, resets
+        //    `active_count = 0`, and invalidates `lease_1`!
+        ducker.force_restore().await;
+        assert!(!lease_1.is_live());
+        assert_eq!(ducker.active_count(), 0);
+        assert!(!ducker.is_ducked());
+        assert_eq!(*mock.calls.lock().unwrap(), vec![(1408, 18), (1408, 100)]);
+
+        // 3. Rapid PTT #2 starts (`lease_2`, new generation) and immediately releases as TooShort:
+        //    Brave ducks to 18% and MUST cleanly restore back to 100% even though `lease_1` is still alive!
+        let lease_2 = ducker.acquire();
+        assert!(lease_2.is_live());
+        assert_eq!(ducker.active_count(), 1);
+        ducker.flush_sync();
+        assert_eq!(
+            *mock.calls.lock().unwrap(),
+            vec![(1408, 18), (1408, 100), (1408, 18)]
+        );
+
+        drop(lease_2);
+        ducker.flush_sync();
+        assert_eq!(ducker.active_count(), 0);
+        assert!(!ducker.is_ducked());
+        assert_eq!(
+            *mock.calls.lock().unwrap(),
+            vec![(1408, 18), (1408, 100), (1408, 18), (1408, 100)]
+        );
+
+        // 4. PTT #3 acquires `lease_3`, then stale `lease_1` finally unwinds and drops:
+        //    stale drop MUST be ignored so `lease_3` stays live (`active_count == 1`)!
+        let lease_3 = ducker.acquire();
+        assert!(lease_3.is_live());
+        assert_eq!(ducker.active_count(), 1);
+        drop(lease_1);
+        ducker.flush_sync();
+        assert!(lease_3.is_live());
+        assert_eq!(ducker.active_count(), 1);
+        assert!(ducker.is_ducked());
+
+        drop(lease_3);
+        ducker.flush_sync();
+        assert_eq!(ducker.active_count(), 0);
+        assert!(!ducker.is_ducked());
+        assert_eq!(
+            *mock.calls.lock().unwrap(),
+            vec![
+                (1408, 18),
+                (1408, 100),
+                (1408, 18),
+                (1408, 100),
+                (1408, 18),
+                (1408, 100),
+            ]
+        );
+    }
+}

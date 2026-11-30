@@ -1,0 +1,73 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  rust:
+    name: Rust (clippy & test)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install system packages
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends bubblewrap
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run Clippy
+        run: cargo clippy --all-targets -- -D warnings
+
+      - name: Run Rust test suite
+        run: |
+          if bwrap --ro-bind / / --unshare-pid --die-with-parent -- /usr/bin/true >/dev/null 2>&1; then
+            cargo test --all-targets
+          else
+            echo "::notice::Host runner lacks unprivileged user namespaces for bubblewrap; skipping 5 host-only bwrap tests"
+            cargo test --all-targets -- \
+              --skip harness::sandbox::tests::bwrap_env_scrub_strips_api_keys_and_orca_vars \
+              --skip harness::sandbox::tests::bwrap_masks_orca_secrets_runtime_dir_and_enforces_ro_plan_vs_rw_worktree \
+              --skip harness::sandbox::tests::bwrap_worktree_over_tmpfs_hides_ledger_siblings_and_isolates_git_admin_overlay \
+              --skip harness::sandbox::tests::bwrap_allows_local_bin_harness_while_hiding_orcad \
+              --skip harness::sandbox::tests::bwrap_process_group_termination_cleanly_reaps_sandboxed_child
+          fi
+
+  frontend-and-scripts:
+    name: Browser Bridge, QML Model & Scripts
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Run MV3 browser bridge tests
+        run: node --test extension/orca-browser-bridge/tests/*.test.mjs
+
+      - name: Run omarchy-shell plugin model tests
+        run: node shell-plugin/orca.presence/tests/model_test.mjs
+
+      - name: Check installer and PKGBUILD syntax
+        run: bash -n install.sh uninstall.sh packaging/PKGBUILD

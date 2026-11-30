@@ -1,0 +1,24 @@
+{
+  "schemaVersion": 1,
+  "id": "orca.presence",
+  "name": "Orca",
+  "version": "1.0.0",
+  "author": "Orca",
+  "license": "Apache-2.0",
+  "description": "Ambient presence pill, bar orb, and live voice drawer for Orca v0",
+  "kinds": [
+    "service",
+    "bar-widget"
+  ],
+  "entryPoints": {
+    "service": "Service.qml",
+    "barWidget": "BarWidget.qml"
+  },
+  "barWidget": {
+    "displayName": "Orca",
+    "description": "Orca voice assistant orb, live status pill, and recent turns drawer",
+    "category": "AI",
+    "defaultSection": "right",
+    "allowMultiple": false
+  }
+}

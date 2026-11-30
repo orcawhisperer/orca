@@ -1,0 +1,4538 @@
+//! Async background job engine (`JobManager`) backed by Orca's SQLite WAL database
+//! (`~/.local/state/orca/ledger.db`, `jobs` table, `0o600` permissions).
+//!
+//! Coordinates pluggable [`HarnessAdapter`] workers (default: Antigravity `agy`),
+//! enforces strict canonicalized `workdir` jailing, concurrency limits, per-`conversation_id`
+//! exclusive leases, follow-up mode inheritance, startup orphan recovery, and live
+//! [`JobEvent`] streaming for `ui_state.json` and spoken completion announcements.
+
+use std::collections::{HashMap, HashSet};
+use std::fs;
+use std::path::{Component, Path, PathBuf};
+use std::str::FromStr;
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use chrono::{DateTime, Utc};
+use rusqlite::{params, Connection, OptionalExtension};
+use thiserror::Error;
+use tokio::sync::{mpsc, watch};
+use tokio_util::sync::CancellationToken;
+use tracing::{info, warn};
+
+use crate::harness::{
+    truncate_chars, truncate_utf8_bytes, validate_conversation_id, AgyAdapter, ClaudeAdapter,
+    CodexAdapter, HarnessAdapter, HarnessError, HarnessProgress, HarnessRunRequest,
+    WorkerSandboxMode, MAX_FULL_RESPONSE_BYTES, MAX_STEPS, MAX_SUMMARY_CHARS,
+};
+use crate::quota;
+use crate::types::{
+    default_agent_usage_dir, default_worktrees_dir, JobDetail, JobEffort, JobEvent, JobMode,
+    JobStatus, JobStep, JobSummary, JobsConfig, SubmitJobRequest,
+};
+use crate::worktree::{self, WorktreeError, WorktreeHandle};
+
+/// Minimum interval between opportunistic retention prunes during `submit_job`.
+const AUTO_PRUNE_INTERVAL: Duration = Duration::from_secs(3600);
+
+/// Maximum character length for a user-derived short job title.
+const MAX_TITLE_CHARS: usize = 64;
+
+/// Maximum time `cancel_job` / `open_job_terminal` waits for a cancelling headless worker to exit.
+const CANCEL_WAIT_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Sensitive directories under `$HOME` that are UNCONDITIONALLY denied as job workdirs,
+/// even in `plan` mode or if accidentally added to `allowed_workdirs`.
+const HARD_DENIED_HOME_SUBPATHS: &[&str] = &[
+    ".ssh",
+    ".gnupg",
+    ".aws",
+    ".config/orca",
+    ".local/state/orca",
+    ".config/systemd",
+    ".local/bin",
+    ".kube",
+    ".docker",
+    ".pki",
+    ".password-store",
+    ".local/share/keyrings",
+    ".config/gh",
+    ".config/gcloud",
+];
+
+const JOBS_SCHEMA_SQL: &str = r#"
+CREATE TABLE IF NOT EXISTS jobs (
+  id                TEXT PRIMARY KEY,
+  harness           TEXT NOT NULL,
+  conversation_id   TEXT,
+  title             TEXT NOT NULL,
+  goal              TEXT NOT NULL,
+  workdir           TEXT NOT NULL,
+  mode              TEXT NOT NULL,
+  effort            TEXT NOT NULL,
+  status            TEXT NOT NULL,
+  current_step      TEXT,
+  steps_json        TEXT NOT NULL,
+  summary           TEXT,
+  full_response     TEXT,
+  error_text        TEXT,
+  created_at_utc    TEXT NOT NULL,
+  started_at_utc    TEXT,
+  finished_at_utc   TEXT,
+  duration_ms       INTEGER,
+  worktree_path     TEXT,
+  worktree_branch   TEXT,
+  repo_root         TEXT,
+  diff_stat         TEXT,
+  diff_preview      TEXT,
+  worktree_state    TEXT DEFAULT 'none',
+  diff_tree_sha     TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_jobs_created_at_utc ON jobs(created_at_utc);
+CREATE INDEX IF NOT EXISTS idx_jobs_status ON jobs(status);
+"#;
+
+/// Nullable Slice 1B worktree columns safely added to existing `ledger.db` tables via `ALTER TABLE`.
+const WORKTREE_MIGRATION_COLUMNS: &[(&str, &str)] = &[
+    ("worktree_path", "ALTER TABLE jobs ADD COLUMN worktree_path TEXT"),
+    (
+        "worktree_branch",
+        "ALTER TABLE jobs ADD COLUMN worktree_branch TEXT",
+    ),
+    ("repo_root", "ALTER TABLE jobs ADD COLUMN repo_root TEXT"),
+    ("diff_stat", "ALTER TABLE jobs ADD COLUMN diff_stat TEXT"),
+    (
+        "diff_preview",
+        "ALTER TABLE jobs ADD COLUMN diff_preview TEXT",
+    ),
+    (
+        "worktree_state",
+        "ALTER TABLE jobs ADD COLUMN worktree_state TEXT DEFAULT 'none'",
+    ),
+    (
+        "diff_tree_sha",
+        "ALTER TABLE jobs ADD COLUMN diff_tree_sha TEXT",
+    ),
+];
+
+#[derive(Debug, Error)]
+pub enum JobError {
+    #[error("background job delegation is disabled in config")]
+    Disabled,
+    #[error("invalid job request: {0}")]
+    InvalidRequest(String),
+    #[error("invalid workdir: {0}")]
+    InvalidWorkdir(String),
+    #[error("harness '{0}' is not registered or unavailable")]
+    HarnessUnavailable(String),
+    #[error("maximum concurrent jobs ({0}) already running — wait or cancel an active job")]
+    MaxConcurrentReached(usize),
+    #[error("job not found: {0}")]
+    NotFound(String),
+    #[error("ambiguous job id prefix '{0}': matches {1} jobs")]
+    AmbiguousId(String, usize),
+    #[error("no active background job to cancel")]
+    NoActiveJob,
+    #[error("multiple jobs ({count}) are currently running ({summary}) — specify which job to cancel")]
+    AmbiguousActiveJobs { count: usize, summary: String },
+    #[error("job '{0}' is not currently running")]
+    NotActive(String),
+    #[error("job '{0}' has no conversation_id yet — wait a moment or check job status")]
+    NoConversationId(String),
+    #[error("conversation '{conversation_id}' is currently busy with active job '{job_id}' — wait for it to finish or cancel it first")]
+    ConversationBusy {
+        job_id: String,
+        conversation_id: String,
+    },
+    #[error("worktree error: {0}")]
+    Worktree(#[from] WorktreeError),
+    #[error("harness error: {0}")]
+    Harness(#[from] HarnessError),
+    #[error("SQLite error: {0}")]
+    Sql(#[from] rusqlite::Error),
+    #[error("JSON serialization error: {0}")]
+    Json(#[from] serde_json::Error),
+    #[error("I/O error: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("internal lock poisoned")]
+    LockPoisoned,
+}
+
+struct RunningJobHandle {
+    cancel: CancellationToken,
+    done_rx: watch::Receiver<bool>,
+    conversation_id: Option<String>,
+    /// Set by `open_job_terminal` before cancelling a live isolated execute worker so its
+    /// temporary worktree is preserved even if no files were modified yet.
+    preserve_worktree_for_terminal: Arc<AtomicBool>,
+}
+
+#[derive(Default)]
+struct ActiveState {
+    running: HashMap<String, RunningJobHandle>,
+    conversation_leases: HashMap<String, String>,
+}
+
+struct JobManagerInner {
+    conn: Mutex<Connection>,
+    db_path: Option<PathBuf>,
+    cfg: JobsConfig,
+    worker_sandbox: AtomicU8,
+    retention_days: u32,
+    home_dir_override: Option<PathBuf>,
+    worktrees_root_override: Option<PathBuf>,
+    cancel_wait_timeout: Duration,
+    adapters: HashMap<String, Arc<dyn HarnessAdapter>>,
+    active: Mutex<ActiveState>,
+    /// Serializes transactional `apply_job_changes` / `discard_job_changes` operations so
+    /// concurrent IPC calls cannot double-apply or race on the same worktree.
+    worktree_op_lock: Mutex<()>,
+    event_tx: mpsc::UnboundedSender<JobEvent>,
+    last_pruned: Mutex<Option<Instant>>,
+}
+
+/// RAII guard ensuring active concurrency slot and `conversation_id` lease are always freed
+/// and `done_tx` watchers are always notified when a background job task exits or panics.
+struct ActiveJobGuard {
+    inner: Arc<JobManagerInner>,
+    job_id: String,
+    done_tx: watch::Sender<bool>,
+    released: bool,
+}
+
+impl ActiveJobGuard {
+    fn release_now(&mut self) {
+        if self.released {
+            return;
+        }
+        self.released = true;
+        if let Ok(mut active) = self.inner.active.lock() {
+            let removed = active.running.remove(&self.job_id);
+            if let Some(handle) = removed {
+                if let Some(cid) = handle.conversation_id {
+                    if active.conversation_leases.get(&cid).map(String::as_str)
+                        == Some(self.job_id.as_str())
+                    {
+                        active.conversation_leases.remove(&cid);
+                    }
+                }
+            }
+            active
+                .conversation_leases
+                .retain(|_, owner| owner != &self.job_id);
+        }
+        let _ = self.done_tx.send(true);
+    }
+}
+
+impl Drop for ActiveJobGuard {
+    fn drop(&mut self) {
+        self.release_now();
+    }
+}
+
+/// Thread-safe, cloneable async background job manager.
+#[derive(Clone)]
+pub struct JobManager {
+    inner: Arc<JobManagerInner>,
+}
+
+impl JobManager {
+    /// Opens (or creates) the SQLite WAL `jobs` table at `db_path` with [`AgyAdapter`],
+    /// [`ClaudeAdapter`], and [`CodexAdapter`] registered, recovering any stale
+    /// `queued`/`running` rows from prior daemon runs.
+    pub fn open(
+        db_path: &Path,
+        cfg: JobsConfig,
+        retention_days: u32,
+    ) -> Result<(Self, mpsc::UnboundedReceiver<JobEvent>), JobError> {
+        let idle = Duration::from_secs(cfg.idle_timeout_secs);
+        let adapters: Vec<Arc<dyn HarnessAdapter>> = vec![
+            Arc::new(AgyAdapter::new().with_idle_timeout(idle)),
+            Arc::new(ClaudeAdapter::new().with_idle_timeout(idle)),
+            Arc::new(CodexAdapter::new().with_idle_timeout(idle)),
+        ];
+        Self::open_with_adapters(db_path, cfg, retention_days, adapters)
+    }
+
+    /// Opens (or creates) the SQLite WAL `jobs` table at `db_path` with custom [`HarnessAdapter`]s
+    /// and recovers any stale `queued`/`running` rows from prior daemon runs.
+    pub fn open_with_adapters(
+        db_path: &Path,
+        cfg: JobsConfig,
+        retention_days: u32,
+        adapters: Vec<Arc<dyn HarnessAdapter>>,
+    ) -> Result<(Self, mpsc::UnboundedReceiver<JobEvent>), JobError> {
+        Self::open_sqlite_file(db_path, cfg, retention_days, adapters, true)
+    }
+
+    /// Opens the SQLite WAL `jobs` table WITHOUT recovering `queued`/`running` rows and WITHOUT
+    /// registering harness adapters or running automatic retention pruning.
+    ///
+    /// Intended for offline CLI inspection/purge fallbacks (`orca-ctl`) so they can NEVER clobber
+    /// active jobs belonging to a live `orcad` daemon.
+    pub fn open_without_recovery(db_path: &Path, cfg: JobsConfig) -> Result<Self, JobError> {
+        let (mgr, _rx) = Self::open_sqlite_file(db_path, cfg, 0, Vec::new(), false)?;
+        Ok(mgr)
+    }
+
+    fn open_sqlite_file(
+        db_path: &Path,
+        cfg: JobsConfig,
+        retention_days: u32,
+        adapters: Vec<Arc<dyn HarnessAdapter>>,
+        recover_orphans: bool,
+    ) -> Result<(Self, mpsc::UnboundedReceiver<JobEvent>), JobError> {
+        let existed = db_path.exists();
+        if let Some(parent) = db_path.parent() {
+            if !parent.as_os_str().is_empty() {
+                let parent_existed = parent.exists();
+                fs::create_dir_all(parent)?;
+                #[cfg(unix)]
+                if !parent_existed || parent.file_name().and_then(|n| n.to_str()) == Some("orca") {
+                    use std::os::unix::fs::PermissionsExt;
+                    fs::set_permissions(parent, fs::Permissions::from_mode(0o700))?;
+                }
+            }
+        }
+
+        let conn = Connection::open(db_path)?;
+        configure_and_migrate(&conn, true)?;
+        #[cfg(unix)]
+        if !existed {
+            set_db_permissions_0600(db_path)?;
+        }
+
+        Self::from_connection(
+            conn,
+            Some(db_path.to_path_buf()),
+            cfg,
+            retention_days,
+            adapters,
+            None,
+            None,
+            recover_orphans,
+            CANCEL_WAIT_TIMEOUT,
+        )
+    }
+
+    /// Opens an in-memory SQLite `JobManager` for unit tests.
+    pub fn open_in_memory(
+        cfg: JobsConfig,
+        adapters: Vec<Arc<dyn HarnessAdapter>>,
+    ) -> Result<(Self, mpsc::UnboundedReceiver<JobEvent>), JobError> {
+        let conn = Connection::open_in_memory()?;
+        configure_and_migrate(&conn, false)?;
+        Self::from_connection(
+            conn,
+            None,
+            cfg,
+            0,
+            adapters,
+            None,
+            None,
+            true,
+            CANCEL_WAIT_TIMEOUT,
+        )
+    }
+
+    /// Opens an in-memory SQLite `JobManager` with an explicit fake `$HOME` root for deterministic
+    /// workdir-jail tests without touching the real user home directory.
+    pub fn open_in_memory_with_home(
+        cfg: JobsConfig,
+        adapters: Vec<Arc<dyn HarnessAdapter>>,
+        home_dir: PathBuf,
+    ) -> Result<(Self, mpsc::UnboundedReceiver<JobEvent>), JobError> {
+        let conn = Connection::open_in_memory()?;
+        configure_and_migrate(&conn, false)?;
+        Self::from_connection(
+            conn,
+            None,
+            cfg,
+            0,
+            adapters,
+            Some(home_dir),
+            None,
+            true,
+            CANCEL_WAIT_TIMEOUT,
+        )
+    }
+
+    /// Opens an in-memory SQLite `JobManager` with explicit fake `$HOME` and worktrees roots
+    /// for deterministic worktree isolation/apply/discard unit tests.
+    pub fn open_in_memory_with_roots(
+        cfg: JobsConfig,
+        adapters: Vec<Arc<dyn HarnessAdapter>>,
+        home_dir: PathBuf,
+        worktrees_root: PathBuf,
+    ) -> Result<(Self, mpsc::UnboundedReceiver<JobEvent>), JobError> {
+        let conn = Connection::open_in_memory()?;
+        configure_and_migrate(&conn, false)?;
+        Self::from_connection(
+            conn,
+            None,
+            cfg,
+            0,
+            adapters,
+            Some(home_dir),
+            Some(worktrees_root),
+            true,
+            CANCEL_WAIT_TIMEOUT,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn from_connection(
+        conn: Connection,
+        db_path: Option<PathBuf>,
+        cfg: JobsConfig,
+        retention_days: u32,
+        adapters: Vec<Arc<dyn HarnessAdapter>>,
+        home_dir_override: Option<PathBuf>,
+        worktrees_root_override: Option<PathBuf>,
+        recover_orphans: bool,
+        cancel_wait_timeout: Duration,
+    ) -> Result<(Self, mpsc::UnboundedReceiver<JobEvent>), JobError> {
+        if recover_orphans {
+            let wt_root = worktrees_root_override
+                .clone()
+                .unwrap_or_else(default_worktrees_dir);
+            // Recover any orphaned `queued`/`running` rows from a previous crashed or restarted daemon.
+            let recovered = recover_orphaned_jobs(&conn, &wt_root)?;
+            if recovered > 0 {
+                warn!("recovered {recovered} orphaned background job(s) from prior daemon run");
+            }
+        }
+
+        let mut adapter_map = HashMap::new();
+        for adapter in adapters {
+            adapter_map.insert(adapter.name().to_ascii_lowercase(), adapter);
+        }
+
+        let initial_sandbox = cfg.worker_sandbox;
+        let (event_tx, event_rx) = mpsc::unbounded_channel();
+        let manager = Self {
+            inner: Arc::new(JobManagerInner {
+                conn: Mutex::new(conn),
+                db_path,
+                cfg,
+                worker_sandbox: AtomicU8::new(initial_sandbox.to_u8()),
+                retention_days,
+                home_dir_override,
+                worktrees_root_override,
+                cancel_wait_timeout,
+                adapters: adapter_map,
+                active: Mutex::new(ActiveState::default()),
+                worktree_op_lock: Mutex::new(()),
+                event_tx,
+                last_pruned: Mutex::new(None),
+            }),
+        };
+
+        if retention_days > 0 {
+            let _ = manager.prune_older_than(retention_days)?;
+            if let Ok(mut guard) = manager.inner.last_pruned.lock() {
+                *guard = Some(Instant::now());
+            }
+        }
+
+        Ok((manager, event_rx))
+    }
+
+    /// Returns a reference to the manager's [`JobsConfig`].
+    pub fn config(&self) -> &JobsConfig {
+        &self.inner.cfg
+    }
+
+    /// Configures the kernel worker sandbox mode (`auto`, `bwrap`, or `off`) for spawned
+    /// harness runs (default: [`WorkerSandboxMode::Auto`]).
+    pub fn with_worker_sandbox(self, mode: WorkerSandboxMode) -> Self {
+        self.set_worker_sandbox(mode);
+        self
+    }
+
+    /// Updates the kernel worker sandbox mode (`auto`, `bwrap`, or `off`) for future harness runs.
+    pub fn set_worker_sandbox(&self, mode: WorkerSandboxMode) {
+        self.inner
+            .worker_sandbox
+            .store(mode.to_u8(), Ordering::SeqCst);
+    }
+
+    /// Returns the currently configured [`WorkerSandboxMode`].
+    pub fn worker_sandbox(&self) -> WorkerSandboxMode {
+        WorkerSandboxMode::from_u8(self.inner.worker_sandbox.load(Ordering::SeqCst))
+    }
+
+    /// Returns `true` if a registered harness adapter with `name` (or `"auto"` / `default_harness`) is available.
+    pub fn is_harness_available(&self, harness_name: Option<&str>) -> bool {
+        let key = harness_name
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&self.inner.cfg.default_harness)
+            .to_ascii_lowercase();
+        if key == "auto" {
+            return self.inner.adapters.values().any(|a| a.is_available());
+        }
+        self.inner
+            .adapters
+            .get(&key)
+            .is_some_and(|a| a.is_available())
+    }
+
+    /// Returns the sorted list of currently installed/available execution harness names.
+    pub fn available_harnesses(&self) -> Vec<String> {
+        let mut names: Vec<String> = self
+            .inner
+            .adapters
+            .values()
+            .filter(|a| a.is_available())
+            .map(|a| a.name().to_string())
+            .collect();
+        names.sort_unstable();
+        names
+    }
+
+    /// Resolves which harness `submit_job` would select via Omarchy live quota telemetry
+    /// (without spawning a job), allowing callers such as `ApprovalOverlay` to display and pin
+    /// the exact harness before user approval.
+    pub fn select_harness_preview(
+        &self,
+        requested: Option<&str>,
+    ) -> Result<(String, Option<String>), JobError> {
+        let available = self.available_harnesses();
+        let avail_refs: Vec<&str> = available.iter().map(String::as_str).collect();
+        let usage_dir = self.effective_usage_dir();
+        quota::select_harness(
+            requested,
+            &self.inner.cfg.default_harness,
+            &avail_refs,
+            &usage_dir,
+        )
+        .map_err(JobError::HarnessUnavailable)
+    }
+
+    /// Submits a new async delegated job, persists it in SQLite, spawns the harness worker,
+    /// and returns its initial [`JobSummary`] immediately (`<50ms`).
+    pub async fn submit_job(&self, req: SubmitJobRequest) -> Result<JobSummary, JobError> {
+        if !self.inner.cfg.enabled {
+            return Err(JobError::Disabled);
+        }
+        let goal = req.goal.trim();
+        if goal.is_empty() {
+            return Err(JobError::InvalidRequest("goal cannot be empty".to_string()));
+        }
+
+        let (selected_harness, fallback_note) =
+            self.select_harness_preview(req.harness.as_deref())?;
+        if let Some(ref note) = fallback_note {
+            info!(harness = %selected_harness, reason = %note, "quota-aware harness selection fallback");
+        }
+        let adapter = self.resolve_adapter(&selected_harness)?;
+
+        let home = self.effective_home_dir();
+        let resolved_workdir = resolve_delegate_workdir_with_home(
+            req.workdir.as_deref().and_then(Path::to_str),
+            self.inner.cfg.default_workdir.as_deref(),
+            &self.inner.cfg.allowed_workdirs,
+            &home,
+        );
+        let workdir = validate_workdir_with_home(
+            resolved_workdir.as_deref().or(req.workdir.as_deref()),
+            self.inner.cfg.default_workdir.as_deref(),
+            &self.inner.cfg.allowed_workdirs,
+            req.mode,
+            &home,
+        )?;
+
+        let title = derive_job_title(goal);
+        self.start_job_execution(
+            adapter,
+            title,
+            goal.to_string(),
+            workdir,
+            req.mode,
+            req.effort,
+            None,
+            fallback_note,
+            None,
+        )
+        .await
+    }
+
+    /// Sends a follow-up instruction to an existing job's persisted `conversation_id`.
+    ///
+    /// Security & concurrency invariants:
+    /// - Strictly inherits the target job's original `mode` (NEVER escalates `plan` -> `execute`).
+    /// - Rejects follow-ups while the target job or its `conversation_id` is still running.
+    /// - For isolated `execute` jobs with an unapplied `pending_review` worktree, transfers
+    ///   single-owner custody of that existing worktree to the follow-up job so Turn N+1 runs in
+    ///   the exact same CWD and builds on Turn N's edits (never stranding edits in an orphaned
+    ///   worktree or breaking CWD-scoped resume).
+    pub async fn submit_followup(
+        &self,
+        job_id: Option<&str>,
+        message: &str,
+    ) -> Result<JobSummary, JobError> {
+        if !self.inner.cfg.enabled {
+            return Err(JobError::Disabled);
+        }
+        let msg = message.trim();
+        if msg.is_empty() {
+            return Err(JobError::InvalidRequest(
+                "follow-up message cannot be empty".to_string(),
+            ));
+        }
+
+        let target = self.get_job(job_id)?;
+        let conv_id = target
+            .job
+            .conversation_id
+            .as_deref()
+            .ok_or_else(|| JobError::NoConversationId(target.job.id.clone()))?;
+        let valid_conv_id = validate_conversation_id(conv_id)?.to_string();
+
+        // Check active status before doing any work.
+        if target.job.status.is_active() {
+            return Err(JobError::ConversationBusy {
+                job_id: target.job.id.clone(),
+                conversation_id: valid_conv_id,
+            });
+        }
+
+        let adapter = self.resolve_adapter(&target.job.harness)?;
+
+        // Re-validate the target job's workdir under the strictly inherited original mode.
+        let home = self.effective_home_dir();
+        let workdir = validate_workdir_with_home(
+            Some(Path::new(&target.job.workdir)),
+            self.inner.cfg.default_workdir.as_deref(),
+            &self.inner.cfg.allowed_workdirs,
+            target.job.mode,
+            &home,
+        )?;
+
+        // H3: If the parent execute job owns a live `pending_review` worktree, prepare to
+        // transfer single-owner custody of that worktree to this follow-up turn.
+        let parent_wt_transfer = if target.job.mode == JobMode::Execute {
+            let wt_row = self.load_worktree_row(&target.job.id)?;
+            if wt_row.worktree_state.as_deref() == Some("pending_review") {
+                let (repo_root, wt_path, branch) = wt_row.require_paths(&target.job.id)?;
+                let wt_root = self.effective_worktrees_root();
+                let canon_wt = worktree::verify_worktree_path_confined(&wt_path, &wt_root)?;
+                worktree::validate_worktree_branch(&branch)?;
+                if !canon_wt.is_dir() {
+                    return Err(JobError::InvalidRequest(format!(
+                        "parent job '{}' pending worktree '{}' no longer exists on disk — discard it before starting a new run",
+                        target.job.id,
+                        canon_wt.display()
+                    )));
+                }
+                let exec_workdir = worktree::resolve_exec_workdir(&repo_root, &workdir, &canon_wt);
+                Some(ParentWorktreeTransfer {
+                    parent_job_id: target.job.id.clone(),
+                    handle: WorktreeHandle {
+                        repo_root,
+                        worktree_path: canon_wt,
+                        exec_workdir,
+                        branch,
+                        base_commit: String::new(),
+                        repo_was_dirty: false,
+                    },
+                })
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        let title = derive_followup_title(&target.job.title, msg);
+        self.start_job_execution(
+            adapter,
+            title,
+            msg.to_string(),
+            workdir,
+            target.job.mode,
+            target.job.effort,
+            Some(valid_conv_id),
+            None,
+            parent_wt_transfer,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn start_job_execution(
+        &self,
+        adapter: Arc<dyn HarnessAdapter>,
+        title: String,
+        goal: String,
+        workdir: PathBuf,
+        mode: JobMode,
+        effort: JobEffort,
+        resume_conversation_id: Option<String>,
+        fallback_note: Option<String>,
+        parent_worktree_transfer: Option<ParentWorktreeTransfer>,
+    ) -> Result<JobSummary, JobError> {
+        let max_concurrent = self.inner.cfg.max_concurrent.max(1);
+        let job_id = uuid::Uuid::new_v4().to_string();
+        let cancel = CancellationToken::new();
+        let (done_tx, done_rx) = watch::channel(false);
+        let preserve_worktree_for_terminal = Arc::new(AtomicBool::new(false));
+
+        // Atomically check concurrency cap + per-conversation lease and reserve slots.
+        {
+            let mut active = self
+                .inner
+                .active
+                .lock()
+                .map_err(|_| JobError::LockPoisoned)?;
+
+            if let Some(ref cid) = resume_conversation_id {
+                if let Some(owner) = active.conversation_leases.get(cid) {
+                    return Err(JobError::ConversationBusy {
+                        job_id: owner.clone(),
+                        conversation_id: cid.clone(),
+                    });
+                }
+            }
+
+            if active.running.len() >= max_concurrent {
+                return Err(JobError::MaxConcurrentReached(max_concurrent));
+            }
+
+            active.running.insert(
+                job_id.clone(),
+                RunningJobHandle {
+                    cancel: cancel.clone(),
+                    done_rx,
+                    conversation_id: resume_conversation_id.clone(),
+                    preserve_worktree_for_terminal: preserve_worktree_for_terminal.clone(),
+                },
+            );
+            if let Some(ref cid) = resume_conversation_id {
+                active.conversation_leases.insert(cid.clone(), job_id.clone());
+            }
+        }
+
+        let release_slot = || {
+            if let Ok(mut active) = self.inner.active.lock() {
+                active.running.remove(&job_id);
+                if let Some(ref cid) = resume_conversation_id {
+                    if active.conversation_leases.get(cid).map(String::as_str)
+                        == Some(job_id.as_str())
+                    {
+                        active.conversation_leases.remove(cid);
+                    }
+                }
+            }
+            let _ = done_tx.send(true);
+        };
+
+        // Optionally isolate `execute` jobs inside a clean temporary git worktree (or reuse the
+        // parent's pending_review worktree on follow-up). Offloaded to `spawn_blocking` (M6).
+        let worktrees_root = self.effective_worktrees_root();
+        let (worktree_handle, transfer_parent_id, newly_created_wt) =
+            if let Some(transfer) = parent_worktree_transfer {
+                (Some(transfer.handle), Some(transfer.parent_job_id), false)
+            } else if mode == JobMode::Execute && self.inner.cfg.isolate_git_worktree {
+                let wd_clone = workdir.clone();
+                let jid_clone = job_id.clone();
+                let wt_root_clone = worktrees_root.clone();
+                let create_res = tokio::task::spawn_blocking(move || {
+                    worktree::create_worktree_in_root(&wd_clone, &jid_clone, &wt_root_clone)
+                })
+                .await
+                .map_err(|e| {
+                    WorktreeError::GitFailed(format!("worktree creation task panicked: {e}"))
+                });
+                match create_res {
+                    Ok(Ok(handle)) => {
+                        let created = handle.is_some();
+                        (handle, None, created)
+                    }
+                    Ok(Err(err)) | Err(err) => {
+                        release_slot();
+                        return Err(JobError::Worktree(err));
+                    }
+                }
+            } else {
+                (None, None, false)
+            };
+
+        let exec_workdir = worktree_handle
+            .as_ref()
+            .map(|wt| wt.exec_workdir.clone())
+            .unwrap_or_else(|| workdir.clone());
+
+        let initial_step = match fallback_note {
+            Some(note) => truncate_chars(&note, 120),
+            None => "Queued...".to_string(),
+        };
+
+        let now_utc = Utc::now().to_rfc3339();
+        let summary = JobSummary {
+            id: job_id.clone(),
+            harness: adapter.name().to_string(),
+            conversation_id: resume_conversation_id.clone(),
+            title,
+            goal: goal.clone(),
+            workdir: workdir.to_string_lossy().to_string(),
+            mode,
+            effort,
+            status: JobStatus::Queued,
+            current_step: Some(initial_step),
+            summary: None,
+            error_text: None,
+            created_at_utc: now_utc,
+            started_at_utc: None,
+            finished_at_utc: None,
+            duration_ms: None,
+            worktree_state: Some("none".to_string()),
+            diff_stat: None,
+        };
+
+        let insert_res = if let Some(ref parent_id) = transfer_parent_id {
+            self.insert_job_row_with_worktree_transfer(
+                &summary,
+                worktree_handle.as_ref(),
+                parent_id,
+            )
+        } else {
+            self.insert_job_row(&summary, worktree_handle.as_ref())
+                .map(|()| None)
+        };
+
+        let transferred_parent_summary = match insert_res {
+            Ok(parent_opt) => parent_opt,
+            Err(err) => {
+                if newly_created_wt {
+                    if let Some(wt) = worktree_handle {
+                        let wt_root_clone = worktrees_root.clone();
+                        let _ = tokio::task::spawn_blocking(move || {
+                            let _ = worktree::discard_worktree_in_root(
+                                &wt.repo_root,
+                                &wt.worktree_path,
+                                &wt.branch,
+                                &wt_root_clone,
+                            );
+                        })
+                        .await;
+                    }
+                }
+                release_slot();
+                return Err(err);
+            }
+        };
+
+        if let Some(parent_summary) = transferred_parent_summary {
+            let _ = self.inner.event_tx.send(JobEvent::Updated(parent_summary));
+        }
+
+        self.maybe_opportunistic_prune_async();
+        let _ = self.inner.event_tx.send(JobEvent::Updated(summary.clone()));
+
+        let (worktree_path, worktree_git_admin_dir) = if let Some(ref wt) = worktree_handle {
+            let repo_root = wt.repo_root.clone();
+            let wt_path = wt.worktree_path.clone();
+            let admin_dir = tokio::task::spawn_blocking(move || {
+                resolve_trusted_worktree_git_admin_dir(&repo_root, &wt_path)
+            })
+            .await
+            .ok()
+            .flatten();
+            if admin_dir.is_none() {
+                warn!(
+                    worktree = %wt.worktree_path.display(),
+                    "could not authoritatively resolve git worktree admin dir; sandbox will keep .git read-only"
+                );
+            }
+            (Some(wt.worktree_path.clone()), admin_dir)
+        } else {
+            (None, None)
+        };
+
+        let timeout = Duration::from_secs(self.inner.cfg.job_timeout_secs.max(1));
+        let run_req = HarnessRunRequest {
+            job_id: job_id.clone(),
+            goal,
+            workdir: exec_workdir,
+            mode,
+            effort,
+            resume_conversation_id,
+            timeout,
+            worker_sandbox: self.worker_sandbox(),
+            worktree_path,
+            worktree_git_admin_dir,
+        };
+
+        let manager = self.clone();
+        tokio::spawn(async move {
+            manager
+                .run_job_task(
+                    adapter,
+                    run_req,
+                    worktree_handle,
+                    preserve_worktree_for_terminal,
+                    cancel,
+                    done_tx,
+                )
+                .await;
+        });
+
+        Ok(summary)
+    }
+
+    async fn finalize_worktree_after_run(
+        &self,
+        wt: WorktreeHandle,
+        preserve_even_if_empty: bool,
+    ) -> Result<WorktreeFinalization, String> {
+        let wt_root = self.effective_worktrees_root();
+        tokio::task::spawn_blocking(move || {
+            match worktree::compute_worktree_diff(&wt.repo_root, &wt.worktree_path, &wt.branch) {
+                Ok(diff) if diff.has_changes => Ok(WorktreeFinalization {
+                    worktree_state: "pending_review".to_string(),
+                    diff_stat: Some(diff.stat_summary),
+                    diff_preview: Some(diff.diff_preview),
+                    diff_tree_sha: Some(diff.diff_tree_sha),
+                    clear_worktree_refs: false,
+                }),
+                Ok(_) if preserve_even_if_empty => Ok(WorktreeFinalization {
+                    worktree_state: "pending_review".to_string(),
+                    diff_stat: Some("No changes yet".to_string()),
+                    diff_preview: None,
+                    diff_tree_sha: None,
+                    clear_worktree_refs: false,
+                }),
+                Ok(_) => {
+                    let _ = worktree::discard_worktree_in_root(
+                        &wt.repo_root,
+                        &wt.worktree_path,
+                        &wt.branch,
+                        &wt_root,
+                    );
+                    Ok(WorktreeFinalization::none(true))
+                }
+                Err(WorktreeError::TamperedWorktree(reason)) => {
+                    warn!(
+                        worktree = %wt.worktree_path.display(),
+                        reason = %reason,
+                        "SECURITY: discarding tampered isolated git worktree"
+                    );
+                    let _ = worktree::discard_worktree_in_root(
+                        &wt.repo_root,
+                        &wt.worktree_path,
+                        &wt.branch,
+                        &wt_root,
+                    );
+                    Err(format!(
+                        "security check failed: isolated worktree .git tampered ({reason})"
+                    ))
+                }
+                Err(err) => {
+                    // M2: clean up worktree & branch on diff failure so neither leaks on disk.
+                    warn!(
+                        worktree = %wt.worktree_path.display(),
+                        error = %err,
+                        "failed to compute git worktree diff — cleaning up temporary worktree"
+                    );
+                    let _ = worktree::discard_worktree_in_root(
+                        &wt.repo_root,
+                        &wt.worktree_path,
+                        &wt.branch,
+                        &wt_root,
+                    );
+                    Ok(WorktreeFinalization::none(true))
+                }
+            }
+        })
+        .await
+        .unwrap_or_else(|_| Ok(WorktreeFinalization::none(true)))
+    }
+
+    async fn run_job_task(
+        self,
+        adapter: Arc<dyn HarnessAdapter>,
+        req: HarnessRunRequest,
+        worktree_handle: Option<WorktreeHandle>,
+        preserve_worktree_for_terminal: Arc<AtomicBool>,
+        cancel: CancellationToken,
+        done_tx: watch::Sender<bool>,
+    ) {
+        let job_id = req.job_id.clone();
+        let mut guard = ActiveJobGuard {
+            inner: self.inner.clone(),
+            job_id: job_id.clone(),
+            done_tx,
+            released: false,
+        };
+
+        let started_instant = Instant::now();
+        let started_utc = Utc::now().to_rfc3339();
+        if let Ok(running_summary) =
+            self.mark_job_running(&job_id, &started_utc, "Starting...")
+        {
+            let _ = self.inner.event_tx.send(JobEvent::Updated(running_summary));
+        }
+
+        let (progress_tx, mut progress_rx) = mpsc::channel::<HarnessProgress>(32);
+        let progress_mgr = self.clone();
+        let progress_job_id = job_id.clone();
+        let progress_task = tokio::spawn(async move {
+            let mut steps: Vec<JobStep> = Vec::new();
+            let mut latest_conv_id: Option<String> = None;
+
+            while let Some(prog) = progress_rx.recv().await {
+                if let Some(ref cid) = prog.conversation_id {
+                    if latest_conv_id.as_deref() != Some(cid.as_str()) {
+                        latest_conv_id = Some(cid.clone());
+                        progress_mgr.register_conversation_lease(&progress_job_id, cid);
+                    }
+                }
+                if let Some(step) = prog.step {
+                    if steps.last().is_none_or(|prev| prev.label != step.label) {
+                        if steps.len() >= MAX_STEPS {
+                            let excess = steps.len() + 1 - MAX_STEPS;
+                            steps.drain(0..excess);
+                        }
+                        steps.push(step);
+                    }
+                }
+
+                if let Ok(updated) = progress_mgr.update_job_progress(
+                    &progress_job_id,
+                    latest_conv_id.as_deref(),
+                    &prog.current_step,
+                    &steps,
+                ) {
+                    let _ = progress_mgr
+                        .inner
+                        .event_tx
+                        .send(JobEvent::Updated(updated));
+                }
+            }
+            (steps, latest_conv_id)
+        });
+
+        let run_result = adapter.run_job(req, progress_tx, cancel).await;
+
+        // Wait for the progress task to finish draining all queued progress updates BEFORE writing
+        // the terminal row and emitting the terminal event (prevents stale `Updated` after `Completed`).
+        let (streamed_steps, streamed_conv_id) = progress_task.await.unwrap_or_default();
+        let finished_utc = Utc::now().to_rfc3339();
+        let elapsed_ms = started_instant.elapsed().as_millis() as i64;
+
+        match run_result {
+            Ok(output) => {
+                let conv_id = output.conversation_id.or(streamed_conv_id);
+                let steps = if output.steps.is_empty() {
+                    streamed_steps
+                } else {
+                    output.steps
+                };
+                let summary_text = truncate_chars(&output.summary, MAX_SUMMARY_CHARS);
+                let full_resp =
+                    truncate_utf8_bytes(&output.full_response, MAX_FULL_RESPONSE_BYTES);
+                let duration_ms = if output.duration_ms > 0 {
+                    output.duration_ms
+                } else {
+                    elapsed_ms
+                };
+
+                let wt_res = if let Some(wt) = worktree_handle {
+                    self.finalize_worktree_after_run(wt, false).await
+                } else {
+                    Ok(WorktreeFinalization::none(false))
+                };
+
+                match wt_res {
+                    Ok(wt_outcome) => {
+                        let detail_res = self.finalize_job_row(
+                            &job_id,
+                            JobStatus::Completed,
+                            conv_id.as_deref(),
+                            &steps,
+                            Some(&summary_text),
+                            Some(&full_resp),
+                            None,
+                            &finished_utc,
+                            duration_ms,
+                            &wt_outcome,
+                        );
+                        guard.release_now();
+                        if let Ok(detail) = detail_res {
+                            info!(job_id = %job_id, duration_ms, "delegated job completed");
+                            let _ = self.inner.event_tx.send(JobEvent::Completed(detail));
+                        }
+                    }
+                    Err(tamper_err) => {
+                        let err_text = truncate_chars(&tamper_err, 512);
+                        let detail_res = self.finalize_job_row(
+                            &job_id,
+                            JobStatus::Failed,
+                            conv_id.as_deref(),
+                            &steps,
+                            None,
+                            None,
+                            Some(&err_text),
+                            &finished_utc,
+                            duration_ms,
+                            &WorktreeFinalization::none(true),
+                        );
+                        guard.release_now();
+                        if let Ok(detail) = detail_res {
+                            warn!(job_id = %job_id, error = %err_text, "delegated job failed security check");
+                            let _ = self.inner.event_tx.send(JobEvent::Failed(detail));
+                        }
+                    }
+                }
+            }
+            Err(HarnessError::Cancelled) => {
+                // H2: Preserve partial worktree changes on cancel (and always preserve when
+                // cancelled by `open_job_terminal` so interactive resume opens inside the
+                // confined worktree, never live `repo_root`).
+                let preserve_empty = preserve_worktree_for_terminal.load(Ordering::SeqCst);
+                let wt_outcome = if let Some(wt) = worktree_handle {
+                    match self.finalize_worktree_after_run(wt, preserve_empty).await {
+                        Ok(outcome) => outcome,
+                        Err(_) => WorktreeFinalization::none(true),
+                    }
+                } else {
+                    WorktreeFinalization::none(false)
+                };
+
+                let detail_res = self.finalize_job_row(
+                    &job_id,
+                    JobStatus::Cancelled,
+                    streamed_conv_id.as_deref(),
+                    &streamed_steps,
+                    None,
+                    None,
+                    Some("Cancelled by user"),
+                    &finished_utc,
+                    elapsed_ms,
+                    &wt_outcome,
+                );
+                guard.release_now();
+                if let Ok(detail) = detail_res {
+                    info!(job_id = %job_id, "delegated job cancelled");
+                    let _ = self.inner.event_tx.send(JobEvent::Cancelled(detail.job));
+                }
+            }
+            Err(err) => {
+                // H2: Preserve partial worktree changes on stall/timeout/failure (never destroy
+                // partial work), and preserve empty worktree on `Stalled` / terminal handoff.
+                let preserve_empty = preserve_worktree_for_terminal.load(Ordering::SeqCst)
+                    || matches!(err, HarnessError::Stalled { .. });
+                let (wt_outcome, extra_err) = if let Some(wt) = worktree_handle {
+                    match self.finalize_worktree_after_run(wt, preserve_empty).await {
+                        Ok(outcome) => (outcome, None),
+                        Err(tamper_msg) => (WorktreeFinalization::none(true), Some(tamper_msg)),
+                    }
+                } else {
+                    (WorktreeFinalization::none(false), None)
+                };
+
+                let err_text =
+                    truncate_chars(&extra_err.unwrap_or_else(|| err.to_string()), 512);
+                let detail_res = self.finalize_job_row(
+                    &job_id,
+                    JobStatus::Failed,
+                    streamed_conv_id.as_deref(),
+                    &streamed_steps,
+                    None,
+                    None,
+                    Some(&err_text),
+                    &finished_utc,
+                    elapsed_ms,
+                    &wt_outcome,
+                );
+                guard.release_now();
+                if let Ok(detail) = detail_res {
+                    warn!(job_id = %job_id, error = %err_text, "delegated job failed");
+                    let _ = self.inner.event_tx.send(JobEvent::Failed(detail));
+                }
+            }
+        }
+    }
+
+    fn register_conversation_lease(&self, job_id: &str, conv_id: &str) {
+        if let Ok(mut active) = self.inner.active.lock() {
+            if let Some(handle) = active.running.get_mut(job_id) {
+                handle.conversation_id = Some(conv_id.to_string());
+            }
+            active
+                .conversation_leases
+                .insert(conv_id.to_string(), job_id.to_string());
+        }
+    }
+
+    /// Cancels a running background job.
+    ///
+    /// When `job_id` is `None`:
+    /// - If 0 jobs are active -> returns [`JobError::NoActiveJob`].
+    /// - If 1 job is active -> cancels it cleanly.
+    /// - If >1 jobs are active -> returns [`JobError::AmbiguousActiveJobs`] rather than killing
+    ///   the wrong job silently.
+    pub async fn cancel_job(&self, job_id: Option<&str>) -> Result<JobSummary, JobError> {
+        let target_id = match job_id.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(id) => self.resolve_job_id(id)?,
+            None => {
+                let active = self.active_jobs()?;
+                match active.len() {
+                    0 => return Err(JobError::NoActiveJob),
+                    1 => active[0].id.clone(),
+                    count => {
+                        let summary = active
+                            .iter()
+                            .map(|j| format!("{} '{}'", &j.id[..j.id.len().min(8)], j.title))
+                            .collect::<Vec<_>>()
+                            .join(", ");
+                        return Err(JobError::AmbiguousActiveJobs { count, summary });
+                    }
+                }
+            }
+        };
+
+        let (cancel_token, mut done_rx) = {
+            let active = self
+                .inner
+                .active
+                .lock()
+                .map_err(|_| JobError::LockPoisoned)?;
+            let handle = active
+                .running
+                .get(&target_id)
+                .ok_or_else(|| JobError::NotActive(target_id.clone()))?;
+            (handle.cancel.clone(), handle.done_rx.clone())
+        };
+
+        cancel_token.cancel();
+        let _ = tokio::time::timeout(
+            self.inner.cancel_wait_timeout,
+            done_rx.wait_for(|&done| done),
+        )
+        .await;
+
+        Ok(self.get_job(Some(&target_id))?.job)
+    }
+
+    /// Opens an interactive terminal for a job in its target directory (confined `pending_review`
+    /// worktree when present, otherwise `workdir`).
+    ///
+    /// When the job has a valid `conversation_id` and its harness adapter is available, resumes
+    /// the interactive harness session (`agy`/`claude`/`codex --resume`). If the job has no
+    /// `conversation_id` yet (e.g. failed/cancelled early) OR its harness session cannot be
+    /// resumed, gracefully falls back to opening an interactive shell terminal in `target_dir`.
+    ///
+    /// If the target job (or another job sharing the same `conversation_id`) is currently running
+    /// headlessly, cleanly cancels and waits for the headless worker to flush & exit BEFORE
+    /// spawning the interactive terminal. Re-checks the lease after waiting and returns
+    /// [`JobError::ConversationBusy`] if the headless worker is still alive.
+    pub async fn open_job_terminal(&self, job_id: Option<&str>) -> Result<JobSummary, JobError> {
+        let detail = self.get_job(job_id)?;
+        let initial_valid_conv_id = detail
+            .job
+            .conversation_id
+            .as_deref()
+            .and_then(|raw| validate_conversation_id(raw).ok())
+            .map(ToOwned::to_owned);
+
+        // Check if any live worker currently holds this job or conversation lease.
+        let live_wait = {
+            let active = self
+                .inner
+                .active
+                .lock()
+                .map_err(|_| JobError::LockPoisoned)?;
+            let owner_id = initial_valid_conv_id
+                .as_deref()
+                .and_then(|cid| active.conversation_leases.get(cid).cloned())
+                .or_else(|| {
+                    active
+                        .running
+                        .contains_key(&detail.job.id)
+                        .then(|| detail.job.id.clone())
+                });
+            owner_id.and_then(|oid| {
+                active.running.get(&oid).map(|h| {
+                    (
+                        oid,
+                        h.cancel.clone(),
+                        h.done_rx.clone(),
+                        h.preserve_worktree_for_terminal.clone(),
+                    )
+                })
+            })
+        };
+
+        if let Some((owner_id, cancel_token, mut done_rx, preserve_wt)) = live_wait {
+            // H2: Signal worker to preserve its isolated worktree so interactive takeover
+            // launches inside the confined worktree instead of live `repo_root`.
+            preserve_wt.store(true, Ordering::SeqCst);
+            cancel_token.cancel();
+            let wait_res = tokio::time::timeout(
+                self.inner.cancel_wait_timeout,
+                done_rx.wait_for(|&done| done),
+            )
+            .await;
+
+            // Re-verify the lease is actually released before spawning an interactive terminal.
+            let still_active_owner = {
+                let active = self
+                    .inner
+                    .active
+                    .lock()
+                    .map_err(|_| JobError::LockPoisoned)?;
+                initial_valid_conv_id
+                    .as_deref()
+                    .and_then(|cid| active.conversation_leases.get(cid).cloned())
+                    .or_else(|| {
+                        active
+                            .running
+                            .contains_key(&owner_id)
+                            .then(|| owner_id.clone())
+                    })
+                    .or_else(|| {
+                        active
+                            .running
+                            .contains_key(&detail.job.id)
+                            .then(|| detail.job.id.clone())
+                    })
+            };
+
+            if wait_res.is_err() || still_active_owner.is_some() {
+                return Err(JobError::ConversationBusy {
+                    job_id: still_active_owner.unwrap_or(owner_id),
+                    conversation_id: initial_valid_conv_id.unwrap_or_else(|| detail.job.id.clone()),
+                });
+            }
+        }
+
+        // H2: Re-read `detail` AFTER any active worker exited so we observe the fresh
+        // post-cancel `conversation_id`, `worktree_state`, and `worktree_path`!
+        let detail = self.get_job(Some(&detail.job.id))?;
+        let valid_conv_id = detail
+            .job
+            .conversation_id
+            .as_deref()
+            .and_then(|raw| validate_conversation_id(raw).ok())
+            .map(ToOwned::to_owned);
+
+        let wt_root = self.effective_worktrees_root();
+        let confined_wt = if detail.job.worktree_state.as_deref() == Some("pending_review") {
+            detail
+                .worktree_path
+                .as_deref()
+                .map(Path::new)
+                .filter(|p| p.is_dir())
+                .and_then(|p| worktree::verify_worktree_path_confined(p, &wt_root).ok())
+        } else {
+            None
+        };
+        let target_dir = if let Some(wt_dir) = confined_wt {
+            wt_dir
+        } else {
+            let home = self.effective_home_dir();
+            validate_workdir_with_home(
+                Some(Path::new(&detail.job.workdir)),
+                self.inner.cfg.default_workdir.as_deref(),
+                &self.inner.cfg.allowed_workdirs,
+                detail.job.mode,
+                &home,
+            )?
+        };
+        let workdir_opt = target_dir.is_dir().then_some(target_dir.as_path());
+
+        let harness_key = detail.job.harness.trim().to_ascii_lowercase();
+        let registered_adapter = self.inner.adapters.get(&harness_key).cloned();
+
+        if let Some(ref cid) = valid_conv_id {
+            if let Some(ref adapter) = registered_adapter {
+                if adapter.is_available() {
+                    match adapter.open_in_terminal(cid, workdir_opt, detail.job.mode) {
+                        Ok(()) => {
+                            info!(
+                                job_id = %detail.job.id,
+                                harness = %detail.job.harness,
+                                dir = %target_dir.display(),
+                                "opened harness session in interactive terminal"
+                            );
+                            return Ok(detail.job);
+                        }
+                        Err(err) => {
+                            warn!(
+                                job_id = %detail.job.id,
+                                harness = %detail.job.harness,
+                                dir = %target_dir.display(),
+                                error = %err,
+                                "failed to resume harness session in terminal; falling back to project directory"
+                            );
+                        }
+                    }
+                } else {
+                    warn!(
+                        job_id = %detail.job.id,
+                        harness = %detail.job.harness,
+                        dir = %target_dir.display(),
+                        "harness unavailable for session resume; falling back to project directory"
+                    );
+                }
+            } else {
+                warn!(
+                    job_id = %detail.job.id,
+                    harness = %detail.job.harness,
+                    dir = %target_dir.display(),
+                    "harness adapter not registered for session resume; falling back to project directory"
+                );
+            }
+        } else {
+            info!(
+                job_id = %detail.job.id,
+                harness = %detail.job.harness,
+                dir = %target_dir.display(),
+                "job has no conversation_id yet; opening interactive terminal in project directory"
+            );
+        }
+
+        let Some(existing_dir) = workdir_opt else {
+            let msg = format!(
+                "job workdir '{}' does not exist on disk",
+                target_dir.display()
+            );
+            warn!(job_id = %detail.job.id, error = %msg, "cannot open fallback terminal");
+            return Err(JobError::InvalidWorkdir(msg));
+        };
+
+        let fallback_res = match registered_adapter {
+            Some(adapter) => adapter.open_directory_in_terminal(Some(existing_dir)),
+            None => crate::harness::open_plain_terminal(Some(existing_dir)),
+        };
+
+        if let Err(err) = fallback_res {
+            warn!(
+                job_id = %detail.job.id,
+                dir = %existing_dir.display(),
+                error = %err,
+                "failed to spawn interactive terminal for job"
+            );
+            return Err(JobError::Harness(err));
+        }
+
+        info!(
+            job_id = %detail.job.id,
+            dir = %existing_dir.display(),
+            "opened interactive terminal in job directory"
+        );
+        Ok(detail.job)
+    }
+
+    /// Cleanly applies pending changes from a completed job's isolated git worktree onto the
+    /// target repository, then removes the temporary worktree & branch and transitions
+    /// `worktree_state` to `"applied"`.
+    ///
+    /// Uses the persisted `diff_tree_sha` captured at review time (preventing review->apply
+    /// TOCTOU). If `git apply --check` detects any conflict, returns [`JobError::Worktree`]
+    /// without modifying the repository and leaves `worktree_state == "pending_review"` with the
+    /// worktree intact on disk.
+    pub fn apply_job_changes(&self, job_id: Option<&str>) -> Result<JobSummary, JobError> {
+        let _op_guard = self
+            .inner
+            .worktree_op_lock
+            .lock()
+            .map_err(|_| JobError::LockPoisoned)?;
+        let resolved_id = self.resolve_worktree_job_id(job_id)?;
+        let wt_row = self.load_worktree_row(&resolved_id)?;
+
+        if wt_row.status.is_active() {
+            return Err(JobError::InvalidRequest(format!(
+                "cannot apply worktree changes while job '{resolved_id}' is still running"
+            )));
+        }
+        if wt_row.worktree_state.as_deref() != Some("pending_review") {
+            let state = wt_row.worktree_state.as_deref().unwrap_or("none");
+            return Err(JobError::InvalidRequest(format!(
+                "job '{resolved_id}' has no pending worktree changes to apply (state: '{state}')"
+            )));
+        }
+
+        let (repo_root, wt_path, branch) = wt_row.require_paths(&resolved_id)?;
+        worktree::apply_worktree_tree_in_root(
+            &repo_root,
+            &wt_path,
+            &branch,
+            wt_row.diff_tree_sha.as_deref(),
+            &self.effective_worktrees_root(),
+        )?;
+
+        let updated = self.update_worktree_state(&resolved_id, "applied")?;
+        let _ = self.inner.event_tx.send(JobEvent::Updated(updated.clone()));
+        info!(job_id = %resolved_id, "applied isolated worktree changes to repository");
+        Ok(updated)
+    }
+
+    /// Discards pending changes from a completed job's isolated git worktree, cleanly removing
+    /// the temporary worktree (strictly under `~/.local/state/orca/worktrees/`) and branch, and
+    /// transitions `worktree_state` to `"discarded"`.
+    pub fn discard_job_changes(&self, job_id: Option<&str>) -> Result<JobSummary, JobError> {
+        let _op_guard = self
+            .inner
+            .worktree_op_lock
+            .lock()
+            .map_err(|_| JobError::LockPoisoned)?;
+        let resolved_id = self.resolve_worktree_job_id(job_id)?;
+        let wt_row = self.load_worktree_row(&resolved_id)?;
+
+        if wt_row.status.is_active() {
+            return Err(JobError::InvalidRequest(format!(
+                "cannot discard worktree changes while job '{resolved_id}' is still running"
+            )));
+        }
+        if wt_row.worktree_state.as_deref() != Some("pending_review") {
+            let state = wt_row.worktree_state.as_deref().unwrap_or("none");
+            return Err(JobError::InvalidRequest(format!(
+                "job '{resolved_id}' has no pending worktree changes to discard (state: '{state}')"
+            )));
+        }
+
+        let (repo_root, wt_path, branch) = wt_row.require_paths(&resolved_id)?;
+        worktree::discard_worktree_in_root(
+            &repo_root,
+            &wt_path,
+            &branch,
+            &self.effective_worktrees_root(),
+        )?;
+
+        let updated = self.update_worktree_state(&resolved_id, "discarded")?;
+        let _ = self.inner.event_tx.send(JobEvent::Updated(updated.clone()));
+        info!(job_id = %resolved_id, "discarded isolated worktree changes");
+        Ok(updated)
+    }
+
+    /// Cancels all active jobs cleanly on daemon shutdown and waits briefly for cleanup.
+    pub async fn shutdown(&self) {
+        let handles: Vec<(CancellationToken, watch::Receiver<bool>)> = {
+            let Ok(active) = self.inner.active.lock() else {
+                return;
+            };
+            active
+                .running
+                .values()
+                .map(|h| (h.cancel.clone(), h.done_rx.clone()))
+                .collect()
+        };
+        for (cancel, _) in &handles {
+            cancel.cancel();
+        }
+        for (_, mut done_rx) in handles {
+            let _ = tokio::time::timeout(
+                Duration::from_secs(3),
+                done_rx.wait_for(|&done| done),
+            )
+            .await;
+        }
+    }
+
+    /// Lists up to `limit` most recent jobs (newest first).
+    pub fn list_jobs(&self, limit: usize) -> Result<Vec<JobSummary>, JobError> {
+        let conn = self.inner.conn.lock().map_err(|_| JobError::LockPoisoned)?;
+        let mut stmt = conn.prepare(
+            r#"
+            SELECT
+                id, harness, conversation_id, title, goal, workdir, mode, effort, status,
+                current_step, summary, error_text,
+                created_at_utc, started_at_utc, finished_at_utc, duration_ms,
+                worktree_state, diff_stat
+            FROM jobs
+            ORDER BY created_at_utc DESC, rowid DESC
+            LIMIT ?1
+            "#,
+        )?;
+        let rows = stmt.query_map(params![limit as i64], row_to_job_summary)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    /// Lists all currently active (`queued` or `running`) jobs, newest first.
+    pub fn active_jobs(&self) -> Result<Vec<JobSummary>, JobError> {
+        let conn = self.inner.conn.lock().map_err(|_| JobError::LockPoisoned)?;
+        let mut stmt = conn.prepare(
+            r#"
+            SELECT
+                id, harness, conversation_id, title, goal, workdir, mode, effort, status,
+                current_step, summary, error_text,
+                created_at_utc, started_at_utc, finished_at_utc, duration_ms,
+                worktree_state, diff_stat
+            FROM jobs
+            WHERE status IN ('queued', 'running')
+            ORDER BY created_at_utc DESC, rowid DESC
+            "#,
+        )?;
+        let rows = stmt.query_map([], row_to_job_summary)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    /// Lists up to `limit` most recent terminal (`completed`, `failed`, `cancelled`) jobs, newest first.
+    pub fn recent_terminal_jobs(&self, limit: usize) -> Result<Vec<JobSummary>, JobError> {
+        let conn = self.inner.conn.lock().map_err(|_| JobError::LockPoisoned)?;
+        let mut stmt = conn.prepare(
+            r#"
+            SELECT
+                id, harness, conversation_id, title, goal, workdir, mode, effort, status,
+                current_step, summary, error_text,
+                created_at_utc, started_at_utc, finished_at_utc, duration_ms,
+                worktree_state, diff_stat
+            FROM jobs
+            WHERE status IN ('completed', 'failed', 'cancelled')
+            ORDER BY COALESCE(finished_at_utc, created_at_utc) DESC, rowid DESC
+            LIMIT ?1
+            "#,
+        )?;
+        let rows = stmt.query_map(params![limit as i64], row_to_job_summary)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    /// Retrieves full [`JobDetail`] for `job_id` (supports full UUID or unique prefix >= 6 chars).
+    /// Defaults to the most recently created job when `job_id` is `None`.
+    pub fn get_job(&self, job_id: Option<&str>) -> Result<JobDetail, JobError> {
+        let resolved_id = match job_id.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(raw) => self.resolve_job_id(raw)?,
+            None => self.latest_job_id()?,
+        };
+
+        let conn = self.inner.conn.lock().map_err(|_| JobError::LockPoisoned)?;
+        let mut stmt = conn.prepare(
+            r#"
+            SELECT
+                id, harness, conversation_id, title, goal, workdir, mode, effort, status,
+                current_step, steps_json, summary, full_response, error_text,
+                created_at_utc, started_at_utc, finished_at_utc, duration_ms,
+                worktree_state, diff_stat, diff_preview, worktree_path, worktree_branch
+            FROM jobs
+            WHERE id = ?1
+            "#,
+        )?;
+        stmt.query_row(params![resolved_id], row_to_job_detail)
+            .optional()?
+            .ok_or_else(|| JobError::NotFound(resolved_id))
+    }
+
+    /// Deletes terminal jobs strictly older than `days` days (`0` = keep forever, returns `Ok(0)`).
+    pub fn prune_older_than(&self, days: u32) -> Result<usize, JobError> {
+        self.prune_older_than_at(days, Utc::now())
+    }
+
+    /// Deterministic variant of [`Self::prune_older_than`] parameterized by `now` (for tests).
+    pub fn prune_older_than_at(&self, days: u32, now: DateTime<Utc>) -> Result<usize, JobError> {
+        if days == 0 {
+            return Ok(0);
+        }
+        self.purge_older_than_at(days, now)
+    }
+
+    /// Purges terminal jobs from SQLite.
+    ///
+    /// - `older_than_days = Some(days)`: deletes terminal jobs strictly older than `days` days.
+    /// - `older_than_days = None`: deletes ALL terminal jobs (never deletes active running jobs).
+    pub fn purge(&self, older_than_days: Option<u32>) -> Result<usize, JobError> {
+        self.purge_at(older_than_days, Utc::now())
+    }
+
+    /// Deterministic variant of [`Self::purge`] parameterized by `now` (for tests).
+    pub fn purge_at(
+        &self,
+        older_than_days: Option<u32>,
+        now: DateTime<Utc>,
+    ) -> Result<usize, JobError> {
+        let wt_root = self.effective_worktrees_root();
+        match older_than_days {
+            Some(days) => self.purge_older_than_at(days, now),
+            None => {
+                let pending_wts: Vec<(String, String, String)> = {
+                    let conn = self.inner.conn.lock().map_err(|_| JobError::LockPoisoned)?;
+                    let mut stmt = conn.prepare(
+                        "SELECT repo_root, worktree_path, worktree_branch FROM jobs \
+                         WHERE status NOT IN ('queued', 'running') \
+                           AND worktree_state = 'pending_review' \
+                           AND repo_root IS NOT NULL AND worktree_path IS NOT NULL AND worktree_branch IS NOT NULL",
+                    )?;
+                    let rows = stmt.query_map([], |r| {
+                        Ok((
+                            r.get::<_, String>(0)?,
+                            r.get::<_, String>(1)?,
+                            r.get::<_, String>(2)?,
+                        ))
+                    })?;
+                    rows.filter_map(Result::ok).collect()
+                };
+                for (repo, wt, branch) in pending_wts {
+                    let _ = worktree::discard_worktree_in_root(
+                        Path::new(&repo),
+                        Path::new(&wt),
+                        &branch,
+                        &wt_root,
+                    );
+                }
+
+                let conn = self.inner.conn.lock().map_err(|_| JobError::LockPoisoned)?;
+                let deleted = conn.execute(
+                    "DELETE FROM jobs WHERE status NOT IN ('queued', 'running')",
+                    [],
+                )?;
+                if deleted > 0 && self.inner.db_path.is_some() {
+                    let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+                }
+                Ok(deleted)
+            }
+        }
+    }
+
+    fn purge_older_than_at(&self, days: u32, now: DateTime<Utc>) -> Result<usize, JobError> {
+        let cutoff = now - chrono::Duration::days(i64::from(days));
+        let cutoff_str = cutoff.to_rfc3339();
+        let wt_root = self.effective_worktrees_root();
+
+        let (expired_ids, pending_wts): (Vec<String>, Vec<(String, String, String)>) = {
+            let conn = self.inner.conn.lock().map_err(|_| JobError::LockPoisoned)?;
+            let mut stmt = conn.prepare(
+                "SELECT id, created_at_utc, worktree_state, repo_root, worktree_path, worktree_branch \
+                 FROM jobs WHERE status NOT IN ('queued', 'running')",
+            )?;
+            let rows = stmt.query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, Option<String>>(2)?,
+                    r.get::<_, Option<String>>(3)?,
+                    r.get::<_, Option<String>>(4)?,
+                    r.get::<_, Option<String>>(5)?,
+                ))
+            })?;
+            let mut ids = Vec::new();
+            let mut wts = Vec::new();
+            for row in rows {
+                let (id, ts_raw, wt_state, repo, wt_path, branch) = row?;
+                let is_expired = match DateTime::parse_from_rfc3339(&ts_raw) {
+                    Ok(dt) => dt.with_timezone(&Utc) < cutoff,
+                    Err(_) => ts_raw < cutoff_str,
+                };
+                if is_expired {
+                    ids.push(id);
+                    if wt_state.as_deref() == Some("pending_review") {
+                        if let (Some(r), Some(p), Some(b)) = (repo, wt_path, branch) {
+                            wts.push((r, p, b));
+                        }
+                    }
+                }
+            }
+            (ids, wts)
+        };
+
+        if expired_ids.is_empty() {
+            return Ok(0);
+        }
+
+        for (repo, wt, branch) in pending_wts {
+            let _ = worktree::discard_worktree_in_root(
+                Path::new(&repo),
+                Path::new(&wt),
+                &branch,
+                &wt_root,
+            );
+        }
+
+        let conn = self.inner.conn.lock().map_err(|_| JobError::LockPoisoned)?;
+        let tx = conn.unchecked_transaction()?;
+        let mut deleted = 0usize;
+        {
+            let mut del_stmt = tx.prepare("DELETE FROM jobs WHERE id = ?1")?;
+            for id in &expired_ids {
+                deleted += del_stmt.execute(params![id])?;
+            }
+        }
+        tx.commit()?;
+
+        if deleted > 0 && self.inner.db_path.is_some() {
+            let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+        }
+        Ok(deleted)
+    }
+
+    fn maybe_opportunistic_prune_async(&self) {
+        if self.inner.retention_days == 0 {
+            return;
+        }
+        let should_prune = self
+            .inner
+            .last_pruned
+            .lock()
+            .map(|mut guard| {
+                let due = guard
+                    .map(|t| t.elapsed() >= AUTO_PRUNE_INTERVAL)
+                    .unwrap_or(true);
+                if due {
+                    *guard = Some(Instant::now());
+                }
+                due
+            })
+            .unwrap_or(false);
+        if should_prune {
+            // M6: Offload retention pruning (which may invoke git worktree cleanup) off Tokio workers.
+            let mgr = self.clone();
+            let days = self.inner.retention_days;
+            tokio::task::spawn_blocking(move || {
+                let _ = mgr.prune_older_than(days);
+            });
+        }
+    }
+
+    fn resolve_adapter(&self, harness_name: &str) -> Result<Arc<dyn HarnessAdapter>, JobError> {
+        let key = harness_name.trim().to_ascii_lowercase();
+        let adapter = self
+            .inner
+            .adapters
+            .get(&key)
+            .cloned()
+            .ok_or_else(|| JobError::HarnessUnavailable(harness_name.to_string()))?;
+        if !adapter.is_available() {
+            return Err(JobError::HarnessUnavailable(harness_name.to_string()));
+        }
+        Ok(adapter)
+    }
+
+    fn effective_home_dir(&self) -> PathBuf {
+        if let Some(ref custom) = self.inner.home_dir_override {
+            return custom.clone();
+        }
+        std::env::var("HOME")
+            .map(PathBuf::from)
+            .unwrap_or_else(|_| PathBuf::from("/tmp"))
+    }
+
+    fn effective_usage_dir(&self) -> PathBuf {
+        self.inner
+            .cfg
+            .usage_dir
+            .clone()
+            .unwrap_or_else(default_agent_usage_dir)
+    }
+
+    fn effective_worktrees_root(&self) -> PathBuf {
+        self.inner
+            .worktrees_root_override
+            .clone()
+            .unwrap_or_else(default_worktrees_dir)
+    }
+
+    fn resolve_worktree_job_id(&self, job_id: Option<&str>) -> Result<String, JobError> {
+        if let Some(raw) = job_id.map(str::trim).filter(|s| !s.is_empty()) {
+            return self.resolve_job_id(raw);
+        }
+        let conn = self.inner.conn.lock().map_err(|_| JobError::LockPoisoned)?;
+        if let Some(pending_id) = conn
+            .query_row(
+                "SELECT id FROM jobs WHERE worktree_state = 'pending_review' \
+                 ORDER BY COALESCE(finished_at_utc, created_at_utc) DESC, rowid DESC LIMIT 1",
+                [],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()?
+        {
+            return Ok(pending_id);
+        }
+        drop(conn);
+        self.latest_job_id()
+    }
+
+    fn load_worktree_row(&self, job_id: &str) -> Result<WorktreeRow, JobError> {
+        let conn = self.inner.conn.lock().map_err(|_| JobError::LockPoisoned)?;
+        conn.query_row(
+            r#"
+            SELECT status, repo_root, worktree_path, worktree_branch, worktree_state, diff_tree_sha
+            FROM jobs
+            WHERE id = ?1
+            "#,
+            params![job_id],
+            |r| {
+                let status_raw: String = r.get(0)?;
+                Ok(WorktreeRow {
+                    status: JobStatus::from_str(&status_raw).unwrap_or(JobStatus::Failed),
+                    repo_root: r.get(1)?,
+                    worktree_path: r.get(2)?,
+                    worktree_branch: r.get(3)?,
+                    worktree_state: r.get(4)?,
+                    diff_tree_sha: r.get(5)?,
+                })
+            },
+        )
+        .optional()?
+        .ok_or_else(|| JobError::NotFound(job_id.to_string()))
+    }
+
+    fn update_worktree_state(&self, job_id: &str, new_state: &str) -> Result<JobSummary, JobError> {
+        let conn = self.inner.conn.lock().map_err(|_| JobError::LockPoisoned)?;
+        conn.execute(
+            "UPDATE jobs SET worktree_state = ?1 WHERE id = ?2",
+            params![new_state, job_id],
+        )?;
+        query_job_summary(&conn, job_id)
+    }
+
+    fn latest_job_id(&self) -> Result<String, JobError> {
+        let conn = self.inner.conn.lock().map_err(|_| JobError::LockPoisoned)?;
+        conn.query_row(
+            "SELECT id FROM jobs ORDER BY created_at_utc DESC, rowid DESC LIMIT 1",
+            [],
+            |r| r.get::<_, String>(0),
+        )
+        .optional()?
+        .ok_or_else(|| JobError::NotFound("no jobs recorded yet".to_string()))
+    }
+
+    fn resolve_job_id(&self, id_or_prefix: &str) -> Result<String, JobError> {
+        let conn = self.inner.conn.lock().map_err(|_| JobError::LockPoisoned)?;
+        if let Some(exact) = conn
+            .query_row(
+                "SELECT id FROM jobs WHERE id = ?1",
+                params![id_or_prefix],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()?
+        {
+            return Ok(exact);
+        }
+
+        if id_or_prefix.len() >= 6 {
+            let escaped = escape_like_prefix(id_or_prefix);
+            let pattern = format!("{escaped}%");
+            let mut stmt = conn.prepare("SELECT id FROM jobs WHERE id LIKE ?1 ESCAPE '\\'")?;
+            let matches: Vec<String> = stmt
+                .query_map(params![pattern], |r| r.get::<_, String>(0))?
+                .collect::<Result<_, _>>()?;
+            if matches.len() == 1 {
+                return Ok(matches.into_iter().next().unwrap());
+            } else if matches.len() > 1 {
+                return Err(JobError::AmbiguousId(
+                    id_or_prefix.to_string(),
+                    matches.len(),
+                ));
+            }
+        }
+        Err(JobError::NotFound(id_or_prefix.to_string()))
+    }
+
+    /// Atomically transfers single-owner worktree custody from `parent_job_id` (verifying it is
+    /// still `pending_review` under `worktree_op_lock`) to the newly inserted follow-up job row.
+    fn insert_job_row_with_worktree_transfer(
+        &self,
+        job: &JobSummary,
+        worktree: Option<&WorktreeHandle>,
+        parent_job_id: &str,
+    ) -> Result<Option<JobSummary>, JobError> {
+        let _op_guard = self
+            .inner
+            .worktree_op_lock
+            .lock()
+            .map_err(|_| JobError::LockPoisoned)?;
+
+        let wt_path = worktree.map(|w| w.worktree_path.to_string_lossy().to_string());
+        let wt_branch = worktree.map(|w| w.branch.as_str());
+        let repo_root = worktree.map(|w| w.repo_root.to_string_lossy().to_string());
+        let wt_state = job.worktree_state.as_deref().unwrap_or("none");
+
+        let conn = self.inner.conn.lock().map_err(|_| JobError::LockPoisoned)?;
+        let tx = conn.unchecked_transaction()?;
+
+        let parent_state: Option<String> = tx
+            .query_row(
+                "SELECT worktree_state FROM jobs WHERE id = ?1",
+                params![parent_job_id],
+                |r| r.get(0),
+            )
+            .optional()?
+            .flatten();
+        if parent_state.as_deref() != Some("pending_review") {
+            return Err(JobError::InvalidRequest(format!(
+                "parent job '{parent_job_id}' worktree is no longer pending_review (state: '{}')",
+                parent_state.as_deref().unwrap_or("none")
+            )));
+        }
+
+        tx.execute(
+            r#"
+            UPDATE jobs
+            SET worktree_state = 'none',
+                worktree_path = NULL,
+                worktree_branch = NULL,
+                repo_root = NULL,
+                diff_tree_sha = NULL
+            WHERE id = ?1
+            "#,
+            params![parent_job_id],
+        )?;
+
+        tx.execute(
+            r#"
+            INSERT INTO jobs (
+                id, harness, conversation_id, title, goal, workdir, mode, effort, status,
+                current_step, steps_json, summary, full_response, error_text,
+                created_at_utc, started_at_utc, finished_at_utc, duration_ms,
+                worktree_path, worktree_branch, repo_root, diff_stat, diff_preview, worktree_state,
+                diff_tree_sha
+            ) VALUES (
+                ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9,
+                ?10, ?11, ?12, ?13, ?14,
+                ?15, ?16, ?17, ?18,
+                ?19, ?20, ?21, ?22, ?23, ?24,
+                ?25
+            )
+            "#,
+            params![
+                job.id,
+                job.harness,
+                job.conversation_id,
+                job.title,
+                job.goal,
+                job.workdir,
+                job.mode.as_str(),
+                job.effort.as_str(),
+                job.status.as_str(),
+                job.current_step,
+                "[]",
+                job.summary,
+                Option::<String>::None,
+                job.error_text,
+                job.created_at_utc,
+                job.started_at_utc,
+                job.finished_at_utc,
+                job.duration_ms,
+                wt_path,
+                wt_branch,
+                repo_root,
+                job.diff_stat,
+                Option::<String>::None,
+                wt_state,
+                Option::<String>::None,
+            ],
+        )?;
+
+        tx.commit()?;
+        let parent_summary = query_job_summary(&conn, parent_job_id).ok();
+        Ok(parent_summary)
+    }
+
+    fn insert_job_row(
+        &self,
+        job: &JobSummary,
+        worktree: Option<&WorktreeHandle>,
+    ) -> Result<(), JobError> {
+        let wt_path = worktree.map(|w| w.worktree_path.to_string_lossy().to_string());
+        let wt_branch = worktree.map(|w| w.branch.as_str());
+        let repo_root = worktree.map(|w| w.repo_root.to_string_lossy().to_string());
+        let wt_state = job.worktree_state.as_deref().unwrap_or("none");
+
+        let conn = self.inner.conn.lock().map_err(|_| JobError::LockPoisoned)?;
+        conn.execute(
+            r#"
+            INSERT INTO jobs (
+                id, harness, conversation_id, title, goal, workdir, mode, effort, status,
+                current_step, steps_json, summary, full_response, error_text,
+                created_at_utc, started_at_utc, finished_at_utc, duration_ms,
+                worktree_path, worktree_branch, repo_root, diff_stat, diff_preview, worktree_state,
+                diff_tree_sha
+            ) VALUES (
+                ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9,
+                ?10, ?11, ?12, ?13, ?14,
+                ?15, ?16, ?17, ?18,
+                ?19, ?20, ?21, ?22, ?23, ?24,
+                ?25
+            )
+            "#,
+            params![
+                job.id,
+                job.harness,
+                job.conversation_id,
+                job.title,
+                job.goal,
+                job.workdir,
+                job.mode.as_str(),
+                job.effort.as_str(),
+                job.status.as_str(),
+                job.current_step,
+                "[]",
+                job.summary,
+                Option::<String>::None,
+                job.error_text,
+                job.created_at_utc,
+                job.started_at_utc,
+                job.finished_at_utc,
+                job.duration_ms,
+                wt_path,
+                wt_branch,
+                repo_root,
+                job.diff_stat,
+                Option::<String>::None,
+                wt_state,
+                Option::<String>::None,
+            ],
+        )?;
+        Ok(())
+    }
+
+    fn mark_job_running(
+        &self,
+        job_id: &str,
+        started_at_utc: &str,
+        current_step: &str,
+    ) -> Result<JobSummary, JobError> {
+        let conn = self.inner.conn.lock().map_err(|_| JobError::LockPoisoned)?;
+        conn.execute(
+            "UPDATE jobs SET status = 'running', started_at_utc = ?1, current_step = ?2 WHERE id = ?3",
+            params![started_at_utc, current_step, job_id],
+        )?;
+        query_job_summary(&conn, job_id)
+    }
+
+    fn update_job_progress(
+        &self,
+        job_id: &str,
+        conversation_id: Option<&str>,
+        current_step: &str,
+        steps: &[JobStep],
+    ) -> Result<JobSummary, JobError> {
+        let steps_json = serde_json::to_string(steps)?;
+        let conn = self.inner.conn.lock().map_err(|_| JobError::LockPoisoned)?;
+        conn.execute(
+            r#"
+            UPDATE jobs
+            SET conversation_id = COALESCE(?1, conversation_id),
+                current_step = ?2,
+                steps_json = ?3
+            WHERE id = ?4 AND status IN ('queued', 'running')
+            "#,
+            params![conversation_id, current_step, steps_json, job_id],
+        )?;
+        query_job_summary(&conn, job_id)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn finalize_job_row(
+        &self,
+        job_id: &str,
+        status: JobStatus,
+        conversation_id: Option<&str>,
+        steps: &[JobStep],
+        summary: Option<&str>,
+        full_response: Option<&str>,
+        error_text: Option<&str>,
+        finished_at_utc: &str,
+        duration_ms: i64,
+        wt: &WorktreeFinalization,
+    ) -> Result<JobDetail, JobError> {
+        let steps_json = serde_json::to_string(steps)?;
+        let conn = self.inner.conn.lock().map_err(|_| JobError::LockPoisoned)?;
+        if wt.clear_worktree_refs {
+            conn.execute(
+                r#"
+                UPDATE jobs
+                SET status = ?1,
+                    conversation_id = COALESCE(?2, conversation_id),
+                    current_step = NULL,
+                    steps_json = ?3,
+                    summary = ?4,
+                    full_response = ?5,
+                    error_text = ?6,
+                    finished_at_utc = ?7,
+                    duration_ms = ?8,
+                    worktree_path = NULL,
+                    worktree_branch = NULL,
+                    repo_root = NULL,
+                    diff_stat = ?9,
+                    diff_preview = ?10,
+                    worktree_state = ?11,
+                    diff_tree_sha = NULL
+                WHERE id = ?12
+                "#,
+                params![
+                    status.as_str(),
+                    conversation_id,
+                    steps_json,
+                    summary,
+                    full_response,
+                    error_text,
+                    finished_at_utc,
+                    duration_ms,
+                    wt.diff_stat,
+                    wt.diff_preview,
+                    wt.worktree_state,
+                    job_id,
+                ],
+            )?;
+        } else {
+            conn.execute(
+                r#"
+                UPDATE jobs
+                SET status = ?1,
+                    conversation_id = COALESCE(?2, conversation_id),
+                    current_step = NULL,
+                    steps_json = ?3,
+                    summary = ?4,
+                    full_response = ?5,
+                    error_text = ?6,
+                    finished_at_utc = ?7,
+                    duration_ms = ?8,
+                    diff_stat = ?9,
+                    diff_preview = ?10,
+                    worktree_state = ?11,
+                    diff_tree_sha = ?12
+                WHERE id = ?13
+                "#,
+                params![
+                    status.as_str(),
+                    conversation_id,
+                    steps_json,
+                    summary,
+                    full_response,
+                    error_text,
+                    finished_at_utc,
+                    duration_ms,
+                    wt.diff_stat,
+                    wt.diff_preview,
+                    wt.worktree_state,
+                    wt.diff_tree_sha,
+                    job_id,
+                ],
+            )?;
+        }
+        query_job_detail(&conn, job_id)
+    }
+}
+
+struct ParentWorktreeTransfer {
+    parent_job_id: String,
+    handle: WorktreeHandle,
+}
+
+struct WorktreeFinalization {
+    worktree_state: String,
+    diff_stat: Option<String>,
+    diff_preview: Option<String>,
+    diff_tree_sha: Option<String>,
+    clear_worktree_refs: bool,
+}
+
+impl WorktreeFinalization {
+    fn none(clear_worktree_refs: bool) -> Self {
+        Self {
+            worktree_state: "none".to_string(),
+            diff_stat: None,
+            diff_preview: None,
+            diff_tree_sha: None,
+            clear_worktree_refs,
+        }
+    }
+}
+
+struct WorktreeRow {
+    status: JobStatus,
+    repo_root: Option<String>,
+    worktree_path: Option<String>,
+    worktree_branch: Option<String>,
+    worktree_state: Option<String>,
+    diff_tree_sha: Option<String>,
+}
+
+impl WorktreeRow {
+    fn require_paths(&self, job_id: &str) -> Result<(PathBuf, PathBuf, String), JobError> {
+        let repo = self.repo_root.as_deref().ok_or_else(|| {
+            JobError::InvalidRequest(format!("job '{job_id}' is missing repo_root metadata"))
+        })?;
+        let wt = self.worktree_path.as_deref().ok_or_else(|| {
+            JobError::InvalidRequest(format!("job '{job_id}' is missing worktree_path metadata"))
+        })?;
+        let branch = self.worktree_branch.as_deref().ok_or_else(|| {
+            JobError::InvalidRequest(format!(
+                "job '{job_id}' is missing worktree_branch metadata"
+            ))
+        })?;
+        Ok((PathBuf::from(repo), PathBuf::from(wt), branch.to_string()))
+    }
+}
+
+/// Smartly resolves a voice/LLM-supplied `delegate_task` workdir hint against `cfg.default_workdir`
+/// and `cfg.allowed_workdirs` BEFORE passing the result to [`validate_workdir`] (never bypassing
+/// the filesystem jail!).
+///
+/// - `None`, `""`, `"~"`, `"~/"`, `"$HOME"`, or `$HOME` directly -> defaults cleanly to
+///   `cfg.default_workdir` else the first existing directory in `cfg.allowed_workdirs` (e.g. `~/Work`).
+/// - `"~/<name>"`, `"$HOME/<name>"`, or relative `"<name>"` when that path does not exist directly ->
+///   checks `<allowed_dir>/<name>` (exact then single-component case-insensitive match), while
+///   NEVER rewriting dotdirs (`~/.ssh`), `..` traversals, or paths outside `$HOME`.
+pub fn resolve_delegate_workdir(raw: Option<&str>, cfg: &JobsConfig) -> Option<PathBuf> {
+    let home = std::env::var("HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| PathBuf::from("/tmp"));
+    resolve_delegate_workdir_with_home(
+        raw,
+        cfg.default_workdir.as_deref(),
+        &cfg.allowed_workdirs,
+        &home,
+    )
+}
+
+/// Pure, testable variant of [`resolve_delegate_workdir`] parameterized by `home_dir`.
+pub fn resolve_delegate_workdir_with_home(
+    raw: Option<&str>,
+    default_workdir: Option<&Path>,
+    allowed_workdirs: &[PathBuf],
+    home_dir: &Path,
+) -> Option<PathBuf> {
+    let expanded_roots = collect_candidate_roots(default_workdir, allowed_workdirs, home_dir);
+    let default_root = || -> Option<PathBuf> {
+        if let Some(def) = default_workdir.filter(|p| !p.as_os_str().is_empty()) {
+            return Some(expand_tilde_with_home(def, home_dir));
+        }
+        expanded_roots
+            .iter()
+            .find(|p| p.is_dir())
+            .or_else(|| expanded_roots.first())
+            .cloned()
+    };
+
+    let Some(trimmed) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return default_root();
+    };
+
+    if matches!(trimmed, "~" | "~/" | "$HOME" | "${HOME}") {
+        return default_root();
+    }
+
+    let raw_path = Path::new(trimmed);
+    let has_parent_traversal = raw_path
+        .components()
+        .any(|c| matches!(c, Component::ParentDir));
+    let expanded = expand_tilde_with_home(raw_path, home_dir);
+
+    // Never rewrite paths containing `..` traversal; let `validate_workdir` reject them directly.
+    if has_parent_traversal {
+        return Some(expanded);
+    }
+
+    // Direct `$HOME` path (e.g. "/home/user" or "/home/user/") defaults cleanly to ~/Work.
+    let home_norm = home_dir.to_string_lossy();
+    let home_trimmed = home_norm.trim_end_matches('/');
+    let exp_norm = expanded.to_string_lossy();
+    let exp_trimmed = exp_norm.trim_end_matches('/');
+    if !home_trimmed.is_empty() && exp_trimmed == home_trimmed {
+        return default_root();
+    }
+
+    // Case A: relative path (e.g. "orca", "test", "Work/orca", "./orca") — resolve against
+    // allowed roots first (never against orcad's arbitrary process CWD!).
+    if !trimmed.starts_with('~') && raw_path.is_relative() {
+        let cleaned_rel = trimmed.trim_start_matches("./");
+        let rel_path = Path::new(cleaned_rel);
+        if is_safe_project_subpath(rel_path) {
+            if let Some(found) = find_in_roots(rel_path, &expanded_roots) {
+                return Some(found);
+            }
+            let under_home = home_dir.join(rel_path);
+            if under_home.is_dir() {
+                return Some(under_home);
+            }
+        }
+        return Some(PathBuf::from(trimmed));
+    }
+
+    // Case B: `"~/<rel>"` or `"$HOME/<rel>"`.
+    // If the exact expanded path already exists on disk (e.g. ~/Work/orca or ~/Notes), keep it
+    // verbatim so `validate_workdir` applies exact mode & dotdir policies!
+    if expanded.is_dir() {
+        return Some(expanded);
+    }
+
+    let maybe_rel: Option<PathBuf> = if let Some(rest) = trimmed.strip_prefix("~/") {
+        Some(PathBuf::from(rest))
+    } else {
+        expanded.strip_prefix(home_dir).ok().map(Path::to_path_buf)
+    };
+
+    if let Some(rel) = maybe_rel {
+        if is_safe_project_subpath(&rel) {
+            if let Some(found) = find_in_roots(&rel, &expanded_roots) {
+                return Some(found);
+            }
+        }
+    }
+
+    Some(expanded)
+}
+
+fn collect_candidate_roots(
+    default_workdir: Option<&Path>,
+    allowed_workdirs: &[PathBuf],
+    home_dir: &Path,
+) -> Vec<PathBuf> {
+    let mut roots: Vec<PathBuf> = Vec::new();
+    if let Some(def) = default_workdir.filter(|p| !p.as_os_str().is_empty()) {
+        roots.push(expand_tilde_with_home(def, home_dir));
+    }
+    for root in allowed_workdirs {
+        let exp = expand_tilde_with_home(root, home_dir);
+        if !roots.contains(&exp) {
+            roots.push(exp);
+        }
+    }
+    roots
+}
+
+fn is_safe_project_subpath(rel: &Path) -> bool {
+    let mut saw_normal = false;
+    for comp in rel.components() {
+        match comp {
+            Component::Normal(seg) => {
+                let s = seg.to_string_lossy();
+                if s.is_empty() || s.starts_with('.') {
+                    return false;
+                }
+                saw_normal = true;
+            }
+            _ => return false,
+        }
+    }
+    saw_normal
+}
+
+fn find_in_roots(rel: &Path, roots: &[PathBuf]) -> Option<PathBuf> {
+    // 1. Exact subpath match inside each allowlisted root.
+    for root in roots {
+        if !root.is_dir() {
+            continue;
+        }
+        let candidate = root.join(rel);
+        if candidate.is_dir() {
+            return Some(candidate);
+        }
+    }
+
+    // 2. Single-component case-insensitive match (e.g. "Orca" -> "~/Work/orca").
+    let mut comps = rel.components();
+    if let (Some(Component::Normal(single)), None) = (comps.next(), comps.next()) {
+        let wanted = single.to_string_lossy();
+        for root in roots {
+            let Ok(entries) = fs::read_dir(root) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let name = entry.file_name();
+                let name_str = name.to_string_lossy();
+                if name_str.starts_with('.') {
+                    continue;
+                }
+                if name_str.eq_ignore_ascii_case(&wanted) && entry.path().is_dir() {
+                    return Some(entry.path());
+                }
+            }
+        }
+    }
+
+    None
+}
+
+/// Lists up to `max_projects` non-hidden project folder names directly under the primary
+/// configured workspace root (default `~/Work`), ordered most-recently-modified first
+/// (breaking ties alphabetically). Never reads any file contents!
+pub fn list_workspace_projects(cfg: &JobsConfig, max_projects: usize) -> Vec<String> {
+    let home = std::env::var("HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| PathBuf::from("/tmp"));
+    list_workspace_projects_with_home(
+        cfg.default_workdir.as_deref(),
+        &cfg.allowed_workdirs,
+        &home,
+        max_projects,
+    )
+}
+
+/// Pure, testable variant of [`list_workspace_projects`] parameterized by `home_dir`.
+pub fn list_workspace_projects_with_home(
+    default_workdir: Option<&Path>,
+    allowed_workdirs: &[PathBuf],
+    home_dir: &Path,
+    max_projects: usize,
+) -> Vec<String> {
+    if max_projects == 0 {
+        return Vec::new();
+    }
+    let roots = collect_candidate_roots(default_workdir, allowed_workdirs, home_dir);
+    let Some(primary) = roots.iter().find(|p| p.is_dir()) else {
+        return Vec::new();
+    };
+    let Ok(entries) = fs::read_dir(primary) else {
+        return Vec::new();
+    };
+
+    let mut dirs: Vec<(std::time::SystemTime, String)> = Vec::new();
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().to_string();
+        if name.is_empty() || name.starts_with('.') {
+            continue;
+        }
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        if !meta.is_dir() {
+            continue;
+        }
+        let safe_name: String = name
+            .chars()
+            .filter(|c| !c.is_control() && !matches!(c, '<' | '>' | ',' | '\n' | '\r'))
+            .take(64)
+            .collect();
+        if safe_name.is_empty() {
+            continue;
+        }
+        let mtime = meta.modified().unwrap_or(std::time::UNIX_EPOCH);
+        dirs.push((mtime, safe_name));
+    }
+
+    dirs.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    dirs.into_iter()
+        .take(max_projects)
+        .map(|(_, name)| name)
+        .collect()
+}
+
+/// Formats the compact per-turn workdir hint injected into Gemini's prompt
+/// (e.g. `"~/Work (projects: test, orca, demo-app)"` — folder names only, zero file contents!).
+pub fn format_workdirs_context_hint(cfg: &JobsConfig) -> Option<String> {
+    let home = std::env::var("HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| PathBuf::from("/tmp"));
+    format_workdirs_context_hint_with_home(
+        cfg.default_workdir.as_deref(),
+        &cfg.allowed_workdirs,
+        &home,
+        12,
+    )
+}
+
+/// Pure, testable variant of [`format_workdirs_context_hint`] parameterized by `home_dir`.
+pub fn format_workdirs_context_hint_with_home(
+    default_workdir: Option<&Path>,
+    allowed_workdirs: &[PathBuf],
+    home_dir: &Path,
+    max_projects: usize,
+) -> Option<String> {
+    let roots = collect_candidate_roots(default_workdir, allowed_workdirs, home_dir);
+    let primary = roots.iter().find(|p| p.is_dir())?;
+    let display_root = if let Ok(rel) = primary.strip_prefix(home_dir) {
+        if rel.as_os_str().is_empty() {
+            "~".to_string()
+        } else {
+            format!("~/{}", rel.display())
+        }
+    } else {
+        primary.display().to_string()
+    };
+
+    let projects = list_workspace_projects_with_home(
+        default_workdir,
+        allowed_workdirs,
+        home_dir,
+        max_projects,
+    );
+    if projects.is_empty() {
+        Some(display_root)
+    } else {
+        Some(format!("{display_root} (projects: {})", projects.join(", ")))
+    }
+}
+
+/// Validates and canonicalizes a job working directory against Orca's filesystem jail.
+pub fn validate_workdir(
+    raw: Option<&Path>,
+    cfg: &JobsConfig,
+    mode: JobMode,
+) -> Result<PathBuf, JobError> {
+    let home = std::env::var("HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| PathBuf::from("/tmp"));
+    validate_workdir_with_home(
+        raw,
+        cfg.default_workdir.as_deref(),
+        &cfg.allowed_workdirs,
+        mode,
+        &home,
+    )
+}
+
+/// Pure, testable workdir jail validator parameterized by `home_dir`.
+///
+/// Rules enforced unconditionally:
+/// 1. Path must exist, be a directory, and canonicalize cleanly (defeating `..` & symlink escapes).
+/// 2. Must reside strictly under canonical `$HOME` (NEVER `$HOME` itself, NEVER `/etc` or outside `$HOME`).
+/// 3. NEVER inside hard-denied sensitive directories (`~/.ssh`, `~/.gnupg`, `~/.config/orca`,
+///    `~/.aws`, `~/.local/state/orca`, `~/.config/systemd`, `~/.local/bin`, `~/.kube`, `~/.docker`,
+///    `~/.pki`, `~/.password-store`).
+/// 4. Hidden dotdirs under `$HOME` are rejected unless explicitly listed in `allowed_workdirs`
+///    (and never override rule 3).
+/// 5. For `JobMode::Execute`, the canonicalized path MUST reside inside one of `allowed_workdirs`
+///    (default `[~/Work]`).
+pub fn validate_workdir_with_home(
+    raw: Option<&Path>,
+    default_workdir: Option<&Path>,
+    allowed_workdirs: &[PathBuf],
+    mode: JobMode,
+    home_dir: &Path,
+) -> Result<PathBuf, JobError> {
+    let canon_home = fs::canonicalize(home_dir).map_err(|e| {
+        JobError::InvalidWorkdir(format!(
+            "cannot resolve HOME directory '{}': {e}",
+            home_dir.display()
+        ))
+    })?;
+
+    // Resolve allowlisted roots (tilde-expanded against `home_dir` and canonicalized).
+    let mut canon_allowed: Vec<PathBuf> = Vec::new();
+    for root in allowed_workdirs {
+        let expanded = expand_tilde_with_home(root, home_dir);
+        if let Ok(canon) = fs::canonicalize(&expanded) {
+            if canon.is_dir() && canon.starts_with(&canon_home) && canon != canon_home {
+                canon_allowed.push(canon);
+            }
+        }
+    }
+
+    // Determine candidate directory: explicit `raw` -> `default_workdir` -> first existing `allowed_workdirs`.
+    let candidate = if let Some(explicit) = raw.filter(|p| !p.as_os_str().is_empty()) {
+        expand_tilde_with_home(explicit, home_dir)
+    } else if let Some(def) = default_workdir.filter(|p| !p.as_os_str().is_empty()) {
+        expand_tilde_with_home(def, home_dir)
+    } else if let Some(first_allowed) = canon_allowed.first() {
+        first_allowed.clone()
+    } else {
+        return Err(JobError::InvalidWorkdir(
+            "no workdir specified and no existing directory in jobs.allowed_workdirs".to_string(),
+        ));
+    };
+
+    let canon_path = fs::canonicalize(&candidate).map_err(|e| {
+        JobError::InvalidWorkdir(format!(
+            "directory '{}' does not exist or cannot be resolved: {e}",
+            candidate.display()
+        ))
+    })?;
+
+    if !canon_path.is_dir() {
+        return Err(JobError::InvalidWorkdir(format!(
+            "'{}' is not a directory",
+            canon_path.display()
+        )));
+    }
+
+    if !canon_path.starts_with(&canon_home) {
+        return Err(JobError::InvalidWorkdir(format!(
+            "'{}' must reside under HOME ('{}')",
+            canon_path.display(),
+            canon_home.display()
+        )));
+    }
+
+    if canon_path == canon_home {
+        return Err(JobError::InvalidWorkdir(
+            "running a job directly in $HOME is not permitted — choose a project directory under $HOME"
+                .to_string(),
+        ));
+    }
+
+    // Hard denylist check (never overridable by config or mode).
+    // Bidirectional overlap blocks BOTH sensitive directories themselves AND any ancestor
+    // (such as `~/.config`, `~/.local`, `~/.local/state`) whose RW bind would shadow child masks.
+    for denied_rel in HARD_DENIED_HOME_SUBPATHS {
+        let raw_denied = canon_home.join(denied_rel);
+        if canon_path == raw_denied
+            || canon_path.starts_with(&raw_denied)
+            || raw_denied.starts_with(&canon_path)
+        {
+            return Err(JobError::InvalidWorkdir(format!(
+                "access to sensitive directory '~/{denied_rel}' (or its ancestor) is forbidden"
+            )));
+        }
+        if let Ok(canon_denied) = fs::canonicalize(&raw_denied) {
+            if canon_path == canon_denied
+                || canon_path.starts_with(&canon_denied)
+                || canon_denied.starts_with(&canon_path)
+            {
+                return Err(JobError::InvalidWorkdir(format!(
+                    "access to sensitive directory '~/{denied_rel}' (or its ancestor) is forbidden"
+                )));
+            }
+        }
+    }
+
+    let is_allowlisted = canon_allowed
+        .iter()
+        .any(|root| canon_path == *root || canon_path.starts_with(root));
+
+    // Reject hidden dotdirs under $HOME unless explicitly allowlisted in jobs.allowed_workdirs.
+    if let Ok(rel) = canon_path.strip_prefix(&canon_home) {
+        let has_hidden_component = rel.components().any(|c| match c {
+            Component::Normal(seg) => seg.to_string_lossy().starts_with('.'),
+            _ => false,
+        });
+        if has_hidden_component && !is_allowlisted {
+            return Err(JobError::InvalidWorkdir(format!(
+                "hidden directory '{}' is not in jobs.allowed_workdirs",
+                canon_path.display()
+            )));
+        }
+    }
+
+    // Execute mode strictly requires an allowlisted project root.
+    if mode == JobMode::Execute && !is_allowlisted {
+        return Err(JobError::InvalidWorkdir(format!(
+            "execute mode requires workdir inside jobs.allowed_workdirs (default ~/Work); '{}' is not allowlisted",
+            canon_path.display()
+        )));
+    }
+
+    Ok(canon_path)
+}
+
+fn escape_like_prefix(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        match ch {
+            '\\' | '%' | '_' => {
+                out.push('\\');
+                out.push(ch);
+            }
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+fn expand_tilde_with_home(path: &Path, home_dir: &Path) -> PathBuf {
+    let s = path.to_string_lossy();
+    if s == "~" {
+        return home_dir.to_path_buf();
+    }
+    if let Some(rest) = s.strip_prefix("~/") {
+        return home_dir.join(rest);
+    }
+    path.to_path_buf()
+}
+
+/// Derives a concise, user-authored job title from `goal` (never from untrusted agent output).
+pub fn derive_job_title(goal: &str) -> String {
+    let clean = truncate_chars(goal, MAX_TITLE_CHARS);
+    if clean.is_empty() {
+        "Background task".to_string()
+    } else {
+        clean
+    }
+}
+
+fn derive_followup_title(original_title: &str, message: &str) -> String {
+    let base = truncate_chars(original_title, 36);
+    let hint = truncate_chars(message, 24);
+    if base.is_empty() {
+        derive_job_title(message)
+    } else if hint.is_empty() {
+        format!("{base} (follow-up)")
+    } else {
+        truncate_chars(&format!("{base}: {hint}"), MAX_TITLE_CHARS)
+    }
+}
+
+fn configure_and_migrate(conn: &Connection, enable_wal: bool) -> Result<(), JobError> {
+    if enable_wal {
+        conn.pragma_update(None, "journal_mode", "WAL")?;
+        conn.pragma_update(None, "synchronous", "NORMAL")?;
+    }
+    conn.pragma_update(None, "busy_timeout", 5000)?;
+    conn.execute_batch(JOBS_SCHEMA_SQL)?;
+    ensure_worktree_columns(conn)?;
+    Ok(())
+}
+
+/// Idempotently migrates existing Slice 1A `jobs` tables by adding nullable Slice 1B worktree
+/// columns without disturbing any existing rows.
+fn ensure_worktree_columns(conn: &Connection) -> Result<(), JobError> {
+    let mut stmt = conn.prepare("PRAGMA table_info(jobs)")?;
+    let existing: HashSet<String> = stmt
+        .query_map([], |r| r.get::<_, String>(1))?
+        .collect::<Result<_, _>>()?;
+    drop(stmt);
+
+    for &(col_name, alter_sql) in WORKTREE_MIGRATION_COLUMNS {
+        if !existing.contains(col_name) {
+            conn.execute_batch(alter_sql)?;
+        }
+    }
+    Ok(())
+}
+
+fn recover_orphaned_jobs(conn: &Connection, worktrees_root: &Path) -> Result<usize, JobError> {
+    // Best-effort cleanup of any isolated worktrees owned by crashed `queued`/`running` jobs.
+    let orphaned_wts: Vec<(String, String, String)> = {
+        let mut stmt = conn.prepare(
+            "SELECT repo_root, worktree_path, worktree_branch FROM jobs \
+             WHERE status IN ('queued', 'running') \
+               AND repo_root IS NOT NULL AND worktree_path IS NOT NULL AND worktree_branch IS NOT NULL",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+            ))
+        })?;
+        rows.filter_map(Result::ok).collect()
+    };
+    for (repo, wt, branch) in orphaned_wts {
+        let _ = worktree::discard_worktree_in_root(
+            Path::new(&repo),
+            Path::new(&wt),
+            &branch,
+            worktrees_root,
+        );
+    }
+
+    let now_utc = Utc::now().to_rfc3339();
+    let updated = conn.execute(
+        r#"
+        UPDATE jobs
+        SET status = 'failed',
+            current_step = NULL,
+            error_text = COALESCE(error_text, 'Interrupted by daemon restart'),
+            finished_at_utc = COALESCE(finished_at_utc, ?1),
+            worktree_path = NULL,
+            worktree_branch = NULL,
+            repo_root = NULL,
+            diff_tree_sha = NULL,
+            worktree_state = 'none'
+        WHERE status IN ('queued', 'running')
+        "#,
+        params![now_utc],
+    )?;
+    Ok(updated)
+}
+
+#[cfg(unix)]
+fn set_db_permissions_0600(db_path: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let mode = fs::Permissions::from_mode(0o600);
+    if db_path.exists() {
+        fs::set_permissions(db_path, mode.clone())?;
+    }
+    let mut wal_os = db_path.as_os_str().to_os_string();
+    wal_os.push("-wal");
+    let wal_path = PathBuf::from(wal_os);
+    if wal_path.exists() {
+        let _ = fs::set_permissions(&wal_path, mode.clone());
+    }
+    let mut shm_os = db_path.as_os_str().to_os_string();
+    shm_os.push("-shm");
+    let shm_path = PathBuf::from(shm_os);
+    if shm_path.exists() {
+        let _ = fs::set_permissions(&shm_path, mode);
+    }
+    Ok(())
+}
+
+fn query_job_summary(conn: &Connection, job_id: &str) -> Result<JobSummary, JobError> {
+    conn.query_row(
+        r#"
+        SELECT
+            id, harness, conversation_id, title, goal, workdir, mode, effort, status,
+            current_step, summary, error_text,
+            created_at_utc, started_at_utc, finished_at_utc, duration_ms,
+            worktree_state, diff_stat
+        FROM jobs
+        WHERE id = ?1
+        "#,
+        params![job_id],
+        row_to_job_summary,
+    )
+    .optional()?
+    .ok_or_else(|| JobError::NotFound(job_id.to_string()))
+}
+
+fn query_job_detail(conn: &Connection, job_id: &str) -> Result<JobDetail, JobError> {
+    conn.query_row(
+        r#"
+        SELECT
+            id, harness, conversation_id, title, goal, workdir, mode, effort, status,
+            current_step, steps_json, summary, full_response, error_text,
+            created_at_utc, started_at_utc, finished_at_utc, duration_ms,
+            worktree_state, diff_stat, diff_preview, worktree_path, worktree_branch
+        FROM jobs
+        WHERE id = ?1
+        "#,
+        params![job_id],
+        row_to_job_detail,
+    )
+    .optional()?
+    .ok_or_else(|| JobError::NotFound(job_id.to_string()))
+}
+
+fn row_to_job_summary(row: &rusqlite::Row<'_>) -> rusqlite::Result<JobSummary> {
+    let mode_raw: String = row.get(6)?;
+    let effort_raw: String = row.get(7)?;
+    let status_raw: String = row.get(8)?;
+
+    Ok(JobSummary {
+        id: row.get(0)?,
+        harness: row.get(1)?,
+        conversation_id: row.get(2)?,
+        title: row.get(3)?,
+        goal: row.get(4)?,
+        workdir: row.get(5)?,
+        mode: JobMode::from_str(&mode_raw).unwrap_or(JobMode::Plan),
+        effort: JobEffort::from_str(&effort_raw).unwrap_or(JobEffort::Medium),
+        status: JobStatus::from_str(&status_raw).unwrap_or(JobStatus::Failed),
+        current_step: row.get(9)?,
+        summary: row.get(10)?,
+        error_text: row.get(11)?,
+        created_at_utc: row.get(12)?,
+        started_at_utc: row.get(13)?,
+        finished_at_utc: row.get(14)?,
+        duration_ms: row.get(15)?,
+        worktree_state: row.get(16)?,
+        diff_stat: row.get(17)?,
+    })
+}
+
+fn row_to_job_detail(row: &rusqlite::Row<'_>) -> rusqlite::Result<JobDetail> {
+    let mode_raw: String = row.get(6)?;
+    let effort_raw: String = row.get(7)?;
+    let status_raw: String = row.get(8)?;
+    let steps_raw: String = row.get(10)?;
+    let steps: Vec<JobStep> = serde_json::from_str(&steps_raw).unwrap_or_default();
+
+    Ok(JobDetail {
+        job: JobSummary {
+            id: row.get(0)?,
+            harness: row.get(1)?,
+            conversation_id: row.get(2)?,
+            title: row.get(3)?,
+            goal: row.get(4)?,
+            workdir: row.get(5)?,
+            mode: JobMode::from_str(&mode_raw).unwrap_or(JobMode::Plan),
+            effort: JobEffort::from_str(&effort_raw).unwrap_or(JobEffort::Medium),
+            status: JobStatus::from_str(&status_raw).unwrap_or(JobStatus::Failed),
+            current_step: row.get(9)?,
+            summary: row.get(11)?,
+            error_text: row.get(13)?,
+            created_at_utc: row.get(14)?,
+            started_at_utc: row.get(15)?,
+            finished_at_utc: row.get(16)?,
+            duration_ms: row.get(17)?,
+            worktree_state: row.get(18)?,
+            diff_stat: row.get(19)?,
+        },
+        steps,
+        full_response: row.get(12)?,
+        diff_preview: row.get(20)?,
+        worktree_path: row.get(21)?,
+        worktree_branch: row.get(22)?,
+    })
+}
+
+/// Authoritatively resolves `<repo_common_dir>/worktrees/<name>` for an isolated worktree
+/// strictly from `repo_root` via [`worktree::resolve_trusted_worktree_git_dir`] (verifying
+/// non-symlink bounded `gitdir`/`commondir`/`index`, `commondir == repo_common_dir`, absence of
+/// injected `config`/`config.worktree`, and unmodified `<worktree_path>/.git`).
+fn resolve_trusted_worktree_git_admin_dir(
+    repo_root: &Path,
+    worktree_path: &Path,
+) -> Option<PathBuf> {
+    worktree::resolve_trusted_worktree_git_dir(repo_root, worktree_path).ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use async_trait::async_trait;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use crate::harness::HarnessRunOutput;
+
+    type TerminalOpenRecord = (String, Option<PathBuf>, JobMode);
+    type TerminalOpensLog = Arc<Mutex<Vec<TerminalOpenRecord>>>;
+    type OnRunHook = Arc<dyn Fn(&HarnessRunRequest) + Send + Sync>;
+
+    struct MockAdapter {
+        name: String,
+        delay: Duration,
+        conv_id: String,
+        emit_conversation_id: bool,
+        observed_requests: Arc<Mutex<Vec<HarnessRunRequest>>>,
+        terminal_opens: TerminalOpensLog,
+        directory_opens: Arc<Mutex<Vec<Option<PathBuf>>>>,
+        fail_message: Option<String>,
+        fail_open_in_terminal: Option<String>,
+        fail_open_directory: Option<String>,
+        ignore_cancel: bool,
+        runs: Arc<AtomicUsize>,
+        on_run: Option<OnRunHook>,
+    }
+
+    impl MockAdapter {
+        fn new(conv_id: &str) -> Self {
+            Self::named("agy", conv_id)
+        }
+
+        fn named(name: &str, conv_id: &str) -> Self {
+            Self {
+                name: name.to_string(),
+                delay: Duration::from_millis(15),
+                conv_id: conv_id.to_string(),
+                emit_conversation_id: true,
+                observed_requests: Arc::new(Mutex::new(Vec::new())),
+                terminal_opens: Arc::new(Mutex::new(Vec::new())),
+                directory_opens: Arc::new(Mutex::new(Vec::new())),
+                fail_message: None,
+                fail_open_in_terminal: None,
+                fail_open_directory: None,
+                ignore_cancel: false,
+                runs: Arc::new(AtomicUsize::new(0)),
+                on_run: None,
+            }
+        }
+
+        fn without_conversation_id(mut self) -> Self {
+            self.emit_conversation_id = false;
+            self
+        }
+
+        fn with_open_in_terminal_failure(mut self, msg: &str) -> Self {
+            self.fail_open_in_terminal = Some(msg.to_string());
+            self
+        }
+
+        fn with_open_directory_failure(mut self, msg: &str) -> Self {
+            self.fail_open_directory = Some(msg.to_string());
+            self
+        }
+
+        fn with_delay(mut self, delay: Duration) -> Self {
+            self.delay = delay;
+            self
+        }
+
+        fn with_failure(mut self, msg: &str) -> Self {
+            self.fail_message = Some(msg.to_string());
+            self
+        }
+
+        fn ignoring_cancel(mut self) -> Self {
+            self.ignore_cancel = true;
+            self
+        }
+
+        fn with_on_run<F: Fn(&HarnessRunRequest) + Send + Sync + 'static>(mut self, f: F) -> Self {
+            self.on_run = Some(Arc::new(f));
+            self
+        }
+    }
+
+    #[async_trait]
+    impl HarnessAdapter for MockAdapter {
+        fn name(&self) -> &str {
+            &self.name
+        }
+
+        fn is_available(&self) -> bool {
+            true
+        }
+
+        async fn run_job(
+            &self,
+            req: HarnessRunRequest,
+            progress_tx: mpsc::Sender<HarnessProgress>,
+            cancel: CancellationToken,
+        ) -> Result<HarnessRunOutput, HarnessError> {
+            self.runs.fetch_add(1, Ordering::SeqCst);
+            self.observed_requests.lock().unwrap().push(req.clone());
+            if let Some(ref hook) = self.on_run {
+                hook(&req);
+            }
+
+            let cid_opt = if self.emit_conversation_id {
+                Some(
+                    req.resume_conversation_id
+                        .clone()
+                        .unwrap_or_else(|| self.conv_id.clone()),
+                )
+            } else {
+                None
+            };
+
+            let step = JobStep {
+                ts_utc: Utc::now().to_rfc3339(),
+                label: "Reading src/main.rs".to_string(),
+            };
+            let _ = progress_tx
+                .send(HarnessProgress {
+                    conversation_id: cid_opt.clone(),
+                    current_step: step.label.clone(),
+                    step: Some(step.clone()),
+                })
+                .await;
+
+            if self.ignore_cancel {
+                tokio::time::sleep(self.delay).await;
+            } else {
+                tokio::select! {
+                    _ = cancel.cancelled() => return Err(HarnessError::Cancelled),
+                    _ = tokio::time::sleep(self.delay) => {}
+                }
+            }
+
+            if let Some(ref msg) = self.fail_message {
+                return Err(HarnessError::ProcessFailed {
+                    exit_code: Some(1),
+                    message: msg.clone(),
+                });
+            }
+
+            Ok(HarnessRunOutput {
+                conversation_id: cid_opt,
+                summary: format!("Completed: {}", req.goal),
+                full_response: format!("Full details for: {}", req.goal),
+                steps: vec![step],
+                duration_ms: 42,
+            })
+        }
+
+        fn open_in_terminal(
+            &self,
+            conversation_id: &str,
+            workdir: Option<&Path>,
+            mode: JobMode,
+        ) -> Result<(), HarnessError> {
+            if let Some(ref msg) = self.fail_open_in_terminal {
+                return Err(HarnessError::SpawnFailed(msg.clone()));
+            }
+            self.terminal_opens.lock().unwrap().push((
+                conversation_id.to_string(),
+                workdir.map(Path::to_path_buf),
+                mode,
+            ));
+            Ok(())
+        }
+
+        fn open_directory_in_terminal(&self, workdir: Option<&Path>) -> Result<(), HarnessError> {
+            if let Some(ref msg) = self.fail_open_directory {
+                return Err(HarnessError::SpawnFailed(msg.clone()));
+            }
+            self.directory_opens
+                .lock()
+                .unwrap()
+                .push(workdir.map(Path::to_path_buf));
+            Ok(())
+        }
+    }
+
+    fn make_fake_home() -> PathBuf {
+        let home = std::env::temp_dir().join(format!("orca-fake-home-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(home.join("Work").join("orca")).unwrap();
+        fs::create_dir_all(home.join("Notes")).unwrap();
+        fs::create_dir_all(home.join(".ssh")).unwrap();
+        fs::create_dir_all(home.join(".gnupg")).unwrap();
+        fs::create_dir_all(home.join(".aws")).unwrap();
+        fs::create_dir_all(home.join(".config").join("orca")).unwrap();
+        fs::create_dir_all(home.join(".config").join("omarchy")).unwrap();
+        home
+    }
+
+    fn cfg_for_home(home: &Path) -> JobsConfig {
+        JobsConfig {
+            allowed_workdirs: vec![home.join("Work")],
+            usage_dir: Some(home.join(".test-usage")),
+            ..JobsConfig::default()
+        }
+    }
+
+    #[test]
+    fn workdir_jail_enforces_home_denylist_dotdirs_and_execute_allowlist() {
+        let home = make_fake_home();
+        let allowed = vec![home.join("Work")];
+
+        // Valid project under ~/Work succeeds in both Plan and Execute modes.
+        let ok_plan = validate_workdir_with_home(
+            Some(&home.join("Work/orca")),
+            None,
+            &allowed,
+            JobMode::Plan,
+            &home,
+        )
+        .unwrap();
+        assert_eq!(ok_plan, fs::canonicalize(home.join("Work/orca")).unwrap());
+
+        let ok_exec = validate_workdir_with_home(
+            Some(&home.join("Work/orca")),
+            None,
+            &allowed,
+            JobMode::Execute,
+            &home,
+        )
+        .unwrap();
+        assert_eq!(ok_exec, fs::canonicalize(home.join("Work/orca")).unwrap());
+
+        // Non-dotdir outside ~/Work (~/Notes): allowed in Plan, rejected in Execute!
+        assert!(validate_workdir_with_home(
+            Some(&home.join("Notes")),
+            None,
+            &allowed,
+            JobMode::Plan,
+            &home,
+        )
+        .is_ok());
+        assert!(validate_workdir_with_home(
+            Some(&home.join("Notes")),
+            None,
+            &allowed,
+            JobMode::Execute,
+            &home,
+        )
+        .is_err());
+
+        // Reject $HOME itself, /etc, and sensitive dotdirs in ALL modes.
+        for bad in [
+            home.clone(),
+            PathBuf::from("/etc"),
+            home.join(".ssh"),
+            home.join(".gnupg"),
+            home.join(".aws"),
+            home.join(".config/orca"),
+            home.join(".config/omarchy"),
+            home.join("Work/../../etc"),
+        ] {
+            assert!(
+                validate_workdir_with_home(Some(&bad), None, &allowed, JobMode::Plan, &home)
+                    .is_err(),
+                "expected Plan rejection for {}",
+                bad.display()
+            );
+            assert!(
+                validate_workdir_with_home(Some(&bad), None, &allowed, JobMode::Execute, &home)
+                    .is_err(),
+                "expected Execute rejection for {}",
+                bad.display()
+            );
+        }
+
+        // Explicitly allowlisting ~/.config/omarchy permits it, while ~/.config/orca remains hard-denied.
+        let extended_allowed = vec![
+            home.join("Work"),
+            home.join(".config/omarchy"),
+            home.join(".config/orca"),
+        ];
+        assert!(validate_workdir_with_home(
+            Some(&home.join(".config/omarchy")),
+            None,
+            &extended_allowed,
+            JobMode::Execute,
+            &home,
+        )
+        .is_ok());
+        assert!(validate_workdir_with_home(
+            Some(&home.join(".config/orca")),
+            None,
+            &extended_allowed,
+            JobMode::Plan,
+            &home,
+        )
+        .is_err());
+
+        // Ancestors of hard-denied dirs (`~/.config`, `~/.local`, `~/.local/state`) MUST be
+        // rejected even if accidentally added to `allowed_workdirs` (prevents mount shadowing!).
+        fs::create_dir_all(home.join(".local/state/orca")).unwrap();
+        let ancestor_allowed = vec![
+            home.join("Work"),
+            home.join(".config"),
+            home.join(".local"),
+            home.join(".local/state"),
+        ];
+        for ancestor in [
+            home.join(".config"),
+            home.join(".local"),
+            home.join(".local/state"),
+        ] {
+            assert!(
+                validate_workdir_with_home(
+                    Some(&ancestor),
+                    None,
+                    &ancestor_allowed,
+                    JobMode::Plan,
+                    &home,
+                )
+                .is_err(),
+                "expected Plan rejection for masked-dir ancestor {}",
+                ancestor.display()
+            );
+            assert!(
+                validate_workdir_with_home(
+                    Some(&ancestor),
+                    None,
+                    &ancestor_allowed,
+                    JobMode::Execute,
+                    &home,
+                )
+                .is_err(),
+                "expected Execute rejection for masked-dir ancestor {}",
+                ancestor.display()
+            );
+        }
+
+        // Symlink inside ~/Work pointing to ~/.ssh must be caught after canonicalization!
+        #[cfg(unix)]
+        {
+            let link = home.join("Work/evil-ssh");
+            std::os::unix::fs::symlink(home.join(".ssh"), &link).unwrap();
+            assert!(validate_workdir_with_home(
+                Some(&link),
+                None,
+                &allowed,
+                JobMode::Plan,
+                &home,
+            )
+            .is_err());
+        }
+
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn resolve_delegate_workdir_handles_defaults_shorthands_and_never_bypasses_jail() {
+        let home = make_fake_home();
+        fs::create_dir_all(home.join("Work").join("test")).unwrap();
+        fs::create_dir_all(home.join("Work").join(".hidden_proj")).unwrap();
+        let allowed = vec![home.join("Work")];
+
+        // 1. None, "", "~", "~/", "$HOME", and raw home path default cleanly to ~/Work!
+        for raw in [
+            None,
+            Some(""),
+            Some("  "),
+            Some("~"),
+            Some("~/"),
+            Some("$HOME"),
+            Some(home.to_str().unwrap()),
+        ] {
+            let resolved = resolve_delegate_workdir_with_home(raw, None, &allowed, &home).unwrap();
+            assert_eq!(resolved, home.join("Work"), "failed for raw={raw:?}");
+            let validated = validate_workdir_with_home(
+                Some(&resolved),
+                None,
+                &allowed,
+                JobMode::Execute,
+                &home,
+            )
+            .unwrap();
+            assert_eq!(validated, fs::canonicalize(home.join("Work")).unwrap());
+        }
+
+        // 2. "~/test", "test", "Orca" (case-insensitive), and "Work/orca" resolve under ~/Work!
+        for (raw, expected_name) in [
+            ("~/test", "test"),
+            ("test", "test"),
+            ("orca", "orca"),
+            ("Orca", "orca"),
+            ("Work/orca", "orca"),
+            ("~/Work/test", "test"),
+        ] {
+            let resolved =
+                resolve_delegate_workdir_with_home(Some(raw), None, &allowed, &home).unwrap();
+            let validated = validate_workdir_with_home(
+                Some(&resolved),
+                None,
+                &allowed,
+                JobMode::Execute,
+                &home,
+            )
+            .unwrap();
+            assert_eq!(
+                validated,
+                fs::canonicalize(home.join("Work").join(expected_name)).unwrap(),
+                "wrong resolution for raw='{raw}'"
+            );
+        }
+
+        // 3. Missing dirs, /etc, ~/.ssh, hidden dirs, and `..` traversals STILL fail validate_workdir!
+        for bad in [
+            "~/definitely_missing_dir_xyz",
+            "definitely_missing_dir_xyz",
+            "/etc",
+            "~/.ssh",
+            "~/.config/orca",
+            ".hidden_proj",
+            "~/Work/../../etc",
+        ] {
+            let resolved = resolve_delegate_workdir_with_home(Some(bad), None, &allowed, &home);
+            assert!(
+                validate_workdir_with_home(
+                    resolved.as_deref(),
+                    None,
+                    &allowed,
+                    JobMode::Execute,
+                    &home,
+                )
+                .is_err(),
+                "security jail MUST reject '{bad}' (resolved={resolved:?})"
+            );
+        }
+
+        // 4. Existing ~/Notes stays ~/Notes (allowed in Plan, rejected in Execute).
+        let notes = resolve_delegate_workdir_with_home(Some("~/Notes"), None, &allowed, &home)
+            .unwrap();
+        assert_eq!(notes, home.join("Notes"));
+        assert!(
+            validate_workdir_with_home(Some(&notes), None, &allowed, JobMode::Plan, &home).is_ok()
+        );
+        assert!(
+            validate_workdir_with_home(Some(&notes), None, &allowed, JobMode::Execute, &home)
+                .is_err()
+        );
+
+        // 5. Workdirs context hint lists non-hidden projects under ~/Work (omitting .hidden_proj).
+        let hint = format_workdirs_context_hint_with_home(None, &allowed, &home, 12).unwrap();
+        assert!(hint.starts_with("~/Work (projects: "));
+        assert!(hint.contains("orca"));
+        assert!(hint.contains("test"));
+        assert!(!hint.contains(".hidden_proj"));
+
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    #[tokio::test]
+    async fn submit_complete_followup_inherits_mode_and_latest_lookup() {
+        let home = make_fake_home();
+        let adapter = Arc::new(MockAdapter::new("conv-alpha-1234"));
+        let observed = adapter.observed_requests.clone();
+        let (mgr, mut rx) =
+            JobManager::open_in_memory_with_home(cfg_for_home(&home), vec![adapter], home.clone())
+                .unwrap();
+
+        let job1 = mgr
+            .submit_job(SubmitJobRequest {
+                goal: "Analyze src/main.rs".to_string(),
+                workdir: Some(home.join("Work/orca")),
+                mode: JobMode::Plan,
+                effort: JobEffort::Low,
+                harness: None,
+            })
+            .await
+            .unwrap();
+
+        // Drain events until Completed.
+        let completed = loop {
+            let ev = tokio::time::timeout(Duration::from_secs(3), rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            if let JobEvent::Completed(detail) = ev {
+                break detail;
+            }
+        };
+        assert_eq!(completed.job.id, job1.id);
+        assert_eq!(completed.job.status, JobStatus::Completed);
+        assert_eq!(
+            completed.job.conversation_id.as_deref(),
+            Some("conv-alpha-1234")
+        );
+        assert_eq!(completed.steps.len(), 1);
+
+        // `get_job(None)` defaults to the most recent job; prefix lookup also works.
+        let latest = mgr.get_job(None).unwrap();
+        assert_eq!(latest.job.id, job1.id);
+        let by_prefix = mgr.get_job(Some(&job1.id[..8])).unwrap();
+        assert_eq!(by_prefix.job.id, job1.id);
+
+        // Submit follow-up on latest job: must pass `--conversation` and strictly inherit Plan mode.
+        let job2 = mgr
+            .submit_followup(None, "Check error handling too")
+            .await
+            .unwrap();
+        assert_eq!(job2.mode, JobMode::Plan);
+        assert_eq!(job2.conversation_id.as_deref(), Some("conv-alpha-1234"));
+
+        loop {
+            let ev = tokio::time::timeout(Duration::from_secs(3), rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            if let JobEvent::Completed(d) = ev {
+                assert_eq!(d.job.id, job2.id);
+                break;
+            }
+        }
+
+        let reqs = observed.lock().unwrap();
+        assert_eq!(reqs.len(), 2);
+        assert_eq!(reqs[0].resume_conversation_id, None);
+        assert_eq!(
+            reqs[1].resume_conversation_id.as_deref(),
+            Some("conv-alpha-1234")
+        );
+        assert_eq!(reqs[1].mode, JobMode::Plan);
+
+        let all = mgr.list_jobs(10).unwrap();
+        assert_eq!(all.len(), 2);
+        assert_eq!(all[0].id, job2.id);
+        assert_eq!(all[1].id, job1.id);
+
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    #[tokio::test]
+    async fn concurrency_cap_conversation_lease_and_ambiguous_cancel() {
+        let home = make_fake_home();
+        let mut cfg = cfg_for_home(&home);
+        cfg.max_concurrent = 2;
+
+        let adapter = Arc::new(MockAdapter::new("conv-busy-9999").with_delay(Duration::from_secs(10)));
+        let opens = adapter.terminal_opens.clone();
+        let (mgr, _rx) =
+            JobManager::open_in_memory_with_home(cfg, vec![adapter], home.clone()).unwrap();
+
+        let j1 = mgr
+            .submit_job(SubmitJobRequest {
+                goal: "Long task one".to_string(),
+                workdir: Some(home.join("Work/orca")),
+                mode: JobMode::Plan,
+                effort: JobEffort::Low,
+                harness: None,
+            })
+            .await
+            .unwrap();
+        let j2 = mgr
+            .submit_job(SubmitJobRequest {
+                goal: "Long task two".to_string(),
+                workdir: Some(home.join("Work/orca")),
+                mode: JobMode::Plan,
+                effort: JobEffort::Low,
+                harness: None,
+            })
+            .await
+            .unwrap();
+
+        // Wait briefly for both to reach Running and capture conversation_id.
+        tokio::time::sleep(Duration::from_millis(80)).await;
+
+        // 3rd concurrent job is rejected by max_concurrent=2.
+        let cap_err = mgr
+            .submit_job(SubmitJobRequest {
+                goal: "Third task".to_string(),
+                workdir: Some(home.join("Work/orca")),
+                mode: JobMode::Plan,
+                effort: JobEffort::Low,
+                harness: None,
+            })
+            .await
+            .unwrap_err();
+        assert!(matches!(cap_err, JobError::MaxConcurrentReached(2)));
+
+        // Follow-up on running job is rejected by per-conversation lease.
+        let busy_err = mgr
+            .submit_followup(Some(&j1.id), "Also do X")
+            .await
+            .unwrap_err();
+        assert!(matches!(busy_err, JobError::ConversationBusy { .. }));
+
+        // Ambiguous cancel without job_id refuses when >1 active.
+        let ambig_err = mgr.cancel_job(None).await.unwrap_err();
+        assert!(matches!(ambig_err, JobError::AmbiguousActiveJobs { count: 2, .. }));
+
+        // Explicit cancel of j2 succeeds swiftly (no 5s Notify missed-wakeup hang!).
+        let cancel_started = Instant::now();
+        let cancelled_j2 = mgr.cancel_job(Some(&j2.id)).await.unwrap();
+        assert_eq!(cancelled_j2.status, JobStatus::Cancelled);
+        assert!(
+            cancel_started.elapsed() < Duration::from_secs(1),
+            "cancel_job stalled for {:?}",
+            cancel_started.elapsed()
+        );
+
+        // open_job_terminal on live j1 cleanly cancels j1 first, then launches terminal resume
+        // preserving Plan mode!
+        let open_started = Instant::now();
+        let opened = mgr.open_job_terminal(Some(&j1.id)).await.unwrap();
+        assert_eq!(opened.status, JobStatus::Cancelled);
+        assert!(
+            open_started.elapsed() < Duration::from_secs(1),
+            "open_job_terminal stalled for {:?}",
+            open_started.elapsed()
+        );
+        assert_eq!(opens.lock().unwrap().len(), 1);
+        assert_eq!(opens.lock().unwrap()[0].0, "conv-busy-9999");
+        assert_eq!(opens.lock().unwrap()[0].2, JobMode::Plan);
+
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    #[tokio::test]
+    async fn open_job_terminal_returns_conversation_busy_if_worker_refuses_cancel() {
+        let home = make_fake_home();
+        let adapter = Arc::new(
+            MockAdapter::new("conv-stuck-7777")
+                .with_delay(Duration::from_secs(5))
+                .ignoring_cancel(),
+        );
+        let opens = adapter.terminal_opens.clone();
+        let conn = Connection::open_in_memory().unwrap();
+        configure_and_migrate(&conn, false).unwrap();
+        let (mgr, _rx) = JobManager::from_connection(
+            conn,
+            None,
+            cfg_for_home(&home),
+            0,
+            vec![adapter],
+            Some(home.clone()),
+            None,
+            true,
+            Duration::from_millis(120),
+        )
+        .unwrap();
+
+        let j1 = mgr
+            .submit_job(SubmitJobRequest {
+                goal: "Stuck task".to_string(),
+                workdir: Some(home.join("Work/orca")),
+                mode: JobMode::Plan,
+                effort: JobEffort::Low,
+                harness: None,
+            })
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(60)).await;
+
+        let err = mgr.open_job_terminal(Some(&j1.id)).await.unwrap_err();
+        assert!(
+            matches!(err, JobError::ConversationBusy { .. }),
+            "expected ConversationBusy, got {err:?}"
+        );
+        assert!(
+            opens.lock().unwrap().is_empty(),
+            "terminal must NOT be launched while headless worker still holds conversation lease"
+        );
+
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    #[tokio::test]
+    async fn open_without_recovery_preserves_live_running_jobs_and_like_escapes_wildcards() {
+        let dir = std::env::temp_dir().join(format!("orca-jobs-norec-{}", uuid::Uuid::new_v4()));
+        let db_path = dir.join("orca").join("ledger.db");
+        let home = make_fake_home();
+
+        let (mgr, _rx) = JobManager::open_with_adapters(
+            &db_path,
+            cfg_for_home(&home),
+            0,
+            vec![Arc::new(MockAdapter::new("conv-live-1"))],
+        )
+        .unwrap();
+        {
+            let conn = mgr.inner.conn.lock().unwrap();
+            conn.execute(
+                "INSERT INTO jobs (id, harness, conversation_id, title, goal, workdir, mode, effort, status, steps_json, created_at_utc) VALUES ('11111111-2222-3333-4444-555555555555', 'agy', 'conv-live-1', 'Live job', 'goal', '/tmp', 'plan', 'low', 'running', '[]', '2026-11-28T00:00:00Z')",
+                [],
+            )
+            .unwrap();
+        }
+
+        // Offline CLI open_without_recovery must NOT clobber the live running row.
+        let cli_mgr = JobManager::open_without_recovery(&db_path, cfg_for_home(&home)).unwrap();
+        let active = cli_mgr.active_jobs().unwrap();
+        assert_eq!(active.len(), 1);
+        assert_eq!(active[0].status, JobStatus::Running);
+
+        // LIKE wildcards (`%`, `_`) must be escaped and NOT match arbitrary job IDs.
+        assert!(matches!(
+            cli_mgr.get_job(Some("%%%%%%")),
+            Err(JobError::NotFound(_))
+        ));
+        assert!(matches!(
+            cli_mgr.get_job(Some("______")),
+            Err(JobError::NotFound(_))
+        ));
+        assert_eq!(
+            cli_mgr.get_job(Some("11111111")).unwrap().job.id,
+            "11111111-2222-3333-4444-555555555555"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    #[tokio::test]
+    async fn startup_recovers_orphaned_jobs_and_migrates_legacy_18_column_db() {
+        let dir = std::env::temp_dir().join(format!("orca-jobs-db-{}", uuid::Uuid::new_v4()));
+        let db_path = dir.join("orca").join("ledger.db");
+        let home = make_fake_home();
+
+        // Simulate a legacy Slice 1A database containing ONLY the original 18 columns + 2 rows.
+        fs::create_dir_all(db_path.parent().unwrap()).unwrap();
+        {
+            let legacy_conn = Connection::open(&db_path).unwrap();
+            legacy_conn
+                .execute_batch(
+                    r#"
+                    CREATE TABLE jobs (
+                      id                TEXT PRIMARY KEY,
+                      harness           TEXT NOT NULL,
+                      conversation_id   TEXT,
+                      title             TEXT NOT NULL,
+                      goal              TEXT NOT NULL,
+                      workdir           TEXT NOT NULL,
+                      mode              TEXT NOT NULL,
+                      effort            TEXT NOT NULL,
+                      status            TEXT NOT NULL,
+                      current_step      TEXT,
+                      steps_json        TEXT NOT NULL,
+                      summary           TEXT,
+                      full_response     TEXT,
+                      error_text        TEXT,
+                      created_at_utc    TEXT NOT NULL,
+                      started_at_utc    TEXT,
+                      finished_at_utc   TEXT,
+                      duration_ms       INTEGER
+                    );
+                    INSERT INTO jobs (id, harness, conversation_id, title, goal, workdir, mode, effort, status, steps_json, summary, created_at_utc)
+                    VALUES ('legacy-done-1', 'agy', 'conv-old-1', 'Old completed job', 'goal', '/tmp', 'plan', 'low', 'completed', '[]', 'All good.', '2026-11-28T00:00:00Z');
+                    INSERT INTO jobs (id, harness, conversation_id, title, goal, workdir, mode, effort, status, steps_json, created_at_utc)
+                    VALUES ('orphan-1', 'agy', NULL, 'Crashed job', 'goal', '/tmp', 'plan', 'low', 'running', '[]', '2026-11-28T00:00:00Z');
+                    "#,
+                )
+                .unwrap();
+        }
+
+        // Opening via JobManager must safely ALTER TABLE to add all 6 nullable worktree columns,
+        // preserve `legacy-done-1`, and recover `orphan-1` as `failed`.
+        let adapter = Arc::new(MockAdapter::new("conv-orphan-2"));
+        let (mgr2, _rx2) = JobManager::open_with_adapters(
+            &db_path,
+            cfg_for_home(&home),
+            0,
+            vec![adapter],
+        )
+        .unwrap();
+
+        {
+            let conn = mgr2.inner.conn.lock().unwrap();
+            let mut stmt = conn.prepare("PRAGMA table_info(jobs)").unwrap();
+            let cols: Vec<String> = stmt
+                .query_map([], |r| r.get::<_, String>(1))
+                .unwrap()
+                .collect::<Result<_, _>>()
+                .unwrap();
+            assert_eq!(
+                cols,
+                vec![
+                    "id",
+                    "harness",
+                    "conversation_id",
+                    "title",
+                    "goal",
+                    "workdir",
+                    "mode",
+                    "effort",
+                    "status",
+                    "current_step",
+                    "steps_json",
+                    "summary",
+                    "full_response",
+                    "error_text",
+                    "created_at_utc",
+                    "started_at_utc",
+                    "finished_at_utc",
+                    "duration_ms",
+                    "worktree_path",
+                    "worktree_branch",
+                    "repo_root",
+                    "diff_stat",
+                    "diff_preview",
+                    "worktree_state",
+                    "diff_tree_sha",
+                ]
+            );
+        }
+
+        let legacy_done = mgr2.get_job(Some("legacy-done-1")).unwrap();
+        assert_eq!(legacy_done.job.status, JobStatus::Completed);
+        assert_eq!(legacy_done.job.worktree_state.as_deref(), Some("none"));
+        assert!(legacy_done.diff_preview.is_none());
+
+        let orphan = mgr2.get_job(Some("orphan-1")).unwrap();
+        assert_eq!(orphan.job.status, JobStatus::Failed);
+        assert!(orphan
+            .job
+            .error_text
+            .as_deref()
+            .unwrap_or("")
+            .contains("Interrupted by daemon restart"));
+        assert!(mgr2.active_jobs().unwrap().is_empty());
+
+        // Test prune_older_than_at & purge_at.
+        let now = DateTime::parse_from_rfc3339("2026-12-15T00:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let pruned = mgr2.prune_older_than_at(10, now).unwrap();
+        assert_eq!(pruned, 2);
+        assert!(mgr2.list_jobs(10).unwrap().is_empty());
+
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    #[tokio::test]
+    async fn quota_auto_routing_falls_back_from_full_agy_to_claude() {
+        let home = make_fake_home();
+        let usage_dir = home.join(".test-usage");
+        fs::create_dir_all(&usage_dir).unwrap();
+        let ts = Utc::now().to_rfc3339();
+        fs::write(
+            usage_dir.join("agy.json"),
+            format!(
+                r#"{{"updatedAt":"{ts}","limitsStale":false,"limits":[{{"label":"Session (5-hour)","percent":0.98}}]}}"#
+            ),
+        )
+        .unwrap();
+        fs::write(
+            usage_dir.join("claude.json"),
+            format!(
+                r#"{{"updatedAt":"{ts}","limitsStale":false,"limits":[{{"label":"Weekly (7-day)","percent":0.40}}]}}"#
+            ),
+        )
+        .unwrap();
+
+        let agy = Arc::new(MockAdapter::named("agy", "conv-agy-1"));
+        let claude = Arc::new(MockAdapter::named("claude", "conv-claude-1"));
+        let mut cfg = cfg_for_home(&home);
+        cfg.usage_dir = Some(usage_dir);
+
+        let (mgr, mut rx) =
+            JobManager::open_in_memory_with_home(cfg, vec![agy.clone(), claude.clone()], home.clone())
+                .unwrap();
+
+        let auto_job = mgr
+            .submit_job(SubmitJobRequest {
+                goal: "Summarize workspace".to_string(),
+                workdir: Some(home.join("Work/orca")),
+                mode: JobMode::Plan,
+                effort: JobEffort::Low,
+                harness: Some("auto".to_string()),
+            })
+            .await
+            .unwrap();
+        assert_eq!(auto_job.harness, "claude");
+
+        // Drain completion.
+        loop {
+            let ev = tokio::time::timeout(Duration::from_secs(3), rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            if matches!(ev, JobEvent::Completed(ref d) if d.job.id == auto_job.id) {
+                break;
+            }
+        }
+        assert_eq!(claude.runs.load(Ordering::SeqCst), 1);
+        assert_eq!(agy.runs.load(Ordering::SeqCst), 0);
+
+        // Explicit "agy" still honors user request even at 98%.
+        let explicit_job = mgr
+            .submit_job(SubmitJobRequest {
+                goal: "Explicit agy run".to_string(),
+                workdir: Some(home.join("Work/orca")),
+                mode: JobMode::Plan,
+                effort: JobEffort::Low,
+                harness: Some("agy".to_string()),
+            })
+            .await
+            .unwrap();
+        assert_eq!(explicit_job.harness, "agy");
+
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    #[tokio::test]
+    async fn execute_job_isolates_in_git_worktree_supports_conflict_safe_apply_and_discard() {
+        let home = make_fake_home();
+        let repo = home.join("Work").join("demo");
+        let wt_root = home.join("worktrees");
+        fs::create_dir_all(&repo).unwrap();
+        fs::create_dir_all(&wt_root).unwrap();
+
+        let git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .arg("-C")
+                .arg(&repo)
+                .args(args)
+                .env("GIT_AUTHOR_NAME", "Orca Test")
+                .env("GIT_AUTHOR_EMAIL", "orca@test.local")
+                .env("GIT_COMMITTER_NAME", "Orca Test")
+                .env("GIT_COMMITTER_EMAIL", "orca@test.local")
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        git(&["init", "-b", "main"]);
+        fs::write(repo.join("hello.txt"), "hello world\n").unwrap();
+        git(&["add", "-A"]);
+        git(&["commit", "-m", "init"]);
+
+        let adapter = Arc::new(MockAdapter::new("conv-wt-1").with_on_run(|req| {
+            fs::write(req.workdir.join("hello.txt"), "hello isolated world\n").unwrap();
+            fs::write(req.workdir.join("added.txt"), "brand new file\n").unwrap();
+        }));
+        let mut cfg = cfg_for_home(&home);
+        cfg.isolate_git_worktree = true;
+
+        let (mgr, mut rx) = JobManager::open_in_memory_with_roots(
+            cfg,
+            vec![adapter],
+            home.clone(),
+            wt_root.clone(),
+        )
+        .unwrap();
+
+        // Job 1: runs in isolated worktree -> pending_review -> live repo still untouched!
+        let job1 = mgr
+            .submit_job(SubmitJobRequest {
+                goal: "Update hello.txt and add added.txt".to_string(),
+                workdir: Some(repo.clone()),
+                mode: JobMode::Execute,
+                effort: JobEffort::Low,
+                harness: None,
+            })
+            .await
+            .unwrap();
+
+        let detail1 = loop {
+            let ev = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            if let JobEvent::Completed(d) = ev {
+                if d.job.id == job1.id {
+                    break d;
+                }
+            }
+        };
+
+        assert_eq!(detail1.job.worktree_state.as_deref(), Some("pending_review"));
+        assert!(detail1.job.diff_stat.as_deref().unwrap_or("").contains("2 files changed"));
+        assert!(detail1.diff_preview.as_deref().unwrap_or("").contains("hello isolated world"));
+        assert!(detail1.worktree_path.is_some());
+        assert!(detail1.worktree_branch.as_deref().unwrap_or("").starts_with("orca/job-"));
+        assert_eq!(fs::read_to_string(repo.join("hello.txt")).unwrap(), "hello world\n");
+        assert!(!repo.join("added.txt").exists());
+
+        // Induce conflict in live repo -> apply_job_changes refuses safely without corrupting repo!
+        fs::write(repo.join("hello.txt"), "user conflicting edit\n").unwrap();
+        let conflict_err = mgr.apply_job_changes(Some(&job1.id)).unwrap_err();
+        assert!(matches!(
+            conflict_err,
+            JobError::Worktree(WorktreeError::ApplyConflict(_))
+        ));
+        assert_eq!(
+            fs::read_to_string(repo.join("hello.txt")).unwrap(),
+            "user conflicting edit\n"
+        );
+        assert_eq!(
+            mgr.get_job(Some(&job1.id)).unwrap().job.worktree_state.as_deref(),
+            Some("pending_review")
+        );
+
+        // Restore live repo file -> apply_job_changes succeeds cleanly & cleans up worktree!
+        fs::write(repo.join("hello.txt"), "hello world\n").unwrap();
+        let applied = mgr.apply_job_changes(Some(&job1.id)).unwrap();
+        assert_eq!(applied.worktree_state.as_deref(), Some("applied"));
+        assert_eq!(
+            fs::read_to_string(repo.join("hello.txt")).unwrap(),
+            "hello isolated world\n"
+        );
+        assert_eq!(
+            fs::read_to_string(repo.join("added.txt")).unwrap(),
+            "brand new file\n"
+        );
+        assert!(!PathBuf::from(detail1.worktree_path.unwrap()).exists());
+
+        // Job 2: discard_job_changes cleans up worktree & branch cleanly!
+        let job2 = mgr
+            .submit_job(SubmitJobRequest {
+                goal: "Second isolated edit to discard".to_string(),
+                workdir: Some(repo.clone()),
+                mode: JobMode::Execute,
+                effort: JobEffort::Low,
+                harness: None,
+            })
+            .await
+            .unwrap();
+        let detail2 = loop {
+            let ev = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            if let JobEvent::Completed(d) = ev {
+                if d.job.id == job2.id {
+                    break d;
+                }
+            }
+        };
+        assert_eq!(detail2.job.worktree_state.as_deref(), Some("pending_review"));
+        let wt2_path = PathBuf::from(detail2.worktree_path.unwrap());
+        assert!(wt2_path.is_dir());
+
+        let discarded = mgr.discard_job_changes(Some(&job2.id)).unwrap();
+        assert_eq!(discarded.worktree_state.as_deref(), Some("discarded"));
+        assert!(!wt2_path.exists());
+
+        // Second discard/apply on an already-discarded job must cleanly fail.
+        assert!(mgr.discard_job_changes(Some(&job2.id)).is_err());
+        assert!(mgr.apply_job_changes(Some(&job2.id)).is_err());
+
+        // H2: Failed isolated execute job WITH partial edits must PRESERVE the worktree
+        // (`pending_review`) so partial work is never destroyed; failed job with ZERO edits
+        // must automatically clean up its empty worktree (`none`).
+        let failing_partial = Arc::new(
+            MockAdapter::named("claude", "conv-wt-fail-partial")
+                .with_failure("simulated failure after partial edit")
+                .with_on_run(|req| {
+                    let _ = fs::write(req.workdir.join("partial.txt"), "keep partial work\n");
+                }),
+        );
+        let failing_empty = Arc::new(
+            MockAdapter::named("codex", "conv-wt-fail-empty")
+                .with_failure("simulated early failure"),
+        );
+        let mut cfg_fail = cfg_for_home(&home);
+        cfg_fail.isolate_git_worktree = true;
+        let (mgr_fail, mut rx_fail) = JobManager::open_in_memory_with_roots(
+            cfg_fail,
+            vec![failing_partial, failing_empty],
+            home.clone(),
+            wt_root.clone(),
+        )
+        .unwrap();
+
+        let job3 = mgr_fail
+            .submit_job(SubmitJobRequest {
+                goal: "Failing isolated edit with partial changes".to_string(),
+                workdir: Some(repo.clone()),
+                mode: JobMode::Execute,
+                effort: JobEffort::Low,
+                harness: Some("claude".to_string()),
+            })
+            .await
+            .unwrap();
+        let failed_partial_detail = loop {
+            let ev = tokio::time::timeout(Duration::from_secs(5), rx_fail.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            if let JobEvent::Failed(d) = ev {
+                if d.job.id == job3.id {
+                    break d;
+                }
+            }
+        };
+        assert_eq!(
+            failed_partial_detail.job.worktree_state.as_deref(),
+            Some("pending_review")
+        );
+        let wt3_path = PathBuf::from(failed_partial_detail.worktree_path.unwrap());
+        assert!(wt3_path.join("partial.txt").is_file());
+        // Discard partial failed worktree cleanly.
+        mgr_fail.discard_job_changes(Some(&job3.id)).unwrap();
+        assert!(!wt3_path.exists());
+
+        let job4 = mgr_fail
+            .submit_job(SubmitJobRequest {
+                goal: "Failing isolated edit with no changes".to_string(),
+                workdir: Some(repo.clone()),
+                mode: JobMode::Execute,
+                effort: JobEffort::Low,
+                harness: Some("codex".to_string()),
+            })
+            .await
+            .unwrap();
+        let failed_empty_detail = loop {
+            let ev = tokio::time::timeout(Duration::from_secs(5), rx_fail.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            if let JobEvent::Failed(d) = ev {
+                if d.job.id == job4.id {
+                    break d;
+                }
+            }
+        };
+        assert_eq!(failed_empty_detail.job.worktree_state.as_deref(), Some("none"));
+        assert!(failed_empty_detail.worktree_path.is_none());
+        assert!(fs::read_dir(&wt_root).unwrap().next().is_none());
+
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    #[tokio::test]
+    async fn h2_h3_m4_open_terminal_preserves_worktree_followup_reuses_it_and_apply_blocks_toctou() {
+        let home = make_fake_home();
+        let repo = home.join("Work").join("demo-h2h3");
+        let wt_root = home.join("worktrees");
+        fs::create_dir_all(&repo).unwrap();
+        fs::create_dir_all(&wt_root).unwrap();
+
+        let git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .arg("-C")
+                .arg(&repo)
+                .args(args)
+                .env("GIT_AUTHOR_NAME", "Orca Test")
+                .env("GIT_AUTHOR_EMAIL", "orca@test.local")
+                .env("GIT_COMMITTER_NAME", "Orca Test")
+                .env("GIT_COMMITTER_EMAIL", "orca@test.local")
+                .output()
+                .unwrap();
+            assert!(out.status.success());
+        };
+        git(&["init", "-b", "main"]);
+        fs::write(repo.join("a.txt"), "initial\n").unwrap();
+        git(&["add", "-A"]);
+        git(&["commit", "-m", "init"]);
+
+        // --- H2: `open_job_terminal` on a running isolated execute job preserves worktree &
+        // opens inside the confined worktree path (NEVER live `repo_root`)! ---
+        let slow_adapter = Arc::new(
+            MockAdapter::new("conv-takeover-1")
+                .with_delay(Duration::from_secs(10))
+                .with_on_run(|req| {
+                    fs::write(req.workdir.join("wip.txt"), "partial progress\n").unwrap();
+                }),
+        );
+        let opens = slow_adapter.terminal_opens.clone();
+        let mut cfg = cfg_for_home(&home);
+        cfg.isolate_git_worktree = true;
+        let (mgr_h2, _rx_h2) = JobManager::open_in_memory_with_roots(
+            cfg.clone(),
+            vec![slow_adapter],
+            home.clone(),
+            wt_root.clone(),
+        )
+        .unwrap();
+
+        let live_job = mgr_h2
+            .submit_job(SubmitJobRequest {
+                goal: "Long isolated execute task".to_string(),
+                workdir: Some(repo.clone()),
+                mode: JobMode::Execute,
+                effort: JobEffort::Low,
+                harness: None,
+            })
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(80)).await;
+
+        let opened = mgr_h2.open_job_terminal(Some(&live_job.id)).await.unwrap();
+        assert_eq!(opened.status, JobStatus::Cancelled);
+        assert_eq!(opened.worktree_state.as_deref(), Some("pending_review"));
+        let post_detail = mgr_h2.get_job(Some(&live_job.id)).unwrap();
+        let wt_dir = PathBuf::from(post_detail.worktree_path.as_deref().unwrap());
+        assert!(wt_dir.join("wip.txt").is_file());
+        assert!(!repo.join("wip.txt").exists());
+        {
+            let log = opens.lock().unwrap();
+            assert_eq!(log.len(), 1);
+            assert_eq!(
+                log[0].1.as_deref(),
+                Some(wt_dir.as_path()),
+                "open_job_terminal MUST open inside the confined worktree, NOT live repo_root"
+            );
+        }
+        mgr_h2.discard_job_changes(Some(&live_job.id)).unwrap();
+
+        // --- H3 & M4: `submit_followup` transfers & reuses parent's `pending_review` worktree
+        // in the exact same CWD, and `apply_job_changes` applies the reviewed `diff_tree_sha`! ---
+        let turn_counter = Arc::new(AtomicUsize::new(0));
+        let turn_counter_cb = turn_counter.clone();
+        let followup_adapter = Arc::new(MockAdapter::new("conv-followup-wt").with_on_run(
+            move |req| {
+                let n = turn_counter_cb.fetch_add(1, Ordering::SeqCst);
+                if n == 0 {
+                    fs::write(req.workdir.join("a.txt"), "turn 1 edit\n").unwrap();
+                } else {
+                    // Turn 2 must see Turn 1's edit in the exact same worktree!
+                    assert_eq!(
+                        fs::read_to_string(req.workdir.join("a.txt")).unwrap(),
+                        "turn 1 edit\n"
+                    );
+                    fs::write(req.workdir.join("b.txt"), "turn 2 edit\n").unwrap();
+                }
+            },
+        ));
+        let observed = followup_adapter.observed_requests.clone();
+        let (mgr_h3, mut rx_h3) = JobManager::open_in_memory_with_roots(
+            cfg,
+            vec![followup_adapter],
+            home.clone(),
+            wt_root.clone(),
+        )
+        .unwrap();
+
+        let j1 = mgr_h3
+            .submit_job(SubmitJobRequest {
+                goal: "Turn 1 edit".to_string(),
+                workdir: Some(repo.clone()),
+                mode: JobMode::Execute,
+                effort: JobEffort::Low,
+                harness: None,
+            })
+            .await
+            .unwrap();
+        let d1 = loop {
+            let ev = tokio::time::timeout(Duration::from_secs(5), rx_h3.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            if let JobEvent::Completed(d) = ev {
+                if d.job.id == j1.id {
+                    break d;
+                }
+            }
+        };
+        assert_eq!(d1.job.worktree_state.as_deref(), Some("pending_review"));
+        let wt1_path = d1.worktree_path.clone().unwrap();
+
+        // Follow-up transfers worktree custody from j1 -> j2 and runs in the exact same CWD!
+        let j2 = mgr_h3
+            .submit_followup(Some(&j1.id), "Turn 2 edit")
+            .await
+            .unwrap();
+        let d2 = loop {
+            let ev = tokio::time::timeout(Duration::from_secs(5), rx_h3.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            if let JobEvent::Completed(d) = ev {
+                if d.job.id == j2.id {
+                    break d;
+                }
+            }
+        };
+        assert_eq!(
+            mgr_h3.get_job(Some(&j1.id)).unwrap().job.worktree_state.as_deref(),
+            Some("none")
+        );
+        assert_eq!(d2.job.worktree_state.as_deref(), Some("pending_review"));
+        assert_eq!(d2.worktree_path.as_deref(), Some(wt1_path.as_str()));
+        {
+            let reqs = observed.lock().unwrap();
+            assert_eq!(reqs.len(), 2);
+            assert_eq!(reqs[0].workdir, reqs[1].workdir);
+        }
+
+        // M4 TOCTOU check: mutate worktree AFTER Turn 2 finished; apply MUST ignore the mutation
+        // and apply ONLY the exact reviewed `diff_tree_sha`!
+        fs::write(Path::new(&wt1_path).join("sneaky.txt"), "unreviewed\n").unwrap();
+        let applied = mgr_h3.apply_job_changes(Some(&j2.id)).unwrap();
+        assert_eq!(applied.worktree_state.as_deref(), Some("applied"));
+        assert_eq!(fs::read_to_string(repo.join("a.txt")).unwrap(), "turn 1 edit\n");
+        assert_eq!(fs::read_to_string(repo.join("b.txt")).unwrap(), "turn 2 edit\n");
+        assert!(!repo.join("sneaky.txt").exists());
+        assert!(!Path::new(&wt1_path).exists());
+
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    #[tokio::test]
+    async fn job_manager_propagates_worker_sandbox_and_trusted_worktree_git_admin_dir() {
+        let home = make_fake_home();
+        let repo = home.join("Work").join("sandbox-repo");
+        let wt_root = home.join("worktrees");
+        fs::create_dir_all(&repo).unwrap();
+        fs::create_dir_all(&wt_root).unwrap();
+
+        let git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .arg("-C")
+                .arg(&repo)
+                .args(args)
+                .env("GIT_AUTHOR_NAME", "Orca Test")
+                .env("GIT_AUTHOR_EMAIL", "orca@test.local")
+                .env("GIT_COMMITTER_NAME", "Orca Test")
+                .env("GIT_COMMITTER_EMAIL", "orca@test.local")
+                .output()
+                .unwrap();
+            assert!(out.status.success());
+        };
+        git(&["init", "-b", "main"]);
+        fs::write(repo.join("lib.rs"), "pub fn ok() {}\n").unwrap();
+        git(&["add", "-A"]);
+        git(&["commit", "-m", "init"]);
+
+        let canon_repo_git = fs::canonicalize(repo.join(".git")).unwrap();
+        let expected_admin_parent = canon_repo_git.join("worktrees");
+        let expected_admin_parent_cb = expected_admin_parent.clone();
+        let adapter = Arc::new(MockAdapter::new("conv-sb-1").with_on_run(move |req| {
+            // While the job is running, the worktree and its narrow git admin dir MUST exist!
+            let admin = req
+                .worktree_git_admin_dir
+                .as_ref()
+                .expect("worktree_git_admin_dir should be set during run");
+            assert!(admin.is_dir(), "worktree_git_admin_dir must exist during run");
+            assert_eq!(admin.parent(), Some(expected_admin_parent_cb.as_path()));
+            assert!(admin.join("gitdir").is_file());
+            fs::write(req.workdir.join("lib.rs"), "pub fn ok() { /* edited */ }\n").unwrap();
+        }));
+        let observed = adapter.observed_requests.clone();
+        let mut cfg = cfg_for_home(&home);
+        cfg.isolate_git_worktree = true;
+        cfg.worker_sandbox = WorkerSandboxMode::Bwrap;
+
+        let (mgr, mut rx) = JobManager::open_in_memory_with_roots(
+            cfg,
+            vec![adapter],
+            home.clone(),
+            wt_root.clone(),
+        )
+        .unwrap();
+        // `from_connection` MUST initialize `worker_sandbox` from `cfg.worker_sandbox` directly!
+        assert_eq!(mgr.worker_sandbox(), WorkerSandboxMode::Bwrap);
+        let mgr = mgr.with_worker_sandbox(WorkerSandboxMode::Off);
+        assert_eq!(mgr.worker_sandbox(), WorkerSandboxMode::Off);
+        let mgr = mgr.with_worker_sandbox(WorkerSandboxMode::Bwrap);
+        assert_eq!(mgr.worker_sandbox(), WorkerSandboxMode::Bwrap);
+
+        let job = mgr
+            .submit_job(SubmitJobRequest {
+                goal: "Check sandbox propagation".to_string(),
+                workdir: Some(repo.clone()),
+                mode: JobMode::Execute,
+                effort: JobEffort::Low,
+                harness: None,
+            })
+            .await
+            .unwrap();
+
+        loop {
+            let ev = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            if matches!(ev, JobEvent::Completed(ref d) if d.job.id == job.id) {
+                break;
+            }
+        }
+
+        let reqs = observed.lock().unwrap();
+        assert_eq!(reqs.len(), 1);
+        let req = &reqs[0];
+        assert_eq!(req.worker_sandbox, WorkerSandboxMode::Bwrap);
+        let wt = req.worktree_path.as_ref().expect("worktree_path should be set");
+        let admin = req
+            .worktree_git_admin_dir
+            .as_ref()
+            .expect("worktree_git_admin_dir should be resolved");
+        assert_eq!(admin.parent(), Some(expected_admin_parent.as_path()));
+        assert_ne!(admin, &canon_repo_git);
+        assert_eq!(wt.parent(), Some(fs::canonicalize(&wt_root).unwrap().as_path()));
+
+        let _ = mgr.discard_job_changes(Some(&job.id));
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    #[tokio::test]
+    async fn open_job_terminal_falls_back_to_target_dir_without_conversation_id_or_on_resume_error() {
+        let home = make_fake_home();
+        let proj = home.join("Work").join("orca");
+
+        // 1. Job fails early with NO conversation_id -> open_job_terminal opens target_dir instead of NoConversationId!
+        let early_fail_adapter = Arc::new(
+            MockAdapter::new("unused-conv")
+                .without_conversation_id()
+                .with_failure("early startup failure"),
+        );
+        let dir_opens = early_fail_adapter.directory_opens.clone();
+        let term_opens = early_fail_adapter.terminal_opens.clone();
+        let (mgr, mut rx) = JobManager::open_in_memory_with_home(
+            cfg_for_home(&home),
+            vec![early_fail_adapter],
+            home.clone(),
+        )
+        .unwrap();
+
+        let job = mgr
+            .submit_job(SubmitJobRequest {
+                goal: "Fail before init".to_string(),
+                workdir: Some(proj.clone()),
+                mode: JobMode::Plan,
+                effort: JobEffort::Low,
+                harness: None,
+            })
+            .await
+            .unwrap();
+        loop {
+            let ev = tokio::time::timeout(Duration::from_secs(3), rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            if matches!(ev, JobEvent::Failed(ref d) if d.job.id == job.id) {
+                break;
+            }
+        }
+        assert!(mgr.get_job(Some(&job.id)).unwrap().job.conversation_id.is_none());
+
+        let opened = mgr.open_job_terminal(Some(&job.id)).await.unwrap();
+        assert_eq!(opened.id, job.id);
+        assert!(term_opens.lock().unwrap().is_empty());
+        assert_eq!(
+            dir_opens.lock().unwrap().as_slice(),
+            &[Some(fs::canonicalize(&proj).unwrap())]
+        );
+
+        // 2. Job HAS conversation_id, but harness resume fails -> falls back to interactive terminal in target_dir!
+        let resume_fail_adapter = Arc::new(
+            MockAdapter::new("conv-resume-broken")
+                .with_open_in_terminal_failure("session missing"),
+        );
+        let dir_opens2 = resume_fail_adapter.directory_opens.clone();
+        let (mgr2, mut rx2) = JobManager::open_in_memory_with_home(
+            cfg_for_home(&home),
+            vec![resume_fail_adapter],
+            home.clone(),
+        )
+        .unwrap();
+
+        let job2 = mgr2
+            .submit_job(SubmitJobRequest {
+                goal: "Complete then fail resume".to_string(),
+                workdir: Some(proj.clone()),
+                mode: JobMode::Plan,
+                effort: JobEffort::Low,
+                harness: None,
+            })
+            .await
+            .unwrap();
+        loop {
+            let ev = tokio::time::timeout(Duration::from_secs(3), rx2.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            if matches!(ev, JobEvent::Completed(ref d) if d.job.id == job2.id) {
+                break;
+            }
+        }
+
+        let opened2 = mgr2.open_job_terminal(Some(&job2.id)).await.unwrap();
+        assert_eq!(opened2.id, job2.id);
+        assert_eq!(
+            dir_opens2.lock().unwrap().as_slice(),
+            &[Some(fs::canonicalize(&proj).unwrap())]
+        );
+
+        // 3. When BOTH session resume AND fallback terminal fail, error propagates clearly!
+        let both_fail_adapter = Arc::new(
+            MockAdapter::new("conv-both-fail")
+                .with_open_in_terminal_failure("resume failed")
+                .with_open_directory_failure("terminal missing"),
+        );
+        let (mgr3, mut rx3) = JobManager::open_in_memory_with_home(
+            cfg_for_home(&home),
+            vec![both_fail_adapter],
+            home.clone(),
+        )
+        .unwrap();
+        let job3 = mgr3
+            .submit_job(SubmitJobRequest {
+                goal: "Both fail".to_string(),
+                workdir: Some(proj.clone()),
+                mode: JobMode::Plan,
+                effort: JobEffort::Low,
+                harness: None,
+            })
+            .await
+            .unwrap();
+        loop {
+            let ev = tokio::time::timeout(Duration::from_secs(3), rx3.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            if matches!(ev, JobEvent::Completed(ref d) if d.job.id == job3.id) {
+                break;
+            }
+        }
+        let err3 = mgr3.open_job_terminal(Some(&job3.id)).await.unwrap_err();
+        assert!(matches!(err3, JobError::Harness(HarnessError::SpawnFailed(_))));
+
+        // 4. When workdir no longer exists on disk and job has no conversation_id -> clear InvalidWorkdir error!
+        let vanished = home.join("Work").join("vanished-dir");
+        fs::create_dir_all(&vanished).unwrap();
+        let job4 = mgr
+            .submit_job(SubmitJobRequest {
+                goal: "Vanishing dir".to_string(),
+                workdir: Some(vanished.clone()),
+                mode: JobMode::Plan,
+                effort: JobEffort::Low,
+                harness: None,
+            })
+            .await
+            .unwrap();
+        loop {
+            let ev = tokio::time::timeout(Duration::from_secs(3), rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            if matches!(ev, JobEvent::Failed(ref d) if d.job.id == job4.id) {
+                break;
+            }
+        }
+        fs::remove_dir_all(&vanished).unwrap();
+        let err4 = mgr.open_job_terminal(Some(&job4.id)).await.unwrap_err();
+        assert!(matches!(err4, JobError::InvalidWorkdir(_)));
+
+        // 5. #18: Tampered/disallowed workdir stored in SQLite (e.g. ~/.ssh) MUST be rejected via
+        //    validate_workdir_with_home before spawning any terminal!
+        {
+            let conn = mgr.inner.conn.lock().unwrap();
+            let ssh_dir = home.join(".ssh").to_string_lossy().into_owned();
+            conn.execute(
+                "INSERT INTO jobs (id, harness, conversation_id, title, goal, workdir, mode, effort, status, steps_json, created_at_utc) VALUES ('tampered-wd-001', 'agy', NULL, 'Tampered job', 'goal', ?1, 'plan', 'low', 'failed', '[]', '2026-11-29T00:00:00Z')",
+                params![ssh_dir],
+            )
+            .unwrap();
+        }
+        let dir_opens_before = dir_opens.lock().unwrap().len();
+        let err5 = mgr.open_job_terminal(Some("tampered-wd-001")).await.unwrap_err();
+        assert!(matches!(err5, JobError::InvalidWorkdir(_)));
+        assert_eq!(dir_opens.lock().unwrap().len(), dir_opens_before);
+
+        let _ = fs::remove_dir_all(&home);
+    }
+}

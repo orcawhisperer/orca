@@ -1,0 +1,10195 @@
+use std::collections::HashMap;
+use std::future::Future;
+use std::path::{Component, Path, PathBuf};
+use std::process::ExitCode;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime};
+
+use async_trait::async_trait;
+use chrono::Utc;
+use clap::Parser;
+use tokio::process::Command;
+use tokio::sync::{mpsc, oneshot, Mutex as AsyncMutex, Notify};
+use tokio_util::sync::CancellationToken;
+use tracing::{debug, error, info, warn};
+use tracing_subscriber::EnvFilter;
+use uuid::Uuid;
+
+use orca::a2ui::{
+    audio_quick_control_payload, build_audio_devices_surface, build_browser_approval_surface,
+    build_code_snippet_surface, build_crash_triage_surface_with_assessment,
+    build_execute_approval_surface, build_execute_followup_approval_surface,
+    build_grounded_answer_surface, build_job_diff_surface, build_memory_list_surface,
+    build_monitor_control_surface, build_system_inspect_surface, build_timers_surface,
+    build_usage_metrics_surface, build_weather_status_surface, memory_list_payload,
+    timer_list_payload, A2UiPlacement, A2UiSurface, A2UiTone, ApprovalIsolation,
+    AudioSinkSurfaceRow, ListRowInput, MemorySurfaceRow, MetricTileInput, MonitorSurfaceRow,
+    ProgressBarInput, SurfacePayload, SurfaceRegistry, TimerSurfaceRow, UsageSurfaceInput,
+    A2UI_APPROVAL_TTL_MS, A2UI_GLANCE_TTL_MS, A2UI_MAX_DRAWER_SURFACES,
+};
+use orca::actions::{
+    gemini_tool_declarations, is_browser_tool_name, is_tainting_tool_name,
+    redact_tool_result_for_ledger, resolve_focus_app_alias, tool_risk, validate_app_name,
+    validate_tool_call, ActionExecutor, AssistantMoatBackend, BrowserToolBackend, JobToolBackend,
+    LlmTurnPolicy, SubmitJobOutcome,
+};
+use orca::asr::AsrEngine;
+use orca::audio::{
+    AudioDuckLease, AudioDucker, AudioError, AudioManager, ChimeKind, PttRecording, PttStopResult,
+};
+use orca::browser::{
+    ActivityCallback, BrowserApprovalRequest, BrowserApprovalRequester, BrowserError,
+    BrowserGoalOptions, BrowserGoalOutcome, BrowserManager, BrowserMediaResult, BrowserSnapshot,
+    BrowserTab, BrowserTabControlResult, ClickBadgeResult, CopyPageResult, HideBadgesResult,
+    NavigateResult, ShowBadgesResult, SwitchTabResult, DEFAULT_MAX_ELEMENTS,
+    DEFAULT_MAX_TEXT_CHARS, DEFAULT_NAVIGATE_WAIT_MS,
+};
+use orca::config::{
+    expand_tilde, is_shell_presence_plugin_present, load_config, should_send_desktop_toast,
+};
+use orca::context::{hyprland_reset_submap, hyprland_set_submap, read_desktop_context};
+use orca::decisions::{
+    DecisionClient, DecisionError, OsReflexAction, SpeculativeRaceGate, TurnGateInput,
+    TurnGateVerdict,
+};
+use orca::discourse::{
+    extract_assistant_question, reply_ends_with_question, DiscourseMode, PriorJobHint,
+    SessionService, MAX_PRIOR_CONTEXT_JOBS,
+};
+use orca::duplex::{
+    advance_barge_in_circuit_breaker, capture_followup_utterance, is_conversation_exit_phrase,
+    is_explicit_disable_conversation_mode_phrase, is_probable_self_echo, next_duplex_wav_path,
+    probe_live_aec_active, BargeInOutcome, FollowupCapture, SpeakingBargeInMonitor,
+};
+use orca::events::{
+    build_crash_diagnose_goal, fetch_coredump_excerpt, parse_coredumpctl_list_json,
+    sanitize_crash_event, CrashTriageBeginOutcome, CrashTriageTracker,
+};
+use orca::gemini::{
+    guard_failed_browser_act_reply, guard_unminted_approval_reply, synthesize_fallback_reply,
+    GeminiClient, GeminiError, TurnPromptContext,
+};
+use orca::harness::open_plain_terminal;
+use orca::harness::sandbox::scrub_child_env;
+use orca::ipc::IpcServer;
+use orca::jobs::{
+    format_workdirs_context_hint, resolve_delegate_workdir, validate_workdir,
+    validate_workdir_with_home, JobManager,
+};
+use orca::ledger::{
+    validate_export_path, ExportDatasetOptions, Ledger, MemoryItem, API_USAGE_KIND_CRASH_TRIAGE,
+    API_USAGE_KIND_GEMINI_DECISION, API_USAGE_KIND_SCREEN_INSPECT, API_USAGE_KIND_WEB_SEARCH,
+};
+use orca::memory::{
+    default_routines_path, format_memories_for_prompt_with_privacy, is_routine_tool_allowed,
+    normalize_routine_phrase, validate_routine, ActiveTimer, RoutineError, RoutineStore,
+    TimerCompletion, TimerManager, VoiceRoutine,
+};
+use orca::metrics::{
+    build_usage_report, format_usage_cli_table, window_label_for_days, window_since_utc,
+    UiUsageSummary, UsagePricing, UsageReport,
+};
+use orca::os_tools::{
+    detect_builtin_speaker_output, exec_audio_device, exec_monitor_control, is_safe_pipewire_name,
+};
+use orca::router_t0::{route_with_context, strip_wake_prefix};
+use orca::tts::{create_tts_engine, speak_stream, speak_text, SpeakOutcome};
+use orca::types::{
+    default_config_path, default_ui_state_path, AsrResult, Config, DaemonStatus, IpcRequest,
+    IpcResponse, JobDetail, JobEffort, JobEvent, JobMode, JobStatus, JobSummary, JobsConfig,
+    RiskClass, RouteKind, RouterDecision, SubmitJobRequest, ToolCall, ToolOrigin, ToolResult,
+    ToolSpec, TriggerMode, TtsEngine, TurnRecord,
+};
+use orca::ui_state::{
+    UiRoute, UiStatePublisher, UiTriggerMode, MAX_RECENT_JOBS, PRIVACY_REDACTED_REPLY,
+};
+use orca::wake::{
+    try_load_silero_vad, SileroVadSession, WakeController, WakeEvent, WakeNotification,
+};
+
+#[derive(Debug, Parser)]
+#[command(name = "orcad", version, about = "Omarchy Orca v0 voice assistant daemon")]
+struct Cli {
+    /// Path to config.toml (defaults to ~/.config/orca/config.toml)
+    #[arg(long)]
+    config: Option<PathBuf>,
+
+    /// Override Unix domain socket path (defaults to $XDG_RUNTIME_DIR/orca.sock)
+    #[arg(long)]
+    socket: Option<PathBuf>,
+
+    /// Override SQLite WAL ledger DB path (defaults to ~/.local/state/orca/ledger.db)
+    #[arg(long)]
+    ledger: Option<PathBuf>,
+
+    /// Disable local trigger-word listener regardless of config
+    #[arg(long)]
+    no_wake: bool,
+
+    /// Disable Omarchy desktop status notifications
+    #[arg(long)]
+    no_notifications: bool,
+
+    /// Validate configured Gemini model against /v1beta/models during startup
+    #[arg(long)]
+    validate_model: bool,
+}
+
+struct ActiveTurn {
+    id: u64,
+    cancel: CancellationToken,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum SubmapCommand {
+    Enter(String),
+    Reset,
+}
+
+struct SubmapRequest {
+    cmd: SubmapCommand,
+    ack: Option<oneshot::Sender<()>>,
+}
+
+struct SubmapInner {
+    active_count: usize,
+    in_submap: bool,
+}
+
+/// Ref-counted Hyprland submap controller ensuring `orca_active` is active ONLY while
+/// Orca is listening or speaking and ALWAYS resets back to `default` (on turn completion,
+/// error, cancel, drop, or daemon shutdown).
+struct SubmapController {
+    submap_name: Option<String>,
+    inner: Mutex<SubmapInner>,
+    tx: Option<mpsc::UnboundedSender<SubmapRequest>>,
+}
+
+impl SubmapController {
+    fn new(submap_name: Option<&str>) -> Arc<Self> {
+        Self::with_dispatcher(submap_name, |cmd| async move {
+            let res = match cmd {
+                SubmapCommand::Enter(name) => hyprland_set_submap(&name).await,
+                SubmapCommand::Reset => hyprland_reset_submap().await,
+            };
+            if let Err(err) = res {
+                debug!(error = %err, "Hyprland submap dispatch skipped/failed");
+            }
+        })
+    }
+
+    fn with_dispatcher<F, Fut>(submap_name: Option<&str>, dispatch: F) -> Arc<Self>
+    where
+        F: Fn(SubmapCommand) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = ()> + Send + 'static,
+    {
+        let cleaned = submap_name
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
+
+        let tx = if cleaned.is_some() {
+            let (tx, mut rx) = mpsc::unbounded_channel::<SubmapRequest>();
+            tokio::spawn(async move {
+                while let Some(req) = rx.recv().await {
+                    dispatch(req.cmd).await;
+                    if let Some(ack) = req.ack {
+                        let _ = ack.send(());
+                    }
+                }
+            });
+            Some(tx)
+        } else {
+            None
+        };
+
+        Arc::new(Self {
+            submap_name: cleaned,
+            inner: Mutex::new(SubmapInner {
+                active_count: 0,
+                in_submap: false,
+            }),
+            tx,
+        })
+    }
+
+    #[cfg(test)]
+    fn active_count(&self) -> usize {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .active_count
+    }
+
+    fn is_active(&self) -> bool {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .active_count
+            > 0
+    }
+
+    /// Must be called ONLY while holding `self.inner.lock()` so FIFO channel order matches
+    /// state transitions strictly (eliminating any `enter` vs `force_reset` ordering race).
+    fn enqueue_locked(&self, cmd: SubmapCommand, wait: bool) -> Option<oneshot::Receiver<()>> {
+        let tx = self.tx.as_ref()?;
+        if wait {
+            let (ack_tx, ack_rx) = oneshot::channel();
+            if tx
+                .send(SubmapRequest {
+                    cmd,
+                    ack: Some(ack_tx),
+                })
+                .is_ok()
+            {
+                Some(ack_rx)
+            } else {
+                None
+            }
+        } else {
+            let _ = tx.send(SubmapRequest { cmd, ack: None });
+            None
+        }
+    }
+
+    async fn wait_ack(ack_rx: Option<oneshot::Receiver<()>>) {
+        if let Some(rx) = ack_rx {
+            let _ = tokio::time::timeout(Duration::from_millis(600), rx).await;
+        }
+    }
+
+    /// Acquires a ref-counted hold on the configured Hyprland escape submap.
+    async fn enter(self: &Arc<Self>) -> SubmapGuard {
+        let ack_rx = {
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            inner.active_count += 1;
+            if !inner.in_submap {
+                if let Some(ref name) = self.submap_name {
+                    inner.in_submap = true;
+                    self.enqueue_locked(SubmapCommand::Enter(name.clone()), true)
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        };
+
+        Self::wait_ack(ack_rx).await;
+
+        SubmapGuard {
+            controller: Arc::clone(self),
+            released: false,
+        }
+    }
+
+    fn release_guard_locked(&self, wait: bool) -> Option<oneshot::Receiver<()>> {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if inner.active_count > 0 {
+            inner.active_count -= 1;
+        }
+        if inner.active_count == 0 && inner.in_submap {
+            inner.in_submap = false;
+            self.enqueue_locked(SubmapCommand::Reset, wait)
+        } else {
+            None
+        }
+    }
+
+    /// Unconditionally resets Hyprland to the `default` submap (used on cancel & shutdown).
+    async fn force_reset(&self) {
+        let ack_rx = {
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if self.submap_name.is_some() {
+                inner.in_submap = false;
+                self.enqueue_locked(SubmapCommand::Reset, true)
+            } else {
+                None
+            }
+        };
+        Self::wait_ack(ack_rx).await;
+    }
+}
+
+/// RAII guard holding one reference to the active Hyprland escape submap.
+struct SubmapGuard {
+    controller: Arc<SubmapController>,
+    released: bool,
+}
+
+impl SubmapGuard {
+    /// Explicitly releases this hold and waits for `submap reset` if this was the final hold.
+    async fn release(mut self) {
+        self.released = true;
+        let ack_rx = self.controller.release_guard_locked(true);
+        SubmapController::wait_ack(ack_rx).await;
+    }
+}
+
+impl Drop for SubmapGuard {
+    fn drop(&mut self) {
+        if !self.released {
+            self.released = true;
+            let _ = self.controller.release_guard_locked(false);
+        }
+    }
+}
+
+/// Distinguishes hold-to-talk (`Right Command / Super_R`) from toggle-listen (`Super + Alt + Space`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PttSource {
+    Hold,
+    Toggle,
+}
+
+struct ActivePttSession {
+    id: u64,
+    source: PttSource,
+    submap_guard: Option<SubmapGuard>,
+    duck_lease: Option<AudioDuckLease>,
+    deferred_submap_cancel: Option<CancellationToken>,
+}
+
+#[async_trait]
+trait CaptureBackend: Send + Sync {
+    async fn start(&self) -> Result<(), AudioError>;
+    async fn stop(&self) -> Result<PttStopResult, AudioError>;
+    async fn abort(&self);
+    fn is_active(&self) -> bool;
+}
+
+#[async_trait]
+impl CaptureBackend for AudioManager {
+    async fn start(&self) -> Result<(), AudioError> {
+        self.ptt_start().await
+    }
+
+    async fn stop(&self) -> Result<PttStopResult, AudioError> {
+        self.ptt_stop().await
+    }
+
+    async fn abort(&self) {
+        self.ptt_abort().await
+    }
+
+    fn is_active(&self) -> bool {
+        self.is_ptt_active()
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PttStartOutcome {
+    /// Listening started and entered `orca_active` immediately (barge-in or `min_ptt_duration_ms == 0`).
+    StartedImmediate,
+    /// Listening started capturing audio at t=0ms; `orca_active` submap & UI pill are deferred
+    /// by `min_ptt_duration_ms` so brief `Ctrl+Alt+<key>` chords keep working natively.
+    StartedDeferred,
+    AlreadyActive,
+}
+
+enum PttStopAction {
+    NotActive,
+    IgnoredToggleActive,
+    TooShort { duration_ms: i64 },
+    Recorded(PttRecording, Option<AudioDuckLease>),
+}
+
+enum PttToggleAction {
+    Started,
+    TooShort { duration_ms: i64 },
+    Recorded(PttRecording, Option<AudioDuckLease>),
+}
+
+/// Coordinates Push-to-Talk hold (`PttStart`/`PttStop`), Toggle-Listen (`PttToggle`),
+/// clean `Cancel` abort, minimum duration filtering, PipeWire audio ducking, and Listening submap lifetime.
+struct PttSessionManager {
+    session: Arc<AsyncMutex<Option<ActivePttSession>>>,
+    active_flag: AtomicBool,
+    next_session_id: AtomicU64,
+    submap: Arc<SubmapController>,
+    ducker: Arc<AudioDucker>,
+    min_ptt_duration_ms: u64,
+}
+
+impl PttSessionManager {
+    #[cfg(test)]
+    fn new(submap: Arc<SubmapController>, min_ptt_duration_ms: u64) -> Self {
+        Self::with_ducker(submap, AudioDucker::disabled(), min_ptt_duration_ms)
+    }
+
+    fn with_ducker(
+        submap: Arc<SubmapController>,
+        ducker: Arc<AudioDucker>,
+        min_ptt_duration_ms: u64,
+    ) -> Self {
+        Self {
+            session: Arc::new(AsyncMutex::new(None)),
+            active_flag: AtomicBool::new(false),
+            next_session_id: AtomicU64::new(0),
+            submap,
+            ducker,
+            min_ptt_duration_ms,
+        }
+    }
+
+    fn is_active(&self) -> bool {
+        self.active_flag.load(Ordering::SeqCst)
+    }
+
+    async fn start_hold<B, F1, F2, F3>(
+        &self,
+        backend: &B,
+        on_barge_in: F1,
+        on_wake_pause: F2,
+        on_deferred_listening: F3,
+    ) -> Result<PttStartOutcome, AudioError>
+    where
+        B: CaptureBackend + ?Sized,
+        F1: FnOnce(),
+        F2: Fn(bool),
+        F3: FnOnce() + Send + 'static,
+    {
+        let mut guard = self.session.lock().await;
+        if guard.is_some() {
+            return Ok(PttStartOutcome::AlreadyActive);
+        }
+
+        // On an idle hold with `min_ptt_duration_ms > 0`, start capturing immediately at t=0ms
+        // (zero clipped speech!) but defer entering `orca_active` (and showing "Listening...")
+        // by `min_ptt_duration_ms` so 3-key chords like Superwhisper's `Ctrl+Alt+Space` or
+        // Omarchy's `Ctrl+Alt+Tab` / `Ctrl+Alt+Delete` pass through untouched.
+        // During barge-in (`submap.is_active()` already true, e.g. while Speaking), acquire
+        // immediately BEFORE cancelling so ref-count stays >= 1 with zero flicker.
+        let defer_submap = self.min_ptt_duration_ms > 0 && !self.submap.is_active();
+        let submap_guard = if defer_submap {
+            None
+        } else {
+            Some(self.submap.enter().await)
+        };
+
+        // Acquire PipeWire duck lease BEFORE `on_barge_in()` so barge-in during Speaking keeps
+        // ref-count >= 1 with zero mid-transition volume flapping (and drops cleanly on Err).
+        let duck_lease = self.ducker.acquire();
+        on_barge_in();
+        on_wake_pause(true);
+
+        match backend.start().await {
+            Ok(()) => {
+                self.active_flag.store(true, Ordering::SeqCst);
+                let session_id = self.next_session_id.fetch_add(1, Ordering::Relaxed) + 1;
+                if defer_submap {
+                    let cancel = CancellationToken::new();
+                    let session_arc = Arc::clone(&self.session);
+                    let submap_arc = Arc::clone(&self.submap);
+                    let delay = Duration::from_millis(self.min_ptt_duration_ms);
+                    let task_cancel = cancel.clone();
+
+                    *guard = Some(ActivePttSession {
+                        id: session_id,
+                        source: PttSource::Hold,
+                        submap_guard: None,
+                        duck_lease: Some(duck_lease),
+                        deferred_submap_cancel: Some(cancel),
+                    });
+
+                    tokio::spawn(async move {
+                        tokio::select! {
+                            biased;
+                            _ = task_cancel.cancelled() => return,
+                            _ = tokio::time::sleep(delay) => {}
+                        }
+                        {
+                            let guard = session_arc.lock().await;
+                            if task_cancel.is_cancelled()
+                                || guard.as_ref().map(|s| s.id) != Some(session_id)
+                            {
+                                return;
+                            }
+                        }
+
+                        // Enter submap outside session lock so stop_hold/cancel never blocks on IPC.
+                        let mut maybe_guard = Some(submap_arc.enter().await);
+                        let attached = {
+                            let mut guard = session_arc.lock().await;
+                            if !task_cancel.is_cancelled()
+                                && guard.as_ref().map(|s| s.id) == Some(session_id)
+                            {
+                                if let Some(active) = guard.as_mut() {
+                                    active.submap_guard = maybe_guard.take();
+                                    active.deferred_submap_cancel = None;
+                                    true
+                                } else {
+                                    false
+                                }
+                            } else {
+                                false
+                            }
+                        };
+
+                        if attached {
+                            on_deferred_listening();
+                        } else if let Some(stale_guard) = maybe_guard {
+                            // Session ended while `submap.enter()` was in flight: release immediately.
+                            stale_guard.release().await;
+                        }
+                    });
+
+                    Ok(PttStartOutcome::StartedDeferred)
+                } else {
+                    *guard = Some(ActivePttSession {
+                        id: session_id,
+                        source: PttSource::Hold,
+                        submap_guard,
+                        duck_lease: Some(duck_lease),
+                        deferred_submap_cancel: None,
+                    });
+                    Ok(PttStartOutcome::StartedImmediate)
+                }
+            }
+            Err(err) => {
+                drop(duck_lease);
+                on_wake_pause(false);
+                drop(guard);
+                if let Some(sg) = submap_guard {
+                    sg.release().await;
+                }
+                Err(err)
+            }
+        }
+    }
+
+    async fn stop_hold<B>(&self, backend: &B) -> Result<PttStopAction, AudioError>
+    where
+        B: CaptureBackend + ?Sized,
+    {
+        let (mut active, stop_res) = {
+            let mut guard = self.session.lock().await;
+            match guard.as_ref() {
+                None => return Ok(PttStopAction::NotActive),
+                Some(active) if active.source == PttSource::Toggle => {
+                    return Ok(PttStopAction::IgnoredToggleActive);
+                }
+                Some(_) => {
+                    let mut active = guard.take().expect("checked Some above");
+                    self.active_flag.store(false, Ordering::SeqCst);
+                    if let Some(cancel) = active.deferred_submap_cancel.take() {
+                        cancel.cancel();
+                    }
+                    let res = backend.stop().await;
+                    (active, res)
+                }
+            }
+        };
+
+        if let Some(sg) = active.submap_guard.take() {
+            sg.release().await;
+        }
+
+        match stop_res {
+            Ok(PttStopResult::TooShort { duration_ms }) => {
+                drop(active.duck_lease);
+                Ok(PttStopAction::TooShort { duration_ms })
+            }
+            Ok(PttStopResult::Recorded(rec)) => {
+                if self.min_ptt_duration_ms > 0
+                    && (rec.duration_ms.max(0) as u64) < self.min_ptt_duration_ms
+                {
+                    drop(active.duck_lease);
+                    Ok(PttStopAction::TooShort {
+                        duration_ms: rec.duration_ms,
+                    })
+                } else {
+                    Ok(PttStopAction::Recorded(rec, active.duck_lease.take()))
+                }
+            }
+            Err(err) => {
+                drop(active.duck_lease);
+                Err(err)
+            }
+        }
+    }
+
+    async fn toggle<B, F1, F2>(
+        &self,
+        backend: &B,
+        on_barge_in: F1,
+        on_wake_pause: F2,
+    ) -> Result<PttToggleAction, AudioError>
+    where
+        B: CaptureBackend + ?Sized,
+        F1: FnOnce(),
+        F2: Fn(bool),
+    {
+        let maybe_stopped = {
+            let mut guard = self.session.lock().await;
+            if let Some(mut active) = guard.take() {
+                self.active_flag.store(false, Ordering::SeqCst);
+                if let Some(cancel) = active.deferred_submap_cancel.take() {
+                    cancel.cancel();
+                }
+                let res = backend.stop().await;
+                Some((active, res))
+            } else {
+                // Idle (or currently speaking): enter Listening immediately (0ms) with <2ms barge-in cancel.
+                let submap_guard = self.submap.enter().await;
+                let duck_lease = self.ducker.acquire();
+                on_barge_in();
+                on_wake_pause(true);
+
+                match backend.start().await {
+                    Ok(()) => {
+                        self.active_flag.store(true, Ordering::SeqCst);
+                        let session_id = self.next_session_id.fetch_add(1, Ordering::Relaxed) + 1;
+                        *guard = Some(ActivePttSession {
+                            id: session_id,
+                            source: PttSource::Toggle,
+                            submap_guard: Some(submap_guard),
+                            duck_lease: Some(duck_lease),
+                            deferred_submap_cancel: None,
+                        });
+                        return Ok(PttToggleAction::Started);
+                    }
+                    Err(err) => {
+                        drop(duck_lease);
+                        on_wake_pause(false);
+                        drop(guard);
+                        submap_guard.release().await;
+                        return Err(err);
+                    }
+                }
+            }
+        };
+
+        let (mut active, stop_res) = maybe_stopped.expect("handled None above");
+        if let Some(sg) = active.submap_guard.take() {
+            sg.release().await;
+        }
+
+        match stop_res {
+            Ok(PttStopResult::TooShort { duration_ms }) => {
+                drop(active.duck_lease);
+                Ok(PttToggleAction::TooShort { duration_ms })
+            }
+            Ok(PttStopResult::Recorded(rec)) => {
+                if self.min_ptt_duration_ms > 0
+                    && (rec.duration_ms.max(0) as u64) < self.min_ptt_duration_ms
+                {
+                    drop(active.duck_lease);
+                    Ok(PttToggleAction::TooShort {
+                        duration_ms: rec.duration_ms,
+                    })
+                } else {
+                    Ok(PttToggleAction::Recorded(rec, active.duck_lease.take()))
+                }
+            }
+            Err(err) => {
+                drop(active.duck_lease);
+                Err(err)
+            }
+        }
+    }
+
+    /// Aborts any active recording cleanly via `backend.abort()` (no WAV, no ASR) and
+    /// releases its Listening submap hold (cancelling any pending deferred hold timer).
+    /// Returns `true` if a recording was aborted.
+    async fn abort_for_cancel<B>(&self, backend: &B) -> bool
+    where
+        B: CaptureBackend + ?Sized,
+    {
+        let (active, had_capture) = {
+            let mut guard = self.session.lock().await;
+            let mut active = guard.take();
+            self.active_flag.store(false, Ordering::SeqCst);
+            if let Some(ref mut sess) = active {
+                if let Some(cancel) = sess.deferred_submap_cancel.take() {
+                    cancel.cancel();
+                }
+            }
+            let had_capture = active.is_some() || backend.is_active();
+            if had_capture {
+                backend.abort().await;
+            }
+            (active, had_capture)
+        };
+
+        if let Some(active) = active {
+            if let Some(sg) = active.submap_guard {
+                sg.release().await;
+            }
+        }
+        had_capture
+    }
+}
+
+/// Maximum age of a queued background job completion announcement before TTS is suppressed
+/// (older announcements still appear in the floating pill without interrupting via speech).
+const STALE_ANNOUNCEMENT_WINDOW: Duration = Duration::from_secs(120);
+
+/// Pending background job completion/failure waiting for a quiet slot between voice turns.
+#[derive(Debug, Clone)]
+struct PendingJobAnnouncement {
+    job_id: String,
+    title: String,
+    status: JobStatus,
+    enqueued_at: Instant,
+}
+
+/// Coalesced spoken & visual announcement emitted when the voice pipeline is idle.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CoalescedAnnouncement {
+    job_id: String,
+    title: String,
+    status: JobStatus,
+    message: String,
+    speak: bool,
+}
+
+struct AnnouncementQueue {
+    pending: Mutex<Vec<PendingJobAnnouncement>>,
+    notify: Notify,
+}
+
+impl AnnouncementQueue {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            pending: Mutex::new(Vec::new()),
+            notify: Notify::new(),
+        })
+    }
+
+    fn push(&self, item: PendingJobAnnouncement) {
+        self.pending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(item);
+        self.notify.notify_one();
+    }
+
+    fn has_pending(&self) -> bool {
+        !self
+            .pending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_empty()
+    }
+
+    fn drain(&self) -> Vec<PendingJobAnnouncement> {
+        let mut guard = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+        std::mem::take(&mut *guard)
+    }
+}
+
+fn short_spoken_job_title(title: &str) -> String {
+    let cleaned: String = title
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    let mut out: String = cleaned.chars().take(64).collect();
+    if cleaned.chars().count() > 64 {
+        while out.ends_with(' ') {
+            out.pop();
+        }
+    }
+    if out.is_empty() {
+        "background task".to_string()
+    } else {
+        out
+    }
+}
+
+/// Coalesces one or more pending job completions into a single calm announcement.
+/// Suppresses spoken TTS (`speak = false`) when all queued announcements have aged past
+/// `stale_after` so delayed completions don't startle the user out of nowhere.
+fn format_coalesced_announcement(
+    items: &[PendingJobAnnouncement],
+    now: Instant,
+    stale_after: Duration,
+) -> Option<CoalescedAnnouncement> {
+    let last = items.last()?;
+    let speak = items
+        .iter()
+        .any(|item| now.saturating_duration_since(item.enqueued_at) <= stale_after);
+
+    if items.len() == 1 {
+        let title = short_spoken_job_title(&last.title);
+        let message = match last.status {
+            JobStatus::Failed => format!(
+                "Your task {title} ran into an issue — ask me for details or open it in a terminal."
+            ),
+            _ => format!("Your task {title} is done — results are ready."),
+        };
+        return Some(CoalescedAnnouncement {
+            job_id: last.job_id.clone(),
+            title,
+            status: last.status,
+            message,
+            speak,
+        });
+    }
+
+    let total = items.len();
+    let failed_count = items
+        .iter()
+        .filter(|i| i.status == JobStatus::Failed)
+        .count();
+    let (status, message) = if failed_count == 0 {
+        (
+            JobStatus::Completed,
+            format!("{total} background tasks finished — results are ready."),
+        )
+    } else if failed_count == total {
+        (
+            JobStatus::Failed,
+            format!("{total} background tasks ran into issues — ask me for details."),
+        )
+    } else if failed_count == 1 {
+        (
+            JobStatus::Failed,
+            format!("{total} background tasks finished — one ran into an issue."),
+        )
+    } else {
+        (
+            JobStatus::Failed,
+            format!("{total} background tasks finished — {failed_count} ran into issues."),
+        )
+    };
+
+    Some(CoalescedAnnouncement {
+        job_id: last.job_id.clone(),
+        title: format!("{total} tasks finished"),
+        status,
+        message,
+        speak,
+    })
+}
+
+/// Inspects whether `dir` is inside a git repository WITH a valid `HEAD` commit (so
+/// `create_worktree` can actually isolate edits) vs. an unborn git repo (no `HEAD`) or non-git
+/// directory. Runs synchronously inside `spawn_blocking` with hooks/fsmonitor disabled.
+async fn inspect_approval_isolation(
+    dir: PathBuf,
+    isolate_git_worktree: bool,
+) -> ApprovalIsolation {
+    if !isolate_git_worktree {
+        return ApprovalIsolation::DirectWorkspace;
+    }
+    tokio::task::spawn_blocking(move || {
+        let in_wt = std::process::Command::new("git")
+            .args([
+                "-c",
+                "core.fsmonitor=false",
+                "-c",
+                "core.hooksPath=/dev/null",
+                "-C",
+            ])
+            .arg(&dir)
+            .args(["rev-parse", "--is-inside-work-tree"])
+            .stdin(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .output();
+        let Ok(out) = in_wt else {
+            return ApprovalIsolation::DirectWorkspace;
+        };
+        if !out.status.success() || String::from_utf8_lossy(&out.stdout).trim() != "true" {
+            return ApprovalIsolation::DirectWorkspace;
+        }
+        let has_head = std::process::Command::new("git")
+            .args([
+                "-c",
+                "core.fsmonitor=false",
+                "-c",
+                "core.hooksPath=/dev/null",
+                "-C",
+            ])
+            .arg(&dir)
+            .args(["rev-parse", "--verify", "HEAD"])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success());
+        if has_head {
+            ApprovalIsolation::GitWorktree
+        } else {
+            ApprovalIsolation::DirectUnbornRepo
+        }
+    })
+    .await
+    .unwrap_or(ApprovalIsolation::DirectWorkspace)
+}
+
+fn shorten_home_for_display(path: &std::path::Path) -> String {
+    if let Ok(home) = std::env::var("HOME") {
+        let home_path = PathBuf::from(&home);
+        if let Ok(rel) = path.strip_prefix(&home_path) {
+            if rel.as_os_str().is_empty() {
+                return "~".to_string();
+            }
+            return format!("~/{}", rel.display());
+        }
+    }
+    path.display().to_string()
+}
+
+fn sync_surfaces_to_ui(surfaces: &SurfaceRegistry, ui: &UiStatePublisher) {
+    let (overlay, drawer, glance) = surfaces.snapshot_with_glance();
+    ui.set_surfaces_with_glance(overlay, drawer, glance);
+}
+
+fn schedule_glance_expiry(
+    timer_slot: &Arc<Mutex<Option<CancellationToken>>>,
+    surfaces: Arc<SurfaceRegistry>,
+    ui: Arc<UiStatePublisher>,
+    expires_at_ms: i64,
+) {
+    schedule_overlay_expiry(timer_slot, surfaces, ui, expires_at_ms);
+}
+
+fn cancel_glance_expiry(timer_slot: &Arc<Mutex<Option<CancellationToken>>>) {
+    cancel_overlay_expiry(timer_slot);
+}
+
+fn host_home_dir() -> PathBuf {
+    std::env::var_os("HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("/tmp"))
+}
+
+fn display_path_with_tilde(path: &Path) -> String {
+    let home = host_home_dir();
+    if let Ok(rel) = path.strip_prefix(&home) {
+        if rel.as_os_str().is_empty() {
+            return "~".to_string();
+        }
+        return format!("~/{}", rel.display());
+    }
+    path.display().to_string()
+}
+
+fn path_has_symlink_component(path: &Path) -> bool {
+    let mut prefix = PathBuf::new();
+    for comp in path.components() {
+        prefix.push(comp.as_os_str());
+        match std::fs::symlink_metadata(&prefix) {
+            Ok(meta) if meta.file_type().is_symlink() => return true,
+            Ok(_) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => break,
+            Err(_) => break,
+        }
+    }
+    false
+}
+
+fn load_routines_from_disk(
+    path: &Path,
+    cache: &Mutex<(Option<SystemTime>, RoutineStore)>,
+) -> RoutineStore {
+    if path_has_symlink_component(path) {
+        warn!(path = %path.display(), "Refusing routines.toml symlink; clearing cached routines");
+        let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+        *guard = (None, RoutineStore::empty());
+        return RoutineStore::empty();
+    }
+
+    let mtime = match std::fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                warn!(path = %path.display(), "Refusing routines.toml symlink; clearing cached routines");
+                let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+                *guard = (None, RoutineStore::empty());
+                return RoutineStore::empty();
+            }
+            meta.modified().ok()
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+            *guard = (None, RoutineStore::empty());
+            return RoutineStore::empty();
+        }
+        Err(err) => {
+            warn!(path = %path.display(), error = %err, "Unable to stat routines.toml; keeping cached routines");
+            return cache.lock().unwrap_or_else(|e| e.into_inner()).1.clone();
+        }
+    };
+
+    {
+        let guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.0.is_some() && guard.0 == mtime {
+            return guard.1.clone();
+        }
+    }
+
+    match RoutineStore::load(path) {
+        Ok(store) => {
+            let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+            *guard = (mtime, store.clone());
+            store
+        }
+        Err(RoutineError::SymlinkRejected(sym)) => {
+            warn!(path = %sym.display(), "Refusing routines.toml symlink on reload; clearing cached routines");
+            let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+            *guard = (None, RoutineStore::empty());
+            RoutineStore::empty()
+        }
+        Err(err) => {
+            warn!(path = %path.display(), error = %err, "Failed to reload routines.toml; keeping last validated routines");
+            cache.lock().unwrap_or_else(|e| e.into_inner()).1.clone()
+        }
+    }
+}
+
+async fn execute_validated_routine(
+    routine: &VoiceRoutine,
+    actions: &ActionExecutor,
+) -> Result<(String, Vec<ToolResult>), String> {
+    validate_routine(routine).map_err(|e| e.to_string())?;
+
+    // Atomically pre-validate ALL step tools & arguments before executing any step so a malformed
+    // later step can never leave earlier steps partially applied.
+    let mut validated_calls = Vec::with_capacity(routine.steps.len());
+    for (idx, step) in routine.steps.iter().enumerate() {
+        let tool = step.tool.trim();
+        if !is_routine_tool_allowed(tool) {
+            return Err(format!(
+                "Policy denied: routine step {} tool '{}' is not in ROUTINE_ALLOWED_TOOLS.",
+                idx + 1,
+                tool
+            ));
+        }
+        let call = ToolCall {
+            name: tool.to_string(),
+            args: step.args.clone(),
+        };
+        if let Err(err) = validate_tool_call(&call) {
+            return Err(format!(
+                "Invalid routine '{}' step {} ({}): {}",
+                routine.name,
+                idx + 1,
+                tool,
+                err
+            ));
+        }
+        validated_calls.push(call);
+    }
+
+    let mut results = Vec::with_capacity(validated_calls.len());
+    for call in &validated_calls {
+        let res = actions.execute_with_origin(call, ToolOrigin::T0Exact).await;
+        results.push(res);
+    }
+
+    if let Some(failed) = results.iter().find(|r| !r.ok) {
+        let clean = failed.summary.trim().trim_end_matches('.');
+        Ok((
+            format!("Ran {}, but {} failed: {clean}.", routine.name, failed.name),
+            results,
+        ))
+    } else if let Some(reply) = routine
+        .reply
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Ok((reply.to_string(), results))
+    } else {
+        Ok((format!("Done running {}.", routine.name), results))
+    }
+}
+
+fn refresh_usage_summary_for(
+    ledger: &Ledger,
+    timers: &TimerManager,
+    ui: &UiStatePublisher,
+    privacy_mode: bool,
+) {
+    let since = window_since_utc(Some(1), Utc::now());
+    let Ok(raw) = ledger.query_usage_snapshot_with_privacy(since.as_deref(), privacy_mode) else {
+        return;
+    };
+    let label = window_label_for_days(Some(1));
+    let report = build_usage_report(&raw, &label, Some(1), &UsagePricing::default());
+    let summary = UiUsageSummary::from_today_report(&report, timers.active_count());
+    ui.set_usage_summary(summary);
+}
+
+fn usage_report_to_surface_input(report: &UsageReport) -> UsageSurfaceInput {
+    let fmt_stage = |label: &str, p50: Option<i64>, p95: Option<i64>| -> Option<ListRowInput> {
+        let p50_ms = p50?;
+        let val = match p95 {
+            Some(p95_ms) => format!("p50 {p50_ms}ms · p95 {p95_ms}ms"),
+            None => format!("p50 {p50_ms}ms"),
+        };
+        Some(ListRowInput {
+            label: label.to_string(),
+            sublabel: None,
+            value: Some(val),
+            badge: None,
+            tone: Some(A2UiTone::Default),
+        })
+    };
+
+    let mut stage_latencies = Vec::new();
+    for row in [
+        fmt_stage("ASR", report.stage_asr.p50_ms, report.stage_asr.p95_ms),
+        fmt_stage("Route", report.stage_route.p50_ms, report.stage_route.p95_ms),
+        fmt_stage("Exec", report.stage_exec.p50_ms, report.stage_exec.p95_ms),
+        fmt_stage("TTFA", report.stage_ttfa.p50_ms, report.stage_ttfa.p95_ms),
+        fmt_stage("Total", report.stage_total.p50_ms, report.stage_total.p95_ms),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        stage_latencies.push(row);
+    }
+
+    let reflex_tip = report.reflex_candidates.first().map(|c| {
+        format!(
+            "Tip: '{}' hit cloud {}x (avg {}ms) — add a local $0 routine in routines.toml.",
+            c.phrase, c.count, c.avg_latency_ms
+        )
+    });
+
+    UsageSurfaceInput {
+        window_label: report.window_label.clone(),
+        window_days: report.window_days,
+        total_turns: report.total_turns,
+        local_turns: report.local_turns,
+        cloud_turns: report.cloud_turns.saturating_add(report.decision_turns),
+        local_pct: report.local_pct,
+        total_tokens: report.prompt_tokens.saturating_add(report.completion_tokens),
+        est_cost_usd: report.est_cost_usd,
+        p50_ttfa_ms: report.stage_ttfa.p50_ms,
+        stage_latencies,
+        top_tools: report.top_tools.iter().take(4).cloned().collect(),
+        reflex_tip,
+        copy_summary: Some(format_usage_cli_table(report)),
+        now_ms: Some(Utc::now().timestamp_millis()),
+    }
+}
+
+fn format_timer_mmss(secs: u64) -> String {
+    let h = secs / 3600;
+    let m = (secs % 3600) / 60;
+    let s = secs % 60;
+    if h > 0 {
+        format!("{h}:{m:02}:{s:02}")
+    } else {
+        format!("{m:02}:{s:02}")
+    }
+}
+
+fn active_timers_to_surface_rows(timers: &[ActiveTimer]) -> Vec<TimerSurfaceRow> {
+    timers
+        .iter()
+        .take(8)
+        .map(|t| {
+            let elapsed = t.duration_secs.saturating_sub(t.remaining_secs);
+            let progress_pct = if t.duration_secs == 0 {
+                100
+            } else {
+                ((elapsed as f64 / t.duration_secs as f64) * 100.0)
+                    .round()
+                    .clamp(0.0, 100.0) as u8
+            };
+            TimerSurfaceRow {
+                id: t.id.clone(),
+                label: t.label.clone(),
+                remaining_text: format!("{} left", format_timer_mmss(t.remaining_secs)),
+                progress_pct,
+                total_text: Some(format!("Total {}", format_timer_mmss(t.duration_secs))),
+            }
+        })
+        .collect()
+}
+
+fn memories_to_surface_rows(items: &[MemoryItem]) -> Vec<MemorySurfaceRow> {
+    items
+        .iter()
+        .take(8)
+        .map(|m| MemorySurfaceRow {
+            id: m.id.clone(),
+            category: if m.pinned {
+                format!("{} ★", m.category)
+            } else {
+                m.category.clone()
+            },
+            content: m.content.clone(),
+            created_label: m.updated_ts_utc.get(..10).map(str::to_string),
+        })
+        .collect()
+}
+
+fn parse_monitor_surface_rows(data: &serde_json::Value) -> Vec<MonitorSurfaceRow> {
+    let Some(arr) = data.get("monitors").and_then(serde_json::Value::as_array) else {
+        return Vec::new();
+    };
+    arr.iter()
+        .take(6)
+        .filter_map(|m| {
+            let name = m.get("name").and_then(serde_json::Value::as_str)?.to_string();
+            let w = m.get("width").and_then(serde_json::Value::as_i64).unwrap_or(0);
+            let h = m.get("height").and_then(serde_json::Value::as_i64).unwrap_or(0);
+            let x = m.get("x").and_then(serde_json::Value::as_i64).unwrap_or(0);
+            let y = m.get("y").and_then(serde_json::Value::as_i64).unwrap_or(0);
+            let scale = m
+                .get("scale")
+                .and_then(serde_json::Value::as_f64)
+                .map(|s| format!("{s:.2}x").trim_end_matches('0').trim_end_matches('.').to_string());
+            let focused = m.get("focused").and_then(serde_json::Value::as_bool).unwrap_or(false);
+            let disabled = m.get("disabled").and_then(serde_json::Value::as_bool).unwrap_or(false);
+            let mirrored = m
+                .get("mirror_of")
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .is_some_and(|s| !s.is_empty() && s != "none");
+            Some(MonitorSurfaceRow {
+                name,
+                description: if disabled {
+                    Some("Disabled".to_string())
+                } else {
+                    None
+                },
+                resolution: if w > 0 && h > 0 {
+                    format!("{w}x{h}")
+                } else {
+                    "Unknown".to_string()
+                },
+                scale,
+                position: Some(format!("{x},{y}")),
+                focused,
+                mirrored,
+            })
+        })
+        .collect()
+}
+
+fn is_valid_audio_sink_target(node_id: &str, sink_name: &str) -> bool {
+    let nid = node_id.trim();
+    let sname = sink_name.trim();
+    !nid.is_empty()
+        && nid.len() <= 24
+        && nid.bytes().all(|b| b.is_ascii_digit())
+        && is_safe_pipewire_name(sname)
+        && !sname.to_ascii_lowercase().contains("rawspeakers")
+}
+
+fn parse_audio_sink_surface_rows(data: &serde_json::Value) -> Vec<AudioSinkSurfaceRow> {
+    let Some(arr) = data.get("outputs").and_then(serde_json::Value::as_array) else {
+        return Vec::new();
+    };
+    arr.iter()
+        .filter_map(|s| {
+            let node_id = s
+                .get("node_id")
+                .and_then(serde_json::Value::as_str)?
+                .trim()
+                .to_string();
+            let sink_name = s
+                .get("name")
+                .and_then(serde_json::Value::as_str)?
+                .trim()
+                .to_string();
+            if !is_valid_audio_sink_target(&node_id, &sink_name) {
+                return None;
+            }
+            let label = s
+                .get("description")
+                .and_then(serde_json::Value::as_str)
+                .filter(|d| !d.trim().is_empty())
+                .unwrap_or(&sink_name)
+                .to_string();
+            let active = s
+                .get("is_default")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false);
+            Some(AudioSinkSurfaceRow {
+                node_id,
+                sink_name,
+                label,
+                active,
+                volume_pct: None,
+                muted: false,
+            })
+        })
+        .take(6)
+        .collect()
+}
+
+/// Strips Orca's `<untrusted_* ...>...</untrusted_*>` wrapper tags and unescapes `&lt;`/`&gt;`
+/// strictly for plain-text A2UI surface rendering (QML enforces `Text.PlainText` everywhere).
+fn strip_untrusted_xml_tags(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut rest = raw;
+    while let Some(start) = rest.find('<') {
+        out.push_str(&rest[..start]);
+        let after = &rest[start..];
+        let is_untrusted_tag = after.starts_with("<untrusted_")
+            || after.starts_with("</untrusted_");
+        if is_untrusted_tag {
+            if let Some(end) = after.find('>') {
+                rest = &after[end + 1..];
+                continue;
+            }
+        }
+        out.push('<');
+        rest = &after[1..];
+    }
+    out.push_str(rest);
+    out.replace("&lt;", "<").replace("&gt;", ">").trim().to_string()
+}
+
+/// Validates a workdir from [`SurfacePayload::OpenWorkdirCard`] strictly against
+/// `jobs.allowed_workdirs` (canonicalized, symlink-checked, hard-denying `~/.ssh`, `/etc`, etc.).
+fn validate_open_workdir_path(
+    raw: &str,
+    allowed_workdirs: &[PathBuf],
+    home: &Path,
+) -> Result<PathBuf, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.contains('\0') {
+        return Err("invalid workdir path".to_string());
+    }
+    validate_workdir_with_home(
+        Some(Path::new(trimmed)),
+        None,
+        allowed_workdirs,
+        JobMode::Execute,
+        home,
+    )
+    .map_err(|e| e.to_string())
+}
+
+/// Executes `omarchy audio output set default <node_id> <sink_name>` via argv-only spawning
+/// after validating both identifiers strictly (zero `sh -c`, no `rawspeakers`, scrubbed env).
+async fn set_audio_output_sink_direct(node_id: &str, sink_name: &str) -> Result<(), String> {
+    let nid = node_id.trim();
+    let sname = sink_name.trim();
+    if nid.is_empty() || nid.len() > 24 || !nid.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(format!("invalid PipeWire node_id '{node_id}'"));
+    }
+    if !is_safe_pipewire_name(sname) {
+        return Err(format!("invalid PipeWire sink_name '{sink_name}'"));
+    }
+    if sname.to_ascii_lowercase().contains("rawspeakers") {
+        return Err("refusing direct switch to RawSpeakers sink (speaker-protection DSP required)".to_string());
+    }
+
+    let mut cmd = Command::new("omarchy");
+    scrub_child_env(&mut cmd);
+    cmd.args(["audio", "output", "set", "default", nid, sname])
+        .kill_on_drop(true)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    let out = tokio::time::timeout(Duration::from_secs(5), cmd.output())
+        .await
+        .map_err(|_| "omarchy audio output set timed out".to_string())?
+        .map_err(|e| format!("failed to run omarchy audio output set: {e}"))?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        return Err(if stderr.is_empty() {
+            format!("omarchy audio output set failed ({})", out.status)
+        } else {
+            stderr
+        });
+    }
+    Ok(())
+}
+
+fn validated_work_rel_path(raw: &str) -> Option<PathBuf> {
+    let trimmed = raw.trim().trim_matches('/');
+    if trimmed.is_empty()
+        || trimmed.contains('\0')
+        || trimmed.contains('\\')
+        || trimmed.chars().any(|c| c.is_control() || matches!(c, '<' | '>'))
+    {
+        return None;
+    }
+    let rel = Path::new(trimmed);
+    let mut out = PathBuf::new();
+    for comp in rel.components() {
+        match comp {
+            Component::Normal(seg) if !seg.is_empty() => out.push(seg),
+            _ => return None,
+        }
+    }
+    if out.as_os_str().is_empty() {
+        None
+    } else {
+        Some(out)
+    }
+}
+
+/// Pure A2UI v1.1 auto-card builder for everyday Orca tool results.
+/// Strictly honors `privacy_mode`: never returns private `system_inspect`, `web_search`,
+/// `screen_inspect`, `browser_read_page`, `write_clipboard`, or `memory_*` cards when
+/// `privacy_mode == true`.
+fn build_a2ui_card_for_tool_result(
+    tool_result: &ToolResult,
+    spoken_reply: &str,
+    privacy_mode: bool,
+    home_dir: &Path,
+) -> Option<(A2UiSurface, SurfacePayload, String)> {
+    if !tool_result.ok {
+        return None;
+    }
+    let data = tool_result.data.as_ref();
+
+    match tool_result.name.as_str() {
+        "get_usage_metrics" => {
+            let report: UsageReport = serde_json::from_value(data?.clone()).ok()?;
+            let input = usage_report_to_surface_input(&report);
+            let surface = build_usage_metrics_surface(&input).ok()?;
+            Some((
+                surface,
+                SurfacePayload::UsageMetrics,
+                "category:usage_metrics".to_string(),
+            ))
+        }
+        "system_inspect" => {
+            if privacy_mode {
+                return None;
+            }
+            let d = data?;
+            let probe = d
+                .get("probe")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("inspect");
+            let mut rows = Vec::new();
+            let mut bars = Vec::new();
+            let mut copy_text: Option<String> = None;
+            let mut workdir_for_payload: Option<String> = None;
+            let title: String;
+
+            match probe {
+                "top_processes" => {
+                    title = "Top Processes".to_string();
+                    if let Some(procs) = d.get("processes").and_then(serde_json::Value::as_array) {
+                        for (idx, p) in procs.iter().take(6).enumerate() {
+                            let cmd = p
+                                .get("command")
+                                .and_then(serde_json::Value::as_str)
+                                .unwrap_or("proc");
+                            let pid = p.get("pid").and_then(serde_json::Value::as_u64).unwrap_or(0);
+                            let cpu = p
+                                .get("cpu_pct")
+                                .and_then(serde_json::Value::as_f64)
+                                .unwrap_or(0.0);
+                            let mem = p
+                                .get("mem_pct")
+                                .and_then(serde_json::Value::as_f64)
+                                .unwrap_or(0.0);
+                            if idx < 3 {
+                                bars.push(ProgressBarInput {
+                                    label: cmd.to_string(),
+                                    value: cpu.round().clamp(0.0, 100.0) as u8,
+                                    value_text: Some(format!("{cpu:.1}% CPU")),
+                                    tone: Some(if cpu >= 75.0 {
+                                        A2UiTone::Medium
+                                    } else {
+                                        A2UiTone::Accent
+                                    }),
+                                });
+                            }
+                            rows.push(ListRowInput {
+                                label: cmd.to_string(),
+                                sublabel: Some(format!("PID {pid}")),
+                                value: Some(format!("{cpu:.1}% CPU · {mem:.1}% MEM")),
+                                badge: None,
+                                tone: Some(A2UiTone::Default),
+                            });
+                        }
+                    }
+                }
+                "listening_ports" => {
+                    title = "Listening Ports".to_string();
+                    if let Some(ports) = d.get("ports").and_then(serde_json::Value::as_array) {
+                        for p in ports.iter().take(10) {
+                            let addr = p
+                                .get("local_addr")
+                                .and_then(serde_json::Value::as_str)
+                                .unwrap_or("?");
+                            let proto = p
+                                .get("proto")
+                                .and_then(serde_json::Value::as_str)
+                                .unwrap_or("tcp");
+                            let proc_name = p
+                                .get("process")
+                                .and_then(serde_json::Value::as_str)
+                                .filter(|s| !s.is_empty())
+                                .unwrap_or("unknown");
+                            rows.push(ListRowInput {
+                                label: addr.to_string(),
+                                sublabel: Some(proc_name.to_string()),
+                                value: None,
+                                badge: Some(proto.to_ascii_uppercase()),
+                                tone: Some(A2UiTone::Accent),
+                            });
+                        }
+                    }
+                }
+                "git_status" | "git_log" => {
+                    let project = d
+                        .get("project")
+                        .and_then(serde_json::Value::as_str)
+                        .map(str::trim)
+                        .unwrap_or("repo");
+                    title = if probe == "git_status" {
+                        format!("Git Status · {project}")
+                    } else {
+                        format!("Git Log · {project}")
+                    };
+                    let rel_workdir = d
+                        .get("project_rel_path")
+                        .and_then(serde_json::Value::as_str)
+                        .and_then(validated_work_rel_path)
+                        .or_else(|| {
+                            if !project.contains('/') {
+                                validated_work_rel_path(project)
+                            } else {
+                                None
+                            }
+                        });
+                    if let Some(rel) = rel_workdir {
+                        workdir_for_payload =
+                            Some(home_dir.join("Work").join(rel).display().to_string());
+                    }
+                    let raw_out = d
+                        .get("output")
+                        .and_then(serde_json::Value::as_str)
+                        .map(strip_untrusted_xml_tags)
+                        .unwrap_or_default();
+                    if !raw_out.is_empty() {
+                        for line in raw_out.lines().take(10) {
+                            let l = line.trim();
+                            if !l.is_empty() {
+                                rows.push(ListRowInput {
+                                    label: l.to_string(),
+                                    sublabel: None,
+                                    value: None,
+                                    badge: None,
+                                    tone: Some(A2UiTone::Default),
+                                });
+                            }
+                        }
+                        copy_text = Some(raw_out);
+                    }
+                }
+                "failed_services" => {
+                    title = "Failed Services".to_string();
+                    if let Some(svcs) = d.get("services").and_then(serde_json::Value::as_array) {
+                        for s in svcs.iter().take(10) {
+                            let unit = s
+                                .get("unit")
+                                .and_then(serde_json::Value::as_str)
+                                .unwrap_or("unit");
+                            let scope = s
+                                .get("scope")
+                                .and_then(serde_json::Value::as_str)
+                                .unwrap_or("system");
+                            rows.push(ListRowInput {
+                                label: unit.to_string(),
+                                sublabel: None,
+                                value: None,
+                                badge: Some(scope.to_string()),
+                                tone: Some(A2UiTone::Error),
+                            });
+                        }
+                    }
+                }
+                "recent_files" => {
+                    title = "Recent Files".to_string();
+                    if let Some(files) = d.get("files").and_then(serde_json::Value::as_array) {
+                        for f in files.iter().take(10) {
+                            let rel = f
+                                .get("relative_path")
+                                .and_then(serde_json::Value::as_str)
+                                .map(strip_untrusted_xml_tags)
+                                .unwrap_or_default();
+                            let bytes = f
+                                .get("size_bytes")
+                                .and_then(serde_json::Value::as_u64)
+                                .unwrap_or(0);
+                            if !rel.is_empty() {
+                                rows.push(ListRowInput {
+                                    label: rel,
+                                    sublabel: None,
+                                    value: Some(if bytes >= 1024 * 1024 {
+                                        format!("{:.1} MB", bytes as f64 / (1024.0 * 1024.0))
+                                    } else if bytes >= 1024 {
+                                        format!("{:.1} KB", bytes as f64 / 1024.0)
+                                    } else {
+                                        format!("{bytes} B")
+                                    }),
+                                    badge: None,
+                                    tone: Some(A2UiTone::Default),
+                                });
+                            }
+                        }
+                    }
+                }
+                _ => {
+                    title = format!("System Inspection · {probe}");
+                }
+            }
+
+            let workdir_display = workdir_for_payload
+                .as_deref()
+                .map(|p| display_path_with_tilde(Path::new(p)));
+            let surface = build_system_inspect_surface(
+                probe,
+                &title,
+                &rows,
+                &bars,
+                copy_text.as_deref(),
+                workdir_display.as_deref(),
+            )
+            .ok()?;
+            let payload = match workdir_for_payload {
+                Some(workdir) => SurfacePayload::OpenWorkdirCard { workdir },
+                None => SurfacePayload::InfoCard,
+            };
+            Some((surface, payload, format!("m5:system_inspect:{probe}")))
+        }
+        "monitor_control" => {
+            let rows = parse_monitor_surface_rows(data?);
+            if rows.is_empty() {
+                return None;
+            }
+            let surface = build_monitor_control_surface(&rows).ok()?;
+            Some((
+                surface,
+                SurfacePayload::MonitorQuickControl,
+                "quick_control:monitors".to_string(),
+            ))
+        }
+        "audio_device" => {
+            let rows = parse_audio_sink_surface_rows(data?);
+            if rows.is_empty() {
+                return None;
+            }
+            let surface = build_audio_devices_surface(&rows).ok()?;
+            let payload = audio_quick_control_payload(&rows);
+            Some((surface, payload, "quick_control:audio".to_string()))
+        }
+        "omarchy_utility" => {
+            let is_weather = tool_result
+                .args
+                .get("action")
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|a| a.eq_ignore_ascii_case("weather"));
+            if !is_weather {
+                return None;
+            }
+            let weather_raw = data
+                .and_then(|d| d.get("weather"))
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or(&tool_result.summary);
+            let clean_weather = weather_raw.trim();
+            let tiles = vec![MetricTileInput {
+                label: "Current Weather".to_string(),
+                value: clean_weather.to_string(),
+                sublabel: Some("Local".to_string()),
+                tone: Some(A2UiTone::Accent),
+            }];
+            let surface =
+                build_weather_status_surface("Local Weather", "omarchy weather", &tiles, None)
+                    .ok()?;
+            Some((surface, SurfacePayload::InfoCard, "m5:weather".to_string()))
+        }
+        "get_desktop_status" => {
+            let d = data?;
+            let mut tiles = Vec::new();
+            if let Some(cpu) = d.get("cpu").and_then(serde_json::Value::as_str) {
+                tiles.push(MetricTileInput {
+                    label: "CPU".to_string(),
+                    value: cpu.to_string(),
+                    sublabel: None,
+                    tone: Some(A2UiTone::Default),
+                });
+            }
+            if let Some(mem) = d.get("memory").and_then(serde_json::Value::as_str) {
+                tiles.push(MetricTileInput {
+                    label: "Memory".to_string(),
+                    value: mem.to_string(),
+                    sublabel: None,
+                    tone: Some(A2UiTone::Default),
+                });
+            }
+            if let Some(net) = d
+                .get("network")
+                .and_then(serde_json::Value::as_str)
+                .filter(|s| *s != "unknown")
+            {
+                tiles.push(MetricTileInput {
+                    label: "Network".to_string(),
+                    value: net.to_string(),
+                    sublabel: None,
+                    tone: Some(A2UiTone::Accent),
+                });
+            }
+            if let Some(ws) = d
+                .get("desktop")
+                .and_then(|desk| desk.get("active_workspace"))
+                .and_then(serde_json::Value::as_i64)
+            {
+                tiles.push(MetricTileInput {
+                    label: "Workspace".to_string(),
+                    value: ws.to_string(),
+                    sublabel: d
+                        .get("desktop")
+                        .and_then(|desk| desk.get("active_window_class"))
+                        .and_then(serde_json::Value::as_str)
+                        .map(str::to_string),
+                    tone: Some(A2UiTone::Default),
+                });
+            }
+            let battery_pct = d
+                .get("battery_percent")
+                .and_then(serde_json::Value::as_u64)
+                .map(|v| v.min(100) as u8);
+            let subtitle = d
+                .get("battery")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("Live desktop telemetry");
+            let surface =
+                build_weather_status_surface("Desktop Status", subtitle, &tiles, battery_pct)
+                    .ok()?;
+            Some((
+                surface,
+                SurfacePayload::InfoCard,
+                "m5:desktop_status".to_string(),
+            ))
+        }
+        "web_search" => {
+            if privacy_mode {
+                return None;
+            }
+            let d = data?;
+            let query = d
+                .get("query")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("Web Search");
+            let domains: Vec<String> = d
+                .get("sources")
+                .and_then(serde_json::Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|s| {
+                            s.get("domain")
+                                .and_then(serde_json::Value::as_str)
+                                .or_else(|| s.get("title").and_then(serde_json::Value::as_str))
+                                .map(str::to_string)
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            let raw_body = if !spoken_reply.trim().is_empty() {
+                spoken_reply.trim().to_string()
+            } else {
+                d.get("result")
+                    .and_then(serde_json::Value::as_str)
+                    .map(strip_untrusted_xml_tags)
+                    .unwrap_or_default()
+            };
+            let surface = build_grounded_answer_surface(
+                query,
+                "Web search · Google grounding",
+                &raw_body,
+                &domains,
+                &raw_body,
+            )
+            .ok()?;
+            Some((
+                surface,
+                SurfacePayload::InfoCard,
+                "m5:web_search".to_string(),
+            ))
+        }
+        "screen_inspect" => {
+            if privacy_mode {
+                return None;
+            }
+            let d = data?;
+            let target = d
+                .get("target")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("active_window");
+            let raw_body = if !spoken_reply.trim().is_empty() {
+                spoken_reply.trim().to_string()
+            } else {
+                d.get("analysis")
+                    .and_then(serde_json::Value::as_str)
+                    .map(strip_untrusted_xml_tags)
+                    .unwrap_or_default()
+            };
+            let surface = build_grounded_answer_surface(
+                "Screen Inspection",
+                &format!("Vision · {target}"),
+                &raw_body,
+                &[],
+                &raw_body,
+            )
+            .ok()?;
+            Some((
+                surface,
+                SurfacePayload::InfoCard,
+                "m5:screen_inspect".to_string(),
+            ))
+        }
+        "browser_read_page" => {
+            if privacy_mode {
+                return None;
+            }
+            let d = data?;
+            let origin = d
+                .get("origin")
+                .and_then(serde_json::Value::as_str)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("browser page");
+            let domains = if origin.starts_with("http") {
+                url::Url::parse(origin)
+                    .ok()
+                    .and_then(|u| u.host_str().map(str::to_string))
+                    .map(|h| vec![h])
+                    .unwrap_or_default()
+            } else {
+                Vec::new()
+            };
+            let raw_body = if !spoken_reply.trim().is_empty() {
+                spoken_reply.trim().to_string()
+            } else {
+                d.get("content")
+                    .and_then(serde_json::Value::as_str)
+                    .map(strip_untrusted_xml_tags)
+                    .unwrap_or_default()
+            };
+            let surface = build_grounded_answer_surface(
+                "Browser Page",
+                origin,
+                &raw_body,
+                &domains,
+                &raw_body,
+            )
+            .ok()?;
+            Some((
+                surface,
+                SurfacePayload::InfoCard,
+                "m5:browser_read_page".to_string(),
+            ))
+        }
+        "write_clipboard" => {
+            if privacy_mode {
+                return None;
+            }
+            let copied_text = tool_result
+                .args
+                .get("text")
+                .and_then(serde_json::Value::as_str)?;
+            let bytes = data
+                .and_then(|d| d.get("bytes"))
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or(copied_text.len() as u64);
+            let surface = build_code_snippet_surface(
+                "Copied to Clipboard",
+                &format!("{bytes} bytes"),
+                copied_text,
+            )
+            .ok()?;
+            Some((
+                surface,
+                SurfacePayload::InfoCard,
+                "m5:clipboard".to_string(),
+            ))
+        }
+        "memory_list" | "memory_save" | "memory_forget" => {
+            if privacy_mode {
+                return None;
+            }
+            let items: Vec<MemoryItem> = data
+                .and_then(|d| d.get("items"))
+                .and_then(|v| serde_json::from_value(v.clone()).ok())?;
+            let rows = memories_to_surface_rows(&items);
+            let surface = build_memory_list_surface(&rows).ok()?;
+            let payload = memory_list_payload(&rows);
+            Some((surface, payload, "category:memory".to_string()))
+        }
+        "timer_set" | "timer_list" | "timer_cancel" => {
+            let timers: Vec<ActiveTimer> = data
+                .and_then(|d| d.get("timers"))
+                .and_then(|v| serde_json::from_value(v.clone()).ok())
+                .or_else(|| {
+                    data.and_then(|d| d.get("timer"))
+                        .and_then(|v| serde_json::from_value::<ActiveTimer>(v.clone()).ok())
+                        .map(|t| vec![t])
+                })?;
+            let rows = active_timers_to_surface_rows(&timers);
+            let surface = build_timers_surface(&rows).ok()?;
+            let payload = timer_list_payload(&rows);
+            Some((surface, payload, "category:timer".to_string()))
+        }
+        _ => None,
+    }
+}
+
+fn is_cancel_all_timers_target(target: Option<&str>) -> bool {
+    target.map(str::trim).is_some_and(|t| {
+        t.eq_ignore_ascii_case("all") || t.eq_ignore_ascii_case("all timers")
+    })
+}
+
+fn build_timer_done_surface(label: &str) -> Result<A2UiSurface, orca::a2ui::A2UiError> {
+    let clean_label = label.trim();
+    let body = if clean_label.is_empty() {
+        "Timer done.".to_string()
+    } else {
+        format!("Timer done: {clean_label}.")
+    };
+    build_grounded_answer_surface("Timer Done", "Countdown finished", &body, &[], "")
+}
+
+struct DaemonAssistantBridge {
+    ledger: Ledger,
+    privacy_mode: bool,
+    timers: TimerManager,
+    timer_fire_tx: mpsc::UnboundedSender<TimerCompletion>,
+    routines_path: PathBuf,
+    routines_cache: Arc<Mutex<(Option<SystemTime>, RoutineStore)>>,
+    routine_actions: ActionExecutor,
+    ui: Arc<UiStatePublisher>,
+}
+
+#[async_trait]
+impl AssistantMoatBackend for DaemonAssistantBridge {
+    async fn get_usage_metrics(&self, window_days: Option<u32>) -> Result<UsageReport, String> {
+        let since = window_since_utc(window_days, Utc::now());
+        let raw = self
+            .ledger
+            .query_usage_snapshot_with_privacy(since.as_deref(), self.privacy_mode)
+            .map_err(|e| e.to_string())?;
+        let label = window_label_for_days(window_days);
+        Ok(build_usage_report(
+            &raw,
+            &label,
+            window_days,
+            &UsagePricing::default(),
+        ))
+    }
+
+    async fn memory_save(
+        &self,
+        category: &str,
+        content: &str,
+        pinned: bool,
+    ) -> Result<MemoryItem, String> {
+        self.ledger
+            .save_memory(category, content, pinned)
+            .map_err(|e| e.to_string())
+    }
+
+    async fn memory_list(
+        &self,
+        query: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<MemoryItem>, String> {
+        match query.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(q) => self.ledger.search_memories(q, limit),
+            None => self.ledger.list_memories(limit),
+        }
+        .map_err(|e| e.to_string())
+    }
+
+    async fn memory_forget(&self, query: &str) -> Result<Option<MemoryItem>, String> {
+        self.ledger.forget_memory(query).map_err(|e| e.to_string())
+    }
+
+    async fn timer_set(
+        &self,
+        duration_secs: u64,
+        label: Option<&str>,
+    ) -> Result<ActiveTimer, String> {
+        let timer = self
+            .timers
+            .start_timer(duration_secs, label.unwrap_or("Timer"), self.timer_fire_tx.clone())?;
+        refresh_usage_summary_for(&self.ledger, &self.timers, &self.ui, self.privacy_mode);
+        Ok(timer)
+    }
+
+    async fn timer_list(&self) -> Result<Vec<ActiveTimer>, String> {
+        Ok(self.timers.list_timers())
+    }
+
+    async fn timer_cancel(&self, target: Option<&str>) -> Result<Vec<ActiveTimer>, String> {
+        let cancelled = if is_cancel_all_timers_target(target) {
+            self.timers.cancel_all_timers()
+        } else {
+            let t = self.timers.cancel_timer(target)?;
+            vec![t]
+        };
+        refresh_usage_summary_for(&self.ledger, &self.timers, &self.ui, self.privacy_mode);
+        Ok(cancelled)
+    }
+
+    async fn routine_list(&self) -> Result<Vec<VoiceRoutine>, String> {
+        let store = load_routines_from_disk(&self.routines_path, &self.routines_cache);
+        Ok(store.routines().to_vec())
+    }
+
+    async fn routine_run(&self, name: &str) -> Result<(String, Vec<ToolResult>), String> {
+        let store = load_routines_from_disk(&self.routines_path, &self.routines_cache);
+        let trimmed = name.trim();
+        let norm = normalize_routine_phrase(trimmed);
+        let routine = store
+            .routines()
+            .iter()
+            .find(|r| r.name.eq_ignore_ascii_case(trimmed))
+            .or_else(|| store.match_trigger(&norm))
+            .cloned()
+            .ok_or_else(|| format!("No saved voice routine named '{trimmed}' found in routines.toml."))?;
+        execute_validated_routine(&routine, &self.routine_actions).await
+    }
+}
+
+fn schedule_overlay_expiry(
+    timer_slot: &Arc<Mutex<Option<CancellationToken>>>,
+    surfaces: Arc<SurfaceRegistry>,
+    ui: Arc<UiStatePublisher>,
+    expires_at_ms: i64,
+) {
+    let cancel = CancellationToken::new();
+    {
+        let mut guard = timer_slot.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(prev) = guard.replace(cancel.clone()) {
+            prev.cancel();
+        }
+    }
+    let Ok(handle) = tokio::runtime::Handle::try_current() else {
+        return;
+    };
+    let delay_ms = expires_at_ms
+        .saturating_sub(Utc::now().timestamp_millis())
+        .max(0) as u64
+        + 50;
+    handle.spawn(async move {
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => {}
+            _ = tokio::time::sleep(Duration::from_millis(delay_ms)) => {
+                if !cancel.is_cancelled() && surfaces.prune_expired(Utc::now().timestamp_millis()) {
+                    sync_surfaces_to_ui(&surfaces, &ui);
+                }
+            }
+        }
+    });
+}
+
+fn cancel_overlay_expiry(timer_slot: &Arc<Mutex<Option<CancellationToken>>>) {
+    if let Some(prev) = timer_slot
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take()
+    {
+        prev.cancel();
+    }
+}
+
+type PendingBrowserApprovals = Arc<Mutex<HashMap<String, oneshot::Sender<bool>>>>;
+
+fn deny_all_pending_browser_approvals(pending: &PendingBrowserApprovals) {
+    let drained: Vec<oneshot::Sender<bool>> = {
+        let mut guard = pending.lock().unwrap_or_else(|e| e.into_inner());
+        guard.drain().map(|(_, tx)| tx).collect()
+    };
+    for tx in drained {
+        let _ = tx.send(false);
+    }
+}
+
+/// RAII drop guard ensuring an active browser `ApprovalOverlay` and its `pending` oneshot waiter
+/// are ALWAYS cleaned up even if `request_approval`'s future is dropped/aborted mid-await
+/// (e.g. `tokio::select!` barge-in inside `gemini.rs`).
+struct BrowserApprovalDropGuard {
+    surfaces: Arc<SurfaceRegistry>,
+    overlay_expiry_cancel: Arc<Mutex<Option<CancellationToken>>>,
+    ui: Arc<UiStatePublisher>,
+    pending: PendingBrowserApprovals,
+    pending_id: String,
+    surface_id: String,
+    armed: bool,
+}
+
+impl BrowserApprovalDropGuard {
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for BrowserApprovalDropGuard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        self.pending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.pending_id);
+        if self
+            .surfaces
+            .snapshot()
+            .0
+            .as_ref()
+            .is_some_and(|s| s.surface_id == self.surface_id)
+        {
+            cancel_overlay_expiry(&self.overlay_expiry_cancel);
+            self.surfaces.clear_overlay();
+            sync_surfaces_to_ui(&self.surfaces, &self.ui);
+        }
+    }
+}
+
+/// Mints a Polkit-style A2UI `ApprovalOverlay` for a high-risk browser action and awaits
+/// user Approve (`Enter`) / Deny (`Escape`) / expiry / barge-in cancellation.
+#[derive(Clone)]
+struct DaemonBrowserApprovalRequester {
+    surfaces: Arc<SurfaceRegistry>,
+    overlay_expiry_cancel: Arc<Mutex<Option<CancellationToken>>>,
+    ui: Arc<UiStatePublisher>,
+    pending: PendingBrowserApprovals,
+}
+
+#[async_trait]
+impl BrowserApprovalRequester for DaemonBrowserApprovalRequester {
+    async fn request_approval(
+        &self,
+        req: BrowserApprovalRequest,
+        cancel: &CancellationToken,
+    ) -> Result<bool, String> {
+        if cancel.is_cancelled() {
+            return Ok(false);
+        }
+
+        let pending_id = Uuid::new_v4().to_string();
+        let (tx, rx) = oneshot::channel::<bool>();
+        let now_ms = Utc::now().timestamp_millis();
+        let surface = build_browser_approval_surface(
+            &req.origin,
+            &req.action_summary,
+            &req.risk_reason,
+            now_ms,
+        );
+        let surface_id = surface.surface_id.clone();
+        let expires_at_ms = surface
+            .expires_at_ms
+            .unwrap_or_else(|| now_ms.saturating_add(A2UI_APPROVAL_TTL_MS));
+
+        self.pending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(pending_id.clone(), tx);
+
+        if let Err(err) = self.surfaces.register(
+            surface,
+            SurfacePayload::BrowserActionApproval {
+                pending_id: pending_id.clone(),
+                tab_id: req.tab_id,
+                origin: req.origin,
+                action_summary: req.action_summary,
+                risk_reason: req.risk_reason,
+            },
+            None,
+        ) {
+            self.pending
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&pending_id);
+            return Err(err.to_string());
+        }
+
+        let mut drop_guard = BrowserApprovalDropGuard {
+            surfaces: Arc::clone(&self.surfaces),
+            overlay_expiry_cancel: Arc::clone(&self.overlay_expiry_cancel),
+            ui: Arc::clone(&self.ui),
+            pending: Arc::clone(&self.pending),
+            pending_id: pending_id.clone(),
+            surface_id: surface_id.clone(),
+            armed: true,
+        };
+
+        sync_surfaces_to_ui(&self.surfaces, &self.ui);
+        schedule_overlay_expiry(
+            &self.overlay_expiry_cancel,
+            Arc::clone(&self.surfaces),
+            Arc::clone(&self.ui),
+            expires_at_ms,
+        );
+
+        let wait_ms = (A2UI_APPROVAL_TTL_MS.max(1_000) as u64) + 250;
+        let decision = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => false,
+            _ = tokio::time::sleep(Duration::from_millis(wait_ms)) => false,
+            res = rx => {
+                if let Ok(approved) = res {
+                    drop_guard.disarm();
+                    approved
+                } else {
+                    false
+                }
+            }
+        };
+
+        Ok(decision)
+    }
+}
+
+/// Bridges `ActionExecutor`'s `BrowserToolBackend` trait to `BrowserManager`, `DecisionClient`,
+/// `GeminiClient`, A2UI `ApprovalOverlay`, and the active turn's `CancellationToken`.
+struct DaemonBrowserBridge {
+    browser: BrowserManager,
+    decisions: DecisionClient,
+    gemini: Arc<GeminiClient>,
+    approver: DaemonBrowserApprovalRequester,
+    active_turn: Arc<Mutex<Option<ActiveTurn>>>,
+}
+
+impl DaemonBrowserBridge {
+    fn current_cancel(&self) -> CancellationToken {
+        self.active_turn
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map(|t| t.cancel.clone())
+            .unwrap_or_default()
+    }
+}
+
+#[async_trait]
+impl BrowserToolBackend for DaemonBrowserBridge {
+    async fn list_tabs(&self) -> Result<Vec<BrowserTab>, String> {
+        let cancel = self.current_cancel();
+        self.browser
+            .list_tabs(true, &cancel)
+            .await
+            .map_err(|e| e.to_string())
+    }
+
+    async fn read_page(&self, tab_id: Option<i64>) -> Result<BrowserSnapshot, String> {
+        let cancel = self.current_cancel();
+        self.browser
+            .snapshot(tab_id, DEFAULT_MAX_ELEMENTS, DEFAULT_MAX_TEXT_CHARS, false, &cancel)
+            .await
+            .map_err(|e| e.to_string())
+    }
+
+    async fn navigate(&self, url: &str, tab_id: Option<i64>) -> Result<NavigateResult, String> {
+        let cancel = self.current_cancel();
+        self.browser
+            .navigate(tab_id, url, DEFAULT_NAVIGATE_WAIT_MS, &cancel)
+            .await
+            .map_err(|e| e.to_string())
+    }
+
+    async fn run_goal(
+        &self,
+        goal: &str,
+        tab_id: Option<i64>,
+        start_url: Option<&str>,
+        new_tab: bool,
+    ) -> Result<BrowserGoalOutcome, String> {
+        let cancel = self.current_cancel();
+        let norm = goal.trim().to_ascii_lowercase();
+        let has_start_url = start_url.map(str::trim).is_some_and(|s| !s.is_empty());
+
+        // Zero-LLM fast path for direct Tier-0 smooth browser scrolling
+        // ("scroll down" / "scroll up" / "scroll to top" / "scroll to bottom").
+        if !has_start_url && !new_tab {
+            let quick_scroll = match norm.as_str() {
+                "scroll down" => Some(("scroll_down", "Scrolled down.")),
+                "scroll up" => Some(("scroll_up", "Scrolled up.")),
+                "scroll to top" | "scroll to the top" | "scroll top" => {
+                    Some(("scroll_top", "Scrolled to the top."))
+                }
+                "scroll to bottom"
+                | "scroll to the bottom"
+                | "scroll to the end"
+                | "scroll to end"
+                | "scroll bottom" => Some(("scroll_bottom", "Scrolled to the bottom.")),
+                _ => None,
+            };
+            if let Some((kind, summary)) = quick_scroll {
+                let res = self
+                    .browser
+                    .scroll_quick_kind(tab_id, kind, &cancel)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                return Ok(BrowserGoalOutcome {
+                    status: "done".to_string(),
+                    summary: summary.to_string(),
+                    steps: 1,
+                    decisions_made: 0,
+                    final_url: (!res.url.is_empty()).then_some(res.url),
+                    final_title: (!res.title.is_empty()).then_some(res.title),
+                    approval_requested: false,
+                    aborted_injection: false,
+                    action_log: vec![res.executed_kind],
+                });
+            }
+        }
+
+        if has_start_url {
+            focus_browser_window_best_effort().await;
+        }
+
+        self.browser
+            .run_goal_with_options(
+                goal,
+                BrowserGoalOptions {
+                    tab_id,
+                    start_url: start_url
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string),
+                    new_tab: Some(new_tab),
+                },
+                &self.decisions,
+                self.gemini.as_ref(),
+                &self.approver,
+                &cancel,
+            )
+            .await
+            .map_err(|e| e.to_string())
+    }
+
+    async fn show_badges(&self, tab_id: Option<i64>) -> Result<ShowBadgesResult, String> {
+        let cancel = self.current_cancel();
+        self.browser
+            .show_badges(tab_id, DEFAULT_MAX_ELEMENTS, &cancel)
+            .await
+            .map_err(|e| e.to_string())
+    }
+
+    async fn hide_badges(&self, tab_id: Option<i64>) -> Result<HideBadgesResult, String> {
+        let cancel = self.current_cancel();
+        self.browser
+            .hide_badges(tab_id, &cancel)
+            .await
+            .map_err(|e| e.to_string())
+    }
+
+    async fn click_badge(&self, num: u32, tab_id: Option<i64>) -> Result<ClickBadgeResult, String> {
+        let cancel = self.current_cancel();
+        self.browser
+            .click_badge(tab_id, num, Some(&self.approver), &cancel)
+            .await
+            .map_err(|e| e.to_string())
+    }
+
+    async fn copy_page(&self, tab_id: Option<i64>) -> Result<CopyPageResult, String> {
+        let cancel = self.current_cancel();
+        self.browser
+            .copy_page_to_clipboard(tab_id, &cancel)
+            .await
+            .map_err(|e| e.to_string())
+    }
+
+    async fn switch_tab(
+        &self,
+        tab_id: Option<i64>,
+        query: Option<&str>,
+    ) -> Result<SwitchTabResult, String> {
+        let cancel = self.current_cancel();
+        let switched = self
+            .browser
+            .switch_tab(tab_id, query, &cancel)
+            .await
+            .map_err(|e| e.to_string())?;
+        focus_browser_window_best_effort().await;
+        Ok(switched)
+    }
+
+    async fn media_control(
+        &self,
+        tab_id: Option<i64>,
+        tab_query: Option<&str>,
+        action: &str,
+        value: Option<f64>,
+    ) -> Result<BrowserMediaResult, String> {
+        let cancel = self.current_cancel();
+        self.browser
+            .media_control(tab_id, tab_query, action, value, &cancel)
+            .await
+            .map_err(|e| e.to_string())
+    }
+
+    async fn tab_control(
+        &self,
+        action: &str,
+        tab_id: Option<i64>,
+        tab_query: Option<&str>,
+        force_pinned: bool,
+        bypass_cache: bool,
+    ) -> Result<BrowserTabControlResult, String> {
+        let cancel = self.current_cancel();
+        self.browser
+            .tab_control(action, tab_id, tab_query, force_pinned, bypass_cache, &cancel)
+            .await
+            .map_err(|e| match e {
+                BrowserError::Rpc { ref code, .. } if code == "pinned_tab" => {
+                    "Tab is pinned (pinned_tab): ask the user for confirmation before closing a pinned tab with force_pinned=true.".to_string()
+                }
+                other => other.to_string(),
+            })
+    }
+}
+
+/// Formats live `BrowserManager` activity for `ui_state.json`, redacting DOM button labels
+/// and hostnames to generic `"Controlling browser…"` when `privacy_mode` is enabled (L6).
+fn format_browser_activity_for_ui(activity: Option<&str>, privacy_mode: bool) -> Option<String> {
+    let raw = activity.map(str::trim).filter(|s| !s.is_empty())?;
+    if privacy_mode {
+        Some("Controlling browser…".to_string())
+    } else {
+        Some(raw.to_string())
+    }
+}
+
+/// Best-effort raises the active browser window in Hyprland so tab switches and visual browser
+/// actions are immediately visible on screen (strictly argv-only, short timeout).
+async fn focus_browser_window_best_effort() {
+    let ctx = read_desktop_context().await;
+    let (resolved, _) = resolve_focus_app_alias("browser", &ctx.open_apps);
+    let Ok(target) = validate_app_name(&resolved) else {
+        return;
+    };
+    let mut cmd = Command::new("omarchy");
+    cmd.args(["hyprland", "focus", "app", &target])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .kill_on_drop(true);
+    let _ = tokio::time::timeout(Duration::from_secs(2), cmd.status()).await;
+}
+
+/// Bridges `ActionExecutor`'s `JobToolBackend` trait to `JobManager` while preferring the
+/// most recently announced job when voice follow-ups omit `job_id`, and gating voice-triggered
+/// `JobMode::Execute` requests behind a trusted A2UI `ApprovalOverlay` when configured.
+struct DaemonJobBridge {
+    jobs: JobManager,
+    jobs_cfg: JobsConfig,
+    last_announced_job_id: Arc<Mutex<Option<String>>>,
+    surfaces: Arc<SurfaceRegistry>,
+    overlay_expiry_cancel: Arc<Mutex<Option<CancellationToken>>>,
+    ui: Arc<UiStatePublisher>,
+}
+
+impl DaemonJobBridge {
+    fn preferred_job_id(&self, explicit: Option<&str>) -> Option<String> {
+        if let Some(id) = explicit.map(str::trim).filter(|s| !s.is_empty()) {
+            return Some(id.to_string());
+        }
+        let guard = self
+            .last_announced_job_id
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        guard.clone()
+    }
+
+    fn resolve_effective_harness(
+        &self,
+        requested: Option<&str>,
+    ) -> Result<(String, Option<String>), String> {
+        self.jobs
+            .select_harness_preview(requested)
+            .map_err(|e| e.to_string())
+    }
+}
+
+#[async_trait]
+impl JobToolBackend for DaemonJobBridge {
+    async fn submit_job(&self, mut req: SubmitJobRequest) -> Result<SubmitJobOutcome, String> {
+        if req.mode == JobMode::Execute && self.jobs_cfg.require_execute_approval {
+            // Smartly resolve `~`, `~/`, `<project>`, `~/<project>` against `allowed_workdirs`,
+            // then validate and canonicalize BEFORE minting an approval overlay so missing or
+            // forbidden paths (e.g. ~/.ssh, /etc, ~/missing) are rejected with zero overlay shown.
+            let resolved_workdir = resolve_delegate_workdir(
+                req.workdir.as_deref().and_then(std::path::Path::to_str),
+                &self.jobs_cfg,
+            );
+            let validated_workdir = validate_workdir(
+                resolved_workdir.as_deref().or(req.workdir.as_deref()),
+                &self.jobs_cfg,
+                JobMode::Execute,
+            )
+            .map_err(|e| e.to_string())?;
+            req.workdir = Some(validated_workdir.clone());
+
+            // M3: Resolve effective harness via quota::select_harness BEFORE minting the approval
+            // overlay and pin it on the pending request so the user approves the exact harness
+            // that will actually run.
+            let (selected_harness, fallback_note) =
+                self.resolve_effective_harness(req.harness.as_deref())?;
+            req.harness = Some(selected_harness.clone());
+            let harness_display = match fallback_note {
+                Some(_) => format!("{selected_harness} (quota fallback)"),
+                None => selected_harness,
+            };
+
+            let workdir_display = shorten_home_for_display(&validated_workdir);
+            let isolation = inspect_approval_isolation(
+                validated_workdir,
+                self.jobs_cfg.isolate_git_worktree,
+            )
+            .await;
+            let now_ms = Utc::now().timestamp_millis();
+            let surface = build_execute_approval_surface(
+                &req.goal,
+                &workdir_display,
+                &harness_display,
+                req.effort,
+                isolation,
+                now_ms,
+            );
+            let surface_id = surface.surface_id.clone();
+            let expires_at_ms = surface
+                .expires_at_ms
+                .unwrap_or_else(|| now_ms.saturating_add(A2UI_APPROVAL_TTL_MS));
+            self.surfaces
+                .register(
+                    surface,
+                    SurfacePayload::ExecuteApproval { request: req },
+                    None,
+                )
+                .map_err(|e| e.to_string())?;
+            sync_surfaces_to_ui(&self.surfaces, &self.ui);
+            schedule_overlay_expiry(
+                &self.overlay_expiry_cancel,
+                Arc::clone(&self.surfaces),
+                Arc::clone(&self.ui),
+                expires_at_ms,
+            );
+            return Ok(SubmitJobOutcome::AwaitingApproval {
+                surface_id,
+                harness: harness_display,
+                workdir: workdir_display,
+                expires_in_secs: (A2UI_APPROVAL_TTL_MS / 1000) as u64,
+            });
+        }
+
+        let job = self
+            .jobs
+            .submit_job(req)
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok(SubmitJobOutcome::Started(Box::new(job)))
+    }
+
+    async fn get_job(&self, job_id: Option<&str>) -> Result<JobDetail, String> {
+        if let Some(explicit) = job_id.map(str::trim).filter(|s| !s.is_empty()) {
+            return self
+                .jobs
+                .get_job(Some(explicit))
+                .map_err(|e| e.to_string());
+        }
+        if let Some(preferred) = self.preferred_job_id(None) {
+            if let Ok(detail) = self.jobs.get_job(Some(&preferred)) {
+                return Ok(detail);
+            }
+        }
+        self.jobs.get_job(None).map_err(|e| e.to_string())
+    }
+
+    async fn active_jobs(&self) -> Result<Vec<JobSummary>, String> {
+        self.jobs.active_jobs().map_err(|e| e.to_string())
+    }
+
+    async fn cancel_job(&self, job_id: Option<&str>) -> Result<JobSummary, String> {
+        self.jobs
+            .cancel_job(job_id)
+            .await
+            .map_err(|e| e.to_string())
+    }
+
+    async fn open_job_terminal(&self, job_id: Option<&str>) -> Result<JobSummary, String> {
+        if let Some(explicit) = job_id.map(str::trim).filter(|s| !s.is_empty()) {
+            return self
+                .jobs
+                .open_job_terminal(Some(explicit))
+                .await
+                .map_err(|e| e.to_string());
+        }
+        if let Some(preferred) = self.preferred_job_id(None) {
+            if self.jobs.get_job(Some(&preferred)).is_ok() {
+                return self
+                    .jobs
+                    .open_job_terminal(Some(&preferred))
+                    .await
+                    .map_err(|e| e.to_string());
+            }
+        }
+        self.jobs
+            .open_job_terminal(None)
+            .await
+            .map_err(|e| e.to_string())
+    }
+
+    async fn submit_followup(
+        &self,
+        job_id: Option<&str>,
+        message: &str,
+        allow_execute: bool,
+    ) -> Result<SubmitJobOutcome, String> {
+        let target = self.get_job(job_id).await?;
+
+        // H1: Follow-ups targeting a write-enabled `JobMode::Execute` job MUST honor both the
+        // deterministic raw-transcript edit-intent check AND the trusted A2UI ApprovalOverlay.
+        if target.job.mode == JobMode::Execute {
+            if !allow_execute {
+                return Err(
+                    "Refused follow-up: target job is in write-enabled execute mode, but your request did not explicitly ask to edit, fix, build, or change files."
+                        .to_string(),
+                );
+            }
+            if self.jobs_cfg.require_execute_approval {
+                let validated_workdir = validate_workdir(
+                    Some(std::path::Path::new(&target.job.workdir)),
+                    &self.jobs_cfg,
+                    JobMode::Execute,
+                )
+                .map_err(|e| e.to_string())?;
+                let workdir_display = shorten_home_for_display(&validated_workdir);
+                let isolation = inspect_approval_isolation(
+                    validated_workdir,
+                    self.jobs_cfg.isolate_git_worktree,
+                )
+                .await;
+                let now_ms = Utc::now().timestamp_millis();
+                let surface = build_execute_followup_approval_surface(
+                    &target.job.id,
+                    &target.job.title,
+                    message,
+                    &workdir_display,
+                    &target.job.harness,
+                    isolation,
+                    now_ms,
+                );
+                let surface_id = surface.surface_id.clone();
+                let expires_at_ms = surface
+                    .expires_at_ms
+                    .unwrap_or_else(|| now_ms.saturating_add(A2UI_APPROVAL_TTL_MS));
+                self.surfaces
+                    .register(
+                        surface,
+                        SurfacePayload::ExecuteFollowupApproval {
+                            job_id: target.job.id.clone(),
+                            message: message.to_string(),
+                        },
+                        None,
+                    )
+                    .map_err(|e| e.to_string())?;
+                sync_surfaces_to_ui(&self.surfaces, &self.ui);
+                schedule_overlay_expiry(
+                    &self.overlay_expiry_cancel,
+                    Arc::clone(&self.surfaces),
+                    Arc::clone(&self.ui),
+                    expires_at_ms,
+                );
+                return Ok(SubmitJobOutcome::AwaitingApproval {
+                    surface_id,
+                    harness: target.job.harness,
+                    workdir: workdir_display,
+                    expires_in_secs: (A2UI_APPROVAL_TTL_MS / 1000) as u64,
+                });
+            }
+        }
+
+        let job = self
+            .jobs
+            .submit_followup(Some(&target.job.id), message)
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok(SubmitJobOutcome::Started(Box::new(job)))
+    }
+}
+
+struct IpcBrowserCancelGuard {
+    map: Arc<Mutex<HashMap<u64, CancellationToken>>>,
+    id: u64,
+}
+
+impl Drop for IpcBrowserCancelGuard {
+    fn drop(&mut self) {
+        self.map
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.id);
+    }
+}
+
+struct ActiveTurnGuard {
+    state: Arc<DaemonState>,
+    id: u64,
+}
+
+impl Drop for ActiveTurnGuard {
+    fn drop(&mut self) {
+        self.state.clear_turn_cancel(self.id);
+    }
+}
+
+struct AwaitingFollowupGuard {
+    flag: Arc<AtomicBool>,
+    ui: Arc<UiStatePublisher>,
+    ui_gen: AtomicU64,
+}
+
+impl AwaitingFollowupGuard {
+    fn new(flag: &Arc<AtomicBool>, ui: Arc<UiStatePublisher>) -> Self {
+        flag.store(true, Ordering::SeqCst);
+        Self {
+            flag: Arc::clone(flag),
+            ui,
+            ui_gen: AtomicU64::new(0),
+        }
+    }
+
+    fn set_ui_gen(&self, gen: u64) {
+        self.ui_gen.store(gen, Ordering::SeqCst);
+    }
+
+    fn disarm_idle_on_drop(&self) {
+        self.ui_gen.store(0, Ordering::SeqCst);
+    }
+}
+
+impl Drop for AwaitingFollowupGuard {
+    fn drop(&mut self) {
+        self.flag.store(false, Ordering::SeqCst);
+        self.ui.clear_awaiting_followup_if_set();
+        let expected_gen = self.ui_gen.swap(0, Ordering::SeqCst);
+        if expected_gen != 0 {
+            self.ui.transition_to_idle_if_gen(expected_gen);
+        }
+    }
+}
+
+struct WakeDuplexPauseGuard {
+    state: Arc<DaemonState>,
+}
+
+impl WakeDuplexPauseGuard {
+    fn new(state: &Arc<DaemonState>) -> Self {
+        state.wake.set_duplex_paused(true);
+        Self {
+            state: Arc::clone(state),
+        }
+    }
+}
+
+impl Drop for WakeDuplexPauseGuard {
+    fn drop(&mut self) {
+        self.state.wake.set_duplex_paused(false);
+    }
+}
+
+#[derive(Debug, Clone)]
+struct BargeInCapture {
+    wav_path: PathBuf,
+    duration_ms: i64,
+    ui_gen: u64,
+}
+
+struct ActiveBargeIn {
+    monitor: SpeakingBargeInMonitor,
+    triggered_ui_gen: Arc<AtomicU64>,
+    _wake_pause: WakeDuplexPauseGuard,
+}
+
+struct SingleTurnExecution {
+    record: TurnRecord,
+    barge_in_capture: Option<BargeInCapture>,
+    reply_asks_question: bool,
+    turn_tainted: bool,
+    allow_followup: bool,
+    force_followup: bool,
+}
+
+struct DaemonState {
+    config: Config,
+    active_config_path: PathBuf,
+    session_id: String,
+    started_at: Instant,
+    ledger: Ledger,
+    jobs: JobManager,
+    last_announced_job_id: Arc<Mutex<Option<String>>>,
+    audio: Arc<AudioManager>,
+    asr: AsrEngine,
+    wake: WakeController,
+    tts: Arc<dyn TtsEngine>,
+    tts_status_note: Option<String>,
+    gemini: Arc<GeminiClient>,
+    decisions: DecisionClient,
+    actions: ActionExecutor,
+    tools: Vec<ToolSpec>,
+    turns_this_session: AtomicU64,
+    next_turn_seq: AtomicU64,
+    active_turn: Arc<Mutex<Option<ActiveTurn>>>,
+    turn_gate: AsyncMutex<()>,
+    submap: Arc<SubmapController>,
+    ducker: Arc<AudioDucker>,
+    ptt: PttSessionManager,
+    wake_submap_guard: AsyncMutex<Option<SubmapGuard>>,
+    wake_duck_lease: AsyncMutex<Option<AudioDuckLease>>,
+    ui: Arc<UiStatePublisher>,
+    surfaces: Arc<SurfaceRegistry>,
+    overlay_expiry_cancel: Arc<Mutex<Option<CancellationToken>>>,
+    glance_expiry_cancel: Arc<Mutex<Option<CancellationToken>>>,
+    timers: TimerManager,
+    routines_path: PathBuf,
+    routines_cache: Arc<Mutex<(Option<SystemTime>, RoutineStore)>>,
+    crash_triage: CrashTriageTracker,
+    session: Arc<Mutex<SessionService>>,
+    thread_expiry_cancel: Arc<Mutex<Option<CancellationToken>>>,
+    shutdown: CancellationToken,
+    browser: Option<BrowserManager>,
+    browser_approver: DaemonBrowserApprovalRequester,
+    pending_browser_approvals: PendingBrowserApprovals,
+    next_browser_op_id: AtomicU64,
+    active_browser_cancels: Arc<Mutex<HashMap<u64, CancellationToken>>>,
+    conversation_mode: AtomicBool,
+    awaiting_followup: Arc<AtomicBool>,
+    aec_active: AtomicBool,
+    builtin_speaker_active: Arc<AtomicBool>,
+    builtin_speaker_checked_at: Mutex<Option<Instant>>,
+    vad_session: Option<Arc<Mutex<SileroVadSession>>>,
+    barge_in_missing_vad_logged: AtomicBool,
+}
+
+impl DaemonState {
+    fn register_ipc_browser_cancel(&self) -> (CancellationToken, IpcBrowserCancelGuard) {
+        let id = self.next_browser_op_id.fetch_add(1, Ordering::Relaxed) + 1;
+        let token = self.shutdown.child_token();
+        self.active_browser_cancels
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(id, token.clone());
+        (
+            token,
+            IpcBrowserCancelGuard {
+                map: Arc::clone(&self.active_browser_cancels),
+                id,
+            },
+        )
+    }
+
+    fn cancel_active_browser_ops(&self) -> bool {
+        let tokens: Vec<CancellationToken> = self
+            .active_browser_cancels
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+            .cloned()
+            .collect();
+        let mut cancelled = false;
+        for tok in tokens {
+            if !tok.is_cancelled() {
+                tok.cancel();
+                cancelled = true;
+            }
+        }
+        cancelled
+    }
+    /// Instantly cancels any active TTS playback and any in-flight LLM/synthesis turn (<2ms).
+    fn cancel_active_turn(&self) -> bool {
+        let mut interrupted = self.audio.cancel_playback();
+        if let Ok(mut guard) = self.active_turn.lock() {
+            if let Some(active) = guard.take() {
+                if !active.cancel.is_cancelled() {
+                    active.cancel.cancel();
+                    interrupted = true;
+                }
+            }
+        }
+        interrupted
+    }
+
+    fn install_turn_cancel(&self) -> (u64, CancellationToken) {
+        let id = self.next_turn_seq.fetch_add(1, Ordering::Relaxed) + 1;
+        let cancel = CancellationToken::new();
+        if let Ok(mut guard) = self.active_turn.lock() {
+            if let Some(prev) = guard.replace(ActiveTurn {
+                id,
+                cancel: cancel.clone(),
+            }) {
+                prev.cancel.cancel();
+            }
+        }
+        (id, cancel)
+    }
+
+    fn clear_turn_cancel(&self, id: u64) {
+        if let Ok(mut guard) = self.active_turn.lock() {
+            if guard.as_ref().map(|a| a.id) == Some(id) {
+                *guard = None;
+            }
+        }
+    }
+
+    fn notify_status(&self, status: &str) {
+        if !should_send_desktop_toast(
+            &self.config.notifications,
+            is_shell_presence_plugin_present(),
+        ) {
+            return;
+        }
+        let replace_id = self.config.notifications.replace_id.to_string();
+        let body = status.to_string();
+        tokio::spawn(async move {
+            let _ = Command::new("omarchy")
+                .args([
+                    "notification",
+                    "send",
+                    "--app-name",
+                    "Orca",
+                    "-r",
+                    &replace_id,
+                    "-t",
+                    "2500",
+                    "--transient",
+                    "Orca",
+                    &body,
+                ])
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()
+                .await;
+        });
+    }
+
+    fn refresh_ui_metadata(&self) {
+        self.ui.refresh_from_ledger(
+            &self.ledger,
+            self.wake.is_enabled(),
+            self.wake.is_available(),
+        );
+    }
+
+    fn refresh_ui_jobs(&self) {
+        let active = self.jobs.active_jobs().unwrap_or_default();
+        let recent = self
+            .jobs
+            .recent_terminal_jobs(MAX_RECENT_JOBS)
+            .unwrap_or_default();
+        self.ui.update_jobs(&active, &recent);
+    }
+
+    fn sync_ui_surfaces(&self) {
+        sync_surfaces_to_ui(&self.surfaces, &self.ui);
+    }
+
+    fn load_routines_cached(&self) -> RoutineStore {
+        load_routines_from_disk(&self.routines_path, &self.routines_cache)
+    }
+
+    fn query_usage_report(&self, window_days: Option<u32>) -> Result<UsageReport, String> {
+        let since = window_since_utc(window_days, Utc::now());
+        let raw = self
+            .ledger
+            .query_usage_snapshot_with_privacy(since.as_deref(), self.config.ledger.privacy_mode)
+            .map_err(|e| e.to_string())?;
+        let label = window_label_for_days(window_days);
+        Ok(build_usage_report(
+            &raw,
+            &label,
+            window_days,
+            &UsagePricing::default(),
+        ))
+    }
+
+    fn refresh_usage_summary(&self) {
+        refresh_usage_summary_for(
+            &self.ledger,
+            &self.timers,
+            &self.ui,
+            self.config.ledger.privacy_mode,
+        );
+    }
+
+    fn record_api_usage_best_effort(
+        &self,
+        kind: &str,
+        model_id: &str,
+        prompt_tokens: i64,
+        completion_tokens: i64,
+        latency_ms: Option<i64>,
+    ) {
+        if let Err(err) =
+            self.ledger
+                .record_api_usage(kind, model_id, prompt_tokens, completion_tokens, latency_ms)
+        {
+            debug!(kind, error = %err, "Failed to record api_usage row");
+        }
+    }
+
+    fn publish_response_card(
+        &self,
+        surface: A2UiSurface,
+        payload: SurfacePayload,
+        dedup_key: Option<String>,
+        show_glance: bool,
+    ) {
+        if let Err(err) = self
+            .surfaces
+            .register_response_surface_with_key(surface, payload, dedup_key, show_glance)
+        {
+            warn!(error = %err, "Failed to register A2UI v1.1 response surface");
+            return;
+        }
+        self.sync_ui_surfaces();
+        if show_glance {
+            schedule_glance_expiry(
+                &self.glance_expiry_cancel,
+                Arc::clone(&self.surfaces),
+                Arc::clone(&self.ui),
+                Utc::now().timestamp_millis().saturating_add(A2UI_GLANCE_TTL_MS),
+            );
+        }
+    }
+
+    fn publish_usage_card(
+        &self,
+        window_days: Option<u32>,
+        show_glance: bool,
+    ) -> Result<UsageReport, String> {
+        let report = self.query_usage_report(window_days)?;
+        let input = usage_report_to_surface_input(&report);
+        let surface = build_usage_metrics_surface(&input).map_err(|e| e.to_string())?;
+        self.publish_response_card(
+            surface,
+            SurfacePayload::UsageMetrics,
+            Some("category:usage_metrics".to_string()),
+            show_glance,
+        );
+        self.refresh_usage_summary();
+        Ok(report)
+    }
+
+    async fn publish_monitors_card(&self, show_glance: bool) -> Result<(), String> {
+        let (_, data) = exec_monitor_control(&serde_json::json!({ "action": "list" })).await?;
+        let Some(d) = data else {
+            return Ok(());
+        };
+        let rows = parse_monitor_surface_rows(&d);
+        if rows.is_empty() {
+            return Ok(());
+        }
+        let surface = build_monitor_control_surface(&rows).map_err(|e| e.to_string())?;
+        self.publish_response_card(
+            surface,
+            SurfacePayload::MonitorQuickControl,
+            Some("quick_control:monitors".to_string()),
+            show_glance,
+        );
+        Ok(())
+    }
+
+    async fn publish_audio_card(&self, show_glance: bool) -> Result<(), String> {
+        let (_, data) = exec_audio_device(&serde_json::json!({ "action": "list" })).await?;
+        let Some(d) = data else {
+            return Ok(());
+        };
+        let rows = parse_audio_sink_surface_rows(&d);
+        if rows.is_empty() {
+            return Ok(());
+        }
+        let surface = build_audio_devices_surface(&rows).map_err(|e| e.to_string())?;
+        let payload = audio_quick_control_payload(&rows);
+        self.publish_response_card(
+            surface,
+            payload,
+            Some("quick_control:audio".to_string()),
+            show_glance,
+        );
+        Ok(())
+    }
+
+    fn publish_memories_card(&self, show_glance: bool) -> Result<(), String> {
+        if self.config.ledger.privacy_mode {
+            return Ok(());
+        }
+        let items = self.ledger.list_memories(50).map_err(|e| e.to_string())?;
+        let rows = memories_to_surface_rows(&items);
+        let surface = build_memory_list_surface(&rows).map_err(|e| e.to_string())?;
+        let payload = memory_list_payload(&rows);
+        self.publish_response_card(
+            surface,
+            payload,
+            Some("category:memory".to_string()),
+            show_glance,
+        );
+        Ok(())
+    }
+
+    fn publish_timers_card(&self, show_glance: bool) {
+        let timers = self.timers.list_timers();
+        let rows = active_timers_to_surface_rows(&timers);
+        if let Ok(surface) = build_timers_surface(&rows) {
+            let payload = timer_list_payload(&rows);
+            self.publish_response_card(
+                surface,
+                payload,
+                Some("category:timer".to_string()),
+                show_glance,
+            );
+        }
+    }
+
+    fn publish_timer_done_card(&self, label: &str) {
+        if let Ok(surface) = build_timer_done_surface(label) {
+            self.publish_response_card(
+                surface,
+                SurfacePayload::InfoCard,
+                Some("m5:timer_done".to_string()),
+                true,
+            );
+        }
+    }
+
+    fn clear_timers_card(&self) {
+        if self.surfaces.remove_by_dedup_key("category:timer") {
+            self.sync_ui_surfaces();
+        }
+    }
+
+    async fn publish_cards_for_turn_tools(&self, results: &[ToolResult], spoken_reply: &str) {
+        let privacy_mode = self.config.ledger.privacy_mode;
+        let home = host_home_dir();
+
+        // Pick the last successful card-worthy tool result in the turn so multi-tool turns
+        // publish one focused, high-signal GlanceCard + Drawer card instead of spamming.
+        let Some(tool_res) = results.iter().rev().find(|r| {
+            r.ok && matches!(
+                r.name.as_str(),
+                "get_usage_metrics"
+                    | "system_inspect"
+                    | "monitor_control"
+                    | "audio_device"
+                    | "omarchy_utility"
+                    | "get_desktop_status"
+                    | "web_search"
+                    | "screen_inspect"
+                    | "browser_read_page"
+                    | "write_clipboard"
+                    | "memory_list"
+                    | "memory_save"
+                    | "memory_forget"
+                    | "timer_set"
+                    | "timer_list"
+                    | "timer_cancel"
+            )
+        }) else {
+            return;
+        };
+
+        match tool_res.name.as_str() {
+            "memory_list" | "memory_save" | "memory_forget" => {
+                if !privacy_mode {
+                    let _ = self.publish_memories_card(true);
+                }
+                return;
+            }
+            "timer_set" | "timer_list" => {
+                self.publish_timers_card(true);
+                self.refresh_usage_summary();
+                return;
+            }
+            "timer_cancel" => {
+                self.refresh_usage_summary();
+                if self.timers.active_count() == 0 {
+                    self.clear_timers_card();
+                } else {
+                    self.publish_timers_card(true);
+                }
+                return;
+            }
+            "monitor_control" => {
+                if let Some((s, p, key)) =
+                    build_a2ui_card_for_tool_result(tool_res, spoken_reply, privacy_mode, &home)
+                {
+                    self.publish_response_card(s, p, Some(key), true);
+                } else {
+                    let _ = self.publish_monitors_card(true).await;
+                }
+                return;
+            }
+            "audio_device" => {
+                if let Some((s, p, key)) =
+                    build_a2ui_card_for_tool_result(tool_res, spoken_reply, privacy_mode, &home)
+                {
+                    self.publish_response_card(s, p, Some(key), true);
+                } else {
+                    let _ = self.publish_audio_card(true).await;
+                }
+                return;
+            }
+            _ => {}
+        }
+
+        if let Some((surface, payload, dedup_key)) =
+            build_a2ui_card_for_tool_result(tool_res, spoken_reply, privacy_mode, &home)
+        {
+            self.publish_response_card(surface, payload, Some(dedup_key), true);
+        }
+    }
+
+    async fn deliver_timer_completion(self: &Arc<Self>, done: TimerCompletion) {
+        let msg = format!("Timer done: {}.", done.label);
+        self.notify_status(&msg);
+        self.refresh_usage_summary();
+        if self.timers.active_count() == 0 {
+            self.clear_timers_card();
+            self.publish_timer_done_card(&done.label);
+        } else {
+            self.publish_timers_card(true);
+        }
+
+        // Wait for a quiet slot (never chime or speak over active PTT recording, follow-up
+        // listening, an active turn, or a modal ApprovalOverlay) and retry on PTT race.
+        loop {
+            while self.ptt.is_active()
+                || self.audio.is_ptt_active()
+                || self.is_awaiting_followup()
+                || self.surfaces.snapshot().0.is_some()
+            {
+                tokio::select! {
+                    _ = self.shutdown.cancelled() => return,
+                    _ = tokio::time::sleep(Duration::from_millis(50)) => {}
+                }
+            }
+
+            let gate = tokio::select! {
+                _ = self.shutdown.cancelled() => return,
+                g = self.turn_gate.lock() => g,
+            };
+
+            if self.shutdown.is_cancelled() {
+                drop(gate);
+                return;
+            }
+
+            if self.ptt.is_active()
+                || self.audio.is_ptt_active()
+                || self.is_awaiting_followup()
+                || self.surfaces.snapshot().0.is_some()
+            {
+                drop(gate);
+                tokio::select! {
+                    _ = self.shutdown.cancelled() => return,
+                    _ = tokio::time::sleep(Duration::from_millis(50)) => continue,
+                }
+            }
+
+            let (turn_seq, turn_cancel) = self.install_turn_cancel();
+            let speaking_guard = self.submap.enter().await;
+            let chime_cancelled = tokio::select! {
+                _ = self.shutdown.cancelled() => true,
+                _ = self.audio.play_chime(ChimeKind::WakeStart) => false,
+            };
+            if !chime_cancelled && !self.shutdown.is_cancelled() {
+                let shutdown_tok = self.shutdown.clone();
+                let speak_cancel = turn_cancel.clone();
+                let bridge = tokio::spawn(async move {
+                    shutdown_tok.cancelled().await;
+                    speak_cancel.cancel();
+                });
+                tokio::select! {
+                    _ = self.shutdown.cancelled() => {
+                        turn_cancel.cancel();
+                    }
+                    _ = self.speak_single(&msg, turn_cancel.clone()) => {}
+                }
+                bridge.abort();
+            }
+            speaking_guard.release().await;
+            self.clear_turn_cancel(turn_seq);
+            drop(gate);
+            break;
+        }
+    }
+
+    fn dismiss_active_overlay(&self) -> bool {
+        cancel_overlay_expiry(&self.overlay_expiry_cancel);
+        deny_all_pending_browser_approvals(&self.pending_browser_approvals);
+        let cleared = self.surfaces.clear_overlay();
+        if cleared {
+            self.sync_ui_surfaces();
+        }
+        cleared
+    }
+
+    fn attach_job_diff_surface(&self, detail: &JobDetail, conflict_note: Option<&str>) {
+        if detail.job.worktree_state.as_deref() != Some("pending_review") {
+            return;
+        }
+        let diff_stat = detail
+            .job
+            .diff_stat
+            .as_deref()
+            .unwrap_or("Isolated worktree changes ready");
+        let surface = build_job_diff_surface(
+            &detail.job.id,
+            &detail.job.title,
+            &detail.job.harness,
+            diff_stat,
+            detail.diff_preview.as_deref(),
+            conflict_note,
+            Utc::now().timestamp_millis(),
+        );
+        let dedup_key = format!("job_diff:{}", detail.job.id);
+        if let Err(err) = self.surfaces.register(
+            surface,
+            SurfacePayload::JobDiff {
+                job_id: detail.job.id.clone(),
+            },
+            Some(dedup_key),
+        ) {
+            warn!(job_id = %detail.job.id, error = %err, "Failed to register A2UI job diff surface");
+            return;
+        }
+        self.sync_ui_surfaces();
+    }
+
+    fn rehydrate_pending_worktree_diff_cards(&self) {
+        let recent = self
+            .jobs
+            .recent_terminal_jobs(MAX_RECENT_JOBS)
+            .unwrap_or_default();
+        for summary in recent.into_iter().rev() {
+            if summary.worktree_state.as_deref() == Some("pending_review") {
+                if let Ok(detail) = self.jobs.get_job(Some(&summary.id)) {
+                    self.attach_job_diff_surface(&detail, None);
+                }
+            }
+        }
+    }
+
+    fn crash_diagnose_workdir(&self) -> Option<PathBuf> {
+        self.config
+            .jobs
+            .default_workdir
+            .clone()
+            .or_else(|| {
+                self.config
+                    .jobs
+                    .allowed_workdirs
+                    .iter()
+                    .find(|p| p.is_dir())
+                    .cloned()
+            })
+    }
+
+    fn prune_stale_job_diff_surfaces(&self) {
+        let jobs = &self.jobs;
+        let removed = self.surfaces.retain_drawer(|_, payload| match payload {
+            SurfacePayload::JobDiff { job_id } => jobs
+                .get_job(Some(job_id))
+                .is_ok_and(|d| d.job.worktree_state.as_deref() == Some("pending_review")),
+            _ => true,
+        });
+        if removed {
+            self.sync_ui_surfaces();
+        }
+    }
+
+    async fn ingest_crash_notification(
+        &self,
+        pid: u32,
+        comm: &str,
+        exe: &str,
+        signal: &str,
+    ) -> (IpcResponse, bool) {
+        ingest_crash_notification_inner(
+            &self.crash_triage,
+            &self.decisions,
+            &self.surfaces,
+            &self.ui,
+            &self.shutdown,
+            Some(&self.ledger),
+            pid,
+            comm,
+            exe,
+            signal,
+            fetch_coredump_excerpt,
+        )
+        .await
+    }
+
+    async fn apply_worktree_job(&self, job_id: Option<&str>) -> Result<JobSummary, String> {
+        let jobs = self.jobs.clone();
+        let owned_id = job_id.map(ToOwned::to_owned);
+        tokio::task::spawn_blocking(move || jobs.apply_job_changes(owned_id.as_deref()))
+            .await
+            .map_err(|e| format!("worktree apply task failed: {e}"))?
+            .map_err(|e| e.to_string())
+    }
+
+    async fn discard_worktree_job(&self, job_id: Option<&str>) -> Result<JobSummary, String> {
+        let jobs = self.jobs.clone();
+        let owned_id = job_id.map(ToOwned::to_owned);
+        tokio::task::spawn_blocking(move || jobs.discard_job_changes(owned_id.as_deref()))
+            .await
+            .map_err(|e| format!("worktree discard task failed: {e}"))?
+            .map_err(|e| e.to_string())
+    }
+
+    async fn handle_ui_action(
+        &self,
+        surface_id: String,
+        action_id: String,
+        nonce: String,
+    ) -> IpcResponse {
+        let was_glance = self
+            .surfaces
+            .active_glance()
+            .is_some_and(|g| g.surface_id == surface_id);
+        let consumed = match self.surfaces.consume_action(&surface_id, &action_id, &nonce) {
+            Ok(c) => c,
+            Err(err) => {
+                // Ensure any just-expired surface is flushed out of ui_state.json immediately.
+                self.sync_ui_surfaces();
+                return IpcResponse::Error {
+                    message: err.to_string(),
+                };
+            }
+        };
+
+        // For Overlays, flush removal to ui_state.json IMMEDIATELY BEFORE running any slower
+        // job submission so ApprovalOverlay releases WlrKeyboardFocus.Exclusive within <5ms.
+        // For Drawer cards (e.g. open_terminal / apply / discard), the single-use nonce is already
+        // atomically consumed in memory above (blocking replay/double-click), while delaying the
+        // ui_state.json write until completion prevents QML Repeater from destroying the card and
+        // its running Process before `onActionCompleted` fires (M1).
+        if consumed.placement == A2UiPlacement::Overlay {
+            cancel_overlay_expiry(&self.overlay_expiry_cancel);
+            self.sync_ui_surfaces();
+        }
+
+        let resp = match (consumed.payload, consumed.action_id.as_str()) {
+            (SurfacePayload::ExecuteApproval { request }, "approve_execute") => {
+                if !self.config.jobs.enabled {
+                    IpcResponse::Error {
+                        message: "Background job delegation is disabled in config.".to_string(),
+                    }
+                } else {
+                    match self.jobs.submit_job(request).await {
+                        Ok(job) => {
+                            self.refresh_ui_jobs();
+                            IpcResponse::JobSubmitted(Box::new(job))
+                        }
+                        Err(err) => IpcResponse::Error {
+                            message: err.to_string(),
+                        },
+                    }
+                }
+            }
+            (SurfacePayload::ExecuteApproval { mut request }, "run_plan_only") => {
+                if !self.config.jobs.enabled {
+                    IpcResponse::Error {
+                        message: "Background job delegation is disabled in config.".to_string(),
+                    }
+                } else {
+                    request.mode = JobMode::Plan;
+                    match self.jobs.submit_job(request).await {
+                        Ok(job) => {
+                            self.refresh_ui_jobs();
+                            IpcResponse::JobSubmitted(Box::new(job))
+                        }
+                        Err(err) => IpcResponse::Error {
+                            message: err.to_string(),
+                        },
+                    }
+                }
+            }
+            (SurfacePayload::ExecuteApproval { .. }, "deny") => IpcResponse::Ok {
+                message: "Denied background execute request.".to_string(),
+            },
+            (SurfacePayload::ExecuteFollowupApproval { job_id, message }, "approve_execute") => {
+                if !self.config.jobs.enabled {
+                    IpcResponse::Error {
+                        message: "Background job delegation is disabled in config.".to_string(),
+                    }
+                } else {
+                    match self.jobs.submit_followup(Some(&job_id), &message).await {
+                        Ok(job) => {
+                            self.refresh_ui_jobs();
+                            IpcResponse::JobSubmitted(Box::new(job))
+                        }
+                        Err(err) => IpcResponse::Error {
+                            message: err.to_string(),
+                        },
+                    }
+                }
+            }
+            (SurfacePayload::ExecuteFollowupApproval { .. }, "deny") => IpcResponse::Ok {
+                message: "Denied background execute follow-up.".to_string(),
+            },
+            (SurfacePayload::BrowserActionApproval { pending_id, .. }, "approve_browser") => {
+                if let Some(tx) = self
+                    .pending_browser_approvals
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&pending_id)
+                {
+                    let _ = tx.send(true);
+                }
+                IpcResponse::Ok {
+                    message: "Approved browser action.".to_string(),
+                }
+            }
+            (SurfacePayload::BrowserActionApproval { pending_id, .. }, "deny") => {
+                if let Some(tx) = self
+                    .pending_browser_approvals
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&pending_id)
+                {
+                    let _ = tx.send(false);
+                }
+                IpcResponse::Ok {
+                    message: "Denied browser action.".to_string(),
+                }
+            }
+            (SurfacePayload::JobDiff { job_id }, "apply_changes") => {
+                match self.apply_worktree_job(Some(&job_id)).await {
+                    Ok(job) => {
+                        self.refresh_ui_jobs();
+                        IpcResponse::Ok {
+                            message: format!(
+                                "Applied changes from job {} ({}).",
+                                &job.id[..job.id.len().min(8)],
+                                job.title
+                            ),
+                        }
+                    }
+                    Err(err) => {
+                        self.refresh_ui_jobs();
+                        if let Ok(detail) = self.jobs.get_job(Some(&job_id)) {
+                            if detail.job.worktree_state.as_deref() == Some("pending_review") {
+                                // Re-mint card with a fresh nonce & conflict note so user can Open or Discard.
+                                self.attach_job_diff_surface(&detail, Some(&err));
+                            }
+                        }
+                        IpcResponse::Error { message: err }
+                    }
+                }
+            }
+            (SurfacePayload::JobDiff { job_id }, "open_terminal") => {
+                let res = self.jobs.open_job_terminal(Some(&job_id)).await;
+                self.refresh_ui_jobs();
+                // Re-mint card with a fresh single-use nonce if worktree is still pending review
+                // (old nonce remains consumed and unreplayable!).
+                if let Ok(detail) = self.jobs.get_job(Some(&job_id)) {
+                    if detail.job.worktree_state.as_deref() == Some("pending_review") {
+                        self.attach_job_diff_surface(&detail, None);
+                    }
+                }
+                match res {
+                    Ok(job) => IpcResponse::Ok {
+                        message: format!(
+                            "Opened job {} ({}) in terminal.",
+                            &job.id[..job.id.len().min(8)],
+                            job.title
+                        ),
+                    },
+                    Err(err) => IpcResponse::Error {
+                        message: err.to_string(),
+                    },
+                }
+            }
+            (SurfacePayload::JobDiff { job_id }, "discard_worktree") => {
+                match self.discard_worktree_job(Some(&job_id)).await {
+                    Ok(job) => {
+                        self.refresh_ui_jobs();
+                        IpcResponse::Ok {
+                            message: format!(
+                                "Discarded worktree changes from job {} ({}).",
+                                &job.id[..job.id.len().min(8)],
+                                job.title
+                            ),
+                        }
+                    }
+                    Err(err) => {
+                        self.refresh_ui_jobs();
+                        // M5: If discard failed and the worktree is still pending_review, re-mint
+                        // the card with the error note & a fresh nonce rather than stranding it.
+                        if let Ok(detail) = self.jobs.get_job(Some(&job_id)) {
+                            if detail.job.worktree_state.as_deref() == Some("pending_review") {
+                                self.attach_job_diff_surface(&detail, Some(&err));
+                            }
+                        }
+                        IpcResponse::Error { message: err }
+                    }
+                }
+            }
+            (SurfacePayload::JobDiff { .. }, "dismiss") => IpcResponse::Ok {
+                message: "Dismissed diff card (pending worktree can still be managed via `orca-ctl job-apply` / `job-discard`).".to_string(),
+            },
+            (
+                SurfacePayload::CrashTriage {
+                    pid,
+                    comm,
+                    exe,
+                    signal,
+                },
+                "diagnose_crash",
+            ) => {
+                if !self.config.jobs.enabled {
+                    IpcResponse::Error {
+                        message: "Background job delegation is disabled in config.".to_string(),
+                    }
+                } else {
+                    let goal = build_crash_diagnose_goal(pid, &comm, &exe, &signal);
+                    let req = SubmitJobRequest {
+                        goal,
+                        workdir: self.crash_diagnose_workdir(),
+                        mode: JobMode::Plan,
+                        effort: JobEffort::Medium,
+                        harness: Some("agy".to_string()),
+                    };
+                    match self.jobs.submit_job(req).await {
+                        Ok(job) => {
+                            self.refresh_ui_jobs();
+                            IpcResponse::JobSubmitted(Box::new(job))
+                        }
+                        Err(err) => IpcResponse::Error {
+                            message: err.to_string(),
+                        },
+                    }
+                }
+            }
+            (SurfacePayload::CrashTriage { .. }, "dismiss")
+            | (SurfacePayload::Info, "dismiss")
+            | (SurfacePayload::InfoCard, "dismiss")
+            | (SurfacePayload::UsageMetrics, "dismiss")
+            | (SurfacePayload::MonitorQuickControl, "dismiss")
+            | (SurfacePayload::AudioQuickControl { .. }, "dismiss")
+            | (SurfacePayload::MemoryList { .. }, "dismiss")
+            | (SurfacePayload::TimerList { .. }, "dismiss")
+            | (SurfacePayload::OpenWorkdirCard { .. }, "dismiss") => IpcResponse::Ok {
+                message: "Dismissed surface card.".to_string(),
+            },
+            (SurfacePayload::UsageMetrics, act) => {
+                let window_days = match act {
+                    "window_1" => Some(Some(1)),
+                    "window_7" => Some(Some(7)),
+                    "window_30" => Some(Some(30)),
+                    "window_all" => Some(None),
+                    _ => None,
+                };
+                match window_days {
+                    Some(w) => match self.publish_usage_card(w, was_glance) {
+                        Ok(report) => IpcResponse::Ok {
+                            message: format!("Updated usage card ({}).", report.window_label),
+                        },
+                        Err(err) => IpcResponse::Error { message: err },
+                    },
+                    None => IpcResponse::Error {
+                        message: format!("Unsupported usage action '{act}'."),
+                    },
+                }
+            }
+            (SurfacePayload::MonitorQuickControl, "swap_sides") => {
+                match exec_monitor_control(&serde_json::json!({ "action": "swap_sides" })).await {
+                    Ok((summary, _)) => {
+                        let _ = self.publish_monitors_card(was_glance).await;
+                        IpcResponse::Ok { message: summary }
+                    }
+                    Err(err) => {
+                        let _ = self.publish_monitors_card(was_glance).await;
+                        IpcResponse::Error { message: err }
+                    }
+                }
+            }
+            (SurfacePayload::MonitorQuickControl, "mirror_toggle") => {
+                match exec_monitor_control(&serde_json::json!({
+                    "action": "mirror",
+                    "state": "toggle"
+                }))
+                .await
+                {
+                    Ok((summary, _)) => {
+                        let _ = self.publish_monitors_card(was_glance).await;
+                        IpcResponse::Ok { message: summary }
+                    }
+                    Err(err) => {
+                        let _ = self.publish_monitors_card(was_glance).await;
+                        IpcResponse::Error { message: err }
+                    }
+                }
+            }
+            (SurfacePayload::AudioQuickControl { sinks }, act) => {
+                if let Some(idx) =
+                    SurfacePayload::parse_indexed_action(act, "switch_", sinks.len().min(6))
+                {
+                    let (node_id, sink_name, label) = &sinks[idx];
+                    match set_audio_output_sink_direct(node_id, sink_name).await {
+                        Ok(()) => {
+                            let _ = self.refresh_builtin_speaker_status(true).await;
+                            let _ = self.publish_audio_card(was_glance).await;
+                            IpcResponse::Ok {
+                                message: format!("Switched audio output to {label}."),
+                            }
+                        }
+                        Err(err) => {
+                            let _ = self.publish_audio_card(was_glance).await;
+                            IpcResponse::Error { message: err }
+                        }
+                    }
+                } else {
+                    IpcResponse::Error {
+                        message: format!("Unsupported audio action '{act}'."),
+                    }
+                }
+            }
+            (SurfacePayload::MemoryList { memory_ids }, act) => {
+                if let Some(idx) =
+                    SurfacePayload::parse_indexed_action(act, "forget_", memory_ids.len().min(8))
+                {
+                    let target_id = &memory_ids[idx];
+                    match self.ledger.forget_memory(target_id) {
+                        Ok(Some(_)) => {
+                            let _ = self.publish_memories_card(was_glance);
+                            IpcResponse::Ok {
+                                message: "Forgot personal memory.".to_string(),
+                            }
+                        }
+                        Ok(None) => {
+                            let _ = self.publish_memories_card(was_glance);
+                            IpcResponse::Error {
+                                message: "Memory already removed.".to_string(),
+                            }
+                        }
+                        Err(err) => IpcResponse::Error {
+                            message: err.to_string(),
+                        },
+                    }
+                } else {
+                    IpcResponse::Error {
+                        message: format!("Unsupported memory action '{act}'."),
+                    }
+                }
+            }
+            (SurfacePayload::TimerList { timer_ids }, act) => {
+                if let Some(idx) =
+                    SurfacePayload::parse_indexed_action(act, "cancel_", timer_ids.len().min(8))
+                {
+                    let target_id = &timer_ids[idx];
+                    match self.timers.cancel_timer(Some(target_id)) {
+                        Ok(cancelled) => {
+                            self.refresh_usage_summary();
+                            if self.timers.active_count() == 0 {
+                                self.clear_timers_card();
+                            } else {
+                                self.publish_timers_card(was_glance);
+                            }
+                            IpcResponse::Ok {
+                                message: format!("Cancelled {} timer.", cancelled.label),
+                            }
+                        }
+                        Err(_) => {
+                            self.refresh_usage_summary();
+                            if self.timers.active_count() == 0 {
+                                self.clear_timers_card();
+                            } else {
+                                self.publish_timers_card(was_glance);
+                            }
+                            IpcResponse::Error {
+                                message: "Timer already finished or cancelled.".to_string(),
+                            }
+                        }
+                    }
+                } else {
+                    IpcResponse::Error {
+                        message: format!("Unsupported timer action '{act}'."),
+                    }
+                }
+            }
+            (SurfacePayload::OpenWorkdirCard { workdir }, "open_workdir") => {
+                let home = host_home_dir();
+                match validate_open_workdir_path(
+                    &workdir,
+                    &self.config.jobs.allowed_workdirs,
+                    &home,
+                ) {
+                    Ok(validated) => match open_plain_terminal(Some(&validated)) {
+                        Ok(()) => IpcResponse::Ok {
+                            message: format!(
+                                "Opened terminal in {}.",
+                                display_path_with_tilde(&validated)
+                            ),
+                        },
+                        Err(err) => IpcResponse::Error {
+                            message: err.to_string(),
+                        },
+                    },
+                    Err(err) => IpcResponse::Error {
+                        message: format!("Refused to open workdir: {err}"),
+                    },
+                }
+            }
+            (_, other) => IpcResponse::Error {
+                message: format!("Unsupported action '{other}' for surface."),
+            },
+        };
+
+        if consumed.placement == A2UiPlacement::Drawer {
+            self.sync_ui_surfaces();
+        }
+        resp
+    }
+
+    fn set_last_announced_job(&self, job_id: &str) {
+        let mut guard = self
+            .last_announced_job_id
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        *guard = Some(job_id.to_string());
+        drop(guard);
+        self.session
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .note_job_announced(job_id);
+    }
+
+    fn recent_prior_job_hints(&self) -> Vec<PriorJobHint> {
+        let mut out: Vec<PriorJobHint> = Vec::with_capacity(MAX_PRIOR_CONTEXT_JOBS);
+        if let Ok(active) = self.jobs.active_jobs() {
+            for j in active {
+                if out.len() >= MAX_PRIOR_CONTEXT_JOBS {
+                    return out;
+                }
+                out.push(PriorJobHint {
+                    id: j.id,
+                    title: j.title,
+                    status: j.status,
+                });
+            }
+        }
+        if out.len() < MAX_PRIOR_CONTEXT_JOBS {
+            if let Ok(recent) = self
+                .jobs
+                .recent_terminal_jobs(MAX_PRIOR_CONTEXT_JOBS - out.len())
+            {
+                for j in recent {
+                    if out.len() >= MAX_PRIOR_CONTEXT_JOBS {
+                        break;
+                    }
+                    out.push(PriorJobHint {
+                        id: j.id,
+                        title: j.title,
+                        status: j.status,
+                    });
+                }
+            }
+        }
+        out
+    }
+
+    fn cancel_thread_expiry_timer(&self) {
+        if let Some(prev) = self
+            .thread_expiry_cancel
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
+            prev.cancel();
+        }
+    }
+
+    fn schedule_thread_expiry(&self) {
+        let idle_secs = self.config.gemini.thread_idle_secs;
+        let cancel = CancellationToken::new();
+        {
+            let mut guard = self
+                .thread_expiry_cancel
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some(prev) = guard.replace(cancel.clone()) {
+                prev.cancel();
+            }
+        }
+        if idle_secs == 0 {
+            return;
+        }
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let session = Arc::clone(&self.session);
+        let ui = Arc::clone(&self.ui);
+        handle.spawn(async move {
+            tokio::select! {
+                biased;
+                _ = cancel.cancelled() => {}
+                _ = tokio::time::sleep(Duration::from_secs(idle_secs.saturating_add(1))) => {
+                    if !cancel.is_cancelled() {
+                        let active = session
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .active_thread_turns();
+                        if active == 0 {
+                            ui.update_thread_state(0, None);
+                        }
+                    }
+                }
+            }
+        });
+    }
+
+    async fn reset_conversation_thread(&self) {
+        self.cancel_thread_expiry_timer();
+        self.session
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .reset_thread();
+        self.gemini.clear_history().await;
+        self.ui.update_thread_state(0, None);
+    }
+
+    async fn deliver_job_announcement(self: &Arc<Self>, ann: CoalescedAnnouncement) {
+        self.set_last_announced_job(&ann.job_id);
+        self.notify_status(&ann.message);
+
+        if !ann.speak || !self.config.jobs.announce_on_complete {
+            self.ui
+                .announce_job(&ann.job_id, &ann.title, ann.status, &ann.message);
+            return;
+        }
+
+        let (turn_seq, turn_cancel) = self.install_turn_cancel();
+        let ann_gen =
+            self.ui
+                .begin_job_announcement(&ann.job_id, &ann.title, ann.status, &ann.message);
+        let speaking_guard = self.submap.enter().await;
+        let _ = self.speak_single(&ann.message, turn_cancel).await;
+        speaking_guard.release().await;
+        self.clear_turn_cancel(turn_seq);
+        self.ui.finish_job_announcement(ann_gen);
+    }
+
+    fn install_first_audio_hook(
+        &self,
+        turn_gen: u64,
+        turn_start: Instant,
+        fallback_reply: Option<String>,
+    ) {
+        let ui = Arc::clone(&self.ui);
+        self.audio.set_playback_start_hook(Some(Arc::new(move || {
+            let ttfa_ms = turn_start.elapsed().as_millis() as i64;
+            ui.record_first_audio(turn_gen, ttfa_ms, fallback_reply.as_deref());
+        })));
+    }
+
+    fn is_conversation_mode(&self) -> bool {
+        self.conversation_mode.load(Ordering::SeqCst)
+    }
+
+    fn is_awaiting_followup(&self) -> bool {
+        self.awaiting_followup.load(Ordering::SeqCst)
+    }
+
+    fn is_duplex_barge_in_armed(&self) -> bool {
+        self.config.duplex.should_arm_barge_in(
+            self.vad_session.is_some(),
+            self.aec_active.load(Ordering::SeqCst),
+            self.builtin_speaker_active.load(Ordering::SeqCst),
+        )
+    }
+
+    async fn refresh_builtin_speaker_status(&self, force: bool) -> bool {
+        const SPEAKER_CACHE_TTL: Duration = Duration::from_secs(10);
+        if !force {
+            let cached_fresh = self
+                .builtin_speaker_checked_at
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_some_and(|t| t.elapsed() < SPEAKER_CACHE_TTL);
+            if cached_fresh {
+                return self.builtin_speaker_active.load(Ordering::SeqCst);
+            }
+        }
+        let builtin = detect_builtin_speaker_output().await;
+        self.builtin_speaker_active.store(builtin, Ordering::SeqCst);
+        *self
+            .builtin_speaker_checked_at
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
+        self.ui
+            .update_duplex_state(self.is_conversation_mode(), self.is_duplex_barge_in_armed());
+        builtin
+    }
+
+    /// Triggers a non-blocking background speaker-sink refresh whenever the 10 s cache is stale
+    /// (or immediately when `force == true`, e.g. right after `audio_device` / `bluetooth_control`),
+    /// ensuring Gemini turn start NEVER blocks synchronously on PipeWire/pactl subprocesses.
+    fn spawn_builtin_speaker_refresh_if_stale(self: &Arc<Self>, force: bool) {
+        const SPEAKER_CACHE_TTL: Duration = Duration::from_secs(10);
+        {
+            let mut guard = self
+                .builtin_speaker_checked_at
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if !force && guard.is_some_and(|t| t.elapsed() < SPEAKER_CACHE_TTL) {
+                return;
+            }
+            // Stamp now so concurrent turns do not stampede duplicate `pactl` probes.
+            *guard = Some(Instant::now());
+        }
+        let state = Arc::clone(self);
+        tokio::spawn(async move {
+            let _ = state.refresh_builtin_speaker_status(true).await;
+        });
+    }
+
+    async fn refresh_duplex_status(&self) -> (bool, bool) {
+        let audio_cfg = self.config.audio.clone();
+        let aec_live = tokio::task::spawn_blocking(move || probe_live_aec_active(&audio_cfg))
+            .await
+            .unwrap_or(false);
+        self.aec_active.store(aec_live, Ordering::SeqCst);
+        let builtin_speaker = self.refresh_builtin_speaker_status(true).await;
+        (aec_live, builtin_speaker)
+    }
+
+    fn maybe_arm_barge_in(
+        self: &Arc<Self>,
+        duplex_enabled: bool,
+        ui_trigger: UiTriggerMode,
+        tts_cancel: CancellationToken,
+        outer_cancel: CancellationToken,
+    ) -> Option<ActiveBargeIn> {
+        if !duplex_enabled
+            || !self.config.duplex.barge_in_enabled
+            || self.surfaces.snapshot().0.is_some()
+        {
+            return None;
+        }
+        let Some(ref vad) = self.vad_session else {
+            if !self
+                .barge_in_missing_vad_logged
+                .swap(true, Ordering::Relaxed)
+            {
+                info!("Speaking-time voice barge-in skipped: silero_vad.onnx is not installed (run `orca-ctl audio download-vad` to enable)");
+            }
+            return None;
+        };
+        if self.config.duplex.barge_in_require_aec && !self.aec_active.load(Ordering::SeqCst) {
+            return None;
+        }
+        let headset_only = self.config.duplex.barge_in_headset_only;
+        if headset_only {
+            // Refresh stale (>10s) speaker state in parallel with Gemini/TTS (0 ms turn-start delay).
+            self.spawn_builtin_speaker_refresh_if_stale(false);
+            if self.builtin_speaker_active.load(Ordering::SeqCst) {
+                debug!("Speaking-time voice barge-in skipped on built-in laptop speakers (barge_in_headset_only=true)");
+                return None;
+            }
+        }
+
+        let wake_pause = WakeDuplexPauseGuard::new(self);
+        let ui = Arc::clone(&self.ui);
+        let triggered_ui_gen = Arc::new(AtomicU64::new(0));
+        let triggered_ui_gen_cb = Arc::clone(&triggered_ui_gen);
+        let surfaces_for_block = Arc::clone(&self.surfaces);
+        let speaker_for_block = Arc::clone(&self.builtin_speaker_active);
+        let is_blocked = Arc::new(move || {
+            surfaces_for_block.snapshot().0.is_some()
+                || (headset_only && speaker_for_block.load(Ordering::SeqCst))
+        });
+        let wav_path = next_duplex_wav_path(&self.config.audio, "bargein");
+        match SpeakingBargeInMonitor::spawn(
+            &self.config.audio,
+            &self.config.duplex,
+            Arc::clone(vad),
+            self.audio.speaking_flag(),
+            is_blocked,
+            self.audio.level_path().to_path_buf(),
+            wav_path,
+            tts_cancel,
+            outer_cancel,
+            move || {
+                let gen = ui.set_listening(ui_trigger);
+                triggered_ui_gen_cb.store(gen, Ordering::SeqCst);
+            },
+        ) {
+            Ok(monitor) => Some(ActiveBargeIn {
+                monitor,
+                triggered_ui_gen,
+                _wake_pause: wake_pause,
+            }),
+            Err(err) => {
+                warn!(error = %err, "Failed to arm speaking-time voice barge-in monitor");
+                None
+            }
+        }
+    }
+
+    async fn finish_barge_in(
+        active: Option<ActiveBargeIn>,
+        ui: &UiStatePublisher,
+    ) -> Option<BargeInCapture> {
+        let active = active?;
+        let ActiveBargeIn {
+            monitor,
+            triggered_ui_gen,
+            _wake_pause,
+        } = active;
+        match monitor.finish().await {
+            Ok(BargeInOutcome::Interrupted {
+                wav_path,
+                duration_ms,
+            }) => Some(BargeInCapture {
+                wav_path,
+                duration_ms,
+                ui_gen: triggered_ui_gen.load(Ordering::SeqCst),
+            }),
+            Ok(BargeInOutcome::CompletedNormally | BargeInOutcome::Cancelled) => {
+                // If `on_triggered()` already flipped UI to `Listening` before Phase 2 ended on
+                // EOF/cancel/stall, cleanly restore `Idle` iff no newer PTT/Cancel took over!
+                let gen = triggered_ui_gen.load(Ordering::SeqCst);
+                if gen != 0 {
+                    ui.transition_to_idle_if_gen(gen);
+                }
+                None
+            }
+            Err(err) => {
+                warn!(error = %err, "Speaking-time voice barge-in monitor error");
+                let gen = triggered_ui_gen.load(Ordering::SeqCst);
+                if gen != 0 {
+                    ui.transition_to_idle_if_gen(gen);
+                }
+                None
+            }
+        }
+    }
+
+    async fn speak_with_barge_in(
+        self: &Arc<Self>,
+        text: &str,
+        duplex_enabled: bool,
+        ui_trigger: UiTriggerMode,
+        burst_cancel: &CancellationToken,
+    ) -> (Option<SpeakOutcome>, Option<BargeInCapture>) {
+        let tts_cancel = burst_cancel.child_token();
+        let barge_in = self.maybe_arm_barge_in(
+            duplex_enabled,
+            ui_trigger,
+            tts_cancel.clone(),
+            burst_cancel.clone(),
+        );
+        let outcome = self.speak_single(text, tts_cancel).await;
+        let capture = Self::finish_barge_in(barge_in, &self.ui).await;
+        (outcome, capture)
+    }
+
+    fn status(&self) -> DaemonStatus {
+        let mut wake_note = self.wake.status_note();
+        if wake_note.is_none() {
+            if let Some(model) = self.wake.active_model_name() {
+                wake_note = Some(format!("model={model}"));
+            }
+        }
+        let tts_engine = match &self.tts_status_note {
+            Some(note) => format!("{} ({note})", self.tts.name()),
+            None => self.tts.name().to_string(),
+        };
+        DaemonStatus {
+            running: true,
+            pid: std::process::id(),
+            uptime_secs: self.started_at.elapsed().as_secs(),
+            session_id: self.session_id.clone(),
+            ptt_active: self.audio.is_ptt_active(),
+            speaking: self.audio.is_speaking(),
+            wake_enabled: self.wake.is_enabled(),
+            wake_available: self.wake.is_available(),
+            wake_status_note: wake_note,
+            tts_engine,
+            gemini_model: self.gemini.model_id().to_string(),
+            gemini_configured: self.gemini.is_configured(),
+            turns_this_session: self.turns_this_session.load(Ordering::Relaxed),
+            active_jobs: self.jobs.active_jobs().map(|v| v.len()).unwrap_or(0),
+            active_thread_turns: self
+                .session
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .active_thread_turns(),
+            browser_connected: self
+                .browser
+                .as_ref()
+                .is_some_and(BrowserManager::is_connected),
+            conversation_mode: self.is_conversation_mode(),
+            duplex_barge_in_armed: self.is_duplex_barge_in_armed(),
+            awaiting_followup: self.is_awaiting_followup(),
+        }
+    }
+
+    async fn handle_ipc(self: Arc<Self>, req: IpcRequest) -> IpcResponse {
+        match req {
+            IpcRequest::PttStart => self.handle_ptt_start().await,
+            IpcRequest::PttStop => self.handle_ptt_stop().await,
+            IpcRequest::PttToggle => self.handle_ptt_toggle().await,
+            IpcRequest::Wake { action } => match self.wake.apply_action(action) {
+                Ok(enabled) => {
+                    if !enabled {
+                        self.release_wake_submap().await;
+                    }
+                    self.refresh_ui_metadata();
+                    let state_str = if enabled { "on" } else { "off" };
+                    self.notify_status(&format!("Wake word {state_str}"));
+                    IpcResponse::Ok {
+                        message: format!("Wake word is now {state_str}."),
+                    }
+                }
+                Err(err) => IpcResponse::Error {
+                    message: err.to_string(),
+                },
+            },
+            IpcRequest::Ask { text, speak } => {
+                let trimmed = text.trim();
+                if trimmed.is_empty() {
+                    return IpcResponse::Error {
+                        message: "empty utterance".to_string(),
+                    };
+                }
+                let turn = self
+                    .run_turn_and_duplex_followups_returning_first(
+                        TriggerMode::CliText,
+                        UiTriggerMode::Cli,
+                        None,
+                        trimmed.to_string(),
+                        None,
+                        None,
+                        speak,
+                        speak,
+                        None,
+                    )
+                    .await;
+                IpcResponse::Turn(Box::new(turn))
+            }
+            IpcRequest::Cancel => self.handle_cancel().await,
+            IpcRequest::Status => {
+                let _ = self.refresh_builtin_speaker_status(false).await;
+                IpcResponse::Status(self.status())
+            }
+            IpcRequest::Stats => match self.ledger.stats() {
+                Ok(stats) => IpcResponse::Stats(stats),
+                Err(err) => IpcResponse::Error {
+                    message: format!("failed to compute stats: {err}"),
+                },
+            },
+            IpcRequest::Tail { limit } => match self.ledger.tail(limit.max(1)) {
+                Ok(turns) => IpcResponse::Tail { turns },
+                Err(err) => IpcResponse::Error {
+                    message: format!("failed to read ledger tail: {err}"),
+                },
+            },
+            IpcRequest::MarkBad { id, reason } => {
+                match self.ledger.mark_feedback(&id, "bad", Some(&reason)) {
+                    Ok(true) => {
+                        self.refresh_ui_metadata();
+                        IpcResponse::Ok {
+                            message: format!("Marked turn {id} as bad."),
+                        }
+                    }
+                    Ok(false) => IpcResponse::Error {
+                        message: format!("Turn '{id}' not found."),
+                    },
+                    Err(err) => IpcResponse::Error {
+                        message: format!("failed to mark feedback: {err}"),
+                    },
+                }
+            }
+            IpcRequest::ExportDataset {
+                out_path,
+                format,
+                since_days,
+                only_with_decisions,
+                exclude_errors,
+            } => {
+                let expanded = expand_tilde(&out_path);
+                let validated = match validate_export_path(
+                    &expanded,
+                    Some(&self.config.ledger.db_path),
+                    Some(&self.active_config_path),
+                ) {
+                    Ok(p) => p,
+                    Err(err) => {
+                        return IpcResponse::Error {
+                            message: format!("invalid export path: {err}"),
+                        };
+                    }
+                };
+                let opts = ExportDatasetOptions {
+                    format,
+                    since_days,
+                    only_with_decisions,
+                    exclude_errors,
+                };
+                let ledger = self.ledger.clone();
+                let target = validated.clone();
+                match tokio::task::spawn_blocking(move || ledger.export_dataset(&target, &opts))
+                    .await
+                {
+                    Ok(Ok(stats)) => IpcResponse::Exported {
+                        path: validated,
+                        count: stats.rows_exported,
+                        rows_skipped: stats.rows_skipped,
+                        redactions_applied: stats.redactions_applied,
+                        format,
+                    },
+                    Ok(Err(err)) => IpcResponse::Error {
+                        message: format!("failed to export dataset: {err}"),
+                    },
+                    Err(err) => IpcResponse::Error {
+                        message: format!("dataset export task failed: {err}"),
+                    },
+                }
+            }
+            IpcRequest::Purge { older_than_days } => match self.ledger.purge(older_than_days) {
+                Ok(deleted) => {
+                    // M6: Run job purge (which may discard git worktrees) inside spawn_blocking.
+                    let jobs_for_purge = self.jobs.clone();
+                    let deleted_jobs = match tokio::task::spawn_blocking(move || {
+                        jobs_for_purge.purge(older_than_days)
+                    })
+                    .await
+                    {
+                        Ok(Ok(n)) => n,
+                        Ok(Err(err)) => {
+                            warn!(error = %err, "failed to purge jobs table during purge");
+                            0
+                        }
+                        Err(err) => {
+                            warn!(error = %err, "jobs purge task panicked");
+                            0
+                        }
+                    };
+                    self.refresh_ui_metadata();
+                    self.refresh_ui_jobs();
+                    self.refresh_usage_summary();
+                    // M5: Prune stale job_diff drawer cards for purged/discarded jobs.
+                    self.prune_stale_job_diff_surfaces();
+                    IpcResponse::Purged {
+                        deleted,
+                        deleted_jobs,
+                    }
+                }
+                Err(err) => IpcResponse::Error {
+                    message: format!("failed to purge ledger: {err}"),
+                },
+            },
+            IpcRequest::JobList { limit } => {
+                let active = match self.jobs.active_jobs() {
+                    Ok(v) => v,
+                    Err(err) => {
+                        return IpcResponse::Error {
+                            message: format!("failed to list active jobs: {err}"),
+                        };
+                    }
+                };
+                let recent = match self.jobs.recent_terminal_jobs(limit.max(1)) {
+                    Ok(v) => v,
+                    Err(err) => {
+                        return IpcResponse::Error {
+                            message: format!("failed to list recent jobs: {err}"),
+                        };
+                    }
+                };
+                IpcResponse::Jobs { active, recent }
+            }
+            IpcRequest::JobRun {
+                goal,
+                workdir,
+                mode,
+                effort,
+                harness,
+            } => {
+                if !self.config.jobs.enabled {
+                    return IpcResponse::Error {
+                        message: "Background job delegation is disabled in config.".to_string(),
+                    };
+                }
+                match self
+                    .jobs
+                    .submit_job(SubmitJobRequest {
+                        goal,
+                        workdir,
+                        mode,
+                        effort,
+                        harness,
+                    })
+                    .await
+                {
+                    Ok(job) => {
+                        self.refresh_ui_jobs();
+                        IpcResponse::JobSubmitted(Box::new(job))
+                    }
+                    Err(err) => IpcResponse::Error {
+                        message: err.to_string(),
+                    },
+                }
+            }
+            IpcRequest::JobShow { job_id } => match self.jobs.get_job(job_id.as_deref()) {
+                Ok(detail) => IpcResponse::JobDetail(Box::new(detail)),
+                Err(err) => IpcResponse::Error {
+                    message: err.to_string(),
+                },
+            },
+            IpcRequest::JobCancel { job_id } => {
+                let resolved_id = if let Some(id) =
+                    job_id.as_deref().map(str::trim).filter(|s| !s.is_empty())
+                {
+                    Some(id.to_string())
+                } else {
+                    match self.jobs.active_jobs() {
+                        Ok(active) if active.len() > 1 => {
+                            let list = active
+                                .iter()
+                                .map(|j| {
+                                    format!("{} ({})", &j.id[..j.id.len().min(8)], j.title)
+                                })
+                                .collect::<Vec<_>>()
+                                .join(", ");
+                            return IpcResponse::Error {
+                                message: format!(
+                                    "Multiple active jobs ({list}); pass an explicit job_id."
+                                ),
+                            };
+                        }
+                        Ok(active) if active.len() == 1 => Some(active[0].id.clone()),
+                        Ok(_) => {
+                            return IpcResponse::Error {
+                                message: "No active background jobs to cancel.".to_string(),
+                            };
+                        }
+                        Err(err) => {
+                            return IpcResponse::Error {
+                                message: err.to_string(),
+                            };
+                        }
+                    }
+                };
+                match self.jobs.cancel_job(resolved_id.as_deref()).await {
+                    Ok(job) => {
+                        self.refresh_ui_jobs();
+                        IpcResponse::Ok {
+                            message: format!(
+                                "Cancelled job {} ({}).",
+                                &job.id[..job.id.len().min(8)],
+                                job.title
+                            ),
+                        }
+                    }
+                    Err(err) => IpcResponse::Error {
+                        message: err.to_string(),
+                    },
+                }
+            }
+            IpcRequest::JobOpen { job_id } => {
+                match self.jobs.open_job_terminal(job_id.as_deref()).await {
+                    Ok(job) => {
+                        self.refresh_ui_jobs();
+                        IpcResponse::Ok {
+                            message: format!(
+                                "Opened job {} ({}) in terminal.",
+                                &job.id[..job.id.len().min(8)],
+                                job.title
+                            ),
+                        }
+                    }
+                    Err(err) => IpcResponse::Error {
+                        message: err.to_string(),
+                    },
+                }
+            }
+            IpcRequest::JobFollowup { job_id, message } => {
+                if !self.config.jobs.enabled {
+                    return IpcResponse::Error {
+                        message: "Background job delegation is disabled in config.".to_string(),
+                    };
+                }
+                match self
+                    .jobs
+                    .submit_followup(job_id.as_deref(), &message)
+                    .await
+                {
+                    Ok(job) => {
+                        self.refresh_ui_jobs();
+                        IpcResponse::JobSubmitted(Box::new(job))
+                    }
+                    Err(err) => IpcResponse::Error {
+                        message: err.to_string(),
+                    },
+                }
+            }
+            IpcRequest::UiAction {
+                surface_id,
+                action_id,
+                nonce,
+            } => self.handle_ui_action(surface_id, action_id, nonce).await,
+            IpcRequest::JobApply { job_id } => {
+                match self.apply_worktree_job(job_id.as_deref()).await {
+                    Ok(job) => {
+                        let removed = self
+                            .surfaces
+                            .remove_by_dedup_key(&format!("job_diff:{}", job.id));
+                        if removed {
+                            self.sync_ui_surfaces();
+                        }
+                        self.refresh_ui_jobs();
+                        IpcResponse::Ok {
+                            message: format!(
+                                "Applied changes from job {} ({}).",
+                                &job.id[..job.id.len().min(8)],
+                                job.title
+                            ),
+                        }
+                    }
+                    Err(err) => IpcResponse::Error { message: err },
+                }
+            }
+            IpcRequest::JobDiscard { job_id } => {
+                match self.discard_worktree_job(job_id.as_deref()).await {
+                    Ok(job) => {
+                        let removed = self
+                            .surfaces
+                            .remove_by_dedup_key(&format!("job_diff:{}", job.id));
+                        if removed {
+                            self.sync_ui_surfaces();
+                        }
+                        self.refresh_ui_jobs();
+                        IpcResponse::Ok {
+                            message: format!(
+                                "Discarded worktree changes from job {} ({}).",
+                                &job.id[..job.id.len().min(8)],
+                                job.title
+                            ),
+                        }
+                    }
+                    Err(err) => IpcResponse::Error { message: err },
+                }
+            }
+            IpcRequest::NotifyCrash {
+                pid,
+                comm,
+                exe,
+                signal,
+            } => self.ingest_crash_notification(pid, &comm, &exe, &signal).await.0,
+            IpcRequest::ResetThread => {
+                self.reset_conversation_thread().await;
+                IpcResponse::Ok {
+                    message: "Started a new conversation topic.".to_string(),
+                }
+            }
+            IpcRequest::BrowserStatus => {
+                if let Some(ref browser) = self.browser {
+                    let st = browser.status();
+                    IpcResponse::BrowserStatus {
+                        enabled: st.enabled,
+                        connected: st.connected,
+                        socket_path: st.socket_path,
+                        extension_id: st.hello.as_ref().map(|h| h.extension_id.clone()),
+                        extension_version: st.hello.as_ref().map(|h| h.extension_version.clone()),
+                        browser_user_agent: st
+                            .hello
+                            .as_ref()
+                            .map(|h| h.browser_user_agent.clone()),
+                        capabilities: st
+                            .hello
+                            .map(|h| h.capabilities)
+                            .unwrap_or_default(),
+                        cached_badges_count: st.cached_badges_count,
+                    }
+                } else {
+                    IpcResponse::BrowserStatus {
+                        enabled: self.config.browser.enabled,
+                        connected: false,
+                        socket_path: self
+                            .config
+                            .browser
+                            .effective_socket_path()
+                            .display()
+                            .to_string(),
+                        extension_id: None,
+                        extension_version: None,
+                        browser_user_agent: None,
+                        capabilities: Vec::new(),
+                        cached_badges_count: 0,
+                    }
+                }
+            }
+            IpcRequest::BrowserTabs => {
+                let Some(ref browser) = self.browser else {
+                    return IpcResponse::Error {
+                        message: "Browser control is disabled or unavailable.".to_string(),
+                    };
+                };
+                let (cancel, _cancel_guard) = self.register_ipc_browser_cancel();
+                match browser.list_tabs(true, &cancel).await {
+                    Ok(tabs) => IpcResponse::BrowserTabs {
+                        tabs: tabs
+                            .into_iter()
+                            .filter_map(|t| serde_json::to_value(t).ok())
+                            .collect(),
+                    },
+                    Err(err) => IpcResponse::Error {
+                        message: err.to_string(),
+                    },
+                }
+            }
+            IpcRequest::BrowserSnapshot => {
+                let Some(ref browser) = self.browser else {
+                    return IpcResponse::Error {
+                        message: "Browser control is disabled or unavailable.".to_string(),
+                    };
+                };
+                let (cancel, _cancel_guard) = self.register_ipc_browser_cancel();
+                match browser
+                    .snapshot(
+                        None,
+                        DEFAULT_MAX_ELEMENTS,
+                        DEFAULT_MAX_TEXT_CHARS,
+                        false,
+                        &cancel,
+                    )
+                    .await
+                {
+                    Ok(snap) => IpcResponse::BrowserSnapshot {
+                        snapshot: serde_json::to_value(snap).unwrap_or(serde_json::Value::Null),
+                    },
+                    Err(err) => IpcResponse::Error {
+                        message: err.to_string(),
+                    },
+                }
+            }
+            IpcRequest::BrowserRun { goal } => {
+                let Some(ref browser) = self.browser else {
+                    return IpcResponse::Error {
+                        message: "Browser control is disabled or unavailable.".to_string(),
+                    };
+                };
+                let (cancel, _cancel_guard) = self.register_ipc_browser_cancel();
+                match browser
+                    .run_goal(
+                        &goal,
+                        None,
+                        &self.decisions,
+                        self.gemini.as_ref(),
+                        &self.browser_approver,
+                        &cancel,
+                    )
+                    .await
+                {
+                    Ok(out) => IpcResponse::BrowserRun {
+                        status: out.status,
+                        summary: out.summary,
+                        steps: out.steps,
+                        final_url: out.final_url,
+                        approval_requested: out.approval_requested,
+                        aborted_injection: out.aborted_injection,
+                    },
+                    Err(err) => IpcResponse::Error {
+                        message: err.to_string(),
+                    },
+                }
+            }
+            IpcRequest::BrowserBadges { action, num } => {
+                let Some(ref browser) = self.browser else {
+                    return IpcResponse::Error {
+                        message: "Browser control is disabled or unavailable.".to_string(),
+                    };
+                };
+                let (cancel, _cancel_guard) = self.register_ipc_browser_cancel();
+                match action.trim().to_ascii_lowercase().as_str() {
+                    "show" => match browser.show_badges(None, DEFAULT_MAX_ELEMENTS, &cancel).await {
+                        Ok(res) => IpcResponse::BrowserBadges {
+                            message: format!("Showing {} numbered badges.", res.count),
+                            data: serde_json::to_value(res).unwrap_or(serde_json::Value::Null),
+                        },
+                        Err(err) => IpcResponse::Error {
+                            message: err.to_string(),
+                        },
+                    },
+                    "hide" => match browser.hide_badges(None, &cancel).await {
+                        Ok(res) => IpcResponse::BrowserBadges {
+                            message: "Hid browser numbers.".to_string(),
+                            data: serde_json::to_value(res).unwrap_or(serde_json::Value::Null),
+                        },
+                        Err(err) => IpcResponse::Error {
+                            message: err.to_string(),
+                        },
+                    },
+                    "click" => match num {
+                        Some(n) => {
+                            match browser
+                                .click_badge(None, n, Some(&self.browser_approver), &cancel)
+                                .await
+                            {
+                                Ok(res) => IpcResponse::BrowserBadges {
+                                    message: if res.label.trim().is_empty() {
+                                        format!("Clicked badge #{}.", res.num)
+                                    } else {
+                                        format!("Clicked badge #{} ({}).", res.num, res.label.trim())
+                                    },
+                                    data: serde_json::to_value(res)
+                                        .unwrap_or(serde_json::Value::Null),
+                                },
+                                Err(err) => IpcResponse::Error {
+                                    message: err.to_string(),
+                                },
+                            }
+                        }
+                        None => IpcResponse::Error {
+                            message: "badge number is required for 'click'".to_string(),
+                        },
+                    },
+                    other => IpcResponse::Error {
+                        message: format!(
+                            "unknown badges action '{other}' (expected 'show', 'hide', or 'click')"
+                        ),
+                    },
+                }
+            }
+            IpcRequest::SetConversationMode { enabled } => {
+                let new_mode = match enabled {
+                    Some(v) => {
+                        self.conversation_mode.store(v, Ordering::SeqCst);
+                        v
+                    }
+                    None => !self.conversation_mode.fetch_xor(true, Ordering::SeqCst),
+                };
+                if !new_mode && self.is_awaiting_followup() {
+                    self.cancel_active_turn();
+                }
+                let (aec_active, builtin_speaker_active) = self.refresh_duplex_status().await;
+                let vad_loaded = self.vad_session.is_some();
+                let duplex_barge_in_armed = self.is_duplex_barge_in_armed();
+                let barge_in_paused_builtin_speaker = self
+                    .config
+                    .duplex
+                    .is_barge_in_paused_for_builtin_speaker(
+                        vad_loaded,
+                        aec_active,
+                        builtin_speaker_active,
+                    );
+                self.notify_status(if new_mode {
+                    "Conversation mode on"
+                } else {
+                    "Conversation mode off"
+                });
+                IpcResponse::ConversationMode {
+                    conversation_mode: new_mode,
+                    duplex_barge_in_armed,
+                    aec_active,
+                    vad_loaded,
+                    builtin_speaker_active,
+                    barge_in_paused_builtin_speaker,
+                }
+            }
+            IpcRequest::DuplexStatus => {
+                let (aec_active, builtin_speaker_active) = self.refresh_duplex_status().await;
+                let vad_loaded = self.vad_session.is_some();
+                let barge_in_paused_builtin_speaker = self
+                    .config
+                    .duplex
+                    .is_barge_in_paused_for_builtin_speaker(
+                        vad_loaded,
+                        aec_active,
+                        builtin_speaker_active,
+                    );
+                IpcResponse::ConversationMode {
+                    conversation_mode: self.is_conversation_mode(),
+                    duplex_barge_in_armed: self.is_duplex_barge_in_armed(),
+                    aec_active,
+                    vad_loaded,
+                    builtin_speaker_active,
+                    barge_in_paused_builtin_speaker,
+                }
+            }
+            IpcRequest::Usage {
+                window_days,
+                publish_card,
+            } => {
+                let res = if publish_card {
+                    self.publish_usage_card(window_days, false)
+                } else {
+                    self.refresh_usage_summary();
+                    self.query_usage_report(window_days)
+                };
+                match res {
+                    Ok(report) => IpcResponse::Usage(Box::new(report)),
+                    Err(message) => IpcResponse::Error { message },
+                }
+            }
+            IpcRequest::MemoryList { query, limit } => {
+                let res = match query.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                    Some(q) => self.ledger.search_memories(q, limit.max(1)),
+                    None => self.ledger.list_memories(limit.max(1)),
+                };
+                match res {
+                    Ok(items) => IpcResponse::Memories { items },
+                    Err(err) => IpcResponse::Error {
+                        message: err.to_string(),
+                    },
+                }
+            }
+            IpcRequest::MemoryAdd {
+                content,
+                category,
+                pinned,
+            } => match self.ledger.save_memory(
+                category.as_deref().unwrap_or("general"),
+                &content,
+                pinned,
+            ) {
+                Ok(item) => IpcResponse::MemoryItem(item),
+                Err(err) => IpcResponse::Error {
+                    message: err.to_string(),
+                },
+            },
+            IpcRequest::MemoryForget { id_or_query } => {
+                match self.ledger.forget_memory(&id_or_query) {
+                    Ok(Some(removed)) => IpcResponse::Ok {
+                        message: format!("Forgot memory: {}", removed.content),
+                    },
+                    Ok(None) => IpcResponse::Error {
+                        message: format!("No saved memory matched '{id_or_query}'."),
+                    },
+                    Err(err) => IpcResponse::Error {
+                        message: err.to_string(),
+                    },
+                }
+            }
+            IpcRequest::RoutineList => IpcResponse::Routines {
+                routines: self.load_routines_cached().routines().to_vec(),
+            },
+            IpcRequest::RoutineRun { name } => {
+                let store = self.load_routines_cached();
+                let trimmed = name.trim();
+                let norm = normalize_routine_phrase(trimmed);
+                let Some(routine) = store
+                    .routines()
+                    .iter()
+                    .find(|r| r.name.eq_ignore_ascii_case(trimmed))
+                    .or_else(|| store.match_trigger(&norm))
+                    .cloned()
+                else {
+                    return IpcResponse::Error {
+                        message: format!("No saved voice routine named '{trimmed}' found."),
+                    };
+                };
+                match execute_validated_routine(&routine, &self.actions).await {
+                    Ok((reply, results)) => {
+                        self.publish_cards_for_turn_tools(&results, &reply).await;
+                        IpcResponse::Ok { message: reply }
+                    }
+                    Err(message) => IpcResponse::Error { message },
+                }
+            }
+            IpcRequest::TimerList => IpcResponse::Timers {
+                timers: self.timers.list_timers(),
+            },
+            IpcRequest::TimerCancel { target } => {
+                if is_cancel_all_timers_target(target.as_deref()) {
+                    let cancelled = self.timers.cancel_all_timers();
+                    self.refresh_usage_summary();
+                    if cancelled.is_empty() {
+                        IpcResponse::Ok {
+                            message: "No active timers to cancel.".to_string(),
+                        }
+                    } else {
+                        self.clear_timers_card();
+                        IpcResponse::Ok {
+                            message: format!("Cancelled {} timer(s).", cancelled.len()),
+                        }
+                    }
+                } else {
+                    match self.timers.cancel_timer(target.as_deref()) {
+                        Ok(t) => {
+                            self.refresh_usage_summary();
+                            if self.timers.active_count() == 0 {
+                                self.clear_timers_card();
+                            } else {
+                                self.publish_timers_card(false);
+                            }
+                            IpcResponse::Ok {
+                                message: format!("Cancelled timer '{}'.", t.label),
+                            }
+                        }
+                        Err(message) => IpcResponse::Error { message },
+                    }
+                }
+            }
+        }
+    }
+
+    async fn release_wake_submap(&self) {
+        let _ = self.wake_duck_lease.lock().await.take();
+        let guard = { self.wake_submap_guard.lock().await.take() };
+        if let Some(g) = guard {
+            g.release().await;
+        }
+    }
+
+    async fn handle_cancel(&self) -> IpcResponse {
+        let aborted_recording = self.ptt.abort_for_cancel(self.audio.as_ref()).await;
+        if aborted_recording {
+            self.wake.set_paused(false);
+        }
+        self.release_wake_submap().await;
+        let interrupted_turn = self.cancel_active_turn();
+        let cancelled_browser = self.cancel_active_browser_ops();
+        let dismissed_overlay = self.dismiss_active_overlay();
+        self.audio.reset_audio_level();
+        self.ui.clear_awaiting_followup_if_set();
+        self.submap.force_reset().await;
+        self.ducker.force_restore().await;
+        if aborted_recording || interrupted_turn || cancelled_browser || dismissed_overlay {
+            self.ui.set_cancelled(Some("Cancelled."));
+        } else {
+            self.ui.set_idle_if_active();
+        }
+        self.notify_status("Cancelled");
+
+        let message = if aborted_recording && (interrupted_turn || cancelled_browser) {
+            "Cancelled active recording and speech/turn.".to_string()
+        } else if aborted_recording {
+            "Cancelled active recording.".to_string()
+        } else if interrupted_turn {
+            "Cancelled active speech/turn.".to_string()
+        } else if cancelled_browser {
+            "Cancelled active browser operation.".to_string()
+        } else if dismissed_overlay {
+            "Dismissed active approval overlay.".to_string()
+        } else {
+            "Nothing active to cancel.".to_string()
+        };
+        IpcResponse::Ok { message }
+    }
+
+    async fn handle_ptt_start(self: Arc<Self>) -> IpcResponse {
+        let notify_state = Arc::clone(&self);
+        let res = self
+            .ptt
+            .start_hold(
+                self.audio.as_ref(),
+                || {
+                    self.cancel_active_turn();
+                },
+                |paused| self.wake.set_paused(paused),
+                move || {
+                    notify_state.audio.set_capture_level_armed(true);
+                    notify_state.ui.set_listening(UiTriggerMode::Ptt);
+                    notify_state.notify_status("Listening...");
+                },
+            )
+            .await;
+
+        match res {
+            Ok(PttStartOutcome::StartedImmediate) => {
+                // Release any wake submap hold now that PTT has paused wake listening.
+                self.release_wake_submap().await;
+                self.audio.set_capture_level_armed(true);
+                self.ui.set_listening(UiTriggerMode::Ptt);
+                self.notify_status("Listening...");
+                IpcResponse::Ok {
+                    message: "Push-to-talk started.".to_string(),
+                }
+            }
+            Ok(PttStartOutcome::StartedDeferred) => {
+                self.release_wake_submap().await;
+                IpcResponse::Ok {
+                    message: "Push-to-talk started.".to_string(),
+                }
+            }
+            Ok(PttStartOutcome::AlreadyActive) => IpcResponse::Ok {
+                message: "Already listening.".to_string(),
+            },
+            Err(err) => IpcResponse::Error {
+                message: format!("failed to start push-to-talk: {err}"),
+            },
+        }
+    }
+
+    async fn handle_ptt_stop(self: Arc<Self>) -> IpcResponse {
+        match self.ptt.stop_hold(self.audio.as_ref()).await {
+            Ok(PttStopAction::NotActive) => IpcResponse::Ok {
+                message: "Push-to-talk is not active.".to_string(),
+            },
+            Ok(PttStopAction::IgnoredToggleActive) => IpcResponse::Ok {
+                message: "Ignored ptt-stop during toggle-listen session.".to_string(),
+            },
+            Ok(PttStopAction::TooShort { duration_ms }) => {
+                self.wake.set_paused(false);
+                self.ui.set_idle_if_active();
+                debug!(
+                    duration_ms,
+                    min_ms = self.config.audio.min_ptt_duration_ms,
+                    "Silently discarded short push-to-talk capture"
+                );
+                IpcResponse::Ok {
+                    message: format!("Discarded short capture ({duration_ms}ms)."),
+                }
+            }
+            Ok(PttStopAction::Recorded(recording, duck_lease)) => {
+                self.transcribe_and_run_ptt(recording, UiTriggerMode::Ptt, duck_lease)
+                    .await
+            }
+            Err(err) => {
+                self.wake.set_paused(false);
+                self.ui.set_idle_if_active();
+                IpcResponse::Error {
+                    message: format!("failed to stop push-to-talk: {err}"),
+                }
+            }
+        }
+    }
+
+    async fn handle_ptt_toggle(self: Arc<Self>) -> IpcResponse {
+        match self
+            .ptt
+            .toggle(
+                self.audio.as_ref(),
+                || {
+                    self.cancel_active_turn();
+                },
+                |paused| self.wake.set_paused(paused),
+            )
+            .await
+        {
+            Ok(PttToggleAction::Started) => {
+                // Release any wake submap hold now that Toggle listening has paused wake listening.
+                self.release_wake_submap().await;
+                self.audio.set_capture_level_armed(true);
+                self.ui.set_listening(UiTriggerMode::Toggle);
+                self.notify_status("Listening...");
+                IpcResponse::Ok {
+                    message: "Listening started (toggle).".to_string(),
+                }
+            }
+            Ok(PttToggleAction::TooShort { duration_ms }) => {
+                self.wake.set_paused(false);
+                self.ui.set_idle_if_active();
+                debug!(
+                    duration_ms,
+                    min_ms = self.config.audio.min_ptt_duration_ms,
+                    "Silently discarded short toggle-listen capture"
+                );
+                IpcResponse::Ok {
+                    message: format!("Discarded short capture ({duration_ms}ms)."),
+                }
+            }
+            Ok(PttToggleAction::Recorded(recording, duck_lease)) => {
+                self.transcribe_and_run_ptt(recording, UiTriggerMode::Toggle, duck_lease)
+                    .await
+            }
+            Err(err) => {
+                self.wake.set_paused(false);
+                self.ui.set_idle_if_active();
+                IpcResponse::Error {
+                    message: format!("failed to toggle push-to-talk: {err}"),
+                }
+            }
+        }
+    }
+
+    async fn transcribe_and_run_ptt(
+        self: Arc<Self>,
+        recording: PttRecording,
+        ui_trigger: UiTriggerMode,
+        duck_lease: Option<AudioDuckLease>,
+    ) -> IpcResponse {
+        self.ui.set_transcribing(ui_trigger);
+        self.notify_status("Transcribing...");
+        let asr_res = self.asr.transcribe(&recording.wav_path).await;
+        self.wake.set_paused(false);
+
+        match asr_res {
+            Ok(AsrResult {
+                transcript_raw,
+                latency_asr_ms,
+                audio_duration_ms,
+            }) => {
+                let dur = audio_duration_ms.or(Some(recording.duration_ms));
+                if transcript_raw.trim().is_empty() {
+                    drop(duck_lease);
+                    self.ui.set_idle_if_active();
+                    debug!("Push-to-talk audio produced an empty transcript; returning silently to Idle");
+                    return IpcResponse::Ok {
+                        message: "No speech detected.".to_string(),
+                    };
+                }
+                let turn = self
+                    .run_turn_and_duplex_followups_returning_first(
+                        TriggerMode::Ptt,
+                        ui_trigger,
+                        None,
+                        transcript_raw,
+                        Some(latency_asr_ms),
+                        dur,
+                        true,
+                        true,
+                        duck_lease,
+                    )
+                    .await;
+                IpcResponse::Turn(Box::new(turn))
+            }
+            Err(err) if err.is_no_speech() => {
+                drop(duck_lease);
+                self.ui.set_idle_if_active();
+                debug!(error = %err, "Push-to-talk audio had no speech; returning silently to Idle");
+                IpcResponse::Ok {
+                    message: "No speech detected.".to_string(),
+                }
+            }
+            Err(err) => {
+                drop(duck_lease);
+                self.audio.play_chime(ChimeKind::Error).await;
+                self.ui.set_error(&format!("Transcription failed: {err}"));
+                self.notify_status("Transcription failed");
+                IpcResponse::Error {
+                    message: format!("ASR failed: {err}"),
+                }
+            }
+        }
+    }
+
+    async fn handle_wake_detected(&self, wake_score: f64, model_used: &str) {
+        let submap_guard = self.submap.enter().await;
+        let prev = self.wake_submap_guard.lock().await.replace(submap_guard);
+        if let Some(old) = prev {
+            old.release().await;
+        }
+        // Acquire duck lease BEFORE cancelling any active speaking turn so barge-in never flaps.
+        let duck_lease = self.ducker.acquire();
+        let _prev_duck = self.wake_duck_lease.lock().await.replace(duck_lease);
+        let interrupted = self.cancel_active_turn();
+        info!(
+            score = wake_score,
+            model = %model_used,
+            barge_in = interrupted,
+            "Wake word detected"
+        );
+        self.ui.set_listening(UiTriggerMode::Wake);
+        self.notify_status("Listening...");
+        let audio = Arc::clone(&self.audio);
+        tokio::spawn(async move {
+            audio.play_chime(ChimeKind::WakeStart).await;
+        });
+    }
+
+    async fn handle_wake_event(self: Arc<Self>, event: WakeEvent) {
+        // Carry the wake duck lease seamlessly across release_wake_submap -> ASR -> TTS -> follow-up!
+        let duck_lease = self
+            .wake_duck_lease
+            .lock()
+            .await
+            .take()
+            .or_else(|| Some(self.ducker.acquire()));
+        self.release_wake_submap().await;
+        info!(
+            score = event.wake_score,
+            duration_ms = event.audio_duration_ms,
+            model = %event.model_used,
+            "Wake command segment ready"
+        );
+        self.cancel_active_turn();
+        self.ui.set_transcribing(UiTriggerMode::Wake);
+        self.notify_status("Transcribing...");
+
+        let asr_res = self.asr.transcribe(&event.wav_path).await;
+        match asr_res {
+            Ok(AsrResult {
+                transcript_raw,
+                latency_asr_ms,
+                audio_duration_ms,
+            }) => {
+                let dur = audio_duration_ms.or(Some(event.audio_duration_ms));
+                if !transcript_raw.trim().is_empty() {
+                    self.run_turn_and_duplex_followups(
+                        TriggerMode::WakeWord,
+                        UiTriggerMode::Wake,
+                        Some(event.wake_score),
+                        transcript_raw,
+                        Some(latency_asr_ms),
+                        dur,
+                        true,
+                        true,
+                        None,
+                        duck_lease,
+                    )
+                    .await;
+                } else {
+                    drop(duck_lease);
+                    self.ui.set_idle_if_active();
+                    debug!("Wake-triggered audio had empty transcript");
+                }
+            }
+            Err(err) if err.is_no_speech() => {
+                drop(duck_lease);
+                self.ui.set_idle_if_active();
+                debug!(error = %err, "Wake-triggered audio had no speech; returning silently to Idle");
+            }
+            Err(err) => {
+                drop(duck_lease);
+                warn!(error = %err, "Wake-triggered ASR failed");
+                self.ui.set_error(&format!("Transcription failed: {err}"));
+                self.audio.play_chime(ChimeKind::Error).await;
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn run_turn_and_duplex_followups_returning_first(
+        self: &Arc<Self>,
+        trigger_mode: TriggerMode,
+        ui_trigger: UiTriggerMode,
+        wake_score: Option<f64>,
+        transcript_raw: String,
+        latency_asr_ms: Option<i64>,
+        audio_duration_ms: Option<i64>,
+        speak: bool,
+        duplex_enabled: bool,
+        duck_lease: Option<AudioDuckLease>,
+    ) -> TurnRecord {
+        if !duplex_enabled {
+            let (tx, rx) = oneshot::channel();
+            self.run_turn_and_duplex_followups(
+                trigger_mode,
+                ui_trigger,
+                wake_score,
+                transcript_raw,
+                latency_asr_ms,
+                audio_duration_ms,
+                speak,
+                false,
+                Some(tx),
+                duck_lease,
+            )
+            .await;
+            return rx
+                .await
+                .expect("single-shot turn must deliver TurnRecord");
+        }
+
+        let (tx, rx) = oneshot::channel();
+        let state = Arc::clone(self);
+        tokio::spawn(async move {
+            state
+                .run_turn_and_duplex_followups(
+                    trigger_mode,
+                    ui_trigger,
+                    wake_score,
+                    transcript_raw,
+                    latency_asr_ms,
+                    audio_duration_ms,
+                    speak,
+                    true,
+                    Some(tx),
+                    duck_lease,
+                )
+                .await;
+        });
+
+        rx.await.unwrap_or_else(|_| TurnRecord {
+            id: Uuid::new_v4().to_string(),
+            ts_utc: Utc::now().to_rfc3339(),
+            session_id: self.session_id.clone(),
+            trigger_mode,
+            wake_score,
+            transcript_raw: String::new(),
+            audio_duration_ms,
+            active_window_class: None,
+            active_window_title: None,
+            active_workspace: None,
+            open_apps: Vec::new(),
+            route: RouteKind::Cancelled,
+            matched_rule: None,
+            model_id: None,
+            thinking_level: None,
+            prompt_tokens: None,
+            completion_tokens: None,
+            tool_calls: Vec::new(),
+            reply_text: None,
+            error_text: Some("turn task terminated unexpectedly".to_string()),
+            latency_asr_ms,
+            latency_route_ms: None,
+            latency_exec_ms: None,
+            latency_ttfa_ms: None,
+            latency_total_ms: None,
+            barge_in_interrupted: true,
+            user_feedback: None,
+            correction_note: None,
+            thread_id: None,
+            discourse_mode: None,
+            decision_json: None,
+            decision_ms: None,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn run_turn_and_duplex_followups(
+        self: &Arc<Self>,
+        trigger_mode: TriggerMode,
+        ui_trigger: UiTriggerMode,
+        wake_score: Option<f64>,
+        transcript_raw: String,
+        latency_asr_ms: Option<i64>,
+        audio_duration_ms: Option<i64>,
+        speak: bool,
+        duplex_enabled: bool,
+        first_turn_tx: Option<oneshot::Sender<TurnRecord>>,
+        mut duck_lease: Option<AudioDuckLease>,
+    ) {
+        let prev_interrupted = self.cancel_active_turn();
+        let _gate = self.turn_gate.lock().await;
+        let (burst_seq, burst_cancel) = self.install_turn_cancel();
+        let _active_turn_guard = ActiveTurnGuard {
+            state: Arc::clone(self),
+            id: burst_seq,
+        };
+
+        let mut last_exec = self
+            .process_single_turn_locked(
+                trigger_mode,
+                ui_trigger,
+                wake_score,
+                transcript_raw,
+                latency_asr_ms,
+                audio_duration_ms,
+                speak,
+                duplex_enabled,
+                &burst_cancel,
+                prev_interrupted,
+            )
+            .await;
+
+        if let Some(tx) = first_turn_tx {
+            let _ = tx.send(last_exec.record.clone());
+        }
+
+        if !duplex_enabled || !speak {
+            return;
+        }
+
+        let max_turns = self.config.duplex.max_continuous_turns;
+        let mut turn_streak: u32 = 0;
+        let mut barge_in_streak: u32 = 0;
+
+        loop {
+            if burst_cancel.is_cancelled() || self.shutdown.is_cancelled() {
+                if let Some(cap) = last_exec.barge_in_capture.take() {
+                    let _ = std::fs::remove_file(&cap.wav_path);
+                    if cap.ui_gen != 0 {
+                        self.ui.transition_to_idle_if_gen(cap.ui_gen);
+                    }
+                }
+                break;
+            }
+
+            // Priority 1: Live speaking-time voice barge-in already captured the user's
+            // interrupting sentence directly from the live `CaptureStream`!
+            // NEVER dispatch a hands-free turn over an active modal `ApprovalOverlay`.
+            let (next_wav, next_dur_ms, capture_ui_gen, is_from_barge_in) =
+                if let Some(cap) = last_exec.barge_in_capture.take() {
+                    if turn_streak >= max_turns || self.surfaces.snapshot().0.is_some() {
+                        let _ = std::fs::remove_file(&cap.wav_path);
+                        if cap.ui_gen != 0 {
+                            self.ui.transition_to_idle_if_gen(cap.ui_gen);
+                        }
+                        break;
+                    }
+                    // Ensure live speaking-time voice barge-in holds a live duck lease even if
+                    // the initial spoken turn started from `orca-ctl ask` (speak=true) or an
+                    // earlier Escape invalidated a stale lease. (`--no-tts` never enters this loop.)
+                    if !duck_lease.as_ref().is_some_and(AudioDuckLease::is_live) {
+                        duck_lease = Some(self.ducker.acquire());
+                    }
+                    (cap.wav_path, cap.duration_ms, cap.ui_gen, true)
+                } else {
+                    // Priority 2: Post-TTS hands-free follow-up listening (Layer 1).
+                    let overlay_active = self.surfaces.snapshot().0.is_some();
+                    let should_followup = last_exec.allow_followup
+                        && !overlay_active
+                        && turn_streak < max_turns
+                        && (last_exec.force_followup
+                            || self.is_conversation_mode()
+                            || (self.config.duplex.auto_followup_on_question
+                                && last_exec.reply_asks_question
+                                && !last_exec.turn_tainted));
+
+                    if !should_followup {
+                        break;
+                    }
+
+                    // Always enforce `post_tts_decay_ms` after TTS finishes before opening
+                    // follow-up capture so PipeWire playback buffers and room reverb drain
+                    // even when PipeWire WebRTC AEC is active.
+                    let decay_ms = self.config.duplex.post_tts_decay_ms;
+                    if decay_ms > 0 {
+                        tokio::select! {
+                            biased;
+                            _ = burst_cancel.cancelled() => break,
+                            _ = self.shutdown.cancelled() => break,
+                            _ = tokio::time::sleep(Duration::from_millis(decay_ms)) => {}
+                        }
+                    }
+
+                    if burst_cancel.is_cancelled()
+                        || self.shutdown.is_cancelled()
+                        || self.surfaces.snapshot().0.is_some()
+                    {
+                        break;
+                    }
+
+                    let wake_pause = WakeDuplexPauseGuard::new(self);
+                    let awaiting_guard =
+                        AwaitingFollowupGuard::new(&self.awaiting_followup, Arc::clone(&self.ui));
+                    let followup_submap = self.submap.enter().await;
+
+                    // Re-check cancellation & overlay right AFTER `submap.enter().await` so an
+                    // Escape/Cancel arriving mid-submap-ack is NEVER overwritten by `Listening`!
+                    if burst_cancel.is_cancelled()
+                        || self.shutdown.is_cancelled()
+                        || self.surfaces.snapshot().0.is_some()
+                    {
+                        followup_submap.release().await;
+                        drop(awaiting_guard);
+                        drop(wake_pause);
+                        break;
+                    }
+
+                    // Ensure background playback is ducked for hands-free follow-up listening
+                    // (reuses existing live PTT/wake lease with zero flapping; re-acquires if
+                    // missing or invalidated by an earlier `force_restore`).
+                    if !duck_lease.as_ref().is_some_and(AudioDuckLease::is_live) {
+                        duck_lease = Some(self.ducker.acquire());
+                    }
+
+                    let followup_gen = self.ui.set_followup_listening(ui_trigger);
+                    awaiting_guard.set_ui_gen(followup_gen);
+
+                    let wav_path = next_duplex_wav_path(&self.config.audio, "followup");
+                    let capture_res = capture_followup_utterance(
+                        &self.config.audio,
+                        &self.config.duplex,
+                        self.vad_session.clone(),
+                        self.audio.level_path().to_path_buf(),
+                        wav_path,
+                        burst_cancel.clone(),
+                    )
+                    .await;
+
+                    followup_submap.release().await;
+                    drop(wake_pause);
+
+                    match capture_res {
+                        Ok(FollowupCapture::Speech {
+                            wav_path,
+                            duration_ms,
+                        }) => {
+                            if burst_cancel.is_cancelled()
+                                || self.shutdown.is_cancelled()
+                                || self.surfaces.snapshot().0.is_some()
+                            {
+                                let _ = std::fs::remove_file(&wav_path);
+                                drop(awaiting_guard);
+                                break;
+                            }
+                            awaiting_guard.disarm_idle_on_drop();
+                            drop(awaiting_guard);
+                            (wav_path, duration_ms, followup_gen, false)
+                        }
+                        Ok(FollowupCapture::TimedOut) => {
+                            // `awaiting_guard` transitions Listening -> Idle iff generation still matches `followup_gen`
+                            // (never clobbering a newer PTT/Toggle/Cancel pill!).
+                            drop(awaiting_guard);
+                            break;
+                        }
+                        Ok(FollowupCapture::Cancelled) => {
+                            // Also cleanly transitions `Listening` -> `Idle` when `duplex off`/`toggle`
+                            // cancelled follow-up without bumping UI generation, while preserving any
+                            // newer PTT/Cancel pill whose generation already advanced!
+                            drop(awaiting_guard);
+                            break;
+                        }
+                        Err(err) => {
+                            warn!(error = %err, "Follow-up audio capture failed");
+                            drop(awaiting_guard);
+                            break;
+                        }
+                    }
+                };
+
+            if burst_cancel.is_cancelled()
+                || self.shutdown.is_cancelled()
+                || self.surfaces.snapshot().0.is_some()
+            {
+                let _ = std::fs::remove_file(&next_wav);
+                if capture_ui_gen != 0 {
+                    self.ui.transition_to_idle_if_gen(capture_ui_gen);
+                }
+                break;
+            }
+
+            let transcribing_gen = self.ui.set_transcribing(ui_trigger);
+            let asr_res = tokio::select! {
+                biased;
+                _ = burst_cancel.cancelled() => None,
+                _ = self.shutdown.cancelled() => None,
+                res = self.asr.transcribe(&next_wav) => Some(res),
+            };
+            let _ = std::fs::remove_file(&next_wav);
+
+            let Some(asr_res) = asr_res else {
+                self.ui.transition_to_idle_if_gen(transcribing_gen);
+                break;
+            };
+
+            if burst_cancel.is_cancelled()
+                || self.shutdown.is_cancelled()
+                || self.surfaces.snapshot().0.is_some()
+            {
+                self.ui.transition_to_idle_if_gen(transcribing_gen);
+                break;
+            }
+
+            let (transcript, latency_asr_ms, audio_dur) = match asr_res {
+                Ok(AsrResult {
+                    transcript_raw,
+                    latency_asr_ms,
+                    audio_duration_ms,
+                }) => {
+                    if transcript_raw.trim().is_empty() {
+                        self.ui.transition_to_idle_if_gen(transcribing_gen);
+                        break;
+                    }
+                    (
+                        transcript_raw,
+                        latency_asr_ms,
+                        audio_duration_ms.or(Some(next_dur_ms)),
+                    )
+                }
+                Err(err) if err.is_no_speech() => {
+                    debug!(error = %err, "Hands-free follow-up audio had no speech");
+                    self.ui.transition_to_idle_if_gen(transcribing_gen);
+                    break;
+                }
+                Err(err) => {
+                    warn!(error = %err, "Hands-free follow-up ASR failed");
+                    self.ui.transition_to_idle_if_gen(transcribing_gen);
+                    break;
+                }
+            };
+
+            // Speaking-time self-echo filter (Priority 1 barge-in ONLY; NEVER applied to
+            // Priority 2 post-TTS follow-up turns).
+            if is_from_barge_in {
+                if let Some(last_reply) = last_exec.record.reply_text.as_deref() {
+                    if is_probable_self_echo(&transcript, last_reply) {
+                        warn!(
+                            barge_in_streak,
+                            transcript_chars = transcript.chars().count(),
+                            reply_chars = last_reply.chars().count(),
+                            "Discarded probable speaking-time self-echo barge-in transcript"
+                        );
+                        self.ui.transition_to_idle_if_gen(transcribing_gen);
+                        break;
+                    }
+                }
+            }
+
+            // Short polite wrap-up / exit phrases end the follow-up loop cleanly without a cloud call.
+            if is_conversation_exit_phrase(&transcript) {
+                let explicit_disable = is_explicit_disable_conversation_mode_phrase(&transcript);
+                let ack = if explicit_disable {
+                    self.conversation_mode.store(false, Ordering::SeqCst);
+                    self.ui
+                        .update_duplex_state(false, self.is_duplex_barge_in_armed());
+                    "Conversation mode off."
+                } else {
+                    "Got it."
+                };
+                self.notify_status(ack);
+                let speaking_guard = self.submap.enter().await;
+                let _ = self.speak_single(ack, burst_cancel.clone()).await;
+                speaking_guard.release().await;
+                self.ui.transition_to_idle_if_gen(transcribing_gen);
+                break;
+            }
+
+            turn_streak = turn_streak.saturating_add(1);
+            let followup_trigger = if trigger_mode == TriggerMode::CliText {
+                TriggerMode::Ptt
+            } else {
+                trigger_mode
+            };
+            let (next_barge_in_streak, arm_barge_in_next) = advance_barge_in_circuit_breaker(
+                is_from_barge_in,
+                turn_streak,
+                max_turns,
+                barge_in_streak,
+            );
+            barge_in_streak = next_barge_in_streak;
+            last_exec = self
+                .process_single_turn_locked(
+                    followup_trigger,
+                    ui_trigger,
+                    None,
+                    transcript,
+                    Some(latency_asr_ms),
+                    audio_dur,
+                    true,
+                    arm_barge_in_next,
+                    &burst_cancel,
+                    false,
+                )
+                .await;
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn process_single_turn_locked(
+        self: &Arc<Self>,
+        trigger_mode: TriggerMode,
+        ui_trigger: UiTriggerMode,
+        wake_score: Option<f64>,
+        transcript_raw: String,
+        latency_asr_ms: Option<i64>,
+        audio_duration_ms: Option<i64>,
+        speak: bool,
+        duplex_enabled: bool,
+        turn_cancel: &CancellationToken,
+        prev_interrupted: bool,
+    ) -> SingleTurnExecution {
+        let turn_start = Instant::now();
+        let turn_gen = self.ui.begin_turn(ui_trigger, &transcript_raw);
+
+        let desktop_ctx = read_desktop_context().await;
+
+        let t0_start = Instant::now();
+        // Local <20 ms, $0 voice routine fast-path (checked BEFORE Tier-0 & Gemini).
+        let norm_routine_phrase = normalize_routine_phrase(strip_wake_prefix(&transcript_raw));
+        let matched_routine = if !norm_routine_phrase.is_empty() {
+            self.load_routines_cached()
+                .match_trigger(&norm_routine_phrase)
+                .cloned()
+        } else {
+            None
+        };
+        let decision = if matched_routine.is_some() {
+            RouterDecision::EscalateToLlm
+        } else {
+            route_with_context(&transcript_raw, &desktop_ctx)
+        };
+        let t0_route_ms = t0_start.elapsed().as_millis() as i64;
+
+        let mut record = TurnRecord {
+            id: Uuid::new_v4().to_string(),
+            ts_utc: Utc::now().to_rfc3339(),
+            session_id: self.session_id.clone(),
+            trigger_mode,
+            wake_score,
+            transcript_raw: transcript_raw.clone(),
+            audio_duration_ms,
+            active_window_class: desktop_ctx.active_window_class.clone(),
+            active_window_title: desktop_ctx.active_window_title.clone(),
+            active_workspace: desktop_ctx.active_workspace,
+            open_apps: desktop_ctx.open_apps.clone(),
+            route: RouteKind::Error,
+            matched_rule: None,
+            model_id: None,
+            thinking_level: None,
+            prompt_tokens: None,
+            completion_tokens: None,
+            tool_calls: Vec::new(),
+            reply_text: None,
+            error_text: None,
+            latency_asr_ms,
+            latency_route_ms: Some(t0_route_ms),
+            latency_exec_ms: None,
+            latency_ttfa_ms: None,
+            latency_total_ms: None,
+            barge_in_interrupted: false,
+            user_feedback: None,
+            correction_note: None,
+            thread_id: None,
+            discourse_mode: None,
+            decision_json: None,
+            decision_ms: None,
+        };
+
+        let privacy_mode = self.config.ledger.privacy_mode;
+        let mut barge_in_capture: Option<BargeInCapture> = None;
+        let mut reply_asks_question = false;
+        let mut turn_tainted = false;
+        let mut allow_followup = true;
+        let mut force_followup = false;
+
+        if let Some(routine) = matched_routine {
+            record.route = RouteKind::T0Fixed;
+            record.matched_rule = Some(format!("routine:{}", routine.name));
+            record.discourse_mode = Some(DiscourseMode::EphemeralT0.as_str().to_string());
+            let active_turns = self
+                .session
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .active_thread_turns();
+            self.ui.update_thread_state(
+                active_turns,
+                Some(DiscourseMode::EphemeralT0.as_str()),
+            );
+            let routine_tool_label = format!("routine:{}", routine.name);
+            self.ui.set_tool_running(
+                turn_gen,
+                &routine_tool_label,
+                Some(UiRoute::T0Fixed),
+                None,
+            );
+            let exec_started = Instant::now();
+            match execute_validated_routine(&routine, &self.actions).await {
+                Ok((spoken, results)) => {
+                    record.latency_exec_ms = Some(exec_started.elapsed().as_millis() as i64);
+                    if results.iter().any(|r| {
+                        r.ok && matches!(r.name.as_str(), "audio_device" | "bluetooth_control")
+                    }) {
+                        self.spawn_builtin_speaker_refresh_if_stale(true);
+                    }
+                    if let Some(failed) = results.iter().find(|r| !r.ok) {
+                        record.error_text = Some(failed.summary.clone());
+                    }
+                    self.publish_cards_for_turn_tools(&results, &spoken).await;
+                    record.tool_calls = if privacy_mode {
+                        results.iter().map(redact_tool_result_for_ledger).collect()
+                    } else {
+                        results
+                    };
+                    record.reply_text = Some(spoken.clone());
+                    self.notify_status(&spoken);
+                    if speak && !spoken.is_empty() {
+                        self.ui.set_speaking(
+                            turn_gen,
+                            Some(&spoken),
+                            Some(UiRoute::T0Fixed),
+                            None,
+                            Some(&routine_tool_label),
+                            None,
+                            false,
+                        );
+                        self.install_first_audio_hook(turn_gen, turn_start, Some(spoken.clone()));
+                        let speaking_guard = self.submap.enter().await;
+                        let (outcome, cap) = self
+                            .speak_with_barge_in(&spoken, duplex_enabled, ui_trigger, turn_cancel)
+                            .await;
+                        if let Some(outcome) = outcome {
+                            record.latency_ttfa_ms = outcome.latency_ttfa_ms;
+                            record.barge_in_interrupted = outcome.interrupted;
+                        }
+                        if cap.is_some() {
+                            record.barge_in_interrupted = true;
+                            barge_in_capture = cap;
+                        }
+                        self.audio.set_playback_start_hook(None);
+                        speaking_guard.release().await;
+                    }
+                }
+                Err(err) => {
+                    record.route = RouteKind::Error;
+                    record.error_text = Some(err.clone());
+                    record.reply_text = Some(err.clone());
+                    self.notify_status(&err);
+                }
+            }
+        } else {
+        match decision {
+            RouterDecision::Cancel { rule_id } => {
+                record.route = RouteKind::Cancelled;
+                record.matched_rule = Some(rule_id);
+                record.discourse_mode = Some(DiscourseMode::EphemeralT0.as_str().to_string());
+                record.reply_text = Some("Cancelled.".to_string());
+                record.barge_in_interrupted = prev_interrupted;
+                allow_followup = false;
+                self.notify_status("Cancelled");
+            }
+            RouterDecision::ResetThread { rule_id } => {
+                self.reset_conversation_thread().await;
+                let reply = "Started a new conversation topic.".to_string();
+                record.route = RouteKind::T0Fixed;
+                record.matched_rule = Some(rule_id);
+                record.discourse_mode = Some(DiscourseMode::NewTopic.as_str().to_string());
+                record.latency_exec_ms = Some(0);
+                record.reply_text = Some(reply.clone());
+                self.notify_status(&reply);
+                if speak && !reply.is_empty() {
+                    self.ui.set_speaking(
+                        turn_gen,
+                        Some(&reply),
+                        Some(UiRoute::T0Fixed),
+                        None,
+                        None,
+                        None,
+                        false,
+                    );
+                    self.install_first_audio_hook(turn_gen, turn_start, Some(reply.clone()));
+                    let speaking_guard = self.submap.enter().await;
+                    let (outcome, cap) = self
+                        .speak_with_barge_in(&reply, duplex_enabled, ui_trigger, turn_cancel)
+                        .await;
+                    if let Some(outcome) = outcome {
+                        record.latency_ttfa_ms = outcome.latency_ttfa_ms;
+                        record.barge_in_interrupted = outcome.interrupted;
+                    }
+                    if cap.is_some() {
+                        record.barge_in_interrupted = true;
+                        barge_in_capture = cap;
+                    }
+                    self.audio.set_playback_start_hook(None);
+                    speaking_guard.release().await;
+                }
+            }
+            RouterDecision::SetConversationMode { rule_id, enabled } => {
+                self.conversation_mode.store(enabled, Ordering::SeqCst);
+                let _ = self.refresh_duplex_status().await;
+                let reply = if enabled {
+                    "Conversation mode on."
+                } else {
+                    "Conversation mode off."
+                }
+                .to_string();
+                record.route = RouteKind::T0Fixed;
+                record.matched_rule = Some(rule_id);
+                record.discourse_mode = Some(DiscourseMode::EphemeralT0.as_str().to_string());
+                record.latency_exec_ms = Some(0);
+                record.reply_text = Some(reply.clone());
+                allow_followup = enabled;
+                force_followup = enabled;
+                self.notify_status(&reply);
+                if speak && !reply.is_empty() {
+                    self.ui.set_speaking(
+                        turn_gen,
+                        Some(&reply),
+                        Some(UiRoute::T0Fixed),
+                        None,
+                        None,
+                        None,
+                        false,
+                    );
+                    self.install_first_audio_hook(turn_gen, turn_start, Some(reply.clone()));
+                    let speaking_guard = self.submap.enter().await;
+                    let (outcome, cap) = self
+                        .speak_with_barge_in(&reply, duplex_enabled, ui_trigger, turn_cancel)
+                        .await;
+                    if let Some(outcome) = outcome {
+                        record.latency_ttfa_ms = outcome.latency_ttfa_ms;
+                        record.barge_in_interrupted = outcome.interrupted;
+                    }
+                    if cap.is_some() {
+                        record.barge_in_interrupted = true;
+                        barge_in_capture = cap;
+                    }
+                    self.audio.set_playback_start_hook(None);
+                    speaking_guard.release().await;
+                }
+            }
+            RouterDecision::DirectReply { rule_id, reply } => {
+                record.route = RouteKind::T0Fixed;
+                record.matched_rule = Some(rule_id);
+                record.discourse_mode = Some(DiscourseMode::EphemeralT0.as_str().to_string());
+                record.latency_exec_ms = Some(0);
+                record.reply_text = Some(reply.clone());
+                let active_turns = self
+                    .session
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .active_thread_turns();
+                self.ui.update_thread_state(
+                    active_turns,
+                    Some(DiscourseMode::EphemeralT0.as_str()),
+                );
+                self.notify_status(&reply);
+                if speak && !reply.is_empty() {
+                    self.ui.set_speaking(
+                        turn_gen,
+                        Some(&reply),
+                        Some(UiRoute::T0Fixed),
+                        None,
+                        None,
+                        None,
+                        false,
+                    );
+                    self.install_first_audio_hook(turn_gen, turn_start, Some(reply.clone()));
+                    let speaking_guard = self.submap.enter().await;
+                    let (outcome, cap) = self
+                        .speak_with_barge_in(&reply, duplex_enabled, ui_trigger, turn_cancel)
+                        .await;
+                    if let Some(outcome) = outcome {
+                        record.latency_ttfa_ms = outcome.latency_ttfa_ms;
+                        record.barge_in_interrupted = outcome.interrupted;
+                    }
+                    if cap.is_some() {
+                        record.barge_in_interrupted = true;
+                        barge_in_capture = cap;
+                    }
+                    self.audio.set_playback_start_hook(None);
+                    speaking_guard.release().await;
+                }
+            }
+            RouterDecision::Action {
+                rule_id,
+                tool_call,
+                reply_override,
+            } => {
+                record.route = RouteKind::T0Fixed;
+                record.matched_rule = Some(rule_id);
+                record.discourse_mode = Some(DiscourseMode::EphemeralT0.as_str().to_string());
+                let active_turns = self
+                    .session
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .active_thread_turns();
+                self.ui.update_thread_state(
+                    active_turns,
+                    Some(DiscourseMode::EphemeralT0.as_str()),
+                );
+                self.ui
+                    .set_tool_running(turn_gen, &tool_call.name, Some(UiRoute::T0Fixed), None);
+                let result = self
+                    .actions
+                    .execute_with_origin(&tool_call, ToolOrigin::T0Exact)
+                    .await;
+                if result.ok
+                    && matches!(
+                        tool_call.name.as_str(),
+                        "audio_device" | "bluetooth_control"
+                    )
+                {
+                    self.spawn_builtin_speaker_refresh_if_stale(true);
+                }
+                record.latency_exec_ms = Some(result.exec_ms);
+
+                let spoken = if result.ok {
+                    reply_override.unwrap_or_else(|| result.summary.clone())
+                } else {
+                    result.summary.clone()
+                };
+                let redact_reply = privacy_mode
+                    && (is_tainting_tool_name(&tool_call.name)
+                        || matches!(
+                            tool_call.name.as_str(),
+                            "write_clipboard" | "memory_list" | "memory_save" | "memory_forget"
+                        ));
+                if !result.ok {
+                    record.error_text = Some(if redact_reply {
+                        PRIVACY_REDACTED_REPLY.to_string()
+                    } else {
+                        result.summary.clone()
+                    });
+                }
+                if is_tainting_tool_name(&tool_call.name) {
+                    turn_tainted = true;
+                }
+                self.publish_cards_for_turn_tools(std::slice::from_ref(&result), &spoken)
+                    .await;
+                let ledger_res = if privacy_mode {
+                    redact_tool_result_for_ledger(&result)
+                } else {
+                    result
+                };
+                record.tool_calls.push(ledger_res);
+                if redact_reply {
+                    record.reply_text = Some(PRIVACY_REDACTED_REPLY.to_string());
+                    self.notify_status(PRIVACY_REDACTED_REPLY);
+                } else {
+                    record.reply_text = Some(spoken.clone());
+                    self.notify_status(&spoken);
+                }
+
+                if speak && !spoken.is_empty() {
+                    self.ui.set_speaking(
+                        turn_gen,
+                        Some(&spoken),
+                        Some(UiRoute::T0Fixed),
+                        None,
+                        Some(&tool_call.name),
+                        None,
+                        redact_reply,
+                    );
+                    self.install_first_audio_hook(
+                        turn_gen,
+                        turn_start,
+                        if redact_reply {
+                            None
+                        } else {
+                            Some(spoken.clone())
+                        },
+                    );
+                    let speaking_guard = self.submap.enter().await;
+                    let (outcome, cap) = self
+                        .speak_with_barge_in(&spoken, duplex_enabled, ui_trigger, turn_cancel)
+                        .await;
+                    if let Some(outcome) = outcome {
+                        record.latency_ttfa_ms = outcome.latency_ttfa_ms;
+                        record.barge_in_interrupted = outcome.interrupted;
+                    }
+                    if cap.is_some() {
+                        record.barge_in_interrupted = true;
+                        barge_in_capture = cap;
+                    }
+                    self.audio.set_playback_start_hook(None);
+                    speaking_guard.release().await;
+                }
+            }
+            RouterDecision::EscalateToLlm => {
+                if !self.gemini.is_configured() {
+                    let msg = "Gemini API key is not configured. Export GEMINI_API_KEY or set [gemini].api_key in ~/.config/orca/config.toml.".to_string();
+                    record.route = RouteKind::Error;
+                    record.error_text = Some(msg.clone());
+                    record.reply_text = Some(msg);
+                    allow_followup = false;
+                    self.notify_status("Gemini API key not configured");
+                    if speak {
+                        self.ui.set_speaking(
+                            turn_gen,
+                            Some("Gemini API key is not configured."),
+                            None,
+                            None,
+                            None,
+                            None,
+                            false,
+                        );
+                        self.install_first_audio_hook(
+                            turn_gen,
+                            turn_start,
+                            Some("Gemini API key is not configured.".to_string()),
+                        );
+                        let speaking_guard = self.submap.enter().await;
+                        if let Some(outcome) = self
+                            .speak_single(
+                                "Gemini API key is not configured.",
+                                turn_cancel.clone(),
+                            )
+                            .await
+                        {
+                            record.latency_ttfa_ms = outcome.latency_ttfa_ms;
+                            record.barge_in_interrupted = outcome.interrupted;
+                        }
+                        self.audio.set_playback_start_hook(None);
+                        speaking_guard.release().await;
+                    }
+                } else {
+                    let configured_model = self.gemini.model_id().to_string();
+                    let recent_hints = self.recent_prior_job_hints();
+                    let active_thread_snapshot = self
+                        .session
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .active_thread()
+                        .cloned();
+                    let has_active_thread = active_thread_snapshot.is_some();
+                    let decisions_available = self.decisions.is_available();
+
+                    // Path A — Active thread exists: single Decisions API call (include_discourse = true)
+                    // before Flash-Lite so safe reflexes bypass Flash-Lite without polluting the thread
+                    // and discourse boundaries can be refined cleanly.
+                    let mut path_a_verdict: Option<TurnGateVerdict> = None;
+                    let mut handled_by_reflex_or_cancel = false;
+                    if has_active_thread && decisions_available {
+                        self.ui.set_thinking(
+                            turn_gen,
+                            Some(UiRoute::GeminiFlash),
+                            Some(&self.decisions.config().model),
+                        );
+                        let active_job_labels: Vec<String> = recent_hints
+                            .iter()
+                            .map(|h| format!("{} ({})", h.title, h.status.as_str()))
+                            .collect();
+                        let gate_input = TurnGateInput {
+                            utterance: transcript_raw.clone(),
+                            include_discourse: true,
+                            prior_topic: active_thread_snapshot
+                                .as_ref()
+                                .and_then(|t| t.last_topic.clone()),
+                            prior_assistant_question: active_thread_snapshot
+                                .as_ref()
+                                .and_then(|t| t.last_assistant_question.clone()),
+                            active_jobs: active_job_labels,
+                        };
+                        match self
+                            .decisions
+                            .evaluate_turn_cancellable(&gate_input, turn_cancel)
+                            .await
+                        {
+                            Ok(verdict) => {
+                                self.record_api_usage_best_effort(
+                                    API_USAGE_KIND_GEMINI_DECISION,
+                                    &verdict.model,
+                                    verdict
+                                        .usage
+                                        .as_ref()
+                                        .map(|u| u.total_input_tokens as i64)
+                                        .unwrap_or(0),
+                                    verdict
+                                        .usage
+                                        .as_ref()
+                                        .map(|u| u.total_output_tokens as i64)
+                                        .unwrap_or(0),
+                                    Some(verdict.ms),
+                                );
+                                if let Some(action) = verdict.matched_safe_reflex_for_utterance(
+                                    &transcript_raw,
+                                    &self.config.decisions,
+                                ) {
+                                    barge_in_capture = self
+                                        .execute_decision_reflex(
+                                            turn_gen,
+                                            turn_start,
+                                            turn_cancel,
+                                            speak,
+                                            duplex_enabled,
+                                            ui_trigger,
+                                            privacy_mode,
+                                            verdict,
+                                            action,
+                                            &mut record,
+                                        )
+                                        .await;
+                                    handled_by_reflex_or_cancel = true;
+                                } else {
+                                    record.decision_ms = Some(verdict.ms);
+                                    record.decision_json = Some(verdict.to_ledger_json(false));
+                                    path_a_verdict = Some(verdict);
+                                }
+                            }
+                            Err(DecisionError::Cancelled) => {
+                                record.route = RouteKind::Cancelled;
+                                record.barge_in_interrupted = true;
+                                allow_followup = false;
+                                handled_by_reflex_or_cancel = true;
+                            }
+                            Err(err) => {
+                                warn!(
+                                    error = %err,
+                                    "Decisions API failed open on active-thread turn"
+                                );
+                            }
+                        }
+                    }
+
+                    if !handled_by_reflex_or_cancel {
+                        let discourse_override = path_a_verdict
+                            .as_ref()
+                            .and_then(|v| v.refined_discourse(&self.config.decisions));
+                        let prepared = self
+                            .session
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .prepare_llm_turn_with_override(
+                                &transcript_raw,
+                                &recent_hints,
+                                discourse_override,
+                            );
+                        if prepared.clear_history {
+                            self.gemini.clear_history().await;
+                        }
+                        record.thread_id = Some(prepared.thread_id.clone());
+                        record.discourse_mode = Some(prepared.mode.as_str().to_string());
+
+                        // Child token cancelled on voice barge-in WITHOUT cancelling `turn_cancel`
+                        // so the barge-in monitor can finish capturing the interrupting sentence!
+                        let tts_turn_cancel = turn_cancel.child_token();
+
+                        // Path B — No active thread: run Decisions API (include_discourse = false)
+                        // speculatively in parallel with Flash-Lite behind an atomic pre-side-effect
+                        // race gate (zero added latency on non-reflexes, zero double-exec/double-speak).
+                        let use_parallel_race = !has_active_thread && decisions_available;
+                        let race_gate = if use_parallel_race {
+                            Some(Arc::new(SpeculativeRaceGate::new(&tts_turn_cancel)))
+                        } else {
+                            None
+                        };
+                        let flash_cancel = race_gate
+                            .as_ref()
+                            .map(|g| g.flash_cancel())
+                            .unwrap_or_else(|| tts_turn_cancel.clone());
+
+                        self.ui.set_thinking(
+                            turn_gen,
+                            Some(UiRoute::GeminiFlash),
+                            Some(&configured_model),
+                        );
+                        self.notify_status("Thinking...");
+                        let speaking_guard = if speak {
+                            Some(self.submap.enter().await)
+                        } else {
+                            None
+                        };
+                        let barge_in_handle = if speak {
+                            self.maybe_arm_barge_in(
+                                duplex_enabled,
+                                ui_trigger,
+                                tts_turn_cancel.clone(),
+                                turn_cancel.clone(),
+                            )
+                        } else {
+                            None
+                        };
+                        let saw_sensitive_tool = Arc::new(AtomicBool::new(false));
+                        let streamed_reply = Arc::new(Mutex::new(String::new()));
+
+                        let (sentence_tx, tts_handle) = if speak {
+                            let (gemini_tx, mut tee_rx) = mpsc::channel::<String>(32);
+                            let (tts_tx, tts_rx) = mpsc::channel::<String>(32);
+
+                            let ui_tee = Arc::clone(&self.ui);
+                            let model_tee = configured_model.clone();
+                            let reply_buf_tee = Arc::clone(&streamed_reply);
+                            let sensitive_tee = Arc::clone(&saw_sensitive_tool);
+                            let gate_tee = race_gate.clone();
+                            tokio::spawn(async move {
+                                while let Some(sentence) = tee_rx.recv().await {
+                                    if let Some(ref gate) = gate_tee {
+                                        if !gate.try_claim_flash() {
+                                            break;
+                                        }
+                                    }
+                                    let preview = {
+                                        let mut buf = reply_buf_tee
+                                            .lock()
+                                            .unwrap_or_else(|e| e.into_inner());
+                                        if !buf.is_empty() {
+                                            buf.push(' ');
+                                        }
+                                        buf.push_str(sentence.trim());
+                                        buf.clone()
+                                    };
+                                    let redact =
+                                        privacy_mode && sensitive_tee.load(Ordering::Relaxed);
+                                    ui_tee.set_speaking(
+                                        turn_gen,
+                                        Some(&preview),
+                                        Some(UiRoute::GeminiFlash),
+                                        Some(&model_tee),
+                                        None,
+                                        None,
+                                        redact,
+                                    );
+                                    if tts_tx.send(sentence).await.is_err() {
+                                        break;
+                                    }
+                                }
+                            });
+
+                            let ui_hook = Arc::clone(&self.ui);
+                            let reply_buf_hook = Arc::clone(&streamed_reply);
+                            let sensitive_hook = Arc::clone(&saw_sensitive_tool);
+                            self.audio.set_playback_start_hook(Some(Arc::new(move || {
+                                let ttfa_ms = turn_start.elapsed().as_millis() as i64;
+                                let redact = privacy_mode && sensitive_hook.load(Ordering::Relaxed);
+                                let preview = if redact {
+                                    None
+                                } else {
+                                    let guard = reply_buf_hook
+                                        .lock()
+                                        .unwrap_or_else(|e| e.into_inner());
+                                    if guard.is_empty() {
+                                        None
+                                    } else {
+                                        Some(guard.clone())
+                                    }
+                                };
+                                ui_hook.record_first_audio(turn_gen, ttfa_ms, preview.as_deref());
+                            })));
+
+                            let engine = Arc::clone(&self.tts);
+                            let audio = Arc::clone(&self.audio);
+                            let cancel = flash_cancel.clone();
+                            let handle = tokio::spawn(async move {
+                                speak_stream(engine, audio, tts_rx, cancel).await
+                            });
+                            (Some(gemini_tx), Some(handle))
+                        } else {
+                            (None, None)
+                        };
+
+                        let active_browser_origin = if let Some(ref browser) = self.browser {
+                            browser
+                                .active_tab_origin_fast(Duration::from_millis(120), &flash_cancel)
+                                .await
+                        } else {
+                            None
+                        };
+
+                        let user_memory = if privacy_mode {
+                            None
+                        } else {
+                            self.ledger
+                                .list_memories(50)
+                                .ok()
+                                .and_then(|items| {
+                                    format_memories_for_prompt_with_privacy(
+                                        &items,
+                                        800,
+                                        privacy_mode,
+                                    )
+                                })
+                        };
+
+                        let prompt_extras = TurnPromptContext {
+                            workdirs_hint: if self.config.jobs.enabled {
+                                format_workdirs_context_hint(&self.config.jobs)
+                            } else {
+                                None
+                            },
+                            prior_context_hint: prepared.prior_context_hint.clone(),
+                            user_thread_transcripts: prepared.prior_user_transcripts.clone(),
+                            active_browser_origin: active_browser_origin.clone(),
+                            user_memory,
+                        };
+                        let overlay_before = self.surfaces.snapshot().0.map(|s| s.surface_id);
+
+                        let executor = self.actions.clone();
+                        let turn_policy = Arc::new(
+                            LlmTurnPolicy::new(
+                                transcript_raw.clone(),
+                                self.config.gemini.allowed_url_hosts.clone(),
+                            )
+                            .with_user_thread_transcripts(prepared.prior_user_transcripts.clone())
+                            .with_active_browser_origin(active_browser_origin)
+                            .with_edit_veto_threshold(self.config.decisions.edit_veto_threshold),
+                        );
+                        if let Some(ref v) = path_a_verdict {
+                            turn_policy.set_decision_requests_file_edits(v.requests_file_edits);
+                        }
+                        let policy_for_race = Arc::clone(&turn_policy);
+                        let ui_tool = Arc::clone(&self.ui);
+                        let model_tool = configured_model.clone();
+                        let sensitive_tool = Arc::clone(&saw_sensitive_tool);
+                        let gate_tool = race_gate.clone();
+                        let state_for_audio_refresh = Arc::clone(self);
+
+                        let flash_fut = self.gemini.run_turn_with_context(
+                            &transcript_raw,
+                            &desktop_ctx,
+                            &prompt_extras,
+                            &self.tools,
+                            sentence_tx,
+                            flash_cancel.clone(),
+                            move |call| {
+                                let exec = executor.clone();
+                                let policy = Arc::clone(&turn_policy);
+                                let ui = Arc::clone(&ui_tool);
+                                let model = model_tool.clone();
+                                let sensitive = Arc::clone(&sensitive_tool);
+                                let gate = gate_tool.clone();
+                                let audio_refresh_state = Arc::clone(&state_for_audio_refresh);
+                                async move {
+                                    if let Some(ref g) = gate {
+                                        if !g.try_claim_flash() {
+                                            return ToolResult {
+                                                name: call.name.clone(),
+                                                args: call.args.clone(),
+                                                risk: tool_risk(&call.name)
+                                                    .unwrap_or(RiskClass::Safe),
+                                                ok: false,
+                                                exec_ms: 0,
+                                                summary: "Cancelled: superseded by instant desktop reflex."
+                                                    .to_string(),
+                                                data: None,
+                                            };
+                                        }
+                                    }
+                                    if is_tainting_tool_name(&call.name)
+                                        || matches!(
+                                            call.name.as_str(),
+                                            "write_clipboard"
+                                                | "memory_list"
+                                                | "memory_save"
+                                                | "memory_forget"
+                                        )
+                                    {
+                                        sensitive.store(true, Ordering::Relaxed);
+                                    }
+                                    ui.set_tool_running(
+                                        turn_gen,
+                                        &call.name,
+                                        Some(UiRoute::GeminiFlash),
+                                        Some(&model),
+                                    );
+                                    let res = exec
+                                        .execute_with_policy(
+                                            &call,
+                                            ToolOrigin::Llm,
+                                            Some(&policy),
+                                        )
+                                        .await;
+                                    if res.ok && call.name == "web_search" {
+                                        let m = res
+                                            .data
+                                            .as_ref()
+                                            .and_then(|d| d.get("model"))
+                                            .and_then(serde_json::Value::as_str)
+                                            .unwrap_or(&model);
+                                        audio_refresh_state.record_api_usage_best_effort(
+                                            API_USAGE_KIND_WEB_SEARCH,
+                                            m,
+                                            0,
+                                            0,
+                                            Some(res.exec_ms),
+                                        );
+                                    } else if res.ok && call.name == "screen_inspect" {
+                                        let m = res
+                                            .data
+                                            .as_ref()
+                                            .and_then(|d| d.get("model"))
+                                            .and_then(serde_json::Value::as_str)
+                                            .unwrap_or(&model);
+                                        audio_refresh_state.record_api_usage_best_effort(
+                                            API_USAGE_KIND_SCREEN_INSPECT,
+                                            m,
+                                            0,
+                                            0,
+                                            Some(res.exec_ms),
+                                        );
+                                    }
+                                    if res.ok
+                                        && matches!(
+                                            call.name.as_str(),
+                                            "audio_device" | "bluetooth_control"
+                                        )
+                                    {
+                                        audio_refresh_state
+                                            .spawn_builtin_speaker_refresh_if_stale(true);
+                                    }
+                                    ui.set_thinking(
+                                        turn_gen,
+                                        Some(UiRoute::GeminiFlash),
+                                        Some(&model),
+                                    );
+                                    res
+                                }
+                            },
+                        );
+
+                        let mut winning_reflex: Option<(TurnGateVerdict, OsReflexAction)> = None;
+                        let mut path_b_verdict: Option<TurnGateVerdict> = None;
+
+                        let gemini_res = if let Some(ref gate) = race_gate {
+                            let decision_cancel = gate.decision_cancel();
+                            let gate_input = TurnGateInput {
+                                utterance: transcript_raw.clone(),
+                                include_discourse: false,
+                                prior_topic: None,
+                                prior_assistant_question: None,
+                                active_jobs: Vec::new(),
+                            };
+                            let mut decision_fut = Box::pin(
+                                self.decisions
+                                    .evaluate_turn_cancellable(&gate_input, &decision_cancel),
+                            );
+                            let mut decision_done = false;
+                            let mut flash_fut = Box::pin(flash_fut);
+                            let mut flash_out = None;
+
+                            loop {
+                                tokio::select! {
+                                    biased;
+                                    res = &mut decision_fut, if !decision_done => {
+                                        decision_done = true;
+                                        match res {
+                                            Ok(verdict) => {
+                                                self.record_api_usage_best_effort(
+                                                    API_USAGE_KIND_GEMINI_DECISION,
+                                                    &verdict.model,
+                                                    verdict
+                                                        .usage
+                                                        .as_ref()
+                                                        .map(|u| u.total_input_tokens as i64)
+                                                        .unwrap_or(0),
+                                                    verdict
+                                                        .usage
+                                                        .as_ref()
+                                                        .map(|u| u.total_output_tokens as i64)
+                                                        .unwrap_or(0),
+                                                    Some(verdict.ms),
+                                                );
+                                                policy_for_race.set_decision_requests_file_edits(
+                                                    verdict.requests_file_edits,
+                                                );
+                                                if let Some(action) = verdict
+                                                    .matched_safe_reflex_for_utterance(
+                                                        &transcript_raw,
+                                                        &self.config.decisions,
+                                                    )
+                                                {
+                                                    if gate.try_claim_reflex() {
+                                                        winning_reflex = Some((verdict, action));
+                                                        break;
+                                                    }
+                                                }
+                                                gate.release_to_flash();
+                                                path_b_verdict = Some(verdict);
+                                            }
+                                            Err(err) => {
+                                                warn!(
+                                                    error = %err,
+                                                    "Decisions API failed open during parallel race"
+                                                );
+                                                gate.release_to_flash();
+                                            }
+                                        }
+                                    }
+                                    res = &mut flash_fut => {
+                                        if gate.try_claim_flash() {
+                                            decision_cancel.cancel();
+                                            flash_out = Some(res);
+                                        }
+                                        break;
+                                    }
+                                }
+                            }
+                            drop(flash_fut);
+                            flash_out
+                        } else {
+                            Some(flash_fut.await)
+                        };
+
+                        if let Some((verdict, action)) = winning_reflex {
+                            // Wait for cancelled Flash-Lite TTS stream task & barge-in monitor to exit
+                            // (0 audio played) and release the Flash-Lite submap guard before running reflex.
+                            if let Some(handle) = tts_handle {
+                                let _ = handle.await;
+                            }
+                            if let Some(stale) =
+                                Self::finish_barge_in(barge_in_handle, &self.ui).await
+                            {
+                                let _ = std::fs::remove_file(&stale.wav_path);
+                            }
+                            self.audio.set_playback_start_hook(None);
+                            if let Some(guard) = speaking_guard {
+                                guard.release().await;
+                            }
+                            // Active thread was empty before Path B; clear any partial Flash history.
+                            self.gemini.clear_history().await;
+                            record.thread_id = None;
+                            barge_in_capture = self
+                                .execute_decision_reflex(
+                                    turn_gen,
+                                    turn_start,
+                                    turn_cancel,
+                                    speak,
+                                    duplex_enabled,
+                                    ui_trigger,
+                                    privacy_mode,
+                                    verdict,
+                                    action,
+                                    &mut record,
+                                )
+                                .await;
+                        } else {
+                            if let Some(verdict) = path_b_verdict {
+                                record.decision_ms = Some(verdict.ms);
+                                record.decision_json = Some(verdict.to_ledger_json(false));
+                            }
+
+                            let tts_outcome = match tts_handle {
+                                Some(handle) => match handle.await {
+                                    Ok(Ok(outcome)) => Some(outcome),
+                                    Ok(Err(err)) => {
+                                        warn!(error = %err, "TTS streaming failed");
+                                        None
+                                    }
+                                    Err(err) => {
+                                        warn!(error = %err, "TTS task join failed");
+                                        None
+                                    }
+                                },
+                                None => None,
+                            };
+                            let stream_barge =
+                                Self::finish_barge_in(barge_in_handle, &self.ui).await;
+                            self.audio.set_playback_start_hook(None);
+
+                            if let Some(ref outcome) = tts_outcome {
+                                record.latency_ttfa_ms = outcome.latency_ttfa_ms;
+                                if outcome.interrupted {
+                                    record.barge_in_interrupted = true;
+                                }
+                            }
+                            if stream_barge.is_some() {
+                                record.barge_in_interrupted = true;
+                                barge_in_capture = stream_barge;
+                            }
+
+                            match gemini_res.unwrap_or(Err(GeminiError::Cancelled)) {
+                                Ok(mut out) => {
+                                    let overlay_after =
+                                        self.surfaces.snapshot().0.map(|s| s.surface_id);
+                                    let overlay_minted_this_turn =
+                                        overlay_after.is_some() && overlay_after != overlay_before;
+                                    if !out.cancelled {
+                                        if let Some(safe_reply) = guard_unminted_approval_reply(
+                                            &out.reply_text,
+                                            &out.tool_results,
+                                            overlay_minted_this_turn,
+                                        ) {
+                                            warn!("Post-turn authoritative overlay guard overrode unminted approval claim");
+                                            out.reply_text = safe_reply.clone();
+                                            self.gemini
+                                                .replace_last_assistant_reply(&safe_reply)
+                                                .await;
+                                        }
+                                        if let Some(safe_reply) = guard_failed_browser_act_reply(
+                                            &out.reply_text,
+                                            &out.tool_results,
+                                        ) {
+                                            warn!("Post-turn browser no-hallucination guard overrode fabricated success claim");
+                                            out.reply_text = safe_reply.clone();
+                                            self.gemini
+                                                .replace_last_assistant_reply(&safe_reply)
+                                                .await;
+                                        }
+                                    }
+
+                                    record.route = if out.cancelled {
+                                        RouteKind::Cancelled
+                                    } else {
+                                        RouteKind::GeminiFlash
+                                    };
+                                    record.model_id = Some(out.model_id.clone());
+                                    record.thinking_level = out.thinking_level;
+                                    record.prompt_tokens = out.prompt_tokens;
+                                    record.completion_tokens = out.completion_tokens;
+                                    record.latency_route_ms = Some(out.latency_route_ms);
+                                    record.latency_exec_ms = Some(out.latency_exec_ms);
+                                    if out.cancelled {
+                                        record.barge_in_interrupted = true;
+                                        if barge_in_capture.is_none() {
+                                            allow_followup = false;
+                                        }
+                                    }
+                                    let last_tool =
+                                        out.tool_results.last().map(|t| t.name.clone());
+                                    let redact_sensitive_reply = privacy_mode
+                                        && (saw_sensitive_tool.load(Ordering::Relaxed)
+                                            || out.tool_results.iter().any(|tc| {
+                                                is_tainting_tool_name(&tc.name)
+                                                    || matches!(
+                                                        tc.name.as_str(),
+                                                        "write_clipboard"
+                                                            | "memory_list"
+                                                            | "memory_save"
+                                                            | "memory_forget"
+                                                    )
+                                            }));
+                                    record.tool_calls = if privacy_mode {
+                                        out.tool_results
+                                            .iter()
+                                            .map(redact_tool_result_for_ledger)
+                                            .collect()
+                                    } else {
+                                        out.tool_results.clone()
+                                    };
+                                    // Synthesize fallback reply from already-redacted tool results when
+                                    // `privacy_mode` is enabled so ledger/UI persistence never leaks raw
+                                    // tool summaries or error payloads.
+                                    let fallback_reply =
+                                        if !out.cancelled && out.reply_text.trim().is_empty() {
+                                            Some(synthesize_fallback_reply(&record.tool_calls))
+                                        } else {
+                                            None
+                                        };
+                                    if !out.cancelled {
+                                        let card_reply = fallback_reply
+                                            .as_deref()
+                                            .unwrap_or(out.reply_text.as_str());
+                                        self.publish_cards_for_turn_tools(
+                                            &out.tool_results,
+                                            card_reply,
+                                        )
+                                        .await;
+                                    }
+                                    if let Some(fallback) = fallback_reply {
+                                        if redact_sensitive_reply {
+                                            self.notify_status(PRIVACY_REDACTED_REPLY);
+                                            record.reply_text =
+                                                Some(PRIVACY_REDACTED_REPLY.to_string());
+                                        } else {
+                                            self.notify_status(&fallback);
+                                            record.reply_text = Some(fallback.clone());
+                                        }
+                                        if speak
+                                            && !turn_cancel.is_cancelled()
+                                            && barge_in_capture.is_none()
+                                        {
+                                            self.ui.set_speaking(
+                                                turn_gen,
+                                                Some(&fallback),
+                                                Some(UiRoute::GeminiFlash),
+                                                Some(&out.model_id),
+                                                last_tool.as_deref(),
+                                                record.latency_ttfa_ms,
+                                                redact_sensitive_reply,
+                                            );
+                                            self.install_first_audio_hook(
+                                                turn_gen,
+                                                turn_start,
+                                                if redact_sensitive_reply {
+                                                    None
+                                                } else {
+                                                    Some(fallback.clone())
+                                                },
+                                            );
+                                            let (outcome, cap) = self
+                                                .speak_with_barge_in(
+                                                    &fallback,
+                                                    duplex_enabled,
+                                                    ui_trigger,
+                                                    turn_cancel,
+                                                )
+                                                .await;
+                                            if let Some(outcome) = outcome {
+                                                if record.latency_ttfa_ms.is_none() {
+                                                    record.latency_ttfa_ms =
+                                                        outcome.latency_ttfa_ms;
+                                                }
+                                                if outcome.interrupted {
+                                                    record.barge_in_interrupted = true;
+                                                }
+                                            }
+                                            if cap.is_some() {
+                                                record.barge_in_interrupted = true;
+                                                barge_in_capture = cap;
+                                            }
+                                            self.audio.set_playback_start_hook(None);
+                                        }
+                                    } else if !out.reply_text.is_empty() {
+                                        if redact_sensitive_reply {
+                                            self.notify_status(PRIVACY_REDACTED_REPLY);
+                                            record.reply_text =
+                                                Some(PRIVACY_REDACTED_REPLY.to_string());
+                                        } else {
+                                            self.notify_status(&out.reply_text);
+                                            record.reply_text = Some(out.reply_text);
+                                        }
+                                    }
+
+                                    turn_tainted = saw_sensitive_tool.load(Ordering::Relaxed)
+                                        || record
+                                            .tool_calls
+                                            .iter()
+                                            .any(|tc| is_tainting_tool_name(&tc.name));
+
+                                    if !out.cancelled {
+                                        let committed_reply =
+                                            record.reply_text.as_deref().unwrap_or("");
+                                        reply_asks_question = !turn_tainted
+                                            && (extract_assistant_question(committed_reply)
+                                                .is_some()
+                                                || reply_ends_with_question(committed_reply));
+                                        let active_turns = self
+                                            .session
+                                            .lock()
+                                            .unwrap_or_else(|e| e.into_inner())
+                                            .commit_llm_turn_with_taint(
+                                                &prepared.thread_id,
+                                                &transcript_raw,
+                                                committed_reply,
+                                                turn_tainted,
+                                            );
+                                        self.ui.update_thread_state(
+                                            active_turns,
+                                            Some(prepared.mode.as_str()),
+                                        );
+                                        self.schedule_thread_expiry();
+                                    } else if barge_in_capture.is_some() {
+                                        // Preserve thread continuity on mid-stream voice barge-in.
+                                        let partial = streamed_reply
+                                            .lock()
+                                            .unwrap_or_else(|e| e.into_inner())
+                                            .clone();
+                                        let active_turns = self
+                                            .session
+                                            .lock()
+                                            .unwrap_or_else(|e| e.into_inner())
+                                            .commit_llm_turn_with_taint(
+                                                &prepared.thread_id,
+                                                &transcript_raw,
+                                                &partial,
+                                                turn_tainted,
+                                            );
+                                        self.ui.update_thread_state(
+                                            active_turns,
+                                            Some(prepared.mode.as_str()),
+                                        );
+                                        self.schedule_thread_expiry();
+                                    }
+                                }
+                                Err(GeminiError::Cancelled) => {
+                                    record.route = RouteKind::Cancelled;
+                                    record.model_id = Some(self.gemini.model_id().to_string());
+                                    record.barge_in_interrupted = true;
+                                    if barge_in_capture.is_some() {
+                                        let partial = streamed_reply
+                                            .lock()
+                                            .unwrap_or_else(|e| e.into_inner())
+                                            .clone();
+                                        let tainted = saw_sensitive_tool.load(Ordering::Relaxed);
+                                        let active_turns = self
+                                            .session
+                                            .lock()
+                                            .unwrap_or_else(|e| e.into_inner())
+                                            .commit_llm_turn_with_taint(
+                                                &prepared.thread_id,
+                                                &transcript_raw,
+                                                &partial,
+                                                tainted,
+                                            );
+                                        self.ui.update_thread_state(
+                                            active_turns,
+                                            Some(prepared.mode.as_str()),
+                                        );
+                                        self.schedule_thread_expiry();
+                                    } else {
+                                        allow_followup = false;
+                                    }
+                                }
+                                Err(err) => {
+                                    let err_msg = err.to_string();
+                                    warn!(error = %err_msg, "Gemini turn failed");
+                                    record.route = RouteKind::Error;
+                                    record.model_id = Some(self.gemini.model_id().to_string());
+                                    record.error_text = Some(err_msg);
+                                    allow_followup = false;
+                                    let spoken = spoken_gemini_error(&err);
+                                    record.reply_text = Some(spoken.clone());
+                                    self.notify_status(&spoken);
+                                    if speak && !turn_cancel.is_cancelled() {
+                                        self.ui.set_speaking(
+                                            turn_gen,
+                                            Some(&spoken),
+                                            None,
+                                            Some(self.gemini.model_id()),
+                                            None,
+                                            None,
+                                            false,
+                                        );
+                                        self.install_first_audio_hook(
+                                            turn_gen,
+                                            turn_start,
+                                            Some(spoken.clone()),
+                                        );
+                                        if let Some(outcome) =
+                                            self.speak_single(&spoken, turn_cancel.clone()).await
+                                        {
+                                            if record.latency_ttfa_ms.is_none() {
+                                                record.latency_ttfa_ms = outcome.latency_ttfa_ms;
+                                            }
+                                            if outcome.interrupted {
+                                                record.barge_in_interrupted = true;
+                                            }
+                                        }
+                                        self.audio.set_playback_start_hook(None);
+                                    }
+                                }
+                            }
+
+                            if let Some(guard) = speaking_guard {
+                                guard.release().await;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        }
+
+        let pipeline_ms = turn_start.elapsed().as_millis() as i64;
+        record.latency_total_ms = Some(pipeline_ms + latency_asr_ms.unwrap_or(0));
+
+        self.turns_this_session.fetch_add(1, Ordering::Relaxed);
+
+        if let Err(err) = self.ledger.insert_turn(&record) {
+            error!(error = %err, turn_id = %record.id, "Failed to write turn to SQLite ledger");
+        }
+        self.ui.finish_turn(
+            turn_gen,
+            &record,
+            &self.ledger,
+            self.wake.is_enabled(),
+            self.wake.is_available(),
+        );
+        self.refresh_usage_summary();
+
+        SingleTurnExecution {
+            record,
+            barge_in_capture,
+            reply_asks_question,
+            turn_tainted,
+            allow_followup,
+            force_followup,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn execute_decision_reflex(
+        self: &Arc<Self>,
+        turn_gen: u64,
+        turn_start: Instant,
+        turn_cancel: &CancellationToken,
+        speak: bool,
+        duplex_enabled: bool,
+        ui_trigger: UiTriggerMode,
+        privacy_mode: bool,
+        verdict: TurnGateVerdict,
+        action: OsReflexAction,
+        record: &mut TurnRecord,
+    ) -> Option<BargeInCapture> {
+        let action_str = action.as_str().to_string();
+        let tool_call = action.to_tool_call();
+        record.route = RouteKind::T05Decision(action_str.clone());
+        record.matched_rule = Some(action_str);
+        record.model_id = Some(verdict.model.clone());
+        record.prompt_tokens = verdict.usage.as_ref().map(|u| u.total_input_tokens as i64);
+        record.completion_tokens = Some(0);
+        record.discourse_mode = Some(DiscourseMode::EphemeralT0.as_str().to_string());
+        record.latency_route_ms = Some(verdict.ms);
+        record.decision_ms = Some(verdict.ms);
+        record.decision_json = Some(verdict.to_ledger_json(true));
+
+        let active_turns = self
+            .session
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .active_thread_turns();
+        self.ui
+            .update_thread_state(active_turns, Some(DiscourseMode::EphemeralT0.as_str()));
+        self.ui.set_tool_running(
+            turn_gen,
+            &tool_call.name,
+            Some(UiRoute::GeminiFlash),
+            Some(&verdict.model),
+        );
+
+        let result = self
+            .actions
+            .execute_with_origin(&tool_call, ToolOrigin::Llm)
+            .await;
+        record.latency_exec_ms = Some(result.exec_ms);
+
+        let spoken = action.spoken_confirmation(&result);
+        if !result.ok {
+            record.error_text = Some(result.summary.clone());
+        }
+        let ledger_res = if privacy_mode {
+            redact_tool_result_for_ledger(&result)
+        } else {
+            result
+        };
+        record.tool_calls.push(ledger_res);
+        record.reply_text = Some(spoken.clone());
+        self.notify_status(&spoken);
+
+        let mut barge_in_capture = None;
+        if speak && !spoken.is_empty() && !turn_cancel.is_cancelled() {
+            self.ui.set_speaking(
+                turn_gen,
+                Some(&spoken),
+                Some(UiRoute::GeminiFlash),
+                Some(&verdict.model),
+                Some(&tool_call.name),
+                None,
+                false,
+            );
+            self.install_first_audio_hook(turn_gen, turn_start, Some(spoken.clone()));
+            let speaking_guard = self.submap.enter().await;
+            let (outcome, cap) = self
+                .speak_with_barge_in(&spoken, duplex_enabled, ui_trigger, turn_cancel)
+                .await;
+            if let Some(outcome) = outcome {
+                record.latency_ttfa_ms = outcome.latency_ttfa_ms;
+                record.barge_in_interrupted = outcome.interrupted;
+            }
+            if cap.is_some() {
+                record.barge_in_interrupted = true;
+                barge_in_capture = cap;
+            }
+            self.audio.set_playback_start_hook(None);
+            speaking_guard.release().await;
+        }
+        barge_in_capture
+    }
+
+    async fn speak_single(&self, text: &str, cancel: CancellationToken) -> Option<SpeakOutcome> {
+        match speak_text(Arc::clone(&self.tts), Arc::clone(&self.audio), text, cancel).await {
+            Ok(outcome) => Some(outcome),
+            Err(err) => {
+                warn!(error = %err, "TTS playback failed");
+                None
+            }
+        }
+    }
+}
+
+fn spoken_gemini_error(err: &GeminiError) -> String {
+    match err {
+        GeminiError::MissingApiKey | GeminiError::InvalidApiKeyFormat => {
+            "Gemini API key is not configured.".to_string()
+        }
+        GeminiError::Timeout(_) => "Sorry, that request timed out.".to_string(),
+        GeminiError::ModelNotFound { .. } | GeminiError::InvalidModelName { .. } => {
+            "The configured Gemini model is unavailable.".to_string()
+        }
+        GeminiError::ApiError { status: 429, .. } => {
+            "Sorry, Gemini is rate limited right now.".to_string()
+        }
+        _ => "Sorry, I couldn't complete that request.".to_string(),
+    }
+}
+
+/// Async crash triage ingestion shared by `IpcRequest::NotifyCrash` and `coredump_poll_handle`.
+///
+/// Order of operations:
+/// 1. Validate/sanitize fields, check drawer saturation (accounting for `job_diff` cards), and
+///    atomically reserve an in-flight `CrashTriagePermit` via `CrashTriageTracker::begin` -> spends
+///    0 `coredumpctl` or Decisions API calls when gated or saturated.
+/// 2. With zero mutexes held across `.await`, optionally fetch a bounded `coredumpctl info`
+///    excerpt and score the crash with `DecisionClient::evaluate_crash`.
+/// 3. Commit the permit ONLY when low-severity noise is intentionally suppressed OR `surfaces.register`
+///    succeeds; roll back the permit (restoring prior cooldown & releasing the in-flight slot) on
+///    `DrawerFull` or daemon shutdown cancellation so unsurfaced crashes are never permanently dropped.
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+async fn ingest_crash_notification_with_fetcher<F, Fut>(
+    crash_triage: &CrashTriageTracker,
+    decisions: &DecisionClient,
+    surfaces: &SurfaceRegistry,
+    ui: &UiStatePublisher,
+    shutdown: &CancellationToken,
+    pid: u32,
+    comm: &str,
+    exe: &str,
+    signal: &str,
+    fetch_excerpt: F,
+) -> (IpcResponse, bool)
+where
+    F: FnOnce(u32) -> Fut,
+    Fut: Future<Output = String>,
+{
+    ingest_crash_notification_inner(
+        crash_triage,
+        decisions,
+        surfaces,
+        ui,
+        shutdown,
+        None,
+        pid,
+        comm,
+        exe,
+        signal,
+        fetch_excerpt,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn ingest_crash_notification_inner<F, Fut>(
+    crash_triage: &CrashTriageTracker,
+    decisions: &DecisionClient,
+    surfaces: &SurfaceRegistry,
+    ui: &UiStatePublisher,
+    shutdown: &CancellationToken,
+    ledger: Option<&Ledger>,
+    pid: u32,
+    comm: &str,
+    exe: &str,
+    signal: &str,
+    fetch_excerpt: F,
+) -> (IpcResponse, bool)
+where
+    F: FnOnce(u32) -> Fut,
+    Fut: Future<Output = String>,
+{
+    let event = match sanitize_crash_event(pid, comm, exe, signal) {
+        Ok(ev) => ev,
+        Err(message) => return (IpcResponse::Error { message }, false),
+    };
+    let pending = surfaces.pending_drawer_count_by_category("crash_triage");
+    let job_diff_count = surfaces.pending_drawer_count_by_category("job_diff");
+    let remaining_drawer_slots = A2UI_MAX_DRAWER_SURFACES.saturating_sub(job_diff_count);
+    let drawer_saturated = remaining_drawer_slots == 0
+        || pending.saturating_add(crash_triage.in_flight()) >= remaining_drawer_slots;
+
+    let permit = match crash_triage.begin(event, pending, drawer_saturated) {
+        CrashTriageBeginOutcome::Accepted(permit) => permit,
+        CrashTriageBeginOutcome::Disabled => {
+            return (
+                IpcResponse::Ok {
+                    message: "Crash triage is disabled in config.".to_string(),
+                },
+                false,
+            );
+        }
+        CrashTriageBeginOutcome::IgnoredSelf { comm } => {
+            return (
+                IpcResponse::Ok {
+                    message: format!("Ignored internal crash notification for {comm}."),
+                },
+                false,
+            );
+        }
+        CrashTriageBeginOutcome::CooldownActive {
+            binary,
+            retry_after_secs,
+        } => {
+            return (
+                IpcResponse::Ok {
+                    message: format!(
+                        "Crash triage cooldown active for {binary} ({retry_after_secs}s remaining)."
+                    ),
+                },
+                false,
+            );
+        }
+        CrashTriageBeginOutcome::PendingLimitReached { max } => {
+            return (
+                IpcResponse::Ok {
+                    message: format!(
+                        "Crash triage drawer limit reached ({max} pending cards); dismiss one first."
+                    ),
+                },
+                true,
+            );
+        }
+    };
+
+    // RAII `permit` holds an in-flight slot with ZERO mutex held across `.await`.
+    let event = permit.event().clone();
+    let dedup_key = permit.dedup_key().to_string();
+
+    let assessment = if decisions.is_available() {
+        let cancel = shutdown.child_token();
+        let excerpt_res = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => None,
+            ex = fetch_excerpt(event.pid) => Some(ex),
+        };
+        let Some(excerpt) = excerpt_res else {
+            permit.rollback();
+            return (
+                IpcResponse::Ok {
+                    message: "Cancelled crash triage during daemon shutdown.".to_string(),
+                },
+                true,
+            );
+        };
+        match decisions
+            .evaluate_crash(&event.comm, &event.exe, &event.signal, &excerpt, &cancel)
+            .await
+        {
+            Ok(verdict) => {
+                if let Some(l) = ledger {
+                    let _ = l.record_api_usage(
+                        API_USAGE_KIND_CRASH_TRIAGE,
+                        &decisions.config().model,
+                        0,
+                        0,
+                        Some(verdict.decision_ms.min(i64::MAX as u64) as i64),
+                    );
+                }
+                if verdict.should_suppress() {
+                    info!(
+                        pid = event.pid,
+                        comm = %event.comm,
+                        signal = %event.signal,
+                        severity = %verdict.severity_label,
+                        severity_score = verdict.severity_score,
+                        should_interrupt = verdict.should_interrupt,
+                        category = %verdict.likely_category,
+                        decision_ms = verdict.decision_ms,
+                        "Suppressed low-severity crash notification via Decisions API"
+                    );
+                    permit.commit();
+                    return (
+                        IpcResponse::Ok {
+                            message: format!(
+                                "Suppressed low-severity crash for {} (PID {}, {}, severity={}, category={}).",
+                                event.comm,
+                                event.pid,
+                                event.signal,
+                                verdict.severity_label,
+                                verdict.likely_category,
+                            ),
+                        },
+                        false,
+                    );
+                }
+                Some(verdict.to_assessment())
+            }
+            Err(DecisionError::Cancelled) if cancel.is_cancelled() => {
+                permit.rollback();
+                return (
+                    IpcResponse::Ok {
+                        message: "Cancelled crash triage during daemon shutdown.".to_string(),
+                    },
+                    true,
+                );
+            }
+            Err(err) => {
+                warn!(
+                    pid = event.pid,
+                    comm = %event.comm,
+                    signal = %event.signal,
+                    error = %err,
+                    "Crash triage Decisions API evaluation failed; failing open with baseline card"
+                );
+                None
+            }
+        }
+    } else {
+        None
+    };
+
+    if shutdown.is_cancelled() {
+        permit.rollback();
+        return (
+            IpcResponse::Ok {
+                message: "Cancelled crash triage during daemon shutdown.".to_string(),
+            },
+            true,
+        );
+    }
+
+    let surface = build_crash_triage_surface_with_assessment(
+        event.pid,
+        &event.comm,
+        &event.exe,
+        &event.signal,
+        Utc::now().timestamp_millis(),
+        assessment.as_ref(),
+    );
+    if let Err(err) = surfaces.register(
+        surface,
+        SurfacePayload::CrashTriage {
+            pid: event.pid,
+            comm: event.comm.clone(),
+            exe: event.exe.clone(),
+            signal: event.signal.clone(),
+        },
+        Some(dedup_key),
+    ) {
+        let deferred = matches!(err, orca::a2ui::A2UiError::DrawerFull { .. });
+        permit.rollback();
+        return (
+            IpcResponse::Error {
+                message: format!("failed to register crash triage card: {err}"),
+            },
+            deferred,
+        );
+    }
+    permit.commit();
+    sync_surfaces_to_ui(surfaces, ui);
+    let message = match assessment {
+        Some(ref a) => format!(
+            "Surfaced crash triage card for {} (PID {}, {}, severity={}, category={}).",
+            event.comm, event.pid, event.signal, a.severity_label, a.likely_category
+        ),
+        None => format!(
+            "Surfaced crash triage card for {} (PID {}, {}).",
+            event.comm, event.pid, event.signal
+        ),
+    };
+    (IpcResponse::Ok { message }, false)
+}
+
+#[tokio::main]
+async fn main() -> ExitCode {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("orca=info")),
+        )
+        .with_target(false)
+        .compact()
+        .init();
+
+    let cli = Cli::parse();
+
+    let active_config_path = cli
+        .config
+        .as_deref()
+        .map(expand_tilde)
+        .or_else(|| {
+            std::env::var_os("ORCA_CONFIG")
+                .filter(|v| !v.is_empty())
+                .map(|v| expand_tilde(std::path::Path::new(&v)))
+        })
+        .unwrap_or_else(default_config_path);
+
+    let mut cfg = match load_config(cli.config.as_deref()) {
+        Ok(c) => c,
+        Err(err) => {
+            error!(error = %err, "Failed to load configuration");
+            return ExitCode::FAILURE;
+        }
+    };
+    if let Some(sock) = cli.socket {
+        cfg.ipc.socket_path = expand_tilde(&sock);
+    }
+    if let Some(db) = cli.ledger {
+        cfg.ledger.db_path = expand_tilde(&db);
+    }
+    if cli.no_wake {
+        cfg.wake.enabled = false;
+    }
+    if cli.no_notifications {
+        cfg.notifications.enabled = false;
+    }
+
+    let ledger = match Ledger::open_with_retention(&cfg.ledger.db_path, cfg.ledger.retention_days) {
+        Ok(l) => l,
+        Err(err) => {
+            error!(
+                path = %cfg.ledger.db_path.display(),
+                error = %err,
+                "Failed to initialize SQLite WAL ledger"
+            );
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let gemini = match GeminiClient::new(cfg.gemini.clone()) {
+        Ok(g) => Arc::new(g),
+        Err(err) => {
+            error!(error = %err, "Failed to initialize Gemini HTTP/2 client");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let decisions = match DecisionClient::new(cfg.decisions.clone(), cfg.gemini.api_key.clone()) {
+        Ok(d) => d,
+        Err(err) => {
+            warn!(error = %err, "Failed to initialize Decisions API client; running fail-open without Decisions");
+            let mut disabled = cfg.decisions.clone();
+            disabled.enabled = false;
+            DecisionClient::new(disabled, None).expect("disabled DecisionClient must initialize")
+        }
+    };
+
+    if cli.validate_model {
+        if gemini.is_configured() {
+            match gemini.validate_model().await {
+                Ok(info) => info!(model = %info.model_id, "Validated Gemini model against /v1beta/models"),
+                Err(err) => {
+                    error!(error = %err, "Gemini model validation failed");
+                    return ExitCode::FAILURE;
+                }
+            }
+        } else {
+            warn!("--validate-model requested, but GEMINI_API_KEY is not configured");
+        }
+    }
+
+    let (jobs, mut job_rx) =
+        match JobManager::open(&cfg.ledger.db_path, cfg.jobs.clone(), cfg.ledger.retention_days) {
+            Ok((jm, rx)) => (jm.with_worker_sandbox(cfg.jobs.worker_sandbox), rx),
+            Err(err) => {
+                error!(
+                    path = %cfg.ledger.db_path.display(),
+                    error = %err,
+                    "Failed to initialize async JobManager"
+                );
+                return ExitCode::FAILURE;
+            }
+        };
+    let last_announced_job_id: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+
+    let audio = Arc::new(AudioManager::new(cfg.audio.clone()));
+    let asr = AsrEngine::new(cfg.asr.clone());
+    let wake = WakeController::new(cfg.wake.clone(), cfg.audio.clone());
+    let (tts, tts_status_note) = create_tts_engine(&cfg.tts);
+
+    let vad_session = try_load_silero_vad(&cfg.wake.models_dir, &cfg.wake.ort_dylib_path)
+        .map(|s| Arc::new(Mutex::new(s)));
+    let initial_aec_active = tokio::task::spawn_blocking({
+        let audio_cfg = cfg.audio.clone();
+        move || probe_live_aec_active(&audio_cfg)
+    })
+    .await
+    .unwrap_or(false);
+    let initial_conv_mode = cfg.duplex.conversation_mode_default;
+    let initial_builtin_speaker = detect_builtin_speaker_output().await;
+    let initial_barge_in_armed = cfg.duplex.should_arm_barge_in(
+        vad_session.is_some(),
+        initial_aec_active,
+        initial_builtin_speaker,
+    );
+
+    let submap = SubmapController::new(cfg.effective_hyprland_escape_submap());
+    let ducker = AudioDucker::new(
+        cfg.audio.duck_on_listen,
+        cfg.audio.effective_duck_volume_pct(),
+    );
+    let ptt = PttSessionManager::with_ducker(
+        Arc::clone(&submap),
+        Arc::clone(&ducker),
+        cfg.audio.min_ptt_duration_ms,
+    );
+    audio.reset_audio_level();
+    let ui = UiStatePublisher::new(
+        default_ui_state_path(),
+        Some(gemini.model_id()),
+        tts.name(),
+        wake.is_enabled(),
+        wake.is_available(),
+        cfg.ledger.privacy_mode,
+        Some(&ledger),
+    );
+    let surfaces = Arc::new(SurfaceRegistry::new());
+    let overlay_expiry_cancel: Arc<Mutex<Option<CancellationToken>>> = Arc::new(Mutex::new(None));
+    let glance_expiry_cancel: Arc<Mutex<Option<CancellationToken>>> = Arc::new(Mutex::new(None));
+    let timers = TimerManager::new();
+    let (timer_fire_tx, mut timer_fire_rx) = mpsc::unbounded_channel::<TimerCompletion>();
+    let routines_path = default_routines_path();
+    let routines_cache: Arc<Mutex<(Option<SystemTime>, RoutineStore)>> =
+        Arc::new(Mutex::new((None, RoutineStore::empty())));
+    let _ = load_routines_from_disk(&routines_path, &routines_cache);
+    let crash_triage = CrashTriageTracker::new(&cfg.events);
+    let active_turn: Arc<Mutex<Option<ActiveTurn>>> = Arc::new(Mutex::new(None));
+    let pending_browser_approvals: PendingBrowserApprovals =
+        Arc::new(Mutex::new(HashMap::new()));
+    let browser_approver = DaemonBrowserApprovalRequester {
+        surfaces: Arc::clone(&surfaces),
+        overlay_expiry_cancel: Arc::clone(&overlay_expiry_cancel),
+        ui: Arc::clone(&ui),
+        pending: Arc::clone(&pending_browser_approvals),
+    };
+
+    let shutdown = CancellationToken::new();
+
+    // Start Milestone 2 native browser bridge listener (`$XDG_RUNTIME_DIR/orca/browser.sock`).
+    let (browser, browser_server_handle) = if cfg.browser.enabled {
+        let ui_browser = Arc::clone(&ui);
+        let status_cb: Arc<dyn Fn(bool) + Send + Sync> = Arc::new(move |connected| {
+            ui_browser.update_browser_connected(connected);
+        });
+        match BrowserManager::start(cfg.browser.clone(), shutdown.clone(), Some(status_cb)).await {
+            Ok((mgr, handle)) => {
+                let ui_activity = Arc::clone(&ui);
+                let activity_privacy = cfg.ledger.privacy_mode;
+                let activity_cb: ActivityCallback = Arc::new(move |activity| {
+                    let display =
+                        format_browser_activity_for_ui(activity.as_deref(), activity_privacy);
+                    ui_activity.update_browser_activity(display.as_deref());
+                });
+                mgr.set_on_activity_change(Some(activity_cb));
+                (Some(mgr), Some(handle))
+            }
+            Err(err) => {
+                warn!(
+                    error = %err,
+                    "Failed to bind browser bridge socket; continuing without native browser control"
+                );
+                (None, None)
+            }
+        }
+    } else {
+        (None, None)
+    };
+
+    // Keep clipboard reads available in-memory for Gemini grounding while redacting
+    // persisted ledger records via `redact_tool_result_for_ledger` when `privacy_mode` is enabled,
+    // enforcing screen_inspect and personal memory privacy explicitly, and honoring
+    // `send_window_title` / `send_open_apps` when returning desktop status to Gemini.
+    let mut actions = ActionExecutor::new(false)
+        .with_llm_context_privacy(cfg.gemini.send_window_title, cfg.gemini.send_open_apps)
+        .with_jobs_config(cfg.jobs.clone())
+        .with_gemini_config(cfg.gemini.clone())
+        .with_screen_inspect_privacy_mode(cfg.ledger.privacy_mode)
+        .with_memory_privacy_mode(cfg.ledger.privacy_mode);
+    let routine_actions = actions.clone();
+    actions = actions.with_assistant_backend(Arc::new(DaemonAssistantBridge {
+        ledger: ledger.clone(),
+        privacy_mode: cfg.ledger.privacy_mode,
+        timers: timers.clone(),
+        timer_fire_tx: timer_fire_tx.clone(),
+        routines_path: routines_path.clone(),
+        routines_cache: Arc::clone(&routines_cache),
+        routine_actions,
+        ui: Arc::clone(&ui),
+    }));
+    if cfg.jobs.enabled {
+        actions = actions.with_job_backend(Arc::new(DaemonJobBridge {
+            jobs: jobs.clone(),
+            jobs_cfg: cfg.jobs.clone(),
+            last_announced_job_id: Arc::clone(&last_announced_job_id),
+            surfaces: Arc::clone(&surfaces),
+            overlay_expiry_cancel: Arc::clone(&overlay_expiry_cancel),
+            ui: Arc::clone(&ui),
+        }));
+    }
+    if let Some(ref browser_mgr) = browser {
+        actions = actions.with_browser_backend(Arc::new(DaemonBrowserBridge {
+            browser: browser_mgr.clone(),
+            decisions: decisions.clone(),
+            gemini: Arc::clone(&gemini),
+            approver: browser_approver.clone(),
+            active_turn: Arc::clone(&active_turn),
+        }));
+    }
+    // Only expose ReadOnly & Safe tools to Gemini (excludes window_close_active, system_lock & system_suspend).
+    // Omit delegation tools when `[jobs].enabled = false` and browser tools when disabled.
+    let tools: Vec<ToolSpec> = gemini_tool_declarations()
+        .into_iter()
+        .filter(|t| {
+            if !cfg.jobs.enabled
+                && matches!(
+                    t.name.as_str(),
+                    "delegate_task" | "get_job_details" | "control_job"
+                )
+            {
+                return false;
+            }
+            if browser.is_none() && is_browser_tool_name(&t.name) {
+                return false;
+            }
+            true
+        })
+        .collect();
+
+    let server = match IpcServer::bind(&cfg.ipc.socket_path).await {
+        Ok(s) => s,
+        Err(err) => {
+            error!(
+                socket = %cfg.ipc.socket_path.display(),
+                error = %err,
+                "Failed to bind IPC socket"
+            );
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let session_id = Uuid::new_v4().to_string();
+    info!(
+        session = %session_id,
+        socket = %cfg.ipc.socket_path.display(),
+        ledger = %cfg.ledger.db_path.display(),
+        tts = tts.name(),
+        wake_enabled = wake.is_enabled(),
+        wake_available = wake.is_available(),
+        gemini_model = gemini.model_id(),
+        gemini_configured = gemini.is_configured(),
+        decisions_enabled = decisions.is_available(),
+        decisions_model = %decisions.config().model,
+        worker_sandbox = jobs.worker_sandbox().as_str(),
+        conversation_mode = initial_conv_mode,
+        vad_loaded = vad_session.is_some(),
+        aec_active = initial_aec_active,
+        builtin_speaker_active = initial_builtin_speaker,
+        duplex_barge_in_armed = initial_barge_in_armed,
+        "orcad started"
+    );
+    if let Some(note) = wake.status_note() {
+        info!(wake = %note, "Wake-word status");
+    }
+    if let Some(ref note) = tts_status_note {
+        info!(tts = %note, "TTS status");
+    }
+
+    info!(
+        ui_state = %ui.path().display(),
+        audio_level = %audio.level_path().display(),
+        "Initialized UI presence state publisher"
+    );
+
+    let session = Arc::new(Mutex::new(SessionService::new(cfg.gemini.thread_idle_secs)));
+    let thread_expiry_cancel: Arc<Mutex<Option<CancellationToken>>> = Arc::new(Mutex::new(None));
+
+    let state = Arc::new(DaemonState {
+        config: cfg,
+        active_config_path,
+        session_id,
+        started_at: Instant::now(),
+        ledger,
+        jobs,
+        last_announced_job_id,
+        audio,
+        asr,
+        wake,
+        tts,
+        tts_status_note,
+        gemini,
+        decisions,
+        actions,
+        tools,
+        turns_this_session: AtomicU64::new(0),
+        next_turn_seq: AtomicU64::new(0),
+        active_turn,
+        turn_gate: AsyncMutex::new(()),
+        submap,
+        ducker,
+        ptt,
+        wake_submap_guard: AsyncMutex::new(None),
+        wake_duck_lease: AsyncMutex::new(None),
+        ui,
+        surfaces,
+        overlay_expiry_cancel,
+        glance_expiry_cancel,
+        timers,
+        routines_path,
+        routines_cache,
+        crash_triage,
+        session,
+        thread_expiry_cancel,
+        shutdown: shutdown.clone(),
+        browser,
+        browser_approver,
+        pending_browser_approvals,
+        next_browser_op_id: AtomicU64::new(0),
+        active_browser_cancels: Arc::new(Mutex::new(HashMap::new())),
+        conversation_mode: AtomicBool::new(initial_conv_mode),
+        awaiting_followup: Arc::new(AtomicBool::new(false)),
+        aec_active: AtomicBool::new(initial_aec_active),
+        builtin_speaker_active: Arc::new(AtomicBool::new(initial_builtin_speaker)),
+        builtin_speaker_checked_at: Mutex::new(Some(Instant::now())),
+        vad_session,
+        barge_in_missing_vad_logged: AtomicBool::new(false),
+    });
+    // Populate ui_state.json with persisted recent jobs, pending worktree diff cards & duplex flags right away on startup.
+    state
+        .ui
+        .update_duplex_state(initial_conv_mode, initial_barge_in_armed);
+    state.refresh_ui_jobs();
+    state.rehydrate_pending_worktree_diff_cards();
+    state.refresh_usage_summary();
+
+    // Background countdown timer completion listener: chimes, notifies, updates usage_summary +
+    // Timers A2UI card, and speaks "Timer done: <label>." cleanly when idle.
+    let timer_state = Arc::clone(&state);
+    let timer_shutdown = shutdown.clone();
+    let timer_worker_handle = tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                _ = timer_shutdown.cancelled() => break,
+                maybe_done = timer_fire_rx.recv() => {
+                    match maybe_done {
+                        Some(done) => timer_state.deliver_timer_completion(done).await,
+                        None => break,
+                    }
+                }
+            }
+        }
+    });
+
+    // Non-blocking background model validation when API key is configured.
+    if state.gemini.is_configured() && !cli.validate_model {
+        let bg = Arc::clone(&state);
+        tokio::spawn(async move {
+            match bg.gemini.validate_model().await {
+                Ok(info) => {
+                    info!(model = %info.model_id, "Verified Gemini model against /v1beta/models");
+                }
+                Err(err) => {
+                    warn!(error = %err, "Startup Gemini model check reported an issue");
+                }
+            }
+        });
+    }
+
+    // Periodic background ledger retention pruning while orcad stays resident.
+    if state.config.ledger.retention_days > 0 {
+        let prune_state = Arc::clone(&state);
+        let retention_days = state.config.ledger.retention_days;
+        let prune_shutdown = shutdown.clone();
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(std::time::Duration::from_secs(6 * 3600));
+            interval.tick().await; // skip immediate tick (already pruned at startup)
+            loop {
+                tokio::select! {
+                    _ = prune_shutdown.cancelled() => break,
+                    _ = interval.tick() => {
+                        match prune_state.ledger.prune_retention(retention_days) {
+                            Ok(deleted) if deleted > 0 => {
+                                prune_state.refresh_ui_metadata();
+                                info!(deleted, retention_days, "Pruned expired ledger turns");
+                            }
+                            Ok(_) => {}
+                            Err(err) => {
+                                warn!(error = %err, "Periodic ledger retention prune failed");
+                            }
+                        }
+                        match prune_state.jobs.prune_older_than(retention_days) {
+                            Ok(deleted) if deleted > 0 => {
+                                prune_state.refresh_ui_jobs();
+                                info!(deleted, retention_days, "Pruned expired delegated jobs");
+                            }
+                            Ok(_) => {}
+                            Err(err) => {
+                                warn!(error = %err, "Periodic delegated jobs retention prune failed");
+                            }
+                        }
+                    }
+                }
+            }
+        });
+    }
+
+    // Background job event consumer: keeps ui_state.json serialized through a single writer
+    // and enqueues completed/failed jobs for non-intrusive spoken announcements.
+    let announcement_queue = AnnouncementQueue::new();
+    let job_event_state = Arc::clone(&state);
+    let job_event_queue = Arc::clone(&announcement_queue);
+    let job_event_shutdown = shutdown.clone();
+    let job_event_handle = tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                _ = job_event_shutdown.cancelled() => break,
+                maybe_ev = job_rx.recv() => {
+                    match maybe_ev {
+                        Some(JobEvent::Updated(_)) => {
+                            job_event_state.refresh_ui_jobs();
+                        }
+                        Some(JobEvent::Cancelled(summary)) => {
+                            // Never announce user-initiated cancels; refresh authoritative job snapshot
+                            // and attach a review card if partial isolated edits were preserved (H2).
+                            job_event_state.refresh_ui_jobs();
+                            if summary.worktree_state.as_deref() == Some("pending_review") {
+                                if let Ok(detail) = job_event_state.jobs.get_job(Some(&summary.id)) {
+                                    job_event_state.attach_job_diff_surface(&detail, None);
+                                }
+                            }
+                        }
+                        Some(JobEvent::Completed(detail)) => {
+                            job_event_state.refresh_ui_jobs();
+                            if detail.job.worktree_state.as_deref() == Some("pending_review") {
+                                job_event_state.attach_job_diff_surface(&detail, None);
+                            }
+                            // Defer `set_last_announced_job` and `record_background_job_note`
+                            // until the announcement worker actually delivers the announcement
+                            // between turns so a mid-PTT completion cannot steal an active
+                            // follow-up about an earlier announced job.
+                            job_event_queue.push(PendingJobAnnouncement {
+                                job_id: detail.job.id,
+                                title: detail.job.title,
+                                status: detail.job.status,
+                                enqueued_at: Instant::now(),
+                            });
+                        }
+                        Some(JobEvent::Failed(detail)) => {
+                            job_event_state.refresh_ui_jobs();
+                            if detail.job.worktree_state.as_deref() == Some("pending_review") {
+                                job_event_state.attach_job_diff_surface(&detail, None);
+                            }
+                            job_event_queue.push(PendingJobAnnouncement {
+                                job_id: detail.job.id,
+                                title: detail.job.title,
+                                status: detail.job.status,
+                                enqueued_at: Instant::now(),
+                            });
+                        }
+                        None => break,
+                    }
+                }
+            }
+        }
+    });
+
+    // Dedicated announcement worker: waits for active PTT/voice turns to finish before
+    // coalescing and speaking completion announcements with instant barge-in support.
+    let ann_state = Arc::clone(&state);
+    let ann_queue = Arc::clone(&announcement_queue);
+    let ann_shutdown = shutdown.clone();
+    let ann_worker_handle = tokio::spawn(async move {
+        loop {
+            if !ann_queue.has_pending() {
+                tokio::select! {
+                    _ = ann_shutdown.cancelled() => break,
+                    _ = ann_queue.notify.notified() => {}
+                }
+            }
+            if ann_shutdown.is_cancelled() {
+                break;
+            }
+
+            // Never interrupt active PTT recording or hands-free follow-up listening.
+            while ann_state.ptt.is_active()
+                || ann_state.audio.is_ptt_active()
+                || ann_state.is_awaiting_followup()
+            {
+                tokio::select! {
+                    _ = ann_shutdown.cancelled() => return,
+                    _ = tokio::time::sleep(Duration::from_millis(50)) => {}
+                }
+            }
+
+            // Serialize cleanly with active voice turns via turn_gate.
+            let gate = tokio::select! {
+                _ = ann_shutdown.cancelled() => break,
+                g = ann_state.turn_gate.lock() => g,
+            };
+
+            // Re-check PTT & follow-up listening after acquiring turn_gate so we never talk over a just-started hold.
+            if ann_state.ptt.is_active()
+                || ann_state.audio.is_ptt_active()
+                || ann_state.is_awaiting_followup()
+            {
+                drop(gate);
+                tokio::select! {
+                    _ = ann_shutdown.cancelled() => break,
+                    _ = tokio::time::sleep(Duration::from_millis(50)) => continue,
+                }
+            }
+
+            let items = ann_queue.drain();
+            if let Some(coalesced) =
+                format_coalesced_announcement(&items, Instant::now(), STALE_ANNOUNCEMENT_WINDOW)
+            {
+                // Inject strictly (job_id, user-derived short title, status) into Gemini history
+                // right as the announcement is delivered (NEVER untrusted summary/full_response).
+                for item in &items {
+                    ann_state
+                        .gemini
+                        .record_background_job_note(&item.job_id, &item.title, item.status)
+                        .await;
+                }
+                ann_state.deliver_job_announcement(coalesced).await;
+            }
+            drop(gate);
+        }
+    });
+
+    // Start local trigger-word listener if models are available (returns None cleanly otherwise).
+    let (wake_tx, mut wake_rx) = mpsc::channel::<WakeNotification>(16);
+    let wake_listener_handle = state
+        .wake
+        .spawn_listener_notifications(wake_tx, shutdown.clone());
+
+    let wake_consumer_state = Arc::clone(&state);
+    let wake_consumer_shutdown = shutdown.clone();
+    let wake_consumer_handle = tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                _ = wake_consumer_shutdown.cancelled() => break,
+                maybe_notif = wake_rx.recv() => {
+                    match maybe_notif {
+                        Some(WakeNotification::Detected { wake_score, model_used }) => {
+                            wake_consumer_state
+                                .handle_wake_detected(wake_score, &model_used)
+                                .await;
+                        }
+                        Some(WakeNotification::SegmentReady(ev)) => {
+                            let st = Arc::clone(&wake_consumer_state);
+                            tokio::spawn(async move {
+                                st.handle_wake_event(ev).await;
+                            });
+                        }
+                        Some(WakeNotification::CaptureAborted) => {
+                            wake_consumer_state.release_wake_submap().await;
+                            wake_consumer_state.audio.reset_audio_level();
+                            wake_consumer_state.ui.set_idle_if_active();
+                        }
+                        None => break,
+                    }
+                }
+            }
+        }
+    });
+
+    // Lightweight periodic coredumpctl poller (never auto-runs paid jobs; only surfaces A2UI cards
+    // for NEW user-owned crashes strictly after daemon startup, gated by CrashTriageTracker).
+    let coredump_poll_handle = if state.config.events.crash_triage_enabled {
+        let poll_state = Arc::clone(&state);
+        let poll_shutdown = shutdown.clone();
+        Some(tokio::spawn(async move {
+            #[cfg(unix)]
+            let current_uid: u32 = {
+                use std::os::unix::fs::MetadataExt;
+                std::fs::metadata("/proc/self")
+                    .map(|m| m.uid())
+                    .unwrap_or(1000)
+            };
+            #[cfg(not(unix))]
+            let current_uid: u32 = 1000;
+
+            let mut watermark_usec = Utc::now().timestamp_micros();
+            let mut interval = tokio::time::interval(Duration::from_secs(30));
+            interval.tick().await; // skip immediate startup tick
+            loop {
+                tokio::select! {
+                    _ = poll_shutdown.cancelled() => break,
+                    _ = interval.tick() => {
+                        // L2 & M6: Bound query with `--since` and ensure child is killed on timeout drop.
+                        let since_secs = (watermark_usec / 1_000_000).saturating_sub(1).max(0);
+                        let since_arg = format!("@{since_secs}");
+                        let mut cmd = Command::new("coredumpctl");
+                        cmd.args(["list", "--no-pager", "--json=short", "--since", &since_arg])
+                            .kill_on_drop(true)
+                            .stdin(std::process::Stdio::null())
+                            .stderr(std::process::Stdio::null());
+                        let out = tokio::time::timeout(Duration::from_secs(5), cmd.output()).await;
+                        if let Ok(Ok(output)) = out {
+                            if output.status.success() {
+                                let raw = String::from_utf8_lossy(&output.stdout);
+                                let events = parse_coredumpctl_list_json(
+                                    &raw,
+                                    current_uid,
+                                    watermark_usec,
+                                );
+                                for (ts_usec, ev) in events {
+                                    let (_resp, deferred) = poll_state
+                                        .ingest_crash_notification(
+                                            ev.pid,
+                                            &ev.comm,
+                                            &ev.exe,
+                                            &ev.signal,
+                                        )
+                                        .await;
+                                    if deferred {
+                                        // Do NOT advance watermark past cap-rejected crashes so
+                                        // they surface once the user dismisses an existing card.
+                                        break;
+                                    }
+                                    if ts_usec > watermark_usec {
+                                        watermark_usec = ts_usec;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }))
+    } else {
+        None
+    };
+
+    // Handle SIGINT and SIGTERM gracefully.
+    let signal_shutdown = shutdown.clone();
+    tokio::spawn(async move {
+        wait_for_shutdown_signal().await;
+        info!("Shutdown signal received");
+        signal_shutdown.cancel();
+    });
+
+    let ipc_state = Arc::clone(&state);
+    let ipc_res = server
+        .serve(shutdown.clone(), move |req| {
+            let st = Arc::clone(&ipc_state);
+            async move { st.handle_ipc(req).await }
+        })
+        .await;
+
+    // Guarantee any active capture, playback, background jobs, UI presence state, overlays, or Hyprland submap is cleanly torn down on exit.
+    // Cancel `shutdown` and join all wake/event background producers BEFORE the final `ducker.force_restore()`
+    // so no late wake event can ever re-duck playback after teardown.
+    shutdown.cancel();
+    let _ = state.ptt.abort_for_cancel(state.audio.as_ref()).await;
+    state.release_wake_submap().await;
+    state.cancel_active_turn();
+    state.cancel_thread_expiry_timer();
+    cancel_glance_expiry(&state.glance_expiry_cancel);
+    let _ = state.timers.cancel_all_timers();
+    state.dismiss_active_overlay();
+    state.jobs.shutdown().await;
+    if let Some(h) = wake_listener_handle {
+        let _ = h.await;
+    }
+    if let Some(h) = coredump_poll_handle {
+        let _ = h.await;
+    }
+    if let Some(h) = browser_server_handle {
+        let _ = h.await;
+    }
+    let _ = timer_worker_handle.await;
+    let _ = wake_consumer_handle.await;
+    let _ = job_event_handle.await;
+    let _ = ann_worker_handle.await;
+    state.audio.reset_audio_level();
+    state.ui.set_idle();
+    state.submap.force_reset().await;
+    state.ducker.force_restore().await;
+
+    match ipc_res {
+        Ok(()) => {
+            info!("orcad stopped cleanly");
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            error!(error = %err, "IPC server terminated with error");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+async fn wait_for_shutdown_signal() {
+    let ctrl_c = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+
+    #[cfg(unix)]
+    let terminate = async {
+        if let Ok(mut sig) =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        {
+            sig.recv().await;
+        }
+    };
+
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+
+    tokio::select! {
+        _ = ctrl_c => {}
+        _ = terminate => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, AtomicUsize};
+
+    struct MockCaptureBackend {
+        active: AtomicBool,
+        starts: AtomicUsize,
+        stops: AtomicUsize,
+        aborts: AtomicUsize,
+        next_duration_ms: Mutex<i64>,
+        min_duration_ms: u64,
+    }
+
+    impl MockCaptureBackend {
+        fn new(next_duration_ms: i64, min_duration_ms: u64) -> Self {
+            Self {
+                active: AtomicBool::new(false),
+                starts: AtomicUsize::new(0),
+                stops: AtomicUsize::new(0),
+                aborts: AtomicUsize::new(0),
+                next_duration_ms: Mutex::new(next_duration_ms),
+                min_duration_ms,
+            }
+        }
+
+        fn set_next_duration_ms(&self, ms: i64) {
+            *self.next_duration_ms.lock().unwrap() = ms;
+        }
+    }
+
+    #[async_trait]
+    impl CaptureBackend for MockCaptureBackend {
+        async fn start(&self) -> Result<(), AudioError> {
+            if self.active.swap(true, Ordering::SeqCst) {
+                return Err(AudioError::PttAlreadyActive);
+            }
+            self.starts.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+
+        async fn stop(&self) -> Result<PttStopResult, AudioError> {
+            if !self.active.swap(false, Ordering::SeqCst) {
+                return Err(AudioError::PttNotActive);
+            }
+            self.stops.fetch_add(1, Ordering::SeqCst);
+            let dur = *self.next_duration_ms.lock().unwrap();
+            if self.min_duration_ms > 0 && (dur.max(0) as u64) < self.min_duration_ms {
+                return Ok(PttStopResult::TooShort { duration_ms: dur });
+            }
+            Ok(PttStopResult::Recorded(PttRecording {
+                wav_path: PathBuf::from("/tmp/mock-ptt.wav"),
+                duration_ms: dur,
+                sample_count: ((dur.max(0) as usize) * 16).max(1),
+            }))
+        }
+
+        async fn abort(&self) {
+            self.active.store(false, Ordering::SeqCst);
+            self.aborts.fetch_add(1, Ordering::SeqCst);
+        }
+
+        fn is_active(&self) -> bool {
+            self.active.load(Ordering::SeqCst)
+        }
+    }
+
+    fn recording_submap(name: Option<&str>) -> (Arc<SubmapController>, Arc<Mutex<Vec<SubmapCommand>>>) {
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let log_clone = Arc::clone(&log);
+        let ctrl = SubmapController::with_dispatcher(name, move |cmd| {
+            let log = Arc::clone(&log_clone);
+            async move {
+                log.lock().unwrap().push(cmd);
+            }
+        });
+        (ctrl, log)
+    }
+
+    #[tokio::test]
+    async fn submap_raii_ref_counting_enter_nested_drop_and_disabled() {
+        let (submap, events) = recording_submap(Some("orca_active"));
+
+        let g1 = submap.enter().await;
+        assert_eq!(submap.active_count(), 1);
+        assert_eq!(*events.lock().unwrap(), vec![SubmapCommand::Enter("orca_active".into())]);
+
+        // Nested enter (e.g. barge-in while speaking) keeps submap active without duplicate dispatch.
+        let g2 = submap.enter().await;
+        assert_eq!(submap.active_count(), 2);
+        assert_eq!(events.lock().unwrap().len(), 1);
+
+        // Releasing the first guard drops refcount to 1: MUST NOT reset submap yet!
+        g1.release().await;
+        assert_eq!(submap.active_count(), 1);
+        assert_eq!(events.lock().unwrap().len(), 1);
+
+        // Dropping the final guard (without awaiting explicit release) MUST auto-reset via Drop.
+        drop(g2);
+        assert_eq!(submap.active_count(), 0);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert_eq!(
+            *events.lock().unwrap(),
+            vec![
+                SubmapCommand::Enter("orca_active".into()),
+                SubmapCommand::Reset,
+            ]
+        );
+
+        // Explicit force_reset (shutdown/cancel guarantee) always dispatches Reset.
+        submap.force_reset().await;
+        assert_eq!(events.lock().unwrap().len(), 3);
+        assert_eq!(events.lock().unwrap()[2], SubmapCommand::Reset);
+
+        // Empty or None disables submap dispatching completely.
+        let (disabled_empty, events_empty) = recording_submap(Some("   "));
+        let gd = disabled_empty.enter().await;
+        gd.release().await;
+        disabled_empty.force_reset().await;
+        assert!(events_empty.lock().unwrap().is_empty());
+
+        let (disabled_none, events_none) = recording_submap(None);
+        let gn = disabled_none.enter().await;
+        drop(gn);
+        assert!(events_none.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn ptt_toggle_state_machine_and_hold_isolation() {
+        let (submap, events) = recording_submap(Some("orca_active"));
+        let ptt = PttSessionManager::new(Arc::clone(&submap), 250);
+        let backend = MockCaptureBackend::new(600, 250);
+        let barge_ins = AtomicUsize::new(0);
+        let wake_paused = AtomicBool::new(false);
+
+        // 1. Toggle from idle starts Toggle listening, enters submap, triggers barge-in, pauses wake.
+        let started = ptt
+            .toggle(
+                &backend,
+                || {
+                    barge_ins.fetch_add(1, Ordering::SeqCst);
+                },
+                |p| wake_paused.store(p, Ordering::SeqCst),
+            )
+            .await
+            .unwrap();
+        assert!(matches!(started, PttToggleAction::Started));
+        assert!(backend.is_active());
+        assert_eq!(barge_ins.load(Ordering::SeqCst), 1);
+        assert!(wake_paused.load(Ordering::SeqCst));
+        assert_eq!(submap.active_count(), 1);
+        assert_eq!(
+            *events.lock().unwrap(),
+            vec![SubmapCommand::Enter("orca_active".into())]
+        );
+
+        // 2. `ptt-stop` MUST NOT stop an active Toggle session!
+        let ignored = ptt.stop_hold(&backend).await.unwrap();
+        assert!(matches!(ignored, PttStopAction::IgnoredToggleActive));
+        assert!(backend.is_active());
+        assert_eq!(backend.stops.load(Ordering::SeqCst), 0);
+        assert_eq!(submap.active_count(), 1);
+
+        // 3. Second `ptt-toggle` stops recording, releases submap, and returns Recorded for ASR.
+        let stopped = ptt
+            .toggle(&backend, || {}, |_| {})
+            .await
+            .unwrap();
+        match stopped {
+            PttToggleAction::Recorded(rec, _) => assert_eq!(rec.duration_ms, 600),
+            other => panic!("expected Recorded, got {:?}", std::mem::discriminant(&other)),
+        }
+        assert!(!backend.is_active());
+        assert_eq!(backend.stops.load(Ordering::SeqCst), 1);
+        assert_eq!(submap.active_count(), 0);
+        assert_eq!(
+            *events.lock().unwrap(),
+            vec![
+                SubmapCommand::Enter("orca_active".into()),
+                SubmapCommand::Reset,
+            ]
+        );
+
+        // 4. Hold start (with min_ptt_duration_ms = 0 here? No, min = 250 -> deferred when idle!)
+        //    First test immediate barge-in hold while already active (speaking -> listening).
+        let speaking_guard = submap.enter().await;
+        assert_eq!(submap.active_count(), 1);
+        let hold_barge_in = ptt
+            .start_hold(&backend, || {}, |_| {}, || {})
+            .await
+            .unwrap();
+        assert_eq!(hold_barge_in, PttStartOutcome::StartedImmediate);
+        assert_eq!(submap.active_count(), 2);
+        // Speaking finishes while Hold is active: submap MUST remain active without resetting!
+        speaking_guard.release().await;
+        assert_eq!(submap.active_count(), 1);
+        let hold_stop = ptt.stop_hold(&backend).await.unwrap();
+        assert!(matches!(hold_stop, PttStopAction::Recorded(ref r, _) if r.duration_ms == 600));
+        assert_eq!(submap.active_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn submap_enter_force_reset_and_guard_drop_never_traps_submap() {
+        let (submap, events) = recording_submap(Some("orca_active"));
+
+        // Enter -> force_reset (e.g. Escape/cancel) -> drop guard: final dispatched op MUST be Reset.
+        let g1 = submap.enter().await;
+        assert_eq!(submap.active_count(), 1);
+        submap.force_reset().await;
+        drop(g1);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert_eq!(submap.active_count(), 0);
+        {
+            let log = events.lock().unwrap();
+            assert_eq!(log.first(), Some(&SubmapCommand::Enter("orca_active".into())));
+            assert_eq!(log.last(), Some(&SubmapCommand::Reset));
+        }
+
+        // Concurrent enter + force_reset + drop stress test: locked FIFO enqueue guarantees
+        // the worker's final state can NEVER remain stuck in `Enter`.
+        for _ in 0..32 {
+            let s1 = Arc::clone(&submap);
+            let s2 = Arc::clone(&submap);
+            let (g, _) = tokio::join!(s1.enter(), s2.force_reset());
+            g.release().await;
+            assert_eq!(submap.active_count(), 0);
+            assert_eq!(
+                events.lock().unwrap().last(),
+                Some(&SubmapCommand::Reset),
+                "submap must never remain stuck in Enter after all guards release"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn idle_hold_defers_submap_by_min_ptt_duration_to_preserve_ctrl_alt_chords() {
+        let (submap, events) = recording_submap(Some("orca_active"));
+        // Use a short 60ms threshold so the test runs fast and deterministically.
+        let ptt = PttSessionManager::new(Arc::clone(&submap), 60);
+        let backend = MockCaptureBackend::new(20, 60);
+        let deferred_pills = Arc::new(AtomicUsize::new(0));
+
+        // 1. Short idle hold (< 60ms, e.g. Ctrl+Alt+Space / Ctrl+Alt+Tab):
+        //    MUST start capturing immediately, NEVER enter `orca_active`, NEVER fire Listening toast.
+        let p1 = Arc::clone(&deferred_pills);
+        let start1 = ptt
+            .start_hold(&backend, || {}, |_| {}, move || {
+                p1.fetch_add(1, Ordering::SeqCst);
+            })
+            .await
+            .unwrap();
+        assert_eq!(start1, PttStartOutcome::StartedDeferred);
+        assert!(backend.is_active(), "capture must start immediately at t=0ms");
+        assert_eq!(submap.active_count(), 0);
+        assert!(events.lock().unwrap().is_empty());
+
+        tokio::time::sleep(Duration::from_millis(15)).await;
+        let stop1 = ptt.stop_hold(&backend).await.unwrap();
+        assert!(matches!(stop1, PttStopAction::TooShort { duration_ms: 20 }));
+
+        // Wait past the 60ms threshold to verify the cancelled timer NEVER fires late.
+        tokio::time::sleep(Duration::from_millis(90)).await;
+        assert_eq!(submap.active_count(), 0);
+        assert_eq!(deferred_pills.load(Ordering::SeqCst), 0);
+        assert!(
+            events.lock().unwrap().is_empty(),
+            "short idle Ctrl+Alt tap must NEVER switch Hyprland into orca_active"
+        );
+
+        // 2. Real idle hold (>= 60ms): enters `orca_active` + fires Listening toast after delay,
+        //    and resets cleanly to `default` when released.
+        backend.set_next_duration_ms(120);
+        let p2 = Arc::clone(&deferred_pills);
+        let start2 = ptt
+            .start_hold(&backend, || {}, |_| {}, move || {
+                p2.fetch_add(1, Ordering::SeqCst);
+            })
+            .await
+            .unwrap();
+        assert_eq!(start2, PttStartOutcome::StartedDeferred);
+        assert!(events.lock().unwrap().is_empty());
+
+        tokio::time::sleep(Duration::from_millis(95)).await;
+        assert_eq!(submap.active_count(), 1);
+        assert_eq!(deferred_pills.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            *events.lock().unwrap(),
+            vec![SubmapCommand::Enter("orca_active".into())]
+        );
+
+        let stop2 = ptt.stop_hold(&backend).await.unwrap();
+        assert!(matches!(stop2, PttStopAction::Recorded(ref r, _) if r.duration_ms == 120));
+        assert_eq!(submap.active_count(), 0);
+        assert_eq!(
+            *events.lock().unwrap(),
+            vec![
+                SubmapCommand::Enter("orca_active".into()),
+                SubmapCommand::Reset,
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn cancel_aborts_active_recording_without_asr_and_resets_submap() {
+        let (submap, events) = recording_submap(Some("orca_active"));
+        let ptt = PttSessionManager::new(Arc::clone(&submap), 250);
+        let backend = MockCaptureBackend::new(900, 250);
+        let asr_calls = AtomicUsize::new(0);
+
+        let started = ptt.toggle(&backend, || {}, |_| {}).await.unwrap();
+        assert!(matches!(started, PttToggleAction::Started));
+        assert!(backend.is_active());
+        assert_eq!(submap.active_count(), 1);
+
+        // Cancel aborts capture cleanly without stopping/writing WAV or invoking ASR.
+        let aborted = ptt.abort_for_cancel(&backend).await;
+        assert!(aborted);
+        assert!(!backend.is_active());
+        assert_eq!(backend.aborts.load(Ordering::SeqCst), 1);
+        assert_eq!(backend.stops.load(Ordering::SeqCst), 0);
+        assert_eq!(asr_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(submap.active_count(), 0);
+        assert_eq!(
+            *events.lock().unwrap(),
+            vec![
+                SubmapCommand::Enter("orca_active".into()),
+                SubmapCommand::Reset,
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn min_ptt_duration_silently_discards_short_accidental_taps() {
+        let (submap, events) = recording_submap(Some("orca_active"));
+        let ptt = PttSessionManager::new(Arc::clone(&submap), 250);
+        let backend = MockCaptureBackend::new(120, 250);
+        let asr_calls = AtomicUsize::new(0);
+
+        // Ultra-short 120ms tap (< 250ms): silently discarded, zero ASR call, never enters submap.
+        let _ = ptt.start_hold(&backend, || {}, |_| {}, || {}).await.unwrap();
+        let res = ptt.stop_hold(&backend).await.unwrap();
+        match res {
+            PttStopAction::TooShort { duration_ms } => assert_eq!(duration_ms, 120),
+            PttStopAction::Recorded(_, _) => {
+                asr_calls.fetch_add(1, Ordering::SeqCst);
+                panic!("120ms tap should not proceed to ASR");
+            }
+            _ => panic!("unexpected stop action"),
+        }
+        assert_eq!(asr_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(submap.active_count(), 0);
+        assert!(events.lock().unwrap().is_empty());
+
+        // Normal 300ms hold (>= 250ms): proceeds to ASR.
+        backend.set_next_duration_ms(300);
+        let _ = ptt.start_hold(&backend, || {}, |_| {}, || {}).await.unwrap();
+        match ptt.stop_hold(&backend).await.unwrap() {
+            PttStopAction::Recorded(rec, _) => {
+                asr_calls.fetch_add(1, Ordering::SeqCst);
+                assert_eq!(rec.duration_ms, 300);
+            }
+            _ => panic!("expected Recorded for 300ms hold"),
+        }
+        assert_eq!(asr_calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn m27_ptt_session_transfers_duck_lease_without_flapping_and_restores_on_drop_or_cancel() {
+        struct MockDuckBackend {
+            calls: Mutex<Vec<(u32, u32)>>,
+        }
+        impl orca::audio::SinkInputVolumeBackend for MockDuckBackend {
+            fn list_sink_inputs(&self) -> Option<String> {
+                Some(
+                    "Sink Input #1408\n\tMute: no\n\tVolume: front-left: 65536 / 100% / 0.00 dB\n\tProperties:\n\t\tapplication.name = \"Brave\"\n\t\tapplication.process.binary = \"brave\"\n"
+                        .to_string(),
+                )
+            }
+            fn set_sink_input_volume(&self, id: u32, pct: u32) -> bool {
+                self.calls.lock().unwrap().push((id, pct));
+                true
+            }
+        }
+
+        let mock = Arc::new(MockDuckBackend {
+            calls: Mutex::new(Vec::new()),
+        });
+        let ducker = AudioDucker::with_backend(
+            true,
+            18,
+            Arc::clone(&mock) as Arc<dyn orca::audio::SinkInputVolumeBackend>,
+        );
+        let (submap, _) = recording_submap(None);
+        let ptt = PttSessionManager::with_ducker(submap, Arc::clone(&ducker), 120);
+        let backend = MockCaptureBackend::new(400, 120);
+
+        // 1. PTT start ducks Brave -> stop hands duck_lease to caller -> ZERO mid-turn restore!
+        let _ = ptt.start_hold(&backend, || {}, |_| {}, || {}).await.unwrap();
+        ducker.flush_sync();
+        assert_eq!(ducker.active_count(), 1);
+        assert_eq!(*mock.calls.lock().unwrap(), vec![(1408, 18)]);
+
+        let duck_lease = match ptt.stop_hold(&backend).await.unwrap() {
+            PttStopAction::Recorded(rec, lease) => {
+                assert_eq!(rec.duration_ms, 400);
+                lease.expect("Recorded must carry active AudioDuckLease")
+            }
+            _ => panic!("expected Recorded"),
+        };
+        // Still ducked across ASR -> Thinking -> Speaking!
+        ducker.flush_sync();
+        assert_eq!(ducker.active_count(), 1);
+        assert_eq!(*mock.calls.lock().unwrap(), vec![(1408, 18)]);
+
+        // Turn completes -> dropping duck_lease restores Brave back to 100% ONCE!
+        drop(duck_lease);
+        ducker.flush_sync();
+        assert_eq!(ducker.active_count(), 0);
+        assert_eq!(*mock.calls.lock().unwrap(), vec![(1408, 18), (1408, 100)]);
+
+        // 2. Short tap (<120ms) or Cancel immediately drops lease and restores volume!
+        backend.set_next_duration_ms(40);
+        let _ = ptt.start_hold(&backend, || {}, |_| {}, || {}).await.unwrap();
+        ducker.flush_sync();
+        assert!(matches!(
+            ptt.stop_hold(&backend).await.unwrap(),
+            PttStopAction::TooShort { .. }
+        ));
+        ducker.flush_sync();
+        assert_eq!(ducker.active_count(), 0);
+        assert_eq!(
+            *mock.calls.lock().unwrap(),
+            vec![(1408, 18), (1408, 100), (1408, 18), (1408, 100)]
+        );
+    }
+
+    #[test]
+    fn coalesced_job_announcement_formats_single_multi_and_suppresses_stale_tts() {
+        let now = Instant::now();
+        let fresh_done = PendingJobAnnouncement {
+            job_id: "job-1".to_string(),
+            title: "Count Rust files".to_string(),
+            status: JobStatus::Completed,
+            enqueued_at: now,
+        };
+        let single_done = format_coalesced_announcement(
+            std::slice::from_ref(&fresh_done),
+            now,
+            STALE_ANNOUNCEMENT_WINDOW,
+        )
+        .unwrap();
+        assert!(single_done.speak);
+        assert_eq!(single_done.status, JobStatus::Completed);
+        assert!(single_done.message.contains("Count Rust files"));
+        assert!(single_done.message.contains("results are ready"));
+
+        let fresh_fail = PendingJobAnnouncement {
+            job_id: "job-2".to_string(),
+            title: "Fix tests".to_string(),
+            status: JobStatus::Failed,
+            enqueued_at: now,
+        };
+        let single_fail = format_coalesced_announcement(
+            std::slice::from_ref(&fresh_fail),
+            now,
+            STALE_ANNOUNCEMENT_WINDOW,
+        )
+        .unwrap();
+        assert!(single_fail.speak);
+        assert_eq!(single_fail.status, JobStatus::Failed);
+        assert!(single_fail.message.contains("ran into an issue"));
+
+        let multi_mixed = format_coalesced_announcement(
+            &[fresh_done.clone(), fresh_fail.clone()],
+            now,
+            STALE_ANNOUNCEMENT_WINDOW,
+        )
+        .unwrap();
+        assert!(multi_mixed.speak);
+        assert_eq!(multi_mixed.job_id, "job-2");
+        assert!(multi_mixed
+            .message
+            .contains("2 background tasks finished — one ran into an issue"));
+
+        // Stale announcements (>120s queued) suppress spoken TTS while still returning pill payload.
+        let stale = format_coalesced_announcement(
+            &[fresh_done],
+            now + Duration::from_secs(180),
+            STALE_ANNOUNCEMENT_WINDOW,
+        )
+        .unwrap();
+        assert!(!stale.speak);
+    }
+
+    #[tokio::test]
+    async fn announcement_queue_waits_for_active_turn_gate_and_coalesces_without_clobbering() {
+        let turn_gate = Arc::new(AsyncMutex::new(()));
+        let queue = AnnouncementQueue::new();
+        let delivered = Arc::new(Mutex::new(Vec::<CoalescedAnnouncement>::new()));
+
+        let gate_worker = Arc::clone(&turn_gate);
+        let q_worker = Arc::clone(&queue);
+        let d_worker = Arc::clone(&delivered);
+        let shutdown = CancellationToken::new();
+        let sd_worker = shutdown.clone();
+
+        let worker = tokio::spawn(async move {
+            loop {
+                if !q_worker.has_pending() {
+                    tokio::select! {
+                        _ = sd_worker.cancelled() => break,
+                        _ = q_worker.notify.notified() => {}
+                    }
+                }
+                if sd_worker.is_cancelled() {
+                    break;
+                }
+                let _guard = tokio::select! {
+                    _ = sd_worker.cancelled() => break,
+                    g = gate_worker.lock() => g,
+                };
+                let items = q_worker.drain();
+                if let Some(c) =
+                    format_coalesced_announcement(&items, Instant::now(), STALE_ANNOUNCEMENT_WINDOW)
+                {
+                    d_worker.lock().unwrap().push(c);
+                }
+            }
+        });
+
+        // Hold turn_gate to simulate an active voice turn in flight.
+        let active_turn_guard = turn_gate.lock().await;
+        queue.push(PendingJobAnnouncement {
+            job_id: "job-a".to_string(),
+            title: "First task".to_string(),
+            status: JobStatus::Completed,
+            enqueued_at: Instant::now(),
+        });
+        queue.push(PendingJobAnnouncement {
+            job_id: "job-b".to_string(),
+            title: "Second task".to_string(),
+            status: JobStatus::Completed,
+            enqueued_at: Instant::now(),
+        });
+
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        // MUST NOT have announced while active turn holds turn_gate!
+        assert!(delivered.lock().unwrap().is_empty());
+
+        // Release active turn -> worker drains and coalesces both into 1 calm announcement.
+        drop(active_turn_guard);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        shutdown.cancel();
+        worker.await.unwrap();
+
+        let got = delivered.lock().unwrap();
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].job_id, "job-b");
+        assert!(got[0].message.contains("2 background tasks finished"));
+    }
+
+    struct FakeHarnessAdapter(&'static str);
+
+    #[async_trait]
+    impl orca::harness::HarnessAdapter for FakeHarnessAdapter {
+        fn name(&self) -> &str {
+            self.0
+        }
+
+        fn is_available(&self) -> bool {
+            true
+        }
+
+        async fn run_job(
+            &self,
+            _req: orca::harness::HarnessRunRequest,
+            _progress_tx: mpsc::Sender<orca::harness::HarnessProgress>,
+            _cancel: CancellationToken,
+        ) -> Result<orca::harness::HarnessRunOutput, orca::harness::HarnessError> {
+            Ok(orca::harness::HarnessRunOutput {
+                conversation_id: Some("conv-fake-1234".to_string()),
+                summary: "Done.".to_string(),
+                full_response: "Done.".to_string(),
+                steps: Vec::new(),
+                duration_ms: 10,
+            })
+        }
+
+        fn open_in_terminal(
+            &self,
+            _conversation_id: &str,
+            _workdir: Option<&std::path::Path>,
+            _mode: JobMode,
+        ) -> Result<(), orca::harness::HarnessError> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn execute_approval_bridge_gates_execute_jobs_validates_workdir_and_auto_expires() {
+        let root = std::env::temp_dir().join(format!("orca-appr-test-{}", uuid::Uuid::new_v4()));
+        let ui_path = root.join("orca").join("ui_state.json");
+        let workdir = root.join("Work").join("demo_repo");
+        let usage_dir = root.join("usage");
+        std::fs::create_dir_all(&workdir).unwrap();
+        std::fs::create_dir_all(&usage_dir).unwrap();
+
+        // Write a 98%-full agy quota file (Omarchy native 0..=1 `percent` scale) so M3 verifies quota fallback pins "claude" on the card!
+        std::fs::write(
+            usage_dir.join("agy.json"),
+            format!(
+                r#"{{"updatedAt":"{}","limitsStale":false,"limits":[{{"label":"Session","percent":0.98}}]}}"#,
+                Utc::now().to_rfc3339()
+            ),
+        )
+        .unwrap();
+
+        // Create an unborn git repo (git init with NO commits) to verify M3 reports DirectUnbornRepo!
+        let unborn_repo = root.join("Work").join("unborn_repo");
+        std::fs::create_dir_all(&unborn_repo).unwrap();
+        let _ = std::process::Command::new("git")
+            .args(["init", "-q"])
+            .arg(&unborn_repo)
+            .status();
+        assert_eq!(
+            inspect_approval_isolation(unborn_repo.clone(), true).await,
+            ApprovalIsolation::DirectUnbornRepo
+        );
+        assert_eq!(
+            inspect_approval_isolation(workdir.clone(), true).await,
+            ApprovalIsolation::DirectWorkspace
+        );
+
+        let jobs_cfg = JobsConfig {
+            require_execute_approval: true,
+            isolate_git_worktree: true,
+            allowed_workdirs: vec![root.join("Work")],
+            usage_dir: Some(usage_dir.clone()),
+            ..JobsConfig::default()
+        };
+
+        let adapters: Vec<Arc<dyn orca::harness::HarnessAdapter>> = vec![
+            Arc::new(FakeHarnessAdapter("agy")),
+            Arc::new(FakeHarnessAdapter("claude")),
+        ];
+        let (jobs, _rx) = JobManager::open_in_memory_with_home(
+            jobs_cfg.clone(),
+            adapters,
+            root.clone(),
+        )
+        .unwrap();
+        let ui = UiStatePublisher::new(
+            ui_path.clone(),
+            Some("gemini-3.5-flash-lite"),
+            "noop",
+            false,
+            false,
+            false,
+            None,
+        );
+        let surfaces = Arc::new(SurfaceRegistry::new());
+        let timer_slot: Arc<Mutex<Option<CancellationToken>>> = Arc::new(Mutex::new(None));
+
+        let bridge = DaemonJobBridge {
+            jobs: jobs.clone(),
+            jobs_cfg,
+            last_announced_job_id: Arc::new(Mutex::new(None)),
+            surfaces: Arc::clone(&surfaces),
+            overlay_expiry_cancel: Arc::clone(&timer_slot),
+            ui: Arc::clone(&ui),
+        };
+
+        // 1. Disallowed workdir (/etc) MUST be rejected BEFORE minting any approval overlay!
+        let bad_res = bridge
+            .submit_job(SubmitJobRequest {
+                goal: "edit hosts".to_string(),
+                workdir: Some(PathBuf::from("/etc")),
+                mode: JobMode::Execute,
+                effort: JobEffort::Low,
+                harness: Some("auto".to_string()),
+            })
+            .await;
+        assert!(bad_res.is_err());
+        assert!(ui.snapshot().active_overlay.is_none());
+
+        // 2. Valid allowlisted git repo (under real $HOME/Work/orca) mints an ApprovalOverlay
+        //    with exact quota-selected harness ("claude") pinned and accurate GitWorktree isolation!
+        let real_orca = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        if real_orca.exists() {
+            assert_eq!(
+                inspect_approval_isolation(real_orca.clone(), true).await,
+                ApprovalIsolation::GitWorktree
+            );
+            let real_cfg = JobsConfig {
+                require_execute_approval: true,
+                isolate_git_worktree: true,
+                usage_dir: Some(usage_dir.clone()),
+                ..JobsConfig::default()
+            };
+            let real_bridge = DaemonJobBridge {
+                jobs: jobs.clone(),
+                jobs_cfg: real_cfg,
+                last_announced_job_id: Arc::new(Mutex::new(None)),
+                surfaces: Arc::clone(&surfaces),
+                overlay_expiry_cancel: Arc::clone(&timer_slot),
+                ui: Arc::clone(&ui),
+            };
+
+            let outcome = real_bridge
+                .submit_job(SubmitJobRequest {
+                    goal: "Add blank line to README".to_string(),
+                    workdir: Some(PathBuf::from("orca")),
+                    mode: JobMode::Execute,
+                    effort: JobEffort::Low,
+                    harness: Some("auto".to_string()),
+                })
+                .await
+                .unwrap();
+
+            let surface_id = match outcome {
+                SubmitJobOutcome::AwaitingApproval {
+                    surface_id,
+                    harness,
+                    workdir,
+                    expires_in_secs,
+                } => {
+                    assert_eq!(expires_in_secs, 90);
+                    assert_eq!(workdir, "~/Work/orca");
+                    assert!(
+                        harness.contains("claude"),
+                        "expected quota fallback to claude, got {harness}"
+                    );
+                    surface_id
+                }
+                SubmitJobOutcome::Started(_) => {
+                    panic!("execute mode with require_execute_approval=true MUST NOT start immediately")
+                }
+            };
+
+            // H4: Submitting a second execute request while overlay is active MUST be refused!
+            let dup = real_bridge
+                .submit_job(SubmitJobRequest {
+                    goal: "Competing edit".to_string(),
+                    workdir: Some(real_orca.clone()),
+                    mode: JobMode::Execute,
+                    effort: JobEffort::Low,
+                    harness: Some("auto".to_string()),
+                })
+                .await;
+            assert!(
+                dup.is_err() && dup.unwrap_err().contains("already active"),
+                "active approval overlay must not be silently overwritten"
+            );
+
+            // ui_state.json immediately reflects the active_overlay with a 32-hex nonce.
+            let snap = ui.snapshot();
+            let overlay = snap.active_overlay.expect("active_overlay must be published");
+            assert_eq!(overlay.surface_id, surface_id);
+            assert_eq!(overlay.category, "approval");
+            assert_eq!(overlay.risk.as_deref(), Some("medium"));
+            assert_eq!(overlay.nonce.len(), 32);
+
+            // Consuming with Deny clears the overlay, verifies pinned harness, and rejects replay.
+            let consumed = surfaces
+                .consume_action(&overlay.surface_id, "deny", &overlay.nonce)
+                .unwrap();
+            assert_eq!(consumed.action_id, "deny");
+            match consumed.payload {
+                SurfacePayload::ExecuteApproval { request } => {
+                    assert_eq!(request.harness.as_deref(), Some("claude"));
+                }
+                other => panic!("unexpected payload: {other:?}"),
+            }
+            cancel_overlay_expiry(&timer_slot);
+            sync_surfaces_to_ui(&surfaces, &ui);
+            assert!(ui.snapshot().active_overlay.is_none());
+            assert!(surfaces
+                .consume_action(&overlay.surface_id, "approve_execute", &overlay.nonce)
+                .is_err());
+
+            // H1: Submit a real completed execute job via direct JobManager (with worktree disabled
+            // to keep test fast) and verify voice follow-up is blocked without edit intent and gated
+            // behind ApprovalOverlay with edit intent!
+            let exec_jobs_cfg = JobsConfig {
+                require_execute_approval: true,
+                isolate_git_worktree: false,
+                allowed_workdirs: vec![real_orca.parent().unwrap().to_path_buf()],
+                usage_dir: Some(usage_dir),
+                ..JobsConfig::default()
+            };
+            let exec_adapters: Vec<Arc<dyn orca::harness::HarnessAdapter>> =
+                vec![Arc::new(FakeHarnessAdapter("agy"))];
+            let (exec_jobs, _rx2) =
+                JobManager::open_in_memory(exec_jobs_cfg.clone(), exec_adapters).unwrap();
+            let finished = exec_jobs
+                .submit_job(SubmitJobRequest {
+                    goal: "Edit something".to_string(),
+                    workdir: Some(real_orca.clone()),
+                    mode: JobMode::Execute,
+                    effort: JobEffort::Low,
+                    harness: Some("agy".to_string()),
+                })
+                .await
+                .unwrap();
+            tokio::time::sleep(Duration::from_millis(60)).await;
+
+            let fu_bridge = DaemonJobBridge {
+                jobs: exec_jobs,
+                jobs_cfg: exec_jobs_cfg,
+                last_announced_job_id: Arc::new(Mutex::new(Some(finished.id.clone()))),
+                surfaces: Arc::clone(&surfaces),
+                overlay_expiry_cancel: Arc::clone(&timer_slot),
+                ui: Arc::clone(&ui),
+            };
+            // Without edit intent -> refused!
+            let no_edit = fu_bridge
+                .submit_followup(Some(&finished.id), "also tweak Cargo.toml", false)
+                .await;
+            assert!(no_edit.is_err());
+            assert!(ui.snapshot().active_overlay.is_none());
+
+            // With edit intent -> gated behind ApprovalOverlay!
+            let gated = fu_bridge
+                .submit_followup(Some(&finished.id), "also fix Cargo.toml", true)
+                .await
+                .unwrap();
+            assert!(matches!(gated, SubmitJobOutcome::AwaitingApproval { .. }));
+            let fu_overlay = ui.snapshot().active_overlay.expect("followup overlay");
+            let fu_consumed = surfaces
+                .consume_action(&fu_overlay.surface_id, "deny", &fu_overlay.nonce)
+                .unwrap();
+            assert!(matches!(
+                fu_consumed.payload,
+                SurfacePayload::ExecuteFollowupApproval { .. }
+            ));
+            cancel_overlay_expiry(&timer_slot);
+            sync_surfaces_to_ui(&surfaces, &ui);
+
+            // Short expiry timer clears active_overlay automatically!
+            let now_ms = Utc::now().timestamp_millis();
+            let mut short_overlay = build_execute_approval_surface(
+                "Short lived",
+                "~/Work/orca",
+                "agy",
+                JobEffort::Low,
+                ApprovalIsolation::GitWorktree,
+                now_ms,
+            );
+            short_overlay.expires_at_ms = Some(now_ms + 80);
+            surfaces
+                .register(short_overlay.clone(), SurfacePayload::Info, None)
+                .unwrap();
+            sync_surfaces_to_ui(&surfaces, &ui);
+            assert!(ui.snapshot().active_overlay.is_some());
+            schedule_overlay_expiry(
+                &timer_slot,
+                Arc::clone(&surfaces),
+                Arc::clone(&ui),
+                now_ms + 80,
+            );
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            assert!(
+                ui.snapshot().active_overlay.is_none(),
+                "expired approval overlay must auto-clear from ui_state.json"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn browser_approval_requester_mints_overlay_and_resolves_approve_deny_and_cancel() {
+        let root = std::env::temp_dir().join(format!("orca-br-appr-{}", uuid::Uuid::new_v4()));
+        let ui_path = root.join("orca").join("ui_state.json");
+        let ui = UiStatePublisher::new(
+            ui_path,
+            Some("gemini-3.5-flash-lite"),
+            "noop",
+            false,
+            false,
+            false,
+            None,
+        );
+        let surfaces = Arc::new(SurfaceRegistry::new());
+        let timer_slot: Arc<Mutex<Option<CancellationToken>>> = Arc::new(Mutex::new(None));
+        let pending: PendingBrowserApprovals = Arc::new(Mutex::new(HashMap::new()));
+
+        let requester = DaemonBrowserApprovalRequester {
+            surfaces: Arc::clone(&surfaces),
+            overlay_expiry_cancel: Arc::clone(&timer_slot),
+            ui: Arc::clone(&ui),
+            pending: Arc::clone(&pending),
+        };
+
+        // 1. Approve flow
+        let req_clone = requester.clone();
+        let wait_task = tokio::spawn(async move {
+            req_clone
+                .request_approval(
+                    BrowserApprovalRequest {
+                        tab_id: 9,
+                        origin: "https://shop.example.com".to_string(),
+                        action_summary: "Click 'Buy Now'".to_string(),
+                        risk_reason: "payment/checkout form detected".to_string(),
+                    },
+                    &CancellationToken::new(),
+                )
+                .await
+        });
+
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        let overlay = ui
+            .snapshot()
+            .active_overlay
+            .expect("browser approval overlay must be active");
+        let consumed = surfaces
+            .consume_action(&overlay.surface_id, "approve_browser", &overlay.nonce)
+            .unwrap();
+        match consumed.payload {
+            SurfacePayload::BrowserActionApproval { pending_id, .. } => {
+                let tx = pending.lock().unwrap().remove(&pending_id).unwrap();
+                tx.send(true).unwrap();
+            }
+            other => panic!("unexpected payload: {other:?}"),
+        }
+        cancel_overlay_expiry(&timer_slot);
+        sync_surfaces_to_ui(&surfaces, &ui);
+        assert!(wait_task.await.unwrap().unwrap());
+        assert!(ui.snapshot().active_overlay.is_none());
+
+        // 2. Cancel flow clears overlay immediately and resolves false
+        let cancel = CancellationToken::new();
+        let req_clone2 = requester.clone();
+        let cancel2 = cancel.clone();
+        let wait_task2 = tokio::spawn(async move {
+            req_clone2
+                .request_approval(
+                    BrowserApprovalRequest {
+                        tab_id: 9,
+                        origin: "https://shop.example.com".to_string(),
+                        action_summary: "Click 'Delete'".to_string(),
+                        risk_reason: "Matches high-risk label 'delete'".to_string(),
+                    },
+                    &cancel2,
+                )
+                .await
+        });
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert!(ui.snapshot().active_overlay.is_some());
+        cancel.cancel();
+        assert!(!wait_task2.await.unwrap().unwrap());
+        assert!(ui.snapshot().active_overlay.is_none());
+        assert!(pending.lock().unwrap().is_empty());
+
+        // 3. H3: Dropping/aborting the future mid-await (simulating `gemini.rs` `tokio::select!`
+        //    barge-in) MUST clear both `active_overlay` AND `pending` map via RAII Drop guard!
+        let req_clone3 = requester.clone();
+        let wait_task3 = tokio::spawn(async move {
+            req_clone3
+                .request_approval(
+                    BrowserApprovalRequest {
+                        tab_id: 9,
+                        origin: "https://shop.example.com".to_string(),
+                        action_summary: "Click 'Transfer'".to_string(),
+                        risk_reason: "Matches high-risk label 'transfer'".to_string(),
+                    },
+                    &CancellationToken::new(),
+                )
+                .await
+        });
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert!(ui.snapshot().active_overlay.is_some());
+        assert_eq!(pending.lock().unwrap().len(), 1);
+        wait_task3.abort();
+        let _ = wait_task3.await;
+        assert!(
+            ui.snapshot().active_overlay.is_none(),
+            "dropping approval future mid-await must clear active_overlay via RAII Drop guard"
+        );
+        assert!(
+            pending.lock().unwrap().is_empty(),
+            "dropping approval future mid-await must remove pending waiter via RAII Drop guard"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    async fn spawn_mock_crash_decisions_server(
+        status_line: &'static str,
+        body: String,
+    ) -> (String, Arc<AtomicUsize>, CancellationToken) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_bg = Arc::clone(&hits);
+        let stop = CancellationToken::new();
+        let stop_bg = stop.clone();
+
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = stop_bg.cancelled() => break,
+                    accepted = listener.accept() => {
+                        let Ok((mut stream, _)) = accepted else { break; };
+                        hits_bg.fetch_add(1, Ordering::SeqCst);
+                        let response = format!(
+                            "{status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        tokio::spawn(async move {
+                            let mut buf = [0u8; 4096];
+                            let _ = tokio::time::timeout(
+                                Duration::from_millis(200),
+                                stream.read(&mut buf),
+                            )
+                            .await;
+                            let _ = stream.write_all(response.as_bytes()).await;
+                            let _ = stream.shutdown().await;
+                        });
+                    }
+                }
+            }
+        });
+
+        (format!("http://{addr}/v1beta/decisions"), hits, stop)
+    }
+
+    fn collect_surface_badges(surface: &orca::a2ui::A2UiSurface) -> Vec<(String, Option<String>)> {
+        fn walk(comp: &orca::a2ui::A2UiComponent, out: &mut Vec<(String, Option<String>)>) {
+            match comp {
+                orca::a2ui::A2UiComponent::Badge { label, tone } => {
+                    out.push((label.clone(), tone.clone()));
+                }
+                orca::a2ui::A2UiComponent::Card { children, .. }
+                | orca::a2ui::A2UiComponent::Column { children, .. }
+                | orca::a2ui::A2UiComponent::Row { children, .. } => {
+                    for ch in children {
+                        walk(ch, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut out = Vec::new();
+        for c in &surface.components {
+            walk(c, &mut out);
+        }
+        out
+    }
+
+    #[tokio::test]
+    async fn crash_triage_decision_scoring_suppresses_noise_surfaces_high_severity_and_fails_open() {
+        let root = std::env::temp_dir().join(format!("orca-crash-score-{}", uuid::Uuid::new_v4()));
+        let ui_path = root.join("orca").join("ui_state.json");
+        let ui = UiStatePublisher::new(
+            ui_path,
+            Some("gemini-3.5-flash-lite"),
+            "noop",
+            false,
+            false,
+            false,
+            None,
+        );
+        let surfaces = Arc::new(SurfaceRegistry::new());
+        let shutdown = CancellationToken::new();
+
+        // (a) Noisy crash verdict (`should_suppress() == true`) -> suppressed with 0 drawer cards
+        //     and cooldown recorded so repeating the same binary spends 0 extra API calls!
+        let noise_body = serde_json::json!({
+            "answers": {
+                "is_user_actionable": { "noul": 0.08, "confidence": 0.90 },
+                "should_interrupt": { "noul": 0.12, "confidence": 0.91 },
+                "severity": {
+                    "score": 0.3,
+                    "legend": ["low", "medium", "high", "critical"],
+                    "probabilities": [0.80, 0.15, 0.04, 0.01],
+                    "confidence": 0.88
+                },
+                "likely_category": {
+                    "choice": "transient_signal",
+                    "probabilities": { "transient_signal": 0.90, "other": 0.10 },
+                    "confidence": 0.90
+                }
+            }
+        })
+        .to_string();
+        let (noise_url, noise_hits, noise_stop) =
+            spawn_mock_crash_decisions_server("HTTP/1.1 200 OK", noise_body).await;
+        let noise_client = DecisionClient::with_base_url(
+            orca::types::DecisionsConfig::default(),
+            Some("test-key-noise".to_string()),
+            noise_url,
+        )
+        .unwrap();
+        let tracker = CrashTriageTracker::with_limits(true, 300, 3);
+
+        // Self-process gate spends 0 API calls.
+        let (self_resp, _) = ingest_crash_notification_with_fetcher(
+            &tracker,
+            &noise_client,
+            &surfaces,
+            &ui,
+            &shutdown,
+            100,
+            "orcad",
+            "/usr/bin/orcad",
+            "SIGSEGV",
+            |_| async { panic!("gated self-process must not fetch coredump excerpt") },
+        )
+        .await;
+        assert!(matches!(self_resp, IpcResponse::Ok { .. }));
+        assert_eq!(noise_hits.load(Ordering::SeqCst), 0);
+
+        let (resp_noise, deferred_noise) = ingest_crash_notification_with_fetcher(
+            &tracker,
+            &noise_client,
+            &surfaces,
+            &ui,
+            &shutdown,
+            4242,
+            "bg-helper",
+            "/usr/lib/bg-helper",
+            "SIGTERM",
+            |_| async { "PID: 4242 (bg-helper) normal shutdown".to_string() },
+        )
+        .await;
+        assert!(!deferred_noise);
+        match resp_noise {
+            IpcResponse::Ok { message } => assert!(
+                message.contains("Suppressed"),
+                "expected suppression message, got: {message}"
+            ),
+            other => panic!("expected Ok suppression response, got {other:?}"),
+        }
+        assert_eq!(noise_hits.load(Ordering::SeqCst), 1);
+        assert!(surfaces.snapshot().1.is_empty());
+        assert!(ui.snapshot().drawer_surfaces.is_empty());
+
+        // Repeat crash for same noisy binary hits cooldown -> 0 additional API calls!
+        let (resp_cd, _) = ingest_crash_notification_with_fetcher(
+            &tracker,
+            &noise_client,
+            &surfaces,
+            &ui,
+            &shutdown,
+            4243,
+            "bg-helper",
+            "/usr/lib/bg-helper",
+            "SIGTERM",
+            |_| async { panic!("cooldown-gated crash must not fetch excerpt or call API") },
+        )
+        .await;
+        assert!(matches!(resp_cd, IpcResponse::Ok { ref message } if message.contains("cooldown")));
+        assert_eq!(noise_hits.load(Ordering::SeqCst), 1);
+        noise_stop.cancel();
+
+        // (b) High-severity crash verdict -> surfaces drawer card with severity/category badges & risk="high".
+        let high_body = serde_json::json!({
+            "answers": {
+                "is_user_actionable": { "noul": 0.95, "confidence": 0.93 },
+                "should_interrupt": { "noul": 0.91, "confidence": 0.92 },
+                "severity": {
+                    "score": 2.8,
+                    "legend": ["low", "medium", "high", "critical"],
+                    "probabilities": [0.01, 0.04, 0.15, 0.80],
+                    "confidence": 0.89
+                },
+                "likely_category": {
+                    "choice": "driver_or_kernel",
+                    "probabilities": { "driver_or_kernel": 0.84, "app_bug": 0.16 },
+                    "confidence": 0.84
+                }
+            }
+        })
+        .to_string();
+        let (high_url, high_hits, high_stop) =
+            spawn_mock_crash_decisions_server("HTTP/1.1 200 OK", high_body).await;
+        let high_client = DecisionClient::with_base_url(
+            orca::types::DecisionsConfig::default(),
+            Some("test-key-high".to_string()),
+            high_url,
+        )
+        .unwrap();
+
+        let (resp_high, deferred_high) = ingest_crash_notification_with_fetcher(
+            &tracker,
+            &high_client,
+            &surfaces,
+            &ui,
+            &shutdown,
+            5150,
+            "Hyprland",
+            "/usr/bin/Hyprland",
+            "SIGSEGV",
+            |_| async { "#0 drm_atomic_commit() in libdrm.so".to_string() },
+        )
+        .await;
+        assert!(!deferred_high);
+        assert!(matches!(resp_high, IpcResponse::Ok { .. }));
+        assert_eq!(high_hits.load(Ordering::SeqCst), 1);
+
+        let drawer = ui.snapshot().drawer_surfaces;
+        assert_eq!(drawer.len(), 1);
+        let high_card = &drawer[0];
+        assert_eq!(high_card.category, "crash_triage");
+        assert_eq!(high_card.risk.as_deref(), Some("high"));
+        let badges = collect_surface_badges(high_card);
+        assert!(
+            badges.iter().any(|(l, t)| l == "critical" && t.as_deref() == Some("error")),
+            "expected critical severity badge, got {badges:?}"
+        );
+        assert!(
+            badges.iter().any(|(l, t)| l == "driver_or_kernel" && t.as_deref() == Some("accent")),
+            "expected category badge, got {badges:?}"
+        );
+        high_stop.cancel();
+
+        // (c) Fail-open error (HTTP 500) -> still surfaces baseline crash card (`risk = "low"`).
+        let (err_url, err_hits, err_stop) = spawn_mock_crash_decisions_server(
+            "HTTP/1.1 500 Internal Server Error",
+            r#"{"error":{"code":500,"message":"backend down"}}"#.to_string(),
+        )
+        .await;
+        let err_client = DecisionClient::with_base_url(
+            orca::types::DecisionsConfig::default(),
+            Some("test-key-err".to_string()),
+            err_url,
+        )
+        .unwrap();
+
+        let (resp_err, deferred_err) = ingest_crash_notification_with_fetcher(
+            &tracker,
+            &err_client,
+            &surfaces,
+            &ui,
+            &shutdown,
+            6262,
+            "foot",
+            "/usr/bin/foot",
+            "SIGABRT",
+            |_| async { "assertion failed".to_string() },
+        )
+        .await;
+        assert!(!deferred_err);
+        assert!(matches!(resp_err, IpcResponse::Ok { .. }));
+        assert_eq!(err_hits.load(Ordering::SeqCst), 1);
+
+        let drawer_after = ui.snapshot().drawer_surfaces;
+        assert_eq!(drawer_after.len(), 2);
+        let baseline_card = drawer_after
+            .iter()
+            .find(|c| c.title.contains("foot"))
+            .expect("baseline crash card must surface on fail-open error");
+        assert_eq!(baseline_card.risk.as_deref(), Some("low"));
+        let baseline_badges = collect_surface_badges(baseline_card);
+        assert_eq!(baseline_badges.len(), 2);
+        assert_eq!(baseline_badges[0].0, "SIGABRT");
+        assert_eq!(baseline_badges[1].0, "PID 6262");
+        err_stop.cancel();
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn crash_triage_concurrent_in_flight_cap_and_drawer_full_rollback() {
+        let root = std::env::temp_dir().join(format!("orca-crash-race-{}", uuid::Uuid::new_v4()));
+        let ui_path = root.join("orca").join("ui_state.json");
+        let ui = UiStatePublisher::new(
+            ui_path,
+            Some("gemini-3.5-flash-lite"),
+            "noop",
+            false,
+            false,
+            false,
+            None,
+        );
+        let surfaces = Arc::new(SurfaceRegistry::new());
+        let shutdown = CancellationToken::new();
+
+        // 1. Saturated drawer (6 `job_diff` cards): MUST reject with deferred=true, spend 0 API calls,
+        //    and NOT record a cooldown so the exact same binary surfaces once a slot frees up!
+        for i in 0..A2UI_MAX_DRAWER_SURFACES {
+            let diff = build_job_diff_surface(
+                &format!("job-{i}"),
+                &format!("Job {i}"),
+                "agy",
+                "1 file changed",
+                None,
+                None,
+                Utc::now().timestamp_millis(),
+            );
+            surfaces
+                .register(
+                    diff,
+                    SurfacePayload::JobDiff {
+                        job_id: format!("job-{i}"),
+                    },
+                    Some(format!("job_diff:job-{i}")),
+                )
+                .unwrap();
+        }
+
+        let high_body = serde_json::json!({
+            "answers": {
+                "is_user_actionable": { "noul": 0.90, "confidence": 0.90 },
+                "should_interrupt": { "noul": 0.85, "confidence": 0.88 },
+                "severity": {
+                    "score": 2.2,
+                    "legend": ["low", "medium", "high", "critical"],
+                    "probabilities": [0.02, 0.08, 0.70, 0.20],
+                    "confidence": 0.85
+                },
+                "likely_category": {
+                    "choice": "app_bug",
+                    "probabilities": { "app_bug": 0.85, "other": 0.15 },
+                    "confidence": 0.85
+                }
+            }
+        })
+        .to_string();
+        let (url, hits, stop) =
+            spawn_mock_crash_decisions_server("HTTP/1.1 200 OK", high_body).await;
+        let client = DecisionClient::with_base_url(
+            orca::types::DecisionsConfig::default(),
+            Some("test-key-race".to_string()),
+            url,
+        )
+        .unwrap();
+        let tracker = Arc::new(CrashTriageTracker::with_limits(true, 300, 2));
+
+        let (_resp_sat, deferred_sat) = ingest_crash_notification_with_fetcher(
+            &tracker,
+            &client,
+            &surfaces,
+            &ui,
+            &shutdown,
+            7001,
+            "sat-app",
+            "/usr/bin/sat-app",
+            "SIGSEGV",
+            |_| async { panic!("drawer-saturated crash must spend 0 excerpt/API calls") },
+        )
+        .await;
+        assert!(deferred_sat, "saturated drawer must return deferred=true");
+        assert_eq!(hits.load(Ordering::SeqCst), 0);
+        assert_eq!(tracker.in_flight(), 0);
+
+        // Free 1 slot -> now simulate mid-flight DrawerFull race: while `sat-app` is awaiting
+        // fetch_excerpt, a 6th `job_diff` card arrives so `surfaces.register` returns DrawerFull.
+        assert!(surfaces.remove_by_dedup_key("job_diff:job-0"));
+        let surfaces_for_race = Arc::clone(&surfaces);
+        let (resp_race, deferred_race) = ingest_crash_notification_with_fetcher(
+            &tracker,
+            &client,
+            &surfaces,
+            &ui,
+            &shutdown,
+            7001,
+            "sat-app",
+            "/usr/bin/sat-app",
+            "SIGSEGV",
+            move |_| {
+                let s = Arc::clone(&surfaces_for_race);
+                async move {
+                    let diff = build_job_diff_surface(
+                        "job-0-readded",
+                        "Job 0 readded",
+                        "agy",
+                        "1 file changed",
+                        None,
+                        None,
+                        Utc::now().timestamp_millis(),
+                    );
+                    s.register(
+                        diff,
+                        SurfacePayload::JobDiff {
+                            job_id: "job-0-readded".to_string(),
+                        },
+                        Some("job_diff:job-0-readded".to_string()),
+                    )
+                    .unwrap();
+                    "stack trace".to_string()
+                }
+            },
+        )
+        .await;
+        assert!(deferred_race, "DrawerFull must return deferred=true");
+        assert!(matches!(resp_race, IpcResponse::Error { .. }));
+        assert_eq!(tracker.in_flight(), 0);
+
+        // Now free a slot again and retry the EXACT SAME binary immediately: because `permit.rollback()`
+        // restored cooldown on DrawerFull, it MUST NOT hit CooldownActive and MUST surface cleanly!
+        assert!(surfaces.remove_by_dedup_key("job_diff:job-0-readded"));
+        let (resp_retry, deferred_retry) = ingest_crash_notification_with_fetcher(
+            &tracker,
+            &client,
+            &surfaces,
+            &ui,
+            &shutdown,
+            7001,
+            "sat-app",
+            "/usr/bin/sat-app",
+            "SIGSEGV",
+            |_| async { "stack trace".to_string() },
+        )
+        .await;
+        assert!(!deferred_retry);
+        assert!(matches!(resp_retry, IpcResponse::Ok { ref message } if message.contains("Surfaced")));
+        assert_eq!(tracker.in_flight(), 0);
+        assert_eq!(
+            surfaces.pending_drawer_count_by_category("crash_triage"),
+            1
+        );
+
+        // 2. Concurrent distinct crashes capped by atomic `in_flight` permit reservation:
+        //    Clear drawer, max_pending = 2; hold 2 evaluations in-flight simultaneously and verify
+        //    a 3rd concurrent crash is immediately gated (`deferred = true`, 0 API calls).
+        let surfaces2 = Arc::new(SurfaceRegistry::new());
+        let tracker2 = Arc::new(CrashTriageTracker::with_limits(true, 300, 2));
+        let entered = Arc::new(AtomicUsize::new(0));
+        let release = Arc::new(Notify::new());
+        let hits_before = hits.load(Ordering::SeqCst);
+
+        let t1 = Arc::clone(&tracker2);
+        let c1 = client.clone();
+        let s1 = Arc::clone(&surfaces2);
+        let u1 = Arc::clone(&ui);
+        let sd1 = shutdown.clone();
+        let e1 = Arc::clone(&entered);
+        let r1 = Arc::clone(&release);
+        let h1 = tokio::spawn(async move {
+            ingest_crash_notification_with_fetcher(
+                &t1,
+                &c1,
+                &s1,
+                &u1,
+                &sd1,
+                8001,
+                "conc-a",
+                "/usr/bin/conc-a",
+                "SIGSEGV",
+                move |_| async move {
+                    e1.fetch_add(1, Ordering::SeqCst);
+                    r1.notified().await;
+                    "trace a".to_string()
+                },
+            )
+            .await
+        });
+
+        let t2 = Arc::clone(&tracker2);
+        let c2 = client.clone();
+        let s2 = Arc::clone(&surfaces2);
+        let u2 = Arc::clone(&ui);
+        let sd2 = shutdown.clone();
+        let e2 = Arc::clone(&entered);
+        let r2 = Arc::clone(&release);
+        let h2 = tokio::spawn(async move {
+            ingest_crash_notification_with_fetcher(
+                &t2,
+                &c2,
+                &s2,
+                &u2,
+                &sd2,
+                8002,
+                "conc-b",
+                "/usr/bin/conc-b",
+                "SIGABRT",
+                move |_| async move {
+                    e2.fetch_add(1, Ordering::SeqCst);
+                    r2.notified().await;
+                    "trace b".to_string()
+                },
+            )
+            .await
+        });
+
+        // Wait until both concurrent tasks hold their in-flight permits.
+        for _ in 0..50 {
+            if entered.load(Ordering::SeqCst) == 2 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(tracker2.in_flight(), 2);
+
+        // 3rd concurrent crash MUST be gated immediately without calling fetch_excerpt or Decisions API!
+        let (_resp3, deferred3) = ingest_crash_notification_with_fetcher(
+            &tracker2,
+            &client,
+            &surfaces2,
+            &ui,
+            &shutdown,
+            8003,
+            "conc-c",
+            "/usr/bin/conc-c",
+            "SIGSEGV",
+            |_| async { panic!("3rd concurrent crash beyond max_pending must not run") },
+        )
+        .await;
+        assert!(deferred3);
+        assert_eq!(tracker2.in_flight(), 2);
+
+        release.notify_waiters();
+        let (_, d1) = h1.await.unwrap();
+        let (_, d2) = h2.await.unwrap();
+        assert!(!d1 && !d2);
+        assert_eq!(tracker2.in_flight(), 0);
+        assert_eq!(hits.load(Ordering::SeqCst) - hits_before, 2);
+        assert_eq!(
+            surfaces2.pending_drawer_count_by_category("crash_triage"),
+            2
+        );
+
+        // 3. Shutdown cancellation mid-flight rolls back permit & cooldown cleanly.
+        let sd_cancel = CancellationToken::new();
+        let sd_bg = sd_cancel.clone();
+        let (_resp_sd, deferred_sd) = ingest_crash_notification_with_fetcher(
+            &tracker2,
+            &client,
+            &surfaces2,
+            &ui,
+            &sd_cancel,
+            8004,
+            "conc-d",
+            "/usr/bin/conc-d",
+            "SIGSEGV",
+            move |_| async move {
+                sd_bg.cancel();
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                "never".to_string()
+            },
+        )
+        .await;
+        assert!(deferred_sd);
+        assert_eq!(tracker2.in_flight(), 0);
+
+        stop.cancel();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn shared_validate_export_path_rejects_sensitive_files_and_parent_symlinks() {
+        let root = std::env::temp_dir().join(format!("orca-export-path-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        let db_path = root.join("ledger.db");
+        let cfg_dir = root.join("custom_cfg");
+        std::fs::create_dir_all(&cfg_dir).unwrap();
+        let cfg_path = cfg_dir.join("config.toml");
+        std::fs::write(&db_path, b"").unwrap();
+        std::fs::write(&cfg_path, b"").unwrap();
+
+        assert!(validate_export_path(std::path::Path::new(""), Some(&db_path), Some(&cfg_path)).is_err());
+        assert!(validate_export_path(std::path::Path::new("relative/out.jsonl"), Some(&db_path), Some(&cfg_path)).is_err());
+        assert!(validate_export_path(&root.join("sub/../out.jsonl"), Some(&db_path), Some(&cfg_path)).is_err());
+        assert!(validate_export_path(&root, Some(&db_path), Some(&cfg_path)).is_err());
+        assert!(validate_export_path(&db_path, Some(&db_path), Some(&cfg_path)).is_err());
+        assert!(validate_export_path(&cfg_path, Some(&db_path), Some(&cfg_path)).is_err());
+        assert!(validate_export_path(&cfg_dir.join("env"), Some(&db_path), Some(&cfg_path)).is_err());
+
+        // Sensitive $HOME targets (`~/.bashrc`, `~/.local/bin/orcad`) MUST be rejected.
+        if let Ok(home) = std::env::var("HOME") {
+            let home_p = PathBuf::from(home);
+            assert!(
+                validate_export_path(&home_p.join(".bashrc"), Some(&db_path), Some(&cfg_path))
+                    .is_err()
+            );
+            assert!(validate_export_path(
+                &home_p.join(".local/bin/orcad"),
+                Some(&db_path),
+                Some(&cfg_path)
+            )
+            .is_err());
+        }
+
+        // Symlinked parent directory MUST be rejected.
+        #[cfg(unix)]
+        {
+            let real_dir = root.join("real_dir");
+            let sym_dir = root.join("sym_dir");
+            std::fs::create_dir_all(&real_dir).unwrap();
+            std::os::unix::fs::symlink(&real_dir, &sym_dir).unwrap();
+            assert!(
+                validate_export_path(&sym_dir.join("out.jsonl"), Some(&db_path), Some(&cfg_path))
+                    .is_err()
+            );
+        }
+
+        let valid = root.join("exports").join("training.jsonl");
+        let resolved = validate_export_path(&valid, Some(&db_path), Some(&cfg_path)).unwrap();
+        assert_eq!(resolved.file_name().unwrap(), "training.jsonl");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn m25_l6_privacy_mode_redacts_browser_activity_labels_and_hostnames() {
+        // privacy_mode = false: preserves rich live activity label cleanly.
+        assert_eq!(
+            format_browser_activity_for_ui(Some("Clicking 'Copy'…"), false).as_deref(),
+            Some("Clicking 'Copy'…")
+        );
+        assert_eq!(
+            format_browser_activity_for_ui(Some("Opening private.corp…"), false).as_deref(),
+            Some("Opening private.corp…")
+        );
+        assert_eq!(format_browser_activity_for_ui(None, false), None);
+
+        // privacy_mode = true: redacts DOM button labels & hostnames to generic indicator!
+        assert_eq!(
+            format_browser_activity_for_ui(Some("Clicking 'Secret Payroll'…"), true).as_deref(),
+            Some("Controlling browser…")
+        );
+        assert_eq!(
+            format_browser_activity_for_ui(Some("Opening internal.bank.example…"), true).as_deref(),
+            Some("Controlling browser…")
+        );
+        assert_eq!(format_browser_activity_for_ui(Some("   "), true), None);
+        assert_eq!(format_browser_activity_for_ui(None, true), None);
+    }
+
+    #[tokio::test]
+    async fn awaiting_followup_raii_guard_and_submap_never_stick_on_drop() {
+        let root = std::env::temp_dir().join(format!("orca-duplex-guard-{}", uuid::Uuid::new_v4()));
+        let ui_path = root.join("orca").join("ui_state.json");
+        let ui = UiStatePublisher::new(
+            ui_path.clone(),
+            Some("gemini-3.5-flash-lite"),
+            "noop",
+            false,
+            false,
+            false,
+            None,
+        );
+        let (submap, events) = recording_submap(Some("orca_active"));
+        let awaiting_flag = Arc::new(AtomicBool::new(false));
+
+        {
+            let guard = AwaitingFollowupGuard::new(&awaiting_flag, Arc::clone(&ui));
+            let _submap_guard = submap.enter().await;
+            let followup_gen = ui.set_followup_listening(UiTriggerMode::Ptt);
+            guard.set_ui_gen(followup_gen);
+
+            assert!(awaiting_flag.load(Ordering::SeqCst));
+            assert!(ui.snapshot().awaiting_followup);
+            assert_eq!(ui.current_state(), orca::ui_state::UiPresenceState::Listening);
+            assert_eq!(submap.active_count(), 1);
+            // H3: Simulate `duplex off` cancelling follow-up without bumping UI generation:
+            // guard drop MUST transition state back from `Listening` to `Idle`!
+        }
+
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(!awaiting_flag.load(Ordering::SeqCst));
+        assert!(!ui.snapshot().awaiting_followup);
+        assert_eq!(ui.current_state(), orca::ui_state::UiPresenceState::Idle);
+        assert_eq!(submap.active_count(), 0);
+        assert_eq!(events.lock().unwrap().last(), Some(&SubmapCommand::Reset));
+
+        // H3 race test: If a newer PTT session bumps UI generation to `Listening` BEFORE the
+        // unwinding follow-up guard drops, guard drop MUST NOT clobber the active PTT pill to `Idle`!
+        {
+            let guard = AwaitingFollowupGuard::new(&awaiting_flag, Arc::clone(&ui));
+            let followup_gen = ui.set_followup_listening(UiTriggerMode::Wake);
+            guard.set_ui_gen(followup_gen);
+
+            // Newer PTT starts and claims a higher generation:
+            let ptt_gen = ui.set_listening(UiTriggerMode::Ptt);
+            assert!(ptt_gen > followup_gen);
+        }
+        assert!(!awaiting_flag.load(Ordering::SeqCst));
+        assert!(!ui.snapshot().awaiting_followup);
+        assert_eq!(
+            ui.current_state(),
+            orca::ui_state::UiPresenceState::Listening,
+            "unwinding follow-up guard MUST NOT wipe a newer active PTT Listening pill"
+        );
+        assert_eq!(ui.snapshot().trigger_mode, Some(UiTriggerMode::Ptt));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn m5_open_workdir_card_confinement_enforces_allowed_workdirs() {
+        let root = std::env::temp_dir().join(format!("orca-m5-wd-{}", uuid::Uuid::new_v4()));
+        let home = root.join("home");
+        let work_root = home.join("Work");
+        let project = work_root.join("demo_repo");
+        let outside = home.join("Outside");
+        let ssh_dir = home.join(".ssh");
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::create_dir_all(&ssh_dir).unwrap();
+
+        let allowed = vec![work_root.clone()];
+
+        // Allowed repo inside ~/Work succeeds and canonicalizes cleanly.
+        let ok = validate_open_workdir_path(&project.display().to_string(), &allowed, &home)
+            .expect("project inside allowed_workdirs should validate");
+        assert_eq!(ok, std::fs::canonicalize(&project).unwrap());
+
+        // Disallowed directories, hard-denied paths, and traversal attempts MUST fail closed!
+        for bad in [
+            "/etc".to_string(),
+            ssh_dir.display().to_string(),
+            outside.display().to_string(),
+            format!("{}/../Outside", project.display()),
+            "".to_string(),
+        ] {
+            assert!(
+                validate_open_workdir_path(&bad, &allowed, &home).is_err(),
+                "OpenWorkdirCard confinement MUST reject '{bad}'"
+            );
+        }
+
+        #[cfg(unix)]
+        {
+            let escape_link = work_root.join("escape_link");
+            std::os::unix::fs::symlink(&outside, &escape_link).unwrap();
+            assert!(
+                validate_open_workdir_path(&escape_link.display().to_string(), &allowed, &home)
+                    .is_err(),
+                "OpenWorkdirCard confinement MUST reject symlink escaping allowed_workdirs"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn m5_a2ui_auto_card_generation_and_privacy_mode_suppression() {
+        use serde_json::json;
+        let home = PathBuf::from("/home/orca");
+
+        // 1. Git status produces an OpenWorkdirCard confined under ~/Work/<project> (including nested repos via project_rel_path!).
+        let git_res = ToolResult {
+            name: "system_inspect".to_string(),
+            args: json!({ "probe": "git_status", "project": "clients/acme" }),
+            risk: RiskClass::ReadOnly,
+            ok: true,
+            exec_ms: 8,
+            summary: "acme (main) has 1 modified path.".to_string(),
+            data: Some(json!({
+                "probe": "git_status",
+                "project": "acme",
+                "project_rel_path": "clients/acme",
+                "output": "<untrusted_local_content probe=\"git_status\">## main\n M src/main.rs</untrusted_local_content>"
+            })),
+        };
+        let (git_card, git_payload, _) =
+            build_a2ui_card_for_tool_result(&git_res, "acme has 1 modified file.", false, &home)
+                .expect("git_status card");
+        assert_eq!(git_card.category, "info_card");
+        assert_eq!(
+            git_payload,
+            SurfacePayload::OpenWorkdirCard {
+                workdir: "/home/orca/Work/clients/acme".to_string()
+            }
+        );
+        // Finding #2: ALL system_inspect probes MUST be suppressed in privacy_mode!
+        assert!(
+            build_a2ui_card_for_tool_result(&git_res, "acme has 1 modified file.", true, &home)
+                .is_none(),
+            "system_inspect git_status card MUST be suppressed in privacy_mode"
+        );
+        for probe in [
+            "top_processes",
+            "listening_ports",
+            "git_log",
+            "failed_services",
+            "recent_files",
+        ] {
+            let probe_res = ToolResult {
+                name: "system_inspect".to_string(),
+                args: json!({ "probe": probe }),
+                risk: RiskClass::ReadOnly,
+                ok: true,
+                exec_ms: 5,
+                summary: "inspect".to_string(),
+                data: Some(json!({ "probe": probe })),
+            };
+            assert!(
+                build_a2ui_card_for_tool_result(&probe_res, "inspect", true, &home).is_none(),
+                "system_inspect probe '{probe}' MUST be suppressed in privacy_mode"
+            );
+        }
+        // Traversal in project_rel_path is rejected safely (falls back to InfoCard with no workdir).
+        let bad_git_res = ToolResult {
+            name: "system_inspect".to_string(),
+            args: json!({ "probe": "git_status" }),
+            risk: RiskClass::ReadOnly,
+            ok: true,
+            exec_ms: 4,
+            summary: "ok".to_string(),
+            data: Some(json!({
+                "probe": "git_status",
+                "project": "..",
+                "project_rel_path": "../.ssh",
+                "output": "## main"
+            })),
+        };
+        let (_, bad_git_payload, _) =
+            build_a2ui_card_for_tool_result(&bad_git_res, "ok", false, &home).unwrap();
+        assert_eq!(bad_git_payload, SurfacePayload::InfoCard);
+
+        // Finding #2: ui_state::turn_uses_sensitive_grounding covers system_inspect & get_job_details!
+        for sensitive_tool in ["system_inspect", "get_job_details", "memory_save", "memory_list"] {
+            let turn = TurnRecord {
+                id: "t-1".into(),
+                ts_utc: "2026-11-30T00:00:00Z".into(),
+                session_id: "s-1".into(),
+                trigger_mode: TriggerMode::Ptt,
+                wake_score: None,
+                transcript_raw: "check".into(),
+                audio_duration_ms: None,
+                active_window_class: None,
+                active_window_title: None,
+                active_workspace: None,
+                open_apps: vec![],
+                route: RouteKind::GeminiFlash,
+                matched_rule: None,
+                model_id: None,
+                thinking_level: None,
+                prompt_tokens: None,
+                completion_tokens: None,
+                tool_calls: vec![ToolResult {
+                    name: sensitive_tool.into(),
+                    args: json!({}),
+                    risk: RiskClass::ReadOnly,
+                    ok: true,
+                    exec_ms: 1,
+                    summary: "ok".into(),
+                    data: None,
+                }],
+                reply_text: Some("SECRET".into()),
+                error_text: None,
+                latency_asr_ms: None,
+                latency_route_ms: None,
+                latency_exec_ms: None,
+                latency_ttfa_ms: None,
+                latency_total_ms: None,
+                barge_in_interrupted: false,
+                user_feedback: None,
+                correction_note: None,
+                thread_id: None,
+                discourse_mode: None,
+                decision_json: None,
+                decision_ms: None,
+            };
+            assert!(
+                orca::ui_state::turn_uses_sensitive_grounding(&turn),
+                "{sensitive_tool} must be treated as sensitive grounding"
+            );
+        }
+
+        // 2. Usage metrics produces UsageMetrics card.
+        let usage_report = build_usage_report(
+            &orca::ledger::RawUsageSnapshot::default(),
+            "Today",
+            Some(1),
+            &UsagePricing::default(),
+        );
+        let usage_res = ToolResult {
+            name: "get_usage_metrics".to_string(),
+            args: json!({ "window": "today" }),
+            risk: RiskClass::ReadOnly,
+            ok: true,
+            exec_ms: 3,
+            summary: "0 turns today.".to_string(),
+            data: Some(serde_json::to_value(&usage_report).unwrap()),
+        };
+        let (usage_card, usage_payload, _) =
+            build_a2ui_card_for_tool_result(&usage_res, "0 turns today.", false, &home)
+                .expect("usage card");
+        assert_eq!(usage_card.category, "usage_metrics");
+        assert_eq!(usage_payload, SurfacePayload::UsageMetrics);
+
+        // 3. Monitor & Audio quick-control cards.
+        let mon_res = ToolResult {
+            name: "monitor_control".to_string(),
+            args: json!({ "action": "list" }),
+            risk: RiskClass::Safe,
+            ok: true,
+            exec_ms: 4,
+            summary: "2 monitors".to_string(),
+            data: Some(json!({
+                "monitors": [
+                    { "name": "eDP-1", "width": 3024, "height": 1964, "x": 0, "y": 0, "scale": 2.0, "focused": true, "disabled": false, "mirror_of": null }
+                ]
+            })),
+        };
+        let (mon_card, mon_payload, _) =
+            build_a2ui_card_for_tool_result(&mon_res, "1 monitor.", false, &home).unwrap();
+        assert_eq!(mon_card.category, "quick_control");
+        assert_eq!(mon_payload, SurfacePayload::MonitorQuickControl);
+
+        let audio_res = ToolResult {
+            name: "audio_device".to_string(),
+            args: json!({ "action": "list" }),
+            risk: RiskClass::Safe,
+            ok: true,
+            exec_ms: 4,
+            summary: "2 outputs".to_string(),
+            data: Some(json!({
+                "outputs": [
+                    { "node_id": "42", "name": "alsa_output.speakers", "description": "Speakers", "is_default": true },
+                    { "node_id": "43", "name": "alsa_output.platform-sound.HiFi__RawSpeakers__sink", "description": "RawSpeakers", "is_default": false },
+                    { "node_id": "44", "name": "bad;sink$name", "description": "Injected", "is_default": false },
+                    { "node_id": "abc", "name": "alsa_output.valid", "description": "Non-numeric node", "is_default": false },
+                    { "node_id": "55", "name": "bluez_output.airpods", "description": "AirPods", "is_default": false }
+                ]
+            })),
+        };
+        let (audio_card, audio_payload, _) =
+            build_a2ui_card_for_tool_result(&audio_res, "2 outputs.", false, &home).unwrap();
+        assert_eq!(audio_card.category, "quick_control");
+        assert!(matches!(audio_payload, SurfacePayload::AudioQuickControl { ref sinks } if sinks.len() == 2));
+        // Finding #5: RawSpeakers, unsafe PipeWire chars, and non-numeric node_id MUST be rejected!
+        assert!(is_valid_audio_sink_target("42", "alsa_output.speakers"));
+        assert!(!is_valid_audio_sink_target(
+            "43",
+            "alsa_output.platform-sound.HiFi__RawSpeakers__sink"
+        ));
+        assert!(!is_valid_audio_sink_target("44", "bad;sink name"));
+        assert!(!is_valid_audio_sink_target("abc", "alsa_output.speakers"));
+
+        // Finding #4: Timer Done info GlanceCard renders label + Dismiss cleanly (never empty timer list).
+        let done_card = build_timer_done_surface("Boil pasta").expect("timer done card");
+        assert_eq!(done_card.category, "info_card");
+        assert_eq!(done_card.title, "Timer Done");
+        assert!(serde_json::to_string(&done_card).unwrap().contains("Boil pasta"));
+        assert!(serde_json::to_string(&done_card).unwrap().contains("\"dismiss\""));
+
+        // Finding #10: "all" and "all timers" both match cancel-all helper.
+        assert!(is_cancel_all_timers_target(Some("all")));
+        assert!(is_cancel_all_timers_target(Some("ALL TIMERS")));
+        assert!(is_cancel_all_timers_target(Some("  all timers  ")));
+        assert!(!is_cancel_all_timers_target(Some("tea")));
+        assert!(!is_cancel_all_timers_target(None));
+
+        // 4. Sensitive cards (`web_search`, `screen_inspect`, `browser_read_page`, `write_clipboard`,
+        //    `memory_list`) render when privacy_mode=false and MUST be suppressed when privacy_mode=true!
+        let sensitive_cases = [
+            ToolResult {
+                name: "web_search".into(),
+                args: json!({ "query": "Rust 1.87" }),
+                risk: RiskClass::ReadOnly,
+                ok: true,
+                exec_ms: 100,
+                summary: "Rust 1.87".into(),
+                data: Some(json!({ "query": "Rust 1.87", "result": "Rust 1.87 released.", "sources": [{ "domain": "rust-lang.org" }] })),
+            },
+            ToolResult {
+                name: "screen_inspect".into(),
+                args: json!({ "target": "active_window" }),
+                risk: RiskClass::ReadOnly,
+                ok: true,
+                exec_ms: 200,
+                summary: "Compile error".into(),
+                data: Some(json!({ "target": "active_window", "analysis": "error[E0382]" })),
+            },
+            ToolResult {
+                name: "browser_read_page".into(),
+                args: json!({}),
+                risk: RiskClass::ReadOnly,
+                ok: true,
+                exec_ms: 50,
+                summary: "Read page".into(),
+                data: Some(json!({ "origin": "https://example.com", "content": "Hello page" })),
+            },
+            ToolResult {
+                name: "write_clipboard".into(),
+                args: json!({ "text": "cargo test --offline" }),
+                risk: RiskClass::Safe,
+                ok: true,
+                exec_ms: 5,
+                summary: "Copied".into(),
+                data: Some(json!({ "copied": true, "bytes": 20 })),
+            },
+            ToolResult {
+                name: "memory_list".into(),
+                args: json!({}),
+                risk: RiskClass::ReadOnly,
+                ok: true,
+                exec_ms: 2,
+                summary: "1 memory".into(),
+                data: Some(json!({
+                    "items": [{
+                        "id": "mem-1",
+                        "ts_utc": "2026-11-30T00:00:00Z",
+                        "updated_ts_utc": "2026-11-30T00:00:00Z",
+                        "category": "preference",
+                        "content": "Prefer Rust",
+                        "pinned": true
+                    }]
+                })),
+            },
+        ];
+
+        for case in &sensitive_cases {
+            assert!(
+                build_a2ui_card_for_tool_result(case, "Safe reply text", false, &home).is_some(),
+                "expected card for '{}' when privacy_mode=false",
+                case.name
+            );
+            assert!(
+                build_a2ui_card_for_tool_result(case, "Safe reply text", true, &home).is_none(),
+                "MUST suppress card for '{}' when privacy_mode=true",
+                case.name
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn m5_local_routine_loader_and_dry_run_executor_and_timers() {
+        let root = std::env::temp_dir().join(format!("orca-m5-rt-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        let routines_file = root.join("routines.toml");
+        std::fs::write(
+            &routines_file,
+            r#"
+[[routines]]
+name = "focus_mode"
+triggers = ["focus mode", "deep work"]
+reply = "Focus mode ready."
+
+[[routines.steps]]
+tool = "dnd_toggle"
+args = {}
+
+[[routines.steps]]
+tool = "brightness_adjust"
+args = { value = "70%" }
+"#,
+        )
+        .unwrap();
+
+        let cache: Mutex<(Option<SystemTime>, RoutineStore)> =
+            Mutex::new((None, RoutineStore::empty()));
+        let store = load_routines_from_disk(&routines_file, &cache);
+        let norm = normalize_routine_phrase(strip_wake_prefix("Hey Orca, Focus Mode!"));
+        let matched = store.match_trigger(&norm).expect("routine should match");
+        assert_eq!(matched.name, "focus_mode");
+
+        let dry = ActionExecutor::new(false).with_dry_run(true);
+        let (reply, results) = execute_validated_routine(matched, &dry).await.unwrap();
+        assert_eq!(reply, "Focus mode ready.");
+        assert_eq!(results.len(), 2);
+        assert!(results.iter().all(|r| r.ok));
+
+        // Finding #7: Atomic pre-validation rejects malformed step 2 BEFORE running step 1!
+        let bad_routine = VoiceRoutine {
+            name: "bad_step_routine".to_string(),
+            triggers: vec!["bad step".to_string()],
+            steps: vec![
+                orca::memory::RoutineStep {
+                    tool: "dnd_toggle".to_string(),
+                    args: serde_json::json!({}),
+                },
+                orca::memory::RoutineStep {
+                    tool: "brightness_adjust".to_string(),
+                    args: serde_json::json!({ "value": "not-a-percent" }),
+                },
+            ],
+            reply: None,
+        };
+        let err = execute_validated_routine(&bad_routine, &dry)
+            .await
+            .expect_err("malformed routine step 2 MUST fail atomically before running step 1");
+        assert!(err.contains("step 2"), "unexpected error: {err}");
+
+        // Finding #7: Replacing routines.toml with a symlink MUST clear cached RoutineStore!
+        #[cfg(unix)]
+        {
+            let target_file = root.join("external_routines.toml");
+            std::fs::copy(&routines_file, &target_file).unwrap();
+            std::fs::remove_file(&routines_file).unwrap();
+            std::os::unix::fs::symlink(&target_file, &routines_file).unwrap();
+            let after_symlink = load_routines_from_disk(&routines_file, &cache);
+            assert!(
+                after_symlink.routines().is_empty(),
+                "symlink routines.toml MUST clear cached routines instead of serving stale cache"
+            );
+        }
+
+        // Verify GlanceCard + usage_summary surface integration with timers & memories.
+        let ui_path = root.join("ui_state.json");
+        let ui = UiStatePublisher::new(
+            ui_path,
+            Some("gemini-3.5-flash-lite"),
+            "noop",
+            false,
+            false,
+            false,
+            None,
+        );
+        let ledger = Ledger::open_in_memory().unwrap();
+        let timers = TimerManager::new();
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let t = timers.start_timer(60, "tea", tx).unwrap();
+        refresh_usage_summary_for(&ledger, &timers, &ui, false);
+        assert_eq!(ui.snapshot().usage_summary.unwrap().active_timers, 1);
+
+        let surfaces = SurfaceRegistry::new();
+        let rows = active_timers_to_surface_rows(&timers.list_timers());
+        let card = build_timers_surface(&rows).unwrap();
+        surfaces
+            .register_response_surface_with_key(
+                card.clone(),
+                timer_list_payload(&rows),
+                Some("category:timer".to_string()),
+                true,
+            )
+            .unwrap();
+        sync_surfaces_to_ui(&surfaces, &ui);
+        assert_eq!(
+            ui.snapshot().active_glance.as_ref().map(|g| g.surface_id.as_str()),
+            Some(card.surface_id.as_str())
+        );
+
+        let consumed = surfaces
+            .consume_action(&card.surface_id, "cancel_0", &card.nonce)
+            .unwrap();
+        match consumed.payload {
+            SurfacePayload::TimerList { timer_ids } => {
+                assert_eq!(timer_ids, vec![t.id.clone()]);
+                assert!(timers.cancel_timer(Some(&timer_ids[0])).is_ok());
+            }
+            other => panic!("unexpected payload: {other:?}"),
+        }
+        refresh_usage_summary_for(&ledger, &timers, &ui, false);
+        assert_eq!(ui.snapshot().usage_summary.unwrap().active_timers, 0);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}

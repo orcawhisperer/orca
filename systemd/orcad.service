@@ -1,0 +1,20 @@
+[Unit]
+Description=Orca voice assistant daemon for Omarchy
+After=graphical-session.target pipewire.service pipewire-pulse.service
+PartOf=graphical-session.target
+
+[Service]
+Type=simple
+Environment=RUST_LOG=orca=info
+# ONNX Runtime auto-discovers /usr/lib/libonnxruntime.so and ~/.local/share/orca/lib/libonnxruntime.so
+# before falling back to /opt/superwhisper/lib/libonnxruntime.so.
+# Override explicitly in ~/.config/orca/env if needed (e.g. ORT_DYLIB_PATH=/path/to/libonnxruntime.so).
+# Put GEMINI_API_KEY=... in ~/.config/orca/env (chmod 600)
+EnvironmentFile=-%h/.config/orca/env
+ExecStart=%h/.local/bin/orcad
+Restart=on-failure
+RestartSec=2
+NoNewPrivileges=true
+
+[Install]
+WantedBy=graphical-session.target

@@ -1,0 +1,49 @@
+[package]
+name = "orca"
+version = "0.1.0"
+edition = "2021"
+description = "Local-first, low-latency voice assistant daemon and native Omarchy Linux presence layer"
+license = "Apache-2.0"
+readme = "README.md"
+repository = "https://github.com/orcawhisperer/orca"
+homepage = "https://orcawhisperer.github.io/orca/"
+keywords = ["voice", "assistant", "hyprland", "linux", "omarchy"]
+categories = ["command-line-utilities", "os::linux-apis"]
+
+[lib]
+name = "orca"
+path = "src/lib.rs"
+
+[[bin]]
+name = "orcad"
+path = "src/main.rs"
+
+[[bin]]
+name = "orca-ctl"
+path = "src/bin/orca-ctl.rs"
+
+[[bin]]
+name = "orca-browser-host"
+path = "src/bin/orca-browser-host.rs"
+
+[dependencies]
+async-trait = "0.1"
+chrono = { version = "0.4", features = ["serde", "clock"] }
+clap = { version = "4", features = ["derive"] }
+futures-util = "0.3"
+hound = "3.5"
+ort = { version = "=2.0.0-rc.13", default-features = false, features = ["std", "load-dynamic", "api-24"] }
+regex = "1"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "http2", "stream", "json", "charset"] }
+rusqlite = { version = "0.43", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+tokio = { version = "1", features = ["full"] }
+tokio-util = { version = "0.7", features = ["rt"] }
+toml = "0.9"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+url = { version = "2", features = ["serde"] }
+uuid = { version = "1", features = ["v4", "serde"] }
+zbus = { version = "5", default-features = false, features = ["tokio"] }

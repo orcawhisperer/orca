@@ -1,0 +1,1761 @@
+use std::fmt;
+use std::path::PathBuf;
+use std::str::FromStr;
+
+use async_trait::async_trait;
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+
+/// Default Hyprland submap name activated while Orca is listening or speaking.
+pub const DEFAULT_HYPRLAND_ESCAPE_SUBMAP: &str = "orca_active";
+
+/// Top-level configuration for `orcad` and `orca-ctl`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Config {
+    /// Dynamic Hyprland submap activated only while Orca is listening or speaking so `Escape`
+    /// cancels Orca without interfering with apps when idle. Set to `None` or `""` to disable.
+    pub hyprland_escape_submap: Option<String>,
+    pub gemini: GeminiConfig,
+    #[serde(default)]
+    pub decisions: DecisionsConfig,
+    pub audio: AudioConfig,
+    pub asr: AsrConfig,
+    pub wake: WakeConfig,
+    pub tts: TtsConfig,
+    pub ipc: IpcConfig,
+    pub ledger: LedgerConfig,
+    pub notifications: NotificationsConfig,
+    pub jobs: JobsConfig,
+    pub events: EventsConfig,
+    #[serde(default)]
+    pub browser: BrowserConfig,
+    #[serde(default)]
+    pub duplex: DuplexConfig,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            hyprland_escape_submap: Some(DEFAULT_HYPRLAND_ESCAPE_SUBMAP.to_string()),
+            gemini: GeminiConfig::default(),
+            decisions: DecisionsConfig::default(),
+            audio: AudioConfig::default(),
+            asr: AsrConfig::default(),
+            wake: WakeConfig::default(),
+            tts: TtsConfig::default(),
+            ipc: IpcConfig::default(),
+            ledger: LedgerConfig::default(),
+            notifications: NotificationsConfig::default(),
+            jobs: JobsConfig::default(),
+            events: EventsConfig::default(),
+            browser: BrowserConfig::default(),
+            duplex: DuplexConfig::default(),
+        }
+    }
+}
+
+impl Config {
+    /// Returns the trimmed Hyprland submap name if enabled (non-empty), or `None` when disabled.
+    pub fn effective_hyprland_escape_submap(&self) -> Option<&str> {
+        self.hyprland_escape_submap
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    }
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct GeminiConfig {
+    /// Gemini API key (env `GEMINI_API_KEY` overrides config file; NEVER logged).
+    pub api_key: Option<String>,
+    /// Gemini model identifier (validated against `/v1beta/models` at startup).
+    pub model: String,
+    /// Thinking level sent in `thinkingConfig` (default: `"MINIMAL"` for `gemini-3.5-flash-lite`;
+    /// use `"BUDGET_0"` for `gemini-3.8-flash` or `"NONE"` to omit `thinkingConfig`).
+    pub thinking_level: String,
+    /// Sliding short-term history window (number of user/assistant turn pairs).
+    pub max_history_turns: usize,
+    /// Idle timeout in seconds before short-term history resets automatically (legacy fallback).
+    pub history_idle_reset_secs: u64,
+    /// Idle timeout in seconds before the active discourse thread expires to `NewTopic` (default: `120`).
+    pub thread_idle_secs: u64,
+    /// Maximum multi-turn tool call rounds per utterance.
+    pub max_tool_rounds: usize,
+    /// Per-request HTTP timeout in seconds.
+    pub timeout_secs: u64,
+    /// Gemini API base URL.
+    pub api_base_url: String,
+    /// Optional system prompt override.
+    pub system_prompt: Option<String>,
+    /// Whether to include the active window title in prompts sent to Gemini (default: `false`).
+    /// When `true`, titles are wrapped in `<untrusted_window_title>...</untrusted_window_title>`.
+    pub send_window_title: bool,
+    /// Whether to include open app class names (no window titles) in prompts sent to Gemini (default: `true`).
+    pub send_open_apps: bool,
+    /// Optional allowlist of host/domain suffixes (e.g. `["github.com", "docs.rs"]`) that Gemini
+    /// is permitted to open via `open_url` even if not explicitly spoken in the transcript.
+    pub allowed_url_hosts: Vec<String>,
+}
+
+impl Default for GeminiConfig {
+    fn default() -> Self {
+        Self {
+            api_key: None,
+            model: "gemini-3.5-flash-lite".to_string(),
+            thinking_level: "MINIMAL".to_string(),
+            max_history_turns: 6,
+            history_idle_reset_secs: 300,
+            thread_idle_secs: 120,
+            max_tool_rounds: 4,
+            timeout_secs: 20,
+            api_base_url: "https://generativelanguage.googleapis.com".to_string(),
+            system_prompt: None,
+            send_window_title: false,
+            send_open_apps: true,
+            allowed_url_hosts: Vec::new(),
+        }
+    }
+}
+
+/// Custom `Debug` ensures `api_key` can never be leaked to logs or panic output.
+impl fmt::Debug for GeminiConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("GeminiConfig")
+            .field("api_key", &self.api_key.as_ref().map(|_| "[REDACTED]"))
+            .field("model", &self.model)
+            .field("thinking_level", &self.thinking_level)
+            .field("max_history_turns", &self.max_history_turns)
+            .field("history_idle_reset_secs", &self.history_idle_reset_secs)
+            .field("thread_idle_secs", &self.thread_idle_secs)
+            .field("max_tool_rounds", &self.max_tool_rounds)
+            .field("timeout_secs", &self.timeout_secs)
+            .field("api_base_url", &self.api_base_url)
+            .field("system_prompt", &self.system_prompt)
+            .field("send_window_title", &self.send_window_title)
+            .field("send_open_apps", &self.send_open_apps)
+            .field("allowed_url_hosts", &self.allowed_url_hosts)
+            .finish()
+    }
+}
+
+/// Configuration for the Gemini Decisions API (`gemini-decision-1`) Tier-0.5 Turn Gate.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DecisionsConfig {
+    /// Enable the Gemini Decisions API Tier-0.5 fast reflex, discourse refinement, and edit-veto gate.
+    pub enabled: bool,
+    /// Decisions API model identifier (default: `"gemini-decision-1"`).
+    pub model: String,
+    /// Hard HTTP timeout in milliseconds before failing open to existing behavior (default: `1200`).
+    pub timeout_ms: u64,
+    /// Minimum `is_direct_os_command` noul probability required to fire a Tier-0.5 desktop reflex (default: `0.70`).
+    pub reflex_noul_threshold: f64,
+    /// Minimum `os_reflex_action` choice confidence required to fire a Tier-0.5 desktop reflex (default: `0.78`).
+    pub reflex_choice_confidence: f64,
+    /// Minimum `discourse` choice confidence required to refine `DiscourseMode` (default: `0.80`).
+    pub discourse_confidence: f64,
+    /// Maximum `requests_file_edits` probability below which LLM `delegate_task(mode="execute")`
+    /// is deterministically downgraded to `"plan"` (default: `0.20`).
+    pub edit_veto_threshold: f64,
+}
+
+impl Default for DecisionsConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            model: "gemini-decision-1".to_string(),
+            timeout_ms: 1200,
+            reflex_noul_threshold: 0.70,
+            reflex_choice_confidence: 0.78,
+            discourse_confidence: 0.80,
+            edit_veto_threshold: 0.20,
+        }
+    }
+}
+
+/// Default PipeWire ducking volume percentage (`18%`) applied to external playback streams
+/// while Orca is listening or speaking.
+pub const DEFAULT_DUCK_VOLUME_PCT: u32 = 18;
+/// Minimum clamped PipeWire ducking volume percentage (`5%`).
+pub const MIN_DUCK_VOLUME_PCT: u32 = 5;
+/// Maximum clamped PipeWire ducking volume percentage (`80%`).
+pub const MAX_DUCK_VOLUME_PCT: u32 = 80;
+
+fn default_duck_volume_pct() -> u32 {
+    DEFAULT_DUCK_VOLUME_PCT
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AudioConfig {
+    pub sample_rate_hz: u32,
+    /// Optional PipeWire target node for capture (e.g. echo-cancel source).
+    pub capture_target: Option<String>,
+    /// Optional PipeWire target node for playback.
+    pub playback_target: Option<String>,
+    /// Play subtle synthesized chimes on PTT/wake start & stop.
+    pub chimes_enabled: bool,
+    /// Override path for Push-to-Talk WAV capture (defaults to `$XDG_RUNTIME_DIR/orca/ptt.wav`).
+    pub ptt_wav_path: Option<PathBuf>,
+    /// Minimum Push-to-Talk capture duration (ms) before transcribing.
+    /// Captures shorter than this (e.g. accidental `Super_R` taps) are silently discarded.
+    pub min_ptt_duration_ms: u64,
+    /// Automatically duck loud external PipeWire playback streams (e.g. Brave/YouTube/Spotify)
+    /// during real voice turns (PTT, wake capture, follow-up listening, and TTS playback),
+    /// restoring every stream's exact original volume on turn exit.
+    #[serde(default = "default_true")]
+    pub duck_on_listen: bool,
+    /// Target playback volume percentage while ducked (default `18`, clamped `5..=80`).
+    #[serde(default = "default_duck_volume_pct")]
+    pub duck_volume_pct: u32,
+}
+
+impl Default for AudioConfig {
+    fn default() -> Self {
+        Self {
+            sample_rate_hz: 16_000,
+            capture_target: None,
+            playback_target: None,
+            chimes_enabled: true,
+            ptt_wav_path: None,
+            min_ptt_duration_ms: 120,
+            duck_on_listen: true,
+            duck_volume_pct: DEFAULT_DUCK_VOLUME_PCT,
+        }
+    }
+}
+
+impl AudioConfig {
+    /// Returns `duck_volume_pct` safely clamped to `5..=80`.
+    pub fn effective_duck_volume_pct(&self) -> u32 {
+        self.duck_volume_pct
+            .clamp(MIN_DUCK_VOLUME_PCT, MAX_DUCK_VOLUME_PCT)
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AsrConfig {
+    pub superwhisper_bin: String,
+    pub timeout_secs: u64,
+}
+
+impl Default for AsrConfig {
+    fn default() -> Self {
+        Self {
+            superwhisper_bin: "superwhisper".to_string(),
+            timeout_secs: 15,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct WakeConfig {
+    /// Whether local trigger-word listening ("Hey Orca") is enabled at startup.
+    /// Defaults to `false` (push-to-talk only until a custom `hey_orca.onnx` exists
+    /// and PipeWire echo-cancellation is configured).
+    pub enabled: bool,
+    /// Directory containing ONNX models (`silero_vad.onnx`, `melspectrogram.onnx`, `embedding_model.onnx`, `hey_orca.onnx`).
+    pub models_dir: PathBuf,
+    /// Optional explicit path to `libonnxruntime.so` for `ort` dynamic loading.
+    /// When empty (default), auto-discovers `ORT_DYLIB_PATH`, `/usr/lib/libonnxruntime.so`,
+    /// `~/.local/share/orca/lib/libonnxruntime.so`, then `/opt/superwhisper/lib/libonnxruntime.so`.
+    pub ort_dylib_path: PathBuf,
+    /// Primary wake-word ONNX filename inside `models_dir` (default: `"hey_orca.onnx"`).
+    pub wake_model: String,
+    /// Optional explicit fallback wake-word ONNX filename inside `models_dir` if `wake_model` is absent.
+    /// Defaults to `None` (no silent fallback to another wake phrase unless explicitly configured).
+    pub fallback_wake_model: Option<String>,
+    /// openWakeWord trigger threshold (0.0..=1.0).
+    pub threshold: f32,
+    /// Silero VAD speech probability threshold (0.0..=1.0).
+    pub vad_threshold: f32,
+    /// Trailing silence duration (ms) to end a wake-triggered command segment.
+    pub trailing_silence_ms: u64,
+    /// Rolling pre-buffer duration (ms) kept so one-breath commands work seamlessly.
+    pub pre_buffer_ms: u64,
+    /// Maximum command recording duration (ms) after wake trigger.
+    pub max_command_ms: u64,
+}
+
+impl Default for WakeConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            models_dir: default_models_dir(),
+            ort_dylib_path: PathBuf::new(),
+            wake_model: "hey_orca.onnx".to_string(),
+            fallback_wake_model: None,
+            threshold: 0.5,
+            vad_threshold: 0.5,
+            trailing_silence_ms: 550,
+            pre_buffer_ms: 1000,
+            max_command_ms: 10_000,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TtsConfig {
+    /// Preferred TTS engine: `"kokoro"`, `"piper"`, or `"noop"`.
+    pub engine: String,
+    /// Directory containing TTS ONNX / voice model files.
+    pub models_dir: PathBuf,
+    /// Optional explicit path to `libonnxruntime.so` for `ort` dynamic loading.
+    /// When empty (default), auto-discovers system/user paths before `/opt/superwhisper/lib/libonnxruntime.so`.
+    pub ort_dylib_path: PathBuf,
+    /// Kokoro ONNX model filename inside `models_dir` (`kokoro-v1.0.onnx` FP32 is ~4x faster than INT8 on M1 Pro).
+    pub kokoro_model: String,
+    /// Kokoro voices pack filename inside `models_dir`.
+    pub kokoro_voices: String,
+    /// Kokoro voice identifier (e.g. `"af_heart"`).
+    pub voice: String,
+    /// Speaking rate multiplier (default: `1.05`).
+    pub speed: f32,
+    /// ONNX intra-op thread count (8 tuned for Apple M1 Pro 8 Firestorm performance cores).
+    pub intra_threads: usize,
+    /// Piper binary name/path for Piper fallback.
+    pub piper_bin: String,
+    /// Piper ONNX model filename inside `models_dir`.
+    pub piper_model: String,
+}
+
+impl Default for TtsConfig {
+    fn default() -> Self {
+        Self {
+            engine: "kokoro".to_string(),
+            models_dir: default_models_dir(),
+            ort_dylib_path: PathBuf::new(),
+            kokoro_model: "kokoro-v1.0.onnx".to_string(),
+            kokoro_voices: "voices-v1.0.bin".to_string(),
+            voice: "af_heart".to_string(),
+            speed: 1.05,
+            intra_threads: 8,
+            piper_bin: "piper".to_string(),
+            piper_model: "en_US-lessac-medium.onnx".to_string(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct IpcConfig {
+    pub socket_path: PathBuf,
+}
+
+impl Default for IpcConfig {
+    fn default() -> Self {
+        Self {
+            socket_path: default_socket_path(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LedgerConfig {
+    pub db_path: PathBuf,
+    /// When true, sensitive grounding payloads (such as clipboard reads) are redacted from logs/ledger.
+    pub privacy_mode: bool,
+    /// Automatic ledger retention window in days (default `30`; `0` = keep forever).
+    pub retention_days: u32,
+}
+
+impl Default for LedgerConfig {
+    fn default() -> Self {
+        Self {
+            db_path: default_ledger_db_path(),
+            privacy_mode: false,
+            retention_days: 30,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct NotificationsConfig {
+    pub enabled: bool,
+    pub replace_id: u32,
+    /// When `true` (default), suppresses redundant desktop notification toasts whenever
+    /// the native `orca.presence` omarchy-shell plugin is installed.
+    pub suppress_toasts_when_plugin_present: bool,
+}
+
+impl Default for NotificationsConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            replace_id: 91_827,
+            suppress_toasts_when_plugin_present: true,
+        }
+    }
+}
+
+/// Configuration for async background job delegation (e.g. Antigravity `agy` harness).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct JobsConfig {
+    /// Enable async background job delegation tools & CLI commands (default: `true`).
+    pub enabled: bool,
+    /// Primary harness adapter identifier (default: `"agy"`).
+    pub default_harness: String,
+    /// Maximum number of concurrently running background jobs (default: `2`).
+    pub max_concurrent: usize,
+    /// Speak a concise completion/failure announcement via TTS when a background job finishes.
+    pub announce_on_complete: bool,
+    /// Optional default working directory for delegated jobs when omitted by the caller.
+    pub default_workdir: Option<PathBuf>,
+    /// Allowlisted root directories permitted for `execute` mode jobs (and explicit overrides
+    /// for dotdirs). Defaults to `["~/Work"]`.
+    pub allowed_workdirs: Vec<PathBuf>,
+    /// Per-job execution wall-clock timeout in seconds (default: `900` = 15 minutes).
+    pub job_timeout_secs: u64,
+    /// Stdout idle watchdog timeout in seconds before failing a stalled harness process (default: `120`).
+    pub idle_timeout_secs: u64,
+    /// Require an explicit Polkit-style A2UI `ApprovalOverlay` before voice-triggered `execute`
+    /// jobs launch (default: `true`).
+    pub require_execute_approval: bool,
+    /// Isolate `execute` jobs inside temporary git worktrees (`~/.local/state/orca/worktrees/<id>`)
+    /// so changes can be reviewed and applied/discarded in one click (default: `true`).
+    pub isolate_git_worktree: bool,
+    /// Optional directory containing Omarchy agent quota JSON files (defaults to
+    /// `~/.local/state/omarchy/agents/usage`).
+    pub usage_dir: Option<PathBuf>,
+    /// Kernel-enforced worker sandbox mode for delegated harnesses (`"auto"`, `"bwrap"`, or `"off"`).
+    /// Defaults to `"auto"` (uses `bwrap` when available; scrubs secrets unconditionally).
+    #[serde(default)]
+    pub worker_sandbox: crate::harness::WorkerSandboxMode,
+}
+
+impl Default for JobsConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            default_harness: "agy".to_string(),
+            max_concurrent: 2,
+            announce_on_complete: true,
+            default_workdir: None,
+            allowed_workdirs: vec![home_dir().join("Work")],
+            job_timeout_secs: 900,
+            idle_timeout_secs: 120,
+            require_execute_approval: true,
+            isolate_git_worktree: true,
+            usage_dir: None,
+            worker_sandbox: crate::harness::WorkerSandboxMode::Auto,
+        }
+    }
+}
+
+/// Configuration for proactive OS event triage (e.g. systemd-coredump crash cards).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct EventsConfig {
+    /// Enable non-intrusive crash triage A2UI drawer cards (never auto-runs paid jobs).
+    pub crash_triage_enabled: bool,
+    /// Per-binary cooldown in seconds before showing another crash triage card (default: `300`).
+    pub crash_cooldown_secs: u64,
+}
+
+impl Default for EventsConfig {
+    fn default() -> Self {
+        Self {
+            crash_triage_enabled: true,
+            crash_cooldown_secs: 300,
+        }
+    }
+}
+
+/// Hard upper bound on autonomous steps per `browser_act` goal run.
+pub const MAX_BROWSER_STEPS_HARD_CAP: usize = 30;
+
+/// Configuration for native browser control (`orca-browser-host` <-> `orcad` bridge).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct BrowserConfig {
+    /// Enable the local Unix socket bridge (`$XDG_RUNTIME_DIR/orca/browser.sock`) and browser tools.
+    pub enabled: bool,
+    /// Optional override for the browser bridge Unix socket path.
+    /// Defaults to `$XDG_RUNTIME_DIR/orca/browser.sock` (fallback `/tmp/orca-browser-<uid>.sock`).
+    pub socket_path: Option<String>,
+    /// Per-RPC timeout in milliseconds waiting for extension responses (default: `10_000`).
+    pub rpc_timeout_ms: u64,
+    /// Maximum steps per autonomous browser goal run (default: `12`, hard-capped `<= 30`).
+    pub max_steps: usize,
+    /// Minimum `requires_user_approval` noul probability to gate behind `ApprovalOverlay` (default: `0.50`).
+    pub approval_threshold: f64,
+    /// Minimum `is_prompt_injection` noul probability to hard-abort a browser goal run (default: `0.60`).
+    pub injection_threshold: f64,
+    /// Take a low-res screenshot ONLY when an action is flagged high-risk for multimodal safety verification (default: `true`).
+    pub screenshot_on_high_risk: bool,
+}
+
+impl Default for BrowserConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            socket_path: None,
+            rpc_timeout_ms: 10_000,
+            max_steps: 12,
+            approval_threshold: 0.50,
+            injection_threshold: 0.60,
+            screenshot_on_high_risk: true,
+        }
+    }
+}
+
+impl BrowserConfig {
+    /// Returns the effective browser bridge Unix socket path.
+    pub fn effective_socket_path(&self) -> PathBuf {
+        self.socket_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(default_browser_socket_path)
+    }
+
+    /// Returns `max_steps` clamped strictly to `1..=MAX_BROWSER_STEPS_HARD_CAP (30)`.
+    pub fn effective_max_steps(&self) -> usize {
+        self.max_steps.clamp(1, MAX_BROWSER_STEPS_HARD_CAP)
+    }
+}
+
+/// Default speaking-time barge-in Silero VAD threshold (stricter than follow-up `vad_threshold`).
+pub const DEFAULT_BARGE_IN_VAD_THRESHOLD: f32 = 0.85;
+/// Lower clamp bound for speaking-time barge-in Silero VAD threshold.
+pub const MIN_BARGE_IN_VAD_THRESHOLD: f32 = 0.50;
+/// Upper clamp bound for speaking-time barge-in Silero VAD threshold.
+pub const MAX_BARGE_IN_VAD_THRESHOLD: f32 = 0.99;
+/// Default speaking-time barge-in near-end PCM RMS energy floor.
+pub const DEFAULT_BARGE_IN_MIN_RMS: f32 = 0.045;
+/// Lower clamp bound for speaking-time barge-in RMS floor.
+pub const MIN_BARGE_IN_MIN_RMS: f32 = 0.0;
+/// Upper clamp bound for speaking-time barge-in RMS floor.
+pub const MAX_BARGE_IN_MIN_RMS: f32 = 0.5;
+/// Default AEC3 convergence warmup grace period (ms) after TTS audio starts playing.
+pub const DEFAULT_BARGE_IN_AEC_WARMUP_MS: u64 = 650;
+
+/// Configuration for Full-Duplex Conversation Mode & Live Voice Barge-In.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DuplexConfig {
+    /// Automatically open a brief follow-up listening window when Orca asks a non-tainted question.
+    pub auto_followup_on_question: bool,
+    /// Start `orcad` with hands-free Conversation Mode enabled by default.
+    pub conversation_mode_default: bool,
+    /// Maximum silence timeout (ms) waiting for speech onset during follow-up listening.
+    pub followup_listen_timeout_ms: u64,
+    /// Continuous trailing silence (ms) used to endpoint follow-up / barge-in utterances.
+    pub speech_end_silence_ms: u64,
+    /// Short room-decay wait (ms) after TTS completes before opening follow-up mic
+    /// (always applied, even when PipeWire AEC is active, to drain playback buffers and reverb).
+    pub post_tts_decay_ms: u64,
+    /// Enable speaking-time live voice barge-in monitoring while TTS plays.
+    pub barge_in_enabled: bool,
+    /// Require an active PipeWire WebRTC AEC source (`orca_aec_source`) before arming
+    /// speaking-time voice barge-in.
+    pub barge_in_require_aec: bool,
+    /// Only arm speaking-time voice barge-in when audio output is routed to headphones /
+    /// Bluetooth / USB / external audio (default `true`). When laptop built-in speakers are
+    /// active, speaking-time voice barge-in is skipped to permanently eliminate speaker
+    /// self-echo while keeping PTT/Escape barge-in and post-TTS follow-up 100% active.
+    #[serde(default = "default_true")]
+    pub barge_in_headset_only: bool,
+    /// Minimum sustained speech duration (ms) during TTS before triggering voice barge-in.
+    pub barge_in_min_speech_ms: u64,
+    /// Rolling pre-roll PCM buffer duration (ms) preserved ahead of barge-in / follow-up speech.
+    pub barge_in_pre_roll_ms: u64,
+    /// Speaking-time Silero VAD speech probability threshold (`0.50..=0.99`, default `0.85`),
+    /// stricter than follow-up `vad_threshold` so residual speaker echo cannot trigger barge-in.
+    pub barge_in_vad_threshold: f32,
+    /// Near-end PCM frame RMS energy floor (`0.0..=0.5`, default `0.045`) required alongside
+    /// `barge_in_vad_threshold` during speaking-time barge-in.
+    pub barge_in_min_rms: f32,
+    /// Grace period (ms, default `650`) after TTS playback starts before speaking-time barge-in
+    /// arms, giving PipeWire WebRTC AEC3 time to converge from cold wake-up.
+    pub barge_in_aec_warmup_ms: u64,
+    /// Silero VAD speech probability threshold (`0.0..=1.0`) for post-TTS follow-up endpointing.
+    pub vad_threshold: f32,
+    /// Hard safety limit on consecutive hands-free follow-up / barge-in turns in a single burst.
+    pub max_continuous_turns: u32,
+}
+
+impl Default for DuplexConfig {
+    fn default() -> Self {
+        Self {
+            auto_followup_on_question: true,
+            conversation_mode_default: false,
+            followup_listen_timeout_ms: 8_000,
+            speech_end_silence_ms: 750,
+            post_tts_decay_ms: 350,
+            barge_in_enabled: true,
+            barge_in_require_aec: true,
+            barge_in_headset_only: true,
+            barge_in_min_speech_ms: 380,
+            barge_in_pre_roll_ms: 500,
+            barge_in_vad_threshold: DEFAULT_BARGE_IN_VAD_THRESHOLD,
+            barge_in_min_rms: DEFAULT_BARGE_IN_MIN_RMS,
+            barge_in_aec_warmup_ms: DEFAULT_BARGE_IN_AEC_WARMUP_MS,
+            vad_threshold: 0.55,
+            max_continuous_turns: 12,
+        }
+    }
+}
+
+impl DuplexConfig {
+    /// Returns `true` when speaking-time voice barge-in would otherwise be armed (VAD + required
+    /// AEC satisfied) and is paused solely because `barge_in_headset_only` is enabled while audio
+    /// is currently routed to built-in speakers.
+    pub fn is_barge_in_paused_for_builtin_speaker(
+        &self,
+        vad_loaded: bool,
+        aec_active: bool,
+        builtin_speaker_active: bool,
+    ) -> bool {
+        self.barge_in_enabled
+            && vad_loaded
+            && (!self.barge_in_require_aec || aec_active)
+            && self.barge_in_headset_only
+            && builtin_speaker_active
+    }
+
+    /// Evaluates whether speaking-time live voice barge-in should arm given live VAD, AEC,
+    /// and built-in speaker output state.
+    pub fn should_arm_barge_in(
+        &self,
+        vad_loaded: bool,
+        aec_active: bool,
+        builtin_speaker_active: bool,
+    ) -> bool {
+        self.barge_in_enabled
+            && vad_loaded
+            && (!self.barge_in_require_aec || aec_active)
+            && !(self.barge_in_headset_only && builtin_speaker_active)
+    }
+
+    /// Returns `barge_in_vad_threshold` clamped strictly to `0.50..=0.99` (defaulting on NaN/inf).
+    pub fn effective_barge_in_vad_threshold(&self) -> f32 {
+        if !self.barge_in_vad_threshold.is_finite() {
+            return DEFAULT_BARGE_IN_VAD_THRESHOLD;
+        }
+        self.barge_in_vad_threshold
+            .clamp(MIN_BARGE_IN_VAD_THRESHOLD, MAX_BARGE_IN_VAD_THRESHOLD)
+    }
+
+    /// Returns `barge_in_min_rms` clamped strictly to `0.0..=0.5` (defaulting on NaN/inf).
+    pub fn effective_barge_in_min_rms(&self) -> f32 {
+        if !self.barge_in_min_rms.is_finite() {
+            return DEFAULT_BARGE_IN_MIN_RMS;
+        }
+        self.barge_in_min_rms
+            .clamp(MIN_BARGE_IN_MIN_RMS, MAX_BARGE_IN_MIN_RMS)
+    }
+}
+
+pub fn default_browser_socket_path() -> PathBuf {
+    if let Ok(runtime) = std::env::var("XDG_RUNTIME_DIR") {
+        if !runtime.is_empty() {
+            return PathBuf::from(runtime).join("orca").join("browser.sock");
+        }
+    }
+    PathBuf::from(format!("/tmp/orca-{}", current_effective_uid())).join("browser.sock")
+}
+
+/// Returns the current process effective UID on Unix without requiring external FFI crates.
+pub fn current_effective_uid() -> u32 {
+    #[cfg(unix)]
+    {
+        if let Ok(status) = std::fs::read_to_string("/proc/self/status") {
+            for line in status.lines() {
+                if let Some(rest) = line.strip_prefix("Uid:") {
+                    let mut parts = rest.split_whitespace();
+                    let real = parts.next().and_then(|s| s.parse::<u32>().ok());
+                    let eff = parts.next().and_then(|s| s.parse::<u32>().ok());
+                    if let Some(uid) = eff.or(real) {
+                        return uid;
+                    }
+                }
+            }
+        }
+        use std::os::unix::fs::MetadataExt;
+        std::fs::metadata("/proc/self")
+            .map(|m| m.uid())
+            .unwrap_or(1000)
+    }
+    #[cfg(not(unix))]
+    {
+        1000
+    }
+}
+
+pub fn default_agent_usage_dir() -> PathBuf {
+    if let Ok(xdg) = std::env::var("XDG_STATE_HOME") {
+        if !xdg.is_empty() {
+            return PathBuf::from(xdg)
+                .join("omarchy")
+                .join("agents")
+                .join("usage");
+        }
+    }
+    home_dir()
+        .join(".local")
+        .join("state")
+        .join("omarchy")
+        .join("agents")
+        .join("usage")
+}
+
+pub fn default_worktrees_dir() -> PathBuf {
+    if let Ok(xdg) = std::env::var("XDG_STATE_HOME") {
+        if !xdg.is_empty() {
+            return PathBuf::from(xdg).join("orca").join("worktrees");
+        }
+    }
+    home_dir()
+        .join(".local")
+        .join("state")
+        .join("orca")
+        .join("worktrees")
+}
+
+pub fn default_config_path() -> PathBuf {
+    if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME") {
+        if !xdg.is_empty() {
+            return PathBuf::from(xdg).join("orca").join("config.toml");
+        }
+    }
+    home_dir().join(".config").join("orca").join("config.toml")
+}
+
+pub fn default_models_dir() -> PathBuf {
+    if let Ok(xdg) = std::env::var("XDG_DATA_HOME") {
+        if !xdg.is_empty() {
+            return PathBuf::from(xdg).join("orca").join("models");
+        }
+    }
+    home_dir()
+        .join(".local")
+        .join("share")
+        .join("orca")
+        .join("models")
+}
+
+pub fn default_ledger_db_path() -> PathBuf {
+    if let Ok(xdg) = std::env::var("XDG_STATE_HOME") {
+        if !xdg.is_empty() {
+            return PathBuf::from(xdg).join("orca").join("ledger.db");
+        }
+    }
+    home_dir()
+        .join(".local")
+        .join("state")
+        .join("orca")
+        .join("ledger.db")
+}
+
+pub fn default_socket_path() -> PathBuf {
+    if let Ok(runtime) = std::env::var("XDG_RUNTIME_DIR") {
+        if !runtime.is_empty() {
+            return PathBuf::from(runtime).join("orca.sock");
+        }
+    }
+    PathBuf::from("/tmp/orca.sock")
+}
+
+pub fn default_ptt_wav_path() -> PathBuf {
+    if let Ok(runtime) = std::env::var("XDG_RUNTIME_DIR") {
+        if !runtime.is_empty() {
+            return PathBuf::from(runtime).join("orca").join("ptt.wav");
+        }
+    }
+    PathBuf::from("/tmp/orca/ptt.wav")
+}
+
+pub fn default_ui_state_path() -> PathBuf {
+    if let Ok(xdg) = std::env::var("XDG_STATE_HOME") {
+        if !xdg.is_empty() {
+            return PathBuf::from(xdg).join("orca").join("ui_state.json");
+        }
+    }
+    home_dir()
+        .join(".local")
+        .join("state")
+        .join("orca")
+        .join("ui_state.json")
+}
+
+pub fn default_audio_level_path() -> PathBuf {
+    if let Ok(runtime) = std::env::var("XDG_RUNTIME_DIR") {
+        if !runtime.is_empty() {
+            return PathBuf::from(runtime).join("orca").join("level");
+        }
+    }
+    PathBuf::from("/tmp/orca/level")
+}
+
+pub fn default_shell_plugin_manifest_path() -> PathBuf {
+    if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME") {
+        if !xdg.is_empty() {
+            return PathBuf::from(xdg)
+                .join("omarchy")
+                .join("plugins")
+                .join("orca.presence")
+                .join("manifest.json");
+        }
+    }
+    home_dir()
+        .join(".config")
+        .join("omarchy")
+        .join("plugins")
+        .join("orca.presence")
+        .join("manifest.json")
+}
+
+fn home_dir() -> PathBuf {
+    std::env::var("HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| PathBuf::from("/tmp"))
+}
+
+/// Snapshot of the active Hyprland desktop state injected into routing, LLM context, and telemetry.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DesktopContext {
+    pub active_window_class: Option<String>,
+    pub active_window_title: Option<String>,
+    pub active_workspace: Option<i64>,
+    pub open_apps: Vec<String>,
+}
+
+/// How an Orca turn was initiated.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum TriggerMode {
+    Ptt,
+    WakeWord,
+    CliText,
+}
+
+impl TriggerMode {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Ptt => "ptt",
+            Self::WakeWord => "wake_word",
+            Self::CliText => "cli_text",
+        }
+    }
+}
+
+impl fmt::Display for TriggerMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for TriggerMode {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "ptt" => Ok(Self::Ptt),
+            "wake_word" => Ok(Self::WakeWord),
+            "cli_text" => Ok(Self::CliText),
+            other => Err(format!("unknown trigger_mode: {other}")),
+        }
+    }
+}
+
+/// Routing outcome recorded in the SQLite ledger.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RouteKind {
+    T0Fixed,
+    /// Instant Tier-0.5 Gemini Decisions API safe desktop reflex (`"t0_5_decision:<action>"`).
+    T05Decision(String),
+    GeminiFlash,
+    Cancelled,
+    Error,
+}
+
+impl RouteKind {
+    pub fn as_str(&self) -> std::borrow::Cow<'_, str> {
+        match self {
+            Self::T0Fixed => std::borrow::Cow::Borrowed("t0_fixed"),
+            Self::T05Decision(action) => std::borrow::Cow::Owned(format!("t0_5_decision:{action}")),
+            Self::GeminiFlash => std::borrow::Cow::Borrowed("gemini_flash"),
+            Self::Cancelled => std::borrow::Cow::Borrowed("cancelled"),
+            Self::Error => std::borrow::Cow::Borrowed("error"),
+        }
+    }
+
+    pub fn is_t0_5_decision(&self) -> bool {
+        matches!(self, Self::T05Decision(_))
+    }
+}
+
+impl fmt::Display for RouteKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::T0Fixed => f.write_str("t0_fixed"),
+            Self::T05Decision(action) => write!(f, "t0_5_decision:{action}"),
+            Self::GeminiFlash => f.write_str("gemini_flash"),
+            Self::Cancelled => f.write_str("cancelled"),
+            Self::Error => f.write_str("error"),
+        }
+    }
+}
+
+impl FromStr for RouteKind {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "t0_fixed" => Ok(Self::T0Fixed),
+            "gemini_flash" => Ok(Self::GeminiFlash),
+            "cancelled" => Ok(Self::Cancelled),
+            "error" => Ok(Self::Error),
+            other => {
+                if let Some(action) = other.strip_prefix("t0_5_decision:") {
+                    if !action.trim().is_empty() {
+                        return Ok(Self::T05Decision(action.trim().to_string()));
+                    }
+                }
+                Err(format!("unknown route: {other}"))
+            }
+        }
+    }
+}
+
+impl Serialize for RouteKind {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        serializer.serialize_str(self.as_str().as_ref())
+    }
+}
+
+impl<'de> Deserialize<'de> for RouteKind {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let raw = String::deserialize(deserializer)?;
+        RouteKind::from_str(&raw).map_err(serde::de::Error::custom)
+    }
+}
+
+/// Safety classification for each verified desktop tool.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum RiskClass {
+    ReadOnly,
+    Safe,
+    ReversibleWarn,
+    ExplicitOnly,
+}
+
+impl RiskClass {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::ReadOnly => "read_only",
+            Self::Safe => "safe",
+            Self::ReversibleWarn => "reversible_warn",
+            Self::ExplicitOnly => "explicit_only",
+        }
+    }
+}
+
+impl fmt::Display for RiskClass {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Origin of a requested tool invocation for runtime safety-policy enforcement.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ToolOrigin {
+    /// Matched deterministically by the local Tier-0 spoken command router.
+    T0Exact,
+    /// Requested by the cloud LLM (Gemini Flash) via function calling.
+    Llm,
+}
+
+impl ToolOrigin {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::T0Exact => "t0_exact",
+            Self::Llm => "llm",
+        }
+    }
+}
+
+impl fmt::Display for ToolOrigin {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Declarative tool schema shared between `actions.rs` and `gemini.rs`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ToolSpec {
+    pub name: String,
+    pub description: String,
+    /// JSON Schema object describing tool arguments (`type`, `properties`, `required`).
+    pub parameters: serde_json::Value,
+    pub risk: RiskClass,
+}
+
+/// A single requested tool invocation from Tier-0 or Gemini Flash.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ToolCall {
+    pub name: String,
+    #[serde(default)]
+    pub args: serde_json::Value,
+}
+
+/// Result of executing a single validated tool call.
+/// Serializes directly into `tool_calls_json` in the SQLite ledger.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ToolResult {
+    pub name: String,
+    #[serde(default)]
+    pub args: serde_json::Value,
+    pub risk: RiskClass,
+    pub ok: bool,
+    pub exec_ms: i64,
+    /// Concise spoken/human-readable summary.
+    pub summary: String,
+    /// Optional structured data returned back to Gemini in `functionResponse`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data: Option<serde_json::Value>,
+}
+
+/// Deterministic decision returned by Tier-0 voice router (`src/router_t0.rs`).
+#[derive(Debug, Clone, PartialEq)]
+pub enum RouterDecision {
+    /// Immediate playback/turn cancel ("stop", "shut up", "cancel", "never mind").
+    Cancel { rule_id: String },
+    /// Immediately reset the active conversation thread ("new topic", "reset conversation").
+    ResetThread { rule_id: String },
+    /// Enable or disable Full-Duplex Conversation Mode ("conversation mode", "exit conversation mode").
+    SetConversationMode { rule_id: String, enabled: bool },
+    /// Execute a single verified desktop action directly without invoking Gemini.
+    Action {
+        rule_id: String,
+        tool_call: ToolCall,
+        /// Optional static spoken reply (if None, uses `ToolResult.summary`).
+        reply_override: Option<String>,
+    },
+    /// Respond immediately without executing an external tool (e.g. local clock).
+    DirectReply { rule_id: String, reply: String },
+    /// No Tier-0 match; escalate to Gemini Flash.
+    EscalateToLlm,
+}
+
+/// Output of Superwhisper ASR (`src/asr.rs`).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AsrResult {
+    pub transcript_raw: String,
+    pub latency_asr_ms: i64,
+    pub audio_duration_ms: Option<i64>,
+}
+
+/// Output of a Gemini Flash streaming + tool-calling turn (`src/gemini.rs`).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct GeminiTurnOutput {
+    pub model_id: String,
+    pub thinking_level: Option<String>,
+    pub reply_text: String,
+    pub tool_results: Vec<ToolResult>,
+    pub prompt_tokens: Option<i64>,
+    pub completion_tokens: Option<i64>,
+    pub latency_route_ms: i64,
+    pub latency_exec_ms: i64,
+    pub cancelled: bool,
+}
+
+/// Synthesized mono 16-bit signed PCM audio chunk ready for `pw-play`.
+#[derive(Debug, Clone)]
+pub struct TtsAudio {
+    pub pcm_i16: Vec<i16>,
+    pub sample_rate_hz: u32,
+}
+
+#[derive(Debug, Error)]
+pub enum TtsError {
+    #[error("TTS engine unavailable: {0}")]
+    Unavailable(String),
+    #[error("TTS synthesis failed: {0}")]
+    SynthesisFailed(String),
+    #[error("TTS cancelled")]
+    Cancelled,
+    #[error("TTS I/O error: {0}")]
+    Io(#[from] std::io::Error),
+}
+
+/// Local neural TTS abstraction (`Kokoro-82M`, `Piper`, or `Noop` fallback).
+#[async_trait]
+pub trait TtsEngine: Send + Sync {
+    /// Engine identifier (`"kokoro"`, `"piper"`, `"noop"`).
+    fn name(&self) -> &'static str;
+    /// Output PCM sample rate in Hz (e.g. 24000 for Kokoro, 22050 for Piper).
+    fn sample_rate_hz(&self) -> u32;
+    /// Synthesize a single sentence or phrase into mono S16_LE PCM.
+    async fn synthesize(&self, text: &str) -> Result<TtsAudio, TtsError>;
+}
+
+/// Complete telemetry & training record matching Section 5 of `v0_build_spec.md`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct TurnRecord {
+    pub id: String,
+    pub ts_utc: String,
+    pub session_id: String,
+
+    // Input & Exact OS Context
+    pub trigger_mode: TriggerMode,
+    pub wake_score: Option<f64>,
+    pub transcript_raw: String,
+    pub audio_duration_ms: Option<i64>,
+    pub active_window_class: Option<String>,
+    pub active_window_title: Option<String>,
+    pub active_workspace: Option<i64>,
+    pub open_apps: Vec<String>,
+
+    // Routing & Model Decision
+    pub route: RouteKind,
+    pub matched_rule: Option<String>,
+    pub model_id: Option<String>,
+    pub thinking_level: Option<String>,
+    pub prompt_tokens: Option<i64>,
+    pub completion_tokens: Option<i64>,
+
+    // Execution & Reply
+    pub tool_calls: Vec<ToolResult>,
+    pub reply_text: Option<String>,
+    pub error_text: Option<String>,
+
+    // Full Latency Breakdown (ms)
+    pub latency_asr_ms: Option<i64>,
+    pub latency_route_ms: Option<i64>,
+    pub latency_exec_ms: Option<i64>,
+    pub latency_ttfa_ms: Option<i64>,
+    pub latency_total_ms: Option<i64>,
+
+    // Quality / Distillation Signals
+    pub barge_in_interrupted: bool,
+    pub user_feedback: Option<String>,
+    pub correction_note: Option<String>,
+
+    // Discourse / Thread Tracking
+    #[serde(default)]
+    pub thread_id: Option<String>,
+    #[serde(default)]
+    pub discourse_mode: Option<String>,
+
+    // Gemini Decisions API (Tier-0.5) Telemetry
+    #[serde(default)]
+    pub decision_json: Option<String>,
+    #[serde(default)]
+    pub decision_ms: Option<i64>,
+}
+
+/// Runtime wake-word toggle actions sent via `orca-ctl wake`.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum WakeAction {
+    On,
+    Off,
+    Toggle,
+}
+
+/// Execution mode for a delegated background job.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum JobMode {
+    /// Read-only investigation, planning, and analysis (`agy --mode plan`).
+    #[default]
+    Plan,
+    /// Sandboxed edits and command execution (`agy --mode accept-edits`).
+    Execute,
+}
+
+impl JobMode {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Plan => "plan",
+            Self::Execute => "execute",
+        }
+    }
+}
+
+impl fmt::Display for JobMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for JobMode {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "plan" => Ok(Self::Plan),
+            "execute" => Ok(Self::Execute),
+            other => Err(format!(
+                "invalid job mode '{other}' (expected 'plan' or 'execute')"
+            )),
+        }
+    }
+}
+
+/// Reasoning effort tier passed to the agency harness.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum JobEffort {
+    Low,
+    #[default]
+    Medium,
+    High,
+}
+
+impl JobEffort {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Low => "low",
+            Self::Medium => "medium",
+            Self::High => "high",
+        }
+    }
+}
+
+impl fmt::Display for JobEffort {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for JobEffort {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "low" => Ok(Self::Low),
+            "medium" => Ok(Self::Medium),
+            "high" => Ok(Self::High),
+            other => Err(format!(
+                "invalid job effort '{other}' (expected 'low', 'medium', or 'high')"
+            )),
+        }
+    }
+}
+
+/// Lifecycle state of an async delegated job.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum JobStatus {
+    Queued,
+    Running,
+    Completed,
+    Failed,
+    Cancelled,
+}
+
+impl JobStatus {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Queued => "queued",
+            Self::Running => "running",
+            Self::Completed => "completed",
+            Self::Failed => "failed",
+            Self::Cancelled => "cancelled",
+        }
+    }
+
+    pub fn is_active(self) -> bool {
+        matches!(self, Self::Queued | Self::Running)
+    }
+
+    pub fn is_terminal(self) -> bool {
+        !self.is_active()
+    }
+}
+
+impl fmt::Display for JobStatus {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for JobStatus {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "queued" => Ok(Self::Queued),
+            "running" => Ok(Self::Running),
+            "completed" => Ok(Self::Completed),
+            "failed" => Ok(Self::Failed),
+            "cancelled" => Ok(Self::Cancelled),
+            other => Err(format!("unknown job status: {other}")),
+        }
+    }
+}
+
+/// Control action supported by `control_job` and CLI job commands.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum JobControlAction {
+    Cancel,
+    OpenTerminal,
+    SendFollowup,
+}
+
+impl JobControlAction {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Cancel => "cancel",
+            Self::OpenTerminal => "open_terminal",
+            Self::SendFollowup => "send_followup",
+        }
+    }
+}
+
+impl fmt::Display for JobControlAction {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for JobControlAction {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "cancel" => Ok(Self::Cancel),
+            "open_terminal" => Ok(Self::OpenTerminal),
+            "send_followup" => Ok(Self::SendFollowup),
+            other => Err(format!(
+                "invalid job control action '{other}' (expected 'cancel', 'open_terminal', or 'send_followup')"
+            )),
+        }
+    }
+}
+
+/// A single timestamped progress step recorded during a delegated job run.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct JobStep {
+    pub ts_utc: String,
+    pub label: String,
+}
+
+/// Compact summary of a delegated background job (used in `ui_state.json`, lists, and events).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct JobSummary {
+    pub id: String,
+    pub harness: String,
+    pub conversation_id: Option<String>,
+    pub title: String,
+    pub goal: String,
+    pub workdir: String,
+    pub mode: JobMode,
+    pub effort: JobEffort,
+    pub status: JobStatus,
+    pub current_step: Option<String>,
+    pub summary: Option<String>,
+    pub error_text: Option<String>,
+    pub created_at_utc: String,
+    pub started_at_utc: Option<String>,
+    pub finished_at_utc: Option<String>,
+    pub duration_ms: Option<i64>,
+    /// Isolated git worktree lifecycle state: `"none" | "pending_review" | "applied" | "discarded"`.
+    #[serde(default)]
+    pub worktree_state: Option<String>,
+    /// Compact `git diff --stat` summary when the job modified files in an isolated worktree.
+    #[serde(default)]
+    pub diff_stat: Option<String>,
+}
+
+/// Full persisted record for a delegated job, extending [`JobSummary`] with step history and full response.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct JobDetail {
+    #[serde(flatten)]
+    pub job: JobSummary,
+    #[serde(default)]
+    pub steps: Vec<JobStep>,
+    pub full_response: Option<String>,
+    /// Bounded unified diff preview (`<= 8 KB`) for isolated git worktree review cards.
+    #[serde(default)]
+    pub diff_preview: Option<String>,
+    /// Isolated temporary worktree directory (strictly under `~/.local/state/orca/worktrees/`).
+    #[serde(default)]
+    pub worktree_path: Option<String>,
+    /// Temporary branch created for the isolated git worktree (`orca/job-<short-id>`).
+    #[serde(default)]
+    pub worktree_branch: Option<String>,
+}
+
+/// Request to submit a new async background job to `JobManager`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SubmitJobRequest {
+    pub goal: String,
+    #[serde(default)]
+    pub workdir: Option<PathBuf>,
+    #[serde(default)]
+    pub mode: JobMode,
+    #[serde(default)]
+    pub effort: JobEffort,
+    #[serde(default)]
+    pub harness: Option<String>,
+}
+
+/// Live lifecycle events emitted by `JobManager` for UI state updates and spoken announcements.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "event", rename_all = "snake_case")]
+pub enum JobEvent {
+    Updated(JobSummary),
+    Completed(JobDetail),
+    Failed(JobDetail),
+    Cancelled(JobSummary),
+}
+
+impl JobEvent {
+    pub fn summary(&self) -> &JobSummary {
+        match self {
+            Self::Updated(s) | Self::Cancelled(s) => s,
+            Self::Completed(d) | Self::Failed(d) => &d.job,
+        }
+    }
+}
+
+/// Unix domain socket request protocol (`orca-ctl` -> `orcad`).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "cmd", rename_all = "snake_case")]
+pub enum IpcRequest {
+    PttStart,
+    PttStop,
+    PttToggle,
+    Wake {
+        action: WakeAction,
+    },
+    Ask {
+        text: String,
+        #[serde(default = "default_true")]
+        speak: bool,
+    },
+    Cancel,
+    Status,
+    Stats,
+    Tail {
+        #[serde(default = "default_tail_limit")]
+        limit: usize,
+    },
+    MarkBad {
+        id: String,
+        reason: String,
+    },
+    ExportDataset {
+        out_path: PathBuf,
+        #[serde(default)]
+        format: crate::ledger::ExportFormat,
+        #[serde(default)]
+        since_days: Option<u32>,
+        #[serde(default)]
+        only_with_decisions: bool,
+        #[serde(default)]
+        exclude_errors: bool,
+    },
+    Purge {
+        /// Delete turns & jobs older than this many days; `None` deletes all rows.
+        older_than_days: Option<u32>,
+    },
+    JobList {
+        #[serde(default = "default_jobs_limit")]
+        limit: usize,
+    },
+    JobRun {
+        goal: String,
+        #[serde(default)]
+        workdir: Option<PathBuf>,
+        #[serde(default)]
+        mode: JobMode,
+        #[serde(default)]
+        effort: JobEffort,
+        #[serde(default)]
+        harness: Option<String>,
+    },
+    JobShow {
+        #[serde(default)]
+        job_id: Option<String>,
+    },
+    JobCancel {
+        #[serde(default)]
+        job_id: Option<String>,
+    },
+    JobOpen {
+        #[serde(default)]
+        job_id: Option<String>,
+    },
+    JobFollowup {
+        #[serde(default)]
+        job_id: Option<String>,
+        message: String,
+    },
+    /// Execute a single-use nonce-authenticated A2UI surface button action.
+    UiAction {
+        surface_id: String,
+        action_id: String,
+        nonce: String,
+    },
+    /// Apply pending isolated git worktree changes from a completed `execute` job.
+    JobApply {
+        #[serde(default)]
+        job_id: Option<String>,
+    },
+    /// Discard pending isolated git worktree changes from a completed `execute` job.
+    JobDiscard {
+        #[serde(default)]
+        job_id: Option<String>,
+    },
+    /// Surface a non-intrusive A2UI crash triage drawer card (never auto-spends tokens).
+    NotifyCrash {
+        pid: u32,
+        comm: String,
+        exe: String,
+        signal: String,
+    },
+    /// Explicitly reset the active discourse thread and clear short-term conversation history.
+    ResetThread,
+    /// Return live browser bridge connection status and capabilities.
+    BrowserStatus,
+    /// List open tabs from the connected browser extension.
+    BrowserTabs,
+    /// Capture a sanitized interactive DOM snapshot of the active browser tab.
+    BrowserSnapshot,
+    /// Run a `jev-ultrafast` autonomous browser goal in the active tab.
+    BrowserRun {
+        goal: String,
+    },
+    /// Show, hide, or click numbered voice badges in the active browser tab.
+    BrowserBadges {
+        action: String,
+        #[serde(default)]
+        num: Option<u32>,
+    },
+    /// Enable, disable, or toggle Full-Duplex Conversation Mode (`None` = toggle).
+    SetConversationMode {
+        #[serde(default)]
+        enabled: Option<bool>,
+    },
+    /// Query live Full-Duplex Conversation Mode, AEC, and Silero VAD readiness without toggling.
+    DuplexStatus,
+    /// Query usage & cost metrics over `window_days` (`Some(1|7|30)` or `None` for all-time),
+    /// optionally publishing a fresh interactive `UsageMetrics` A2UI card to the drawer.
+    Usage {
+        #[serde(default)]
+        window_days: Option<u32>,
+        #[serde(default)]
+        publish_card: bool,
+    },
+    /// List or search private personal memories stored in `ledger.db`.
+    MemoryList {
+        #[serde(default)]
+        query: Option<String>,
+        #[serde(default = "default_memory_limit")]
+        limit: usize,
+    },
+    /// Save or update a private personal memory.
+    MemoryAdd {
+        content: String,
+        #[serde(default)]
+        category: Option<String>,
+        #[serde(default)]
+        pinned: bool,
+    },
+    /// Forget a personal memory by ID prefix or substring query.
+    MemoryForget {
+        id_or_query: String,
+    },
+    /// List loaded validated local voice routines from `~/.config/orca/routines.toml`.
+    RoutineList,
+    /// Execute a named validated voice routine locally at $0.
+    RoutineRun {
+        name: String,
+    },
+    /// List currently running countdown timers.
+    TimerList,
+    /// Cancel a specific timer (by ID/label), `"all"`, or the soonest active timer (`None`).
+    TimerCancel {
+        #[serde(default)]
+        target: Option<String>,
+    },
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_tail_limit() -> usize {
+    10
+}
+
+fn default_jobs_limit() -> usize {
+    20
+}
+
+fn default_memory_limit() -> usize {
+    50
+}
+
+/// Snapshot of live `orcad` state returned by `orca-ctl status`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DaemonStatus {
+    pub running: bool,
+    pub pid: u32,
+    pub uptime_secs: u64,
+    pub session_id: String,
+    pub ptt_active: bool,
+    pub speaking: bool,
+    pub wake_enabled: bool,
+    pub wake_available: bool,
+    pub wake_status_note: Option<String>,
+    pub tts_engine: String,
+    pub gemini_model: String,
+    pub gemini_configured: bool,
+    pub turns_this_session: u64,
+    #[serde(default)]
+    pub active_jobs: usize,
+    #[serde(default)]
+    pub active_thread_turns: usize,
+    #[serde(default)]
+    pub browser_connected: bool,
+    #[serde(default)]
+    pub conversation_mode: bool,
+    #[serde(default)]
+    pub duplex_barge_in_armed: bool,
+    #[serde(default)]
+    pub awaiting_followup: bool,
+}
+
+/// Aggregated latency and routing statistics returned by `orca-ctl stats`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct LedgerStats {
+    pub total_turns: u64,
+    pub t0_turns: u64,
+    pub gemini_turns: u64,
+    pub cancelled_turns: u64,
+    pub error_turns: u64,
+    pub t0_hit_rate: f64,
+    pub total_prompt_tokens: i64,
+    pub total_completion_tokens: i64,
+    pub p50_asr_ms: Option<i64>,
+    pub p95_asr_ms: Option<i64>,
+    pub p50_route_ms: Option<i64>,
+    pub p95_route_ms: Option<i64>,
+    pub p50_exec_ms: Option<i64>,
+    pub p95_exec_ms: Option<i64>,
+    pub p50_ttfa_ms: Option<i64>,
+    pub p95_ttfa_ms: Option<i64>,
+    pub p50_total_ms: Option<i64>,
+    pub p95_total_ms: Option<i64>,
+}
+
+/// Unix domain socket response protocol (`orcad` -> `orca-ctl`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum IpcResponse {
+    Ok {
+        message: String,
+    },
+    Error {
+        message: String,
+    },
+    Status(DaemonStatus),
+    Turn(Box<TurnRecord>),
+    Stats(LedgerStats),
+    Tail {
+        turns: Vec<TurnRecord>,
+    },
+    Exported {
+        path: PathBuf,
+        count: usize,
+        #[serde(default)]
+        rows_skipped: usize,
+        #[serde(default)]
+        redactions_applied: usize,
+        #[serde(default)]
+        format: crate::ledger::ExportFormat,
+    },
+    Purged {
+        deleted: usize,
+        #[serde(default)]
+        deleted_jobs: usize,
+    },
+    Jobs {
+        active: Vec<JobSummary>,
+        recent: Vec<JobSummary>,
+    },
+    JobSubmitted(Box<JobSummary>),
+    JobDetail(Box<JobDetail>),
+    BrowserStatus {
+        enabled: bool,
+        connected: bool,
+        socket_path: String,
+        #[serde(default)]
+        extension_id: Option<String>,
+        #[serde(default)]
+        extension_version: Option<String>,
+        #[serde(default)]
+        browser_user_agent: Option<String>,
+        #[serde(default)]
+        capabilities: Vec<String>,
+        #[serde(default)]
+        cached_badges_count: usize,
+    },
+    BrowserTabs {
+        tabs: Vec<serde_json::Value>,
+    },
+    BrowserSnapshot {
+        snapshot: serde_json::Value,
+    },
+    BrowserRun {
+        status: String,
+        summary: String,
+        steps: usize,
+        #[serde(default)]
+        final_url: Option<String>,
+        #[serde(default)]
+        approval_requested: bool,
+        #[serde(default)]
+        aborted_injection: bool,
+    },
+    BrowserBadges {
+        message: String,
+        #[serde(default)]
+        data: serde_json::Value,
+    },
+    ConversationMode {
+        conversation_mode: bool,
+        duplex_barge_in_armed: bool,
+        aec_active: bool,
+        vad_loaded: bool,
+        #[serde(default)]
+        builtin_speaker_active: bool,
+        #[serde(default)]
+        barge_in_paused_builtin_speaker: bool,
+    },
+    Usage(Box<crate::metrics::UsageReport>),
+    Memories {
+        items: Vec<crate::ledger::MemoryItem>,
+    },
+    MemoryItem(crate::ledger::MemoryItem),
+    Routines {
+        routines: Vec<crate::memory::VoiceRoutine>,
+    },
+    Timers {
+        timers: Vec<crate::memory::ActiveTimer>,
+    },
+}

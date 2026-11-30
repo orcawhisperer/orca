@@ -1,0 +1,641 @@
+use std::path::{Path, PathBuf};
+
+use thiserror::Error;
+
+use crate::types::{
+    default_config_path, default_ptt_wav_path, default_shell_plugin_manifest_path, Config,
+};
+
+#[derive(Debug, Error)]
+pub enum ConfigError {
+    #[error("failed to read config file {path}: {source}")]
+    Io {
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
+    #[error("failed to parse TOML config {path}: {source}")]
+    Parse {
+        path: PathBuf,
+        #[source]
+        source: toml::de::Error,
+    },
+}
+
+/// Loads `Config` from `path_override`, `ORCA_CONFIG`, or `~/.config/orca/config.toml`,
+/// then applies environment variable overrides (`GEMINI_API_KEY`, `ORCA_GEMINI_MODEL`,
+/// `ORCA_SOCKET_PATH`, `ORCA_LEDGER_DB`, `ORCA_MODELS_DIR`, `ORT_DYLIB_PATH`).
+///
+/// Missing default config files fall back cleanly to `Config::default()`.
+/// Explicit `path_override` files must exist.
+pub fn load_config(path_override: Option<&Path>) -> Result<Config, ConfigError> {
+    load_config_inner(path_override, true)
+}
+
+/// Strictly read-only variant of [`load_config`] that never creates directories or mutates
+/// permissions under `~/.config/`.
+pub fn load_config_read_only(path_override: Option<&Path>) -> Result<Config, ConfigError> {
+    load_config_inner(path_override, false)
+}
+
+impl Config {
+    /// Loads the effective Orca configuration read-only, falling back cleanly to
+    /// `Config::default()` if no config file exists or cannot be parsed.
+    pub fn load_or_default() -> Self {
+        load_config_read_only(None).unwrap_or_default()
+    }
+}
+
+fn load_config_inner(
+    path_override: Option<&Path>,
+    create_default_dir: bool,
+) -> Result<Config, ConfigError> {
+    let env_config = std::env::var_os("ORCA_CONFIG")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+
+    let (config_path, must_exist, is_default_location) = if let Some(p) = path_override {
+        (expand_tilde(p), true, false)
+    } else if let Some(p) = env_config {
+        (expand_tilde(&p), true, false)
+    } else {
+        (default_config_path(), false, true)
+    };
+
+    if is_default_location && create_default_dir {
+        let _ = ensure_config_dir_for(&config_path);
+    }
+
+    let mut cfg = if config_path.exists() {
+        let raw = std::fs::read_to_string(&config_path).map_err(|source| ConfigError::Io {
+            path: config_path.clone(),
+            source,
+        })?;
+        toml::from_str::<Config>(&raw).map_err(|source| ConfigError::Parse {
+            path: config_path.clone(),
+            source,
+        })?
+    } else if must_exist {
+        return Err(ConfigError::Io {
+            path: config_path,
+            source: std::io::Error::new(std::io::ErrorKind::NotFound, "config file not found"),
+        });
+    } else {
+        Config::default()
+    };
+
+    apply_env_overrides(&mut cfg, |k| std::env::var(k).ok());
+    expand_config_paths(&mut cfg);
+    Ok(cfg)
+}
+
+/// Pure helper used by `load_config` and unit tests so env overrides can be tested
+/// without mutating global process environment state.
+pub fn apply_env_overrides<F>(cfg: &mut Config, get_env: F)
+where
+    F: Fn(&str) -> Option<String>,
+{
+    if let Some(key) = get_env("GEMINI_API_KEY").filter(|v| !v.trim().is_empty()) {
+        cfg.gemini.api_key = Some(key.trim().to_string());
+    }
+    if let Some(model) = get_env("ORCA_GEMINI_MODEL").filter(|v| !v.trim().is_empty()) {
+        cfg.gemini.model = model.trim().to_string();
+    }
+    if let Some(sock) = get_env("ORCA_SOCKET_PATH").filter(|v| !v.trim().is_empty()) {
+        cfg.ipc.socket_path = PathBuf::from(sock.trim());
+    }
+    if let Some(db) = get_env("ORCA_LEDGER_DB").filter(|v| !v.trim().is_empty()) {
+        cfg.ledger.db_path = PathBuf::from(db.trim());
+    }
+    if let Some(models) = get_env("ORCA_MODELS_DIR").filter(|v| !v.trim().is_empty()) {
+        let p = PathBuf::from(models.trim());
+        cfg.wake.models_dir = p.clone();
+        cfg.tts.models_dir = p;
+    }
+    if let Some(ort) = get_env("ORT_DYLIB_PATH").filter(|v| !v.trim().is_empty()) {
+        let p = PathBuf::from(ort.trim());
+        cfg.wake.ort_dylib_path = p.clone();
+        cfg.tts.ort_dylib_path = p;
+    }
+    if let Some(browser_sock) = get_env("ORCA_BROWSER_SOCKET").filter(|v| !v.trim().is_empty()) {
+        cfg.browser.socket_path = Some(browser_sock.trim().to_string());
+    }
+}
+
+/// Ensures a private Orca directory (e.g. `~/.config/orca`, `~/.local/state/orca`) exists
+/// with owner-only `0o700` permissions on Unix.
+pub fn ensure_private_dir(dir: &Path) -> std::io::Result<()> {
+    if dir.as_os_str().is_empty() {
+        return Ok(());
+    }
+    std::fs::create_dir_all(dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+    }
+    Ok(())
+}
+
+/// Ensures the parent directory of `config_path` exists with `0o700` permissions when it is
+/// newly created or is a dedicated `orca` config directory.
+pub fn ensure_config_dir_for(config_path: &Path) -> std::io::Result<()> {
+    let Some(parent) = config_path.parent() else {
+        return Ok(());
+    };
+    if parent.as_os_str().is_empty() {
+        return Ok(());
+    }
+    let existed = parent.exists();
+    std::fs::create_dir_all(parent)?;
+    #[cfg(unix)]
+    if !existed || parent.file_name().and_then(|n| n.to_str()) == Some("orca") {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700))?;
+    }
+    Ok(())
+}
+
+/// Resolve the effective Push-to-Talk WAV capture path.
+pub fn ptt_wav_path(cfg: &Config) -> PathBuf {
+    cfg.audio
+        .ptt_wav_path
+        .clone()
+        .map(|p| expand_tilde(&p))
+        .unwrap_or_else(default_ptt_wav_path)
+}
+
+/// Returns `true` when the native `orca.presence` omarchy-shell plugin manifest exists.
+pub fn is_shell_presence_plugin_present() -> bool {
+    is_shell_presence_plugin_present_at(&default_shell_plugin_manifest_path())
+}
+
+/// Testable helper checking whether the shell plugin manifest exists at `manifest_path`.
+pub fn is_shell_presence_plugin_present_at(manifest_path: &Path) -> bool {
+    manifest_path.is_file()
+}
+
+/// Evaluates whether `orcad` should send desktop notification toasts given config and plugin presence.
+pub fn should_send_desktop_toast(cfg: &crate::types::NotificationsConfig, plugin_present: bool) -> bool {
+    cfg.enabled && !(cfg.suppress_toasts_when_plugin_present && plugin_present)
+}
+
+/// Expand leading `~` or `~/` using `$HOME`.
+pub fn expand_tilde(path: &Path) -> PathBuf {
+    let s = path.to_string_lossy();
+    if s == "~" {
+        if let Ok(home) = std::env::var("HOME") {
+            return PathBuf::from(home);
+        }
+    } else if let Some(rest) = s.strip_prefix("~/") {
+        if let Ok(home) = std::env::var("HOME") {
+            return PathBuf::from(home).join(rest);
+        }
+    }
+    path.to_path_buf()
+}
+
+fn expand_config_paths(cfg: &mut Config) {
+    if let Some(ref p) = cfg.audio.ptt_wav_path {
+        cfg.audio.ptt_wav_path = Some(expand_tilde(p));
+    }
+    cfg.wake.models_dir = expand_tilde(&cfg.wake.models_dir);
+    cfg.wake.ort_dylib_path = expand_tilde(&cfg.wake.ort_dylib_path);
+    cfg.tts.models_dir = expand_tilde(&cfg.tts.models_dir);
+    cfg.tts.ort_dylib_path = expand_tilde(&cfg.tts.ort_dylib_path);
+    cfg.ipc.socket_path = expand_tilde(&cfg.ipc.socket_path);
+    cfg.ledger.db_path = expand_tilde(&cfg.ledger.db_path);
+    if let Some(ref p) = cfg.jobs.default_workdir {
+        cfg.jobs.default_workdir = Some(expand_tilde(p));
+    }
+    if let Some(ref p) = cfg.jobs.usage_dir {
+        cfg.jobs.usage_dir = Some(expand_tilde(p));
+    }
+    cfg.jobs.allowed_workdirs = cfg
+        .jobs
+        .allowed_workdirs
+        .iter()
+        .map(|p| expand_tilde(p))
+        .collect();
+    if let Some(ref raw) = cfg.browser.socket_path {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            cfg.browser.socket_path = None;
+        } else {
+            cfg.browser.socket_path = Some(expand_tilde(Path::new(trimmed)).to_string_lossy().into_owned());
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashMap;
+
+    #[test]
+    fn partial_toml_merges_with_defaults() {
+        let dir = std::env::temp_dir().join(format!("orca-cfg-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.toml");
+        std::fs::write(
+            &path,
+            r#"
+[gemini]
+model = "gemini-3.5-flash-lite"
+thinking_level = "MINIMAL"
+
+[wake]
+wake_model = "hey_orca.onnx"
+
+[tts]
+engine = "piper"
+models_dir = "~/custom-models"
+"#,
+        )
+        .unwrap();
+
+        let cfg = load_config(Some(&path)).unwrap();
+        assert_eq!(cfg.effective_hyprland_escape_submap(), Some("orca_active"));
+        assert_eq!(cfg.audio.min_ptt_duration_ms, 120);
+        assert!(cfg.audio.duck_on_listen);
+        assert_eq!(cfg.audio.duck_volume_pct, 18);
+        assert_eq!(cfg.audio.effective_duck_volume_pct(), 18);
+        assert_eq!(cfg.gemini.model, "gemini-3.5-flash-lite");
+        assert_eq!(cfg.gemini.max_history_turns, 6);
+        assert_eq!(cfg.gemini.thread_idle_secs, 120);
+        assert!(!cfg.gemini.send_window_title);
+        assert!(cfg.gemini.send_open_apps);
+        assert!(cfg.gemini.allowed_url_hosts.is_empty());
+        assert!(cfg.decisions.enabled);
+        assert_eq!(cfg.decisions.model, "gemini-decision-1");
+        assert_eq!(cfg.decisions.timeout_ms, 1200);
+        assert!((cfg.decisions.reflex_noul_threshold - 0.70).abs() < 1e-6);
+        assert!((cfg.decisions.reflex_choice_confidence - 0.78).abs() < 1e-6);
+        assert!((cfg.decisions.discourse_confidence - 0.80).abs() < 1e-6);
+        assert!((cfg.decisions.edit_veto_threshold - 0.20).abs() < 1e-6);
+        assert!(!cfg.wake.enabled);
+        assert_eq!(cfg.wake.wake_model, "hey_orca.onnx");
+        assert_eq!(cfg.wake.fallback_wake_model, None);
+        assert_eq!(cfg.tts.engine, "piper");
+        assert_eq!(cfg.tts.kokoro_model, "kokoro-v1.0.onnx");
+        assert_eq!(cfg.tts.intra_threads, 8);
+        assert!(!cfg.tts.models_dir.to_string_lossy().starts_with("~/"));
+        assert_eq!(cfg.ledger.retention_days, 30);
+        assert!(cfg.browser.enabled);
+        assert_eq!(cfg.browser.socket_path, None);
+        assert_eq!(cfg.browser.rpc_timeout_ms, 10_000);
+        assert_eq!(cfg.browser.max_steps, 12);
+        assert!((cfg.browser.approval_threshold - 0.50).abs() < 1e-6);
+        assert!((cfg.browser.injection_threshold - 0.60).abs() < 1e-6);
+        assert!(cfg.browser.screenshot_on_high_risk);
+        assert!(cfg.duplex.auto_followup_on_question);
+        assert!(!cfg.duplex.conversation_mode_default);
+        assert_eq!(cfg.duplex.followup_listen_timeout_ms, 8_000);
+        assert_eq!(cfg.duplex.speech_end_silence_ms, 750);
+        assert_eq!(cfg.duplex.post_tts_decay_ms, 350);
+        assert!(cfg.duplex.barge_in_enabled);
+        assert!(cfg.duplex.barge_in_require_aec);
+        assert!(cfg.duplex.barge_in_headset_only);
+        assert_eq!(cfg.duplex.barge_in_min_speech_ms, 380);
+        assert_eq!(cfg.duplex.barge_in_pre_roll_ms, 500);
+        assert!((cfg.duplex.barge_in_vad_threshold - 0.85).abs() < 1e-6);
+        assert!((cfg.duplex.effective_barge_in_vad_threshold() - 0.85).abs() < 1e-6);
+        assert!((cfg.duplex.barge_in_min_rms - 0.045).abs() < 1e-6);
+        assert!((cfg.duplex.effective_barge_in_min_rms() - 0.045).abs() < 1e-6);
+        assert_eq!(cfg.duplex.barge_in_aec_warmup_ms, 650);
+        assert!((cfg.duplex.vad_threshold - 0.55).abs() < 1e-6);
+        assert_eq!(cfg.duplex.max_continuous_turns, 12);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn env_overrides_file_and_debug_redacts_secret() {
+        let mut cfg = Config::default();
+        cfg.gemini.api_key = Some("file-secret-123".to_string());
+
+        let env = HashMap::from([
+            ("GEMINI_API_KEY", "env-super-secret-xyz".to_string()),
+            ("ORCA_GEMINI_MODEL", "gemini-test-model".to_string()),
+            ("ORCA_SOCKET_PATH", "/tmp/test-orca.sock".to_string()),
+        ]);
+
+        apply_env_overrides(&mut cfg, |k| env.get(k).cloned());
+
+        assert_eq!(cfg.gemini.api_key.as_deref(), Some("env-super-secret-xyz"));
+        assert_eq!(cfg.gemini.model, "gemini-test-model");
+        assert_eq!(cfg.ipc.socket_path, PathBuf::from("/tmp/test-orca.sock"));
+
+        let debug_str = format!("{cfg:?}");
+        assert!(!debug_str.contains("env-super-secret-xyz"));
+        assert!(!debug_str.contains("file-secret-123"));
+        assert!(debug_str.contains("[REDACTED]"));
+    }
+
+    #[test]
+    fn explicit_missing_config_returns_error() {
+        let missing = PathBuf::from("/tmp/orca-definitely-missing-config-99999.toml");
+        let err = load_config(Some(&missing)).unwrap_err();
+        assert!(matches!(err, ConfigError::Io { .. }));
+    }
+
+    #[test]
+    fn config_example_toml_parses_cleanly() {
+        let example = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("config.example.toml");
+        let cfg = load_config(Some(&example)).unwrap();
+        assert_eq!(cfg.effective_hyprland_escape_submap(), Some("orca_active"));
+        assert_eq!(cfg.audio.min_ptt_duration_ms, 120);
+        assert!(cfg.audio.duck_on_listen);
+        assert_eq!(cfg.audio.duck_volume_pct, 18);
+        assert_eq!(cfg.audio.effective_duck_volume_pct(), 18);
+        assert_eq!(cfg.gemini.model, "gemini-3.5-flash-lite");
+        assert_eq!(cfg.gemini.thinking_level, "MINIMAL");
+        assert_eq!(cfg.gemini.thread_idle_secs, 120);
+        assert!(!cfg.gemini.send_window_title);
+        assert!(cfg.gemini.send_open_apps);
+        assert!(cfg.gemini.allowed_url_hosts.is_empty());
+        assert!(cfg.decisions.enabled);
+        assert_eq!(cfg.decisions.model, "gemini-decision-1");
+        assert_eq!(cfg.decisions.timeout_ms, 1200);
+        assert!((cfg.decisions.reflex_noul_threshold - 0.70).abs() < 1e-6);
+        assert!((cfg.decisions.reflex_choice_confidence - 0.78).abs() < 1e-6);
+        assert!((cfg.decisions.discourse_confidence - 0.80).abs() < 1e-6);
+        assert!((cfg.decisions.edit_veto_threshold - 0.20).abs() < 1e-6);
+        assert!(!cfg.wake.enabled);
+        assert_eq!(cfg.wake.wake_model, "hey_orca.onnx");
+        assert_eq!(cfg.wake.fallback_wake_model, None);
+        assert!(cfg.wake.ort_dylib_path.as_os_str().is_empty());
+        assert!(cfg.tts.ort_dylib_path.as_os_str().is_empty());
+        assert_eq!(cfg.tts.kokoro_model, "kokoro-v1.0.onnx");
+        assert_eq!(cfg.tts.intra_threads, 8);
+        assert_eq!(cfg.ledger.retention_days, 30);
+        assert!(cfg.notifications.suppress_toasts_when_plugin_present);
+        assert!(cfg.jobs.enabled);
+        assert_eq!(cfg.jobs.default_harness, "agy");
+        assert_eq!(cfg.jobs.max_concurrent, 2);
+        assert!(cfg.jobs.announce_on_complete);
+        assert_eq!(cfg.jobs.job_timeout_secs, 900);
+        assert_eq!(cfg.jobs.idle_timeout_secs, 120);
+        assert!(cfg.jobs.require_execute_approval);
+        assert!(cfg.jobs.isolate_git_worktree);
+        assert_eq!(cfg.jobs.usage_dir, None);
+        assert_eq!(
+            cfg.jobs.worker_sandbox,
+            crate::harness::WorkerSandboxMode::Auto
+        );
+        assert!(cfg.events.crash_triage_enabled);
+        assert_eq!(cfg.events.crash_cooldown_secs, 300);
+        assert!(cfg.browser.enabled);
+        assert_eq!(cfg.browser.socket_path, None);
+        assert_eq!(cfg.browser.rpc_timeout_ms, 10_000);
+        assert_eq!(cfg.browser.max_steps, 12);
+        assert!((cfg.browser.approval_threshold - 0.50).abs() < 1e-6);
+        assert!((cfg.browser.injection_threshold - 0.60).abs() < 1e-6);
+        assert!(cfg.browser.screenshot_on_high_risk);
+        assert!(cfg.duplex.auto_followup_on_question);
+        assert!(!cfg.duplex.conversation_mode_default);
+        assert_eq!(cfg.duplex.followup_listen_timeout_ms, 8_000);
+        assert_eq!(cfg.duplex.speech_end_silence_ms, 750);
+        assert_eq!(cfg.duplex.post_tts_decay_ms, 350);
+        assert!(cfg.duplex.barge_in_enabled);
+        assert!(cfg.duplex.barge_in_require_aec);
+        assert!(cfg.duplex.barge_in_headset_only);
+        assert_eq!(cfg.duplex.barge_in_min_speech_ms, 380);
+        assert_eq!(cfg.duplex.barge_in_pre_roll_ms, 500);
+        assert!((cfg.duplex.barge_in_vad_threshold - 0.85).abs() < 1e-6);
+        assert!((cfg.duplex.effective_barge_in_vad_threshold() - 0.85).abs() < 1e-6);
+        assert!((cfg.duplex.barge_in_min_rms - 0.045).abs() < 1e-6);
+        assert!((cfg.duplex.effective_barge_in_min_rms() - 0.045).abs() < 1e-6);
+        assert_eq!(cfg.duplex.barge_in_aec_warmup_ms, 650);
+        assert!((cfg.duplex.vad_threshold - 0.55).abs() < 1e-6);
+        assert_eq!(cfg.duplex.max_continuous_turns, 12);
+        assert_eq!(cfg.jobs.allowed_workdirs.len(), 1);
+        assert!(!cfg.jobs.allowed_workdirs[0]
+            .to_string_lossy()
+            .starts_with("~/"));
+    }
+
+    #[test]
+    fn toast_suppression_respects_plugin_manifest_and_config_override() {
+        let root = std::env::temp_dir().join(format!("orca-plugin-check-{}", uuid::Uuid::new_v4()));
+        let manifest = root.join("orca.presence").join("manifest.json");
+        assert!(!is_shell_presence_plugin_present_at(&manifest));
+
+        let mut notif = crate::types::NotificationsConfig::default();
+        assert!(notif.suppress_toasts_when_plugin_present);
+        assert!(should_send_desktop_toast(&notif, false));
+        assert!(!should_send_desktop_toast(&notif, true));
+
+        std::fs::create_dir_all(manifest.parent().unwrap()).unwrap();
+        std::fs::write(&manifest, b"{}").unwrap();
+        assert!(is_shell_presence_plugin_present_at(&manifest));
+        assert!(!should_send_desktop_toast(
+            &notif,
+            is_shell_presence_plugin_present_at(&manifest)
+        ));
+
+        notif.suppress_toasts_when_plugin_present = false;
+        assert!(should_send_desktop_toast(&notif, true));
+
+        notif.enabled = false;
+        assert!(!should_send_desktop_toast(&notif, false));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ensure_config_dir_creates_owner_only_0700_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = std::env::temp_dir().join(format!("orca-cfg-perm-{}", uuid::Uuid::new_v4()));
+        let cfg_dir = root.join("orca");
+        let cfg_file = cfg_dir.join("config.toml");
+
+        ensure_config_dir_for(&cfg_file).unwrap();
+        let mode = std::fs::metadata(&cfg_dir).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o700);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn empty_hyprland_escape_submap_disables_submap() {
+        let dir = std::env::temp_dir().join(format!("orca-cfg-submap-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.toml");
+        std::fs::write(
+            &path,
+            r#"
+hyprland_escape_submap = ""
+
+[audio]
+min_ptt_duration_ms = 300
+"#,
+        )
+        .unwrap();
+
+        let cfg = load_config(Some(&path)).unwrap();
+        assert_eq!(cfg.effective_hyprland_escape_submap(), None);
+        assert_eq!(cfg.audio.min_ptt_duration_ms, 300);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn worker_sandbox_config_deserializes_default_auto_bwrap_and_off() {
+        use crate::harness::WorkerSandboxMode;
+
+        let dir = std::env::temp_dir().join(format!("orca-cfg-sandbox-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // 1. Omitted `[jobs]` / `worker_sandbox` -> backward-compatible default `Auto`.
+        let p_default = dir.join("default.toml");
+        std::fs::write(&p_default, "[jobs]\nmax_concurrent = 2\n").unwrap();
+        let cfg_default = load_config_read_only(Some(&p_default)).unwrap();
+        assert_eq!(cfg_default.jobs.worker_sandbox, WorkerSandboxMode::Auto);
+
+        // 2. Explicit `"auto"`.
+        let p_auto = dir.join("auto.toml");
+        std::fs::write(&p_auto, "[jobs]\nworker_sandbox = \"auto\"\n").unwrap();
+        let cfg_auto = load_config_read_only(Some(&p_auto)).unwrap();
+        assert_eq!(cfg_auto.jobs.worker_sandbox, WorkerSandboxMode::Auto);
+
+        // 3. Explicit `"bwrap"`.
+        let p_bwrap = dir.join("bwrap.toml");
+        std::fs::write(&p_bwrap, "[jobs]\nworker_sandbox = \"bwrap\"\n").unwrap();
+        let cfg_bwrap = load_config_read_only(Some(&p_bwrap)).unwrap();
+        assert_eq!(cfg_bwrap.jobs.worker_sandbox, WorkerSandboxMode::Bwrap);
+
+        // 4. Explicit `"off"`.
+        let p_off = dir.join("off.toml");
+        std::fs::write(&p_off, "[jobs]\nworker_sandbox = \"off\"\n").unwrap();
+        let cfg_off = load_config_read_only(Some(&p_off)).unwrap();
+        assert_eq!(cfg_off.jobs.worker_sandbox, WorkerSandboxMode::Off);
+
+        // 5. Invalid mode fails cleanly with ConfigError::Parse.
+        let p_bad = dir.join("bad.toml");
+        std::fs::write(&p_bad, "[jobs]\nworker_sandbox = \"invalid\"\n").unwrap();
+        let err = load_config_read_only(Some(&p_bad)).unwrap_err();
+        assert!(matches!(err, ConfigError::Parse { .. }));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn audio_ducking_config_defaults_override_and_clamping() {
+        let dir = std::env::temp_dir().join(format!("orca-cfg-duck-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let p_low = dir.join("low.toml");
+        std::fs::write(
+            &p_low,
+            "[audio]\nduck_on_listen = false\nduck_volume_pct = 0\n",
+        )
+        .unwrap();
+        let cfg_low = load_config_read_only(Some(&p_low)).unwrap();
+        assert!(!cfg_low.audio.duck_on_listen);
+        assert_eq!(cfg_low.audio.duck_volume_pct, 0);
+        assert_eq!(cfg_low.audio.effective_duck_volume_pct(), 5);
+
+        let p_high = dir.join("high.toml");
+        std::fs::write(&p_high, "[audio]\nduck_volume_pct = 120\n").unwrap();
+        let cfg_high = load_config_read_only(Some(&p_high)).unwrap();
+        assert!(cfg_high.audio.duck_on_listen);
+        assert_eq!(cfg_high.audio.effective_duck_volume_pct(), 80);
+
+        let p_mid = dir.join("mid.toml");
+        std::fs::write(&p_mid, "[audio]\nduck_volume_pct = 25\n").unwrap();
+        let cfg_mid = load_config_read_only(Some(&p_mid)).unwrap();
+        assert!(cfg_mid.audio.duck_on_listen);
+        assert_eq!(cfg_mid.audio.effective_duck_volume_pct(), 25);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn duplex_barge_in_hardening_defaults_override_and_clamping() {
+        let dir = std::env::temp_dir().join(format!("orca-cfg-bargein-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // Backward-compatible partial `[duplex]` omits new anti-echo fields -> defaults apply.
+        let p_partial = dir.join("partial.toml");
+        std::fs::write(&p_partial, "[duplex]\nbarge_in_enabled = true\n").unwrap();
+        let cfg_partial = load_config_read_only(Some(&p_partial)).unwrap();
+        assert_eq!(cfg_partial.duplex.post_tts_decay_ms, 350);
+        assert!(cfg_partial.duplex.barge_in_headset_only);
+        assert_eq!(cfg_partial.duplex.barge_in_min_speech_ms, 380);
+        assert!((cfg_partial.duplex.effective_barge_in_vad_threshold() - 0.85).abs() < 1e-6);
+        assert!((cfg_partial.duplex.effective_barge_in_min_rms() - 0.045).abs() < 1e-6);
+        assert_eq!(cfg_partial.duplex.barge_in_aec_warmup_ms, 650);
+
+        // Explicit `barge_in_headset_only = false` & `post_tts_decay_ms` override cleanly.
+        let p_override = dir.join("override.toml");
+        std::fs::write(
+            &p_override,
+            "[duplex]\nbarge_in_headset_only = false\npost_tts_decay_ms = 400\n",
+        )
+        .unwrap();
+        let cfg_override = load_config_read_only(Some(&p_override)).unwrap();
+        assert!(!cfg_override.duplex.barge_in_headset_only);
+        assert_eq!(cfg_override.duplex.post_tts_decay_ms, 400);
+
+        // Verify truth table for `DuplexConfig::should_arm_barge_in` and
+        // `is_barge_in_paused_for_builtin_speaker` (Finding #16: gated on vad_loaded + AEC).
+        assert!(!cfg_partial.duplex.should_arm_barge_in(true, true, true));
+        assert!(cfg_partial.duplex.should_arm_barge_in(true, true, false));
+        assert!(cfg_partial
+            .duplex
+            .is_barge_in_paused_for_builtin_speaker(true, true, true));
+        assert!(!cfg_partial
+            .duplex
+            .is_barge_in_paused_for_builtin_speaker(true, true, false));
+        assert!(!cfg_partial
+            .duplex
+            .is_barge_in_paused_for_builtin_speaker(false, true, true));
+        assert!(!cfg_partial
+            .duplex
+            .is_barge_in_paused_for_builtin_speaker(true, false, true));
+        assert!(cfg_override.duplex.should_arm_barge_in(true, true, true));
+        assert!(!cfg_override
+            .duplex
+            .is_barge_in_paused_for_builtin_speaker(true, true, true));
+        assert!(!cfg_override.duplex.should_arm_barge_in(false, true, false));
+        assert!(!cfg_override.duplex.should_arm_barge_in(true, false, false));
+
+        // Out-of-range low values clamp safely.
+        let p_low = dir.join("low.toml");
+        std::fs::write(
+            &p_low,
+            "[duplex]\nbarge_in_vad_threshold = 0.10\nbarge_in_min_rms = -0.20\nbarge_in_aec_warmup_ms = 0\n",
+        )
+        .unwrap();
+        let cfg_low = load_config_read_only(Some(&p_low)).unwrap();
+        assert!((cfg_low.duplex.effective_barge_in_vad_threshold() - 0.50).abs() < 1e-6);
+        assert!((cfg_low.duplex.effective_barge_in_min_rms() - 0.0).abs() < 1e-6);
+        assert_eq!(cfg_low.duplex.barge_in_aec_warmup_ms, 0);
+
+        // Out-of-range high values clamp safely.
+        let p_high = dir.join("high.toml");
+        std::fs::write(
+            &p_high,
+            "[duplex]\nbarge_in_vad_threshold = 1.50\nbarge_in_min_rms = 0.95\nbarge_in_aec_warmup_ms = 900\n",
+        )
+        .unwrap();
+        let cfg_high = load_config_read_only(Some(&p_high)).unwrap();
+        assert!((cfg_high.duplex.effective_barge_in_vad_threshold() - 0.99).abs() < 1e-6);
+        assert!((cfg_high.duplex.effective_barge_in_min_rms() - 0.5).abs() < 1e-6);
+        assert_eq!(cfg_high.duplex.barge_in_aec_warmup_ms, 900);
+
+        // Non-finite values fall back cleanly to defaults.
+        let nan_cfg = crate::types::DuplexConfig {
+            barge_in_vad_threshold: f32::NAN,
+            barge_in_min_rms: f32::INFINITY,
+            ..Default::default()
+        };
+        assert!((nan_cfg.effective_barge_in_vad_threshold() - 0.85).abs() < 1e-6);
+        assert!((nan_cfg.effective_barge_in_min_rms() - 0.045).abs() < 1e-6);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

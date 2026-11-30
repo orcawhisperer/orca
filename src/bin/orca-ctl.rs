@@ -1,0 +1,2772 @@
+use std::path::PathBuf;
+use std::process::ExitCode;
+use std::time::Duration;
+
+use clap::{Parser, Subcommand, ValueEnum};
+
+use orca::audio::{
+    default_xdg_config_dir, detect_asahi_convolver, disable_pipewire_aec, enable_pipewire_aec,
+    inspect_aec_readiness, parse_pactl_info, parse_pactl_short_sources, run_pactl_stdout,
+    AecReadinessReport, ORCA_AEC_SOURCE_NODE, PIPEWIRE_AEC_SNIPPET,
+};
+use orca::config::{expand_tilde, load_config, load_config_read_only};
+use orca::ipc::{send_request, IpcError};
+use orca::jobs::JobManager;
+use orca::ledger::{validate_export_path, ExportDatasetOptions, ExportFormat, Ledger, MemoryItem};
+use orca::memory::{ActiveTimer, RoutineStore, VoiceRoutine};
+use orca::metrics::{
+    build_usage_report, format_usage_cli_table, window_label_for_days, window_since_utc,
+    UsagePricing,
+};
+use orca::types::{
+    default_config_path, Config, DaemonStatus, IpcRequest, IpcResponse, JobDetail, JobEffort,
+    JobMode, JobSummary, JobsConfig, LedgerStats, TurnRecord, WakeAction,
+};
+
+#[derive(Debug, Parser)]
+#[command(name = "orca-ctl", version, about = "Fast CLI controller for orcad")]
+struct Cli {
+    /// Path to config.toml (defaults to ~/.config/orca/config.toml)
+    #[arg(long, global = true)]
+    config: Option<PathBuf>,
+
+    /// Override Unix socket path (defaults to $XDG_RUNTIME_DIR/orca.sock)
+    #[arg(long, global = true)]
+    socket: Option<PathBuf>,
+
+    /// Override SQLite ledger path (used for offline stats/tail/export fallback)
+    #[arg(long, global = true)]
+    ledger: Option<PathBuf>,
+
+    /// Output raw JSON responses
+    #[arg(long, global = true)]
+    json: bool,
+
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum DuplexArg {
+    Status,
+    On,
+    Off,
+    Toggle,
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum WakeArg {
+    On,
+    Off,
+    Toggle,
+}
+
+impl From<WakeArg> for WakeAction {
+    fn from(v: WakeArg) -> Self {
+        match v {
+            WakeArg::On => WakeAction::On,
+            WakeArg::Off => WakeAction::Off,
+            WakeArg::Toggle => WakeAction::Toggle,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum JobModeArg {
+    Plan,
+    Execute,
+}
+
+impl From<JobModeArg> for JobMode {
+    fn from(v: JobModeArg) -> Self {
+        match v {
+            JobModeArg::Plan => JobMode::Plan,
+            JobModeArg::Execute => JobMode::Execute,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum JobEffortArg {
+    Low,
+    Medium,
+    High,
+}
+
+impl From<JobEffortArg> for JobEffort {
+    fn from(v: JobEffortArg) -> Self {
+        match v {
+            JobEffortArg::Low => JobEffort::Low,
+            JobEffortArg::Medium => JobEffort::Medium,
+            JobEffortArg::High => JobEffort::High,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum ExportFormatArg {
+    Training,
+    Raw,
+}
+
+impl From<ExportFormatArg> for ExportFormat {
+    fn from(v: ExportFormatArg) -> Self {
+        match v {
+            ExportFormatArg::Training => ExportFormat::Training,
+            ExportFormatArg::Raw => ExportFormat::Raw,
+        }
+    }
+}
+
+#[derive(Debug, Subcommand)]
+enum Command {
+    /// Start push-to-talk audio capture (immediately cancels active TTS)
+    PttStart,
+    /// Stop push-to-talk hold capture and transcribe/execute the utterance
+    PttStop,
+    /// Toggle listening on/off (starts listening with barge-in, or stops & sends)
+    PttToggle,
+    /// Control local "Hey Orca" trigger-word listener
+    Wake {
+        #[arg(value_enum)]
+        action: WakeArg,
+    },
+    /// Control Full-Duplex Conversation Mode (`status`, `on`, `off`, `toggle`)
+    Duplex {
+        #[arg(value_enum)]
+        action: DuplexArg,
+    },
+    /// Send a text utterance directly through the Orca pipeline
+    Ask {
+        /// Skip TTS spoken playback for this turn
+        #[arg(long)]
+        no_tts: bool,
+        /// Utterance text
+        #[arg(required = true, num_args = 1..)]
+        text: Vec<String>,
+    },
+    /// Immediately cancel active speech and in-flight turn (barge-in)
+    Cancel,
+    /// Start a new conversation topic (resets active discourse thread and history)
+    #[command(visible_alias = "reset-thread")]
+    NewTopic,
+    /// Show live daemon status
+    Status,
+    /// Print p50/p95 latencies, T0 hit rate, and token totals from ledger
+    Stats,
+    /// Show recent turns from the telemetry ledger
+    Tail {
+        #[arg(short = 'n', long, default_value_t = 10)]
+        limit: usize,
+    },
+    /// Flag a turn as bad with a correction note for future fine-tuning
+    MarkBad {
+        /// Full turn UUID or unique prefix (>= 6 chars)
+        id: String,
+        /// Reason / correction note
+        #[arg(required = true, num_args = 1..)]
+        reason: Vec<String>,
+    },
+    /// Export the SQLite ledger to JSONL for eval & training (default: scrubbed schema_version: 1)
+    #[command(visible_alias = "export-jsonl")]
+    ExportDataset {
+        /// Output JSONL file path
+        #[arg(long, default_value = "training.jsonl")]
+        out: PathBuf,
+        /// Export format: 'training' (privacy-scrubbed schema_version: 1) or 'raw' (full TurnRecord)
+        #[arg(long, value_enum, default_value_t = ExportFormatArg::Training)]
+        format: ExportFormatArg,
+        /// Only export turns from the last N days
+        #[arg(long, value_name = "DAYS")]
+        since_days: Option<u32>,
+        /// Only export turns that have Decisions API teacher telemetry
+        #[arg(long)]
+        only_with_decisions: bool,
+        /// Exclude turns with errors from the exported dataset
+        #[arg(long)]
+        exclude_errors: bool,
+    },
+    /// Delete old or all turns from the SQLite telemetry ledger
+    Purge {
+        /// Delete turns older than this many days
+        #[arg(
+            long,
+            value_name = "DAYS",
+            conflicts_with = "all",
+            required_unless_present = "all"
+        )]
+        older_than: Option<u32>,
+        /// Delete ALL turns from the ledger
+        #[arg(
+            long,
+            conflicts_with = "older_than",
+            required_unless_present = "older_than"
+        )]
+        all: bool,
+    },
+    /// List or download optional local ONNX models (wake word + Kokoro/Piper TTS)
+    DownloadModels {
+        /// Only print model URLs and destination paths without downloading
+        #[arg(long)]
+        list: bool,
+        /// Download wake-word models (Silero VAD + openWakeWord)
+        #[arg(long)]
+        wake: bool,
+        /// Download Kokoro-82M TTS models
+        #[arg(long)]
+        kokoro: bool,
+        /// Download Piper fallback TTS models
+        #[arg(long)]
+        piper: bool,
+    },
+    /// List active and recent background delegated jobs
+    Jobs {
+        #[arg(short = 'n', long, default_value_t = 20)]
+        limit: usize,
+    },
+    /// Submit an async background job to an agency harness (default: agy --sandbox)
+    JobRun {
+        /// Execution mode ('plan' read-only or 'execute' sandboxed edits)
+        #[arg(long, value_enum, default_value_t = JobModeArg::Plan)]
+        mode: JobModeArg,
+        /// Reasoning effort tier ('low', 'medium', or 'high')
+        #[arg(long, value_enum, default_value_t = JobEffortArg::Medium)]
+        effort: JobEffortArg,
+        /// Working directory for the job
+        #[arg(long)]
+        workdir: Option<PathBuf>,
+        /// Optional harness adapter override (default from config: "agy")
+        #[arg(long)]
+        harness: Option<String>,
+        /// Task goal / prompt
+        #[arg(required = true, num_args = 1..)]
+        goal: Vec<String>,
+    },
+    /// Show detailed status, steps, summary, and full output for a job (defaults to latest)
+    JobShow {
+        /// Optional job ID or unique prefix
+        job_id: Option<String>,
+    },
+    /// Cancel a running background job (defaults to sole active job)
+    JobCancel {
+        /// Optional job ID or unique prefix
+        job_id: Option<String>,
+    },
+    /// Open a job's interactive harness session in a terminal (`agy --resume`)
+    JobOpen {
+        /// Optional job ID or unique prefix
+        job_id: Option<String>,
+    },
+    /// Send a follow-up instruction to resume a completed/failed job conversation
+    JobFollowup {
+        /// Optional explicit job ID or prefix
+        #[arg(long)]
+        job_id: Option<String>,
+        /// Optional leading job ID followed by the follow-up message
+        #[arg(required = true, num_args = 1..)]
+        args: Vec<String>,
+    },
+    /// Execute a single-use nonce-authenticated A2UI surface button action
+    UiAction {
+        /// A2UI surface identifier
+        surface_id: String,
+        /// Button action identifier declared on the surface
+        action_id: String,
+        /// Single-use 32-char lowercase hex cryptographic nonce
+        nonce: String,
+    },
+    /// Apply isolated git worktree changes from a completed execute job
+    JobApply {
+        /// Optional job ID or unique prefix (defaults to latest pending worktree job)
+        job_id: Option<String>,
+    },
+    /// Discard isolated git worktree changes from a completed execute job
+    JobDiscard {
+        /// Optional job ID or unique prefix (defaults to latest pending worktree job)
+        job_id: Option<String>,
+    },
+    /// Surface a non-intrusive A2UI crash triage drawer card (never auto-runs paid jobs)
+    NotifyCrash {
+        /// Crashed process PID
+        pid: u32,
+        /// Process command name (comm)
+        comm: String,
+        /// Executable path
+        exe: String,
+        /// Signal name or number (e.g. SIGSEGV)
+        signal: String,
+    },
+    /// Native browser control (`status`, `tabs`, `snapshot`, `run`, `badges`, `install-host`)
+    Browser {
+        #[command(subcommand)]
+        command: BrowserCommand,
+    },
+    /// PipeWire audio, opt-in WebRTC AEC & Silero VAD tools (`aec-status`, `aec-enable`, `aec-disable`, `download-vad`)
+    Audio {
+        #[command(subcommand)]
+        command: AudioCommand,
+    },
+    /// Show API usage, token counts, estimated cost, and local-reflex stats (`--days 1|7|30|all`, `--card`)
+    Usage {
+        /// Reporting window in days: `1` (today), `7`, `30`, or `all`
+        #[arg(long, default_value = "1")]
+        days: String,
+        /// Publish a fresh interactive UsageMetrics A2UI card to the drawer & refresh usage_summary
+        #[arg(long)]
+        card: bool,
+    },
+    /// Manage private local personal memories (`list`, `add`, `forget`)
+    Memory {
+        #[command(subcommand)]
+        command: MemoryCommand,
+    },
+    /// List or execute local voice routines from `~/.config/orca/routines.toml` (`list`, `run`)
+    Routines {
+        #[command(subcommand)]
+        command: RoutinesCommand,
+    },
+    /// List or cancel active countdown timers (`list`, `cancel`)
+    Timers {
+        #[command(subcommand)]
+        command: TimersCommand,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum MemoryCommand {
+    /// List or search saved personal memories
+    List {
+        /// Optional substring search query
+        #[arg(long)]
+        query: Option<String>,
+        /// Maximum memories to return
+        #[arg(short = 'n', long, default_value_t = 50)]
+        limit: usize,
+    },
+    /// Add or update a private personal memory
+    Add {
+        /// Category tag (e.g. 'preference', 'work', 'project', 'general')
+        #[arg(long, default_value = "general")]
+        category: String,
+        /// Pin this memory near the top of personal context
+        #[arg(long)]
+        pin: bool,
+        /// Memory content text
+        #[arg(required = true, num_args = 1..)]
+        content: Vec<String>,
+    },
+    /// Forget and delete a saved memory by ID prefix or substring query
+    Forget {
+        #[arg(required = true, num_args = 1..)]
+        id_or_query: Vec<String>,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum RoutinesCommand {
+    /// List validated routines loaded from `~/.config/orca/routines.toml`
+    List,
+    /// Run a named voice routine locally at $0
+    Run {
+        #[arg(required = true, num_args = 1..)]
+        name: Vec<String>,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum TimersCommand {
+    /// List active countdown timers
+    List,
+    /// Cancel a timer by label/ID, `'all'`, or omit to cancel the soonest timer
+    Cancel {
+        target: Vec<String>,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum AudioCommand {
+    /// Inspect PipeWire WebRTC acoustic echo cancellation & wake-word readiness (100% read-only)
+    AecStatus {
+        /// Print the opt-in non-destructive PipeWire SPA config snippet (`60-orca-aec.conf`) to stdout
+        #[arg(long)]
+        print_config: bool,
+    },
+    /// Opt-in install PipeWire WebRTC AEC (`60-orca-aec.conf` + `[audio].capture_target`), restart PipeWire & verify
+    AecEnable,
+    /// Roll back PipeWire WebRTC AEC (`60-orca-aec.conf` + `[audio].capture_target`) & restart PipeWire
+    AecDisable,
+    /// Download and verify Silero VAD (`silero_vad.onnx`, `0600`) into `~/.local/share/orca/models/`
+    DownloadVad,
+}
+
+#[derive(Debug, Subcommand)]
+enum BrowserCommand {
+    /// Show live browser bridge connection status and extension capabilities
+    Status,
+    /// List open tabs in the connected browser
+    Tabs,
+    /// Capture a sanitized interactive DOM snapshot of the active tab
+    Snapshot,
+    /// Run an autonomous `jev-ultrafast` browser goal in the active tab
+    Run {
+        #[arg(required = true, num_args = 1..)]
+        goal: Vec<String>,
+    },
+    /// Control numbered voice badges (`show`, `hide`, `click <n>`)
+    Badges {
+        #[command(subcommand)]
+        action: BrowserBadgesCommand,
+    },
+    /// Install `com.orca.browser_bridge.json` Native Messaging Host manifests for Brave & Chromium
+    InstallHost {
+        /// Path to `orca-browser-host` binary (defaults to `~/.local/bin/orca-browser-host`)
+        #[arg(long)]
+        host_bin: Option<PathBuf>,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum BrowserBadgesCommand {
+    /// Show numbered badges on visible interactive elements
+    Show,
+    /// Hide numbered badges
+    Hide,
+    /// Click numbered badge N (1..=200; high-risk targets gate behind ApprovalOverlay)
+    Click { num: u32 },
+}
+
+#[tokio::main(flavor = "current_thread")]
+async fn main() -> ExitCode {
+    let cli = Cli::parse();
+
+    // 100% client-side, strictly read-only audio/AEC readiness check:
+    // never connects to `orcad`, never creates `~/.config/orca`, and never modifies PipeWire.
+    if let Command::Audio {
+        command: AudioCommand::AecStatus { print_config },
+    } = &cli.command
+    {
+        let cfg = match cli.config.as_deref() {
+            Some(path) => match load_config_read_only(Some(path)) {
+                Ok(c) => c,
+                Err(err) => {
+                    eprintln!("error: {err}");
+                    return ExitCode::FAILURE;
+                }
+            },
+            None => Config::load_or_default(),
+        };
+        return handle_audio_aec_status(&cfg, *print_config, cli.json);
+    }
+
+    let active_config_path = cli
+        .config
+        .as_deref()
+        .map(expand_tilde)
+        .or_else(|| {
+            std::env::var_os("ORCA_CONFIG")
+                .filter(|v| !v.is_empty())
+                .map(|v| expand_tilde(std::path::Path::new(&v)))
+        })
+        .unwrap_or_else(default_config_path);
+
+    let mut cfg = match load_config(cli.config.as_deref()) {
+        Ok(c) => c,
+        Err(err) => {
+            eprintln!("error: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+    if let Some(sock) = cli.socket {
+        cfg.ipc.socket_path = expand_tilde(&sock);
+    }
+    if let Some(db) = cli.ledger {
+        cfg.ledger.db_path = expand_tilde(&db);
+    }
+
+    if let Command::DownloadModels {
+        list,
+        wake,
+        kokoro,
+        piper,
+    } = &cli.command
+    {
+        return handle_download_models(&cfg, *list, *wake, *kokoro, *piper).await;
+    }
+
+    if let Command::Audio { command } = &cli.command {
+        return match command {
+            AudioCommand::AecStatus { .. } => unreachable!("handled read-only above"),
+            AudioCommand::AecEnable => {
+                handle_audio_aec_enable(&active_config_path, cli.json).await
+            }
+            AudioCommand::AecDisable => {
+                handle_audio_aec_disable(&active_config_path, cli.json).await
+            }
+            AudioCommand::DownloadVad => handle_audio_download_vad(&cfg, cli.json).await,
+        };
+    }
+
+    if let Command::Browser {
+        command: BrowserCommand::InstallHost { host_bin },
+    } = &cli.command
+    {
+        let target_bin = host_bin
+            .clone()
+            .unwrap_or_else(|| PathBuf::from("~/.local/bin/orca-browser-host"));
+        return match orca::browser::install_native_host(&target_bin) {
+            Ok(report) => {
+                if cli.json {
+                    match serde_json::to_string_pretty(&report) {
+                        Ok(s) => println!("{s}"),
+                        Err(err) => {
+                            eprintln!("error: failed to format JSON: {err}");
+                            return ExitCode::FAILURE;
+                        }
+                    }
+                } else {
+                    println!("Installed Native Messaging Host ({})", orca::browser::NATIVE_HOST_NAME);
+                    println!("  host binary:  {}", report.host_binary.display());
+                    println!("  extension id: {}", report.extension_id);
+                    for p in &report.manifest_paths {
+                        println!("  manifest:     {}", p.display());
+                    }
+                    println!("\n{}", report.instructions);
+                }
+                ExitCode::SUCCESS
+            }
+            Err(err) => {
+                eprintln!("error: failed to install native messaging host: {err}");
+                ExitCode::FAILURE
+            }
+        };
+    }
+
+    let (req, timeout) = match &cli.command {
+        Command::PttStart => (IpcRequest::PttStart, Duration::from_secs(3)),
+        Command::PttStop => (IpcRequest::PttStop, Duration::from_secs(60)),
+        Command::PttToggle => (IpcRequest::PttToggle, Duration::from_secs(60)),
+        Command::Wake { action } => (
+            IpcRequest::Wake {
+                action: (*action).into(),
+            },
+            Duration::from_secs(3),
+        ),
+        Command::Duplex { action } => match action {
+            DuplexArg::Status => (IpcRequest::DuplexStatus, Duration::from_secs(3)),
+            DuplexArg::On => (
+                IpcRequest::SetConversationMode {
+                    enabled: Some(true),
+                },
+                Duration::from_secs(3),
+            ),
+            DuplexArg::Off => (
+                IpcRequest::SetConversationMode {
+                    enabled: Some(false),
+                },
+                Duration::from_secs(3),
+            ),
+            DuplexArg::Toggle => (
+                IpcRequest::SetConversationMode { enabled: None },
+                Duration::from_secs(3),
+            ),
+        },
+        Command::Ask { no_tts, text } => (
+            IpcRequest::Ask {
+                text: text.join(" "),
+                speak: !*no_tts,
+            },
+            Duration::from_secs(60),
+        ),
+        Command::Cancel => (IpcRequest::Cancel, Duration::from_secs(2)),
+        Command::NewTopic => (IpcRequest::ResetThread, Duration::from_secs(2)),
+        Command::Status => (IpcRequest::Status, Duration::from_secs(2)),
+        Command::Stats => (IpcRequest::Stats, Duration::from_secs(5)),
+        Command::Tail { limit } => (IpcRequest::Tail { limit: *limit }, Duration::from_secs(5)),
+        Command::MarkBad { id, reason } => (
+            IpcRequest::MarkBad {
+                id: id.clone(),
+                reason: reason.join(" "),
+            },
+            Duration::from_secs(5),
+        ),
+        Command::ExportDataset {
+            out,
+            format,
+            since_days,
+            only_with_decisions,
+            exclude_errors,
+        } => {
+            let out_path = match resolve_cli_export_path(out) {
+                Ok(p) => p,
+                Err(err) => {
+                    eprintln!("error: {err}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            (
+                IpcRequest::ExportDataset {
+                    out_path,
+                    format: (*format).into(),
+                    since_days: *since_days,
+                    only_with_decisions: *only_with_decisions,
+                    exclude_errors: *exclude_errors,
+                },
+                Duration::from_secs(15),
+            )
+        }
+        Command::Purge { older_than, all } => (
+            IpcRequest::Purge {
+                older_than_days: if *all { None } else { *older_than },
+            },
+            Duration::from_secs(10),
+        ),
+        Command::Jobs { limit } => (
+            IpcRequest::JobList {
+                limit: (*limit).max(1),
+            },
+            Duration::from_secs(5),
+        ),
+        Command::JobRun {
+            mode,
+            effort,
+            workdir,
+            harness,
+            goal,
+        } => (
+            IpcRequest::JobRun {
+                goal: goal.join(" "),
+                workdir: workdir.as_deref().map(expand_tilde),
+                mode: (*mode).into(),
+                effort: (*effort).into(),
+                harness: harness.clone(),
+            },
+            Duration::from_secs(10),
+        ),
+        Command::JobShow { job_id } => (
+            IpcRequest::JobShow {
+                job_id: job_id.clone(),
+            },
+            Duration::from_secs(5),
+        ),
+        Command::JobCancel { job_id } => (
+            IpcRequest::JobCancel {
+                job_id: job_id.clone(),
+            },
+            Duration::from_secs(10),
+        ),
+        Command::JobOpen { job_id } => (
+            IpcRequest::JobOpen {
+                job_id: job_id.clone(),
+            },
+            Duration::from_secs(10),
+        ),
+        Command::JobFollowup { job_id, args } => {
+            let (resolved_id, message) = parse_followup_args(job_id.as_deref(), args);
+            (
+                IpcRequest::JobFollowup {
+                    job_id: resolved_id,
+                    message,
+                },
+                Duration::from_secs(10),
+            )
+        }
+        Command::UiAction {
+            surface_id,
+            action_id,
+            nonce,
+        } => (
+            IpcRequest::UiAction {
+                surface_id: surface_id.clone(),
+                action_id: action_id.clone(),
+                nonce: nonce.clone(),
+            },
+            Duration::from_secs(15),
+        ),
+        Command::JobApply { job_id } => (
+            IpcRequest::JobApply {
+                job_id: job_id.clone(),
+            },
+            Duration::from_secs(15),
+        ),
+        Command::JobDiscard { job_id } => (
+            IpcRequest::JobDiscard {
+                job_id: job_id.clone(),
+            },
+            Duration::from_secs(15),
+        ),
+        Command::NotifyCrash {
+            pid,
+            comm,
+            exe,
+            signal,
+        } => (
+            IpcRequest::NotifyCrash {
+                pid: *pid,
+                comm: comm.clone(),
+                exe: exe.clone(),
+                signal: signal.clone(),
+            },
+            Duration::from_secs(8),
+        ),
+        Command::Browser { command } => match command {
+            BrowserCommand::Status => (IpcRequest::BrowserStatus, Duration::from_secs(3)),
+            BrowserCommand::Tabs => (IpcRequest::BrowserTabs, Duration::from_secs(15)),
+            BrowserCommand::Snapshot => (IpcRequest::BrowserSnapshot, Duration::from_secs(15)),
+            BrowserCommand::Run { goal } => (
+                IpcRequest::BrowserRun {
+                    goal: goal.join(" "),
+                },
+                Duration::from_secs(180),
+            ),
+            BrowserCommand::Badges { action } => match action {
+                BrowserBadgesCommand::Show => (
+                    IpcRequest::BrowserBadges {
+                        action: "show".to_string(),
+                        num: None,
+                    },
+                    Duration::from_secs(15),
+                ),
+                BrowserBadgesCommand::Hide => (
+                    IpcRequest::BrowserBadges {
+                        action: "hide".to_string(),
+                        num: None,
+                    },
+                    Duration::from_secs(15),
+                ),
+                BrowserBadgesCommand::Click { num } => (
+                    IpcRequest::BrowserBadges {
+                        action: "click".to_string(),
+                        num: Some(*num),
+                    },
+                    Duration::from_secs(120),
+                ),
+            },
+            BrowserCommand::InstallHost { .. } => unreachable!("handled above"),
+        },
+        Command::Usage { days, card } => {
+            let window_days = match parse_usage_days_arg(days) {
+                Ok(w) => w,
+                Err(err) => {
+                    eprintln!("error: {err}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            (
+                IpcRequest::Usage {
+                    window_days,
+                    publish_card: *card,
+                },
+                Duration::from_secs(8),
+            )
+        }
+        Command::Memory { command } => match command {
+            MemoryCommand::List { query, limit } => (
+                IpcRequest::MemoryList {
+                    query: query.clone(),
+                    limit: (*limit).max(1),
+                },
+                Duration::from_secs(5),
+            ),
+            MemoryCommand::Add {
+                category,
+                pin,
+                content,
+            } => (
+                IpcRequest::MemoryAdd {
+                    content: content.join(" "),
+                    category: Some(category.clone()),
+                    pinned: *pin,
+                },
+                Duration::from_secs(5),
+            ),
+            MemoryCommand::Forget { id_or_query } => (
+                IpcRequest::MemoryForget {
+                    id_or_query: id_or_query.join(" "),
+                },
+                Duration::from_secs(5),
+            ),
+        },
+        Command::Routines { command } => match command {
+            RoutinesCommand::List => (IpcRequest::RoutineList, Duration::from_secs(5)),
+            RoutinesCommand::Run { name } => (
+                IpcRequest::RoutineRun {
+                    name: name.join(" "),
+                },
+                Duration::from_secs(30),
+            ),
+        },
+        Command::Timers { command } => match command {
+            TimersCommand::List => (IpcRequest::TimerList, Duration::from_secs(5)),
+            TimersCommand::Cancel { target } => {
+                let joined = target.join(" ");
+                let trimmed = joined.trim();
+                (
+                    IpcRequest::TimerCancel {
+                        target: if trimmed.is_empty() {
+                            None
+                        } else {
+                            Some(trimmed.to_string())
+                        },
+                    },
+                    Duration::from_secs(5),
+                )
+            }
+        },
+        Command::DownloadModels { .. } | Command::Audio { .. } => unreachable!("handled above"),
+    };
+
+    let resp = match send_request(&cfg.ipc.socket_path, &req, timeout).await {
+        Ok(r) => r,
+        Err(ipc_err) => {
+            // Only fall back to offline SQLite reads when orcad is genuinely unreachable
+            // (socket missing / connection refused), NEVER on transient IPC timeouts!
+            if matches!(ipc_err, IpcError::Connect { .. }) {
+                match offline_ledger_fallback_with_privacy(
+                    &cfg.ledger.db_path,
+                    &active_config_path,
+                    &cfg.jobs,
+                    cfg.ledger.privacy_mode,
+                    &req,
+                ) {
+                    Some(Ok(r)) => r,
+                    Some(Err(err)) => {
+                        eprintln!(
+                            "error: orcad unreachable ({ipc_err}); offline ledger failed: {err}"
+                        );
+                        return ExitCode::FAILURE;
+                    }
+                    None => {
+                        eprintln!("error: {ipc_err}");
+                        return ExitCode::FAILURE;
+                    }
+                }
+            } else {
+                eprintln!("error: {ipc_err}");
+                return ExitCode::FAILURE;
+            }
+        }
+    };
+
+    if cli.json {
+        match serde_json::to_string_pretty(&resp) {
+            Ok(s) => println!("{s}"),
+            Err(err) => {
+                eprintln!("error: failed to format JSON: {err}");
+                return ExitCode::FAILURE;
+            }
+        }
+        return match resp {
+            IpcResponse::Error { .. } => ExitCode::FAILURE,
+            IpcResponse::Turn(ref turn) => turn_exit_code(turn),
+            _ => ExitCode::SUCCESS,
+        };
+    }
+
+    match resp {
+        IpcResponse::Ok { message } => {
+            println!("{message}");
+            ExitCode::SUCCESS
+        }
+        IpcResponse::Error { message } => {
+            eprintln!("error: {message}");
+            ExitCode::FAILURE
+        }
+        IpcResponse::Status(status) => {
+            print_status(&status);
+            ExitCode::SUCCESS
+        }
+        IpcResponse::Turn(turn) => {
+            print_turn(&turn);
+            turn_exit_code(&turn)
+        }
+        IpcResponse::Stats(stats) => {
+            print_stats(&stats);
+            ExitCode::SUCCESS
+        }
+        IpcResponse::Tail { turns } => {
+            print_tail(&turns);
+            ExitCode::SUCCESS
+        }
+        IpcResponse::Exported {
+            path,
+            count,
+            rows_skipped,
+            redactions_applied,
+            format,
+        } => {
+            println!(
+                "Exported {count} turns ({format}) to {} (skipped={rows_skipped}, redactions={redactions_applied})",
+                path.display()
+            );
+            ExitCode::SUCCESS
+        }
+        IpcResponse::Purged {
+            deleted,
+            deleted_jobs,
+        } => {
+            let noun = if deleted == 1 { "turn" } else { "turns" };
+            if deleted_jobs > 0 {
+                let job_noun = if deleted_jobs == 1 { "job" } else { "jobs" };
+                println!("Purged {deleted} {noun} and {deleted_jobs} {job_noun} from the ledger.");
+            } else {
+                println!("Purged {deleted} {noun} from the ledger.");
+            }
+            ExitCode::SUCCESS
+        }
+        IpcResponse::Jobs { active, recent } => {
+            print_jobs(&active, &recent);
+            ExitCode::SUCCESS
+        }
+        IpcResponse::JobSubmitted(job) => {
+            print_job_submitted(&job);
+            ExitCode::SUCCESS
+        }
+        IpcResponse::JobDetail(detail) => {
+            print_job_detail(&detail);
+            ExitCode::SUCCESS
+        }
+        IpcResponse::BrowserStatus {
+            enabled,
+            connected,
+            socket_path,
+            extension_id,
+            extension_version,
+            browser_user_agent,
+            capabilities,
+            cached_badges_count,
+        } => {
+            println!(
+                "browser: enabled={enabled} connected={connected} socket={socket_path}"
+            );
+            if let Some(ext_id) = extension_id {
+                println!(
+                    "  extension: {} v{}",
+                    ext_id,
+                    extension_version.as_deref().unwrap_or("?")
+                );
+            }
+            if let Some(ua) = browser_user_agent.filter(|s| !s.is_empty()) {
+                println!("  browser_ua: {ua}");
+            }
+            if !capabilities.is_empty() {
+                println!("  capabilities: {}", capabilities.join(", "));
+            }
+            println!("  cached_badges: {cached_badges_count}");
+            ExitCode::SUCCESS
+        }
+        IpcResponse::BrowserTabs { tabs } => {
+            if tabs.is_empty() {
+                println!("(no browser tabs)");
+            } else {
+                for tab in tabs {
+                    let id = tab["tab_id"].as_i64().unwrap_or(0);
+                    let active = if tab["active"].as_bool().unwrap_or(false) {
+                        "*"
+                    } else {
+                        " "
+                    };
+                    let title = tab["title"].as_str().unwrap_or("");
+                    let url = tab["url"].as_str().unwrap_or("");
+                    println!("{active} [{id}] {title} — {url}");
+                }
+            }
+            ExitCode::SUCCESS
+        }
+        IpcResponse::BrowserSnapshot { snapshot } => {
+            let title = snapshot["title"].as_str().unwrap_or("");
+            let url = snapshot["url"].as_str().unwrap_or("");
+            let epoch = snapshot["snapshot_epoch"].as_u64().unwrap_or(0);
+            let actions = snapshot["actions"].as_array().map(Vec::len).unwrap_or(0);
+            let text_len = snapshot["text"].as_str().map(str::len).unwrap_or(0);
+            println!("Snapshot (epoch {epoch}): {title}");
+            println!("  url: {url}");
+            println!("  interactive actions: {actions}  visible text: {text_len} bytes");
+            if let Some(arr) = snapshot["actions"].as_array() {
+                for act in arr.iter().take(25) {
+                    let id = act["id"].as_str().unwrap_or("?");
+                    let kind = act["kind"].as_str().unwrap_or("?");
+                    let role = act["role"].as_str().unwrap_or("-");
+                    let label = act["label"].as_str().unwrap_or("");
+                    println!("  [{id}] {kind:<11} ({role}) {label}");
+                }
+            }
+            ExitCode::SUCCESS
+        }
+        IpcResponse::BrowserRun {
+            status,
+            summary,
+            steps,
+            final_url,
+            approval_requested,
+            aborted_injection,
+        } => {
+            println!("{summary}");
+            println!(
+                "[status={status} steps={steps} approval_requested={approval_requested} aborted_injection={aborted_injection}{}]",
+                final_url
+                    .as_deref()
+                    .map(|u| format!(" url={u}"))
+                    .unwrap_or_default()
+            );
+            if status == "done" {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::FAILURE
+            }
+        }
+        IpcResponse::BrowserBadges { message, .. } => {
+            println!("{message}");
+            ExitCode::SUCCESS
+        }
+        IpcResponse::ConversationMode {
+            conversation_mode,
+            duplex_barge_in_armed,
+            aec_active,
+            vad_loaded,
+            builtin_speaker_active,
+            barge_in_paused_builtin_speaker,
+        } => {
+            let speaker_note = if barge_in_paused_builtin_speaker {
+                "  barge_in_note: paused on built-in speakers (barge_in_headset_only=true)"
+            } else if builtin_speaker_active {
+                "  audio_output: built-in speakers"
+            } else {
+                "  audio_output: headphones/external"
+            };
+            println!(
+                "conversation_mode: {}  duplex_barge_in_armed: {}  aec_active: {}  vad_loaded: {}  builtin_speaker_active: {}{}",
+                if conversation_mode { "on" } else { "off" },
+                duplex_barge_in_armed,
+                aec_active,
+                vad_loaded,
+                builtin_speaker_active,
+                speaker_note
+            );
+            ExitCode::SUCCESS
+        }
+        IpcResponse::Usage(report) => {
+            println!("{}", format_usage_cli_table(&report));
+            ExitCode::SUCCESS
+        }
+        IpcResponse::Memories { items } => {
+            print_memories(&items);
+            ExitCode::SUCCESS
+        }
+        IpcResponse::MemoryItem(item) => {
+            let short = &item.id[..item.id.len().min(8)];
+            let pin = if item.pinned { " [pinned]" } else { "" };
+            println!("Saved memory [{short}] [{}]{pin}: {}", item.category, item.content);
+            ExitCode::SUCCESS
+        }
+        IpcResponse::Routines { routines } => {
+            print_routines(&routines);
+            ExitCode::SUCCESS
+        }
+        IpcResponse::Timers { timers } => {
+            print_timers(&timers);
+            ExitCode::SUCCESS
+        }
+    }
+}
+
+fn parse_usage_days_arg(raw: &str) -> Result<Option<u32>, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "1" | "1d" | "today" | "day" => Ok(Some(1)),
+        "7" | "7d" | "week" => Ok(Some(7)),
+        "30" | "30d" | "month" => Ok(Some(30)),
+        "all" | "0" => Ok(None),
+        other => match other.parse::<u32>() {
+            Ok(n) if (1..=3650).contains(&n) => Ok(Some(n)),
+            _ => Err(format!(
+                "invalid --days value '{raw}': expected 1, 7, 30, or all"
+            )),
+        },
+    }
+}
+
+fn print_memories(items: &[MemoryItem]) {
+    if items.is_empty() {
+        println!("(no saved memories)");
+        return;
+    }
+    for item in items {
+        let short = &item.id[..item.id.len().min(8)];
+        let pin = if item.pinned { " *" } else { "" };
+        println!("  {short}{pin} [{}] {}", item.category, item.content);
+    }
+}
+
+fn print_routines(routines: &[VoiceRoutine]) {
+    if routines.is_empty() {
+        println!("(no saved voice routines in ~/.config/orca/routines.toml)");
+        return;
+    }
+    for r in routines {
+        let triggers = r.triggers.join(", ");
+        let tools: Vec<&str> = r.steps.iter().map(|s| s.tool.as_str()).collect();
+        println!("  {} — triggers: [{}] -> steps: [{}]", r.name, triggers, tools.join(" -> "));
+    }
+}
+
+fn print_timers(timers: &[ActiveTimer]) {
+    if timers.is_empty() {
+        println!("(no active timers)");
+        return;
+    }
+    for t in timers {
+        let short = &t.id[..t.id.len().min(8)];
+        let mins = t.remaining_secs / 60;
+        let secs = t.remaining_secs % 60;
+        println!("  {short} {:<24} {:02}:{:02} remaining", t.label, mins, secs);
+    }
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+fn offline_ledger_fallback(
+    db_path: &std::path::Path,
+    active_config_path: &std::path::Path,
+    jobs_cfg: &JobsConfig,
+    req: &IpcRequest,
+) -> Option<Result<IpcResponse, String>> {
+    offline_ledger_fallback_with_privacy(db_path, active_config_path, jobs_cfg, false, req)
+}
+
+fn offline_ledger_fallback_with_privacy(
+    db_path: &std::path::Path,
+    active_config_path: &std::path::Path,
+    jobs_cfg: &JobsConfig,
+    privacy_mode: bool,
+    req: &IpcRequest,
+) -> Option<Result<IpcResponse, String>> {
+    match req {
+        IpcRequest::Stats => Some(
+            Ledger::open(db_path)
+                .and_then(|l| l.stats())
+                .map(IpcResponse::Stats)
+                .map_err(|e| e.to_string()),
+        ),
+        IpcRequest::Tail { limit } => Some(
+            Ledger::open(db_path)
+                .and_then(|l| l.tail(*limit))
+                .map(|turns| IpcResponse::Tail { turns })
+                .map_err(|e| e.to_string()),
+        ),
+        IpcRequest::MarkBad { id, reason } => Some(
+            Ledger::open(db_path)
+                .and_then(|l| l.mark_feedback(id, "bad", Some(reason)))
+                .map(|found| {
+                    if found {
+                        IpcResponse::Ok {
+                            message: format!("Marked turn {id} as bad."),
+                        }
+                    } else {
+                        IpcResponse::Error {
+                            message: format!("Turn '{id}' not found."),
+                        }
+                    }
+                })
+                .map_err(|e| e.to_string()),
+        ),
+        IpcRequest::ExportDataset {
+            out_path,
+            format,
+            since_days,
+            only_with_decisions,
+            exclude_errors,
+        } => Some((|| {
+            let expanded = expand_tilde(out_path);
+            let validated = validate_export_path(
+                &expanded,
+                Some(db_path),
+                Some(active_config_path),
+            )
+            .map_err(|e| e.to_string())?;
+            let stats = Ledger::open(db_path)
+                .and_then(|l| {
+                    l.export_dataset(
+                        &validated,
+                        &ExportDatasetOptions {
+                            format: *format,
+                            since_days: *since_days,
+                            only_with_decisions: *only_with_decisions,
+                            exclude_errors: *exclude_errors,
+                        },
+                    )
+                })
+                .map_err(|e| e.to_string())?;
+            Ok(IpcResponse::Exported {
+                path: validated,
+                count: stats.rows_exported,
+                rows_skipped: stats.rows_skipped,
+                redactions_applied: stats.redactions_applied,
+                format: *format,
+            })
+        })()),
+        IpcRequest::Purge { older_than_days } => Some((|| {
+            let deleted = Ledger::open(db_path)
+                .and_then(|l| l.purge(*older_than_days))
+                .map_err(|e| e.to_string())?;
+            let deleted_jobs = JobManager::open_without_recovery(db_path, jobs_cfg.clone())
+                .and_then(|jm| jm.purge(*older_than_days))
+                .unwrap_or(0);
+            Ok(IpcResponse::Purged {
+                deleted,
+                deleted_jobs,
+            })
+        })()),
+        IpcRequest::JobList { limit } => Some((|| {
+            let jm = JobManager::open_without_recovery(db_path, jobs_cfg.clone())
+                .map_err(|e| e.to_string())?;
+            let active = jm.active_jobs().map_err(|e| e.to_string())?;
+            let recent = jm
+                .recent_terminal_jobs((*limit).max(1))
+                .map_err(|e| e.to_string())?;
+            Ok(IpcResponse::Jobs { active, recent })
+        })()),
+        IpcRequest::JobShow { job_id } => Some((|| {
+            let jm = JobManager::open_without_recovery(db_path, jobs_cfg.clone())
+                .map_err(|e| e.to_string())?;
+            let detail = jm.get_job(job_id.as_deref()).map_err(|e| e.to_string())?;
+            Ok(IpcResponse::JobDetail(Box::new(detail)))
+        })()),
+        IpcRequest::Usage {
+            window_days,
+            publish_card: false,
+        } => Some((|| {
+            let ledger = Ledger::open(db_path).map_err(|e| e.to_string())?;
+            let since = window_since_utc(*window_days, chrono::Utc::now());
+            let raw = ledger
+                .query_usage_snapshot_with_privacy(since.as_deref(), privacy_mode)
+                .map_err(|e| e.to_string())?;
+            let label = window_label_for_days(*window_days);
+            let report = build_usage_report(&raw, &label, *window_days, &UsagePricing::default());
+            Ok(IpcResponse::Usage(Box::new(report)))
+        })()),
+        IpcRequest::MemoryList { query, limit } => Some((|| {
+            let ledger = Ledger::open(db_path).map_err(|e| e.to_string())?;
+            let items = match query.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                Some(q) => ledger.search_memories(q, *limit),
+                None => ledger.list_memories(*limit),
+            }
+            .map_err(|e| e.to_string())?;
+            Ok(IpcResponse::Memories { items })
+        })()),
+        IpcRequest::MemoryAdd {
+            content,
+            category,
+            pinned,
+        } => Some((|| {
+            let ledger = Ledger::open(db_path).map_err(|e| e.to_string())?;
+            let item = ledger
+                .save_memory(category.as_deref().unwrap_or("general"), content, *pinned)
+                .map_err(|e| e.to_string())?;
+            Ok(IpcResponse::MemoryItem(item))
+        })()),
+        IpcRequest::MemoryForget { id_or_query } => Some((|| {
+            let ledger = Ledger::open(db_path).map_err(|e| e.to_string())?;
+            match ledger.forget_memory(id_or_query).map_err(|e| e.to_string())? {
+                Some(removed) => Ok(IpcResponse::Ok {
+                    message: format!("Forgot memory: {}", removed.content),
+                }),
+                None => Ok(IpcResponse::Error {
+                    message: format!("No saved memory matched '{id_or_query}'."),
+                }),
+            }
+        })()),
+        IpcRequest::RoutineList => Some((|| {
+            let store = RoutineStore::load_default().map_err(|e| e.to_string())?;
+            Ok(IpcResponse::Routines {
+                routines: store.routines().to_vec(),
+            })
+        })()),
+        _ => None,
+    }
+}
+
+fn print_status(s: &DaemonStatus) {
+    println!("orcad running (pid {}, uptime {}s)", s.pid, s.uptime_secs);
+    println!("  session: {}", s.session_id);
+    println!("  ptt_active: {}  speaking: {}", s.ptt_active, s.speaking);
+    println!(
+        "  wake: enabled={} available={}{}",
+        s.wake_enabled,
+        s.wake_available,
+        s.wake_status_note
+            .as_deref()
+            .map(|n| format!(" ({n})"))
+            .unwrap_or_default()
+    );
+    println!("  tts_engine: {}", s.tts_engine);
+    println!(
+        "  gemini: model={} configured={}",
+        s.gemini_model, s.gemini_configured
+    );
+    println!("  turns_this_session: {}", s.turns_this_session);
+    println!("  active_jobs: {}", s.active_jobs);
+    println!("  active_thread_turns: {}", s.active_thread_turns);
+    println!("  browser_connected: {}", s.browser_connected);
+    println!(
+        "  duplex: conversation_mode={} barge_in_armed={} awaiting_followup={}",
+        s.conversation_mode, s.duplex_barge_in_armed, s.awaiting_followup
+    );
+}
+
+fn looks_like_job_id_token(token: &str) -> bool {
+    if uuid::Uuid::parse_str(token).is_ok() {
+        return true;
+    }
+    let len = token.len();
+    if !(6..=36).contains(&len) {
+        return false;
+    }
+    if token.starts_with('-') || token.ends_with('-') {
+        return false;
+    }
+    let all_hex_or_dash = token
+        .bytes()
+        .all(|b| b.is_ascii_hexdigit() || b == b'-');
+    let has_digit = token.bytes().any(|b| b.is_ascii_digit());
+    all_hex_or_dash && has_digit
+}
+
+fn parse_followup_args(explicit_id: Option<&str>, args: &[String]) -> (Option<String>, String) {
+    if let Some(id) = explicit_id.map(str::trim).filter(|s| !s.is_empty()) {
+        return (Some(id.to_string()), args.join(" "));
+    }
+    if args.len() >= 2 && looks_like_job_id_token(&args[0]) {
+        return (Some(args[0].clone()), args[1..].join(" "));
+    }
+    (None, args.join(" "))
+}
+
+fn format_duration_opt(ms: Option<i64>) -> String {
+    let Some(ms) = ms else {
+        return "-".to_string();
+    };
+    if ms < 1000 {
+        format!("{ms}ms")
+    } else if ms < 60_000 {
+        format!("{:.1}s", ms as f64 / 1000.0)
+    } else {
+        let secs = ms / 1000;
+        format!("{}m{}s", secs / 60, secs % 60)
+    }
+}
+
+fn print_job_row(j: &JobSummary) {
+    let short_id = &j.id[..j.id.len().min(8)];
+    let detail = j
+        .current_step
+        .as_deref()
+        .filter(|_| j.status.is_active())
+        .or(j.summary.as_deref())
+        .or(j.error_text.as_deref())
+        .unwrap_or("");
+    let conv_tag = if j.conversation_id.is_some() {
+        " [resumable]"
+    } else {
+        ""
+    };
+    let wt_tag = match j.worktree_state.as_deref() {
+        Some("pending_review") => " [diff pending]",
+        Some("applied") => " [applied]",
+        Some("discarded") => " [discarded]",
+        _ => "",
+    };
+    println!(
+        "  {} {:<9} {:<6} {:<7} {:<6} {:>7} | {}{}{}{}",
+        short_id,
+        j.status.as_str(),
+        j.harness,
+        j.mode.as_str(),
+        j.effort.as_str(),
+        format_duration_opt(j.duration_ms),
+        j.title,
+        conv_tag,
+        wt_tag,
+        if detail.is_empty() {
+            String::new()
+        } else {
+            format!(" — {detail}")
+        }
+    );
+}
+
+fn print_jobs(active: &[JobSummary], recent: &[JobSummary]) {
+    if active.is_empty() && recent.is_empty() {
+        println!("(no delegated jobs recorded)");
+        return;
+    }
+    if !active.is_empty() {
+        println!("Active jobs ({}):", active.len());
+        for j in active {
+            print_job_row(j);
+        }
+    }
+    if !recent.is_empty() {
+        if !active.is_empty() {
+            println!();
+        }
+        println!("Recent jobs ({}):", recent.len());
+        for j in recent {
+            print_job_row(j);
+        }
+    }
+}
+
+fn print_job_submitted(j: &JobSummary) {
+    let short_id = &j.id[..j.id.len().min(8)];
+    println!(
+        "Started job {} ({}, mode={}, effort={}): {}",
+        short_id,
+        j.harness,
+        j.mode.as_str(),
+        j.effort.as_str(),
+        j.title
+    );
+    println!("  id: {}", j.id);
+    println!("  workdir: {}", j.workdir);
+    println!("  status: {}", j.status.as_str());
+}
+
+fn print_job_detail(d: &JobDetail) {
+    let j = &d.job;
+    println!("Job {} — {}", j.id, j.title);
+    println!(
+        "  status: {}  harness: {}  mode: {}  effort: {}  duration: {}",
+        j.status.as_str(),
+        j.harness,
+        j.mode.as_str(),
+        j.effort.as_str(),
+        format_duration_opt(j.duration_ms)
+    );
+    println!("  workdir: {}", j.workdir);
+    if let Some(ref conv) = j.conversation_id {
+        println!("  conversation_id: {conv}");
+    }
+    if let Some(ref wt_state) = j.worktree_state {
+        if wt_state != "none" {
+            println!("  worktree_state: {wt_state}");
+        }
+    }
+    if let Some(ref wt_branch) = d.worktree_branch {
+        println!("  worktree_branch: {wt_branch}");
+    }
+    if let Some(ref diff_stat) = j.diff_stat {
+        println!("  diff_stat: {diff_stat}");
+    }
+    println!("  created: {}", j.created_at_utc);
+    if let Some(ref started) = j.started_at_utc {
+        println!("  started: {started}");
+    }
+    if let Some(ref finished) = j.finished_at_utc {
+        println!("  finished: {finished}");
+    }
+    println!("  goal: {}", j.goal);
+    if let Some(ref step) = j.current_step {
+        println!("  current_step: {step}");
+    }
+    if let Some(ref summary) = j.summary {
+        println!("\nSummary:\n  {summary}");
+    }
+    if let Some(ref err) = j.error_text {
+        println!("\nError:\n  {err}");
+    }
+    if !d.steps.is_empty() {
+        println!("\nSteps ({}):", d.steps.len());
+        for s in &d.steps {
+            println!("  [{}] {}", s.ts_utc, s.label);
+        }
+    }
+    if let Some(ref resp) = d.full_response {
+        if !resp.trim().is_empty() {
+            println!("\nFull Response:\n{resp}");
+        }
+    }
+}
+
+fn turn_exit_code(turn: &TurnRecord) -> ExitCode {
+    if turn.route == orca::types::RouteKind::Error || turn.error_text.is_some() {
+        ExitCode::FAILURE
+    } else {
+        ExitCode::SUCCESS
+    }
+}
+
+fn print_turn(t: &TurnRecord) {
+    if let Some(reply) = &t.reply_text {
+        println!("{reply}");
+    } else if let Some(err) = &t.error_text {
+        eprintln!("error: {err}");
+    }
+    let route_str = t.route.to_string();
+    let route_info = match &t.matched_rule {
+        Some(rule) if !route_str.ends_with(&format!(":{rule}")) => format!("{route_str}:{rule}"),
+        _ => route_str,
+    };
+    let mode_tag = t
+        .discourse_mode
+        .as_deref()
+        .map(|m| format!(" mode={m}"))
+        .unwrap_or_default();
+    println!(
+        "[id={} route={}{} total={}ms]",
+        &t.id[..t.id.len().min(8)],
+        route_info,
+        mode_tag,
+        t.latency_total_ms.unwrap_or(0)
+    );
+}
+
+fn print_stats(s: &LedgerStats) {
+    println!("Turns: {} total (t0={} gemini={} cancelled={} error={})",
+        s.total_turns, s.t0_turns, s.gemini_turns, s.cancelled_turns, s.error_turns);
+    println!("T0 hit rate: {:.1}%", s.t0_hit_rate * 100.0);
+    println!(
+        "Tokens: prompt={} completion={}",
+        s.total_prompt_tokens, s.total_completion_tokens
+    );
+    println!(
+        "Latencies (ms) p50 / p95:\n  asr:   {} / {}\n  route: {} / {}\n  exec:  {} / {}\n  ttfa:  {} / {}\n  total: {} / {}",
+        fmt_opt(s.p50_asr_ms),
+        fmt_opt(s.p95_asr_ms),
+        fmt_opt(s.p50_route_ms),
+        fmt_opt(s.p95_route_ms),
+        fmt_opt(s.p50_exec_ms),
+        fmt_opt(s.p95_exec_ms),
+        fmt_opt(s.p50_ttfa_ms),
+        fmt_opt(s.p95_ttfa_ms),
+        fmt_opt(s.p50_total_ms),
+        fmt_opt(s.p95_total_ms),
+    );
+}
+
+fn print_tail(turns: &[TurnRecord]) {
+    if turns.is_empty() {
+        println!("(no turns recorded)");
+        return;
+    }
+    for t in turns {
+        let short_id = &t.id[..t.id.len().min(8)];
+        let reply = t
+            .reply_text
+            .as_deref()
+            .or(t.error_text.as_deref())
+            .unwrap_or("");
+        let fb = t
+            .user_feedback
+            .as_deref()
+            .map(|f| format!(" [{f}]"))
+            .unwrap_or_default();
+        println!(
+            "{} {} {:<12} {:<9} {:>5}ms | {:?} -> {:?}{}",
+            short_id,
+            t.ts_utc,
+            t.route.as_str(),
+            t.trigger_mode.as_str(),
+            t.latency_total_ms.unwrap_or(0),
+            t.transcript_raw,
+            reply,
+            fb
+        );
+    }
+}
+
+fn fmt_opt(v: Option<i64>) -> String {
+    v.map(|n| n.to_string()).unwrap_or_else(|| "-".to_string())
+}
+
+async fn handle_download_models(
+    cfg: &orca::types::Config,
+    list_only: bool,
+    wake: bool,
+    kokoro: bool,
+    piper: bool,
+) -> ExitCode {
+    let all = !wake && !kokoro && !piper;
+    let do_wake = all || wake;
+    let do_kokoro = all || kokoro;
+    let do_piper = all || piper;
+
+    if list_only {
+        println!("Models directory: {}", cfg.wake.models_dir.display());
+        if do_wake {
+            println!("\nWake-word models (Silero VAD + openWakeWord):");
+            for spec in orca::wake::wake_model_specs() {
+                println!("  {} -> {}\n    {}", spec.filename, spec.url, spec.description);
+            }
+        }
+        if do_kokoro || do_piper {
+            println!("\nTTS models:");
+            for spec in orca::tts::tts_model_specs() {
+                let is_kokoro = spec.filename.starts_with("kokoro") || spec.filename.starts_with("voices");
+                let is_piper = spec.filename.contains("lessac");
+                if (do_kokoro && is_kokoro) || (do_piper && is_piper) {
+                    println!("  {} -> {}\n    {}", spec.filename, spec.url, spec.description);
+                }
+            }
+        }
+        return ExitCode::SUCCESS;
+    }
+
+    if do_wake {
+        println!(
+            "Downloading wake-word ONNX models into {}...",
+            cfg.wake.models_dir.display()
+        );
+        match orca::wake::download_wake_models(&cfg.wake.models_dir).await {
+            Ok(paths) => {
+                for p in paths {
+                    println!("  ready: {}", p.display());
+                }
+            }
+            Err(err) => {
+                eprintln!("error downloading wake models: {err}");
+                return ExitCode::FAILURE;
+            }
+        }
+    }
+
+    let tts_subset = match (do_kokoro, do_piper) {
+        (true, true) => Some(None),
+        (true, false) => Some(Some("kokoro")),
+        (false, true) => Some(Some("piper")),
+        (false, false) => None,
+    };
+    if let Some(filter) = tts_subset {
+        println!(
+            "Downloading TTS ONNX models into {}...",
+            cfg.tts.models_dir.display()
+        );
+        match orca::tts::download_models(&cfg.tts.models_dir, filter).await {
+            Ok(paths) => {
+                for p in paths {
+                    println!("  ready: {}", p.display());
+                }
+            }
+            Err(err) => {
+                eprintln!("error downloading TTS models: {err}");
+                return ExitCode::FAILURE;
+            }
+        }
+    }
+
+    ExitCode::SUCCESS
+}
+
+fn resolve_cli_export_path(raw: &std::path::Path) -> Result<PathBuf, String> {
+    if raw.as_os_str().is_empty() || raw.to_string_lossy().trim().is_empty() {
+        return Err("export output path cannot be empty".to_string());
+    }
+    let expanded = expand_tilde(raw);
+    let abs = if expanded.is_absolute() {
+        expanded
+    } else {
+        std::env::current_dir()
+            .map_err(|e| format!("failed to resolve current directory: {e}"))?
+            .join(expanded)
+    };
+    let mut cleaned = PathBuf::new();
+    for comp in abs.components() {
+        match comp {
+            std::path::Component::ParentDir => {
+                return Err("export output path cannot contain '..' traversal segments".to_string());
+            }
+            std::path::Component::CurDir => {}
+            other => cleaned.push(other.as_os_str()),
+        }
+    }
+    if cleaned.file_name().is_none() {
+        return Err("export output path must include a file name".to_string());
+    }
+    Ok(cleaned)
+}
+
+fn handle_audio_aec_status(cfg: &Config, print_config: bool, as_json: bool) -> ExitCode {
+    if print_config && !as_json {
+        print!("{PIPEWIRE_AEC_SNIPPET}");
+        return ExitCode::SUCCESS;
+    }
+
+    let wake_model = (!cfg.wake.wake_model.trim().is_empty()).then_some(cfg.wake.wake_model.as_str());
+    let report = inspect_aec_readiness(
+        cfg.audio.capture_target.as_deref(),
+        &cfg.wake.models_dir,
+        wake_model,
+    );
+
+    if as_json {
+        let mut value = match serde_json::to_value(&report) {
+            Ok(v) => v,
+            Err(err) => {
+                eprintln!("error: failed to serialize AEC readiness report: {err}");
+                return ExitCode::FAILURE;
+            }
+        };
+        if print_config {
+            if let Some(obj) = value.as_object_mut() {
+                obj.insert(
+                    "config_snippet".to_string(),
+                    serde_json::Value::String(PIPEWIRE_AEC_SNIPPET.to_string()),
+                );
+            }
+        }
+        match serde_json::to_string_pretty(&value) {
+            Ok(s) => println!("{s}"),
+            Err(err) => {
+                eprintln!("error: failed to format JSON: {err}");
+                return ExitCode::FAILURE;
+            }
+        }
+        return ExitCode::SUCCESS;
+    }
+
+    print_aec_readiness(&report);
+    ExitCode::SUCCESS
+}
+
+async fn run_systemctl_user(args: &[&str]) -> Result<(), String> {
+    let output = tokio::process::Command::new("systemctl")
+        .arg("--user")
+        .args(args)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true)
+        .output()
+        .await
+        .map_err(|e| format!("failed to run systemctl --user {}: {e}", args.join(" ")))?;
+    if output.status.success() {
+        Ok(())
+    } else {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        if stderr.is_empty() {
+            Err(format!(
+                "systemctl --user {} exited with status {:?}",
+                args.join(" "),
+                output.status.code()
+            ))
+        } else {
+            Err(stderr)
+        }
+    }
+}
+
+async fn is_orcad_service_active() -> bool {
+    tokio::process::Command::new("systemctl")
+        .args(["--user", "is-active", "--quiet", "orcad.service"])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .kill_on_drop(true)
+        .status()
+        .await
+        .is_ok_and(|s| s.success())
+}
+
+async fn restart_orcad_if_active() -> (bool, Option<String>) {
+    if is_orcad_service_active().await {
+        match run_systemctl_user(&["restart", "orcad.service"]).await {
+            Ok(()) => (true, None),
+            Err(err) => (false, Some(err)),
+        }
+    } else {
+        (false, None)
+    }
+}
+
+async fn handle_audio_aec_enable(active_config_path: &std::path::Path, as_json: bool) -> ExitCode {
+    let pre_info = run_pactl_stdout(&["info"], Duration::from_secs(2));
+    let pre_sources = run_pactl_stdout(&["list", "short", "sources"], Duration::from_secs(2))
+        .map(|s| parse_pactl_short_sources(&s))
+        .unwrap_or_default();
+    let (pre_sink, _) = pre_info
+        .as_deref()
+        .map(parse_pactl_info)
+        .unwrap_or((None, None));
+    let had_asahi_convolver = detect_asahi_convolver(pre_sink.as_deref(), &pre_sources);
+
+    let config_dir = default_xdg_config_dir();
+    let enabled = match enable_pipewire_aec(&config_dir, active_config_path) {
+        Ok(res) => res,
+        Err(err) => {
+            eprintln!("error: failed to enable PipeWire AEC: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    if let Err(err) = run_systemctl_user(&["restart", "pipewire.service"]).await {
+        eprintln!("error: failed to restart pipewire.service: {err}");
+        return ExitCode::FAILURE;
+    }
+
+    // Poll up to 3s for `orca_aec_source` to register in PipeWire.
+    let mut aec_source_live = false;
+    let mut default_sink: Option<String> = None;
+    let mut asahi_convolver_intact = !had_asahi_convolver;
+    for _ in 0..15 {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let sources_out = run_pactl_stdout(&["list", "short", "sources"], Duration::from_secs(1));
+        let sources = sources_out
+            .as_deref()
+            .map(parse_pactl_short_sources)
+            .unwrap_or_default();
+        if sources
+            .iter()
+            .any(|s| s.eq_ignore_ascii_case(ORCA_AEC_SOURCE_NODE))
+        {
+            aec_source_live = true;
+            let info_out = run_pactl_stdout(&["info"], Duration::from_secs(1));
+            let (sink, _) = info_out
+                .as_deref()
+                .map(parse_pactl_info)
+                .unwrap_or((None, None));
+            asahi_convolver_intact = !had_asahi_convolver
+                || detect_asahi_convolver(sink.as_deref(), &sources);
+            default_sink = sink;
+            break;
+        }
+    }
+
+    if !aec_source_live {
+        let info_out = run_pactl_stdout(&["info"], Duration::from_secs(1));
+        let (sink, _) = info_out
+            .as_deref()
+            .map(parse_pactl_info)
+            .unwrap_or((None, None));
+        default_sink = sink;
+    }
+
+    let (orcad_restarted, orcad_note) = if aec_source_live && asahi_convolver_intact {
+        restart_orcad_if_active().await
+    } else {
+        (
+            false,
+            Some("skipped restarting orcad.service because AEC verification did not pass".to_string()),
+        )
+    };
+
+    if as_json {
+        let payload = serde_json::json!({
+            "ok": aec_source_live && asahi_convolver_intact,
+            "pipewire_config_path": enabled.pipewire_config_path,
+            "orca_config_path": enabled.orca_config_path,
+            "backup_config_path": enabled.backup_config_path,
+            "capture_target": enabled.capture_target,
+            "aec_source_live": aec_source_live,
+            "default_sink": default_sink,
+            "asahi_convolver_detected_before": had_asahi_convolver,
+            "asahi_convolver_intact": asahi_convolver_intact,
+            "orcad_restarted": orcad_restarted,
+            "orcad_note": orcad_note,
+        });
+        match serde_json::to_string_pretty(&payload) {
+            Ok(s) => println!("{s}"),
+            Err(err) => {
+                eprintln!("error: failed to serialize JSON: {err}");
+                return ExitCode::FAILURE;
+            }
+        }
+        return if aec_source_live && asahi_convolver_intact {
+            ExitCode::SUCCESS
+        } else {
+            ExitCode::FAILURE
+        };
+    }
+
+    println!("Enabled PipeWire WebRTC AEC:");
+    println!("  pipewire config: {}", enabled.pipewire_config_path.display());
+    println!(
+        "  orca config:     {} ([audio] capture_target = \"{}\")",
+        enabled.orca_config_path.display(),
+        enabled.capture_target
+    );
+    if let Some(ref bak) = enabled.backup_config_path {
+        println!("  config backup:   {}", bak.display());
+    }
+    println!("  orca_aec_source: {}", if aec_source_live { "active" } else { "NOT DETECTED after 3s" });
+    println!(
+        "  default_sink:    {}",
+        default_sink.as_deref().unwrap_or("(unavailable)")
+    );
+    if had_asahi_convolver {
+        println!(
+            "  j316-convolver:  {}",
+            if asahi_convolver_intact {
+                "preserved (default sink intact)"
+            } else {
+                "WARNING: default sink changed — run `orca-ctl audio aec-disable` to roll back!"
+            }
+        );
+    }
+    if orcad_restarted {
+        println!("  orcad.service:   restarted");
+    } else if let Some(note) = orcad_note {
+        println!("  orcad.service:   restart failed ({note}); run `systemctl --user restart orcad.service`");
+    } else {
+        println!("  next step:       restart `orcad` (`systemctl --user restart orcad.service`) to pick up the new capture_target.");
+    }
+
+    if aec_source_live && asahi_convolver_intact {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    }
+}
+
+async fn handle_audio_aec_disable(active_config_path: &std::path::Path, as_json: bool) -> ExitCode {
+    let config_dir = default_xdg_config_dir();
+    let disabled = match disable_pipewire_aec(&config_dir, active_config_path) {
+        Ok(res) => res,
+        Err(err) => {
+            eprintln!("error: failed to disable PipeWire AEC: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    if let Err(err) = run_systemctl_user(&["restart", "pipewire.service"]).await {
+        eprintln!("error: failed to restart pipewire.service: {err}");
+        return ExitCode::FAILURE;
+    }
+
+    // Brief poll (up to 2s) confirming `orca_aec_source` is gone and PipeWire is back up.
+    let mut aec_source_still_present = false;
+    let mut default_sink: Option<String> = None;
+    for _ in 0..10 {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        if let Some(sources_out) =
+            run_pactl_stdout(&["list", "short", "sources"], Duration::from_secs(1))
+        {
+            let sources = parse_pactl_short_sources(&sources_out);
+            aec_source_still_present = sources
+                .iter()
+                .any(|s| s.eq_ignore_ascii_case(ORCA_AEC_SOURCE_NODE));
+            if let Some(info_out) = run_pactl_stdout(&["info"], Duration::from_secs(1)) {
+                default_sink = parse_pactl_info(&info_out).0;
+            }
+            if !aec_source_still_present {
+                break;
+            }
+        }
+    }
+
+    let (orcad_restarted, orcad_note) = if !aec_source_still_present {
+        restart_orcad_if_active().await
+    } else {
+        (
+            false,
+            Some("skipped restarting orcad.service because orca_aec_source is still present".to_string()),
+        )
+    };
+
+    if as_json {
+        let payload = serde_json::json!({
+            "ok": !aec_source_still_present,
+            "pipewire_config_path": disabled.pipewire_config_path,
+            "removed_pipewire_config": disabled.removed_pipewire_config,
+            "orca_config_path": disabled.orca_config_path,
+            "updated_orca_config": disabled.updated_orca_config,
+            "aec_source_removed": !aec_source_still_present,
+            "default_sink": default_sink,
+            "orcad_restarted": orcad_restarted,
+            "orcad_note": orcad_note,
+        });
+        match serde_json::to_string_pretty(&payload) {
+            Ok(s) => println!("{s}"),
+            Err(err) => {
+                eprintln!("error: failed to serialize JSON: {err}");
+                return ExitCode::FAILURE;
+            }
+        }
+        return if !aec_source_still_present {
+            ExitCode::SUCCESS
+        } else {
+            ExitCode::FAILURE
+        };
+    }
+
+    println!("Disabled PipeWire WebRTC AEC (rolled back):");
+    println!(
+        "  60-orca-aec.conf: {} ({})",
+        if disabled.removed_pipewire_config {
+            "removed"
+        } else {
+            "already absent"
+        },
+        disabled.pipewire_config_path.display()
+    );
+    println!(
+        "  orca config:      {} ({})",
+        if disabled.updated_orca_config {
+            "cleared capture_target = \"orca_aec_source\""
+        } else {
+            "unchanged"
+        },
+        disabled.orca_config_path.display()
+    );
+    println!(
+        "  orca_aec_source:  {}",
+        if aec_source_still_present {
+            "still present"
+        } else {
+            "removed"
+        }
+    );
+    println!(
+        "  default_sink:     {}",
+        default_sink.as_deref().unwrap_or("(unavailable)")
+    );
+    if orcad_restarted {
+        println!("  orcad.service:    restarted");
+    } else if let Some(note) = orcad_note {
+        println!("  orcad.service:    restart failed ({note}); run `systemctl --user restart orcad.service`");
+    }
+
+    if !aec_source_still_present {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    }
+}
+
+async fn handle_audio_download_vad(cfg: &Config, as_json: bool) -> ExitCode {
+    match orca::wake::download_silero_vad(&cfg.wake.models_dir, &cfg.wake.ort_dylib_path).await {
+        Ok(path) => {
+            if as_json {
+                let payload = serde_json::json!({
+                    "ok": true,
+                    "path": path,
+                    "verified": true,
+                });
+                match serde_json::to_string_pretty(&payload) {
+                    Ok(s) => println!("{s}"),
+                    Err(err) => {
+                        eprintln!("error: failed to format JSON: {err}");
+                        return ExitCode::FAILURE;
+                    }
+                }
+            } else {
+                println!(
+                    "Downloaded and verified Silero VAD ONNX model (0600): {}",
+                    path.display()
+                );
+                println!("Restart `orcad` (`systemctl --user restart orcad.service`) if it was already running.");
+            }
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            eprintln!("error: failed to download/verify silero_vad.onnx: {err}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn print_aec_readiness(r: &AecReadinessReport) {
+    let ok = |b: bool| if b { "ok" } else { "missing" };
+    println!("PipeWire AEC & Wake-Word Readiness (read-only):");
+    println!(
+        "  ready_for_aec_capture: {}   ready_for_wake_word: {}",
+        r.ready_for_aec_capture, r.ready_for_wake_word
+    );
+    println!("\nPipeWire Libraries:");
+    println!(
+        "  libpipewire-module-echo-cancel.so: {}",
+        ok(r.echo_cancel_module_installed)
+    );
+    println!(
+        "  libspa-aec-webrtc.so:              {}",
+        ok(r.webrtc_aec_spa_installed)
+    );
+    println!("\nAsahi DSP & Opt-in Config:");
+    println!(
+        "  asahi j316-convolver detected:     {}",
+        if r.asahi_convolver_detected {
+            "yes (preserved via monitor.mode = true + node.passive = true)"
+        } else {
+            "no (snippet still uses non-destructive monitor.mode = true)"
+        }
+    );
+    println!(
+        "  60-orca-aec.conf:                  {} ({})",
+        if r.opt_in_config_present {
+            "present"
+        } else {
+            "not installed"
+        },
+        r.opt_in_config_path.display()
+    );
+    println!("\nLive PipeWire Sources (pactl available={}):", r.pactl_available);
+    println!(
+        "  default_sink:                      {}",
+        r.default_sink.as_deref().unwrap_or("(unavailable)")
+    );
+    println!(
+        "  default_source:                    {}",
+        r.default_source.as_deref().unwrap_or("(unavailable)")
+    );
+    println!(
+        "  live AEC source active:            {}{}",
+        r.aec_source_active,
+        if r.detected_aec_sources.is_empty() {
+            String::new()
+        } else {
+            format!(" ({})", r.detected_aec_sources.join(", "))
+        }
+    );
+    println!(
+        "  [audio] capture_target:            {} (uses_aec={})",
+        r.configured_capture_target
+            .as_deref()
+            .unwrap_or("(unset)"),
+        r.capture_target_uses_aec
+    );
+    println!(
+        "\nWake ONNX Models ({}):",
+        r.wake_models.models_dir.display()
+    );
+    println!(
+        "  silero_vad.onnx:                   {}",
+        ok(r.wake_models.silero_vad_present)
+    );
+    println!(
+        "  melspectrogram.onnx:               {}",
+        ok(r.wake_models.melspectrogram_present)
+    );
+    println!(
+        "  embedding_model.onnx:              {}",
+        ok(r.wake_models.embedding_model_present)
+    );
+    println!(
+        "  {:<34} {}",
+        format!("{}:", r.wake_models.wake_model_name),
+        ok(r.wake_models.wake_model_present)
+    );
+    if !r.next_steps.is_empty() {
+        println!("\nNext Steps:");
+        for (idx, step) in r.next_steps.iter().enumerate() {
+            println!("  {}. {step}", idx + 1);
+        }
+    } else {
+        println!("\nAll PipeWire AEC and wake-word readiness checks passed.");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_followup_args_handles_explicit_implicit_and_omitted_job_id() {
+        assert_eq!(
+            parse_followup_args(Some("abc12345"), &["check".into(), "logs".into()]),
+            (Some("abc12345".to_string()), "check logs".to_string())
+        );
+        assert_eq!(
+            parse_followup_args(None, &["3f1a2b4c".into(), "skip".into(), "UI".into()]),
+            (Some("3f1a2b4c".to_string()), "skip UI".to_string())
+        );
+        assert_eq!(
+            parse_followup_args(
+                None,
+                &[
+                    "3f1a2b4c-1111-4222-8333-444455556666".into(),
+                    "summarize".into(),
+                ]
+            ),
+            (
+                Some("3f1a2b4c-1111-4222-8333-444455556666".to_string()),
+                "summarize".to_string()
+            )
+        );
+        assert_eq!(
+            parse_followup_args(None, &["skip".into(), "UI".into(), "tests".into()]),
+            (None, "skip UI tests".to_string())
+        );
+        assert_eq!(
+            parse_followup_args(None, &["please".into(), "explain".into(), "more".into()]),
+            (None, "please explain more".to_string())
+        );
+        // Hyphenated or numeric non-hex tokens MUST NOT be misclassified as job IDs.
+        assert_eq!(
+            parse_followup_args(None, &["re-run".into(), "the".into(), "tests".into()]),
+            (None, "re-run the tests".to_string())
+        );
+        assert_eq!(
+            parse_followup_args(None, &["x86_64".into(), "build".into(), "failed".into()]),
+            (None, "x86_64 build failed".to_string())
+        );
+        assert_eq!(
+            parse_followup_args(None, &["utf-8".into(), "encoding".into(), "check".into()]),
+            (None, "utf-8 encoding check".to_string())
+        );
+        assert_eq!(
+            parse_followup_args(None, &["facade".into(), "pattern".into()]),
+            (None, "facade pattern".to_string())
+        );
+    }
+
+    #[test]
+    fn offline_fallback_uses_open_without_recovery_and_preserves_running_jobs() {
+        let dir = std::env::temp_dir().join(format!("orca-ctl-offline-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("ledger.db");
+
+        // Initialize schema via JobManager, then insert a live `running` row directly.
+        let _ = JobManager::open_without_recovery(&db_path, JobsConfig::default()).unwrap();
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute(
+            r#"
+            INSERT INTO jobs (
+                id, harness, conversation_id, title, goal, workdir, mode, effort,
+                status, current_step, steps_json, summary, full_response, error_text,
+                created_at_utc, started_at_utc, finished_at_utc, duration_ms
+            ) VALUES (
+                '11112222-3333-4444-8555-666677778888', 'agy', NULL, 'Live task',
+                'Live goal', '/home/orca/Work/orca', 'plan', 'low',
+                'running', 'Reading files', '[]', NULL, NULL, NULL,
+                '2026-11-28T19:00:00Z', '2026-11-28T19:00:01Z', NULL, NULL
+            )
+            "#,
+            [],
+        )
+        .unwrap();
+        drop(conn);
+
+        // Offline JobList MUST return the running job intact (NEVER mark it failed!).
+        let cfg_path = dir.join("cfg").join("config.toml");
+        let resp = offline_ledger_fallback(
+            &db_path,
+            &cfg_path,
+            &JobsConfig::default(),
+            &IpcRequest::JobList { limit: 10 },
+        )
+        .unwrap()
+        .unwrap();
+        match resp {
+            IpcResponse::Jobs { active, recent } => {
+                assert_eq!(active.len(), 1);
+                assert_eq!(active[0].status, orca::types::JobStatus::Running);
+                assert!(recent.is_empty());
+            }
+            other => panic!("expected Jobs response, got {other:?}"),
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cli_parses_export_dataset_defaults_and_all_flags() {
+        let default_cli = Cli::try_parse_from(["orca-ctl", "export-dataset"]).unwrap();
+        match default_cli.command {
+            Command::ExportDataset {
+                out,
+                format,
+                since_days,
+                only_with_decisions,
+                exclude_errors,
+            } => {
+                assert_eq!(out, PathBuf::from("training.jsonl"));
+                assert_eq!(format, ExportFormatArg::Training);
+                assert_eq!(since_days, None);
+                assert!(!only_with_decisions);
+                assert!(!exclude_errors);
+            }
+            other => panic!("expected ExportDataset, got {other:?}"),
+        }
+
+        let full_cli = Cli::try_parse_from([
+            "orca-ctl",
+            "export-dataset",
+            "--out",
+            "/tmp/custom.jsonl",
+            "--format",
+            "raw",
+            "--since-days",
+            "14",
+            "--only-with-decisions",
+            "--exclude-errors",
+        ])
+        .unwrap();
+        match full_cli.command {
+            Command::ExportDataset {
+                out,
+                format,
+                since_days,
+                only_with_decisions,
+                exclude_errors,
+            } => {
+                assert_eq!(out, PathBuf::from("/tmp/custom.jsonl"));
+                assert_eq!(format, ExportFormatArg::Raw);
+                assert_eq!(since_days, Some(14));
+                assert!(only_with_decisions);
+                assert!(exclude_errors);
+            }
+            other => panic!("expected ExportDataset, got {other:?}"),
+        }
+
+        // Legacy visible alias `export-jsonl` stays supported.
+        let alias_cli =
+            Cli::try_parse_from(["orca-ctl", "export-jsonl", "--out", "/tmp/legacy.jsonl"])
+                .unwrap();
+        assert!(matches!(
+            alias_cli.command,
+            Command::ExportDataset {
+                format: ExportFormatArg::Training,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn ipc_export_dataset_and_exported_serde_roundtrip_and_backward_compat() {
+        // Full request round-trip
+        let req = IpcRequest::ExportDataset {
+            out_path: PathBuf::from("/tmp/orca-train.jsonl"),
+            format: ExportFormat::Training,
+            since_days: Some(7),
+            only_with_decisions: true,
+            exclude_errors: true,
+        };
+        let req_json = serde_json::to_string(&req).unwrap();
+        let req_back: IpcRequest = serde_json::from_str(&req_json).unwrap();
+        assert_eq!(req, req_back);
+
+        // Legacy request JSON without new optional fields deserializes cleanly to Training defaults.
+        let legacy_req: IpcRequest =
+            serde_json::from_str(r#"{"cmd":"export_dataset","out_path":"/tmp/old.jsonl"}"#)
+                .unwrap();
+        assert_eq!(
+            legacy_req,
+            IpcRequest::ExportDataset {
+                out_path: PathBuf::from("/tmp/old.jsonl"),
+                format: ExportFormat::Training,
+                since_days: None,
+                only_with_decisions: false,
+                exclude_errors: false,
+            }
+        );
+
+        // Full response round-trip
+        let resp = IpcResponse::Exported {
+            path: PathBuf::from("/tmp/orca-train.jsonl"),
+            count: 42,
+            rows_skipped: 3,
+            redactions_applied: 9,
+            format: ExportFormat::Training,
+        };
+        let resp_json = serde_json::to_string(&resp).unwrap();
+        let resp_back: IpcResponse = serde_json::from_str(&resp_json).unwrap();
+        match resp_back {
+            IpcResponse::Exported {
+                path,
+                count,
+                rows_skipped,
+                redactions_applied,
+                format,
+            } => {
+                assert_eq!(path, PathBuf::from("/tmp/orca-train.jsonl"));
+                assert_eq!(count, 42);
+                assert_eq!(rows_skipped, 3);
+                assert_eq!(redactions_applied, 9);
+                assert_eq!(format, ExportFormat::Training);
+            }
+            other => panic!("expected Exported, got {other:?}"),
+        }
+
+        // Legacy response JSON without new fields deserializes cleanly.
+        let legacy_resp: IpcResponse =
+            serde_json::from_str(r#"{"kind":"exported","path":"/tmp/old.jsonl","count":5}"#)
+                .unwrap();
+        match legacy_resp {
+            IpcResponse::Exported {
+                path,
+                count,
+                rows_skipped,
+                redactions_applied,
+                format,
+            } => {
+                assert_eq!(path, PathBuf::from("/tmp/old.jsonl"));
+                assert_eq!(count, 5);
+                assert_eq!(rows_skipped, 0);
+                assert_eq!(redactions_applied, 0);
+                assert_eq!(format, ExportFormat::Training);
+            }
+            other => panic!("expected Exported, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn cli_parses_audio_aec_status_with_print_config_and_json() {
+        let cli = Cli::try_parse_from([
+            "orca-ctl",
+            "audio",
+            "aec-status",
+            "--print-config",
+            "--json",
+        ])
+        .unwrap();
+        assert!(cli.json);
+        assert!(matches!(
+            cli.command,
+            Command::Audio {
+                command: AudioCommand::AecStatus { print_config: true }
+            }
+        ));
+
+        let plain = Cli::try_parse_from(["orca-ctl", "audio", "aec-status"]).unwrap();
+        assert!(!plain.json);
+        assert!(matches!(
+            plain.command,
+            Command::Audio {
+                command: AudioCommand::AecStatus { print_config: false }
+            }
+        ));
+    }
+
+    #[test]
+    fn cli_parses_duplex_and_audio_aec_and_vad_subcommands() {
+        for (arg, expected) in [
+            ("status", DuplexArg::Status),
+            ("on", DuplexArg::On),
+            ("off", DuplexArg::Off),
+            ("toggle", DuplexArg::Toggle),
+        ] {
+            let parsed = Cli::try_parse_from(["orca-ctl", "duplex", arg, "--json"]).unwrap();
+            assert!(parsed.json);
+            assert!(matches!(
+                parsed.command,
+                Command::Duplex { action } if action == expected
+            ));
+        }
+
+        let en = Cli::try_parse_from(["orca-ctl", "audio", "aec-enable"]).unwrap();
+        assert!(matches!(
+            en.command,
+            Command::Audio {
+                command: AudioCommand::AecEnable
+            }
+        ));
+
+        let dis = Cli::try_parse_from(["orca-ctl", "audio", "aec-disable", "--json"]).unwrap();
+        assert!(dis.json);
+        assert!(matches!(
+            dis.command,
+            Command::Audio {
+                command: AudioCommand::AecDisable
+            }
+        ));
+
+        let dl = Cli::try_parse_from(["orca-ctl", "audio", "download-vad"]).unwrap();
+        assert!(matches!(
+            dl.command,
+            Command::Audio {
+                command: AudioCommand::DownloadVad
+            }
+        ));
+    }
+
+    #[test]
+    fn offline_fallback_export_dataset_exports_scrubbed_schema_v1() {
+        let dir = std::env::temp_dir().join(format!("orca-ctl-exp-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("ledger.db");
+        let out_path = dir.join("dataset.jsonl");
+
+        let ledger = Ledger::open(&db_path).unwrap();
+        ledger
+            .insert_turn(&TurnRecord {
+                id: uuid::Uuid::new_v4().to_string(),
+                ts_utc: chrono::Utc::now().to_rfc3339(),
+                session_id: "sess-abc".to_string(),
+                trigger_mode: orca::types::TriggerMode::CliText,
+                wake_score: None,
+                transcript_raw: "email me at alice@example.com about /home/orca/secret".to_string(),
+                audio_duration_ms: None,
+                active_window_class: Some("foot".to_string()),
+                active_window_title: Some("PRIVATE WINDOW TITLE".to_string()),
+                active_workspace: Some(2),
+                open_apps: vec!["foot".to_string()],
+                route: orca::types::RouteKind::T0Fixed,
+                matched_rule: Some("test_rule".to_string()),
+                model_id: None,
+                thinking_level: None,
+                prompt_tokens: None,
+                completion_tokens: None,
+                tool_calls: Vec::new(),
+                reply_text: Some("ok".to_string()),
+                error_text: None,
+                latency_asr_ms: None,
+                latency_route_ms: Some(1),
+                latency_exec_ms: Some(1),
+                latency_ttfa_ms: None,
+                latency_total_ms: Some(2),
+                barge_in_interrupted: false,
+                user_feedback: None,
+                correction_note: None,
+                thread_id: None,
+                discourse_mode: None,
+                decision_json: None,
+                decision_ms: None,
+            })
+            .unwrap();
+        drop(ledger);
+
+        let cfg_path = dir.join("cfg").join("config.toml");
+        let resp = offline_ledger_fallback(
+            &db_path,
+            &cfg_path,
+            &JobsConfig::default(),
+            &IpcRequest::ExportDataset {
+                out_path: out_path.clone(),
+                format: ExportFormat::Training,
+                since_days: None,
+                only_with_decisions: false,
+                exclude_errors: true,
+            },
+        )
+        .unwrap()
+        .unwrap();
+
+        match resp {
+            IpcResponse::Exported {
+                path,
+                count,
+                rows_skipped,
+                redactions_applied,
+                format,
+            } => {
+                assert_eq!(path.file_name(), out_path.file_name());
+                assert_eq!(count, 1);
+                assert_eq!(rows_skipped, 0);
+                assert!(redactions_applied >= 2);
+                assert_eq!(format, ExportFormat::Training);
+            }
+            other => panic!("expected Exported, got {other:?}"),
+        }
+
+        let line = std::fs::read_to_string(&out_path).unwrap();
+        let row: serde_json::Value = serde_json::from_str(line.trim()).unwrap();
+        assert_eq!(row["schema_version"], 1);
+        assert!(!line.contains("alice@example.com"));
+        assert!(!line.contains("PRIVATE WINDOW TITLE"));
+        assert!(line.contains("[REDACTED_EMAIL]"));
+        assert!(line.contains("/home/<USER>/"));
+
+        // Offline fallback MUST also enforce strict export-path validation:
+        // reject ~/.bashrc, ~/.local/bin/orcad, active ledger.db, active config, and parent symlinks.
+        let mut bad_targets = vec![db_path.clone(), cfg_path.clone()];
+        if let Ok(home) = std::env::var("HOME") {
+            let home_p = PathBuf::from(home);
+            bad_targets.push(home_p.join(".bashrc"));
+            bad_targets.push(home_p.join(".local/bin/orcad"));
+        }
+        #[cfg(unix)]
+        {
+            let real_parent = dir.join("real_parent");
+            let sym_parent = dir.join("sym_parent");
+            std::fs::create_dir_all(&real_parent).unwrap();
+            std::os::unix::fs::symlink(&real_parent, &sym_parent).unwrap();
+            bad_targets.push(sym_parent.join("escape.jsonl"));
+        }
+        for bad in bad_targets {
+            let res = offline_ledger_fallback(
+                &db_path,
+                &cfg_path,
+                &JobsConfig::default(),
+                &IpcRequest::ExportDataset {
+                    out_path: bad.clone(),
+                    format: ExportFormat::Training,
+                    since_days: None,
+                    only_with_decisions: false,
+                    exclude_errors: false,
+                },
+            )
+            .unwrap();
+            assert!(
+                res.is_err(),
+                "offline export-dataset must reject unsafe path {}",
+                bad.display()
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn turn_exit_code_fails_on_error_route_or_error_text() {
+        let ok_turn = TurnRecord {
+            id: "t1".into(),
+            ts_utc: "2026-11-30T00:00:00Z".into(),
+            session_id: "s1".into(),
+            trigger_mode: orca::types::TriggerMode::CliText,
+            wake_score: None,
+            transcript_raw: "brightness 50%".into(),
+            audio_duration_ms: None,
+            active_window_class: None,
+            active_window_title: None,
+            active_workspace: None,
+            open_apps: vec![],
+            route: orca::types::RouteKind::T0Fixed,
+            matched_rule: Some("brightness_set".into()),
+            model_id: None,
+            thinking_level: None,
+            prompt_tokens: None,
+            completion_tokens: None,
+            tool_calls: vec![],
+            reply_text: Some("Brightness at 50%.".into()),
+            error_text: None,
+            latency_asr_ms: None,
+            latency_route_ms: Some(1),
+            latency_exec_ms: Some(5),
+            latency_ttfa_ms: None,
+            latency_total_ms: Some(6),
+            barge_in_interrupted: false,
+            user_feedback: None,
+            correction_note: None,
+            thread_id: None,
+            discourse_mode: None,
+            decision_json: None,
+            decision_ms: None,
+        };
+        assert_eq!(turn_exit_code(&ok_turn), ExitCode::SUCCESS);
+
+        let mut route_err = ok_turn.clone();
+        route_err.route = orca::types::RouteKind::Error;
+        assert_eq!(turn_exit_code(&route_err), ExitCode::FAILURE);
+
+        let mut text_err = ok_turn;
+        text_err.error_text = Some("tool failed".into());
+        assert_eq!(turn_exit_code(&text_err), ExitCode::FAILURE);
+    }
+
+    #[test]
+    fn m5_cli_parses_usage_memory_routines_and_timers_subcommands_and_offline_fallbacks() {
+        // 1. CLI parsing
+        let c_usage = Cli::try_parse_from(["orca-ctl", "usage", "--days", "7", "--card", "--json"])
+            .expect("parse usage");
+        assert!(c_usage.json);
+        assert!(matches!(
+            c_usage.command,
+            Command::Usage { ref days, card: true } if days == "7"
+        ));
+        assert_eq!(parse_usage_days_arg("1").unwrap(), Some(1));
+        assert_eq!(parse_usage_days_arg("7").unwrap(), Some(7));
+        assert_eq!(parse_usage_days_arg("30").unwrap(), Some(30));
+        assert_eq!(parse_usage_days_arg("all").unwrap(), None);
+        assert!(parse_usage_days_arg("invalid").is_err());
+
+        let c_mem_add = Cli::try_parse_from([
+            "orca-ctl",
+            "memory",
+            "add",
+            "--category",
+            "preference",
+            "--pin",
+            "Prefer",
+            "Rust",
+        ])
+        .expect("parse memory add");
+        assert!(matches!(
+            c_mem_add.command,
+            Command::Memory {
+                command: MemoryCommand::Add { ref category, pin: true, ref content }
+            } if category == "preference" && content.join(" ") == "Prefer Rust"
+        ));
+
+        let c_mem_list = Cli::try_parse_from(["orca-ctl", "memory", "list", "--query", "Rust"])
+            .expect("parse memory list");
+        assert!(matches!(
+            c_mem_list.command,
+            Command::Memory {
+                command: MemoryCommand::List { query: Some(ref q), .. }
+            } if q == "Rust"
+        ));
+
+        let c_mem_forget = Cli::try_parse_from(["orca-ctl", "memory", "forget", "Rust"])
+            .expect("parse memory forget");
+        assert!(matches!(
+            c_mem_forget.command,
+            Command::Memory {
+                command: MemoryCommand::Forget { ref id_or_query }
+            } if id_or_query == &["Rust"]
+        ));
+
+        let c_rout = Cli::try_parse_from(["orca-ctl", "routines", "run", "focus_mode"])
+            .expect("parse routines run");
+        assert!(matches!(
+            c_rout.command,
+            Command::Routines {
+                command: RoutinesCommand::Run { ref name }
+            } if name == &["focus_mode"]
+        ));
+
+        let c_timer_cancel = Cli::try_parse_from(["orca-ctl", "timers", "cancel", "pasta"])
+            .expect("parse timers cancel");
+        assert!(matches!(
+            c_timer_cancel.command,
+            Command::Timers {
+                command: TimersCommand::Cancel { ref target }
+            } if target == &["pasta"]
+        ));
+
+        // 2. Offline SQLite fallback for Usage & Memory CRUD
+        let dir = std::env::temp_dir().join(format!("orca-ctl-m5-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("ledger.db");
+        let cfg_path = dir.join("config.toml");
+
+        let added = offline_ledger_fallback(
+            &db_path,
+            &cfg_path,
+            &JobsConfig::default(),
+            &IpcRequest::MemoryAdd {
+                content: "Prefer Ghostty terminal".to_string(),
+                category: Some("preference".to_string()),
+                pinned: true,
+            },
+        )
+        .unwrap()
+        .unwrap();
+        assert!(matches!(added, IpcResponse::MemoryItem(ref m) if m.pinned));
+
+        let listed = offline_ledger_fallback(
+            &db_path,
+            &cfg_path,
+            &JobsConfig::default(),
+            &IpcRequest::MemoryList {
+                query: Some("Ghostty".to_string()),
+                limit: 10,
+            },
+        )
+        .unwrap()
+        .unwrap();
+        assert!(matches!(listed, IpcResponse::Memories { ref items } if items.len() == 1));
+
+        let usage = offline_ledger_fallback(
+            &db_path,
+            &cfg_path,
+            &JobsConfig::default(),
+            &IpcRequest::Usage {
+                window_days: Some(1),
+                publish_card: false,
+            },
+        )
+        .unwrap()
+        .unwrap();
+        assert!(matches!(usage, IpcResponse::Usage(ref r) if r.window_days == Some(1)));
+
+        let forgot = offline_ledger_fallback(
+            &db_path,
+            &cfg_path,
+            &JobsConfig::default(),
+            &IpcRequest::MemoryForget {
+                id_or_query: "Ghostty".to_string(),
+            },
+        )
+        .unwrap()
+        .unwrap();
+        assert!(matches!(forgot, IpcResponse::Ok { .. }));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

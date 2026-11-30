@@ -6,8 +6,30 @@
   <meta name="color-scheme" content="dark">
   <meta name="theme-color" content="#0a0d12">
   <title>Orca — The Local-First Voice OS for Omarchy Linux</title>
-  <meta name="description" content="Sub-20 ms local voice OS daemon (orcad), native omarchy-shell Quickshell presence, zero-CDP MV3 browser bridge, and kernel-sandboxed multi-harness delegation for Omarchy Linux.">
+  <meta name="description" content="Sub-20 ms local voice OS daemon (orcad), clean 3-tab omarchy-shell Quickshell presence, local FTS5 + optional INT8 ONNX file &amp; memory recall, zero-CDP MV3 browser bridge, and kernel-sandboxed multi-harness delegation for Omarchy Linux.">
+
+  <!-- Favicons & App Icons -->
   <link rel="icon" type="image/svg+xml" href="./favicon.svg">
+  <link rel="icon" type="image/png" sizes="32x32" href="./favicon-32.png">
+  <link rel="apple-touch-icon" sizes="180x180" href="./apple-touch-icon.png">
+
+  <!-- OpenGraph Meta -->
+  <meta property="og:title" content="Orca — The Local-First Voice OS for Omarchy Linux">
+  <meta property="og:description" content="Sub-20 ms local voice daemon (orcad), 58 typed tools, local FTS5 + optional INT8 ONNX semantic file &amp; memory recall, 3-tab omarchy-shell presence, zero-CDP MV3 browser bridge, and bwrap-sandboxed multi-harness delegation.">
+  <meta property="og:type" content="website">
+  <meta property="og:url" content="https://orcawhisperer.github.io/orca/">
+  <meta property="og:image" content="https://orcawhisperer.github.io/orca/og-preview.jpg">
+  <meta property="og:image:type" content="image/jpeg">
+  <meta property="og:image:width" content="1200">
+  <meta property="og:image:height" content="630">
+  <meta property="og:image:alt" content="Orca geometric leaping whale emblem with concentric cyan and emerald acoustic arcs, real-time waveform, and Omarchy Linux voice OS cards">
+
+  <!-- Twitter Card Meta -->
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:title" content="Orca — The Local-First Voice OS for Omarchy Linux">
+  <meta name="twitter:description" content="Sub-20 ms local voice daemon, 58 typed tools, local file index &amp; hybrid memory graph, 3-tab omarchy-shell drawer, zero-CDP MV3 browser bridge, and bwrap-sandboxed agents.">
+  <meta name="twitter:image" content="https://orcawhisperer.github.io/orca/og-preview.jpg">
+
   <link rel="stylesheet" href="./styles.css">
   <script src="./app.js" defer></script>
 </head>
@@ -17,14 +39,9 @@
   <header class="site-header">
     <div class="container header-inner">
       <a class="brand" href="#top" aria-label="Orca home">
-        <svg class="brand-mark" viewBox="0 0 64 64" width="28" height="28" aria-hidden="true">
-          <rect x="2" y="2" width="60" height="60" rx="14" fill="#11161f" stroke="#263244" stroke-width="3"/>
-          <path d="M16 40c3.5-11 11.5-19 22.5-21.5-3.2 5.4-4.2 10.2-2.8 14.5 2.4-1.6 5.6-2.3 9.3-1.8 1.6.2 2.8 1.5 2.8 3.1 0 3.7-3.4 6.7-8.8 7.7-7.8 1.4-16.4 1.1-23-2Z" fill="#38bdf8"/>
-          <circle cx="40.5" cy="34.5" r="2.2" fill="#0a0d12"/>
-          <path d="M17 24v6M22 20v12M27 23v6" stroke="#34d399" stroke-width="2.8" stroke-linecap="round"/>
-        </svg>
+        <img class="brand-mark" src="./logo.png" alt="" width="28" height="28">
         <span class="brand-name">orca</span>
-        <span class="brand-tag">v0.1</span>
+        <span class="brand-tag">v0.2</span>
       </a>
 
       <button
@@ -41,11 +58,12 @@
       </button>
 
       <nav class="primary-nav" id="primary-nav" aria-label="Primary">
-        <a href="#a2ui">Interactive A2UI</a>
-        <a href="#architecture">Architecture</a>
+        <a href="#a2ui">A2UI Gallery</a>
+        <a href="#architecture">Capabilities</a>
         <a href="#security">Security</a>
-        <a href="#benchmarks">Benchmarks</a>
-        <a href="#quickstart">Quickstart</a>
+        <a href="#benchmarks">Specs</a>
+        <a href="#quickstart">Quickstart &amp; CLI</a>
+        <a href="#faq">FAQ</a>
         <a class="nav-github" href="https://github.com/orcawhisperer/orca" target="_blank" rel="noopener noreferrer">GitHub</a>
         <a class="license-pill" href="https://github.com/orcawhisperer/orca/blob/main/LICENSE" target="_blank" rel="noopener noreferrer">Apache-2.0</a>
       </nav>
@@ -62,7 +80,7 @@
             <span class="live-dot" aria-hidden="true"></span>
             Omarchy Linux · Hyprland · PipeWire · Rust
           </span>
-          <span class="eyebrow-meta">100% Local-First · Zero Trackers · Apache-2.0</span>
+          <span class="eyebrow-meta">100% Local-First · 0 MiB Idle Embeddings · Apache-2.0</span>
         </div>
 
         <h1 class="hero-title" id="hero-title">
@@ -71,14 +89,15 @@
         </h1>
 
         <p class="hero-subhead">
-          Sub-20&nbsp;ms local voice daemon (<code>orcad</code>), native <code>omarchy-shell</code> Quickshell presence,
+          Sub-20&nbsp;ms local voice daemon (<code>orcad</code>), clean 3-tab <code>omarchy-shell</code> Quickshell presence,
+          allowlist-first local file index &amp; hybrid memory graph with optional <code>0 MiB</code>-idle INT8 ONNX search,
           zero-CDP MV3 browser bridge, and kernel-sandboxed multi-harness delegation — built in Rust for instant,
           auditable control over your entire desktop.
         </p>
 
         <div class="hero-actions">
           <a class="btn btn-primary" href="#a2ui">Explore Interactive A2UI</a>
-          <a class="btn btn-secondary" href="#quickstart">Copy-Paste Quickstart</a>
+          <a class="btn btn-secondary" href="#quickstart">Quickstart &amp; CLI Reference</a>
           <a class="btn btn-ghost" href="https://github.com/orcawhisperer/orca" target="_blank" rel="noopener noreferrer">Source on GitHub</a>
         </div>
 
@@ -130,7 +149,7 @@
           <article class="hero-metric-card">
             <div class="metric-value text-emerald">&lt; 20 ms</div>
             <div class="metric-label">Local T0 &amp; $0 Routines</div>
-            <p class="metric-sub">Deterministic command router + hot-reloaded <code>routines.toml</code></p>
+            <p class="metric-sub">Deterministic command router, local FTS5 file search &amp; <code>routines.toml</code></p>
           </article>
           <article class="hero-metric-card">
             <div class="metric-value text-cyan">~254 ms</div>
@@ -138,14 +157,14 @@
             <p class="metric-sub">Local FP32 ONNX Runtime synthesis with &lt;2&nbsp;ms barge-in cut</p>
           </article>
           <article class="hero-metric-card">
-            <div class="metric-value text-amber">677.5 MiB</div>
-            <div class="metric-label">Total Live Stack RSS</div>
-            <p class="metric-sub"><code>orcad</code> + <code>quickshell</code> + <code>superwhisper</code> on ARM64</p>
+            <div class="metric-value text-amber">0 MiB Idle</div>
+            <div class="metric-label">Optional INT8 ONNX RRF</div>
+            <p class="metric-sub"><code>bge-small-en-v1.5</code> lazy-loads &amp; unloads after 5 min (~678–825 MiB full stack)</p>
           </article>
           <article class="hero-metric-card">
-            <div class="metric-value text-primary">53</div>
-            <div class="metric-label">Typed OS, Browser &amp; Agent Tools</div>
-            <p class="metric-sub">50 LLM-safe tools + 2 <code>ExplicitOnly</code> &amp; 1 <code>ReversibleWarn</code> T0 guards</p>
+            <div class="metric-value text-primary">58</div>
+            <div class="metric-label">Typed OS, File &amp; Agent Tools</div>
+            <p class="metric-sub">55 Gemini-exposed tools + 2 <code>ExplicitOnly</code> &amp; 1 <code>ReversibleWarn</code> T0 guards</p>
           </article>
         </div>
       </div>
@@ -158,7 +177,8 @@
           <span class="section-eyebrow">Trusted Declarative UI · Data, Not Code</span>
           <h2 class="section-title" id="a2ui-title">Interactive A2UI v1.1 Surface Gallery</h2>
           <p class="section-lead">
-            Every visual card in <code>orca.presence</code> is minted strictly by trusted Rust builders inside <code>orcad</code>
+            Every visual card in the 3-tab <code>orca.presence</code> drawer (<code>Now</code> · <code>Activity</code> · <code>System</code>)
+            and floating <code>GlanceCard</code> is minted strictly by trusted Rust builders inside <code>orcad</code>
             using 13 audited declarative primitives (depth <code>&lt;= 6</code>, budget <code>&lt;= 64</code>) and authenticated with
             single-use 128-bit cryptographic nonces over <code>SO_PEERCRED</code>-verified <code>orca.sock</code>.
           </p>
@@ -184,9 +204,9 @@
           </div>
         </div>
 
-        <!-- Tabs -->
+        <!-- 6-Tab Gallery -->
         <div class="gallery-shell">
-          <div class="gallery-tabs" role="tablist" aria-label="A2UI v1.1 interactive surface demos">
+          <div class="gallery-tabs gallery-tabs-6" role="tablist" aria-label="A2UI v1.1 interactive surface demos">
             <button
               type="button"
               class="gallery-tab is-active"
@@ -196,8 +216,21 @@
               aria-controls="a2ui-stage-panel"
               data-surface-tab="usage"
             >
-              <span class="tab-title">Usage &amp; Cost Dashboard</span>
-              <span class="tab-cmd">orca-ctl usage --card</span>
+              <span class="tab-title">Usage Metrics</span>
+              <span class="tab-cmd">usage --card</span>
+            </button>
+            <button
+              type="button"
+              class="gallery-tab"
+              role="tab"
+              id="tab-files"
+              aria-selected="false"
+              aria-controls="a2ui-stage-panel"
+              tabindex="-1"
+              data-surface-tab="files"
+            >
+              <span class="tab-title">Local Files &amp; Index</span>
+              <span class="tab-cmd">files find / stats</span>
             </button>
             <button
               type="button"
@@ -209,8 +242,8 @@
               tabindex="-1"
               data-surface-tab="triage"
             >
-              <span class="tab-title">System &amp; Git Triage</span>
-              <span class="tab-cmd">system_inspect</span>
+              <span class="tab-title">Crash Triage</span>
+              <span class="tab-cmd">crash / inspect</span>
             </button>
             <button
               type="button"
@@ -222,8 +255,21 @@
               tabindex="-1"
               data-surface-tab="controls"
             >
-              <span class="tab-title">Audio &amp; Monitor Quick-Control</span>
-              <span class="tab-cmd">quick_control</span>
+              <span class="tab-title">Quick Controls</span>
+              <span class="tab-cmd">audio / monitors</span>
+            </button>
+            <button
+              type="button"
+              class="gallery-tab"
+              role="tab"
+              id="tab-memory"
+              aria-selected="false"
+              aria-controls="a2ui-stage-panel"
+              tabindex="-1"
+              data-surface-tab="memory"
+            >
+              <span class="tab-title">Memory &amp; Recall</span>
+              <span class="tab-cmd">memory recall</span>
             </button>
             <button
               type="button"
@@ -235,7 +281,7 @@
               tabindex="-1"
               data-surface-tab="approval"
             >
-              <span class="tab-title">Polkit ApprovalOverlay</span>
+              <span class="tab-title">Approval Gate</span>
               <span class="tab-cmd">WlrLayer.Overlay</span>
             </button>
           </div>
@@ -283,14 +329,53 @@
                   <span class="ws-dot">3</span>
                   <span class="ws-dot">4</span>
                 </div>
-                <div class="desktop-bar-center">omarchy-shell · hyprland</div>
+                <div class="desktop-bar-center">omarchy-shell · 3-tab drawer (Now · Activity · System)</div>
                 <div class="desktop-bar-right">
                   <span class="bar-orb"></span>
                   <span>orcad · warm</span>
                 </div>
               </div>
 
-              <!-- Optional Scenario Switcher (used inside Approval tab) -->
+              <!-- Sub-mode Switcher Bar (contextual for Files, Crash Triage, Memory, Approval) -->
+              <div class="approval-mode-bar" id="files-mode-bar" hidden>
+                <span class="approval-mode-label">Surface View:</span>
+                <button type="button" class="mode-chip mode-chip-cyan is-active" data-files-view="results">
+                  FileResults (FTS5 + ONNX RRF)
+                </button>
+                <button type="button" class="mode-chip mode-chip-cyan" data-files-view="status">
+                  FileIndexStatus (131 files · 19 folders)
+                </button>
+                <span class="approval-kbd-legend">
+                  Allowlist-first · <code>bwrap</code> <code>pdftotext</code> · scoped <code>inotify</code>
+                </span>
+              </div>
+
+              <div class="approval-mode-bar" id="triage-mode-bar" hidden>
+                <span class="approval-mode-label">Triage Card:</span>
+                <button type="button" class="mode-chip mode-chip-cyan is-active" data-triage-view="crash">
+                  Crash Triage (systemd-coredump)
+                </button>
+                <button type="button" class="mode-chip mode-chip-cyan" data-triage-view="git">
+                  Git Repo Inspect (system_inspect)
+                </button>
+                <span class="approval-kbd-legend">
+                  Zero automatic paid jobs · <code>gemini-decision-1</code> severity score
+                </span>
+              </div>
+
+              <div class="approval-mode-bar" id="memory-mode-bar" hidden>
+                <span class="approval-mode-label">Memory View:</span>
+                <button type="button" class="mode-chip mode-chip-cyan is-active" data-memory-view="list">
+                  Saved Memories (MemoryList)
+                </button>
+                <button type="button" class="mode-chip mode-chip-cyan" data-memory-view="recall">
+                  Hybrid Recall (Episodic + Entity Graph)
+                </button>
+                <span class="approval-kbd-legend">
+                  <code>0600</code> SQLite WAL · blocked under untrusted taint
+                </span>
+              </div>
+
               <div class="approval-mode-bar" id="approval-mode-bar" hidden>
                 <span class="approval-mode-label">Gate Scenario:</span>
                 <button type="button" class="mode-chip is-active" data-approval-scenario="browser">
@@ -304,7 +389,7 @@
                 </span>
               </div>
 
-              <!-- Omarchy Floating Surface Container (adapts between GlanceCard/Drawer & ApprovalOverlay) -->
+              <!-- Omarchy Floating Surface Container -->
               <div class="omarchy-surface-wrap" id="a2ui-surface-wrap">
                 <div class="omarchy-frame" id="a2ui-omarchy-frame" tabindex="-1">
                   <div class="frame-ttl-bar" id="a2ui-ttl-bar" aria-hidden="true">
@@ -343,7 +428,7 @@
               <div class="ipc-log" id="a2ui-ipc-log" aria-live="polite">
                 <span class="ipc-log-prompt">orca.sock</span>
                 <span class="ipc-log-text" id="a2ui-ipc-log-text">
-                  Ready. Click controls inside the card to inspect live A2UI v1.1 mutations and single-use nonce handling.
+                  Ready. Click controls inside any of the 6 cards to inspect live A2UI v1.1 mutations and single-use nonce handling.
                 </span>
               </div>
             </div>
@@ -366,15 +451,16 @@
       </div>
     </section>
 
-    <!-- Cognitive Cascade & Product Moat -->
+    <!-- Cognitive Cascade & Core Capabilities -->
     <section class="section section-alt" id="architecture" aria-labelledby="arch-title">
       <div class="container">
         <div class="section-header">
-          <span class="section-eyebrow">Cognitive Cascade &amp; Product Moat</span>
-          <h2 class="section-title" id="arch-title">Zero-Cost Reflexes First. Full Agent Agency When Needed.</h2>
+          <span class="section-eyebrow">Cognitive Cascade &amp; Capabilities</span>
+          <h2 class="section-title" id="arch-title">Zero-Cost Reflexes First. Local Knowledge &amp; Full Agency When Needed.</h2>
           <p class="section-lead">
-            Every spoken command climbs only as high as necessary — keeping everyday desktop actions under 20&nbsp;ms and $0,
-            while escalating complex coding, research, and browser tasks cleanly to sandboxed multi-harness workers.
+            Every spoken command climbs only as high as necessary — keeping everyday desktop controls, local file lookup,
+            and routines under 20&nbsp;ms and $0, while escalating complex reasoning, browser goals, and coding tasks
+            cleanly to sandboxed multi-harness workers.
           </p>
         </div>
 
@@ -389,7 +475,7 @@
             <p>
               Deterministic parser (<code>router_t0.rs</code>) plus hot-reloaded <code>~/.config/orca/routines.toml</code>
               multi-step voice macros (&le;&nbsp;6 allowlisted steps, zero <code>sh -c</code>). Handles brightness, audio sinks,
-              tiling, timers, memory views, and macros completely offline.
+              tiling, timers, memory views, file index status, and macros completely offline.
             </p>
             <div class="cascade-footer">
               <span>100% on-device</span>
@@ -417,13 +503,13 @@
           <li class="cascade-card cascade-cloud">
             <div class="cascade-top">
               <span class="cascade-tier">Tier 1</span>
-              <span class="badge badge-amber">HTTP/2 Warm · 50 Tools</span>
+              <span class="badge badge-amber">HTTP/2 Warm · 55 Tools</span>
             </div>
-            <h3>Cloud Gemini Flash + 50 Typed Tools</h3>
+            <h3>Cloud Gemini Flash + 55 Typed Tools</h3>
             <p>
               Persistent HTTP/2 Gemini Flash session invoked only on local miss, sending minimal desktop context
-              (workspace + app class only; <code>send_window_title = false</code> default) with 50 typed
-              <code>ReadOnly</code>/<code>Safe</code> OS, browser, vision, search, memory, and timer tools.
+              (workspace + app class only; <code>send_window_title = false</code> default) with 55 typed
+              <code>ReadOnly</code>/<code>Safe</code> OS, local file, hybrid memory, browser, vision, and timer tools.
             </p>
             <div class="cascade-footer">
               <span>Strict taint gates</span>
@@ -439,7 +525,8 @@
             <h3>Multi-Harness Delegation</h3>
             <p>
               Quota-aware <code>harness: "auto"</code> routing across <code>agy</code>, <code>claude</code>, and
-              <code>codex</code> inside kernel <code>bwrap</code> sandboxes and isolated git worktrees, with live
+              <code>codex</code> inside kernel <code>bwrap</code> sandboxes, transient
+              <code>systemd-run --user --scope</code> OOM-isolated cgroups, and isolated git worktrees, with live
               step streaming, 1-click Apply/Discard diff cards, and terminal handoff.
             </p>
             <div class="cascade-footer">
@@ -449,76 +536,81 @@
           </li>
         </ol>
 
-        <!-- Product Moat Feature Grid -->
+        <!-- 6 Core Capability Pillars (M1–M7C) -->
         <div class="moat-grid">
           <article class="feature-card">
             <div class="feature-head">
-              <h3>Personal Memory</h3>
-              <code class="feature-tag">memory_*</code>
+              <h3>Local-First File Index &amp; Safe Open</h3>
+              <code class="feature-tag">src/files.rs</code>
             </div>
             <p>
-              Local SQLite personal facts &amp; preferences (<code>memory_save</code>, <code>memory_list</code>,
-              <code>memory_forget</code>) surfaced in Glance cards and CLI. Hard-blocked whenever untrusted taint is
-              active and automatically suppressed under <code>privacy_mode = true</code>.
+              Allowlist-first SQLite FTS5 index across <code>~/Documents</code>, <code>Downloads</code>,
+              <code>Videos</code>, <code>Work</code>, and more — skipping SDK/repo noise via boundary stops and
+              <code>.orcaignore</code>. Extracts PDF text inside <code>bwrap</code> <code>pdftotext</code>, watches
+              changes via scoped <code>inotify</code>, and supports deterministic ordinal <code>file_open</code> pinning.
             </p>
           </article>
 
           <article class="feature-card">
             <div class="feature-head">
-              <h3>Local Voice Routines</h3>
-              <code class="feature-tag">routines.toml</code>
+              <h3>Hybrid Memory, Entity Graph &amp; ONNX RRF</h3>
+              <code class="feature-tag">src/embed.rs</code>
             </div>
             <p>
-              Define instant multi-step macros in <code>~/.config/orca/routines.toml</code> (<code>0600</code>).
-              Auto-reloads on mtime, executes sequentially at &lt;20&nbsp;ms and $0, and rejects any tool outside
-              <code>ROUTINE_ALLOWED_TOOLS</code> at load time.
+              Combines private SQLite memories, FTS5 episodic past-turn search, and a temporal OS project entity graph
+              (<code>memory_recall</code>). Optionally fuses local <code>bge-small-en-v1.5</code> INT8 ONNX vectors
+              (pure-Rust WordPiece, <code>f16</code> SQLite BLOBs, RRF) that lazy-load and unload to <strong>0 MiB</strong> idle RAM.
             </p>
           </article>
 
           <article class="feature-card">
             <div class="feature-head">
-              <h3>Countdown Timers</h3>
-              <code class="feature-tag">timer_*</code>
+              <h3>Clean 3-Tab <code>omarchy-shell</code> Drawer</h3>
+              <code class="feature-tag">Panel.qml</code>
             </div>
             <p>
-              Natural spoken countdowns (<em>“set a 5 minute timer for pasta”</em>) tracked in <code>orcad</code>
-              with live Drawer/Glance cards, 1-click cancel actions, and non-intrusive spoken completion announcements.
+              Zero-clutter native Quickshell drawer organized into three instant keyboard-navigable tabs —
+              <strong><code>Now</code></strong> (<kbd>1</kbd>, active cards &amp; voice status),
+              <strong><code>Activity</code></strong> (<kbd>2</kbd>, delegated jobs &amp; recent turns), and
+              <strong><code>System</code></strong> (<kbd>3</kbd>, Wake/Conversation toggles, File Index &amp; Usage KPIs).
             </p>
           </article>
 
           <article class="feature-card">
             <div class="feature-head">
-              <h3>Full-Duplex &amp; Headset-Only Barge-In</h3>
+              <h3>Multi-Monitor Hyprland &amp; $0 Routines</h3>
+              <code class="feature-tag">window_arrange</code>
+            </div>
+            <p>
+              Native Hyprland IPC window orchestration including <code>move_to_monitor</code> and <code>move_app</code>
+              across multi-display setups, &lt;2&nbsp;ms Tier-0 floating/tiling mode reflexes, display scale/swap/mirror
+              controls, countdown timers, and hot-reloaded <code>~/.config/orca/routines.toml</code> macros running in
+              &lt;20&nbsp;ms at $0.
+            </p>
+          </article>
+
+          <article class="feature-card">
+            <div class="feature-head">
+              <h3>Full-Duplex AEC &amp; Resilient Ducking</h3>
               <code class="feature-tag">duplex.rs</code>
             </div>
             <p>
-              Auto-follow-up after clarifying questions plus Conversation Mode. <code>barge_in_headset_only = true</code>
-              automatically pauses speaking-time voice barge-in on built-in laptop speakers to eliminate self-echo,
-              while keeping <code>Esc</code>/PTT cancel and WebRTC AEC3 headset barge-in armed.
+              5-second silent post-wake wait drops the 1&nbsp;s <code>"Hey Orca"</code> pre-buffer and emits zero-ASR
+              <code>BareWake</code> follow-up prompts cleanly. <code>barge_in_headset_only</code> pauses speaking-time
+              voice barge-in on laptop speakers while arming WebRTC AEC3 headset barge-in, paired with ref-counted RAII
+              PipeWire ducking that protects DSP convolvers and recovers volumes automatically.
             </p>
           </article>
 
           <article class="feature-card">
             <div class="feature-head">
-              <h3>Zero-CDP Browser Bridge &amp; Media</h3>
-              <code class="feature-tag">browser_media</code>
+              <h3>Zero-CDP SPA-Resilient Browser Bridge</h3>
+              <code class="feature-tag">MV3 Bridge</code>
             </div>
             <p>
-              MV3 extension connected via <code>0600</code> <code>SO_PEERCRED</code> Unix socket — no exposed Chrome
-              remote debugging port. Includes numbered voice badges, direct YouTube/HTML5 playback control, and
-              screenshot-verified goal runs with prompt-injection hard-abort.
-            </p>
-          </article>
-
-          <article class="feature-card">
-            <div class="feature-head">
-              <h3>Day-1 SQLite Training Ledger</h3>
-              <code class="feature-tag">ledger.db</code>
-            </div>
-            <p>
-              Owner-only <code>0600</code> SQLite WAL captures turn latencies, routing decisions, and feedback with
-              automatic <code>retention_days</code> pruning and PII/secret-scrubbed <code>schema_version: 1</code>
-              JSONL export (<code>orca-ctl export-dataset</code>).
+              Native Messaging MV3 extension (<code>impkpchfibifmcehmadlbcgchiaccean</code>) over <code>0600</code>
+              <code>SO_PEERCRED</code> <code>browser.sock</code>. Preserves Gmail/SPA modal dialogs on 200+ row pages,
+              renders closed Shadow DOM voice badges, controls YouTube/HTML5 playback, and hard-aborts on prompt injection.
             </p>
           </article>
         </div>
@@ -530,19 +622,19 @@
       <div class="container">
         <div class="section-header">
           <span class="section-eyebrow">Defense-in-Depth Security</span>
-          <h2 class="section-title" id="security-title">Zero Trust Between Voice, Web Pages, Models, and Shell.</h2>
+          <h2 class="section-title" id="security-title">Zero Trust Between Voice, Files, Web Pages, Models, and Shell.</h2>
           <p class="section-lead">
-            Voice assistants bridge raw audio, untrusted browser DOMs, cloud LLMs, and local execution.
-            Orca enforces kernel, cryptographic, and type-system boundaries at every hop.
+            Voice assistants bridge raw audio, local files, untrusted browser DOMs, cloud LLMs, and local execution.
+            Orca enforces kernel, cryptographic, filesystem, and type-system boundaries at every hop.
           </p>
         </div>
 
         <div class="security-banner" aria-label="Security invariants summary">
           <span><code>0700</code> config &amp; state dirs</span>
-          <span><code>0600</code> sockets &amp; SQLite WAL</span>
+          <span><code>0600</code> sockets &amp; SQLite WAL + <code>secure_delete=ON</code></span>
           <span><code>128-bit</code> constant-time nonces</span>
-          <span><code>0</code> shell invocations</span>
-          <span><code>0</code> sudo escalations</span>
+          <span><code>O_NOFOLLOW | O_NONBLOCK</code></span>
+          <span><code>0</code> <code>sh -c</code> / <code>sudo</code></span>
         </div>
 
         <div class="security-grid">
@@ -551,12 +643,15 @@
               <span class="sec-index">01</span>
               <span class="badge badge-rose">Kernel Isolation</span>
             </div>
-            <h3>Kernel <code>bwrap</code> Worker Sandbox</h3>
+            <h3>Kernel <code>bwrap</code>, Transient Cgroups &amp; PDF Isolation</h3>
             <p>
-              Delegated agent workers execute inside Linux bubblewrap namespaces that unconditionally scrub
-              <code>GEMINI_API_KEY</code>, <code>GOOGLE_API_KEY</code>, and <code>ORCA_*</code>, mask
-              <code>~/.config/orca</code>, <code>$XDG_RUNTIME_DIR</code>, and sibling harnesses, and confine
-              <code>plan</code> jobs to read-only mounts and <code>execute</code> jobs to isolated git worktrees.
+              Delegated coding harnesses execute in Linux bubblewrap namespaces wrapped in transient
+              <code>systemd-run --user --scope</code> cgroups (<code>ManagedOOMSwap=kill</code>,
+              <code>ManagedOOMMemoryPressure=kill</code>, <code>OOMPolicy=kill</code>) while
+              <code>orcad.service</code> sets <code>OOMScoreAdjust=-200</code>, scrubbing <code>GEMINI_API_KEY</code>,
+              <code>GOOGLE_API_KEY</code>, and <code>ORCA_*</code> and masking <code>~/.config/orca</code>. Local PDF
+              indexing runs <code>pdftotext</code> strictly inside <code>bwrap</code>
+              (<code>--unshare-net --unshare-pid</code>, 512&nbsp;MiB <code>RLIMIT_AS</code>, 2&nbsp;s timeout).
             </p>
           </article>
 
@@ -578,13 +673,12 @@
               <span class="sec-index">03</span>
               <span class="badge badge-amber">Prompt-Injection Guard</span>
             </div>
-            <h3>Untrusted-Data Taint Isolation</h3>
+            <h3><code>LlmTurnPolicy</code> Taint &amp; Ordinal Pinning</h3>
             <p>
-              Reading clipboard, browser pages, screenshots, web search, delegated job output, or
-              <code>system_inspect</code> (<code>local_content</code> taint) marks the turn tainted — deterministically
-              blocking exfiltration via <code>open_url</code>, clipboard writes, job delegation, mutating OS tools, and
-              all tainted access to <code>memory_save</code>, <code>memory_list</code>, <code>memory_forget</code>,
-              <code>routine_list</code>, and <code>routine_run</code>.
+              Reading clipboard, browser pages, screenshots, web search, <code>system_inspect</code>, or file snippets
+              taints the turn — blocking exfiltration and memory/routine mutations. Metadata-only <code>file_find</code>
+              supports deterministic Rust ordinal pinning (<code>"play the first one"</code>), consuming the single pinned
+              path at-most-once with a no-hallucination failed-open guard.
             </p>
           </article>
 
@@ -593,12 +687,12 @@
               <span class="sec-index">04</span>
               <span class="badge badge-emerald">Least Privilege</span>
             </div>
-            <h3><code>RiskClass</code> Tool Separation</h3>
+            <h3><code>RiskClass</code> Separation &amp; Allowlist Roots</h3>
             <p>
-              Only 50 <code>ReadOnly</code> and <code>Safe</code> tools are declared to Gemini Flash. Destructive and
-              <code>ExplicitOnly</code> controls (<code>system_lock</code>, <code>system_suspend</code>,
-              <code>window_close_active</code>) are omitted from LLM tool schemas and hard-rejected at runtime unless
-              triggered by exact local Tier-0 speech.
+              Only 55 <code>ReadOnly</code>/<code>Safe</code> tools are declared to Gemini Flash;
+              <code>system_lock</code>, <code>system_suspend</code>, and <code>window_close_active</code> are T0-only.
+              Local file discovery is allowlist-first across configured roots and blocks executables, scripts,
+              <code>.desktop</code> launchers, <code>+x</code> bits, and ELF/<code>#!</code> headers from native open.
             </p>
           </article>
 
@@ -607,11 +701,12 @@
               <span class="sec-index">05</span>
               <span class="badge badge-cyan">Filesystem Integrity</span>
             </div>
-            <h3><code>O_NOFOLLOW</code> + Full-Ancestor Symlink Defense</h3>
+            <h3><code>O_NOFOLLOW | O_NONBLOCK</code> &amp; <code>0600</code> WAL</h3>
             <p>
-              Configuration files, <code>routines.toml</code>, atomic <code>ui_state.json</code> snapshots, dataset
-              exports, and <code>allowed_workdirs</code> delegation jails verify every path ancestor and open files
-              with <code>O_NOFOLLOW</code> to neutralize symlink race attacks.
+              Config files, <code>routines.toml</code>, local file indexing/previews, ONNX model/vocab loaders, dataset
+              exports, and <code>allowed_workdirs</code> verify every ancestor component and open files with
+              <code>O_NOFOLLOW | O_NONBLOCK</code>. Both <code>ledger.db</code> and <code>file_index.db</code> enforce
+              <code>0600</code> permissions and SQLite <code>PRAGMA secure_delete = ON</code>.
             </p>
           </article>
 
@@ -622,25 +717,50 @@
             </div>
             <h3>Zero <code>sh -c</code> &amp; Zero <code>sudo</code></h3>
             <p>
-              Every OS integration uses typed Rust <code>Command::new</code> argv arrays, native Hyprland Unix IPC,
-              or MPRIS D-Bus via <code>zbus</code>. No shell string interpolation, no root escalation, and no
-              <code>--dangerously-skip-permissions</code> or <code>--yolo</code> harness flags ever.
+              Every OS, Hyprland, PipeWire, MPRIS D-Bus (<code>zbus</code>), file-open, and harness invocation uses
+              typed Rust <code>Command::new</code> argv arrays or direct Unix sockets. No shell string interpolation,
+              no root escalation (<code>NoNewPrivileges=true</code>), and no <code>--yolo</code> flags ever.
             </p>
           </article>
         </div>
       </div>
     </section>
 
-    <!-- Real Hardware Benchmarks -->
+    <!-- System Requirements & Real Hardware Benchmarks -->
     <section class="section section-alt" id="benchmarks" aria-labelledby="bench-title">
       <div class="container">
         <div class="section-header">
-          <span class="section-eyebrow">Real Hardware Benchmarks</span>
-          <h2 class="section-title" id="bench-title">Measured on 15 GiB Apple M1 Pro · Omarchy Arch ARM64</h2>
+          <span class="section-eyebrow">System Requirements &amp; Hardware Benchmarks</span>
+          <h2 class="section-title" id="bench-title">Built Lean for Daily-Driver Omarchy Linux Workstations.</h2>
           <p class="section-lead">
-            Production resident memory and latency figures measured on a live Omarchy Wayland session —
-            leaving over 95% of system RAM free for your compiler, browser, and local models.
+            Measured on a live 15&nbsp;GiB Apple M1 Pro running Omarchy Arch ARM64 (Hyprland + PipeWire) — leaving
+            over 94% of RAM free for compilers, browsers, and local models, with <code>0 MiB</code> idle RAM for
+            optional semantic embeddings.
           </p>
+        </div>
+
+        <!-- Prerequisites & System Requirements Strip -->
+        <div class="prereq-grid" aria-label="Prerequisites and system requirements">
+          <article class="prereq-card">
+            <span class="badge badge-cyan">Core Stack</span>
+            <h3>Omarchy / Arch Linux</h3>
+            <p>Hyprland compositor, PipeWire (<code>pw-record</code>, <code>pw-play</code>), <code>omarchy-shell</code> (Quickshell), and Rust 2021 toolchain for building from source.</p>
+          </article>
+          <article class="prereq-card">
+            <span class="badge badge-emerald">Recommended Tools</span>
+            <h3>Sandbox &amp; Voice Extras</h3>
+            <p><code>bubblewrap</code> (<code>bwrap</code>) for agent &amp; PDF isolation, <code>poppler</code> (<code>pdftotext</code>), <code>superwhisper</code> (offline ASR), <code>espeak-ng</code>, <code>wl-clipboard</code>, and <code>grim</code>.</p>
+          </article>
+          <article class="prereq-card">
+            <span class="badge badge-amber">Cloud Optional</span>
+            <h3>Gemini API Key (Paid Tier)</h3>
+            <p>Tier-0 commands, <code>routines.toml</code>, timers, and local file search run 100% offline. Set <code>GEMINI_API_KEY</code> in <code>~/.config/orca/env</code> (<code>0600</code>) for Tier-1/2 tool calling.</p>
+          </article>
+          <article class="prereq-card">
+            <span class="badge badge-muted">RAM Budget</span>
+            <h3>~678–825 MiB Live · 0 MiB Idle</h3>
+            <p>677.5&nbsp;MiB measured baseline (<code>~825 MiB</code> live ceiling with active file indexing); optional <code>bge-small-en-v1.5</code> INT8 ONNX unloads to <code>0 MiB</code> after 5&nbsp;min idle.</p>
+          </article>
         </div>
 
         <div class="bench-grid">
@@ -648,13 +768,13 @@
           <div class="bench-panel">
             <div class="bench-panel-head">
               <h3>Live Stack Memory Footprint</h3>
-              <span class="badge badge-amber">677.5 MiB Total RSS</span>
+              <span class="badge badge-amber">677.5 MiB Baseline RSS</span>
             </div>
             <div class="table-scroll">
               <table class="data-table">
                 <thead>
                   <tr>
-                    <th scope="col">Process</th>
+                    <th scope="col">Process / Component</th>
                     <th scope="col">Role</th>
                     <th scope="col" class="num">Resident RSS</th>
                     <th scope="col" class="share-col">Share</th>
@@ -663,20 +783,20 @@
                 <tbody>
                   <tr>
                     <td><code>orcad</code></td>
-                    <td>Rust daemon, ONNX Runtime, SQLite WAL, HTTP/2 pool</td>
+                    <td>Rust daemon, Kokoro ONNX, SQLite FTS5/WAL, HTTP/2</td>
                     <td class="num"><strong>320.0 MiB</strong></td>
                     <td class="share-col">
-                      <div class="mini-bar" aria-label="47.2 percent of stack RSS">
+                      <div class="mini-bar" aria-label="47.2 percent of baseline stack RSS">
                         <span class="mini-bar-fill fill-cyan" style="width: 47.2%"></span>
                       </div>
                     </td>
                   </tr>
                   <tr>
                     <td><code>quickshell</code></td>
-                    <td><code>omarchy-shell</code> + <code>orca.presence</code> QML plugin</td>
+                    <td><code>omarchy-shell</code> + 3-tab <code>orca.presence</code> plugin</td>
                     <td class="num"><strong>312.9 MiB</strong></td>
                     <td class="share-col">
-                      <div class="mini-bar" aria-label="46.2 percent of stack RSS">
+                      <div class="mini-bar" aria-label="46.2 percent of baseline stack RSS">
                         <span class="mini-bar-fill fill-emerald" style="width: 46.2%"></span>
                       </div>
                     </td>
@@ -686,17 +806,23 @@
                     <td>Offline local speech-to-text ASR engine</td>
                     <td class="num"><strong>44.6 MiB</strong></td>
                     <td class="share-col">
-                      <div class="mini-bar" aria-label="6.6 percent of stack RSS">
+                      <div class="mini-bar" aria-label="6.6 percent of baseline stack RSS">
                         <span class="mini-bar-fill fill-amber" style="width: 6.6%"></span>
                       </div>
                     </td>
                   </tr>
+                  <tr>
+                    <td><code>bge-small-en-v1.5</code></td>
+                    <td>Optional INT8 ONNX embedder (auto-unloads after 5 min)</td>
+                    <td class="num text-emerald"><strong>0 MiB idle</strong></td>
+                    <td class="share-col"><span class="badge badge-emerald">Lazy</span></td>
+                  </tr>
                 </tbody>
                 <tfoot>
                   <tr>
-                    <th scope="row" colspan="2">Total Live Voice OS Stack (4.4% of 15 GiB RAM)</th>
+                    <th scope="row" colspan="2">Total Live Voice OS Stack (~678–825 MiB active headroom)</th>
                     <td class="num"><strong>677.5 MiB</strong></td>
-                    <td class="share-col"><span class="badge badge-emerald">Lean</span></td>
+                    <td class="share-col"><span class="badge badge-emerald">4.4% RAM</span></td>
                   </tr>
                 </tfoot>
               </table>
@@ -725,6 +851,11 @@
                     <td class="num text-emerald"><strong>&lt; 2 ms</strong></td>
                   </tr>
                   <tr>
+                    <td>Local file search &amp; FTS5 recall</td>
+                    <td>SQLite WAL + FTS5 <code>unicode61</code></td>
+                    <td class="num text-emerald"><strong>&lt; 5 ms</strong></td>
+                  </tr>
+                  <tr>
                     <td>Tier-0 commands &amp; <code>routines.toml</code></td>
                     <td>Deterministic Rust router ($0 local)</td>
                     <td class="num text-emerald"><strong>&lt; 20 ms</strong></td>
@@ -748,39 +879,40 @@
         <!-- Automated Verification Summary -->
         <div class="verify-strip" aria-label="Automated test and verification suite">
           <article class="verify-card">
-            <div class="verify-num text-emerald">392</div>
+            <div class="verify-num text-emerald">484</div>
             <div class="verify-body">
               <h3>Rust Tests Passing</h3>
-              <p>Includes live kernel <code>bwrap</code> sandbox assertions, untrusted-data taint matrices, symlink <code>O_NOFOLLOW</code> guards, and A2UI nonce replay tests.</p>
+              <p>Live kernel <code>bwrap</code> &amp; transient cgroup assertions, FTS5 file/memory/entity-graph suites, live <code>bge-small-en-v1.5</code> INT8 ONNX &amp; exhaustive <code>f16</code> codec tests, ordinal pinning, and A2UI nonce replay tests.</p>
             </div>
           </article>
           <article class="verify-card">
-            <div class="verify-num text-cyan">34</div>
+            <div class="verify-num text-cyan">37</div>
             <div class="verify-body">
               <h3>MV3 Browser Bridge Tests</h3>
-              <p>Validates Native Messaging framing, DOM snapshot sanitization, <code>browser_media</code> playback controls, and prompt-injection hard-abort.</p>
+              <p>Validates deterministic extension ID &amp; PNG brand icons, Native Messaging framing, Gmail/SPA modal preservation, <code>browser_media</code> playback, and prompt-injection hard-abort.</p>
             </div>
           </article>
           <article class="verify-card">
             <div class="verify-num text-amber">10 · 0</div>
             <div class="verify-body">
               <h3>QML Files · <code>qmllint</code> Warnings</h3>
-              <p>Zero warnings across <code>GlanceCard</code>, <code>ApprovalOverlay</code>, <code>OverlayPill</code>, <code>SurfaceRenderer</code>, <code>Panel</code>, <code>BarWidget</code>, and <code>StateStore</code>.</p>
+              <p>Zero warnings across the 3-tab <code>Panel</code>, <code>GlanceCard</code>, <code>ApprovalOverlay</code>, <code>OverlayPill</code>, <code>SurfaceRenderer</code>, <code>BarWidget</code>, and <code>StateStore</code>.</p>
             </div>
           </article>
         </div>
       </div>
     </section>
 
-    <!-- Copy-Paste Quickstart & routines.toml -->
+    <!-- Copy-Paste Quickstart & Categorized orca-ctl CLI Reference -->
     <section class="section" id="quickstart" aria-labelledby="quickstart-title">
       <div class="container">
         <div class="section-header">
-          <span class="section-eyebrow">Quickstart</span>
-          <h2 class="section-title" id="quickstart-title">Install, Verify, and Write Your First $0 Routine.</h2>
+          <span class="section-eyebrow">Quickstart &amp; CLI Reference</span>
+          <h2 class="section-title" id="quickstart-title">Install, Enable Semantic Recall, and Control Everything from CLI.</h2>
           <p class="section-lead">
             Builds cleanly as three static Rust binaries (<code>orcad</code>, <code>orca-ctl</code>,
-            <code>orca-browser-host</code>) plus the native <code>orca.presence</code> Quickshell plugin.
+            <code>orca-browser-host</code>), the 3-tab <code>orca.presence</code> Quickshell plugin, and the zero-dep
+            MV3 Brave/Chromium extension.
           </p>
         </div>
 
@@ -798,20 +930,21 @@
               </div>
               <pre class="code-pre"><code id="code-install">git clone https://github.com/orcawhisperer/orca.git
 cd orca
-./install.sh</code></pre>
+./install.sh --with-browser-host</code></pre>
             </article>
 
             <article class="code-card">
               <div class="code-card-head">
                 <div class="code-card-title">
                   <span class="step-num">2</span>
-                  <h3>Check Daemon &amp; Launch Live Usage Card</h3>
+                  <h3>Verify Daemon, Files &amp; Usage Cards</h3>
                 </div>
                 <button type="button" class="btn btn-xs btn-secondary copy-trigger" data-copy-target="code-verify">
                   Copy
                 </button>
               </div>
               <pre class="code-pre"><code id="code-verify">orca-ctl status
+orca-ctl files stats --card
 orca-ctl usage --card
 orca-ctl ask "what time is it"</code></pre>
             </article>
@@ -820,15 +953,16 @@ orca-ctl ask "what time is it"</code></pre>
               <div class="code-card-head">
                 <div class="code-card-title">
                   <span class="step-num">3</span>
-                  <h3>Optional: Browser Bridge &amp; Audio AEC</h3>
+                  <h3>Optional: Local ONNX Semantic Embeddings &amp; AEC</h3>
                 </div>
                 <button type="button" class="btn btn-xs btn-secondary copy-trigger" data-copy-target="code-extras">
                   Copy
                 </button>
               </div>
-              <pre class="code-pre"><code id="code-extras">orca-ctl browser install-host
+              <pre class="code-pre"><code id="code-extras"># Download bge-small-en-v1.5 INT8 ONNX (0 MiB idle RAM)
+orca-ctl download-models --embed
 orca-ctl audio aec-status
-orca-ctl duplex status</code></pre>
+orca-ctl browser status</code></pre>
             </article>
           </div>
 
@@ -877,10 +1011,123 @@ tool = "workspace_switch"
 args = { workspace = 2 }</code></pre>
               <div class="code-card-note">
                 Only safe allowlisted tools in <code>ROUTINE_ALLOWED_TOOLS</code> are accepted at load time;
-                shell commands, destructive actions, and external exfiltration tools are rejected before execution.
+                shell commands, destructive actions, and external exfiltration tools are rejected fail-closed.
               </div>
             </article>
           </div>
+        </div>
+
+        <!-- Categorized Interactive orca-ctl CLI Reference -->
+        <div class="cli-ref-shell" aria-label="Categorized orca-ctl CLI Reference">
+          <div class="cli-ref-head">
+            <div>
+              <h3 class="cli-ref-title">Complete <code>orca-ctl</code> CLI Reference</h3>
+              <p class="cli-ref-sub">Sub-2&nbsp;ms Unix socket controller with automatic offline SQLite fallback.</p>
+            </div>
+            <div class="cli-tabs" role="tablist" aria-label="CLI command categories">
+              <button type="button" class="cli-tab is-active" role="tab" aria-selected="true" data-cli-tab="voice">Voice &amp; Audio</button>
+              <button type="button" class="cli-tab" role="tab" aria-selected="false" data-cli-tab="files">Files &amp; Index</button>
+              <button type="button" class="cli-tab" role="tab" aria-selected="false" data-cli-tab="memory">Memory &amp; Graph</button>
+              <button type="button" class="cli-tab" role="tab" aria-selected="false" data-cli-tab="models">Models &amp; Usage</button>
+              <button type="button" class="cli-tab" role="tab" aria-selected="false" data-cli-tab="jobs">Browser &amp; Jobs</button>
+            </div>
+          </div>
+          <div class="cli-ref-body">
+            <div class="cli-ref-bar">
+              <span class="cli-ref-caption" id="cli-ref-caption">Push-to-Talk, Wake Word, Full-Duplex Conversation Mode &amp; PipeWire AEC</span>
+              <button type="button" class="btn btn-xs btn-secondary" id="btn-copy-cli">Copy Commands</button>
+            </div>
+            <pre class="code-pre"><code id="cli-ref-code"></code></pre>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Troubleshooting & Community FAQ -->
+    <section class="section section-alt" id="faq" aria-labelledby="faq-title">
+      <div class="container">
+        <div class="section-header">
+          <span class="section-eyebrow">Troubleshooting &amp; Community FAQ</span>
+          <h2 class="section-title" id="faq-title">Common Setup Questions &amp; Day-One Tuning.</h2>
+          <p class="section-lead">
+            Quick answers for wiring the MV3 browser extension, tuning optional local semantic embeddings,
+            customizing indexed folders, and running offline or under Privacy Mode.
+          </p>
+        </div>
+
+        <div class="faq-list">
+          <details class="faq-item" open>
+            <summary>How do I load or reload the MV3 browser bridge extension in Brave or Chromium?</summary>
+            <div class="faq-body">
+              <p>
+                First register the Native Messaging host manifest with <code>orca-ctl browser install-host</code>.
+                Then open <code>brave://extensions</code> (or <code>chrome://extensions</code>), enable
+                <strong>Developer mode</strong>, click <strong>Load unpacked</strong>, and select
+                <code>extension/orca-browser-bridge/</code>. Verify the deterministic extension ID matches
+                <code>impkpchfibifmcehmadlbcgchiaccean</code> and check live connectivity with
+                <code>orca-ctl browser status</code>. After pulling updates, click the reload icon on the extension card.
+              </p>
+            </div>
+          </details>
+
+          <details class="faq-item">
+            <summary>How do I enable optional local semantic search with zero idle RAM?</summary>
+            <div class="faq-body">
+              <p>
+                Run <code>orca-ctl download-models --embed</code> to fetch the quantized
+                <code>bge-small-en-v1.5-int8.onnx</code> model and BERT WordPiece vocabulary into
+                <code>~/.local/share/orca/models/</code>. Orca automatically blends semantic cosine similarity with
+                SQLite FTS5 using Reciprocal Rank Fusion (RRF) for file and memory recall. The ONNX session loads
+                lazily on demand and automatically unloads back to <strong>0&nbsp;MiB</strong> after
+                <code>[embeddings].idle_unload_secs = 300</code> (5 minutes). Without the model files, Orca falls back
+                seamlessly to pure FTS5 lexical search.
+              </p>
+            </div>
+          </details>
+
+          <details class="faq-item">
+            <summary>How do I add custom folders to the local file index or exclude private directories?</summary>
+            <div class="faq-body">
+              <p>
+                Edit <code>[files].roots</code> in <code>~/.config/orca/config.toml</code> (default:
+                <code>["~/Documents", "~/Downloads", "~/Desktop", "~/Videos", "~/Music", "~/Pictures", "~/Work"]</code>)
+                and run <code>orca-ctl files reindex</code>. To opt out any subfolder permanently from both indexing and
+                <code>inotify</code> watches, drop an empty <code>.orcaignore</code> file (or standard
+                <code>CACHEDIR.TAG</code>) inside that directory. Code repositories, <code>node_modules</code>,
+                <code>target</code>, hidden dotfiles, symlinks, and FUSE/network mounts are automatically skipped.
+              </p>
+            </div>
+          </details>
+
+          <details class="faq-item">
+            <summary>How do I tune microphone capture, Superwhisper offline ASR, and barge-in?</summary>
+            <div class="faq-body">
+              <p>
+                Orca captures 16&nbsp;kHz mono audio via PipeWire and invokes <code>superwhisper transcribe</code>
+                locally without auto-paste. After wake detection, a 5-second silent post-wake wait window drops the
+                1&nbsp;s <code>"Hey Orca"</code> pre-buffer and triggers zero-ASR <code>BareWake</code> follow-up
+                listening if no command follows. On built-in laptop speakers,
+                <code>[duplex].barge_in_headset_only = true</code> automatically pauses speaking-time voice interruption
+                to eliminate self-echo while keeping <kbd>Esc</kbd>, Push-to-Talk, and post-TTS follow-up active. For
+                hands-free headset barge-in, enable reversible PipeWire WebRTC AEC via
+                <code>orca-ctl audio aec-enable</code> (check readiness first with <code>orca-ctl audio aec-status</code>).
+              </p>
+            </div>
+          </details>
+
+          <details class="faq-item">
+            <summary>Can I run Orca completely offline or enable strict Privacy Mode?</summary>
+            <div class="faq-body">
+              <p>
+                Yes. All Tier-0 desktop controls, <code>routines.toml</code> macros, countdown timers, local file search
+                (<code>orca-ctl files find</code>), personal memory management, Superwhisper ASR, Silero VAD, and
+                Kokoro-82M / Piper TTS run 100% locally with zero network calls. When using a cloud Gemini key
+                (strongly prefer a Paid Tier billing key), set <code>[ledger].privacy_mode = true</code> to redact
+                clipboard contents in SQLite, block <code>screen_inspect</code>, suppress <code>&lt;user_memory&gt;</code>
+                and episodic turn recall injection, and hide sensitive reflex candidates.
+              </p>
+            </div>
+          </details>
         </div>
       </div>
     </section>
@@ -890,13 +1137,9 @@ args = { workspace = 2 }</code></pre>
     <div class="container footer-inner">
       <div class="footer-brand">
         <div class="brand">
-          <svg class="brand-mark" viewBox="0 0 64 64" width="22" height="22" aria-hidden="true">
-            <rect x="2" y="2" width="60" height="60" rx="14" fill="#11161f" stroke="#263244" stroke-width="3"/>
-            <path d="M16 40c3.5-11 11.5-19 22.5-21.5-3.2 5.4-4.2 10.2-2.8 14.5 2.4-1.6 5.6-2.3 9.3-1.8 1.6.2 2.8 1.5 2.8 3.1 0 3.7-3.4 6.7-8.8 7.7-7.8 1.4-16.4 1.1-23-2Z" fill="#38bdf8"/>
-            <circle cx="40.5" cy="34.5" r="2.2" fill="#0a0d12"/>
-            <path d="M17 24v6M22 20v12M27 23v6" stroke="#34d399" stroke-width="2.8" stroke-linecap="round"/>
-          </svg>
+          <img class="brand-mark" src="./logo.png" alt="" width="24" height="24">
           <span class="brand-name">orca</span>
+          <span class="brand-tag">v0.2</span>
         </div>
         <p class="footer-copy">
           Licensed under the <strong>Apache License, Version 2.0</strong>. Self-contained static showcase — zero CDNs, zero trackers, zero analytics.

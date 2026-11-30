@@ -20,19 +20,26 @@ use orca::a2ui::{
     audio_quick_control_payload, build_audio_devices_surface, build_browser_approval_surface,
     build_code_snippet_surface, build_crash_triage_surface_with_assessment,
     build_execute_approval_surface, build_execute_followup_approval_surface,
+    build_file_index_status_surface, build_file_preview_surface, build_file_results_surface,
     build_grounded_answer_surface, build_job_diff_surface, build_memory_list_surface,
     build_monitor_control_surface, build_system_inspect_surface, build_timers_surface,
-    build_usage_metrics_surface, build_weather_status_surface, memory_list_payload,
-    timer_list_payload, A2UiPlacement, A2UiSurface, A2UiTone, ApprovalIsolation,
-    AudioSinkSurfaceRow, ListRowInput, MemorySurfaceRow, MetricTileInput, MonitorSurfaceRow,
-    ProgressBarInput, SurfacePayload, SurfaceRegistry, TimerSurfaceRow, UsageSurfaceInput,
-    A2UI_APPROVAL_TTL_MS, A2UI_GLANCE_TTL_MS, A2UI_MAX_DRAWER_SURFACES,
+    build_usage_metrics_surface, build_weather_status_surface, file_results_payload,
+    generate_nonce, memory_list_payload, timer_list_payload, A2UiPlacement, A2UiSurface, A2UiTone,
+    ApprovalIsolation, AudioSinkSurfaceRow, FileIndexStatusCardInput, FileResultCardItem,
+    ListRowInput, MemorySurfaceRow, MetricTileInput, MonitorSurfaceRow, ProgressBarInput,
+    SurfacePayload, SurfaceRegistry, TimerSurfaceRow, UsageSurfaceInput, A2UI_APPROVAL_TTL_MS,
+    A2UI_FILE_RESULTS_TTL_MS, A2UI_GLANCE_TTL_MS, A2UI_MAX_DRAWER_SURFACES,
 };
 use orca::actions::{
-    gemini_tool_declarations, is_browser_tool_name, is_tainting_tool_name,
+    gemini_tool_declarations, is_browser_tool_name, is_file_tool_name, is_tainting_tool_name,
     redact_tool_result_for_ledger, resolve_focus_app_alias, tool_risk, validate_app_name,
-    validate_tool_call, ActionExecutor, AssistantMoatBackend, BrowserToolBackend, JobToolBackend,
+    validate_tool_call, wrap_untrusted_file_content, wrap_untrusted_file_metadata, ActionExecutor,
+    ActionOutcome, AssistantMoatBackend, BrowserToolBackend, FileToolBackend, JobToolBackend,
     LlmTurnPolicy, SubmitJobOutcome,
+};
+use orca::files::{
+    expand_tilde_path, format_modified_label, format_size_label, sanitize_text_output, FileHit,
+    FileIndex, FileIndexConfig, FileIndexStatus, FileKind, FilePreview, FileSearchQuery,
 };
 use orca::asr::AsrEngine;
 use orca::audio::{
@@ -62,29 +69,33 @@ use orca::duplex::{
     is_explicit_disable_conversation_mode_phrase, is_probable_self_echo, next_duplex_wav_path,
     probe_live_aec_active, BargeInOutcome, FollowupCapture, SpeakingBargeInMonitor,
 };
+use orca::embed::{
+    EmbeddingBackend, OnnxEmbedder, OnnxEmbedderConfig, DEFAULT_BGE_QUERY_PREFIX,
+    DEFAULT_EMBED_MODEL_VER,
+};
 use orca::events::{
     build_crash_diagnose_goal, fetch_coredump_excerpt, parse_coredumpctl_list_json,
     sanitize_crash_event, CrashTriageBeginOutcome, CrashTriageTracker,
 };
 use orca::gemini::{
-    guard_failed_browser_act_reply, guard_unminted_approval_reply, synthesize_fallback_reply,
-    GeminiClient, GeminiError, TurnPromptContext,
+    guard_failed_browser_act_reply, guard_failed_file_open_reply, guard_unminted_approval_reply,
+    synthesize_fallback_reply, GeminiClient, GeminiError, TurnPromptContext,
 };
 use orca::harness::open_plain_terminal;
 use orca::harness::sandbox::scrub_child_env;
 use orca::ipc::IpcServer;
 use orca::jobs::{
-    format_workdirs_context_hint, resolve_delegate_workdir, validate_workdir,
-    validate_workdir_with_home, JobManager,
+    format_workdirs_context_hint, resolve_delegate_workdir_with_home, validate_workdir_with_home,
+    JobManager,
 };
 use orca::ledger::{
     validate_export_path, ExportDatasetOptions, Ledger, MemoryItem, API_USAGE_KIND_CRASH_TRIAGE,
     API_USAGE_KIND_GEMINI_DECISION, API_USAGE_KIND_SCREEN_INSPECT, API_USAGE_KIND_WEB_SEARCH,
 };
 use orca::memory::{
-    default_routines_path, format_memories_for_prompt_with_privacy, is_routine_tool_allowed,
+    default_routines_path, format_query_conditioned_memory_for_prompt, is_routine_tool_allowed,
     normalize_routine_phrase, validate_routine, ActiveTimer, RoutineError, RoutineStore,
-    TimerCompletion, TimerManager, VoiceRoutine,
+    TimerCompletion, TimerManager, VoiceRoutine, MAX_HYBRID_MEMORY_PROMPT_CHARS,
 };
 use orca::metrics::{
     build_usage_report, format_usage_cli_table, window_label_for_days, window_since_utc,
@@ -93,16 +104,17 @@ use orca::metrics::{
 use orca::os_tools::{
     detect_builtin_speaker_output, exec_audio_device, exec_monitor_control, is_safe_pipewire_name,
 };
-use orca::router_t0::{route_with_context, strip_wake_prefix};
+use orca::router_t0::{is_bare_wake_transcript, route_with_context, strip_wake_prefix};
 use orca::tts::{create_tts_engine, speak_stream, speak_text, SpeakOutcome};
 use orca::types::{
-    default_config_path, default_ui_state_path, AsrResult, Config, DaemonStatus, IpcRequest,
-    IpcResponse, JobDetail, JobEffort, JobEvent, JobMode, JobStatus, JobSummary, JobsConfig,
-    RiskClass, RouteKind, RouterDecision, SubmitJobRequest, ToolCall, ToolOrigin, ToolResult,
-    ToolSpec, TriggerMode, TtsEngine, TurnRecord,
+    default_config_path, default_ui_state_path, AsrResult, Config, DaemonStatus, EmbeddingsConfig,
+    FilesConfig, IpcRequest, IpcResponse, JobDetail, JobEffort, JobEvent, JobMode, JobStatus,
+    JobSummary, JobsConfig, RiskClass, RouteKind, RouterDecision, SubmitJobRequest, ToolCall,
+    ToolOrigin, ToolResult, ToolSpec, TriggerMode, TtsEngine, TurnRecord,
 };
 use orca::ui_state::{
-    UiRoute, UiStatePublisher, UiTriggerMode, MAX_RECENT_JOBS, PRIVACY_REDACTED_REPLY,
+    UiFileIndexSummary, UiRoute, UiStatePublisher, UiTriggerMode, MAX_RECENT_JOBS,
+    PRIVACY_REDACTED_REPLY,
 };
 use orca::wake::{
     try_load_silero_vad, SileroVadSession, WakeController, WakeEvent, WakeNotification,
@@ -722,6 +734,160 @@ impl PttSessionManager {
     }
 }
 
+#[derive(Default)]
+struct WakeHoldInner {
+    generation: u64,
+    submap_guard: Option<SubmapGuard>,
+    duck_lease: Option<AudioDuckLease>,
+    watchdog_cancel: Option<CancellationToken>,
+}
+
+/// Manages the wake-word detection `SubmapGuard` + `AudioDuckLease` pair atomically under a single
+/// lock with a monotonic `generation` counter and bounded failsafe watchdog so a wake detection
+/// that races with PTT/cancel or never finishes can NEVER leak a PipeWire duck hold, prematurely
+/// release a newer wake hold, or clobber a live PTT UI state.
+struct WakeHoldState {
+    inner: AsyncMutex<WakeHoldInner>,
+}
+
+impl WakeHoldState {
+    fn new() -> Self {
+        Self {
+            inner: AsyncMutex::new(WakeHoldInner::default()),
+        }
+    }
+
+    /// Acquires fresh wake submap + duck holds ONLY if `still_valid()` remains true both before
+    /// AND immediately after `submap.enter().await`, arming a generation-tagged bounded watchdog.
+    /// Returns `true` if the hold was installed, or `false` if cancelled/raced (releasing any
+    /// transiently entered submap immediately with zero leaked duck hold).
+    async fn acquire_with_watchdog_if<C, F>(
+        self: &Arc<Self>,
+        submap: &Arc<SubmapController>,
+        ducker: &Arc<AudioDucker>,
+        watchdog_timeout: Duration,
+        still_valid: C,
+        on_timeout: F,
+    ) -> bool
+    where
+        C: Fn() -> bool,
+        F: FnOnce() + Send + 'static,
+    {
+        if !still_valid() {
+            return false;
+        }
+        let submap_guard = submap.enter().await;
+
+        let (gen, token, prev_submap) = {
+            let mut inner = self.inner.lock().await;
+            if !still_valid() {
+                drop(inner);
+                submap_guard.release().await;
+                return false;
+            }
+            inner.generation = inner.generation.wrapping_add(1).max(1);
+            let gen = inner.generation;
+            // Acquire fresh duck lease BEFORE dropping any previous one so ref-count stays >= 1.
+            let duck_lease = ducker.acquire();
+            let _prev_duck = inner.duck_lease.replace(duck_lease);
+            let prev_submap = inner.submap_guard.replace(submap_guard);
+            let token = CancellationToken::new();
+            if let Some(prev_tok) = inner.watchdog_cancel.replace(token.clone()) {
+                prev_tok.cancel();
+            }
+            (gen, token, prev_submap)
+        };
+
+        if let Some(old) = prev_submap {
+            old.release().await;
+        }
+
+        if !watchdog_timeout.is_zero() {
+            let hold = Arc::clone(self);
+            tokio::spawn(async move {
+                tokio::select! {
+                    biased;
+                    _ = token.cancelled() => {}
+                    _ = tokio::time::sleep(watchdog_timeout) => {
+                        if hold.release_if_generation(gen).await {
+                            warn!(
+                                generation = gen,
+                                timeout_ms = watchdog_timeout.as_millis() as u64,
+                                "Wake hold watchdog fired; released lingering wake duck lease and submap"
+                            );
+                            on_timeout();
+                        }
+                    }
+                }
+            });
+        }
+        true
+    }
+
+    /// Releases the held wake submap + duck lease ONLY if the active generation still equals
+    /// `expected_gen`, preventing a stale watchdog from ever tearing down a newer wake hold.
+    async fn release_if_generation(&self, expected_gen: u64) -> bool {
+        let guard = {
+            let mut inner = self.inner.lock().await;
+            if inner.generation != expected_gen
+                || (inner.duck_lease.is_none() && inner.submap_guard.is_none())
+            {
+                return false;
+            }
+            inner.generation = inner.generation.wrapping_add(1).max(1);
+            if let Some(tok) = inner.watchdog_cancel.take() {
+                tok.cancel();
+            }
+            let _ = inner.duck_lease.take();
+            inner.submap_guard.take()
+        };
+        if let Some(g) = guard {
+            g.release().await;
+        }
+        true
+    }
+
+    /// Seamlessly hands off the wake `AudioDuckLease` to a completed wake command turn while
+    /// advancing the generation, cancelling the watchdog, and releasing `SubmapGuard` (zero flap).
+    async fn take_duck_lease_and_release_submap(&self, ducker: &Arc<AudioDucker>) -> AudioDuckLease {
+        let (lease, guard) = {
+            let mut inner = self.inner.lock().await;
+            inner.generation = inner.generation.wrapping_add(1).max(1);
+            if let Some(tok) = inner.watchdog_cancel.take() {
+                tok.cancel();
+            }
+            let lease = inner
+                .duck_lease
+                .take()
+                .unwrap_or_else(|| ducker.acquire());
+            let guard = inner.submap_guard.take();
+            (lease, guard)
+        };
+        if let Some(g) = guard {
+            g.release().await;
+        }
+        lease
+    }
+
+    /// Unconditionally advances generation, cancels any watchdog, drops any held wake
+    /// `AudioDuckLease`, and releases `SubmapGuard`. Safe to call after a new PTT duck lease is
+    /// acquired (ref-count `2 -> 1`, zero volume flapping).
+    async fn release(&self) {
+        let guard = {
+            let mut inner = self.inner.lock().await;
+            inner.generation = inner.generation.wrapping_add(1).max(1);
+            if let Some(tok) = inner.watchdog_cancel.take() {
+                tok.cancel();
+            }
+            let _ = inner.duck_lease.take();
+            inner.submap_guard.take()
+        };
+        if let Some(g) = guard {
+            g.release().await;
+        }
+    }
+}
+
 /// Maximum age of a queued background job completion announcement before TTS is suppressed
 /// (older announcements still appear in the floating pill without interrupting via speech).
 const STALE_ANNOUNCEMENT_WINDOW: Duration = Duration::from_secs(120);
@@ -922,10 +1088,15 @@ async fn inspect_approval_isolation(
     .unwrap_or(ApprovalIsolation::DirectWorkspace)
 }
 
-fn shorten_home_for_display(path: &std::path::Path) -> String {
-    if let Ok(home) = std::env::var("HOME") {
-        let home_path = PathBuf::from(&home);
-        if let Ok(rel) = path.strip_prefix(&home_path) {
+fn shorten_home_for_display(path: &std::path::Path, home_path: &std::path::Path) -> String {
+    if let Ok(rel) = path.strip_prefix(home_path) {
+        if rel.as_os_str().is_empty() {
+            return "~".to_string();
+        }
+        return format!("~/{}", rel.display());
+    }
+    if let Ok(canon_home) = std::fs::canonicalize(home_path) {
+        if let Ok(rel) = path.strip_prefix(&canon_home) {
             if rel.as_os_str().is_empty() {
                 return "~".to_string();
             }
@@ -1953,6 +2124,127 @@ fn build_timer_done_surface(label: &str) -> Result<A2UiSurface, orca::a2ui::A2Ui
     build_grounded_answer_surface("Timer Done", "Countdown finished", &body, &[], "")
 }
 
+const BARE_WAKE_PROMPT: &str = "Okay, I'm listening — what should I do?";
+
+fn build_onnx_embedder_config(cfg: &EmbeddingsConfig) -> OnnxEmbedderConfig {
+    let models_dir = expand_tilde(&cfg.models_dir);
+    let ort_dylib_path = if cfg.ort_dylib_path.as_os_str().is_empty() {
+        PathBuf::new()
+    } else {
+        expand_tilde(&cfg.ort_dylib_path)
+    };
+    OnnxEmbedderConfig {
+        enabled: cfg.enabled,
+        model_path: models_dir.join(&cfg.model_filename),
+        vocab_path: models_dir.join(&cfg.vocab_filename),
+        ort_dylib_path,
+        intra_threads: cfg.intra_threads.max(1),
+        max_seq_len: cfg.max_seq_len,
+        idle_unload_secs: cfg.idle_unload_secs,
+        model_version: DEFAULT_EMBED_MODEL_VER.to_string(),
+        query_prefix: DEFAULT_BGE_QUERY_PREFIX.to_string(),
+    }
+}
+
+struct EmbedSyncBusyGuard {
+    flag: Arc<AtomicBool>,
+}
+
+impl EmbedSyncBusyGuard {
+    fn try_acquire(flag: &Arc<AtomicBool>) -> Option<Self> {
+        flag.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .ok()
+            .map(|_| Self {
+                flag: Arc::clone(flag),
+            })
+    }
+}
+
+impl Drop for EmbedSyncBusyGuard {
+    fn drop(&mut self) {
+        self.flag.store(false, Ordering::Release);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn spawn_background_embed_sync(
+    embedder: Arc<dyn EmbeddingBackend>,
+    busy_flag: Arc<AtomicBool>,
+    shutdown: CancellationToken,
+    file_index: Option<Arc<FileIndex>>,
+    max_embedded_files: usize,
+    file_batch_limit: usize,
+    ledger: Option<Ledger>,
+    max_embedded_memories: usize,
+    ledger_batch_limit: usize,
+    log_unchanged_as_info: bool,
+) {
+    if shutdown.is_cancelled() || !embedder.is_available() {
+        return;
+    }
+    let Some(busy_guard) = EmbedSyncBusyGuard::try_acquire(&busy_flag) else {
+        debug!("Skipping background embedding backfill: another sync pass is already running");
+        return;
+    };
+    tokio::task::spawn_blocking(move || {
+        let _guard = busy_guard;
+        if let Some(idx) = file_index {
+            if !shutdown.is_cancelled() && embedder.is_available() {
+                match idx.sync_embeddings(&embedder, max_embedded_files, file_batch_limit) {
+                    Ok(report) => {
+                        if log_unchanged_as_info || report.embedded > 0 || report.pruned > 0 {
+                            info!(
+                                embedded = report.embedded,
+                                skipped_unchanged = report.skipped_unchanged,
+                                pruned = report.pruned,
+                                total_vectors = report.total_vectors,
+                                "Local file index embedding sync complete"
+                            );
+                        } else {
+                            debug!(
+                                skipped_unchanged = report.skipped_unchanged,
+                                total_vectors = report.total_vectors,
+                                "Local file index embedding sync up to date"
+                            );
+                        }
+                    }
+                    Err(err) => {
+                        warn!(error = %err, "Local file index embedding sync failed");
+                    }
+                }
+            }
+        }
+        if let Some(ledger) = ledger {
+            if !shutdown.is_cancelled() && embedder.is_available() {
+                match ledger.sync_embeddings(&embedder, max_embedded_memories, ledger_batch_limit) {
+                    Ok(report) => {
+                        let newly_embedded = report.memories_embedded + report.turns_embedded;
+                        if log_unchanged_as_info || newly_embedded > 0 || report.pruned > 0 {
+                            info!(
+                                memories_embedded = report.memories_embedded,
+                                turns_embedded = report.turns_embedded,
+                                skipped_unchanged = report.skipped_unchanged,
+                                pruned = report.pruned,
+                                total_vectors = report.total_vectors,
+                                "Local ledger embedding sync complete"
+                            );
+                        } else {
+                            debug!(
+                                skipped_unchanged = report.skipped_unchanged,
+                                total_vectors = report.total_vectors,
+                                "Local ledger embedding sync up to date"
+                            );
+                        }
+                    }
+                    Err(err) => {
+                        warn!(error = %err, "Local ledger embedding sync failed");
+                    }
+                }
+            }
+        }
+    });
+}
+
 struct DaemonAssistantBridge {
     ledger: Ledger,
     privacy_mode: bool,
@@ -1962,6 +2254,16 @@ struct DaemonAssistantBridge {
     routines_cache: Arc<Mutex<(Option<SystemTime>, RoutineStore)>>,
     routine_actions: ActionExecutor,
     ui: Arc<UiStatePublisher>,
+    embedder: Arc<dyn EmbeddingBackend>,
+    max_embedded_memories: usize,
+    embed_sync_busy: Arc<AtomicBool>,
+    shutdown: CancellationToken,
+}
+
+impl DaemonAssistantBridge {
+    fn active_embedder(&self) -> Option<&Arc<dyn EmbeddingBackend>> {
+        self.embedder.is_available().then_some(&self.embedder)
+    }
 }
 
 #[async_trait]
@@ -1987,9 +2289,25 @@ impl AssistantMoatBackend for DaemonAssistantBridge {
         content: &str,
         pinned: bool,
     ) -> Result<MemoryItem, String> {
-        self.ledger
+        let item = self
+            .ledger
             .save_memory(category, content, pinned)
-            .map_err(|e| e.to_string())
+            .map_err(|e| e.to_string())?;
+        if self.embedder.is_available() {
+            spawn_background_embed_sync(
+                Arc::clone(&self.embedder),
+                Arc::clone(&self.embed_sync_busy),
+                self.shutdown.clone(),
+                None,
+                0,
+                0,
+                Some(self.ledger.clone()),
+                self.max_embedded_memories,
+                8,
+                false,
+            );
+        }
+        Ok(item)
     }
 
     async fn memory_list(
@@ -2002,6 +2320,31 @@ impl AssistantMoatBackend for DaemonAssistantBridge {
             None => self.ledger.list_memories(limit),
         }
         .map_err(|e| e.to_string())
+    }
+
+    async fn memory_recall(
+        &self,
+        query: &str,
+        include_turns: bool,
+        limit: usize,
+    ) -> ActionOutcome {
+        let ledger = self.ledger.clone();
+        let query_owned = query.to_string();
+        let privacy_mode = self.privacy_mode;
+        let eff_limit = limit.clamp(1, 8);
+        let embedder = self.active_embedder().cloned();
+        tokio::task::spawn_blocking(move || {
+            run_hybrid_memory_recall(
+                &ledger,
+                &query_owned,
+                include_turns,
+                eff_limit,
+                privacy_mode,
+                embedder.as_ref(),
+            )
+        })
+        .await
+        .map_err(|e| format!("memory_recall task failed: {e}"))?
     }
 
     async fn memory_forget(&self, query: &str) -> Result<Option<MemoryItem>, String> {
@@ -2052,6 +2395,1024 @@ impl AssistantMoatBackend for DaemonAssistantBridge {
             .cloned()
             .ok_or_else(|| format!("No saved voice routine named '{trimmed}' found in routines.toml."))?;
         execute_validated_routine(&routine, &self.routine_actions).await
+    }
+}
+
+fn build_hybrid_user_memory_prompt(
+    ledger: &Ledger,
+    query: &str,
+    privacy_mode: bool,
+    include_graph: bool,
+    embedder: Option<&Arc<dyn EmbeddingBackend>>,
+) -> Option<String> {
+    if privacy_mode {
+        return None;
+    }
+    let pinned: Vec<MemoryItem> = ledger
+        .list_memories(50)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|m| m.pinned)
+        .collect();
+    let relevant: Vec<MemoryItem> = ledger
+        .search_memories_hybrid(query, 8, embedder)
+        .unwrap_or_default();
+    let graph_lines: Vec<String> = if include_graph {
+        ledger
+            .query_graph_facts(Some(query), 4)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|f| format!("{} {} {}", f.subject, f.relation, f.object))
+            .collect()
+    } else {
+        Vec::new()
+    };
+    format_query_conditioned_memory_for_prompt(
+        &pinned,
+        &relevant,
+        &graph_lines,
+        MAX_HYBRID_MEMORY_PROMPT_CHARS,
+        privacy_mode,
+    )
+}
+
+fn run_hybrid_memory_recall(
+    ledger: &Ledger,
+    query: &str,
+    include_turns: bool,
+    limit: usize,
+    privacy_mode: bool,
+    embedder: Option<&Arc<dyn EmbeddingBackend>>,
+) -> ActionOutcome {
+    let clean_query = sanitize_file_spoken_label(query);
+    if clean_query.is_empty() {
+        return Err("Memory recall query cannot be empty.".to_string());
+    }
+    let eff_limit = limit.clamp(1, 20);
+    let memories = ledger
+        .search_memories_hybrid(&clean_query, eff_limit, embedder)
+        .map_err(|e| e.to_string())?;
+    let turns = if include_turns && !privacy_mode {
+        ledger
+            .search_past_turns_hybrid(&clean_query, eff_limit, embedder)
+            .map_err(|e| e.to_string())?
+    } else {
+        Vec::new()
+    };
+    let graph_facts = ledger
+        .query_graph_facts(Some(&clean_query), eff_limit)
+        .map_err(|e| e.to_string())?;
+
+    let summary = if memories.is_empty() && turns.is_empty() && graph_facts.is_empty() {
+        format!(
+            "I didn't find any saved memories, past turns, or project facts matching '{clean_query}'."
+        )
+    } else {
+        let mut parts: Vec<String> = Vec::new();
+        if !memories.is_empty() {
+            let top: Vec<String> = memories
+                .iter()
+                .take(2)
+                .map(|m| sanitize_file_spoken_label(&m.content))
+                .collect();
+            let noun = if memories.len() == 1 {
+                "memory"
+            } else {
+                "memories"
+            };
+            parts.push(format!("{} {noun}: {}", memories.len(), top.join("; ")));
+        }
+        if !graph_facts.is_empty() {
+            let top: Vec<String> = graph_facts
+                .iter()
+                .take(2)
+                .map(|f| {
+                    sanitize_file_spoken_label(&format!(
+                        "{} {} {}",
+                        f.subject,
+                        f.relation.replace('_', " "),
+                        f.object
+                    ))
+                })
+                .collect();
+            parts.push(format!("project graph: {}", top.join("; ")));
+        }
+        if !turns.is_empty() {
+            let noun = if turns.len() == 1 {
+                "past turn"
+            } else {
+                "past turns"
+            };
+            if memories.is_empty() {
+                parts.push(format!(
+                    "{} {noun} (latest: {})",
+                    turns.len(),
+                    sanitize_file_spoken_label(&turns[0].reply)
+                ));
+            } else {
+                parts.push(format!("{} {noun}", turns.len()));
+            }
+        }
+        format!("Recalled {}.", parts.join(". "))
+    };
+
+    let memories_json: Vec<serde_json::Value> = memories
+        .iter()
+        .map(|m| {
+            serde_json::json!({
+                "id": m.id,
+                "category": sanitize_file_spoken_label(&m.category),
+                "content": sanitize_file_spoken_label(&m.content),
+                "pinned": m.pinned,
+                "updated_ts_utc": m.updated_ts_utc,
+            })
+        })
+        .collect();
+    let turns_json: Vec<serde_json::Value> = turns
+        .iter()
+        .map(|t| {
+            serde_json::json!({
+                "id": t.id,
+                "ts_utc": t.ts_utc,
+                "route": t.route,
+                "transcript": sanitize_file_spoken_label(&t.transcript),
+                "reply": sanitize_file_spoken_label(&t.reply),
+            })
+        })
+        .collect();
+    let graph_json: Vec<serde_json::Value> = graph_facts
+        .iter()
+        .map(|f| {
+            serde_json::json!({
+                "subject": sanitize_file_spoken_label(&f.subject),
+                "relation": sanitize_file_spoken_label(&f.relation),
+                "object": sanitize_file_spoken_label(&f.object),
+                "source": sanitize_file_spoken_label(&f.source),
+                "valid_from": f.valid_from,
+            })
+        })
+        .collect();
+
+    Ok((
+        summary,
+        Some(serde_json::json!({
+            "query": clean_query,
+            "memories_count": memories.len(),
+            "turns_count": turns.len(),
+            "graph_facts_count": graph_facts.len(),
+            "memories": memories_json,
+            "past_turns": turns_json,
+            "graph_facts": graph_json,
+        })),
+    ))
+}
+
+fn format_memory_recall_ipc_text(
+    ledger: &Ledger,
+    query: &str,
+    include_turns: bool,
+    limit: usize,
+    privacy_mode: bool,
+    embedder: Option<&Arc<dyn EmbeddingBackend>>,
+) -> Result<String, String> {
+    let trimmed = query.trim();
+    if trimmed.is_empty() {
+        return Err("Memory recall query cannot be empty.".to_string());
+    }
+    let eff_limit = limit.clamp(1, 20);
+    let memories = ledger
+        .search_memories_hybrid(trimmed, eff_limit, embedder)
+        .map_err(|e| e.to_string())?;
+    let turns = if include_turns && !privacy_mode {
+        ledger
+            .search_past_turns_hybrid(trimmed, eff_limit, embedder)
+            .map_err(|e| e.to_string())?
+    } else {
+        Vec::new()
+    };
+    let facts = ledger
+        .query_graph_facts(Some(trimmed), eff_limit)
+        .map_err(|e| e.to_string())?;
+    let turns_skipped_privacy = include_turns && privacy_mode;
+
+    if memories.is_empty() && turns.is_empty() && facts.is_empty() {
+        if turns_skipped_privacy {
+            return Ok(format!(
+                "No matching saved memories or graph facts for '{trimmed}' (past-turn recall skipped in privacy mode)."
+            ));
+        }
+        return Ok(format!(
+            "No matching memories, past turns, or graph facts for '{trimmed}'."
+        ));
+    }
+
+    let mut sections = Vec::new();
+    if !memories.is_empty() {
+        let mut lines = vec![format!("Memories ({}):", memories.len())];
+        for m in &memories {
+            let short = &m.id[..m.id.len().min(8)];
+            let pin = if m.pinned { " *" } else { "" };
+            lines.push(format!("  {short}{pin} [{}] {}", m.category, m.content));
+        }
+        sections.push(lines.join("\n"));
+    }
+    if !turns.is_empty() {
+        let mut lines = vec![format!("Past turns ({}):", turns.len())];
+        for t in &turns {
+            lines.push(format!(
+                "  [{}] Q: {} -> A: {}",
+                t.ts_utc, t.transcript, t.reply
+            ));
+        }
+        sections.push(lines.join("\n"));
+    } else if turns_skipped_privacy {
+        sections.push("Past turns: (skipped in privacy mode)".to_string());
+    }
+    if !facts.is_empty() {
+        let mut lines = vec![format!("Graph facts ({}):", facts.len())];
+        for f in &facts {
+            lines.push(format!(
+                "  {} —[{}]→ {} ({})",
+                f.subject, f.relation, f.object, f.source
+            ));
+        }
+        sections.push(lines.join("\n"));
+    }
+    Ok(sections.join("\n"))
+}
+
+fn format_memory_graph_ipc_text(
+    ledger: &Ledger,
+    query: Option<&str>,
+    limit: usize,
+) -> Result<String, String> {
+    let clean_q = query.map(str::trim).filter(|s| !s.is_empty());
+    let eff_limit = limit.clamp(1, 100);
+    let facts = ledger
+        .query_graph_facts(clean_q, eff_limit)
+        .map_err(|e| e.to_string())?;
+    if facts.is_empty() {
+        return Ok(match clean_q {
+            Some(q) => format!("No active OS entity graph facts matched '{q}'."),
+            None => "(no active OS entity graph facts)".to_string(),
+        });
+    }
+    let lines: Vec<String> = facts
+        .iter()
+        .map(|f| {
+            format!(
+                "  {} —[{}]→ {} (source={})",
+                f.subject, f.relation, f.object, f.source
+            )
+        })
+        .collect();
+    Ok(lines.join("\n"))
+}
+
+fn to_ui_file_index_summary(st: &FileIndexStatus) -> UiFileIndexSummary {
+    let last_scan_label = st
+        .last_scan_unix
+        .map(format_modified_label)
+        .unwrap_or_else(|| "never".to_string());
+    UiFileIndexSummary {
+        state: st.state.clone(),
+        roots_done: st.roots_done,
+        roots_total: st.roots_total,
+        total_files: st.total_files,
+        total_folders: st.total_folders,
+        total_snippets: st.total_snippets,
+        watched_dirs: st.watched_dirs,
+        degraded_dirs: st.degraded_dirs,
+        last_scan_label,
+    }
+}
+
+fn to_file_index_status_card_input(st: &FileIndexStatus) -> FileIndexStatusCardInput {
+    let last_scan_label = st
+        .last_scan_unix
+        .map(format_modified_label)
+        .unwrap_or_else(|| "never".to_string());
+    FileIndexStatusCardInput {
+        state: st.state.clone(),
+        roots_done: st.roots_done,
+        roots_total: st.roots_total,
+        total_files: st.total_files,
+        total_folders: st.total_folders,
+        total_snippets: st.total_snippets,
+        watched_dirs: st.watched_dirs,
+        degraded_dirs: st.degraded_dirs,
+        db_size_label: format_size_label(st.db_size_bytes),
+        last_scan_label,
+        per_root_counts: st.per_root_counts.clone(),
+    }
+}
+
+fn publish_file_index_status_surface_shared(
+    surfaces: &Arc<SurfaceRegistry>,
+    glance_expiry_cancel: &Arc<Mutex<Option<CancellationToken>>>,
+    ui: &Arc<UiStatePublisher>,
+    status: &FileIndexStatus,
+    show_glance: bool,
+) -> Result<(), String> {
+    ui.set_file_index_summary(Some(to_ui_file_index_summary(status)));
+    let input = to_file_index_status_card_input(status);
+    let nonce = generate_nonce();
+    let surface = build_file_index_status_surface(&input, &nonce).map_err(|e| e.to_string())?;
+    let payload = SurfacePayload::FileIndexStatus;
+    let glance_expires_at = surface
+        .expires_at_ms
+        .unwrap_or_else(|| Utc::now().timestamp_millis().saturating_add(A2UI_GLANCE_TTL_MS));
+    surfaces
+        .register_response_surface_with_key(
+            surface,
+            payload,
+            Some("category:file_index_status".to_string()),
+            show_glance,
+        )
+        .map_err(|e| e.to_string())?;
+    sync_surfaces_to_ui(surfaces, ui);
+    if show_glance {
+        schedule_glance_expiry(
+            glance_expiry_cancel,
+            Arc::clone(surfaces),
+            Arc::clone(ui),
+            glance_expires_at,
+        );
+    }
+    Ok(())
+}
+
+fn format_file_index_status_spoken(st: &FileIndexStatus) -> String {
+    match st.state.trim().to_ascii_lowercase().as_str() {
+        "scanning" => format!(
+            "File index is scanning ({} of {} folders done; {} files, {} folders, {} watched directories).",
+            st.roots_done.min(st.roots_total),
+            st.roots_total,
+            st.total_files,
+            st.total_folders,
+            st.watched_dirs,
+        ),
+        "ready" => format!(
+            "File index is ready with {} files, {} folders, and {} searchable documents across {} watched directories.",
+            st.total_files, st.total_folders, st.total_snippets, st.watched_dirs,
+        ),
+        _ => format!(
+            "File index is idle with {} files and {} folders indexed.",
+            st.total_files, st.total_folders,
+        ),
+    }
+}
+
+fn format_file_index_status_ipc_text(st: &FileIndexStatus) -> String {
+    let last_scan = st
+        .last_scan_unix
+        .map(format_modified_label)
+        .unwrap_or_else(|| "never".to_string());
+    let vectors_part = if st.embedded_files > 0 {
+        format!(", {} vectors", st.embedded_files)
+    } else {
+        String::new()
+    };
+    let mut text = format!(
+        "File index ({}, {}/{} roots): {} files, {} folders, {} snippets{}, {} watched dirs, {} degraded dirs, db {}, last scan {}.",
+        st.state,
+        st.roots_done.min(st.roots_total),
+        st.roots_total,
+        st.total_files,
+        st.total_folders,
+        st.total_snippets,
+        vectors_part,
+        st.watched_dirs,
+        st.degraded_dirs,
+        format_size_label(st.db_size_bytes),
+        last_scan,
+    );
+    if !st.per_root_counts.is_empty() {
+        let roots: Vec<String> = st
+            .per_root_counts
+            .iter()
+            .map(|(root, count)| format!("{root}: {count}"))
+            .collect();
+        text.push_str(&format!("\n  roots: {}", roots.join(", ")));
+    }
+    text
+}
+
+async fn execute_file_reindex_with_progress(
+    index: &Arc<FileIndex>,
+    surfaces: &Arc<SurfaceRegistry>,
+    glance_expiry_cancel: &Arc<Mutex<Option<CancellationToken>>>,
+    ui: &Arc<UiStatePublisher>,
+    show_glance: bool,
+) -> Result<FileIndexStatus, String> {
+    let idx = Arc::clone(index);
+    let ui_progress = Arc::clone(ui);
+    let join_res = tokio::task::spawn_blocking(move || {
+        idx.reindex_with_progress(|st| {
+            ui_progress.set_file_index_summary(Some(to_ui_file_index_summary(&st)));
+        })
+        .map_err(|e| e.to_string())?;
+        Ok::<FileIndexStatus, String>(idx.status())
+    })
+    .await;
+
+    let status = match join_res {
+        Ok(Ok(status)) => status,
+        Ok(Err(err)) => {
+            ui.set_file_index_summary(Some(to_ui_file_index_summary(&index.status())));
+            return Err(err);
+        }
+        Err(join_err) => {
+            ui.set_file_index_summary(Some(to_ui_file_index_summary(&index.status())));
+            return Err(format!("file reindex task failed: {join_err}"));
+        }
+    };
+
+    if let Err(err) = publish_file_index_status_surface_shared(
+        surfaces,
+        glance_expiry_cancel,
+        ui,
+        &status,
+        show_glance,
+    ) {
+        warn!(error = %err, "Failed to refresh FileIndexStatus A2UI card after reindex");
+    }
+    Ok(status)
+}
+
+async fn execute_file_stats_ipc(
+    file_index: Option<&Arc<FileIndex>>,
+    surfaces: &Arc<SurfaceRegistry>,
+    glance_expiry_cancel: &Arc<Mutex<Option<CancellationToken>>>,
+    ui: &Arc<UiStatePublisher>,
+    card: bool,
+) -> IpcResponse {
+    let Some(file_index) = file_index else {
+        return IpcResponse::Error {
+            message: "Local file index is disabled or unavailable.".to_string(),
+        };
+    };
+    let idx = Arc::clone(file_index);
+    match tokio::task::spawn_blocking(move || idx.status()).await {
+        Ok(status) => {
+            ui.set_file_index_summary(Some(to_ui_file_index_summary(&status)));
+            if card {
+                if let Err(err) = publish_file_index_status_surface_shared(
+                    surfaces,
+                    glance_expiry_cancel,
+                    ui,
+                    &status,
+                    true,
+                ) {
+                    warn!(error = %err, "Failed to publish FileIndexStatus card from IPC");
+                }
+            }
+            IpcResponse::Ok {
+                message: format_file_index_status_ipc_text(&status),
+            }
+        }
+        Err(err) => IpcResponse::Error {
+            message: format!("file stats task failed: {err}"),
+        },
+    }
+}
+
+fn build_file_index_config(cfg: &FilesConfig) -> FileIndexConfig {
+    FileIndexConfig {
+        db_path: expand_tilde(&cfg.db_path),
+        roots: cfg.roots.iter().map(|r| expand_tilde_path(r)).collect(),
+        index_document_text: cfg.index_document_text,
+        watch_enabled: cfg.watch_enabled,
+        max_watches: cfg.max_watches,
+        max_pdf_bytes: cfg.max_pdf_bytes,
+        max_text_preview_chars: cfg.max_text_preview_chars,
+    }
+}
+
+fn file_hits_to_card_items(hits: &[FileHit], privacy_mode: bool) -> Vec<FileResultCardItem> {
+    hits.iter()
+        .take(5)
+        .map(|h| FileResultCardItem {
+            path: h.path.to_string_lossy().to_string(),
+            display_path: h.display_path.clone(),
+            name: h.name.clone(),
+            parent_display: h.parent_display.clone(),
+            kind: h.kind.as_str().to_string(),
+            size_label: format_size_label(h.size_bytes),
+            modified_label: format_modified_label(h.mtime_unix),
+            previewable: h.previewable,
+            snippet: if privacy_mode { None } else { h.snippet.clone() },
+        })
+        .collect()
+}
+
+fn publish_file_results_surface_shared(
+    surfaces: &Arc<SurfaceRegistry>,
+    glance_expiry_cancel: &Arc<Mutex<Option<CancellationToken>>>,
+    ui: &Arc<UiStatePublisher>,
+    query: &str,
+    hits: &[FileHit],
+    privacy_mode: bool,
+    show_glance: bool,
+) -> Result<(), String> {
+    let items = file_hits_to_card_items(hits, privacy_mode);
+    let nonce = generate_nonce();
+    let surface = build_file_results_surface(query, &items, &nonce).map_err(|e| e.to_string())?;
+    let payload = file_results_payload(&items);
+    let glance_expires_at = surface
+        .expires_at_ms
+        .unwrap_or_else(|| Utc::now().timestamp_millis().saturating_add(A2UI_FILE_RESULTS_TTL_MS));
+    surfaces
+        .register_response_surface_with_key(
+            surface,
+            payload,
+            Some("category:file_results".to_string()),
+            show_glance,
+        )
+        .map_err(|e| e.to_string())?;
+    sync_surfaces_to_ui(surfaces, ui);
+    if show_glance {
+        schedule_glance_expiry(
+            glance_expiry_cancel,
+            Arc::clone(surfaces),
+            Arc::clone(ui),
+            glance_expires_at,
+        );
+    }
+    Ok(())
+}
+
+fn publish_file_preview_surface_shared(
+    surfaces: &Arc<SurfaceRegistry>,
+    glance_expiry_cancel: &Arc<Mutex<Option<CancellationToken>>>,
+    ui: &Arc<UiStatePublisher>,
+    preview: &FilePreview,
+    show_glance: bool,
+) -> Result<(), String> {
+    let nonce = generate_nonce();
+    let surface = build_file_preview_surface(
+        &preview.name,
+        &preview.display_path,
+        preview.kind.as_str(),
+        &preview.content,
+        preview.truncated,
+        &nonce,
+    )
+    .map_err(|e| e.to_string())?;
+    let payload = SurfacePayload::FilePreview {
+        path: preview.path.to_string_lossy().to_string(),
+    };
+    let glance_expires_at = surface
+        .expires_at_ms
+        .unwrap_or_else(|| Utc::now().timestamp_millis().saturating_add(A2UI_GLANCE_TTL_MS));
+    surfaces
+        .register_response_surface_with_key(
+            surface,
+            payload,
+            Some("category:file_preview".to_string()),
+            show_glance,
+        )
+        .map_err(|e| e.to_string())?;
+    sync_surfaces_to_ui(surfaces, ui);
+    if show_glance {
+        schedule_glance_expiry(
+            glance_expiry_cancel,
+            Arc::clone(surfaces),
+            Arc::clone(ui),
+            glance_expires_at,
+        );
+    }
+    Ok(())
+}
+
+fn format_file_open_spoken(original_path: &Path, display_path: &str, reveal: bool) -> String {
+    let label = original_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or(display_path);
+    if reveal {
+        format!("Revealed {label} in folder.")
+    } else {
+        format!("Opened {label}.")
+    }
+}
+
+struct DaemonFileBridge {
+    index: Arc<FileIndex>,
+    privacy_mode: bool,
+    surfaces: Arc<SurfaceRegistry>,
+    glance_expiry_cancel: Arc<Mutex<Option<CancellationToken>>>,
+    ui: Arc<UiStatePublisher>,
+    embedder: Arc<dyn EmbeddingBackend>,
+}
+
+impl DaemonFileBridge {
+    fn active_embedder(&self) -> Option<&Arc<dyn EmbeddingBackend>> {
+        self.embedder.is_available().then_some(&self.embedder)
+    }
+}
+
+fn sanitize_file_spoken_label(raw: &str) -> String {
+    sanitize_text_output(raw)
+        .chars()
+        .map(|c| if matches!(c, '\n' | '\t') { ' ' } else { c })
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+#[async_trait]
+impl FileToolBackend for DaemonFileBridge {
+    async fn file_find(
+        &self,
+        query: &str,
+        kind: Option<&str>,
+        folder: Option<&str>,
+        search_content: bool,
+        limit: usize,
+    ) -> ActionOutcome {
+        let parsed_kind = match kind {
+            Some(k) => Some(FileKind::parse_str(k).ok_or_else(|| format!("unknown file kind '{k}'"))?),
+            None => None,
+        };
+        let search_query = FileSearchQuery {
+            query: query.to_string(),
+            kind: parsed_kind,
+            folder: folder.map(str::to_string),
+            search_content,
+            limit: limit.clamp(1, 20),
+        };
+        let idx = Arc::clone(&self.index);
+        let embedder = self.active_embedder().cloned();
+        let (hits, single_openable_path) = tokio::task::spawn_blocking(move || {
+            let hits = idx
+                .search_hybrid(&search_query, embedder.as_ref())
+                .map_err(|e| e.to_string())?;
+            let single_openable = if hits.len() == 1 && !search_query.search_content && !hits[0].is_dir {
+                idx.validate_open_path(&hits[0].path)
+                    .ok()
+                    .map(|canon| canon.to_string_lossy().to_string())
+            } else {
+                None
+            };
+            Ok::<_, String>((hits, single_openable))
+        })
+        .await
+        .map_err(|e| format!("file_find task failed: {e}"))??;
+
+        // Suppress FileResults A2UI card writes to `ui_state.json` completely when `privacy_mode`
+        // is active so sensitive filenames/paths never persist to disk.
+        if !self.privacy_mode {
+            if let Err(err) = publish_file_results_surface_shared(
+                &self.surfaces,
+                &self.glance_expiry_cancel,
+                &self.ui,
+                query,
+                &hits,
+                false,
+                true,
+            ) {
+                warn!(error = %err, "Failed to publish FileResults A2UI card");
+            }
+        }
+
+        // Only ship extracted file snippets (and escalate `has_snippets`) when content search was
+        // explicitly requested AND `privacy_mode` is off, so metadata-only "find and open my X"
+        // preserves `single_openable_path` and never leaks unrequested document body text to Gemini.
+        let include_snippets = search_content && !self.privacy_mode;
+        let has_snippets = include_snippets
+            && hits
+                .iter()
+                .any(|h| h.snippet.as_deref().is_some_and(|s| !s.trim().is_empty()));
+
+        let clean_query = sanitize_file_spoken_label(query);
+        let summary = if hits.is_empty() {
+            format!("I didn't find any local files matching '{clean_query}'.")
+        } else if hits.len() == 1 {
+            format!(
+                "Found {} in {}.",
+                sanitize_file_spoken_label(&hits[0].name),
+                sanitize_file_spoken_label(&hits[0].parent_display)
+            )
+        } else {
+            let top_names: Vec<String> = hits
+                .iter()
+                .take(3)
+                .map(|h| sanitize_file_spoken_label(&h.name))
+                .collect();
+            format!(
+                "Found {} matching files: {} — pick one from the card on screen.",
+                hits.len(),
+                top_names.join(", ")
+            )
+        };
+
+        let hits_json: Vec<serde_json::Value> = hits
+            .iter()
+            .map(|h| {
+                let snippet = if include_snippets {
+                    h.snippet
+                        .as_deref()
+                        .filter(|s| !s.trim().is_empty())
+                        .map(|s| wrap_untrusted_file_content(s, 1024).0)
+                } else {
+                    None
+                };
+                let mut entry = serde_json::json!({
+                    "name": wrap_untrusted_file_metadata(&h.name, 256),
+                    "display_path": wrap_untrusted_file_metadata(&h.display_path, 512),
+                    "parent_display": wrap_untrusted_file_metadata(&h.parent_display, 256),
+                    "kind": h.kind.as_str(),
+                    "size": format_size_label(h.size_bytes),
+                    "modified": format_modified_label(h.mtime_unix),
+                    "is_dir": h.is_dir,
+                    "previewable": h.previewable,
+                    "snippet": snippet,
+                });
+                // Omit raw unwrapped `path` on non-openable / multi-hit items; only expose raw
+                // `path` on the single unambiguous safe hit matching `single_openable_path`.
+                let hit_path_str = h.path.to_string_lossy();
+                if single_openable_path.as_deref() == Some(hit_path_str.as_ref()) {
+                    if let Some(obj) = entry.as_object_mut() {
+                        obj.insert(
+                            "path".to_string(),
+                            serde_json::Value::String(hit_path_str.into_owned()),
+                        );
+                    }
+                }
+                entry
+            })
+            .collect();
+
+        Ok((
+            summary,
+            Some(serde_json::json!({
+                "query": query,
+                "count": hits.len(),
+                "has_snippets": has_snippets,
+                "single_openable_path": single_openable_path,
+                "hits": hits_json,
+            })),
+        ))
+    }
+
+    async fn file_open(&self, path: &str, reveal: bool) -> ActionOutcome {
+        let expanded = expand_tilde_path(path);
+        let original_for_label = expanded.clone();
+        let idx = Arc::clone(&self.index);
+        let outcome = tokio::task::spawn_blocking(move || {
+            if reveal {
+                idx.reveal_path(&expanded)
+            } else {
+                idx.open_path(&expanded)
+            }
+            .map_err(|e| e.to_string())
+        })
+        .await
+        .map_err(|e| format!("file_open task failed: {e}"))??;
+
+        let summary = format_file_open_spoken(&original_for_label, &outcome.display_path, reveal);
+        Ok((
+            summary,
+            Some(serde_json::json!({
+                "path": outcome.path.to_string_lossy(),
+                "display_path": outcome.display_path,
+                "launcher": outcome.launcher,
+                "mode": outcome.mode,
+                "reveal": reveal,
+            })),
+        ))
+    }
+
+    async fn file_preview(&self, path: &str) -> ActionOutcome {
+        let expanded = expand_tilde_path(path);
+        let idx = Arc::clone(&self.index);
+        let preview = tokio::task::spawn_blocking(move || {
+            idx.preview_path(&expanded).map_err(|e| e.to_string())
+        })
+        .await
+        .map_err(|e| format!("file_preview task failed: {e}"))??;
+
+        if !self.privacy_mode {
+            if let Err(err) = publish_file_preview_surface_shared(
+                &self.surfaces,
+                &self.glance_expiry_cancel,
+                &self.ui,
+                &preview,
+                true,
+            ) {
+                warn!(error = %err, "Failed to publish FilePreview A2UI card");
+            }
+        }
+
+        let (wrapped_content, _) = wrap_untrusted_file_content(&preview.content, 8192);
+        let summary = format!(
+            "Loaded preview of {} ({}).",
+            preview.name,
+            format_size_label(preview.size_bytes)
+        );
+        Ok((
+            summary,
+            Some(serde_json::json!({
+                "path": preview.path.to_string_lossy(),
+                "name": wrap_untrusted_file_metadata(&preview.name, 256),
+                "display_path": wrap_untrusted_file_metadata(&preview.display_path, 512),
+                "kind": preview.kind.as_str(),
+                "size_bytes": preview.size_bytes,
+                "truncated": preview.truncated,
+                "content": wrapped_content,
+            })),
+        ))
+    }
+
+    async fn file_index_status(&self) -> ActionOutcome {
+        let idx = Arc::clone(&self.index);
+        let status = tokio::task::spawn_blocking(move || idx.status())
+            .await
+            .map_err(|e| format!("file_index_status task failed: {e}"))?;
+
+        // Strictly aggregate counts & per-root totals (zero filenames) — safe in privacy_mode too.
+        if let Err(err) = publish_file_index_status_surface_shared(
+            &self.surfaces,
+            &self.glance_expiry_cancel,
+            &self.ui,
+            &status,
+            true,
+        ) {
+            warn!(error = %err, "Failed to publish FileIndexStatus A2UI card");
+        }
+
+        let last_scan_label = status
+            .last_scan_unix
+            .map(format_modified_label)
+            .unwrap_or_else(|| "never".to_string());
+        let per_root_json: Vec<serde_json::Value> = status
+            .per_root_counts
+            .iter()
+            .map(|(root, count)| serde_json::json!({ "root": root, "count": count }))
+            .collect();
+        let summary = format_file_index_status_spoken(&status);
+        Ok((
+            summary,
+            Some(serde_json::json!({
+                "state": status.state,
+                "roots_done": status.roots_done,
+                "roots_total": status.roots_total,
+                "total_files": status.total_files,
+                "total_folders": status.total_folders,
+                "total_snippets": status.total_snippets,
+                "embedded_files": status.embedded_files,
+                "watched_dirs": status.watched_dirs,
+                "degraded_dirs": status.degraded_dirs,
+                "db_size_bytes": status.db_size_bytes,
+                "db_size_label": format_size_label(status.db_size_bytes),
+                "last_scan_unix": status.last_scan_unix,
+                "last_scan_label": last_scan_label,
+                "per_root_counts": per_root_json,
+            })),
+        ))
+    }
+}
+
+/// Executes a nonce-verified interactive A2UI `ui-action` for [`SurfacePayload::FileIndexStatus`]
+/// (`"reindex"`), updating `ui_state.json` live during the scan and refreshing the card on completion.
+async fn execute_file_index_status_reindex_ui_action(
+    file_index: Option<&Arc<FileIndex>>,
+    surfaces: &Arc<SurfaceRegistry>,
+    glance_expiry_cancel: &Arc<Mutex<Option<CancellationToken>>>,
+    ui: &Arc<UiStatePublisher>,
+    show_glance: bool,
+) -> IpcResponse {
+    let Some(index) = file_index else {
+        return IpcResponse::Error {
+            message: "Local file index is disabled or unavailable.".to_string(),
+        };
+    };
+    match execute_file_reindex_with_progress(
+        index,
+        surfaces,
+        glance_expiry_cancel,
+        ui,
+        show_glance,
+    )
+    .await
+    {
+        Ok(status) => IpcResponse::Ok {
+            message: format!(
+                "Reindexed {} files, {} folders, {} snippets (watched={}, degraded={}, db={}).",
+                status.total_files,
+                status.total_folders,
+                status.total_snippets,
+                status.watched_dirs,
+                status.degraded_dirs,
+                format_size_label(status.db_size_bytes),
+            ),
+        },
+        Err(message) => IpcResponse::Error { message },
+    }
+}
+
+/// Executes a nonce-verified interactive A2UI `ui-action` for [`SurfacePayload::FileResults`]
+/// (`open_N`, `reveal_N`, `preview_N`) or [`SurfacePayload::FilePreview`] (`open_editor`, `reveal`).
+async fn execute_file_ui_action(
+    payload: &SurfacePayload,
+    action_id: &str,
+    file_index: Option<&Arc<FileIndex>>,
+    surfaces: &Arc<SurfaceRegistry>,
+    glance_expiry_cancel: &Arc<Mutex<Option<CancellationToken>>>,
+    ui: &Arc<UiStatePublisher>,
+    privacy_mode: bool,
+) -> IpcResponse {
+    let Some(index) = file_index else {
+        return IpcResponse::Error {
+            message: "Local file index is disabled or unavailable.".to_string(),
+        };
+    };
+
+    let (verb, target_path) = match payload {
+        SurfacePayload::FileResults { .. } => {
+            let Some((v, p)) = payload.resolve_file_results_action(action_id) else {
+                return IpcResponse::Error {
+                    message: format!("Unsupported file results action '{action_id}'."),
+                };
+            };
+            (v, p.to_string())
+        }
+        SurfacePayload::FilePreview { path } => match action_id {
+            "open_editor" => ("open", path.clone()),
+            "reveal" => ("reveal", path.clone()),
+            other => {
+                return IpcResponse::Error {
+                    message: format!("Unsupported file preview action '{other}'."),
+                };
+            }
+        },
+        _ => {
+            return IpcResponse::Error {
+                message: format!("Unsupported action '{action_id}' for file surface."),
+            };
+        }
+    };
+
+    let expanded = expand_tilde_path(&target_path);
+    let orig = expanded.clone();
+    let idx = Arc::clone(index);
+    match verb {
+        "open" => match tokio::task::spawn_blocking(move || idx.open_path(&expanded)).await {
+            Ok(Ok(outcome)) => IpcResponse::Ok {
+                message: format_file_open_spoken(&orig, &outcome.display_path, false),
+            },
+            Ok(Err(err)) => IpcResponse::Error {
+                message: err.to_string(),
+            },
+            Err(err) => IpcResponse::Error {
+                message: format!("file open action failed: {err}"),
+            },
+        },
+        "reveal" => match tokio::task::spawn_blocking(move || idx.reveal_path(&expanded)).await {
+            Ok(Ok(outcome)) => IpcResponse::Ok {
+                message: format_file_open_spoken(&orig, &outcome.display_path, true),
+            },
+            Ok(Err(err)) => IpcResponse::Error {
+                message: err.to_string(),
+            },
+            Err(err) => IpcResponse::Error {
+                message: format!("file reveal action failed: {err}"),
+            },
+        },
+        "preview" => {
+            if privacy_mode {
+                return IpcResponse::Error {
+                    message: "File preview cards are suppressed while privacy mode is enabled."
+                        .to_string(),
+                };
+            }
+            match tokio::task::spawn_blocking(move || idx.preview_path(&expanded)).await {
+                Ok(Ok(preview)) => match publish_file_preview_surface_shared(
+                    surfaces,
+                    glance_expiry_cancel,
+                    ui,
+                    &preview,
+                    true,
+                ) {
+                    Ok(()) => IpcResponse::Ok {
+                        message: format!("Previewing {}.", preview.name),
+                    },
+                    Err(err) => IpcResponse::Error { message: err },
+                },
+                Ok(Err(err)) => IpcResponse::Error {
+                    message: err.to_string(),
+                },
+                Err(err) => IpcResponse::Error {
+                    message: format!("file preview action failed: {err}"),
+                },
+            }
+        }
+        other => IpcResponse::Error {
+            message: format!("Unsupported file action '{other}'."),
+        },
     }
 }
 
@@ -2516,14 +3877,19 @@ impl JobToolBackend for DaemonJobBridge {
             // Smartly resolve `~`, `~/`, `<project>`, `~/<project>` against `allowed_workdirs`,
             // then validate and canonicalize BEFORE minting an approval overlay so missing or
             // forbidden paths (e.g. ~/.ssh, /etc, ~/missing) are rejected with zero overlay shown.
-            let resolved_workdir = resolve_delegate_workdir(
+            let home = self.jobs.effective_home_dir();
+            let resolved_workdir = resolve_delegate_workdir_with_home(
                 req.workdir.as_deref().and_then(std::path::Path::to_str),
-                &self.jobs_cfg,
+                self.jobs_cfg.default_workdir.as_deref(),
+                &self.jobs_cfg.allowed_workdirs,
+                &home,
             );
-            let validated_workdir = validate_workdir(
+            let validated_workdir = validate_workdir_with_home(
                 resolved_workdir.as_deref().or(req.workdir.as_deref()),
-                &self.jobs_cfg,
+                self.jobs_cfg.default_workdir.as_deref(),
+                &self.jobs_cfg.allowed_workdirs,
                 JobMode::Execute,
+                &home,
             )
             .map_err(|e| e.to_string())?;
             req.workdir = Some(validated_workdir.clone());
@@ -2539,7 +3905,7 @@ impl JobToolBackend for DaemonJobBridge {
                 None => selected_harness,
             };
 
-            let workdir_display = shorten_home_for_display(&validated_workdir);
+            let workdir_display = shorten_home_for_display(&validated_workdir, &home);
             let isolation = inspect_approval_isolation(
                 validated_workdir,
                 self.jobs_cfg.isolate_git_worktree,
@@ -2655,13 +4021,16 @@ impl JobToolBackend for DaemonJobBridge {
                 );
             }
             if self.jobs_cfg.require_execute_approval {
-                let validated_workdir = validate_workdir(
+                let home = self.jobs.effective_home_dir();
+                let validated_workdir = validate_workdir_with_home(
                     Some(std::path::Path::new(&target.job.workdir)),
-                    &self.jobs_cfg,
+                    self.jobs_cfg.default_workdir.as_deref(),
+                    &self.jobs_cfg.allowed_workdirs,
                     JobMode::Execute,
+                    &home,
                 )
                 .map_err(|e| e.to_string())?;
-                let workdir_display = shorten_home_for_display(&validated_workdir);
+                let workdir_display = shorten_home_for_display(&validated_workdir, &home);
                 let isolation = inspect_approval_isolation(
                     validated_workdir,
                     self.jobs_cfg.isolate_git_worktree,
@@ -2842,12 +4211,12 @@ struct DaemonState {
     submap: Arc<SubmapController>,
     ducker: Arc<AudioDucker>,
     ptt: PttSessionManager,
-    wake_submap_guard: AsyncMutex<Option<SubmapGuard>>,
-    wake_duck_lease: AsyncMutex<Option<AudioDuckLease>>,
+    wake_hold: Arc<WakeHoldState>,
     ui: Arc<UiStatePublisher>,
     surfaces: Arc<SurfaceRegistry>,
     overlay_expiry_cancel: Arc<Mutex<Option<CancellationToken>>>,
     glance_expiry_cancel: Arc<Mutex<Option<CancellationToken>>>,
+    file_index: Option<Arc<FileIndex>>,
     timers: TimerManager,
     routines_path: PathBuf,
     routines_cache: Arc<Mutex<(Option<SystemTime>, RoutineStore)>>,
@@ -2867,9 +4236,55 @@ struct DaemonState {
     builtin_speaker_checked_at: Mutex<Option<Instant>>,
     vad_session: Option<Arc<Mutex<SileroVadSession>>>,
     barge_in_missing_vad_logged: AtomicBool,
+    embedder_onnx: Arc<OnnxEmbedder>,
+    embedder: Arc<dyn EmbeddingBackend>,
+    embed_sync_busy: Arc<AtomicBool>,
 }
 
 impl DaemonState {
+    fn active_embedder(&self) -> Option<&Arc<dyn EmbeddingBackend>> {
+        self.embedder.is_available().then_some(&self.embedder)
+    }
+
+    fn spawn_file_embed_sync(&self, batch_limit: usize, log_unchanged_as_info: bool) {
+        let Some(ref file_index) = self.file_index else {
+            return;
+        };
+        if !self.embedder.is_available() {
+            return;
+        }
+        spawn_background_embed_sync(
+            Arc::clone(&self.embedder),
+            Arc::clone(&self.embed_sync_busy),
+            self.shutdown.clone(),
+            Some(Arc::clone(file_index)),
+            self.config.embeddings.max_embedded_files,
+            batch_limit,
+            None,
+            0,
+            0,
+            log_unchanged_as_info,
+        );
+    }
+
+    fn spawn_ledger_embed_sync(&self, batch_limit: usize, log_unchanged_as_info: bool) {
+        if !self.embedder.is_available() {
+            return;
+        }
+        spawn_background_embed_sync(
+            Arc::clone(&self.embedder),
+            Arc::clone(&self.embed_sync_busy),
+            self.shutdown.clone(),
+            None,
+            0,
+            0,
+            Some(self.ledger.clone()),
+            self.config.embeddings.max_embedded_memories,
+            batch_limit,
+            log_unchanged_as_info,
+        );
+    }
+
     fn register_ipc_browser_cancel(&self) -> (CancellationToken, IpcBrowserCancelGuard) {
         let id = self.next_browser_op_id.fetch_add(1, Ordering::Relaxed) + 1;
         let token = self.shutdown.child_token();
@@ -3042,6 +4457,9 @@ impl DaemonState {
         dedup_key: Option<String>,
         show_glance: bool,
     ) {
+        let glance_expires_at = surface
+            .expires_at_ms
+            .unwrap_or_else(|| Utc::now().timestamp_millis().saturating_add(A2UI_GLANCE_TTL_MS));
         if let Err(err) = self
             .surfaces
             .register_response_surface_with_key(surface, payload, dedup_key, show_glance)
@@ -3055,7 +4473,7 @@ impl DaemonState {
                 &self.glance_expiry_cancel,
                 Arc::clone(&self.surfaces),
                 Arc::clone(&self.ui),
-                Utc::now().timestamp_millis().saturating_add(A2UI_GLANCE_TTL_MS),
+                glance_expires_at,
             );
         }
     }
@@ -3679,7 +5097,10 @@ impl DaemonState {
             | (SurfacePayload::AudioQuickControl { .. }, "dismiss")
             | (SurfacePayload::MemoryList { .. }, "dismiss")
             | (SurfacePayload::TimerList { .. }, "dismiss")
-            | (SurfacePayload::OpenWorkdirCard { .. }, "dismiss") => IpcResponse::Ok {
+            | (SurfacePayload::OpenWorkdirCard { .. }, "dismiss")
+            | (SurfacePayload::FileResults { .. }, "dismiss")
+            | (SurfacePayload::FilePreview { .. }, "dismiss")
+            | (SurfacePayload::FileIndexStatus, "dismiss") => IpcResponse::Ok {
                 message: "Dismissed surface card.".to_string(),
             },
             (SurfacePayload::UsageMetrics, act) => {
@@ -3840,6 +5261,44 @@ impl DaemonState {
                         message: format!("Refused to open workdir: {err}"),
                     },
                 }
+            }
+            (payload @ SurfacePayload::FileResults { .. }, act) => {
+                execute_file_ui_action(
+                    &payload,
+                    act,
+                    self.file_index.as_ref(),
+                    &self.surfaces,
+                    &self.glance_expiry_cancel,
+                    &self.ui,
+                    self.config.ledger.privacy_mode,
+                )
+                .await
+            }
+            (payload @ SurfacePayload::FilePreview { .. }, act) => {
+                execute_file_ui_action(
+                    &payload,
+                    act,
+                    self.file_index.as_ref(),
+                    &self.surfaces,
+                    &self.glance_expiry_cancel,
+                    &self.ui,
+                    self.config.ledger.privacy_mode,
+                )
+                .await
+            }
+            (SurfacePayload::FileIndexStatus, "reindex") => {
+                let reindex_resp = execute_file_index_status_reindex_ui_action(
+                    self.file_index.as_ref(),
+                    &self.surfaces,
+                    &self.glance_expiry_cancel,
+                    &self.ui,
+                    was_glance,
+                )
+                .await;
+                if matches!(reindex_resp, IpcResponse::Ok { .. }) {
+                    self.spawn_file_embed_sync(200, true);
+                }
+                reindex_resp
             }
             (_, other) => IpcResponse::Error {
                 message: format!("Unsupported action '{other}' for surface."),
@@ -4206,6 +5665,14 @@ impl DaemonState {
             Some(note) => format!("{} ({note})", self.tts.name()),
             None => self.tts.name().to_string(),
         };
+        let embeddings_available = self.embedder_onnx.is_available();
+        let embeddings_loaded = self.embedder_onnx.is_loaded();
+        let embeddings_vectors_total = self
+            .file_index
+            .as_ref()
+            .map(|idx| idx.embedded_count())
+            .unwrap_or(0)
+            .saturating_add(self.ledger.embedded_memory_count().unwrap_or(0));
         DaemonStatus {
             running: true,
             pid: std::process::id(),
@@ -4233,6 +5700,9 @@ impl DaemonState {
             conversation_mode: self.is_conversation_mode(),
             duplex_barge_in_armed: self.is_duplex_barge_in_armed(),
             awaiting_followup: self.is_awaiting_followup(),
+            embeddings_available,
+            embeddings_loaded,
+            embeddings_vectors_total,
         }
     }
 
@@ -4855,7 +6325,10 @@ impl DaemonState {
                 &content,
                 pinned,
             ) {
-                Ok(item) => IpcResponse::MemoryItem(item),
+                Ok(item) => {
+                    self.spawn_ledger_embed_sync(8, false);
+                    IpcResponse::MemoryItem(item)
+                }
                 Err(err) => IpcResponse::Error {
                     message: err.to_string(),
                 },
@@ -4873,6 +6346,42 @@ impl DaemonState {
                     },
                 }
             }
+            IpcRequest::MemoryRecall {
+                query,
+                include_turns,
+                limit,
+            } => {
+                let ledger = self.ledger.clone();
+                let privacy_mode = self.config.ledger.privacy_mode;
+                let eff_limit = limit.unwrap_or(5);
+                let embedder = self.active_embedder().cloned();
+                match tokio::task::spawn_blocking(move || {
+                    format_memory_recall_ipc_text(
+                        &ledger,
+                        &query,
+                        include_turns,
+                        eff_limit,
+                        privacy_mode,
+                        embedder.as_ref(),
+                    )
+                })
+                .await
+                {
+                    Ok(Ok(message)) => IpcResponse::Ok { message },
+                    Ok(Err(message)) => IpcResponse::Error { message },
+                    Err(err) => IpcResponse::Error {
+                        message: format!("memory recall task failed: {err}"),
+                    },
+                }
+            }
+            IpcRequest::MemoryGraph { query, limit } => match format_memory_graph_ipc_text(
+                &self.ledger,
+                query.as_deref(),
+                limit.unwrap_or(20),
+            ) {
+                Ok(message) => IpcResponse::Ok { message },
+                Err(message) => IpcResponse::Error { message },
+            },
             IpcRequest::RoutineList => IpcResponse::Routines {
                 routines: self.load_routines_cached().routines().to_vec(),
             },
@@ -4933,15 +6442,236 @@ impl DaemonState {
                     }
                 }
             }
+            IpcRequest::FilesFind {
+                query,
+                kind,
+                folder,
+                search_content,
+                limit,
+                card,
+            } => {
+                let Some(ref file_index) = self.file_index else {
+                    return IpcResponse::Error {
+                        message: "Local file index is disabled or unavailable.".to_string(),
+                    };
+                };
+                let trimmed_q = query.trim().to_string();
+                if trimmed_q.is_empty() {
+                    return IpcResponse::Error {
+                        message: "File search query cannot be empty.".to_string(),
+                    };
+                }
+                let parsed_kind = match kind.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                    Some(k) => match FileKind::parse_str(k) {
+                        Some(parsed) => Some(parsed),
+                        None => {
+                            return IpcResponse::Error {
+                                message: format!(
+                                    "Invalid file kind '{k}': expected document, video, audio, image, archive, or folder."
+                                ),
+                            };
+                        }
+                    },
+                    None => None,
+                };
+                let search_query = FileSearchQuery {
+                    query: trimmed_q.clone(),
+                    kind: parsed_kind,
+                    folder: folder
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string),
+                    search_content,
+                    limit: limit.unwrap_or(10).clamp(1, 50),
+                };
+                let idx = Arc::clone(file_index);
+                let embedder = self.active_embedder().cloned();
+                match tokio::task::spawn_blocking(move || {
+                    idx.search_hybrid(&search_query, embedder.as_ref())
+                })
+                .await
+                {
+                    Ok(Ok(hits)) => {
+                        let privacy_mode = self.config.ledger.privacy_mode;
+                        if card && !privacy_mode {
+                            if let Err(err) = publish_file_results_surface_shared(
+                                &self.surfaces,
+                                &self.glance_expiry_cancel,
+                                &self.ui,
+                                &trimmed_q,
+                                &hits,
+                                false,
+                                true,
+                            ) {
+                                warn!(error = %err, "Failed to publish FileResults card from IPC");
+                            }
+                        }
+                        if hits.is_empty() {
+                            IpcResponse::Ok {
+                                message: format!("No matching local files found for '{trimmed_q}'."),
+                            }
+                        } else {
+                            let mut lines = Vec::with_capacity(hits.len());
+                            for (idx_pos, hit) in hits.iter().enumerate() {
+                                let num = idx_pos + 1;
+                                let mut row = format!(
+                                    "{num}. [{}] {} — {} ({}, {})\n   {}",
+                                    hit.kind,
+                                    hit.name,
+                                    hit.parent_display,
+                                    format_size_label(hit.size_bytes),
+                                    format_modified_label(hit.mtime_unix),
+                                    hit.display_path,
+                                );
+                                if !privacy_mode {
+                                    if let Some(ref snip) = hit.snippet {
+                                        let trimmed_snip = snip.trim();
+                                        if !trimmed_snip.is_empty() {
+                                            row.push_str(&format!("\n   snippet: {trimmed_snip}"));
+                                        }
+                                    }
+                                }
+                                lines.push(row);
+                            }
+                            IpcResponse::Ok {
+                                message: lines.join("\n"),
+                            }
+                        }
+                    }
+                    Ok(Err(err)) => IpcResponse::Error {
+                        message: err.to_string(),
+                    },
+                    Err(err) => IpcResponse::Error {
+                        message: format!("file search task failed: {err}"),
+                    },
+                }
+            }
+            IpcRequest::FilesOpen { path, reveal } => {
+                let Some(ref file_index) = self.file_index else {
+                    return IpcResponse::Error {
+                        message: "Local file index is disabled or unavailable.".to_string(),
+                    };
+                };
+                let expanded = expand_tilde_path(&path);
+                let orig = expanded.clone();
+                let idx = Arc::clone(file_index);
+                match tokio::task::spawn_blocking(move || {
+                    if reveal {
+                        idx.reveal_path(&expanded)
+                    } else {
+                        idx.open_path(&expanded)
+                    }
+                })
+                .await
+                {
+                    Ok(Ok(outcome)) => IpcResponse::Ok {
+                        message: format!(
+                            "{} ({})",
+                            format_file_open_spoken(&orig, &outcome.display_path, reveal),
+                            outcome.launcher
+                        ),
+                    },
+                    Ok(Err(err)) => IpcResponse::Error {
+                        message: err.to_string(),
+                    },
+                    Err(err) => IpcResponse::Error {
+                        message: format!("file open task failed: {err}"),
+                    },
+                }
+            }
+            IpcRequest::FilesPreview { path, card } => {
+                let Some(ref file_index) = self.file_index else {
+                    return IpcResponse::Error {
+                        message: "Local file index is disabled or unavailable.".to_string(),
+                    };
+                };
+                let expanded = expand_tilde_path(&path);
+                let idx = Arc::clone(file_index);
+                match tokio::task::spawn_blocking(move || idx.preview_path(&expanded)).await {
+                    Ok(Ok(preview)) => {
+                        if card && !self.config.ledger.privacy_mode {
+                            if let Err(err) = publish_file_preview_surface_shared(
+                                &self.surfaces,
+                                &self.glance_expiry_cancel,
+                                &self.ui,
+                                &preview,
+                                true,
+                            ) {
+                                warn!(error = %err, "Failed to publish FilePreview card from IPC");
+                            }
+                        }
+                        let suffix = if preview.truncated {
+                            "\n\n... (preview truncated)"
+                        } else {
+                            ""
+                        };
+                        IpcResponse::Ok {
+                            message: format!(
+                                "{} ({}, {})\n\n{}{}",
+                                preview.display_path,
+                                preview.kind,
+                                format_size_label(preview.size_bytes),
+                                preview.content,
+                                suffix
+                            ),
+                        }
+                    }
+                    Ok(Err(err)) => IpcResponse::Error {
+                        message: err.to_string(),
+                    },
+                    Err(err) => IpcResponse::Error {
+                        message: format!("file preview task failed: {err}"),
+                    },
+                }
+            }
+            IpcRequest::FilesReindex => {
+                let Some(ref file_index) = self.file_index else {
+                    return IpcResponse::Error {
+                        message: "Local file index is disabled or unavailable.".to_string(),
+                    };
+                };
+                match execute_file_reindex_with_progress(
+                    file_index,
+                    &self.surfaces,
+                    &self.glance_expiry_cancel,
+                    &self.ui,
+                    false,
+                )
+                .await
+                {
+                    Ok(status) => {
+                        self.spawn_file_embed_sync(200, true);
+                        IpcResponse::Ok {
+                            message: format!(
+                                "Reindexed {} files, {} folders, {} snippets (watched={}, degraded={}, db={}).",
+                                status.total_files,
+                                status.total_folders,
+                                status.total_snippets,
+                                status.watched_dirs,
+                                status.degraded_dirs,
+                                format_size_label(status.db_size_bytes),
+                            ),
+                        }
+                    }
+                    Err(message) => IpcResponse::Error { message },
+                }
+            }
+            IpcRequest::FilesStats { card } => {
+                execute_file_stats_ipc(
+                    self.file_index.as_ref(),
+                    &self.surfaces,
+                    &self.glance_expiry_cancel,
+                    &self.ui,
+                    card,
+                )
+                .await
+            }
         }
     }
 
     async fn release_wake_submap(&self) {
-        let _ = self.wake_duck_lease.lock().await.take();
-        let guard = { self.wake_submap_guard.lock().await.take() };
-        if let Some(g) = guard {
-            g.release().await;
-        }
+        self.wake_hold.release().await;
     }
 
     async fn handle_cancel(&self) -> IpcResponse {
@@ -5000,7 +6730,8 @@ impl DaemonState {
 
         match res {
             Ok(PttStartOutcome::StartedImmediate) => {
-                // Release any wake submap hold now that PTT has paused wake listening.
+                // Release any lingering wake submap + duck lease AFTER PTT acquired its own duck
+                // lease so ref-count transitions 1 -> 2 -> 1 (zero flapping, zero leaked ref-count).
                 self.release_wake_submap().await;
                 self.audio.set_capture_level_armed(true);
                 self.ui.set_listening(UiTriggerMode::Ptt);
@@ -5015,12 +6746,18 @@ impl DaemonState {
                     message: "Push-to-talk started.".to_string(),
                 }
             }
-            Ok(PttStartOutcome::AlreadyActive) => IpcResponse::Ok {
-                message: "Already listening.".to_string(),
-            },
-            Err(err) => IpcResponse::Error {
-                message: format!("failed to start push-to-talk: {err}"),
-            },
+            Ok(PttStartOutcome::AlreadyActive) => {
+                self.release_wake_submap().await;
+                IpcResponse::Ok {
+                    message: "Already listening.".to_string(),
+                }
+            }
+            Err(err) => {
+                self.release_wake_submap().await;
+                IpcResponse::Error {
+                    message: format!("failed to start push-to-talk: {err}"),
+                }
+            }
         }
     }
 
@@ -5071,7 +6808,8 @@ impl DaemonState {
             .await
         {
             Ok(PttToggleAction::Started) => {
-                // Release any wake submap hold now that Toggle listening has paused wake listening.
+                // Release any lingering wake submap + duck lease AFTER Toggle acquired its own
+                // duck lease so ref-count transitions 1 -> 2 -> 1 (zero flapping, zero leak).
                 self.release_wake_submap().await;
                 self.audio.set_capture_level_armed(true);
                 self.ui.set_listening(UiTriggerMode::Toggle);
@@ -5081,6 +6819,7 @@ impl DaemonState {
                 }
             }
             Ok(PttToggleAction::TooShort { duration_ms }) => {
+                self.release_wake_submap().await;
                 self.wake.set_paused(false);
                 self.ui.set_idle_if_active();
                 debug!(
@@ -5093,10 +6832,12 @@ impl DaemonState {
                 }
             }
             Ok(PttToggleAction::Recorded(recording, duck_lease)) => {
+                self.release_wake_submap().await;
                 self.transcribe_and_run_ptt(recording, UiTriggerMode::Toggle, duck_lease)
                     .await
             }
             Err(err) => {
+                self.release_wake_submap().await;
                 self.wake.set_paused(false);
                 self.ui.set_idle_if_active();
                 IpcResponse::Error {
@@ -5167,15 +6908,36 @@ impl DaemonState {
         }
     }
 
-    async fn handle_wake_detected(&self, wake_score: f64, model_used: &str) {
-        let submap_guard = self.submap.enter().await;
-        let prev = self.wake_submap_guard.lock().await.replace(submap_guard);
-        if let Some(old) = prev {
-            old.release().await;
+    async fn handle_wake_detected(self: &Arc<Self>, wake_score: f64, model_used: &str) {
+        // Acquire duck lease + submap BEFORE cancelling any active speaking turn so barge-in never
+        // flaps, re-checking `!ptt.is_active() && wake.is_enabled()` BOTH before AND after
+        // `submap.enter().await` so racing PTT/cancel/disable can never leak a wake duck lease.
+        let watchdog_timeout =
+            Duration::from_millis(self.config.wake.max_command_ms.saturating_add(12_000));
+        let st_timeout = Arc::clone(self);
+        let acquired = self
+            .wake_hold
+            .acquire_with_watchdog_if(
+                &self.submap,
+                &self.ducker,
+                watchdog_timeout,
+                || !self.ptt.is_active() && self.wake.is_enabled(),
+                move || {
+                    if !st_timeout.ptt.is_active() {
+                        st_timeout.audio.reset_audio_level();
+                        st_timeout.ui.set_idle_if_active();
+                    }
+                },
+            )
+            .await;
+        if !acquired {
+            debug!(
+                ptt_active = self.ptt.is_active(),
+                wake_enabled = self.wake.is_enabled(),
+                "Ignoring stale or raced wake detection"
+            );
+            return;
         }
-        // Acquire duck lease BEFORE cancelling any active speaking turn so barge-in never flaps.
-        let duck_lease = self.ducker.acquire();
-        let _prev_duck = self.wake_duck_lease.lock().await.replace(duck_lease);
         let interrupted = self.cancel_active_turn();
         info!(
             score = wake_score,
@@ -5191,15 +6953,253 @@ impl DaemonState {
         });
     }
 
+    async fn handle_bare_wake(self: Arc<Self>, wake_score: f64, model_used: String) {
+        if self.ptt.is_active() || self.shutdown.is_cancelled() {
+            self.release_wake_submap().await;
+            return;
+        }
+        let duck_lease = Some(
+            self.wake_hold
+                .take_duck_lease_and_release_submap(&self.ducker)
+                .await,
+        );
+        self.handle_bare_wake_with_lease(wake_score, model_used, duck_lease)
+            .await;
+    }
+
+    async fn handle_bare_wake_with_lease(
+        self: Arc<Self>,
+        wake_score: f64,
+        model_used: String,
+        mut duck_lease: Option<AudioDuckLease>,
+    ) {
+        if self.ptt.is_active() || self.shutdown.is_cancelled() {
+            drop(duck_lease);
+            return;
+        }
+
+        self.cancel_active_turn();
+        let gate = self.turn_gate.lock().await;
+        if self.ptt.is_active() || self.shutdown.is_cancelled() {
+            drop(duck_lease);
+            return;
+        }
+
+        let (bare_seq, bare_cancel) = self.install_turn_cancel();
+        let active_turn_guard = ActiveTurnGuard {
+            state: Arc::clone(&self),
+            id: bare_seq,
+        };
+        let wake_pause = WakeDuplexPauseGuard::new(&self);
+
+        info!(
+            score = wake_score,
+            model = %model_used,
+            "Bare wake phrase detected; speaking local prompt and opening follow-up capture"
+        );
+        let prompt_gen = self.ui.begin_turn(UiTriggerMode::Wake, "Hey Orca");
+        let speaking_submap = self.submap.enter().await;
+        if bare_cancel.is_cancelled() || self.shutdown.is_cancelled() || self.ptt.is_active() {
+            speaking_submap.release().await;
+            drop(wake_pause);
+            drop(duck_lease);
+            self.ui.transition_to_idle_if_gen(prompt_gen);
+            return;
+        }
+
+        self.ui.set_speaking(
+            prompt_gen,
+            Some(BARE_WAKE_PROMPT),
+            Some(UiRoute::T0Fixed),
+            None,
+            Some("bare_wake"),
+            None,
+            false,
+        );
+        self.notify_status(BARE_WAKE_PROMPT);
+        let _ = speak_text(
+            Arc::clone(&self.tts),
+            Arc::clone(&self.audio),
+            BARE_WAKE_PROMPT,
+            bare_cancel.clone(),
+        )
+        .await;
+        speaking_submap.release().await;
+
+        let decay_ms = self.config.duplex.post_tts_decay_ms.min(200);
+        if decay_ms > 0 && !bare_cancel.is_cancelled() && !self.shutdown.is_cancelled() {
+            tokio::select! {
+                biased;
+                _ = bare_cancel.cancelled() => {}
+                _ = self.shutdown.cancelled() => {}
+                _ = tokio::time::sleep(Duration::from_millis(decay_ms)) => {}
+            }
+        }
+
+        if bare_cancel.is_cancelled()
+            || self.shutdown.is_cancelled()
+            || self.ptt.is_active()
+            || self.surfaces.snapshot().0.is_some()
+        {
+            drop(wake_pause);
+            drop(duck_lease);
+            self.ui.transition_to_idle_if_gen(prompt_gen);
+            return;
+        }
+
+        let awaiting_guard =
+            AwaitingFollowupGuard::new(&self.awaiting_followup, Arc::clone(&self.ui));
+        let followup_submap = self.submap.enter().await;
+        if bare_cancel.is_cancelled()
+            || self.shutdown.is_cancelled()
+            || self.ptt.is_active()
+            || self.surfaces.snapshot().0.is_some()
+        {
+            followup_submap.release().await;
+            drop(awaiting_guard);
+            drop(wake_pause);
+            drop(duck_lease);
+            self.ui.transition_to_idle_if_gen(prompt_gen);
+            return;
+        }
+
+        if !duck_lease.as_ref().is_some_and(AudioDuckLease::is_live) {
+            duck_lease = Some(self.ducker.acquire());
+        }
+
+        let followup_gen = self.ui.set_followup_listening(UiTriggerMode::Wake);
+        awaiting_guard.set_ui_gen(followup_gen);
+
+        let wav_path = next_duplex_wav_path(&self.config.audio, "bare_wake");
+        let capture_res = capture_followup_utterance(
+            &self.config.audio,
+            &self.config.duplex,
+            self.vad_session.clone(),
+            self.audio.level_path().to_path_buf(),
+            wav_path,
+            bare_cancel.clone(),
+        )
+        .await;
+
+        followup_submap.release().await;
+
+        match capture_res {
+            Ok(FollowupCapture::Speech {
+                wav_path,
+                duration_ms,
+            }) => {
+                if bare_cancel.is_cancelled()
+                    || self.shutdown.is_cancelled()
+                    || self.ptt.is_active()
+                    || self.surfaces.snapshot().0.is_some()
+                {
+                    let _ = std::fs::remove_file(&wav_path);
+                    drop(awaiting_guard);
+                    drop(wake_pause);
+                    drop(duck_lease);
+                    return;
+                }
+                awaiting_guard.disarm_idle_on_drop();
+                drop(awaiting_guard);
+
+                let transcribing_gen = self.ui.set_transcribing(UiTriggerMode::Wake);
+                let asr_res = tokio::select! {
+                    biased;
+                    _ = bare_cancel.cancelled() => None,
+                    _ = self.shutdown.cancelled() => None,
+                    res = self.asr.transcribe(&wav_path) => Some(res),
+                };
+                let _ = std::fs::remove_file(&wav_path);
+
+                let Some(asr_res) = asr_res else {
+                    drop(wake_pause);
+                    drop(duck_lease);
+                    self.ui.transition_to_idle_if_gen(transcribing_gen);
+                    return;
+                };
+
+                if bare_cancel.is_cancelled()
+                    || self.shutdown.is_cancelled()
+                    || self.ptt.is_active()
+                    || self.surfaces.snapshot().0.is_some()
+                {
+                    drop(wake_pause);
+                    drop(duck_lease);
+                    self.ui.transition_to_idle_if_gen(transcribing_gen);
+                    return;
+                }
+
+                match asr_res {
+                    Ok(asr)
+                        if !asr.transcript_raw.trim().is_empty()
+                            && !is_bare_wake_transcript(&asr.transcript_raw) =>
+                    {
+                        let audio_dur = asr.audio_duration_ms.or(Some(duration_ms));
+                        drop(wake_pause);
+                        drop(active_turn_guard);
+                        drop(gate);
+                        self.run_turn_and_duplex_followups(
+                            TriggerMode::WakeWord,
+                            UiTriggerMode::Wake,
+                            Some(wake_score),
+                            asr.transcript_raw,
+                            Some(asr.latency_asr_ms),
+                            audio_dur,
+                            true,
+                            true,
+                            None,
+                            duck_lease,
+                        )
+                        .await;
+                    }
+                    Ok(_) => {
+                        debug!("Bare-wake follow-up produced empty or bare-wake transcript; returning to Idle");
+                        drop(wake_pause);
+                        drop(duck_lease);
+                        self.ui.transition_to_idle_if_gen(transcribing_gen);
+                    }
+                    Err(err) if err.is_no_speech() => {
+                        debug!(error = %err, "Bare-wake follow-up audio had no speech; returning to Idle");
+                        drop(wake_pause);
+                        drop(duck_lease);
+                        self.ui.transition_to_idle_if_gen(transcribing_gen);
+                    }
+                    Err(err) => {
+                        warn!(error = %err, "Bare-wake follow-up ASR failed");
+                        drop(wake_pause);
+                        drop(duck_lease);
+                        self.ui.transition_to_idle_if_gen(transcribing_gen);
+                    }
+                }
+            }
+            Ok(FollowupCapture::TimedOut) => {
+                debug!("Bare-wake follow-up listening timed out; returning to Idle");
+                drop(awaiting_guard);
+                drop(wake_pause);
+                drop(duck_lease);
+            }
+            Ok(FollowupCapture::Cancelled) => {
+                debug!("Bare-wake follow-up listening cancelled");
+                drop(awaiting_guard);
+                drop(wake_pause);
+                drop(duck_lease);
+            }
+            Err(err) => {
+                warn!(error = %err, "Bare-wake follow-up audio capture failed");
+                drop(awaiting_guard);
+                drop(wake_pause);
+                drop(duck_lease);
+            }
+        }
+    }
+
     async fn handle_wake_event(self: Arc<Self>, event: WakeEvent) {
-        // Carry the wake duck lease seamlessly across release_wake_submap -> ASR -> TTS -> follow-up!
-        let duck_lease = self
-            .wake_duck_lease
-            .lock()
-            .await
-            .take()
-            .or_else(|| Some(self.ducker.acquire()));
-        self.release_wake_submap().await;
+        // Carry the wake duck lease seamlessly across wake submap release -> ASR -> TTS -> follow-up!
+        let duck_lease = Some(
+            self.wake_hold
+                .take_duck_lease_and_release_submap(&self.ducker)
+                .await,
+        );
         info!(
             score = event.wake_score,
             duration_ms = event.audio_duration_ms,
@@ -5218,7 +7218,15 @@ impl DaemonState {
                 audio_duration_ms,
             }) => {
                 let dur = audio_duration_ms.or(Some(event.audio_duration_ms));
-                if !transcript_raw.trim().is_empty() {
+                if is_bare_wake_transcript(&transcript_raw) {
+                    info!(
+                        score = event.wake_score,
+                        model = %event.model_used,
+                        "Wake ASR transcribed bare wake phrase; routing to local bare-wake prompt"
+                    );
+                    self.handle_bare_wake_with_lease(event.wake_score, event.model_used, duck_lease)
+                        .await;
+                } else if !transcript_raw.trim().is_empty() {
                     self.run_turn_and_duplex_followups(
                         TriggerMode::WakeWord,
                         UiTriggerMode::Wake,
@@ -5989,7 +7997,12 @@ impl DaemonState {
                     && (is_tainting_tool_name(&tool_call.name)
                         || matches!(
                             tool_call.name.as_str(),
-                            "write_clipboard" | "memory_list" | "memory_save" | "memory_forget"
+                            "write_clipboard"
+                                | "memory_list"
+                                | "memory_recall"
+                                | "memory_save"
+                                | "memory_forget"
+                                | "file_open"
                         ));
                 if !result.ok {
                     record.error_text = Some(if redact_reply {
@@ -6335,16 +8348,22 @@ impl DaemonState {
                         let user_memory = if privacy_mode {
                             None
                         } else {
-                            self.ledger
-                                .list_memories(50)
-                                .ok()
-                                .and_then(|items| {
-                                    format_memories_for_prompt_with_privacy(
-                                        &items,
-                                        800,
-                                        privacy_mode,
-                                    )
-                                })
+                            let mem_ledger = self.ledger.clone();
+                            let mem_query = transcript_raw.clone();
+                            let include_graph = self.config.jobs.enabled;
+                            let embedder = self.active_embedder().cloned();
+                            tokio::task::spawn_blocking(move || {
+                                build_hybrid_user_memory_prompt(
+                                    &mem_ledger,
+                                    &mem_query,
+                                    false,
+                                    include_graph,
+                                    embedder.as_ref(),
+                                )
+                            })
+                            .await
+                            .ok()
+                            .flatten()
                         };
 
                         let prompt_extras = TurnPromptContext {
@@ -6416,8 +8435,10 @@ impl DaemonState {
                                             call.name.as_str(),
                                             "write_clipboard"
                                                 | "memory_list"
+                                                | "memory_recall"
                                                 | "memory_save"
                                                 | "memory_forget"
+                                                | "file_open"
                                         )
                                     {
                                         sensitive.store(true, Ordering::Relaxed);
@@ -6661,6 +8682,16 @@ impl DaemonState {
                                                 .replace_last_assistant_reply(&safe_reply)
                                                 .await;
                                         }
+                                        if let Some(safe_reply) = guard_failed_file_open_reply(
+                                            &out.reply_text,
+                                            &out.tool_results,
+                                        ) {
+                                            warn!("Post-turn file_open no-hallucination guard overrode fabricated success claim");
+                                            out.reply_text = safe_reply.clone();
+                                            self.gemini
+                                                .replace_last_assistant_reply(&safe_reply)
+                                                .await;
+                                        }
                                     }
 
                                     record.route = if out.cancelled {
@@ -6690,8 +8721,10 @@ impl DaemonState {
                                                         tc.name.as_str(),
                                                         "write_clipboard"
                                                             | "memory_list"
+                                                            | "memory_recall"
                                                             | "memory_save"
                                                             | "memory_forget"
+                                                            | "file_open"
                                                     )
                                             }));
                                     record.tool_calls = if privacy_mode {
@@ -6869,13 +8902,25 @@ impl DaemonState {
                                 Err(err) => {
                                     let err_msg = err.to_string();
                                     warn!(error = %err_msg, "Gemini turn failed");
+                                    let redact_sensitive =
+                                        privacy_mode && saw_sensitive_tool.load(Ordering::Relaxed);
                                     record.route = RouteKind::Error;
                                     record.model_id = Some(self.gemini.model_id().to_string());
-                                    record.error_text = Some(err_msg);
+                                    record.error_text = Some(if redact_sensitive {
+                                        PRIVACY_REDACTED_REPLY.to_string()
+                                    } else {
+                                        err_msg
+                                    });
                                     allow_followup = false;
                                     let spoken = spoken_gemini_error(&err);
-                                    record.reply_text = Some(spoken.clone());
-                                    self.notify_status(&spoken);
+                                    if redact_sensitive {
+                                        record.reply_text =
+                                            Some(PRIVACY_REDACTED_REPLY.to_string());
+                                        self.notify_status(PRIVACY_REDACTED_REPLY);
+                                    } else {
+                                        record.reply_text = Some(spoken.clone());
+                                        self.notify_status(&spoken);
+                                    }
                                     if speak && !turn_cancel.is_cancelled() {
                                         self.ui.set_speaking(
                                             turn_gen,
@@ -6884,12 +8929,16 @@ impl DaemonState {
                                             Some(self.gemini.model_id()),
                                             None,
                                             None,
-                                            false,
+                                            redact_sensitive,
                                         );
                                         self.install_first_audio_hook(
                                             turn_gen,
                                             turn_start,
-                                            Some(spoken.clone()),
+                                            if redact_sensitive {
+                                                None
+                                            } else {
+                                                Some(spoken.clone())
+                                            },
                                         );
                                         if let Some(outcome) =
                                             self.speak_single(&spoken, turn_cancel.clone()).await
@@ -6923,6 +8972,11 @@ impl DaemonState {
 
         if let Err(err) = self.ledger.insert_turn(&record) {
             error!(error = %err, turn_id = %record.id, "Failed to write turn to SQLite ledger");
+        } else if !privacy_mode
+            && record.route == RouteKind::GeminiFlash
+            && record.error_text.is_none()
+        {
+            self.spawn_ledger_embed_sync(8, false);
         }
         self.ui.finish_turn(
             turn_gen,
@@ -7478,6 +9532,42 @@ async fn main() -> ExitCode {
 
     let shutdown = CancellationToken::new();
 
+    // Initialize lazy, zero-RAM-when-idle local ONNX embedding backend (`bge-small-en-v1.5` INT8).
+    // Never allocates an ONNX session until the first embedding request and falls back cleanly to
+    // SQLite FTS5 whenever model files are not installed.
+    let embedder_onnx = Arc::new(OnnxEmbedder::new(build_onnx_embedder_config(
+        &cfg.embeddings,
+    )));
+    let embedder: Arc<dyn EmbeddingBackend> =
+        Arc::clone(&embedder_onnx) as Arc<dyn EmbeddingBackend>;
+    let embed_sync_busy = Arc::new(AtomicBool::new(false));
+
+    // Initialize local allowlist-first FileIndex (`~/.local/state/orca/file_index.db`, 0600);
+    // fail-open with a warning if disabled or unavailable.
+    let file_index: Option<Arc<FileIndex>> = if cfg.files.enabled {
+        let file_cfg = build_file_index_config(&cfg.files);
+        match FileIndex::open(file_cfg) {
+            Ok(idx) => {
+                info!(
+                    db = %idx.config().db_path.display(),
+                    roots = idx.allowed_roots().len(),
+                    watch = idx.config().watch_enabled,
+                    "Initialized local FileIndex"
+                );
+                Some(Arc::new(idx))
+            }
+            Err(err) => {
+                warn!(
+                    error = %err,
+                    "Failed to initialize local FileIndex; continuing without local file discovery"
+                );
+                None
+            }
+        }
+    } else {
+        None
+    };
+
     // Start Milestone 2 native browser bridge listener (`$XDG_RUNTIME_DIR/orca/browser.sock`).
     let (browser, browser_server_handle) = if cfg.browser.enabled {
         let ui_browser = Arc::clone(&ui);
@@ -7528,6 +9618,10 @@ async fn main() -> ExitCode {
         routines_cache: Arc::clone(&routines_cache),
         routine_actions,
         ui: Arc::clone(&ui),
+        embedder: Arc::clone(&embedder),
+        max_embedded_memories: cfg.embeddings.max_embedded_memories,
+        embed_sync_busy: Arc::clone(&embed_sync_busy),
+        shutdown: shutdown.clone(),
     }));
     if cfg.jobs.enabled {
         actions = actions.with_job_backend(Arc::new(DaemonJobBridge {
@@ -7548,8 +9642,19 @@ async fn main() -> ExitCode {
             active_turn: Arc::clone(&active_turn),
         }));
     }
+    if let Some(ref idx) = file_index {
+        actions = actions.with_file_backend(Arc::new(DaemonFileBridge {
+            index: Arc::clone(idx),
+            privacy_mode: cfg.ledger.privacy_mode,
+            surfaces: Arc::clone(&surfaces),
+            glance_expiry_cancel: Arc::clone(&glance_expiry_cancel),
+            ui: Arc::clone(&ui),
+            embedder: Arc::clone(&embedder),
+        }));
+    }
     // Only expose ReadOnly & Safe tools to Gemini (excludes window_close_active, system_lock & system_suspend).
-    // Omit delegation tools when `[jobs].enabled = false` and browser tools when disabled.
+    // Omit delegation tools when `[jobs].enabled = false`, browser tools when disabled, and file
+    // tools when `[files].enabled = false` or FileIndex failed to initialize.
     let tools: Vec<ToolSpec> = gemini_tool_declarations()
         .into_iter()
         .filter(|t| {
@@ -7561,10 +9666,10 @@ async fn main() -> ExitCode {
             {
                 return false;
             }
-            if browser.is_none() && is_browser_tool_name(&t.name) {
+            if file_index.is_none() && is_file_tool_name(&t.name) {
                 return false;
             }
-            true
+            browser.is_some() || !is_browser_tool_name(&t.name)
         })
         .collect();
 
@@ -7598,6 +9703,7 @@ async fn main() -> ExitCode {
         aec_active = initial_aec_active,
         builtin_speaker_active = initial_builtin_speaker,
         duplex_barge_in_armed = initial_barge_in_armed,
+        embeddings_available = embedder_onnx.is_available(),
         "orcad started"
     );
     if let Some(note) = wake.status_note() {
@@ -7640,12 +9746,12 @@ async fn main() -> ExitCode {
         submap,
         ducker,
         ptt,
-        wake_submap_guard: AsyncMutex::new(None),
-        wake_duck_lease: AsyncMutex::new(None),
+        wake_hold: Arc::new(WakeHoldState::new()),
         ui,
         surfaces,
         overlay_expiry_cancel,
         glance_expiry_cancel,
+        file_index: file_index.clone(),
         timers,
         routines_path,
         routines_cache,
@@ -7665,7 +9771,11 @@ async fn main() -> ExitCode {
         builtin_speaker_checked_at: Mutex::new(Some(Instant::now())),
         vad_session,
         barge_in_missing_vad_logged: AtomicBool::new(false),
+        embedder_onnx,
+        embedder,
+        embed_sync_busy,
     });
+    let embed_reaper_handle = state.embedder_onnx.spawn_idle_reaper(shutdown.clone());
     // Populate ui_state.json with persisted recent jobs, pending worktree diff cards & duplex flags right away on startup.
     state
         .ui
@@ -7673,6 +9783,116 @@ async fn main() -> ExitCode {
     state.refresh_ui_jobs();
     state.rehydrate_pending_worktree_diff_cards();
     state.refresh_usage_summary();
+
+    // Spawn non-blocking startup file-index reconciliation (publishing live Drawer progress
+    // into `ui_state.json`), scoped `inotify` watcher, and deterministic OS project graph sync.
+    let file_reconcile_handle = if let Some(ref idx) = file_index {
+        let reconcile_idx = Arc::clone(idx);
+        let reconcile_ui = Arc::clone(&state.ui);
+        let startup_embedder = Arc::clone(&state.embedder);
+        let startup_busy = Arc::clone(&state.embed_sync_busy);
+        let startup_shutdown = shutdown.clone();
+        let startup_ledger = state.ledger.clone();
+        let max_embedded_files = state.config.embeddings.max_embedded_files;
+        let max_embedded_memories = state.config.embeddings.max_embedded_memories;
+        Some(tokio::spawn(async move {
+            let idx_for_reconcile = Arc::clone(&reconcile_idx);
+            let ui_for_reconcile = Arc::clone(&reconcile_ui);
+            let reconcile_res = tokio::task::spawn_blocking(move || {
+                match idx_for_reconcile.reconcile_startup_with_progress(|st| {
+                    ui_for_reconcile.set_file_index_summary(Some(to_ui_file_index_summary(&st)));
+                }) {
+                    Ok(stats) => {
+                        ui_for_reconcile.set_file_index_summary(Some(to_ui_file_index_summary(
+                            &idx_for_reconcile.status(),
+                        )));
+                        info!(
+                            files = stats.total_files,
+                            folders = stats.total_folders,
+                            snippets = stats.total_snippets,
+                            "Local file index startup reconciliation complete"
+                        );
+                    }
+                    Err(err) => {
+                        ui_for_reconcile.set_file_index_summary(Some(to_ui_file_index_summary(
+                            &idx_for_reconcile.status(),
+                        )));
+                        warn!(error = %err, "Local file index startup reconciliation failed");
+                    }
+                }
+            })
+            .await;
+            if reconcile_res.is_ok()
+                && !startup_shutdown.is_cancelled()
+                && startup_embedder.is_available()
+            {
+                spawn_background_embed_sync(
+                    startup_embedder,
+                    startup_busy,
+                    startup_shutdown,
+                    Some(reconcile_idx),
+                    max_embedded_files,
+                    200,
+                    Some(startup_ledger),
+                    max_embedded_memories,
+                    200,
+                    true,
+                );
+            }
+        }))
+    } else {
+        if state.embedder.is_available() {
+            state.spawn_ledger_embed_sync(200, true);
+        }
+        None
+    };
+    let file_watcher_handle = if state.config.files.watch_enabled {
+        file_index.as_ref().and_then(|idx| {
+            let watcher_ui = Arc::clone(&state.ui);
+            match idx.spawn_watcher_with_on_ready(shutdown.clone(), move |st| {
+                watcher_ui.set_file_index_summary(Some(to_ui_file_index_summary(&st)));
+            }) {
+                Ok(h) => Some(h),
+                Err(err) => {
+                    warn!(error = %err, "Failed to start local file inotify watcher");
+                    None
+                }
+            }
+        })
+    } else {
+        None
+    };
+    let graph_sync_handle = if !state.config.ledger.privacy_mode && state.config.jobs.enabled {
+        let graph_sync_ledger = state.ledger.clone();
+        let graph_sync_dirs: Vec<PathBuf> = state
+            .config
+            .jobs
+            .allowed_workdirs
+            .iter()
+            .map(|d| expand_tilde(d))
+            .collect();
+        Some(tokio::task::spawn_blocking(move || {
+            let mut total_synced = 0usize;
+            for dir in graph_sync_dirs {
+                match graph_sync_ledger.sync_work_project_entities(&dir) {
+                    Ok(n) => total_synced += n,
+                    Err(err) => {
+                        debug!(
+                            dir = %dir.display(),
+                            error = %err,
+                            "OS project entity graph sync skipped for workdir"
+                        );
+                    }
+                }
+            }
+            debug!(
+                projects_synced = total_synced,
+                "OS project entity graph startup sync complete"
+            );
+        }))
+    } else {
+        None
+    };
 
     // Background countdown timer completion listener: chimes, notifies, updates usage_summary +
     // Timers A2UI card, and speaks "Timer done: <label>." cleanly when idle.
@@ -7894,10 +10114,21 @@ async fn main() -> ExitCode {
                                 st.handle_wake_event(ev).await;
                             });
                         }
+                        Some(WakeNotification::BareWake {
+                            wake_score,
+                            model_used,
+                        }) => {
+                            let st = Arc::clone(&wake_consumer_state);
+                            tokio::spawn(async move {
+                                st.handle_bare_wake(wake_score, model_used).await;
+                            });
+                        }
                         Some(WakeNotification::CaptureAborted) => {
                             wake_consumer_state.release_wake_submap().await;
-                            wake_consumer_state.audio.reset_audio_level();
-                            wake_consumer_state.ui.set_idle_if_active();
+                            if !wake_consumer_state.ptt.is_active() {
+                                wake_consumer_state.audio.reset_audio_level();
+                                wake_consumer_state.ui.set_idle_if_active();
+                            }
                         }
                         None => break,
                     }
@@ -8011,10 +10242,22 @@ async fn main() -> ExitCode {
     if let Some(h) = browser_server_handle {
         let _ = h.await;
     }
+    if let Some(h) = file_watcher_handle {
+        let _ = h.await;
+    }
+    if let Some(h) = file_reconcile_handle {
+        h.abort();
+        let _ = h.await;
+    }
+    if let Some(h) = graph_sync_handle {
+        h.abort();
+        let _ = h.await;
+    }
     let _ = timer_worker_handle.await;
     let _ = wake_consumer_handle.await;
     let _ = job_event_handle.await;
     let _ = ann_worker_handle.await;
+    let _ = embed_reaper_handle.await;
     state.audio.reset_audio_level();
     state.ui.set_idle();
     state.submap.force_reset().await;
@@ -8740,187 +10983,197 @@ mod tests {
         assert!(bad_res.is_err());
         assert!(ui.snapshot().active_overlay.is_none());
 
-        // 2. Valid allowlisted git repo (under real $HOME/Work/orca) mints an ApprovalOverlay
-        //    with exact quota-selected harness ("claude") pinned and accurate GitWorktree isolation!
-        let real_orca = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-        if real_orca.exists() {
-            assert_eq!(
-                inspect_approval_isolation(real_orca.clone(), true).await,
-                ApprovalIsolation::GitWorktree
-            );
-            let real_cfg = JobsConfig {
-                require_execute_approval: true,
-                isolate_git_worktree: true,
-                usage_dir: Some(usage_dir.clone()),
-                ..JobsConfig::default()
-            };
-            let real_bridge = DaemonJobBridge {
-                jobs: jobs.clone(),
-                jobs_cfg: real_cfg,
-                last_announced_job_id: Arc::new(Mutex::new(None)),
-                surfaces: Arc::clone(&surfaces),
-                overlay_expiry_cancel: Arc::clone(&timer_slot),
-                ui: Arc::clone(&ui),
-            };
-
-            let outcome = real_bridge
-                .submit_job(SubmitJobRequest {
-                    goal: "Add blank line to README".to_string(),
-                    workdir: Some(PathBuf::from("orca")),
-                    mode: JobMode::Execute,
-                    effort: JobEffort::Low,
-                    harness: Some("auto".to_string()),
-                })
-                .await
+        // 2. Valid allowlisted git repo (inside isolated temp $HOME/Work/orca) mints an
+        //    ApprovalOverlay with exact quota-selected harness ("claude") pinned and accurate
+        //    GitWorktree isolation, without depending on ~/Work/orca existing on the host!
+        let fake_orca = root.join("Work").join("orca");
+        std::fs::create_dir_all(&fake_orca).unwrap();
+        let run_git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .args(["-c", "commit.gpgsign=false", "-C"])
+                .arg(&fake_orca)
+                .args(args)
+                .env("GIT_AUTHOR_NAME", "Orca Test")
+                .env("GIT_AUTHOR_EMAIL", "orca@test.local")
+                .env("GIT_COMMITTER_NAME", "Orca Test")
+                .env("GIT_COMMITTER_EMAIL", "orca@test.local")
+                .output()
                 .unwrap();
-
-            let surface_id = match outcome {
-                SubmitJobOutcome::AwaitingApproval {
-                    surface_id,
-                    harness,
-                    workdir,
-                    expires_in_secs,
-                } => {
-                    assert_eq!(expires_in_secs, 90);
-                    assert_eq!(workdir, "~/Work/orca");
-                    assert!(
-                        harness.contains("claude"),
-                        "expected quota fallback to claude, got {harness}"
-                    );
-                    surface_id
-                }
-                SubmitJobOutcome::Started(_) => {
-                    panic!("execute mode with require_execute_approval=true MUST NOT start immediately")
-                }
-            };
-
-            // H4: Submitting a second execute request while overlay is active MUST be refused!
-            let dup = real_bridge
-                .submit_job(SubmitJobRequest {
-                    goal: "Competing edit".to_string(),
-                    workdir: Some(real_orca.clone()),
-                    mode: JobMode::Execute,
-                    effort: JobEffort::Low,
-                    harness: Some("auto".to_string()),
-                })
-                .await;
             assert!(
-                dup.is_err() && dup.unwrap_err().contains("already active"),
-                "active approval overlay must not be silently overwritten"
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
             );
+        };
+        run_git(&["init", "-q", "-b", "main"]);
+        std::fs::write(fake_orca.join("README.md"), "# Orca Test\n").unwrap();
+        run_git(&["add", "-A"]);
+        run_git(&["commit", "-q", "-m", "init"]);
 
-            // ui_state.json immediately reflects the active_overlay with a 32-hex nonce.
-            let snap = ui.snapshot();
-            let overlay = snap.active_overlay.expect("active_overlay must be published");
-            assert_eq!(overlay.surface_id, surface_id);
-            assert_eq!(overlay.category, "approval");
-            assert_eq!(overlay.risk.as_deref(), Some("medium"));
-            assert_eq!(overlay.nonce.len(), 32);
+        assert_eq!(
+            inspect_approval_isolation(fake_orca.clone(), true).await,
+            ApprovalIsolation::GitWorktree
+        );
 
-            // Consuming with Deny clears the overlay, verifies pinned harness, and rejects replay.
-            let consumed = surfaces
-                .consume_action(&overlay.surface_id, "deny", &overlay.nonce)
-                .unwrap();
-            assert_eq!(consumed.action_id, "deny");
-            match consumed.payload {
-                SurfacePayload::ExecuteApproval { request } => {
-                    assert_eq!(request.harness.as_deref(), Some("claude"));
-                }
-                other => panic!("unexpected payload: {other:?}"),
+        let outcome = bridge
+            .submit_job(SubmitJobRequest {
+                goal: "Add blank line to README".to_string(),
+                workdir: Some(PathBuf::from("orca")),
+                mode: JobMode::Execute,
+                effort: JobEffort::Low,
+                harness: Some("auto".to_string()),
+            })
+            .await
+            .unwrap();
+
+        let surface_id = match outcome {
+            SubmitJobOutcome::AwaitingApproval {
+                surface_id,
+                harness,
+                workdir,
+                expires_in_secs,
+            } => {
+                assert_eq!(expires_in_secs, 90);
+                assert_eq!(workdir, "~/Work/orca");
+                assert!(
+                    harness.contains("claude"),
+                    "expected quota fallback to claude, got {harness}"
+                );
+                surface_id
             }
-            cancel_overlay_expiry(&timer_slot);
-            sync_surfaces_to_ui(&surfaces, &ui);
-            assert!(ui.snapshot().active_overlay.is_none());
-            assert!(surfaces
-                .consume_action(&overlay.surface_id, "approve_execute", &overlay.nonce)
-                .is_err());
+            SubmitJobOutcome::Started(_) => {
+                panic!("execute mode with require_execute_approval=true MUST NOT start immediately")
+            }
+        };
 
-            // H1: Submit a real completed execute job via direct JobManager (with worktree disabled
-            // to keep test fast) and verify voice follow-up is blocked without edit intent and gated
-            // behind ApprovalOverlay with edit intent!
-            let exec_jobs_cfg = JobsConfig {
-                require_execute_approval: true,
-                isolate_git_worktree: false,
-                allowed_workdirs: vec![real_orca.parent().unwrap().to_path_buf()],
-                usage_dir: Some(usage_dir),
-                ..JobsConfig::default()
-            };
-            let exec_adapters: Vec<Arc<dyn orca::harness::HarnessAdapter>> =
-                vec![Arc::new(FakeHarnessAdapter("agy"))];
-            let (exec_jobs, _rx2) =
-                JobManager::open_in_memory(exec_jobs_cfg.clone(), exec_adapters).unwrap();
-            let finished = exec_jobs
-                .submit_job(SubmitJobRequest {
-                    goal: "Edit something".to_string(),
-                    workdir: Some(real_orca.clone()),
-                    mode: JobMode::Execute,
-                    effort: JobEffort::Low,
-                    harness: Some("agy".to_string()),
-                })
-                .await
-                .unwrap();
-            tokio::time::sleep(Duration::from_millis(60)).await;
+        // H4: Submitting a second execute request while overlay is active MUST be refused!
+        let dup = bridge
+            .submit_job(SubmitJobRequest {
+                goal: "Competing edit".to_string(),
+                workdir: Some(fake_orca.clone()),
+                mode: JobMode::Execute,
+                effort: JobEffort::Low,
+                harness: Some("auto".to_string()),
+            })
+            .await;
+        assert!(
+            dup.is_err() && dup.unwrap_err().contains("already active"),
+            "active approval overlay must not be silently overwritten"
+        );
 
-            let fu_bridge = DaemonJobBridge {
-                jobs: exec_jobs,
-                jobs_cfg: exec_jobs_cfg,
-                last_announced_job_id: Arc::new(Mutex::new(Some(finished.id.clone()))),
-                surfaces: Arc::clone(&surfaces),
-                overlay_expiry_cancel: Arc::clone(&timer_slot),
-                ui: Arc::clone(&ui),
-            };
-            // Without edit intent -> refused!
-            let no_edit = fu_bridge
-                .submit_followup(Some(&finished.id), "also tweak Cargo.toml", false)
-                .await;
-            assert!(no_edit.is_err());
-            assert!(ui.snapshot().active_overlay.is_none());
+        // ui_state.json immediately reflects the active_overlay with a 32-hex nonce.
+        let snap = ui.snapshot();
+        let overlay = snap.active_overlay.expect("active_overlay must be published");
+        assert_eq!(overlay.surface_id, surface_id);
+        assert_eq!(overlay.category, "approval");
+        assert_eq!(overlay.risk.as_deref(), Some("medium"));
+        assert_eq!(overlay.nonce.len(), 32);
 
-            // With edit intent -> gated behind ApprovalOverlay!
-            let gated = fu_bridge
-                .submit_followup(Some(&finished.id), "also fix Cargo.toml", true)
-                .await
-                .unwrap();
-            assert!(matches!(gated, SubmitJobOutcome::AwaitingApproval { .. }));
-            let fu_overlay = ui.snapshot().active_overlay.expect("followup overlay");
-            let fu_consumed = surfaces
-                .consume_action(&fu_overlay.surface_id, "deny", &fu_overlay.nonce)
-                .unwrap();
-            assert!(matches!(
-                fu_consumed.payload,
-                SurfacePayload::ExecuteFollowupApproval { .. }
-            ));
-            cancel_overlay_expiry(&timer_slot);
-            sync_surfaces_to_ui(&surfaces, &ui);
-
-            // Short expiry timer clears active_overlay automatically!
-            let now_ms = Utc::now().timestamp_millis();
-            let mut short_overlay = build_execute_approval_surface(
-                "Short lived",
-                "~/Work/orca",
-                "agy",
-                JobEffort::Low,
-                ApprovalIsolation::GitWorktree,
-                now_ms,
-            );
-            short_overlay.expires_at_ms = Some(now_ms + 80);
-            surfaces
-                .register(short_overlay.clone(), SurfacePayload::Info, None)
-                .unwrap();
-            sync_surfaces_to_ui(&surfaces, &ui);
-            assert!(ui.snapshot().active_overlay.is_some());
-            schedule_overlay_expiry(
-                &timer_slot,
-                Arc::clone(&surfaces),
-                Arc::clone(&ui),
-                now_ms + 80,
-            );
-            tokio::time::sleep(Duration::from_millis(200)).await;
-            assert!(
-                ui.snapshot().active_overlay.is_none(),
-                "expired approval overlay must auto-clear from ui_state.json"
-            );
+        // Consuming with Deny clears the overlay, verifies pinned harness, and rejects replay.
+        let consumed = surfaces
+            .consume_action(&overlay.surface_id, "deny", &overlay.nonce)
+            .unwrap();
+        assert_eq!(consumed.action_id, "deny");
+        match consumed.payload {
+            SurfacePayload::ExecuteApproval { request } => {
+                assert_eq!(request.harness.as_deref(), Some("claude"));
+            }
+            other => panic!("unexpected payload: {other:?}"),
         }
+        cancel_overlay_expiry(&timer_slot);
+        sync_surfaces_to_ui(&surfaces, &ui);
+        assert!(ui.snapshot().active_overlay.is_none());
+        assert!(surfaces
+            .consume_action(&overlay.surface_id, "approve_execute", &overlay.nonce)
+            .is_err());
+
+        // H1: Submit a real completed execute job via direct JobManager (with worktree disabled
+        // to keep test fast) and verify voice follow-up is blocked without edit intent and gated
+        // behind ApprovalOverlay with edit intent!
+        let exec_jobs_cfg = JobsConfig {
+            require_execute_approval: true,
+            isolate_git_worktree: false,
+            allowed_workdirs: vec![root.join("Work")],
+            usage_dir: Some(usage_dir),
+            ..JobsConfig::default()
+        };
+        let exec_adapters: Vec<Arc<dyn orca::harness::HarnessAdapter>> =
+            vec![Arc::new(FakeHarnessAdapter("agy"))];
+        let (exec_jobs, _rx2) =
+            JobManager::open_in_memory_with_home(exec_jobs_cfg.clone(), exec_adapters, root.clone())
+                .unwrap();
+        let finished = exec_jobs
+            .submit_job(SubmitJobRequest {
+                goal: "Edit something".to_string(),
+                workdir: Some(fake_orca.clone()),
+                mode: JobMode::Execute,
+                effort: JobEffort::Low,
+                harness: Some("agy".to_string()),
+            })
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(60)).await;
+
+        let fu_bridge = DaemonJobBridge {
+            jobs: exec_jobs,
+            jobs_cfg: exec_jobs_cfg,
+            last_announced_job_id: Arc::new(Mutex::new(Some(finished.id.clone()))),
+            surfaces: Arc::clone(&surfaces),
+            overlay_expiry_cancel: Arc::clone(&timer_slot),
+            ui: Arc::clone(&ui),
+        };
+        // Without edit intent -> refused!
+        let no_edit = fu_bridge
+            .submit_followup(Some(&finished.id), "also tweak Cargo.toml", false)
+            .await;
+        assert!(no_edit.is_err());
+        assert!(ui.snapshot().active_overlay.is_none());
+
+        // With edit intent -> gated behind ApprovalOverlay!
+        let gated = fu_bridge
+            .submit_followup(Some(&finished.id), "also fix Cargo.toml", true)
+            .await
+            .unwrap();
+        assert!(matches!(gated, SubmitJobOutcome::AwaitingApproval { .. }));
+        let fu_overlay = ui.snapshot().active_overlay.expect("followup overlay");
+        let fu_consumed = surfaces
+            .consume_action(&fu_overlay.surface_id, "deny", &fu_overlay.nonce)
+            .unwrap();
+        assert!(matches!(
+            fu_consumed.payload,
+            SurfacePayload::ExecuteFollowupApproval { .. }
+        ));
+        cancel_overlay_expiry(&timer_slot);
+        sync_surfaces_to_ui(&surfaces, &ui);
+
+        // Short expiry timer clears active_overlay automatically!
+        let now_ms = Utc::now().timestamp_millis();
+        let mut short_overlay = build_execute_approval_surface(
+            "Short lived",
+            "~/Work/orca",
+            "agy",
+            JobEffort::Low,
+            ApprovalIsolation::GitWorktree,
+            now_ms,
+        );
+        short_overlay.expires_at_ms = Some(now_ms + 80);
+        surfaces
+            .register(short_overlay.clone(), SurfacePayload::Info, None)
+            .unwrap();
+        sync_surfaces_to_ui(&surfaces, &ui);
+        assert!(ui.snapshot().active_overlay.is_some());
+        schedule_overlay_expiry(
+            &timer_slot,
+            Arc::clone(&surfaces),
+            Arc::clone(&ui),
+            now_ms + 80,
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(
+            ui.snapshot().active_overlay.is_none(),
+            "expired approval overlay must auto-clear from ui_state.json"
+        );
 
         let _ = std::fs::remove_dir_all(&root);
     }
@@ -10190,6 +12443,854 @@ args = { value = "70%" }
         refresh_usage_summary_for(&ledger, &timers, &ui, false);
         assert_eq!(ui.snapshot().usage_summary.unwrap().active_timers, 0);
 
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn m7a_file_results_and_file_preview_ui_action_resolution_and_cards() {
+        let root = std::env::temp_dir().join(format!("orca-m7a-ui-{}", uuid::Uuid::new_v4()));
+        let docs = root.join("Documents");
+        std::fs::create_dir_all(&docs).unwrap();
+
+        let notes_path = docs.join("project_notes.md");
+        let pdf_path = docs.join("Resume_2026.pdf");
+        std::fs::write(&notes_path, "# Project Notes\nMilestone 7 local file search.\n").unwrap();
+        std::fs::write(&pdf_path, b"%PDF-1.4\n% minimal fake pdf\n").unwrap();
+
+        let db_path = root.join("file_index.db");
+        let index = Arc::new(
+            FileIndex::open_for_tests(FileIndexConfig {
+                db_path,
+                roots: vec![docs.clone()],
+                index_document_text: true,
+                watch_enabled: false,
+                max_watches: 64,
+                max_pdf_bytes: 1024 * 1024,
+                max_text_preview_chars: 3800,
+            })
+            .expect("open FileIndex"),
+        );
+        index.reindex().expect("reindex temp docs");
+
+        let hits = index
+            .search(&FileSearchQuery {
+                query: "project_notes".to_string(),
+                kind: None,
+                folder: None,
+                search_content: false,
+                limit: 5,
+            })
+            .expect("search notes");
+        assert_eq!(hits.len(), 1);
+        assert!(hits[0].previewable);
+
+        // Privacy mode omits snippets on FileResults card items.
+        let mut hit_with_snip = hits[0].clone();
+        hit_with_snip.snippet = Some("sensitive snippet body".to_string());
+        let priv_items = file_hits_to_card_items(std::slice::from_ref(&hit_with_snip), true);
+        assert!(priv_items[0].snippet.is_none());
+        let norm_items = file_hits_to_card_items(std::slice::from_ref(&hit_with_snip), false);
+        assert_eq!(norm_items[0].snippet.as_deref(), Some("sensitive snippet body"));
+
+        // Register a 2-hit FileResults card: #0 previewable .md, #1 non-previewable .pdf.
+        let pdf_hits = index
+            .search(&FileSearchQuery {
+                query: "Resume_2026".to_string(),
+                kind: None,
+                folder: None,
+                search_content: false,
+                limit: 5,
+            })
+            .expect("search pdf");
+        assert_eq!(pdf_hits.len(), 1);
+        assert!(!pdf_hits[0].previewable);
+
+        let combined = vec![hits[0].clone(), pdf_hits[0].clone()];
+        let surfaces = Arc::new(SurfaceRegistry::new());
+        let glance_cancel: Arc<Mutex<Option<CancellationToken>>> = Arc::new(Mutex::new(None));
+        let ui = UiStatePublisher::new(
+            root.join("ui_state.json"),
+            Some("gemini-3.5-flash-lite"),
+            "noop",
+            false,
+            false,
+            false,
+            None,
+        );
+
+        publish_file_results_surface_shared(
+            &surfaces,
+            &glance_cancel,
+            &ui,
+            "docs",
+            &combined,
+            false,
+            true,
+        )
+        .expect("publish FileResults");
+
+        let results_surface = ui
+            .snapshot()
+            .active_glance
+            .expect("FileResults active_glance must be present");
+        assert_eq!(results_surface.category, "quick_control");
+
+        // Non-previewable item #1 (`preview_1`) MUST be rejected by SurfaceRegistry!
+        assert!(
+            surfaces
+                .consume_action(&results_surface.surface_id, "preview_1", &results_surface.nonce)
+                .is_err(),
+            "non-previewable .pdf MUST reject preview_1"
+        );
+
+        // Previewable item #0 (`preview_0`) resolves, reads file preview, and registers a fresh
+        // FilePreview surface in active_glance + Drawer when privacy_mode == false!
+        let consumed = surfaces
+            .consume_action(&results_surface.surface_id, "preview_0", &results_surface.nonce)
+            .expect("preview_0 must consume cleanly");
+        // Under privacy_mode == true, `execute_file_ui_action` MUST suppress FilePreview card writes!
+        let priv_preview_resp = execute_file_ui_action(
+            &consumed.payload,
+            &consumed.action_id,
+            Some(&index),
+            &surfaces,
+            &glance_cancel,
+            &ui,
+            true,
+        )
+        .await;
+        assert!(
+            matches!(priv_preview_resp, IpcResponse::Error { ref message } if message.contains("privacy")),
+            "privacy_mode MUST suppress FilePreview ui-action card write, got {priv_preview_resp:?}"
+        );
+        let preview_resp = execute_file_ui_action(
+            &consumed.payload,
+            &consumed.action_id,
+            Some(&index),
+            &surfaces,
+            &glance_cancel,
+            &ui,
+            false,
+        )
+        .await;
+        assert!(
+            matches!(preview_resp, IpcResponse::Ok { ref message } if message.contains("project_notes.md")),
+            "expected Ok preview response, got {preview_resp:?}"
+        );
+
+        let preview_surface = ui
+            .snapshot()
+            .active_glance
+            .expect("FilePreview active_glance must be published");
+        assert_eq!(preview_surface.category, "info_card");
+        assert_eq!(preview_surface.title, "project_notes.md");
+        assert!(
+            ui.snapshot()
+                .drawer_surfaces
+                .iter()
+                .any(|s| s.surface_id == preview_surface.surface_id),
+            "FilePreview must also be present in drawer_surfaces"
+        );
+
+        // Dismiss on FilePreview consumes cleanly and refuses replay!
+        let dismissed = surfaces
+            .consume_action(&preview_surface.surface_id, "dismiss", &preview_surface.nonce)
+            .expect("dismiss must consume cleanly");
+        assert!(matches!(dismissed.payload, SurfacePayload::FilePreview { .. }));
+        assert!(surfaces
+            .consume_action(&preview_surface.surface_id, "dismiss", &preview_surface.nonce)
+            .is_err());
+
+        // DaemonFileBridge metadata-only `file_find` (`search_content=false`) sets
+        // `has_snippets=false`, omits snippet body, preserves `single_openable_path` even for
+        // snippet-indexed documents, and exposes raw `path` ONLY on the single openable hit!
+        let bridge = DaemonFileBridge {
+            index: Arc::clone(&index),
+            privacy_mode: false,
+            surfaces: Arc::clone(&surfaces),
+            glance_expiry_cancel: Arc::clone(&glance_cancel),
+            ui: Arc::clone(&ui),
+            embedder: Arc::new(orca::embed::HashMockEmbedder::unavailable(32)),
+        };
+        let (_, find_data) = bridge
+            .file_find("project_notes", None, None, false, 8)
+            .await
+            .expect("bridge file_find");
+        let find_json = find_data.unwrap();
+        assert_eq!(find_json["count"], 1);
+        assert_eq!(find_json["has_snippets"], false);
+        assert!(find_json["hits"][0]["snippet"].is_null());
+        assert_eq!(
+            find_json["single_openable_path"].as_str(),
+            Some(hits[0].path.to_string_lossy().as_ref())
+        );
+        assert_eq!(
+            find_json["hits"][0]["path"].as_str(),
+            Some(hits[0].path.to_string_lossy().as_ref())
+        );
+        assert!(find_json["hits"][0]["name"]
+            .as_str()
+            .unwrap()
+            .starts_with("<untrusted_file_metadata>"));
+
+        // Content search (`search_content=true`) ships wrapped snippet, sets `has_snippets=true`,
+        // clears `single_openable_path`, and omits raw unwrapped `path`!
+        let (_, content_find_data) = bridge
+            .file_find("Milestone", None, None, true, 8)
+            .await
+            .expect("bridge content file_find");
+        let content_json = content_find_data.unwrap();
+        assert_eq!(content_json["has_snippets"], true);
+        assert!(content_json["single_openable_path"].is_null());
+        assert!(content_json["hits"][0].get("path").is_none());
+        assert!(content_json["hits"][0]["snippet"]
+            .as_str()
+            .unwrap()
+            .starts_with("<untrusted_file_content>"));
+
+        // Privacy-mode bridge suppresses BOTH FileResults A2UI card writes AND snippets!
+        let priv_surfaces = Arc::new(SurfaceRegistry::new());
+        let priv_ui = UiStatePublisher::new(
+            root.join("ui_state_priv.json"),
+            Some("gemini-3.5-flash-lite"),
+            "noop",
+            false,
+            false,
+            true,
+            None,
+        );
+        let priv_bridge = DaemonFileBridge {
+            index: Arc::clone(&index),
+            privacy_mode: true,
+            surfaces: Arc::clone(&priv_surfaces),
+            glance_expiry_cancel: Arc::clone(&glance_cancel),
+            ui: Arc::clone(&priv_ui),
+            embedder: Arc::new(orca::embed::HashMockEmbedder::unavailable(32)),
+        };
+        let (_, priv_data) = priv_bridge
+            .file_find("Milestone", None, None, true, 8)
+            .await
+            .expect("privacy bridge file_find");
+        let priv_json = priv_data.unwrap();
+        assert_eq!(priv_json["has_snippets"], false);
+        assert!(priv_json["hits"][0]["snippet"].is_null());
+        assert!(priv_ui.snapshot().active_glance.is_none());
+        assert!(priv_ui.snapshot().drawer_surfaces.is_empty());
+
+        cancel_glance_expiry(&glance_cancel);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn m7a_wake_duck_lease_never_leaks_across_wake_ptt_cancel_and_timeout() {
+        struct MockDuckBackend {
+            calls: Mutex<Vec<(u32, u32)>>,
+        }
+        impl orca::audio::SinkInputVolumeBackend for MockDuckBackend {
+            fn list_sink_inputs(&self) -> Option<String> {
+                Some(
+                    "Sink Input #1408\n\tMute: no\n\tVolume: front-left: 65536 / 100% / 0.00 dB\n\tProperties:\n\t\tapplication.name = \"Brave\"\n\t\tapplication.process.binary = \"brave\"\n"
+                        .to_string(),
+                )
+            }
+            fn set_sink_input_volume(&self, id: u32, pct: u32) -> bool {
+                self.calls.lock().unwrap().push((id, pct));
+                true
+            }
+        }
+
+        let mock = Arc::new(MockDuckBackend {
+            calls: Mutex::new(Vec::new()),
+        });
+        let ducker = AudioDucker::with_backend(
+            true,
+            18,
+            Arc::clone(&mock) as Arc<dyn orca::audio::SinkInputVolumeBackend>,
+        );
+        let (submap, _) = recording_submap(Some("orca_active"));
+        let ptt = PttSessionManager::with_ducker(Arc::clone(&submap), Arc::clone(&ducker), 120);
+        let backend = MockCaptureBackend::new(40, 120);
+        let wake_hold = Arc::new(WakeHoldState::new());
+
+        // 1. Wake detected -> PTT hold starts -> wake_hold releases -> PTT short-tap ends:
+        //    ZERO mid-transition volume flapping and ZERO leaked ref-count!
+        assert!(wake_hold
+            .acquire_with_watchdog_if(&submap, &ducker, Duration::from_secs(10), || true, || {})
+            .await);
+        ducker.flush_sync();
+        assert_eq!(ducker.active_count(), 1);
+        assert_eq!(submap.active_count(), 1);
+        assert_eq!(*mock.calls.lock().unwrap(), vec![(1408, 18)]);
+
+        let _ = ptt.start_hold(&backend, || {}, |_| {}, || {}).await.unwrap();
+        assert_eq!(ducker.active_count(), 2);
+        // Mirrors `handle_ptt_start`: release wake hold AFTER PTT acquired its own duck lease.
+        wake_hold.release().await;
+        ducker.flush_sync();
+        assert_eq!(ducker.active_count(), 1);
+        assert_eq!(
+            *mock.calls.lock().unwrap(),
+            vec![(1408, 18)],
+            "wake -> PTT handoff must not flap volume"
+        );
+
+        let _ = ptt.stop_hold(&backend).await.unwrap();
+        ducker.flush_sync();
+        assert_eq!(ducker.active_count(), 0);
+        assert_eq!(submap.active_count(), 0);
+        assert_eq!(*mock.calls.lock().unwrap(), vec![(1408, 18), (1408, 100)]);
+
+        // 2. Wake detected -> PTT toggle starts -> wake_hold releases -> PTT toggle stops:
+        //    ZERO flapping and ZERO leak!
+        mock.calls.lock().unwrap().clear();
+        assert!(wake_hold
+            .acquire_with_watchdog_if(&submap, &ducker, Duration::from_secs(10), || true, || {})
+            .await);
+        ducker.flush_sync();
+        assert_eq!(ducker.active_count(), 1);
+
+        let started = ptt.toggle(&backend, || {}, |_| {}).await.unwrap();
+        assert!(matches!(started, PttToggleAction::Started));
+        assert_eq!(ducker.active_count(), 2);
+        wake_hold.release().await;
+        ducker.flush_sync();
+        assert_eq!(ducker.active_count(), 1);
+        assert_eq!(*mock.calls.lock().unwrap(), vec![(1408, 18)]);
+
+        let stopped = ptt.toggle(&backend, || {}, |_| {}).await.unwrap();
+        assert!(matches!(stopped, PttToggleAction::TooShort { .. }));
+        ducker.flush_sync();
+        assert_eq!(ducker.active_count(), 0);
+        assert_eq!(submap.active_count(), 0);
+        assert_eq!(*mock.calls.lock().unwrap(), vec![(1408, 18), (1408, 100)]);
+
+        // 3. Wake detected -> cancel / CaptureAborted (`wake_hold.release()`) restores cleanly!
+        mock.calls.lock().unwrap().clear();
+        assert!(wake_hold
+            .acquire_with_watchdog_if(&submap, &ducker, Duration::from_secs(10), || true, || {})
+            .await);
+        ducker.flush_sync();
+        assert_eq!(ducker.active_count(), 1);
+        wake_hold.release().await;
+        ducker.flush_sync();
+        assert_eq!(ducker.active_count(), 0);
+        assert_eq!(submap.active_count(), 0);
+        assert_eq!(*mock.calls.lock().unwrap(), vec![(1408, 18), (1408, 100)]);
+
+        // 4. Wake detected -> SegmentReady handoff preserves lease with zero flap until turn ends!
+        mock.calls.lock().unwrap().clear();
+        assert!(wake_hold
+            .acquire_with_watchdog_if(&submap, &ducker, Duration::from_secs(10), || true, || {})
+            .await);
+        ducker.flush_sync();
+        assert_eq!(ducker.active_count(), 1);
+        let handed_off = wake_hold.take_duck_lease_and_release_submap(&ducker).await;
+        ducker.flush_sync();
+        assert_eq!(ducker.active_count(), 1);
+        assert_eq!(submap.active_count(), 0);
+        assert_eq!(*mock.calls.lock().unwrap(), vec![(1408, 18)]);
+        drop(handed_off);
+        ducker.flush_sync();
+        assert_eq!(ducker.active_count(), 0);
+        assert_eq!(*mock.calls.lock().unwrap(), vec![(1408, 18), (1408, 100)]);
+
+        // 5. Lingering wake hold without abort/segment automatically clears on watchdog timeout,
+        //    and a stale generation NEVER releases a newer wake hold!
+        mock.calls.lock().unwrap().clear();
+        let timed_out = Arc::new(AtomicBool::new(false));
+        let timed_out_cb = Arc::clone(&timed_out);
+        assert!(wake_hold
+            .acquire_with_watchdog_if(
+                &submap,
+                &ducker,
+                Duration::from_millis(50),
+                || true,
+                move || {
+                    timed_out_cb.store(true, Ordering::SeqCst);
+                },
+            )
+            .await);
+        ducker.flush_sync();
+        assert_eq!(ducker.active_count(), 1);
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        ducker.flush_sync();
+        assert!(timed_out.load(Ordering::SeqCst));
+        assert_eq!(ducker.active_count(), 0);
+        assert_eq!(submap.active_count(), 0);
+        assert_eq!(*mock.calls.lock().unwrap(), vec![(1408, 18), (1408, 100)]);
+
+        // 6. Race A (PTT becomes active during `submap.enter().await`) releases submap immediately
+        //    with ZERO leaked duck hold; Race B (`release_if_generation` for stale gen) is a no-op!
+        mock.calls.lock().unwrap().clear();
+        let calls_check = AtomicUsize::new(0);
+        let raced = wake_hold
+            .acquire_with_watchdog_if(
+                &submap,
+                &ducker,
+                Duration::from_secs(10),
+                || calls_check.fetch_add(1, Ordering::SeqCst) == 0,
+                || {},
+            )
+            .await;
+        assert!(!raced, "raced acquire after submap.enter() must abort cleanly");
+        ducker.flush_sync();
+        assert_eq!(ducker.active_count(), 0);
+        assert_eq!(submap.active_count(), 0);
+        assert!(mock.calls.lock().unwrap().is_empty());
+
+        assert!(wake_hold
+            .acquire_with_watchdog_if(&submap, &ducker, Duration::from_secs(10), || true, || {})
+            .await);
+        ducker.flush_sync();
+        assert!(!wake_hold.release_if_generation(1).await, "stale generation must not release newer hold");
+        assert_eq!(ducker.active_count(), 1);
+        assert_eq!(submap.active_count(), 1);
+        wake_hold.release().await;
+        ducker.flush_sync();
+        assert_eq!(ducker.active_count(), 0);
+        assert_eq!(submap.active_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn m7b_file_index_status_card_reindex_ui_action_and_files_stats_ipc() {
+        let root = std::env::temp_dir().join(format!("orca-m7b-fidx-{}", uuid::Uuid::new_v4()));
+        let docs = root.join("Documents");
+        std::fs::create_dir_all(&docs).unwrap();
+        std::fs::write(docs.join("alpha_notes.md"), "# Alpha\nInitial doc.\n").unwrap();
+
+        let index = Arc::new(
+            FileIndex::open_for_tests(FileIndexConfig {
+                db_path: root.join("file_index.db"),
+                roots: vec![docs.clone()],
+                index_document_text: true,
+                watch_enabled: false,
+                max_watches: 64,
+                max_pdf_bytes: 1024 * 1024,
+                max_text_preview_chars: 3800,
+            })
+            .expect("open FileIndex"),
+        );
+
+        let surfaces = Arc::new(SurfaceRegistry::new());
+        let glance_cancel: Arc<Mutex<Option<CancellationToken>>> = Arc::new(Mutex::new(None));
+        let ui = UiStatePublisher::new(
+            root.join("ui_state.json"),
+            Some("gemini-3.5-flash-lite"),
+            "noop",
+            false,
+            false,
+            false,
+            None,
+        );
+
+        // 1. Live progress callback during startup reconciliation updates `ui.file_index_summary`.
+        let mut observed_states: Vec<String> = Vec::new();
+        index
+            .reconcile_startup_with_progress(|st| {
+                observed_states.push(st.state.clone());
+                ui.set_file_index_summary(Some(to_ui_file_index_summary(&st)));
+            })
+            .expect("reconcile startup with progress");
+        assert!(observed_states.iter().any(|s| s == "scanning"));
+        assert_eq!(observed_states.last().map(String::as_str), Some("ready"));
+        let summary_snap = ui
+            .snapshot()
+            .file_index_summary
+            .expect("file_index_summary populated");
+        assert_eq!(summary_snap.state, "ready");
+        assert_eq!(summary_snap.total_files, 1);
+        assert_eq!(summary_snap.roots_done, 1);
+        assert_eq!(summary_snap.roots_total, 1);
+        assert!(
+            !serde_json::to_string(&summary_snap)
+                .unwrap()
+                .contains("alpha_notes.md"),
+            "UiFileIndexSummary MUST contain zero filenames"
+        );
+
+        // 2. `IpcRequest::FilesStats { card: false }` returns stats without publishing a card;
+        //    `FilesStats { card: true }` publishes a FileIndexStatus card to Drawer + Glance!
+        let stats_no_card =
+            execute_file_stats_ipc(Some(&index), &surfaces, &glance_cancel, &ui, false).await;
+        assert!(
+            matches!(stats_no_card, IpcResponse::Ok { ref message } if message.contains("1 files"))
+        );
+        assert!(ui.snapshot().active_glance.is_none());
+        assert!(ui.snapshot().drawer_surfaces.is_empty());
+
+        let stats_card =
+            execute_file_stats_ipc(Some(&index), &surfaces, &glance_cancel, &ui, true).await;
+        assert!(
+            matches!(stats_card, IpcResponse::Ok { ref message } if message.contains("1 files"))
+        );
+        let glance = ui
+            .snapshot()
+            .active_glance
+            .expect("FilesStats { card: true } must publish FileIndexStatus GlanceCard");
+        assert!(ui
+            .snapshot()
+            .drawer_surfaces
+            .iter()
+            .any(|s| s.surface_id == glance.surface_id));
+
+        // 3. Add a second file and trigger `"reindex"` ui-action on the FileIndexStatus card:
+        //    updates ui_state live and refreshes the FileIndexStatus card with 2 files!
+        std::fs::write(docs.join("beta_plan.md"), "# Beta\nSecond doc.\n").unwrap();
+        let consumed = surfaces
+            .consume_action(&glance.surface_id, "reindex", &glance.nonce)
+            .expect("reindex action must consume cleanly");
+        assert_eq!(consumed.payload, SurfacePayload::FileIndexStatus);
+
+        let reindex_resp = execute_file_index_status_reindex_ui_action(
+            Some(&index),
+            &surfaces,
+            &glance_cancel,
+            &ui,
+            true,
+        )
+        .await;
+        assert!(
+            matches!(reindex_resp, IpcResponse::Ok { ref message } if message.contains("Reindexed 2 files")),
+            "expected reindex Ok with 2 files, got {reindex_resp:?}"
+        );
+        assert_eq!(ui.snapshot().file_index_summary.unwrap().total_files, 2);
+        let refreshed = ui
+            .snapshot()
+            .active_glance
+            .expect("refreshed FileIndexStatus card must be published");
+        assert_ne!(
+            refreshed.surface_id, glance.surface_id,
+            "refreshed card must carry a brand-new surface_id & nonce"
+        );
+
+        // Dismiss consumes cleanly and refuses replay!
+        let dismissed = surfaces
+            .consume_action(&refreshed.surface_id, "dismiss", &refreshed.nonce)
+            .expect("dismiss must consume cleanly");
+        assert_eq!(dismissed.payload, SurfacePayload::FileIndexStatus);
+        assert!(surfaces
+            .consume_action(&refreshed.surface_id, "dismiss", &refreshed.nonce)
+            .is_err());
+
+        // 4. `DaemonFileBridge::file_index_status` publishes FileIndexStatus card even under
+        //    `privacy_mode = true` (strictly aggregate counts, zero filenames).
+        let priv_surfaces = Arc::new(SurfaceRegistry::new());
+        let priv_ui = UiStatePublisher::new(
+            root.join("ui_state_priv.json"),
+            Some("gemini-3.5-flash-lite"),
+            "noop",
+            false,
+            false,
+            true,
+            None,
+        );
+        let priv_bridge = DaemonFileBridge {
+            index: Arc::clone(&index),
+            privacy_mode: true,
+            surfaces: Arc::clone(&priv_surfaces),
+            glance_expiry_cancel: Arc::clone(&glance_cancel),
+            ui: Arc::clone(&priv_ui),
+            embedder: Arc::new(orca::embed::HashMockEmbedder::unavailable(32)),
+        };
+        let (spoken, data) = priv_bridge
+            .file_index_status()
+            .await
+            .expect("file_index_status should succeed");
+        assert!(spoken.contains("2 files"));
+        assert!(!spoken.contains("alpha_notes.md"));
+        let json_data = data.unwrap();
+        assert_eq!(json_data["total_files"], 2);
+        assert!(!json_data.to_string().contains("alpha_notes.md"));
+        assert!(priv_ui.snapshot().active_glance.is_some());
+        assert_eq!(priv_ui.snapshot().file_index_summary.unwrap().total_files, 2);
+
+        cancel_glance_expiry(&glance_cancel);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn m7b_hybrid_memory_prompt_recall_and_os_graph_wiring() {
+        let root = std::env::temp_dir().join(format!("orca-m7b-mem-{}", uuid::Uuid::new_v4()));
+        let work_dir = root.join("Work");
+        let demo_proj = work_dir.join("demo-service");
+        std::fs::create_dir_all(&demo_proj).unwrap();
+        std::fs::write(
+            demo_proj.join("Cargo.toml"),
+            "[package]\nname = \"demo-service\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+
+        let ledger = Ledger::open(&root.join("ledger.db")).expect("open temp ledger");
+        ledger
+            .save_memory("preference", "Prefer concise terminal output", true)
+            .unwrap();
+        ledger
+            .save_memory("project", "demo-service handles audio routing in Rust", false)
+            .unwrap();
+        ledger
+            .save_memory("general", "Unrelated gardening reminder about tomatoes", false)
+            .unwrap();
+
+        let synced = ledger
+            .sync_work_project_entities(&work_dir)
+            .expect("sync work project entities");
+        assert_eq!(synced, 1);
+
+        ledger
+            .insert_turn(&TurnRecord {
+                id: uuid::Uuid::new_v4().to_string(),
+                ts_utc: Utc::now().to_rfc3339(),
+                session_id: "sess-m7b".to_string(),
+                trigger_mode: TriggerMode::CliText,
+                wake_score: None,
+                transcript_raw: "How is demo-service built with rust?".to_string(),
+                audio_duration_ms: None,
+                active_window_class: None,
+                active_window_title: None,
+                active_workspace: None,
+                open_apps: vec![],
+                route: RouteKind::GeminiFlash,
+                matched_rule: None,
+                model_id: Some("gemini-3.5-flash-lite".to_string()),
+                thinking_level: None,
+                prompt_tokens: Some(10),
+                completion_tokens: Some(10),
+                tool_calls: vec![],
+                reply_text: Some(
+                    "demo-service is a Rust crate compiled with Cargo and strict Clippy.".to_string(),
+                ),
+                error_text: None,
+                latency_asr_ms: None,
+                latency_route_ms: Some(12),
+                latency_exec_ms: Some(0),
+                latency_ttfa_ms: None,
+                latency_total_ms: Some(12),
+                barge_in_interrupted: false,
+                user_feedback: None,
+                correction_note: None,
+                thread_id: None,
+                discourse_mode: None,
+                decision_json: None,
+                decision_ms: None,
+            })
+            .unwrap();
+
+        // 1. Hybrid prompt builder injects pinned + relevant + OS graph facts, gates graph facts
+        //    on `include_graph`, and omits everything under privacy_mode!
+        let prompt = build_hybrid_user_memory_prompt(&ledger, "demo-service rust", false, true, None)
+            .expect("hybrid prompt must be generated");
+        assert!(prompt.contains("Prefer concise terminal output"));
+        assert!(prompt.contains("demo-service handles audio routing"));
+        assert!(prompt.contains("[graph]"));
+        assert!(prompt.contains("demo-service"));
+        let prompt_no_graph =
+            build_hybrid_user_memory_prompt(&ledger, "demo-service rust", false, false, None)
+                .expect("hybrid prompt without graph must still include memories");
+        assert!(prompt_no_graph.contains("Prefer concise terminal output"));
+        assert!(!prompt_no_graph.contains("[graph]"));
+        assert!(
+            build_hybrid_user_memory_prompt(&ledger, "demo-service rust", true, true, None)
+                .is_none(),
+            "privacy_mode MUST suppress hybrid memory prompt injection"
+        );
+
+        // 2. Hybrid recall backend returns ranked memories + past turns + OS graph facts,
+        //    and suppresses past turns when `include_turns=false` or `privacy_mode=true`!
+        let (spoken, data_opt) =
+            run_hybrid_memory_recall(&ledger, "demo-service rust", true, 5, false, None)
+                .expect("hybrid recall should succeed");
+        assert!(spoken.contains("Recalled"));
+        let data = data_opt.unwrap();
+        assert!(data["memories_count"].as_u64().unwrap() >= 1);
+        assert_eq!(data["turns_count"].as_u64().unwrap(), 1);
+        assert!(data["graph_facts_count"].as_u64().unwrap() >= 1);
+
+        let (_, no_turns_opt) =
+            run_hybrid_memory_recall(&ledger, "demo-service rust", false, 5, false, None)
+                .expect("no-turns recall should succeed");
+        assert_eq!(no_turns_opt.unwrap()["turns_count"].as_u64().unwrap(), 0);
+
+        let (_, priv_opt) =
+            run_hybrid_memory_recall(&ledger, "demo-service rust", true, 5, true, None)
+                .expect("privacy recall should skip past turns");
+        assert_eq!(priv_opt.unwrap()["turns_count"].as_u64().unwrap(), 0);
+
+        // 3. IPC formatters for MemoryRecall and MemoryGraph.
+        let ipc_recall =
+            format_memory_recall_ipc_text(&ledger, "demo-service rust", true, 5, false, None)
+                .expect("ipc recall text");
+        assert!(ipc_recall.contains("Memories ("));
+        assert!(ipc_recall.contains("Past turns ("));
+        assert!(ipc_recall.contains("Graph facts ("));
+
+        let ipc_recall_priv =
+            format_memory_recall_ipc_text(&ledger, "demo-service rust", true, 5, true, None)
+                .expect("ipc recall privacy text");
+        assert!(ipc_recall_priv.contains("skipped in privacy mode"));
+        assert!(!ipc_recall_priv.contains("strict Clippy"));
+
+        let ipc_graph =
+            format_memory_graph_ipc_text(&ledger, Some("demo-service"), 10).expect("ipc graph text");
+        assert!(ipc_graph.contains("demo-service"));
+        assert!(ipc_graph.contains("uses_stack"));
+        assert!(ipc_graph.contains("rust"));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn m7c_embeddings_wiring_hybrid_search_sync_guard_and_bare_wake_helpers() {
+        let root = std::env::temp_dir().join(format!("orca-m7c-wire-{}", uuid::Uuid::new_v4()));
+        let docs = root.join("Documents");
+        let missing_models = root.join("missing_models");
+        std::fs::create_dir_all(&docs).unwrap();
+        std::fs::write(
+            docs.join("quarterly_architecture_notes.md"),
+            "# Architecture\nLocal quantized embeddings for semantic retrieval.\n",
+        )
+        .unwrap();
+
+        // 1. Lazy OnnxEmbedder config maps EmbeddingsConfig cleanly and stays 0-RAM / unavailable when files are absent.
+        let emb_cfg = EmbeddingsConfig {
+            enabled: true,
+            models_dir: missing_models.clone(),
+            ort_dylib_path: PathBuf::new(),
+            model_filename: "bge-small-en-v1.5-int8.onnx".to_string(),
+            vocab_filename: "bge-small-en-v1.5-vocab.txt".to_string(),
+            intra_threads: 2,
+            max_seq_len: 128,
+            idle_unload_secs: 60,
+            max_embedded_files: 500,
+            max_embedded_memories: 250,
+        };
+        let onnx_cfg = build_onnx_embedder_config(&emb_cfg);
+        assert_eq!(
+            onnx_cfg.model_path,
+            missing_models.join("bge-small-en-v1.5-int8.onnx")
+        );
+        assert_eq!(
+            onnx_cfg.vocab_path,
+            missing_models.join("bge-small-en-v1.5-vocab.txt")
+        );
+        assert_eq!(onnx_cfg.intra_threads, 2);
+        assert_eq!(onnx_cfg.max_seq_len, 128);
+        assert_eq!(onnx_cfg.idle_unload_secs, 60);
+        let lazy_onnx = OnnxEmbedder::new(onnx_cfg);
+        assert!(!lazy_onnx.is_available());
+        assert!(!lazy_onnx.is_loaded());
+
+        // 2. EmbedSyncBusyGuard prevents overlapping background sync tasks and releases on drop.
+        let busy = Arc::new(AtomicBool::new(false));
+        let g1 = EmbedSyncBusyGuard::try_acquire(&busy).expect("first acquire must succeed");
+        assert!(EmbedSyncBusyGuard::try_acquire(&busy).is_none());
+        drop(g1);
+        assert!(EmbedSyncBusyGuard::try_acquire(&busy).is_some());
+
+        // 3. Hybrid FileIndex + DaemonFileBridge + files stats vector count formatting.
+        let index = Arc::new(
+            FileIndex::open_for_tests(FileIndexConfig {
+                db_path: root.join("file_index.db"),
+                roots: vec![docs.clone()],
+                index_document_text: true,
+                watch_enabled: false,
+                max_watches: 64,
+                max_pdf_bytes: 1024 * 1024,
+                max_text_preview_chars: 3800,
+            })
+            .expect("open FileIndex"),
+        );
+        index.reindex().expect("reindex");
+        let stats_before = format_file_index_status_ipc_text(&index.status());
+        assert!(!stats_before.contains("vectors"));
+
+        let mock_emb: Arc<dyn EmbeddingBackend> = Arc::new(orca::embed::HashMockEmbedder::new(64));
+        let file_report = index
+            .sync_embeddings(&mock_emb, 100, 100)
+            .expect("sync file embeddings");
+        assert!(file_report.embedded >= 1);
+        assert!(index.embedded_count() >= 1);
+        let stats_after = format_file_index_status_ipc_text(&index.status());
+        assert!(
+            stats_after.contains("vectors"),
+            "files stats text should display vector count when > 0: {stats_after}"
+        );
+
+        let surfaces = Arc::new(SurfaceRegistry::new());
+        let glance_cancel: Arc<Mutex<Option<CancellationToken>>> = Arc::new(Mutex::new(None));
+        let ui = UiStatePublisher::new(
+            root.join("ui_state.json"),
+            Some("gemini-3.5-flash-lite"),
+            "noop",
+            false,
+            false,
+            false,
+            None,
+        );
+        let bridge = DaemonFileBridge {
+            index: Arc::clone(&index),
+            privacy_mode: false,
+            surfaces: Arc::clone(&surfaces),
+            glance_expiry_cancel: Arc::clone(&glance_cancel),
+            ui: Arc::clone(&ui),
+            embedder: Arc::clone(&mock_emb),
+        };
+        assert!(bridge.active_embedder().is_some());
+        let (_, hybrid_file_data) = bridge
+            .file_find("quantized embeddings retrieval", None, None, true, 5)
+            .await
+            .expect("hybrid file_find");
+        assert!(hybrid_file_data.unwrap()["count"].as_u64().unwrap() >= 1);
+
+        // 4. Hybrid Ledger memory recall + prompt builder with active mock embedder.
+        let ledger = Ledger::open(&root.join("ledger.db")).expect("open temp ledger");
+        ledger
+            .save_memory("project", "Orca uses quantized ONNX semantic embeddings", false)
+            .unwrap();
+        let mem_report = ledger
+            .sync_embeddings(&mock_emb, 100, 100)
+            .expect("sync ledger embeddings");
+        assert_eq!(mem_report.memories_embedded, 1);
+        assert_eq!(ledger.embedded_memory_count().unwrap(), 1);
+
+        let hybrid_prompt = build_hybrid_user_memory_prompt(
+            &ledger,
+            "quantized semantic embeddings",
+            false,
+            false,
+            Some(&mock_emb),
+        )
+        .expect("hybrid prompt");
+        assert!(hybrid_prompt.contains("quantized ONNX semantic embeddings"));
+
+        let (_, recall_data) = run_hybrid_memory_recall(
+            &ledger,
+            "quantized semantic embeddings",
+            true,
+            5,
+            false,
+            Some(&mock_emb),
+        )
+        .expect("hybrid recall");
+        assert!(recall_data.unwrap()["memories_count"].as_u64().unwrap() >= 1);
+
+        let ipc_text = format_memory_recall_ipc_text(
+            &ledger,
+            "quantized semantic embeddings",
+            true,
+            5,
+            false,
+            Some(&mock_emb),
+        )
+        .expect("ipc recall");
+        assert!(ipc_text.contains("quantized ONNX semantic embeddings"));
+
+        // 5. Bare-wake transcript classification guard and local prompt phrasing.
+        assert_eq!(BARE_WAKE_PROMPT, "Okay, I'm listening — what should I do?");
+        assert!(is_bare_wake_transcript("Hey Orca."));
+        assert!(is_bare_wake_transcript("Hey, Orca?"));
+        assert!(!is_bare_wake_transcript("Hey Orca, open Firefox"));
+
+        cancel_glance_expiry(&glance_cancel);
         let _ = std::fs::remove_dir_all(&root);
     }
 }

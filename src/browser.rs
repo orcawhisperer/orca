@@ -57,8 +57,12 @@ pub const DEFAULT_MAX_ELEMENTS: usize = 200;
 /// Default maximum visible text characters requested per DOM snapshot.
 pub const DEFAULT_MAX_TEXT_CHARS: usize = 6000;
 
-/// Default navigation wait timeout (ms) sent to `navigate` RPC.
-pub const DEFAULT_NAVIGATE_WAIT_MS: u64 = 8_000;
+/// Default navigation wait timeout (ms) sent to `navigate` / `open_tab` RPCs.
+pub const DEFAULT_NAVIGATE_WAIT_MS: u64 = 12_000;
+
+/// Extra RPC headroom (ms) added above `wait_complete_ms` so Rust never times out an in-flight
+/// navigation before the extension's graceful timeout commit check runs.
+const NAVIGATE_RPC_HEADROOM_MS: u64 = 3_000;
 
 /// Maximum consecutive stale-snapshot retries before aborting as `blocked`.
 const MAX_STALE_RETRIES: usize = 3;
@@ -77,6 +81,18 @@ const WL_COPY_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Delay (ms) slept during a `wait` operation in `run_goal`.
 const WAIT_OP_DELAY_MS: u64 = 400;
+
+/// Cancellable settle delay (ms) after clicking a modal/composer-opening control (e.g. Gmail's
+/// `"Compose"`) so heavy SPAs finish mounting the compose dialog before the next snapshot.
+const COMPOSER_CLICK_SETTLE_MS: u64 = 400;
+
+/// Cancellable wait (ms) used when the compose-vs-searchbox guard defers a premature `type_text`
+/// into a search/AI bar right after clicking a composer opener.
+const COMPOSE_GUARD_WAIT_MS: u64 = 500;
+
+/// Maximum consecutive compose-guard defer waits allowed after clicking a composer opener so a
+/// stuck page with changing dynamic text cannot burn the entire `max_steps` + Decision budget.
+const MAX_COMPOSE_GUARD_DEFERS: usize = 2;
 
 /// Canonical `jev-ultrafast` browser agent operation kinds (including smooth edge scrolls).
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -1586,7 +1602,9 @@ fn format_recent_action_context(context: Option<&str>, used_scoped_confirmation:
             .take(48)
             .collect();
         let clean = clean.trim();
-        if lower.contains("dialog") || lower.contains("modal") {
+        if lower.starts_with("in dialog") {
+            format!(" ({clean})")
+        } else if lower.contains("dialog") || lower.contains("modal") {
             format!(" (in dialog: {clean})")
         } else if used_scoped_confirmation {
             format!(" (in dialog; {clean})")
@@ -1611,7 +1629,11 @@ fn format_action_summary_line(idx_label: &str, action: &SnapshotAction) -> Strin
     if let Some(ref ctx) = action.context {
         let ctx_trimmed = ctx.trim();
         if !ctx_trimmed.is_empty() {
-            parts.push(format!("(near: {ctx_trimmed})"));
+            if ctx_trimmed.to_ascii_lowercase().starts_with("in dialog") {
+                parts.push(format!("({ctx_trimmed})"));
+            } else {
+                parts.push(format!("(near: {ctx_trimmed})"));
+            }
         }
     }
     if let Some(ref cur) = action.current_value {
@@ -2496,13 +2518,24 @@ impl BrowserManager {
         cancel: &CancellationToken,
     ) -> Result<BrowserTab, BrowserError> {
         let safe_url = is_allowed_http_url(url).map_err(BrowserError::RestrictedUrl)?;
+        let base_timeout_ms = self.config.rpc_timeout_ms.max(200);
+        let rpc_timeout_ms = match wait_complete_ms {
+            Some(wait_ms) if wait_ms > 0 => {
+                base_timeout_ms.max(wait_ms.saturating_add(NAVIGATE_RPC_HEADROOM_MS))
+            }
+            None if active => {
+                base_timeout_ms.max(DEFAULT_NAVIGATE_WAIT_MS.saturating_add(NAVIGATE_RPC_HEADROOM_MS))
+            }
+            _ => base_timeout_ms,
+        };
         let val = self
-            .send_rpc(
+            .send_rpc_with_timeout(
                 RpcRequestPayload::OpenTab {
                     url: safe_url,
                     active,
                     wait_complete_ms,
                 },
+                rpc_timeout_ms,
                 cancel,
             )
             .await?;
@@ -2543,13 +2576,19 @@ impl BrowserManager {
         cancel: &CancellationToken,
     ) -> Result<NavigateResult, BrowserError> {
         let safe_url = is_allowed_http_url(url).map_err(BrowserError::RestrictedUrl)?;
+        let rpc_timeout_ms = self
+            .config
+            .rpc_timeout_ms
+            .max(200)
+            .max(wait_complete_ms.saturating_add(NAVIGATE_RPC_HEADROOM_MS));
         let val = self
-            .send_rpc(
+            .send_rpc_with_timeout(
                 RpcRequestPayload::Navigate {
                     tab_id,
                     url: safe_url,
                     wait_complete_ms,
                 },
+                rpc_timeout_ms,
                 cancel,
             )
             .await?;
@@ -3540,6 +3579,8 @@ impl BrowserManager {
         let mut approval_requested = false;
         let mut approved_destructive_scope: Option<ApprovedActionScope> = None;
         let mut pending_page_change_annotation = false;
+        let mut last_step_opened_composer = false;
+        let mut compose_guard_defer_waits = 0usize;
         let mut final_url: Option<String> = None;
         let mut final_title: Option<String> = None;
         let mut active_tab_id = options.tab_id;
@@ -3749,6 +3790,12 @@ impl BrowserManager {
             let mut type_idx = 0usize;
             let mut select_elem_indices: HashMap<u64, (usize, usize)> = HashMap::new();
             let mut next_select_elem = 0usize;
+            let is_compose_goal = goal_is_compose_or_draft(goal);
+            let has_compose_text_target = is_compose_goal
+                && snap
+                    .actions
+                    .iter()
+                    .any(|a| a.kind == "type_text" && compose_target_score(a) > 0);
 
             for action in &snap.actions {
                 match action.kind.as_str() {
@@ -3761,6 +3808,9 @@ impl BrowserManager {
                         click_map.insert(key, action.clone());
                     }
                     "type_text" => {
+                        if has_compose_text_target && is_search_or_ai_bar(action) {
+                            continue;
+                        }
                         type_idx += 1;
                         let key = type_idx.to_string();
                         let line = format_action_summary_line(&key, action);
@@ -4000,6 +4050,85 @@ impl BrowserManager {
                     .or_else(|| can_scroll_bottom.then(|| synthetic_scroll_action("scroll_bottom", None))),
                 _ => None,
             };
+
+            // 5b. Deterministic compose-vs-searchbox guard for `type_text`:
+            //     Never blindly type an email/message draft into a header search or Ask-AI bar!
+            if op == "type_text" && is_compose_goal {
+                if let Some(ref picked) = target_action {
+                    if is_search_or_ai_bar(picked) {
+                        if let Some(compose_target) = best_compose_text_target(&type_map) {
+                            debug!(
+                                picked_label = %picked.label,
+                                redirected_label = %compose_target.label,
+                                "Compose guard redirected type_text away from search/AI bar to compose textbox"
+                            );
+                            target_action = Some(compose_target);
+                        } else if last_step_opened_composer
+                            && compose_guard_defer_waits < MAX_COMPOSE_GUARD_DEFERS
+                        {
+                            compose_guard_defer_waits += 1;
+                            if compose_guard_defer_waits >= MAX_COMPOSE_GUARD_DEFERS {
+                                last_step_opened_composer = false;
+                            }
+                            debug!(
+                                picked_label = %picked.label,
+                                defer_wait = compose_guard_defer_waits,
+                                max_defers = MAX_COMPOSE_GUARD_DEFERS,
+                                "Compose guard deferred type_text into search/AI bar right after clicking composer opener; waiting for composer dialog"
+                            );
+                            indicator
+                                .show(
+                                    Some(snap.tab_id),
+                                    "Waiting for composer…".to_string(),
+                                    Some(steps_executed + 1),
+                                    Some(max_steps),
+                                    None,
+                                )
+                                .await;
+                            tokio::select! {
+                                biased;
+                                _ = cancel.cancelled() => {
+                                    return Ok(BrowserGoalOutcome {
+                                        status: "cancelled".to_string(),
+                                        summary: "Cancelled browser automation.".to_string(),
+                                        steps: steps_executed,
+                                        decisions_made,
+                                        final_url,
+                                        final_title,
+                                        approval_requested,
+                                        aborted_injection: false,
+                                        action_log: recent_actions,
+                                    });
+                                }
+                                _ = tokio::time::sleep(Duration::from_millis(COMPOSE_GUARD_WAIT_MS)) => {}
+                            }
+                            recent_actions.push(format!("step {}: wait", steps_executed + 1));
+                            pending_page_change_annotation = true;
+                            steps_executed += 1;
+                            consecutive_stale_retries = 0;
+                            last_action_was_wait = true;
+                            last_fingerprint = Some(fp);
+                            continue;
+                        } else if compose_guard_defer_waits >= MAX_COMPOSE_GUARD_DEFERS {
+                            return Ok(BrowserGoalOutcome {
+                                status: "blocked".to_string(),
+                                summary: format!(
+                                    "Stopped: composer text field did not appear after {} waits; refusing to type into '{}'.",
+                                    compose_guard_defer_waits,
+                                    picked.label.trim()
+                                ),
+                                steps: steps_executed,
+                                decisions_made,
+                                final_url,
+                                final_title,
+                                approval_requested,
+                                aborted_injection: false,
+                                action_log: recent_actions,
+                            });
+                        }
+                    }
+                }
+            }
 
             let Some(chosen) = target_action.clone() else {
                 return Ok(BrowserGoalOutcome {
@@ -4483,6 +4612,28 @@ impl BrowserManager {
                     steps_executed += 1;
                     last_action_was_wait = false;
                     last_fingerprint = Some(fp);
+                    let opened_composer = op == "click" && is_composer_opener_label(&chosen.label);
+                    last_step_opened_composer = opened_composer;
+                    compose_guard_defer_waits = 0;
+                    if opened_composer {
+                        tokio::select! {
+                            biased;
+                            _ = cancel.cancelled() => {
+                                return Ok(BrowserGoalOutcome {
+                                    status: "cancelled".to_string(),
+                                    summary: "Cancelled browser automation.".to_string(),
+                                    steps: steps_executed,
+                                    decisions_made,
+                                    final_url,
+                                    final_title,
+                                    approval_requested,
+                                    aborted_injection: false,
+                                    action_log: recent_actions,
+                                });
+                            }
+                            _ = tokio::time::sleep(Duration::from_millis(COMPOSER_CLICK_SETTLE_MS)) => {}
+                        }
+                    }
                 }
                 Err(BrowserError::Cancelled) => {
                     return Ok(BrowserGoalOutcome {
@@ -4537,6 +4688,47 @@ impl BrowserManager {
         })
     }
 
+    async fn recover_timed_out_start_url(
+        &self,
+        safe_url: &str,
+        host_label: &str,
+        cancel: &CancellationToken,
+    ) -> Result<Option<(i64, String, String, String)>, BrowserError> {
+        let tabs = match self.list_tabs(false, cancel).await {
+            Ok(t) => t,
+            Err(BrowserError::Cancelled) => return Err(BrowserError::Cancelled),
+            Err(_) => return Ok(None),
+        };
+        let Some(committed) = tabs
+            .into_iter()
+            .filter(|t| is_allowed_http_url(&t.url).is_ok() && same_host_family(&t.url, safe_url))
+            .max_by_key(|t| (u8::from(t.active), t.tab_id))
+        else {
+            return Ok(None);
+        };
+        if let Err(err) = self.focus_tab(committed.tab_id, cancel).await {
+            if matches!(err, BrowserError::Cancelled) {
+                return Err(BrowserError::Cancelled);
+            }
+            debug!(
+                tab_id = committed.tab_id,
+                error = %err,
+                "Best-effort focus_tab during navigation_timeout recovery failed; continuing"
+            );
+        }
+        debug!(
+            tab_id = committed.tab_id,
+            url = %committed.url,
+            "Recovered from navigation_timeout by reusing already-committed tab on target host family"
+        );
+        Ok(Some((
+            committed.tab_id,
+            committed.url,
+            committed.title,
+            format!("focus {host_label}"),
+        )))
+    }
+
     async fn prepare_start_url(
         &self,
         safe_url: &str,
@@ -4547,15 +4739,29 @@ impl BrowserManager {
         let host_label = host_label_from_url(safe_url);
 
         if new_tab {
-            let opened = self
+            match self
                 .open_tab_with_wait(safe_url, true, Some(DEFAULT_NAVIGATE_WAIT_MS), cancel)
-                .await?;
-            return Ok((
-                opened.tab_id,
-                opened.url,
-                opened.title,
-                format!("open {host_label} (new tab)"),
-            ));
+                .await
+            {
+                Ok(opened) => {
+                    return Ok((
+                        opened.tab_id,
+                        opened.url,
+                        opened.title,
+                        format!("open {host_label} (new tab)"),
+                    ));
+                }
+                Err(err) if is_navigation_timeout_err(&err) => {
+                    if let Some(recovered) = self
+                        .recover_timed_out_start_url(safe_url, &host_label, cancel)
+                        .await?
+                    {
+                        return Ok(recovered);
+                    }
+                    return Err(err);
+                }
+                Err(err) => return Err(err),
+            }
         }
 
         if let Some(tid) = explicit_tab_id {
@@ -4572,6 +4778,15 @@ impl BrowserManager {
                     ));
                 }
                 Err(BrowserError::Cancelled) => return Err(BrowserError::Cancelled),
+                Err(err) if is_navigation_timeout_err(&err) => {
+                    if let Some(recovered) = self
+                        .recover_timed_out_start_url(safe_url, &host_label, cancel)
+                        .await?
+                    {
+                        return Ok(recovered);
+                    }
+                    debug!(tab_id = tid, error = %err, "Explicit tab navigate timed out without committed host; falling back to open_tab");
+                }
                 Err(err) => {
                     debug!(tab_id = tid, error = %err, "Explicit tab navigate failed; falling back to open_tab");
                 }
@@ -4590,20 +4805,34 @@ impl BrowserManager {
                 if url_has_specific_path_or_query(safe_url)
                     && existing.url.trim_end_matches('/') != safe_url.trim_end_matches('/')
                 {
-                    let nav = self
+                    match self
                         .navigate(
                             Some(existing.tab_id),
                             safe_url,
                             DEFAULT_NAVIGATE_WAIT_MS,
                             cancel,
                         )
-                        .await?;
-                    return Ok((
-                        nav.tab_id,
-                        nav.url,
-                        nav.title,
-                        format!("navigate {host_label}"),
-                    ));
+                        .await
+                    {
+                        Ok(nav) => {
+                            return Ok((
+                                nav.tab_id,
+                                nav.url,
+                                nav.title,
+                                format!("navigate {host_label}"),
+                            ));
+                        }
+                        Err(err) if is_navigation_timeout_err(&err) => {
+                            if let Some(recovered) = self
+                                .recover_timed_out_start_url(safe_url, &host_label, cancel)
+                                .await?
+                            {
+                                return Ok(recovered);
+                            }
+                            return Err(err);
+                        }
+                        Err(err) => return Err(err),
+                    }
                 }
                 return Ok((
                     existing.tab_id,
@@ -4617,35 +4846,61 @@ impl BrowserManager {
             //    if the active tab is `chrome://`, `brave://`, `about:blank`, or restricted, open a new tab.
             if let Some(active) = tabs.iter().find(|t| t.active) {
                 if is_allowed_http_url(&active.url).is_ok() {
-                    let nav = self
+                    match self
                         .navigate(
                             Some(active.tab_id),
                             safe_url,
                             DEFAULT_NAVIGATE_WAIT_MS,
                             cancel,
                         )
-                        .await?;
-                    return Ok((
-                        nav.tab_id,
-                        nav.url,
-                        nav.title,
-                        format!("navigate {host_label}"),
-                    ));
+                        .await
+                    {
+                        Ok(nav) => {
+                            return Ok((
+                                nav.tab_id,
+                                nav.url,
+                                nav.title,
+                                format!("navigate {host_label}"),
+                            ));
+                        }
+                        Err(err) if is_navigation_timeout_err(&err) => {
+                            if let Some(recovered) = self
+                                .recover_timed_out_start_url(safe_url, &host_label, cancel)
+                                .await?
+                            {
+                                return Ok(recovered);
+                            }
+                            return Err(err);
+                        }
+                        Err(err) => return Err(err),
+                    }
                 }
             }
         }
 
-        // 3. Fallback: open a brand-new active tab waiting for navigation commit (`wait_complete_ms = 8000`)
+        // 3. Fallback: open a brand-new active tab waiting for navigation commit
         //    so `snapshot` never races an uncommitted `about:blank` / empty URL.
-        let opened = self
+        match self
             .open_tab_with_wait(safe_url, true, Some(DEFAULT_NAVIGATE_WAIT_MS), cancel)
-            .await?;
-        Ok((
-            opened.tab_id,
-            opened.url,
-            opened.title,
-            format!("open {host_label}"),
-        ))
+            .await
+        {
+            Ok(opened) => Ok((
+                opened.tab_id,
+                opened.url,
+                opened.title,
+                format!("open {host_label}"),
+            )),
+            Err(err) if is_navigation_timeout_err(&err) => {
+                if let Some(recovered) = self
+                    .recover_timed_out_start_url(safe_url, &host_label, cancel)
+                    .await?
+                {
+                    return Ok(recovered);
+                }
+                Err(err)
+            }
+            Err(err) => Err(err),
+        }
     }
 }
 
@@ -4791,6 +5046,238 @@ fn normalize_host_for_match(url_str: &str) -> Option<String> {
     Some(host.strip_prefix("www.").unwrap_or(&host).to_string())
 }
 
+fn is_navigation_timeout_err(err: &BrowserError) -> bool {
+    matches!(err, BrowserError::Rpc { code, .. } if code == "navigation_timeout")
+}
+
+/// Returns `true` when `label` looks like a modal/composer-opening control (e.g. Gmail's
+/// `"Compose"`, `"New message"`, `"Reply"`, `"Forward"`, `"Write"`, `"Create"`).
+fn is_composer_opener_label(label: &str) -> bool {
+    let lower = label.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return false;
+    }
+    let tokens = tokenize_ascii_words(&lower);
+    if tokens.is_empty() {
+        return false;
+    }
+    const SINGLE_WORDS: &[&str] = &["compose", "reply", "forward", "write", "create"];
+    if tokens.iter().any(|t| SINGLE_WORDS.contains(t)) {
+        return true;
+    }
+    const PHRASES: &[(&str, &str)] = &[
+        ("new", "message"),
+        ("new", "email"),
+        ("new", "mail"),
+        ("new", "post"),
+        ("new", "tweet"),
+    ];
+    PHRASES
+        .iter()
+        .any(|&(a, b)| tokens.windows(2).any(|w| w[0] == a && w[1] == b))
+}
+
+/// Returns `true` when the user goal asks to draft, compose, write, reply, or send an email,
+/// message, body, or post — and does NOT ask to search, find, look up, or ask an AI assistant.
+pub fn goal_is_compose_or_draft(goal: &str) -> bool {
+    let lower = goal.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return false;
+    }
+    let tokens = tokenize_ascii_words(&lower);
+    if tokens.is_empty() {
+        return false;
+    }
+
+    const SEARCH_WORDS: &[&str] = &["search", "searching", "find", "finding", "lookup", "query"];
+    const SEARCH_PHRASES: &[(&str, &str)] = &[
+        ("look", "up"),
+        ("ask", "gmail"),
+        ("ask", "ai"),
+        ("ask", "gemini"),
+        ("ask", "assistant"),
+    ];
+    if tokens.iter().any(|t| SEARCH_WORDS.contains(t))
+        || SEARCH_PHRASES
+            .iter()
+            .any(|&(a, b)| tokens.windows(2).any(|w| w[0] == a && w[1] == b))
+    {
+        return false;
+    }
+
+    let has_strong_verb = tokens.iter().any(|t| {
+        matches!(
+            *t,
+            "compose" | "composing" | "draft" | "drafting" | "reply" | "replying"
+        )
+    });
+    if has_strong_verb {
+        return true;
+    }
+
+    const COMPOSE_VERBS: &[&str] = &[
+        "write",
+        "writing",
+        "forward",
+        "forwarding",
+        "send",
+        "sending",
+        "type",
+        "typing",
+    ];
+    const COMPOSE_NOUNS: &[&str] = &[
+        "email",
+        "emails",
+        "mail",
+        "gmail",
+        "message",
+        "messages",
+        "body",
+        "subject",
+        "post",
+        "tweet",
+        "reply",
+        "draft",
+        "compose",
+        "composer",
+        "letter",
+        "note",
+        "comment",
+    ];
+    let has_verb = tokens.iter().any(|t| COMPOSE_VERBS.contains(t));
+    let has_noun = tokens.iter().any(|t| COMPOSE_NOUNS.contains(t));
+    has_verb && has_noun
+}
+
+fn is_in_compose_or_message_dialog(action: &SnapshotAction) -> bool {
+    let Some(ctx) = action.context.as_deref() else {
+        return false;
+    };
+    let lower = ctx.trim().to_ascii_lowercase();
+    if lower.is_empty() || lower.contains("search") {
+        return false;
+    }
+    lower.contains("in dialog")
+        || lower.contains("new message")
+        || lower.contains("new email")
+        || lower.contains("compose")
+        || lower.contains("reply")
+}
+
+/// Returns `true` when `action` is a page search box or Ask-AI assistant bar (e.g. `"Ask Gmail"`,
+/// `"Search mail"`, `"Search messages"`, `role="searchbox"`) outside a compose/message dialog.
+pub fn is_search_or_ai_bar(action: &SnapshotAction) -> bool {
+    if is_in_compose_or_message_dialog(action) {
+        return false;
+    }
+    if action
+        .role
+        .as_deref()
+        .is_some_and(|r| r.trim().eq_ignore_ascii_case("searchbox"))
+    {
+        return true;
+    }
+    let label_lower = action.label.trim().to_ascii_lowercase();
+    if label_lower.is_empty() {
+        return false;
+    }
+    let tokens = tokenize_ascii_words(&label_lower);
+    if tokens.is_empty() {
+        return false;
+    }
+    if tokens.first().copied() == Some("search")
+        || tokens.contains(&"searchbox")
+        || tokens
+            .windows(2)
+            .any(|w| matches!(w, ["search", _] | [_, "search"]))
+    {
+        return true;
+    }
+    if tokens.first().copied() == Some("ask")
+        && tokens.iter().skip(1).any(|t| {
+            matches!(
+                *t,
+                "gmail"
+                    | "gemini"
+                    | "ai"
+                    | "assistant"
+                    | "copilot"
+                    | "anything"
+                    | "mail"
+                    | "docs"
+                    | "drive"
+            )
+        })
+    {
+        return true;
+    }
+    tokens.windows(2).any(|w| {
+        matches!(
+            w,
+            ["ask", "gmail"] | ["ask", "gemini"] | ["ask", "ai"] | ["ai", "assistant"]
+        )
+    })
+}
+
+fn compose_target_score(action: &SnapshotAction) -> u8 {
+    if is_search_or_ai_bar(action) {
+        return 0;
+    }
+    let label_lower = action.label.trim().to_ascii_lowercase();
+    let label_tokens = tokenize_ascii_words(&label_lower);
+    let in_dialog = is_in_compose_or_message_dialog(action);
+
+    let is_body_label = label_lower.contains("message body")
+        || label_tokens.contains(&"body")
+        || label_lower.contains("post text")
+        || label_lower.contains("tweet text")
+        || label_lower.contains("reply text")
+        || label_lower.contains("what is happening")
+        || label_lower.contains("what's happening");
+    if is_body_label {
+        return if in_dialog { 5 } else { 4 };
+    }
+
+    let is_compose_label = label_lower.contains("compose")
+        || label_lower.contains("new message")
+        || label_lower.contains("message")
+        || label_lower.contains("write")
+        || label_lower.contains("reply")
+        || label_lower.contains("comment")
+        || label_lower.contains("draft");
+    if is_compose_label {
+        return if in_dialog { 4 } else { 3 };
+    }
+
+    if in_dialog {
+        let is_header_field = label_tokens.contains(&"subject")
+            || label_tokens.first().copied() == Some("to")
+            || label_tokens.contains(&"recipients")
+            || label_tokens.contains(&"cc")
+            || label_tokens.contains(&"bcc");
+        return if is_header_field { 1 } else { 2 };
+    }
+
+    0
+}
+
+fn best_compose_text_target(type_map: &HashMap<String, SnapshotAction>) -> Option<SnapshotAction> {
+    let mut best: Option<(u8, usize, &SnapshotAction)> = None;
+    for (k, action) in type_map {
+        let score = compose_target_score(action);
+        if score == 0 {
+            continue;
+        }
+        let idx = k.parse::<usize>().unwrap_or(usize::MAX);
+        if best.as_ref().is_none_or(|(best_score, best_idx, _)| {
+            score > *best_score || (score == *best_score && idx < *best_idx)
+        }) {
+            best = Some((score, idx, action));
+        }
+    }
+    best.map(|(_, _, a)| a.clone())
+}
+
 fn same_host_family(url_a: &str, url_b: &str) -> bool {
     let (Some(a), Some(b)) = (normalize_host_for_match(url_a), normalize_host_for_match(url_b))
     else {
@@ -4801,7 +5288,10 @@ fn same_host_family(url_a: &str, url_b: &str) -> bool {
     }
     matches!(
         (a.as_str(), b.as_str()),
-        ("x.com", "twitter.com") | ("twitter.com", "x.com")
+        ("x.com", "twitter.com")
+            | ("twitter.com", "x.com")
+            | ("gmail.com", "mail.google.com")
+            | ("mail.google.com", "gmail.com")
     )
 }
 
@@ -8523,6 +9013,750 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(bad_origin, BrowserError::RestrictedUrl(_)));
+
+        shutdown.cancel();
+        ext.abort();
+        let _ = srv_handle.await;
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn m7a_prepare_start_url_recovers_on_navigation_timeout_and_grants_rpc_headroom() {
+        assert_eq!(DEFAULT_NAVIGATE_WAIT_MS, 12_000);
+        assert!(same_host_family(
+            "https://gmail.com",
+            "https://mail.google.com/mail/u/0/#inbox"
+        ));
+
+        let dir = std::env::temp_dir().join(format!("orca-br-m7a-nav-{}", uuid::Uuid::new_v4()));
+        let sock = dir.join("browser.sock");
+        // Small rpc_timeout_ms (200ms) verifies navigate/open_tab_with_wait grant wait_complete_ms + 3000ms headroom!
+        let cfg = BrowserConfig {
+            socket_path: Some(sock.to_string_lossy().into_owned()),
+            rpc_timeout_ms: 200,
+            ..BrowserConfig::default()
+        };
+        let shutdown = CancellationToken::new();
+        let (mgr, srv_handle) = BrowserManager::start(cfg, shutdown.clone(), None)
+            .await
+            .unwrap();
+
+        // Phase:
+        // 0 = navigate returns navigation_timeout, list_tabs #2 shows committed mail.google.com tab -> recovers!
+        // 1 = new_tab open_tab returns navigation_timeout, list_tabs shows committed mail.google.com tab -> recovers!
+        // 2 = navigate returns navigation_timeout, list_tabs still has NO mail.google.com tab -> returns error!
+        let phase = Arc::new(AtomicUsize::new(0));
+        let ph_bg = Arc::clone(&phase);
+        let list_calls = Arc::new(AtomicUsize::new(0));
+        let lc_bg = Arc::clone(&list_calls);
+        let focused_tabs = Arc::new(Mutex::new(Vec::<i64>::new()));
+        let ft_bg = Arc::clone(&focused_tabs);
+
+        let ext = spawn_mock_extension(sock.clone(), move |req| {
+            let id = req["id"].as_str().unwrap_or("").to_string();
+            let p = ph_bg.load(Ordering::SeqCst);
+            match req["type"].as_str().unwrap_or("") {
+                "list_tabs" => {
+                    let call_n = lc_bg.fetch_add(1, Ordering::SeqCst);
+                    let tabs = match p {
+                        0 if call_n == 0 => json!([{
+                            "tab_id": 41, "window_id": 1, "index": 0, "active": true,
+                            "url": "https://example.com/", "title": "Example", "audible": false, "pinned": false
+                        }]),
+                        0 => json!([{
+                            "tab_id": 41, "window_id": 1, "index": 0, "active": false,
+                            "url": "https://mail.google.com/mail/u/0/#inbox", "title": "Inbox - Gmail", "audible": false, "pinned": false
+                        }]),
+                        1 => json!([{
+                            "tab_id": 42, "window_id": 1, "index": 1, "active": true,
+                            "url": "https://mail.google.com/mail/u/0/#inbox", "title": "Inbox - Gmail", "audible": false, "pinned": false
+                        }]),
+                        _ => json!([{
+                            "tab_id": 41, "window_id": 1, "index": 0, "active": true,
+                            "url": "https://example.com/", "title": "Example", "audible": false, "pinned": false
+                        }]),
+                    };
+                    json!({ "v": 1, "type": "response", "id": id, "ok": true, "result": { "tabs": tabs } })
+                }
+                "navigate" => json!({
+                    "v": 1, "type": "response", "id": id, "ok": false,
+                    "error": {
+                        "code": "navigation_timeout",
+                        "message": "Navigation to https://mail.google.com/ timed out after 12000ms",
+                        "stale": false
+                    }
+                }),
+                "open_tab" => json!({
+                    "v": 1, "type": "response", "id": id, "ok": false,
+                    "error": {
+                        "code": "navigation_timeout",
+                        "message": "Opening tab to https://mail.google.com/ timed out after 12000ms",
+                        "stale": false
+                    }
+                }),
+                "focus_tab" => {
+                    let tid = req["tab_id"].as_i64().unwrap_or(0);
+                    ft_bg.lock().unwrap().push(tid);
+                    json!({ "v": 1, "type": "response", "id": id, "ok": true, "result": { "tab_id": tid, "window_id": 1 } })
+                }
+                "snapshot" => {
+                    let tid = req["tab_id"].as_i64().unwrap_or(41);
+                    json!({
+                        "v": 1, "type": "response", "id": id, "ok": true,
+                        "result": {
+                            "tab_id": tid, "window_id": 1,
+                            "url": "https://mail.google.com/mail/u/0/#inbox",
+                            "origin": "https://mail.google.com",
+                            "title": "Inbox - Gmail",
+                            "snapshot_epoch": 1,
+                            "viewport": { "w": 1280.0, "h": 800.0, "scroll_x": 0.0, "scroll_y": 0.0, "scroll_height": 800.0 },
+                            "text": "Inbox Compose",
+                            "actions": [],
+                            "page_key": { "v": 1 },
+                            "guards": {},
+                            "marker": { "v": 1 }
+                        }
+                    })
+                }
+                _ => json!({ "v": 1, "type": "response", "id": id, "ok": true, "result": { "active": false } }),
+            }
+        })
+        .await;
+        wait_connected(&mgr).await;
+
+        let (dec_base, _) = spawn_mock_http_sequence(vec![
+            json!({
+                "answers": {
+                    "operation": { "choice": "done", "confidence": 0.99 },
+                    "requires_user_approval": { "noul": 0.01, "confidence": 0.99 },
+                    "is_prompt_injection": { "noul": 0.01, "confidence": 0.99 }
+                }
+            }),
+            json!({
+                "answers": {
+                    "operation": { "choice": "done", "confidence": 0.99 },
+                    "requires_user_approval": { "noul": 0.01, "confidence": 0.99 },
+                    "is_prompt_injection": { "noul": 0.01, "confidence": 0.99 }
+                }
+            }),
+        ])
+        .await;
+        let dec = DecisionClient::with_base_url(
+            DecisionsConfig::default(),
+            Some("k".into()),
+            format!("{dec_base}/v1beta/decisions"),
+        )
+        .unwrap();
+        let gem = GeminiClient::new(GeminiConfig::default()).unwrap();
+        let approval = MockApproval::new(true);
+
+        // 1. navigate returns navigation_timeout -> recovers via list_tabs + focus_tab on committed Gmail tab!
+        let out1 = mgr
+            .run_goal_with_options(
+                "Open Google Mail",
+                BrowserGoalOptions {
+                    tab_id: None,
+                    start_url: Some("https://mail.google.com/".to_string()),
+                    new_tab: None,
+                },
+                &dec,
+                &gem,
+                &approval,
+                &CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(out1.status, "done");
+        assert_eq!(
+            out1.final_url.as_deref(),
+            Some("https://mail.google.com/mail/u/0/#inbox")
+        );
+        assert_eq!(focused_tabs.lock().unwrap().as_slice(), &[41]);
+
+        // 2. new_tab=true open_tab returns navigation_timeout -> recovers committed tab 42!
+        phase.store(1, Ordering::SeqCst);
+        let out2 = mgr
+            .run_goal_with_options(
+                "Open Google Mail in a new tab",
+                BrowserGoalOptions {
+                    tab_id: None,
+                    start_url: Some("https://mail.google.com/".to_string()),
+                    new_tab: Some(true),
+                },
+                &dec,
+                &gem,
+                &approval,
+                &CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(out2.status, "done");
+        assert_eq!(focused_tabs.lock().unwrap().as_slice(), &[41, 42]);
+
+        // 3. Real navigation_timeout when NO tab committed target host still propagates navigation_timeout!
+        phase.store(2, Ordering::SeqCst);
+        let err = mgr
+            .run_goal_with_options(
+                "Open Google Mail",
+                BrowserGoalOptions {
+                    tab_id: None,
+                    start_url: Some("https://mail.google.com/".to_string()),
+                    new_tab: None,
+                },
+                &dec,
+                &gem,
+                &approval,
+                &CancellationToken::new(),
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            BrowserError::Rpc { ref code, .. } if code == "navigation_timeout"
+        ));
+
+        shutdown.cancel();
+        ext.abort();
+        let _ = srv_handle.await;
+        let _ = fs::remove_dir_all(&dir);
+
+        // 4. Verify `navigate` grants at least `wait_complete_ms + 3000ms` RPC timeout even when
+        //    `config.rpc_timeout_ms` is tiny (200ms).
+        let dir2 = std::env::temp_dir().join(format!("orca-br-m7a-headroom-{}", uuid::Uuid::new_v4()));
+        let sock2 = dir2.join("browser.sock");
+        let cfg2 = BrowserConfig {
+            socket_path: Some(sock2.to_string_lossy().into_owned()),
+            rpc_timeout_ms: 200,
+            ..BrowserConfig::default()
+        };
+        let shutdown2 = CancellationToken::new();
+        let (mgr2, srv2) = BrowserManager::start(cfg2, shutdown2.clone(), None)
+            .await
+            .unwrap();
+
+        let slow_ext = tokio::spawn({
+            let sock_path = sock2.clone();
+            async move {
+                let stream = UnixStream::connect(&sock_path).await.unwrap();
+                let (r, mut w) = stream.into_split();
+                let mut br = BufReader::new(r);
+                let hello = json!({
+                    "v": 1, "type": "hello",
+                    "extension_id": CANONICAL_EXTENSION_ID,
+                    "extension_version": "0.1.0",
+                    "browser_user_agent": "Brave-Origin/158",
+                    "capabilities": ["tabs", "navigate"]
+                });
+                w.write_all(format!("{hello}\n").as_bytes()).await.unwrap();
+                w.flush().await.unwrap();
+                while let Ok(Some(line)) =
+                    read_bounded_socket_line(&mut br, MAX_SOCKET_LINE_BYTES).await
+                {
+                    let req: Value = serde_json::from_str(&line).unwrap();
+                    let id = req["id"].as_str().unwrap_or("").to_string();
+                    // Delay 350ms > config.rpc_timeout_ms (200ms), but < wait_complete_ms (500) + 3000ms!
+                    tokio::time::sleep(Duration::from_millis(350)).await;
+                    let resp = json!({
+                        "v": 1, "type": "response", "id": id, "ok": true,
+                        "result": {
+                            "tab_id": 9,
+                            "url": "https://mail.google.com/mail/u/0/#inbox",
+                            "title": "Inbox - Gmail",
+                            "status": "loading"
+                        }
+                    });
+                    w.write_all(format!("{resp}\n").as_bytes()).await.unwrap();
+                    w.flush().await.unwrap();
+                }
+            }
+        });
+        wait_connected(&mgr2).await;
+
+        let nav_ok = mgr2
+            .navigate(Some(9), "https://mail.google.com/", 500, &CancellationToken::new())
+            .await
+            .unwrap();
+        assert_eq!(nav_ok.url, "https://mail.google.com/mail/u/0/#inbox");
+
+        shutdown2.cancel();
+        slow_ext.abort();
+        let _ = srv2.await;
+        let _ = fs::remove_dir_all(&dir2);
+    }
+
+    #[tokio::test]
+    async fn m7a_gmail_compose_guard_never_types_into_ask_gmail_and_waits_for_mounting_dialog() {
+        // 1. Pure unit invariants on compose-vs-searchbox helpers & dialog context formatting.
+        assert!(goal_is_compose_or_draft("Open Gmail, click Compose, and type Hello world"));
+        assert!(goal_is_compose_or_draft("Draft an email saying Hello world"));
+        assert!(goal_is_compose_or_draft("Write a message saying Hi"));
+        assert!(goal_is_compose_or_draft("Reply with Thanks"));
+        assert!(goal_is_compose_or_draft("Send an email to bob@example.com"));
+        assert!(!goal_is_compose_or_draft("Search Gmail for invoices"));
+        assert!(!goal_is_compose_or_draft("Find the email from Alice"));
+        assert!(!goal_is_compose_or_draft("Ask Gmail when my flight departs"));
+        assert!(!goal_is_compose_or_draft("Scroll to the bottom"));
+
+        assert!(is_composer_opener_label("Compose"));
+        assert!(is_composer_opener_label("New message"));
+        assert!(is_composer_opener_label("Reply"));
+        assert!(is_composer_opener_label("Forward"));
+        assert!(!is_composer_opener_label("Send"));
+        assert!(!is_composer_opener_label("Delete"));
+
+        let ask_gmail = SnapshotAction {
+            id: "e1".to_string(),
+            kind: "type_text".to_string(),
+            node_id: Some(5),
+            role: Some("textbox".to_string()),
+            label: "Ask Gmail".to_string(),
+            context: None,
+            value: String::new(),
+            current_value: Some(String::new()),
+            option_value: None,
+            checked: None,
+            selected: None,
+            expanded: None,
+            delta_y: None,
+            rect: None,
+        };
+        let search_mail = SnapshotAction {
+            role: Some("searchbox".to_string()),
+            label: "Search mail".to_string(),
+            ..ask_gmail.clone()
+        };
+        let msg_body = SnapshotAction {
+            id: "e2".to_string(),
+            node_id: Some(50),
+            role: Some("textbox".to_string()),
+            label: "Message Body".to_string(),
+            context: Some("in dialog: New Message".to_string()),
+            ..ask_gmail.clone()
+        };
+        let subj_field = SnapshotAction {
+            id: "e3".to_string(),
+            node_id: Some(51),
+            role: Some("textbox".to_string()),
+            label: "Subject".to_string(),
+            context: Some("in dialog: New Message".to_string()),
+            ..ask_gmail.clone()
+        };
+        assert!(is_search_or_ai_bar(&ask_gmail));
+        assert!(is_search_or_ai_bar(&search_mail));
+        assert!(!is_search_or_ai_bar(&msg_body));
+        assert!(!is_search_or_ai_bar(&subj_field));
+        assert_eq!(
+            format_action_summary_line("1", &msg_body),
+            "[1] textbox \"Message Body\" (in dialog: New Message)"
+        );
+
+        let mixed_map = HashMap::from([
+            ("1".to_string(), ask_gmail.clone()),
+            ("2".to_string(), subj_field.clone()),
+            ("3".to_string(), msg_body.clone()),
+        ]);
+        let best = best_compose_text_target(&mixed_map).unwrap();
+        assert_eq!(best.node_id, Some(50));
+
+        // 2. End-to-end Gmail Compose flow reproducing turn `43a6ca66`:
+        //    - Step 1: Click "Compose" (node 10) -> triggers post-click SPA settle.
+        //    - Step 2 (Snapshot 2): Compose dialog NOT mounted yet (only "Ask Gmail" node 5 present);
+        //      decision mistakenly picks `type_text` target "1" ("Ask Gmail") -> guard MUST defer to
+        //      wait + re-snapshot instead of typing into "Ask Gmail"!
+        //    - Step 3 (Snapshot 3): Compose dialog IS mounted ("Ask Gmail" node 5 + "Message Body" node 50
+        //      with `context: "in dialog: New Message"` + "Send" node 52). Guard excludes "Ask Gmail" and
+        //      types "Hello world" cleanly into "Message Body" (node 50)!
+        //    - Step 4: Done.
+        let dir = std::env::temp_dir().join(format!("orca-br-m7a-gmail-{}", uuid::Uuid::new_v4()));
+        let sock = dir.join("browser.sock");
+        let cfg = BrowserConfig {
+            socket_path: Some(sock.to_string_lossy().into_owned()),
+            screenshot_on_high_risk: false,
+            ..BrowserConfig::default()
+        };
+        let shutdown = CancellationToken::new();
+        let (mgr, srv_handle) = BrowserManager::start(cfg, shutdown.clone(), None)
+            .await
+            .unwrap();
+
+        let snap_count = Arc::new(AtomicUsize::new(0));
+        let sc_bg = Arc::clone(&snap_count);
+        let typed_events = Arc::new(Mutex::new(Vec::<(u64, String)>::new()));
+        let te_bg = Arc::clone(&typed_events);
+        let clicked_nodes = Arc::new(Mutex::new(Vec::<u64>::new()));
+        let cn_bg = Arc::clone(&clicked_nodes);
+
+        let ext = spawn_mock_extension(sock.clone(), move |req| {
+            let id = req["id"].as_str().unwrap_or("").to_string();
+            match req["type"].as_str().unwrap_or("") {
+                "snapshot" => {
+                    let n = sc_bg.fetch_add(1, Ordering::SeqCst);
+                    let (text, actions, guards) = match n {
+                        // Snapshot 0: Inbox with Compose button + Ask Gmail search bar
+                        0 => (
+                            "Gmail Inbox",
+                            json!([
+                                { "id": "e1", "kind": "type_text", "node_id": 5, "role": "textbox", "label": "Ask Gmail" },
+                                { "id": "e2", "kind": "click", "node_id": 10, "role": "button", "label": "Compose" }
+                            ]),
+                            json!({ "5": [5, "textbox", "Ask Gmail"], "10": [10, "button", "Compose"] }),
+                        ),
+                        // Snapshot 1: Right after clicking Compose — modal still mounting (only Ask Gmail visible!)
+                        1 => (
+                            "Gmail Inbox loading compose",
+                            json!([
+                                { "id": "e1", "kind": "type_text", "node_id": 5, "role": "textbox", "label": "Ask Gmail" },
+                                { "id": "e2", "kind": "click", "node_id": 10, "role": "button", "label": "Compose" }
+                            ]),
+                            json!({ "5": [5, "textbox", "Ask Gmail"], "10": [10, "button", "Compose"] }),
+                        ),
+                        // Snapshot 2: Compose modal mounted! Both Ask Gmail AND Message Body (in dialog: New Message) exist
+                        2 => (
+                            "Gmail Inbox New Message",
+                            json!([
+                                { "id": "e1", "kind": "type_text", "node_id": 5, "role": "textbox", "label": "Ask Gmail" },
+                                { "id": "e2", "kind": "type_text", "node_id": 50, "role": "textbox", "label": "Message Body", "context": "in dialog: New Message" },
+                                { "id": "e3", "kind": "click", "node_id": 52, "role": "button", "label": "Send", "context": "in dialog: New Message" }
+                            ]),
+                            json!({
+                                "5": [5, "textbox", "Ask Gmail"],
+                                "50": [50, "textbox", "Message Body"],
+                                "52": [52, "button", "Send"]
+                            }),
+                        ),
+                        // Snapshot 3: Draft typed in Message Body
+                        _ => (
+                            "Gmail Inbox New Message Hello world",
+                            json!([
+                                { "id": "e1", "kind": "type_text", "node_id": 5, "role": "textbox", "label": "Ask Gmail" },
+                                { "id": "e2", "kind": "type_text", "node_id": 50, "role": "textbox", "label": "Message Body", "context": "in dialog: New Message", "current_value": "Hello world" },
+                                { "id": "e3", "kind": "click", "node_id": 52, "role": "button", "label": "Send", "context": "in dialog: New Message" }
+                            ]),
+                            json!({
+                                "5": [5, "textbox", "Ask Gmail"],
+                                "50": [50, "textbox", "Message Body", "Hello world"],
+                                "52": [52, "button", "Send"]
+                            }),
+                        ),
+                    };
+                    json!({
+                        "v": 1, "type": "response", "id": id, "ok": true,
+                        "result": {
+                            "tab_id": 31, "window_id": 1,
+                            "url": "https://mail.google.com/mail/u/0/#inbox",
+                            "origin": "https://mail.google.com",
+                            "title": "Inbox - Gmail",
+                            "snapshot_epoch": (n as u64) + 1,
+                            "viewport": { "w": 1440.0, "h": 900.0, "scroll_x": 0.0, "scroll_y": 0.0, "scroll_height": 900.0 },
+                            "text": text,
+                            "actions": actions,
+                            "page_key": { "v": n },
+                            "guards": guards,
+                            "marker": { "v": n }
+                        }
+                    })
+                }
+                "act" => {
+                    let kind = req["kind"].as_str().unwrap_or("");
+                    let nid = req["node_id"].as_u64().unwrap_or(0);
+                    if kind == "click" {
+                        cn_bg.lock().unwrap().push(nid);
+                    } else if kind == "type_text" {
+                        te_bg
+                            .lock()
+                            .unwrap()
+                            .push((nid, req["text"].as_str().unwrap_or("").to_string()));
+                    }
+                    json!({
+                        "v": 1, "type": "response", "id": id, "ok": true,
+                        "result": {
+                            "executed_kind": kind, "node_id": nid,
+                            "url": "https://mail.google.com/mail/u/0/#inbox",
+                            "title": "Inbox - Gmail", "settled_ms": 10
+                        }
+                    })
+                }
+                _ => json!({ "v": 1, "type": "response", "id": id, "ok": true, "result": { "active": false } }),
+            }
+        })
+        .await;
+        wait_connected(&mgr).await;
+
+        let (dec_base, _) = spawn_mock_http_sequence(vec![
+            // Decision 1: Click "Compose"
+            json!({
+                "answers": {
+                    "operation": { "choice": "click", "confidence": 0.98 },
+                    "click_target": { "choice": "1", "confidence": 0.98 },
+                    "requires_user_approval": { "noul": 0.02, "confidence": 0.98 },
+                    "is_prompt_injection": { "noul": 0.01, "confidence": 0.99 }
+                }
+            }),
+            // Decision 2: Compose not mounted yet — model mistakenly tries to type into target "1" (Ask Gmail)!
+            json!({
+                "answers": {
+                    "operation": { "choice": "type_text", "confidence": 0.92 },
+                    "type_text_target": { "choice": "1", "confidence": 0.92 },
+                    "requires_user_approval": { "noul": 0.02, "confidence": 0.98 },
+                    "is_prompt_injection": { "noul": 0.01, "confidence": 0.99 }
+                }
+            }),
+            // Decision 3: Compose mounted — Ask Gmail excluded, Message Body is target "1"!
+            json!({
+                "answers": {
+                    "operation": { "choice": "type_text", "confidence": 0.98 },
+                    "type_text_target": { "choice": "1", "confidence": 0.98 },
+                    "requires_user_approval": { "noul": 0.02, "confidence": 0.98 },
+                    "is_prompt_injection": { "noul": 0.01, "confidence": 0.99 }
+                }
+            }),
+            // Decision 4: Done!
+            json!({
+                "answers": {
+                    "operation": { "choice": "done", "confidence": 0.99 },
+                    "requires_user_approval": { "noul": 0.01, "confidence": 0.99 },
+                    "is_prompt_injection": { "noul": 0.01, "confidence": 0.99 }
+                }
+            }),
+        ])
+        .await;
+        let (gem_base, gem_hits) = spawn_mock_http_sequence(vec![json!({
+            "candidates": [{
+                "content": { "role": "model", "parts": [{ "text": "{\"text\": \"Hello world\"}" }] }
+            }]
+        })])
+        .await;
+        let dec = DecisionClient::with_base_url(
+            DecisionsConfig::default(),
+            Some("k".into()),
+            format!("{dec_base}/v1beta/decisions"),
+        )
+        .unwrap();
+        let gem = GeminiClient::new(GeminiConfig {
+            api_key: Some("k".into()),
+            api_base_url: gem_base,
+            ..GeminiConfig::default()
+        })
+        .unwrap();
+        let deny_gate = MockApproval::new(false);
+
+        let out = mgr
+            .run_goal(
+                "Open Compose and type Hello world in the email body",
+                Some(31),
+                &dec,
+                &gem,
+                &deny_gate,
+                &CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(out.status, "done");
+        assert_eq!(out.steps, 3); // click Compose -> guard wait -> type_text Message Body
+        assert!(!out.approval_requested);
+        assert_eq!(clicked_nodes.lock().unwrap().as_slice(), &[10]);
+        assert_eq!(
+            typed_events.lock().unwrap().as_slice(),
+            &[(50, "Hello world".to_string())],
+            "MUST type Hello world ONLY into Message Body (node 50), NEVER into Ask Gmail (node 5)!"
+        );
+        assert_eq!(
+            gem_hits.load(Ordering::SeqCst),
+            1,
+            "Deferred premature type_text MUST NOT waste a Gemini text-generation call"
+        );
+        assert!(
+            out.action_log.iter().any(|l| l.contains("step 2: wait")),
+            "expected guard-converted wait step in action_log: {:?}",
+            out.action_log
+        );
+        assert!(
+            out.action_log
+                .iter()
+                .any(|l| l.contains("type_text textbox 'Message Body' (in dialog: New Message)")),
+            "expected dialog-tagged Message Body entry in action_log: {:?}",
+            out.action_log
+        );
+
+        // 3. Security invariant check: clicking "Send" inside Compose dialog STILL gates on ApprovalOverlay!
+        let (dec_send_base, _) = spawn_mock_http_sequence(vec![json!({
+            "answers": {
+                "operation": { "choice": "click", "confidence": 0.99 },
+                "click_target": { "choice": "1", "confidence": 0.99 },
+                "requires_user_approval": { "noul": 0.05, "confidence": 0.95 },
+                "is_prompt_injection": { "noul": 0.01, "confidence": 0.99 }
+            }
+        })])
+        .await;
+        let dec_send = DecisionClient::with_base_url(
+            DecisionsConfig::default(),
+            Some("k".into()),
+            format!("{dec_send_base}/v1beta/decisions"),
+        )
+        .unwrap();
+        let send_out = mgr
+            .run_goal(
+                "Send the email",
+                Some(31),
+                &dec_send,
+                &gem,
+                &deny_gate,
+                &CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(send_out.status, "denied");
+        assert!(send_out.approval_requested);
+        assert_eq!(deny_gate.requests.lock().unwrap().len(), 1);
+
+        shutdown.cancel();
+        ext.abort();
+        let _ = srv_handle.await;
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn m7a_compose_guard_caps_consecutive_defer_waits_at_two_and_never_types_searchbox() {
+        // Simulates a stuck Gmail page where a ticking clock mutates `snap.text` on every snapshot
+        // (so `unchanged_wait_streak` never trips) and Compose NEVER mounts after clicking Compose.
+        // The compose guard MUST cap defer waits at `MAX_COMPOSE_GUARD_DEFERS` (2), stop cleanly
+        // with `blocked` without burning `max_steps`, and NEVER type into "Ask Gmail"!
+        let dir = std::env::temp_dir().join(format!("orca-br-m7a-cap-{}", uuid::Uuid::new_v4()));
+        let sock = dir.join("browser.sock");
+        let cfg = BrowserConfig {
+            socket_path: Some(sock.to_string_lossy().into_owned()),
+            max_steps: 12,
+            screenshot_on_high_risk: false,
+            ..BrowserConfig::default()
+        };
+        let shutdown = CancellationToken::new();
+        let (mgr, srv_handle) = BrowserManager::start(cfg, shutdown.clone(), None)
+            .await
+            .unwrap();
+
+        let snap_seq = Arc::new(AtomicUsize::new(0));
+        let ss_bg = Arc::clone(&snap_seq);
+        let typed_count = Arc::new(AtomicUsize::new(0));
+        let tc_bg = Arc::clone(&typed_count);
+
+        let ext = spawn_mock_extension(sock.clone(), move |req| {
+            let id = req["id"].as_str().unwrap_or("").to_string();
+            match req["type"].as_str().unwrap_or("") {
+                "snapshot" => {
+                    let n = ss_bg.fetch_add(1, Ordering::SeqCst);
+                    json!({
+                        "v": 1, "type": "response", "id": id, "ok": true,
+                        "result": {
+                            "tab_id": 32, "window_id": 1,
+                            "url": "https://mail.google.com/mail/u/0/#inbox",
+                            "origin": "https://mail.google.com",
+                            "title": "Inbox - Gmail",
+                            "snapshot_epoch": (n as u64) + 1,
+                            "viewport": { "w": 1440.0, "h": 900.0, "scroll_x": 0.0, "scroll_y": 0.0, "scroll_height": 900.0 },
+                            // Dynamic text changes every snapshot to defeat unchanged_wait_streak
+                            "text": format!("Gmail Inbox tick #{n}"),
+                            "actions": [
+                                { "id": "e1", "kind": "type_text", "node_id": 5, "role": "textbox", "label": "Ask Gmail" },
+                                { "id": "e2", "kind": "click", "node_id": 10, "role": "button", "label": "Compose" }
+                            ],
+                            "page_key": { "v": n },
+                            "guards": {
+                                "5": [5, "textbox", "Ask Gmail"],
+                                "10": [10, "button", "Compose"]
+                            },
+                            "marker": { "v": n }
+                        }
+                    })
+                }
+                "act" => {
+                    if req["kind"].as_str() == Some("type_text") {
+                        tc_bg.fetch_add(1, Ordering::SeqCst);
+                    }
+                    json!({
+                        "v": 1, "type": "response", "id": id, "ok": true,
+                        "result": {
+                            "executed_kind": req["kind"], "node_id": req["node_id"],
+                            "url": "https://mail.google.com/mail/u/0/#inbox",
+                            "title": "Inbox - Gmail", "settled_ms": 10
+                        }
+                    })
+                }
+                _ => json!({ "v": 1, "type": "response", "id": id, "ok": true, "result": { "active": false } }),
+            }
+        })
+        .await;
+        wait_connected(&mgr).await;
+
+        let bad_type_decision = json!({
+            "answers": {
+                "operation": { "choice": "type_text", "confidence": 0.92 },
+                "type_text_target": { "choice": "1", "confidence": 0.92 },
+                "requires_user_approval": { "noul": 0.02, "confidence": 0.98 },
+                "is_prompt_injection": { "noul": 0.01, "confidence": 0.99 }
+            }
+        });
+        let (dec_base, dec_hits) = spawn_mock_http_sequence(vec![
+            // Decision 1: Click "Compose"
+            json!({
+                "answers": {
+                    "operation": { "choice": "click", "confidence": 0.98 },
+                    "click_target": { "choice": "1", "confidence": 0.98 },
+                    "requires_user_approval": { "noul": 0.02, "confidence": 0.98 },
+                    "is_prompt_injection": { "noul": 0.01, "confidence": 0.99 }
+                }
+            }),
+            // Decisions 2..6: model repeatedly tries to type into "Ask Gmail"
+            bad_type_decision.clone(),
+            bad_type_decision.clone(),
+            bad_type_decision.clone(),
+            bad_type_decision,
+        ])
+        .await;
+        let dec = DecisionClient::with_base_url(
+            DecisionsConfig::default(),
+            Some("k".into()),
+            format!("{dec_base}/v1beta/decisions"),
+        )
+        .unwrap();
+        let gem = GeminiClient::new(GeminiConfig::default()).unwrap();
+        let approval = MockApproval::new(false);
+
+        let out = mgr
+            .run_goal(
+                "Open Compose and draft an email saying Hello world",
+                Some(32),
+                &dec,
+                &gem,
+                &approval,
+                &CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(out.status, "blocked");
+        assert!(out.summary.contains("Ask Gmail"));
+        assert_eq!(
+            out.steps, 3,
+            "expected strictly 1 click + 2 capped defer waits = 3 steps (not max_steps=12), got {:?}",
+            out.action_log
+        );
+        assert_eq!(
+            dec_hits.load(Ordering::SeqCst),
+            4,
+            "expected 4 decision calls (click + 2 defer waits + 1 blocked stop)"
+        );
+        assert_eq!(
+            typed_count.load(Ordering::SeqCst),
+            0,
+            "MUST NEVER type into Ask Gmail after compose-guard defer cap is reached"
+        );
+        let wait_count = out
+            .action_log
+            .iter()
+            .filter(|entry| entry.contains(": wait"))
+            .count();
+        assert_eq!(wait_count, MAX_COMPOSE_GUARD_DEFERS);
 
         shutdown.cancel();
         ext.abort();

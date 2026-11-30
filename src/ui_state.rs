@@ -194,6 +194,21 @@ pub struct UiJobAnnouncement {
     pub message: String,
 }
 
+/// Compact local file index status summary exposed in `ui_state.json` (`file_index_summary`)
+/// for the Orca Drawer status chip.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UiFileIndexSummary {
+    pub state: String,
+    pub roots_done: usize,
+    pub roots_total: usize,
+    pub total_files: usize,
+    pub total_folders: usize,
+    pub total_snippets: usize,
+    pub watched_dirs: usize,
+    pub degraded_dirs: usize,
+    pub last_scan_label: String,
+}
+
 /// Full JSON snapshot written atomically to `~/.local/state/orca/ui_state.json` (`0o600`).
 ///
 /// Every field is always serialized (using `null` when absent) so QML consumers can bind
@@ -236,6 +251,8 @@ pub struct UiStateSnapshot {
     pub active_glance: Option<A2UiSurface>,
     #[serde(default)]
     pub usage_summary: Option<UiUsageSummary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file_index_summary: Option<UiFileIndexSummary>,
     #[serde(default)]
     pub active_thread_turns: usize,
     #[serde(default)]
@@ -726,6 +743,7 @@ impl UiStatePublisher {
             drawer_surfaces: Vec::new(),
             active_glance: None,
             usage_summary: None,
+            file_index_summary: None,
             active_thread_turns: 0,
             discourse_mode: None,
             browser_connected: false,
@@ -1173,6 +1191,27 @@ impl UiStatePublisher {
     pub fn set_usage_summary(&self, summary: UiUsageSummary) {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         inner.snapshot.usage_summary = Some(summary);
+        inner.snapshot.updated_at_ms = Utc::now().timestamp_millis();
+        self.persist_locked(&mut inner.snapshot);
+    }
+
+    /// Atomically updates `file_index_summary` in `ui_state.json` without disturbing the live
+    /// pill presence state, skipping redundant disk writes when unchanged.
+    pub fn set_file_index_summary(&self, summary: Option<UiFileIndexSummary>) {
+        let clean = summary.map(|mut s| {
+            s.state = match s.state.trim().to_ascii_lowercase().as_str() {
+                "scanning" => "scanning".to_string(),
+                "ready" => "ready".to_string(),
+                _ => "idle".to_string(),
+            };
+            s.last_scan_label = sanitize_bounded(&s.last_scan_label, 48);
+            s
+        });
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if inner.snapshot.file_index_summary == clean {
+            return;
+        }
+        inner.snapshot.file_index_summary = clean;
         inner.snapshot.updated_at_ms = Utc::now().timestamp_millis();
         self.persist_locked(&mut inner.snapshot);
     }
@@ -1960,6 +1999,109 @@ mod tests {
         assert_eq!(with_m5["usage_summary"]["today_local_pct"], 71);
         assert_eq!(with_m5["usage_summary"]["today_tokens"], 4200);
         assert_eq!(with_m5["usage_summary"]["active_timers"], 2);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn publisher_file_index_summary_publishes_atomically_and_skips_redundant_writes() {
+        let root = std::env::temp_dir().join(format!("orca-ui-fileidx-{}", uuid::Uuid::new_v4()));
+        let ui_path = root.join("orca").join("ui_state.json");
+
+        let pub_arc = UiStatePublisher::new(
+            ui_path.clone(),
+            Some("gemini-3.5-flash-lite"),
+            "kokoro",
+            false,
+            false,
+            false,
+            None,
+        );
+
+        // Default snapshot omits `file_index_summary` cleanly (skip_serializing_if = None).
+        let raw_initial: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&ui_path).unwrap()).unwrap();
+        assert!(raw_initial.get("file_index_summary").is_none());
+        let seq0 = pub_arc.snapshot().seq;
+
+        // Setting None when already None skips redundant disk write.
+        pub_arc.set_file_index_summary(None);
+        assert_eq!(pub_arc.snapshot().seq, seq0);
+
+        // Publish scanning summary (with dirty chars in last_scan_label to verify sanitization).
+        let scanning = UiFileIndexSummary {
+            state: "scanning".to_string(),
+            roots_done: 3,
+            roots_total: 6,
+            total_files: 64,
+            total_folders: 12,
+            total_snippets: 18,
+            watched_dirs: 3,
+            degraded_dirs: 1,
+            last_scan_label: "  scanning...\n\u{202E}  ".to_string(),
+        };
+        pub_arc.set_file_index_summary(Some(scanning.clone()));
+        let seq1 = pub_arc.snapshot().seq;
+        assert_eq!(seq1, seq0 + 1);
+        let raw_scan: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&ui_path).unwrap()).unwrap();
+        assert_eq!(raw_scan["file_index_summary"]["state"], "scanning");
+        assert_eq!(raw_scan["file_index_summary"]["roots_done"], 3);
+        assert_eq!(raw_scan["file_index_summary"]["roots_total"], 6);
+        assert_eq!(raw_scan["file_index_summary"]["total_files"], 64);
+        assert_eq!(raw_scan["file_index_summary"]["total_folders"], 12);
+        assert_eq!(raw_scan["file_index_summary"]["total_snippets"], 18);
+        assert_eq!(raw_scan["file_index_summary"]["watched_dirs"], 3);
+        assert_eq!(raw_scan["file_index_summary"]["degraded_dirs"], 1);
+        assert_eq!(raw_scan["file_index_summary"]["last_scan_label"], "scanning...");
+
+        // Re-publishing identical summary skips redundant disk write (seq unchanged).
+        pub_arc.set_file_index_summary(Some(scanning));
+        assert_eq!(pub_arc.snapshot().seq, seq1);
+
+        // Updating to ready persists and survives transient set_idle().
+        let ready = UiFileIndexSummary {
+            state: "ready".to_string(),
+            roots_done: 6,
+            roots_total: 6,
+            total_files: 120,
+            total_folders: 30,
+            total_snippets: 42,
+            watched_dirs: 6,
+            degraded_dirs: 0,
+            last_scan_label: "just now".to_string(),
+        };
+        pub_arc.set_file_index_summary(Some(ready.clone()));
+        let seq2 = pub_arc.snapshot().seq;
+        assert_eq!(seq2, seq1 + 1);
+        pub_arc.set_idle();
+        assert_eq!(pub_arc.snapshot().file_index_summary, Some(ready));
+
+        // Unknown state normalizes safely to "idle".
+        pub_arc.set_file_index_summary(Some(UiFileIndexSummary {
+            state: "bogus".to_string(),
+            roots_done: 0,
+            roots_total: 6,
+            total_files: 0,
+            total_folders: 0,
+            total_snippets: 0,
+            watched_dirs: 0,
+            degraded_dirs: 0,
+            last_scan_label: "".to_string(),
+        }));
+        assert_eq!(
+            pub_arc.snapshot().file_index_summary.as_ref().unwrap().state,
+            "idle"
+        );
+
+        // Clearing back to None removes the JSON key and skips redundant None writes.
+        pub_arc.set_file_index_summary(None);
+        let seq_cleared = pub_arc.snapshot().seq;
+        let raw_cleared: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&ui_path).unwrap()).unwrap();
+        assert!(raw_cleared.get("file_index_summary").is_none());
+        pub_arc.set_file_index_summary(None);
+        assert_eq!(pub_arc.snapshot().seq, seq_cleared);
 
         let _ = fs::remove_dir_all(&root);
     }

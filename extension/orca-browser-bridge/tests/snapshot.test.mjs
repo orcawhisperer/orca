@@ -2890,3 +2890,184 @@ test("M2.7 Audit #2: executeYoutubeMediaControlMain is synchronous and immune to
   assert.equal(calls.length, 0);
   assert.equal(evilCtx.thenTrapCount, 0);
 });
+
+test("M7a: Gmail-like 220-row inbox NEVER evicts bottom-of-body Compose role=dialog and tags dialog context", async () => {
+  const dom = createMockDom({
+    url: "https://mail.google.com/mail/u/0/#inbox",
+    title: "Inbox - user@example.com - Gmail",
+    width: 1440,
+    height: 900,
+    scrollHeight: 900,
+  });
+  dom.mount();
+  try {
+    // 1. Top header: Ask Gmail textbox + Search mail box + Compose button
+    const header = dom.el("header", {}, { rect: { x: 0, y: 0, width: 1440, height: 64 } }, [
+      dom.el(
+        "input",
+        { type: "text", "aria-label": "Ask Gmail" },
+        { rect: { x: 260, y: 12, width: 420, height: 40 } },
+      ),
+      dom.el(
+        "input",
+        { type: "search", "aria-label": "Search mail" },
+        { rect: { x: 700, y: 12, width: 320, height: 40 } },
+      ),
+    ]);
+    const sidebar = dom.el("nav", {}, { rect: { x: 0, y: 64, width: 220, height: 800 } }, [
+      dom.el("button", {}, { rect: { x: 16, y: 80, width: 140, height: 44 } }, ["Compose"]),
+      dom.el("a", { href: "#inbox" }, { rect: { x: 16, y: 140, width: 140, height: 32 } }, ["Inbox"]),
+      dom.el("a", { href: "#sent" }, { rect: { x: 16, y: 180, width: 140, height: 32 } }, ["Sent"]),
+    ]);
+    dom.body.appendChild(header);
+    dom.body.appendChild(sidebar);
+
+    // 2. 220 inbox rows BEFORE the Compose modal (~660 interactive controls!)
+    const grid = dom.el("div", { role: "grid" }, { rect: { x: 220, y: 64, width: 1200, height: 800 } });
+    for (let i = 0; i < 220; i += 1) {
+      const y = 70 + (i % 25) * 30;
+      const row = dom.el("div", { role: "row" }, { rect: { x: 220, y, width: 1180, height: 28 } }, [
+        dom.el(
+          "div",
+          { role: "checkbox", "aria-label": `Select message ${i}` },
+          { rect: { x: 230, y: y + 4, width: 18, height: 18 } },
+        ),
+        dom.el(
+          "button",
+          { "aria-label": `Star message ${i}` },
+          { rect: { x: 260, y: y + 4, width: 18, height: 18 } },
+        ),
+        dom.el(
+          "div",
+          { role: "gridcell" },
+          { rect: { x: 300, y: y + 4, width: 700, height: 20 } },
+          [`Email Thread #${i}`],
+        ),
+      ]);
+      grid.appendChild(row);
+    }
+    dom.body.appendChild(grid);
+
+    // 3. Bottom-of-<body> Gmail Compose popup (role="dialog", internal layout <table>!)
+    const composeDialog = dom.el(
+      "div",
+      { role: "dialog", "aria-label": "New Message" },
+      { rect: { x: 880, y: 360, width: 520, height: 500 } },
+      [
+        dom.el("h2", {}, { rect: { x: 890, y: 370, width: 300, height: 28 } }, ["New Message"]),
+        dom.el("table", {}, { rect: { x: 890, y: 405, width: 500, height: 420 } }, [
+          dom.el("tr", {}, { rect: { x: 890, y: 405, width: 500, height: 36 } }, [
+            dom.el(
+              "input",
+              { role: "combobox", "aria-label": "To recipients" },
+              { rect: { x: 900, y: 410, width: 460, height: 28 } },
+            ),
+          ]),
+          dom.el("tr", {}, { rect: { x: 890, y: 445, width: 500, height: 36 } }, [
+            dom.el(
+              "input",
+              { type: "text", name: "subjectbox", "aria-label": "Subject", placeholder: "Subject" },
+              { rect: { x: 900, y: 450, width: 460, height: 28 } },
+            ),
+          ]),
+          dom.el("tr", {}, { rect: { x: 890, y: 485, width: 500, height: 280 } }, [
+            dom.el(
+              "div",
+              { role: "textbox", contenteditable: "true", "aria-label": "Message Body" },
+              { rect: { x: 900, y: 490, width: 460, height: 260 } },
+            ),
+          ]),
+          dom.el("tr", {}, { rect: { x: 890, y: 775, width: 500, height: 44 } }, [
+            dom.el("button", { "aria-label": "Send" }, { rect: { x: 900, y: 780, width: 90, height: 34 } }, ["Send"]),
+            dom.el(
+              "button",
+              { "aria-label": "Discard draft permanently" },
+              { rect: { x: 1300, y: 780, width: 60, height: 34 } },
+              ["Discard"],
+            ),
+          ]),
+        ]),
+      ],
+    );
+    dom.body.appendChild(composeDialog);
+
+    // Run through serialized MV3 `new Function` to verify 100% self-containment!
+    const serialized = new Function(`return (${executeOrcaPageCommand.toString()});`)();
+    const snap = await serialized("snapshot", {});
+
+    const interactive = snap.actions.filter((a) => a.node_id !== null);
+    assert.equal(interactive.length, 200);
+    assert.ok(snap.omitted_actions > 400, `expected >400 omitted inbox actions, got ${snap.omitted_actions}`);
+
+    // ALL Compose dialog fields MUST survive the 200-action cap and appear with dialog context!
+    const toAct = snap.actions.find((a) => a.kind === "type_text" && a.label === "To recipients");
+    const subjAct = snap.actions.find((a) => a.kind === "type_text" && a.label === "Subject");
+    const bodyAct = snap.actions.find((a) => a.kind === "type_text" && a.label === "Message Body");
+    const sendAct = snap.actions.find((a) => a.kind === "click" && a.label === "Send");
+    const discardAct = snap.actions.find(
+      (a) => a.kind === "click" && a.label === "Discard draft permanently",
+    );
+    const askGmailAct = snap.actions.find((a) => a.kind === "type_text" && a.label === "Ask Gmail");
+
+    assert.ok(toAct, "To recipients textbox MUST NOT be evicted by 220 inbox rows");
+    assert.ok(subjAct, "Subject textbox MUST NOT be evicted by 220 inbox rows");
+    assert.ok(bodyAct, "Message Body textbox MUST NOT be evicted by 220 inbox rows");
+    assert.ok(sendAct, "Send button inside Compose dialog MUST NOT be evicted");
+    assert.ok(discardAct, "Long-label Discard button inside Compose dialog MUST NOT be evicted");
+    assert.ok(askGmailAct, "Ask Gmail top-bar textbox still present in Tier 1");
+
+    for (const dlgAct of [toAct, subjAct, bodyAct, sendAct, discardAct]) {
+      assert.equal(dlgAct.context, "in dialog: New Message");
+      assert.equal(dlgAct.in_dialog, true);
+    }
+    assert.equal(askGmailAct.in_dialog, undefined);
+
+    // Dialog (Tier 0) MUST appear ahead of Ask Gmail (Tier 1), which appears ahead of inbox rows (Tier 3)
+    const bodyIdx = snap.actions.indexOf(bodyAct);
+    const askIdx = snap.actions.indexOf(askGmailAct);
+    const firstGridIdx = snap.actions.findIndex((a) => a.label.startsWith("Select message "));
+    assert.ok(bodyIdx < askIdx, `expected Message Body (${bodyIdx}) ahead of Ask Gmail (${askIdx})`);
+    assert.ok(askIdx < firstGridIdx, `expected Ask Gmail (${askIdx}) ahead of inbox rows (${firstGridIdx})`);
+
+    // Also verify `<dialog open>` without aria-label resolves heading + focused activeElement without dialog survives cap
+    composeDialog.remove();
+    const openNativeDlg = dom.el(
+      "dialog",
+      { open: "" },
+      { rect: { x: 400, y: 200, width: 480, height: 320 } },
+      [
+        dom.el("h2", {}, { rect: { x: 410, y: 210, width: 300, height: 28 } }, ["Compose Reply"]),
+        dom.el(
+          "textarea",
+          { "aria-label": "Write your reply message body here" },
+          { rect: { x: 410, y: 250, width: 440, height: 180 } },
+        ),
+      ],
+    );
+    dom.body.appendChild(openNativeDlg);
+    const snap2 = await serialized("snapshot", {});
+    const replyAct = snap2.actions.find(
+      (a) => a.kind === "type_text" && a.label === "Write your reply message body here",
+    );
+    assert.ok(replyAct, "native <dialog open> textarea MUST NOT be evicted");
+    assert.equal(replyAct.context, "in dialog: Compose Reply");
+    assert.equal(replyAct.in_dialog, true);
+
+    // Verify focused doc.activeElement at bottom of <body> survives >200 cap even outside a dialog
+    openNativeDlg.remove();
+    const bottomFocusedBtn = dom.el(
+      "div",
+      { role: "textbox", contenteditable: "true", "aria-label": "Quick Reply Editor" },
+      { rect: { x: 300, y: 820, width: 400, height: 50 } },
+    );
+    dom.body.appendChild(bottomFocusedBtn);
+    dom.doc.activeElement = bottomFocusedBtn;
+    const snap3 = await serialized("snapshot", {});
+    const quickReplyAct = snap3.actions.find(
+      (a) => a.kind === "type_text" && a.label === "Quick Reply Editor",
+    );
+    assert.ok(quickReplyAct, "doc.activeElement editable field MUST survive 200-action cap");
+  } finally {
+    dom.unmount();
+  }
+});

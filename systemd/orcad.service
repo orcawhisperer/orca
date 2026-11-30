@@ -15,6 +15,9 @@ ExecStart=%h/.local/bin/orcad
 Restart=on-failure
 RestartSec=2
 NoNewPrivileges=true
+# Keep orcad lightweight and protected from OOM kills; delegated workers run in
+# isolated transient .scope cgroups so systemd-oomd never kills the voice daemon first.
+OOMScoreAdjust=-200
 
 [Install]
 WantedBy=graphical-session.target

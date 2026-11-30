@@ -8,8 +8,8 @@ import qs.Ui as Ui
 import "Model.js" as Model
 
 // Orca Drawer built on Omarchy's KeyboardPanel.
-// Shows live engine status, latency/routing metrics, quick voice controls,
-// live & recent background delegated jobs, and the recent turns feed.
+// Organized into a pinned compact header + 3-tab workspace (Now | Activity | System)
+// keeping live state, A2UI surfaces, jobs/turns history, and system controls calm and uncluttered.
 Ui.KeyboardPanel {
   id: root
 
@@ -43,6 +43,10 @@ Ui.KeyboardPanel {
     store.stateLoaded
     || (!!usageSummary && (usageSummary.today_turns > 0 || usageSummary.today_tokens > 0 || usageSummary.active_timers > 0))
   )
+  readonly property var fileIndexSummary: store ? store.fileIndexSummary : null
+  readonly property bool hasFileIndexSummary: fileIndexSummary !== null
+  readonly property bool isFileIndexScanning: !!fileIndexSummary && fileIndexSummary.state === "scanning"
+  readonly property bool isFileIndexReady: !!fileIndexSummary && fileIndexSummary.state === "ready"
   readonly property int activeTimersCount: usageSummary ? usageSummary.active_timers : 0
   readonly property int activeThreadTurns: store ? store.activeThreadTurns : 0
   readonly property bool hasActiveThread: activeThreadTurns > 0
@@ -92,6 +96,27 @@ Ui.KeyboardPanel {
     return true
   }
 
+  // Active drawer tab ("now" | "activity" | "system") and smart auto-focus tracking.
+  property string activeTab: "now"
+  property int _lastDrawerSurfaceCount: 0
+  property bool _focusNowOnCardArrival: false
+
+  // Tab-scoped keyboard cursor row mappings.
+  readonly property int nowThreadRow: hasActiveThread ? 1 : -1
+  readonly property int nowJobsGlanceRow: hasActiveJobs ? (hasActiveThread ? 2 : 1) : -1
+  readonly property int nowMaxRow: nowJobsGlanceRow >= 0 ? nowJobsGlanceRow : (nowThreadRow >= 0 ? nowThreadRow : 0)
+  readonly property int systemFileIndexRow: hasFileIndexSummary ? 1 : -1
+  readonly property int systemUsageRow: hasUsageSummary ? (hasFileIndexSummary ? 2 : 1) : -1
+  readonly property int systemMaxRow: systemUsageRow >= 0 ? systemUsageRow : (systemFileIndexRow >= 0 ? systemFileIndexRow : 0)
+
+  function selectTab(tab) {
+    activeTab = Model.normalizeDrawerTab(tab)
+    cursorActive = false
+    cursorRow = 0
+    cursorCol = 0
+    Qt.callLater(resetScroll)
+  }
+
   function surfaceRiskColor(risk) {
     if (risk === "high") return urgentColor
     if (risk === "medium") return mediumRiskColor
@@ -113,13 +138,25 @@ Ui.KeyboardPanel {
       .arg(costText)
   }
 
+  function nowStatusWhisper() {
+    var stateLabel = strings.t("state.idle")
+    var convLabel = conversationMode
+      ? strings.t("whisper.conversationOn")
+      : strings.t("whisper.conversationOff")
+    if (wakeAvailable) {
+      var wakeLabel = wakeEnabled ? strings.t("action.wakeOn") : strings.t("action.wakeOff")
+      return strings.t("whisper.triple").arg(stateLabel).arg(wakeLabel).arg(convLabel)
+    }
+    return strings.t("whisper.pair").arg(stateLabel).arg(convLabel)
+  }
+
   // Live clock for elapsed time on running jobs (active ONLY while open + jobs running).
   property double nowMs: Date.now()
 
-  // Keyboard cursor over interactive rows:
-  // row 0 = action buttons (col 0: listen, col 1: cancel, col 2: wake, col 3: conversation)
-  // row 1..jobs.length = job cards (Enter opens terminal session or project folder)
-  // row (jobs.length + 1)..(jobs.length + turns.length) = recent turn cards (Enter expands/collapses reply)
+  // Keyboard cursor scoped to the active tab:
+  // - Now:      row 0 = header Listen/Cancel, optional Thread New Topic, optional Active Jobs chip
+  // - Activity: row 0..jobs.length-1 = job cards, row jobs.length..end = recent turn cards
+  // - System:   row 0 = Wake / Conversation toggles, optional File Index Details, optional Usage Card
   property bool cursorActive: false
   property int cursorRow: 0
   property int cursorCol: 0
@@ -151,6 +188,7 @@ Ui.KeyboardPanel {
   property string uiActionNonce: ""
   property bool resettingTopic: false
   property bool requestingUsageCard: false
+  property bool requestingFileIndexCard: false
   property var _registeredStore: null
 
   function syncPanelOpenToStore() {
@@ -204,7 +242,10 @@ Ui.KeyboardPanel {
   contentWidth: root.fittedContentWidth(Style.space(424))
   contentHeight: root.fittedContentHeight(root.loadedContentHeight, Style.space(620))
 
-  Component.onCompleted: syncPanelOpenToStore()
+  Component.onCompleted: {
+    syncPanelOpenToStore()
+    _lastDrawerSurfaceCount = Model.asList(drawerSurfaces).length
+  }
   Component.onDestruction: {
     if (_registeredStore && typeof _registeredStore.registerPanelOpen === "function") {
       _registeredStore.registerPanelOpen(false)
@@ -216,6 +257,9 @@ Ui.KeyboardPanel {
   onOpenChanged: {
     syncPanelOpenToStore()
     if (open) {
+      activeTab = "now"
+      _lastDrawerSurfaceCount = Model.asList(drawerSurfaces).length
+      _focusNowOnCardArrival = false
       nowMs = Date.now()
       cursorActive = false
       cursorRow = 0
@@ -226,9 +270,16 @@ Ui.KeyboardPanel {
       pruneCancellingIds()
       Qt.callLater(resetScroll)
     } else {
+      _focusNowOnCardArrival = false
       expandedTurnKey = ""
       clearOpenJobError()
       clearTurnActionError()
+    }
+  }
+
+  onIsBusyChanged: {
+    if (!isBusy && activeTab === "now" && cursorRow === 0 && cursorCol > 0) {
+      cursorCol = 0
     }
   }
 
@@ -240,8 +291,26 @@ Ui.KeyboardPanel {
     }
   }
   onDrawerSurfacesChanged: {
+    var list = Model.asList(drawerSurfaces)
+    var nextCount = list.length
+    var shouldFocus = Model.shouldAutoFocusNowTab(
+      root.open,
+      _lastDrawerSurfaceCount,
+      nextCount,
+      _focusNowOnCardArrival
+    )
+    _lastDrawerSurfaceCount = nextCount
+    if (shouldFocus) {
+      _focusNowOnCardArrival = false
+      if (root.activeTab !== "now") {
+        root.selectTab("now")
+      } else {
+        Qt.callLater(resetScroll)
+      }
+    } else if (nextCount === 0) {
+      _focusNowOnCardArrival = false
+    }
     if (uiActionSurfaceId !== "" && !uiActionProcess.running) {
-      var list = Model.asList(drawerSurfaces)
       var stillPresent = false
       for (var i = 0; i < list.length; i++) {
         var s = list[i]
@@ -337,6 +406,7 @@ Ui.KeyboardPanel {
       onTriggered: {
         if (usageCardProcess.running) usageCardProcess.running = false
         root.requestingUsageCard = false
+        root._focusNowOnCardArrival = false
       }
     }
 
@@ -346,6 +416,28 @@ Ui.KeyboardPanel {
       onExited: function(exitCode, exitStatus) {
         usageCardTimeoutTimer.stop()
         root.requestingUsageCard = false
+        if (exitCode !== 0) root._focusNowOnCardArrival = false
+      }
+    }
+
+    Timer {
+      id: fileIndexCardTimeoutTimer
+      interval: 8000
+      repeat: false
+      onTriggered: {
+        if (fileIndexCardProcess.running) fileIndexCardProcess.running = false
+        root.requestingFileIndexCard = false
+        root._focusNowOnCardArrival = false
+      }
+    }
+
+    Process {
+      id: fileIndexCardProcess
+      running: false
+      onExited: function(exitCode, exitStatus) {
+        fileIndexCardTimeoutTimer.stop()
+        root.requestingFileIndexCard = false
+        if (exitCode !== 0) root._focusNowOnCardArrival = false
       }
     }
 
@@ -589,9 +681,19 @@ Ui.KeyboardPanel {
   function triggerUsageCard() {
     if (requestingUsageCard || usageCardProcess.running) return
     requestingUsageCard = true
+    _focusNowOnCardArrival = true
     usageCardTimeoutTimer.restart()
     usageCardProcess.command = ["orca-ctl", "usage", "--card"]
     usageCardProcess.running = true
+  }
+
+  function triggerFileIndexCard() {
+    if (requestingFileIndexCard || fileIndexCardProcess.running) return
+    requestingFileIndexCard = true
+    _focusNowOnCardArrival = true
+    fileIndexCardTimeoutTimer.restart()
+    fileIndexCardProcess.command = ["orca-ctl", "files", "stats", "--card"]
+    fileIndexCardProcess.running = true
   }
 
   function clearCancellingId(jobId) {
@@ -708,7 +810,7 @@ Ui.KeyboardPanel {
     if (!turn) return
     var text = turn.reply !== "" ? turn.reply : turn.transcript
     if (!text) return
-    Quickshell.execDetached(["wl-copy", "--", text])
+    Quickshell.execDetached(["wl-copy", "--type", "text/plain;charset=utf-8", "--", text])
     copiedTurnKey = Model.turnCardKey(turn, index)
     if (root.loadedContent && root.loadedContent.copiedResetTimer) {
       root.loadedContent.copiedResetTimer.restart()
@@ -747,7 +849,47 @@ Ui.KeyboardPanel {
   }
 
   function moveCursor(dx, dy) {
-    var maxRow = jobs.length + turns.length
+    if (activeTab === "activity") {
+      var totalRows = jobs.length + turns.length
+      if (totalRows <= 0) {
+        cursorActive = false
+        cursorRow = 0
+        cursorCol = 0
+        return
+      }
+      if (!cursorActive) {
+        cursorActive = true
+        cursorRow = 0
+        cursorCol = 0
+        return
+      }
+      if (dy !== 0) {
+        cursorRow = Math.max(0, Math.min(totalRows - 1, cursorRow + dy))
+        cursorCol = 0
+      }
+      return
+    }
+
+    if (activeTab === "system") {
+      var maxSysRow = systemMaxRow
+      if (!cursorActive) {
+        cursorActive = true
+        cursorRow = 0
+        cursorCol = 0
+        return
+      }
+      if (dy !== 0) {
+        cursorRow = Math.max(0, Math.min(maxSysRow, cursorRow + dy))
+        if (cursorRow > 0) cursorCol = 0
+      } else if (dx !== 0 && cursorRow === 0) {
+        cursorCol = Math.max(0, Math.min(1, cursorCol + dx))
+      }
+      return
+    }
+
+    // Active tab: "now"
+    var maxNRow = nowMaxRow
+    var maxHeaderCol = isBusy ? 1 : 0
     if (!cursorActive) {
       cursorActive = true
       cursorRow = 0
@@ -755,32 +897,58 @@ Ui.KeyboardPanel {
       return
     }
     if (dy !== 0) {
-      cursorRow = Math.max(0, Math.min(maxRow, cursorRow + dy))
-      if (cursorRow > 0) cursorCol = 0
+      cursorRow = Math.max(0, Math.min(maxNRow, cursorRow + dy))
+      cursorCol = cursorRow === 0 ? Math.min(cursorCol, maxHeaderCol) : 0
     } else if (dx !== 0 && cursorRow === 0) {
-      cursorCol = Math.max(0, Math.min(3, cursorCol + dx))
+      cursorCol = Math.max(0, Math.min(maxHeaderCol, cursorCol + dx))
     }
   }
 
   function activateCursor() {
     if (!cursorActive) return
-    if (cursorRow === 0) {
-      if (cursorCol === 0) triggerListenToggle()
-      else if (cursorCol === 1) triggerCancel()
-      else if (cursorCol === 2) triggerWakeToggle()
-      else if (cursorCol === 3) triggerDuplexToggle()
-      return
-    }
-    if (cursorRow <= jobs.length) {
-      var job = jobs[cursorRow - 1]
-      if (job && Model.canOpenJob(job)) {
-        openJob(job)
+    if (activeTab === "activity") {
+      if (cursorRow >= 0 && cursorRow < jobs.length) {
+        var job = jobs[cursorRow]
+        if (job && Model.canOpenJob(job)) {
+          openJob(job)
+        }
+        return
+      }
+      var idx = cursorRow - jobs.length
+      if (idx >= 0 && idx < turns.length) {
+        toggleTurnExpanded(turns[idx], idx)
       }
       return
     }
-    var idx = cursorRow - jobs.length - 1
-    if (idx >= 0 && idx < turns.length) {
-      toggleTurnExpanded(turns[idx], idx)
+
+    if (activeTab === "system") {
+      if (cursorRow === 0) {
+        if (cursorCol === 0) triggerWakeToggle()
+        else if (cursorCol === 1) triggerDuplexToggle()
+        return
+      }
+      if (cursorRow === systemFileIndexRow) {
+        triggerFileIndexCard()
+        return
+      }
+      if (cursorRow === systemUsageRow) {
+        triggerUsageCard()
+      }
+      return
+    }
+
+    // Active tab: "now"
+    if (cursorRow === 0) {
+      if (cursorCol === 0) triggerListenToggle()
+      else if (cursorCol === 1 && isBusy) triggerCancel()
+      return
+    }
+    if (cursorRow === nowThreadRow) {
+      triggerNewTopic()
+      return
+    }
+    if (cursorRow === nowJobsGlanceRow) {
+      selectTab("activity")
     }
   }
 
@@ -789,7 +957,7 @@ Ui.KeyboardPanel {
     property alias scrollArea: scrollArea
     property alias copiedResetTimer: copiedResetTimer
     anchors.fill: parent
-    implicitHeight: panelColumn.implicitHeight
+    implicitHeight: pinnedHeader.implicitHeight + Style.space(10) + panelColumn.implicitHeight
 
     Timer {
       id: copiedResetTimer
@@ -806,17 +974,523 @@ Ui.KeyboardPanel {
         root.hostPanel.switchPanel(direction)
     }
     onTextKey: function(t) {
-      if (t === "l" || t === "L") root.triggerListenToggle()
+      if (t === "1") root.selectTab("now")
+      else if (t === "2") root.selectTab("activity")
+      else if (t === "3") root.selectTab("system")
+      else if (t === "l" || t === "L") root.triggerListenToggle()
       else if (t === "c" || t === "C") root.triggerCancel()
       else if (t === "w" || t === "W") root.triggerWakeToggle()
       else if (t === "d" || t === "D") root.triggerDuplexToggle()
       else if (t === "n" || t === "N") root.triggerNewTopic()
       else if (t === "u" || t === "U") root.triggerUsageCard()
+      else if (t === "f" || t === "F") root.triggerFileIndexCard()
     }
 
+    // ---------- Pinned Compact Top Chrome (never scrolls out of sight) ----------
+    Column {
+      id: pinnedHeader
+      anchors.top: parent.top
+      anchors.left: parent.left
+      anchors.right: parent.right
+      spacing: Style.space(10)
+
+      // Slim Header Row: Voice Orb + Orca + Live State Pill | Primary Listen/Stop + Compact Cancel
+      Item {
+        id: heroSection
+        width: parent.width
+        implicitHeight: Math.max(heroOrb.height, heroTextCol.implicitHeight, headerActionsRow.implicitHeight)
+
+        Rectangle {
+          id: heroOrb
+          width: Style.space(28)
+          height: Style.space(28)
+          radius: width / 2
+          anchors.left: parent.left
+          anchors.verticalCenter: parent.verticalCenter
+          color: root.isError
+            ? Util.alpha(root.urgentColor, 0.16)
+            : ((root.isBusy || root.hasActiveJobs || root.isBrowserActive) ? Util.alpha(Commons.Color.accent, 0.18) : Style.normalFillFor(root.foregroundColor, Commons.Color.accent))
+          border.width: Math.max(1, Style.space(1.5))
+          border.color: root.isError
+            ? root.urgentColor
+            : ((root.isBusy || root.hasActiveJobs || root.isBrowserActive) ? Commons.Color.accent : Util.alpha(root.foregroundColor, 0.35))
+
+          Behavior on border.color {
+            ColorAnimation { duration: Style.duration(160) }
+          }
+
+          Row {
+            anchors.centerIn: parent
+            spacing: Style.space(2)
+            Repeater {
+              model: Model.asList([0.48, 0.92, 0.48])
+              Rectangle {
+                required property real modelData
+                width: Math.max(2, Style.space(2))
+                height: Math.round(Style.space(11) * modelData)
+                radius: width / 2
+                anchors.verticalCenter: parent.verticalCenter
+                color: root.isError
+                  ? root.urgentColor
+                  : ((root.isBusy || root.hasActiveJobs || root.isBrowserActive) ? Commons.Color.accent : root.foregroundColor)
+              }
+            }
+          }
+        }
+
+        Column {
+          id: heroTextCol
+          anchors.left: heroOrb.right
+          anchors.leftMargin: Style.space(9)
+          anchors.right: headerActionsRow.left
+          anchors.rightMargin: Style.space(8)
+          anchors.verticalCenter: parent.verticalCenter
+          spacing: Style.space(2)
+
+          Row {
+            id: heroTitleRow
+            width: parent.width
+            spacing: Style.space(6)
+            clip: true
+
+            PlainText {
+              id: appNameText
+              text: root.strings.t("app.name")
+              color: root.foregroundColor
+              font.family: root.fontFamily
+              font.pixelSize: Style.font.title
+              font.bold: true
+              anchors.verticalCenter: parent.verticalCenter
+            }
+
+            Rectangle {
+              id: stateBadge
+              anchors.verticalCenter: parent.verticalCenter
+              radius: Style.cornerRadius > 0 ? Math.min(Style.cornerRadius, Style.space(5)) : 0
+              color: root.isError
+                ? Util.alpha(root.urgentColor, 0.18)
+                : ((root.isBusy || root.isJobDone) ? Util.alpha(Commons.Color.accent, 0.18) : Style.normalFillFor(root.foregroundColor, Commons.Color.accent))
+              border.width: 1
+              border.color: root.isError
+                ? Util.alpha(root.urgentColor, 0.55)
+                : ((root.isBusy || root.isJobDone) ? Util.alpha(Commons.Color.accent, 0.50) : Util.alpha(root.foregroundColor, 0.22))
+              readonly property real maxBadgeWidth: Math.max(
+                Style.space(48),
+                heroTitleRow.width - appNameText.implicitWidth - heroTitleRow.spacing
+              )
+              implicitWidth: Math.min(stateBadgeLabel.implicitWidth + Style.space(10), maxBadgeWidth)
+              implicitHeight: stateBadgeLabel.implicitHeight + Style.space(4)
+
+              PlainText {
+                id: stateBadgeLabel
+                anchors.centerIn: parent
+                width: Math.min(implicitWidth, Math.max(0, parent.width - Style.space(8)))
+                text: root.isJobAnnouncementError
+                  ? root.strings.t("pill.jobFailed")
+                  : root.strings.t(Model.stateLabelKey(root.currentState))
+                color: root.isError ? root.urgentColor : ((root.isBusy || root.isJobDone) ? Commons.Color.accent : root.foregroundColor)
+                font.family: root.fontFamily
+                font.pixelSize: Style.font.caption
+                font.bold: true
+                elide: Text.ElideRight
+                maximumLineCount: 1
+              }
+            }
+          }
+
+          // Subtle 1-line subtitle ONLY when browser activity is live
+          Row {
+            id: headerBrowserRow
+            visible: root.isBrowserActive
+            width: parent.width
+            spacing: Style.space(5)
+
+            Rectangle {
+              id: headerBrowserDot
+              width: Style.space(5)
+              height: Style.space(5)
+              radius: width / 2
+              color: Commons.Color.accent
+              anchors.verticalCenter: parent.verticalCenter
+            }
+
+            PlainText {
+              width: Math.max(0, headerBrowserRow.width - headerBrowserDot.width - headerBrowserRow.spacing)
+              text: root.strings.t("browser.activity").arg(root.browserActivity)
+              color: Commons.Color.accent
+              font.family: root.fontFamily
+              font.pixelSize: Style.font.caption
+              font.bold: true
+              elide: Text.ElideRight
+              maximumLineCount: 1
+              anchors.verticalCenter: parent.verticalCenter
+            }
+          }
+        }
+
+        Row {
+          id: headerActionsRow
+          anchors.right: parent.right
+          anchors.verticalCenter: parent.verticalCenter
+          spacing: Style.space(5)
+
+          Ui.Button {
+            id: headerListenButton
+            bordered: true
+            selected: root.isListening
+            hasCursor: root.activeTab === "now" && root.cursorActive && root.cursorRow === 0 && root.cursorCol === 0
+            horizontalPadding: Style.space(9)
+            verticalPadding: Style.space(4)
+            fontSize: Style.font.bodySmall
+            iconSize: Style.font.iconSmall
+            foreground: root.foregroundColor
+            accent: Commons.Color.accent
+            fontFamily: root.fontFamily
+            iconText: root.isListening ? "󰓛" : "󰍬"
+            text: root.isListening ? root.strings.t("action.stopShort") : root.strings.t("action.listen")
+            tooltipText: Model.sanitizeForSharedUi(
+              root.isListening ? root.strings.t("action.stop") : root.strings.t("action.listen"),
+              80
+            )
+            onHovered: function(on) {
+              if (on && root.activeTab === "now") {
+                root.cursorActive = true
+                root.cursorRow = 0
+                root.cursorCol = 0
+              }
+            }
+            onClicked: root.triggerListenToggle()
+          }
+
+          Ui.Button {
+            id: headerCancelButton
+            visible: root.isBusy
+            bordered: true
+            hasCursor: root.activeTab === "now" && root.cursorActive && root.cursorRow === 0 && root.cursorCol === 1
+            horizontalPadding: Style.space(6)
+            verticalPadding: Style.space(4)
+            fontSize: Style.font.bodySmall
+            iconSize: Style.font.iconSmall
+            foreground: root.urgentColor
+            accent: root.urgentColor
+            fontFamily: root.fontFamily
+            iconText: "󰜺"
+            tooltipText: Model.sanitizeForSharedUi(root.strings.t("tooltip.cancel"), 80)
+            onHovered: function(on) {
+              if (on && root.activeTab === "now") {
+                root.cursorActive = true
+                root.cursorRow = 0
+                root.cursorCol = 1
+              }
+            }
+            onClicked: root.triggerCancel()
+          }
+        }
+      }
+
+      // Segmented 3-Tab Bar: Now | Activity | System
+      Ui.BorderSurface {
+        id: tabBarContainer
+        width: parent.width
+        implicitHeight: tabBarRow.implicitHeight + Style.space(6) + borderTop + borderBottom
+        radius: Style.cornerRadius
+        color: Style.normalFillFor(root.foregroundColor, Commons.Color.accent)
+        borderSpec: Border.controlSpec("normal", root.foregroundColor, Commons.Color.accent)
+
+        Row {
+          id: tabBarRow
+          anchors.left: parent.left
+          anchors.right: parent.right
+          anchors.verticalCenter: parent.verticalCenter
+          anchors.leftMargin: tabBarContainer.borderLeft + Style.space(3)
+          anchors.rightMargin: tabBarContainer.borderRight + Style.space(3)
+          spacing: Style.space(3)
+          readonly property real segmentWidth: Math.floor((width - spacing * 2) / 3)
+
+          // Tab 1: Now
+          Ui.BorderSurface {
+            id: nowTabButton
+            readonly property bool selected: root.activeTab === "now"
+            readonly property bool hovered: nowTabMouse.containsMouse
+            width: tabBarRow.segmentWidth
+            implicitHeight: nowTabContent.implicitHeight + Style.space(10)
+            radius: Style.cornerRadius > 0 ? Math.max(0, Style.cornerRadius - Style.space(2)) : 0
+            color: nowTabMouse.pressed
+              ? Style.pressedFillFor(root.foregroundColor, Commons.Color.accent)
+              : (selected
+                ? Style.selectedFillFor(root.foregroundColor, Commons.Color.accent)
+                : (hovered ? Style.hoverFillFor(root.foregroundColor, Commons.Color.accent) : "transparent"))
+            borderSpec: selected
+              ? (Border.controlHasWidth("selected")
+                ? Border.controlSpec("selected", root.foregroundColor, Commons.Color.accent)
+                : Border.flat(Util.alpha(Commons.Color.accent, 0.36), 1))
+              : (hovered ? Border.controlSpec("hover-cursor", root.foregroundColor, Commons.Color.accent) : Border.none())
+
+            Behavior on color {
+              ColorAnimation { duration: Style.duration(120) }
+            }
+
+            Row {
+              id: nowTabContent
+              anchors.centerIn: parent
+              spacing: Style.space(5)
+
+              PlainText {
+                text: root.strings.t("tab.now")
+                color: nowTabButton.selected
+                  ? Style.selectedStateColor(root.foregroundColor, Commons.Color.accent)
+                  : (nowTabButton.hovered ? root.foregroundColor : root.dimColor)
+                font.family: root.fontFamily
+                font.pixelSize: Style.font.bodySmall
+                font.bold: nowTabButton.selected
+                anchors.verticalCenter: parent.verticalCenter
+              }
+
+              Rectangle {
+                visible: root.drawerSurfaces.length > 0
+                anchors.verticalCenter: parent.verticalCenter
+                radius: Style.cornerRadius > 0 ? Math.min(Style.cornerRadius, Style.space(6)) : 0
+                color: Util.alpha(Commons.Color.accent, 0.18)
+                border.width: 1
+                border.color: Util.alpha(Commons.Color.accent, 0.44)
+                implicitWidth: Math.max(nowBadgeText.implicitWidth + Style.space(7), Style.space(15))
+                implicitHeight: nowBadgeText.implicitHeight + Style.space(2)
+
+                PlainText {
+                  id: nowBadgeText
+                  anchors.centerIn: parent
+                  text: Commons.I18n.formatNumber(root.drawerSurfaces.length)
+                  color: Commons.Color.accent
+                  font.family: root.fontFamily
+                  font.pixelSize: Style.font.caption
+                  font.bold: true
+                }
+              }
+            }
+
+            MouseArea {
+              id: nowTabMouse
+              anchors.fill: parent
+              hoverEnabled: true
+              cursorShape: Qt.PointingHandCursor
+              onClicked: root.selectTab("now")
+            }
+          }
+
+          // Tab 2: Activity
+          Ui.BorderSurface {
+            id: activityTabButton
+            readonly property bool selected: root.activeTab === "activity"
+            readonly property bool hovered: activityTabMouse.containsMouse
+            width: tabBarRow.segmentWidth
+            implicitHeight: activityTabContent.implicitHeight + Style.space(10)
+            radius: Style.cornerRadius > 0 ? Math.max(0, Style.cornerRadius - Style.space(2)) : 0
+            color: activityTabMouse.pressed
+              ? Style.pressedFillFor(root.foregroundColor, Commons.Color.accent)
+              : (selected
+                ? Style.selectedFillFor(root.foregroundColor, Commons.Color.accent)
+                : (hovered ? Style.hoverFillFor(root.foregroundColor, Commons.Color.accent) : "transparent"))
+            borderSpec: selected
+              ? (Border.controlHasWidth("selected")
+                ? Border.controlSpec("selected", root.foregroundColor, Commons.Color.accent)
+                : Border.flat(Util.alpha(Commons.Color.accent, 0.36), 1))
+              : (hovered ? Border.controlSpec("hover-cursor", root.foregroundColor, Commons.Color.accent) : Border.none())
+
+            Behavior on color {
+              ColorAnimation { duration: Style.duration(120) }
+            }
+
+            Row {
+              id: activityTabContent
+              anchors.centerIn: parent
+              spacing: Style.space(5)
+
+              PlainText {
+                text: root.strings.t("tab.activity")
+                color: activityTabButton.selected
+                  ? Style.selectedStateColor(root.foregroundColor, Commons.Color.accent)
+                  : (activityTabButton.hovered ? root.foregroundColor : root.dimColor)
+                font.family: root.fontFamily
+                font.pixelSize: Style.font.bodySmall
+                font.bold: activityTabButton.selected
+                anchors.verticalCenter: parent.verticalCenter
+              }
+
+              Rectangle {
+                id: activityTabPulseDot
+                visible: root.hasActiveJobs
+                width: Style.space(5)
+                height: Style.space(5)
+                radius: width / 2
+                color: Commons.Color.accent
+                anchors.verticalCenter: parent.verticalCenter
+
+                SequentialAnimation on opacity {
+                  running: root.hasActiveJobs && root.open && !Style.reduceMotion
+                  loops: Animation.Infinite
+                  onRunningChanged: if (!running) activityTabPulseDot.opacity = 1.0
+
+                  NumberAnimation {
+                    from: 0.40
+                    to: 1.0
+                    duration: Style.duration(800)
+                    easing.type: Easing.OutCubic
+                  }
+                  NumberAnimation {
+                    from: 1.0
+                    to: 0.40
+                    duration: Style.duration(800)
+                    easing.type: Easing.OutCubic
+                  }
+                }
+              }
+
+              Rectangle {
+                visible: root.hasActiveJobs
+                anchors.verticalCenter: parent.verticalCenter
+                radius: Style.cornerRadius > 0 ? Math.min(Style.cornerRadius, Style.space(6)) : 0
+                color: Util.alpha(Commons.Color.accent, 0.18)
+                border.width: 1
+                border.color: Util.alpha(Commons.Color.accent, 0.44)
+                implicitWidth: Math.max(activityBadgeText.implicitWidth + Style.space(7), Style.space(15))
+                implicitHeight: activityBadgeText.implicitHeight + Style.space(2)
+
+                PlainText {
+                  id: activityBadgeText
+                  anchors.centerIn: parent
+                  text: Commons.I18n.formatNumber(root.activeJobs.length)
+                  color: Commons.Color.accent
+                  font.family: root.fontFamily
+                  font.pixelSize: Style.font.caption
+                  font.bold: true
+                }
+              }
+            }
+
+            MouseArea {
+              id: activityTabMouse
+              anchors.fill: parent
+              hoverEnabled: true
+              cursorShape: Qt.PointingHandCursor
+              onClicked: root.selectTab("activity")
+            }
+          }
+
+          // Tab 3: System
+          Ui.BorderSurface {
+            id: systemTabButton
+            readonly property bool selected: root.activeTab === "system"
+            readonly property bool hovered: systemTabMouse.containsMouse
+            width: tabBarRow.width - tabBarRow.segmentWidth * 2 - tabBarRow.spacing * 2
+            implicitHeight: systemTabContent.implicitHeight + Style.space(10)
+            radius: Style.cornerRadius > 0 ? Math.max(0, Style.cornerRadius - Style.space(2)) : 0
+            color: systemTabMouse.pressed
+              ? Style.pressedFillFor(root.foregroundColor, Commons.Color.accent)
+              : (selected
+                ? Style.selectedFillFor(root.foregroundColor, Commons.Color.accent)
+                : (hovered ? Style.hoverFillFor(root.foregroundColor, Commons.Color.accent) : "transparent"))
+            borderSpec: selected
+              ? (Border.controlHasWidth("selected")
+                ? Border.controlSpec("selected", root.foregroundColor, Commons.Color.accent)
+                : Border.flat(Util.alpha(Commons.Color.accent, 0.36), 1))
+              : (hovered ? Border.controlSpec("hover-cursor", root.foregroundColor, Commons.Color.accent) : Border.none())
+
+            Behavior on color {
+              ColorAnimation { duration: Style.duration(120) }
+            }
+
+            Row {
+              id: systemTabContent
+              anchors.centerIn: parent
+              spacing: Style.space(5)
+
+              PlainText {
+                text: root.strings.t("tab.system")
+                color: systemTabButton.selected
+                  ? Style.selectedStateColor(root.foregroundColor, Commons.Color.accent)
+                  : (systemTabButton.hovered ? root.foregroundColor : root.dimColor)
+                font.family: root.fontFamily
+                font.pixelSize: Style.font.bodySmall
+                font.bold: systemTabButton.selected
+                anchors.verticalCenter: parent.verticalCenter
+              }
+
+              Rectangle {
+                id: systemTabScanDot
+                visible: root.isFileIndexScanning
+                width: Style.space(5)
+                height: Style.space(5)
+                radius: width / 2
+                color: Commons.Color.accent
+                anchors.verticalCenter: parent.verticalCenter
+
+                SequentialAnimation on opacity {
+                  running: root.isFileIndexScanning && root.open && !Style.reduceMotion
+                  loops: Animation.Infinite
+                  onRunningChanged: if (!running) systemTabScanDot.opacity = 1.0
+
+                  NumberAnimation {
+                    from: 0.40
+                    to: 1.0
+                    duration: Style.duration(800)
+                    easing.type: Easing.OutCubic
+                  }
+                  NumberAnimation {
+                    from: 1.0
+                    to: 0.40
+                    duration: Style.duration(800)
+                    easing.type: Easing.OutCubic
+                  }
+                }
+              }
+
+              Rectangle {
+                visible: root.activeTimersCount > 0
+                anchors.verticalCenter: parent.verticalCenter
+                radius: Style.cornerRadius > 0 ? Math.min(Style.cornerRadius, Style.space(6)) : 0
+                color: Util.alpha(Commons.Color.accent, 0.18)
+                border.width: 1
+                border.color: Util.alpha(Commons.Color.accent, 0.44)
+                implicitWidth: Math.max(systemTimersBadgeText.implicitWidth + Style.space(7), Style.space(15))
+                implicitHeight: systemTimersBadgeText.implicitHeight + Style.space(2)
+
+                PlainText {
+                  id: systemTimersBadgeText
+                  anchors.centerIn: parent
+                  text: Commons.I18n.formatNumber(root.activeTimersCount)
+                  color: Commons.Color.accent
+                  font.family: root.fontFamily
+                  font.pixelSize: Style.font.caption
+                  font.bold: true
+                }
+              }
+            }
+
+            MouseArea {
+              id: systemTabMouse
+              anchors.fill: parent
+              hoverEnabled: true
+              cursorShape: Qt.PointingHandCursor
+              onClicked: root.selectTab("system")
+            }
+          }
+        }
+      }
+
+      Ui.PanelSeparator {
+        id: headerSeparator
+        foreground: root.foregroundColor
+      }
+    }
+
+    // ---------- Scrollable Active Tab Viewport ----------
     ScrollView {
       id: scrollArea
-      anchors.fill: parent
+      anchors.top: pinnedHeader.bottom
+      anchors.topMargin: Style.space(10)
+      anchors.left: parent.left
+      anchors.right: parent.right
+      anchors.bottom: parent.bottom
       clip: true
       ScrollBar.horizontal.policy: ScrollBar.AlwaysOff
       ScrollBar.vertical.policy: panelColumn.implicitHeight > height ? ScrollBar.AsNeeded : ScrollBar.AlwaysOff
@@ -827,431 +1501,404 @@ Ui.KeyboardPanel {
         value: panelColumn.implicitHeight > scrollArea.height
       }
 
-      Column {
+      Item {
         id: panelColumn
         width: scrollArea.availableWidth
-        spacing: Style.space(12)
+        implicitHeight: root.activeTab === "activity"
+          ? activityTabColumn.implicitHeight
+          : (root.activeTab === "system" ? systemTabColumn.implicitHeight : nowTabColumn.implicitHeight)
+        height: implicitHeight
 
-        // ---------- Header / Hero ----------
-        Item {
-          id: heroSection
+        // =====================================================================
+        // TAB 1: NOW
+        // =====================================================================
+        Column {
+          id: nowTabColumn
+          visible: root.activeTab === "now"
           width: parent.width
-          implicitHeight: Math.max(heroOrb.height, heroTextCol.implicitHeight)
+          spacing: Style.space(10)
 
-          // Voice orb emblem
-          Rectangle {
-            id: heroOrb
-            width: Style.space(34)
-            height: Style.space(34)
-            radius: width / 2
-            anchors.left: parent.left
-            anchors.verticalCenter: parent.verticalCenter
+          // Live Turn / Announcement Banner (when active)
+          Ui.BorderSurface {
+            visible: root.currentState !== "idle"
+            width: parent.width
+            implicitHeight: liveCol.implicitHeight + Style.space(16)
+            radius: Style.cornerRadius
             color: root.isError
-              ? Util.alpha(root.urgentColor, 0.16)
-              : ((root.isBusy || root.hasActiveJobs || root.isBrowserActive) ? Util.alpha(Commons.Color.accent, 0.18) : Style.normalFillFor(root.foregroundColor, Commons.Color.accent))
-            border.width: Math.max(1, Style.space(1.5))
-            border.color: root.isError
-              ? root.urgentColor
-              : ((root.isBusy || root.hasActiveJobs || root.isBrowserActive) ? Commons.Color.accent : Util.alpha(root.foregroundColor, 0.35))
+              ? Util.alpha(root.urgentColor, 0.10)
+              : Util.alpha(Commons.Color.accent, 0.10)
+            borderSpec: root.isError
+              ? Border.localOrSurfaceSpec("popups", "border", root.urgentColor, Commons.Color.popups.border, 1)
+              : Border.localOrSurfaceSpec("popups", "border", Commons.Color.accent, Commons.Color.popups.border, 1)
 
-            Behavior on border.color {
-              ColorAnimation { duration: Style.duration(160) }
+            Column {
+              id: liveCol
+              anchors.left: parent.left
+              anchors.right: parent.right
+              anchors.verticalCenter: parent.verticalCenter
+              anchors.leftMargin: Style.space(10)
+              anchors.rightMargin: Style.space(10)
+              spacing: Style.space(4)
+
+              Row {
+                spacing: Style.space(8)
+                width: parent.width
+
+                Waveform {
+                  visible: root.isListening || root.currentState === "speaking"
+                  active: root.open && root.activeTab === "now" && (root.isListening || root.currentState === "speaking")
+                  speaking: root.currentState === "speaking"
+                  level: root.store ? root.store.audioLevel : 0.0
+                  barColor: Commons.Color.accent
+                  maxBarHeight: Style.space(14)
+                  minBarHeight: Style.space(3)
+                  anchors.verticalCenter: parent.verticalCenter
+                }
+
+                PlainText {
+                  text: root.isJobDone
+                    ? (root.isJobAnnouncementError ? root.strings.t("pill.jobFailed") : root.strings.t("pill.jobDone"))
+                    : root.strings.t(Model.stateLabelKey(root.currentState))
+                  color: root.isError ? root.urgentColor : Commons.Color.accent
+                  font.family: root.fontFamily
+                  font.pixelSize: Style.font.bodySmall
+                  font.bold: true
+                  anchors.verticalCenter: parent.verticalCenter
+                }
+
+                PlainText {
+                  visible: !root.isJobDone && !!root.store && root.store.toolName !== ""
+                  text: root.store ? ("· " + root.store.toolName) : ""
+                  color: root.foregroundColor
+                  font.family: root.fontFamily
+                  font.pixelSize: Style.font.caption
+                  anchors.verticalCenter: parent.verticalCenter
+                }
+              }
+
+              PlainText {
+                visible: !!root.store && root.currentState !== "cancelled" && (
+                  (root.isJobDone && root.store.jobAnnouncement && (root.store.jobAnnouncement.title !== "" || root.store.jobAnnouncement.message !== ""))
+                  || root.store.errorMessage !== ""
+                  || root.store.reply !== ""
+                  || root.store.transcript !== ""
+                )
+                width: parent.width
+                text: !root.store ? ""
+                  : (root.isJobDone && root.store.jobAnnouncement
+                    ? (root.store.jobAnnouncement.title !== "" ? root.store.jobAnnouncement.title : root.store.jobAnnouncement.message)
+                    : (root.isError && root.store.errorMessage !== ""
+                      ? root.store.errorMessage
+                      : (root.store.reply !== "" ? root.store.reply : root.store.transcript)))
+                color: root.isError ? root.urgentColor : root.foregroundColor
+                font.family: root.fontFamily
+                font.pixelSize: Style.font.bodySmall
+                wrapMode: Text.WordWrap
+                maximumLineCount: 2
+                elide: Text.ElideRight
+              }
+            }
+          }
+
+          // Pending A2UI Action & Rich Info Cards — front and center
+          Column {
+            id: drawerSurfacesColumn
+            visible: root.hasDrawerSurfaces
+            width: parent.width
+            spacing: Style.space(8)
+
+            Item {
+              width: parent.width
+              implicitHeight: Math.max(actionsHeader.implicitHeight, actionsCountText.implicitHeight)
+
+              Ui.PanelSectionHeader {
+                id: actionsHeader
+                text: root.drawerSectionHeaderText
+                foreground: root.foregroundColor
+                fontFamily: root.fontFamily
+                anchors.left: parent.left
+                anchors.verticalCenter: parent.verticalCenter
+              }
+
+              PlainText {
+                id: actionsCountText
+                text: root.drawerHasOnlyInfoCards
+                  ? root.strings.tn("label.cardCount", root.drawerSurfaces.length)
+                      .arg(Commons.I18n.formatNumber(root.drawerSurfaces.length))
+                  : root.strings.tn("label.actionCount", root.drawerSurfaces.length)
+                      .arg(Commons.I18n.formatNumber(root.drawerSurfaces.length))
+                color: Commons.Color.accent
+                font.family: root.fontFamily
+                font.pixelSize: Style.font.caption
+                font.bold: true
+                anchors.right: parent.right
+                anchors.verticalCenter: parent.verticalCenter
+              }
             }
 
-            Row {
-              anchors.centerIn: parent
-              spacing: Style.space(2.5)
-              Repeater {
-                model: [0.48, 0.92, 0.48]
-                Rectangle {
-                  required property real modelData
-                  width: Math.max(2, Style.space(2.5))
-                  height: Math.round(Style.space(14) * modelData)
-                  radius: width / 2
-                  anchors.verticalCenter: parent.verticalCenter
-                  color: root.isError
-                    ? root.urgentColor
-                    : ((root.isBusy || root.hasActiveJobs || root.isBrowserActive) ? Commons.Color.accent : root.foregroundColor)
+            Repeater {
+              model: Model.asList(root.drawerSurfaces)
+
+              Ui.BorderSurface {
+                id: surfaceCard
+                required property var modelData
+                required property int index
+
+                readonly property var surface: modelData
+                readonly property color accentTint: surface && (surface.risk === "high" || surface.category === "crash_triage")
+                  ? root.urgentColor
+                  : root.surfaceRiskColor(surface ? surface.risk : "")
+                readonly property string riskKey: surface ? Model.a2uiRiskLabelKey(surface.risk) : ""
+                readonly property string categoryKey: surface ? Model.a2uiCategoryLabelKey(surface.category) : ""
+                readonly property bool showDismissButton: !!surface
+                  && (Model.isDismissibleSurfaceCategory(surface.category) || Model.surfaceHasAction(surface, "dismiss"))
+
+                width: drawerSurfacesColumn.width
+                implicitHeight: surfaceCardCol.implicitHeight + Style.space(16) + borderTop + borderBottom
+                radius: Style.cornerRadius
+                color: Style.normalFillFor(root.foregroundColor, Commons.Color.accent)
+                borderSpec: Border.flat(Util.alpha(accentTint, 0.45), 1)
+                clip: true
+
+                Column {
+                  id: surfaceCardCol
+                  anchors.left: parent.left
+                  anchors.right: parent.right
+                  anchors.top: parent.top
+                  anchors.leftMargin: surfaceCard.borderLeft + Style.space(10)
+                  anchors.rightMargin: surfaceCard.borderRight + Style.space(10)
+                  anchors.topMargin: surfaceCard.borderTop + Style.space(8)
+                  spacing: Style.space(8)
+
+                  // Card header: category glyph + title/subtitle + category/risk badge + dismiss ×
+                  Item {
+                    width: parent.width
+                    implicitHeight: Math.max(surfaceHeaderCol.implicitHeight, surfaceHeaderRightRow.implicitHeight, surfaceGlyph.height)
+
+                    Rectangle {
+                      id: surfaceGlyph
+                      width: Style.space(22)
+                      height: Style.space(22)
+                      radius: Style.cornerRadius > 0 ? Math.min(Style.cornerRadius, Style.space(4)) : 0
+                      anchors.left: parent.left
+                      anchors.top: parent.top
+                      color: Util.alpha(surfaceCard.accentTint, 0.16)
+                      border.width: 1
+                      border.color: Util.alpha(surfaceCard.accentTint, 0.45)
+
+                      PlainText {
+                        anchors.centerIn: parent
+                        text: root.surfaceCategoryGlyph(surfaceCard.surface ? surfaceCard.surface.category : "")
+                        color: surfaceCard.accentTint
+                        font.family: root.fontFamily
+                        font.pixelSize: Style.font.iconSmall
+                      }
+                    }
+
+                    Column {
+                      id: surfaceHeaderCol
+                      anchors.left: surfaceGlyph.right
+                      anchors.leftMargin: Style.space(8)
+                      anchors.right: surfaceHeaderRightRow.visible ? surfaceHeaderRightRow.left : parent.right
+                      anchors.rightMargin: surfaceHeaderRightRow.visible ? Style.space(6) : 0
+                      anchors.verticalCenter: parent.verticalCenter
+                      spacing: Style.space(2)
+
+                      PlainText {
+                        width: parent.width
+                        text: surfaceCard.surface ? surfaceCard.surface.title : ""
+                        color: root.foregroundColor
+                        font.family: root.fontFamily
+                        font.pixelSize: Style.font.bodySmall
+                        font.bold: true
+                        wrapMode: Text.WordWrap
+                        maximumLineCount: 2
+                        elide: Text.ElideRight
+                      }
+
+                      PlainText {
+                        visible: !!surfaceCard.surface && surfaceCard.surface.subtitle !== ""
+                        width: parent.width
+                        text: surfaceCard.surface ? surfaceCard.surface.subtitle : ""
+                        color: root.dimColor
+                        font.family: root.fontFamily
+                        font.pixelSize: Style.font.caption
+                        elide: Text.ElideRight
+                        maximumLineCount: 1
+                      }
+                    }
+
+                    Row {
+                      id: surfaceHeaderRightRow
+                      visible: surfaceCard.riskKey !== "" || surfaceCard.categoryKey !== "" || surfaceCard.showDismissButton
+                      anchors.right: parent.right
+                      anchors.top: parent.top
+                      spacing: Style.space(4)
+
+                      Rectangle {
+                        id: surfaceCategoryPill
+                        visible: surfaceCard.riskKey === "" && surfaceCard.categoryKey !== ""
+                        anchors.verticalCenter: parent.verticalCenter
+                        radius: Style.cornerRadius > 0 ? Math.min(Style.cornerRadius, Style.space(4)) : 0
+                        color: Util.alpha(surfaceCard.accentTint, 0.14)
+                        border.width: 1
+                        border.color: Util.alpha(surfaceCard.accentTint, 0.36)
+                        implicitWidth: surfaceCategoryLabel.implicitWidth + Style.space(8)
+                        implicitHeight: surfaceCategoryLabel.implicitHeight + Style.space(3)
+
+                        PlainText {
+                          id: surfaceCategoryLabel
+                          anchors.centerIn: parent
+                          text: surfaceCard.categoryKey !== "" ? root.strings.t(surfaceCard.categoryKey) : ""
+                          color: surfaceCard.accentTint
+                          font.family: root.fontFamily
+                          font.pixelSize: Style.font.caption
+                          font.bold: true
+                        }
+                      }
+
+                      Rectangle {
+                        id: surfaceRiskPill
+                        visible: surfaceCard.riskKey !== ""
+                        anchors.verticalCenter: parent.verticalCenter
+                        radius: Style.cornerRadius > 0 ? Math.min(Style.cornerRadius, Style.space(4)) : 0
+                        color: Util.alpha(surfaceCard.accentTint, 0.15)
+                        border.width: 1
+                        border.color: Util.alpha(surfaceCard.accentTint, 0.45)
+                        implicitWidth: surfaceRiskLabel.implicitWidth + Style.space(8)
+                        implicitHeight: surfaceRiskLabel.implicitHeight + Style.space(3)
+
+                        PlainText {
+                          id: surfaceRiskLabel
+                          anchors.centerIn: parent
+                          text: surfaceCard.riskKey !== "" ? root.strings.t(surfaceCard.riskKey) : ""
+                          color: surfaceCard.accentTint
+                          font.family: root.fontFamily
+                          font.pixelSize: Style.font.caption
+                          font.bold: true
+                        }
+                      }
+
+                      Ui.PanelActionButton {
+                        id: surfaceDismissButton
+                        visible: surfaceCard.showDismissButton
+                        anchors.verticalCenter: parent.verticalCenter
+                        enabled: !root.isSurfaceActionBusy(surfaceCard.surface)
+                        iconText: "󰅖"
+                        tooltipText: Model.sanitizeForSharedUi(root.strings.t("tooltip.dismiss"), 60)
+                        foreground: root.dimColor
+                        hoverColor: root.foregroundColor
+                        fontFamily: root.fontFamily
+                        fontSize: Style.font.iconSmall
+                        onClicked: {
+                          if (surfaceCard.surface) {
+                            root.dispatchSurfaceAction(
+                              surfaceCard.surface.surface_id,
+                              "dismiss",
+                              surfaceCard.surface.nonce
+                            )
+                          }
+                        }
+                      }
+                    }
+                  }
+
+                  // Audited A2UI v1.1 component tree for this drawer card
+                  SurfaceRenderer {
+                    width: parent.width
+                    surface: surfaceCard.surface
+                    compact: true
+                    interactive: root.open && root.activeTab === "now"
+                    copiedLabel: root.strings.t("a2ui.copy.copied")
+                    externalDispatcher: root.dispatchSurfaceAction
+                    externalBusy: root.isSurfaceActionBusy(surfaceCard.surface)
+                    externalPendingActionId: root.pendingSurfaceActionId(surfaceCard.surface)
+                    foregroundColor: root.foregroundColor
+                    backgroundColor: Commons.Color.popups.background
+                    accentColor: Commons.Color.accent
+                    urgentColor: root.urgentColor
+                    mutedColor: root.dimColor
+                    fontFamily: root.fontFamily
+                    monoFontFamily: Style.font.family
+                  }
                 }
               }
             }
           }
 
-          Column {
-            id: heroTextCol
-            anchors.left: heroOrb.right
-            anchors.leftMargin: Style.space(12)
-            anchors.right: stateBadge.left
-            anchors.rightMargin: Style.space(8)
-            anchors.verticalCenter: parent.verticalCenter
-            spacing: Style.space(2)
-
-            PlainText {
-              text: root.strings.t("app.name")
-              color: root.foregroundColor
-              font.family: root.fontFamily
-              font.pixelSize: Style.font.title
-              font.bold: true
-              width: parent.width
-              elide: Text.ElideRight
-            }
-
-            PlainText {
-              text: root.engineSummaryLine()
-              color: root.dimColor
-              font.family: root.fontFamily
-              font.pixelSize: Style.font.caption
-              width: parent.width
-              elide: Text.ElideRight
-            }
-
-            // Compact read-only browser connection / live activity status line
-            Row {
-              id: browserStatusRow
-              visible: root.browserConnected || root.isBrowserActive
-              width: parent.width
-              spacing: Style.space(5)
-
-              Rectangle {
-                id: browserStatusDot
-                width: Style.space(6)
-                height: Style.space(6)
-                radius: width / 2
-                color: root.isBrowserActive ? Commons.Color.accent : Util.alpha(Commons.Color.accent, 0.72)
-                anchors.verticalCenter: parent.verticalCenter
-              }
-
-              PlainText {
-                width: Math.max(0, browserStatusRow.width - browserStatusDot.width - browserStatusRow.spacing)
-                text: root.isBrowserActive
-                  ? root.strings.t("browser.activity").arg(root.browserActivity)
-                  : root.strings.t("browser.connected")
-                color: root.isBrowserActive ? Commons.Color.accent : root.dimColor
-                font.family: root.fontFamily
-                font.pixelSize: Style.font.caption
-                font.bold: root.isBrowserActive
-                elide: Text.ElideRight
-                maximumLineCount: 1
-                anchors.verticalCenter: parent.verticalCenter
-              }
-            }
-          }
-
-          // Live state pill
-          Rectangle {
-            id: stateBadge
-            anchors.right: parent.right
-            anchors.verticalCenter: parent.verticalCenter
-            radius: Style.cornerRadius > 0 ? Math.min(Style.cornerRadius, Style.space(5)) : 0
-            color: root.isError
-              ? Util.alpha(root.urgentColor, 0.18)
-              : ((root.isBusy || root.isJobDone) ? Util.alpha(Commons.Color.accent, 0.18) : Style.normalFillFor(root.foregroundColor, Commons.Color.accent))
-            border.width: 1
-            border.color: root.isError
-              ? Util.alpha(root.urgentColor, 0.55)
-              : ((root.isBusy || root.isJobDone) ? Util.alpha(Commons.Color.accent, 0.50) : Util.alpha(root.foregroundColor, 0.22))
-            implicitWidth: stateBadgeLabel.implicitWidth + Style.space(12)
-            implicitHeight: stateBadgeLabel.implicitHeight + Style.space(6)
-
-            PlainText {
-              id: stateBadgeLabel
-              anchors.centerIn: parent
-              text: root.isJobAnnouncementError
-                ? root.strings.t("pill.jobFailed")
-                : root.strings.t(Model.stateLabelKey(root.currentState))
-              color: root.isError ? root.urgentColor : ((root.isBusy || root.isJobDone) ? Commons.Color.accent : root.foregroundColor)
-              font.family: root.fontFamily
-              font.pixelSize: Style.font.caption
-              font.bold: true
-            }
-          }
-        }
-
-        // ---------- Telemetry Stats Strip ----------
-        Row {
-          id: statsRow
-          width: parent.width
-          spacing: Style.space(8)
-          readonly property real tileWidth: Math.floor((width - spacing * 2) / 3)
-
+          // Compact Active Thread Context Strip
           Ui.BorderSurface {
-            width: statsRow.tileWidth
-            implicitHeight: ttfaCol.implicitHeight + Style.space(12)
+            id: threadContextRow
+            visible: root.hasActiveThread
+            width: parent.width
+            implicitHeight: Math.max(threadInfoRow.implicitHeight, newTopicButton.implicitHeight) + Style.space(10) + borderTop + borderBottom
             radius: Style.cornerRadius
             color: Style.normalFillFor(root.foregroundColor, Commons.Color.accent)
             borderSpec: Border.controlSpec("normal", root.foregroundColor, Commons.Color.accent)
 
-            Column {
-              id: ttfaCol
-              anchors.centerIn: parent
-              width: parent.width - Style.space(12)
-              spacing: Style.space(2)
+            Item {
+              anchors.fill: parent
+              anchors.leftMargin: threadContextRow.borderLeft + Style.space(10)
+              anchors.rightMargin: threadContextRow.borderRight + Style.space(8)
+              anchors.topMargin: threadContextRow.borderTop + Style.space(5)
+              anchors.bottomMargin: threadContextRow.borderBottom + Style.space(5)
 
-              PlainText {
-                text: root.strings.t("stat.p50Ttfa")
-                color: root.dimColor
-                font.family: root.fontFamily
-                font.pixelSize: Style.font.caption
-                width: parent.width
-                elide: Text.ElideRight
-              }
-
-              PlainText {
-                text: root.formatP50Ttfa()
-                color: root.foregroundColor
-                font.family: root.fontFamily
-                font.pixelSize: Style.font.subtitle
-                font.bold: true
-                width: parent.width
-                elide: Text.ElideRight
-              }
-            }
-          }
-
-          Ui.BorderSurface {
-            width: statsRow.tileWidth
-            implicitHeight: t0Col.implicitHeight + Style.space(12)
-            radius: Style.cornerRadius
-            color: Style.normalFillFor(root.foregroundColor, Commons.Color.accent)
-            borderSpec: Border.controlSpec("normal", root.foregroundColor, Commons.Color.accent)
-
-            Column {
-              id: t0Col
-              anchors.centerIn: parent
-              width: parent.width - Style.space(12)
-              spacing: Style.space(2)
-
-              PlainText {
-                text: root.strings.t("stat.localHitRate")
-                color: root.dimColor
-                font.family: root.fontFamily
-                font.pixelSize: Style.font.caption
-                width: parent.width
-                elide: Text.ElideRight
-              }
-
-              PlainText {
-                text: root.formatT0Rate()
-                color: Commons.Color.accent
-                font.family: root.fontFamily
-                font.pixelSize: Style.font.subtitle
-                font.bold: true
-                width: parent.width
-                elide: Text.ElideRight
-              }
-            }
-          }
-
-          Ui.BorderSurface {
-            width: statsRow.width - statsRow.tileWidth * 2 - statsRow.spacing * 2
-            implicitHeight: turnsCol.implicitHeight + Style.space(12)
-            radius: Style.cornerRadius
-            color: Style.normalFillFor(root.foregroundColor, Commons.Color.accent)
-            borderSpec: Border.controlSpec("normal", root.foregroundColor, Commons.Color.accent)
-
-            Column {
-              id: turnsCol
-              anchors.centerIn: parent
-              width: parent.width - Style.space(12)
-              spacing: Style.space(2)
-
-              PlainText {
-                text: root.strings.t("stat.turns")
-                color: root.dimColor
-                font.family: root.fontFamily
-                font.pixelSize: Style.font.caption
-                width: parent.width
-                elide: Text.ElideRight
-              }
-
-              PlainText {
-                text: root.formatTotalTurns()
-                color: root.foregroundColor
-                font.family: root.fontFamily
-                font.pixelSize: Style.font.subtitle
-                font.bold: true
-                width: parent.width
-                elide: Text.ElideRight
-              }
-            }
-          }
-        }
-
-        // ---------- Action Row ----------
-        Row {
-          id: actionRow
-          width: parent.width
-          spacing: Style.space(8)
-          readonly property real primaryW: Math.floor((width - spacing * 2) * 0.42)
-          readonly property real secondaryW: Math.floor((width - spacing * 2) * 0.28)
-          readonly property real wakeW: width - primaryW - secondaryW - spacing * 2
-
-          Ui.Button {
-            width: actionRow.primaryW
-            bordered: true
-            selected: root.isListening
-            hasCursor: root.cursorActive && root.cursorRow === 0 && root.cursorCol === 0
-            foreground: root.foregroundColor
-            accent: Commons.Color.accent
-            fontFamily: root.fontFamily
-            iconText: root.isListening ? "󰓛" : "󰍬"
-            text: root.isListening ? root.strings.t("action.stop") : root.strings.t("action.listen")
-            onHovered: function(on) { if (on) { root.cursorActive = true; root.cursorRow = 0; root.cursorCol = 0 } }
-            onClicked: root.triggerListenToggle()
-          }
-
-          Ui.Button {
-            width: actionRow.secondaryW
-            bordered: true
-            enabled: root.isBusy
-            opacity: root.isBusy ? 1.0 : 0.45
-            hasCursor: root.cursorActive && root.cursorRow === 0 && root.cursorCol === 1
-            foreground: root.isBusy ? root.urgentColor : root.foregroundColor
-            accent: root.urgentColor
-            fontFamily: root.fontFamily
-            iconText: "󰜺"
-            text: root.strings.t("action.cancel")
-            onHovered: function(on) { if (on) { root.cursorActive = true; root.cursorRow = 0; root.cursorCol = 1 } }
-            onClicked: root.triggerCancel()
-          }
-
-          Ui.Button {
-            width: actionRow.wakeW
-            bordered: true
-            enabled: root.wakeAvailable
-            selected: root.wakeAvailable && root.wakeEnabled
-            opacity: root.wakeAvailable ? 1.0 : 0.45
-            hasCursor: root.cursorActive && root.cursorRow === 0 && root.cursorCol === 2
-            foreground: root.foregroundColor
-            accent: Commons.Color.accent
-            fontFamily: root.fontFamily
-            iconText: root.wakeEnabled ? "󰂞" : "󰂛"
-            text: root.wakeEnabled ? root.strings.t("action.wakeOn") : root.strings.t("action.wakeOff")
-            tooltipText: Model.sanitizeForSharedUi(
-              root.wakeAvailable ? root.strings.t("tooltip.wakeToggle") : root.strings.t("tooltip.wakeUnavailable"),
-              140
-            )
-            onHovered: function(on) { if (on) { root.cursorActive = true; root.cursorRow = 0; root.cursorCol = 2 } }
-            onClicked: root.triggerWakeToggle()
-          }
-        }
-
-        // ---------- Conversation Mode / Full-Duplex Controls Row ----------
-        Row {
-          id: duplexControlRow
-          width: parent.width
-          spacing: Style.space(8)
-
-          Ui.Button {
-            id: conversationModeButton
-            bordered: true
-            selected: root.conversationMode
-            hasCursor: root.cursorActive && root.cursorRow === 0 && root.cursorCol === 3
-            horizontalPadding: Style.space(10)
-            verticalPadding: Style.space(4)
-            fontSize: Style.font.bodySmall
-            iconSize: Style.font.iconSmall
-            foreground: root.foregroundColor
-            accent: Commons.Color.accent
-            fontFamily: root.fontFamily
-            iconText: root.conversationMode ? "󰍮" : "󰍱"
-            text: root.conversationMode
-              ? root.strings.t("action.conversationOn")
-              : root.strings.t("action.conversationOff")
-            tooltipText: Model.sanitizeForSharedUi(root.strings.t("tooltip.conversationToggle"), 140)
-            onHovered: function(on) { if (on) { root.cursorActive = true; root.cursorRow = 0; root.cursorCol = 3 } }
-            onClicked: root.triggerDuplexToggle()
-          }
-
-          Rectangle {
-            id: duplexAecBadge
-            visible: root.duplexBargeInArmed
-            anchors.verticalCenter: parent.verticalCenter
-            radius: Style.cornerRadius > 0 ? Math.min(Style.cornerRadius, Style.space(4)) : 0
-            color: Util.alpha(Commons.Color.accent, 0.14)
-            border.width: 1
-            border.color: Util.alpha(Commons.Color.accent, 0.36)
-            implicitWidth: duplexAecBadgeText.implicitWidth + Style.space(10)
-            implicitHeight: duplexAecBadgeText.implicitHeight + Style.space(4)
-
-            PlainText {
-              id: duplexAecBadgeText
-              anchors.centerIn: parent
-              text: root.strings.t("badge.fullDuplexAec")
-              color: Commons.Color.accent
-              font.family: root.fontFamily
-              font.pixelSize: Style.font.caption
-              font.bold: true
-            }
-          }
-        }
-
-        // ---------- Compact Usage Metrics Strip & Quick Trigger ----------
-        Ui.BorderSurface {
-          id: usageSummaryStrip
-          visible: root.hasUsageSummary
-          width: parent.width
-          implicitHeight: Math.max(usageSummaryText.implicitHeight, usageRightRow.implicitHeight) + Style.space(10) + borderTop + borderBottom
-          radius: Style.cornerRadius
-          color: Style.normalFillFor(root.foregroundColor, Commons.Color.accent)
-          borderSpec: Border.controlSpec("normal", root.foregroundColor, Commons.Color.accent)
-
-          Item {
-            anchors.fill: parent
-            anchors.leftMargin: usageSummaryStrip.borderLeft + Style.space(10)
-            anchors.rightMargin: usageSummaryStrip.borderRight + Style.space(8)
-            anchors.topMargin: usageSummaryStrip.borderTop + Style.space(5)
-            anchors.bottomMargin: usageSummaryStrip.borderBottom + Style.space(5)
-
-            PlainText {
-              id: usageSummaryText
-              anchors.left: parent.left
-              anchors.right: usageRightRow.left
-              anchors.rightMargin: Style.space(8)
-              anchors.verticalCenter: parent.verticalCenter
-              text: root.formatUsageTodaySummary()
-              color: root.dimColor
-              font.family: root.fontFamily
-              font.pixelSize: Style.font.caption
-              elide: Text.ElideRight
-              maximumLineCount: 1
-            }
-
-            Row {
-              id: usageRightRow
-              anchors.right: parent.right
-              anchors.verticalCenter: parent.verticalCenter
-              spacing: Style.space(6)
-
-              Rectangle {
-                id: activeTimersPill
-                visible: root.activeTimersCount > 0
+              Row {
+                id: threadInfoRow
+                anchors.left: parent.left
+                anchors.right: newTopicButton.left
+                anchors.rightMargin: Style.space(8)
                 anchors.verticalCenter: parent.verticalCenter
-                radius: Style.cornerRadius > 0 ? Math.min(Style.cornerRadius, Style.space(4)) : 0
-                color: Util.alpha(Commons.Color.accent, 0.16)
-                border.width: 1
-                border.color: Util.alpha(Commons.Color.accent, 0.44)
-                implicitWidth: activeTimersLabel.implicitWidth + Style.space(8)
-                implicitHeight: activeTimersLabel.implicitHeight + Style.space(3)
+                spacing: Style.space(6)
+                clip: true
+
+                Rectangle {
+                  width: Style.space(6)
+                  height: Style.space(6)
+                  radius: width / 2
+                  color: Commons.Color.accent
+                  anchors.verticalCenter: parent.verticalCenter
+                }
 
                 PlainText {
-                  id: activeTimersLabel
-                  anchors.centerIn: parent
-                  text: root.strings.tn("usage.activeTimers", root.activeTimersCount)
-                    .arg(Commons.I18n.formatNumber(root.activeTimersCount))
-                  color: Commons.Color.accent
+                  text: root.strings.tn("thread.activeTurns", root.activeThreadTurns)
+                    .arg(Commons.I18n.formatNumber(root.activeThreadTurns))
+                  color: root.foregroundColor
                   font.family: root.fontFamily
                   font.pixelSize: Style.font.caption
                   font.bold: true
+                  anchors.verticalCenter: parent.verticalCenter
+                }
+
+                Rectangle {
+                  visible: root.discourseModeLabel !== ""
+                  radius: Style.cornerRadius > 0 ? Math.min(Style.cornerRadius, Style.space(4)) : 0
+                  color: Util.alpha(Commons.Color.accent, 0.14)
+                  border.width: 1
+                  border.color: Util.alpha(Commons.Color.accent, 0.36)
+                  implicitWidth: discourseModeText.implicitWidth + Style.space(8)
+                  implicitHeight: discourseModeText.implicitHeight + Style.space(3)
+                  anchors.verticalCenter: parent.verticalCenter
+
+                  PlainText {
+                    id: discourseModeText
+                    anchors.centerIn: parent
+                    text: root.discourseModeLabel
+                    color: Commons.Color.accent
+                    font.family: root.fontFamily
+                    font.pixelSize: Style.font.caption
+                  }
                 }
               }
 
               Ui.Button {
-                id: usageCardButton
+                id: newTopicButton
+                anchors.right: parent.right
                 anchors.verticalCenter: parent.verticalCenter
                 bordered: true
-                enabled: !root.requestingUsageCard
-                opacity: root.requestingUsageCard ? 0.50 : 1.0
+                enabled: !root.resettingTopic
+                opacity: root.resettingTopic ? 0.45 : 1.0
+                hasCursor: root.activeTab === "now" && root.cursorActive && root.cursorRow === root.nowThreadRow
                 horizontalPadding: Style.space(8)
                 verticalPadding: Style.space(3)
                 fontSize: Style.font.caption
@@ -1259,1259 +1906,1612 @@ Ui.KeyboardPanel {
                 fontFamily: root.fontFamily
                 foreground: root.foregroundColor
                 accent: Commons.Color.accent
-                iconText: "󰄨"
-                text: root.strings.t("action.usage")
-                tooltipText: Model.sanitizeForSharedUi(root.strings.t("tooltip.usageCard"), 120)
-                onClicked: root.triggerUsageCard()
+                iconText: "󰑐"
+                text: root.strings.t("action.newTopic")
+                tooltipText: Model.sanitizeForSharedUi(root.strings.t("tooltip.newTopic"), 120)
+                onHovered: function(on) {
+                  if (on && root.activeTab === "now" && root.nowThreadRow >= 0) {
+                    root.cursorActive = true
+                    root.cursorRow = root.nowThreadRow
+                    root.cursorCol = 0
+                  }
+                }
+                onClicked: root.triggerNewTopic()
               }
             }
           }
-        }
 
-        // ---------- Active Thread Context Indicator & Reset Pill ----------
-        Ui.BorderSurface {
-          id: threadContextRow
-          visible: root.hasActiveThread
-          width: parent.width
-          implicitHeight: Math.max(threadInfoRow.implicitHeight, newTopicButton.implicitHeight) + Style.space(10) + borderTop + borderBottom
-          radius: Style.cornerRadius
-          color: Style.normalFillFor(root.foregroundColor, Commons.Color.accent)
-          borderSpec: Border.controlSpec("normal", root.foregroundColor, Commons.Color.accent)
+          // Compact Active-Jobs Glance Chip -> jumps directly to Activity tab
+          Ui.BorderSurface {
+            id: activeJobsGlanceChip
+            visible: root.hasActiveJobs
+            readonly property bool hot: activeJobsGlanceMouse.containsMouse
+              || (root.activeTab === "now" && root.cursorActive && root.cursorRow === root.nowJobsGlanceRow)
+            width: parent.width
+            implicitHeight: Math.max(activeJobsGlanceRow.implicitHeight, activeJobsGlanceChevron.implicitHeight) + Style.space(12) + borderTop + borderBottom
+            radius: Style.cornerRadius
+            color: activeJobsGlanceMouse.pressed
+              ? Style.pressedFillFor(root.foregroundColor, Commons.Color.accent)
+              : (hot ? Style.hoverFillFor(root.foregroundColor, Commons.Color.accent) : Style.normalFillFor(root.foregroundColor, Commons.Color.accent))
+            borderSpec: Border.controlSpec(hot ? "hover-cursor" : "normal", root.foregroundColor, Commons.Color.accent)
 
-          Item {
-            anchors.fill: parent
-            anchors.leftMargin: threadContextRow.borderLeft + Style.space(10)
-            anchors.rightMargin: threadContextRow.borderRight + Style.space(8)
-            anchors.topMargin: threadContextRow.borderTop + Style.space(5)
-            anchors.bottomMargin: threadContextRow.borderBottom + Style.space(5)
+            Behavior on color {
+              ColorAnimation { duration: Style.duration(120) }
+            }
 
-            Row {
-              id: threadInfoRow
-              anchors.left: parent.left
-              anchors.right: newTopicButton.left
-              anchors.rightMargin: Style.space(8)
-              anchors.verticalCenter: parent.verticalCenter
-              spacing: Style.space(6)
-              clip: true
-
-              Rectangle {
-                width: Style.space(6)
-                height: Style.space(6)
-                radius: width / 2
-                color: Commons.Color.accent
-                anchors.verticalCenter: parent.verticalCenter
-              }
-
-              PlainText {
-                text: root.strings.tn("thread.activeTurns", root.activeThreadTurns)
-                  .arg(Commons.I18n.formatNumber(root.activeThreadTurns))
-                color: root.foregroundColor
-                font.family: root.fontFamily
-                font.pixelSize: Style.font.caption
-                font.bold: true
-                anchors.verticalCenter: parent.verticalCenter
-              }
-
-              Rectangle {
-                visible: root.discourseModeLabel !== ""
-                radius: Style.cornerRadius > 0 ? Math.min(Style.cornerRadius, Style.space(4)) : 0
-                color: Util.alpha(Commons.Color.accent, 0.14)
-                border.width: 1
-                border.color: Util.alpha(Commons.Color.accent, 0.36)
-                implicitWidth: discourseModeText.implicitWidth + Style.space(8)
-                implicitHeight: discourseModeText.implicitHeight + Style.space(3)
-                anchors.verticalCenter: parent.verticalCenter
-
-                PlainText {
-                  id: discourseModeText
-                  anchors.centerIn: parent
-                  text: root.discourseModeLabel
-                  color: Commons.Color.accent
-                  font.family: root.fontFamily
-                  font.pixelSize: Style.font.caption
+            MouseArea {
+              id: activeJobsGlanceMouse
+              anchors.fill: parent
+              hoverEnabled: true
+              cursorShape: Qt.PointingHandCursor
+              onEntered: {
+                if (root.activeTab === "now" && root.nowJobsGlanceRow >= 0) {
+                  root.cursorActive = true
+                  root.cursorRow = root.nowJobsGlanceRow
+                  root.cursorCol = 0
                 }
               }
+              onClicked: root.selectTab("activity")
             }
 
-            Ui.Button {
-              id: newTopicButton
-              anchors.right: parent.right
-              anchors.verticalCenter: parent.verticalCenter
-              bordered: true
-              enabled: !root.resettingTopic
-              opacity: root.resettingTopic ? 0.45 : 1.0
-              horizontalPadding: Style.space(8)
-              verticalPadding: Style.space(3)
-              fontSize: Style.font.caption
-              iconSize: Style.font.iconSmall
-              fontFamily: root.fontFamily
-              foreground: root.foregroundColor
-              accent: Commons.Color.accent
-              iconText: "󰑐"
-              text: root.strings.t("action.newTopic")
-              tooltipText: Model.sanitizeForSharedUi(root.strings.t("tooltip.newTopic"), 120)
-              onClicked: root.triggerNewTopic()
-            }
-          }
-        }
+            Item {
+              anchors.fill: parent
+              anchors.leftMargin: activeJobsGlanceChip.borderLeft + Style.space(10)
+              anchors.rightMargin: activeJobsGlanceChip.borderRight + Style.space(10)
+              anchors.topMargin: activeJobsGlanceChip.borderTop + Style.space(6)
+              anchors.bottomMargin: activeJobsGlanceChip.borderBottom + Style.space(6)
 
-        // ---------- Live Turn / Announcement Banner (when active) ----------
-        Ui.BorderSurface {
-          visible: root.currentState !== "idle"
-          width: parent.width
-          implicitHeight: liveCol.implicitHeight + Style.space(16)
-          radius: Style.cornerRadius
-          color: root.isError
-            ? Util.alpha(root.urgentColor, 0.10)
-            : Util.alpha(Commons.Color.accent, 0.10)
-          borderSpec: root.isError
-            ? Border.localOrSurfaceSpec("popups", "border", root.urgentColor, Commons.Color.popups.border, 1)
-            : Border.localOrSurfaceSpec("popups", "border", Commons.Color.accent, Commons.Color.popups.border, 1)
-
-          Column {
-            id: liveCol
-            anchors.left: parent.left
-            anchors.right: parent.right
-            anchors.verticalCenter: parent.verticalCenter
-            anchors.leftMargin: Style.space(10)
-            anchors.rightMargin: Style.space(10)
-            spacing: Style.space(4)
-
-            Row {
-              spacing: Style.space(8)
-              width: parent.width
-
-              Waveform {
-                visible: root.isListening || root.currentState === "speaking"
-                active: root.open && (root.isListening || root.currentState === "speaking")
-                speaking: root.currentState === "speaking"
-                level: root.store ? root.store.audioLevel : 0.0
-                barColor: Commons.Color.accent
-                maxBarHeight: Style.space(14)
-                minBarHeight: Style.space(3)
+              Row {
+                id: activeJobsGlanceRow
+                anchors.left: parent.left
+                anchors.right: activeJobsGlanceChevron.left
+                anchors.rightMargin: Style.space(8)
                 anchors.verticalCenter: parent.verticalCenter
+                spacing: Style.space(7)
+                clip: true
+
+                Rectangle {
+                  id: activeJobsGlanceDot
+                  width: Style.space(6)
+                  height: Style.space(6)
+                  radius: width / 2
+                  color: Commons.Color.accent
+                  anchors.verticalCenter: parent.verticalCenter
+
+                  SequentialAnimation on opacity {
+                    running: root.hasActiveJobs && root.open && root.activeTab === "now" && !Style.reduceMotion
+                    loops: Animation.Infinite
+                    onRunningChanged: if (!running) activeJobsGlanceDot.opacity = 1.0
+
+                    NumberAnimation {
+                      from: 0.40
+                      to: 1.0
+                      duration: Style.duration(800)
+                      easing.type: Easing.OutCubic
+                    }
+                    NumberAnimation {
+                      from: 1.0
+                      to: 0.40
+                      duration: Style.duration(800)
+                      easing.type: Easing.OutCubic
+                    }
+                  }
+                }
+
+                PlainText {
+                  width: Math.max(0, activeJobsGlanceRow.width - activeJobsGlanceDot.width - activeJobsGlanceRow.spacing)
+                  text: root.strings.tn("now.activeJobsGlance", root.activeJobs.length)
+                    .arg(Commons.I18n.formatNumber(root.activeJobs.length))
+                  color: root.foregroundColor
+                  font.family: root.fontFamily
+                  font.pixelSize: Style.font.caption
+                  font.bold: true
+                  elide: Text.ElideRight
+                  maximumLineCount: 1
+                  anchors.verticalCenter: parent.verticalCenter
+                }
               }
 
               PlainText {
-                text: root.isJobDone
-                  ? (root.isJobAnnouncementError ? root.strings.t("pill.jobFailed") : root.strings.t("pill.jobDone"))
-                  : root.strings.t(Model.stateLabelKey(root.currentState))
-                color: root.isError ? root.urgentColor : Commons.Color.accent
+                id: activeJobsGlanceChevron
+                anchors.right: parent.right
+                anchors.verticalCenter: parent.verticalCenter
+                text: "→"
+                color: Commons.Color.accent
                 font.family: root.fontFamily
                 font.pixelSize: Style.font.bodySmall
                 font.bold: true
-                anchors.verticalCenter: parent.verticalCenter
               }
-
-              PlainText {
-                visible: !root.isJobDone && !!root.store && root.store.toolName !== ""
-                text: root.store ? ("· " + root.store.toolName) : ""
-                color: root.foregroundColor
-                font.family: root.fontFamily
-                font.pixelSize: Style.font.caption
-                anchors.verticalCenter: parent.verticalCenter
-              }
-            }
-
-            PlainText {
-              visible: !!root.store && root.currentState !== "cancelled" && (
-                (root.isJobDone && root.store.jobAnnouncement && (root.store.jobAnnouncement.title !== "" || root.store.jobAnnouncement.message !== ""))
-                || root.store.errorMessage !== ""
-                || root.store.reply !== ""
-                || root.store.transcript !== ""
-              )
-              width: parent.width
-              text: !root.store ? ""
-                : (root.isJobDone && root.store.jobAnnouncement
-                  ? (root.store.jobAnnouncement.title !== "" ? root.store.jobAnnouncement.title : root.store.jobAnnouncement.message)
-                  : (root.isError && root.store.errorMessage !== ""
-                    ? root.store.errorMessage
-                    : (root.store.reply !== "" ? root.store.reply : root.store.transcript)))
-              color: root.isError ? root.urgentColor : root.foregroundColor
-              font.family: root.fontFamily
-              font.pixelSize: Style.font.bodySmall
-              wrapMode: Text.WordWrap
-              maximumLineCount: 2
-              elide: Text.ElideRight
             }
           }
-        }
 
-        Ui.PanelSeparator {
-          foreground: root.foregroundColor
-        }
-
-        // ---------- Pending A2UI Action & Rich Info Cards ----------
-        Column {
-          id: drawerSurfacesColumn
-          visible: root.hasDrawerSurfaces
-          width: parent.width
-          spacing: Style.space(8)
-
+          // Serene Empty State when idle with no cards, active thread, or active jobs
           Item {
+            id: nowEmptyState
+            visible: root.currentState === "idle" && !root.hasDrawerSurfaces && !root.hasActiveThread && !root.hasActiveJobs
             width: parent.width
-            implicitHeight: Math.max(actionsHeader.implicitHeight, actionsCountText.implicitHeight)
+            implicitHeight: nowEmptyCol.implicitHeight + Style.space(44)
 
-            Ui.PanelSectionHeader {
-              id: actionsHeader
-              text: root.drawerSectionHeaderText
-              foreground: root.foregroundColor
-              fontFamily: root.fontFamily
+            Column {
+              id: nowEmptyCol
               anchors.left: parent.left
-              anchors.verticalCenter: parent.verticalCenter
-            }
-
-            PlainText {
-              id: actionsCountText
-              text: root.drawerHasOnlyInfoCards
-                ? root.strings.tn("label.cardCount", root.drawerSurfaces.length)
-                    .arg(Commons.I18n.formatNumber(root.drawerSurfaces.length))
-                : root.strings.tn("label.actionCount", root.drawerSurfaces.length)
-                    .arg(Commons.I18n.formatNumber(root.drawerSurfaces.length))
-              color: Commons.Color.accent
-              font.family: root.fontFamily
-              font.pixelSize: Style.font.caption
-              font.bold: true
               anchors.right: parent.right
               anchors.verticalCenter: parent.verticalCenter
-            }
-          }
+              anchors.leftMargin: Style.space(16)
+              anchors.rightMargin: Style.space(16)
+              spacing: Style.space(10)
 
-          Repeater {
-            model: Model.asList(root.drawerSurfaces)
+              Rectangle {
+                width: Style.space(42)
+                height: Style.space(42)
+                radius: width / 2
+                anchors.horizontalCenter: parent.horizontalCenter
+                color: Util.alpha(Commons.Color.accent, 0.10)
+                border.width: 1
+                border.color: Util.alpha(Commons.Color.accent, 0.30)
 
-            Ui.BorderSurface {
-              id: surfaceCard
-              required property var modelData
-              required property int index
-
-              readonly property var surface: modelData
-              readonly property color accentTint: surface && (surface.risk === "high" || surface.category === "crash_triage")
-                ? root.urgentColor
-                : root.surfaceRiskColor(surface ? surface.risk : "")
-              readonly property string riskKey: surface ? Model.a2uiRiskLabelKey(surface.risk) : ""
-              readonly property string categoryKey: surface ? Model.a2uiCategoryLabelKey(surface.category) : ""
-              readonly property bool showDismissButton: !!surface
-                && (Model.isDismissibleSurfaceCategory(surface.category) || Model.surfaceHasAction(surface, "dismiss"))
-
-              width: drawerSurfacesColumn.width
-              implicitHeight: surfaceCardCol.implicitHeight + Style.space(16) + borderTop + borderBottom
-              radius: Style.cornerRadius
-              color: Style.normalFillFor(root.foregroundColor, Commons.Color.accent)
-              borderSpec: Border.flat(Util.alpha(accentTint, 0.45), 1)
-              clip: true
-
-              Column {
-                id: surfaceCardCol
-                anchors.left: parent.left
-                anchors.right: parent.right
-                anchors.top: parent.top
-                anchors.leftMargin: surfaceCard.borderLeft + Style.space(10)
-                anchors.rightMargin: surfaceCard.borderRight + Style.space(10)
-                anchors.topMargin: surfaceCard.borderTop + Style.space(8)
-                spacing: Style.space(8)
-
-                // Card header: category glyph + title/subtitle + category/risk badge + dismiss ×
-                Item {
-                  width: parent.width
-                  implicitHeight: Math.max(surfaceHeaderCol.implicitHeight, surfaceHeaderRightRow.implicitHeight, surfaceGlyph.height)
-
-                  Rectangle {
-                    id: surfaceGlyph
-                    width: Style.space(22)
-                    height: Style.space(22)
-                    radius: Style.cornerRadius > 0 ? Math.min(Style.cornerRadius, Style.space(4)) : 0
-                    anchors.left: parent.left
-                    anchors.top: parent.top
-                    color: Util.alpha(surfaceCard.accentTint, 0.16)
-                    border.width: 1
-                    border.color: Util.alpha(surfaceCard.accentTint, 0.45)
-
-                    PlainText {
-                      anchors.centerIn: parent
-                      text: root.surfaceCategoryGlyph(surfaceCard.surface ? surfaceCard.surface.category : "")
-                      color: surfaceCard.accentTint
-                      font.family: root.fontFamily
-                      font.pixelSize: Style.font.iconSmall
-                    }
-                  }
-
-                  Column {
-                    id: surfaceHeaderCol
-                    anchors.left: surfaceGlyph.right
-                    anchors.leftMargin: Style.space(8)
-                    anchors.right: surfaceHeaderRightRow.visible ? surfaceHeaderRightRow.left : parent.right
-                    anchors.rightMargin: surfaceHeaderRightRow.visible ? Style.space(6) : 0
-                    anchors.verticalCenter: parent.verticalCenter
-                    spacing: Style.space(2)
-
-                    PlainText {
-                      width: parent.width
-                      text: surfaceCard.surface ? surfaceCard.surface.title : ""
-                      color: root.foregroundColor
-                      font.family: root.fontFamily
-                      font.pixelSize: Style.font.bodySmall
-                      font.bold: true
-                      wrapMode: Text.WordWrap
-                      maximumLineCount: 2
-                      elide: Text.ElideRight
-                    }
-
-                    PlainText {
-                      visible: !!surfaceCard.surface && surfaceCard.surface.subtitle !== ""
-                      width: parent.width
-                      text: surfaceCard.surface ? surfaceCard.surface.subtitle : ""
-                      color: root.dimColor
-                      font.family: root.fontFamily
-                      font.pixelSize: Style.font.caption
-                      elide: Text.ElideRight
-                      maximumLineCount: 1
-                    }
-                  }
-
-                  Row {
-                    id: surfaceHeaderRightRow
-                    visible: surfaceCard.riskKey !== "" || surfaceCard.categoryKey !== "" || surfaceCard.showDismissButton
-                    anchors.right: parent.right
-                    anchors.top: parent.top
-                    spacing: Style.space(4)
-
+                Row {
+                  anchors.centerIn: parent
+                  spacing: Style.space(3)
+                  Repeater {
+                    model: Model.asList([0.45, 0.90, 0.45])
                     Rectangle {
-                      id: surfaceCategoryPill
-                      visible: surfaceCard.riskKey === "" && surfaceCard.categoryKey !== ""
+                      required property real modelData
+                      width: Math.max(2, Style.space(2.5))
+                      height: Math.round(Style.space(16) * modelData)
+                      radius: width / 2
                       anchors.verticalCenter: parent.verticalCenter
-                      radius: Style.cornerRadius > 0 ? Math.min(Style.cornerRadius, Style.space(4)) : 0
-                      color: Util.alpha(surfaceCard.accentTint, 0.14)
-                      border.width: 1
-                      border.color: Util.alpha(surfaceCard.accentTint, 0.36)
-                      implicitWidth: surfaceCategoryLabel.implicitWidth + Style.space(8)
-                      implicitHeight: surfaceCategoryLabel.implicitHeight + Style.space(3)
-
-                      PlainText {
-                        id: surfaceCategoryLabel
-                        anchors.centerIn: parent
-                        text: surfaceCard.categoryKey !== "" ? root.strings.t(surfaceCard.categoryKey) : ""
-                        color: surfaceCard.accentTint
-                        font.family: root.fontFamily
-                        font.pixelSize: Style.font.caption
-                        font.bold: true
-                      }
-                    }
-
-                    Rectangle {
-                      id: surfaceRiskPill
-                      visible: surfaceCard.riskKey !== ""
-                      anchors.verticalCenter: parent.verticalCenter
-                      radius: Style.cornerRadius > 0 ? Math.min(Style.cornerRadius, Style.space(4)) : 0
-                      color: Util.alpha(surfaceCard.accentTint, 0.15)
-                      border.width: 1
-                      border.color: Util.alpha(surfaceCard.accentTint, 0.45)
-                      implicitWidth: surfaceRiskLabel.implicitWidth + Style.space(8)
-                      implicitHeight: surfaceRiskLabel.implicitHeight + Style.space(3)
-
-                      PlainText {
-                        id: surfaceRiskLabel
-                        anchors.centerIn: parent
-                        text: surfaceCard.riskKey !== "" ? root.strings.t(surfaceCard.riskKey) : ""
-                        color: surfaceCard.accentTint
-                        font.family: root.fontFamily
-                        font.pixelSize: Style.font.caption
-                        font.bold: true
-                      }
-                    }
-
-                    Ui.PanelActionButton {
-                      id: surfaceDismissButton
-                      visible: surfaceCard.showDismissButton
-                      anchors.verticalCenter: parent.verticalCenter
-                      enabled: !root.isSurfaceActionBusy(surfaceCard.surface)
-                      iconText: "󰅖"
-                      tooltipText: Model.sanitizeForSharedUi(root.strings.t("tooltip.dismiss"), 60)
-                      foreground: root.dimColor
-                      hoverColor: root.foregroundColor
-                      fontFamily: root.fontFamily
-                      fontSize: Style.font.iconSmall
-                      onClicked: {
-                        if (surfaceCard.surface) {
-                          root.dispatchSurfaceAction(
-                            surfaceCard.surface.surface_id,
-                            "dismiss",
-                            surfaceCard.surface.nonce
-                          )
-                        }
-                      }
+                      color: Util.alpha(Commons.Color.accent, 0.85)
                     }
                   }
-                }
-
-                // Audited A2UI v1.1 component tree for this drawer card
-                SurfaceRenderer {
-                  width: parent.width
-                  surface: surfaceCard.surface
-                  compact: true
-                  interactive: root.open
-                  copiedLabel: root.strings.t("a2ui.copy.copied")
-                  externalDispatcher: root.dispatchSurfaceAction
-                  externalBusy: root.isSurfaceActionBusy(surfaceCard.surface)
-                  externalPendingActionId: root.pendingSurfaceActionId(surfaceCard.surface)
-                  foregroundColor: root.foregroundColor
-                  backgroundColor: Commons.Color.popups.background
-                  accentColor: Commons.Color.accent
-                  urgentColor: root.urgentColor
-                  mutedColor: root.dimColor
-                  fontFamily: root.fontFamily
-                  monoFontFamily: Style.font.family
-                }
-              }
-            }
-          }
-        }
-
-        Ui.PanelSeparator {
-          visible: root.hasDrawerSurfaces
-          foreground: root.foregroundColor
-        }
-
-        // ---------- Background Jobs Section (active + recent) ----------
-        Column {
-          id: jobsColumn
-          visible: root.hasJobs
-          width: parent.width
-          spacing: Style.space(8)
-
-          Item {
-            width: parent.width
-            implicitHeight: Math.max(jobsHeader.implicitHeight, jobsCountText.implicitHeight)
-
-            Ui.PanelSectionHeader {
-              id: jobsHeader
-              text: root.strings.t("section.jobs")
-              foreground: root.foregroundColor
-              fontFamily: root.fontFamily
-              anchors.left: parent.left
-              anchors.verticalCenter: parent.verticalCenter
-            }
-
-            PlainText {
-              id: jobsCountText
-              text: root.hasActiveJobs
-                ? root.strings.tn("label.activeJobCount", root.activeJobs.length)
-                    .arg(Commons.I18n.formatNumber(root.activeJobs.length))
-                : root.strings.tn("label.jobCount", root.jobs.length)
-                    .arg(Commons.I18n.formatNumber(root.jobs.length))
-              color: root.hasActiveJobs ? Commons.Color.accent : root.dimColor
-              font.family: root.fontFamily
-              font.pixelSize: Style.font.caption
-              font.bold: root.hasActiveJobs
-              anchors.right: parent.right
-              anchors.verticalCenter: parent.verticalCenter
-            }
-          }
-
-          // Inline error banner when `orca-ctl job-open` fails (auto-clears after 5s)
-          Ui.BorderSurface {
-            id: openJobErrorBanner
-            visible: root.openJobErrorText !== ""
-            width: parent.width
-            implicitHeight: openJobErrorRow.implicitHeight + Style.space(12) + borderTop + borderBottom
-            radius: Style.cornerRadius
-            color: Util.alpha(root.urgentColor, 0.12)
-            borderSpec: Border.flat(Util.alpha(root.urgentColor, 0.55), 1)
-
-            Item {
-              id: openJobErrorRow
-              anchors.left: parent.left
-              anchors.right: parent.right
-              anchors.verticalCenter: parent.verticalCenter
-              anchors.leftMargin: openJobErrorBanner.borderLeft + Style.space(10)
-              anchors.rightMargin: openJobErrorBanner.borderRight + Style.space(6)
-              implicitHeight: Math.max(openJobErrorMsg.implicitHeight, openJobErrorDismiss.implicitHeight)
-
-              PlainText {
-                id: openJobErrorIcon
-                anchors.left: parent.left
-                anchors.top: parent.top
-                anchors.topMargin: Style.space(1)
-                text: "󰀪"
-                color: root.urgentColor
-                font.family: root.fontFamily
-                font.pixelSize: Style.font.iconSmall
-              }
-
-              PlainText {
-                id: openJobErrorMsg
-                anchors.left: openJobErrorIcon.right
-                anchors.leftMargin: Style.space(6)
-                anchors.right: openJobErrorDismiss.left
-                anchors.rightMargin: Style.space(6)
-                anchors.verticalCenter: parent.verticalCenter
-                text: root.openJobErrorText
-                color: root.urgentColor
-                font.family: root.fontFamily
-                font.pixelSize: Style.font.caption
-                font.bold: true
-                wrapMode: Text.WordWrap
-                maximumLineCount: 3
-                elide: Text.ElideRight
-              }
-
-              Ui.PanelActionButton {
-                id: openJobErrorDismiss
-                anchors.right: parent.right
-                anchors.verticalCenter: parent.verticalCenter
-                iconText: "󰅖"
-                tooltipText: Model.sanitizeForSharedUi(root.strings.t("tooltip.dismiss"), 60)
-                foreground: root.urgentColor
-                hoverColor: root.foregroundColor
-                fontFamily: root.fontFamily
-                fontSize: Style.font.iconSmall
-                onClicked: root.clearOpenJobError()
-              }
-            }
-          }
-
-          Repeater {
-            model: root.jobs
-
-            Ui.CursorSurface {
-              id: jobCard
-              required property var modelData
-              required property int index
-
-              readonly property var job: modelData
-              readonly property bool isActive: Model.isJobActiveStatus(job.status)
-              readonly property bool isRunning: job.status === "running"
-              readonly property bool isCompleted: job.status === "completed"
-              readonly property bool isFailed: job.status === "failed"
-              readonly property bool isCancelled: job.status === "cancelled"
-              readonly property bool safeId: Model.isSafeJobId(job.id)
-              readonly property bool hasConversation: Model.isSafeConversationId(job.conversation_id)
-              readonly property bool canOpen: safeId
-              readonly property bool isOpening: safeId && root.openingJobId === job.id
-              readonly property bool isCancelling: safeId && root.localCancellingIds[job.id] !== undefined
-              readonly property string durationText: root.formatJobDuration(job)
-              readonly property string harnessModeText: root.formatHarnessMode(job)
-              readonly property string outcomeLine: {
-                if (isFailed) {
-                  return job.error_text !== "" ? job.error_text : job.summary
-                }
-                return job.summary
-              }
-
-              width: jobsColumn.width
-              implicitHeight: jobCol.implicitHeight + Style.space(16)
-              bordered: true
-              foreground: root.foregroundColor
-              accent: isFailed ? root.urgentColor : Commons.Color.accent
-              hasCursor: root.cursorActive && root.cursorRow === (index + 1)
-
-              MouseArea {
-                anchors.fill: parent
-                hoverEnabled: true
-                acceptedButtons: Qt.NoButton
-                onEntered: {
-                  root.cursorActive = true
-                  root.cursorRow = jobCard.index + 1
-                  root.cursorCol = 0
                 }
               }
 
               Column {
-                id: jobCol
-                anchors.left: parent.left
-                anchors.right: parent.right
-                anchors.verticalCenter: parent.verticalCenter
-                anchors.leftMargin: Style.space(10)
-                anchors.rightMargin: Style.space(10)
-                spacing: Style.space(5)
+                width: parent.width
+                spacing: Style.space(4)
 
-                // Row 1: status pill + harness/mode pill + duration | Open / Cancel buttons
-                Item {
-                  width: parent.width
-                  implicitHeight: Math.max(jobMetaRow.implicitHeight, jobActionsRow.implicitHeight)
-
-                  Row {
-                    id: jobMetaRow
-                    anchors.left: parent.left
-                    anchors.right: jobActionsRow.left
-                    anchors.rightMargin: Style.space(6)
-                    anchors.verticalCenter: parent.verticalCenter
-                    spacing: Style.space(6)
-                    clip: true
-
-                    // Status pill
-                    Rectangle {
-                      radius: Style.cornerRadius > 0 ? Math.min(Style.cornerRadius, Style.space(4)) : 0
-                      color: jobCard.isFailed
-                        ? Util.alpha(root.urgentColor, 0.16)
-                        : (jobCard.isActive
-                          ? Util.alpha(Commons.Color.accent, 0.18)
-                          : (jobCard.isCompleted
-                            ? Util.alpha(Commons.Color.accent, 0.12)
-                            : Util.alpha(root.foregroundColor, 0.08)))
-                      border.width: 1
-                      border.color: jobCard.isFailed
-                        ? Util.alpha(root.urgentColor, 0.45)
-                        : (jobCard.isActive
-                          ? Util.alpha(Commons.Color.accent, 0.50)
-                          : (jobCard.isCompleted
-                            ? Util.alpha(Commons.Color.accent, 0.36)
-                            : Util.alpha(root.foregroundColor, 0.20)))
-                      implicitWidth: statusPillRow.implicitWidth + Style.space(10)
-                      implicitHeight: statusPillRow.implicitHeight + Style.space(4)
-                      anchors.verticalCenter: parent.verticalCenter
-
-                      Row {
-                        id: statusPillRow
-                        anchors.centerIn: parent
-                        spacing: Style.space(4)
-
-                        Rectangle {
-                          id: liveDot
-                          visible: jobCard.isActive
-                          width: Style.space(5)
-                          height: Style.space(5)
-                          radius: width / 2
-                          color: Commons.Color.accent
-                          anchors.verticalCenter: parent.verticalCenter
-
-                          SequentialAnimation on opacity {
-                            running: jobCard.isRunning && root.open && !Style.reduceMotion
-                            loops: Animation.Infinite
-                            onRunningChanged: if (!running) liveDot.opacity = 1.0
-
-                            NumberAnimation {
-                              from: 0.45
-                              to: 1.0
-                              duration: Style.duration(800)
-                              easing.type: Easing.OutCubic
-                            }
-                            NumberAnimation {
-                              from: 1.0
-                              to: 0.45
-                              duration: Style.duration(800)
-                              easing.type: Easing.OutCubic
-                            }
-                          }
-                        }
-
-                        PlainText {
-                          text: root.strings.t(Model.jobStatusLabelKey(jobCard.job.status))
-                          color: jobCard.isFailed
-                            ? root.urgentColor
-                            : ((jobCard.isActive || jobCard.isCompleted) ? Commons.Color.accent : root.dimColor)
-                          font.family: root.fontFamily
-                          font.pixelSize: Style.font.caption
-                          font.bold: true
-                          anchors.verticalCenter: parent.verticalCenter
-                        }
-                      }
-                    }
-
-                    // Harness · mode pill (e.g. "AGY · plan" or "AGY · edit")
-                    Rectangle {
-                      visible: jobCard.harnessModeText !== ""
-                      radius: Style.cornerRadius > 0 ? Math.min(Style.cornerRadius, Style.space(4)) : 0
-                      color: Util.alpha(root.foregroundColor, 0.08)
-                      border.width: 1
-                      border.color: Util.alpha(root.foregroundColor, 0.20)
-                      implicitWidth: harnessModeLabel.implicitWidth + Style.space(8)
-                      implicitHeight: harnessModeLabel.implicitHeight + Style.space(4)
-                      anchors.verticalCenter: parent.verticalCenter
-
-                      PlainText {
-                        id: harnessModeLabel
-                        anchors.centerIn: parent
-                        text: jobCard.harnessModeText
-                        color: root.foregroundColor
-                        font.family: root.fontFamily
-                        font.pixelSize: Style.font.caption
-                      }
-                    }
-
-                    // Worktree review / applied / discarded pill
-                    Rectangle {
-                      readonly property string wtKey: Model.worktreeStateLabelKey(jobCard.job.worktree_state)
-                      readonly property bool isPendingReview: jobCard.job.worktree_state === "pending_review"
-                      visible: wtKey !== ""
-                      radius: Style.cornerRadius > 0 ? Math.min(Style.cornerRadius, Style.space(4)) : 0
-                      color: isPendingReview
-                        ? Util.alpha(root.mediumRiskColor, 0.16)
-                        : Util.alpha(root.foregroundColor, 0.08)
-                      border.width: 1
-                      border.color: isPendingReview
-                        ? Util.alpha(root.mediumRiskColor, 0.48)
-                        : Util.alpha(root.foregroundColor, 0.20)
-                      implicitWidth: wtLabel.implicitWidth + Style.space(8)
-                      implicitHeight: wtLabel.implicitHeight + Style.space(4)
-                      anchors.verticalCenter: parent.verticalCenter
-
-                      PlainText {
-                        id: wtLabel
-                        anchors.centerIn: parent
-                        text: parent.wtKey !== "" ? root.strings.t(parent.wtKey) : ""
-                        color: parent.isPendingReview ? root.mediumRiskColor : root.dimColor
-                        font.family: root.fontFamily
-                        font.pixelSize: Style.font.caption
-                        font.bold: parent.isPendingReview
-                      }
-                    }
-
-                    // Elapsed / duration
-                    PlainText {
-                      visible: jobCard.durationText !== ""
-                      text: jobCard.durationText
-                      color: root.dimColor
-                      font.family: root.fontFamily
-                      font.pixelSize: Style.font.caption
-                      anchors.verticalCenter: parent.verticalCenter
-                    }
-                  }
-
-                  Row {
-                    id: jobActionsRow
-                    anchors.right: parent.right
-                    anchors.verticalCenter: parent.verticalCenter
-                    spacing: Style.space(4)
-
-                    Ui.Button {
-                      visible: jobCard.canOpen
-                      bordered: true
-                      enabled: root.openingJobId === ""
-                      selected: jobCard.isOpening
-                      opacity: jobCard.isOpening ? 0.80 : (root.openingJobId !== "" ? 0.45 : 1.0)
-                      horizontalPadding: Style.space(7)
-                      verticalPadding: Style.space(2)
-                      fontSize: Style.font.caption
-                      iconSize: Style.font.iconSmall
-                      fontFamily: root.fontFamily
-                      foreground: jobCard.isOpening ? Commons.Color.accent : root.foregroundColor
-                      accent: Commons.Color.accent
-                      iconText: "󰆍"
-                      text: jobCard.isOpening
-                        ? root.strings.t("job.action.opening")
-                        : root.strings.t("job.action.open")
-                      tooltipText: Model.sanitizeForSharedUi(
-                        jobCard.hasConversation
-                          ? root.strings.t("tooltip.jobOpen")
-                          : root.strings.t("tooltip.jobOpenFolder"),
-                        120
-                      )
-                      onClicked: root.openJob(jobCard.job)
-                    }
-
-                    Ui.Button {
-                      visible: jobCard.isActive && jobCard.safeId
-                      bordered: true
-                      enabled: !jobCard.isCancelling
-                      opacity: jobCard.isCancelling ? 0.45 : 1.0
-                      horizontalPadding: Style.space(7)
-                      verticalPadding: Style.space(2)
-                      fontSize: Style.font.caption
-                      iconSize: Style.font.iconSmall
-                      fontFamily: root.fontFamily
-                      foreground: root.urgentColor
-                      accent: root.urgentColor
-                      iconText: "󰜺"
-                      text: root.strings.t("job.action.cancel")
-                      tooltipText: Model.sanitizeForSharedUi(root.strings.t("tooltip.jobCancel"), 120)
-                      onClicked: root.cancelJob(jobCard.job)
-                    }
-                  }
-                }
-
-                // Row 2: Title / short goal
                 PlainText {
                   width: parent.width
-                  text: jobCard.job.title !== "" ? jobCard.job.title : root.strings.t("job.untitled")
+                  text: root.strings.t("empty.recentTurns")
                   color: root.foregroundColor
                   font.family: root.fontFamily
                   font.pixelSize: Style.font.bodySmall
-                  font.bold: true
+                  horizontalAlignment: Text.AlignHCenter
                   wrapMode: Text.WordWrap
-                  maximumLineCount: 2
-                  elide: Text.ElideRight
                 }
 
-                // Row 3a: Live step while queued/running
                 PlainText {
-                  visible: jobCard.isActive
                   width: parent.width
-                  text: jobCard.job.current_step !== ""
-                    ? ("› " + jobCard.job.current_step)
-                    : root.strings.t("job.step.starting")
-                  color: jobCard.job.current_step !== "" ? Commons.Color.accent : root.dimColor
+                  text: root.nowStatusWhisper()
+                  color: root.dimColor
                   font.family: root.fontFamily
                   font.pixelSize: Style.font.caption
+                  horizontalAlignment: Text.AlignHCenter
+                  elide: Text.ElideRight
                   maximumLineCount: 1
-                  elide: Text.ElideRight
-                }
-
-                // Row 3b: Summary or error line when finished / failed / cancelled
-                PlainText {
-                  visible: !jobCard.isActive && jobCard.outcomeLine !== ""
-                  width: parent.width
-                  text: jobCard.outcomeLine
-                  color: jobCard.isFailed ? Util.alpha(root.urgentColor, 0.92) : Util.alpha(root.foregroundColor, 0.78)
-                  font.family: root.fontFamily
-                  font.pixelSize: Style.font.bodySmall
-                  wrapMode: Text.WordWrap
-                  maximumLineCount: 2
-                  elide: Text.ElideRight
                 }
               }
             }
           }
         }
 
-        Ui.PanelSeparator {
-          visible: root.hasJobs
-          foreground: root.foregroundColor
-        }
-
-        // ---------- Recent Turns Section ----------
+        // =====================================================================
+        // TAB 2: ACTIVITY (Background Jobs + Recent Turns)
+        // =====================================================================
         Column {
-          id: turnsColumn
+          id: activityTabColumn
+          visible: root.activeTab === "activity"
           width: parent.width
-          spacing: Style.space(8)
+          spacing: Style.space(12)
 
-          Item {
+          // Background Jobs Section (active + recent)
+          Column {
+            id: jobsColumn
+            visible: root.hasJobs
             width: parent.width
-            implicitHeight: Math.max(turnsHeader.implicitHeight, turnsCountText.implicitHeight)
-
-            Ui.PanelSectionHeader {
-              id: turnsHeader
-              text: root.strings.t("section.recentTurns")
-              foreground: root.foregroundColor
-              fontFamily: root.fontFamily
-              anchors.left: parent.left
-              anchors.verticalCenter: parent.verticalCenter
-            }
-
-            PlainText {
-              id: turnsCountText
-              text: root.strings.tn("label.turnCount", root.turns.length)
-                .arg(Commons.I18n.formatNumber(root.turns.length))
-              color: root.dimColor
-              font.family: root.fontFamily
-              font.pixelSize: Style.font.caption
-              anchors.right: parent.right
-              anchors.verticalCenter: parent.verticalCenter
-            }
-          }
-
-          // Empty state
-          Ui.BorderSurface {
-            visible: root.turns.length === 0
-            width: parent.width
-            implicitHeight: emptyLabel.implicitHeight + Style.space(22)
-            radius: Style.cornerRadius
-            color: Style.normalFillFor(root.foregroundColor, Commons.Color.accent)
-            borderSpec: Border.controlSpec("normal", root.foregroundColor, Commons.Color.accent)
-
-            PlainText {
-              id: emptyLabel
-              anchors.left: parent.left
-              anchors.right: parent.right
-              anchors.verticalCenter: parent.verticalCenter
-              anchors.leftMargin: Style.space(12)
-              anchors.rightMargin: Style.space(12)
-              text: root.strings.t("empty.recentTurns")
-              color: root.dimColor
-              font.family: root.fontFamily
-              font.pixelSize: Style.font.bodySmall
-              horizontalAlignment: Text.AlignHCenter
-              wrapMode: Text.WordWrap
-            }
-          }
-
-          // Inline error banner when "Ask Again" fails (auto-clears after 5s)
-          Ui.BorderSurface {
-            id: turnActionErrorBanner
-            visible: root.turnActionErrorText !== ""
-            width: parent.width
-            implicitHeight: turnActionErrorRow.implicitHeight + Style.space(12) + borderTop + borderBottom
-            radius: Style.cornerRadius
-            color: Util.alpha(root.urgentColor, 0.12)
-            borderSpec: Border.flat(Util.alpha(root.urgentColor, 0.55), 1)
+            spacing: Style.space(8)
 
             Item {
-              id: turnActionErrorRow
-              anchors.left: parent.left
-              anchors.right: parent.right
-              anchors.verticalCenter: parent.verticalCenter
-              anchors.leftMargin: turnActionErrorBanner.borderLeft + Style.space(10)
-              anchors.rightMargin: turnActionErrorBanner.borderRight + Style.space(6)
-              implicitHeight: Math.max(turnActionErrorMsg.implicitHeight, turnActionErrorDismiss.implicitHeight)
+              width: parent.width
+              implicitHeight: Math.max(jobsHeader.implicitHeight, jobsCountText.implicitHeight)
 
-              PlainText {
-                id: turnActionErrorIcon
+              Ui.PanelSectionHeader {
+                id: jobsHeader
+                text: root.strings.t("section.jobs")
+                foreground: root.foregroundColor
+                fontFamily: root.fontFamily
                 anchors.left: parent.left
-                anchors.top: parent.top
-                anchors.topMargin: Style.space(1)
-                text: "󰀪"
-                color: root.urgentColor
-                font.family: root.fontFamily
-                font.pixelSize: Style.font.iconSmall
+                anchors.verticalCenter: parent.verticalCenter
               }
 
               PlainText {
-                id: turnActionErrorMsg
-                anchors.left: turnActionErrorIcon.right
-                anchors.leftMargin: Style.space(6)
-                anchors.right: turnActionErrorDismiss.left
-                anchors.rightMargin: Style.space(6)
-                anchors.verticalCenter: parent.verticalCenter
-                text: root.turnActionErrorText
-                color: root.urgentColor
+                id: jobsCountText
+                text: root.hasActiveJobs
+                  ? root.strings.tn("label.activeJobCount", root.activeJobs.length)
+                      .arg(Commons.I18n.formatNumber(root.activeJobs.length))
+                  : root.strings.tn("label.jobCount", root.jobs.length)
+                      .arg(Commons.I18n.formatNumber(root.jobs.length))
+                color: root.hasActiveJobs ? Commons.Color.accent : root.dimColor
                 font.family: root.fontFamily
                 font.pixelSize: Style.font.caption
-                font.bold: true
-                wrapMode: Text.WordWrap
-                maximumLineCount: 3
-                elide: Text.ElideRight
-              }
-
-              Ui.PanelActionButton {
-                id: turnActionErrorDismiss
+                font.bold: root.hasActiveJobs
                 anchors.right: parent.right
                 anchors.verticalCenter: parent.verticalCenter
-                iconText: "󰅖"
-                tooltipText: Model.sanitizeForSharedUi(root.strings.t("tooltip.dismiss"), 60)
-                foreground: root.urgentColor
-                hoverColor: root.foregroundColor
-                fontFamily: root.fontFamily
-                fontSize: Style.font.iconSmall
-                onClicked: root.clearTurnActionError()
+              }
+            }
+
+            // Inline error banner when `orca-ctl job-open` fails (auto-clears after 5s)
+            Ui.BorderSurface {
+              id: openJobErrorBanner
+              visible: root.openJobErrorText !== ""
+              width: parent.width
+              implicitHeight: openJobErrorRow.implicitHeight + Style.space(12) + borderTop + borderBottom
+              radius: Style.cornerRadius
+              color: Util.alpha(root.urgentColor, 0.12)
+              borderSpec: Border.flat(Util.alpha(root.urgentColor, 0.55), 1)
+
+              Item {
+                id: openJobErrorRow
+                anchors.left: parent.left
+                anchors.right: parent.right
+                anchors.verticalCenter: parent.verticalCenter
+                anchors.leftMargin: openJobErrorBanner.borderLeft + Style.space(10)
+                anchors.rightMargin: openJobErrorBanner.borderRight + Style.space(6)
+                implicitHeight: Math.max(openJobErrorMsg.implicitHeight, openJobErrorDismiss.implicitHeight)
+
+                PlainText {
+                  id: openJobErrorIcon
+                  anchors.left: parent.left
+                  anchors.top: parent.top
+                  anchors.topMargin: Style.space(1)
+                  text: "󰀪"
+                  color: root.urgentColor
+                  font.family: root.fontFamily
+                  font.pixelSize: Style.font.iconSmall
+                }
+
+                PlainText {
+                  id: openJobErrorMsg
+                  anchors.left: openJobErrorIcon.right
+                  anchors.leftMargin: Style.space(6)
+                  anchors.right: openJobErrorDismiss.left
+                  anchors.rightMargin: Style.space(6)
+                  anchors.verticalCenter: parent.verticalCenter
+                  text: root.openJobErrorText
+                  color: root.urgentColor
+                  font.family: root.fontFamily
+                  font.pixelSize: Style.font.caption
+                  font.bold: true
+                  wrapMode: Text.WordWrap
+                  maximumLineCount: 3
+                  elide: Text.ElideRight
+                }
+
+                Ui.PanelActionButton {
+                  id: openJobErrorDismiss
+                  anchors.right: parent.right
+                  anchors.verticalCenter: parent.verticalCenter
+                  iconText: "󰅖"
+                  tooltipText: Model.sanitizeForSharedUi(root.strings.t("tooltip.dismiss"), 60)
+                  foreground: root.urgentColor
+                  hoverColor: root.foregroundColor
+                  fontFamily: root.fontFamily
+                  fontSize: Style.font.iconSmall
+                  onClicked: root.clearOpenJobError()
+                }
+              }
+            }
+
+            Repeater {
+              model: Model.asList(root.jobs)
+
+              Ui.CursorSurface {
+                id: jobCard
+                required property var modelData
+                required property int index
+
+                readonly property var job: modelData
+                readonly property bool isActive: Model.isJobActiveStatus(job.status)
+                readonly property bool isRunning: job.status === "running"
+                readonly property bool isCompleted: job.status === "completed"
+                readonly property bool isFailed: job.status === "failed"
+                readonly property bool isCancelled: job.status === "cancelled"
+                readonly property bool safeId: Model.isSafeJobId(job.id)
+                readonly property bool hasConversation: Model.isSafeConversationId(job.conversation_id)
+                readonly property bool canOpen: safeId
+                readonly property bool isOpening: safeId && root.openingJobId === job.id
+                readonly property bool isCancelling: safeId && root.localCancellingIds[job.id] !== undefined
+                readonly property string durationText: root.formatJobDuration(job)
+                readonly property string harnessModeText: root.formatHarnessMode(job)
+                readonly property string outcomeLine: {
+                  if (isFailed) {
+                    return job.error_text !== "" ? job.error_text : job.summary
+                  }
+                  return job.summary
+                }
+
+                width: jobsColumn.width
+                implicitHeight: jobCol.implicitHeight + Style.space(16)
+                bordered: true
+                foreground: root.foregroundColor
+                accent: isFailed ? root.urgentColor : Commons.Color.accent
+                hasCursor: root.activeTab === "activity" && root.cursorActive && root.cursorRow === index
+
+                MouseArea {
+                  anchors.fill: parent
+                  hoverEnabled: true
+                  acceptedButtons: Qt.NoButton
+                  onEntered: {
+                    if (root.activeTab === "activity") {
+                      root.cursorActive = true
+                      root.cursorRow = jobCard.index
+                      root.cursorCol = 0
+                    }
+                  }
+                }
+
+                Column {
+                  id: jobCol
+                  anchors.left: parent.left
+                  anchors.right: parent.right
+                  anchors.verticalCenter: parent.verticalCenter
+                  anchors.leftMargin: Style.space(10)
+                  anchors.rightMargin: Style.space(10)
+                  spacing: Style.space(5)
+
+                  // Row 1: status pill + harness/mode pill + duration | Open / Cancel buttons
+                  Item {
+                    width: parent.width
+                    implicitHeight: Math.max(jobMetaRow.implicitHeight, jobActionsRow.implicitHeight)
+
+                    Row {
+                      id: jobMetaRow
+                      anchors.left: parent.left
+                      anchors.right: jobActionsRow.left
+                      anchors.rightMargin: Style.space(6)
+                      anchors.verticalCenter: parent.verticalCenter
+                      spacing: Style.space(6)
+                      clip: true
+
+                      // Status pill
+                      Rectangle {
+                        radius: Style.cornerRadius > 0 ? Math.min(Style.cornerRadius, Style.space(4)) : 0
+                        color: jobCard.isFailed
+                          ? Util.alpha(root.urgentColor, 0.16)
+                          : (jobCard.isActive
+                            ? Util.alpha(Commons.Color.accent, 0.18)
+                            : (jobCard.isCompleted
+                              ? Util.alpha(Commons.Color.accent, 0.12)
+                              : Util.alpha(root.foregroundColor, 0.08)))
+                        border.width: 1
+                        border.color: jobCard.isFailed
+                          ? Util.alpha(root.urgentColor, 0.45)
+                          : (jobCard.isActive
+                            ? Util.alpha(Commons.Color.accent, 0.50)
+                            : (jobCard.isCompleted
+                              ? Util.alpha(Commons.Color.accent, 0.36)
+                              : Util.alpha(root.foregroundColor, 0.20)))
+                        implicitWidth: statusPillRow.implicitWidth + Style.space(10)
+                        implicitHeight: statusPillRow.implicitHeight + Style.space(4)
+                        anchors.verticalCenter: parent.verticalCenter
+
+                        Row {
+                          id: statusPillRow
+                          anchors.centerIn: parent
+                          spacing: Style.space(4)
+
+                          Rectangle {
+                            id: liveDot
+                            visible: jobCard.isActive
+                            width: Style.space(5)
+                            height: Style.space(5)
+                            radius: width / 2
+                            color: Commons.Color.accent
+                            anchors.verticalCenter: parent.verticalCenter
+
+                            SequentialAnimation on opacity {
+                              running: jobCard.isRunning && root.open && root.activeTab === "activity" && !Style.reduceMotion
+                              loops: Animation.Infinite
+                              onRunningChanged: if (!running) liveDot.opacity = 1.0
+
+                              NumberAnimation {
+                                from: 0.45
+                                to: 1.0
+                                duration: Style.duration(800)
+                                easing.type: Easing.OutCubic
+                              }
+                              NumberAnimation {
+                                from: 1.0
+                                to: 0.45
+                                duration: Style.duration(800)
+                                easing.type: Easing.OutCubic
+                              }
+                            }
+                          }
+
+                          PlainText {
+                            text: root.strings.t(Model.jobStatusLabelKey(jobCard.job.status))
+                            color: jobCard.isFailed
+                              ? root.urgentColor
+                              : ((jobCard.isActive || jobCard.isCompleted) ? Commons.Color.accent : root.dimColor)
+                            font.family: root.fontFamily
+                            font.pixelSize: Style.font.caption
+                            font.bold: true
+                            anchors.verticalCenter: parent.verticalCenter
+                          }
+                        }
+                      }
+
+                      // Harness · mode pill (e.g. "AGY · plan" or "AGY · edit")
+                      Rectangle {
+                        visible: jobCard.harnessModeText !== ""
+                        radius: Style.cornerRadius > 0 ? Math.min(Style.cornerRadius, Style.space(4)) : 0
+                        color: Util.alpha(root.foregroundColor, 0.08)
+                        border.width: 1
+                        border.color: Util.alpha(root.foregroundColor, 0.20)
+                        implicitWidth: harnessModeLabel.implicitWidth + Style.space(8)
+                        implicitHeight: harnessModeLabel.implicitHeight + Style.space(4)
+                        anchors.verticalCenter: parent.verticalCenter
+
+                        PlainText {
+                          id: harnessModeLabel
+                          anchors.centerIn: parent
+                          text: jobCard.harnessModeText
+                          color: root.foregroundColor
+                          font.family: root.fontFamily
+                          font.pixelSize: Style.font.caption
+                        }
+                      }
+
+                      // Worktree review / applied / discarded pill
+                      Rectangle {
+                        readonly property string wtKey: Model.worktreeStateLabelKey(jobCard.job.worktree_state)
+                        readonly property bool isPendingReview: jobCard.job.worktree_state === "pending_review"
+                        visible: wtKey !== ""
+                        radius: Style.cornerRadius > 0 ? Math.min(Style.cornerRadius, Style.space(4)) : 0
+                        color: isPendingReview
+                          ? Util.alpha(root.mediumRiskColor, 0.16)
+                          : Util.alpha(root.foregroundColor, 0.08)
+                        border.width: 1
+                        border.color: isPendingReview
+                          ? Util.alpha(root.mediumRiskColor, 0.48)
+                          : Util.alpha(root.foregroundColor, 0.20)
+                        implicitWidth: wtLabel.implicitWidth + Style.space(8)
+                        implicitHeight: wtLabel.implicitHeight + Style.space(4)
+                        anchors.verticalCenter: parent.verticalCenter
+
+                        PlainText {
+                          id: wtLabel
+                          anchors.centerIn: parent
+                          text: parent.wtKey !== "" ? root.strings.t(parent.wtKey) : ""
+                          color: parent.isPendingReview ? root.mediumRiskColor : root.dimColor
+                          font.family: root.fontFamily
+                          font.pixelSize: Style.font.caption
+                          font.bold: parent.isPendingReview
+                        }
+                      }
+
+                      // Elapsed / duration
+                      PlainText {
+                        visible: jobCard.durationText !== ""
+                        text: jobCard.durationText
+                        color: root.dimColor
+                        font.family: root.fontFamily
+                        font.pixelSize: Style.font.caption
+                        anchors.verticalCenter: parent.verticalCenter
+                      }
+                    }
+
+                    Row {
+                      id: jobActionsRow
+                      anchors.right: parent.right
+                      anchors.verticalCenter: parent.verticalCenter
+                      spacing: Style.space(4)
+
+                      Ui.Button {
+                        visible: jobCard.canOpen
+                        bordered: true
+                        enabled: root.openingJobId === ""
+                        selected: jobCard.isOpening
+                        opacity: jobCard.isOpening ? 0.80 : (root.openingJobId !== "" ? 0.45 : 1.0)
+                        horizontalPadding: Style.space(7)
+                        verticalPadding: Style.space(2)
+                        fontSize: Style.font.caption
+                        iconSize: Style.font.iconSmall
+                        fontFamily: root.fontFamily
+                        foreground: jobCard.isOpening ? Commons.Color.accent : root.foregroundColor
+                        accent: Commons.Color.accent
+                        iconText: "󰆍"
+                        text: jobCard.isOpening
+                          ? root.strings.t("job.action.opening")
+                          : root.strings.t("job.action.open")
+                        tooltipText: Model.sanitizeForSharedUi(
+                          jobCard.hasConversation
+                            ? root.strings.t("tooltip.jobOpen")
+                            : root.strings.t("tooltip.jobOpenFolder"),
+                          120
+                        )
+                        onClicked: root.openJob(jobCard.job)
+                      }
+
+                      Ui.Button {
+                        visible: jobCard.isActive && jobCard.safeId
+                        bordered: true
+                        enabled: !jobCard.isCancelling
+                        opacity: jobCard.isCancelling ? 0.45 : 1.0
+                        horizontalPadding: Style.space(7)
+                        verticalPadding: Style.space(2)
+                        fontSize: Style.font.caption
+                        iconSize: Style.font.iconSmall
+                        fontFamily: root.fontFamily
+                        foreground: root.urgentColor
+                        accent: root.urgentColor
+                        iconText: "󰜺"
+                        text: root.strings.t("job.action.cancel")
+                        tooltipText: Model.sanitizeForSharedUi(root.strings.t("tooltip.jobCancel"), 120)
+                        onClicked: root.cancelJob(jobCard.job)
+                      }
+                    }
+                  }
+
+                  // Row 2: Title / short goal
+                  PlainText {
+                    width: parent.width
+                    text: jobCard.job.title !== "" ? jobCard.job.title : root.strings.t("job.untitled")
+                    color: root.foregroundColor
+                    font.family: root.fontFamily
+                    font.pixelSize: Style.font.bodySmall
+                    font.bold: true
+                    wrapMode: Text.WordWrap
+                    maximumLineCount: 2
+                    elide: Text.ElideRight
+                  }
+
+                  // Row 3a: Live step while queued/running
+                  PlainText {
+                    visible: jobCard.isActive
+                    width: parent.width
+                    text: jobCard.job.current_step !== ""
+                      ? ("› " + jobCard.job.current_step)
+                      : root.strings.t("job.step.starting")
+                    color: jobCard.job.current_step !== "" ? Commons.Color.accent : root.dimColor
+                    font.family: root.fontFamily
+                    font.pixelSize: Style.font.caption
+                    maximumLineCount: 1
+                    elide: Text.ElideRight
+                  }
+
+                  // Row 3b: Summary or error line when finished / failed / cancelled
+                  PlainText {
+                    visible: !jobCard.isActive && jobCard.outcomeLine !== ""
+                    width: parent.width
+                    text: jobCard.outcomeLine
+                    color: jobCard.isFailed ? Util.alpha(root.urgentColor, 0.92) : Util.alpha(root.foregroundColor, 0.78)
+                    font.family: root.fontFamily
+                    font.pixelSize: Style.font.bodySmall
+                    wrapMode: Text.WordWrap
+                    maximumLineCount: 2
+                    elide: Text.ElideRight
+                  }
+                }
               }
             }
           }
 
-          // Turn cards (up to 8, newest-first; click to expand/collapse full reply)
-          Repeater {
-            model: root.turns
+          Ui.PanelSeparator {
+            visible: root.hasJobs && (root.turns.length > 0 || root.turnActionErrorText !== "")
+            foreground: root.foregroundColor
+          }
 
-            Ui.CursorSurface {
-              id: turnCard
-              required property var modelData
-              required property int index
+          // Recent Turns Section
+          Column {
+            id: turnsColumn
+            visible: root.turns.length > 0 || root.turnActionErrorText !== ""
+            width: parent.width
+            spacing: Style.space(8)
 
-              readonly property var turn: modelData
-              readonly property string cardKey: Model.turnCardKey(turn, index)
-              readonly property bool isExpanded: root.expandedTurnKey !== "" && root.expandedTurnKey === cardKey
-              readonly property bool isLocal: turn.locality === "local"
-              readonly property bool isCloud: turn.locality === "cloud"
-              readonly property bool isTurnCancelled: turn.route === "cancelled"
-              readonly property bool isTurnError: turn.route === "error" || (!turn.ok && !isTurnCancelled)
-              readonly property bool isFlagged: root.isTurnFlagged(turn)
-              readonly property bool isCopied: root.copiedTurnKey !== "" && root.copiedTurnKey === cardKey
-              readonly property bool isAsking: root.askingTurnKey !== "" && root.askingTurnKey === cardKey
-              readonly property bool isSent: root.sentTurnKey !== "" && root.sentTurnKey === cardKey
-              readonly property var toolList: Model.asList(turn.tool_names)
-              readonly property string routeBadgeText: {
-                if (isLocal) return root.strings.t("badge.localT0")
-                if (isCloud) return root.strings.t("badge.cloud")
-                if (isTurnCancelled) return root.strings.t("badge.cancelled")
-                if (isTurnError) return root.strings.t("badge.error")
-                return ""
-              }
-              readonly property var displayLatencyMs: turn.ttfa_ms !== null && turn.ttfa_ms !== undefined
-                ? turn.ttfa_ms
-                : turn.total_ms
-              readonly property string latencyText: displayLatencyMs !== null && displayLatencyMs !== undefined
-                ? root.strings.t("unit.ms").arg(Commons.I18n.formatNumber(displayLatencyMs))
-                : ""
-              readonly property string timeText: Model.formatTurnTime(turn.ts_utc, Qt.locale(Commons.I18n.formatLocale))
+            Item {
+              width: parent.width
+              implicitHeight: Math.max(turnsHeader.implicitHeight, turnsCountText.implicitHeight)
 
-              width: turnsColumn.width
-              implicitHeight: turnColumn.implicitHeight + Style.space(16)
-              bordered: true
-              current: turnCard.isExpanded
-              foreground: root.foregroundColor
-              accent: Commons.Color.accent
-              hasCursor: root.cursorActive && root.cursorRow === (root.jobs.length + index + 1)
-
-              MouseArea {
-                anchors.fill: parent
-                hoverEnabled: true
-                cursorShape: Qt.PointingHandCursor
-                onEntered: {
-                  root.cursorActive = true
-                  root.cursorRow = root.jobs.length + turnCard.index + 1
-                  root.cursorCol = 0
-                }
-                onClicked: root.toggleTurnExpanded(turnCard.turn, turnCard.index)
+              Ui.PanelSectionHeader {
+                id: turnsHeader
+                text: root.strings.t("section.recentTurns")
+                foreground: root.foregroundColor
+                fontFamily: root.fontFamily
+                anchors.left: parent.left
+                anchors.verticalCenter: parent.verticalCenter
               }
 
-              Column {
-                id: turnColumn
+              PlainText {
+                id: turnsCountText
+                text: root.strings.tn("label.turnCount", root.turns.length)
+                  .arg(Commons.I18n.formatNumber(root.turns.length))
+                color: root.dimColor
+                font.family: root.fontFamily
+                font.pixelSize: Style.font.caption
+                anchors.right: parent.right
+                anchors.verticalCenter: parent.verticalCenter
+              }
+            }
+
+            // Inline error banner when "Ask Again" fails (auto-clears after 5s)
+            Ui.BorderSurface {
+              id: turnActionErrorBanner
+              visible: root.turnActionErrorText !== ""
+              width: parent.width
+              implicitHeight: turnActionErrorRow.implicitHeight + Style.space(12) + borderTop + borderBottom
+              radius: Style.cornerRadius
+              color: Util.alpha(root.urgentColor, 0.12)
+              borderSpec: Border.flat(Util.alpha(root.urgentColor, 0.55), 1)
+
+              Item {
+                id: turnActionErrorRow
                 anchors.left: parent.left
                 anchors.right: parent.right
                 anchors.verticalCenter: parent.verticalCenter
-                anchors.leftMargin: Style.space(10)
-                anchors.rightMargin: Style.space(10)
-                spacing: Style.space(5)
+                anchors.leftMargin: turnActionErrorBanner.borderLeft + Style.space(10)
+                anchors.rightMargin: turnActionErrorBanner.borderRight + Style.space(6)
+                implicitHeight: Math.max(turnActionErrorMsg.implicitHeight, turnActionErrorDismiss.implicitHeight)
 
-                // Metadata + inline action buttons
-                Item {
-                  width: parent.width
-                  implicitHeight: Math.max(metaRow.implicitHeight, turnActions.implicitHeight)
+                PlainText {
+                  id: turnActionErrorIcon
+                  anchors.left: parent.left
+                  anchors.top: parent.top
+                  anchors.topMargin: Style.space(1)
+                  text: "󰀪"
+                  color: root.urgentColor
+                  font.family: root.fontFamily
+                  font.pixelSize: Style.font.iconSmall
+                }
 
-                  Row {
-                    id: metaRow
-                    anchors.left: parent.left
-                    anchors.right: turnActions.left
-                    anchors.rightMargin: Style.space(6)
-                    anchors.verticalCenter: parent.verticalCenter
-                    spacing: Style.space(6)
-                    clip: true
+                PlainText {
+                  id: turnActionErrorMsg
+                  anchors.left: turnActionErrorIcon.right
+                  anchors.leftMargin: Style.space(6)
+                  anchors.right: turnActionErrorDismiss.left
+                  anchors.rightMargin: Style.space(6)
+                  anchors.verticalCenter: parent.verticalCenter
+                  text: root.turnActionErrorText
+                  color: root.urgentColor
+                  font.family: root.fontFamily
+                  font.pixelSize: Style.font.caption
+                  font.bold: true
+                  wrapMode: Text.WordWrap
+                  maximumLineCount: 3
+                  elide: Text.ElideRight
+                }
 
-                    // Local T0 / Cloud / Error badge
-                    Rectangle {
-                      visible: turnCard.routeBadgeText !== ""
-                      radius: Style.cornerRadius > 0 ? Math.min(Style.cornerRadius, Style.space(4)) : 0
-                      color: turnCard.isTurnError
-                        ? Util.alpha(root.urgentColor, 0.16)
-                        : (turnCard.isLocal ? Util.alpha(Commons.Color.accent, 0.16) : Util.alpha(root.foregroundColor, 0.08))
-                      border.width: 1
-                      border.color: turnCard.isTurnError
-                        ? Util.alpha(root.urgentColor, 0.45)
-                        : (turnCard.isLocal ? Util.alpha(Commons.Color.accent, 0.45) : Util.alpha(root.foregroundColor, 0.20))
-                      implicitWidth: badgeText.implicitWidth + Style.space(8)
-                      implicitHeight: badgeText.implicitHeight + Style.space(3)
+                Ui.PanelActionButton {
+                  id: turnActionErrorDismiss
+                  anchors.right: parent.right
+                  anchors.verticalCenter: parent.verticalCenter
+                  iconText: "󰅖"
+                  tooltipText: Model.sanitizeForSharedUi(root.strings.t("tooltip.dismiss"), 60)
+                  foreground: root.urgentColor
+                  hoverColor: root.foregroundColor
+                  fontFamily: root.fontFamily
+                  fontSize: Style.font.iconSmall
+                  onClicked: root.clearTurnActionError()
+                }
+              }
+            }
+
+            // Turn cards (up to 8, newest-first; click to expand/collapse full reply)
+            Repeater {
+              model: Model.asList(root.turns)
+
+              Ui.CursorSurface {
+                id: turnCard
+                required property var modelData
+                required property int index
+
+                readonly property var turn: modelData
+                readonly property string cardKey: Model.turnCardKey(turn, index)
+                readonly property bool isExpanded: root.expandedTurnKey !== "" && root.expandedTurnKey === cardKey
+                readonly property bool isLocal: turn.locality === "local"
+                readonly property bool isCloud: turn.locality === "cloud"
+                readonly property bool isTurnCancelled: turn.route === "cancelled"
+                readonly property bool isTurnError: turn.route === "error" || (!turn.ok && !isTurnCancelled)
+                readonly property bool isFlagged: root.isTurnFlagged(turn)
+                readonly property bool isCopied: root.copiedTurnKey !== "" && root.copiedTurnKey === cardKey
+                readonly property bool isAsking: root.askingTurnKey !== "" && root.askingTurnKey === cardKey
+                readonly property bool isSent: root.sentTurnKey !== "" && root.sentTurnKey === cardKey
+                readonly property var toolList: Model.asList(turn.tool_names)
+                readonly property string routeBadgeText: {
+                  if (isLocal) return root.strings.t("badge.localT0")
+                  if (isCloud) return root.strings.t("badge.cloud")
+                  if (isTurnCancelled) return root.strings.t("badge.cancelled")
+                  if (isTurnError) return root.strings.t("badge.error")
+                  return ""
+                }
+                readonly property var displayLatencyMs: turn.ttfa_ms !== null && turn.ttfa_ms !== undefined
+                  ? turn.ttfa_ms
+                  : turn.total_ms
+                readonly property string latencyText: displayLatencyMs !== null && displayLatencyMs !== undefined
+                  ? root.strings.t("unit.ms").arg(Commons.I18n.formatNumber(displayLatencyMs))
+                  : ""
+                readonly property string timeText: Model.formatTurnTime(turn.ts_utc, Qt.locale(Commons.I18n.formatLocale))
+
+                width: turnsColumn.width
+                implicitHeight: turnColumn.implicitHeight + Style.space(16)
+                bordered: true
+                current: turnCard.isExpanded
+                foreground: root.foregroundColor
+                accent: Commons.Color.accent
+                hasCursor: root.activeTab === "activity" && root.cursorActive && root.cursorRow === (root.jobs.length + index)
+
+                MouseArea {
+                  anchors.fill: parent
+                  hoverEnabled: true
+                  cursorShape: Qt.PointingHandCursor
+                  onEntered: {
+                    if (root.activeTab === "activity") {
+                      root.cursorActive = true
+                      root.cursorRow = root.jobs.length + turnCard.index
+                      root.cursorCol = 0
+                    }
+                  }
+                  onClicked: root.toggleTurnExpanded(turnCard.turn, turnCard.index)
+                }
+
+                Column {
+                  id: turnColumn
+                  anchors.left: parent.left
+                  anchors.right: parent.right
+                  anchors.verticalCenter: parent.verticalCenter
+                  anchors.leftMargin: Style.space(10)
+                  anchors.rightMargin: Style.space(10)
+                  spacing: Style.space(5)
+
+                  // Metadata + inline action buttons
+                  Item {
+                    width: parent.width
+                    implicitHeight: Math.max(metaRow.implicitHeight, turnActions.implicitHeight)
+
+                    Row {
+                      id: metaRow
+                      anchors.left: parent.left
+                      anchors.right: turnActions.left
+                      anchors.rightMargin: Style.space(6)
                       anchors.verticalCenter: parent.verticalCenter
+                      spacing: Style.space(6)
+                      clip: true
+
+                      // Local T0 / Cloud / Error badge
+                      Rectangle {
+                        visible: turnCard.routeBadgeText !== ""
+                        radius: Style.cornerRadius > 0 ? Math.min(Style.cornerRadius, Style.space(4)) : 0
+                        color: turnCard.isTurnError
+                          ? Util.alpha(root.urgentColor, 0.16)
+                          : (turnCard.isLocal ? Util.alpha(Commons.Color.accent, 0.16) : Util.alpha(root.foregroundColor, 0.08))
+                        border.width: 1
+                        border.color: turnCard.isTurnError
+                          ? Util.alpha(root.urgentColor, 0.45)
+                          : (turnCard.isLocal ? Util.alpha(Commons.Color.accent, 0.45) : Util.alpha(root.foregroundColor, 0.20))
+                        implicitWidth: badgeText.implicitWidth + Style.space(8)
+                        implicitHeight: badgeText.implicitHeight + Style.space(3)
+                        anchors.verticalCenter: parent.verticalCenter
+
+                        PlainText {
+                          id: badgeText
+                          anchors.centerIn: parent
+                          text: turnCard.routeBadgeText
+                          color: turnCard.isTurnError
+                            ? root.urgentColor
+                            : (turnCard.isLocal ? Commons.Color.accent : root.foregroundColor)
+                          font.family: root.fontFamily
+                          font.pixelSize: Style.font.caption
+                          font.bold: true
+                        }
+                      }
+
+                      // Latency badge
+                      PlainText {
+                        visible: turnCard.latencyText !== ""
+                        text: turnCard.latencyText
+                        color: root.dimColor
+                        font.family: root.fontFamily
+                        font.pixelSize: Style.font.caption
+                        anchors.verticalCenter: parent.verticalCenter
+                      }
+
+                      // Timestamp
+                      PlainText {
+                        visible: turnCard.timeText !== ""
+                        text: turnCard.timeText
+                        color: Util.alpha(root.foregroundColor, 0.48)
+                        font.family: root.fontFamily
+                        font.pixelSize: Style.font.caption
+                        anchors.verticalCenter: parent.verticalCenter
+                      }
+
+                      // Copied confirmation pill
+                      PlainText {
+                        visible: turnCard.isCopied
+                        text: root.strings.t("badge.copied")
+                        color: Commons.Color.accent
+                        font.family: root.fontFamily
+                        font.pixelSize: Style.font.caption
+                        font.bold: true
+                        anchors.verticalCenter: parent.verticalCenter
+                      }
+
+                      // Ask-Again sent confirmation pill
+                      PlainText {
+                        visible: !turnCard.isCopied && turnCard.isSent
+                        text: root.strings.t("turn.badge.sent")
+                        color: Commons.Color.accent
+                        font.family: root.fontFamily
+                        font.pixelSize: Style.font.caption
+                        font.bold: true
+                        anchors.verticalCenter: parent.verticalCenter
+                      }
+                    }
+
+                    Row {
+                      id: turnActions
+                      anchors.right: parent.right
+                      anchors.verticalCenter: parent.verticalCenter
+                      spacing: Style.space(2)
+
+                      Ui.PanelActionButton {
+                        iconText: turnCard.isCopied ? "󰄬" : "󰆏"
+                        tooltipText: Model.sanitizeForSharedUi(
+                          turnCard.isCopied ? root.strings.t("tooltip.copied") : root.strings.t("tooltip.copyReply"),
+                          80
+                        )
+                        foreground: turnCard.isCopied ? Commons.Color.accent : root.dimColor
+                        hoverColor: root.foregroundColor
+                        fontFamily: root.fontFamily
+                        fontSize: Style.font.iconSmall
+                        enabled: turnCard.turn.reply !== "" || turnCard.turn.transcript !== ""
+                        onClicked: root.copyTurnText(turnCard.turn, turnCard.index)
+                      }
+
+                      Ui.PanelActionButton {
+                        iconText: "󰈻"
+                        tooltipText: Model.sanitizeForSharedUi(
+                          turnCard.isFlagged ? root.strings.t("tooltip.flagged") : root.strings.t("tooltip.flagBad"),
+                          80
+                        )
+                        foreground: turnCard.isFlagged ? root.urgentColor : root.dimColor
+                        hoverColor: root.urgentColor
+                        fontFamily: root.fontFamily
+                        fontSize: Style.font.iconSmall
+                        enabled: Model.isSafeTurnId(turnCard.turn.id) && !turnCard.isFlagged
+                        onClicked: root.flagTurnBad(turnCard.turn)
+                      }
+
+                      Ui.PanelActionButton {
+                        iconText: turnCard.isExpanded ? "󰅃" : "󰅀"
+                        tooltipText: Model.sanitizeForSharedUi(
+                          turnCard.isExpanded ? root.strings.t("tooltip.collapseTurn") : root.strings.t("tooltip.expandTurn"),
+                          80
+                        )
+                        foreground: turnCard.isExpanded ? Commons.Color.accent : root.dimColor
+                        hoverColor: root.foregroundColor
+                        fontFamily: root.fontFamily
+                        fontSize: Style.font.iconSmall
+                        onClicked: root.toggleTurnExpanded(turnCard.turn, turnCard.index)
+                      }
+                    }
+                  }
+
+                  // User transcript (full when expanded, 2-line preview when collapsed)
+                  PlainText {
+                    visible: turnCard.turn.transcript !== ""
+                    width: parent.width
+                    text: "› " + turnCard.turn.transcript
+                    color: root.foregroundColor
+                    font.family: root.fontFamily
+                    font.pixelSize: Style.font.bodySmall
+                    font.bold: true
+                    wrapMode: Text.WordWrap
+                    maximumLineCount: turnCard.isExpanded ? 1000 : 2
+                    elide: turnCard.isExpanded ? Text.ElideNone : Text.ElideRight
+                  }
+
+                  // Assistant reply (full when expanded, 3-line preview when collapsed)
+                  PlainText {
+                    visible: turnCard.turn.reply !== ""
+                    width: parent.width
+                    text: turnCard.turn.reply
+                    color: turnCard.isExpanded ? Util.alpha(root.foregroundColor, 0.92) : Util.alpha(root.foregroundColor, 0.78)
+                    font.family: root.fontFamily
+                    font.pixelSize: Style.font.bodySmall
+                    wrapMode: Text.WordWrap
+                    maximumLineCount: turnCard.isExpanded ? 1000 : 3
+                    elide: turnCard.isExpanded ? Text.ElideNone : Text.ElideRight
+                  }
+
+                  // Tool tags + flagged badge
+                  Flow {
+                    visible: turnCard.toolList.length > 0 || turnCard.isFlagged
+                    width: parent.width
+                    spacing: Style.space(5)
+
+                    Repeater {
+                      model: turnCard.toolList
+
+                      Rectangle {
+                        required property string modelData
+                        radius: Style.cornerRadius > 0 ? Math.min(Style.cornerRadius, Style.space(4)) : 0
+                        color: Util.alpha(root.foregroundColor, 0.07)
+                        border.width: 1
+                        border.color: Util.alpha(root.foregroundColor, 0.16)
+                        implicitWidth: toolTagText.implicitWidth + Style.space(8)
+                        implicitHeight: toolTagText.implicitHeight + Style.space(3)
+
+                        PlainText {
+                          id: toolTagText
+                          anchors.centerIn: parent
+                          text: modelData
+                          color: root.dimColor
+                          font.family: root.fontFamily
+                          font.pixelSize: Style.font.caption
+                        }
+                      }
+                    }
+
+                    Rectangle {
+                      visible: turnCard.isFlagged
+                      radius: Style.cornerRadius > 0 ? Math.min(Style.cornerRadius, Style.space(4)) : 0
+                      color: Util.alpha(root.urgentColor, 0.14)
+                      border.width: 1
+                      border.color: Util.alpha(root.urgentColor, 0.40)
+                      implicitWidth: flaggedTagText.implicitWidth + Style.space(8)
+                      implicitHeight: flaggedTagText.implicitHeight + Style.space(3)
 
                       PlainText {
-                        id: badgeText
+                        id: flaggedTagText
                         anchors.centerIn: parent
-                        text: turnCard.routeBadgeText
-                        color: turnCard.isTurnError
-                          ? root.urgentColor
-                          : (turnCard.isLocal ? Commons.Color.accent : root.foregroundColor)
+                        text: root.strings.t("badge.flagged")
+                        color: root.urgentColor
                         font.family: root.fontFamily
                         font.pixelSize: Style.font.caption
                         font.bold: true
                       }
                     }
-
-                    // Latency badge
-                    PlainText {
-                      visible: turnCard.latencyText !== ""
-                      text: turnCard.latencyText
-                      color: root.dimColor
-                      font.family: root.fontFamily
-                      font.pixelSize: Style.font.caption
-                      anchors.verticalCenter: parent.verticalCenter
-                    }
-
-                    // Timestamp
-                    PlainText {
-                      visible: turnCard.timeText !== ""
-                      text: turnCard.timeText
-                      color: Util.alpha(root.foregroundColor, 0.48)
-                      font.family: root.fontFamily
-                      font.pixelSize: Style.font.caption
-                      anchors.verticalCenter: parent.verticalCenter
-                    }
-
-                    // Copied confirmation pill
-                    PlainText {
-                      visible: turnCard.isCopied
-                      text: root.strings.t("badge.copied")
-                      color: Commons.Color.accent
-                      font.family: root.fontFamily
-                      font.pixelSize: Style.font.caption
-                      font.bold: true
-                      anchors.verticalCenter: parent.verticalCenter
-                    }
-
-                    // Ask-Again sent confirmation pill
-                    PlainText {
-                      visible: !turnCard.isCopied && turnCard.isSent
-                      text: root.strings.t("turn.badge.sent")
-                      color: Commons.Color.accent
-                      font.family: root.fontFamily
-                      font.pixelSize: Style.font.caption
-                      font.bold: true
-                      anchors.verticalCenter: parent.verticalCenter
-                    }
                   }
 
+                  // Expanded inline actions: Copy + Ask Again with instant visible feedback
                   Row {
-                    id: turnActions
-                    anchors.right: parent.right
-                    anchors.verticalCenter: parent.verticalCenter
-                    spacing: Style.space(2)
+                    id: expandedTurnActions
+                    visible: turnCard.isExpanded
+                    width: parent.width
+                    spacing: Style.space(6)
+                    topPadding: Style.space(2)
 
-                    Ui.PanelActionButton {
+                    Ui.Button {
+                      visible: turnCard.turn.reply !== "" || turnCard.turn.transcript !== ""
+                      bordered: true
+                      selected: turnCard.isCopied
+                      horizontalPadding: Style.space(8)
+                      verticalPadding: Style.space(3)
+                      fontSize: Style.font.caption
+                      iconSize: Style.font.iconSmall
+                      fontFamily: root.fontFamily
+                      foreground: turnCard.isCopied ? Commons.Color.accent : root.foregroundColor
+                      accent: Commons.Color.accent
                       iconText: turnCard.isCopied ? "󰄬" : "󰆏"
+                      text: turnCard.isCopied
+                        ? root.strings.t("badge.copied")
+                        : root.strings.t("turn.action.copy")
                       tooltipText: Model.sanitizeForSharedUi(
                         turnCard.isCopied ? root.strings.t("tooltip.copied") : root.strings.t("tooltip.copyReply"),
                         80
                       )
-                      foreground: turnCard.isCopied ? Commons.Color.accent : root.dimColor
-                      hoverColor: root.foregroundColor
-                      fontFamily: root.fontFamily
-                      fontSize: Style.font.iconSmall
-                      enabled: turnCard.turn.reply !== "" || turnCard.turn.transcript !== ""
                       onClicked: root.copyTurnText(turnCard.turn, turnCard.index)
                     }
 
-                    Ui.PanelActionButton {
-                      iconText: "󰈻"
-                      tooltipText: Model.sanitizeForSharedUi(
-                        turnCard.isFlagged ? root.strings.t("tooltip.flagged") : root.strings.t("tooltip.flagBad"),
-                        80
-                      )
-                      foreground: turnCard.isFlagged ? root.urgentColor : root.dimColor
-                      hoverColor: root.urgentColor
+                    Ui.Button {
+                      visible: turnCard.turn.transcript !== ""
+                      bordered: true
+                      enabled: root.askingTurnKey === ""
+                      selected: turnCard.isAsking || turnCard.isSent
+                      opacity: turnCard.isAsking ? 0.78 : (root.askingTurnKey !== "" ? 0.45 : 1.0)
+                      horizontalPadding: Style.space(8)
+                      verticalPadding: Style.space(3)
+                      fontSize: Style.font.caption
+                      iconSize: Style.font.iconSmall
                       fontFamily: root.fontFamily
-                      fontSize: Style.font.iconSmall
-                      enabled: Model.isSafeTurnId(turnCard.turn.id) && !turnCard.isFlagged
-                      onClicked: root.flagTurnBad(turnCard.turn)
+                      foreground: (turnCard.isAsking || turnCard.isSent) ? Commons.Color.accent : root.foregroundColor
+                      accent: Commons.Color.accent
+                      iconText: turnCard.isSent ? "󰄬" : "󰑐"
+                      text: turnCard.isAsking
+                        ? root.strings.t("turn.action.asking")
+                        : (turnCard.isSent ? root.strings.t("turn.badge.sent") : root.strings.t("turn.action.askAgain"))
+                      tooltipText: Model.sanitizeForSharedUi(root.strings.t("tooltip.askAgain"), 100)
+                      onClicked: root.askTurnAgain(turnCard.turn, turnCard.index)
+                    }
+                  }
+                }
+              }
+            }
+          }
+
+          // Clean Activity Empty State when neither jobs nor turns exist
+          Ui.BorderSurface {
+            id: activityEmptyState
+            visible: !root.hasJobs && root.turns.length === 0 && root.turnActionErrorText === ""
+            width: parent.width
+            implicitHeight: activityEmptyCol.implicitHeight + Style.space(28) + borderTop + borderBottom
+            radius: Style.cornerRadius
+            color: Style.normalFillFor(root.foregroundColor, Commons.Color.accent)
+            borderSpec: Border.controlSpec("normal", root.foregroundColor, Commons.Color.accent)
+
+            Column {
+              id: activityEmptyCol
+              anchors.left: parent.left
+              anchors.right: parent.right
+              anchors.verticalCenter: parent.verticalCenter
+              anchors.leftMargin: activityEmptyState.borderLeft + Style.space(14)
+              anchors.rightMargin: activityEmptyState.borderRight + Style.space(14)
+              spacing: Style.space(4)
+
+              PlainText {
+                width: parent.width
+                text: root.strings.t("empty.activity")
+                color: root.foregroundColor
+                font.family: root.fontFamily
+                font.pixelSize: Style.font.bodySmall
+                font.bold: true
+                horizontalAlignment: Text.AlignHCenter
+                wrapMode: Text.WordWrap
+              }
+
+              PlainText {
+                width: parent.width
+                text: root.strings.t("empty.recentTurns")
+                color: root.dimColor
+                font.family: root.fontFamily
+                font.pixelSize: Style.font.caption
+                horizontalAlignment: Text.AlignHCenter
+                wrapMode: Text.WordWrap
+              }
+            }
+          }
+        }
+
+        // =====================================================================
+        // TAB 3: SYSTEM (Voice & Presence, Local File Index, Usage & Telemetry)
+        // =====================================================================
+        Column {
+          id: systemTabColumn
+          visible: root.activeTab === "system"
+          width: parent.width
+          spacing: Style.space(12)
+
+          // Card 1: Voice & Presence
+          Column {
+            width: parent.width
+            spacing: Style.space(6)
+
+            Ui.PanelSectionHeader {
+              text: root.strings.t("section.voiceAndPresence")
+              foreground: root.foregroundColor
+              fontFamily: root.fontFamily
+            }
+
+            Ui.BorderSurface {
+              id: voicePresenceCard
+              width: parent.width
+              implicitHeight: voicePresenceCol.implicitHeight + Style.space(16) + borderTop + borderBottom
+              radius: Style.cornerRadius
+              color: Style.normalFillFor(root.foregroundColor, Commons.Color.accent)
+              borderSpec: Border.controlSpec("normal", root.foregroundColor, Commons.Color.accent)
+
+              Column {
+                id: voicePresenceCol
+                anchors.left: parent.left
+                anchors.right: parent.right
+                anchors.verticalCenter: parent.verticalCenter
+                anchors.leftMargin: voicePresenceCard.borderLeft + Style.space(10)
+                anchors.rightMargin: voicePresenceCard.borderRight + Style.space(10)
+                spacing: Style.space(8)
+
+                // Compact metadata: Engine + Browser Bridge
+                Column {
+                  width: parent.width
+                  spacing: Style.space(4)
+
+                  Row {
+                    width: parent.width
+                    spacing: Style.space(6)
+
+                    PlainText {
+                      id: engineMetaIcon
+                      text: "󰕾"
+                      color: root.dimColor
+                      font.family: root.fontFamily
+                      font.pixelSize: Style.font.iconSmall
+                      anchors.verticalCenter: parent.verticalCenter
                     }
 
-                    Ui.PanelActionButton {
-                      iconText: turnCard.isExpanded ? "󰅃" : "󰅀"
-                      tooltipText: Model.sanitizeForSharedUi(
-                        turnCard.isExpanded ? root.strings.t("tooltip.collapseTurn") : root.strings.t("tooltip.expandTurn"),
-                        80
-                      )
-                      foreground: turnCard.isExpanded ? Commons.Color.accent : root.dimColor
-                      hoverColor: root.foregroundColor
-                      fontFamily: root.fontFamily
-                      fontSize: Style.font.iconSmall
-                      onClicked: root.toggleTurnExpanded(turnCard.turn, turnCard.index)
+                    PlainText {
+                      width: Math.max(0, parent.width - engineMetaIcon.implicitWidth - parent.spacing)
+                      text: root.engineSummaryLine()
+                      color: root.foregroundColor
+                      font.family: root.fontFamily
+                      font.pixelSize: Style.font.caption
+                      elide: Text.ElideRight
+                      maximumLineCount: 1
+                      anchors.verticalCenter: parent.verticalCenter
+                    }
+                  }
+
+                  Row {
+                    id: browserStatusRow
+                    width: parent.width
+                    spacing: Style.space(6)
+
+                    Rectangle {
+                      id: browserStatusDot
+                      width: Style.space(6)
+                      height: Style.space(6)
+                      radius: width / 2
+                      color: root.isBrowserActive
+                        ? Commons.Color.accent
+                        : (root.browserConnected ? Util.alpha(Commons.Color.accent, 0.72) : Util.alpha(root.dimColor, 0.65))
+                      anchors.verticalCenter: parent.verticalCenter
+                    }
+
+                    PlainText {
+                      width: Math.max(0, browserStatusRow.width - browserStatusDot.width - browserStatusRow.spacing)
+                      text: root.isBrowserActive
+                        ? root.strings.t("browser.activity").arg(root.browserActivity)
+                        : (root.browserConnected ? root.strings.t("browser.connected") : root.strings.t("browser.disconnected"))
+                      color: root.isBrowserActive ? Commons.Color.accent : root.dimColor
+                      font.family: root.fontFamily
+                      font.pixelSize: Style.font.caption
+                      font.bold: root.isBrowserActive
+                      elide: Text.ElideRight
+                      maximumLineCount: 1
+                      anchors.verticalCenter: parent.verticalCenter
                     }
                   }
                 }
 
-                // User transcript (full when expanded, 2-line preview when collapsed)
-                PlainText {
-                  visible: turnCard.turn.transcript !== ""
-                  width: parent.width
-                  text: "› " + turnCard.turn.transcript
-                  color: root.foregroundColor
-                  font.family: root.fontFamily
-                  font.pixelSize: Style.font.bodySmall
-                  font.bold: true
-                  wrapMode: Text.WordWrap
-                  maximumLineCount: turnCard.isExpanded ? 1000 : 2
-                  elide: turnCard.isExpanded ? Text.ElideNone : Text.ElideRight
+                Ui.PanelSeparator {
+                  foreground: root.foregroundColor
+                  strength: 0.10
                 }
 
-                // Assistant reply (full when expanded, 3-line preview when collapsed)
-                PlainText {
-                  visible: turnCard.turn.reply !== ""
+                // Clean toggle row: Wake On/Off + Conversation: On/Off
+                Row {
+                  id: duplexControlRow
                   width: parent.width
-                  text: turnCard.turn.reply
-                  color: turnCard.isExpanded ? Util.alpha(root.foregroundColor, 0.92) : Util.alpha(root.foregroundColor, 0.78)
-                  font.family: root.fontFamily
-                  font.pixelSize: Style.font.bodySmall
-                  wrapMode: Text.WordWrap
-                  maximumLineCount: turnCard.isExpanded ? 1000 : 3
-                  elide: turnCard.isExpanded ? Text.ElideNone : Text.ElideRight
+                  spacing: Style.space(8)
+                  readonly property real toggleW: Math.floor((width - spacing) / 2)
+
+                  Ui.Button {
+                    id: wakeModeButton
+                    width: duplexControlRow.toggleW
+                    bordered: true
+                    enabled: root.wakeAvailable
+                    selected: root.wakeAvailable && root.wakeEnabled
+                    opacity: root.wakeAvailable ? 1.0 : 0.45
+                    hasCursor: root.activeTab === "system" && root.cursorActive && root.cursorRow === 0 && root.cursorCol === 0
+                    horizontalPadding: Style.space(8)
+                    verticalPadding: Style.space(4)
+                    fontSize: Style.font.bodySmall
+                    iconSize: Style.font.iconSmall
+                    foreground: root.foregroundColor
+                    accent: Commons.Color.accent
+                    fontFamily: root.fontFamily
+                    iconText: root.wakeEnabled ? "󰂞" : "󰂛"
+                    text: root.wakeEnabled ? root.strings.t("action.wakeOn") : root.strings.t("action.wakeOff")
+                    tooltipText: Model.sanitizeForSharedUi(
+                      root.wakeAvailable ? root.strings.t("tooltip.wakeToggle") : root.strings.t("tooltip.wakeUnavailable"),
+                      140
+                    )
+                    onHovered: function(on) {
+                      if (on && root.activeTab === "system") {
+                        root.cursorActive = true
+                        root.cursorRow = 0
+                        root.cursorCol = 0
+                      }
+                    }
+                    onClicked: root.triggerWakeToggle()
+                  }
+
+                  Ui.Button {
+                    id: conversationModeButton
+                    width: duplexControlRow.width - duplexControlRow.toggleW - duplexControlRow.spacing
+                    bordered: true
+                    selected: root.conversationMode
+                    hasCursor: root.activeTab === "system" && root.cursorActive && root.cursorRow === 0 && root.cursorCol === 1
+                    horizontalPadding: Style.space(8)
+                    verticalPadding: Style.space(4)
+                    fontSize: Style.font.bodySmall
+                    iconSize: Style.font.iconSmall
+                    foreground: root.foregroundColor
+                    accent: Commons.Color.accent
+                    fontFamily: root.fontFamily
+                    iconText: root.conversationMode ? "󰍮" : "󰍱"
+                    text: root.conversationMode
+                      ? root.strings.t("action.conversationOn")
+                      : root.strings.t("action.conversationOff")
+                    tooltipText: Model.sanitizeForSharedUi(root.strings.t("tooltip.conversationToggle"), 140)
+                    onHovered: function(on) {
+                      if (on && root.activeTab === "system") {
+                        root.cursorActive = true
+                        root.cursorRow = 0
+                        root.cursorCol = 1
+                      }
+                    }
+                    onClicked: root.triggerDuplexToggle()
+                  }
                 }
 
-                // Tool tags + flagged badge
-                Flow {
-                  visible: turnCard.toolList.length > 0 || turnCard.isFlagged
-                  width: parent.width
-                  spacing: Style.space(5)
+                // Full-duplex AEC armed badge
+                Rectangle {
+                  id: duplexAecBadge
+                  visible: root.duplexBargeInArmed
+                  radius: Style.cornerRadius > 0 ? Math.min(Style.cornerRadius, Style.space(4)) : 0
+                  color: Util.alpha(Commons.Color.accent, 0.14)
+                  border.width: 1
+                  border.color: Util.alpha(Commons.Color.accent, 0.36)
+                  implicitWidth: duplexAecBadgeText.implicitWidth + Style.space(10)
+                  implicitHeight: duplexAecBadgeText.implicitHeight + Style.space(4)
 
-                  Repeater {
-                    model: turnCard.toolList
+                  PlainText {
+                    id: duplexAecBadgeText
+                    anchors.centerIn: parent
+                    text: root.strings.t("badge.fullDuplexAec")
+                    color: Commons.Color.accent
+                    font.family: root.fontFamily
+                    font.pixelSize: Style.font.caption
+                    font.bold: true
+                  }
+                }
+              }
+            }
+          }
 
-                    Rectangle {
-                      required property string modelData
-                      radius: Style.cornerRadius > 0 ? Math.min(Style.cornerRadius, Style.space(4)) : 0
-                      color: Util.alpha(root.foregroundColor, 0.07)
-                      border.width: 1
-                      border.color: Util.alpha(root.foregroundColor, 0.16)
-                      implicitWidth: toolTagText.implicitWidth + Style.space(8)
-                      implicitHeight: toolTagText.implicitHeight + Style.space(3)
+          // Card 2: Local File Index
+          Column {
+            visible: root.hasFileIndexSummary
+            width: parent.width
+            spacing: Style.space(6)
 
-                      PlainText {
-                        id: toolTagText
-                        anchors.centerIn: parent
-                        text: modelData
-                        color: root.dimColor
-                        font.family: root.fontFamily
-                        font.pixelSize: Style.font.caption
+            Ui.PanelSectionHeader {
+              text: root.strings.t("section.fileIndex")
+              foreground: root.foregroundColor
+              fontFamily: root.fontFamily
+            }
+
+            Ui.BorderSurface {
+              id: fileIndexStatusStrip
+              visible: root.hasFileIndexSummary
+              readonly property bool hot: (fileIndexStripMouse.containsMouse && !root.requestingFileIndexCard)
+                || (root.activeTab === "system" && root.cursorActive && root.cursorRow === root.systemFileIndexRow)
+              width: parent.width
+              implicitHeight: Math.max(fileIndexInfoRow.implicitHeight, fileIndexCardButton.implicitHeight) + Style.space(12) + borderTop + borderBottom
+              radius: Style.cornerRadius
+              color: hot
+                ? Style.hoverFillFor(root.foregroundColor, Commons.Color.accent)
+                : Style.normalFillFor(root.foregroundColor, Commons.Color.accent)
+              borderSpec: Border.controlSpec(
+                hot ? "hover-cursor" : "normal",
+                root.foregroundColor,
+                Commons.Color.accent
+              )
+
+              Behavior on color {
+                ColorAnimation { duration: Style.duration(120) }
+              }
+
+              MouseArea {
+                id: fileIndexStripMouse
+                anchors.fill: parent
+                hoverEnabled: true
+                enabled: !root.requestingFileIndexCard
+                cursorShape: !root.requestingFileIndexCard ? Qt.PointingHandCursor : Qt.ArrowCursor
+                onEntered: {
+                  if (root.activeTab === "system" && root.systemFileIndexRow >= 0) {
+                    root.cursorActive = true
+                    root.cursorRow = root.systemFileIndexRow
+                    root.cursorCol = 0
+                  }
+                }
+                onClicked: root.triggerFileIndexCard()
+              }
+
+              Item {
+                anchors.fill: parent
+                anchors.leftMargin: fileIndexStatusStrip.borderLeft + Style.space(10)
+                anchors.rightMargin: fileIndexStatusStrip.borderRight + Style.space(8)
+                anchors.topMargin: fileIndexStatusStrip.borderTop + Style.space(6)
+                anchors.bottomMargin: fileIndexStatusStrip.borderBottom + Style.space(6)
+
+                Row {
+                  id: fileIndexInfoRow
+                  anchors.left: parent.left
+                  anchors.right: fileIndexCardButton.left
+                  anchors.rightMargin: Style.space(8)
+                  anchors.verticalCenter: parent.verticalCenter
+                  spacing: Style.space(6)
+                  clip: true
+
+                  Rectangle {
+                    id: fileIndexDot
+                    width: Style.space(6)
+                    height: Style.space(6)
+                    radius: width / 2
+                    anchors.verticalCenter: parent.verticalCenter
+                    color: root.isFileIndexScanning
+                      ? Commons.Color.accent
+                      : (root.isFileIndexReady ? Util.alpha(Commons.Color.accent, 0.78) : root.dimColor)
+
+                    SequentialAnimation on opacity {
+                      running: root.isFileIndexScanning && root.open && root.activeTab === "system" && !Style.reduceMotion
+                      loops: Animation.Infinite
+                      onRunningChanged: if (!running) fileIndexDot.opacity = 1.0
+
+                      NumberAnimation {
+                        from: 0.40
+                        to: 1.0
+                        duration: Style.duration(800)
+                        easing.type: Easing.OutCubic
+                      }
+                      NumberAnimation {
+                        from: 1.0
+                        to: 0.40
+                        duration: Style.duration(800)
+                        easing.type: Easing.OutCubic
                       }
                     }
                   }
 
+                  PlainText {
+                    id: fileIndexSummaryText
+                    width: Math.max(0, fileIndexInfoRow.width - fileIndexDot.width - fileIndexInfoRow.spacing)
+                    anchors.verticalCenter: parent.verticalCenter
+                    text: root.hasFileIndexSummary
+                      ? Model.formatFileIndexSummary(root.fileIndexSummary)
+                      : ""
+                    color: root.isFileIndexScanning ? Commons.Color.accent : root.dimColor
+                    font.family: root.fontFamily
+                    font.pixelSize: Style.font.caption
+                    font.bold: root.isFileIndexScanning
+                    elide: Text.ElideRight
+                    maximumLineCount: 1
+                  }
+                }
+
+                Ui.Button {
+                  id: fileIndexCardButton
+                  anchors.right: parent.right
+                  anchors.verticalCenter: parent.verticalCenter
+                  bordered: true
+                  enabled: !root.requestingFileIndexCard
+                  opacity: root.requestingFileIndexCard ? 0.50 : 1.0
+                  hasCursor: root.activeTab === "system" && root.cursorActive && root.cursorRow === root.systemFileIndexRow
+                  horizontalPadding: Style.space(8)
+                  verticalPadding: Style.space(3)
+                  fontSize: Style.font.caption
+                  iconSize: Style.font.iconSmall
+                  fontFamily: root.fontFamily
+                  foreground: root.foregroundColor
+                  accent: Commons.Color.accent
+                  iconText: "󰋽"
+                  text: root.strings.t("action.details")
+                  tooltipText: Model.sanitizeForSharedUi(root.strings.t("tooltip.fileIndexCard"), 120)
+                  onClicked: root.triggerFileIndexCard()
+                }
+              }
+            }
+          }
+
+          // Card 3: Usage & Telemetry
+          Column {
+            width: parent.width
+            spacing: Style.space(8)
+
+            Ui.PanelSectionHeader {
+              text: root.strings.t("section.usageAndTelemetry")
+              foreground: root.foregroundColor
+              fontFamily: root.fontFamily
+            }
+
+            // 3 compact KPI tiles (p50 TTFA | Local T0 | Turns)
+            Row {
+              id: statsRow
+              width: parent.width
+              spacing: Style.space(8)
+              readonly property real tileWidth: Math.floor((width - spacing * 2) / 3)
+
+              Ui.BorderSurface {
+                width: statsRow.tileWidth
+                implicitHeight: ttfaCol.implicitHeight + Style.space(12)
+                radius: Style.cornerRadius
+                color: Style.normalFillFor(root.foregroundColor, Commons.Color.accent)
+                borderSpec: Border.controlSpec("normal", root.foregroundColor, Commons.Color.accent)
+
+                Column {
+                  id: ttfaCol
+                  anchors.centerIn: parent
+                  width: parent.width - Style.space(12)
+                  spacing: Style.space(2)
+
+                  PlainText {
+                    text: root.strings.t("stat.p50Ttfa")
+                    color: root.dimColor
+                    font.family: root.fontFamily
+                    font.pixelSize: Style.font.caption
+                    width: parent.width
+                    elide: Text.ElideRight
+                  }
+
+                  PlainText {
+                    text: root.formatP50Ttfa()
+                    color: root.foregroundColor
+                    font.family: root.fontFamily
+                    font.pixelSize: Style.font.subtitle
+                    font.bold: true
+                    width: parent.width
+                    elide: Text.ElideRight
+                  }
+                }
+              }
+
+              Ui.BorderSurface {
+                width: statsRow.tileWidth
+                implicitHeight: t0Col.implicitHeight + Style.space(12)
+                radius: Style.cornerRadius
+                color: Style.normalFillFor(root.foregroundColor, Commons.Color.accent)
+                borderSpec: Border.controlSpec("normal", root.foregroundColor, Commons.Color.accent)
+
+                Column {
+                  id: t0Col
+                  anchors.centerIn: parent
+                  width: parent.width - Style.space(12)
+                  spacing: Style.space(2)
+
+                  PlainText {
+                    text: root.strings.t("stat.localHitRate")
+                    color: root.dimColor
+                    font.family: root.fontFamily
+                    font.pixelSize: Style.font.caption
+                    width: parent.width
+                    elide: Text.ElideRight
+                  }
+
+                  PlainText {
+                    text: root.formatT0Rate()
+                    color: Commons.Color.accent
+                    font.family: root.fontFamily
+                    font.pixelSize: Style.font.subtitle
+                    font.bold: true
+                    width: parent.width
+                    elide: Text.ElideRight
+                  }
+                }
+              }
+
+              Ui.BorderSurface {
+                width: statsRow.width - statsRow.tileWidth * 2 - statsRow.spacing * 2
+                implicitHeight: turnsCol.implicitHeight + Style.space(12)
+                radius: Style.cornerRadius
+                color: Style.normalFillFor(root.foregroundColor, Commons.Color.accent)
+                borderSpec: Border.controlSpec("normal", root.foregroundColor, Commons.Color.accent)
+
+                Column {
+                  id: turnsCol
+                  anchors.centerIn: parent
+                  width: parent.width - Style.space(12)
+                  spacing: Style.space(2)
+
+                  PlainText {
+                    text: root.strings.t("stat.turns")
+                    color: root.dimColor
+                    font.family: root.fontFamily
+                    font.pixelSize: Style.font.caption
+                    width: parent.width
+                    elide: Text.ElideRight
+                  }
+
+                  PlainText {
+                    text: root.formatTotalTurns()
+                    color: root.foregroundColor
+                    font.family: root.fontFamily
+                    font.pixelSize: Style.font.subtitle
+                    font.bold: true
+                    width: parent.width
+                    elide: Text.ElideRight
+                  }
+                }
+              }
+            }
+
+            // Today summary strip + active timers pill + Usage card trigger
+            Ui.BorderSurface {
+              id: usageSummaryStrip
+              visible: root.hasUsageSummary
+              width: parent.width
+              implicitHeight: Math.max(usageSummaryText.implicitHeight, usageRightRow.implicitHeight) + Style.space(10) + borderTop + borderBottom
+              radius: Style.cornerRadius
+              color: Style.normalFillFor(root.foregroundColor, Commons.Color.accent)
+              borderSpec: Border.controlSpec("normal", root.foregroundColor, Commons.Color.accent)
+
+              Item {
+                anchors.fill: parent
+                anchors.leftMargin: usageSummaryStrip.borderLeft + Style.space(10)
+                anchors.rightMargin: usageSummaryStrip.borderRight + Style.space(8)
+                anchors.topMargin: usageSummaryStrip.borderTop + Style.space(5)
+                anchors.bottomMargin: usageSummaryStrip.borderBottom + Style.space(5)
+
+                PlainText {
+                  id: usageSummaryText
+                  anchors.left: parent.left
+                  anchors.right: usageRightRow.left
+                  anchors.rightMargin: Style.space(8)
+                  anchors.verticalCenter: parent.verticalCenter
+                  text: root.formatUsageTodaySummary()
+                  color: root.dimColor
+                  font.family: root.fontFamily
+                  font.pixelSize: Style.font.caption
+                  elide: Text.ElideRight
+                  maximumLineCount: 1
+                }
+
+                Row {
+                  id: usageRightRow
+                  anchors.right: parent.right
+                  anchors.verticalCenter: parent.verticalCenter
+                  spacing: Style.space(6)
+
                   Rectangle {
-                    visible: turnCard.isFlagged
+                    id: activeTimersPill
+                    visible: root.activeTimersCount > 0
+                    anchors.verticalCenter: parent.verticalCenter
                     radius: Style.cornerRadius > 0 ? Math.min(Style.cornerRadius, Style.space(4)) : 0
-                    color: Util.alpha(root.urgentColor, 0.14)
+                    color: Util.alpha(Commons.Color.accent, 0.16)
                     border.width: 1
-                    border.color: Util.alpha(root.urgentColor, 0.40)
-                    implicitWidth: flaggedTagText.implicitWidth + Style.space(8)
-                    implicitHeight: flaggedTagText.implicitHeight + Style.space(3)
+                    border.color: Util.alpha(Commons.Color.accent, 0.44)
+                    implicitWidth: activeTimersLabel.implicitWidth + Style.space(8)
+                    implicitHeight: activeTimersLabel.implicitHeight + Style.space(3)
 
                     PlainText {
-                      id: flaggedTagText
+                      id: activeTimersLabel
                       anchors.centerIn: parent
-                      text: root.strings.t("badge.flagged")
-                      color: root.urgentColor
+                      text: root.strings.tn("usage.activeTimers", root.activeTimersCount)
+                        .arg(Commons.I18n.formatNumber(root.activeTimersCount))
+                      color: Commons.Color.accent
                       font.family: root.fontFamily
                       font.pixelSize: Style.font.caption
                       font.bold: true
                     }
                   }
-                }
-
-                // Expanded inline actions: Copy + Ask Again with instant visible feedback
-                Row {
-                  id: expandedTurnActions
-                  visible: turnCard.isExpanded
-                  width: parent.width
-                  spacing: Style.space(6)
-                  topPadding: Style.space(2)
 
                   Ui.Button {
-                    visible: turnCard.turn.reply !== "" || turnCard.turn.transcript !== ""
+                    id: usageCardButton
+                    anchors.verticalCenter: parent.verticalCenter
                     bordered: true
-                    selected: turnCard.isCopied
+                    enabled: !root.requestingUsageCard
+                    opacity: root.requestingUsageCard ? 0.50 : 1.0
+                    hasCursor: root.activeTab === "system" && root.cursorActive && root.cursorRow === root.systemUsageRow
                     horizontalPadding: Style.space(8)
                     verticalPadding: Style.space(3)
                     fontSize: Style.font.caption
                     iconSize: Style.font.iconSmall
                     fontFamily: root.fontFamily
-                    foreground: turnCard.isCopied ? Commons.Color.accent : root.foregroundColor
+                    foreground: root.foregroundColor
                     accent: Commons.Color.accent
-                    iconText: turnCard.isCopied ? "󰄬" : "󰆏"
-                    text: turnCard.isCopied
-                      ? root.strings.t("badge.copied")
-                      : root.strings.t("turn.action.copy")
-                    tooltipText: Model.sanitizeForSharedUi(
-                      turnCard.isCopied ? root.strings.t("tooltip.copied") : root.strings.t("tooltip.copyReply"),
-                      80
-                    )
-                    onClicked: root.copyTurnText(turnCard.turn, turnCard.index)
-                  }
-
-                  Ui.Button {
-                    visible: turnCard.turn.transcript !== ""
-                    bordered: true
-                    enabled: root.askingTurnKey === ""
-                    selected: turnCard.isAsking || turnCard.isSent
-                    opacity: turnCard.isAsking ? 0.78 : (root.askingTurnKey !== "" ? 0.45 : 1.0)
-                    horizontalPadding: Style.space(8)
-                    verticalPadding: Style.space(3)
-                    fontSize: Style.font.caption
-                    iconSize: Style.font.iconSmall
-                    fontFamily: root.fontFamily
-                    foreground: (turnCard.isAsking || turnCard.isSent) ? Commons.Color.accent : root.foregroundColor
-                    accent: Commons.Color.accent
-                    iconText: turnCard.isSent ? "󰄬" : "󰑐"
-                    text: turnCard.isAsking
-                      ? root.strings.t("turn.action.asking")
-                      : (turnCard.isSent ? root.strings.t("turn.badge.sent") : root.strings.t("turn.action.askAgain"))
-                    tooltipText: Model.sanitizeForSharedUi(root.strings.t("tooltip.askAgain"), 100)
-                    onClicked: root.askTurnAgain(turnCard.turn, turnCard.index)
+                    iconText: "󰄨"
+                    text: root.strings.t("action.usage")
+                    tooltipText: Model.sanitizeForSharedUi(root.strings.t("tooltip.usageCard"), 120)
+                    onHovered: function(on) {
+                      if (on && root.activeTab === "system" && root.systemUsageRow >= 0) {
+                        root.cursorActive = true
+                        root.cursorRow = root.systemUsageRow
+                        root.cursorCol = 0
+                      }
+                    }
+                    onClicked: root.triggerUsageCard()
                   }
                 }
               }

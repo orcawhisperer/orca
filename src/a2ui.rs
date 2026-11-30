@@ -48,6 +48,10 @@ pub const A2UI_MAX_NON_DIFF_DRAWER_SURFACES: usize = 3;
 /// Default expiry TTL (ms) for non-blocking Glance Cards (12 seconds).
 pub const A2UI_GLANCE_TTL_MS: i64 = 12_000;
 
+/// Default expiry TTL (ms) for interactive File Results cards (20 seconds so users have
+/// comfortable time to click Open, Preview, or Reveal).
+pub const A2UI_FILE_RESULTS_TTL_MS: i64 = 20_000;
+
 /// Worktree isolation mode displayed accurately on trusted `ApprovalOverlay` cards.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ApprovalIsolation {
@@ -446,11 +450,21 @@ pub enum SurfacePayload {
     TimerList { timer_ids: Vec<String> },
     /// System/git inspection card with an explicit workdir open action (`"open_workdir"`, `"dismiss"`).
     OpenWorkdirCard { workdir: String },
+    /// Interactive local file search results card (`"open_0"`..`"open_4"`, `"preview_0"`..`"preview_4"`
+    /// ONLY when `previewable[i] == true`, `"reveal_0"`..`"reveal_4"`, plus `"dismiss"`).
+    FileResults {
+        paths: Vec<String>,
+        previewable: Vec<bool>,
+    },
+    /// Bounded read-only text file preview card (`"open_editor"`, `"reveal"`, `"dismiss"`).
+    FilePreview { path: String },
+    /// Live local file index status & reindex card (`"reindex"`, `"dismiss"`).
+    FileIndexStatus,
 }
 
 impl SurfacePayload {
     /// Parses an indexed button `action_id` such as `"switch_0"`..`"switch_5"`,
-    /// `"forget_0"`..`"forget_7"`, or `"cancel_0"`..`"cancel_7"`.
+    /// `"forget_0"`..`"forget_7"`, `"cancel_0"`..`"cancel_7"`, or `"open_0"`..`"open_4"`.
     pub fn parse_indexed_action(
         action_id: &str,
         prefix: &str,
@@ -464,14 +478,66 @@ impl SurfacePayload {
         (idx < max_exclusive).then_some(idx)
     }
 
-    fn default_dedup_key(&self) -> Option<String> {
+    /// Resolves a [`SurfacePayload::FileResults`] indexed action (`open_N`, `preview_N`, `reveal_N`)
+    /// into `(verb, canonical_path)` after verifying `N < paths.len().min(5)` and
+    /// `previewable[N] == true` for `preview_N`.
+    pub fn resolve_file_results_action(&self, action_id: &str) -> Option<(&'static str, &str)> {
+        let Self::FileResults { paths, previewable } = self else {
+            return None;
+        };
+        let count = paths.len().min(5);
+        if let Some(idx) = Self::parse_indexed_action(action_id, "open_", count) {
+            return Some(("open", paths[idx].as_str()));
+        }
+        if let Some(idx) = Self::parse_indexed_action(action_id, "reveal_", count) {
+            return Some(("reveal", paths[idx].as_str()));
+        }
+        if let Some(idx) = Self::parse_indexed_action(action_id, "preview_", count) {
+            if previewable.get(idx).copied().unwrap_or(false) {
+                return Some(("preview", paths[idx].as_str()));
+            }
+            return None;
+        }
+        None
+    }
+
+    /// Enforces payload-specific action authorization invariants in addition to the surface's
+    /// declared `Button` action IDs (e.g. rejecting out-of-bounds or non-previewable `preview_N`
+    /// on `FileResults`, restricting `FilePreview` to `open_editor`, `reveal`, `dismiss`, and
+    /// restricting `FileIndexStatus` to `reindex`, `dismiss`).
+    pub fn is_action_allowed(&self, action_id: &str) -> bool {
+        match self {
+            Self::FileResults { .. } => {
+                action_id == "dismiss" || self.resolve_file_results_action(action_id).is_some()
+            }
+            Self::FilePreview { .. } => {
+                matches!(action_id, "open_editor" | "reveal" | "dismiss")
+            }
+            Self::FileIndexStatus => matches!(action_id, "reindex" | "dismiss"),
+            _ => true,
+        }
+    }
+
+    pub fn default_dedup_key(&self) -> Option<String> {
         match self {
             Self::UsageMetrics => Some("category:usage_metrics".to_string()),
             Self::TimerList { .. } => Some("category:timer".to_string()),
             Self::MemoryList { .. } => Some("category:memory".to_string()),
             Self::MonitorQuickControl => Some("quick_control:monitors".to_string()),
             Self::AudioQuickControl { .. } => Some("quick_control:audio".to_string()),
+            Self::FileResults { .. } => Some("category:file_results".to_string()),
+            Self::FilePreview { .. } => Some("category:file_preview".to_string()),
+            Self::FileIndexStatus => Some("category:file_index_status".to_string()),
             _ => None,
+        }
+    }
+
+    /// Default Glance Card TTL (ms) when a response surface has `expires_at_ms = None` so the
+    /// card persists in `drawer_surfaces` while the transient Glance Card auto-dismisses.
+    pub fn default_glance_ttl_ms(&self) -> i64 {
+        match self {
+            Self::FileResults { .. } => A2UI_FILE_RESULTS_TTL_MS,
+            _ => A2UI_GLANCE_TTL_MS,
         }
     }
 }
@@ -578,11 +644,32 @@ impl SurfaceRegistry {
         dedup_key: Option<String>,
         show_glance: bool,
     ) -> Result<A2UiSurface, A2UiError> {
-        self.register_response_surface_at(
+        self.register_response_surface_with_ttl_at(
             surface,
             payload,
             dedup_key,
             show_glance,
+            None,
+            Utc::now().timestamp_millis(),
+        )
+    }
+
+    /// Variant of [`Self::register_response_surface_with_key`] with an explicit Glance Card TTL
+    /// (in ms) while keeping the Drawer surface persistent (`expires_at_ms: None`).
+    pub fn register_response_surface_with_ttl(
+        &self,
+        surface: A2UiSurface,
+        payload: SurfacePayload,
+        dedup_key: Option<String>,
+        show_glance: bool,
+        glance_ttl_ms: i64,
+    ) -> Result<A2UiSurface, A2UiError> {
+        self.register_response_surface_with_ttl_at(
+            surface,
+            payload,
+            dedup_key,
+            show_glance,
+            Some(glance_ttl_ms),
             Utc::now().timestamp_millis(),
         )
     }
@@ -594,6 +681,26 @@ impl SurfaceRegistry {
         payload: SurfacePayload,
         dedup_key: Option<String>,
         show_glance: bool,
+        now_ms: i64,
+    ) -> Result<A2UiSurface, A2UiError> {
+        self.register_response_surface_with_ttl_at(
+            surface,
+            payload,
+            dedup_key,
+            show_glance,
+            None,
+            now_ms,
+        )
+    }
+
+    /// Deterministic-clock variant of [`Self::register_response_surface_with_ttl`] for unit tests.
+    pub fn register_response_surface_with_ttl_at(
+        &self,
+        surface: A2UiSurface,
+        payload: SurfacePayload,
+        dedup_key: Option<String>,
+        show_glance: bool,
+        glance_ttl_ms: Option<i64>,
         now_ms: i64,
     ) -> Result<A2UiSurface, A2UiError> {
         if surface.placement != A2UiPlacement::Drawer {
@@ -618,7 +725,12 @@ impl SurfaceRegistry {
 
         if show_glance {
             let mut glance_surface = surface.clone();
-            glance_surface.expires_at_ms = Some(now_ms.saturating_add(A2UI_GLANCE_TTL_MS));
+            if glance_surface.expires_at_ms.is_none() {
+                let effective_ttl = glance_ttl_ms
+                    .filter(|&ttl| ttl > 0)
+                    .unwrap_or_else(|| payload.default_glance_ttl_ms());
+                glance_surface.expires_at_ms = Some(now_ms.saturating_add(effective_ttl));
+            }
             inner.active_glance = Some(RegisteredSurface {
                 surface: glance_surface,
                 payload,
@@ -710,7 +822,9 @@ impl SurfaceRegistry {
             if !constant_time_eq(entry.surface.nonce.as_bytes(), nonce.as_bytes()) {
                 return Err(A2UiError::InvalidNonce);
             }
-            if !entry.allowed_actions.contains(action_id) {
+            if !entry.allowed_actions.contains(action_id)
+                || !entry.payload.is_action_allowed(action_id)
+            {
                 return Err(A2UiError::ActionNotAllowed {
                     surface_id: surface_id.to_string(),
                     action_id: action_id.to_string(),
@@ -747,7 +861,9 @@ impl SurfaceRegistry {
             if !constant_time_eq(entry.surface.nonce.as_bytes(), nonce.as_bytes()) {
                 return Err(A2UiError::InvalidNonce);
             }
-            if !entry.allowed_actions.contains(action_id) {
+            if !entry.allowed_actions.contains(action_id)
+                || !entry.payload.is_action_allowed(action_id)
+            {
                 return Err(A2UiError::ActionNotAllowed {
                     surface_id: surface_id.to_string(),
                     action_id: action_id.to_string(),
@@ -788,7 +904,9 @@ impl SurfaceRegistry {
             if !constant_time_eq(entry.surface.nonce.as_bytes(), nonce.as_bytes()) {
                 return Err(A2UiError::InvalidNonce);
             }
-            if !entry.allowed_actions.contains(action_id) {
+            if !entry.allowed_actions.contains(action_id)
+                || !entry.payload.is_action_allowed(action_id)
+            {
                 return Err(A2UiError::ActionNotAllowed {
                     surface_id: surface_id.to_string(),
                     action_id: action_id.to_string(),
@@ -2370,6 +2488,45 @@ pub struct TimerSurfaceRow {
     pub total_text: Option<String>,
 }
 
+/// Local file search hit rendered on a trusted A2UI [`build_file_results_surface`] card.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileResultCardItem {
+    /// Canonical filesystem path stored in [`SurfacePayload::FileResults`] only (never rendered raw).
+    pub path: String,
+    /// Human-friendly tilde-shortened path (e.g. `~/Documents/Resume_2026.pdf`).
+    pub display_path: String,
+    /// File or folder basename.
+    pub name: String,
+    /// Human-friendly parent directory display (e.g. `~/Documents`).
+    pub parent_display: String,
+    /// Artifact kind badge/value (`"document"`, `"video"`, `"audio"`, `"image"`, `"archive"`, `"folder"`).
+    pub kind: String,
+    /// Formatted size string (e.g. `"248 KB"`, `"1.4 GB"`).
+    pub size_label: String,
+    /// Formatted modification time string (e.g. `"2h ago"`, `"Nov 28"`).
+    pub modified_label: String,
+    /// Whether this hit supports safe bounded inline text preview (`preview_N`).
+    pub previewable: bool,
+    /// Optional bounded FTS5 content snippet shown on single-hit detail cards.
+    pub snippet: Option<String>,
+}
+
+/// Self-contained input snapshot for [`build_file_index_status_surface`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileIndexStatusCardInput {
+    pub state: String,
+    pub roots_done: usize,
+    pub roots_total: usize,
+    pub total_files: usize,
+    pub total_folders: usize,
+    pub total_snippets: usize,
+    pub watched_dirs: usize,
+    pub degraded_dirs: usize,
+    pub db_size_label: String,
+    pub last_scan_label: String,
+    pub per_root_counts: Vec<(String, usize)>,
+}
+
 /// Builds the matching [`SurfacePayload::AudioQuickControl`] whose indices `0..6` align 1-to-1
 /// with `"switch_0"`..`"switch_5"` emitted by [`build_audio_devices_surface`].
 pub fn audio_quick_control_payload(sinks: &[AudioSinkSurfaceRow]) -> SurfacePayload {
@@ -2395,6 +2552,17 @@ pub fn memory_list_payload(items: &[MemorySurfaceRow]) -> SurfacePayload {
 pub fn timer_list_payload(timers: &[TimerSurfaceRow]) -> SurfacePayload {
     SurfacePayload::TimerList {
         timer_ids: timers.iter().take(8).map(|t| t.id.clone()).collect(),
+    }
+}
+
+/// Builds the matching [`SurfacePayload::FileResults`] whose indices `0..5` align 1-to-1 with
+/// `"open_0"`..`"open_4"`, `"preview_0"`..`"preview_4"`, and `"reveal_0"`..`"reveal_4"` emitted
+/// by [`build_file_results_surface`].
+pub fn file_results_payload(items: &[FileResultCardItem]) -> SurfacePayload {
+    let capped = &items[..items.len().min(5)];
+    SurfacePayload::FileResults {
+        paths: capped.iter().map(|i| i.path.clone()).collect(),
+        previewable: capped.iter().map(|i| i.previewable).collect(),
     }
 }
 
@@ -3629,6 +3797,695 @@ pub fn build_timers_surface(timers: &[TimerSurfaceRow]) -> Result<A2UiSurface, A
             if count == 1 { "" } else { "s" }
         )),
         risk: None,
+        components: vec![A2UiComponent::Column {
+            spacing: Some(8),
+            children,
+        }],
+        created_at_ms: now_ms,
+        expires_at_ms: None,
+    };
+    validate_surface(&surface)?;
+    Ok(surface)
+}
+
+fn file_kind_badge_tone(kind: &str) -> &'static str {
+    match kind.to_ascii_lowercase().as_str() {
+        "document" | "pdf" | "markdown" | "text" => "accent",
+        "video" | "audio" => "medium",
+        "image" => "success",
+        "archive" => "muted",
+        _ => "default",
+    }
+}
+
+/// Builds an interactive Drawer/Glance A2UI v1.1 **File Results** card (`category = "quick_control"`).
+///
+/// - Displays at most 5 hits (`items.len().min(5)`) with `expires_at_ms = None` so the card stays
+///   accessible in `drawer_surfaces` while its transient Glance Card auto-expires after
+///   `A2UI_FILE_RESULTS_TTL_MS` (20s) via [`SurfacePayload::default_glance_ttl_ms`].
+/// - Single hit: detail card with kind `badge`, `File` / `Folder` / `Size` / `Modified` `key_value`
+///   rows, optional sanitized muted snippet `text`, and `open_0` / optional `preview_0` / `reveal_0`
+///   / client-side `Copy Path` / `dismiss`.
+/// - 2..=5 hits: compact numbered `list_row` list with per-item `open_N` / optional `preview_N` /
+///   `reveal_N` action rows plus `#1` `Copy Path` and `dismiss`, strictly bounded well within
+///   `A2UI_MAX_COMPONENTS = 64` and `A2UI_MAX_DEPTH = 6`.
+/// - Never renders raw canonical `item.path` in surface components (uses `display_path` / `parent_display`).
+pub fn build_file_results_surface(
+    query: &str,
+    items: &[FileResultCardItem],
+    nonce: &str,
+) -> Result<A2UiSurface, A2UiError> {
+    let now_ms = Utc::now().timestamp_millis();
+    let clean_query = sanitize_single_line(query, 64);
+    let displayed = &items[..items.len().min(5)];
+
+    let mut children = Vec::new();
+    let (title, subtitle) = if displayed.is_empty() {
+        children.push(A2UiComponent::Text {
+            text: "No local files matched that query.".to_string(),
+            tone: Some("muted".to_string()),
+            weight: Some("normal".to_string()),
+        });
+        children.push(A2UiComponent::Divider);
+        children.push(A2UiComponent::Row {
+            spacing: Some(6),
+            children: vec![A2UiComponent::Button {
+                action_id: "dismiss".to_string(),
+                label: "Dismiss".to_string(),
+                style: Some("ghost".to_string()),
+                hotkey: None,
+            }],
+        });
+
+        let title = if clean_query.is_empty() {
+            "File Search".to_string()
+        } else {
+            sanitize_single_line(&format!("Files: {clean_query}"), MAX_SURFACE_TITLE_CHARS)
+        };
+        (title, Some("No matching files found".to_string()))
+    } else if displayed.len() == 1 {
+        let item = &displayed[0];
+        let name_clean = sanitize_single_line(&item.name, MAX_KV_VALUE_CHARS);
+        let name_display = if name_clean.is_empty() {
+            "(unnamed file)".to_string()
+        } else {
+            name_clean
+        };
+        let folder_clean = sanitize_single_line(&item.parent_display, MAX_KV_VALUE_CHARS);
+        let folder_display = if folder_clean.is_empty() {
+            "~".to_string()
+        } else {
+            folder_clean
+        };
+        let size_clean = sanitize_single_line(&item.size_label, MAX_KV_VALUE_CHARS);
+        let size_display = if size_clean.is_empty() {
+            "—".to_string()
+        } else {
+            size_clean
+        };
+        let mod_clean = sanitize_single_line(&item.modified_label, MAX_KV_VALUE_CHARS);
+        let mod_display = if mod_clean.is_empty() {
+            "—".to_string()
+        } else {
+            mod_clean
+        };
+        let kind_clean = sanitize_single_line(&item.kind, MAX_BADGE_CHARS);
+        let kind_badge = if kind_clean.is_empty() {
+            "file".to_string()
+        } else {
+            kind_clean
+        };
+
+        children.push(A2UiComponent::Row {
+            spacing: Some(6),
+            children: vec![A2UiComponent::Badge {
+                label: kind_badge.clone(),
+                tone: Some(file_kind_badge_tone(&kind_badge).to_string()),
+            }],
+        });
+
+        children.push(A2UiComponent::Card {
+            title: None,
+            children: vec![A2UiComponent::Column {
+                spacing: Some(4),
+                children: vec![
+                    A2UiComponent::KeyValue {
+                        key: "File".to_string(),
+                        value: name_display.clone(),
+                    },
+                    A2UiComponent::KeyValue {
+                        key: "Folder".to_string(),
+                        value: folder_display,
+                    },
+                    A2UiComponent::KeyValue {
+                        key: "Size".to_string(),
+                        value: size_display,
+                    },
+                    A2UiComponent::KeyValue {
+                        key: "Modified".to_string(),
+                        value: mod_display,
+                    },
+                ],
+            }],
+        });
+
+        if let Some(clean_snippet) = sanitize_optional_line(item.snippet.as_deref(), MAX_TEXT_CHARS)
+        {
+            children.push(A2UiComponent::Text {
+                text: clean_snippet,
+                tone: Some("muted".to_string()),
+                weight: Some("normal".to_string()),
+            });
+        }
+
+        children.push(A2UiComponent::Divider);
+        let mut actions = vec![A2UiComponent::Button {
+            action_id: "open_0".to_string(),
+            label: "Open".to_string(),
+            style: Some("primary".to_string()),
+            hotkey: None,
+        }];
+        if item.previewable {
+            actions.push(A2UiComponent::Button {
+                action_id: "preview_0".to_string(),
+                label: "Preview".to_string(),
+                style: Some("secondary".to_string()),
+                hotkey: None,
+            });
+        }
+        actions.push(A2UiComponent::Button {
+            action_id: "reveal_0".to_string(),
+            label: "Reveal".to_string(),
+            style: Some("secondary".to_string()),
+            hotkey: None,
+        });
+        let copy_path = sanitize_copy_text(&item.display_path, MAX_COPY_TEXT_BYTES);
+        if !copy_path.trim().is_empty() {
+            actions.push(A2UiComponent::CopyButton {
+                label: "Copy Path".to_string(),
+                copy_text: copy_path,
+                style: Some(A2UiButtonStyle::Ghost),
+            });
+        }
+        actions.push(A2UiComponent::Button {
+            action_id: "dismiss".to_string(),
+            label: "Dismiss".to_string(),
+            style: Some("ghost".to_string()),
+            hotkey: None,
+        });
+        children.push(A2UiComponent::Row {
+            spacing: Some(6),
+            children: actions,
+        });
+
+        let title = sanitize_single_line(&name_display, MAX_SURFACE_TITLE_CHARS);
+        let subtitle = if clean_query.is_empty() {
+            Some("1 local match".to_string())
+        } else {
+            Some(sanitize_single_line(
+                &format!("Match for \"{clean_query}\""),
+                MAX_SURFACE_SUBTITLE_CHARS,
+            ))
+        };
+        (title, subtitle)
+    } else {
+        for (idx, item) in displayed.iter().enumerate() {
+            let num = idx + 1;
+            let raw_name = sanitize_single_line(&item.name, MAX_LIST_ROW_LABEL_CHARS);
+            let item_name = if raw_name.is_empty() {
+                format!("File #{num}")
+            } else {
+                raw_name
+            };
+            let label = sanitize_single_line(&format!("#{num} {item_name}"), MAX_LIST_ROW_LABEL_CHARS);
+
+            let mut sub_parts = Vec::new();
+            if let Some(parent) = sanitize_optional_line(Some(&item.parent_display), 96) {
+                sub_parts.push(parent);
+            }
+            if let Some(size) = sanitize_optional_line(Some(&item.size_label), 32) {
+                sub_parts.push(size);
+            }
+            if let Some(modified) = sanitize_optional_line(Some(&item.modified_label), 32) {
+                sub_parts.push(modified);
+            }
+            let sublabel = if sub_parts.is_empty() {
+                None
+            } else {
+                Some(sanitize_single_line(
+                    &sub_parts.join(" · "),
+                    MAX_LIST_ROW_SUBLABEL_CHARS,
+                ))
+            };
+            let value = sanitize_optional_line(Some(&item.kind), MAX_LIST_ROW_VALUE_CHARS);
+
+            let mut row_actions = vec![A2UiComponent::Button {
+                action_id: format!("open_{idx}"),
+                label: format!("Open #{num}"),
+                style: Some(if idx == 0 {
+                    "primary".to_string()
+                } else {
+                    "secondary".to_string()
+                }),
+                hotkey: None,
+            }];
+            if item.previewable {
+                row_actions.push(A2UiComponent::Button {
+                    action_id: format!("preview_{idx}"),
+                    label: "Preview".to_string(),
+                    style: Some("secondary".to_string()),
+                    hotkey: None,
+                });
+            }
+            row_actions.push(A2UiComponent::Button {
+                action_id: format!("reveal_{idx}"),
+                label: "Reveal".to_string(),
+                style: Some("secondary".to_string()),
+                hotkey: None,
+            });
+
+            children.push(A2UiComponent::Card {
+                title: None,
+                children: vec![
+                    A2UiComponent::ListRow {
+                        label,
+                        sublabel,
+                        value,
+                        badge: None,
+                        tone: Some(if idx == 0 {
+                            A2UiTone::Accent
+                        } else {
+                            A2UiTone::Default
+                        }),
+                    },
+                    A2UiComponent::Row {
+                        spacing: Some(6),
+                        children: row_actions,
+                    },
+                ],
+            });
+        }
+
+        children.push(A2UiComponent::Divider);
+        let mut footer_actions = Vec::new();
+        let top_copy_path = sanitize_copy_text(&displayed[0].display_path, MAX_COPY_TEXT_BYTES);
+        if !top_copy_path.trim().is_empty() {
+            footer_actions.push(A2UiComponent::CopyButton {
+                label: "Copy Path".to_string(),
+                copy_text: top_copy_path,
+                style: Some(A2UiButtonStyle::Ghost),
+            });
+        }
+        footer_actions.push(A2UiComponent::Button {
+            action_id: "dismiss".to_string(),
+            label: "Dismiss".to_string(),
+            style: Some("ghost".to_string()),
+            hotkey: None,
+        });
+        children.push(A2UiComponent::Row {
+            spacing: Some(6),
+            children: footer_actions,
+        });
+
+        let title = if clean_query.is_empty() {
+            "Matching Files".to_string()
+        } else {
+            sanitize_single_line(&format!("Files: {clean_query}"), MAX_SURFACE_TITLE_CHARS)
+        };
+        let subtitle = if items.len() > 5 {
+            Some(format!("Showing top 5 of {} matches", items.len()))
+        } else {
+            Some(format!("{} local matches", displayed.len()))
+        };
+        (title, subtitle)
+    };
+
+    let surface = A2UiSurface {
+        version: A2UI_VERSION,
+        surface_id: generate_surface_id("file_results"),
+        placement: A2UiPlacement::Drawer,
+        category: A2UiCategory::QuickControl.as_str().to_string(),
+        nonce: nonce.to_string(),
+        title,
+        subtitle,
+        risk: Some("low".to_string()),
+        components: vec![A2UiComponent::Column {
+            spacing: Some(8),
+            children,
+        }],
+        created_at_ms: now_ms,
+        expires_at_ms: None,
+    };
+    validate_surface(&surface)?;
+    Ok(surface)
+}
+
+/// Builds a Drawer A2UI v1.1 **File Preview** card (`category = "info_card"`, `risk = "low"`)
+/// showing a safely bounded read-only text preview with `open_editor`, client-side `Copy Text`,
+/// `reveal`, and `dismiss`.
+pub fn build_file_preview_surface(
+    name: &str,
+    display_path: &str,
+    kind_badge: &str,
+    content: &str,
+    truncated: bool,
+    nonce: &str,
+) -> Result<A2UiSurface, A2UiError> {
+    let now_ms = Utc::now().timestamp_millis();
+    let clean_name = sanitize_single_line(name, MAX_SURFACE_TITLE_CHARS);
+    let title = if clean_name.is_empty() {
+        "File Preview".to_string()
+    } else {
+        clean_name
+    };
+    let clean_path = sanitize_single_line(display_path, MAX_KV_VALUE_CHARS);
+    let path_value = if clean_path.is_empty() {
+        "(unknown path)".to_string()
+    } else {
+        clean_path
+    };
+    let clean_badge = sanitize_single_line(kind_badge, MAX_BADGE_CHARS);
+    let badge_label = if clean_badge.is_empty() {
+        "text".to_string()
+    } else {
+        clean_badge
+    };
+
+    let normalized_for_check = content.replace("\r\n", "\n").replace('\r', "\n");
+    let exceeded_bounds = normalized_for_check.split('\n').count() > MAX_CODE_BLOCK_LINES
+        || content.chars().count() > MAX_CODE_BLOCK_CHARS;
+    let is_truncated = truncated || exceeded_bounds;
+
+    let clean_code = sanitize_code_block_with_suffix(
+        content,
+        MAX_CODE_BLOCK_CHARS,
+        MAX_CODE_BLOCK_LINES,
+        "… (preview truncated)",
+    );
+    let content_bounded = sanitize_copy_text(content, MAX_COPY_TEXT_BYTES);
+
+    let mut children = vec![
+        A2UiComponent::Row {
+            spacing: Some(6),
+            children: vec![A2UiComponent::Badge {
+                label: badge_label.clone(),
+                tone: Some(file_kind_badge_tone(&badge_label).to_string()),
+            }],
+        },
+        A2UiComponent::KeyValue {
+            key: "Path".to_string(),
+            value: path_value,
+        },
+        A2UiComponent::CodeBlock {
+            text: if clean_code.is_empty() {
+                "(empty file)".to_string()
+            } else {
+                clean_code
+            },
+            max_lines: Some(24),
+        },
+    ];
+
+    if is_truncated {
+        children.push(A2UiComponent::Text {
+            text: "Preview truncated — open in editor for full file".to_string(),
+            tone: Some("muted".to_string()),
+            weight: Some("normal".to_string()),
+        });
+    }
+
+    let mut actions = vec![A2UiComponent::Button {
+        action_id: "open_editor".to_string(),
+        label: "Open in Editor".to_string(),
+        style: Some("primary".to_string()),
+        hotkey: None,
+    }];
+    if !content_bounded.trim().is_empty() {
+        actions.push(A2UiComponent::CopyButton {
+            label: "Copy Text".to_string(),
+            copy_text: content_bounded,
+            style: Some(A2UiButtonStyle::Secondary),
+        });
+    }
+    actions.push(A2UiComponent::Button {
+        action_id: "reveal".to_string(),
+        label: "Reveal".to_string(),
+        style: Some("secondary".to_string()),
+        hotkey: None,
+    });
+    actions.push(A2UiComponent::Button {
+        action_id: "dismiss".to_string(),
+        label: "Dismiss".to_string(),
+        style: Some("ghost".to_string()),
+        hotkey: None,
+    });
+
+    children.push(A2UiComponent::Divider);
+    children.push(A2UiComponent::Row {
+        spacing: Some(6),
+        children: actions,
+    });
+
+    let surface = A2UiSurface {
+        version: A2UI_VERSION,
+        surface_id: generate_surface_id("file_preview"),
+        placement: A2UiPlacement::Drawer,
+        category: A2UiCategory::InfoCard.as_str().to_string(),
+        nonce: nonce.to_string(),
+        title,
+        subtitle: Some("Read-only file preview".to_string()),
+        risk: Some("low".to_string()),
+        components: vec![A2UiComponent::Column {
+            spacing: Some(8),
+            children,
+        }],
+        created_at_ms: now_ms,
+        expires_at_ms: None,
+    };
+    validate_surface(&surface)?;
+    Ok(surface)
+}
+
+/// Builds a Drawer/Glance A2UI v1.1 **File Index Status** card (`category = "info_card"`,
+/// `risk = "low"`, `expires_at_ms = None`, Glance TTL 12s) showing aggregate index progress,
+/// KPI counts, database/watch health, per-root item totals (ZERO filenames), and interactive
+/// `Reindex Now` (`"reindex"`) + `Dismiss` (`"dismiss"`) buttons.
+pub fn build_file_index_status_surface(
+    input: &FileIndexStatusCardInput,
+    nonce: &str,
+) -> Result<A2UiSurface, A2UiError> {
+    let now_ms = Utc::now().timestamp_millis();
+    let state_norm = match input.state.trim().to_ascii_lowercase().as_str() {
+        "ready" => "ready",
+        "scanning" => "scanning",
+        _ => "idle",
+    };
+
+    let clamped_done = input.roots_done.min(input.roots_total);
+    let (badge_label, badge_tone, progress_tone) = match state_norm {
+        "ready" => ("Ready".to_string(), "success", A2UiTone::Success),
+        "scanning" => {
+            let label = if input.roots_total > 0 {
+                sanitize_single_line(
+                    &format!("Indexing {clamped_done}/{}", input.roots_total),
+                    MAX_BADGE_CHARS,
+                )
+            } else {
+                "Indexing…".to_string()
+            };
+            (label, "accent", A2UiTone::Accent)
+        }
+        _ => ("Idle".to_string(), "muted", A2UiTone::Muted),
+    };
+
+    let coverage_pct: u8 = clamped_done
+        .saturating_mul(100)
+        .checked_div(input.roots_total)
+        .map_or(if state_norm == "ready" { 100 } else { 0 }, |pct| {
+            pct.min(100) as u8
+        });
+    let folder_word = if input.roots_total == 1 {
+        "folder"
+    } else {
+        "folders"
+    };
+    let coverage_value_text = sanitize_single_line(
+        &format!("{clamped_done}/{} {folder_word}", input.roots_total),
+        MAX_PROGRESS_VALUE_TEXT_CHARS,
+    );
+
+    let db_size_clean = sanitize_single_line(&input.db_size_label, MAX_KV_VALUE_CHARS);
+    let db_size_display = if db_size_clean.is_empty() {
+        "—".to_string()
+    } else {
+        db_size_clean
+    };
+    let last_scan_clean = sanitize_single_line(&input.last_scan_label, MAX_KV_VALUE_CHARS);
+    let last_scan_display = if last_scan_clean.is_empty() {
+        "—".to_string()
+    } else {
+        last_scan_clean
+    };
+
+    let mut children = vec![
+        // 1. Status badge
+        A2UiComponent::Row {
+            spacing: Some(6),
+            children: vec![A2UiComponent::Badge {
+                label: badge_label,
+                tone: Some(badge_tone.to_string()),
+            }],
+        },
+        // 2. Index coverage progress bar
+        A2UiComponent::ProgressBar {
+            label: "Index Coverage".to_string(),
+            value: coverage_pct,
+            value_text: Some(coverage_value_text),
+            tone: Some(progress_tone),
+        },
+        // 3. 2x2 KPI metric_tile grid
+        A2UiComponent::Row {
+            spacing: Some(6),
+            children: vec![
+                A2UiComponent::MetricTile {
+                    label: "Files".to_string(),
+                    value: input.total_files.to_string(),
+                    sublabel: None,
+                    tone: Some(A2UiTone::Accent),
+                },
+                A2UiComponent::MetricTile {
+                    label: "Folders".to_string(),
+                    value: input.total_folders.to_string(),
+                    sublabel: None,
+                    tone: Some(A2UiTone::Default),
+                },
+            ],
+        },
+        A2UiComponent::Row {
+            spacing: Some(6),
+            children: vec![
+                A2UiComponent::MetricTile {
+                    label: "Doc Snippets".to_string(),
+                    value: input.total_snippets.to_string(),
+                    sublabel: None,
+                    tone: Some(A2UiTone::Default),
+                },
+                A2UiComponent::MetricTile {
+                    label: "Live Watches".to_string(),
+                    value: input.watched_dirs.to_string(),
+                    sublabel: (input.degraded_dirs > 0).then(|| {
+                        sanitize_single_line(
+                            &format!("{} degraded", input.degraded_dirs),
+                            MAX_METRIC_SUBLABEL_CHARS,
+                        )
+                    }),
+                    tone: Some(if input.degraded_dirs > 0 {
+                        A2UiTone::Medium
+                    } else {
+                        A2UiTone::Success
+                    }),
+                },
+            ],
+        },
+    ];
+
+    // 4. Key-value summary (Database + Last Scan + optional Degraded warning)
+    let mut kv_rows = vec![
+        A2UiComponent::KeyValue {
+            key: "Database".to_string(),
+            value: db_size_display,
+        },
+        A2UiComponent::KeyValue {
+            key: "Last Scan".to_string(),
+            value: last_scan_display,
+        },
+    ];
+    if input.degraded_dirs > 0 {
+        let dir_word = if input.degraded_dirs == 1 {
+            "directory"
+        } else {
+            "directories"
+        };
+        kv_rows.push(A2UiComponent::KeyValue {
+            key: "Degraded".to_string(),
+            value: sanitize_single_line(
+                &format!("{} watched {dir_word} degraded", input.degraded_dirs),
+                MAX_KV_VALUE_CHARS,
+            ),
+        });
+    }
+    children.push(A2UiComponent::Card {
+        title: None,
+        children: vec![A2UiComponent::Column {
+            spacing: Some(4),
+            children: kv_rows,
+        }],
+    });
+
+    // 5. Per-root aggregate item counts (up to 6 roots, ZERO filenames)
+    let root_rows: Vec<A2UiComponent> = input
+        .per_root_counts
+        .iter()
+        .take(6)
+        .filter_map(|(root_label, count)| {
+            let clean_root = sanitize_single_line(root_label, MAX_LIST_ROW_LABEL_CHARS);
+            if clean_root.is_empty() {
+                return None;
+            }
+            let item_word = if *count == 1 { "item" } else { "items" };
+            Some(A2UiComponent::ListRow {
+                label: clean_root,
+                sublabel: None,
+                value: Some(format!("{count} {item_word}")),
+                badge: None,
+                tone: Some(A2UiTone::Default),
+            })
+        })
+        .collect();
+    if !root_rows.is_empty() {
+        children.push(A2UiComponent::Card {
+            title: Some("Indexed Folders".to_string()),
+            children: vec![A2UiComponent::Column {
+                spacing: Some(4),
+                children: root_rows,
+            }],
+        });
+    }
+
+    // 6. Action row: Reindex Now (primary) + Dismiss (ghost)
+    children.push(A2UiComponent::Divider);
+    children.push(A2UiComponent::Row {
+        spacing: Some(6),
+        children: vec![
+            A2UiComponent::Button {
+                action_id: "reindex".to_string(),
+                label: "Reindex Now".to_string(),
+                style: Some("primary".to_string()),
+                hotkey: None,
+            },
+            A2UiComponent::Button {
+                action_id: "dismiss".to_string(),
+                label: "Dismiss".to_string(),
+                style: Some("ghost".to_string()),
+                hotkey: None,
+            },
+        ],
+    });
+
+    let subtitle = match state_norm {
+        "scanning" => {
+            if input.roots_total > 0 {
+                Some(sanitize_single_line(
+                    &format!("Indexing {clamped_done}/{} {folder_word}…", input.roots_total),
+                    MAX_SURFACE_SUBTITLE_CHARS,
+                ))
+            } else {
+                Some("Scanning local folders…".to_string())
+            }
+        }
+        "ready" => {
+            let total_items = input.total_files.saturating_add(input.total_folders);
+            let item_word = if total_items == 1 { "item" } else { "items" };
+            Some(sanitize_single_line(
+                &format!(
+                    "{total_items} {item_word} · {} watched",
+                    input.watched_dirs
+                ),
+                MAX_SURFACE_SUBTITLE_CHARS,
+            ))
+        }
+        _ => Some("Local file index idle".to_string()),
+    };
+
+    let surface = A2UiSurface {
+        version: A2UI_VERSION,
+        surface_id: generate_surface_id("file_index"),
+        placement: A2UiPlacement::Drawer,
+        category: A2UiCategory::InfoCard.as_str().to_string(),
+        nonce: nonce.to_string(),
+        title: "Local File Index".to_string(),
+        subtitle,
+        risk: Some("low".to_string()),
         components: vec![A2UiComponent::Column {
             spacing: Some(8),
             children,
@@ -5077,5 +5934,575 @@ mod tests {
         assert!(reg.clear_glance());
         assert!(reg.active_glance_at(now + 61_600).is_none());
         assert_eq!(reg.snapshot_at(now + 61_600).1.len(), 2);
+    }
+
+    fn measure_component_tree(components: &[A2UiComponent]) -> (usize, usize) {
+        fn walk(comp: &A2UiComponent, depth: usize, total: &mut usize, max_depth: &mut usize) {
+            *total += 1;
+            if depth > *max_depth {
+                *max_depth = depth;
+            }
+            match comp {
+                A2UiComponent::Card { children, .. }
+                | A2UiComponent::Column { children, .. }
+                | A2UiComponent::Row { children, .. } => {
+                    for child in children {
+                        walk(child, depth + 1, total, max_depth);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut total = 0usize;
+        let mut max_depth = 0usize;
+        for comp in components {
+            walk(comp, 1, &mut total, &mut max_depth);
+        }
+        (total, max_depth)
+    }
+
+    fn sample_file_item(idx: usize, kind: &str, previewable: bool) -> FileResultCardItem {
+        let ext = match kind {
+            "document" if previewable => "md",
+            "document" => "pdf",
+            "video" => "mkv",
+            "audio" => "flac",
+            "image" => "png",
+            "archive" => "zip",
+            _ => "txt",
+        };
+        let name = format!("Item_{idx}.{ext}");
+        FileResultCardItem {
+            path: format!("/home/orca/Documents/secret_canonical_dir/{name}"),
+            display_path: format!("~/Documents/{name}"),
+            name,
+            parent_display: "~/Documents".to_string(),
+            kind: kind.to_string(),
+            size_label: format!("{} KB", (idx + 1) * 128),
+            modified_label: "2h ago".to_string(),
+            previewable,
+            snippet: Some(format!("Matched snippet #{idx} with \x07ctrl\u{202E} text")),
+        }
+    }
+
+    #[test]
+    fn file_results_builder_handles_single_previewable_non_previewable_empty_and_max_budget_5_items()
+    {
+        let nonce = generate_nonce();
+
+        // 1. Single previewable file detail card.
+        let single_md = sample_file_item(0, "document", true);
+        let s1 = build_file_results_surface("notes", std::slice::from_ref(&single_md), &nonce)
+            .expect("single previewable file results must build");
+        let a1 = validate_surface(&s1).expect("single previewable surface must validate");
+        assert_eq!(s1.category, "quick_control");
+        assert_eq!(s1.category_kind(), Some(A2UiCategory::QuickControl));
+        assert_eq!(s1.placement, A2UiPlacement::Drawer);
+        assert_eq!(s1.risk.as_deref(), Some("low"));
+        assert_eq!(s1.nonce, nonce);
+        assert_eq!(s1.expires_at_ms, None);
+        assert!(a1.contains("open_0"));
+        assert!(a1.contains("preview_0"));
+        assert!(a1.contains("reveal_0"));
+        assert!(a1.contains("dismiss"));
+        assert_eq!(a1.len(), 4);
+
+        let j1 = serde_json::to_string(&s1).unwrap();
+        assert!(j1.contains("\"type\":\"badge\""));
+        assert!(j1.contains("\"key\":\"File\""));
+        assert!(j1.contains("\"key\":\"Folder\""));
+        assert!(j1.contains("\"key\":\"Size\""));
+        assert!(j1.contains("\"key\":\"Modified\""));
+        assert!(j1.contains("\"type\":\"copy_button\""));
+        assert!(j1.contains("~/Documents/Item_0.md"));
+        assert!(j1.contains("Matched snippet #0"));
+        assert!(!j1.contains('\u{202E}'));
+        assert!(!j1.contains('\x07'));
+        // Canonical path is kept strictly in SurfacePayload, never rendered raw.
+        assert!(!j1.contains("secret_canonical_dir"));
+
+        // 2. Single non-previewable file (PDF & video): preview_0 MUST be omitted.
+        for kind in ["document", "video"] {
+            let item = sample_file_item(0, kind, false);
+            let s_np = build_file_results_surface(
+                "resume",
+                std::slice::from_ref(&item),
+                &generate_nonce(),
+            )
+            .expect("non-previewable file results must build");
+            let a_np = validate_surface(&s_np).unwrap();
+            assert!(a_np.contains("open_0"));
+            assert!(!a_np.contains("preview_0"), "non-previewable {kind} must not expose preview_0");
+            assert!(a_np.contains("reveal_0"));
+            assert!(a_np.contains("dismiss"));
+            assert_eq!(a_np.len(), 3);
+        }
+
+        // 3. Empty hit list still produces a valid surface with dismiss only.
+        let s_empty = build_file_results_surface("nothing", &[], &generate_nonce()).unwrap();
+        let a_empty = validate_surface(&s_empty).unwrap();
+        assert_eq!(a_empty.len(), 1);
+        assert!(a_empty.contains("dismiss"));
+
+        // 4. 7 previewable hits -> capped strictly at 5, well within MAX_COMPONENTS=64 & MAX_DEPTH=6!
+        let seven_items: Vec<FileResultCardItem> = (0..7)
+            .map(|i| sample_file_item(i, "document", true))
+            .collect();
+        let s5 = build_file_results_surface("project docs", &seven_items, &generate_nonce())
+            .expect("5-item previewable card must build");
+        let a5 = validate_surface(&s5).expect("5-item previewable card must validate");
+        let (comp_count, max_depth) = measure_component_tree(&s5.components);
+        assert!(
+            comp_count <= A2UI_MAX_COMPONENTS,
+            "5-item card component count {comp_count} exceeded {A2UI_MAX_COMPONENTS}"
+        );
+        assert!(
+            max_depth <= A2UI_MAX_DEPTH,
+            "5-item card depth {max_depth} exceeded {A2UI_MAX_DEPTH}"
+        );
+        for i in 0..5 {
+            assert!(a5.contains(&format!("open_{i}")));
+            assert!(a5.contains(&format!("preview_{i}")));
+            assert!(a5.contains(&format!("reveal_{i}")));
+        }
+        assert!(!a5.contains("open_5"));
+        assert!(!a5.contains("preview_5"));
+        assert!(!a5.contains("reveal_5"));
+        assert!(a5.contains("dismiss"));
+
+        let j5 = serde_json::to_string(&s5).unwrap();
+        assert!(j5.contains("#1 Item_0.md"));
+        assert!(j5.contains("#5 Item_4.md"));
+        assert!(!j5.contains("#6 Item_5.md"));
+        assert!(j5.contains("\"type\":\"list_row\""));
+        assert!(j5.contains("\"type\":\"copy_button\""));
+        assert!(!j5.contains("secret_canonical_dir"));
+
+        // Invalid nonce rejected by builder.
+        assert_eq!(
+            build_file_results_surface("notes", std::slice::from_ref(&single_md), "bad-nonce"),
+            Err(A2UiError::InvalidNonce)
+        );
+    }
+
+    #[test]
+    fn file_preview_builder_sanitizes_bounds_truncation_and_rejects_invalid_nonce() {
+        let nonce = generate_nonce();
+        let normal = build_file_preview_surface(
+            "notes.md",
+            "~/Documents/notes.md",
+            "document",
+            "# Heading\r\nHello <world>\tfrom Orca\0\x07\u{202E}",
+            false,
+            &nonce,
+        )
+        .expect("normal file preview must build");
+        let actions = validate_surface(&normal).expect("normal file preview must validate");
+        assert_eq!(normal.category, "info_card");
+        assert_eq!(normal.category_kind(), Some(A2UiCategory::InfoCard));
+        assert_eq!(normal.placement, A2UiPlacement::Drawer);
+        assert_eq!(normal.risk.as_deref(), Some("low"));
+        assert_eq!(normal.nonce, nonce);
+        assert!(actions.contains("open_editor"));
+        assert!(actions.contains("reveal"));
+        assert!(actions.contains("dismiss"));
+        assert_eq!(actions.len(), 3);
+
+        let j_norm = serde_json::to_string(&normal).unwrap();
+        assert!(j_norm.contains("\"type\":\"badge\""));
+        assert!(j_norm.contains("\"key\":\"Path\""));
+        assert!(j_norm.contains("\"type\":\"code_block\""));
+        assert!(j_norm.contains("\"type\":\"copy_button\""));
+        assert!(j_norm.contains("<world>"));
+        assert!(!j_norm.contains('\0'));
+        assert!(!j_norm.contains('\x07'));
+        assert!(!j_norm.contains('\u{202E}'));
+        assert!(!j_norm.contains("Preview truncated — open in editor for full file"));
+
+        // Truncated flag + overlong multi-line content bounded to MAX_CODE_BLOCK_CHARS / MAX_CODE_BLOCK_LINES.
+        let huge_content = (0..120)
+            .map(|i| format!("line {i:03}: {}", "x".repeat(80)))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let trunc = build_file_preview_surface(
+            "huge.log",
+            "~/Documents/huge.log",
+            "document_badge_that_is_way_longer_than_32_characters_total",
+            &huge_content,
+            true,
+            &generate_nonce(),
+        )
+        .expect("truncated file preview must build");
+        validate_surface(&trunc).expect("truncated file preview must validate");
+        let j_trunc = serde_json::to_string(&trunc).unwrap();
+        assert!(j_trunc.contains("Preview truncated — open in editor for full file"));
+
+        // Whitespace-only content cleanly omits CopyButton instead of failing validation.
+        let blank = build_file_preview_surface(
+            "empty.txt",
+            "~/Documents/empty.txt",
+            "text",
+            "   \n\t  ",
+            false,
+            &generate_nonce(),
+        )
+        .expect("whitespace-only preview must build");
+        validate_surface(&blank).unwrap();
+        let j_blank = serde_json::to_string(&blank).unwrap();
+        assert!(!j_blank.contains("\"type\":\"copy_button\""));
+
+        // Invalid nonce fails closed.
+        assert_eq!(
+            build_file_preview_surface("notes.md", "~/notes.md", "text", "hi", false, "short"),
+            Err(A2UiError::InvalidNonce)
+        );
+    }
+
+    #[test]
+    fn registry_strictly_validates_file_results_and_file_preview_actions_and_nonces() {
+        let reg = SurfaceRegistry::new();
+        let now = 1_700_000_000_000;
+
+        // 2-item results: item 0 is previewable (.md), item 1 is NOT previewable (.pdf).
+        let items = vec![
+            sample_file_item(0, "document", true),
+            sample_file_item(1, "document", false),
+        ];
+        let payload = file_results_payload(&items);
+        assert_eq!(
+            payload.default_dedup_key().as_deref(),
+            Some("category:file_results")
+        );
+        assert!(payload.is_action_allowed("open_0"));
+        assert!(payload.is_action_allowed("preview_0"));
+        assert!(payload.is_action_allowed("reveal_0"));
+        assert!(payload.is_action_allowed("open_1"));
+        assert!(!payload.is_action_allowed("preview_1"));
+        assert!(payload.is_action_allowed("reveal_1"));
+        assert!(!payload.is_action_allowed("open_2"));
+        assert!(!payload.is_action_allowed("preview_2"));
+        assert!(!payload.is_action_allowed("reveal_2"));
+        assert!(!payload.is_action_allowed("open_5"));
+        assert!(payload.is_action_allowed("dismiss"));
+
+        let s = build_file_results_surface("docs", &items, &generate_nonce()).unwrap();
+        assert_eq!(s.expires_at_ms, None);
+        reg.register_response_surface_at(s.clone(), payload.clone(), None, true, now)
+            .unwrap();
+
+        // Glance honors the 20s FileResults TTL while the Drawer card remains persistent (None).
+        let (_, drawer_15s, glance_15s) = reg.snapshot_with_glance_at(now + 15_000);
+        let glance = glance_15s.expect("active glance at 15s");
+        assert_eq!(glance.surface_id, s.surface_id);
+        assert_eq!(glance.expires_at_ms, Some(now + A2UI_FILE_RESULTS_TTL_MS));
+        assert_eq!(drawer_15s.len(), 1);
+        assert_eq!(drawer_15s[0].expires_at_ms, None);
+
+        // After 20s TTL: Glance expires cleanly, while the FileResults card STILL persists in Drawer!
+        let (_, drawer_25s, glance_25s) =
+            reg.snapshot_with_glance_at(now + A2UI_FILE_RESULTS_TTL_MS + 5_000);
+        assert!(glance_25s.is_none(), "FileResults glance must expire after 20s");
+        assert_eq!(
+            drawer_25s.len(),
+            1,
+            "FileResults card must persist in drawer_surfaces after glance expires"
+        );
+
+        // Wrong nonce rejected without consuming.
+        assert_eq!(
+            reg.consume_action_at(&s.surface_id, "open_0", &"0".repeat(32), now + 25_000),
+            Err(A2UiError::InvalidNonce)
+        );
+
+        // Non-previewable preview_1 and out-of-bounds indices rejected without consuming.
+        for bad_action in ["preview_1", "open_2", "preview_2", "reveal_2", "open_5", "open_editor"]
+        {
+            assert!(
+                matches!(
+                    reg.consume_action_at(&s.surface_id, bad_action, &s.nonce, now + 25_000),
+                    Err(A2UiError::ActionNotAllowed { .. })
+                ),
+                "expected ActionNotAllowed for '{bad_action}'"
+            );
+        }
+
+        // Defense-in-depth: even if a crafted surface declared a `preview_1` button while payload
+        // marks previewable[1] = false, SurfaceRegistry STILL rejects `preview_1`!
+        let mut forged = build_file_results_surface(
+            "docs",
+            &[
+                sample_file_item(0, "document", true),
+                sample_file_item(1, "document", true),
+            ],
+            &generate_nonce(),
+        )
+        .unwrap();
+        forged.surface_id = generate_surface_id("forged_file_results");
+        reg.register_at(
+            forged.clone(),
+            SurfacePayload::FileResults {
+                paths: vec!["/home/orca/a.md".to_string(), "/home/orca/b.pdf".to_string()],
+                previewable: vec![true, false],
+            },
+            None,
+            now + 25_100,
+        )
+        .unwrap();
+        assert!(matches!(
+            reg.consume_action_at(&forged.surface_id, "preview_1", &forged.nonce, now + 25_101),
+            Err(A2UiError::ActionNotAllowed { .. })
+        ));
+
+        // Valid preview_0 on `s` STILL resolves from Drawer after Glance expiry and consumes nonce.
+        let consumed = reg
+            .consume_action_at(&s.surface_id, "preview_0", &s.nonce, now + 25_200)
+            .expect("valid preview_0 must succeed from Drawer after glance expiry");
+        assert_eq!(consumed.action_id, "preview_0");
+        assert_eq!(
+            consumed.payload.resolve_file_results_action("preview_0"),
+            Some(("preview", items[0].path.as_str()))
+        );
+        // Replay rejected immediately.
+        assert!(matches!(
+            reg.consume_action_at(&s.surface_id, "preview_0", &s.nonce, now + 25_201),
+            Err(A2UiError::SurfaceNotFound(_))
+        ));
+
+        // Explicit custom Glance TTL helper keeps Drawer persistent while bounding Glance.
+        let s_custom = build_file_results_surface("custom", &items, &generate_nonce()).unwrap();
+        reg.register_response_surface_with_ttl_at(
+            s_custom.clone(),
+            payload,
+            Some("custom:file_results".to_string()),
+            true,
+            Some(5_000),
+            now + 30_000,
+        )
+        .unwrap();
+        assert!(reg.active_glance_at(now + 34_999).is_some());
+        assert!(reg.active_glance_at(now + 35_000).is_none());
+        assert!(reg
+            .snapshot_at(now + 35_000)
+            .1
+            .iter()
+            .any(|surf| surf.surface_id == s_custom.surface_id));
+
+        // FilePreview registration, deduplication, and strict action validation.
+        let preview_payload = SurfacePayload::FilePreview {
+            path: items[0].path.clone(),
+        };
+        assert_eq!(
+            preview_payload.default_dedup_key().as_deref(),
+            Some("category:file_preview")
+        );
+        assert!(preview_payload.is_action_allowed("open_editor"));
+        assert!(preview_payload.is_action_allowed("reveal"));
+        assert!(preview_payload.is_action_allowed("dismiss"));
+        assert!(!preview_payload.is_action_allowed("open_0"));
+        assert!(!preview_payload.is_action_allowed("delete"));
+
+        let p1 = build_file_preview_surface(
+            "a.md",
+            "~/Documents/a.md",
+            "document",
+            "hello",
+            false,
+            &generate_nonce(),
+        )
+        .unwrap();
+        let p2 = build_file_preview_surface(
+            "b.md",
+            "~/Documents/b.md",
+            "document",
+            "world",
+            false,
+            &generate_nonce(),
+        )
+        .unwrap();
+        reg.register_response_surface_at(p1.clone(), preview_payload.clone(), None, true, now + 400)
+            .unwrap();
+        reg.register_response_surface_at(p2.clone(), preview_payload, None, true, now + 401)
+            .unwrap();
+        // p2 deduplicated p1 via category:file_preview.
+        assert!(matches!(
+            reg.consume_action_at(&p1.surface_id, "dismiss", &p1.nonce, now + 402),
+            Err(A2UiError::SurfaceNotFound(_))
+        ));
+        assert!(matches!(
+            reg.consume_action_at(&p2.surface_id, "open_0", &p2.nonce, now + 402),
+            Err(A2UiError::ActionNotAllowed { .. })
+        ));
+        let opened = reg
+            .consume_action_at(&p2.surface_id, "open_editor", &p2.nonce, now + 403)
+            .expect("open_editor must succeed on FilePreview");
+        assert_eq!(opened.action_id, "open_editor");
+        assert_eq!(
+            opened.payload,
+            SurfacePayload::FilePreview {
+                path: items[0].path.clone()
+            }
+        );
+    }
+
+    #[test]
+    fn file_index_status_builder_and_registry_enforce_bounds_states_and_actions() {
+        let reg = SurfaceRegistry::new();
+        let now = 1_700_000_000_000;
+
+        // 1. Ready state with 8 roots (must cap cleanly to 6) + 0 degraded dirs.
+        let ready_input = FileIndexStatusCardInput {
+            state: "ready".to_string(),
+            roots_done: 6,
+            roots_total: 6,
+            total_files: 120,
+            total_folders: 30,
+            total_snippets: 42,
+            watched_dirs: 6,
+            degraded_dirs: 0,
+            db_size_label: "1.4 MB".to_string(),
+            last_scan_label: "just now".to_string(),
+            per_root_counts: vec![
+                ("~/Downloads".to_string(), 99),
+                ("~/Work".to_string(), 33),
+                ("~/Documents".to_string(), 12),
+                ("~/Pictures".to_string(), 4),
+                ("~/Videos".to_string(), 1),
+                ("~/Music".to_string(), 1),
+                ("~/ExtraRoot7".to_string(), 5),
+                ("~/ExtraRoot8".to_string(), 2),
+            ],
+        };
+        let nonce_ready = generate_nonce();
+        let s_ready = build_file_index_status_surface(&ready_input, &nonce_ready)
+            .expect("ready FileIndexStatus surface must build");
+        let actions = validate_surface(&s_ready).expect("ready surface must validate");
+        assert_eq!(s_ready.category, "info_card");
+        assert_eq!(s_ready.category_kind(), Some(A2UiCategory::InfoCard));
+        assert_eq!(s_ready.placement, A2UiPlacement::Drawer);
+        assert_eq!(s_ready.risk.as_deref(), Some("low"));
+        assert_eq!(s_ready.expires_at_ms, None);
+        assert_eq!(s_ready.nonce, nonce_ready);
+        assert!(actions.contains("reindex"));
+        assert!(actions.contains("dismiss"));
+        assert_eq!(actions.len(), 2);
+
+        let (comp_count, max_depth) = measure_component_tree(&s_ready.components);
+        assert!(comp_count <= A2UI_MAX_COMPONENTS, "comp_count={comp_count}");
+        assert!(max_depth <= A2UI_MAX_DEPTH, "max_depth={max_depth}");
+
+        let j_ready = serde_json::to_string(&s_ready).unwrap();
+        assert!(j_ready.contains("\"label\":\"Ready\""));
+        assert!(j_ready.contains("\"tone\":\"success\""));
+        assert!(j_ready.contains("\"label\":\"Index Coverage\""));
+        assert!(j_ready.contains("\"value\":100"));
+        assert!(j_ready.contains("\"value_text\":\"6/6 folders\""));
+        assert!(j_ready.contains("\"label\":\"Files\""));
+        assert!(j_ready.contains("\"label\":\"Folders\""));
+        assert!(j_ready.contains("\"label\":\"Doc Snippets\""));
+        assert!(j_ready.contains("\"label\":\"Live Watches\""));
+        assert!(j_ready.contains("\"key\":\"Database\""));
+        assert!(j_ready.contains("\"value\":\"1.4 MB\""));
+        assert!(j_ready.contains("\"key\":\"Last Scan\""));
+        assert!(!j_ready.contains("\"key\":\"Degraded\""));
+        assert!(j_ready.contains("~/Downloads"));
+        assert!(j_ready.contains("99 items"));
+        assert!(j_ready.contains("~/Work"));
+        assert!(j_ready.contains("33 items"));
+        assert!(j_ready.contains("1 item"));
+        assert!(!j_ready.contains("~/ExtraRoot7"), "per_root_counts must cap strictly at 6");
+        assert!(j_ready.contains("\"action_id\":\"reindex\""));
+        assert!(j_ready.contains("\"label\":\"Reindex Now\""));
+        assert!(j_ready.contains("\"action_id\":\"dismiss\""));
+
+        // 2. Scanning state with degraded dirs & dirty control/bidi chars.
+        let scan_input = FileIndexStatusCardInput {
+            state: "scanning".to_string(),
+            roots_done: 3,
+            roots_total: 6,
+            total_files: 50,
+            total_folders: 10,
+            total_snippets: 8,
+            watched_dirs: 3,
+            degraded_dirs: 2,
+            db_size_label: "512 KB\x07\u{202E}".to_string(),
+            last_scan_label: "scanning...\n".to_string(),
+            per_root_counts: vec![("~/Downloads\u{202E}".to_string(), 40)],
+        };
+        let s_scan = build_file_index_status_surface(&scan_input, &generate_nonce())
+            .expect("scanning FileIndexStatus surface must build");
+        validate_surface(&s_scan).expect("scanning surface must validate");
+        let j_scan = serde_json::to_string(&s_scan).unwrap();
+        assert!(j_scan.contains("\"label\":\"Indexing 3/6\""));
+        assert!(j_scan.contains("\"tone\":\"accent\""));
+        assert!(j_scan.contains("\"value\":50"));
+        assert!(j_scan.contains("\"value_text\":\"3/6 folders\""));
+        assert!(j_scan.contains("\"key\":\"Degraded\""));
+        assert!(j_scan.contains("2 watched directories degraded"));
+        assert!(!j_scan.contains('\u{202E}'));
+        assert!(!j_scan.contains('\x07'));
+
+        // 3. Idle state with zero roots.
+        let idle_input = FileIndexStatusCardInput {
+            state: "idle".to_string(),
+            roots_done: 0,
+            roots_total: 0,
+            total_files: 0,
+            total_folders: 0,
+            total_snippets: 0,
+            watched_dirs: 0,
+            degraded_dirs: 0,
+            db_size_label: "".to_string(),
+            last_scan_label: "".to_string(),
+            per_root_counts: vec![],
+        };
+        let s_idle = build_file_index_status_surface(&idle_input, &generate_nonce())
+            .expect("idle FileIndexStatus surface must build");
+        validate_surface(&s_idle).expect("idle surface must validate");
+        let j_idle = serde_json::to_string(&s_idle).unwrap();
+        assert!(j_idle.contains("\"label\":\"Idle\""));
+        assert!(j_idle.contains("\"tone\":\"muted\""));
+        assert!(j_idle.contains("\"value\":0"));
+
+        // 4. Invalid nonce fails closed.
+        assert_eq!(
+            build_file_index_status_surface(&ready_input, "bad-nonce"),
+            Err(A2UiError::InvalidNonce)
+        );
+
+        // 5. SurfacePayload::FileIndexStatus dedup key, Glance TTL (12s), and strict action check.
+        let payload = SurfacePayload::FileIndexStatus;
+        assert_eq!(
+            payload.default_dedup_key().as_deref(),
+            Some("category:file_index_status")
+        );
+        assert_eq!(payload.default_glance_ttl_ms(), A2UI_GLANCE_TTL_MS);
+        assert!(payload.is_action_allowed("reindex"));
+        assert!(payload.is_action_allowed("dismiss"));
+        assert!(!payload.is_action_allowed("open_0"));
+        assert!(!payload.is_action_allowed("delete"));
+
+        reg.register_response_surface_at(s_ready.clone(), payload.clone(), None, true, now)
+            .unwrap();
+        // Glance expires after 12s while Drawer persists!
+        assert!(reg.active_glance_at(now + A2UI_GLANCE_TTL_MS - 1).is_some());
+        assert!(reg.active_glance_at(now + A2UI_GLANCE_TTL_MS).is_none());
+        assert_eq!(reg.snapshot_at(now + A2UI_GLANCE_TTL_MS).1.len(), 1);
+
+        // Re-registering deduplicates cleanly via category:file_index_status.
+        reg.register_response_surface_at(s_scan.clone(), payload, None, true, now + 100)
+            .unwrap();
+        assert!(matches!(
+            reg.consume_action_at(&s_ready.surface_id, "reindex", &s_ready.nonce, now + 101),
+            Err(A2UiError::SurfaceNotFound(_))
+        ));
+        assert!(matches!(
+            reg.consume_action_at(&s_scan.surface_id, "open_0", &s_scan.nonce, now + 101),
+            Err(A2UiError::ActionNotAllowed { .. })
+        ));
+        let consumed = reg
+            .consume_action_at(&s_scan.surface_id, "reindex", &s_scan.nonce, now + 102)
+            .expect("reindex action must consume valid nonce");
+        assert_eq!(consumed.action_id, "reindex");
+        assert_eq!(consumed.payload, SurfacePayload::FileIndexStatus);
     }
 }

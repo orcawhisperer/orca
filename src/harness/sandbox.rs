@@ -22,6 +22,10 @@
 //!   if `bwrap` is unavailable or `$HOME` cannot be resolved via `HOME` or `/etc/passwd`.
 //!   `WorkerSandboxMode::Auto` probes once via `OnceLock` and falls back to direct execution
 //!   (still with env scrubbing) with a warning.
+//! - **Transient systemd scope cgroup isolation:** When user `systemd-run --user --scope` is
+//!   available on the host, delegated workers are wrapped in a unique transient `.scope` cgroup
+//!   with `ManagedOOMSwap=kill`, `ManagedOOMMemoryPressure=kill`, and `OOMPolicy=kill` so
+//!   `systemd-oomd` reaps a runaway worker without killing `orcad.service`.
 
 use std::collections::HashSet;
 use std::ffi::{OsStr, OsString};
@@ -31,9 +35,10 @@ use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 use std::str::FromStr;
 use std::sync::OnceLock;
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
-use tracing::warn;
+use tracing::{debug, info, warn};
 
 use crate::harness::{find_in_path, is_executable_file, HarnessError};
 use crate::types::JobMode;
@@ -107,6 +112,17 @@ pub enum HarnessKind {
     Codex,
 }
 
+impl HarnessKind {
+    /// Returns a strictly lowercase ASCII identifier for this harness (safe for systemd unit names).
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Agy => "agy",
+            Self::Claude => "claude",
+            Self::Codex => "codex",
+        }
+    }
+}
+
 /// Specification passed to [`build_sandboxed_command`] to construct a hardened harness subprocess.
 #[derive(Debug, Clone)]
 pub struct SandboxSpec {
@@ -158,6 +174,23 @@ const MAX_AGY_SETTINGS_BYTES: u64 = 64 * 1024;
 
 /// Cached one-time availability probe for `WorkerSandboxMode::Auto`.
 static AUTO_BWRAP_PROBE: OnceLock<Option<PathBuf>> = OnceLock::new();
+
+/// Cached one-time availability probe for user `systemd-run --user --scope` isolation.
+static SYSTEMD_SCOPE_PROBE: OnceLock<Option<PathBuf>> = OnceLock::new();
+
+/// Maximum duration to wait for the one-time `systemd-run --user --scope` smoke probe.
+const SYSTEMD_SCOPE_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Scope unit properties applied to every delegated worker transient `.scope` so `systemd-oomd`
+/// reaps a runaway worker without killing `orcad.service`.
+///
+/// NOTE: Do NOT add `OOMScoreAdjust=...` — `systemd-run --scope` rejects `OOMScoreAdjust` as an
+/// unknown assignment on `.scope` units.
+const SYSTEMD_SCOPE_OOM_PROPERTIES: &[&str] = &[
+    "--property=ManagedOOMSwap=kill",
+    "--property=ManagedOOMMemoryPressure=kill",
+    "--property=OOMPolicy=kill",
+];
 
 /// Least-privilege check: returns `true` ONLY when `<home>/.gemini/antigravity-cli/settings.json`
 /// is a regular, non-symlink file (`<= 64 KiB`) inside non-symlink directories whose JSON
@@ -323,19 +356,23 @@ pub fn resolve_bwrap_bin(explicit: Option<&Path>) -> Option<PathBuf> {
     find_in_path("bwrap")
 }
 
+fn resolve_true_bin() -> &'static str {
+    if is_executable_file(Path::new("/usr/bin/true")) {
+        "/usr/bin/true"
+    } else if is_executable_file(Path::new("/bin/true")) {
+        "/bin/true"
+    } else {
+        "true"
+    }
+}
+
 /// Runs a lightweight smoke probe (`bwrap --ro-bind / / --unshare-pid --die-with-parent true`)
 /// to verify unprivileged user+PID namespaces actually work on this host/kernel.
 pub fn probe_bwrap_binary(bwrap_bin: &Path) -> bool {
     if !is_executable_file(bwrap_bin) {
         return false;
     }
-    let true_bin = if is_executable_file(Path::new("/usr/bin/true")) {
-        "/usr/bin/true"
-    } else if is_executable_file(Path::new("/bin/true")) {
-        "/bin/true"
-    } else {
-        "true"
-    };
+    let true_bin = resolve_true_bin();
     let mut cmd = std::process::Command::new(bwrap_bin);
     cmd.args([
         "--ro-bind",
@@ -363,6 +400,142 @@ pub fn probe_bwrap_available() -> Option<PathBuf> {
         .clone()
 }
 
+fn has_non_empty_xdg_runtime_dir() -> bool {
+    std::env::var_os("XDG_RUNTIME_DIR")
+        .is_some_and(|v| !v.is_empty() && v.to_str().is_none_or(|s| !s.trim().is_empty()))
+}
+
+/// Resolves the host `systemd-run` binary (`/usr/bin/systemd-run` or `$PATH` lookup).
+pub fn resolve_systemd_run_bin() -> Option<PathBuf> {
+    let standard = PathBuf::from("/usr/bin/systemd-run");
+    if is_executable_file(&standard) {
+        return Some(standard);
+    }
+    find_in_path("systemd-run")
+}
+
+/// Runs a fast, bounded smoke probe (`systemd-run --user --scope ... -- /usr/bin/true`)
+/// to verify transient user `.scope` cgroup isolation with OOM properties works on this host.
+pub fn probe_systemd_scope_binary(systemd_run_bin: &Path) -> bool {
+    if !is_executable_file(systemd_run_bin) || !has_non_empty_xdg_runtime_dir() {
+        return false;
+    }
+    let mut cmd = std::process::Command::new(systemd_run_bin);
+    cmd.args(["--user", "--scope", "--quiet"])
+        .args(SYSTEMD_SCOPE_OOM_PROPERTIES)
+        .arg("--")
+        .arg(resolve_true_bin())
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    scrub_std_child_env(&mut cmd);
+
+    let Ok(mut child) = cmd.spawn() else {
+        return false;
+    };
+    let deadline = Instant::now() + SYSTEMD_SCOPE_PROBE_TIMEOUT;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return status.success(),
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return false;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return false;
+            }
+        }
+    }
+}
+
+/// Probes host `systemd-run --user --scope` availability once and caches the resolved binary path.
+///
+/// Returns `Some(systemd_run_bin)` iff `XDG_RUNTIME_DIR` is non-empty and the bounded transient
+/// `.scope` probe exits `0`; otherwise returns `None` so CI, containers, and non-systemd hosts
+/// fall back gracefully with zero errors.
+pub fn probe_systemd_scope_available() -> Option<PathBuf> {
+    SYSTEMD_SCOPE_PROBE
+        .get_or_init(|| {
+            if !has_non_empty_xdg_runtime_dir() {
+                debug!("XDG_RUNTIME_DIR unset or empty; disabling systemd user scope wrapper");
+                return None;
+            }
+            let Some(bin) = resolve_systemd_run_bin() else {
+                debug!("systemd-run not found; disabling systemd user scope wrapper");
+                return None;
+            };
+            if probe_systemd_scope_binary(&bin) {
+                info!(
+                    systemd_run = %bin.display(),
+                    "systemd user transient scope cgroup isolation enabled for delegated workers"
+                );
+                Some(bin)
+            } else {
+                debug!(
+                    systemd_run = %bin.display(),
+                    "systemd user transient scope probe failed; falling back without scope wrapper"
+                );
+                None
+            }
+        })
+        .clone()
+}
+
+/// Wraps `inner_cmd` in an isolated transient user systemd `.scope` via
+/// `systemd-run --user --scope` so `systemd-oomd` reaps a runaway worker without killing
+/// `orcad.service`.
+///
+/// Copies `inner_cmd`'s program, arguments, `current_dir`, and ALL `env` / `env_remove` mutations
+/// verbatim onto the wrapper command (preserving both secret scrubbing and user systemd bus env).
+pub fn wrap_command_with_systemd_scope(
+    systemd_run_bin: &Path,
+    harness: HarnessKind,
+    inner_cmd: tokio::process::Command,
+) -> tokio::process::Command {
+    let mut uuid_buf = uuid::Uuid::encode_buffer();
+    let short_id = &uuid::Uuid::new_v4().simple().encode_lower(&mut uuid_buf)[..8];
+    let unit_name = format!("orca-worker-{}-{short_id}", harness.as_str());
+
+    let std_inner = inner_cmd.as_std();
+    let mut wrapped = tokio::process::Command::new(systemd_run_bin);
+    wrapped
+        .args(["--user", "--scope", "--quiet"])
+        .arg(format!("--unit={unit_name}"))
+        .args(SYSTEMD_SCOPE_OOM_PROPERTIES)
+        .arg("--")
+        .arg(std_inner.get_program())
+        .args(std_inner.get_args());
+
+    if let Some(cwd) = std_inner.get_current_dir() {
+        wrapped.current_dir(cwd);
+    }
+
+    for (key, val) in std_inner.get_envs() {
+        match val {
+            Some(v) => {
+                wrapped.env(key, v);
+            }
+            None => {
+                wrapped.env_remove(key);
+            }
+        }
+    }
+
+    info!(
+        unit = %unit_name,
+        harness = harness.as_str(),
+        "wrapping delegated worker in transient systemd scope"
+    );
+
+    wrapped
+}
+
 /// Builds a hardened [`tokio::process::Command`] for `program` + `args` according to `spec`.
 ///
 /// Always scrubs `GEMINI_API_KEY`, `GOOGLE_API_KEY`, and `ORCA_*` from the child environment.
@@ -387,14 +560,14 @@ pub(crate) fn build_sandboxed_command_with_home<S: AsRef<OsStr>>(
         ));
     }
 
-    match spec.mode {
-        WorkerSandboxMode::Off => Ok(build_direct_command(
+    let cmd = match spec.mode {
+        WorkerSandboxMode::Off => build_direct_command(
             program,
             args,
             &spec.exec_workdir,
             spec.harness,
             home_override,
-        )),
+        ),
         WorkerSandboxMode::Bwrap => {
             let bwrap_bin = resolve_bwrap_bin(spec.bwrap_bin.as_deref()).ok_or_else(|| {
                 let requested = spec
@@ -412,7 +585,7 @@ pub(crate) fn build_sandboxed_command_with_home<S: AsRef<OsStr>>(
                     bwrap_bin.display()
                 )));
             }
-            build_bwrap_command(&bwrap_bin, program, args, spec, home_override)
+            build_bwrap_command(&bwrap_bin, program, args, spec, home_override)?
         }
         WorkerSandboxMode::Auto => {
             let bwrap_opt = if let Some(ref explicit) = spec.bwrap_bin {
@@ -421,21 +594,32 @@ pub(crate) fn build_sandboxed_command_with_home<S: AsRef<OsStr>>(
                 probe_bwrap_available()
             };
             if let Some(bwrap_bin) = bwrap_opt {
-                build_bwrap_command(&bwrap_bin, program, args, spec, home_override)
+                build_bwrap_command(&bwrap_bin, program, args, spec, home_override)?
             } else {
                 warn!(
                     "bwrap worker sandbox unavailable on this host; falling back to direct harness execution with env scrubbing"
                 );
-                Ok(build_direct_command(
+                build_direct_command(
                     program,
                     args,
                     &spec.exec_workdir,
                     spec.harness,
                     home_override,
-                ))
+                )
             }
         }
+    };
+
+    #[cfg(not(test))]
+    if let Some(systemd_run_bin) = probe_systemd_scope_available() {
+        return Ok(wrap_command_with_systemd_scope(
+            &systemd_run_bin,
+            spec.harness,
+            cmd,
+        ));
     }
+
+    Ok(cmd)
 }
 
 fn build_direct_command<S: AsRef<OsStr>>(
@@ -1414,7 +1598,6 @@ mod tests {
     use std::os::unix::fs::PermissionsExt;
     use std::process::Stdio;
     use std::sync::Mutex;
-    use std::time::{Duration, Instant};
 
     use crate::harness::terminate_process_group;
 
@@ -2576,5 +2759,215 @@ mod tests {
         assert!(!claude_stdout.contains("ORCA_SECRET_TOKEN="));
 
         let _ = fs::remove_dir_all(&fake_home);
+    }
+
+    #[test]
+    fn systemd_scope_wrapper_preserves_argv_cwd_and_env_scrubbing() {
+        let fake_home =
+            std::env::temp_dir().join(format!("orca-sandbox-scope-{}", uuid::Uuid::new_v4()));
+        let workdir = fake_home.join("Work").join("proj");
+        fs::create_dir_all(&workdir).unwrap();
+
+        let systemd_run = Path::new("/usr/bin/systemd-run");
+        let (wrapped_direct, wrapped_bwrap, wrapped_codex_a, wrapped_codex_b) = {
+            let _env_lock = ENV_TEST_LOCK.lock().unwrap();
+            let _guard = EnvVarGuard::set(&[
+                ("GEMINI_API_KEY", "test-scope-gemini"),
+                ("GOOGLE_API_KEY", "test-scope-google"),
+                ("ORCA_SCOPE_SECRET", "test-scope-orca"),
+            ]);
+
+            // 1. Direct command (`WorkerSandboxMode::Off`, `HarnessKind::Agy`).
+            let direct_spec = SandboxSpec {
+                mode: WorkerSandboxMode::Off,
+                harness: HarnessKind::Agy,
+                job_mode: JobMode::Plan,
+                exec_workdir: workdir.clone(),
+                worktree_path: None,
+                worktree_git_admin_dir: None,
+                bwrap_bin: None,
+            };
+            let mut inner_direct = build_sandboxed_command_with_home(
+                Path::new("/usr/bin/env"),
+                &["--null", "-u", "FOO"],
+                &direct_spec,
+                Some(&fake_home),
+            )
+            .unwrap();
+            inner_direct.env("CUSTOM_PASSTHROUGH", "ok");
+            let wrapped_direct =
+                wrap_command_with_systemd_scope(systemd_run, HarnessKind::Agy, inner_direct);
+
+            // 2. `bwrap` command (`HarnessKind::Claude`) — constructed without needing host bwrap.
+            let bwrap_spec = SandboxSpec {
+                mode: WorkerSandboxMode::Bwrap,
+                harness: HarnessKind::Claude,
+                job_mode: JobMode::Plan,
+                exec_workdir: workdir.clone(),
+                worktree_path: None,
+                worktree_git_admin_dir: None,
+                bwrap_bin: Some(PathBuf::from("/usr/bin/bwrap")),
+            };
+            let inner_bwrap = build_bwrap_command(
+                Path::new("/usr/bin/bwrap"),
+                Path::new("/usr/bin/claude"),
+                &["--version"],
+                &bwrap_spec,
+                Some(&fake_home),
+            )
+            .unwrap();
+            let wrapped_bwrap =
+                wrap_command_with_systemd_scope(systemd_run, HarnessKind::Claude, inner_bwrap);
+
+            // 3. Two Codex wraps to verify unique unit names.
+            let codex_a = build_direct_command(
+                Path::new("/usr/bin/codex"),
+                &["--help"],
+                &workdir,
+                HarnessKind::Codex,
+                Some(&fake_home),
+            );
+            let codex_b = build_direct_command(
+                Path::new("/usr/bin/codex"),
+                &["--help"],
+                &workdir,
+                HarnessKind::Codex,
+                Some(&fake_home),
+            );
+            let wrapped_codex_a =
+                wrap_command_with_systemd_scope(systemd_run, HarnessKind::Codex, codex_a);
+            let wrapped_codex_b =
+                wrap_command_with_systemd_scope(systemd_run, HarnessKind::Codex, codex_b);
+
+            (
+                wrapped_direct,
+                wrapped_bwrap,
+                wrapped_codex_a,
+                wrapped_codex_b,
+            )
+        };
+
+        let assert_scope_header = |cmd: &tokio::process::Command, expected_harness: &str| -> (String, Vec<String>) {
+            let std_cmd = cmd.as_std();
+            assert_eq!(std_cmd.get_program(), OsStr::new("/usr/bin/systemd-run"));
+            assert_eq!(std_cmd.get_current_dir(), Some(workdir.as_path()));
+            let args: Vec<String> = std_cmd
+                .get_args()
+                .map(|a| a.to_string_lossy().into_owned())
+                .collect();
+            assert!(
+                args.len() >= 9,
+                "expected systemd-run header + separator + inner program, got: {args:?}"
+            );
+            assert_eq!(&args[0..3], &["--user", "--scope", "--quiet"]);
+            let prefix = format!("--unit=orca-worker-{expected_harness}-");
+            let suffix = args[3]
+                .strip_prefix(&prefix)
+                .unwrap_or_else(|| panic!("expected unit arg starting with '{prefix}', got '{}'", args[3]));
+            assert_eq!(suffix.len(), 8, "expected 8-char hex suffix, got '{suffix}'");
+            assert!(
+                suffix
+                    .chars()
+                    .all(|c| matches!(c, '0'..='9' | 'a'..='f')),
+                "expected lowercase hex suffix, got '{suffix}'"
+            );
+            assert_eq!(
+                &args[4..8],
+                &[
+                    "--property=ManagedOOMSwap=kill",
+                    "--property=ManagedOOMMemoryPressure=kill",
+                    "--property=OOMPolicy=kill",
+                    "--",
+                ]
+            );
+            assert!(
+                !args.iter().any(|a| a.contains("OOMScoreAdjust")),
+                "systemd-run --scope rejects OOMScoreAdjust and must never receive it"
+            );
+            (args[3].clone(), args[8..].to_vec())
+        };
+
+        // Verify direct wrapped command argv + env preservation + scrubbing.
+        let (_agy_unit, direct_tail) = assert_scope_header(&wrapped_direct, "agy");
+        assert_eq!(direct_tail, vec!["/usr/bin/env", "--null", "-u", "FOO"]);
+        let direct_envs: Vec<(String, Option<String>)> = wrapped_direct
+            .as_std()
+            .get_envs()
+            .map(|(k, v)| {
+                (
+                    k.to_string_lossy().into_owned(),
+                    v.map(|val| val.to_string_lossy().into_owned()),
+                )
+            })
+            .collect();
+        assert!(direct_envs.contains(&("GEMINI_API_KEY".to_string(), None)));
+        assert!(direct_envs.contains(&("GOOGLE_API_KEY".to_string(), None)));
+        assert!(direct_envs.contains(&("ORCA_SCOPE_SECRET".to_string(), None)));
+        assert!(direct_envs.contains(&(
+            "CUSTOM_PASSTHROUGH".to_string(),
+            Some("ok".to_string())
+        )));
+        assert!(
+            !direct_envs
+                .iter()
+                .any(|(k, v)| k == "XDG_RUNTIME_DIR" && v.is_none()),
+            "XDG_RUNTIME_DIR must stay intact for systemd-run --user"
+        );
+        assert!(
+            !direct_envs
+                .iter()
+                .any(|(k, v)| k == "DBUS_SESSION_BUS_ADDRESS" && v.is_none()),
+            "DBUS_SESSION_BUS_ADDRESS must stay intact for systemd-run --user"
+        );
+
+        // Verify bwrap wrapped command preserves inner bwrap program, flags, and env scrubbing.
+        let (_claude_unit, bwrap_tail) = assert_scope_header(&wrapped_bwrap, "claude");
+        assert_eq!(bwrap_tail.first().map(String::as_str), Some("/usr/bin/bwrap"));
+        assert!(
+            bwrap_tail.ends_with(&[
+                "--".to_string(),
+                "/usr/bin/claude".to_string(),
+                "--version".to_string(),
+            ]),
+            "expected inner bwrap argv ending with -- /usr/bin/claude --version, got: {bwrap_tail:?}"
+        );
+        let bwrap_envs: Vec<(String, Option<String>)> = wrapped_bwrap
+            .as_std()
+            .get_envs()
+            .map(|(k, v)| {
+                (
+                    k.to_string_lossy().into_owned(),
+                    v.map(|val| val.to_string_lossy().into_owned()),
+                )
+            })
+            .collect();
+        assert!(bwrap_envs.contains(&("GEMINI_API_KEY".to_string(), None)));
+        assert!(bwrap_envs.contains(&("GOOGLE_API_KEY".to_string(), None)));
+        assert!(bwrap_envs.contains(&("ORCA_SCOPE_SECRET".to_string(), None)));
+
+        // Verify unique unit names per spawn for Codex.
+        let (codex_unit_a, codex_tail_a) = assert_scope_header(&wrapped_codex_a, "codex");
+        let (codex_unit_b, _) = assert_scope_header(&wrapped_codex_b, "codex");
+        assert_eq!(codex_tail_a, vec!["/usr/bin/codex", "--help"]);
+        assert_ne!(
+            codex_unit_a, codex_unit_b,
+            "consecutive transient scope wraps must generate unique unit names"
+        );
+
+        let _ = fs::remove_dir_all(&fake_home);
+    }
+
+    #[test]
+    fn systemd_scope_probe_fails_gracefully_when_missing_or_without_runtime_dir() {
+        assert!(!probe_systemd_scope_binary(Path::new(
+            "/nonexistent/orca-missing-systemd-run"
+        )));
+
+        let _env_lock = ENV_TEST_LOCK.lock().unwrap();
+        let _guard = EnvVarGuard::set(&[("XDG_RUNTIME_DIR", "")]);
+        assert!(
+            !probe_systemd_scope_binary(Path::new(resolve_true_bin())),
+            "probe must fail gracefully when XDG_RUNTIME_DIR is empty"
+        );
     }
 }

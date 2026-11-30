@@ -9,12 +9,17 @@ use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
 use regex::Regex;
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use thiserror::Error;
+use tracing::warn;
 use uuid::Uuid;
 
+use crate::embed::{
+    content_hash_hex, dot_f32_f16_le, encode_f16_le, rrf_fuse, EmbedError, EmbeddingBackend,
+    RRF_DEFAULT_K,
+};
 use crate::types::{LedgerStats, RiskClass, RouteKind, ToolResult, TriggerMode, TurnRecord};
 
 /// Locked training dataset JSONL schema version (`schema_version: 1`).
@@ -31,6 +36,35 @@ pub const MAX_MEMORY_CATEGORY_CHARS: usize = 32;
 
 /// Default category applied when a caller supplies an empty memory category.
 pub const DEFAULT_MEMORY_CATEGORY: &str = "general";
+
+/// Maximum number of entities stored in the temporal OS entity graph (`entities` table).
+pub const MAX_STORED_ENTITIES: usize = 1000;
+
+/// Maximum direct project subdirectories synced per [`Ledger::sync_work_project_entities`] scan.
+pub const MAX_WORK_SCAN_PROJECTS: usize = 200;
+
+/// Maximum raw directory entries inspected during a single `sync_work_project_entities` pass.
+const MAX_WORK_SCAN_DIR_ENTRIES: usize = 2000;
+
+/// Maximum Unicode scalar characters for episodic turn transcript/reply excerpts.
+pub const MAX_EPISODIC_EXCERPT_CHARS: usize = 200;
+
+/// Valid `memory_embeddings.kind` discriminator for personal memories.
+pub const MEMORY_EMBED_KIND_MEMORY: &str = "memory";
+/// Valid `memory_embeddings.kind` discriminator for substantive episodic turns.
+pub const MEMORY_EMBED_KIND_TURN: &str = "turn";
+/// Minimum cosine similarity required for semantic candidates in hybrid RRF recall.
+pub const HYBRID_SEMANTIC_MIN_SCORE: f32 = 0.20;
+/// Maximum Unicode scalar characters taken from each episodic turn field when embedding.
+const MAX_TURN_EMBED_FIELD_CHARS: usize = 800;
+
+/// Maximum Unicode scalar characters for entity/edge fields.
+const MAX_ENTITY_KIND_CHARS: usize = 48;
+const MAX_ENTITY_NAME_CHARS: usize = 160;
+const MAX_ENTITY_KEY_CHARS: usize = 200;
+const MAX_ENTITY_METADATA_CHARS: usize = 1024;
+const MAX_EDGE_REL_CHARS: usize = 64;
+const MAX_EDGE_SOURCE_CHARS: usize = 64;
 
 /// Minimum occurrences of a normalized non-T0 phrase to qualify as a reflex promotion candidate.
 pub const REFLEX_CANDIDATE_MIN_COUNT: u64 = 3;
@@ -71,6 +105,60 @@ pub struct MemoryItem {
     pub category: String,
     pub content: String,
     pub pinned: bool,
+}
+
+/// Summary statistics returned by [`Ledger::sync_embeddings`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MemoryEmbedSyncReport {
+    pub memories_embedded: usize,
+    pub turns_embedded: usize,
+    pub skipped_unchanged: usize,
+    pub pruned: usize,
+    pub total_vectors: usize,
+}
+
+/// A bounded episodic past-turn match returned by [`Ledger::search_past_turns`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EpisodicTurnHit {
+    pub id: String,
+    pub ts_utc: String,
+    pub route: String,
+    pub transcript: String,
+    pub reply: String,
+}
+
+/// A node in Orca's deterministic temporal OS entity graph (`entities` table).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EntityNode {
+    pub id: String,
+    pub kind: String,
+    pub name: String,
+    pub canonical_key: String,
+    pub metadata_json: String,
+    pub updated_ts_utc: String,
+}
+
+/// A directed temporal relationship edge between two [`EntityNode`]s (`edges` table).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct EntityEdge {
+    pub id: String,
+    pub src_id: String,
+    pub rel: String,
+    pub dst_id: String,
+    pub weight: f64,
+    pub source: String,
+    pub valid_from: String,
+    pub valid_to: Option<String>,
+}
+
+/// An active 1-hop fact projected from the temporal OS entity graph.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GraphFact {
+    pub subject: String,
+    pub relation: String,
+    pub object: String,
+    pub source: String,
+    pub valid_from: String,
 }
 
 /// Aggregated token counts for a single model identifier across a usage window.
@@ -268,6 +356,59 @@ CREATE TABLE IF NOT EXISTS memories (
 );
 
 CREATE INDEX IF NOT EXISTS idx_memories_updated_ts_utc ON memories(updated_ts_utc);
+
+CREATE VIRTUAL TABLE IF NOT EXISTS memories_fts USING fts5(
+  id UNINDEXED,
+  category,
+  content,
+  tokenize='unicode61'
+);
+
+CREATE VIRTUAL TABLE IF NOT EXISTS turns_fts USING fts5(
+  id UNINDEXED,
+  transcript_raw,
+  reply_text,
+  tokenize='unicode61'
+);
+
+CREATE TABLE IF NOT EXISTS entities (
+  id             TEXT PRIMARY KEY,
+  kind           TEXT NOT NULL,
+  name           TEXT NOT NULL,
+  canonical_key  TEXT NOT NULL UNIQUE,
+  metadata_json  TEXT NOT NULL,
+  updated_ts_utc TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_entities_kind ON entities(kind);
+
+CREATE TABLE IF NOT EXISTS edges (
+  id             TEXT PRIMARY KEY,
+  src_id         TEXT NOT NULL REFERENCES entities(id) ON DELETE CASCADE,
+  rel            TEXT NOT NULL,
+  dst_id         TEXT NOT NULL REFERENCES entities(id) ON DELETE CASCADE,
+  weight         REAL NOT NULL DEFAULT 1.0,
+  source         TEXT NOT NULL,
+  valid_from     TEXT NOT NULL,
+  valid_to       TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_edges_src_rel ON edges(src_id, rel);
+CREATE INDEX IF NOT EXISTS idx_edges_dst_id ON edges(dst_id);
+
+CREATE TABLE IF NOT EXISTS memory_embeddings (
+  kind           TEXT NOT NULL,
+  item_id        TEXT NOT NULL,
+  model_ver      TEXT NOT NULL,
+  dims           INTEGER NOT NULL,
+  vec_f16        BLOB NOT NULL,
+  content_hash   TEXT NOT NULL,
+  updated_ts_utc TEXT NOT NULL,
+  PRIMARY KEY (kind, item_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_memory_embeddings_kind_ver
+  ON memory_embeddings(kind, model_ver);
 "#;
 
 /// Nullable columns safely added to existing `ledger.db` tables via idempotent `ALTER TABLE`.
@@ -401,13 +542,16 @@ impl Ledger {
         self.retention_days
     }
 
-    /// Inserts a completed `TurnRecord` into the `turns` table.
+    /// Inserts a completed `TurnRecord` into the `turns` table (and indexes substantive
+    /// non-T0, non-redacted turns in `turns_fts` inside the same transaction).
     pub fn insert_turn(&self, rec: &TurnRecord) -> Result<(), LedgerError> {
         let open_apps_json = serde_json::to_string(&rec.open_apps)?;
         let tool_calls_json = serde_json::to_string(&rec.tool_calls)?;
+        let route_str = rec.route.as_str();
 
         let conn = self.conn.lock().map_err(|_| LedgerError::LockPoisoned)?;
-        conn.execute(
+        let tx = conn.unchecked_transaction()?;
+        tx.execute(
             r#"
             INSERT INTO turns (
                 id, ts_utc, session_id,
@@ -441,7 +585,7 @@ impl Ledger {
                 rec.active_window_title,
                 rec.active_workspace,
                 open_apps_json,
-                rec.route.as_str().as_ref(),
+                route_str.as_ref(),
                 rec.matched_rule,
                 rec.model_id,
                 rec.thinking_level,
@@ -464,6 +608,21 @@ impl Ledger {
                 rec.decision_ms,
             ],
         )?;
+        if is_substantive_indexable_turn(
+            route_str.as_ref(),
+            &rec.transcript_raw,
+            rec.reply_text.as_deref(),
+        ) {
+            tx.execute(
+                "INSERT INTO turns_fts (id, transcript_raw, reply_text) VALUES (?1, ?2, ?3)",
+                params![
+                    rec.id,
+                    rec.transcript_raw,
+                    rec.reply_text.as_deref().unwrap_or(""),
+                ],
+            )?;
+        }
+        tx.commit()?;
         drop(conn);
 
         if self.retention_days > 0 {
@@ -507,7 +666,7 @@ impl Ledger {
     /// Manually purges turns from the ledger.
     ///
     /// - `older_than_days = Some(days)`: deletes turns strictly older than `days` days.
-    /// - `older_than_days = None`: deletes ALL turns from the ledger.
+    /// - `older_than_days = None`: deletes ALL turns from the ledger (preserving user `memories`).
     pub fn purge(&self, older_than_days: Option<u32>) -> Result<usize, LedgerError> {
         self.purge_at(older_than_days, Utc::now())
     }
@@ -522,7 +681,14 @@ impl Ledger {
             Some(days) => self.purge_older_than_at(days, now),
             None => {
                 let conn = self.conn.lock().map_err(|_| LedgerError::LockPoisoned)?;
-                let deleted = conn.execute("DELETE FROM turns", [])?;
+                let tx = conn.unchecked_transaction()?;
+                let deleted = tx.execute("DELETE FROM turns", [])?;
+                tx.execute("DELETE FROM turns_fts", [])?;
+                tx.execute(
+                    "DELETE FROM memory_embeddings WHERE kind = 'turn'",
+                    [],
+                )?;
+                tx.commit()?;
                 if deleted > 0 && self.path.is_some() {
                     let _ = conn.execute_batch("VACUUM; PRAGMA wal_checkpoint(TRUNCATE);");
                 }
@@ -531,7 +697,8 @@ impl Ledger {
         }
     }
 
-    /// Deletes turns strictly older than `now - days` using RFC3339 timestamp parsing.
+    /// Deletes turns strictly older than `now - days` using RFC3339 timestamp parsing
+    /// and prunes matching rows from `turns_fts` and `memory_embeddings`.
     pub fn purge_older_than_at(
         &self,
         days: u32,
@@ -566,8 +733,14 @@ impl Ledger {
         let mut deleted = 0usize;
         {
             let mut del_stmt = tx.prepare("DELETE FROM turns WHERE id = ?1")?;
+            let mut del_fts_stmt = tx.prepare("DELETE FROM turns_fts WHERE id = ?1")?;
+            let mut del_emb_stmt = tx.prepare(
+                "DELETE FROM memory_embeddings WHERE kind = 'turn' AND item_id = ?1",
+            )?;
             for id in &expired_ids {
                 deleted += del_stmt.execute(params![id])?;
+                del_fts_stmt.execute(params![id])?;
+                del_emb_stmt.execute(params![id])?;
             }
         }
         tx.commit()?;
@@ -1034,7 +1207,8 @@ impl Ledger {
             } else {
                 existing.category.clone()
             };
-            conn.execute(
+            let tx = conn.unchecked_transaction()?;
+            tx.execute(
                 "UPDATE memories SET updated_ts_utc = ?1, category = ?2, content = ?3, pinned = ?4 WHERE id = ?5",
                 params![
                     now_ts,
@@ -1044,6 +1218,15 @@ impl Ledger {
                     existing.id,
                 ],
             )?;
+            tx.execute(
+                "DELETE FROM memories_fts WHERE id = ?1",
+                params![existing.id],
+            )?;
+            tx.execute(
+                "INSERT INTO memories_fts (id, category, content) VALUES (?1, ?2, ?3)",
+                params![existing.id, next_category, clean_content],
+            )?;
+            tx.commit()?;
             return Ok(MemoryItem {
                 id: existing.id.clone(),
                 ts_utc: existing.ts_utc.clone(),
@@ -1068,7 +1251,8 @@ impl Ledger {
             content: clean_content,
             pinned,
         };
-        conn.execute(
+        let tx = conn.unchecked_transaction()?;
+        tx.execute(
             r#"
             INSERT INTO memories (id, ts_utc, updated_ts_utc, category, content, pinned)
             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
@@ -1082,6 +1266,11 @@ impl Ledger {
                 i32::from(item.pinned),
             ],
         )?;
+        tx.execute(
+            "INSERT INTO memories_fts (id, category, content) VALUES (?1, ?2, ?3)",
+            params![item.id, item.category, item.content],
+        )?;
+        tx.commit()?;
         Ok(item)
     }
 
@@ -1135,6 +1324,1235 @@ impl Ledger {
         Ok(matches)
     }
 
+    /// Hybrid FTS5 BM25 + pinned/recency-ranked search over `memories_fts`, falling back cleanly
+    /// to case-insensitive substring matching when FTS5 yields 0 hits or the query contains
+    /// short or symbolic tokens.
+    pub fn search_memories_ranked(
+        &self,
+        query: &str,
+        limit: usize,
+    ) -> Result<Vec<MemoryItem>, LedgerError> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let clean_query = sanitize_ledger_text(query, MAX_MEMORY_CONTENT_CHARS);
+        if clean_query.is_empty() {
+            return self.list_memories(limit);
+        }
+
+        let now = Utc::now();
+        let all_tokens = extract_fts_tokens(&clean_query);
+        let content_tokens: Vec<String> = all_tokens
+            .iter()
+            .filter(|t| !is_fts_stopword(t.as_str()))
+            .cloned()
+            .collect();
+        let query_tokens: &[String] = if content_tokens.is_empty() {
+            &all_tokens
+        } else {
+            &content_tokens
+        };
+        let has_short_or_symbolic = query_has_short_or_symbolic_token(&clean_query);
+        let fetch_limit = (limit.saturating_mul(4)).max(24) as i64;
+
+        let conn = self.conn.lock().map_err(|_| LedgerError::LockPoisoned)?;
+        let mut candidates: HashMap<String, (f64, MemoryItem)> = HashMap::new();
+
+        let run_fts = |fts_expr: &str,
+                       and_bonus: f64,
+                       out: &mut HashMap<String, (f64, MemoryItem)>|
+         -> Result<(), LedgerError> {
+            let mut stmt = conn.prepare(
+                r#"
+                SELECT m.id, m.ts_utc, m.updated_ts_utc, m.category, m.content, m.pinned,
+                       bm25(memories_fts, 0.0, 1.5, 1.0) AS rank
+                FROM memories_fts
+                JOIN memories m ON m.id = memories_fts.id
+                WHERE memories_fts MATCH ?1
+                ORDER BY rank ASC, m.pinned DESC, m.updated_ts_utc DESC
+                LIMIT ?2
+                "#,
+            )?;
+            let rows = stmt.query_map(params![fts_expr, fetch_limit], |r| {
+                Ok((row_to_memory_item(r)?, r.get::<_, f64>(6)?))
+            })?;
+            for row in rows {
+                let (item, rank) = row?;
+                // SQLite FTS5 `bm25()` returns negative scores where more negative = stronger match.
+                let bm25_mag = (-rank).clamp(0.0, 50.0);
+                let pin_boost = if item.pinned { 0.75 } else { 0.0 };
+                let recency = recency_boost_from_ts(&item.updated_ts_utc, now, 30.0);
+                let score = 4.0 + bm25_mag + and_bonus + pin_boost + recency;
+                out.entry(item.id.clone())
+                    .and_modify(|(prev_score, _)| {
+                        if score > *prev_score {
+                            *prev_score = score;
+                        }
+                    })
+                    .or_insert((score, item));
+            }
+            Ok(())
+        };
+
+        if let Some(and_q) = build_safe_fts5_match(query_tokens, false) {
+            run_fts(&and_q, 2.0, &mut candidates)?;
+        }
+        if candidates.len() < limit && query_tokens.len() > 1 {
+            if let Some(or_q) = build_safe_fts5_match(query_tokens, true) {
+                run_fts(&or_q, 0.0, &mut candidates)?;
+            }
+        }
+
+        if candidates.is_empty() || has_short_or_symbolic {
+            let needle = clean_query.to_lowercase();
+            let all = fetch_all_memories_ordered(&conn)?;
+            for item in all {
+                if item.category.to_lowercase().contains(&needle)
+                    || item.content.to_lowercase().contains(&needle)
+                {
+                    let pin_boost = if item.pinned { 0.75 } else { 0.0 };
+                    let recency = recency_boost_from_ts(&item.updated_ts_utc, now, 30.0);
+                    let fallback_score = 1.0 + pin_boost + recency;
+                    candidates
+                        .entry(item.id.clone())
+                        .and_modify(|(prev_score, _)| {
+                            *prev_score += 0.5;
+                        })
+                        .or_insert((fallback_score, item));
+                }
+            }
+        }
+
+        let mut ranked: Vec<(f64, MemoryItem)> = candidates.into_values().collect();
+        ranked.sort_by(|a, b| {
+            b.0.total_cmp(&a.0)
+                .then_with(|| b.1.pinned.cmp(&a.1.pinned))
+                .then_with(|| b.1.updated_ts_utc.cmp(&a.1.updated_ts_utc))
+                .then_with(|| a.1.id.cmp(&b.1.id))
+        });
+
+        Ok(ranked
+            .into_iter()
+            .take(limit)
+            .map(|(_, item)| item)
+            .collect())
+    }
+
+    /// Searches substantive non-T0 past turns via `turns_fts` (BM25 + recency), returning
+    /// bounded excerpts (`<= 200` chars each), skipping `[REDACTED]` rows, and returning empty
+    /// cleanly on empty queries.
+    pub fn search_past_turns(
+        &self,
+        query: &str,
+        limit: usize,
+    ) -> Result<Vec<EpisodicTurnHit>, LedgerError> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let clean_query = sanitize_ledger_text(query, MAX_MEMORY_CONTENT_CHARS);
+        if clean_query.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let all_tokens = extract_fts_tokens(&clean_query);
+        let content_tokens: Vec<String> = all_tokens
+            .iter()
+            .filter(|t| !is_fts_stopword(t.as_str()))
+            .cloned()
+            .collect();
+        let query_tokens: &[String] = if content_tokens.is_empty() {
+            &all_tokens
+        } else {
+            &content_tokens
+        };
+        if query_tokens.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let now = Utc::now();
+        let fetch_limit = (limit.saturating_mul(4)).max(24) as i64;
+        let conn = self.conn.lock().map_err(|_| LedgerError::LockPoisoned)?;
+        let mut candidates: HashMap<String, (f64, EpisodicTurnHit)> = HashMap::new();
+
+        let run_fts = |fts_expr: &str,
+                       and_bonus: f64,
+                       out: &mut HashMap<String, (f64, EpisodicTurnHit)>|
+         -> Result<(), LedgerError> {
+            let mut stmt = conn.prepare(
+                r#"
+                SELECT t.id, t.ts_utc, t.route, t.transcript_raw, COALESCE(t.reply_text, ''),
+                       bm25(turns_fts, 0.0, 1.5, 1.0) AS rank
+                FROM turns_fts
+                JOIN turns t ON t.id = turns_fts.id
+                WHERE turns_fts MATCH ?1
+                  AND t.route = 'gemini_flash'
+                ORDER BY rank ASC, t.ts_utc DESC
+                LIMIT ?2
+                "#,
+            )?;
+            let rows = stmt.query_map(params![fts_expr, fetch_limit], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, String>(4)?,
+                    r.get::<_, f64>(5)?,
+                ))
+            })?;
+
+            for row in rows {
+                let (id, ts_utc, route, transcript_raw, reply_raw, rank) = row?;
+                if !is_substantive_indexable_turn(&route, &transcript_raw, Some(&reply_raw)) {
+                    continue;
+                }
+                let bm25_mag = (-rank).clamp(0.0, 50.0);
+                let recency = recency_boost_from_ts(&ts_utc, now, 14.0);
+                let score = bm25_mag + and_bonus + recency;
+                let hit = EpisodicTurnHit {
+                    id: id.clone(),
+                    ts_utc,
+                    route,
+                    transcript: truncate_excerpt(&transcript_raw, MAX_EPISODIC_EXCERPT_CHARS),
+                    reply: truncate_excerpt(&reply_raw, MAX_EPISODIC_EXCERPT_CHARS),
+                };
+                out.entry(id)
+                    .and_modify(|(prev_score, _)| {
+                        if score > *prev_score {
+                            *prev_score = score;
+                        }
+                    })
+                    .or_insert((score, hit));
+            }
+            Ok(())
+        };
+
+        if let Some(and_q) = build_safe_fts5_match(query_tokens, false) {
+            run_fts(&and_q, 2.0, &mut candidates)?;
+        }
+        if candidates.len() < limit && query_tokens.len() > 1 {
+            if let Some(or_q) = build_safe_fts5_match(query_tokens, true) {
+                run_fts(&or_q, 0.0, &mut candidates)?;
+            }
+        }
+
+        let mut ranked: Vec<(f64, EpisodicTurnHit)> = candidates.into_values().collect();
+        ranked.sort_by(|a, b| {
+            b.0.total_cmp(&a.0)
+                .then_with(|| b.1.ts_utc.cmp(&a.1.ts_utc))
+                .then_with(|| a.1.id.cmp(&b.1.id))
+        });
+
+        Ok(ranked.into_iter().take(limit).map(|(_, h)| h).collect())
+    }
+
+    /// Upserts a single `f16`-encoded dense embedding vector into `memory_embeddings`.
+    ///
+    /// Validates `kind` (`"memory"` or `"turn"`), non-empty `item_id` / `model_ver` /
+    /// `content_hash`, and a non-empty finite `vec`.
+    pub fn upsert_memory_embedding(
+        &self,
+        kind: &str,
+        item_id: &str,
+        model_ver: &str,
+        vec: &[f32],
+        content_hash: &str,
+    ) -> Result<(), LedgerError> {
+        if kind != MEMORY_EMBED_KIND_MEMORY && kind != MEMORY_EMBED_KIND_TURN {
+            return Err(LedgerError::InvalidInput(format!(
+                "invalid memory embedding kind '{kind}' (expected 'memory' or 'turn')"
+            )));
+        }
+        let clean_item_id = item_id.trim();
+        if clean_item_id.is_empty() {
+            return Err(LedgerError::InvalidInput(
+                "memory embedding item_id cannot be empty".to_string(),
+            ));
+        }
+        let clean_model_ver = model_ver.trim();
+        if clean_model_ver.is_empty() {
+            return Err(LedgerError::InvalidInput(
+                "memory embedding model_ver cannot be empty".to_string(),
+            ));
+        }
+        let clean_hash = content_hash.trim();
+        if clean_hash.is_empty() {
+            return Err(LedgerError::InvalidInput(
+                "memory embedding content_hash cannot be empty".to_string(),
+            ));
+        }
+        if vec.is_empty() {
+            return Err(LedgerError::InvalidInput(
+                "memory embedding vector cannot be empty".to_string(),
+            ));
+        }
+        if !vec.iter().all(|v| v.is_finite()) {
+            return Err(LedgerError::InvalidInput(
+                "memory embedding vector contains non-finite values".to_string(),
+            ));
+        }
+
+        let vec_f16 = encode_f16_le(vec);
+        let dims = vec.len() as i64;
+        let updated_ts_utc = Utc::now().to_rfc3339();
+
+        let conn = self.conn.lock().map_err(|_| LedgerError::LockPoisoned)?;
+        conn.execute(
+            r#"
+            INSERT INTO memory_embeddings (
+                kind, item_id, model_ver, dims, vec_f16, content_hash, updated_ts_utc
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+            ON CONFLICT(kind, item_id) DO UPDATE SET
+                model_ver = excluded.model_ver,
+                dims = excluded.dims,
+                vec_f16 = excluded.vec_f16,
+                content_hash = excluded.content_hash,
+                updated_ts_utc = excluded.updated_ts_utc
+            "#,
+            params![
+                kind,
+                clean_item_id,
+                clean_model_ver,
+                dims,
+                vec_f16,
+                clean_hash,
+                updated_ts_utc,
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Returns the total number of cached vector rows currently stored in `memory_embeddings`.
+    pub fn embedded_memory_count(&self) -> Result<usize, LedgerError> {
+        let conn = self.conn.lock().map_err(|_| LedgerError::LockPoisoned)?;
+        let count: i64 =
+            conn.query_row("SELECT COUNT(*) FROM memory_embeddings", [], |r| r.get(0))?;
+        Ok(count.max(0) as usize)
+    }
+
+    /// Incrementally backfills and prunes `f16` vector embeddings for personal `memories` and
+    /// substantive non-private `turns_fts` rows without EVER holding the SQLite connection mutex
+    /// during [`EmbeddingBackend::embed_document`] inference.
+    ///
+    /// - Enforces `max_embedded_items` prioritizing pinned memories -> recent memories -> recent turns.
+    /// - Skips rows whose `model_ver` and SHA-256 `content_hash` already match.
+    /// - Processes at most `batch_limit` new/changed items per call (`0` = unlimited).
+    /// - Re-verifies parent existence inside Step 4's transaction so concurrent `forget_memory` or
+    ///   `purge` operations never leave orphan vectors.
+    pub fn sync_embeddings(
+        &self,
+        embedder: &Arc<dyn EmbeddingBackend>,
+        max_embedded_items: usize,
+        batch_limit: usize,
+    ) -> Result<MemoryEmbedSyncReport, LedgerError> {
+        struct EmbedCandidate {
+            kind: &'static str,
+            item_id: String,
+            embed_text: String,
+            content_hash: String,
+        }
+
+        struct ComputedEmbedding {
+            kind: &'static str,
+            item_id: String,
+            dims: usize,
+            vec_f16: Vec<u8>,
+            content_hash: String,
+        }
+
+        let model_ver = embedder.model_version().to_string();
+        let available = embedder.is_available();
+
+        let mut pruned = 0usize;
+        let mut skipped_unchanged = 0usize;
+        let mut candidates: Vec<EmbedCandidate> = Vec::new();
+        let initial_total_vectors: usize;
+
+        // Steps 1 & 2 (brief DB lock — ZERO ONNX calls while locked).
+        {
+            let conn = self.conn.lock().map_err(|_| LedgerError::LockPoisoned)?;
+
+            // Step 1a: prune orphan memory/turn embeddings and any invalid kinds.
+            pruned += conn.execute(
+                r#"
+                DELETE FROM memory_embeddings
+                WHERE (kind != 'memory' AND kind != 'turn')
+                   OR (kind = 'memory' AND item_id NOT IN (SELECT id FROM memories))
+                   OR (kind = 'turn' AND item_id NOT IN (
+                        SELECT f.id
+                        FROM turns_fts f
+                        JOIN turns t ON t.id = f.id
+                        WHERE t.route = 'gemini_flash'
+                          AND (t.error_text IS NULL OR TRIM(t.error_text) = '')
+                   ))
+                "#,
+                [],
+            )?;
+
+            if !available {
+                let total_vectors: i64 = conn.query_row(
+                    "SELECT COUNT(*) FROM memory_embeddings",
+                    [],
+                    |r| r.get(0),
+                )?;
+                return Ok(MemoryEmbedSyncReport {
+                    memories_embedded: 0,
+                    turns_embedded: 0,
+                    skipped_unchanged: 0,
+                    pruned,
+                    total_vectors: total_vectors.max(0) as usize,
+                });
+            }
+
+            // Step 1b: prune stale model versions.
+            pruned += conn.execute(
+                "DELETE FROM memory_embeddings WHERE model_ver != ?1",
+                params![model_ver],
+            )?;
+
+            // Step 2a: collect prioritized eligible items (pinned memories -> recent memories -> recent turns)
+            // bounded strictly by `max_embedded_items`.
+            let mut eligible: Vec<(&'static str, String, String)> = Vec::new();
+            let mut allowed_keys: HashSet<(&'static str, String)> = HashSet::new();
+
+            if max_embedded_items > 0 {
+                {
+                    let mut stmt = conn.prepare(
+                        r#"
+                        SELECT id, category, content
+                        FROM memories
+                        ORDER BY pinned DESC, updated_ts_utc DESC, rowid DESC
+                        LIMIT ?1
+                        "#,
+                    )?;
+                    let rows = stmt.query_map(params![max_embedded_items as i64], |r| {
+                        Ok((
+                            r.get::<_, String>(0)?,
+                            r.get::<_, String>(1)?,
+                            r.get::<_, String>(2)?,
+                        ))
+                    })?;
+                    for row in rows {
+                        let (id, category, content) = row?;
+                        let embed_text = format_memory_embed_text(&category, &content);
+                        if embed_text.is_empty() {
+                            continue;
+                        }
+                        if allowed_keys.insert((MEMORY_EMBED_KIND_MEMORY, id.clone())) {
+                            eligible.push((MEMORY_EMBED_KIND_MEMORY, id, embed_text));
+                        }
+                    }
+                }
+
+                let remaining_slots = max_embedded_items.saturating_sub(eligible.len());
+                if remaining_slots > 0 {
+                    let mut stmt = conn.prepare(
+                        r#"
+                        SELECT t.id, t.route, t.transcript_raw, COALESCE(t.reply_text, '')
+                        FROM turns_fts f
+                        JOIN turns t ON t.id = f.id
+                        WHERE t.route = 'gemini_flash'
+                          AND (t.error_text IS NULL OR TRIM(t.error_text) = '')
+                        ORDER BY t.ts_utc DESC, t.rowid DESC
+                        "#,
+                    )?;
+                    let mut rows = stmt.query([])?;
+                    let mut turns_added = 0usize;
+                    while turns_added < remaining_slots {
+                        let Some(row) = rows.next()? else {
+                            break;
+                        };
+                        let id: String = row.get(0)?;
+                        let route: String = row.get(1)?;
+                        let transcript_raw: String = row.get(2)?;
+                        let reply_raw: String = row.get(3)?;
+                        if !is_substantive_indexable_turn(
+                            &route,
+                            &transcript_raw,
+                            Some(&reply_raw),
+                        ) {
+                            continue;
+                        }
+                        let embed_text = format_turn_embed_text(&transcript_raw, &reply_raw);
+                        if embed_text.is_empty() {
+                            continue;
+                        }
+                        if allowed_keys.insert((MEMORY_EMBED_KIND_TURN, id.clone())) {
+                            eligible.push((MEMORY_EMBED_KIND_TURN, id, embed_text));
+                            turns_added += 1;
+                        }
+                    }
+                }
+            }
+
+            // Step 1c: enforce `max_embedded_items` cap and load existing hashes for remaining rows.
+            let mut existing_hashes: HashMap<(&'static str, String), String> = HashMap::new();
+            let mut over_cap: Vec<(String, String)> = Vec::new();
+            {
+                let mut stmt = conn.prepare(
+                    "SELECT kind, item_id, content_hash FROM memory_embeddings WHERE model_ver = ?1",
+                )?;
+                let rows = stmt.query_map(params![model_ver], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                    ))
+                })?;
+                for row in rows {
+                    let (kind_raw, item_id, content_hash) = row?;
+                    let kind_static = match kind_raw.as_str() {
+                        MEMORY_EMBED_KIND_MEMORY => Some(MEMORY_EMBED_KIND_MEMORY),
+                        MEMORY_EMBED_KIND_TURN => Some(MEMORY_EMBED_KIND_TURN),
+                        _ => None,
+                    };
+                    match kind_static {
+                        Some(ks) if allowed_keys.contains(&(ks, item_id.clone())) => {
+                            existing_hashes.insert((ks, item_id), content_hash);
+                        }
+                        _ => {
+                            over_cap.push((kind_raw, item_id));
+                        }
+                    }
+                }
+            }
+
+            if !over_cap.is_empty() {
+                let tx = conn.unchecked_transaction()?;
+                {
+                    let mut del = tx.prepare(
+                        "DELETE FROM memory_embeddings WHERE kind = ?1 AND item_id = ?2",
+                    )?;
+                    for (kind_raw, item_id) in &over_cap {
+                        pruned += del.execute(params![kind_raw, item_id])?;
+                    }
+                }
+                tx.commit()?;
+            }
+
+            // Step 2b: diff content hashes and select up to `batch_limit` (`0` = unlimited) candidates.
+            for (kind, item_id, embed_text) in eligible {
+                let content_hash = content_hash_hex(&embed_text);
+                if existing_hashes
+                    .get(&(kind, item_id.clone()))
+                    .is_some_and(|prev| prev == &content_hash)
+                {
+                    skipped_unchanged += 1;
+                    continue;
+                }
+                if batch_limit == 0 || candidates.len() < batch_limit {
+                    candidates.push(EmbedCandidate {
+                        kind,
+                        item_id,
+                        embed_text,
+                        content_hash,
+                    });
+                }
+            }
+
+            let count_i64: i64 =
+                conn.query_row("SELECT COUNT(*) FROM memory_embeddings", [], |r| r.get(0))?;
+            initial_total_vectors = count_i64.max(0) as usize;
+        }
+        // DB lock is now dropped!
+
+        if candidates.is_empty() || !embedder.is_available() {
+            return Ok(MemoryEmbedSyncReport {
+                memories_embedded: 0,
+                turns_embedded: 0,
+                skipped_unchanged,
+                pruned,
+                total_vectors: initial_total_vectors,
+            });
+        }
+
+        // Step 3 (NO DB lock held): run local ONNX/backend embedding inference + f16 encoding.
+        let mut computed: Vec<ComputedEmbedding> = Vec::with_capacity(candidates.len());
+        for cand in candidates {
+            match embedder.embed_document(&cand.embed_text) {
+                Ok(vec) => {
+                    if vec.is_empty() || !vec.iter().all(|v| v.is_finite()) {
+                        warn!(
+                            kind = cand.kind,
+                            item_id = %cand.item_id,
+                            "skipping invalid empty or non-finite embedding vector"
+                        );
+                        continue;
+                    }
+                    let dims = vec.len();
+                    let vec_f16 = encode_f16_le(&vec);
+                    computed.push(ComputedEmbedding {
+                        kind: cand.kind,
+                        item_id: cand.item_id,
+                        dims,
+                        vec_f16,
+                        content_hash: cand.content_hash,
+                    });
+                }
+                Err(EmbedError::MissingModel(msg)) => {
+                    warn!(
+                        error = %msg,
+                        "embedding model unavailable during ledger sync; stopping batch"
+                    );
+                    break;
+                }
+                Err(err) => {
+                    warn!(
+                        kind = cand.kind,
+                        item_id = %cand.item_id,
+                        error = %err,
+                        "failed to embed ledger item; continuing"
+                    );
+                }
+            }
+        }
+
+        if computed.is_empty() {
+            return Ok(MemoryEmbedSyncReport {
+                memories_embedded: 0,
+                turns_embedded: 0,
+                skipped_unchanged,
+                pruned,
+                total_vectors: initial_total_vectors,
+            });
+        }
+
+        // Step 4 (brief DB lock): upsert vectors in a single transaction, re-verifying parent rows.
+        let mut memories_embedded = 0usize;
+        let mut turns_embedded = 0usize;
+        let updated_ts_utc = Utc::now().to_rfc3339();
+        let total_vectors: usize;
+        {
+            let conn = self.conn.lock().map_err(|_| LedgerError::LockPoisoned)?;
+            let tx = conn.unchecked_transaction()?;
+            {
+                let mut check_mem =
+                    tx.prepare("SELECT EXISTS(SELECT 1 FROM memories WHERE id = ?1)")?;
+                let mut check_turn = tx.prepare(
+                    r#"
+                    SELECT EXISTS(
+                        SELECT 1
+                        FROM turns_fts f
+                        JOIN turns t ON t.id = f.id
+                        WHERE f.id = ?1
+                          AND t.route = 'gemini_flash'
+                          AND (t.error_text IS NULL OR TRIM(t.error_text) = '')
+                    )
+                    "#,
+                )?;
+                let mut upsert_stmt = tx.prepare(
+                    r#"
+                    INSERT INTO memory_embeddings (
+                        kind, item_id, model_ver, dims, vec_f16, content_hash, updated_ts_utc
+                    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                    ON CONFLICT(kind, item_id) DO UPDATE SET
+                        model_ver = excluded.model_ver,
+                        dims = excluded.dims,
+                        vec_f16 = excluded.vec_f16,
+                        content_hash = excluded.content_hash,
+                        updated_ts_utc = excluded.updated_ts_utc
+                    "#,
+                )?;
+
+                for item in &computed {
+                    let parent_exists: i64 = if item.kind == MEMORY_EMBED_KIND_MEMORY {
+                        check_mem.query_row(params![item.item_id], |r| r.get(0))?
+                    } else {
+                        check_turn.query_row(params![item.item_id], |r| r.get(0))?
+                    };
+                    if parent_exists == 0 {
+                        continue;
+                    }
+                    upsert_stmt.execute(params![
+                        item.kind,
+                        item.item_id,
+                        model_ver,
+                        item.dims as i64,
+                        item.vec_f16,
+                        item.content_hash,
+                        updated_ts_utc,
+                    ])?;
+                    if item.kind == MEMORY_EMBED_KIND_MEMORY {
+                        memories_embedded += 1;
+                    } else {
+                        turns_embedded += 1;
+                    }
+                }
+            }
+            tx.commit()?;
+
+            let count_i64: i64 =
+                conn.query_row("SELECT COUNT(*) FROM memory_embeddings", [], |r| r.get(0))?;
+            total_vectors = count_i64.max(0) as usize;
+        }
+
+        Ok(MemoryEmbedSyncReport {
+            memories_embedded,
+            turns_embedded,
+            skipped_unchanged,
+            pruned,
+            total_vectors,
+        })
+    }
+
+    /// Hybrid FTS5 BM25 + dense vector Reciprocal Rank Fusion (RRF) search over personal memories.
+    ///
+    /// Gracefully delegates straight to [`Self::search_memories_ranked`] with ZERO ONNX call when
+    /// `embedder` is `None`, unavailable, `query` is blank, or query embedding inference fails.
+    pub fn search_memories_hybrid(
+        &self,
+        query: &str,
+        limit: usize,
+        embedder: Option<&Arc<dyn EmbeddingBackend>>,
+    ) -> Result<Vec<MemoryItem>, LedgerError> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let clean_query = sanitize_ledger_text(query, MAX_MEMORY_CONTENT_CHARS);
+        let Some(emb) = embedder else {
+            return self.search_memories_ranked(query, limit);
+        };
+        if query.trim().is_empty() || clean_query.is_empty() || !emb.is_available() {
+            return self.search_memories_ranked(query, limit);
+        }
+
+        // 1. Run expanded lexical FTS5 search (acquires and releases DB lock internally).
+        let candidate_limit = limit.saturating_mul(4).clamp(16, 50);
+        let lexical_hits = self.search_memories_ranked(query, candidate_limit)?;
+
+        // 2. Embed query strictly OUTSIDE the DB lock.
+        let query_vec = match emb.embed_query(&clean_query) {
+            Ok(vec) if !vec.is_empty() && vec.iter().all(|v| v.is_finite()) => vec,
+            Ok(_) => {
+                warn!("query embedder returned empty or non-finite vector; falling back to FTS5");
+                return Ok(lexical_hits.into_iter().take(limit).collect());
+            }
+            Err(err) => {
+                warn!(
+                    error = %err,
+                    "failed to embed query for hybrid memory recall; falling back to FTS5"
+                );
+                return Ok(lexical_hits.into_iter().take(limit).collect());
+            }
+        };
+
+        // 3. Brief DB lock: scan semantic embeddings, fuse via RRF, and fetch rows in rank order.
+        let lexical_ids: Vec<String> = lexical_hits.iter().map(|m| m.id.clone()).collect();
+        let conn = self.conn.lock().map_err(|_| LedgerError::LockPoisoned)?;
+        let semantic_ids = scan_semantic_embeddings(
+            &conn,
+            MEMORY_EMBED_KIND_MEMORY,
+            emb.model_version(),
+            &query_vec,
+            HYBRID_SEMANTIC_MIN_SCORE,
+            candidate_limit,
+        )?;
+
+        if semantic_ids.is_empty() {
+            return Ok(lexical_hits.into_iter().take(limit).collect());
+        }
+
+        let fused = rrf_fuse(
+            &[(&lexical_ids, 1.0), (&semantic_ids, 1.0)],
+            RRF_DEFAULT_K,
+            candidate_limit,
+        );
+
+        let mut stmt = conn.prepare(
+            "SELECT id, ts_utc, updated_ts_utc, category, content, pinned FROM memories WHERE id = ?1",
+        )?;
+        let mut out = Vec::with_capacity(limit);
+        for (id, _score) in fused {
+            if out.len() >= limit {
+                break;
+            }
+            if let Some(item) = stmt
+                .query_row(params![id], row_to_memory_item)
+                .optional()?
+            {
+                out.push(item);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Hybrid FTS5 BM25 + dense vector Reciprocal Rank Fusion (RRF) search over substantive past
+    /// episodic turns (`turns_fts`).
+    ///
+    /// Gracefully delegates straight to [`Self::search_past_turns`] with ZERO ONNX call when
+    /// `embedder` is `None`, unavailable, `query` is blank, or query embedding inference fails.
+    pub fn search_past_turns_hybrid(
+        &self,
+        query: &str,
+        limit: usize,
+        embedder: Option<&Arc<dyn EmbeddingBackend>>,
+    ) -> Result<Vec<EpisodicTurnHit>, LedgerError> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let clean_query = sanitize_ledger_text(query, MAX_MEMORY_CONTENT_CHARS);
+        let Some(emb) = embedder else {
+            return self.search_past_turns(query, limit);
+        };
+        if query.trim().is_empty() || clean_query.is_empty() || !emb.is_available() {
+            return self.search_past_turns(query, limit);
+        }
+
+        // 1. Run expanded lexical FTS5 search (acquires and releases DB lock internally).
+        let candidate_limit = limit.saturating_mul(4).clamp(16, 50);
+        let lexical_hits = self.search_past_turns(query, candidate_limit)?;
+
+        // 2. Embed query strictly OUTSIDE the DB lock.
+        let query_vec = match emb.embed_query(&clean_query) {
+            Ok(vec) if !vec.is_empty() && vec.iter().all(|v| v.is_finite()) => vec,
+            Ok(_) => {
+                warn!("query embedder returned empty or non-finite vector; falling back to FTS5");
+                return Ok(lexical_hits.into_iter().take(limit).collect());
+            }
+            Err(err) => {
+                warn!(
+                    error = %err,
+                    "failed to embed query for hybrid turn recall; falling back to FTS5"
+                );
+                return Ok(lexical_hits.into_iter().take(limit).collect());
+            }
+        };
+
+        // 3. Brief DB lock: scan semantic embeddings, fuse via RRF, and fetch rows in rank order.
+        let lexical_ids: Vec<String> = lexical_hits.iter().map(|h| h.id.clone()).collect();
+        let conn = self.conn.lock().map_err(|_| LedgerError::LockPoisoned)?;
+        let semantic_ids = scan_semantic_embeddings(
+            &conn,
+            MEMORY_EMBED_KIND_TURN,
+            emb.model_version(),
+            &query_vec,
+            HYBRID_SEMANTIC_MIN_SCORE,
+            candidate_limit,
+        )?;
+
+        if semantic_ids.is_empty() {
+            return Ok(lexical_hits.into_iter().take(limit).collect());
+        }
+
+        let fused = rrf_fuse(
+            &[(&lexical_ids, 1.0), (&semantic_ids, 1.0)],
+            RRF_DEFAULT_K,
+            candidate_limit,
+        );
+
+        let mut stmt = conn.prepare(
+            r#"
+            SELECT t.id, t.ts_utc, t.route, t.transcript_raw, COALESCE(t.reply_text, '')
+            FROM turns t
+            WHERE t.id = ?1
+              AND t.route = 'gemini_flash'
+              AND (t.error_text IS NULL OR TRIM(t.error_text) = '')
+            "#,
+        )?;
+        let mut out = Vec::with_capacity(limit);
+        for (id, _score) in fused {
+            if out.len() >= limit {
+                break;
+            }
+            let row_opt: Option<(String, String, String, String, String)> = stmt
+                .query_row(params![id], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, String>(3)?,
+                        r.get::<_, String>(4)?,
+                    ))
+                })
+                .optional()?;
+            if let Some((turn_id, ts_utc, route, transcript_raw, reply_raw)) = row_opt {
+                if !is_substantive_indexable_turn(&route, &transcript_raw, Some(&reply_raw)) {
+                    continue;
+                }
+                out.push(EpisodicTurnHit {
+                    id: turn_id,
+                    ts_utc,
+                    route,
+                    transcript: truncate_excerpt(&transcript_raw, MAX_EPISODIC_EXCERPT_CHARS),
+                    reply: truncate_excerpt(&reply_raw, MAX_EPISODIC_EXCERPT_CHARS),
+                });
+            }
+        }
+        Ok(out)
+    }
+
+    /// Upserts a node into the deterministic temporal OS entity graph (`entities` table).
+    ///
+    /// - Strips control/bidi characters, enforces bounded field lengths, validates JSON metadata,
+    ///   deduplicates by `canonical_key`, and enforces a hard cap of [`MAX_STORED_ENTITIES`] (`1000`).
+    pub fn upsert_entity(
+        &self,
+        kind: &str,
+        name: &str,
+        canonical_key: &str,
+        metadata_json: &str,
+    ) -> Result<EntityNode, LedgerError> {
+        let now_ts = Utc::now().to_rfc3339();
+        let conn = self.conn.lock().map_err(|_| LedgerError::LockPoisoned)?;
+        upsert_entity_conn(&conn, kind, name, canonical_key, metadata_json, &now_ts)
+    }
+
+    /// Upserts a directed temporal relationship edge in the OS entity graph (`edges` table).
+    ///
+    /// When `supersede_prior == true`, marks any existing active (`valid_to IS NULL`) edges with
+    /// the same `(src_id, rel)` pointing to a DIFFERENT `dst_id` as superseded (`valid_to = now`)
+    /// without erasing history.
+    pub fn upsert_edge(
+        &self,
+        src_id: &str,
+        rel: &str,
+        dst_id: &str,
+        weight: f64,
+        source: &str,
+        supersede_prior: bool,
+    ) -> Result<EntityEdge, LedgerError> {
+        let now_ts = Utc::now().to_rfc3339();
+        let conn = self.conn.lock().map_err(|_| LedgerError::LockPoisoned)?;
+        let tx = conn.unchecked_transaction()?;
+        let edge = upsert_edge_conn(
+            &tx,
+            &EdgeUpsert {
+                src_id,
+                rel,
+                dst_id,
+                weight,
+                source,
+                supersede_prior,
+                now_ts: &now_ts,
+            },
+        )?;
+        tx.commit()?;
+        Ok(edge)
+    }
+
+    /// Returns active (`valid_to IS NULL`) 1-hop facts from the OS entity graph matching
+    /// `query` tokens strictly against meaningful entity names (using leaf basenames for
+    /// `directory` entities and ignoring generic metadata/root-prefix tokens) and specific
+    /// relation nouns, or top-weighted active facts when `query` is `None` or empty.
+    pub fn query_graph_facts(
+        &self,
+        query: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<GraphFact>, LedgerError> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+
+        struct RawEdgeFact {
+            fact: GraphFact,
+            src_kind: String,
+            dst_kind: String,
+            weight: f64,
+        }
+
+        let conn = self.conn.lock().map_err(|_| LedgerError::LockPoisoned)?;
+        let mut stmt = conn.prepare(
+            r#"
+            SELECT
+                s.name, s.kind,
+                e.rel,
+                d.name, d.kind,
+                e.weight, e.source, e.valid_from
+            FROM edges e
+            JOIN entities s ON s.id = e.src_id
+            JOIN entities d ON d.id = e.dst_id
+            WHERE e.valid_to IS NULL
+            ORDER BY e.weight DESC, e.valid_from DESC, e.id ASC
+            "#,
+        )?;
+
+        let rows = stmt.query_map([], |r| {
+            Ok(RawEdgeFact {
+                fact: GraphFact {
+                    subject: r.get(0)?,
+                    relation: r.get(2)?,
+                    object: r.get(3)?,
+                    source: r.get(6)?,
+                    valid_from: r.get(7)?,
+                },
+                src_kind: r.get(1)?,
+                dst_kind: r.get(4)?,
+                weight: r.get(5)?,
+            })
+        })?;
+
+        let mut all = Vec::new();
+        for row in rows {
+            all.push(row?);
+        }
+
+        let clean_query = query
+            .map(|q| sanitize_ledger_text(q, MAX_MEMORY_CONTENT_CHARS))
+            .unwrap_or_default();
+        if clean_query.is_empty() {
+            return Ok(all.into_iter().take(limit).map(|r| r.fact).collect());
+        }
+
+        let all_tokens = extract_fts_tokens(&clean_query);
+        let content_tokens: Vec<String> = all_tokens
+            .iter()
+            .filter(|t| !is_fts_stopword(t.as_str()))
+            .cloned()
+            .collect();
+        let match_tokens: &[String] = if content_tokens.is_empty() {
+            &all_tokens
+        } else {
+            &content_tokens
+        };
+        let needle_lower = clean_query.to_lowercase();
+
+        let mut scored: Vec<(f64, RawEdgeFact)> = Vec::new();
+        for row in all {
+            // Strip parent directory/root prefixes on `directory` entities so unrelated queries
+            // mentioning "work", "home", "dir", or parent paths never match `located_at` edges.
+            let subj_matchable = entity_matchable_name(&row.fact.subject, &row.src_kind);
+            let obj_matchable = entity_matchable_name(&row.fact.object, &row.dst_kind);
+            let subj_l = subj_matchable.to_lowercase();
+            let obj_l = obj_matchable.to_lowercase();
+            let subj_segs = split_alnum_segments(&subj_l);
+            let obj_segs = split_alnum_segments(&obj_l);
+            let rel_l = row.fact.relation.to_lowercase();
+            let rel_segs: Vec<String> = split_alnum_segments(&rel_l)
+                .into_iter()
+                .filter(|seg| !is_generic_relation_token(seg.as_str()))
+                .collect();
+
+            let mut token_score = 0.0f64;
+            if match_tokens.is_empty() {
+                if subj_l.contains(&needle_lower) || obj_l.contains(&needle_lower) {
+                    token_score += 2.0;
+                }
+            } else {
+                for tok in match_tokens {
+                    let tok_s = tok.as_str();
+                    let tok_chars = tok_s.chars().count();
+                    let best = if subj_l == tok_s || obj_l == tok_s {
+                        3.0
+                    } else if subj_segs.iter().any(|s| s == tok_s)
+                        || obj_segs.iter().any(|s| s == tok_s)
+                    {
+                        2.5
+                    } else if tok_chars >= 3
+                        && (subj_l.contains(tok_s) || obj_l.contains(tok_s))
+                    {
+                        2.0
+                    } else if rel_segs.iter().any(|s| s == tok_s) {
+                        1.5
+                    } else {
+                        0.0
+                    };
+                    token_score += best;
+                }
+            }
+
+            if token_score > 0.0 {
+                let total = token_score + row.weight.clamp(0.0, 100.0) * 0.25;
+                scored.push((total, row));
+            }
+        }
+
+        scored.sort_by(|a, b| {
+            b.0.total_cmp(&a.0)
+                .then_with(|| b.1.weight.total_cmp(&a.1.weight))
+                .then_with(|| b.1.fact.valid_from.cmp(&a.1.fact.valid_from))
+                .then_with(|| a.1.fact.subject.cmp(&b.1.fact.subject))
+                .then_with(|| a.1.fact.relation.cmp(&b.1.fact.relation))
+                .then_with(|| a.1.fact.object.cmp(&b.1.fact.object))
+        });
+
+        Ok(scored
+            .into_iter()
+            .take(limit)
+            .map(|(_, r)| r.fact)
+            .collect())
+    }
+
+    /// Deterministically inspects direct child directories (depth 1, `follow_links(false)`,
+    /// skipping hidden entries and symlinks, bounded to [`MAX_WORK_SCAN_PROJECTS`]) of `work_dir`,
+    /// upserting `project`, normalized `directory` (`~/...` when under `$HOME`), and detected
+    /// stack entities (`Cargo.toml` -> `rust`, `package.json` -> `node`,
+    /// `pyproject.toml` -> `python`, `go.mod` -> `go`, `CMakeLists.txt` -> `cpp`) with
+    /// `located_at` and `uses_stack` edges atomically per project.
+    pub fn sync_work_project_entities(&self, work_dir: &Path) -> Result<usize, LedgerError> {
+        const STACK_MARKERS: &[(&str, &str)] = &[
+            ("Cargo.toml", "rust"),
+            ("package.json", "node"),
+            ("pyproject.toml", "python"),
+            ("go.mod", "go"),
+            ("CMakeLists.txt", "cpp"),
+        ];
+
+        let root_meta = match fs::symlink_metadata(work_dir) {
+            Ok(meta) => meta,
+            Err(err) if err.kind() == ErrorKind::NotFound => return Ok(0),
+            Err(err) => return Err(LedgerError::Io(err)),
+        };
+        if root_meta.file_type().is_symlink() || !root_meta.is_dir() {
+            return Ok(0);
+        }
+
+        let mut projects: Vec<(String, String, Vec<&'static str>)> = Vec::new();
+        for entry_res in fs::read_dir(work_dir)?.take(MAX_WORK_SCAN_DIR_ENTRIES) {
+            if projects.len() >= MAX_WORK_SCAN_PROJECTS {
+                break;
+            }
+            let Ok(entry) = entry_res else {
+                continue;
+            };
+            let os_name = entry.file_name();
+            let Some(dir_name) = os_name.to_str() else {
+                continue;
+            };
+            if dir_name.is_empty() || dir_name.starts_with('.') {
+                continue;
+            }
+
+            let entry_path = entry.path();
+            let Ok(meta) = fs::symlink_metadata(&entry_path) else {
+                continue;
+            };
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                continue;
+            }
+            if sanitize_ledger_text(dir_name, MAX_ENTITY_NAME_CHARS).is_empty() {
+                continue;
+            }
+
+            let mut stacks: Vec<&'static str> = Vec::new();
+            for &(marker, stack_name) in STACK_MARKERS {
+                let marker_path = entry_path.join(marker);
+                if fs::symlink_metadata(&marker_path)
+                    .is_ok_and(|m| !m.file_type().is_symlink() && m.is_file())
+                {
+                    stacks.push(stack_name);
+                }
+            }
+
+            let display_path = format_graph_display_path(&entry_path);
+            projects.push((dir_name.to_string(), display_path, stacks));
+        }
+
+        projects.sort_by(|a, b| a.0.cmp(&b.0));
+        if projects.is_empty() {
+            return Ok(0);
+        }
+
+        let conn = self.conn.lock().map_err(|_| LedgerError::LockPoisoned)?;
+        let tx = conn.unchecked_transaction()?;
+        let now_ts = Utc::now().to_rfc3339();
+        let mut current_entities: usize = tx
+            .query_row("SELECT COUNT(*) FROM entities", [], |r| r.get::<_, i64>(0))?
+            .max(0) as usize;
+        let mut synced = 0usize;
+
+        for (dir_name, display_path, stacks) in projects {
+            let proj_key = format!("project:{}", dir_name.to_ascii_lowercase());
+            let dir_key = format!("dir:{display_path}");
+
+            // Pre-check exact new entity slots required so we NEVER leave an orphaned `project`
+            // entity or partially-attached stack set if `MAX_STORED_ENTITIES` would be exceeded.
+            let proj_exists = entity_exists_by_key(&tx, &proj_key)?;
+            let dir_exists = entity_exists_by_key(&tx, &dir_key)?;
+            let mut missing_stacks = 0usize;
+            for stack in &stacks {
+                let stack_key = format!("stack:{stack}");
+                if !entity_exists_by_key(&tx, &stack_key)? {
+                    missing_stacks += 1;
+                }
+            }
+            let needed_new =
+                usize::from(!proj_exists) + usize::from(!dir_exists) + missing_stacks;
+            if needed_new > 0 && current_entities.saturating_add(needed_new) > MAX_STORED_ENTITIES {
+                continue;
+            }
+
+            tx.execute_batch("SAVEPOINT sync_work_project")?;
+            let project_result: Result<(), LedgerError> = (|| {
+                let proj_meta = json!({ "stacks": stacks }).to_string();
+                let proj_node = upsert_entity_conn(
+                    &tx,
+                    "project",
+                    &dir_name,
+                    &proj_key,
+                    &proj_meta,
+                    &now_ts,
+                )?;
+                let dir_node = upsert_entity_conn(
+                    &tx,
+                    "directory",
+                    &display_path,
+                    &dir_key,
+                    "{}",
+                    &now_ts,
+                )?;
+                upsert_edge_conn(
+                    &tx,
+                    &EdgeUpsert {
+                        src_id: &proj_node.id,
+                        rel: "located_at",
+                        dst_id: &dir_node.id,
+                        weight: 1.0,
+                        source: "work_scan",
+                        supersede_prior: true,
+                        now_ts: &now_ts,
+                    },
+                )?;
+                for stack in &stacks {
+                    let stack_key = format!("stack:{stack}");
+                    let stack_node = upsert_entity_conn(
+                        &tx,
+                        "stack",
+                        stack,
+                        &stack_key,
+                        "{}",
+                        &now_ts,
+                    )?;
+                    upsert_edge_conn(
+                        &tx,
+                        &EdgeUpsert {
+                            src_id: &proj_node.id,
+                            rel: "uses_stack",
+                            dst_id: &stack_node.id,
+                            weight: 1.0,
+                            source: "work_scan",
+                            supersede_prior: false,
+                            now_ts: &now_ts,
+                        },
+                    )?;
+                }
+                Ok(())
+            })();
+
+            match project_result {
+                Ok(()) => {
+                    tx.execute_batch("RELEASE SAVEPOINT sync_work_project")?;
+                    current_entities = current_entities.saturating_add(needed_new);
+                    synced += 1;
+                }
+                Err(LedgerError::InvalidInput(_)) => {
+                    tx.execute_batch(
+                        "ROLLBACK TO SAVEPOINT sync_work_project; RELEASE SAVEPOINT sync_work_project;",
+                    )?;
+                    continue;
+                }
+                Err(err) => {
+                    let _ = tx.execute_batch(
+                        "ROLLBACK TO SAVEPOINT sync_work_project; RELEASE SAVEPOINT sync_work_project;",
+                    );
+                    return Err(err);
+                }
+            }
+        }
+
+        tx.commit()?;
+        Ok(synced)
+    }
+
     /// Deletes a memory by exact ID first, unique ID prefix (`>= 6` chars), exact normalized
     /// content, or unique content substring (`>= 3` chars); returns the deleted item.
     ///
@@ -1154,7 +2572,7 @@ impl Ledger {
 
         // 1. Exact ID match.
         if let Some(found) = all.iter().find(|m| m.id == query).cloned() {
-            conn.execute("DELETE FROM memories WHERE id = ?1", params![&found.id])?;
+            delete_memory_by_id(&conn, &found.id)?;
             return Ok(Some(found));
         }
 
@@ -1164,7 +2582,7 @@ impl Ledger {
                 all.iter().filter(|m| m.id.starts_with(&query)).collect();
             if id_matches.len() == 1 {
                 let found = id_matches[0].clone();
-                conn.execute("DELETE FROM memories WHERE id = ?1", params![&found.id])?;
+                delete_memory_by_id(&conn, &found.id)?;
                 return Ok(Some(found));
             } else if id_matches.len() > 1 {
                 return Err(LedgerError::AmbiguousMemoryQuery {
@@ -1181,7 +2599,7 @@ impl Ledger {
             .find(|m| normalize_memory_content(&m.content) == query_norm)
             .cloned()
         {
-            conn.execute("DELETE FROM memories WHERE id = ?1", params![&found.id])?;
+            delete_memory_by_id(&conn, &found.id)?;
             return Ok(Some(found));
         }
 
@@ -1205,7 +2623,7 @@ impl Ledger {
         }
         if content_matches.len() == 1 {
             let found = content_matches[0].clone();
-            conn.execute("DELETE FROM memories WHERE id = ?1", params![&found.id])?;
+            delete_memory_by_id(&conn, &found.id)?;
             return Ok(Some(found));
         }
 
@@ -2608,11 +4026,621 @@ fn configure_and_migrate(conn: &Connection, enable_wal: bool) -> Result<(), Ledg
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.pragma_update(None, "synchronous", "NORMAL")?;
     }
+    conn.pragma_update(None, "foreign_keys", "ON")?;
     conn.pragma_update(None, "busy_timeout", 5000)?;
     conn.execute_batch(SCHEMA_SQL)?;
     ensure_discourse_columns(conn)?;
     conn.execute_batch("CREATE INDEX IF NOT EXISTS idx_turns_thread_id ON turns(thread_id);")?;
+    backfill_fts_indexes(conn)?;
     Ok(())
+}
+
+/// Idempotently backfills `memories_fts` and `turns_fts` for rows present in `memories` / `turns`
+/// from earlier schema versions without duplicating existing FTS entries.
+fn backfill_fts_indexes(conn: &Connection) -> Result<(), LedgerError> {
+    let indexed_mems: HashSet<String> = {
+        let mut stmt = conn.prepare("SELECT id FROM memories_fts")?;
+        let ids: HashSet<String> = stmt
+            .query_map([], |r| r.get::<_, String>(0))?
+            .collect::<Result<_, _>>()?;
+        ids
+    };
+    let missing_mems: Vec<(String, String, String)> = {
+        let mut stmt = conn.prepare("SELECT id, category, content FROM memories")?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+            ))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            let item = row?;
+            if !indexed_mems.contains(&item.0) {
+                out.push(item);
+            }
+        }
+        out
+    };
+    if !missing_mems.is_empty() {
+        let tx = conn.unchecked_transaction()?;
+        {
+            let mut ins =
+                tx.prepare("INSERT INTO memories_fts (id, category, content) VALUES (?1, ?2, ?3)")?;
+            for (id, cat, content) in &missing_mems {
+                ins.execute(params![id, cat, content])?;
+            }
+        }
+        tx.commit()?;
+    }
+
+    let indexed_turns: HashSet<String> = {
+        let mut stmt = conn.prepare("SELECT id FROM turns_fts")?;
+        let ids: HashSet<String> = stmt
+            .query_map([], |r| r.get::<_, String>(0))?
+            .collect::<Result<_, _>>()?;
+        ids
+    };
+    let (missing_turns, stale_turn_ids): (Vec<(String, String, String)>, Vec<String>) = {
+        let mut stmt = conn.prepare("SELECT id, route, transcript_raw, reply_text FROM turns")?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, Option<String>>(3)?,
+            ))
+        })?;
+        let mut missing = Vec::new();
+        let mut valid_ids: HashSet<String> = HashSet::new();
+        for row in rows {
+            let (id, route, transcript, reply) = row?;
+            if is_substantive_indexable_turn(&route, &transcript, reply.as_deref()) {
+                valid_ids.insert(id.clone());
+                if !indexed_turns.contains(&id) {
+                    missing.push((id, transcript, reply.unwrap_or_default()));
+                }
+            }
+        }
+        let stale: Vec<String> = indexed_turns
+            .into_iter()
+            .filter(|id| !valid_ids.contains(id))
+            .collect();
+        (missing, stale)
+    };
+    if !missing_turns.is_empty() || !stale_turn_ids.is_empty() {
+        let tx = conn.unchecked_transaction()?;
+        if !stale_turn_ids.is_empty() {
+            let mut del = tx.prepare("DELETE FROM turns_fts WHERE id = ?1")?;
+            let mut del_emb = tx.prepare(
+                "DELETE FROM memory_embeddings WHERE kind = 'turn' AND item_id = ?1",
+            )?;
+            for id in &stale_turn_ids {
+                del.execute(params![id])?;
+                del_emb.execute(params![id])?;
+            }
+        }
+        if !missing_turns.is_empty() {
+            let mut ins = tx.prepare(
+                "INSERT INTO turns_fts (id, transcript_raw, reply_text) VALUES (?1, ?2, ?3)",
+            )?;
+            for (id, transcript, reply) in &missing_turns {
+                ins.execute(params![id, transcript, reply])?;
+            }
+        }
+        tx.commit()?;
+    }
+
+    Ok(())
+}
+
+fn delete_memory_by_id(conn: &Connection, id: &str) -> Result<(), LedgerError> {
+    let tx = conn.unchecked_transaction()?;
+    tx.execute("DELETE FROM memories WHERE id = ?1", params![id])?;
+    tx.execute("DELETE FROM memories_fts WHERE id = ?1", params![id])?;
+    tx.execute(
+        "DELETE FROM memory_embeddings WHERE kind = 'memory' AND item_id = ?1",
+        params![id],
+    )?;
+    tx.commit()?;
+    Ok(())
+}
+
+fn format_memory_embed_text(category: &str, content: &str) -> String {
+    let clean_cat = sanitize_ledger_text(category, MAX_MEMORY_CATEGORY_CHARS);
+    let clean_content = sanitize_ledger_text(content, MAX_MEMORY_CONTENT_CHARS);
+    if clean_cat.is_empty() {
+        clean_content
+    } else if clean_content.is_empty() {
+        clean_cat
+    } else {
+        format!("{clean_cat}: {clean_content}")
+    }
+}
+
+fn format_turn_embed_text(transcript_raw: &str, reply_text: &str) -> String {
+    let clean_transcript = sanitize_ledger_text(transcript_raw, MAX_TURN_EMBED_FIELD_CHARS);
+    let clean_reply = sanitize_ledger_text(reply_text, MAX_TURN_EMBED_FIELD_CHARS);
+    if clean_reply.is_empty() {
+        clean_transcript
+    } else if clean_transcript.is_empty() {
+        clean_reply
+    } else {
+        format!("{clean_transcript}\n{clean_reply}")
+    }
+}
+
+fn scan_semantic_embeddings(
+    conn: &Connection,
+    kind: &str,
+    model_ver: &str,
+    query_vec: &[f32],
+    min_score: f32,
+    limit: usize,
+) -> Result<Vec<String>, LedgerError> {
+    if limit == 0 || query_vec.is_empty() {
+        return Ok(Vec::new());
+    }
+    let query_dims = query_vec.len() as i64;
+    let mut stmt = conn.prepare(
+        r#"
+        SELECT item_id, vec_f16
+        FROM memory_embeddings
+        WHERE kind = ?1 AND model_ver = ?2 AND dims = ?3
+        "#,
+    )?;
+    let mut rows = stmt.query(params![kind, model_ver, query_dims])?;
+    let mut scored: Vec<(String, f32)> = Vec::new();
+    while let Some(row) = rows.next()? {
+        let item_id: String = row.get(0)?;
+        let blob: Vec<u8> = row.get(1)?;
+        if let Some(score) = dot_f32_f16_le(query_vec, &blob).filter(|&s| s >= min_score) {
+            scored.push((item_id, score));
+        }
+    }
+    scored.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    scored.truncate(limit);
+    Ok(scored.into_iter().map(|(id, _)| id).collect())
+}
+
+fn is_redacted_text(s: &str) -> bool {
+    s.to_ascii_lowercase().contains("[redacted")
+}
+
+/// Returns `true` strictly for completed, non-empty, non-redacted `gemini_flash` turns
+/// (excluding `t0_fixed`, `t0_5_decision:*`, `cancelled`, and `error` turns).
+fn is_substantive_indexable_turn(
+    route: &str,
+    transcript_raw: &str,
+    reply_text: Option<&str>,
+) -> bool {
+    if route.trim() != "gemini_flash" {
+        return false;
+    }
+    if transcript_raw.trim().is_empty() {
+        return false;
+    }
+    if is_redacted_text(transcript_raw) {
+        return false;
+    }
+    if reply_text.is_some_and(is_redacted_text) {
+        return false;
+    }
+    true
+}
+
+fn format_graph_display_path(path: &Path) -> String {
+    let raw_home = std::env::var_os("HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+    format_graph_display_path_with_home(path, raw_home.as_deref())
+}
+
+fn format_graph_display_path_with_home(path: &Path, home: Option<&Path>) -> String {
+    if let Some(raw_home) = home {
+        if let Ok(rel) = path.strip_prefix(raw_home) {
+            if rel.as_os_str().is_empty() {
+                return "~".to_string();
+            }
+            return format!("~/{}", rel.display());
+        }
+        if let Ok(canon_home) = fs::canonicalize(raw_home) {
+            if let Ok(rel) = path.strip_prefix(&canon_home) {
+                if rel.as_os_str().is_empty() {
+                    return "~".to_string();
+                }
+                return format!("~/{}", rel.display());
+            }
+            if let Ok(canon_path) = fs::canonicalize(path) {
+                if let Ok(rel) = canon_path.strip_prefix(&canon_home) {
+                    if rel.as_os_str().is_empty() {
+                        return "~".to_string();
+                    }
+                    return format!("~/{}", rel.display());
+                }
+            }
+        }
+    }
+    path.display().to_string()
+}
+
+fn entity_matchable_name<'a>(name: &'a str, kind: &str) -> &'a str {
+    if kind.eq_ignore_ascii_case("directory") {
+        let trimmed = name.trim_end_matches('/');
+        Path::new(trimmed)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.is_empty() && *s != "~")
+            .unwrap_or("")
+    } else {
+        name
+    }
+}
+
+fn split_alnum_segments(lower: &str) -> Vec<String> {
+    lower
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+fn is_generic_relation_token(seg: &str) -> bool {
+    matches!(
+        seg,
+        "at" | "in" | "of" | "to" | "is" | "has" | "uses" | "located" | "prefers"
+    )
+}
+
+fn entity_exists_by_key(conn: &Connection, canonical_key: &str) -> Result<bool, LedgerError> {
+    let clean_key = sanitize_ledger_text(canonical_key, MAX_ENTITY_KEY_CHARS);
+    if clean_key.is_empty() {
+        return Ok(false);
+    }
+    let exists: i64 = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM entities WHERE canonical_key = ?1)",
+        params![clean_key],
+        |r| r.get(0),
+    )?;
+    Ok(exists != 0)
+}
+
+fn is_fts_stopword(tok: &str) -> bool {
+    matches!(
+        tok,
+        "a" | "an"
+            | "the"
+            | "is"
+            | "are"
+            | "was"
+            | "were"
+            | "be"
+            | "am"
+            | "do"
+            | "does"
+            | "did"
+            | "i"
+            | "me"
+            | "my"
+            | "we"
+            | "our"
+            | "you"
+            | "your"
+            | "it"
+            | "its"
+            | "to"
+            | "of"
+            | "in"
+            | "on"
+            | "at"
+            | "for"
+            | "with"
+            | "about"
+            | "what"
+            | "which"
+            | "who"
+            | "how"
+            | "when"
+            | "where"
+            | "this"
+            | "that"
+            | "there"
+            | "please"
+    )
+}
+
+/// Extracts deduplicated lowercase alphanumeric tokens for safe FTS5 querying.
+///
+/// Single-character alphanumeric stems stripped from symbolic tokens (e.g. `c++`) are skipped so
+/// FTS5 never broad-matches unrelated words; callers fall back to substring search for those.
+fn extract_fts_tokens(raw: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+
+    for word in raw.split_whitespace() {
+        let has_symbol = word.chars().any(|c| !c.is_alphanumeric());
+        for part in word.split(|c: char| !c.is_alphanumeric()) {
+            if part.is_empty() {
+                continue;
+            }
+            let lower = part.to_lowercase();
+            let char_len = lower.chars().count();
+            if has_symbol && char_len <= 1 {
+                continue;
+            }
+            if seen.insert(lower.clone()) {
+                out.push(lower);
+                if out.len() >= 16 {
+                    return out;
+                }
+            }
+        }
+    }
+    out
+}
+
+fn query_has_short_or_symbolic_token(raw: &str) -> bool {
+    raw.split_whitespace().any(|word| {
+        word.chars().count() <= 2 || word.chars().any(|c| !c.is_alphanumeric())
+    })
+}
+
+/// Builds a strictly injection-safe SQLite FTS5 `MATCH` expression from alphanumeric tokens.
+///
+/// Every token is stripped to strictly alphanumeric characters and double-quoted so FTS5 syntax
+/// operators (`AND`, `OR`, `NOT`, `NEAR`, `:`, `^`, `(`, `)`, `*`, `"`) never throw syntax errors.
+fn build_safe_fts5_match(tokens: &[String], join_or: bool) -> Option<String> {
+    let mut clauses = Vec::new();
+    for tok in tokens {
+        let clean: String = tok.chars().filter(|c| c.is_alphanumeric()).collect();
+        if clean.is_empty() {
+            continue;
+        }
+        if clean.chars().count() >= 3 {
+            clauses.push(format!("\"{clean}\"*"));
+        } else {
+            clauses.push(format!("\"{clean}\""));
+        }
+    }
+    if clauses.is_empty() {
+        return None;
+    }
+    let sep = if join_or { " OR " } else { " AND " };
+    Some(clauses.join(sep))
+}
+
+fn recency_boost_from_ts(ts_utc: &str, now: DateTime<Utc>, half_life_days: f64) -> f64 {
+    let Ok(dt) = DateTime::parse_from_rfc3339(ts_utc) else {
+        return 0.0;
+    };
+    let age_secs = now
+        .signed_duration_since(dt.with_timezone(&Utc))
+        .num_seconds()
+        .max(0) as f64;
+    let age_days = age_secs / 86_400.0;
+    0.5 / (1.0 + age_days / half_life_days.max(1.0))
+}
+
+fn truncate_excerpt(input: &str, max_chars: usize) -> String {
+    if max_chars == 0 || input.is_empty() {
+        return String::new();
+    }
+    let cleaned = sanitize_ledger_text(input, max_chars + 1);
+    if cleaned.chars().count() <= max_chars {
+        return cleaned;
+    }
+    if max_chars == 1 {
+        return "…".to_string();
+    }
+    let mut out: String = cleaned.chars().take(max_chars - 1).collect();
+    while out.ends_with(' ') {
+        out.pop();
+    }
+    out.push('…');
+    out
+}
+
+struct EdgeUpsert<'a> {
+    src_id: &'a str,
+    rel: &'a str,
+    dst_id: &'a str,
+    weight: f64,
+    source: &'a str,
+    supersede_prior: bool,
+    now_ts: &'a str,
+}
+
+fn upsert_entity_conn(
+    conn: &Connection,
+    kind: &str,
+    name: &str,
+    canonical_key: &str,
+    metadata_json: &str,
+    now_ts: &str,
+) -> Result<EntityNode, LedgerError> {
+    let clean_kind = sanitize_ledger_text(kind, MAX_ENTITY_KIND_CHARS).to_ascii_lowercase();
+    if clean_kind.is_empty() {
+        return Err(LedgerError::InvalidInput(
+            "entity kind cannot be empty".to_string(),
+        ));
+    }
+    let clean_name = sanitize_ledger_text(name, MAX_ENTITY_NAME_CHARS);
+    if clean_name.is_empty() {
+        return Err(LedgerError::InvalidInput(
+            "entity name cannot be empty".to_string(),
+        ));
+    }
+    let clean_key = sanitize_ledger_text(canonical_key, MAX_ENTITY_KEY_CHARS);
+    if clean_key.is_empty() {
+        return Err(LedgerError::InvalidInput(
+            "entity canonical_key cannot be empty".to_string(),
+        ));
+    }
+    let clean_meta_raw = sanitize_ledger_text(metadata_json, MAX_ENTITY_METADATA_CHARS);
+    let clean_meta = if clean_meta_raw.is_empty() {
+        "{}".to_string()
+    } else {
+        serde_json::from_str::<Value>(&clean_meta_raw).map_err(|_| {
+            LedgerError::InvalidInput("entity metadata_json must be valid JSON".to_string())
+        })?;
+        clean_meta_raw
+    };
+
+    let existing_id: Option<String> = conn
+        .query_row(
+            "SELECT id FROM entities WHERE canonical_key = ?1",
+            params![clean_key],
+            |r| r.get(0),
+        )
+        .optional()?;
+
+    if let Some(id) = existing_id {
+        conn.execute(
+            "UPDATE entities SET kind = ?1, name = ?2, metadata_json = ?3, updated_ts_utc = ?4 WHERE id = ?5",
+            params![clean_kind, clean_name, clean_meta, now_ts, id],
+        )?;
+        return Ok(EntityNode {
+            id,
+            kind: clean_kind,
+            name: clean_name,
+            canonical_key: clean_key,
+            metadata_json: clean_meta,
+            updated_ts_utc: now_ts.to_string(),
+        });
+    }
+
+    let count: i64 = conn.query_row("SELECT COUNT(*) FROM entities", [], |r| r.get(0))?;
+    if count >= MAX_STORED_ENTITIES as i64 {
+        return Err(LedgerError::InvalidInput(format!(
+            "entity limit reached ({MAX_STORED_ENTITIES}); prune older entities first"
+        )));
+    }
+
+    let node = EntityNode {
+        id: Uuid::new_v4().to_string(),
+        kind: clean_kind,
+        name: clean_name,
+        canonical_key: clean_key,
+        metadata_json: clean_meta,
+        updated_ts_utc: now_ts.to_string(),
+    };
+    conn.execute(
+        r#"
+        INSERT INTO entities (id, kind, name, canonical_key, metadata_json, updated_ts_utc)
+        VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+        "#,
+        params![
+            node.id,
+            node.kind,
+            node.name,
+            node.canonical_key,
+            node.metadata_json,
+            node.updated_ts_utc,
+        ],
+    )?;
+    Ok(node)
+}
+
+fn upsert_edge_conn(conn: &Connection, req: &EdgeUpsert<'_>) -> Result<EntityEdge, LedgerError> {
+    let clean_src = sanitize_ledger_text(req.src_id, 64);
+    let clean_dst = sanitize_ledger_text(req.dst_id, 64);
+    if clean_src.is_empty() || clean_dst.is_empty() {
+        return Err(LedgerError::InvalidInput(
+            "edge src_id and dst_id cannot be empty".to_string(),
+        ));
+    }
+    let clean_rel = sanitize_ledger_text(req.rel, MAX_EDGE_REL_CHARS).to_ascii_lowercase();
+    if clean_rel.is_empty() {
+        return Err(LedgerError::InvalidInput(
+            "edge relation cannot be empty".to_string(),
+        ));
+    }
+    let raw_source = sanitize_ledger_text(req.source, MAX_EDGE_SOURCE_CHARS);
+    let clean_source = if raw_source.is_empty() {
+        "system".to_string()
+    } else {
+        raw_source
+    };
+    let clean_weight = if req.weight.is_finite() && req.weight >= 0.0 {
+        req.weight
+    } else {
+        1.0
+    };
+
+    if req.supersede_prior {
+        conn.execute(
+            r#"
+            UPDATE edges
+            SET valid_to = ?1
+            WHERE src_id = ?2
+              AND rel = ?3
+              AND dst_id != ?4
+              AND valid_to IS NULL
+            "#,
+            params![req.now_ts, clean_src, clean_rel, clean_dst],
+        )?;
+    }
+
+    let existing_active: Option<(String, String)> = conn
+        .query_row(
+            r#"
+            SELECT id, valid_from
+            FROM edges
+            WHERE src_id = ?1
+              AND rel = ?2
+              AND dst_id = ?3
+              AND valid_to IS NULL
+            LIMIT 1
+            "#,
+            params![clean_src, clean_rel, clean_dst],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+
+    if let Some((id, valid_from)) = existing_active {
+        conn.execute(
+            "UPDATE edges SET weight = ?1, source = ?2 WHERE id = ?3",
+            params![clean_weight, clean_source, id],
+        )?;
+        return Ok(EntityEdge {
+            id,
+            src_id: clean_src,
+            rel: clean_rel,
+            dst_id: clean_dst,
+            weight: clean_weight,
+            source: clean_source,
+            valid_from,
+            valid_to: None,
+        });
+    }
+
+    let edge = EntityEdge {
+        id: Uuid::new_v4().to_string(),
+        src_id: clean_src,
+        rel: clean_rel,
+        dst_id: clean_dst,
+        weight: clean_weight,
+        source: clean_source,
+        valid_from: req.now_ts.to_string(),
+        valid_to: None,
+    };
+    conn.execute(
+        r#"
+        INSERT INTO edges (id, src_id, rel, dst_id, weight, source, valid_from, valid_to)
+        VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, NULL)
+        "#,
+        params![
+            edge.id,
+            edge.src_id,
+            edge.rel,
+            edge.dst_id,
+            edge.weight,
+            edge.source,
+            edge.valid_from,
+        ],
+    )?;
+    Ok(edge)
 }
 
 /// Idempotently migrates existing `turns` tables by adding nullable `thread_id` and
@@ -4250,5 +6278,1218 @@ mod tests {
             .unwrap();
         assert_eq!(priv_snap.reflex_candidates.len(), 1);
         assert_eq!(priv_snap.reflex_candidates[0].phrase, "open spotify");
+    }
+
+    #[test]
+    fn memories_fts_ranked_search_injection_safety_sync_and_backfill() {
+        let ledger = Ledger::open_in_memory().unwrap();
+
+        let m_rust_rich = ledger
+            .save_memory_at(
+                "2026-11-28T08:00:00Z",
+                "rust",
+                "Rust borrow checker workflow and Rust cargo clippy lints",
+                false,
+            )
+            .unwrap();
+        let m_rust_brief = ledger
+            .save_memory_at(
+                "2026-11-29T08:00:00Z",
+                "notes",
+                "Quick rust tip for macros",
+                false,
+            )
+            .unwrap();
+        let m_cpp = ledger
+            .save_memory_at(
+                "2026-11-29T09:00:00Z",
+                "dev",
+                "Desktop GUI apps use C++20 and Qt Quick",
+                false,
+            )
+            .unwrap();
+        let m_coffee = ledger
+            .save_memory_at(
+                "2026-11-29T10:00:00Z",
+                "drinks",
+                "Favorite coffee is oat cortado",
+                true,
+            )
+            .unwrap();
+
+        // BM25 ranks multi-occurrence + category match above single brief mention.
+        let rust_hits = ledger.search_memories_ranked("rust clippy", 5).unwrap();
+        assert!(!rust_hits.is_empty());
+        assert_eq!(rust_hits[0].id, m_rust_rich.id);
+        assert!(rust_hits.iter().any(|m| m.id == m_rust_brief.id));
+        assert!(!rust_hits.iter().any(|m| m.id == m_coffee.id));
+
+        // Pinned/recency boost breaks ties cleanly.
+        let ed_old = ledger
+            .save_memory_at("2026-10-01T08:00:00Z", "tools", "Uses helix editor", false)
+            .unwrap();
+        let ed_pin = ledger
+            .save_memory_at("2026-10-01T08:00:00Z", "tools", "Uses neovim editor", true)
+            .unwrap();
+        let ed_hits = ledger.search_memories_ranked("editor", 5).unwrap();
+        assert_eq!(ed_hits.len(), 2);
+        assert_eq!(ed_hits[0].id, ed_pin.id);
+        assert_eq!(ed_hits[1].id, ed_old.id);
+
+        // Short/symbolic fallback finds "c++" without throwing FTS errors or false-matching coffee.
+        let cpp_hits = ledger.search_memories_ranked("c++", 5).unwrap();
+        assert_eq!(cpp_hits.len(), 1);
+        assert_eq!(cpp_hits[0].id, m_cpp.id);
+
+        // Punctuation and FTS5 operator injection safety: NEVER errors!
+        for nasty in [
+            "\"coffee\" OR NOT (1:2) ^* NEAR/3",
+            "AND OR NOT NEAR:",
+            "(((()))) \"\"\" *** ::: ^^^",
+            "%_%",
+            "cortado:drinks* -bad +good",
+        ] {
+            let res = ledger.search_memories_ranked(nasty, 5);
+            assert!(res.is_ok(), "FTS5 query '{nasty}' must not error: {res:?}");
+        }
+        let coffee_inj = ledger
+            .search_memories_ranked("coffee OR NOT (1:2) ^*", 5)
+            .unwrap();
+        assert!(coffee_inj.iter().any(|m| m.id == m_coffee.id));
+
+        // Dedup UPDATE keeps `memories_fts` strictly synchronized (old category removed, new added).
+        let updated = ledger
+            .save_memory_at(
+                "2026-11-30T10:00:00Z",
+                "beverage",
+                "Favorite coffee is oat cortado",
+                true,
+            )
+            .unwrap();
+        assert_eq!(updated.id, m_coffee.id);
+        assert!(ledger.search_memories_ranked("drinks", 5).unwrap().is_empty());
+        let by_new_cat = ledger.search_memories_ranked("beverage", 5).unwrap();
+        assert_eq!(by_new_cat.len(), 1);
+        assert_eq!(by_new_cat[0].id, m_coffee.id);
+
+        // `forget_memory` removes rows from both `memories` and `memories_fts`.
+        let forgotten = ledger.forget_memory(&m_coffee.id).unwrap().unwrap();
+        assert_eq!(forgotten.id, m_coffee.id);
+        assert!(ledger.search_memories_ranked("cortado", 5).unwrap().is_empty());
+        {
+            let conn = ledger.conn.lock().unwrap();
+            let fts_count: i64 = conn
+                .query_row("SELECT COUNT(*) FROM memories_fts", [], |r| r.get(0))
+                .unwrap();
+            let mem_count: i64 = conn
+                .query_row("SELECT COUNT(*) FROM memories", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(fts_count, mem_count);
+        }
+
+        // Startup backfill migration on a legacy DB missing `memories_fts`.
+        let dir = std::env::temp_dir().join(format!("orca-mem-fts-mig-{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("ledger.db");
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                r#"
+                CREATE TABLE memories (
+                    id TEXT PRIMARY KEY,
+                    ts_utc TEXT NOT NULL,
+                    updated_ts_utc TEXT NOT NULL,
+                    category TEXT NOT NULL,
+                    content TEXT NOT NULL,
+                    pinned INTEGER NOT NULL DEFAULT 0
+                );
+                INSERT INTO memories VALUES (
+                    'legacy-mem-1', '2026-11-01T00:00:00Z', '2026-11-01T00:00:00Z',
+                    'prefs', 'Prefers dark terminal theme with jetbrains mono font', 1
+                );
+                "#,
+            )
+            .unwrap();
+        }
+        let migrated = Ledger::open(&db_path).unwrap();
+        let hits = migrated.search_memories_ranked("jetbrains", 5).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].id, "legacy-mem-1");
+
+        // Re-opening is 100% idempotent (zero duplicate rows in `memories_fts`).
+        drop(migrated);
+        let reopened = Ledger::open(&db_path).unwrap();
+        {
+            let conn = reopened.conn.lock().unwrap();
+            let fts_rows: i64 = conn
+                .query_row("SELECT COUNT(*) FROM memories_fts", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(fts_rows, 1);
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn turns_fts_episodic_recall_skips_t0_and_redacted_respects_purge_and_backfills() {
+        let now = DateTime::parse_from_rfc3339("2026-11-30T12:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let ledger = Ledger::open_in_memory().unwrap();
+
+        // Save a personal memory to verify turn purge preserves user memories & memories_fts.
+        ledger
+            .save_memory("prefs", "Always keep memory across turn purges", true)
+            .unwrap();
+
+        // Empty query returns empty cleanly.
+        assert!(ledger.search_past_turns("", 5).unwrap().is_empty());
+        assert!(ledger.search_past_turns("   ", 5).unwrap().is_empty());
+
+        // 1. T0 fixed, cancelled, error, and T0.5 decision reflex turns -> MUST NOT be indexed in `turns_fts`.
+        let mut t0 = sample_turn(
+            "ep-t0-0001",
+            "2026-11-29T10:00:00Z",
+            RouteKind::T0Fixed,
+            80,
+            None,
+        );
+        t0.transcript_raw = "quantum flux workspace switch".to_string();
+        t0.reply_text = Some("Switched workspace for quantum flux.".to_string());
+        ledger.insert_turn(&t0).unwrap();
+
+        let mut t_err = sample_turn(
+            "ep-err-0001",
+            "2026-11-29T10:01:00Z",
+            RouteKind::Error,
+            90,
+            None,
+        );
+        t_err.transcript_raw = "quantum private clipboard failed turn".to_string();
+        t_err.reply_text = Some("Request failed due to timeout.".to_string());
+        ledger.insert_turn(&t_err).unwrap();
+
+        let mut t_dec = sample_turn(
+            "ep-dec-0001",
+            "2026-11-29T10:02:00Z",
+            RouteKind::T05Decision("volume_up".to_string()),
+            150,
+            None,
+        );
+        t_dec.transcript_raw = "quantum turn up the volume".to_string();
+        t_dec.reply_text = Some("Volume raised.".to_string());
+        ledger.insert_turn(&t_dec).unwrap();
+
+        let mut t_can = sample_turn(
+            "ep-can-0001",
+            "2026-11-29T10:03:00Z",
+            RouteKind::Cancelled,
+            50,
+            None,
+        );
+        t_can.transcript_raw = "quantum cancelled query".to_string();
+        t_can.reply_text = None;
+        ledger.insert_turn(&t_can).unwrap();
+
+        // 2. Redacted privacy turn (transcript or reply contains `[REDACTED` / `[redacted in privacy mode]`) -> MUST NOT be indexed.
+        let mut t_red1 = sample_turn(
+            "ep-red-0001",
+            "2026-11-29T10:05:00Z",
+            RouteKind::GeminiFlash,
+            400,
+            Some(100),
+        );
+        t_red1.transcript_raw = "check secret quantum password".to_string();
+        t_red1.reply_text = Some("[redacted in privacy mode]".to_string());
+        ledger.insert_turn(&t_red1).unwrap();
+
+        let mut t_red2 = sample_turn(
+            "ep-red-0002",
+            "2026-11-29T10:06:00Z",
+            RouteKind::GeminiFlash,
+            400,
+            Some(100),
+        );
+        t_red2.transcript_raw = "[REDACTED] quantum query".to_string();
+        t_red2.reply_text = Some("Done.".to_string());
+        ledger.insert_turn(&t_red2).unwrap();
+
+        // 3. Old substantive GeminiFlash turn (20 days ago).
+        let mut t_old = sample_turn(
+            "ep-old-0001",
+            "2026-11-10T10:00:00Z",
+            RouteKind::GeminiFlash,
+            500,
+            Some(200),
+        );
+        t_old.transcript_raw = "explain sqlite wal checkpoint tuning".to_string();
+        t_old.reply_text = Some("WAL mode checkpoints automatically every 1000 pages.".to_string());
+        ledger.insert_turn(&t_old).unwrap();
+
+        // 4. Recent substantive GeminiFlash turn with very long transcript & reply (> 200 chars).
+        let mut t_long = sample_turn(
+            "ep-long-0001",
+            "2026-11-29T11:00:00Z",
+            RouteKind::GeminiFlash,
+            650,
+            Some(250),
+        );
+        t_long.transcript_raw = format!(
+            "summarize quantum benchmark results for pipeline {}",
+            "z".repeat(260)
+        );
+        t_long.reply_text = Some(format!(
+            "Quantum benchmark pipeline completed in 4ms with details {}",
+            "y".repeat(260)
+        ));
+        ledger.insert_turn(&t_long).unwrap();
+
+        // Only the substantive non-T0 non-redacted turn matches "quantum".
+        let q_hits = ledger.search_past_turns("quantum", 10).unwrap();
+        assert_eq!(q_hits.len(), 1);
+        assert_eq!(q_hits[0].id, t_long.id);
+        assert_eq!(q_hits[0].route, "gemini_flash");
+        assert!(q_hits[0].transcript.chars().count() <= MAX_EPISODIC_EXCERPT_CHARS);
+        assert!(q_hits[0].reply.chars().count() <= MAX_EPISODIC_EXCERPT_CHARS);
+        assert!(q_hits[0].transcript.ends_with('…'));
+        assert!(q_hits[0].reply.ends_with('…'));
+
+        // FTS5 operator injection safety on `search_past_turns`.
+        let safe_inj = ledger
+            .search_past_turns("quantum OR NOT (bad:query) ^* \"\"", 5)
+            .unwrap();
+        assert_eq!(safe_inj.len(), 1);
+        assert_eq!(safe_inj[0].id, t_long.id);
+
+        // `purge_older_than_at(7, now)` removes `t_old` from `turns_fts` while keeping `t_long`.
+        assert_eq!(ledger.search_past_turns("checkpoint", 5).unwrap().len(), 1);
+        assert_eq!(ledger.purge_older_than_at(7, now).unwrap(), 1);
+        assert!(ledger.search_past_turns("checkpoint", 5).unwrap().is_empty());
+        assert_eq!(ledger.search_past_turns("quantum", 5).unwrap().len(), 1);
+
+        // `purge_at(None, now)` clears ALL turns & `turns_fts`, preserving `memories` & `memories_fts`.
+        assert!(ledger.purge_at(None, now).unwrap() >= 1);
+        assert!(ledger.search_past_turns("quantum", 5).unwrap().is_empty());
+        {
+            let conn = ledger.conn.lock().unwrap();
+            let turns_fts_cnt: i64 = conn
+                .query_row("SELECT COUNT(*) FROM turns_fts", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(turns_fts_cnt, 0);
+        }
+        assert_eq!(
+            ledger.search_memories_ranked("turn purges", 5).unwrap().len(),
+            1
+        );
+
+        // Startup backfill migration for pre-existing turns skips `t0_fixed` and `[REDACTED]`.
+        let dir = std::env::temp_dir().join(format!("orca-turns-fts-mig-{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("ledger.db");
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                r#"
+                CREATE TABLE turns (
+                  id TEXT PRIMARY KEY,
+                  ts_utc TEXT NOT NULL,
+                  session_id TEXT NOT NULL,
+                  trigger_mode TEXT NOT NULL,
+                  wake_score REAL,
+                  transcript_raw TEXT NOT NULL,
+                  audio_duration_ms INTEGER,
+                  active_window_class TEXT,
+                  active_window_title TEXT,
+                  active_workspace INTEGER,
+                  open_apps_json TEXT,
+                  route TEXT NOT NULL,
+                  matched_rule TEXT,
+                  model_id TEXT,
+                  thinking_level TEXT,
+                  prompt_tokens INTEGER,
+                  completion_tokens INTEGER,
+                  tool_calls_json TEXT NOT NULL,
+                  reply_text TEXT,
+                  error_text TEXT,
+                  latency_asr_ms INTEGER,
+                  latency_route_ms INTEGER,
+                  latency_exec_ms INTEGER,
+                  latency_ttfa_ms INTEGER,
+                  latency_total_ms INTEGER,
+                  barge_in_interrupted INTEGER DEFAULT 0,
+                  user_feedback TEXT,
+                  correction_note TEXT
+                );
+                INSERT INTO turns (id, ts_utc, session_id, trigger_mode, transcript_raw, route, tool_calls_json, reply_text)
+                VALUES
+                  ('leg-t0', '2026-11-28T09:00:00Z', 's1', 'cli_text', 'nebula toggle', 't0_fixed', '[]', 'Toggled.'),
+                  ('leg-err', '2026-11-28T09:00:30Z', 's1', 'cli_text', 'nebula failed sensitive request', 'error', '[]', 'Request failed.'),
+                  ('leg-dec', '2026-11-28T09:00:45Z', 's1', 'cli_text', 'nebula turn it up', 't0_5_decision:volume_up', '[]', 'Volume up.'),
+                  ('leg-red', '2026-11-28T09:01:00Z', 's1', 'cli_text', 'nebula secret', 'gemini_flash', '[]', '[redacted in privacy mode]'),
+                  ('leg-ok', '2026-11-28T09:02:00Z', 's1', 'cli_text', 'explain nebula rendering architecture', 'gemini_flash', '[]', 'Nebula renders vector paths on GPU.');
+                "#,
+            )
+            .unwrap();
+        }
+        let migrated = Ledger::open(&db_path).unwrap();
+        let hits = migrated.search_past_turns("nebula", 5).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].id, "leg-ok");
+
+        // Simulate stale pre-fix `error` / `t0_5_decision:*` rows in `turns_fts`; reopening prunes them.
+        {
+            let conn = migrated.conn.lock().unwrap();
+            conn.execute(
+                "INSERT INTO turns_fts (id, transcript_raw, reply_text) VALUES ('leg-err', 'nebula failed sensitive request', 'Request failed.')",
+                [],
+            )
+            .unwrap();
+        }
+        drop(migrated);
+
+        // Idempotent reopen produces zero duplicate FTS rows and prunes stale non-gemini_flash rows.
+        let reopened = Ledger::open(&db_path).unwrap();
+        {
+            let conn = reopened.conn.lock().unwrap();
+            let count: i64 = conn
+                .query_row("SELECT COUNT(*) FROM turns_fts", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(count, 1);
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn entity_graph_temporal_superseding_query_cap_cascade_and_work_scan() {
+        let ledger = Ledger::open_in_memory().unwrap();
+
+        // `$HOME` display-path normalization strips raw home prefix cleanly to `~/...`.
+        let fake_home = Path::new("/tmp/fake-home-dir");
+        assert_eq!(
+            format_graph_display_path_with_home(
+                Path::new("/tmp/fake-home-dir/Work/alpha-rust"),
+                Some(fake_home)
+            ),
+            "~/Work/alpha-rust"
+        );
+        assert_eq!(
+            format_graph_display_path_with_home(fake_home, Some(fake_home)),
+            "~"
+        );
+        assert_eq!(
+            format_graph_display_path_with_home(Path::new("/opt/other/app"), Some(fake_home)),
+            "/opt/other/app"
+        );
+
+        // Sanitization & canonical_key dedup on `upsert_entity`.
+        let user = ledger
+            .upsert_entity("User", "Default\u{202E} Profile\n", "user:primary", "{}")
+            .unwrap();
+        assert_eq!(user.kind, "user");
+        assert_eq!(user.name, "Default Profile");
+        assert!(!user.name.contains('\u{202E}'));
+
+        let user_updated = ledger
+            .upsert_entity("user", "Primary Operator", "user:primary", r#"{"role":"dev"}"#)
+            .unwrap();
+        assert_eq!(user_updated.id, user.id);
+        assert_eq!(user_updated.name, "Primary Operator");
+
+        let vim = ledger
+            .upsert_entity("tool", "Vim", "tool:vim", "{}")
+            .unwrap();
+        let neovim = ledger
+            .upsert_entity("tool", "Neovim", "tool:neovim", "{}")
+            .unwrap();
+        let ghostty = ledger
+            .upsert_entity("tool", "Ghostty", "tool:ghostty", "{}")
+            .unwrap();
+
+        // Temporal superseding: `prefers_editor` switches from Vim -> Neovim without erasing history.
+        let e_vim = ledger
+            .upsert_edge(&user.id, "prefers_editor", &vim.id, 1.0, "memory", true)
+            .unwrap();
+        assert!(e_vim.valid_to.is_none());
+
+        let e_nvim = ledger
+            .upsert_edge(&user.id, "prefers_editor", &neovim.id, 2.0, "memory", true)
+            .unwrap();
+        assert!(e_nvim.valid_to.is_none());
+
+        // Old edge must still exist in `edges` with `valid_to IS NOT NULL`.
+        {
+            let conn = ledger.conn.lock().unwrap();
+            let old_valid_to: Option<String> = conn
+                .query_row(
+                    "SELECT valid_to FROM edges WHERE id = ?1",
+                    params![e_vim.id],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert!(
+                old_valid_to.is_some(),
+                "superseded edge must have valid_to populated"
+            );
+            let total_edges: i64 = conn
+                .query_row("SELECT COUNT(*) FROM edges", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(total_edges, 2);
+        }
+
+        // Non-superseding edge coexists cleanly.
+        ledger
+            .upsert_edge(&user.id, "uses_terminal", &ghostty.id, 1.5, "memory", false)
+            .unwrap();
+
+        // `query_graph_facts` returns ONLY active edges (Vim excluded, Neovim & Ghostty present).
+        let top_all = ledger.query_graph_facts(None, 10).unwrap();
+        assert_eq!(top_all.len(), 2);
+        assert_eq!(top_all[0].object, "Neovim"); // highest weight 2.0
+        assert_eq!(top_all[1].object, "Ghostty"); // weight 1.5
+        assert!(top_all.iter().all(|f| f.object != "Vim"));
+
+        // Query-conditioned graph lookup matches on relation/object tokens.
+        let term_facts = ledger.query_graph_facts(Some("terminal"), 5).unwrap();
+        assert_eq!(term_facts.len(), 1);
+        assert_eq!(term_facts[0].object, "Ghostty");
+
+        // ON DELETE CASCADE removes edges when an entity is deleted.
+        {
+            let conn = ledger.conn.lock().unwrap();
+            conn.execute("DELETE FROM entities WHERE id = ?1", params![ghostty.id])
+                .unwrap();
+        }
+        let after_cascade = ledger.query_graph_facts(None, 10).unwrap();
+        assert_eq!(after_cascade.len(), 1);
+        assert_eq!(after_cascade[0].object, "Neovim");
+
+        // `sync_work_project_entities` on a temporary work directory.
+        let work_root = std::env::temp_dir().join(format!("orca-work-scan-{}", Uuid::new_v4()));
+        fs::create_dir_all(&work_root).unwrap();
+
+        let alpha = work_root.join("alpha-rust");
+        fs::create_dir_all(alpha.join("nested-sub")).unwrap();
+        fs::write(alpha.join("Cargo.toml"), "[package]\nname = \"alpha\"\n").unwrap();
+        fs::write(alpha.join("nested-sub").join("package.json"), "{}").unwrap();
+
+        let beta = work_root.join("beta-hybrid");
+        fs::create_dir_all(&beta).unwrap();
+        fs::write(beta.join("Cargo.toml"), "[package]\n").unwrap();
+        fs::write(beta.join("package.json"), "{}").unwrap();
+
+        let gamma = work_root.join("gamma-py");
+        fs::create_dir_all(&gamma).unwrap();
+        fs::write(gamma.join("pyproject.toml"), "[project]\n").unwrap();
+
+        let delta = work_root.join("delta-go");
+        fs::create_dir_all(&delta).unwrap();
+        fs::write(delta.join("go.mod"), "module example.com/delta\n").unwrap();
+
+        let epsilon = work_root.join("epsilon-cpp");
+        fs::create_dir_all(&epsilon).unwrap();
+        fs::write(epsilon.join("CMakeLists.txt"), "cmake_minimum_required(VERSION 3.20)\n")
+            .unwrap();
+
+        // Hidden dir and regular file must be skipped.
+        let hidden = work_root.join(".hidden-proj");
+        fs::create_dir_all(&hidden).unwrap();
+        fs::write(hidden.join("Cargo.toml"), "[package]\n").unwrap();
+        fs::write(work_root.join("notes.txt"), "not a directory").unwrap();
+
+        // Symlinked directory AND symlinked marker file must NOT be followed.
+        let external_dir =
+            std::env::temp_dir().join(format!("orca-ext-target-{}", Uuid::new_v4()));
+        fs::create_dir_all(&external_dir).unwrap();
+        fs::write(external_dir.join("Cargo.toml"), "[package]\n").unwrap();
+
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&external_dir, work_root.join("symlink-proj")).unwrap();
+            let zeta = work_root.join("zeta-link-marker");
+            fs::create_dir_all(&zeta).unwrap();
+            std::os::unix::fs::symlink(external_dir.join("Cargo.toml"), zeta.join("Cargo.toml"))
+                .unwrap();
+        }
+
+        let work_ledger = Ledger::open_in_memory().unwrap();
+        let synced = work_ledger.sync_work_project_entities(&work_root).unwrap();
+        #[cfg(unix)]
+        assert_eq!(synced, 6, "5 stack projects + zeta (symlink-proj, .hidden-proj, notes.txt skipped)");
+        #[cfg(not(unix))]
+        assert_eq!(synced, 5);
+
+        let all_facts = work_ledger.query_graph_facts(None, 50).unwrap();
+        assert!(all_facts
+            .iter()
+            .any(|f| f.subject == "alpha-rust" && f.relation == "located_at"));
+        assert!(all_facts.iter().any(|f| f.subject == "alpha-rust"
+            && f.relation == "uses_stack"
+            && f.object == "rust"));
+        // Depth-2 nested package.json must NOT attach node stack to alpha-rust.
+        assert!(!all_facts.iter().any(|f| f.subject == "alpha-rust"
+            && f.relation == "uses_stack"
+            && f.object == "node"));
+        // Hybrid project gets BOTH rust and node stacks.
+        assert!(all_facts.iter().any(|f| f.subject == "beta-hybrid"
+            && f.relation == "uses_stack"
+            && f.object == "rust"));
+        assert!(all_facts.iter().any(|f| f.subject == "beta-hybrid"
+            && f.relation == "uses_stack"
+            && f.object == "node"));
+        assert!(all_facts.iter().any(|f| f.subject == "gamma-py"
+            && f.relation == "uses_stack"
+            && f.object == "python"));
+        assert!(all_facts.iter().any(|f| f.subject == "delta-go"
+            && f.relation == "uses_stack"
+            && f.object == "go"));
+        assert!(all_facts.iter().any(|f| f.subject == "epsilon-cpp"
+            && f.relation == "uses_stack"
+            && f.object == "cpp"));
+        // Hidden & symlink dirs skipped; symlink marker skipped.
+        assert!(all_facts.iter().all(|f| f.subject != ".hidden-proj"));
+        assert!(all_facts.iter().all(|f| f.subject != "symlink-proj"));
+        assert!(!all_facts
+            .iter()
+            .any(|f| f.subject == "zeta-link-marker" && f.relation == "uses_stack"));
+
+        // Generic metadata/root-prefix queries must NOT spam `located_at` / `uses_stack` facts.
+        for noisy in [
+            "work",
+            "home",
+            "project",
+            "dir",
+            "directory",
+            "orca-work-scan",
+            "located",
+            "uses",
+        ] {
+            let noisy_hits = work_ledger.query_graph_facts(Some(noisy), 10).unwrap();
+            assert!(
+                noisy_hits.is_empty(),
+                "generic query '{noisy}' must not spam graph facts, got {noisy_hits:?}"
+            );
+        }
+        // Meaningful project & stack names still match accurately.
+        let alpha_only_hits = work_ledger.query_graph_facts(Some("alpha"), 10).unwrap();
+        assert_eq!(alpha_only_hits.len(), 2);
+        assert!(alpha_only_hits.iter().all(|f| f.subject == "alpha-rust"));
+        let alpha_rust_hits = work_ledger.query_graph_facts(Some("alpha-rust"), 10).unwrap();
+        assert!(alpha_rust_hits.len() >= 2);
+        assert_eq!(alpha_rust_hits[0].subject, "alpha-rust");
+        assert_eq!(alpha_rust_hits[1].subject, "alpha-rust");
+        let go_hits = work_ledger.query_graph_facts(Some("go"), 10).unwrap();
+        assert_eq!(go_hits.len(), 2); // `delta-go` located_at + uses_stack go
+        assert!(go_hits.iter().all(|f| f.subject == "delta-go"));
+
+        // Re-running sync is idempotent (same active edge count).
+        let resynced = work_ledger.sync_work_project_entities(&work_root).unwrap();
+        assert_eq!(resynced, synced);
+        let after_resync = work_ledger.query_graph_facts(None, 50).unwrap();
+        assert_eq!(after_resync.len(), all_facts.len());
+
+        // Missing work_dir returns Ok(0) gracefully.
+        assert_eq!(
+            work_ledger
+                .sync_work_project_entities(&work_root.join("does-not-exist"))
+                .unwrap(),
+            0
+        );
+
+        // Enforce MAX_STORED_ENTITIES (1000) cap cleanly & guarantee ZERO orphaned projects on work scan.
+        let cap_ledger = Ledger::open_in_memory().unwrap();
+        for i in 0..(MAX_STORED_ENTITIES - 1) {
+            cap_ledger
+                .upsert_entity("item", &format!("Item {i}"), &format!("item:{i}"), "{}")
+                .unwrap();
+        }
+        // Only 1 entity slot remains: syncing `work_root` (each project needs >= 2 new entities)
+        // MUST leave zero orphaned `project` entities!
+        assert_eq!(cap_ledger.sync_work_project_entities(&work_root).unwrap(), 0);
+        {
+            let conn = cap_ledger.conn.lock().unwrap();
+            let total: i64 = conn
+                .query_row("SELECT COUNT(*) FROM entities", [], |r| r.get(0))
+                .unwrap();
+            let orphan_projects: i64 = conn
+                .query_row("SELECT COUNT(*) FROM entities WHERE kind = 'project'", [], |r| {
+                    r.get(0)
+                })
+                .unwrap();
+            assert_eq!(total as usize, MAX_STORED_ENTITIES - 1);
+            assert_eq!(orphan_projects, 0);
+        }
+
+        // Fill the final slot to 1000, verify dedup update succeeds and 1001st distinct entity fails.
+        cap_ledger
+            .upsert_entity(
+                "item",
+                &format!("Item {}", MAX_STORED_ENTITIES - 1),
+                &format!("item:{}", MAX_STORED_ENTITIES - 1),
+                "{}",
+            )
+            .unwrap();
+        cap_ledger
+            .upsert_entity("item", "Item 0 Updated", "item:0", "{}")
+            .unwrap();
+        assert!(matches!(
+            cap_ledger.upsert_entity("item", "Overflow", "item:overflow", "{}"),
+            Err(LedgerError::InvalidInput(_))
+        ));
+
+        // Bound `read_dir` collection to `<= MAX_WORK_SCAN_PROJECTS` (200) subdirectories.
+        let many_work = std::env::temp_dir().join(format!("orca-many-work-{}", Uuid::new_v4()));
+        fs::create_dir_all(&many_work).unwrap();
+        for i in 0..(MAX_WORK_SCAN_PROJECTS + 5) {
+            fs::create_dir(many_work.join(format!("proj-{i:03}"))).unwrap();
+        }
+        let many_ledger = Ledger::open_in_memory().unwrap();
+        let bounded_synced = many_ledger.sync_work_project_entities(&many_work).unwrap();
+        assert_eq!(bounded_synced, MAX_WORK_SCAN_PROJECTS);
+
+        let _ = fs::remove_dir_all(&many_work);
+        let _ = fs::remove_dir_all(&work_root);
+        let _ = fs::remove_dir_all(&external_dir);
+    }
+
+    #[test]
+    fn memory_embeddings_sync_incremental_and_prunes_on_forget_and_purge() {
+        use crate::embed::HashMockEmbedder;
+
+        let now = DateTime::parse_from_rfc3339("2026-11-30T12:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let ledger = Ledger::open_in_memory().unwrap();
+
+        // Validate `upsert_memory_embedding` input guards.
+        assert!(matches!(
+            ledger.upsert_memory_embedding("invalid", "id-1", "v1", &[1.0, 0.0], "abc"),
+            Err(LedgerError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            ledger.upsert_memory_embedding("memory", "id-1", "v1", &[], "abc"),
+            Err(LedgerError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            ledger.upsert_memory_embedding("memory", "id-1", "v1", &[f32::NAN, 1.0], "abc"),
+            Err(LedgerError::InvalidInput(_))
+        ));
+
+        // Seed 2 memories (1 pinned, 1 unpinned).
+        let mem_pinned = ledger
+            .save_memory_at(
+                "2026-11-28T09:00:00Z",
+                "prefs",
+                "Pinned Neovim dark theme preference",
+                true,
+            )
+            .unwrap();
+        let mem_recent = ledger
+            .save_memory_at(
+                "2026-11-29T09:00:00Z",
+                "workflow",
+                "Run cargo clippy with deny warnings before commits",
+                false,
+            )
+            .unwrap();
+
+        // Seed 2 substantive non-private `gemini_flash` turns (one 20 days old, one 1 day old).
+        let mut turn_old = sample_turn(
+            "vec-turn-old-1",
+            "2026-11-10T10:00:00Z",
+            RouteKind::GeminiFlash,
+            520,
+            Some(180),
+        );
+        turn_old.transcript_raw = "How do SQLite WAL checkpoints behave under load".to_string();
+        turn_old.reply_text =
+            Some("SQLite WAL auto-checkpoints every 1000 frames by default.".to_string());
+        ledger.insert_turn(&turn_old).unwrap();
+
+        let mut turn_recent = sample_turn(
+            "vec-turn-recent-1",
+            "2026-11-29T11:00:00Z",
+            RouteKind::GeminiFlash,
+            410,
+            Some(160),
+        );
+        turn_recent.transcript_raw = "Summarize our local Rust embedding architecture".to_string();
+        turn_recent.reply_text =
+            Some("Vectors are stored as f16 blobs in SQLite and fused with RRF.".to_string());
+        ledger.insert_turn(&turn_recent).unwrap();
+
+        // Seed non-eligible turns: T0, T0.5 decision, Cancelled, Error route,
+        // privacy-redacted GeminiFlash, and GeminiFlash with non-null `error_text`.
+        let mut t_t0 = sample_turn(
+            "vec-skip-t0",
+            "2026-11-29T12:00:00Z",
+            RouteKind::T0Fixed,
+            60,
+            None,
+        );
+        t_t0.transcript_raw = "switch to workspace 3".to_string();
+        t_t0.reply_text = Some("Switched to workspace 3.".to_string());
+        ledger.insert_turn(&t_t0).unwrap();
+
+        let mut t_dec = sample_turn(
+            "vec-skip-dec",
+            "2026-11-29T12:01:00Z",
+            RouteKind::T05Decision("volume_down".to_string()),
+            140,
+            None,
+        );
+        t_dec.transcript_raw = "turn volume down a bit".to_string();
+        t_dec.reply_text = Some("Volume lowered.".to_string());
+        ledger.insert_turn(&t_dec).unwrap();
+
+        let mut t_cancel = sample_turn(
+            "vec-skip-cancel",
+            "2026-11-29T12:02:00Z",
+            RouteKind::Cancelled,
+            40,
+            None,
+        );
+        t_cancel.transcript_raw = "never mind cancel that".to_string();
+        t_cancel.reply_text = None;
+        ledger.insert_turn(&t_cancel).unwrap();
+
+        let mut t_err_route = sample_turn(
+            "vec-skip-err-route",
+            "2026-11-29T12:03:00Z",
+            RouteKind::Error,
+            90,
+            None,
+        );
+        t_err_route.transcript_raw = "explain network failure".to_string();
+        t_err_route.error_text = Some("timeout".to_string());
+        ledger.insert_turn(&t_err_route).unwrap();
+
+        let mut t_private = sample_turn(
+            "vec-skip-private",
+            "2026-11-29T12:04:00Z",
+            RouteKind::GeminiFlash,
+            300,
+            Some(90),
+        );
+        t_private.transcript_raw = "read my private secret note".to_string();
+        t_private.reply_text = Some("[redacted in privacy mode]".to_string());
+        ledger.insert_turn(&t_private).unwrap();
+
+        let mut t_flash_with_err = sample_turn(
+            "vec-skip-flash-errtext",
+            "2026-11-29T12:05:00Z",
+            RouteKind::GeminiFlash,
+            310,
+            Some(95),
+        );
+        t_flash_with_err.transcript_raw = "run partial cloud query".to_string();
+        t_flash_with_err.reply_text = Some("Partial answer".to_string());
+        t_flash_with_err.error_text = Some("upstream 503".to_string());
+        ledger.insert_turn(&t_flash_with_err).unwrap();
+
+        let embedder: Arc<dyn EmbeddingBackend> = Arc::new(HashMockEmbedder::new(64));
+
+        // 1. First sync embeds ONLY the 2 memories + 2 eligible substantive turns.
+        let r1 = ledger.sync_embeddings(&embedder, 100, 0).unwrap();
+        assert_eq!(r1.memories_embedded, 2);
+        assert_eq!(r1.turns_embedded, 2);
+        assert_eq!(r1.skipped_unchanged, 0);
+        assert_eq!(r1.pruned, 0);
+        assert_eq!(r1.total_vectors, 4);
+        assert_eq!(ledger.embedded_memory_count().unwrap(), 4);
+
+        // Verify NO non-eligible / private / error turns were embedded.
+        {
+            let conn = ledger.conn.lock().unwrap();
+            let mut stmt = conn
+                .prepare("SELECT kind, item_id FROM memory_embeddings")
+                .unwrap();
+            let embedded: HashSet<(String, String)> = stmt
+                .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+                .unwrap()
+                .collect::<Result<_, _>>()
+                .unwrap();
+            assert!(embedded.contains(&("memory".to_string(), mem_pinned.id.clone())));
+            assert!(embedded.contains(&("memory".to_string(), mem_recent.id.clone())));
+            assert!(embedded.contains(&("turn".to_string(), turn_old.id.clone())));
+            assert!(embedded.contains(&("turn".to_string(), turn_recent.id.clone())));
+            for forbidden_id in [
+                "vec-skip-t0",
+                "vec-skip-dec",
+                "vec-skip-cancel",
+                "vec-skip-err-route",
+                "vec-skip-private",
+                "vec-skip-flash-errtext",
+            ] {
+                assert!(
+                    !embedded.contains(&("turn".to_string(), forbidden_id.to_string())),
+                    "non-eligible turn '{forbidden_id}' must never be embedded"
+                );
+            }
+        }
+
+        // 2. Second sync skips all 4 unchanged rows with zero re-embedding.
+        let r2 = ledger.sync_embeddings(&embedder, 100, 0).unwrap();
+        assert_eq!(r2.memories_embedded, 0);
+        assert_eq!(r2.turns_embedded, 0);
+        assert_eq!(r2.skipped_unchanged, 4);
+        assert_eq!(r2.pruned, 0);
+        assert_eq!(r2.total_vectors, 4);
+
+        // 3. `batch_limit` caps newly embedded items per pass cleanly.
+        let mem_extra1 = ledger
+            .save_memory_at(
+                "2026-11-30T08:00:00Z",
+                "tools",
+                "Use ripgrep for fast codebase search",
+                false,
+            )
+            .unwrap();
+        let mem_extra2 = ledger
+            .save_memory_at(
+                "2026-11-30T08:05:00Z",
+                "tools",
+                "Prefer ghostty terminal with Wayland",
+                false,
+            )
+            .unwrap();
+        let r_batch1 = ledger.sync_embeddings(&embedder, 100, 1).unwrap();
+        assert_eq!(r_batch1.memories_embedded, 1);
+        assert_eq!(r_batch1.turns_embedded, 0);
+        assert_eq!(r_batch1.skipped_unchanged, 4);
+        assert_eq!(r_batch1.total_vectors, 5);
+
+        let r_batch2 = ledger.sync_embeddings(&embedder, 100, 1).unwrap();
+        assert_eq!(r_batch2.memories_embedded, 1);
+        assert_eq!(r_batch2.turns_embedded, 0);
+        assert_eq!(r_batch2.skipped_unchanged, 5);
+        assert_eq!(r_batch2.total_vectors, 6);
+
+        // 4. `max_embedded_items` cap prioritizes pinned memories -> recent memories -> recent turns.
+        let r_cap = ledger.sync_embeddings(&embedder, 2, 0).unwrap();
+        assert_eq!(r_cap.pruned, 4);
+        assert_eq!(r_cap.total_vectors, 2);
+        {
+            let conn = ledger.conn.lock().unwrap();
+            let mut stmt = conn
+                .prepare("SELECT kind, item_id FROM memory_embeddings")
+                .unwrap();
+            let kept: HashSet<(String, String)> = stmt
+                .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+                .unwrap()
+                .collect::<Result<_, _>>()
+                .unwrap();
+            assert!(kept.contains(&("memory".to_string(), mem_pinned.id.clone())));
+            assert!(kept.contains(&("memory".to_string(), mem_extra2.id.clone())));
+        }
+
+        // 5. Model version upgrade prunes stale vectors and re-embeds all eligible rows.
+        let embedder_v2: Arc<dyn EmbeddingBackend> =
+            Arc::new(HashMockEmbedder::with_version(64, "hash-mock-v2"));
+        let r_v2 = ledger.sync_embeddings(&embedder_v2, 100, 0).unwrap();
+        assert_eq!(r_v2.pruned, 2);
+        assert_eq!(r_v2.memories_embedded, 4);
+        assert_eq!(r_v2.turns_embedded, 2);
+        assert_eq!(r_v2.total_vectors, 6);
+
+        // 6. `forget_memory` cascades immediately in the same transaction (zero orphan vectors).
+        assert!(ledger.forget_memory(&mem_extra1.id).unwrap().is_some());
+        assert_eq!(ledger.embedded_memory_count().unwrap(), 5);
+        assert!(ledger.forget_memory(&mem_extra2.id).unwrap().is_some());
+        assert_eq!(ledger.embedded_memory_count().unwrap(), 4);
+
+        // 7. `purge_older_than_at(7, now)` immediately prunes `turn_old`'s vector while preserving recent turn & memories.
+        assert_eq!(ledger.purge_older_than_at(7, now).unwrap(), 1);
+        assert_eq!(ledger.embedded_memory_count().unwrap(), 3);
+        {
+            let conn = ledger.conn.lock().unwrap();
+            let old_exists: i64 = conn
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM memory_embeddings WHERE kind = 'turn' AND item_id = ?1)",
+                    params![turn_old.id],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(old_exists, 0);
+        }
+
+        // 8. `purge_at(None, now)` (`purge_all` turns) clears ALL turn vectors while preserving memory vectors.
+        assert!(ledger.purge_at(None, now).unwrap() >= 1);
+        assert_eq!(ledger.embedded_memory_count().unwrap(), 2);
+        {
+            let conn = ledger.conn.lock().unwrap();
+            let turn_vecs: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM memory_embeddings WHERE kind = 'turn'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            let mem_vecs: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM memory_embeddings WHERE kind = 'memory'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(turn_vecs, 0);
+            assert_eq!(mem_vecs, 2);
+        }
+
+        // 9. Orphan cleanup works cleanly even when embedder is unavailable.
+        ledger
+            .upsert_memory_embedding("memory", "ghost-deleted-id", "hash-mock-v2", &[1.0, 0.0], "h")
+            .unwrap();
+        assert_eq!(ledger.embedded_memory_count().unwrap(), 3);
+        let unavail: Arc<dyn EmbeddingBackend> = Arc::new(HashMockEmbedder::unavailable(64));
+        let r_unavail = ledger.sync_embeddings(&unavail, 100, 0).unwrap();
+        assert_eq!(r_unavail.pruned, 1);
+        assert_eq!(r_unavail.memories_embedded, 0);
+        assert_eq!(r_unavail.turns_embedded, 0);
+        assert_eq!(r_unavail.total_vectors, 2);
+        assert_eq!(ledger.embedded_memory_count().unwrap(), 2);
+    }
+
+    #[test]
+    fn hybrid_memory_and_turn_recall_surfaces_semantic_matches_and_falls_back_to_fts() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct TopicTestEmbedder {
+            available: bool,
+            fail_queries: bool,
+            query_calls: AtomicUsize,
+        }
+
+        impl TopicTestEmbedder {
+            fn vector_for(text: &str) -> Vec<f32> {
+                let lower = text.to_ascii_lowercase();
+                let mut v = vec![0.0f32; 8];
+                if lower.contains("editor preference")
+                    || (lower.contains("neovim") && lower.contains("catppuccin"))
+                {
+                    v[0] = 1.0;
+                } else if lower.contains("build failure")
+                    || (lower.contains("cargo clippy") && lower.contains("unused import"))
+                {
+                    v[1] = 1.0;
+                } else if lower.contains("espresso") || lower.contains("cortado") {
+                    v[2] = 1.0;
+                } else if lower.contains("waybar") || lower.contains("status bar") {
+                    v[3] = 1.0;
+                } else {
+                    v[7] = 1.0;
+                }
+                v
+            }
+        }
+
+        impl EmbeddingBackend for TopicTestEmbedder {
+            fn model_version(&self) -> &str {
+                "topic-test-v1"
+            }
+
+            fn dims(&self) -> usize {
+                8
+            }
+
+            fn is_available(&self) -> bool {
+                self.available
+            }
+
+            fn is_loaded(&self) -> bool {
+                self.available
+            }
+
+            fn embed_document(&self, text: &str) -> Result<Vec<f32>, EmbedError> {
+                if !self.available {
+                    return Err(EmbedError::MissingModel("unavailable".into()));
+                }
+                Ok(Self::vector_for(text))
+            }
+
+            fn embed_query(&self, query: &str) -> Result<Vec<f32>, EmbedError> {
+                self.query_calls.fetch_add(1, Ordering::SeqCst);
+                if !self.available {
+                    return Err(EmbedError::MissingModel("unavailable".into()));
+                }
+                if self.fail_queries {
+                    return Err(EmbedError::Inference("simulated inference failure".into()));
+                }
+                Ok(Self::vector_for(query))
+            }
+
+            fn unload_if_idle(&self) -> bool {
+                false
+            }
+        }
+
+        let ledger = Ledger::open_in_memory().unwrap();
+
+        // Seed memories: zero lexical overlap between "editor preference" and "I prefer Neovim with catppuccin".
+        let mem_neovim = ledger
+            .save_memory_at(
+                "2026-11-29T09:00:00Z",
+                "tools",
+                "I prefer Neovim with catppuccin",
+                false,
+            )
+            .unwrap();
+        let mem_coffee = ledger
+            .save_memory_at(
+                "2026-11-29T10:00:00Z",
+                "drinks",
+                "Morning oat cortado recipe",
+                false,
+            )
+            .unwrap();
+        let mem_waybar = ledger
+            .save_memory_at(
+                "2026-11-29T10:30:00Z",
+                "desktop",
+                "Custom waybar status bar layout",
+                false,
+            )
+            .unwrap();
+
+        // Seed turns: zero lexical overlap between "build failure" and "Cargo clippy failed on unused import".
+        let mut turn_clippy = sample_turn(
+            "hyb-turn-clippy",
+            "2026-11-29T11:00:00Z",
+            RouteKind::GeminiFlash,
+            450,
+            Some(150),
+        );
+        turn_clippy.transcript_raw = "Why did the rust check reject my branch".to_string();
+        turn_clippy.reply_text = Some("Cargo clippy failed on unused import".to_string());
+        ledger.insert_turn(&turn_clippy).unwrap();
+
+        let mut turn_espresso = sample_turn(
+            "hyb-turn-espresso",
+            "2026-11-29T11:10:00Z",
+            RouteKind::GeminiFlash,
+            390,
+            Some(120),
+        );
+        turn_espresso.transcript_raw = "How hot should espresso water be".to_string();
+        turn_espresso.reply_text = Some("Target 93 degrees Celsius for espresso.".to_string());
+        ledger.insert_turn(&turn_espresso).unwrap();
+
+        let topic_impl = Arc::new(TopicTestEmbedder {
+            available: true,
+            fail_queries: false,
+            query_calls: AtomicUsize::new(0),
+        });
+        let embedder: Arc<dyn EmbeddingBackend> = topic_impl.clone();
+
+        let sync = ledger.sync_embeddings(&embedder, 100, 0).unwrap();
+        assert_eq!(sync.memories_embedded, 3);
+        assert_eq!(sync.turns_embedded, 2);
+
+        // Pure FTS5 returns ZERO hits for the zero-overlap semantic queries.
+        assert!(ledger
+            .search_memories_ranked("editor preference", 5)
+            .unwrap()
+            .is_empty());
+        assert!(ledger
+            .search_past_turns("build failure", 5)
+            .unwrap()
+            .is_empty());
+
+        // Hybrid RRF recall surfaces the semantic memory & turn hits cleanly!
+        let mem_hits = ledger
+            .search_memories_hybrid("editor preference", 5, Some(&embedder))
+            .unwrap();
+        assert_eq!(mem_hits.len(), 1);
+        assert_eq!(mem_hits[0].id, mem_neovim.id);
+        assert!(mem_hits.iter().all(|m| m.id != mem_coffee.id));
+
+        let turn_hits = ledger
+            .search_past_turns_hybrid("build failure", 5, Some(&embedder))
+            .unwrap();
+        assert_eq!(turn_hits.len(), 1);
+        assert_eq!(turn_hits[0].id, turn_clippy.id);
+        assert!(turn_hits.iter().all(|t| t.id != turn_espresso.id));
+
+        // Dual-signal (lexical + semantic) match works seamlessly.
+        let waybar_hits = ledger
+            .search_memories_hybrid("waybar", 5, Some(&embedder))
+            .unwrap();
+        assert_eq!(waybar_hits.len(), 1);
+        assert_eq!(waybar_hits[0].id, mem_waybar.id);
+
+        // Blank query delegates straight to FTS5 / list with ZERO ONNX call!
+        let calls_before_blank = topic_impl.query_calls.load(Ordering::SeqCst);
+        let blank_mems = ledger
+            .search_memories_hybrid("   ", 2, Some(&embedder))
+            .unwrap();
+        assert_eq!(blank_mems.len(), 2);
+        let blank_turns = ledger
+            .search_past_turns_hybrid("   ", 2, Some(&embedder))
+            .unwrap();
+        assert!(blank_turns.is_empty());
+        assert_eq!(
+            topic_impl.query_calls.load(Ordering::SeqCst),
+            calls_before_blank,
+            "blank queries must never invoke embed_query"
+        );
+
+        // `None` embedder delegates cleanly to pure FTS5.
+        assert!(ledger
+            .search_memories_hybrid("editor preference", 5, None)
+            .unwrap()
+            .is_empty());
+        let fts_mem = ledger
+            .search_memories_hybrid("catppuccin", 5, None)
+            .unwrap();
+        assert_eq!(fts_mem.len(), 1);
+        assert_eq!(fts_mem[0].id, mem_neovim.id);
+
+        assert!(ledger
+            .search_past_turns_hybrid("build failure", 5, None)
+            .unwrap()
+            .is_empty());
+        let fts_turn = ledger
+            .search_past_turns_hybrid("clippy", 5, None)
+            .unwrap();
+        assert_eq!(fts_turn.len(), 1);
+        assert_eq!(fts_turn[0].id, turn_clippy.id);
+
+        // Unavailable embedder returns pure FTS5 results with ZERO `embed_query` calls.
+        let unavail_impl = Arc::new(TopicTestEmbedder {
+            available: false,
+            fail_queries: false,
+            query_calls: AtomicUsize::new(0),
+        });
+        let unavail_emb: Arc<dyn EmbeddingBackend> = unavail_impl.clone();
+        let unavail_mem = ledger
+            .search_memories_hybrid("catppuccin", 5, Some(&unavail_emb))
+            .unwrap();
+        assert_eq!(unavail_mem.len(), 1);
+        assert_eq!(unavail_mem[0].id, mem_neovim.id);
+        let unavail_turn = ledger
+            .search_past_turns_hybrid("clippy", 5, Some(&unavail_emb))
+            .unwrap();
+        assert_eq!(unavail_turn.len(), 1);
+        assert_eq!(unavail_turn[0].id, turn_clippy.id);
+        assert_eq!(
+            unavail_impl.query_calls.load(Ordering::SeqCst),
+            0,
+            "unavailable embedder must never invoke embed_query"
+        );
+
+        // Runtime query inference error degrades gracefully to FTS5 without failing.
+        let failing_emb: Arc<dyn EmbeddingBackend> = Arc::new(TopicTestEmbedder {
+            available: true,
+            fail_queries: true,
+            query_calls: AtomicUsize::new(0),
+        });
+        let fallback_mem = ledger
+            .search_memories_hybrid("catppuccin", 5, Some(&failing_emb))
+            .unwrap();
+        assert_eq!(fallback_mem.len(), 1);
+        assert_eq!(fallback_mem[0].id, mem_neovim.id);
+        let fallback_turn = ledger
+            .search_past_turns_hybrid("clippy", 5, Some(&failing_emb))
+            .unwrap();
+        assert_eq!(fallback_turn.len(), 1);
+        assert_eq!(fallback_turn[0].id, turn_clippy.id);
     }
 }

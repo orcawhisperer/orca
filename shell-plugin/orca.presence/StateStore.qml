@@ -52,6 +52,7 @@ Item {
   property var activeGlance: null
   property var drawerSurfaces: []
   property var usageSummary: Model.defaultUsageSummary()
+  property var fileIndexSummary: null
   property int _openPanelCount: 0
   readonly property bool panelOpen: _openPanelCount > 0
   readonly property int drawerSurfaceCount: drawerSurfaces ? drawerSurfaces.length : 0
@@ -92,6 +93,9 @@ Item {
     if (!Model.isSameUsageSummary(usageSummary, next.usage_summary)) {
       usageSummary = next.usage_summary
     }
+    if (!Model.isSameFileIndexSummary(fileIndexSummary, next.file_index_summary)) {
+      fileIndexSummary = next.file_index_summary
+    }
     stateLoaded = true
     if (!watchLevel && audioLevel !== 0.0) {
       audioLevel = 0.0
@@ -104,6 +108,7 @@ Item {
     if (activeGlance !== null) activeGlance = null
     if (drawerSurfaces.length > 0) drawerSurfaces = []
     usageSummary = Model.defaultUsageSummary()
+    if (fileIndexSummary !== null) fileIndexSummary = null
     stateLoaded = false
     audioLevel = 0.0
   }

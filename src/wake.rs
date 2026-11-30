@@ -763,8 +763,8 @@ impl OwwFeatureBuffers {
                 self.mel_since_last_embed = 0;
                 let start = self.mel_frames.len() - OWW_MEL_WINDOW_FRAMES;
                 let mut flat = Vec::with_capacity(OWW_MEL_WINDOW_FRAMES * OWW_MEL_BINS);
-                for idx in start..self.mel_frames.len() {
-                    flat.extend_from_slice(&self.mel_frames[idx]);
+                for frame in self.mel_frames.iter().skip(start) {
+                    flat.extend_from_slice(frame);
                 }
                 windows.push(flat);
             }
@@ -998,10 +998,36 @@ fn deterministic_baseline_audio(sample_count: usize) -> Vec<i16> {
     samples
 }
 
+/// Maximum rolling pre-buffer tail retained by [`WakeCommandCapture`] as boundary cushion for
+/// fast continuous one-breath speech (`96 ms` = 3 × 32 ms frames = `1,536` samples at 16 kHz).
+/// Never retains the full 1,000 ms `"Hey Orca"` wake phrase!
+pub const POST_WAKE_LEADIN_MS: u64 = 96;
+/// Sample count corresponding to [`POST_WAKE_LEADIN_MS`] at 16 kHz (`3 * 512 = 1,536`).
+pub const POST_WAKE_LEADIN_SAMPLES: usize = 3 * VAD_FRAME_SAMPLES;
+/// Grace window immediately after wake trigger (`6 × 32 ms = 192 ms`) during which trailing
+/// vowel energy from `"Orca"` is buffered for continuous speech but does NOT count toward
+/// post-wake command speech detection.
+pub const WAKE_TAIL_GRACE_FRAMES: usize = 6;
+/// Minimum voiced frames AFTER [`WAKE_TAIL_GRACE_FRAMES`] (`3 × 32 ms = 96 ms`) required to
+/// treat the capture as a real spoken command instead of a bare wake word.
+pub const MIN_POST_WAKE_SPEECH_FRAMES: usize = 3;
+/// Pre-speech padding (`6 × 32 ms = 192 ms` = `3,072` samples) retained before the first
+/// post-grace voiced frame when trimming command audio.
+pub const PRE_SPEECH_PAD_SAMPLES: usize = 6 * VAD_FRAME_SAMPLES;
+/// Minimum silent listening window after wake trigger (`5,000 ms` / 32 ms = `156` frames, ~5 s)
+/// before declaring a bare wake word, letting the user speak naturally anytime within 5 seconds
+/// without being interrupted by a greeting prompt.
+pub const MIN_POST_WAKE_LISTEN_MS: u64 = 5_000;
+
 /// Pure end-of-speech state machine after a wake-word detection.
 ///
-/// Captures the rolling pre-buffer (~1 s) plus post-trigger speech until either
-/// `trailing_silence_ms` (~550 ms) of VAD silence elapses or `max_command_ms` is reached.
+/// Discards the full 1,000 ms rolling `"Hey Orca"` pre-buffer (retaining at most
+/// [`POST_WAKE_LEADIN_SAMPLES`] = 96 ms as boundary cushion for continuous speech), ignores
+/// wake-tail vowel energy during [`WAKE_TAIL_GRACE_FRAMES`] (192 ms), requires at least
+/// [`MIN_POST_WAKE_SPEECH_FRAMES`] (96 ms) of genuine post-grace speech to classify the capture
+/// as a command rather than a bare wake, waits silently up to [`MIN_POST_WAKE_LISTEN_MS`] (~5 s)
+/// before declaring a bare wake, and endpoints on `trailing_silence_ms` or
+/// `MIN_POST_WAKE_LISTEN_MS + max_command_ms`.
 #[derive(Debug, Clone)]
 pub struct WakeCommandCapture {
     samples: Vec<i16>,
@@ -1012,6 +1038,10 @@ pub struct WakeCommandCapture {
     heard_speech_after_wake: bool,
     min_post_wake_frames: usize,
     post_wake_frames: usize,
+    grace_speech_frames: usize,
+    post_wake_speech_frames: usize,
+    first_command_sample_idx: Option<usize>,
+    continuous_from_wake: bool,
 }
 
 impl WakeCommandCapture {
@@ -1019,17 +1049,27 @@ impl WakeCommandCapture {
         let frame_ms = (VAD_FRAME_SAMPLES as u64 * 1000) / CAPTURE_SAMPLE_RATE_HZ as u64; // 32 ms
         let trailing_silence_frames_limit =
             (config.trailing_silence_ms.max(frame_ms) / frame_ms).max(1) as usize;
-        // Wait at least 640 ms after wake trigger before allowing silence endpointing
-        // so brief pauses between "Hey Orca" and the command aren't cut off prematurely.
-        let min_post_wake_frames = (640 / frame_ms).max(1) as usize;
+        // Wait silently for ~5 seconds (5,000 ms / 32 ms = 156 frames) after wake trigger before
+        // declaring a bare wake so the user can speak naturally anytime within those 5 seconds.
+        let min_post_wake_frames = (MIN_POST_WAKE_LISTEN_MS / frame_ms).max(1) as usize;
+        // Trim any 1,000 ms rolling pre-buffer to at most 96 ms (1,536 samples) boundary cushion
+        // so the spoken "Hey Orca" wake phrase is NEVER forwarded to ASR!
+        let leadin = if pre_buffer.len() > POST_WAKE_LEADIN_SAMPLES {
+            pre_buffer[pre_buffer.len() - POST_WAKE_LEADIN_SAMPLES..].to_vec()
+        } else {
+            pre_buffer
+        };
+        // Budget the full 5s initial silent wait PLUS `config.max_command_ms` so pausing 4.5s
+        // before speaking a full-length command is never cut off early.
+        let max_post_ms = MIN_POST_WAKE_LISTEN_MS.saturating_add(config.max_command_ms);
         let max_post_samples =
-            ((config.max_command_ms as u128 * CAPTURE_SAMPLE_RATE_HZ as u128) / 1000) as usize;
-        let max_samples = pre_buffer
+            ((max_post_ms as u128 * CAPTURE_SAMPLE_RATE_HZ as u128) / 1000) as usize;
+        let max_samples = leadin
             .len()
             .saturating_add(max_post_samples.max(VAD_FRAME_SAMPLES));
 
         Self {
-            samples: pre_buffer,
+            samples: leadin,
             wake_score,
             silence_frames: 0,
             trailing_silence_frames_limit,
@@ -1037,18 +1077,42 @@ impl WakeCommandCapture {
             heard_speech_after_wake: false,
             min_post_wake_frames,
             post_wake_frames: 0,
+            grace_speech_frames: 0,
+            post_wake_speech_frames: 0,
+            first_command_sample_idx: None,
+            continuous_from_wake: false,
         }
     }
 
     /// Feeds one 512-sample (32 ms) frame and its Silero VAD probability.
-    /// Returns `true` when the command utterance has ended and is ready for ASR.
+    /// Returns `true` when post-wake listening has endpointed (either as a spoken command or as a
+    /// bare wake word — inspect [`Self::has_post_wake_speech`] to distinguish).
     pub fn push_frame(&mut self, frame: &[i16], vad_prob: f32, vad_threshold: f32) -> bool {
+        let frame_start_idx = self.samples.len();
         self.samples.extend_from_slice(frame);
         self.post_wake_frames += 1;
 
         if vad_prob >= vad_threshold {
-            self.heard_speech_after_wake = true;
             self.silence_frames = 0;
+            if self.post_wake_frames <= WAKE_TAIL_GRACE_FRAMES {
+                // Buffer frames during the wake-tail grace window so continuous one-breath
+                // speech never drops a syllable, but do NOT count trailing "Orca" vowel energy
+                // as genuine post-wake command speech.
+                self.grace_speech_frames += 1;
+            } else {
+                self.post_wake_speech_frames += 1;
+                if self.first_command_sample_idx.is_none() {
+                    self.first_command_sample_idx = Some(frame_start_idx);
+                    if self.post_wake_frames == WAKE_TAIL_GRACE_FRAMES + 1
+                        && self.grace_speech_frames == WAKE_TAIL_GRACE_FRAMES
+                    {
+                        self.continuous_from_wake = true;
+                    }
+                }
+                if self.post_wake_speech_frames >= MIN_POST_WAKE_SPEECH_FRAMES {
+                    self.heard_speech_after_wake = true;
+                }
+            }
         } else {
             self.silence_frames += 1;
         }
@@ -1062,8 +1126,32 @@ impl WakeCommandCapture {
         ready_to_endpoint && self.silence_frames >= self.trailing_silence_frames_limit
     }
 
+    /// Returns `true` when at least [`MIN_POST_WAKE_SPEECH_FRAMES`] of genuine speech were heard
+    /// after the [`WAKE_TAIL_GRACE_FRAMES`] wake-tail grace window.
+    pub fn has_post_wake_speech(&self) -> bool {
+        self.heard_speech_after_wake
+    }
+
+    /// Returns trimmed post-wake command samples when [`Self::has_post_wake_speech`] is `true`,
+    /// or an empty `Vec` when only a bare wake word was spoken.
+    pub fn into_command_samples_and_score(self) -> (Vec<i16>, f64) {
+        if !self.heard_speech_after_wake {
+            return (Vec::new(), self.wake_score);
+        }
+        let start_idx = if self.continuous_from_wake {
+            0
+        } else {
+            self.first_command_sample_idx
+                .map(|idx| idx.saturating_sub(PRE_SPEECH_PAD_SAMPLES))
+                .unwrap_or(0)
+                .min(self.samples.len())
+        };
+        (self.samples[start_idx..].to_vec(), self.wake_score)
+    }
+
+    /// Returns trimmed post-wake command samples (or empty `Vec` on bare wake) and wake score.
     pub fn into_samples_and_score(self) -> (Vec<i16>, f64) {
-        (self.samples, self.wake_score)
+        self.into_command_samples_and_score()
     }
 }
 
@@ -1080,10 +1168,14 @@ pub struct WakeEvent {
 ///
 /// - `Detected` fires immediately when `score >= wake_cfg.threshold` so `orcad` can perform
 ///   `<2ms` TTS barge-in cancellation and show the `"Listening..."` status pill right away.
-/// - `SegmentReady` fires once Silero VAD detects trailing silence and writes the command WAV.
+/// - `SegmentReady` fires once Silero VAD captures genuine post-wake command speech, detects
+///   trailing silence, and writes the trimmed command WAV.
+/// - `BareWake` fires when the user spoke only the wake phrase (`"Hey Orca"`) followed by
+///   silence with no post-wake command so `orcad` can acknowledge locally and open a follow-up
+///   listen window without sending the wake phrase to ASR or the LLM.
 /// - `CaptureAborted` fires whenever an active post-wake capture is discarded without emitting
-///   `SegmentReady` (e.g., paused for PTT, wake toggled off, mic muted, capture error, or WAV failure)
-///   so `orcad` releases its `orca_active` submap hold without leaking.
+///   `SegmentReady` or `BareWake` (e.g., paused for PTT, wake toggled off, mic muted, capture
+///   error, or WAV failure) so `orcad` releases its `orca_active` submap hold without leaking.
 #[derive(Debug, Clone)]
 pub enum WakeNotification {
     Detected {
@@ -1091,6 +1183,13 @@ pub enum WakeNotification {
         model_used: String,
     },
     SegmentReady(WakeEvent),
+    /// User spoke only the wake phrase ("Hey Orca") followed by silence (no post-wake command).
+    /// `orcad` should acknowledge locally ("How can I help?") and open a follow-up listen window
+    /// WITHOUT sending the wake phrase to ASR or the LLM!
+    BareWake {
+        wake_score: f64,
+        model_used: String,
+    },
     CaptureAborted,
 }
 
@@ -1840,43 +1939,69 @@ async fn run_wake_loop(
                 } => {
                     if let Some(mut capture) = active_capture.take() {
                         if capture.push_frame(&frame, vad_prob, wake_cfg.vad_threshold) {
-                            let (samples, score) = capture.into_samples_and_score();
-                            match write_wav_i16(&wake_wav_path, &samples, CAPTURE_SAMPLE_RATE_HZ) {
-                                Ok(audio_duration_ms) => {
-                                    debug!(
-                                        score,
-                                        audio_duration_ms,
-                                        wav = %wake_wav_path.display(),
-                                        "wake command segment captured"
-                                    );
-                                    let event = WakeEvent {
-                                        wav_path: wake_wav_path.clone(),
+                            if !capture.has_post_wake_speech() {
+                                let (_, score) = capture.into_command_samples_and_score();
+                                info!(
+                                    score,
+                                    model = %model_used,
+                                    "Bare wake word detected with no trailing command"
+                                );
+                                let sent = tokio::select! {
+                                    biased;
+                                    _ = shutdown.cancelled() => false,
+                                    res = notifications_tx.send(WakeNotification::BareWake {
                                         wake_score: score,
-                                        audio_duration_ms,
                                         model_used,
-                                    };
-                                    let sent = tokio::select! {
-                                        biased;
-                                        _ = shutdown.cancelled() => false,
-                                        res = notifications_tx.send(WakeNotification::SegmentReady(event)) => res.is_ok(),
-                                    };
-                                    if !sent {
-                                        stream.stop().await;
-                                        return;
+                                    }) => res.is_ok(),
+                                };
+                                pre_buffer.clear();
+                                if let Ok(mut guard) = engine.lock() {
+                                    guard.on_command_capture_finished();
+                                }
+                                if !sent {
+                                    stream.stop().await;
+                                    return;
+                                }
+                            } else {
+                                let (samples, score) = capture.into_command_samples_and_score();
+                                match write_wav_i16(&wake_wav_path, &samples, CAPTURE_SAMPLE_RATE_HZ)
+                                {
+                                    Ok(audio_duration_ms) => {
+                                        debug!(
+                                            score,
+                                            audio_duration_ms,
+                                            wav = %wake_wav_path.display(),
+                                            "wake command segment captured"
+                                        );
+                                        let event = WakeEvent {
+                                            wav_path: wake_wav_path.clone(),
+                                            wake_score: score,
+                                            audio_duration_ms,
+                                            model_used,
+                                        };
+                                        let sent = tokio::select! {
+                                            biased;
+                                            _ = shutdown.cancelled() => false,
+                                            res = notifications_tx.send(WakeNotification::SegmentReady(event)) => res.is_ok(),
+                                        };
+                                        if !sent {
+                                            stream.stop().await;
+                                            return;
+                                        }
+                                    }
+                                    Err(err) => {
+                                        warn!(error = %err, "failed writing wake command WAV");
+                                        tokio::select! {
+                                            biased;
+                                            _ = shutdown.cancelled() => {}
+                                            _ = notifications_tx.send(WakeNotification::CaptureAborted) => {}
+                                        }
                                     }
                                 }
-                                Err(err) => {
-                                    warn!(error = %err, "failed writing wake command WAV");
-                                    tokio::select! {
-                                        biased;
-                                        _ = shutdown.cancelled() => {}
-                                        _ = notifications_tx.send(WakeNotification::CaptureAborted) => {}
-                                    }
+                                pre_buffer.clear();
+                                if let Ok(mut guard) = engine.lock() {
+                                    guard.on_command_capture_finished();
                                 }
-                            }
-                            pre_buffer.clear();
-                            if let Ok(mut guard) = engine.lock() {
-                                guard.on_command_capture_finished();
                             }
                         } else {
                             active_capture = Some(capture);
@@ -2113,7 +2238,166 @@ mod tests {
     }
 
     #[test]
-    fn wake_command_capture_preserves_prebuffer_and_endpoints_on_silence() {
+    fn wake_command_capture_bare_wake_drops_prebuffer_and_reports_no_speech() {
+        let cfg = WakeConfig {
+            trailing_silence_ms: 550,
+            max_command_ms: 5000,
+            vad_threshold: 0.5,
+            ..WakeConfig::default()
+        };
+        // Full 1,000 ms "Hey Orca" rolling pre-buffer followed by pure silence.
+        let pre = vec![42i16; 16_000];
+        let mut cap = WakeCommandCapture::start(pre, 0.91, &cfg);
+
+        // Must wait silently for the full 5-second window (5,000 ms / 32 ms = 156 frames)
+        // before declaring a bare wake.
+        let mut ended_at = None;
+        for i in 1..=200 {
+            if cap.push_frame(&[0i16; VAD_FRAME_SAMPLES], 0.05, 0.5) {
+                ended_at = Some(i);
+                break;
+            }
+        }
+        assert_eq!(ended_at, Some(156));
+        assert!(
+            !cap.has_post_wake_speech(),
+            "silence after wake must be classified as bare wake, not command speech"
+        );
+        let (samples, score) = cap.into_command_samples_and_score();
+        assert!(
+            samples.is_empty(),
+            "bare wake must NEVER forward the 1,000 ms pre-buffer to ASR"
+        );
+        assert!((score - 0.91).abs() < 1e-6);
+    }
+
+    #[test]
+    fn wake_command_capture_ignores_wake_tail_vowel_energy_in_grace_window() {
+        let cfg = WakeConfig {
+            trailing_silence_ms: 550,
+            max_command_ms: 5000,
+            vad_threshold: 0.5,
+            ..WakeConfig::default()
+        };
+
+        // Test 1..=6 voiced frames immediately after trigger (final vowel "a" of "Orca")
+        // followed by silence: every case MUST wait ~5s and stay a bare wake!
+        for tail_frames in [1usize, 4, WAKE_TAIL_GRACE_FRAMES] {
+            let pre = vec![42i16; 16_000];
+            let mut cap = WakeCommandCapture::start(pre, 0.88, &cfg);
+
+            for _ in 0..tail_frames {
+                assert!(
+                    !cap.push_frame(&[500i16; VAD_FRAME_SAMPLES], 0.92, 0.5),
+                    "grace-window vowel tail must not endpoint early"
+                );
+            }
+
+            let mut ended_at = None;
+            for i in (tail_frames + 1)..=200 {
+                if cap.push_frame(&[0i16; VAD_FRAME_SAMPLES], 0.04, 0.5) {
+                    ended_at = Some(i);
+                    break;
+                }
+            }
+            assert_eq!(ended_at, Some(156), "tail_frames={tail_frames}");
+            assert!(
+                !cap.has_post_wake_speech(),
+                "tail_frames={tail_frames} inside grace window must NOT false-trigger ASR"
+            );
+            let (samples, score) = cap.into_samples_and_score();
+            assert!(samples.is_empty(), "tail_frames={tail_frames}");
+            assert!((score - 0.88).abs() < 1e-6);
+        }
+
+        // 2 brief transient frames after the grace window (< MIN_POST_WAKE_SPEECH_FRAMES = 3)
+        // followed by silence also stays a bare wake after the 5-second window.
+        let mut cap = WakeCommandCapture::start(vec![42i16; 16_000], 0.85, &cfg);
+        for _ in 0..WAKE_TAIL_GRACE_FRAMES {
+            assert!(!cap.push_frame(&[0i16; VAD_FRAME_SAMPLES], 0.05, 0.5));
+        }
+        assert!(!cap.push_frame(&[300i16; VAD_FRAME_SAMPLES], 0.80, 0.5));
+        assert!(!cap.push_frame(&[300i16; VAD_FRAME_SAMPLES], 0.80, 0.5));
+        let mut ended_at = None;
+        for i in (WAKE_TAIL_GRACE_FRAMES + 3)..=200 {
+            if cap.push_frame(&[0i16; VAD_FRAME_SAMPLES], 0.05, 0.5) {
+                ended_at = Some(i);
+                break;
+            }
+        }
+        assert_eq!(ended_at, Some(156));
+        assert!(!cap.has_post_wake_speech());
+        assert!(cap.into_command_samples_and_score().0.is_empty());
+    }
+
+    #[test]
+    fn wake_command_capture_trims_post_wake_speech_and_excludes_1s_prebuffer() {
+        let cfg = WakeConfig {
+            trailing_silence_ms: 550,
+            max_command_ms: 5000,
+            vad_threshold: 0.5,
+            ..WakeConfig::default()
+        };
+
+        // Case 1: Silence during grace window, then 5 genuine post-wake speech frames + trailing silence.
+        let pre = vec![42i16; 16_000];
+        let mut cap = WakeCommandCapture::start(pre, 0.87, &cfg);
+        for _ in 0..WAKE_TAIL_GRACE_FRAMES {
+            assert!(!cap.push_frame(&[10i16; VAD_FRAME_SAMPLES], 0.05, 0.5));
+        }
+        for _ in 0..5 {
+            assert!(!cap.push_frame(&[200i16; VAD_FRAME_SAMPLES], 0.9, 0.5));
+        }
+        // 550 ms / 32 ms = 17 trailing silence frames.
+        let mut ended_at = None;
+        for i in 1..=25 {
+            if cap.push_frame(&[0i16; VAD_FRAME_SAMPLES], 0.05, 0.5) {
+                ended_at = Some(i);
+                break;
+            }
+        }
+        assert_eq!(ended_at, Some(17));
+        assert!(cap.has_post_wake_speech());
+        let (samples, score) = cap.into_command_samples_and_score();
+        // Trimmed audio starts at frame 1 (6 grace pad + 5 speech + 17 trailing silence = 28 frames),
+        // completely excluding the 16,000-sample (1,000 ms) "Hey Orca" pre-buffer!
+        assert_eq!(samples.len(), (6 + 5 + 17) * VAD_FRAME_SAMPLES);
+        assert!(samples.len() < 16_000);
+        assert_eq!(samples[0], 10);
+        assert!(!samples.contains(&42));
+        assert!((score - 0.87).abs() < 1e-6);
+
+        // Case 2: Continuous one-breath speech right across trigger keeps AT MOST the tiny
+        // 96 ms boundary cushion (1,536 samples), NEVER the 1,000 ms pre-buffer.
+        let mut cap_fast = WakeCommandCapture::start(vec![42i16; 16_000], 0.93, &cfg);
+        for _ in 0..WAKE_TAIL_GRACE_FRAMES {
+            assert!(!cap_fast.push_frame(&[150i16; VAD_FRAME_SAMPLES], 0.92, 0.5));
+        }
+        for _ in 0..5 {
+            assert!(!cap_fast.push_frame(&[250i16; VAD_FRAME_SAMPLES], 0.92, 0.5));
+        }
+        let mut ended_fast = None;
+        for i in 1..=25 {
+            if cap_fast.push_frame(&[0i16; VAD_FRAME_SAMPLES], 0.05, 0.5) {
+                ended_fast = Some(i);
+                break;
+            }
+        }
+        assert_eq!(ended_fast, Some(17));
+        assert!(cap_fast.has_post_wake_speech());
+        let (fast_samples, _) = cap_fast.into_command_samples_and_score();
+        assert_eq!(
+            fast_samples.len(),
+            POST_WAKE_LEADIN_SAMPLES + (6 + 5 + 17) * VAD_FRAME_SAMPLES
+        );
+        assert_eq!(
+            fast_samples.iter().take_while(|&&s| s == 42).count(),
+            POST_WAKE_LEADIN_SAMPLES
+        );
+    }
+
+    #[test]
+    fn wake_command_capture_allows_700ms_natural_pause_before_command() {
         let cfg = WakeConfig {
             trailing_silence_ms: 550,
             max_command_ms: 5000,
@@ -2121,25 +2405,122 @@ mod tests {
             ..WakeConfig::default()
         };
         let pre = vec![42i16; 16_000];
-        let mut cap = WakeCommandCapture::start(pre, 0.87, &cfg);
+        let mut cap = WakeCommandCapture::start(pre, 0.89, &cfg);
 
-        // 2 speech frames (64 ms)
-        assert!(!cap.push_frame(&[100i16; VAD_FRAME_SAMPLES], 0.9, 0.5));
-        assert!(!cap.push_frame(&[100i16; VAD_FRAME_SAMPLES], 0.8, 0.5));
+        // 2 frames of trailing "Orca" vowel (64 ms) + 20 frames of natural breath pause (640 ms)
+        // = 704 ms total pause before the user starts speaking their command.
+        for _ in 0..2 {
+            assert!(!cap.push_frame(&[77i16; VAD_FRAME_SAMPLES], 0.88, 0.5));
+        }
+        for _ in 0..20 {
+            assert!(
+                !cap.push_frame(&[5i16; VAD_FRAME_SAMPLES], 0.04, 0.5),
+                "700 ms natural pause after 'Hey Orca' must NOT endpoint prematurely"
+            );
+        }
 
-        // 550ms / 32ms = 17 trailing silence frames.
+        // User speaks command for 5 frames (160 ms), then pauses for trailing silence.
+        for _ in 0..5 {
+            assert!(!cap.push_frame(&[300i16; VAD_FRAME_SAMPLES], 0.94, 0.5));
+        }
         let mut ended_at = None;
-        for i in 1..=20 {
-            if cap.push_frame(&[0i16; VAD_FRAME_SAMPLES], 0.05, 0.5) {
+        for i in 1..=25 {
+            if cap.push_frame(&[0i16; VAD_FRAME_SAMPLES], 0.04, 0.5) {
                 ended_at = Some(i);
                 break;
             }
         }
         assert_eq!(ended_at, Some(17));
-        let (samples, score) = cap.into_samples_and_score();
-        assert_eq!(samples[0], 42);
-        assert_eq!(samples.len(), 16_000 + 19 * VAD_FRAME_SAMPLES);
-        assert!((score - 0.87).abs() < 1e-6);
+        assert!(cap.has_post_wake_speech());
+
+        let (samples, score) = cap.into_command_samples_and_score();
+        // Trimmed to 192 ms (6 frames) pre-speech pad + 5 speech + 17 silence = 28 frames.
+        // Both the 1,000 ms pre-buffer (42) AND the trailing "Orca" vowel frames (77) are stripped!
+        assert_eq!(samples.len(), (6 + 5 + 17) * VAD_FRAME_SAMPLES);
+        assert!(!samples.contains(&42));
+        assert!(!samples.contains(&77));
+        assert_eq!(samples[0], 5);
+        assert_eq!(samples[PRE_SPEECH_PAD_SAMPLES], 300);
+        assert!((score - 0.89).abs() < 1e-6);
+    }
+
+    #[test]
+    fn wake_command_capture_captures_mid_window_3500ms_and_4500ms_full_command() {
+        // Case 1: User pauses 3.5 seconds (110 × 32 ms = 3,520 ms) after "Hey Orca", then speaks.
+        let cfg = WakeConfig {
+            trailing_silence_ms: 550,
+            max_command_ms: 5000,
+            vad_threshold: 0.5,
+            ..WakeConfig::default()
+        };
+        let mut cap = WakeCommandCapture::start(vec![42i16; 16_000], 0.90, &cfg);
+        for _ in 0..3 {
+            assert!(!cap.push_frame(&[77i16; VAD_FRAME_SAMPLES], 0.88, 0.5));
+        }
+        for _ in 0..107 {
+            assert!(
+                !cap.push_frame(&[5i16; VAD_FRAME_SAMPLES], 0.04, 0.5),
+                "3.5s silent wait after wake must not endpoint early"
+            );
+        }
+        // User speaks 5 voiced frames, then pauses 550 ms (17 trailing silence frames).
+        for _ in 0..5 {
+            assert!(!cap.push_frame(&[320i16; VAD_FRAME_SAMPLES], 0.94, 0.5));
+        }
+        let mut ended_at = None;
+        for i in 1..=25 {
+            if cap.push_frame(&[0i16; VAD_FRAME_SAMPLES], 0.04, 0.5) {
+                ended_at = Some(i);
+                break;
+            }
+        }
+        assert_eq!(ended_at, Some(17));
+        assert!(cap.has_post_wake_speech());
+        let (samples, score) = cap.into_command_samples_and_score();
+        // Trimmed to ONLY 192 ms pre-speech pad + 5 speech + 17 trailing silence = 28 frames;
+        // the entire 3.5s dead air, wake tail (77), and 1s pre-buffer (42) are stripped!
+        assert_eq!(samples.len(), (6 + 5 + 17) * VAD_FRAME_SAMPLES);
+        assert!(!samples.contains(&42));
+        assert!(!samples.contains(&77));
+        assert_eq!(samples[0], 5);
+        assert_eq!(samples[PRE_SPEECH_PAD_SAMPLES], 320);
+        assert!((score - 0.90).abs() < 1e-6);
+
+        // Case 2: User pauses 4.5 seconds (141 × 32 ms = 4,512 ms) and then speaks a full
+        // `max_command_ms` (2,000 ms = 62 frames) command: `max_samples` MUST budget
+        // `MIN_POST_WAKE_LISTEN_MS + max_command_ms` so the command is NEVER cut off early!
+        let short_cmd_cfg = WakeConfig {
+            trailing_silence_ms: 550,
+            max_command_ms: 2000,
+            vad_threshold: 0.5,
+            ..WakeConfig::default()
+        };
+        let mut cap_late = WakeCommandCapture::start(vec![42i16; 16_000], 0.92, &short_cmd_cfg);
+        for _ in 0..141 {
+            assert!(
+                !cap_late.push_frame(&[5i16; VAD_FRAME_SAMPLES], 0.03, 0.5),
+                "4.5s silent wait must stay open"
+            );
+        }
+        for frame_idx in 0..62 {
+            assert!(
+                !cap_late.push_frame(&[400i16; VAD_FRAME_SAMPLES], 0.95, 0.5),
+                "full 2s command after 4.5s wait must not hit max_samples early (frame {frame_idx})"
+            );
+        }
+        // Ends cleanly on trailing silence (or max_samples cap right after).
+        let mut ended_late = false;
+        for _ in 0..20 {
+            if cap_late.push_frame(&[0i16; VAD_FRAME_SAMPLES], 0.03, 0.5) {
+                ended_late = true;
+                break;
+            }
+        }
+        assert!(ended_late);
+        assert!(cap_late.has_post_wake_speech());
+        let (late_samples, _) = cap_late.into_command_samples_and_score();
+        assert!(!late_samples.contains(&42));
+        assert!(late_samples.len() >= (6 + 62) * VAD_FRAME_SAMPLES);
     }
 
     #[test]

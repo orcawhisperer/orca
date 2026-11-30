@@ -454,6 +454,84 @@ function formatUsdCost(usd) {
   return n.toFixed(2)
 }
 
+var VALID_FILE_INDEX_STATES = {
+  idle: true,
+  scanning: true,
+  ready: true
+}
+
+var MAX_FILE_INDEX_LABEL = 48
+
+function parseFileIndexSummary(raw) {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null
+  var state = typeof raw.state === "string" && VALID_FILE_INDEX_STATES[raw.state]
+    ? raw.state
+    : "idle"
+  return {
+    state: state,
+    roots_done: typeof raw.roots_done === "number"
+      ? Math.round(clampNumber(raw.roots_done, 0, 100000, 0))
+      : 0,
+    roots_total: typeof raw.roots_total === "number"
+      ? Math.round(clampNumber(raw.roots_total, 0, 100000, 0))
+      : 0,
+    total_files: typeof raw.total_files === "number"
+      ? Math.round(clampNumber(raw.total_files, 0, 100000000, 0))
+      : 0,
+    total_folders: typeof raw.total_folders === "number"
+      ? Math.round(clampNumber(raw.total_folders, 0, 100000000, 0))
+      : 0,
+    total_snippets: typeof raw.total_snippets === "number"
+      ? Math.round(clampNumber(raw.total_snippets, 0, 100000000, 0))
+      : 0,
+    watched_dirs: typeof raw.watched_dirs === "number"
+      ? Math.round(clampNumber(raw.watched_dirs, 0, 1000000, 0))
+      : 0,
+    degraded_dirs: typeof raw.degraded_dirs === "number"
+      ? Math.round(clampNumber(raw.degraded_dirs, 0, 1000000, 0))
+      : 0,
+    last_scan_label: boundedString(raw.last_scan_label, MAX_FILE_INDEX_LABEL)
+  }
+}
+
+function isSameFileIndexSummary(a, b) {
+  if (a === b) return true
+  if (!a || !b || typeof a !== "object" || typeof b !== "object") return false
+  return a.state === b.state
+    && a.roots_done === b.roots_done
+    && a.roots_total === b.roots_total
+    && a.total_files === b.total_files
+    && a.total_folders === b.total_folders
+    && a.total_snippets === b.total_snippets
+    && a.watched_dirs === b.watched_dirs
+    && a.degraded_dirs === b.degraded_dirs
+    && a.last_scan_label === b.last_scan_label
+}
+
+function formatFileIndexSummary(summary) {
+  if (!summary || typeof summary !== "object") return ""
+  var state = typeof summary.state === "string" && VALID_FILE_INDEX_STATES[summary.state]
+    ? summary.state
+    : "idle"
+  if (state === "scanning") {
+    var totalRoots = Math.max(0, Math.round(Number(summary.roots_total) || 0))
+    var doneRoots = Math.max(0, Math.round(Number(summary.roots_done) || 0))
+    if (totalRoots > 0) {
+      return "Indexing " + Math.min(doneRoots, totalRoots) + "/" + totalRoots + "…"
+    }
+    return "Indexing…"
+  }
+  var totalFiles = Math.max(0, Math.round(Number(summary.total_files) || 0))
+  var totalFolders = Math.max(0, Math.round(Number(summary.total_folders) || 0))
+  var totalItems = totalFiles + totalFolders
+  var itemWord = totalItems === 1 ? "item" : "items"
+  if (state === "ready") {
+    var watched = Math.max(0, Math.round(Number(summary.watched_dirs) || 0))
+    return "Ready · " + totalItems + " " + itemWord + " · " + watched + " watched"
+  }
+  return totalItems > 0 ? ("Idle · " + totalItems + " " + itemWord) : "Idle"
+}
+
 function defaultState() {
   return {
     version: 1,
@@ -484,6 +562,7 @@ function defaultState() {
     active_glance: null,
     drawer_surfaces: [],
     usage_summary: defaultUsageSummary(),
+    file_index_summary: null,
     active_thread_turns: 0,
     discourse_mode: null,
     browser_connected: false,
@@ -1013,6 +1092,7 @@ function parseUiState(rawText) {
   }
 
   var usageSummary = parseUsageSummary(obj.usage_summary)
+  var fileIndexSummary = parseFileIndexSummary(obj.file_index_summary)
 
   var activeThreadTurns = typeof obj.active_thread_turns === "number"
     ? Math.round(clampNumber(obj.active_thread_turns, 0, 100000, 0))
@@ -1050,6 +1130,7 @@ function parseUiState(rawText) {
     active_glance: activeGlance,
     drawer_surfaces: drawerSurfaces,
     usage_summary: usageSummary,
+    file_index_summary: fileIndexSummary,
     active_thread_turns: activeThreadTurns,
     discourse_mode: discourseMode,
     browser_connected: obj.browser_connected === true,
@@ -1216,6 +1297,24 @@ function engineLabelKey(ttsEngine) {
   if (key === "piper") return "engine.piper"
   if (key === "noop") return "engine.noop"
   return ""
+}
+
+var VALID_DRAWER_TABS = {
+  now: true,
+  activity: true,
+  system: true
+}
+
+function normalizeDrawerTab(tab) {
+  return typeof tab === "string" && VALID_DRAWER_TABS[tab] ? tab : "now"
+}
+
+function shouldAutoFocusNowTab(panelOpen, prevSurfaceCount, nextSurfaceCount, awaitingCard) {
+  if (panelOpen !== true) return false
+  var prev = Math.max(0, Math.floor(Number(prevSurfaceCount) || 0))
+  var next = Math.max(0, Math.floor(Number(nextSurfaceCount) || 0))
+  if (next > prev) return true
+  return awaitingCard === true && next > 0
 }
 
 function formatTurnTime(tsUtc, locale) {

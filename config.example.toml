@@ -138,6 +138,37 @@ barge_in_aec_warmup_ms = 650        # Grace period after TTS playback starts so 
 vad_threshold = 0.55                # Silero VAD speech probability threshold (0.0..=1.0) for post-TTS follow-up listening
 max_continuous_turns = 12           # Hard safety cap on consecutive hands-free follow-up turns per burst
 
+[files]
+# Allowlist-first local index for high-signal user artifacts (PDFs, office/text docs,
+# media, archives, READMEs) stored in SQLite FTS5 (`file_index.db`). Automatically
+# skips bulky SDK/repo trees (e.g. google-cloud-sdk, node_modules, target, .git) and
+# respects per-directory `.orcaignore` opt-out files.
+enabled = true                      # Enable local file/document indexing and file lookup tools
+db_path = "~/.local/state/orca/file_index.db"  # SQLite FTS5 file index (0700 dir / 0600 DB; override via ORCA_FILE_INDEX_DB)
+roots = ["~/Documents", "~/Downloads", "~/Desktop", "~/Videos", "~/Music", "~/Pictures", "~/Work"]
+index_document_text = true          # Extract bounded PDF/text content into FTS5 via bwrap-sandboxed `pdftotext`
+watch_enabled = true                # Keep index live via scoped `inotify` directory watches
+max_watches = 4096                  # Hard cap on active `inotify` watches across indexed roots
+max_pdf_bytes = 52428800            # Max PDF size (50 MiB) eligible for sandboxed `pdftotext` extraction
+max_text_preview_chars = 3800       # Max extracted characters stored/returned for document previews
+
+[embeddings]
+# Optional local dense semantic embeddings (`bge-small-en-v1.5` INT8 ONNX) for hybrid
+# semantic + FTS5 recall over indexed files and personal memories. Consumes 0 MiB RAM
+# until model files are downloaded (`orca-ctl download-models --embed`), loads lazily
+# on first query/indexing pass, and unloads automatically after 5 minutes idle. Falls
+# back gracefully to pure SQLite FTS5 whenever model files are absent or disabled.
+enabled = true                      # 0 MiB RAM until model files exist; set false to force pure FTS5
+models_dir = "~/.local/share/orca/models"  # Override via ORCA_MODELS_DIR
+# ort_dylib_path = ""               # Auto-discovers: ORT_DYLIB_PATH -> /usr/lib/libonnxruntime.so -> ~/.local/share/orca/lib/libonnxruntime.so -> /opt/superwhisper/lib/libonnxruntime.so
+model_filename = "bge-small-en-v1.5-int8.onnx"
+vocab_filename = "bge-small-en-v1.5-vocab.txt"
+intra_threads = 4                   # ONNX Runtime intra-op CPU threads for embedding inference
+max_seq_len = 256                   # Maximum WordPiece token length per embedded text
+idle_unload_secs = 300              # Auto-unload ONNX session back to 0 MiB RAM after 5 min idle (0 = stay loaded)
+max_embedded_files = 15000          # Hard cap on f16 file vectors stored in file_index.db
+max_embedded_memories = 10000       # Hard cap on f16 memory/turn vectors stored in ledger.db
+
 # ----------------------------------------------------------------------------
 # Local $0 Voice Routines (separate file: ~/.config/orca/routines.toml, 0600)
 # ----------------------------------------------------------------------------

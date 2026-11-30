@@ -1384,6 +1384,78 @@ export async function executeOrcaPageCommand(command, payload = {}) {
     return id;
   }
 
+  function isDialogContainer(el) {
+    if (!el || el.nodeType !== 1) return false;
+    const role = normWs(getAttr(el, "role")).toLowerCase();
+    if (role === "dialog" || role === "alertdialog") return true;
+    if (getAttr(el, "aria-modal") === "true") return true;
+    if (tagOf(el) === "DIALOG" && (el.open === true || hasAttr(el, "open"))) {
+      return true;
+    }
+    return false;
+  }
+
+  function findEnclosingVisibleDialog(e) {
+    let cur = e;
+    let hops = 0;
+    while (cur && cur.nodeType === 1 && hops < 64) {
+      if (isDialogContainer(cur) && isVisibleElement(cur)) {
+        return cur;
+      }
+      cur = parentElementDeep(cur);
+      hops += 1;
+    }
+    return null;
+  }
+
+  function computeDialogLabel(dialogEl) {
+    if (!dialogEl || dialogEl.nodeType !== 1) return "";
+    const labelledBy = normWs(getAttr(dialogEl, "aria-labelledby"));
+    if (labelledBy) {
+      const pieces = [];
+      for (const id of labelledBy.split(" ")) {
+        const target = getElementByIdInScope(dialogEl, id);
+        if (target && safe(target)) {
+          const piece = refNodeText(target, new Set());
+          if (piece) pieces.push(piece);
+        }
+      }
+      const joined = normWs(pieces.join(" "));
+      if (joined) return capStr(joined, MAX_CONTEXT_CHARS);
+    }
+    const ariaLabel = normWs(getAttr(dialogEl, "aria-label"));
+    if (ariaLabel) return capStr(ariaLabel, MAX_CONTEXT_CHARS);
+    const heading = findHeadingInside(dialogEl, { remaining: 64 });
+    if (heading) return capStr(heading, MAX_CONTEXT_CHARS);
+    const title = normWs(getAttr(dialogEl, "title") || getAttr(dialogEl, "data-tooltip"));
+    if (title) return capStr(title, MAX_CONTEXT_CHARS);
+    return "";
+  }
+
+  function getDeepActiveElement() {
+    let active = doc.activeElement ?? null;
+    let depth = 0;
+    while (
+      active &&
+      active.shadowRoot &&
+      active.shadowRoot.activeElement &&
+      active.shadowRoot.activeElement !== active &&
+      depth < MAX_SHADOW_DEPTH
+    ) {
+      active = active.shadowRoot.activeElement;
+      depth += 1;
+    }
+    if (
+      !active ||
+      active.nodeType !== 1 ||
+      active === doc.body ||
+      active === doc.documentElement
+    ) {
+      return null;
+    }
+    return active;
+  }
+
   function collectSnapshot({
     maxElements = MAX_ACTIONS_HARD_CAP,
     maxTextChars = DEFAULT_MAX_TEXT_CHARS,
@@ -1414,35 +1486,32 @@ export async function executeOrcaPageCommand(command, payload = {}) {
     const vp = viewportDims(scrollTarget);
     const candidates = collectElements(doc, MAX_SHADOW_DEPTH);
 
-    const seenElements = new Set();
-    const actions = [];
-    const guards = Object.create(null);
-    const badgeCandidates = [];
-    let interactiveCount = 0;
-    let omittedActions = 0;
-    let actionCounter = 0;
-
-    function tryPushInteractive(action, e, role, name, badgeKind) {
-      if (interactiveCount >= actionCap) {
-        omittedActions += 1;
-        return false;
+    const activeEl = getDeepActiveElement();
+    let activeDialogOrForm = null;
+    if (activeEl && isVisibleElement(activeEl)) {
+      const activeDialog = findEnclosingVisibleDialog(activeEl);
+      if (activeDialog) {
+        activeDialogOrForm = activeDialog;
+      } else {
+        const activeRole = getRole(activeEl);
+        if (isEditable(activeEl, activeRole)) {
+          const enclosingForm = closestDeep(activeEl, 'form,[role="region"]');
+          if (
+            enclosingForm &&
+            enclosingForm !== doc.body &&
+            enclosingForm !== doc.documentElement &&
+            isVisibleElement(enclosingForm)
+          ) {
+            activeDialogOrForm = enclosingForm;
+          }
+        }
       }
-      interactiveCount += 1;
-      actions.push(action);
-      if (action.node_id != null && !(String(action.node_id) in guards)) {
-        guards[String(action.node_id)] = computeGuard(e, action.node_id, role, name);
-      }
-      if (badgeKind && !badgeCandidates.some((b) => b.node_id === action.node_id)) {
-        badgeCandidates.push({
-          node_id: action.node_id,
-          kind: badgeKind,
-          role,
-          label: name,
-          rect: action.rect,
-        });
-      }
-      return true;
     }
+
+    const seenElements = new Set();
+    const eligibleEntries = [];
+    let hasVisibleDialog = false;
+    let totalEstimatedActions = 0;
 
     for (const e of candidates) {
       if (!e || seenElements.has(e)) continue;
@@ -1470,11 +1539,149 @@ export async function executeOrcaPageCommand(command, payload = {}) {
         continue;
       }
 
+      const tag = tagOf(e);
+      const editable = isEditable(e, role);
+      const enclosingDialog = findEnclosingVisibleDialog(e);
+      if (enclosingDialog) {
+        hasVisibleDialog = true;
+      }
+
+      let estActions = 1;
+      let selectEligibleOptions = null;
+      if (tag === "SELECT") {
+        const options = Array.from(e.options || []);
+        selectEligibleOptions = [];
+        for (const opt of options) {
+          if (!opt || opt.disabled || opt.selected) continue;
+          if (
+            typeof opt.closest === "function" &&
+            opt.closest("optgroup[disabled]")
+          ) {
+            continue;
+          }
+          const rawOptVal = String(opt.value ?? "");
+          if (rawOptVal.length > MAX_OPTION_VALUE_CHARS) continue;
+          selectEligibleOptions.push({ opt, rawOptVal });
+        }
+        estActions = selectEligibleOptions.length;
+      } else if (editable) {
+        estActions = 2;
+      }
+
+      const isActiveFocusOrContainer = Boolean(
+        activeEl &&
+          (e === activeEl ||
+            (activeDialogOrForm !== null && containsDeep(activeDialogOrForm, e))),
+      );
+
+      let tier;
+      if (enclosingDialog !== null || isActiveFocusOrContainer) {
+        // Tier 0: Foreground dialog/modal elements & focused editable element/container (NEVER evicted)
+        tier = 0;
+      } else if (editable || tag === "SELECT") {
+        // Tier 1: Editable inputs & select controls
+        tier = 1;
+      } else if (
+        role === "gridcell" ||
+        closestDeep(e, '[role="grid"],[role="row"],table,tr') !== null
+      ) {
+        // Tier 3: Repetitive inbox/table/grid row controls (truncated first under actionCap)
+        tier = 3;
+      } else {
+        // Tier 2: Normal links, buttons, tabs, menuitems outside repetitive table/grid rows
+        tier = 2;
+      }
+
+      totalEstimatedActions += estActions;
+      eligibleEntries.push({
+        e,
+        role,
+        tag,
+        editable,
+        metrics,
+        enclosingDialog,
+        tier,
+        domIndex: eligibleEntries.length,
+        estActions,
+        selectEligibleOptions,
+      });
+    }
+
+    // Prioritize by (tier, domIndex) whenever a visible foreground dialog is open or total
+    // interactive actions exceed `actionCap`, while preserving exact DOM order on small pages
+    // without foreground modals.
+    if (hasVisibleDialog || totalEstimatedActions > actionCap) {
+      eligibleEntries.sort((a, b) => a.tier - b.tier || a.domIndex - b.domIndex);
+    }
+
+    const dialogLabelCache = new Map();
+    const actions = [];
+    const guards = Object.create(null);
+    const badgeCandidates = [];
+    let interactiveCount = 0;
+    let omittedActions = 0;
+    let actionCounter = 0;
+
+    function resolveDialogContext(dialogEl) {
+      if (!dialogEl) return null;
+      if (!dialogLabelCache.has(dialogEl)) {
+        dialogLabelCache.set(dialogEl, computeDialogLabel(dialogEl));
+      }
+      const dlgLabel = dialogLabelCache.get(dialogEl);
+      return dlgLabel
+        ? capStr(`in dialog: ${dlgLabel}`, MAX_CONTEXT_CHARS)
+        : "in dialog";
+    }
+
+    function tryPushInteractive(action, e, role, name, badgeKind) {
+      if (interactiveCount >= actionCap) {
+        omittedActions += 1;
+        return false;
+      }
+      interactiveCount += 1;
+      actions.push(action);
+      if (action.node_id != null && !(String(action.node_id) in guards)) {
+        guards[String(action.node_id)] = computeGuard(e, action.node_id, role, name);
+      }
+      if (badgeKind && !badgeCandidates.some((b) => b.node_id === action.node_id)) {
+        badgeCandidates.push({
+          node_id: action.node_id,
+          kind: badgeKind,
+          role,
+          label: name,
+          rect: action.rect,
+        });
+      }
+      return true;
+    }
+
+    for (const entry of eligibleEntries) {
+      if (interactiveCount >= actionCap) {
+        omittedActions += entry.estActions;
+        continue;
+      }
+
+      const {
+        e,
+        role,
+        tag,
+        editable,
+        metrics,
+        enclosingDialog,
+        selectEligibleOptions,
+      } = entry;
+
       const nodeId = getOrAssignNodeId(e, mutateState);
       const name = accessibleName(e, role);
-      const context = needsNearbyContext(name) ? computeNearbyContext(e, name) : null;
-      const tag = tagOf(e);
+      const inDialog = enclosingDialog !== null;
+      let context = null;
+      if (inDialog) {
+        context = resolveDialogContext(enclosingDialog);
+      } else if (needsNearbyContext(name)) {
+        context = computeNearbyContext(e, name);
+      }
       const expanded = parseTriStateBool(getAttr(e, "aria-expanded"));
+      const dialogMeta = inDialog ? { in_dialog: true } : {};
 
       if (tag === "SELECT") {
         const options = Array.from(e.options || []);
@@ -1486,16 +1693,7 @@ export async function executeOrcaPageCommand(command, payload = {}) {
           MAX_VALUE_CHARS,
         );
 
-        for (const opt of options) {
-          if (!opt || opt.disabled || opt.selected) continue;
-          if (
-            typeof opt.closest === "function" &&
-            opt.closest("optgroup[disabled]")
-          ) {
-            continue;
-          }
-          const rawOptVal = String(opt.value ?? "");
-          if (rawOptVal.length > MAX_OPTION_VALUE_CHARS) continue;
+        for (const { opt, rawOptVal } of selectEligibleOptions || []) {
           const optLabel = capStr(
             normWs(opt.label || opt.text || rawOptVal),
             MAX_LABEL_CHARS,
@@ -1509,6 +1707,7 @@ export async function executeOrcaPageCommand(command, payload = {}) {
               role,
               label: capStr(name ? `${name}: ${optLabel}` : optLabel, MAX_LABEL_CHARS),
               context,
+              ...dialogMeta,
               value: capStr(optLabel, MAX_VALUE_CHARS),
               current_value: currentValue,
               option_value: rawOptVal,
@@ -1527,7 +1726,7 @@ export async function executeOrcaPageCommand(command, payload = {}) {
         continue;
       }
 
-      if (isEditable(e, role)) {
+      if (editable) {
         const currentVal = safeElementValue(e);
         actionCounter += 1;
         tryPushInteractive(
@@ -1538,6 +1737,7 @@ export async function executeOrcaPageCommand(command, payload = {}) {
             role,
             label: name,
             context,
+            ...dialogMeta,
             value: currentVal,
             current_value: currentVal,
             option_value: null,
@@ -1562,6 +1762,7 @@ export async function executeOrcaPageCommand(command, payload = {}) {
             role,
             label: capStr(`Open ${name}`, MAX_LABEL_CHARS),
             context,
+            ...dialogMeta,
             value: currentVal,
             current_value: currentVal,
             option_value: null,
@@ -1602,6 +1803,7 @@ export async function executeOrcaPageCommand(command, payload = {}) {
           role,
           label: name,
           context,
+          ...dialogMeta,
           value: curVal ?? "",
           current_value: curVal,
           option_value: null,

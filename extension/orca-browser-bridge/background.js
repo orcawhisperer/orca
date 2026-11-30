@@ -157,6 +157,32 @@ function safeTabOrigin(url) {
   }
 }
 
+function normalizeHostForMatch(rawUrl) {
+  if (!isAllowedHttpUrl(rawUrl)) return "";
+  try {
+    const host = new URL(rawUrl).hostname.replace(/\.$/, "").toLowerCase();
+    return host.startsWith("www.") ? host.slice(4) : host;
+  } catch {
+    return "";
+  }
+}
+
+function sameHostFamily(urlA, urlB) {
+  const a = normalizeHostForMatch(urlA);
+  const b = normalizeHostForMatch(urlB);
+  if (!a || !b) return false;
+  if (a === b) return true;
+  if (
+    (a === "x.com" && b === "twitter.com") ||
+    (a === "twitter.com" && b === "x.com") ||
+    (a === "gmail.com" && b === "mail.google.com") ||
+    (a === "mail.google.com" && b === "gmail.com")
+  ) {
+    return true;
+  }
+  return false;
+}
+
 /**
  * Slice a JS string so its UTF-8 encoding fits within `maxBytes` without
  * splitting UTF-16 surrogate pairs.
@@ -544,7 +570,7 @@ export function createRpcDispatcher(chromeApi) {
   async function waitForTabNavigation(tab, targetUrl, waitCompleteMs) {
     const timeoutMs = Math.min(
       30000,
-      Math.max(500, Number(waitCompleteMs) || 8000),
+      Math.max(500, Number(waitCompleteMs) || 12000),
     );
     const prevRawUrl = String(tab.url || "");
     let isExactSameUrl = false;
@@ -631,7 +657,31 @@ export function createRpcDispatcher(chromeApi) {
       chromeApi.tabs.onUpdated?.addListener(onUpdated);
       chromeApi.tabs.onRemoved?.addListener(onRemoved);
 
-      timer = setTimeout(() => {
+      timer = setTimeout(async () => {
+        if (settled) return;
+        let currentTab = null;
+        if (typeof chromeApi.tabs.get === "function") {
+          try {
+            currentTab = await chromeApi.tabs.get(tab.id);
+          } catch {
+            currentTab = null;
+          }
+        }
+        if (settled) return;
+        const currentUrl = String(currentTab?.url || "");
+        const pendingUrl = String(currentTab?.pendingUrl || "");
+        const hasUncommittedPending = Boolean(pendingUrl && pendingUrl !== currentUrl);
+        const hasChanged = prevRawUrl ? currentUrl !== prevRawUrl : currentUrl.length > 0;
+        const matchesTargetHost = sameHostFamily(currentUrl, targetUrl);
+        if (
+          hasValidTabId(currentTab) &&
+          isAllowedHttpUrl(currentUrl) &&
+          !hasUncommittedPending &&
+          (hasChanged || matchesTargetHost)
+        ) {
+          finishOk({ ...currentTab, partial_load: true });
+          return;
+        }
         finishErr(
           new RpcError(
             ERROR_CODES.navigation_timeout,
@@ -677,7 +727,7 @@ export function createRpcDispatcher(chromeApi) {
 
     const timeoutMs = Math.min(
       30000,
-      Math.max(500, Number(waitCompleteMs) || 8000),
+      Math.max(500, Number(waitCompleteMs) || 12000),
     );
 
     function isCommittedComplete(t) {
@@ -752,7 +802,22 @@ export function createRpcDispatcher(chromeApi) {
       chromeApi.tabs.onUpdated?.addListener(onUpdated);
       chromeApi.tabs.onRemoved?.addListener(onRemoved);
 
-      timer = setTimeout(() => {
+      timer = setTimeout(async () => {
+        if (settled) return;
+        let currentTab = null;
+        if (targetTabId !== null && typeof chromeApi.tabs.get === "function") {
+          try {
+            currentTab = await chromeApi.tabs.get(targetTabId);
+          } catch {
+            currentTab = null;
+          }
+        }
+        if (settled) return;
+        const currentUrl = String(currentTab?.url || "");
+        if (hasValidTabId(currentTab) && isAllowedHttpUrl(currentUrl)) {
+          finishOk({ ...currentTab, partial_load: true });
+          return;
+        }
         finishErr(
           new RpcError(
             ERROR_CODES.navigation_timeout,
@@ -875,7 +940,10 @@ export function createRpcDispatcher(chromeApi) {
           } else if (finalUrl) {
             assertAllowedUrl(finalUrl, "opened tab URL");
           }
-          return makeOkResponse(id, { tab: serializeTab(finalTab) });
+          return makeOkResponse(id, {
+            tab: serializeTab(finalTab),
+            ...(waited?.partial_load ? { partial_load: true } : {}),
+          });
         }
 
         case "focus_tab": {
@@ -907,7 +975,7 @@ export function createRpcDispatcher(chromeApi) {
         case "navigate": {
           assertAllowedUrl(msg.url, "navigate URL");
           const tab = await resolveTab(msg.tab_id);
-          await waitForTabNavigation(tab, msg.url, msg.wait_complete_ms);
+          const waited = await waitForTabNavigation(tab, msg.url, msg.wait_complete_ms);
           const finalTab = await chromeApi.tabs.get(tab.id);
           const finalUrl = String(finalTab?.url || msg.url);
           assertAllowedUrl(finalUrl, "navigated URL");
@@ -915,7 +983,8 @@ export function createRpcDispatcher(chromeApi) {
             tab_id: Number(finalTab.id),
             url: capField(finalUrl, MAX_TAB_URL_CHARS),
             title: capField(finalTab?.title || "", MAX_TAB_TITLE_CHARS),
-            status: String(finalTab?.status || "complete"),
+            status: String(finalTab?.status || (waited?.partial_load ? "loading" : "complete")),
+            ...(waited?.partial_load ? { partial_load: true } : {}),
           });
         }
 
@@ -1540,7 +1609,7 @@ export function createBridgeController(chromeApi, options = {}) {
     const manifest = chromeApi.runtime.getManifest?.() || {};
     const hello = makeHello(
       chromeApi.runtime.id || EXPECTED_EXTENSION_ID,
-      manifest.version || "0.1.0",
+      manifest.version || "0.2.0",
       globalThis.navigator?.userAgent || "",
       CAPABILITIES,
     );

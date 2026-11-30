@@ -500,6 +500,11 @@ pub fn route_at(transcript: &str, now: DateTime<Local>) -> RouterDecision {
         }
     }
 
+    // 14. Local file lookup ("where is my resume", "find movie interstellar", "find pdf kubernetes")
+    if let Some(decision) = match_local_file_find(&norm) {
+        return decision;
+    }
+
     RouterDecision::EscalateToLlm
 }
 
@@ -982,7 +987,16 @@ fn match_exact_actions(norm: &str) -> Option<RouterDecision> {
         | "float window"
         | "float the window"
         | "toggle floating"
-        | "toggle window floating" => Some(action(
+        | "toggle window floating"
+        | "floating mode"
+        | "switch to floating mode"
+        | "window to floating mode"
+        | "tiling mode"
+        | "switch to tiling mode"
+        | "window to tiling mode"
+        | "tile this window"
+        | "unfloat window"
+        | "unfloat this window" => Some(action(
             "window_toggle_floating",
             "window_arrange",
             json!({ "action": "toggle_floating" }),
@@ -1192,53 +1206,143 @@ fn match_exact_actions(norm: &str) -> Option<RouterDecision> {
         | "what are my routines"
         | "my routines" => Some(action("routine_list", "routine_list", json!({}))),
 
+        // M7B: Local file index status & progress ($0 instant T0; exact-matched to avoid
+        // false positives on git/stock/array/database index questions).
+        "file index status"
+        | "show file index"
+        | "show my file index"
+        | "show the file index"
+        | "show file index status"
+        | "how is my file index"
+        | "how's my file index"
+        | "hows my file index"
+        | "is file indexing done"
+        | "is the file index done"
+        | "is my file index done"
+        | "is file indexing ready"
+        | "is the file index ready"
+        | "is my file index ready"
+        | "file indexing progress"
+        | "file index progress"
+        | "file indexing status"
+        | "check file index"
+        | "check my file index"
+        | "check the file index"
+        | "check file index status"
+        | "index status" => Some(action("file_index_status", "file_index_status", json!({}))),
+
         _ => None,
     }
 }
 
-/// Strips a leading wake-word address (`"hey orca"`, `"okay orca"`, `"orca"`, `"hey jarvis"`, `"jarvis"`)
-/// along with any immediately following comma/colon/whitespace.
-pub fn strip_wake_prefix(input: &str) -> &str {
+fn is_wake_boundary_char(c: char) -> bool {
+    c.is_whitespace() || matches!(c, ',' | ':' | ';' | '.' | '!' | '?' | '-' | '—' | '–' | '…')
+}
+
+fn is_greeting_wake_sep(c: char) -> bool {
+    c.is_whitespace() || matches!(c, ',' | ':' | '.' | '!' | '-' | '—' | '–')
+}
+
+fn strip_ascii_prefix_ci<'a>(s: &'a str, ascii_lower_prefix: &str) -> Option<&'a str> {
+    let prefix_len = ascii_lower_prefix.len();
+    if s.len() < prefix_len || !s.is_char_boundary(prefix_len) {
+        return None;
+    }
+    if s.as_bytes()[..prefix_len].eq_ignore_ascii_case(ascii_lower_prefix.as_bytes()) {
+        Some(&s[prefix_len..])
+    } else {
+        None
+    }
+}
+
+fn has_wake_word_boundary(after: &str) -> bool {
+    match after.chars().next() {
+        None => true,
+        Some(c) => is_wake_boundary_char(c),
+    }
+}
+
+fn strip_single_wake_prefix(input: &str) -> Option<&str> {
     let trimmed = input.trim_start();
-    let lower = trimmed.to_ascii_lowercase();
+    if trimmed.is_empty() {
+        return None;
+    }
 
-    // Order longest-first so "hey orca" matches before "orca".
-    const PREFIXES: &[&str] = &[
-        "hey orca",
-        "okay orca",
-        "ok orca",
-        "yo orca",
-        "orca",
-        "hey jarvis",
-        "okay jarvis",
-        "ok jarvis",
-        "jarvis",
-    ];
+    const GREETINGS: &[&str] = &["hello", "okay", "hey", "ok", "hi", "yo"];
+    // Phonetic/spelling ASR variants paired with an explicit greeting word.
+    const GREETING_NAMES: &[&str] = &["aorca", "aurca", "jarvis", "orca", "orka", "arca"];
+    // Bare wake names without a greeting (omits "arca" so unrelated phrases like "Arca songs"
+    // are never stripped).
+    const BARE_NAMES: &[&str] = &["aorca", "aurca", "jarvis", "orca", "orka"];
 
-    for prefix in PREFIXES {
-        if let Some(after) = lower.strip_prefix(prefix) {
-            // Require word boundary after the wake prefix.
-            let next_char = after.chars().next();
-            let valid_boundary = matches!(
-                next_char,
-                None | Some(' ' | '\t' | ',' | ':' | ';' | '.' | '!' | '?' | '-')
-            );
-            if valid_boundary {
-                let rest = &trimmed[prefix.len()..];
-                return rest.trim_start_matches(|c: char| {
-                    c.is_whitespace() || matches!(c, ',' | ':' | ';' | '.' | '!' | '?' | '-')
-                });
+    // 1. Try `<greeting><sep><wake_name>` first so `"Hey, Orca"` matches before bare `"Orca"`.
+    for greeting in GREETINGS {
+        if let Some(after_greeting) = strip_ascii_prefix_ci(trimmed, greeting) {
+            let after_sep = after_greeting.trim_start_matches(is_greeting_wake_sep);
+            if after_sep.len() < after_greeting.len() {
+                for name in GREETING_NAMES {
+                    if let Some(after_name) = strip_ascii_prefix_ci(after_sep, name) {
+                        if has_wake_word_boundary(after_name) {
+                            return Some(after_name.trim_start_matches(is_wake_boundary_char));
+                        }
+                    }
+                }
             }
         }
     }
-    trimmed
+
+    // 2. Try bare `<wake_name>` (e.g. `"Orca, mute the mic"` or `"Orca."`).
+    for name in BARE_NAMES {
+        if let Some(after_name) = strip_ascii_prefix_ci(trimmed, name) {
+            if has_wake_word_boundary(after_name) {
+                return Some(after_name.trim_start_matches(is_wake_boundary_char));
+            }
+        }
+    }
+
+    None
+}
+
+/// Strips one or more leading wake-word addresses (`"hey orca"`, `"hey, orca"`, `"okay orca"`,
+/// `"ok orca"`, `"hi orca"`, `"yo orca"`, `"hello orca"`, phonetic ASR variants `"orka"` /
+/// `"aurca"` / `"arca"` / `"aorca"`, bare `"orca"`, or `"jarvis"`) along with any immediately
+/// following separator punctuation/whitespace.
+pub fn strip_wake_prefix(input: &str) -> &str {
+    let mut current = input.trim_start();
+    while let Some(next) = strip_single_wake_prefix(current) {
+        current = next;
+    }
+    current
+}
+
+/// Returns `true` ONLY when `raw` is non-empty and consists solely of wake-phrase address(es)
+/// plus optional punctuation/whitespace (e.g. `"Hey Orca."`, `"Hey, Orca?"`, `"Okay Orca!"`,
+/// `"Hey Orka"`, `"Orca."`), with zero remaining command text.
+///
+/// Returns `false` for empty strings, normal commands (`"Hey Orca, open Firefox"`), and
+/// unrelated short words (`"hello"`, `"yes"`, `"order"`).
+pub fn is_bare_wake_transcript(raw: &str) -> bool {
+    let cleaned = trim_outer_punctuation(raw);
+    if cleaned.is_empty() {
+        return false;
+    }
+    let mut rest = cleaned;
+    let mut stripped_any = false;
+    while let Some(next) = strip_single_wake_prefix(rest) {
+        stripped_any = true;
+        rest = trim_outer_punctuation(next);
+        if rest.is_empty() {
+            break;
+        }
+    }
+    stripped_any && rest.is_empty()
 }
 
 fn trim_outer_punctuation(s: &str) -> &str {
     s.trim().trim_matches(|c: char| {
         matches!(
             c,
-            '.' | ',' | '!' | '?' | ';' | ':' | '"' | '\'' | '“' | '”' | '‘' | '’'
+            '.' | ',' | '!' | '?' | ';' | ':' | '"' | '\'' | '“' | '”' | '‘' | '’' | '…'
         )
     })
 }
@@ -1259,11 +1363,8 @@ fn normalize_command(input: &str) -> String {
         .join(" ");
 
     let stripped = trim_outer_punctuation(&collapsed);
-    let stripped = stripped
-        .strip_prefix("please ")
-        .unwrap_or(stripped)
-        .strip_suffix(" please")
-        .unwrap_or(stripped);
+    let stripped = stripped.strip_prefix("please ").unwrap_or(stripped);
+    let stripped = stripped.strip_suffix(" please").unwrap_or(stripped);
 
     trim_outer_punctuation(stripped).to_string()
 }
@@ -1355,10 +1456,7 @@ fn is_plausible_focus_app_target(candidate: &str) -> bool {
         "my", "the", "this", "that", "your", "our", "their", "a", "an", "work", "homework",
         "task", "tasks", "theme", "what", "how", "why", "when", "where", "who",
     ];
-    if words.iter().any(|w| DISALLOWED_WORDS.contains(w)) {
-        return false;
-    }
-    true
+    !words.iter().any(|w| DISALLOWED_WORDS.contains(w))
 }
 
 /// Returns `true` when the normalized utterance mentions a web media site or in-page player
@@ -1379,6 +1477,524 @@ fn mentions_web_media_player(norm: &str) -> bool {
     ];
     norm.split(|c: char| !c.is_ascii_alphanumeric())
         .any(|tok| MEDIA_TOKENS.contains(&tok))
+}
+
+/// Deterministic Tier-0 local file lookup router (`$0`, `<2ms`, zero false positives on
+/// web/code/desktop/physical-object questions). Leaves compound intents like *"find and open"*
+/// to Gemini Flash so multi-step tool orchestration stays clean.
+fn match_local_file_find(norm: &str) -> Option<RouterDecision> {
+    if has_file_find_negative_guard(norm) {
+        return None;
+    }
+
+    // 1. Explicit file/media search verbs (longest prefixes first).
+    const EXPLICIT_PREFIXES: &[(&str, Option<&str>)] = &[
+        ("search local files for ", None),
+        ("search my files for ", None),
+        ("search files for ", None),
+        ("find my document ", Some("document")),
+        ("find the document ", Some("document")),
+        ("find document ", Some("document")),
+        ("locate my document ", Some("document")),
+        ("locate document ", Some("document")),
+        ("find my pdf ", Some("document")),
+        ("find the pdf ", Some("document")),
+        ("find pdf ", Some("document")),
+        ("locate my pdf ", Some("document")),
+        ("locate pdf ", Some("document")),
+        ("find my movie ", Some("video")),
+        ("find the movie ", Some("video")),
+        ("find movie ", Some("video")),
+        ("locate movie ", Some("video")),
+        ("find my video ", Some("video")),
+        ("find the video ", Some("video")),
+        ("find video ", Some("video")),
+        ("locate video ", Some("video")),
+        ("find my folder ", Some("folder")),
+        ("find the folder ", Some("folder")),
+        ("find folder ", Some("folder")),
+        ("locate folder ", Some("folder")),
+        ("find my file ", None),
+        ("find the file ", None),
+        ("find file ", None),
+        ("locate my file ", None),
+        ("locate the file ", None),
+        ("locate file ", None),
+    ];
+
+    let mut matched: Option<(String, Option<&'static str>)> = None;
+    for &(prefix, explicit_kind) in EXPLICIT_PREFIXES {
+        if let Some(rest) = norm.strip_prefix(prefix) {
+            let trimmed = strip_explicit_file_query_fillers(rest);
+            matched = Some((trimmed, explicit_kind));
+            break;
+        }
+    }
+
+    // 2. Possessive lookup ("where is my <q>" / "find my <q>") ONLY when <q> contains a strong
+    //    human-artifact noun.
+    if matched.is_none() {
+        const POSSESSIVE_PREFIXES: &[&str] = &[
+            "where is my ",
+            "where's my ",
+            "wheres my ",
+            "where are my ",
+            "find my ",
+            "locate my ",
+        ];
+        for &prefix in POSSESSIVE_PREFIXES {
+            if let Some(rest) = norm.strip_prefix(prefix) {
+                let cleaned = strip_trailing_location_fillers(rest);
+                if contains_human_artifact_noun(&cleaned) {
+                    matched = Some((cleaned, None));
+                }
+                break;
+            }
+        }
+    }
+
+    let (raw_query, explicit_kind) = matched?;
+    let query = trim_outer_punctuation(&raw_query).trim();
+    if query.is_empty()
+        || query.starts_with('-')
+        || matches!(
+            query,
+            "on my computer" | "on my laptop" | "on my machine" | "on disk" | "locally"
+        )
+    {
+        return None;
+    }
+    let char_len = query.chars().count();
+    if !(2..=96).contains(&char_len) {
+        return None;
+    }
+
+    // Standard top-level root folder questions ("downloads folder", "documents folder", bare
+    // "downloads") do not match landmark Folder rows in FileIndex (which only indexes subdirs
+    // at depth > 0); escalate to Gemini Flash so it can answer or open the folder cleanly.
+    if is_standard_root_folder_query(query, explicit_kind == Some("folder")) {
+        return None;
+    }
+
+    let kind = explicit_kind.or_else(|| infer_local_file_kind(query));
+    let mut args = serde_json::Map::new();
+    args.insert("query".to_string(), json!(query));
+    if let Some(k) = kind {
+        args.insert("kind".to_string(), json!(k));
+    }
+    Some(action("file_find", "file_find", serde_json::Value::Object(args)))
+}
+
+fn is_standard_root_folder_query(query: &str, explicit_folder_prefix: bool) -> bool {
+    const STANDARD_ROOTS: &[&str] = &[
+        "home",
+        "desktop",
+        "documents",
+        "document",
+        "downloads",
+        "download",
+        "videos",
+        "video",
+        "music",
+        "pictures",
+        "picture",
+        "photos",
+        "work",
+    ];
+    let stripped = query
+        .strip_suffix(" folder")
+        .or_else(|| query.strip_suffix(" directory"))
+        .or_else(|| query.strip_suffix(" dir"))
+        .unwrap_or(query)
+        .trim();
+    if explicit_folder_prefix || stripped != query {
+        return STANDARD_ROOTS.contains(&stripped);
+    }
+    matches!(query, "home" | "desktop" | "downloads" | "download" | "documents")
+}
+
+fn has_file_find_negative_guard(norm: &str) -> bool {
+    // Multi-step compound intents ("find X and open/play/read/preview it") belong to Gemini Flash.
+    const COMPOUND_INTENT_PHRASES: &[&str] = &[
+        " and open",
+        " and play",
+        " and read",
+        " and preview",
+        " and launch",
+        " and reveal",
+        " and show",
+        " and edit",
+        " and summarize",
+        " and send",
+        " and email",
+        " and share",
+        " and delete",
+        " and remove",
+        " then open",
+        " then play",
+        " then read",
+        " then preview",
+    ];
+    if COMPOUND_INTENT_PHRASES.iter().any(|p| norm.contains(p)) {
+        return true;
+    }
+
+    // Explicit web/browser/code/place/non-file compound phrases.
+    const NEGATIVE_PHRASES: &[&str] = &[
+        "on the web",
+        "on the internet",
+        "on youtube",
+        "on github",
+        "in brave",
+        "in chrome",
+        "in firefox",
+        "in browser",
+        "on google",
+        "on spotify",
+        "on netflix",
+        "on reddit",
+        "on amazon",
+        "in src",
+        "src/",
+        "http://",
+        "https://",
+        "www.",
+        "near me",
+        "nearby",
+        "movie times",
+        "movie showtimes",
+        "movie theater",
+        "movie theaters",
+        "movie theatre",
+        "movie theatres",
+        "movie ticket",
+        "movie tickets",
+        "movie review",
+        "movie reviews",
+        "movie trailer",
+        "movie trailers",
+        "movie rating",
+        "movie ratings",
+        "video game",
+        "video games",
+        "video tutorial",
+        "video tutorials",
+        "video course",
+        "video courses",
+        "video editor",
+        "video editors",
+        "video editing",
+        "video call",
+        "video calls",
+        "document template",
+        "document templates",
+        "document scanner",
+        "document scanners",
+        "pdf template",
+        "pdf templates",
+        "pdf converter",
+        "pdf editor",
+        "pdf reader",
+        "pdf viewer",
+        "tax refund",
+        "refund status",
+    ];
+    if NEGATIVE_PHRASES.iter().any(|p| norm.contains(p)) {
+        return true;
+    }
+
+    // Whole-word negative indicators (web, places, Orca controls, code/debugging, physical items).
+    const NEGATIVE_TOKENS: &[&str] = &[
+        "online",
+        "internet",
+        "website",
+        "webpage",
+        "url",
+        "youtube",
+        "github",
+        "google",
+        "brave",
+        "chrome",
+        "firefox",
+        "browser",
+        "netflix",
+        "spotify",
+        "twitch",
+        "reddit",
+        "wikipedia",
+        "restaurant",
+        "restaurants",
+        "coffee",
+        "cafe",
+        "hotel",
+        "flight",
+        "flights",
+        "shop",
+        "store",
+        "weather",
+        "forecast",
+        "showtime",
+        "showtimes",
+        "theater",
+        "theaters",
+        "theatre",
+        "theatres",
+        "tickets",
+        "tutorial",
+        "tutorials",
+        "template",
+        "templates",
+        "converter",
+        "scanner",
+        "scanners",
+        "reviews",
+        "trailers",
+        "recommendations",
+        "refund",
+        "refunds",
+        "package",
+        "delivery",
+        "shipment",
+        "battery",
+        "timer",
+        "timers",
+        "reminder",
+        "reminders",
+        "memory",
+        "memories",
+        "routine",
+        "routines",
+        "usage",
+        "tab",
+        "tabs",
+        "workspace",
+        "monitor",
+        "monitors",
+        "volume",
+        "brightness",
+        "wallpaper",
+        "bug",
+        "bugs",
+        "error",
+        "errors",
+        "crash",
+        "crashes",
+        "function",
+        "functions",
+        "struct",
+        "structs",
+        "enum",
+        "trait",
+        "impl",
+        "method",
+        "compiler",
+        "clippy",
+        "cargo",
+        "git",
+        "src",
+        "cursor",
+        "mouse",
+        "keyboard",
+        "phone",
+        "car",
+        "keys",
+        "wallet",
+        "glasses",
+        "charger",
+        "headphones",
+        "airpods",
+    ];
+    norm.split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|tok| NEGATIVE_TOKENS.contains(&tok))
+}
+
+fn strip_explicit_file_query_fillers(rest: &str) -> String {
+    let mut s = rest.trim();
+    for filler in ["named ", "called ", "about ", "for "] {
+        if let Some(after) = s.strip_prefix(filler) {
+            s = after.trim();
+            break;
+        }
+    }
+    strip_trailing_location_fillers(s)
+}
+
+fn strip_trailing_location_fillers(rest: &str) -> String {
+    let mut s = rest.trim();
+    const TRAILING_FILLERS: &[&str] = &[
+        " on my computer",
+        " on my laptop",
+        " on my machine",
+        " on disk",
+        " locally",
+        " located",
+        " saved",
+        " stored",
+    ];
+    loop {
+        let mut stripped_any = false;
+        for filler in TRAILING_FILLERS {
+            if let Some(before) = s.strip_suffix(filler) {
+                s = before.trim();
+                stripped_any = true;
+            }
+        }
+        if !stripped_any {
+            break;
+        }
+    }
+    s.to_string()
+}
+
+fn contains_human_artifact_noun(query: &str) -> bool {
+    const ARTIFACT_NOUNS: &[&str] = &[
+        "resume",
+        "resumes",
+        "cv",
+        "pdf",
+        "pdfs",
+        "document",
+        "documents",
+        "doc",
+        "docs",
+        "invoice",
+        "invoices",
+        "receipt",
+        "receipts",
+        "contract",
+        "contracts",
+        "tax",
+        "taxes",
+        "notes",
+        "note",
+        "spreadsheet",
+        "spreadsheets",
+        "slides",
+        "presentation",
+        "presentations",
+        "movie",
+        "movies",
+        "video",
+        "videos",
+        "film",
+        "films",
+        "screenshot",
+        "screenshots",
+        "photo",
+        "photos",
+        "picture",
+        "pictures",
+        "image",
+        "images",
+        "song",
+        "songs",
+        "folder",
+        "folders",
+        "ebook",
+        "ebooks",
+        "report",
+        "reports",
+        "download",
+        "downloads",
+    ];
+    query
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|tok| ARTIFACT_NOUNS.contains(&tok))
+}
+
+fn infer_local_file_kind(query: &str) -> Option<&'static str> {
+    let tokens: Vec<&str> = query
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|t| !t.is_empty())
+        .collect();
+
+    // Check explicit file extensions first (e.g. "report.mp4" -> video, "budget.xlsx" -> document).
+    for word in query.split_whitespace() {
+        if let Some((_, ext)) = word.rsplit_once('.') {
+            let ext_clean = trim_outer_punctuation(ext);
+            match ext_clean {
+                "mp4" | "mkv" | "mov" | "webm" | "avi" | "m4v" => return Some("video"),
+                "mp3" | "flac" | "wav" | "ogg" | "m4a" | "opus" => return Some("audio"),
+                "png" | "jpg" | "jpeg" | "webp" | "heic" | "gif" | "svg" => return Some("image"),
+                "zip" | "gz" | "tgz" | "zst" | "xz" | "7z" | "iso" => return Some("archive"),
+                "pdf" | "docx" | "doc" | "odt" | "rtf" | "xlsx" | "xls" | "ods" | "csv"
+                | "pptx" | "ppt" | "odp" | "epub" | "md" | "markdown" | "txt" => {
+                    return Some("document");
+                }
+                _ => {}
+            }
+        }
+    }
+
+    // Folder takes precedence when explicitly requested ("downloads folder", "resume folder").
+    if tokens.iter().any(|t| matches!(*t, "folder" | "folders")) {
+        return Some("folder");
+    }
+    if tokens
+        .iter()
+        .any(|t| matches!(*t, "movie" | "movies" | "video" | "videos" | "film" | "films"))
+    {
+        return Some("video");
+    }
+    if tokens.iter().any(|t| {
+        matches!(
+            *t,
+            "photo"
+                | "photos"
+                | "picture"
+                | "pictures"
+                | "image"
+                | "images"
+                | "screenshot"
+                | "screenshots"
+        )
+    }) {
+        return Some("image");
+    }
+    if tokens
+        .iter()
+        .any(|t| matches!(*t, "song" | "songs" | "audio" | "music"))
+    {
+        return Some("audio");
+    }
+    if tokens.iter().any(|t| {
+        matches!(
+            *t,
+            "pdf"
+                | "pdfs"
+                | "resume"
+                | "resumes"
+                | "cv"
+                | "doc"
+                | "docs"
+                | "document"
+                | "documents"
+                | "invoice"
+                | "invoices"
+                | "receipt"
+                | "receipts"
+                | "contract"
+                | "contracts"
+                | "notes"
+                | "note"
+                | "spreadsheet"
+                | "spreadsheets"
+                | "slides"
+                | "presentation"
+                | "presentations"
+                | "report"
+                | "reports"
+                | "ebook"
+                | "ebooks"
+                | "book"
+                | "books"
+                | "tax"
+                | "taxes"
+        )
+    }) {
+        return Some("document");
+    }
+    None
 }
 
 fn parse_percent_phrase(raw: &str) -> Option<u32> {
@@ -1537,10 +2153,79 @@ mod tests {
     #[test]
     fn strips_wake_prefixes_safely() {
         assert_eq!(strip_wake_prefix("Hey Orca, mute the mic."), "mute the mic.");
+        assert_eq!(strip_wake_prefix("Hey, Orca, open Firefox"), "open Firefox");
+        assert_eq!(strip_wake_prefix("Hey Orka! Volume up"), "Volume up");
+        assert_eq!(strip_wake_prefix("OK, Orca: lock screen"), "lock screen");
+        assert_eq!(strip_wake_prefix("Okay Orca, what time is it?"), "what time is it?");
+        assert_eq!(strip_wake_prefix("Hi Orca, battery status"), "battery status");
+        assert_eq!(strip_wake_prefix("Yo, Orca - stop"), "stop");
+        assert_eq!(strip_wake_prefix("Hello, Orca. Open terminal"), "Open terminal");
+        assert_eq!(strip_wake_prefix("Hey Arca, mute"), "mute");
+        assert_eq!(strip_wake_prefix("Hey Aorca, stop"), "stop");
+        assert_eq!(strip_wake_prefix("Hey Aurca, workspace 3"), "workspace 3");
         assert_eq!(strip_wake_prefix("orca workspace 2"), "workspace 2");
         assert_eq!(strip_wake_prefix("Hey Jarvis! Lock screen"), "Lock screen");
-        // Must not strip mid-word like "orcas".
+        // Must not strip mid-word, possessives, or unrelated phrases.
         assert_eq!(strip_wake_prefix("orcas are whales"), "orcas are whales");
+        assert_eq!(strip_wake_prefix("Orca's memory"), "Orca's memory");
+        assert_eq!(strip_wake_prefix("Hey worker, check logs"), "Hey worker, check logs");
+        assert_eq!(strip_wake_prefix("Arca songs"), "Arca songs");
+    }
+
+    #[test]
+    fn detects_bare_wake_transcripts_precisely() {
+        for bare in [
+            "Hey Orca",
+            "Hey, Orca!",
+            "Hey, Orca...",
+            "Hey, Orca…",
+            "Okay Orca.",
+            "OK, Orca?",
+            "Hey Orka?",
+            "Hey Aurca",
+            "Hey Arca.",
+            "Hey Aorca!",
+            "Hi Orca",
+            "Hello, Orca!",
+            "Yo Orca",
+            "Orca.",
+            "Orca?",
+            "Orka!",
+            "Hey Jarvis.",
+            "Hey Orca, Hey Orca!",
+            "  \"Hey, Orca!\"  ",
+        ] {
+            assert!(
+                is_bare_wake_transcript(bare),
+                "expected bare wake transcript for '{bare}'"
+            );
+        }
+
+        for not_bare in [
+            "",
+            "   ",
+            "...",
+            "?!",
+            "Hey Orca, open Firefox",
+            "Hey Orca what time is it",
+            "Hey, Orca, mute the mic",
+            "Orca, workspace 2",
+            "open downloads",
+            "hello",
+            "yes",
+            "order",
+            "Hey",
+            "Okay",
+            "Hey worker",
+            "Orcas",
+            "Orca's",
+            "Arca",
+        ] {
+            assert!(
+                !is_bare_wake_transcript(not_bare),
+                "expected non-bare transcript for '{not_bare}'"
+            );
+        }
     }
 
     #[test]
@@ -2155,16 +2840,30 @@ mod tests {
             "window_arrange",
             json!({ "action": "toggle_gaps" }),
         );
-        assert_action(
+        for phrase in [
             "float this window",
-            "window_arrange",
-            json!({ "action": "toggle_floating" }),
-        );
-        assert_action(
+            "float window",
+            "float the window",
             "toggle floating",
-            "window_arrange",
-            json!({ "action": "toggle_floating" }),
-        );
+            "toggle window floating",
+            "floating mode",
+            "switch to floating mode",
+            "window to floating mode",
+            "tiling mode",
+            "switch to tiling mode",
+            "window to tiling mode",
+            "tile this window",
+            "unfloat window",
+            "unfloat this window",
+            "Hey Orca, switch to floating mode",
+            "Hey Orca, tile this window.",
+        ] {
+            assert_action(
+                phrase,
+                "window_arrange",
+                json!({ "action": "toggle_floating" }),
+            );
+        }
         assert_action(
             "pop out window",
             "window_arrange",
@@ -2278,5 +2977,272 @@ mod tests {
         // 4. Routines list
         assert_action("list my routines", "routine_list", json!({}));
         assert_action("show my routines", "routine_list", json!({}));
+    }
+
+    #[test]
+    fn m7a_local_file_find_t0_positive_and_zero_false_positive_guards() {
+        // Positive local file lookups (possessive human-artifact nouns + explicit file/media verbs)
+        assert_action(
+            "where is my resume",
+            "file_find",
+            json!({ "query": "resume", "kind": "document" }),
+        );
+        assert_action(
+            "Hey Orca, where's my resume?",
+            "file_find",
+            json!({ "query": "resume", "kind": "document" }),
+        );
+        assert_action(
+            "where is my resume located",
+            "file_find",
+            json!({ "query": "resume", "kind": "document" }),
+        );
+        assert_action(
+            "find my resume",
+            "file_find",
+            json!({ "query": "resume", "kind": "document" }),
+        );
+        assert_action(
+            "find my cv",
+            "file_find",
+            json!({ "query": "cv", "kind": "document" }),
+        );
+        assert_action(
+            "find movie interstellar",
+            "file_find",
+            json!({ "query": "interstellar", "kind": "video" }),
+        );
+        assert_action(
+            "find video vacation",
+            "file_find",
+            json!({ "query": "vacation", "kind": "video" }),
+        );
+        assert_action(
+            "find pdf kubernetes",
+            "file_find",
+            json!({ "query": "kubernetes", "kind": "document" }),
+        );
+        assert_action(
+            "find my pdf kubernetes",
+            "file_find",
+            json!({ "query": "kubernetes", "kind": "document" }),
+        );
+        assert_action(
+            "find document lease agreement",
+            "file_find",
+            json!({ "query": "lease agreement", "kind": "document" }),
+        );
+        assert_action(
+            "find my document tax 2025",
+            "file_find",
+            json!({ "query": "tax 2025", "kind": "document" }),
+        );
+        assert_action(
+            "find file quarterly_report",
+            "file_find",
+            json!({ "query": "quarterly_report", "kind": "document" }),
+        );
+        assert_action(
+            "find my file budget_2026",
+            "file_find",
+            json!({ "query": "budget_2026" }),
+        );
+        assert_action(
+            "find the file notes",
+            "file_find",
+            json!({ "query": "notes", "kind": "document" }),
+        );
+        assert_action(
+            "search my files for invoice",
+            "file_find",
+            json!({ "query": "invoice", "kind": "document" }),
+        );
+        assert_action(
+            "locate file architecture",
+            "file_find",
+            json!({ "query": "architecture" }),
+        );
+        assert_action(
+            "where is my screenshot",
+            "file_find",
+            json!({ "query": "screenshot", "kind": "image" }),
+        );
+        assert_action(
+            "find my vacation photo",
+            "file_find",
+            json!({ "query": "vacation photo", "kind": "image" }),
+        );
+        assert_action(
+            "where is my song demo",
+            "file_find",
+            json!({ "query": "song demo", "kind": "audio" }),
+        );
+        assert_action(
+            "where is my rust ebook",
+            "file_find",
+            json!({ "query": "rust ebook", "kind": "document" }),
+        );
+        assert_action(
+            "where is my taxes folder",
+            "file_find",
+            json!({ "query": "taxes folder", "kind": "folder" }),
+        );
+        assert_action(
+            "find folder orca",
+            "file_find",
+            json!({ "query": "orca", "kind": "folder" }),
+        );
+
+        // Compound multi-step intents MUST escalate to Gemini Flash (find + open/play/read/preview).
+        let compound_traps = [
+            "where is my resume and open it",
+            "find my resume and open it",
+            "find movie interstellar and play it",
+            "find my notes and read them",
+            "find my document budget and preview it",
+        ];
+        for phrase in compound_traps {
+            assert_eq!(
+                route(phrase),
+                RouterDecision::EscalateToLlm,
+                "compound intent '{phrase}' MUST escalate to Gemini Flash"
+            );
+        }
+
+        // Negative traps: web, places, physical items, non-file compound nouns, root folders,
+        // Orca desktop concepts, code/debugging, bounds.
+        let overlong = format!("find file {}", "a".repeat(97));
+        let negative_traps = [
+            "find movie times",
+            "find movie theaters",
+            "find video games",
+            "find video tutorials",
+            "find document templates",
+            "where is my book",
+            "where is my tax refund",
+            "where is my downloads folder",
+            "where is my documents folder",
+            "where is my downloads",
+            "find folder downloads",
+            "find my desktop folder",
+            "find me a coffee shop",
+            "find a good restaurant nearby",
+            "where is my cursor",
+            "where is my mouse",
+            "where is my phone",
+            "where is my car",
+            "where are my keys",
+            "where is my motivation",
+            "find videos on youtube",
+            "find movie interstellar online",
+            "find pdf kubernetes on the web",
+            "find pdf kubernetes on google",
+            "find file readme on github",
+            "find my photo in brave",
+            "find my document in chrome",
+            "find the bug in src/main.rs",
+            "find file error in function parse",
+            "find file struct definition",
+            "where is my battery",
+            "where is my timer",
+            "find my memories",
+            "where is my routine",
+            "find my usage report",
+            "find my open tabs",
+            "find my weather report",
+            "find file",
+            "find file a",
+            "find file -rf",
+            overlong.as_str(),
+        ];
+        for phrase in negative_traps {
+            assert_eq!(
+                route(phrase),
+                RouterDecision::EscalateToLlm,
+                "negative trap '{phrase}' MUST NOT trigger file_find T0"
+            );
+        }
+    }
+
+    #[test]
+    fn m7b_file_index_status_t0_positive_and_zero_false_positive_guards() {
+        let positive = [
+            "file index status",
+            "Hey Orca, file index status?",
+            "show file index",
+            "show my file index",
+            "show the file index",
+            "show file index status",
+            "how is my file index",
+            "Hey Orca, how is my file index?",
+            "how's my file index",
+            "is file indexing done",
+            "is file indexing done?",
+            "is the file index done",
+            "is my file index ready",
+            "file indexing progress",
+            "file index progress",
+            "file indexing status",
+            "check file index",
+            "check my file index",
+            "check the file index",
+            "check file index status",
+            "index status",
+            "please check file index",
+        ];
+        for phrase in positive {
+            assert_action(phrase, "file_index_status", json!({}));
+        }
+
+        // Strict negative traps: git/stock/array/database/search-engine index questions & mutating reindex.
+        let negative = [
+            "git index status",
+            "check git index",
+            "show git index",
+            "what is the git index",
+            "stock index status",
+            "s&p 500 index status",
+            "nasdaq index status",
+            "dow jones index",
+            "consumer price index",
+            "array index out of bounds",
+            "what is an array index",
+            "database index status",
+            "postgres index status",
+            "elasticsearch index status",
+            "reindex my files",
+            "rebuild file index",
+            "find index.html",
+            "find file index",
+        ];
+        for phrase in negative {
+            assert_ne!(
+                route(phrase),
+                RouterDecision::Action {
+                    rule_id: "file_index_status".to_string(),
+                    tool_call: ToolCall {
+                        name: "file_index_status".to_string(),
+                        args: json!({}),
+                    },
+                    reply_override: None,
+                },
+                "negative trap '{phrase}' MUST NOT trigger file_index_status T0"
+            );
+        }
+        for escalate_only in [
+            "git index status",
+            "check git index",
+            "stock index status",
+            "s&p 500 index status",
+            "array index out of bounds",
+            "database index status",
+            "reindex my files",
+        ] {
+            assert_eq!(
+                route(escalate_only),
+                RouterDecision::EscalateToLlm,
+                "phrase '{escalate_only}' MUST escalate cleanly to Gemini Flash"
+            );
+        }
     }
 }

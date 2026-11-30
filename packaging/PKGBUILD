@@ -1,7 +1,7 @@
 # Maintainer: Orca Contributors <https://github.com/orcawhisperer/orca>
 
 pkgname=orca
-pkgver=0.1.0
+pkgver=0.2.0
 pkgrel=1
 pkgdesc='Local-first, low-latency voice assistant daemon and native Omarchy Linux presence layer'
 arch=('aarch64' 'x86_64')
@@ -19,7 +19,7 @@ optdepends=(
 )
 options=('!lto')
 source=("$pkgname-$pkgver.tar.gz::$url/archive/refs/tags/v$pkgver.tar.gz")
-# Placeholder before tagging; run `updpkgsums` once the v0.1.0 release archive is published.
+# Placeholder before tagging; run `updpkgsums` once the v0.2.0 release archive is published.
 sha256sums=('SKIP')
 
 prepare() {

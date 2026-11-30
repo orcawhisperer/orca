@@ -1302,4 +1302,181 @@ assert.equal(panelSrc.includes("action.conversationOn"), true, "Panel.qml must u
 assert.equal(panelSrc.includes("action.conversationOff"), true, "Panel.qml must use action.conversationOff");
 assert.equal(panelSrc.includes("badge.fullDuplexAec"), true, "Panel.qml must use badge.fullDuplexAec");
 
-console.log(`PASS: ${qmlFiles.length} QML files + Model.js A2UI v1.1/glance/usage/job/browser/duplex/safety/markup/stale-seq tests passed.`);
+// 11. Milestone 7B: file_index_summary parsing, formatting, and Panel.qml status strip safety checks
+const stateWithoutFileIndex = ctx.parseUiState(JSON.stringify({ version: 1, state: "idle" }));
+assert.equal(stateWithoutFileIndex.file_index_summary, null, "absent file_index_summary must default to null without crashing");
+assert.equal(ctx.formatFileIndexSummary(null), "");
+assert.equal(ctx.formatFileIndexSummary(undefined), "");
+
+const stateReadyFileIndex = ctx.parseUiState(JSON.stringify({
+  version: 1,
+  state: "idle",
+  file_index_summary: {
+    state: "ready",
+    roots_done: 6,
+    roots_total: 6,
+    total_files: 120,
+    total_folders: 30,
+    total_snippets: 42,
+    watched_dirs: 6,
+    degraded_dirs: 0,
+    last_scan_label: "  just now\n\u202E  ",
+  },
+}));
+assert.notEqual(stateReadyFileIndex.file_index_summary, null, "ready file_index_summary must parse");
+assert.equal(stateReadyFileIndex.file_index_summary.state, "ready");
+assert.equal(stateReadyFileIndex.file_index_summary.roots_done, 6);
+assert.equal(stateReadyFileIndex.file_index_summary.roots_total, 6);
+assert.equal(stateReadyFileIndex.file_index_summary.total_files, 120);
+assert.equal(stateReadyFileIndex.file_index_summary.total_folders, 30);
+assert.equal(stateReadyFileIndex.file_index_summary.total_snippets, 42);
+assert.equal(stateReadyFileIndex.file_index_summary.watched_dirs, 6);
+assert.equal(stateReadyFileIndex.file_index_summary.degraded_dirs, 0);
+assert.equal(stateReadyFileIndex.file_index_summary.last_scan_label, "just now", "last_scan_label must strip control & bidi chars");
+assert.equal(
+  ctx.formatFileIndexSummary(stateReadyFileIndex.file_index_summary),
+  "Ready · 150 items · 6 watched",
+);
+
+const stateScanningFileIndex = ctx.parseUiState(JSON.stringify({
+  version: 1,
+  state: "idle",
+  file_index_summary: {
+    state: "scanning",
+    roots_done: 3,
+    roots_total: 6,
+    total_files: 55,
+    total_folders: 10,
+    total_snippets: 12,
+    watched_dirs: 3,
+    degraded_dirs: 1,
+    last_scan_label: "scanning...",
+  },
+}));
+assert.notEqual(stateScanningFileIndex.file_index_summary, null, "scanning file_index_summary must parse");
+assert.equal(stateScanningFileIndex.file_index_summary.state, "scanning");
+assert.equal(stateScanningFileIndex.file_index_summary.degraded_dirs, 1);
+assert.equal(
+  ctx.formatFileIndexSummary(stateScanningFileIndex.file_index_summary),
+  "Indexing 3/6…",
+);
+
+const stateBogusFileIndex = ctx.parseUiState(JSON.stringify({
+  version: 1,
+  state: "idle",
+  file_index_summary: {
+    state: "bogus_state",
+    roots_done: -4,
+    roots_total: "bad",
+    total_files: null,
+    total_folders: -1,
+    total_snippets: "nan",
+    watched_dirs: -9,
+    degraded_dirs: -2,
+    last_scan_label: "x".repeat(120),
+  },
+}));
+assert.notEqual(stateBogusFileIndex.file_index_summary, null);
+assert.equal(stateBogusFileIndex.file_index_summary.state, "idle", "unknown state must clamp to idle");
+assert.equal(stateBogusFileIndex.file_index_summary.roots_done, 0);
+assert.equal(stateBogusFileIndex.file_index_summary.roots_total, 0);
+assert.equal(stateBogusFileIndex.file_index_summary.total_files, 0);
+assert.equal(stateBogusFileIndex.file_index_summary.watched_dirs, 0);
+assert.equal(stateBogusFileIndex.file_index_summary.last_scan_label.length, 48, "last_scan_label caps at 48 chars");
+assert.equal(ctx.formatFileIndexSummary(stateBogusFileIndex.file_index_summary), "Idle");
+assert.equal(ctx.isSameFileIndexSummary(stateReadyFileIndex.file_index_summary, { ...stateReadyFileIndex.file_index_summary }), true);
+assert.equal(ctx.isSameFileIndexSummary(stateReadyFileIndex.file_index_summary, stateScanningFileIndex.file_index_summary), false);
+assert.equal(ctx.isSameFileIndexSummary(null, null), true);
+assert.equal(ctx.isSameFileIndexSummary(stateReadyFileIndex.file_index_summary, null), false);
+
+// Ensure StateStore.qml deduplicates fileIndexSummary via Model.isSameFileIndexSummary
+assert.equal(storeSrc.includes("property var fileIndexSummary: null"), true, "StateStore must expose fileIndexSummary");
+assert.equal(storeSrc.includes("Model.isSameFileIndexSummary"), true, "StateStore must diff fileIndexSummary cleanly");
+
+// Ensure Panel.qml wires the compact File Index status strip cleanly with Quickshell safety invariants
+assert.equal(panelSrc.includes("store ? store.fileIndexSummary : null"), true, "Panel.qml must read deduplicated store.fileIndexSummary");
+assert.equal(panelSrc.includes("#34d399"), false, "Panel.qml must use theme color tokens instead of hardcoded #34d399");
+assert.equal(/#[0-9A-Fa-f]{3,8}\b/.test(panelSrc), false, "Panel.qml must contain zero hardcoded hex colors");
+assert.equal(/\bqsTr\s*\(/.test(panelSrc), false, "Panel.qml must use root.strings.t()/tn() instead of hardcoded qsTr()");
+assert.equal(panelSrc.includes("id: fileIndexStatusStrip"), true, "Panel.qml must render compact fileIndexStatusStrip");
+assert.equal(panelSrc.includes("visible: root.hasFileIndexSummary"), true, "fileIndexStatusStrip must be shown ONLY when file_index_summary is present");
+assert.equal(panelSrc.includes("id: fileIndexCardButton"), true, "Panel.qml must render compact Details button on fileIndexStatusStrip");
+assert.equal(panelSrc.includes('root.strings.t("action.details")'), true, "Panel.qml must use i18n key action.details for File Index button");
+assert.equal(panelSrc.includes('root.strings.t("tooltip.fileIndexCard")'), true, "Panel.qml must use i18n key tooltip.fileIndexCard");
+assert.equal(panelSrc.includes("id: fileIndexCardProcess"), true, "Panel.qml must host fileIndexCardProcess inside runtimeHelpers");
+assert.equal(panelSrc.includes('["orca-ctl", "files", "stats", "--card"]'), true, "Panel.qml must invoke argv-only orca-ctl files stats --card");
+assert.equal(panelSrc.includes("Model.formatFileIndexSummary(root.fileIndexSummary)"), true, "Panel.qml must format File Index strip via Model.formatFileIndexSummary");
+const runtimeHelpersIdx = panelSrc.indexOf("id: runtimeHelpers");
+const fileIndexProcIdx = panelSrc.indexOf("id: fileIndexCardProcess");
+const contentAnchorIdx = panelSrc.indexOf("content: Ui.PanelKeyCatcher");
+assert.equal(
+  runtimeHelpersIdx > 0 && fileIndexProcIdx > runtimeHelpersIdx && fileIndexProcIdx < contentAnchorIdx,
+  true,
+  "fileIndexCardProcess must live inside runtimeHelpers (never a direct non-Item child of Ui.KeyboardPanel)",
+);
+
+// 12. Milestone 7C: 3-tab drawer helpers, i18n keys, pinned chrome above ScrollView, and auto-focus invariants
+assert.equal(ctx.normalizeDrawerTab("now"), "now");
+assert.equal(ctx.normalizeDrawerTab("activity"), "activity");
+assert.equal(ctx.normalizeDrawerTab("system"), "system");
+assert.equal(ctx.normalizeDrawerTab("bogus"), "now", "unknown drawer tab must clamp to now");
+assert.equal(ctx.normalizeDrawerTab(""), "now");
+assert.equal(ctx.normalizeDrawerTab(null), "now");
+assert.equal(ctx.normalizeDrawerTab(undefined), "now");
+assert.equal(ctx.normalizeDrawerTab(42), "now");
+
+assert.equal(ctx.shouldAutoFocusNowTab(false, 0, 1, false), false, "closed panel must never auto-focus");
+assert.equal(ctx.shouldAutoFocusNowTab(true, 0, 1, false), true, "new drawer surface added while open must auto-focus Now");
+assert.equal(ctx.shouldAutoFocusNowTab(true, 1, 2, false), true, "additional drawer surface added while open must auto-focus Now");
+assert.equal(ctx.shouldAutoFocusNowTab(true, 2, 2, false), false, "unchanged count without pending card request must not switch tab");
+assert.equal(ctx.shouldAutoFocusNowTab(true, 2, 1, false), false, "dismissing a card must not auto-switch tab");
+assert.equal(ctx.shouldAutoFocusNowTab(true, 1, 1, true), true, "re-minted card after clicking Usage/Details must auto-focus Now");
+assert.equal(ctx.shouldAutoFocusNowTab(true, 2, 1, true), true, "requested card arriving as another expires (prev=2 -> next=1, awaitingCard=true) must still auto-focus Now");
+assert.equal(ctx.shouldAutoFocusNowTab(true, 0, 0, true), false, "zero surfaces must not trigger auto-focus");
+
+for (const key of [
+  "tab.now",
+  "tab.activity",
+  "tab.system",
+  "action.stopShort",
+  "action.details",
+  "section.voiceAndPresence",
+  "section.fileIndex",
+  "section.usageAndTelemetry",
+  "browser.disconnected",
+  "tooltip.fileIndexCard",
+  "tooltip.cancel",
+  "tooltip.activeJobsGlance",
+  "now.activeJobsGlance",
+  "whisper.conversationOn",
+  "whisper.conversationOff",
+  "whisper.pair",
+  "whisper.triple",
+  "empty.activity",
+]) {
+  assert.ok(key in enCatalog, `i18n/en.json missing 3-tab drawer key: ${key}`);
+}
+
+const pinnedHeaderIdx = panelSrc.indexOf("id: pinnedHeader");
+const tabBarIdx = panelSrc.indexOf("id: tabBarContainer");
+const scrollAreaIdx = panelSrc.indexOf("id: scrollArea");
+assert.equal(
+  pinnedHeaderIdx > 0 && tabBarIdx > pinnedHeaderIdx && scrollAreaIdx > tabBarIdx,
+  true,
+  "Panel.qml must pin header + segmented 3-tab bar ABOVE ScrollView",
+);
+assert.equal(panelSrc.includes('property string activeTab: "now"'), true, "Panel.qml must define activeTab defaulting to now");
+assert.equal(panelSrc.includes("property int _lastDrawerSurfaceCount: 0"), true, "Panel.qml must track _lastDrawerSurfaceCount for smart auto-focus");
+assert.equal(panelSrc.includes("Model.shouldAutoFocusNowTab"), true, "Panel.qml must auto-focus Now tab on drawer surface arrival");
+assert.equal(panelSrc.includes('if (t === "1") root.selectTab("now")'), true, "Panel.qml must bind hotkey 1 to Now tab");
+assert.equal(panelSrc.includes('else if (t === "2") root.selectTab("activity")'), true, "Panel.qml must bind hotkey 2 to Activity tab");
+assert.equal(panelSrc.includes('else if (t === "3") root.selectTab("system")'), true, "Panel.qml must bind hotkey 3 to System tab");
+assert.equal(panelSrc.includes('else if (t === "f" || t === "F") root.triggerFileIndexCard()'), true, "Panel.qml must bind hotkey f/F to triggerFileIndexCard()");
+assert.equal(panelSrc.includes("id: activeJobsGlanceChip"), true, "Panel.qml Now tab must include activeJobsGlanceChip linking to Activity");
+assert.equal(panelSrc.includes("id: nowEmptyState"), true, "Panel.qml Now tab must include serene nowEmptyState");
+assert.equal(panelSrc.includes("id: activityEmptyState"), true, "Panel.qml Activity tab must include activityEmptyState");
+assert.equal(panelSrc.includes("model: Model.asList(root.jobs)"), true, "Panel.qml jobs Repeater must normalize model via Model.asList()");
+assert.equal(panelSrc.includes("model: Model.asList(root.turns)"), true, "Panel.qml turns Repeater must normalize model via Model.asList()");
+assert.equal(panelSrc.includes("model: Model.asList(root.drawerSurfaces)"), true, "Panel.qml drawerSurfaces Repeater must normalize model via Model.asList()");
+
+console.log(`PASS: ${qmlFiles.length} QML files + Model.js A2UI v1.1/glance/usage/file-index/3-tab-drawer/job/browser/duplex/safety/markup/stale-seq tests passed.`);

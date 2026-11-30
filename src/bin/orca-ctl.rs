@@ -204,7 +204,7 @@ enum Command {
         )]
         all: bool,
     },
-    /// List or download optional local ONNX models (wake word + Kokoro/Piper TTS)
+    /// List or download optional local ONNX models (wake word, Kokoro/Piper TTS, semantic embeddings)
     DownloadModels {
         /// Only print model URLs and destination paths without downloading
         #[arg(long)]
@@ -218,6 +218,9 @@ enum Command {
         /// Download Piper fallback TTS models
         #[arg(long)]
         piper: bool,
+        /// Download optional local semantic embedding model (bge-small-en-v1.5 INT8 ONNX, ~33 MB, 0 MiB idle RAM)
+        #[arg(long)]
+        embed: bool,
     },
     /// List active and recent background delegated jobs
     Jobs {
@@ -315,7 +318,7 @@ enum Command {
         #[arg(long)]
         card: bool,
     },
-    /// Manage private local personal memories (`list`, `add`, `forget`)
+    /// Manage private local personal memories (`list`, `add`, `forget`, `recall`, `graph`)
     Memory {
         #[command(subcommand)]
         command: MemoryCommand,
@@ -329,6 +332,60 @@ enum Command {
     Timers {
         #[command(subcommand)]
         command: TimersCommand,
+    },
+    /// Search, open, preview, reindex, and inspect the local file index (`find`, `open`, `preview`, `reindex`, `stats`)
+    Files {
+        #[command(subcommand)]
+        cmd: FilesCmd,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum FilesCmd {
+    /// Search indexed local documents, media, downloads, and folders
+    Find {
+        /// Search query (one or more words)
+        #[arg(required = true, num_args = 1..)]
+        query: Vec<String>,
+        /// Optional artifact kind filter (`document`, `video`, `audio`, `image`, `archive`, `folder`)
+        #[arg(long)]
+        kind: Option<String>,
+        /// Optional folder filter (e.g. `Documents`, `Downloads`, `Work`)
+        #[arg(long)]
+        folder: Option<String>,
+        /// Also search extracted PDF/text document content
+        #[arg(long)]
+        content: bool,
+        /// Maximum number of ranked results to return
+        #[arg(long)]
+        limit: Option<usize>,
+        /// Publish an interactive FileResults A2UI GlanceCard & Drawer card
+        #[arg(long)]
+        card: bool,
+    },
+    /// Safely open a local file natively (or reveal its parent folder with `--reveal`)
+    Open {
+        /// File or folder path
+        path: String,
+        /// Reveal parent folder in the file manager instead of opening
+        #[arg(long)]
+        reveal: bool,
+    },
+    /// Show a bounded read-only inline text preview for an allowlisted local text file
+    Preview {
+        /// Allowlisted local text file path
+        path: String,
+        /// Publish a FilePreview A2UI GlanceCard & Drawer card
+        #[arg(long)]
+        card: bool,
+    },
+    /// Trigger a full incremental rescan of configured file index roots
+    Reindex,
+    /// Show local file index counts, watched directory totals, and database size
+    Stats {
+        /// Publish a FileIndexStatus A2UI card to the Drawer & Glance
+        #[arg(long)]
+        card: bool,
     },
 }
 
@@ -359,6 +416,27 @@ enum MemoryCommand {
     Forget {
         #[arg(required = true, num_args = 1..)]
         id_or_query: Vec<String>,
+    },
+    /// Run hybrid recall across saved personal memories, past turns, and the OS entity graph
+    Recall {
+        /// Skip episodic past-turn search (only search saved memories and OS graph)
+        #[arg(long)]
+        no_turns: bool,
+        /// Maximum results per category to return
+        #[arg(short = 'n', long)]
+        limit: Option<usize>,
+        /// Search query (one or more words)
+        #[arg(required = true, num_args = 1..)]
+        query: Vec<String>,
+    },
+    /// Query the deterministic local OS entity graph
+    Graph {
+        /// Optional search query across subjects, relations, and objects
+        #[arg(long)]
+        query: Option<String>,
+        /// Maximum active graph facts to return
+        #[arg(short = 'n', long)]
+        limit: Option<usize>,
     },
 }
 
@@ -488,9 +566,10 @@ async fn main() -> ExitCode {
         wake,
         kokoro,
         piper,
+        embed,
     } = &cli.command
     {
-        return handle_download_models(&cfg, *list, *wake, *kokoro, *piper).await;
+        return handle_download_models(&cfg, *list, *wake, *kokoro, *piper, *embed).await;
     }
 
     if let Command::Audio { command } = &cli.command {
@@ -785,6 +864,25 @@ async fn main() -> ExitCode {
                 },
                 Duration::from_secs(5),
             ),
+            MemoryCommand::Recall {
+                no_turns,
+                limit,
+                query,
+            } => (
+                IpcRequest::MemoryRecall {
+                    query: query.join(" "),
+                    include_turns: !*no_turns,
+                    limit: *limit,
+                },
+                Duration::from_secs(5),
+            ),
+            MemoryCommand::Graph { query, limit } => (
+                IpcRequest::MemoryGraph {
+                    query: query.clone(),
+                    limit: *limit,
+                },
+                Duration::from_secs(5),
+            ),
         },
         Command::Routines { command } => match command {
             RoutinesCommand::List => (IpcRequest::RoutineList, Duration::from_secs(5)),
@@ -811,6 +909,45 @@ async fn main() -> ExitCode {
                     Duration::from_secs(5),
                 )
             }
+        },
+        Command::Files { cmd } => match cmd {
+            FilesCmd::Find {
+                query,
+                kind,
+                folder,
+                content,
+                limit,
+                card,
+            } => (
+                IpcRequest::FilesFind {
+                    query: query.join(" "),
+                    kind: kind.clone(),
+                    folder: folder.clone(),
+                    search_content: *content,
+                    limit: *limit,
+                    card: *card,
+                },
+                Duration::from_secs(15),
+            ),
+            FilesCmd::Open { path, reveal } => (
+                IpcRequest::FilesOpen {
+                    path: path.clone(),
+                    reveal: *reveal,
+                },
+                Duration::from_secs(10),
+            ),
+            FilesCmd::Preview { path, card } => (
+                IpcRequest::FilesPreview {
+                    path: path.clone(),
+                    card: *card,
+                },
+                Duration::from_secs(10),
+            ),
+            FilesCmd::Reindex => (IpcRequest::FilesReindex, Duration::from_secs(120)),
+            FilesCmd::Stats { card } => (
+                IpcRequest::FilesStats { card: *card },
+                Duration::from_secs(10),
+            ),
         },
         Command::DownloadModels { .. } | Command::Audio { .. } => unreachable!("handled above"),
     };
@@ -1096,6 +1233,73 @@ fn print_memories(items: &[MemoryItem]) {
     }
 }
 
+fn format_offline_memory_recall(
+    query: &str,
+    memories: &[MemoryItem],
+    turns: &[orca::ledger::EpisodicTurnHit],
+    facts: &[orca::ledger::GraphFact],
+    turns_skipped_privacy: bool,
+) -> String {
+    if memories.is_empty() && turns.is_empty() && facts.is_empty() {
+        if turns_skipped_privacy {
+            return format!(
+                "No matching saved memories or graph facts for '{query}' (past-turn recall skipped in privacy mode)."
+            );
+        }
+        return format!("No matching memories, past turns, or graph facts for '{query}'.");
+    }
+    let mut sections = Vec::new();
+    if !memories.is_empty() {
+        let mut lines = vec![format!("Memories ({}):", memories.len())];
+        for m in memories {
+            let short = &m.id[..m.id.len().min(8)];
+            let pin = if m.pinned { " *" } else { "" };
+            lines.push(format!("  {short}{pin} [{}] {}", m.category, m.content));
+        }
+        sections.push(lines.join("\n"));
+    }
+    if !turns.is_empty() {
+        let mut lines = vec![format!("Past turns ({}):", turns.len())];
+        for t in turns {
+            lines.push(format!("  [{}] Q: {} -> A: {}", t.ts_utc, t.transcript, t.reply));
+        }
+        sections.push(lines.join("\n"));
+    } else if turns_skipped_privacy {
+        sections.push("Past turns: (skipped in privacy mode)".to_string());
+    }
+    if !facts.is_empty() {
+        let mut lines = vec![format!("Graph facts ({}):", facts.len())];
+        for f in facts {
+            lines.push(format!(
+                "  {} —[{}]→ {} ({})",
+                f.subject, f.relation, f.object, f.source
+            ));
+        }
+        sections.push(lines.join("\n"));
+    }
+    sections.join("\n")
+}
+
+fn format_offline_memory_graph(
+    query: Option<&str>,
+    facts: &[orca::ledger::GraphFact],
+) -> String {
+    if facts.is_empty() {
+        return match query {
+            Some(q) => format!("No active OS entity graph facts matched '{q}'."),
+            None => "(no active OS entity graph facts)".to_string(),
+        };
+    }
+    let mut lines = Vec::with_capacity(facts.len());
+    for f in facts {
+        lines.push(format!(
+            "  {} —[{}]→ {} (source={})",
+            f.subject, f.relation, f.object, f.source
+        ));
+    }
+    lines.join("\n")
+}
+
 fn print_routines(routines: &[VoiceRoutine]) {
     if routines.is_empty() {
         println!("(no saved voice routines in ~/.config/orca/routines.toml)");
@@ -1273,6 +1477,53 @@ fn offline_ledger_fallback_with_privacy(
                 }),
             }
         })()),
+        IpcRequest::MemoryRecall {
+            query,
+            include_turns,
+            limit,
+        } => Some((|| {
+            let trimmed = query.trim();
+            if trimmed.is_empty() {
+                return Ok(IpcResponse::Error {
+                    message: "Memory recall query cannot be empty.".to_string(),
+                });
+            }
+            let eff_limit = limit.unwrap_or(5).clamp(1, 20);
+            let ledger = Ledger::open(db_path).map_err(|e| e.to_string())?;
+            let memories = ledger
+                .search_memories_ranked(trimmed, eff_limit)
+                .map_err(|e| e.to_string())?;
+            let turns = if *include_turns && !privacy_mode {
+                ledger
+                    .search_past_turns(trimmed, eff_limit)
+                    .map_err(|e| e.to_string())?
+            } else {
+                Vec::new()
+            };
+            let facts = ledger
+                .query_graph_facts(Some(trimmed), eff_limit)
+                .map_err(|e| e.to_string())?;
+            Ok(IpcResponse::Ok {
+                message: format_offline_memory_recall(
+                    trimmed,
+                    &memories,
+                    &turns,
+                    &facts,
+                    *include_turns && privacy_mode,
+                ),
+            })
+        })()),
+        IpcRequest::MemoryGraph { query, limit } => Some((|| {
+            let clean_q = query.as_deref().map(str::trim).filter(|s| !s.is_empty());
+            let eff_limit = limit.unwrap_or(20).clamp(1, 100);
+            let ledger = Ledger::open(db_path).map_err(|e| e.to_string())?;
+            let facts = ledger
+                .query_graph_facts(clean_q, eff_limit)
+                .map_err(|e| e.to_string())?;
+            Ok(IpcResponse::Ok {
+                message: format_offline_memory_graph(clean_q, &facts),
+            })
+        })()),
         IpcRequest::RoutineList => Some((|| {
             let store = RoutineStore::load_default().map_err(|e| e.to_string())?;
             Ok(IpcResponse::Routines {
@@ -1280,6 +1531,27 @@ fn offline_ledger_fallback_with_privacy(
             })
         })()),
         _ => None,
+    }
+}
+
+fn format_embeddings_status_line(s: &DaemonStatus) -> String {
+    if s.embeddings_available {
+        let state = if s.embeddings_loaded {
+            "loaded"
+        } else {
+            "idle / 0 MiB RAM"
+        };
+        let noun = if s.embeddings_vectors_total == 1 {
+            "vector"
+        } else {
+            "vectors"
+        };
+        format!(
+            "Embeddings: ready ({state}, {} {noun})",
+            s.embeddings_vectors_total
+        )
+    } else {
+        "Embeddings: not installed (run: orca-ctl download-models --embed)".to_string()
     }
 }
 
@@ -1309,6 +1581,7 @@ fn print_status(s: &DaemonStatus) {
         "  duplex: conversation_mode={} barge_in_armed={} awaiting_followup={}",
         s.conversation_mode, s.duplex_barge_in_armed, s.awaiting_followup
     );
+    println!("  {}", format_embeddings_status_line(s));
 }
 
 fn looks_like_job_id_token(token: &str) -> bool {
@@ -1582,11 +1855,13 @@ async fn handle_download_models(
     wake: bool,
     kokoro: bool,
     piper: bool,
+    embed: bool,
 ) -> ExitCode {
-    let all = !wake && !kokoro && !piper;
-    let do_wake = all || wake;
-    let do_kokoro = all || kokoro;
-    let do_piper = all || piper;
+    let default_all = !wake && !kokoro && !piper && !embed;
+    let do_wake = default_all || wake;
+    let do_kokoro = default_all || kokoro;
+    let do_piper = default_all || piper;
+    let do_embed = embed;
 
     if list_only {
         println!("Models directory: {}", cfg.wake.models_dir.display());
@@ -1604,6 +1879,15 @@ async fn handle_download_models(
                 if (do_kokoro && is_kokoro) || (do_piper && is_piper) {
                     println!("  {} -> {}\n    {}", spec.filename, spec.url, spec.description);
                 }
+            }
+        }
+        if default_all || do_embed {
+            println!(
+                "\n[Optional Local Embeddings (--embed)] ({}):",
+                cfg.embeddings.models_dir.display()
+            );
+            for spec in orca::embed::embed_model_specs() {
+                println!("  {} -> {}\n    {}", spec.filename, spec.url, spec.description);
             }
         }
         return ExitCode::SUCCESS;
@@ -1646,6 +1930,27 @@ async fn handle_download_models(
             }
             Err(err) => {
                 eprintln!("error downloading TTS models: {err}");
+                return ExitCode::FAILURE;
+            }
+        }
+    }
+
+    if do_embed {
+        println!(
+            "Downloading optional local embedding ONNX models into {}...",
+            cfg.embeddings.models_dir.display()
+        );
+        match orca::embed::download_embed_models(&cfg.embeddings.models_dir).await {
+            Ok(paths) => {
+                for p in paths {
+                    println!("  ready: {}", p.display());
+                }
+                println!(
+                    "Next step: restart `orcad` (`systemctl --user restart orcad.service`) or run `orca-ctl files reindex` to activate Hybrid RRF semantic search."
+                );
+            }
+            Err(err) => {
+                eprintln!("error downloading embedding models: {err}");
                 return ExitCode::FAILURE;
             }
         }
@@ -2768,5 +3073,317 @@ mod tests {
         assert!(matches!(forgot, IpcResponse::Ok { .. }));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn m7a_cli_parses_files_subcommands_and_flags() {
+        let find = Cli::try_parse_from([
+            "orca-ctl",
+            "files",
+            "find",
+            "tax",
+            "return",
+            "--kind",
+            "document",
+            "--folder",
+            "Documents",
+            "--content",
+            "--limit",
+            "12",
+            "--card",
+            "--json",
+        ])
+        .expect("parse files find");
+        assert!(find.json);
+        assert!(matches!(
+            find.command,
+            Command::Files {
+                cmd: FilesCmd::Find {
+                    ref query,
+                    kind: Some(ref k),
+                    folder: Some(ref f),
+                    content: true,
+                    limit: Some(12),
+                    card: true,
+                }
+            } if query.join(" ") == "tax return" && k == "document" && f == "Documents"
+        ));
+
+        let open = Cli::try_parse_from([
+            "orca-ctl",
+            "files",
+            "open",
+            "~/Documents/Resume_2026.pdf",
+            "--reveal",
+            "--json",
+        ])
+        .expect("parse files open");
+        assert!(open.json);
+        assert!(matches!(
+            open.command,
+            Command::Files {
+                cmd: FilesCmd::Open { ref path, reveal: true }
+            } if path == "~/Documents/Resume_2026.pdf"
+        ));
+
+        let preview = Cli::try_parse_from([
+            "orca-ctl",
+            "files",
+            "preview",
+            "~/Documents/notes.md",
+            "--card",
+            "--json",
+        ])
+        .expect("parse files preview");
+        assert!(preview.json);
+        assert!(matches!(
+            preview.command,
+            Command::Files {
+                cmd: FilesCmd::Preview { ref path, card: true }
+            } if path == "~/Documents/notes.md"
+        ));
+
+        let reindex = Cli::try_parse_from(["orca-ctl", "files", "reindex", "--json"])
+            .expect("parse files reindex");
+        assert!(reindex.json);
+        assert!(matches!(
+            reindex.command,
+            Command::Files { cmd: FilesCmd::Reindex }
+        ));
+
+        let stats = Cli::try_parse_from(["orca-ctl", "files", "stats", "--json"])
+            .expect("parse files stats");
+        assert!(stats.json);
+        assert!(matches!(
+            stats.command,
+            Command::Files {
+                cmd: FilesCmd::Stats { card: false }
+            }
+        ));
+
+        let stats_card =
+            Cli::try_parse_from(["orca-ctl", "files", "stats", "--card", "--json"])
+                .expect("parse files stats --card");
+        assert!(stats_card.json);
+        assert!(matches!(
+            stats_card.command,
+            Command::Files {
+                cmd: FilesCmd::Stats { card: true }
+            }
+        ));
+    }
+
+    #[test]
+    fn m7b_cli_parses_memory_recall_and_graph_and_offline_fallbacks() {
+        // 1. `memory recall` default (include turns) and flags (`--no-turns`, `--limit`, `--json`).
+        let recall_default =
+            Cli::try_parse_from(["orca-ctl", "memory", "recall", "pipewire", "echo"])
+                .expect("parse memory recall default");
+        assert!(!recall_default.json);
+        assert!(matches!(
+            recall_default.command,
+            Command::Memory {
+                command: MemoryCommand::Recall {
+                    no_turns: false,
+                    limit: None,
+                    ref query,
+                }
+            } if query.join(" ") == "pipewire echo"
+        ));
+
+        let recall_flags = Cli::try_parse_from([
+            "orca-ctl",
+            "memory",
+            "recall",
+            "rust",
+            "stack",
+            "--no-turns",
+            "--limit",
+            "4",
+            "--json",
+        ])
+        .expect("parse memory recall with flags");
+        assert!(recall_flags.json);
+        assert!(matches!(
+            recall_flags.command,
+            Command::Memory {
+                command: MemoryCommand::Recall {
+                    no_turns: true,
+                    limit: Some(4),
+                    ref query,
+                }
+            } if query.join(" ") == "rust stack"
+        ));
+
+        // 2. `memory graph` default and with `--query`, `--limit`, `--json`.
+        let graph_all = Cli::try_parse_from(["orca-ctl", "memory", "graph"])
+            .expect("parse memory graph");
+        assert!(matches!(
+            graph_all.command,
+            Command::Memory {
+                command: MemoryCommand::Graph {
+                    query: None,
+                    limit: None,
+                }
+            }
+        ));
+
+        let graph_filtered = Cli::try_parse_from([
+            "orca-ctl",
+            "memory",
+            "graph",
+            "--query",
+            "orca",
+            "--limit",
+            "10",
+            "--json",
+        ])
+        .expect("parse memory graph filtered");
+        assert!(graph_filtered.json);
+        assert!(matches!(
+            graph_filtered.command,
+            Command::Memory {
+                command: MemoryCommand::Graph {
+                    query: Some(ref q),
+                    limit: Some(10),
+                }
+            } if q == "orca"
+        ));
+
+        // 3. Offline SQLite fallback for MemoryRecall & MemoryGraph.
+        let dir = std::env::temp_dir().join(format!("orca-ctl-m7b-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("ledger.db");
+        let cfg_path = dir.join("config.toml");
+
+        let ledger = Ledger::open(&db_path).unwrap();
+        ledger
+            .save_memory("preference", "Prefer Rust with strict Clippy checks", true)
+            .unwrap();
+        let proj = ledger
+            .upsert_entity("project", "demo-app", "project:demo-app", "{}")
+            .unwrap();
+        let stack = ledger
+            .upsert_entity("stack", "rust", "stack:rust", "{}")
+            .unwrap();
+        ledger
+            .upsert_edge(&proj.id, "uses_stack", &stack.id, 1.0, "filesystem", false)
+            .unwrap();
+        drop(ledger);
+
+        let recalled = offline_ledger_fallback(
+            &db_path,
+            &cfg_path,
+            &JobsConfig::default(),
+            &IpcRequest::MemoryRecall {
+                query: "rust".to_string(),
+                include_turns: true,
+                limit: Some(5),
+            },
+        )
+        .unwrap()
+        .unwrap();
+        match recalled {
+            IpcResponse::Ok { message } => {
+                assert!(message.contains("Prefer Rust"));
+                assert!(message.contains("demo-app"));
+            }
+            other => panic!("expected Ok recall response, got {other:?}"),
+        }
+
+        let graph_resp = offline_ledger_fallback(
+            &db_path,
+            &cfg_path,
+            &JobsConfig::default(),
+            &IpcRequest::MemoryGraph {
+                query: Some("demo-app".to_string()),
+                limit: Some(10),
+            },
+        )
+        .unwrap()
+        .unwrap();
+        match graph_resp {
+            IpcResponse::Ok { message } => {
+                assert!(message.contains("demo-app"));
+                assert!(message.contains("uses_stack"));
+                assert!(message.contains("rust"));
+            }
+            other => panic!("expected Ok graph response, got {other:?}"),
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn m7c_cli_parses_download_models_embed_and_formats_embeddings_status() {
+        let embed_only = Cli::try_parse_from(["orca-ctl", "download-models", "--embed"])
+            .expect("parse download-models --embed");
+        assert!(matches!(
+            embed_only.command,
+            Command::DownloadModels {
+                list: false,
+                wake: false,
+                kokoro: false,
+                piper: false,
+                embed: true,
+            }
+        ));
+
+        let list_embed = Cli::try_parse_from(["orca-ctl", "download-models", "--list", "--embed"])
+            .expect("parse download-models --list --embed");
+        assert!(matches!(
+            list_embed.command,
+            Command::DownloadModels {
+                list: true,
+                wake: false,
+                kokoro: false,
+                piper: false,
+                embed: true,
+            }
+        ));
+
+        let legacy_status: DaemonStatus = serde_json::from_str(
+            r#"{
+                "running": true,
+                "pid": 1234,
+                "uptime_secs": 42,
+                "session_id": "sess-1",
+                "ptt_active": false,
+                "speaking": false,
+                "wake_enabled": true,
+                "wake_available": true,
+                "wake_status_note": null,
+                "tts_engine": "kokoro",
+                "gemini_model": "gemini-3.5-flash-lite",
+                "gemini_configured": true,
+                "turns_this_session": 3
+            }"#,
+        )
+        .expect("legacy DaemonStatus JSON without embeddings fields must deserialize");
+        assert!(!legacy_status.embeddings_available);
+        assert!(!legacy_status.embeddings_loaded);
+        assert_eq!(legacy_status.embeddings_vectors_total, 0);
+        assert_eq!(
+            format_embeddings_status_line(&legacy_status),
+            "Embeddings: not installed (run: orca-ctl download-models --embed)"
+        );
+
+        let mut idle_status = legacy_status.clone();
+        idle_status.embeddings_available = true;
+        idle_status.embeddings_loaded = false;
+        idle_status.embeddings_vectors_total = 142;
+        assert_eq!(
+            format_embeddings_status_line(&idle_status),
+            "Embeddings: ready (idle / 0 MiB RAM, 142 vectors)"
+        );
+
+        let mut loaded_status = legacy_status;
+        loaded_status.embeddings_available = true;
+        loaded_status.embeddings_loaded = true;
+        loaded_status.embeddings_vectors_total = 1;
+        assert_eq!(
+            format_embeddings_status_line(&loaded_status),
+            "Embeddings: ready (loaded, 1 vector)"
+        );
     }
 }

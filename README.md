@@ -1,41 +1,50 @@
-# Orca — Local-First Voice Assistant for Omarchy Linux
+<p align="center">
+  <img src="docs/logo.png" alt="Orca brand mark" width="92" height="92">
+</p>
 
-[![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-blue.svg)](LICENSE)
-[![Rust](https://img.shields.io/badge/Rust-2021-orange.svg)](Cargo.toml)
-[![Platform](https://img.shields.io/badge/Linux-Omarchy%20%7C%20Hyprland%20%7C%20PipeWire-0ea5e9.svg)](ARCHITECTURE.md)
-[![Docs](https://img.shields.io/badge/Docs-Interactive%20Showcase-22c55e.svg)](https://orcawhisperer.github.io/orca/)
+<h1 align="center">Orca — Local-First Voice OS for Omarchy Linux</h1>
+
+<p align="center">
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-Apache--2.0-blue.svg" alt="License: Apache-2.0"></a>
+  <a href="Cargo.toml"><img src="https://img.shields.io/badge/Rust-2021-orange.svg" alt="Rust 2021"></a>
+  <a href="ARCHITECTURE.md"><img src="https://img.shields.io/badge/Linux-Omarchy%20%7C%20Hyprland%20%7C%20PipeWire-0ea5e9.svg" alt="Platform"></a>
+  <a href="https://orcawhisperer.github.io/orca/"><img src="https://img.shields.io/badge/Docs-Interactive%20Showcase-22c55e.svg" alt="Interactive Showcase"></a>
+</p>
 
 **Orca** is a low-latency, local-first desktop voice assistant daemon (`orcad`) and native [`omarchy-shell`](shell-plugin/orca.presence/) presence layer built in Rust for Omarchy Linux (Arch Linux / Hyprland / PipeWire).
 
-Orca pairs sub-20 ms local voice execution (`$0` cloud cost) with a declarative **A2UI v1.1** surface engine, a zero-CDP Native Messaging **MV3 browser bridge**, **full-duplex conversation mode** with headset-only live barge-in, **private personal memory & countdown timers**, and **kernel-sandboxed (`bwrap`) multi-harness coding delegation** with isolated git worktrees.
+Orca pairs sub-20 ms local voice execution (`$0` cloud cost) with a clean **3-tab `omarchy-shell` Drawer** (`Now` · `Activity` · `System`), a declarative **A2UI v1.1** surface engine, an **allowlist-first local file index & hybrid memory/entity graph** with optional **`0 MiB`-idle local INT8 ONNX semantic search**, a **zero-CDP Native Messaging MV3 browser bridge**, **full-duplex conversation mode** with headset-only live barge-in, and **kernel-sandboxed (`bwrap`) multi-harness coding delegation** with isolated git worktrees.
 
 > **Interactive Showcase & Docs:** [https://orcawhisperer.github.io/orca/](https://orcawhisperer.github.io/orca/)  
 > **Repository:** [https://github.com/orcawhisperer/orca](https://github.com/orcawhisperer/orca)
 
 ---
 
-## Highlights & Product Moat
+## Highlights & Capabilities
 
 - **Cognitive Cascade (`<20 ms` Local First -> Cloud -> Sandboxed Agents):**
   1. **Local `$0` Voice Routines (`~/.config/orca/routines.toml`, `<20 ms`):** User-defined multi-step voice macros (up to 6 steps from 18 strictly allowlisted safe local tools, hot-reloaded on mtime, zero `sh -c`, zero cloud calls).
-  2. **Tier-0 Fixed Command Router (`<2 ms`, `$0`):** Deterministic parser for instant desktop, display brightness, fullscreen/tiling, monitor swap, audio output, weather, screen recording, browser tab actions, usage metrics, personal memory listing, routine listing, countdown timers, and explicit-only lock/suspend.
-  3. **Tier-0.5 Fast Reflex & Safety Gate (`gemini-decision-1`):** Calibrated zero-output-token classifier for natural phrasing reflex routing, discourse thread refinement, and execution edit-veto.
-  4. **Gemini Flash + 50 Typed Tools (`53` Total Tools):** Strictly typed, zero-`sudo`, zero-`sh -c` allowlist across desktop, Hyprland, PipeWire, Bluetooth, Omarchy utilities, read-only system/git inspection, live screen vision (`grim`), Google-grounded web search, clipboard, native browser automation, async delegation, usage analytics, personal memory, timers, and routines. Destructive/explicit-only tools (`window_close_active`, `system_lock`, `system_suspend`) are excluded from the LLM completely.
-  5. **Async Multi-Harness Delegation (`agy`, `claude`, `codex`) in `bwrap` + Git Worktrees:** Quota-aware `harness: "auto"` routing, kernel-enforced `bubblewrap` worker sandboxing with unconditional secret/env scrubbing, read-only `plan` mode, isolated `execute` git worktrees (`~/.local/state/orca/worktrees/<job-id>`), 1-click Apply/Discard diff review, and `"Open in Terminal"` handoff.
-- **A2UI v1.1 Declarative Surface Engine & Native `omarchy-shell` Presence (`shell-plugin/orca.presence/`):**
+  2. **Tier-0 Fixed Command Router (`<2 ms`, `$0`):** Deterministic parser for instant desktop, display brightness, fullscreen/floating/tiling window modes, monitor swap, audio output, weather, screen recording, browser tab actions, usage metrics, personal memory listing, routine listing, countdown timers, local file index status, and explicit-only lock/suspend.
+  3. **Tier-0.5 Fast Reflex & Safety Gate (`gemini-decision-1`):** Calibrated zero-output-token classifier for natural phrasing reflex routing, discourse thread refinement, execution edit-veto, and scrubbed crash triage.
+  4. **Gemini Flash + 55 Typed Tools (`58` Total Tools):** Strictly typed, zero-`sudo`, zero-`sh -c` allowlist across desktop, multi-monitor Hyprland (`window_arrange` with `move_to_monitor`/`move_app`), PipeWire, Bluetooth, Omarchy utilities, read-only system/git inspection, local file discovery/preview/open/index-status (`file_find`, `file_open`, `file_preview`, `file_index_status`), hybrid memory & entity recall (`memory_recall`), live screen vision (`grim`), Google-grounded web search, clipboard, native browser automation, async delegation, usage analytics, timers, and routines. Destructive/explicit-only tools (`window_close_active`, `system_lock`, `system_suspend`) are excluded from the LLM completely.
+  5. **Async Multi-Harness Delegation (`agy`, `claude`, `codex`) in `bwrap` + Transient Cgroups + Git Worktrees:** Quota-aware `harness: "auto"` routing, kernel-enforced `bubblewrap` worker sandboxing wrapped in transient `systemd-run --user --scope` OOM-isolated cgroups (`ManagedOOMSwap=kill`, `ManagedOOMMemoryPressure=kill`, `OOMPolicy=kill`) with `OOMScoreAdjust=-200` protecting `orcad.service`, unconditional secret/env scrubbing, read-only `plan` mode, isolated `execute` git worktrees (`~/.local/state/orca/worktrees/<job-id>`), 1-click Apply/Discard diff review, and `"Open in Terminal"` handoff.
+- **Allowlist-First Local File Index (`src/files.rs`) & Safe Native Open:**
+  - Indexes high-signal user artifacts (PDFs, office/text docs, media, archives, repo landmarks) across configurable `[files].roots` (`~/Documents`, `~/Downloads`, `~/Desktop`, `~/Videos`, `~/Music`, `~/Pictures`, `~/Work`) into an owner-only `0600` SQLite WAL + FTS5 (`unicode61`, `PRAGMA secure_delete = ON`) database (`~/.local/state/orca/file_index.db`).
+  - Automatically stops at SDK/repo boundaries (`node_modules`, `target`, `.git`, `google-cloud-sdk`), honors `.orcaignore` / `CACHEDIR.TAG`, skips hidden dotfiles, symlinks (`O_NOFOLLOW | O_NONBLOCK`), and FUSE/network mounts, extracts PDF text strictly inside `bwrap` `pdftotext` (`--unshare-net --unshare-pid`, `512 MiB` `RLIMIT_AS`, `2 s` timeout), and stays live via scoped `inotify` directory watches.
+  - Supports deterministic Rust ordinal `file_open` pinning (e.g., `"play the first one"`) on metadata-only results with at-most-once consumption, rejects executables/scripts/`.desktop`/`+x`/ELF/`#!` files from opening, and guards against hallucinated `"Opening..."` replies when a policy check denies opening.
+- **Hybrid Memory, Temporal OS Entity Graph & Optional Local ONNX Embeddings (`src/ledger.rs`, `src/embed.rs`):**
+  - Combines saved personal memories (`memories_fts`), episodic past-turn recall (`turns_fts`, skipping `[REDACTED]` and ephemeral `t0_fixed` turns), and a deterministic temporal OS project entity graph (`entities`/`edges` with `valid_from`/`valid_to` superseding) via `memory_recall` and query-conditioned `<user_memory>` prompt budgeting.
+  - Optional quantized **`bge-small-en-v1.5` INT8 ONNX** semantic embeddings (`orca-ctl download-models --embed`) using a zero-dependency pure-Rust BERT WordPiece tokenizer, IEEE-754 `f16` SQLite BLOB storage, and Reciprocal Rank Fusion (RRF). Consumes **`0 MiB` RAM when idle** (lazy-loads on first query/index pass and auto-unloads after `idle_unload_secs = 300`), falling back seamlessly to pure FTS5 when absent.
+- **Clean 3-Tab `omarchy-shell` Drawer & A2UI v1.1 Surface Engine (`shell-plugin/orca.presence/`):**
   - Strictly declarative **13-component catalog** (`card`, `column`, `row`, `text`, `badge`, `key_value`, `code_block`, `divider`, `button`, `progress_bar`, `metric_tile`, `list_row`, `copy_button`) — `"Data, Not Code"`, plain-text rendering only, authenticated with single-use 128-bit cryptographic nonces over `SO_PEERCRED`-verified `orca.sock`.
-  - Powers the top-bar orb, voice-reactive ambient pill, keyboard-first Polkit-style **`ApprovalOverlay`** (`Enter` / `2` / `Esc`), floating non-focus-stealing **`GlanceCard`** (12 s auto-dismiss with hover-pause), and the **Drawer Usage Dashboard** (`orca-ctl usage --card`) with `usage_summary`, `p50`/`p95` latencies, token counts, estimated USD spend, and reflex promotion candidates.
-- **Personal Memory, Local Routines & Countdown Timers:**
-  - Private SQLite-backed personal memory (`memory_save`, `memory_list`, `memory_forget`), local `$0` voice routines (`routine_list`, `routine_run`), and race-free async countdown timers (`timer_set`, `timer_list`, `timer_cancel`) with live Glance/Drawer cards.
-- **Full-Duplex Conversation Mode & Headset-Only Live Barge-In (`[duplex]`):**
-  - **Auto-Follow-Up & Conversation Mode:** Opens a hands-free listening window (`350 ms` post-TTS decay, `8 s` silence timeout, `750 ms` end-of-speech endpointing, `500 ms` pre-roll) after non-tainted clarifying questions or continuously in Conversation Mode (`orca-ctl duplex toggle`). Works out of the box with adaptive RMS and upgrades automatically with `silero_vad.onnx`.
-  - **Headset-Only Speaking-Time Barge-In:** Automatically pauses speaking-time voice barge-in when built-in laptop speakers are the active PipeWire sink (eliminating speaker-to-mic self-echo while keeping PTT/`Escape` and post-TTS follow-up active). On headphones, Bluetooth, or USB audio, enforces `650 ms` AEC3 convergence warmup, Silero VAD (`0.85`), RMS energy floor (`0.045`), `>= 380 ms` sustained speech, self-echo filtering, and a `<= 2` consecutive barge-in circuit breaker before cutting TTS in `<2 ms`.
-  - **RAII PipeWire Playback Ducking & Opt-In WebRTC AEC:** Ducks external media streams (`duck_volume_pct = 18`, clamped `5..=80`) during voice turns while skipping Asahi's `audio_effect.j316-convolver` DSP and Orca's own `pw-play` stream, always restoring volumes on `Drop`. Opt-in reversible PipeWire WebRTC AEC (`orca-ctl audio aec-enable|aec-disable`) preserves convolver DSP via `monitor.mode = true`.
-- **Zero-CDP Native MV3 Browser Bridge (`orca-browser-host` + `extension/orca-browser-bridge/`):**
-  - Bridges Brave/Chromium to `orcad` over `$XDG_RUNTIME_DIR/orca/browser.sock` (`0600` + `SO_PEERCRED` UID verified). Supports tab listing/switching/control (`browser_tab_control`), sanitized DOM snapshots, Shadow DOM numbered voice badges (`orca-ctl browser badges show|hide|click <n>`), direct YouTube & HTML5 media player control (`browser_media`), and a single-RTT `gemini-decision-1` autonomous goal loop with `ApprovalOverlay` gating and automatic hard-abort on prompt injection.
-- **Discourse Thread Tracker & Day-1 SQLite Training Ledger:**
-  - Per-turn discourse classification (`new_topic`, `continue_thread`, `job_followup`, `ephemeral_t0`) with strict T0 isolation and `120 s` idle thread expiration.
-  - Owner-only (`0700`/`0600`) SQLite WAL telemetry ledger at `~/.local/state/orca/ledger.db` with automatic `retention_days` pruning, `orca-ctl purge`, and privacy-scrubbed `schema_version: 1` JSONL dataset export (`orca-ctl export-dataset`).
+  - Clean 3-tab Drawer organized into **`Now`** (`1` — live voice state, interactive `FileResults`/`FileIndexStatus`/`MemoryList`/`UsageMetrics`/Timer cards, active thread & job glance chips), **`Activity`** (`2` — background delegated jobs & recent turns), and **`System`** (`3` — Wake/Conversation toggles, Local File Index status card, Usage & Telemetry KPIs), paired with floating `GlanceCard` and keyboard-first Polkit-style `ApprovalOverlay` (`Enter` / `2` / `Esc`).
+- **Full-Duplex Conversation Mode, 5-Second Post-Wake Wait & Resilient PipeWire Ducking (`[duplex]`):**
+  - 5-second silent post-wake wait window drops the 1 s `"Hey Orca"` rolling pre-buffer and emits zero-ASR `WakeNotification::BareWake` for an instant local prompt and follow-up listening window when no command follows.
+  - Auto-follow-up after clarifying questions and continuous Conversation Mode (`orca-ctl duplex toggle`). Headset-only speaking-time barge-in pauses voice interruption on built-in laptop speakers while keeping `Escape`/PTT and WebRTC AEC3 headset barge-in armed.
+  - Ref-counted RAII PipeWire playback ducking lowers external media streams during voice turns while preserving Asahi's `audio_effect.j316-convolver` DSP and automatically recovering volumes across restarts/drops.
+- **Zero-CDP SPA-Resilient MV3 Browser Bridge (`orca-browser-host` + `extension/orca-browser-bridge/`):**
+  - Bridges Brave/Chromium to `orcad` over `$XDG_RUNTIME_DIR/orca/browser.sock` (`0600` + `SO_PEERCRED` UID verified) with deterministic extension ID `impkpchfibifmcehmadlbcgchiaccean` and crisp bundled PNG toolbar/extension icons.
+  - Preserves Gmail/SPA modal compose dialogs on 200+ row pages, resolves committed SPA navigations cleanly, renders closed Shadow DOM numbered voice badges, controls YouTube/HTML5 playback (`browser_media`), and runs single-RTT `gemini-decision-1` autonomous goals with `ApprovalOverlay` gating and prompt-injection hard-abort.
 
 ---
 
@@ -45,11 +54,12 @@ Measured on live daily-driver hardware (**Apple M1 Pro, 15 GiB RAM, Omarchy Arch
 
 | Metric | Measured Result | Notes |
 | --- | --- | --- |
-| **Combined Live Stack RSS** | **`677.5 MiB`** | `orcad` `320.0 MiB` + `quickshell` `312.9 MiB` + `superwhisper` `44.6 MiB` |
+| **Combined Live Stack RSS** | **`677.5 MiB`** (`~825 MiB` live budget) | `orcad` `320.0 MiB` + `quickshell` `312.9 MiB` + `superwhisper` `44.6 MiB` |
+| **Optional ONNX Embeddings** | **`0 MiB` idle** | `bge-small-en-v1.5` INT8 lazy-loads & auto-unloads after `300 s` idle |
 | **IPC CLI & Barge-In Cancel** | **`<2 ms`** | `orca-ctl` over `$XDG_RUNTIME_DIR/orca.sock` (`SO_PEERCRED`) |
-| **Tier-0 & Local `$0` Routines** | **`<20 ms`** (`<2 ms` T0 exact) | 100% local execution, `$0` API cost, zero cloud roundtrips |
+| **Local File FTS5 & Tier-0** | **`<5 ms` FTS5 / `<20 ms` Routines** | 100% local execution, `$0` API cost, zero cloud roundtrips |
 | **Kokoro-82M Neural TTS (FP32)** | **`~254 ms`** (short) / **`~563 ms`** (medium) | Local ONNX Runtime (`intra_threads = 8`), ~4x faster than INT8 on M1 Pro |
-| **Automated Verification Suite** | **`392` Rust + `34` Browser + `10` QML** | Includes live kernel `bwrap` penetration checks, `0` `clippy` / `qmllint` warnings |
+| **Automated Verification Suite** | **`484` Rust + `37` Browser + `10` QML** | Live kernel `bwrap` & transient cgroup checks, FTS5/ONNX/entity-graph tests, `0` `clippy` / `qmllint` warnings |
 
 ---
 
@@ -57,10 +67,10 @@ Measured on live daily-driver hardware (**Apple M1 Pro, 15 GiB RAM, Omarchy Arch
 
 ### Prerequisites
 
-- **OS:** Arch Linux / Omarchy Linux (Hyprland + PipeWire)
+- **OS:** Arch Linux / Omarchy Linux (Hyprland + PipeWire + `omarchy-shell`)
 - **Build toolchain:** Rust (`cargo`, edition 2021)
-- **Runtime:** `pipewire` (`pw-record`, `pw-play`), `bubblewrap` (`bwrap`) for kernel worker sandboxing
-- **Recommended optional tools:** `superwhisper` (offline ASR), `espeak-ng` (Kokoro phonemization), `wl-clipboard`, `grim`, `brightnessctl`, `nodejs` (running JS/QML test suites)
+- **Runtime:** `pipewire` (`pw-record`, `pw-play`), `bubblewrap` (`bwrap`) for kernel worker & PDF sandboxing
+- **Recommended optional tools:** `poppler` (`pdftotext` for sandboxed PDF snippet indexing), `superwhisper` (offline ASR), `espeak-ng` (Kokoro phonemization), `wl-clipboard`, `grim`, `brightnessctl`, `nodejs` (JS/QML test suites)
 
 ### Option 1: Automated Installer (`./install.sh`)
 
@@ -68,7 +78,7 @@ Measured on live daily-driver hardware (**Apple M1 Pro, 15 GiB RAM, Omarchy Arch
 git clone https://github.com/orcawhisperer/orca.git
 cd orca
 
-# Build release binaries, install to ~/.local/bin, sync the Omarchy shell plugin,
+# Build release binaries, install to ~/.local/bin, sync the 3-tab Omarchy shell plugin,
 # scaffold ~/.config/orca/config.toml (without overwriting existing config),
 # and enable/start systemd user service `orcad.service`:
 ./install.sh
@@ -93,7 +103,7 @@ install -Dm755 target/release/orcad ~/.local/bin/orcad
 install -Dm755 target/release/orca-ctl ~/.local/bin/orca-ctl
 install -Dm755 target/release/orca-browser-host ~/.local/bin/orca-browser-host
 
-# Sync native omarchy-shell presence plugin
+# Sync native 3-tab omarchy-shell presence plugin
 mkdir -p ~/.config/omarchy/plugins
 cp -a shell-plugin/orca.presence ~/.config/omarchy/plugins/orca.presence
 
@@ -125,11 +135,12 @@ printf 'GEMINI_API_KEY=your-key-here\n' > ~/.config/orca/env
 chmod 600 ~/.config/orca/env
 ```
 
-Verify the daemon is running:
+Verify the daemon, local file index, and usage cards:
 
 ```bash
 orca-ctl status
 orca-ctl ask --no-tts "what time is it"
+orca-ctl files stats --card
 orca-ctl usage --card
 ```
 
@@ -176,31 +187,46 @@ Conflict-free voice controls configured by `hypr/bindings.snippet.lua`:
 ## CLI Reference (`orca-ctl`)
 
 ```bash
+# Core voice, presence & audio
 orca-ctl status
-orca-ctl ask "what time is it"
-orca-ctl ask --no-tts "switch to workspace 2"
+orca-ctl ask [--no-tts] "<utterance>"
 orca-ctl ptt-start | ptt-stop | ptt-toggle
 orca-ctl wake on | off | toggle
 orca-ctl duplex status | on | off | toggle [--json]
 orca-ctl cancel
 orca-ctl new-topic
-orca-ctl stats
-orca-ctl usage [--days 1|7|30|all] [--card] [--json]
+orca-ctl audio aec-status [--print-config] [--json]
+orca-ctl audio aec-enable | aec-disable | download-vad [--json]
+
+# Local file discovery & index health
+orca-ctl files find "<query>" [--kind document|video|audio|image|archive|folder] [--folder Documents] [--content] [--card]
+orca-ctl files open [--reveal] <path>
+orca-ctl files preview <path> [--card]
+orca-ctl files stats [--card]
+orca-ctl files reindex
+
+# Personal memory, hybrid episodic recall, OS entity graph, routines & timers
 orca-ctl memory list [--query <text>]
 orca-ctl memory add [--category <cat>] [--pin] "<fact or preference>"
 orca-ctl memory forget <id-or-query>
+orca-ctl memory recall [--no-turns] [-n <limit>] "<query>"
+orca-ctl memory graph [--query <text>] [-n <limit>]
 orca-ctl routines list | run <name>
 orca-ctl timers list | cancel [target]
+
+# Models, usage metrics & training ledger
+orca-ctl download-models --list | --embed | --kokoro | --wake | --piper
+orca-ctl stats
+orca-ctl usage [--days 1|7|30|all] [--card] [--json]
 orca-ctl tail -n 10
 orca-ctl mark-bad <turn-id> "wrong tool selected"
 orca-ctl purge --older-than 30 | --all
 orca-ctl export-dataset --out training.jsonl [--format training|raw] [--since-days 30] [--only-with-decisions] [--exclude-errors]
-orca-ctl audio aec-status [--print-config] [--json]
-orca-ctl audio aec-enable | aec-disable | download-vad [--json]
+
+# Native MV3 browser bridge & multi-harness delegation
 orca-ctl browser install-host | status | tabs | snapshot
 orca-ctl browser run "Find the latest release tag"
 orca-ctl browser badges show | hide | click 3
-orca-ctl download-models --list
 orca-ctl jobs
 orca-ctl job-run --mode plan --effort low --workdir ~/Work/demo-app "Count the .rs files under src/"
 orca-ctl job-show | job-cancel | job-open | job-apply | job-discard [job-id]
@@ -217,7 +243,7 @@ For the complete threat model, security invariants, and vulnerability disclosure
 
 ### Local vs. Cloud Data Boundary
 
-- **100% local (never leaves your machine):** PipeWire microphone capture, Superwhisper offline ASR, Silero VAD / openWakeWord inference, Kokoro-82M / Piper neural TTS, Local `$0` Routines, Tier-0 exact commands, SQLite WAL ledger, and personal memory storage.
+- **100% local (never leaves your machine):** PipeWire microphone capture, Superwhisper offline ASR, Silero VAD / openWakeWord inference, Kokoro-82M / Piper neural TTS, Local `$0` Routines, Tier-0 exact commands, SQLite WAL telemetry & file index (`ledger.db`, `file_index.db`), `bwrap` `pdftotext` extraction, temporal OS entity graph, personal memory storage, and optional `bge-small-en-v1.5` INT8 ONNX embeddings.
 - **Sent to Gemini ONLY on Tier-0 / routine misses:**
   1. Your spoken/typed transcript and bounded active discourse thread window (`gemini.max_history_turns`, auto-expired after `thread_idle_secs = 120`).
   2. Minimal desktop context by default: `active_workspace`, `active_window_class`, and deduplicated `open_apps` class names (never window titles unless you opt into `[gemini].send_window_title = true`, which wraps titles in `<untrusted_window_title>` delimiters).
@@ -231,21 +257,22 @@ For the complete threat model, security invariants, and vulnerability disclosure
 | **Free Tier** (Google AI Studio without billing) | Free | Google may log prompts, desktop metadata, tool outputs, and responses, and may use them — including human review — to improve Google products and models. |
 | **Paid Tier** (billing-enabled Google Cloud / Gemini API project) | Pay-as-you-go | Under Google's Paid Services terms, API prompts and responses are **not** used to train or improve Google models and are only retained transiently for abuse monitoring. |
 
-For a desktop voice assistant, **use a Paid Tier Gemini API key** and enable `[ledger].privacy_mode = true` (which redacts clipboard payloads in SQLite, blocks `screen_inspect`, suppresses `<user_memory>` prompt injection and sensitive Glance/Drawer cards, and strips sensitive reflex candidates) when handling sensitive data.
+For a desktop voice assistant, **use a Paid Tier Gemini API key** and enable `[ledger].privacy_mode = true` (which redacts clipboard payloads in SQLite, blocks `screen_inspect`, suppresses `<user_memory>` and episodic turn recall injection and sensitive Glance/Drawer cards, and strips sensitive reflex candidates) when handling sensitive data.
 
 ### Core Defense-in-Depth Controls
 
-- **Zero `sh -c`, zero `sudo`:** All OS/desktop/agent invocations use explicit `Command::new` argv arrays, `zbus` D-Bus, or Unix sockets.
-- **Kernel `bwrap` worker sandbox:** Delegated coding harnesses run with `--ro-bind / /`, private `--tmpfs /tmp`, `--unshare-pid`, masked `$XDG_RUNTIME_DIR`, `~/.config/orca`, `~/.local/state/orca`, `~/.local/bin`, sensitive home credential/keyring/browser/systemd directories, and sibling harness state directories, plus unconditional env scrubbing (`GOOGLE_API_KEY`, `ORCA_*`, and `GEMINI_API_KEY` under least privilege).
-- **Strict `RiskClass` & untrusted-data taint propagation:** Destructive/explicit-only tools are never exposed to Gemini. Reading untrusted content (`read_clipboard`, `browser_*`, `screen_inspect`, `web_search`, `system_inspect`, `get_job_details`) taints the turn, blocking `memory_save`/`memory_forget`/`memory_list`/`routine_run`/`routine_list` and cross-tool exfiltration.
-- **Symlink & IPC authentication:** `O_NOFOLLOW` + full-ancestor symlink validation on routine files and dataset exports; `0700`/`0600` permissions; `SO_PEERCRED` UID verification on both `orca.sock` and `browser.sock`; single-use 128-bit cryptographic nonces on interactive A2UI surfaces.
+- **Zero `sh -c`, zero `sudo`:** All OS/desktop/file/agent invocations use explicit `Command::new` argv arrays, `zbus` D-Bus, or Unix sockets (`NoNewPrivileges=true`).
+- **Kernel `bwrap` & transient cgroup isolation (workers & PDFs):** Delegated coding harnesses run inside unique transient `systemd-run --user --scope` cgroups (`ManagedOOMSwap=kill`, `ManagedOOMMemoryPressure=kill`, `OOMPolicy=kill`) while `orcad.service` sets `OOMScoreAdjust=-200`, inside `bwrap` with `--ro-bind / /`, private `--tmpfs /tmp`, `--unshare-pid`, masked `$XDG_RUNTIME_DIR`, `~/.config/orca`, `~/.local/state/orca`, `~/.local/bin`, sensitive credential/browser directories, and unconditional env scrubbing. PDF text extraction runs strictly inside `bwrap` (`--unshare-net --unshare-pid`, `512 MiB` `RLIMIT_AS`, `2 s` timeout).
+- **Strict `RiskClass`, `LlmTurnPolicy` taint isolation & ordinal `file_open` pinning:** Destructive/explicit-only tools are never exposed to Gemini. Reading untrusted content (`read_clipboard`, `browser_*`, `screen_inspect`, `web_search`, `system_inspect`, `get_job_details`, `file_find` snippets, `file_preview`) taints the turn, blocking memory/routine mutations and exfiltration. Metadata-only `file_find` allows at-most-once deterministic Rust ordinal pinning (`"play the first one"`) paired with a no-hallucination failed-open guard.
+- **Symlink, SQLite & IPC hardening:** `O_NOFOLLOW | O_NONBLOCK` + full-ancestor symlink validation across routines, file indexing/preview, ONNX loaders, and dataset exports; `0700`/`0600` permissions + `PRAGMA secure_delete = ON`; `SO_PEERCRED` UID verification on both `orca.sock` and `browser.sock`; single-use 128-bit cryptographic nonces on interactive A2UI surfaces.
 
 ---
 
-## Local ONNX Models (Optional for Wake Word & Neural TTS)
+## Local ONNX Models (Optional for Embeddings, Wake Word & Neural TTS)
 
-`orcad` starts cleanly and runs push-to-talk + Tier-0 + Gemini Flash even before ONNX models are downloaded. Place models in `~/.local/share/orca/models/`. ONNX Runtime (`libonnxruntime.so`) is auto-discovered in priority order: `ORT_DYLIB_PATH` / explicit `ort_dylib_path` -> `/usr/lib/libonnxruntime.so` -> `~/.local/share/orca/lib/libonnxruntime.so` -> `/opt/superwhisper/lib/libonnxruntime.so`.
+`orcad` starts cleanly and runs push-to-talk + Tier-0 + local FTS5 file search + Gemini Flash even before ONNX models are downloaded. Place models in `~/.local/share/orca/models/` or install via `orca-ctl download-models`. ONNX Runtime (`libonnxruntime.so`) is auto-discovered in priority order: `ORT_DYLIB_PATH` / explicit `ort_dylib_path` -> `/usr/lib/libonnxruntime.so` -> `~/.local/share/orca/lib/libonnxruntime.so` -> `/opt/superwhisper/lib/libonnxruntime.so`.
 
+- **Semantic Embeddings (opt-in, `0 MiB` idle RAM):** `orca-ctl download-models --embed` downloads `bge-small-en-v1.5-int8.onnx` + `bge-small-en-v1.5-vocab.txt` for hybrid FTS5 + dense cosine Reciprocal Rank Fusion over indexed files and memories. Auto-unloads after `idle_unload_secs = 300`.
 - **Wake Word (opt-in, off by default):** `silero_vad.onnx`, `melspectrogram.onnx`, `embedding_model.onnx`, and `hey_orca.onnx` (no silent fallback unless `fallback_wake_model` is explicitly set).
 - **Kokoro-82M TTS:** `kokoro-v1.0.onnx` (FP32 recommended; auto-falls back to `kokoro-v1.0.int8.onnx`) + `voices-v1.0.bin`. Install `espeak-ng` for best phonemization.
 - **Piper Fallback TTS:** Install `piper` and place `en_US-lessac-medium.onnx` (+ `.json`) in `~/.local/share/orca/models/`.
@@ -254,9 +281,9 @@ For a desktop voice assistant, **use a Paid Tier Gemini API key** and enable `[l
 
 ## Documentation & Community
 
-- **[Architecture Deep-Dive](ARCHITECTURE.md)** — Cognitive Cascade, A2UI v1.1 protocol, PipeWire audio & barge-in pipeline, MV3 browser bridge, and ledger/metrics architecture.
+- **[Architecture Deep-Dive](ARCHITECTURE.md)** — Cognitive Cascade, A2UI v1.1 protocol, 3-tab `omarchy-shell` Drawer, Local File Index, Hybrid Memory & Entity Graph, Optional Local ONNX Embeddings, PipeWire audio pipeline, and MV3 browser bridge.
 - **[Security Policy](SECURITY.md)** — Threat model, defense-in-depth controls, and responsible vulnerability disclosure.
 - **[Contributing Guide](CONTRIBUTING.md)** — Developer setup, test suites, security invariants, and PR workflow.
 - **[Changelog](CHANGELOG.md)** — Release history and milestone highlights.
-- **[Interactive Docs Site](https://orcawhisperer.github.io/orca/)** — Live interactive A2UI v1.1 surface gallery, architecture walkthrough, and benchmarks.
+- **[Interactive Docs Site](https://orcawhisperer.github.io/orca/)** — Live 6-tab interactive A2UI v1.1 surface gallery, architecture walkthrough, CLI reference, and FAQ.
 - **[License](LICENSE)** — Licensed under the [Apache License, Version 2.0](LICENSE).

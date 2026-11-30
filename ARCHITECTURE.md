@@ -1,12 +1,12 @@
 # Orca Architecture
 
-Orca is a local-first voice assistant split into three minimal Rust binaries (`orcad`, `orca-ctl`, `orca-browser-host`), a declarative Quickshell UI plugin (`shell-plugin/orca.presence/`), and a zero-dependency Chromium/Brave Manifest V3 extension (`extension/orca-browser-bridge/`).
+Orca is a local-first voice assistant split into three minimal Rust binaries (`orcad`, `orca-ctl`, `orca-browser-host`), a declarative 3-tab Quickshell UI plugin (`shell-plugin/orca.presence/`), and a zero-dependency Chromium/Brave Manifest V3 extension (`extension/orca-browser-bridge/`).
 
 ---
 
 ## 1. Cognitive Cascade
 
-Every voice or CLI turn enters a latency- and cost-ordered cascade. Deterministic local paths execute in milliseconds at `$0` before any cloud API is contacted; untrusted inputs are tracked by `LlmTurnPolicy`; and long-running engineering tasks run asynchronously inside kernel-sandboxed worktrees.
+Every voice or CLI turn enters a latency- and cost-ordered cascade. Deterministic local paths execute in milliseconds at `$0` before any cloud API is contacted; untrusted inputs are tracked by `LlmTurnPolicy`; local file/memory lookup combines SQLite FTS5 with optional `0 MiB`-idle local ONNX embeddings; and long-running engineering tasks run asynchronously inside kernel-sandboxed worktrees.
 
 ```mermaid
 flowchart TD
@@ -17,12 +17,12 @@ flowchart TD
     T0 -- "Match (<2 ms, $0)" --> T0_EXEC["Direct Typed Action (ToolOrigin::T0Exact incl. ExplicitOnly)"]
     T0 -- "Miss" --> T05{"Tier-0.5 Fast Decision Gate (gemini-decision-1)"}
     T05 -- "Direct OS Reflex (high conf.)" --> REFLEX["Instant Safe OS Action"]
-    T05 -- "Complex / Conversational" --> FLASH["Gemini Flash + 50 Typed Tools (src/gemini.rs)"]
-    FLASH --> POLICY["LlmTurnPolicy Taint & RiskClass Guard (src/actions.rs)"]
-    POLICY -- "ReadOnly / Safe Tool" --> TOOLS["Desktop / Browser / Vision / Search / Memory / Timers"]
+    T05 -- "Complex / Conversational" --> FLASH["Gemini Flash + 55 Typed Tools (src/gemini.rs)"]
+    FLASH --> POLICY["LlmTurnPolicy Taint, RiskClass & Ordinal Pinning (src/actions.rs)"]
+    POLICY -- "ReadOnly / Safe Tool" --> TOOLS["Desktop / Multi-Monitor / Files / Hybrid Memory / Browser / Vision / Timers"]
     POLICY -- "delegate_task (plan/execute)" --> GATE{"Execute Mode? (Intent + Edit-Veto + ApprovalOverlay)"}
     GATE -- "Plan (RO) or Approved Execute (RW)" --> HARNESS["Async Multi-Harness (agy / claude / codex) in bwrap + Git Worktree"]
-    R_EXEC --> OUT["TTS (Kokoro-82M / Piper) + A2UI Glance/Drawer + SQLite WAL Ledger"]
+    R_EXEC --> OUT["TTS (Kokoro-82M / Piper) + A2UI Glance / 3-Tab Drawer + SQLite WAL Ledger"]
     T0_EXEC --> OUT
     REFLEX --> OUT
     TOOLS --> OUT
@@ -33,13 +33,14 @@ flowchart TD
 
 - **Hot-reloaded Local `$0` Routines (`src/memory.rs`):** Watched by file mtime with `O_NOFOLLOW` and full-ancestor symlink validation. Every step is validated against `ROUTINE_ALLOWED_TOOLS` (`<= 6` steps, `<= 64` routines, `<= 128 KiB`).
 - **Strict Tier-0 Isolation:** Ephemeral T0 utterances (e.g., `"what time is it"`, `"mute"`, `"brightness 50%"`) execute locally in `<2 ms`, emit `DiscourseMode::EphemeralT0`, and never disturb the active conversation thread.
+- **Deterministic Ordinal `file_open` Pinning & Failed-Open Guard (`src/actions.rs`, `src/gemini.rs`):** On metadata-only `file_find` results, Rust deterministically parses explicit single ordinals (`"first"`, `"second"`, `"last"`) from `user_transcript` (rejecting temporal phrases like `"last week"`, negations, directories, and multi-ordinals) and pins at-most-once open permission to that exact `display_path`. Snippet-tainted results stay strictly blocked. `guard_failed_file_open_reply` prevents optimistic `"Opening..."` hallucinations whenever `file_open` is denied or fails.
 - **Multi-Harness Agency (`src/jobs.rs`, `src/harness/`, `src/quota.rs`, `src/worktree.rs`):** Supports `agy`, `claude`, and `codex` with quota-aware `harness: "auto"` routing (`~/.local/state/omarchy/agents/usage/`), kernel `bwrap` sandboxing (`src/harness/sandbox.rs`), isolated git worktrees (`~/.local/state/orca/worktrees/<job-id>`), live step streaming into `ui_state.json`, and 1-click Apply/Discard diff review.
 
 ---
 
-## 2. A2UI v1.1 Declarative Surface Protocol
+## 2. A2UI v1.1 Declarative Surface Protocol & 3-Tab Drawer
 
-Orca renders rich desktop overlays and cards using a **"Data, Not Code"** declarative surface engine (`src/a2ui.rs` <-> `shell-plugin/orca.presence/Model.js` & `SurfaceRenderer.qml`). No LLM output or web content ever mints UI code or markup directly.
+Orca renders rich desktop overlays and cards using a **"Data, Not Code"** declarative surface engine (`src/a2ui.rs` <-> `shell-plugin/orca.presence/Model.js`, `Panel.qml`, `SurfaceRenderer.qml`). No LLM output or web content ever mints UI code or markup directly.
 
 ```mermaid
 flowchart LR
@@ -48,32 +49,73 @@ flowchart LR
     REG --> STATE["Atomic 0600 ui_state.json (~/.local/state/orca/ui_state.json)"]
     STATE --> QS["omarchy-shell Plugin (orca.presence / Quickshell)"]
     QS --> OV["ApprovalOverlay (WlrLayer.Overlay, Enter/2/Esc, 90s TTL)"]
-    QS --> GL["GlanceCard (Floating non-focus-stealing, 12s hover-pause)"]
-    QS --> DR["Drawer Panel (<= 6 cards + Usage Summary Strip)"]
+    QS --> GL["GlanceCard (Floating non-focus-stealing, 12s/20s hover-pause)"]
+    QS --> DR["3-Tab Drawer Panel (Now | Activity | System)"]
     OV -- "User clicks / hotkey" --> CTL["orca-ctl ui-action <surface_id> <action_id> <nonce>"]
     DR -- "Action button" --> CTL
     GL -- "copy_button (client-side)" --> WLC["wl-copy (zero daemon roundtrip)"]
     CTL -- "SO_PEERCRED 0600 orca.sock" --> CONSUME["SurfaceRegistry::consume_action (constant-time nonce check + atomic burn)"]
 ```
 
+### 3-Tab `omarchy-shell` Drawer (`Panel.qml`)
+
+To keep the 424 px `KeyboardPanel` drawer crisp and scannable without stacking telemetry above live actions, `Panel.qml` partitions presence into three instant keyboard-navigable tabs (switching automatically to `Now` whenever a new card arrives):
+
+1. **`Now` (`1`):** Live voice transcript/state, interactive A2UI surfaces (`FileResults`, `FilePreview`, `FileIndexStatus`, `MemoryList`, `UsageMetrics`, `Timers`, `CrashTriage`, `JobDiff`, `QuickControl`), compact active thread chip (`New Topic`), active-jobs glance link, or a serene empty idle prompt.
+2. **`Activity` (`2`):** Delegated background jobs (live elapsed timers, status pills, `Open` / `Cancel`) and expandable recent conversation turn history (`Copy`, `Ask Again`, `Flag Bad`, tool tags).
+3. **`System` (`3`):** Compact grouped cards for **Voice & Presence** (engine summary, browser bridge dot, `Wake` / `Conversation` toggles, AEC3 badge), **Local File Index** (`file_index_summary` live status dot + `Details` trigger [`f`]), and **Usage & Telemetry** (`p50 TTFA`, `Local T0 %`, turns, today summary, `Usage` trigger [`u`]).
+
 ### 13 Audited Component Primitives
 
 | Category | Primitives | Security & Layout Bounds |
 | --- | --- | --- |
 | **Layout** | `card`, `column`, `row`, `divider` | Max tree depth `<= 6`, max total components `<= 64` |
-| **Typography & Data** | `text`, `badge`, `key_value`, `code_block` | Rendered strictly with `Text.PlainText`; control chars & Unicode bidi overrides stripped; `code_block <= 4096` chars / `64` lines |
+| **Typography & Data** | `text`, `badge`, `key_value`, `code_block` | Rendered strictly with `PlainText` (`Text.PlainText`); control chars & Unicode bidi overrides stripped; `code_block <= 4096` chars / `64` lines |
 | **v1.1 Rich Metrics & Lists** | `metric_tile`, `progress_bar`, `list_row` | Clamped numeric ranges (`progress_bar.value <= 100`), bounded label/value lengths, typed semantic tone tokens |
 | **Actions** | `button`, `copy_button` | `button` dispatches `ui-action` with single-use 128-bit nonce (unique `action_id` and hotkey per surface); `copy_button` allows only `secondary`/`ghost` styles and copies `<= 4096` bytes locally via `wl-copy` |
 
-### Surface Placements & Categories
+---
 
-- **Placements:** `Overlay` (`ApprovalOverlay.qml`, exclusive keyboard grab for execute/browser risk confirmations) and `Drawer` (rendered in `Panel.qml` and optionally mirrored to floating `GlanceCard.qml` via `active_glance`).
-- **Categories:** `approval`, `job_diff`, `crash_triage`, `info_card`, `usage_metrics`, `quick_control`, `timer`, `memory`. Singleton categories (`usage_metrics`, `timer`, `memory`) replace prior cards of the same category in the drawer so cards never pile up.
-- **Realtime Presence & Audio Meter:** `ui_state.json` is written atomically (`0600`) on state transitions; the live waveform reads a RAM-tmpfs level file (`$XDG_RUNTIME_DIR/orca/level`) updated at ~15 Hz only while listening or speaking.
+## 3. Local File Index, Hybrid Memory & Optional Local ONNX Embeddings
+
+Milestone 7 introduces local-first file discovery (`src/files.rs`), hybrid episodic/entity-graph memory (`src/ledger.rs`, `src/memory.rs`), and an optional zero-RAM-idle dense semantic embedding engine (`src/embed.rs`) with zero new Cargo crates.
+
+```mermaid
+flowchart TD
+    ROOTS["Allowlisted User Roots (~/Documents, Downloads, Desktop, Videos, Music, Pictures, Work)"] --> WALK["Bounded Walker (O_NOFOLLOW | O_NONBLOCK, Repo/SDK Stop, .orcaignore, statfs FUSE/NFS skip)"]
+    WALK --> PDF["bwrap pdftotext (--unshare-net --unshare-pid, 512 MiB RLIMIT_AS, 2s timeout)"]
+    WALK --> INOTIFY["Scoped Linux inotify Watcher (<= 4096 watches, 350 ms debounce, 200/s breaker)"]
+    PDF --> FDB["0600 file_index.db (SQLite WAL, secure_delete=ON, FTS5 unicode61 + f16 BLOBs)"]
+    INOTIFY --> FDB
+    LDB["0600 ledger.db (memories_fts, turns_fts, temporal entities/edges + f16 BLOBs)"]
+    EMBED["Optional OnnxEmbedder (src/embed.rs: Pure-Rust WordPiece + bge-small-en-v1.5 INT8, 0 MiB idle -> 300s auto-unload)"]
+    FDB --> RRF["Reciprocal Rank Fusion (rrf_fuse, k=60) / Graceful Pure-FTS5 Fallback"]
+    LDB --> RRF
+    EMBED -. "Optional dense cosine (f16 BLOBs)" .-> RRF
+    RRF --> SURFACES["FileResults / FileIndexStatus / FilePreview Cards & Query-Conditioned <user_memory>"]
+```
+
+### Local File Index (`src/files.rs`)
+
+- **Allowlist-First Classification:** Indexes only user-facing artifacts (`document`, `video`, `audio`, `image`, `archive`) plus top-level repo/project `folder` landmarks. Stops traversal cold at SDK/repo boundaries (`node_modules`, `target`, `.git`, high non-artifact fan-out `>= 500`) and honors `.orcaignore` and `CACHEDIR.TAG`.
+- **Sandboxed Extraction & Safe Open:** Plaintext snippet reads are capped at `16 KiB` (`O_NOFOLLOW | O_NONBLOCK`); PDFs (`<= 50 MiB`) extract text strictly inside `bwrap` `pdftotext` (`--unshare-net --unshare-pid`, `512 MiB` `RLIMIT_AS`, `2 s` timeout, `32 KiB` stdout cap, never unsandboxed). Native open (`file_open`) rejects executables, scripts, `.desktop` launchers, `+x` permissions, and ELF/`#!` headers, launching via typed argv arrays.
+- **Live Non-Blocking Progress:** `FileIndex::status()` exposes aggregate per-root counts (`FileIndexStatus` -> `ui_state.json` `file_index_summary` + `FileIndexStatus` A2UI card) with zero filenames exposed and non-blocking snapshots mid-scan.
+
+### Optional Local ONNX Embeddings (`src/embed.rs`)
+
+- **Zero External Tokenizer Crates:** Pure-Rust BERT WordPiece tokenizer (`WordPieceTokenizer`) with `O_NOFOLLOW | O_NONBLOCK` vocab loading (`<= 4 MiB`), control/bidi stripping, Unicode punctuation splitting, greedy `##` subwords, and `[CLS] ... [SEP]` encoding (`max_seq_len = 256`).
+- **Compact `f16` Vector Storage & RRF:** Exact IEEE-754 binary16 codec (`encode_f16_le` / `decode_f16_le` / zero-allocation `dot_f32_f16_le`) stores 384-dim vectors in `768 bytes` per SQLite BLOB row, paired with pure-Rust SHA-256 content fingerprinting (`content_hash_hex`) and deterministic weighted Reciprocal Rank Fusion (`rrf_fuse`, `k = 60.0`).
+- **Zero-RAM Idle Guarantee:** `OnnxEmbedder::new` never initializes ONNX Runtime until the first query/indexing call; `spawn_idle_reaper` checks every `30 s` and drops the loaded session after `idle_unload_secs = 300` (`5 min`). Installed opt-in via `orca-ctl download-models --embed` (HTTPS-only, `<= 100 MiB` cap, exclusive `0600` temp file + atomic rename); absent models degrade cleanly to pure SQLite FTS5.
+
+### Hybrid Memory, Episodic Recall & Temporal OS Entity Graph (`src/ledger.rs`, `src/memory.rs`)
+
+- **`memories_fts` + `turns_fts` (`unicode61`):** Transactionally synced with memory saves/forgets, substantive turns (skipping `t0_fixed`, cancelled, and `[REDACTED]` records), and retention purges, using injection-safe FTS5 query quoting (`build_safe_fts5_match`) with substring fallback.
+- **Temporal OS Entity Graph (`entities` + `edges`):** Caps at `1000` nodes with `PRAGMA foreign_keys = ON`. `upsert_edge` records temporal superseding (`valid_to = now` on replaced active `(src_id, rel)` edges without deleting history), while `sync_work_project_entities` deterministically maps depth-1 project landmarks (`Cargo.toml`, `package.json`, `pyproject.toml`, `go.mod`, `CMakeLists.txt`) without following symlinks.
+- **Query-Conditioned Prompt Budgeting (`src/memory.rs`):** `format_query_conditioned_memory_for_prompt` stays within `1000` chars (~40% pinned, ~45% query-relevant memories, ~15% active `[graph]` facts with slack rollover), escaping delimiters and short-circuiting cleanly under `privacy_mode`.
 
 ---
 
-## 3. PipeWire Audio Pipeline & Full-Duplex Barge-In
+## 4. PipeWire Audio Pipeline & Full-Duplex Barge-In
 
 Orca's audio subsystem (`src/audio.rs`, `src/duplex.rs`, `src/wake.rs`, `src/tts/`) balances sub-second responsiveness with acoustic echo resilience on Linux laptops (including Apple Silicon Asahi Linux DSP pipelines).
 
@@ -83,7 +125,7 @@ flowchart TD
     MIC --> METER["RAM tmpfs Audio Level ($XDG_RUNTIME_DIR/orca/level, ~15 Hz)"]
     RING --> VAD["Silero VAD v4/v5 ONNX (32 ms frames) + Adaptive RMS Fallback"]
     RING --> OWW["Optional openWakeWord ONNX (80 ms frames, hey_orca.onnx, opt-in)"]
-    DUCK["RAII AudioDucker (duck_volume_pct=18, skips j316-convolver & pw-play)"] -. "Active during listen" .-> PW["External PipeWire Playback Streams"]
+    DUCK["Resilient RAII AudioDucker (duck_volume_pct=18, skips j316-convolver & pw-play)"] -. "Active during listen" .-> PW["External PipeWire Playback Streams"]
     VAD --> BARGE{"Speaking-Time Barge-In Gate (barge_in_headset_only=true)"}
     BARGE -- "Built-in Laptop Speakers" --> PAUSE["Pause Voice Barge-In (PTT / Esc & Post-TTS Follow-Up stay active)"]
     BARGE -- "Headset / BT / USB + AEC Active" --> CHECK["650 ms AEC3 Warmup + VAD>=0.85 + RMS>=0.045 + >=380 ms + Self-Echo & <=2 Breaker"]
@@ -94,16 +136,14 @@ flowchart TD
 
 ### Key Audio Design Choices
 
-- **RAII Ref-Counted Ducking:** `AudioDucker` lowers external PipeWire media players during active voice turns (`duck_volume_pct = 18`, clamped `5..=80`), explicitly skips Asahi's `audio_effect.j316-convolver` DSP sink and Orca's own `pw-play` stream, and unconditionally restores original volumes when the guard drops.
+- **Resilient RAII Ref-Counted Ducking:** `AudioDucker` lowers external PipeWire media players during active voice turns (`duck_volume_pct = 18`, clamped `5..=80`), explicitly skips Asahi's `audio_effect.j316-convolver` DSP sink and Orca's own `pw-play` stream, restores original volumes reliably on `Drop`, and recovers cleanly across PipeWire sink churn or interrupted turns.
 - **Convolver-Safe WebRTC AEC:** `orca-ctl audio aec-enable` installs a reversible PipeWire `module-echo-cancel` config (`orca_aec_source`) with `monitor.mode = true` so hardware speaker convolver DSP stays intact.
-- **Two-Layer Full-Duplex (`src/duplex.rs`):**
-  - *Layer 1 (Post-TTS Follow-Up & Conversation Mode):* Automatically opens an `8 s` listening window (`750 ms` trailing silence endpointing, `500 ms` pre-roll, `max_continuous_turns = 12`) after non-tainted clarifying questions or after every turn in Conversation Mode (`orca-ctl duplex on|off|toggle`).
-  - *Layer 2 (Headset-Only Live Barge-In):* Prevents built-in speaker self-echo loops automatically while delivering instant `<2 ms` voice interruption on headphones, Bluetooth, or USB headsets.
+- **Two-Layer Full-Duplex (`src/duplex.rs`):** Layer 1 opens an `8 s` post-TTS listening window (`750 ms` trailing silence endpointing, `500 ms` pre-roll, `max_continuous_turns = 12`); Layer 2 provides `<2 ms` headset-only live barge-in while eliminating built-in speaker self-echo loops.
 - **Local TTS (`src/tts/`):** Kokoro-82M FP32 (`kokoro-v1.0.onnx` + `voices-v1.0.bin`, `intra_threads = 8`) synthesizes short replies in `~254 ms` on Apple M1 Pro (~4x faster than INT8), with automatic INT8 and Piper fallbacks.
 
 ---
 
-## 4. Native Messaging MV3 Browser Bridge
+## 5. Native Messaging MV3 Browser Bridge
 
 Instead of launching Chrome with remote debugging (`--remote-debugging-port`) or exposing CDP globally, Orca uses a least-privilege Manifest V3 extension communicating over Chrome Native Messaging and a UID-verified Unix socket.
 
@@ -119,23 +159,20 @@ flowchart LR
 ### Capabilities & Protocol Highlights
 
 - **9 Typed Browser Tools:** `browser_list_tabs`, `browser_read_page`, `browser_navigate`, `browser_act`, `browser_badges`, `browser_copy_page`, `browser_switch_tab`, `browser_media` (YouTube `#movie_player` + HTML5 `<video>`/`<audio>` play/pause/mute/volume/seek/rate), and `browser_tab_control` (back/forward/reload/close/pin/duplicate).
+- **Gmail / SPA Resilience:** Snapshot prioritization guarantees bottom-of-body `role="dialog"` modals (such as Gmail Compose on 200+ row inboxes) are never evicted by the action cap, while navigation waits resolve committed SPA hosts cleanly without false timeout failures.
 - **`jev-ultrafast` Goal Loop:** Uses `gemini-decision-1` (zero output tokens on click/scroll/select/wait/done/blocked), pure-Rust SHA-256 semantic snapshot fingerprinting, stale-snapshot recovery (`<= 3` retries), loop guards (`<= 3` unchanged steps), low-res visual safety verification on high-risk actions, Polkit-style `ApprovalOverlay` gating (`approval_threshold = 0.50`), and automatic hard-abort on prompt injection (`injection_threshold = 0.60`).
 
 ---
 
-## 5. Discourse, SQLite WAL Ledger & Usage Metrics
+## 6. Discourse, SQLite WAL Ledger & Usage Metrics
 
-- **Discourse `SessionService` (`src/discourse.rs`):** Replaces blunt multi-minute rolling history with per-turn classification (`new_topic`, `continue_thread`, `job_followup`, `ephemeral_t0`), strict T0 isolation, `120 s` thread idle expiration, `45 s` clarifying-question follow-up window, `90 s` recent-job follow-up window, and compact 1-line `<prior_context>` hints across topic shifts.
-- **SQLite WAL Telemetry Ledger (`src/ledger.rs`):** Stored at `~/.local/state/orca/ledger.db` (`0700` dir / `0600` file, bundled SQLite via `rusqlite`). Persists:
-  - `turns` — per-turn route, trigger mode, discourse metadata, stage latencies, tool calls, token counts, and `mark-bad` feedback flags.
-  - `api_usage` — granular cloud API events (`gemini_flash`, `gemini_decision`, `web_search`, `screen_inspect`, `crash_triage`).
-  - `memories` — up to `200` private personal memory records (`<= 400` chars each, optional pinning, unambiguous deletion requiring `>= 3` chars for non-exact matches).
-  - `jobs` — delegated background job lifecycle, harness, workdir/worktree metadata, and summaries.
-- **Usage Metrics Intelligence (`src/metrics.rs`):** Deterministic analytics computing exact nearest-rank `p50`/`p95` stage percentiles, deduplicated T0.5/cloud token counts (preventing double-counting between `turns` and `api_usage`), configurable `UsagePricing` USD estimation, top tools, and reflex promotion candidates (`>= 3` repeated non-T0 utterances, stripping sensitive tools under `privacy_mode`). Drives `orca-ctl usage [--days 1|7|30|all] [--card] [--json]`, spoken summaries, and the Drawer `usage_summary` strip.
+- **Discourse `SessionService` (`src/discourse.rs`):** Per-turn classification (`new_topic`, `continue_thread`, `job_followup`, `ephemeral_t0`), strict T0 isolation, `120 s` thread idle expiration, `45 s` clarifying-question follow-up window, `90 s` recent-job follow-up window, and compact 1-line `<prior_context>` hints across topic shifts.
+- **SQLite WAL Telemetry Ledger (`src/ledger.rs`):** Stored at `~/.local/state/orca/ledger.db` (`0700` dir / `0600` file, `PRAGMA secure_delete = ON`). Persists `turns` + `turns_fts`, `api_usage`, `memories` + `memories_fts`, temporal `entities`/`edges`, optional `f16` vector embeddings, and `jobs`.
+- **Usage Metrics Intelligence (`src/metrics.rs`):** Exact nearest-rank `p50`/`p95` stage percentiles, deduplicated T0.5/cloud token counts, configurable `UsagePricing` USD estimation, top tools, and reflex promotion candidates.
 
 ---
 
-## 6. Source Module Map
+## 7. Source Module Map
 
 | Path | Responsibility |
 | --- | --- |
@@ -143,14 +180,16 @@ flowchart LR
 | `src/bin/orca-ctl.rs` | `<2 ms` Unix socket CLI controller with offline SQLite fallback |
 | `src/bin/orca-browser-host.rs` | Chrome/Brave Native Messaging stdio <-> `browser.sock` bridge |
 | `src/router_t0.rs` | `<2 ms` deterministic Tier-0 fixed command router |
-| `src/memory.rs` | Local `$0` voice routines (`routines.toml`), `<user_memory>` formatting, async `TimerManager` |
+| `src/files.rs` | Allowlist-first SQLite FTS5 local file index, `bwrap` `pdftotext`, scoped `inotify` watcher, safe open & inline preview |
+| `src/embed.rs` | Zero-dep pure-Rust WordPiece tokenizer, `f16` vector codec/cosine, SHA-256 fingerprinting, lazy/idle-unload ONNX `bge-small-en-v1.5` INT8 engine, RRF, and model downloader |
+| `src/memory.rs` | Local `$0` voice routines (`routines.toml`), query-conditioned `<user_memory>` formatting, async `TimerManager` |
 | `src/decisions.rs` | Tier-0.5 `gemini-decision-1` fast reflex, discourse refinement, edit-veto, and crash/browser scoring |
-| `src/gemini.rs` | Persistent HTTP/2 Gemini Flash client and tool-calling loop |
-| `src/actions.rs` | 53-tool registry, `RiskClass` enforcement, `LlmTurnPolicy` taint state machine |
-| `src/os_tools.rs` / `src/vision.rs` | Typed OS/Hyprland/PipeWire/Bluetooth/Omarchy/git tools, `screen_inspect`, `web_search` |
-| `src/a2ui.rs` / `src/ui_state.rs` | A2UI v1.1 declarative surface engine, 128-bit nonce `SurfaceRegistry`, atomic `ui_state.json` writer |
-| `src/audio.rs` / `src/duplex.rs` / `src/wake.rs` / `src/tts/` | PipeWire capture/playback, RAII ducking, WebRTC AEC helpers, Full-Duplex barge-in, Silero VAD, openWakeWord, Kokoro/Piper TTS |
-| `src/browser.rs` / `extension/orca-browser-bridge/` | Zero-CDP Native Messaging bridge, `jev-ultrafast` goal loop, MV3 extension |
+| `src/gemini.rs` | Persistent HTTP/2 Gemini Flash client, tool-calling loop, failed-action no-hallucination guards |
+| `src/actions.rs` | 58-tool registry (55 Gemini-exposed), `RiskClass` enforcement, `LlmTurnPolicy` taint state machine & deterministic ordinal `file_open` pinning |
+| `src/os_tools.rs` / `src/vision.rs` | Typed OS/Hyprland (incl. multi-monitor `move_to_monitor`/`move_app`)/PipeWire/Bluetooth/Omarchy/git tools, `screen_inspect`, `web_search` |
+| `src/a2ui.rs` / `src/ui_state.rs` | A2UI v1.1 declarative surface engine (incl. `FileResults`, `FilePreview`, `FileIndexStatus`, `MemoryList`), 128-bit nonce `SurfaceRegistry`, atomic `ui_state.json` writer |
+| `src/audio.rs` / `src/duplex.rs` / `src/wake.rs` / `src/tts/` | PipeWire capture/playback, resilient RAII ducking, WebRTC AEC helpers, Full-Duplex barge-in, Silero VAD, openWakeWord, Kokoro/Piper TTS |
+| `src/browser.rs` / `extension/orca-browser-bridge/` | Zero-CDP Native Messaging bridge, `jev-ultrafast` goal loop, SPA-resilient MV3 extension + bundled brand icons |
 | `src/jobs.rs` / `src/harness/` / `src/worktree.rs` / `src/quota.rs` | Async multi-harness delegation, kernel `bwrap` worker sandbox, isolated git worktrees, quota routing |
-| `src/discourse.rs` / `src/ledger.rs` / `src/metrics.rs` / `src/events.rs` | Discourse `SessionService`, SQLite WAL ledger & dataset export, usage analytics, crash triage |
-| `shell-plugin/orca.presence/` | Native `omarchy-shell` Quickshell plugin (Bar orb, ambient pill, `GlanceCard`, `ApprovalOverlay`, Drawer) |
+| `src/discourse.rs` / `src/ledger.rs` / `src/metrics.rs` / `src/events.rs` | Discourse `SessionService`, SQLite WAL ledger + FTS5 episodic recall + temporal OS entity graph, usage analytics, crash triage |
+| `shell-plugin/orca.presence/` | Native `omarchy-shell` Quickshell plugin (Bar orb, ambient pill, `GlanceCard`, `ApprovalOverlay`, 3-tab `Now`/`Activity`/`System` Drawer) |

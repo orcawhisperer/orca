@@ -1,9 +1,10 @@
 //! PipeWire audio capture, bounded ring buffer, WAV serialization, synthesized chimes,
 //! and `<2ms` barge-in cancellable playback via `pw-play`.
 
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -2398,23 +2399,49 @@ fn unquote_pactl_property(raw: &str) -> String {
     out.trim().to_string()
 }
 
-/// Returns `true` strictly for external user media/browser playback streams that are eligible
-/// to be ducked down to `duck_pct`.
+/// Tolerance (percentage points) above `duck_pct` when recognizing a recreated/replacement
+/// stream initialized at the ducked volume by PipeWire's `wireplumber` / `stream-restore`
+/// (covers `PA_VOLUME_NORM` integer rounding).
+const DUCK_RESTORE_TOLERANCE_PCT: u32 = 3;
+
+/// Maximum age for carrying forward an unresolved ducked app (whose stream vanished completely
+/// before restore) across consecutive voice turns.
+const UNRESOLVED_APP_RESTORE_TTL: Duration = Duration::from_secs(600);
+
+/// Hard cap on tracked unresolved app-key carry-overs inside [`AudioDucker`].
+const MAX_UNRESOLVED_APP_RESTORES: usize = 16;
+
+/// Computes a canonical lowercase application identity key for a PipeWire sink input,
+/// preferring the basename of `application.process.binary` (e.g. `"/usr/lib/brave-bin/brave"` ->
+/// `"brave"`) and falling back to `application.name` (e.g. `"Brave"` -> `"brave"`).
+pub fn canonical_sink_input_app_key(input: &PactlSinkInput) -> Option<String> {
+    if let Some(bin) = input.process_binary.as_deref() {
+        let trimmed = bin.trim();
+        let basename = trimmed.rsplit('/').next().unwrap_or(trimmed).trim();
+        if !basename.is_empty() {
+            return Some(basename.to_ascii_lowercase());
+        }
+    }
+    input
+        .application_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_ascii_lowercase)
+}
+
+/// Returns `true` strictly for external user media/browser playback streams that pass all
+/// PipeWire DSP and Orca self-protection exclusion rules (independent of current volume/mute).
 ///
 /// Audio Safety Invariants:
-/// - NEVER ducks internal PipeWire DSP nodes (missing/empty `application.name`, e.g. Asahi's
+/// - NEVER touches internal PipeWire DSP nodes (missing/empty `application.name`, e.g. Asahi's
 ///   `MacBook Pro J316 Speakers DSP Out` / `audio_effect.j316-convolver`).
-/// - NEVER ducks `media.name` or `node.name` matching `"speakers dsp"`, `"convolver"`,
+/// - NEVER touches `media.role` equal to `"DSP"` or `"Filter"` (e.g. EasyEffects / JamesDSP).
+/// - NEVER touches `media.name` or `node.name` matching `"speakers dsp"`, `"convolver"`,
 ///   `"echo-cancel"`, `"echo_cancel"`, `"loopback"`, or `"orca"`.
-/// - NEVER ducks Orca's own TTS/chime playback (`"orca"`, `"orcad"`, `"pw-play"`) or system audio
-///   daemons (`"pipewire"`, `"wireplumber"`, `"speech-dispatcher"`, `"espeak"`).
-/// - NEVER ducks streams that are already muted or already at/below `duck_pct`.
-pub fn is_duckable_sink_input(input: &PactlSinkInput, duck_pct: u32) -> bool {
-    let clamped_duck = duck_pct.clamp(MIN_DUCK_VOLUME_PCT, MAX_DUCK_VOLUME_PCT);
-    if input.muted || input.current_pct <= clamped_duck {
-        return false;
-    }
-
+/// - NEVER touches Orca's own TTS/chime playback (`"orca"`, `"orcad"`, `"pw-play"`, `"pw-cat"`) or
+///   system audio daemons (`"pipewire"`, `"wireplumber"`, `"speech-dispatcher"`, `"espeak"`).
+pub fn is_safe_external_playback_stream(input: &PactlSinkInput) -> bool {
     let Some(app_name) = input
         .application_name
         .as_deref()
@@ -2470,13 +2497,28 @@ pub fn is_duckable_sink_input(input: &PactlSinkInput, duck_pct: u32) -> bool {
     if matches_forbidden_app(app_name) {
         return false;
     }
-    if let Some(bin) = input.process_binary.as_deref() {
-        if matches_forbidden_app(bin) {
-            return false;
-        }
+    if input
+        .process_binary
+        .as_deref()
+        .is_some_and(matches_forbidden_app)
+    {
+        return false;
     }
 
     true
+}
+
+/// Returns `true` strictly for external user media/browser playback streams that are eligible
+/// to be ducked down to `duck_pct`.
+///
+/// Enforces all [`is_safe_external_playback_stream`] safety invariants and skips streams that are
+/// already muted or already at/below `duck_pct`.
+pub fn is_duckable_sink_input(input: &PactlSinkInput, duck_pct: u32) -> bool {
+    let clamped_duck = duck_pct.clamp(MIN_DUCK_VOLUME_PCT, MAX_DUCK_VOLUME_PCT);
+    if input.muted || input.current_pct <= clamped_duck {
+        return false;
+    }
+    is_safe_external_playback_stream(input)
 }
 
 /// Filters parsed sink inputs down to `(sink_input_id, original_volume_pct)` pairs safe to duck.
@@ -2512,16 +2554,47 @@ impl SinkInputVolumeBackend for PactlVolumeBackend {
     }
 }
 
+/// Rich saved stream record tracked by [`AudioDuckGuard`] so restoration survives PipeWire
+/// sink-input ID churn (e.g. Brave/Chromium/YouTube destroying and recreating streams mid-turn).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SavedDuckedStream {
+    pub id: u32,
+    pub original_pct: u32,
+    pub duck_pct: u32,
+    pub app_key: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct AppRestoreTarget {
+    original_pct: u32,
+    duck_pct: u32,
+    from_prior_turn: bool,
+    recorded_at: Instant,
+}
+
 /// Ironclad RAII guard restoring every ducked PipeWire sink-input stream back to its exact
-/// original volume on explicit [`Self::restore`] or [`Drop`].
+/// original volume on explicit [`Self::restore`] or [`Drop`], including replacement streams
+/// spawned mid-turn by the same application after sink-input ID churn.
 pub struct AudioDuckGuard {
-    saved: Vec<(u32, u32)>,
+    saved: Vec<SavedDuckedStream>,
+    /// Sink-input IDs that were already at/below `duck_pct` (and not ducked) when this guard was
+    /// created, so Step 2 never boosts an intentionally quiet pre-existing sibling stream of the
+    /// same app (e.g. Brave Tab 2 already at 10% or 18%).
+    preexisting_quiet_ids: HashSet<u32>,
     backend: Arc<dyn SinkInputVolumeBackend>,
 }
 
 impl AudioDuckGuard {
     /// Returns the currently saved `(sink_input_id, original_volume_pct)` entries pending restore.
-    pub fn ducked_streams(&self) -> &[(u32, u32)] {
+    pub fn ducked_streams(&self) -> Vec<(u32, u32)> {
+        self.saved
+            .iter()
+            .map(|entry| (entry.id, entry.original_pct))
+            .collect()
+    }
+
+    /// Returns the rich saved stream records (including `duck_pct` and canonical `app_key`).
+    pub fn saved_streams(&self) -> &[SavedDuckedStream] {
         &self.saved
     }
 
@@ -2530,19 +2603,150 @@ impl AudioDuckGuard {
         self.saved.is_empty()
     }
 
-    /// Restores every ducked stream to its exact saved volume percentage.
+    /// Restores every ducked stream to its exact saved volume percentage, and re-queries live
+    /// PipeWire sink inputs to also restore replacement streams for the same `app_key` that were
+    /// initialized near `duck_pct` (`duck_pct - 3 ..= duck_pct + 3`) after mid-turn sink-input ID
+    /// churn, while never touching pre-existing quiet sibling streams.
+    ///
     /// Idempotent: clears the saved list immediately so double-restore never happens.
     pub fn restore(&mut self) {
+        let mut unused = HashMap::new();
+        self.restore_with_unresolved(&mut unused);
+    }
+
+    fn restore_with_unresolved(
+        &mut self,
+        unresolved_by_app: &mut HashMap<String, AppRestoreTarget>,
+    ) {
         let to_restore = std::mem::take(&mut self.saved);
-        for (id, original_pct) in to_restore {
-            // Ignore benign failures (e.g. "No such entity" if the user closed the tab/app).
-            let ok = self.backend.set_sink_input_volume(id, original_pct);
+        let preexisting_quiet_ids = std::mem::take(&mut self.preexisting_quiet_ids);
+        let now = Instant::now();
+        unresolved_by_app.retain(|_, target| {
+            now.saturating_duration_since(target.recorded_at) < UNRESOLVED_APP_RESTORE_TTL
+        });
+
+        if to_restore.is_empty() && unresolved_by_app.is_empty() {
+            return;
+        }
+
+        let mut app_targets: HashMap<String, AppRestoreTarget> = unresolved_by_app.clone();
+        let mut restored_ids = HashSet::with_capacity(to_restore.len());
+        let mut resolved_apps: HashSet<String> = HashSet::new();
+
+        // Step 1: Restore every saved stream by its exact sink-input ID.
+        for entry in &to_restore {
+            // Ignore benign failures (e.g. "No such entity" if the browser recreated the stream
+            // or the user closed the tab mid-turn).
+            let ok = self
+                .backend
+                .set_sink_input_volume(entry.id, entry.original_pct);
+            if ok {
+                restored_ids.insert(entry.id);
+                if let Some(ref key) = entry.app_key {
+                    resolved_apps.insert(key.clone());
+                }
+            }
             debug!(
-                sink_input_id = id,
-                original_pct,
+                sink_input_id = entry.id,
+                original_pct = entry.original_pct,
+                duck_pct = entry.duck_pct,
+                app_key = entry.app_key.as_deref().unwrap_or(""),
                 ok,
                 "Restored ducked PipeWire sink-input volume"
             );
+
+            if let Some(ref key) = entry.app_key {
+                app_targets
+                    .entry(key.clone())
+                    .and_modify(|target| {
+                        if target.from_prior_turn {
+                            *target = AppRestoreTarget {
+                                original_pct: entry.original_pct,
+                                duck_pct: entry.duck_pct,
+                                from_prior_turn: false,
+                                recorded_at: now,
+                            };
+                        } else {
+                            // Step 3: When an app had multiple streams at different original
+                            // volumes, restore replacement streams to the highest saved volume.
+                            target.original_pct = target.original_pct.max(entry.original_pct);
+                            target.duck_pct = target.duck_pct.max(entry.duck_pct);
+                            target.recorded_at = now;
+                        }
+                    })
+                    .or_insert(AppRestoreTarget {
+                        original_pct: entry.original_pct,
+                        duck_pct: entry.duck_pct,
+                        from_prior_turn: false,
+                        recorded_at: now,
+                    });
+            }
+        }
+
+        // Step 2: Re-query live sink inputs to recover any replacement/new streams from the same
+        // app whose sink-input ID churned mid-turn while WirePlumber initialized them at duck_pct.
+        if !app_targets.is_empty() {
+            if let Some(stdout) = self.backend.list_sink_inputs() {
+                let live_inputs = parse_pactl_sink_inputs(&stdout);
+                for live in &live_inputs {
+                    if restored_ids.contains(&live.id)
+                        || preexisting_quiet_ids.contains(&live.id)
+                        || live.muted
+                        || !is_safe_external_playback_stream(live)
+                    {
+                        continue;
+                    }
+                    let Some(live_key) = canonical_sink_input_app_key(live) else {
+                        continue;
+                    };
+                    let Some(&target) = app_targets.get(&live_key) else {
+                        continue;
+                    };
+
+                    let min_stuck_pct = target.duck_pct.saturating_sub(DUCK_RESTORE_TOLERANCE_PCT);
+                    let max_stuck_pct = target.duck_pct.saturating_add(DUCK_RESTORE_TOLERANCE_PCT);
+                    if !(min_stuck_pct..=max_stuck_pct).contains(&live.current_pct) {
+                        // Outside the duck-volume band (e.g. user manually raised it to 75% or
+                        // set a quiet sibling tab to 10%): never clobber it!
+                        if live.current_pct > max_stuck_pct || target.from_prior_turn {
+                            resolved_apps.insert(live_key);
+                        }
+                        continue;
+                    }
+                    if live.current_pct >= target.original_pct {
+                        resolved_apps.insert(live_key);
+                        continue;
+                    }
+
+                    let ok = self
+                        .backend
+                        .set_sink_input_volume(live.id, target.original_pct);
+                    if ok {
+                        restored_ids.insert(live.id);
+                        resolved_apps.insert(live_key.clone());
+                    }
+                    debug!(
+                        sink_input_id = live.id,
+                        live_pct = live.current_pct,
+                        restored_pct = target.original_pct,
+                        app_key = %live_key,
+                        from_prior_turn = target.from_prior_turn,
+                        ok,
+                        "Restored recreated PipeWire sink-input volume by app_key"
+                    );
+                }
+            }
+        }
+
+        unresolved_by_app.clear();
+        for (key, mut target) in app_targets {
+            if !resolved_apps.contains(&key) {
+                if unresolved_by_app.len() >= MAX_UNRESOLVED_APP_RESTORES {
+                    break;
+                }
+                target.from_prior_turn = true;
+                unresolved_by_app.insert(key, target);
+            }
         }
     }
 }
@@ -2568,23 +2772,42 @@ pub fn duck_external_playback_streams_with_backend(
 ) -> AudioDuckGuard {
     let clamped_duck = duck_pct.clamp(MIN_DUCK_VOLUME_PCT, MAX_DUCK_VOLUME_PCT);
     let mut saved = Vec::new();
+    let mut preexisting_quiet_ids = HashSet::new();
     let Some(stdout) = backend.list_sink_inputs() else {
-        return AudioDuckGuard { saved, backend };
+        return AudioDuckGuard {
+            saved,
+            preexisting_quiet_ids,
+            backend,
+        };
     };
     let parsed = parse_pactl_sink_inputs(&stdout);
-    let targets = select_duckable_sink_inputs(&parsed, clamped_duck);
-    for (id, original_pct) in targets {
-        if backend.set_sink_input_volume(id, clamped_duck) {
-            debug!(
-                sink_input_id = id,
-                original_pct,
-                duck_pct = clamped_duck,
-                "Ducked external PipeWire playback stream"
-            );
-            saved.push((id, original_pct));
+    for input in &parsed {
+        if is_duckable_sink_input(input, clamped_duck) {
+            if backend.set_sink_input_volume(input.id, clamped_duck) {
+                let app_key = canonical_sink_input_app_key(input);
+                debug!(
+                    sink_input_id = input.id,
+                    original_pct = input.current_pct,
+                    duck_pct = clamped_duck,
+                    app_key = app_key.as_deref().unwrap_or(""),
+                    "Ducked external PipeWire playback stream"
+                );
+                saved.push(SavedDuckedStream {
+                    id: input.id,
+                    original_pct: input.current_pct,
+                    duck_pct: clamped_duck,
+                    app_key,
+                });
+            }
+        } else if input.current_pct <= clamped_duck && is_safe_external_playback_stream(input) {
+            preexisting_quiet_ids.insert(input.id);
         }
     }
-    AudioDuckGuard { saved, backend }
+    AudioDuckGuard {
+        saved,
+        preexisting_quiet_ids,
+        backend,
+    }
 }
 
 enum DuckAck {
@@ -2631,7 +2854,9 @@ pub struct AudioDucker {
     enabled: bool,
     duck_pct: u32,
     inner: Mutex<AudioDuckerInner>,
+    unresolved_apps: Arc<AtomicUsize>,
     tx: Option<std::sync::mpsc::Sender<DuckCommand>>,
+    worker: Option<std::thread::JoinHandle<()>>,
 }
 
 impl AudioDucker {
@@ -2652,13 +2877,31 @@ impl AudioDucker {
         backend: Arc<dyn SinkInputVolumeBackend>,
     ) -> Arc<Self> {
         let clamped_pct = duck_pct.clamp(MIN_DUCK_VOLUME_PCT, MAX_DUCK_VOLUME_PCT);
-        let tx = if enabled {
+        let unresolved_apps = Arc::new(AtomicUsize::new(0));
+        let (tx, worker) = if enabled {
             let (tx, rx) = std::sync::mpsc::channel::<DuckCommand>();
             let worker_backend = Arc::clone(&backend);
-            let _ = std::thread::Builder::new()
+            let worker_unresolved = Arc::clone(&unresolved_apps);
+            match std::thread::Builder::new()
                 .name("orca-audio-ducker".to_string())
                 .spawn(move || {
                     let mut active_guard: Option<AudioDuckGuard> = None;
+                    let mut unresolved_by_app: HashMap<String, AppRestoreTarget> = HashMap::new();
+                    let run_restore =
+                        |active_guard: &mut Option<AudioDuckGuard>,
+                         unresolved_by_app: &mut HashMap<String, AppRestoreTarget>| {
+                            if let Some(mut guard) = active_guard.take() {
+                                guard.restore_with_unresolved(unresolved_by_app);
+                            } else if !unresolved_by_app.is_empty() {
+                                let mut guard = AudioDuckGuard {
+                                    saved: Vec::new(),
+                                    preexisting_quiet_ids: HashSet::new(),
+                                    backend: Arc::clone(&worker_backend),
+                                };
+                                guard.restore_with_unresolved(unresolved_by_app);
+                            }
+                            worker_unresolved.store(unresolved_by_app.len(), Ordering::Relaxed);
+                        };
                     while let Ok(cmd) = rx.recv() {
                         match cmd {
                             DuckCommand::Duck { duck_pct, ack } => {
@@ -2673,9 +2916,7 @@ impl AudioDucker {
                                 }
                             }
                             DuckCommand::Restore { ack } => {
-                                if let Some(mut guard) = active_guard.take() {
-                                    guard.restore();
-                                }
+                                run_restore(&mut active_guard, &mut unresolved_by_app);
                                 if let Some(a) = ack {
                                     a.signal();
                                 }
@@ -2685,25 +2926,34 @@ impl AudioDucker {
                             }
                         }
                     }
-                    // Channel closed on AudioDucker teardown: RAII restore any lingering streams.
-                    if let Some(mut guard) = active_guard.take() {
-                        guard.restore();
-                    }
-                });
-            Some(tx)
+                    // Channel closed on AudioDucker teardown: RAII restore any lingering streams
+                    // and run any unresolved app-key carry-over pass even if `active_guard` is None.
+                    run_restore(&mut active_guard, &mut unresolved_by_app);
+                }) {
+                Ok(handle) => (Some(tx), Some(handle)),
+                Err(err) => {
+                    warn!(
+                        error = %err,
+                        "Failed to spawn audio ducker worker thread; playback ducking disabled"
+                    );
+                    (None, None)
+                }
+            }
         } else {
-            None
+            (None, None)
         };
 
         Arc::new(Self {
-            enabled,
+            enabled: enabled && tx.is_some(),
             duck_pct: clamped_pct,
             inner: Mutex::new(AudioDuckerInner {
                 active_count: 0,
                 ducked: false,
                 generation: 0,
             }),
+            unresolved_apps,
             tx,
+            worker,
         })
     }
 
@@ -2756,6 +3006,28 @@ impl AudioDucker {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .ducked
+    }
+
+    /// Returns `true` when playback ducking is enabled and backed by a live worker thread.
+    pub fn is_enabled(&self) -> bool {
+        self.enabled
+    }
+
+    /// Configured clamped duck volume percentage (`MIN_DUCK_VOLUME_PCT..=MAX_DUCK_VOLUME_PCT`).
+    pub fn duck_pct(&self) -> u32 {
+        self.duck_pct
+    }
+
+    /// Number of previously ducked app keys whose streams vanished completely before restore and
+    /// are tracked for automatic healing on the next restore pass.
+    pub fn unresolved_app_count(&self) -> usize {
+        self.unresolved_apps.load(Ordering::Relaxed)
+    }
+
+    /// Diagnostic helper returning `true` when dropping active leases (or tearing down this
+    /// ducker) will execute a PipeWire volume restoration pass.
+    pub fn restore_on_drop(&self) -> bool {
+        self.enabled && (self.is_ducked() || self.unresolved_app_count() > 0)
     }
 
     fn release_one(&self, lease_generation: u64, ack: Option<DuckAck>) {
@@ -2831,6 +3103,16 @@ impl AudioDucker {
         };
         if let Some(rx) = ack_rx {
             let _ = tokio::time::timeout(Duration::from_secs(2), rx).await;
+        }
+    }
+}
+
+impl Drop for AudioDucker {
+    fn drop(&mut self) {
+        // Close the command channel first so the worker observes EOF and completes RAII restore.
+        self.tx.take();
+        if let Some(handle) = self.worker.take() {
+            let _ = handle.join();
         }
     }
 }
@@ -3862,6 +4144,540 @@ Sink Input #1408
                 (1408, 18),
                 (1408, 100),
             ]
+        );
+    }
+
+    #[test]
+    fn m7a_audio_ducker_restores_recreated_brave_stream_after_sink_input_id_churn() {
+        struct ChurnMockBackend {
+            stdout: Mutex<String>,
+            live_ids: Mutex<HashSet<u32>>,
+            calls: Mutex<Vec<(u32, u32, bool)>>,
+        }
+
+        impl ChurnMockBackend {
+            fn new(initial_stdout: &str, ids: &[u32]) -> Self {
+                Self {
+                    stdout: Mutex::new(initial_stdout.to_string()),
+                    live_ids: Mutex::new(ids.iter().copied().collect()),
+                    calls: Mutex::new(Vec::new()),
+                }
+            }
+
+            fn set_state(&self, new_stdout: &str, ids: &[u32]) {
+                *self.stdout.lock().unwrap() = new_stdout.to_string();
+                *self.live_ids.lock().unwrap() = ids.iter().copied().collect();
+            }
+        }
+
+        impl SinkInputVolumeBackend for ChurnMockBackend {
+            fn list_sink_inputs(&self) -> Option<String> {
+                Some(self.stdout.lock().unwrap().clone())
+            }
+
+            fn set_sink_input_volume(&self, id: u32, pct: u32) -> bool {
+                let exists = self.live_ids.lock().unwrap().contains(&id);
+                self.calls.lock().unwrap().push((id, pct, exists));
+                exists
+            }
+        }
+
+        let initial_state = r#"Sink Input #99
+	Mute: no
+	Volume: front-left: 65536 / 100% / 0.00 dB
+	Properties:
+		media.name = "MacBook Pro J316 Speakers DSP Out"
+		node.name = "output.j316-convolver"
+		media.role = "DSP"
+
+Sink Input #412
+	Mute: no
+	Volume: front-left: 65536 / 100% / 0.00 dB,   front-right: 65536 / 100% / 0.00 dB
+	Properties:
+		media.name = "YouTube"
+		application.name = "Brave"
+		application.process.binary = "/usr/lib/brave-bin/brave"
+"#;
+
+        // Scenario 1: Brave stream #412 (100%) is ducked to 18%, disappears mid-turn, and is
+        // replaced by brand-new Brave stream #487 initialized at 18% by WirePlumber alongside
+        // Asahi DSP (100%) and an unrelated app at 60%.
+        let mock = Arc::new(ChurnMockBackend::new(initial_state, &[99, 412]));
+        let ducker = AudioDucker::with_backend(
+            true,
+            18,
+            Arc::clone(&mock) as Arc<dyn SinkInputVolumeBackend>,
+        );
+        assert!(ducker.is_enabled());
+        assert_eq!(ducker.duck_pct(), 18);
+        assert!(!ducker.restore_on_drop());
+
+        let lease = ducker.acquire();
+        assert_eq!(ducker.active_count(), 1);
+        assert!(ducker.is_ducked());
+        assert!(ducker.restore_on_drop());
+        ducker.flush_sync();
+        assert_eq!(*mock.calls.lock().unwrap(), vec![(412, 18, true)]);
+
+        let churned_state = r#"Sink Input #99
+	Mute: no
+	Volume: front-left: 65536 / 100% / 0.00 dB
+	Properties:
+		media.name = "MacBook Pro J316 Speakers DSP Out"
+		node.name = "output.j316-convolver"
+		media.role = "DSP"
+
+Sink Input #487
+	Mute: no
+	Volume: front-left: 11796 /  18% / -44.71 dB,   front-right: 11796 /  18% / -44.71 dB
+	Properties:
+		media.name = "New YouTube Track"
+		application.name = "Brave"
+
+Sink Input #501
+	Mute: no
+	Volume: front-left: 39321 /  60% / -13.31 dB,   front-right: 39321 /  60% / -13.31 dB
+	Properties:
+		media.name = "Movie"
+		application.name = "VLC"
+		application.process.binary = "vlc"
+
+Sink Input #502
+	Mute: no
+	Volume: front-left: 9830 /  15% / -49.40 dB
+	Properties:
+		media.name = "Quiet Music"
+		application.name = "Spotify"
+		application.process.binary = "spotify"
+"#;
+        mock.set_state(churned_state, &[99, 487, 501, 502]);
+
+        drop(lease);
+        ducker.flush_sync();
+        assert_eq!(ducker.active_count(), 0);
+        assert!(!ducker.is_ducked());
+        assert_eq!(ducker.unresolved_app_count(), 0);
+        assert!(!ducker.restore_on_drop());
+
+        let calls = mock.calls.lock().unwrap().clone();
+        assert_eq!(
+            calls,
+            vec![(412, 18, true), (412, 100, false), (487, 100, true)]
+        );
+        assert!(
+            !calls.iter().any(|(id, _, _)| *id == 99),
+            "Asahi DSP sink input MUST NEVER be touched"
+        );
+        assert!(
+            !calls.iter().any(|(id, _, _)| *id == 501 || *id == 502),
+            "Unrelated apps (60% VLC and 15% Spotify) MUST NEVER be touched"
+        );
+
+        // Scenario 2: User manually raises recreated Brave stream #487 to 75% mid-turn.
+        // restore() MUST NOT clobber the user's manual 75% volume!
+        let mock_manual = Arc::new(ChurnMockBackend::new(initial_state, &[99, 412]));
+        let ducker_manual = AudioDucker::with_backend(
+            true,
+            18,
+            Arc::clone(&mock_manual) as Arc<dyn SinkInputVolumeBackend>,
+        );
+
+        let lease_manual = ducker_manual.acquire();
+        ducker_manual.flush_sync();
+        assert_eq!(*mock_manual.calls.lock().unwrap(), vec![(412, 18, true)]);
+
+        let manual_override_state = r#"Sink Input #99
+	Mute: no
+	Volume: front-left: 65536 / 100% / 0.00 dB
+	Properties:
+		media.name = "MacBook Pro J316 Speakers DSP Out"
+		node.name = "output.j316-convolver"
+		media.role = "DSP"
+
+Sink Input #487
+	Mute: no
+	Volume: front-left: 49152 /  75% / -7.50 dB,   front-right: 49152 /  75% / -7.50 dB
+	Properties:
+		media.name = "YouTube"
+		application.name = "Brave"
+		application.process.binary = "brave"
+"#;
+        mock_manual.set_state(manual_override_state, &[99, 487]);
+
+        drop(lease_manual);
+        ducker_manual.flush_sync();
+        assert_eq!(ducker_manual.unresolved_app_count(), 0);
+
+        let manual_calls = mock_manual.calls.lock().unwrap().clone();
+        assert_eq!(manual_calls, vec![(412, 18, true), (412, 100, false)]);
+        assert!(
+            !manual_calls.iter().any(|(id, _, _)| *id == 487),
+            "Manually raised 75% Brave stream #487 MUST NOT be clobbered by restore()"
+        );
+    }
+
+    #[test]
+    fn m7a_audio_duck_guard_multi_stream_highest_original_and_cross_turn_recovery() {
+        struct DynamicBackend {
+            stdout: Mutex<String>,
+            live_ids: Mutex<HashSet<u32>>,
+            calls: Mutex<Vec<(u32, u32)>>,
+        }
+
+        impl DynamicBackend {
+            fn new(stdout: &str, ids: &[u32]) -> Self {
+                Self {
+                    stdout: Mutex::new(stdout.to_string()),
+                    live_ids: Mutex::new(ids.iter().copied().collect()),
+                    calls: Mutex::new(Vec::new()),
+                }
+            }
+
+            fn set_state(&self, stdout: &str, ids: &[u32]) {
+                *self.stdout.lock().unwrap() = stdout.to_string();
+                *self.live_ids.lock().unwrap() = ids.iter().copied().collect();
+            }
+        }
+
+        impl SinkInputVolumeBackend for DynamicBackend {
+            fn list_sink_inputs(&self) -> Option<String> {
+                Some(self.stdout.lock().unwrap().clone())
+            }
+
+            fn set_sink_input_volume(&self, id: u32, pct: u32) -> bool {
+                self.calls.lock().unwrap().push((id, pct));
+                self.live_ids.lock().unwrap().contains(&id)
+            }
+        }
+
+        // 1. App with two streams at different original volumes (65% and 100%):
+        //    replacement stream #487 at 19% (within duck_pct + 3 tolerance) MUST restore to the
+        //    highest saved original_pct (100%), while spoofed DSP & pw-play streams at 18% are
+        //    strictly ignored.
+        let two_brave = r#"Sink Input #410
+	Mute: no
+	Volume: front-left: 42598 /  65% / -11.20 dB
+	Properties:
+		media.name = "Tab 1"
+		application.name = "Brave"
+		application.process.binary = "brave"
+
+Sink Input #412
+	Mute: no
+	Volume: front-left: 65536 / 100% / 0.00 dB
+	Properties:
+		media.name = "Tab 2"
+		application.name = "Brave"
+		application.process.binary = "brave"
+"#;
+        let backend1 = Arc::new(DynamicBackend::new(two_brave, &[410, 412]));
+        let mut guard = duck_external_playback_streams_with_backend(
+            18,
+            Arc::clone(&backend1) as Arc<dyn SinkInputVolumeBackend>,
+        );
+        assert_eq!(guard.ducked_streams(), &[(410, 65), (412, 100)]);
+        assert_eq!(
+            guard.saved_streams(),
+            &[
+                SavedDuckedStream {
+                    id: 410,
+                    original_pct: 65,
+                    duck_pct: 18,
+                    app_key: Some("brave".to_string()),
+                },
+                SavedDuckedStream {
+                    id: 412,
+                    original_pct: 100,
+                    duck_pct: 18,
+                    app_key: Some("brave".to_string()),
+                },
+            ]
+        );
+
+        let after_churn = r#"Sink Input #410
+	Mute: no
+	Volume: front-left: 42598 /  65% / -11.20 dB
+	Properties:
+		media.name = "Tab 1"
+		application.name = "Brave"
+		application.process.binary = "brave"
+
+Sink Input #487
+	Mute: no
+	Volume: front-left: 12452 /  19% / -43.20 dB
+	Properties:
+		media.name = "New Video"
+		application.name = "Brave"
+		application.process.binary = "brave"
+
+Sink Input #498
+	Mute: no
+	Volume: mono: 11796 /  18% / -44.71 dB
+	Properties:
+		media.name = "Orca Assistant"
+		application.name = "pw-play"
+		application.process.binary = "/usr/bin/pw-play"
+
+Sink Input #499
+	Mute: no
+	Volume: front-left: 11796 /  18% / -44.71 dB
+	Properties:
+		media.name = "Spoofed DSP"
+		media.role = "DSP"
+		application.name = "Brave"
+		application.process.binary = "brave"
+"#;
+        backend1.set_state(after_churn, &[410, 487, 498, 499]);
+
+        guard.restore();
+        assert!(guard.is_empty());
+        let expected_calls = vec![(410, 18), (412, 18), (410, 65), (412, 100), (487, 100)];
+        assert_eq!(*backend1.calls.lock().unwrap(), expected_calls);
+
+        // Idempotent second restore & drop MUST produce zero extra calls.
+        guard.restore();
+        drop(guard);
+        assert_eq!(*backend1.calls.lock().unwrap(), expected_calls);
+
+        // 2. Cross-turn recovery: Turn 1 ducks Brave #412 (100% -> 18%), tab closes completely
+        //    before Turn 1 ends (zero live streams), then Turn 2 starts with zero streams and
+        //    YouTube spawns Brave #510 at 18% mid-turn -> Turn 2 restore unsticks #510 to 100%!
+        let turn1_brave = r#"Sink Input #412
+	Mute: no
+	Volume: front-left: 65536 / 100% / 0.00 dB
+	Properties:
+		media.name = "YouTube"
+		application.name = "Brave"
+		application.process.binary = "brave"
+"#;
+        let backend2 = Arc::new(DynamicBackend::new(turn1_brave, &[412]));
+        let ducker = AudioDucker::with_backend(
+            true,
+            18,
+            Arc::clone(&backend2) as Arc<dyn SinkInputVolumeBackend>,
+        );
+
+        let lease1 = ducker.acquire();
+        ducker.flush_sync();
+        // Brave tab closed completely before Turn 1 finishes.
+        backend2.set_state("", &[]);
+        drop(lease1);
+        ducker.flush_sync();
+        assert_eq!(ducker.unresolved_app_count(), 1);
+        assert!(ducker.restore_on_drop());
+
+        // Turn 2 starts with 0 streams; mid-turn YouTube opens Brave #510 initialized at 18%.
+        let lease2 = ducker.acquire();
+        ducker.flush_sync();
+        let turn2_new_stream = r#"Sink Input #510
+	Mute: no
+	Volume: front-left: 11796 /  18% / -44.71 dB
+	Properties:
+		media.name = "YouTube Song"
+		application.name = "Brave"
+		application.process.binary = "brave"
+"#;
+        backend2.set_state(turn2_new_stream, &[510]);
+        drop(lease2);
+        ducker.flush_sync();
+        assert_eq!(ducker.unresolved_app_count(), 0);
+        assert!(!ducker.restore_on_drop());
+        assert_eq!(
+            *backend2.calls.lock().unwrap(),
+            vec![(412, 18), (412, 100), (510, 100)]
+        );
+
+        // 3. Quiet original volume guard: original 20% ducked to 18%, user raises replacement
+        //    stream #602 to 21% (still <= 18 + 3) -> MUST NOT lower 21% back down to 20%!
+        let quiet_orig = r#"Sink Input #601
+	Mute: no
+	Volume: front-left: 13107 /  20% / -41.90 dB
+	Properties:
+		media.name = "Ambient"
+		application.name = "mpv"
+		application.process.binary = "mpv"
+"#;
+        let backend3 = Arc::new(DynamicBackend::new(quiet_orig, &[601]));
+        let mut guard3 = duck_external_playback_streams_with_backend(
+            18,
+            Arc::clone(&backend3) as Arc<dyn SinkInputVolumeBackend>,
+        );
+        let quiet_raised = r#"Sink Input #602
+	Mute: no
+	Volume: front-left: 13763 /  21% / -40.60 dB
+	Properties:
+		media.name = "Ambient"
+		application.name = "mpv"
+		application.process.binary = "mpv"
+"#;
+        backend3.set_state(quiet_raised, &[602]);
+        guard3.restore();
+        assert_eq!(*backend3.calls.lock().unwrap(), vec![(601, 18), (601, 20)]);
+    }
+
+    #[test]
+    fn m7a_audio_duck_preserves_quiet_sibling_brave_tabs_and_restores_unresolved_on_teardown() {
+        struct QuietSiblingBackend {
+            stdout: Mutex<String>,
+            live_ids: Mutex<HashSet<u32>>,
+            calls: Mutex<Vec<(u32, u32)>>,
+        }
+
+        impl QuietSiblingBackend {
+            fn new(stdout: &str, ids: &[u32]) -> Self {
+                Self {
+                    stdout: Mutex::new(stdout.to_string()),
+                    live_ids: Mutex::new(ids.iter().copied().collect()),
+                    calls: Mutex::new(Vec::new()),
+                }
+            }
+
+            fn set_state(&self, stdout: &str, ids: &[u32]) {
+                *self.stdout.lock().unwrap() = stdout.to_string();
+                *self.live_ids.lock().unwrap() = ids.iter().copied().collect();
+            }
+        }
+
+        impl SinkInputVolumeBackend for QuietSiblingBackend {
+            fn list_sink_inputs(&self) -> Option<String> {
+                Some(self.stdout.lock().unwrap().clone())
+            }
+
+            fn set_sink_input_volume(&self, id: u32, pct: u32) -> bool {
+                self.calls.lock().unwrap().push((id, pct));
+                self.live_ids.lock().unwrap().contains(&id)
+            }
+        }
+
+        // 1. MEDIUM #7: Brave Tab 1 (#412 @ 100%) is ducked to 18% alongside pre-existing quiet
+        //    sibling tabs #413 (10%) and #414 (18%, right inside the tolerance band!). Mid-turn,
+        //    #412 disappears and Brave opens #486 (quiet 10%, below lower bound 15%) plus #487
+        //    (recreated at 18%). ONLY #487 may be restored to 100%; #413, #414, and #486 MUST
+        //    remain untouched!
+        let initial_tabs = r#"Sink Input #412
+	Mute: no
+	Volume: front-left: 65536 / 100% / 0.00 dB
+	Properties:
+		media.name = "Main YouTube"
+		application.name = "Brave"
+		application.process.binary = "brave"
+
+Sink Input #413
+	Mute: no
+	Volume: front-left: 6554 /  10% / -60.00 dB
+	Properties:
+		media.name = "Quiet Ambient Tab"
+		application.name = "Brave"
+		application.process.binary = "brave"
+
+Sink Input #414
+	Mute: no
+	Volume: front-left: 11796 /  18% / -44.71 dB
+	Properties:
+		media.name = "Preexisting 18pct Tab"
+		application.name = "Brave"
+		application.process.binary = "brave"
+"#;
+        let backend = Arc::new(QuietSiblingBackend::new(initial_tabs, &[412, 413, 414]));
+        let ducker = AudioDucker::with_backend(
+            true,
+            18,
+            Arc::clone(&backend) as Arc<dyn SinkInputVolumeBackend>,
+        );
+
+        let lease = ducker.acquire();
+        ducker.flush_sync();
+        assert_eq!(*backend.calls.lock().unwrap(), vec![(412, 18)]);
+
+        let after_churn = r#"Sink Input #413
+	Mute: no
+	Volume: front-left: 6554 /  10% / -60.00 dB
+	Properties:
+		media.name = "Quiet Ambient Tab"
+		application.name = "Brave"
+		application.process.binary = "brave"
+
+Sink Input #414
+	Mute: no
+	Volume: front-left: 11796 /  18% / -44.71 dB
+	Properties:
+		media.name = "Preexisting 18pct Tab"
+		application.name = "Brave"
+		application.process.binary = "brave"
+
+Sink Input #486
+	Mute: no
+	Volume: front-left: 6554 /  10% / -60.00 dB
+	Properties:
+		media.name = "Newly Quiet Tab"
+		application.name = "Brave"
+		application.process.binary = "brave"
+
+Sink Input #487
+	Mute: no
+	Volume: front-left: 11796 /  18% / -44.71 dB
+	Properties:
+		media.name = "Recreated YouTube"
+		application.name = "Brave"
+		application.process.binary = "brave"
+"#;
+        backend.set_state(after_churn, &[413, 414, 486, 487]);
+
+        drop(lease);
+        ducker.flush_sync();
+        let calls = backend.calls.lock().unwrap().clone();
+        assert_eq!(calls, vec![(412, 18), (412, 100), (487, 100)]);
+        assert!(
+            !calls
+                .iter()
+                .any(|(id, _)| matches!(*id, 413 | 414 | 486)),
+            "Pre-existing quiet sibling tabs (#413 @ 10%, #414 @ 18%) and below-band tab (#486 @ 10%) MUST NEVER be boosted"
+        );
+        assert_eq!(ducker.unresolved_app_count(), 0);
+
+        // 2. LOW #4: Worker teardown MUST also run the `unresolved_by_app` restore pass when
+        //    `active_guard` is `None`.
+        let turn1_stream = r#"Sink Input #712
+	Mute: no
+	Volume: front-left: 65536 / 100% / 0.00 dB
+	Properties:
+		media.name = "YouTube"
+		application.name = "Brave"
+		application.process.binary = "brave"
+"#;
+        let backend_teardown = Arc::new(QuietSiblingBackend::new(turn1_stream, &[712]));
+        let ducker_teardown = AudioDucker::with_backend(
+            true,
+            18,
+            Arc::clone(&backend_teardown) as Arc<dyn SinkInputVolumeBackend>,
+        );
+        let lease_td = ducker_teardown.acquire();
+        ducker_teardown.flush_sync();
+        // Brave stream closes completely before restore -> `active_guard` becomes None while
+        // `unresolved_by_app` holds `"brave"`.
+        backend_teardown.set_state("", &[]);
+        drop(lease_td);
+        ducker_teardown.flush_sync();
+        assert!(!ducker_teardown.is_ducked());
+        assert_eq!(ducker_teardown.unresolved_app_count(), 1);
+
+        // Brave later opens #799 stuck at 18% while no turn is active (`active_guard` is None).
+        let reopened_stream = r#"Sink Input #799
+	Mute: no
+	Volume: front-left: 11796 /  18% / -44.71 dB
+	Properties:
+		media.name = "Reopened YouTube"
+		application.name = "Brave"
+		application.process.binary = "brave"
+"#;
+        backend_teardown.set_state(reopened_stream, &[799]);
+
+        // Dropping `AudioDucker` closes the channel and joins the worker, running the
+        // unresolved carry-over restore pass on teardown!
+        drop(ducker_teardown);
+        assert_eq!(
+            *backend_teardown.calls.lock().unwrap(),
+            vec![(712, 18), (712, 100), (799, 100)]
         );
     }
 }

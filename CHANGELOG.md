@@ -4,6 +4,44 @@ All notable changes to **Orca** are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.0] - 2026-11-30
+
+### Added
+
+- **Local-First File Index & Safe Native Open (Milestone 7A / 7B):**
+  - Added `src/files.rs` with allowlist-first artifact indexing (`document`, `video`, `audio`, `image`, `archive`, and repo/project `folder` landmarks) stored in `~/.local/state/orca/file_index.db` (`0600` SQLite WAL + FTS5 `unicode61` + `PRAGMA secure_delete = ON`).
+  - Added SDK/repo boundary stop detection (`node_modules`, `target`, `.git`, high fan-out), `.orcaignore` and `CACHEDIR.TAG` opt-out handling, FUSE/NFS/SMB/9p mount skipping (`statfs`), `bwrap`-sandboxed `pdftotext` extraction (`--unshare-net --unshare-pid`, `512 MiB` `RLIMIT_AS`, `2 s` timeout), and a scoped Linux `inotify` watcher (`<= 4096` watches, `350 ms` debounce, per-dir circuit breaker).
+  - Added 4 typed local file tools (`file_find`, `file_open`, `file_preview`, `file_index_status`) expanding the registry to **58 total tools (55 Gemini-exposed)**, plus CLI subcommands (`orca-ctl files find|open|preview|reindex|stats`) and A2UI v1.1 `FileResults`, `FilePreview`, and `FileIndexStatus` cards with live non-blocking scan progress (`ui_state.json` `file_index_summary`).
+- **Hybrid Memory, Episodic Recall & Temporal OS Entity Graph (Milestone 7B):**
+  - Added `memories_fts` and `turns_fts` (`unicode61`) full-text indexes and temporal `entities` + `edges` OS project graph tables (`valid_from`/`valid_to` superseding, `1000`-entity cap, depth-1 workspace project discovery) in `src/ledger.rs`.
+  - Added `memory_recall` tool, CLI `orca-ctl memory recall` and `orca-ctl memory graph`, and query-conditioned `<user_memory>` prompt budgeting (`<= 1000` chars) in `src/memory.rs`.
+- **Optional Local Quantized ONNX Semantic Embeddings (Milestone 7C):**
+  - Added `src/embed.rs` (zero new Cargo crates): pure-Rust BERT WordPiece tokenizer, exact IEEE-754 `f16` vector codec & cosine similarity, pure-Rust SHA-256 content fingerprinting, deterministic Reciprocal Rank Fusion (`rrf_fuse`), lazy-loaded `bge-small-en-v1.5` INT8 ONNX engine with automatic idle unload back to **`0 MiB` RAM** (`idle_unload_secs = 300`), and opt-in downloader (`orca-ctl download-models --embed`) configured via `[embeddings]` in `config.toml`.
+- **Clean 3-Tab `omarchy-shell` Drawer Redesign (Milestone 7C):**
+  - Reorganized `shell-plugin/orca.presence/Panel.qml` into three clean, keyboard-navigable tabs — **`Now`** (`1`), **`Activity`** (`2`), and **`System`** (`3`) — putting active A2UI cards front-and-center, moving background jobs/history to `Activity` and toggles/file-index/usage telemetry to `System`, with full i18n coverage and zero `qmllint` warnings.
+- **Multi-Monitor Window Movement & `<2 ms` Floating/Tiling Window Mode Reflexes:**
+  - Extended `window_arrange` with `move_to_monitor` and `move_app` actions for seamless voice-driven multi-display Hyprland window placement.
+  - Added `<2 ms` Tier-0 floating/tiling window mode reflexes (`"floating mode"`, `"switch to floating mode"`, `"window to floating mode"`, `"tiling mode"`, `"switch to tiling mode"`, `"window to tiling mode"`, `"tile this window"`, `"unfloat window"`, `"unfloat this window"`).
+- **Brand Identity Icons & Interactive Community Site Refresh (Milestone 7C):**
+  - Generated crisp anti-aliased rounded-squircle PNG brand icons (`16`, `32`, `48`, `128` px) for the MV3 Brave/Chromium extension (`manifest.json` `icons` + `action.default_icon` while preserving the deterministic extension ID `impkpchfibifmcehmadlbcgchiaccean`), plus matching `docs/logo.png`, `docs/favicon-32.png`, `docs/apple-touch-icon.png`, vector `docs/favicon.svg`, and `1200x630` OpenGraph `docs/og-preview.jpg`.
+  - Upgraded the static community site (`docs/`) to a 6-tab interactive A2UI v1.1 gallery (`Usage Metrics`, `Local Files & Index`, `Crash Triage`, `Quick Controls`, `Memory & Recall`, `Approval Gate`), added OpenGraph/Twitter meta tags, prerequisites & RAM budget, categorized interactive `orca-ctl` CLI reference, and a collapsible troubleshooting FAQ.
+
+### Fixed
+
+- **5-Second Silent Post-Wake Wait & Zero-ASR `BareWake` Flow:** Replaced premature greeting interruptions after `"Hey Orca"` with a 5-second silent post-wake wait window (`MIN_POST_WAKE_LISTEN_MS = 5_000`) that drops the 1 s `"Hey Orca"` rolling pre-buffer (`<= 96 ms` continuous-speech cushion) and emits zero-ASR `WakeNotification::BareWake` for an instant local prompt and follow-up listening window without sending bare wake phrases to ASR or the LLM.
+- **Deterministic Ordinal `file_open`/`file_preview` Pinning, `~/` Equivalence & No-Hallucination Guard:** Allowed unambiguous ordinal voice selections (e.g., `"play the first one"`, `"open the second video"`) on metadata-only `file_find` results via at-most-once deterministic Rust path pinning while rejecting temporal phrases, negations, directories, and snippet-tainted turns; added verbatim `~/` `display_path` tool/prompt guidance with exact tilde/real-`$HOME` pinning equivalence (rejecting traversal, `~//` overrides, forged `/home/user` paths, and XML metadata wrappers) plus `guard_failed_file_open_reply` in `src/gemini.rs` so denied/failed opens never produce false `"Opening..."` replies.
+- **0-Hit `file_find` Retry Flow:** Fixed retry taint handling when an initial `file_find` returns zero hits so follow-up broadened searches succeed cleanly.
+- **Gmail / SPA Browser Bridge Resilience:** Prevented bottom-of-body `role="dialog"` modals (such as Gmail Compose on 200+ row inboxes) from being evicted by snapshot action caps, and resolved committed SPA host navigations cleanly without spurious timeouts.
+- **Resilient PipeWire Audio Ducking Recovery:** Hardened RAII playback ducking recovery across sink churn and interrupted turns so external media streams reliably restore volume.
+
+### Security
+
+- **Transient Worker OOM Cgroup Isolation & Daemon Protection:** Wrapped delegated coding harness workers in unique transient `systemd-run --user --scope` cgroups with `ManagedOOMSwap=kill`, `ManagedOOMMemoryPressure=kill`, and `OOMPolicy=kill` (with graceful fallback when user systemd is unavailable) and set `OOMScoreAdjust=-200` on `systemd/orcad.service` so `systemd-oomd` reaps runaway workers before the voice daemon.
+- Enforced allowlist-first root confinement, `O_NOFOLLOW | O_NONBLOCK` + full-ancestor symlink rejection, and SQLite `PRAGMA secure_delete = ON` across `file_index.db`, `ledger.db`, inline previews, and ONNX model/vocab loaders.
+- Confined local PDF text extraction strictly to unprivileged `bwrap` (`--unshare-net --unshare-pid`, `512 MiB` `RLIMIT_AS`, `2 s` timeout) and blocked executables, scripts, `.desktop` launchers, `+x` bits, and ELF/`#!` binaries from native `file_open`.
+
+---
+
 ## [0.1.0] - 2026-11-30
 
 Initial open-source release of **Orca** under the Apache License, Version 2.0.

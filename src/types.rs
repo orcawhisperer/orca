@@ -32,6 +32,10 @@ pub struct Config {
     pub browser: BrowserConfig,
     #[serde(default)]
     pub duplex: DuplexConfig,
+    #[serde(default)]
+    pub files: FilesConfig,
+    #[serde(default)]
+    pub embeddings: EmbeddingsConfig,
 }
 
 impl Default for Config {
@@ -51,6 +55,8 @@ impl Default for Config {
             events: EventsConfig::default(),
             browser: BrowserConfig::default(),
             duplex: DuplexConfig::default(),
+            files: FilesConfig::default(),
+            embeddings: EmbeddingsConfig::default(),
         }
     }
 }
@@ -656,6 +662,106 @@ impl DuplexConfig {
     }
 }
 
+/// Configuration for local allowlist-first file & document indexing (`file_index.db`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct FilesConfig {
+    /// Enable local high-signal file & document indexing and file lookup tools (default: `true`).
+    pub enabled: bool,
+    /// SQLite FTS5 file index database path (defaults to `~/.local/state/orca/file_index.db`).
+    pub db_path: PathBuf,
+    /// Allowlisted user directories scanned for high-signal artifacts.
+    pub roots: Vec<String>,
+    /// Extract bounded PDF/text content into FTS5 for content search & previews (default: `true`).
+    pub index_document_text: bool,
+    /// Watch indexed directories with scoped `inotify` for live incremental updates (default: `true`).
+    pub watch_enabled: bool,
+    /// Hard cap on active `inotify` directory watches across all indexed roots (default: `4096`).
+    pub max_watches: usize,
+    /// Maximum PDF size in bytes eligible for sandboxed `pdftotext` extraction (default: `50 MiB`).
+    pub max_pdf_bytes: u64,
+    /// Maximum number of characters stored/returned for document text previews (default: `3800`).
+    pub max_text_preview_chars: usize,
+}
+
+impl Default for FilesConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            db_path: default_file_index_db_path(),
+            roots: vec![
+                "~/Documents".to_string(),
+                "~/Downloads".to_string(),
+                "~/Desktop".to_string(),
+                "~/Videos".to_string(),
+                "~/Music".to_string(),
+                "~/Pictures".to_string(),
+                "~/Work".to_string(),
+            ],
+            index_document_text: true,
+            watch_enabled: true,
+            max_watches: 4096,
+            max_pdf_bytes: 50 * 1024 * 1024,
+            max_text_preview_chars: 3800,
+        }
+    }
+}
+
+/// Configuration for optional local ONNX dense embeddings (`bge-small-en-v1.5` INT8)
+/// powering hybrid semantic + FTS5 recall over indexed files and personal memories.
+///
+/// Consumes `0 MiB` RAM unless model files exist on disk (downloaded on demand via
+/// `orca-ctl download-models --embed`), loads lazily on first use, and unloads after
+/// `idle_unload_secs` of inactivity. Falls back cleanly to pure SQLite FTS5 when absent.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct EmbeddingsConfig {
+    /// Enable local semantic embeddings when model files are present (default: `true`;
+    /// consumes `0 MiB` RAM until model files exist on disk).
+    pub enabled: bool,
+    /// Directory containing the embedding ONNX model and WordPiece vocabulary files
+    /// (defaults to `~/.local/share/orca/models`).
+    pub models_dir: PathBuf,
+    /// Optional explicit path to `libonnxruntime.so` for `ort` dynamic loading.
+    /// When empty (default), auto-discovers `ORT_DYLIB_PATH`, `/usr/lib/libonnxruntime.so`,
+    /// `~/.local/share/orca/lib/libonnxruntime.so`, then `/opt/superwhisper/lib/libonnxruntime.so`.
+    pub ort_dylib_path: PathBuf,
+    /// Quantized ONNX embedding model filename inside `models_dir`
+    /// (default: `"bge-small-en-v1.5-int8.onnx"`).
+    pub model_filename: String,
+    /// BERT WordPiece vocabulary filename inside `models_dir`
+    /// (default: `"bge-small-en-v1.5-vocab.txt"`).
+    pub vocab_filename: String,
+    /// ONNX Runtime intra-op CPU thread count for embedding inference (default: `4`).
+    pub intra_threads: usize,
+    /// Maximum WordPiece token sequence length per embedded text (default: `256`).
+    pub max_seq_len: usize,
+    /// Idle timeout in seconds before unloading the ONNX session back to `0 MiB` RAM
+    /// (default: `300` = 5 minutes; `0` keeps the session resident).
+    pub idle_unload_secs: u64,
+    /// Hard cap on `f16` file vectors persisted in `file_index.db` (default: `15_000`).
+    pub max_embedded_files: usize,
+    /// Hard cap on `f16` memory/turn vectors persisted in `ledger.db` (default: `10_000`).
+    pub max_embedded_memories: usize,
+}
+
+impl Default for EmbeddingsConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            models_dir: default_models_dir(),
+            ort_dylib_path: default_ort_dylib_path(),
+            model_filename: "bge-small-en-v1.5-int8.onnx".to_string(),
+            vocab_filename: "bge-small-en-v1.5-vocab.txt".to_string(),
+            intra_threads: 4,
+            max_seq_len: 256,
+            idle_unload_secs: 300,
+            max_embedded_files: 15_000,
+            max_embedded_memories: 10_000,
+        }
+    }
+}
+
 pub fn default_browser_socket_path() -> PathBuf {
     if let Ok(runtime) = std::env::var("XDG_RUNTIME_DIR") {
         if !runtime.is_empty() {
@@ -744,6 +850,13 @@ pub fn default_models_dir() -> PathBuf {
         .join("models")
 }
 
+/// Default `ort_dylib_path` (empty `PathBuf`), letting ONNX Runtime initialization
+/// auto-discover `ORT_DYLIB_PATH`, `/usr/lib/libonnxruntime.so`,
+/// `~/.local/share/orca/lib/libonnxruntime.so`, then `/opt/superwhisper/lib/libonnxruntime.so`.
+pub fn default_ort_dylib_path() -> PathBuf {
+    PathBuf::new()
+}
+
 pub fn default_ledger_db_path() -> PathBuf {
     if let Ok(xdg) = std::env::var("XDG_STATE_HOME") {
         if !xdg.is_empty() {
@@ -755,6 +868,19 @@ pub fn default_ledger_db_path() -> PathBuf {
         .join("state")
         .join("orca")
         .join("ledger.db")
+}
+
+pub fn default_file_index_db_path() -> PathBuf {
+    if let Ok(xdg) = std::env::var("XDG_STATE_HOME") {
+        if !xdg.is_empty() {
+            return PathBuf::from(xdg).join("orca").join("file_index.db");
+        }
+    }
+    home_dir()
+        .join(".local")
+        .join("state")
+        .join("orca")
+        .join("file_index.db")
 }
 
 pub fn default_socket_path() -> PathBuf {
@@ -1579,6 +1705,21 @@ pub enum IpcRequest {
     MemoryForget {
         id_or_query: String,
     },
+    /// Run hybrid recall across saved personal memories and optionally past turns (`orca-ctl memory recall`).
+    MemoryRecall {
+        query: String,
+        #[serde(default)]
+        include_turns: bool,
+        #[serde(default)]
+        limit: Option<usize>,
+    },
+    /// Query the local OS entity graph (`orca-ctl memory graph`).
+    MemoryGraph {
+        #[serde(default)]
+        query: Option<String>,
+        #[serde(default)]
+        limit: Option<usize>,
+    },
     /// List loaded validated local voice routines from `~/.config/orca/routines.toml`.
     RoutineList,
     /// Execute a named validated voice routine locally at $0.
@@ -1591,6 +1732,40 @@ pub enum IpcRequest {
     TimerCancel {
         #[serde(default)]
         target: Option<String>,
+    },
+    /// Search the local allowlist-first file & document index (`orca-ctl files find`).
+    FilesFind {
+        query: String,
+        #[serde(default)]
+        kind: Option<String>,
+        #[serde(default)]
+        folder: Option<String>,
+        #[serde(default)]
+        search_content: bool,
+        #[serde(default)]
+        limit: Option<usize>,
+        #[serde(default)]
+        card: bool,
+    },
+    /// Open a local file or reveal its parent directory in the file manager (`orca-ctl files open`).
+    FilesOpen {
+        path: String,
+        #[serde(default)]
+        reveal: bool,
+    },
+    /// Preview metadata and bounded extracted text for a local file (`orca-ctl files preview`).
+    FilesPreview {
+        path: String,
+        #[serde(default)]
+        card: bool,
+    },
+    /// Trigger an incremental rescan of configured file index roots (`orca-ctl files reindex`).
+    FilesReindex,
+    /// Query local file index counts, watched directory totals, and database stats (`orca-ctl files stats`),
+    /// optionally publishing a summary A2UI card to the drawer.
+    FilesStats {
+        #[serde(default)]
+        card: bool,
     },
 }
 
@@ -1638,6 +1813,12 @@ pub struct DaemonStatus {
     pub duplex_barge_in_armed: bool,
     #[serde(default)]
     pub awaiting_followup: bool,
+    #[serde(default)]
+    pub embeddings_available: bool,
+    #[serde(default)]
+    pub embeddings_loaded: bool,
+    #[serde(default)]
+    pub embeddings_vectors_total: usize,
 }
 
 /// Aggregated latency and routing statistics returned by `orca-ctl stats`.
@@ -1758,4 +1939,250 @@ pub enum IpcResponse {
     Timers {
         timers: Vec<crate::memory::ActiveTimer>,
     },
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::Path;
+
+    #[test]
+    fn files_config_defaults_match_spec() {
+        let cfg = FilesConfig::default();
+        assert!(cfg.enabled);
+        assert!(cfg
+            .db_path
+            .ends_with(Path::new("orca").join("file_index.db")));
+        assert_eq!(cfg.db_path.parent(), default_ledger_db_path().parent());
+        assert_eq!(
+            cfg.roots,
+            vec![
+                "~/Documents",
+                "~/Downloads",
+                "~/Desktop",
+                "~/Videos",
+                "~/Music",
+                "~/Pictures",
+                "~/Work",
+            ]
+        );
+        assert!(cfg.index_document_text);
+        assert!(cfg.watch_enabled);
+        assert_eq!(cfg.max_watches, 4096);
+        assert_eq!(cfg.max_pdf_bytes, 50 * 1024 * 1024);
+        assert_eq!(cfg.max_text_preview_chars, 3800);
+
+        let top = Config::default();
+        assert_eq!(top.files.enabled, cfg.enabled);
+        assert_eq!(top.files.db_path, cfg.db_path);
+        assert_eq!(top.files.roots, cfg.roots);
+        assert_eq!(top.files.index_document_text, cfg.index_document_text);
+        assert_eq!(top.files.watch_enabled, cfg.watch_enabled);
+        assert_eq!(top.files.max_watches, cfg.max_watches);
+        assert_eq!(top.files.max_pdf_bytes, cfg.max_pdf_bytes);
+        assert_eq!(
+            top.files.max_text_preview_chars,
+            cfg.max_text_preview_chars
+        );
+    }
+
+    #[test]
+    fn files_config_partial_json_fills_defaults() {
+        let parsed: FilesConfig = serde_json::from_str(r#"{"enabled":false,"max_watches":512}"#)
+            .expect("partial FilesConfig should deserialize");
+        assert!(!parsed.enabled);
+        assert_eq!(parsed.max_watches, 512);
+        assert!(parsed.index_document_text);
+        assert!(parsed.watch_enabled);
+        assert_eq!(parsed.max_pdf_bytes, 50 * 1024 * 1024);
+        assert_eq!(parsed.max_text_preview_chars, 3800);
+        assert_eq!(parsed.roots.len(), 7);
+    }
+
+    #[test]
+    fn embeddings_config_defaults_match_spec() {
+        let cfg = EmbeddingsConfig::default();
+        assert!(cfg.enabled);
+        assert_eq!(cfg.models_dir, default_models_dir());
+        assert!(cfg
+            .models_dir
+            .ends_with(Path::new("orca").join("models")));
+        assert_eq!(cfg.ort_dylib_path, default_ort_dylib_path());
+        assert!(cfg.ort_dylib_path.as_os_str().is_empty());
+        assert_eq!(cfg.model_filename, "bge-small-en-v1.5-int8.onnx");
+        assert_eq!(cfg.vocab_filename, "bge-small-en-v1.5-vocab.txt");
+        assert_eq!(cfg.intra_threads, 4);
+        assert_eq!(cfg.max_seq_len, 256);
+        assert_eq!(cfg.idle_unload_secs, 300);
+        assert_eq!(cfg.max_embedded_files, 15_000);
+        assert_eq!(cfg.max_embedded_memories, 10_000);
+
+        let top = Config::default();
+        assert_eq!(top.embeddings.enabled, cfg.enabled);
+        assert_eq!(top.embeddings.models_dir, cfg.models_dir);
+        assert_eq!(top.embeddings.ort_dylib_path, cfg.ort_dylib_path);
+        assert_eq!(top.embeddings.model_filename, cfg.model_filename);
+        assert_eq!(top.embeddings.vocab_filename, cfg.vocab_filename);
+        assert_eq!(top.embeddings.intra_threads, cfg.intra_threads);
+        assert_eq!(top.embeddings.max_seq_len, cfg.max_seq_len);
+        assert_eq!(top.embeddings.idle_unload_secs, cfg.idle_unload_secs);
+        assert_eq!(top.embeddings.max_embedded_files, cfg.max_embedded_files);
+        assert_eq!(
+            top.embeddings.max_embedded_memories,
+            cfg.max_embedded_memories
+        );
+    }
+
+    #[test]
+    fn embeddings_config_partial_json_fills_defaults() {
+        let parsed: EmbeddingsConfig =
+            serde_json::from_str(r#"{"enabled":false,"intra_threads":2,"idle_unload_secs":60}"#)
+                .expect("partial EmbeddingsConfig should deserialize");
+        assert!(!parsed.enabled);
+        assert_eq!(parsed.models_dir, default_models_dir());
+        assert_eq!(parsed.ort_dylib_path, default_ort_dylib_path());
+        assert_eq!(parsed.model_filename, "bge-small-en-v1.5-int8.onnx");
+        assert_eq!(parsed.vocab_filename, "bge-small-en-v1.5-vocab.txt");
+        assert_eq!(parsed.intra_threads, 2);
+        assert_eq!(parsed.max_seq_len, 256);
+        assert_eq!(parsed.idle_unload_secs, 60);
+        assert_eq!(parsed.max_embedded_files, 15_000);
+        assert_eq!(parsed.max_embedded_memories, 10_000);
+    }
+
+    #[test]
+    fn ipc_request_files_variants_json_roundtrip() {
+        let cases = [
+            IpcRequest::FilesFind {
+                query: "tax return 2025".to_string(),
+                kind: Some("pdf".to_string()),
+                folder: Some("Documents".to_string()),
+                search_content: true,
+                limit: Some(15),
+                card: true,
+            },
+            IpcRequest::FilesOpen {
+                path: "/tmp/demo.pdf".to_string(),
+                reveal: true,
+            },
+            IpcRequest::FilesPreview {
+                path: "/tmp/notes.md".to_string(),
+                card: true,
+            },
+            IpcRequest::FilesReindex,
+            IpcRequest::FilesStats { card: false },
+            IpcRequest::FilesStats { card: true },
+        ];
+
+        for req in cases {
+            let encoded = serde_json::to_string(&req).expect("serialize IpcRequest");
+            let decoded: IpcRequest =
+                serde_json::from_str(&encoded).expect("deserialize IpcRequest");
+            assert_eq!(decoded, req);
+        }
+
+        // Verify serde(default) optional fields deserialize cleanly when omitted.
+        let minimal_find: IpcRequest =
+            serde_json::from_str(r#"{"cmd":"files_find","query":"invoice"}"#)
+                .expect("minimal files_find should deserialize");
+        assert_eq!(
+            minimal_find,
+            IpcRequest::FilesFind {
+                query: "invoice".to_string(),
+                kind: None,
+                folder: None,
+                search_content: false,
+                limit: None,
+                card: false,
+            }
+        );
+
+        let minimal_open: IpcRequest =
+            serde_json::from_str(r#"{"cmd":"files_open","path":"/tmp/a.pdf"}"#)
+                .expect("minimal files_open should deserialize");
+        assert_eq!(
+            minimal_open,
+            IpcRequest::FilesOpen {
+                path: "/tmp/a.pdf".to_string(),
+                reveal: false,
+            }
+        );
+
+        let minimal_preview: IpcRequest =
+            serde_json::from_str(r#"{"cmd":"files_preview","path":"/tmp/a.pdf"}"#)
+                .expect("minimal files_preview should deserialize");
+        assert_eq!(
+            minimal_preview,
+            IpcRequest::FilesPreview {
+                path: "/tmp/a.pdf".to_string(),
+                card: false,
+            }
+        );
+
+        let reindex: IpcRequest =
+            serde_json::from_str(r#"{"cmd":"files_reindex"}"#).expect("files_reindex");
+        assert_eq!(reindex, IpcRequest::FilesReindex);
+
+        let stats_default: IpcRequest =
+            serde_json::from_str(r#"{"cmd":"files_stats"}"#).expect("legacy files_stats");
+        assert_eq!(stats_default, IpcRequest::FilesStats { card: false });
+
+        let stats_card: IpcRequest = serde_json::from_str(r#"{"cmd":"files_stats","card":true}"#)
+            .expect("files_stats with card");
+        assert_eq!(stats_card, IpcRequest::FilesStats { card: true });
+    }
+
+    #[test]
+    fn ipc_request_memory_recall_and_graph_json_roundtrip() {
+        let cases = [
+            IpcRequest::MemoryRecall {
+                query: "pipewire echo cancellation".to_string(),
+                include_turns: true,
+                limit: Some(12),
+            },
+            IpcRequest::MemoryRecall {
+                query: "tax return".to_string(),
+                include_turns: false,
+                limit: None,
+            },
+            IpcRequest::MemoryGraph {
+                query: Some("orca".to_string()),
+                limit: Some(25),
+            },
+            IpcRequest::MemoryGraph {
+                query: None,
+                limit: None,
+            },
+        ];
+
+        for req in cases {
+            let encoded = serde_json::to_string(&req).expect("serialize memory IpcRequest");
+            let decoded: IpcRequest =
+                serde_json::from_str(&encoded).expect("deserialize memory IpcRequest");
+            assert_eq!(decoded, req);
+        }
+
+        // Verify serde(default) fields default cleanly when omitted.
+        let minimal_recall: IpcRequest =
+            serde_json::from_str(r#"{"cmd":"memory_recall","query":"hyprland"}"#)
+                .expect("minimal memory_recall should deserialize");
+        assert_eq!(
+            minimal_recall,
+            IpcRequest::MemoryRecall {
+                query: "hyprland".to_string(),
+                include_turns: false,
+                limit: None,
+            }
+        );
+
+        let minimal_graph: IpcRequest = serde_json::from_str(r#"{"cmd":"memory_graph"}"#)
+            .expect("minimal memory_graph should deserialize");
+        assert_eq!(
+            minimal_graph,
+            IpcRequest::MemoryGraph {
+                query: None,
+                limit: None,
+            }
+        );
+    }
 }

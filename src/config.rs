@@ -24,7 +24,7 @@ pub enum ConfigError {
 
 /// Loads `Config` from `path_override`, `ORCA_CONFIG`, or `~/.config/orca/config.toml`,
 /// then applies environment variable overrides (`GEMINI_API_KEY`, `ORCA_GEMINI_MODEL`,
-/// `ORCA_SOCKET_PATH`, `ORCA_LEDGER_DB`, `ORCA_MODELS_DIR`, `ORT_DYLIB_PATH`).
+/// `ORCA_SOCKET_PATH`, `ORCA_LEDGER_DB`, `ORCA_FILE_INDEX_DB`, `ORCA_MODELS_DIR`, `ORT_DYLIB_PATH`).
 ///
 /// Missing default config files fall back cleanly to `Config::default()`.
 /// Explicit `path_override` files must exist.
@@ -107,15 +107,20 @@ where
     if let Some(db) = get_env("ORCA_LEDGER_DB").filter(|v| !v.trim().is_empty()) {
         cfg.ledger.db_path = PathBuf::from(db.trim());
     }
+    if let Some(file_db) = get_env("ORCA_FILE_INDEX_DB").filter(|v| !v.trim().is_empty()) {
+        cfg.files.db_path = PathBuf::from(file_db.trim());
+    }
     if let Some(models) = get_env("ORCA_MODELS_DIR").filter(|v| !v.trim().is_empty()) {
         let p = PathBuf::from(models.trim());
         cfg.wake.models_dir = p.clone();
-        cfg.tts.models_dir = p;
+        cfg.tts.models_dir = p.clone();
+        cfg.embeddings.models_dir = p;
     }
     if let Some(ort) = get_env("ORT_DYLIB_PATH").filter(|v| !v.trim().is_empty()) {
         let p = PathBuf::from(ort.trim());
         cfg.wake.ort_dylib_path = p.clone();
-        cfg.tts.ort_dylib_path = p;
+        cfg.tts.ort_dylib_path = p.clone();
+        cfg.embeddings.ort_dylib_path = p;
     }
     if let Some(browser_sock) = get_env("ORCA_BROWSER_SOCKET").filter(|v| !v.trim().is_empty()) {
         cfg.browser.socket_path = Some(browser_sock.trim().to_string());
@@ -203,8 +208,28 @@ fn expand_config_paths(cfg: &mut Config) {
     cfg.wake.ort_dylib_path = expand_tilde(&cfg.wake.ort_dylib_path);
     cfg.tts.models_dir = expand_tilde(&cfg.tts.models_dir);
     cfg.tts.ort_dylib_path = expand_tilde(&cfg.tts.ort_dylib_path);
+    cfg.embeddings.models_dir = expand_tilde(&cfg.embeddings.models_dir);
+    cfg.embeddings.ort_dylib_path = expand_tilde(&cfg.embeddings.ort_dylib_path);
     cfg.ipc.socket_path = expand_tilde(&cfg.ipc.socket_path);
     cfg.ledger.db_path = expand_tilde(&cfg.ledger.db_path);
+    cfg.files.db_path = expand_tilde(&cfg.files.db_path);
+    cfg.files.roots = cfg
+        .files
+        .roots
+        .iter()
+        .filter_map(|r| {
+            let trimmed = r.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(
+                    expand_tilde(Path::new(trimmed))
+                        .to_string_lossy()
+                        .into_owned(),
+                )
+            }
+        })
+        .collect();
     if let Some(ref p) = cfg.jobs.default_workdir {
         cfg.jobs.default_workdir = Some(expand_tilde(p));
     }
@@ -305,6 +330,32 @@ models_dir = "~/custom-models"
         assert_eq!(cfg.duplex.barge_in_aec_warmup_ms, 650);
         assert!((cfg.duplex.vad_threshold - 0.55).abs() < 1e-6);
         assert_eq!(cfg.duplex.max_continuous_turns, 12);
+        assert!(cfg.files.enabled);
+        assert!(cfg
+            .files
+            .db_path
+            .ends_with(Path::new("orca").join("file_index.db")));
+        assert_eq!(cfg.files.roots.len(), 7);
+        assert!(cfg.files.roots.iter().all(|r| !r.starts_with("~/")));
+        assert!(cfg.files.index_document_text);
+        assert!(cfg.files.watch_enabled);
+        assert_eq!(cfg.files.max_watches, 4096);
+        assert_eq!(cfg.files.max_pdf_bytes, 50 * 1024 * 1024);
+        assert_eq!(cfg.files.max_text_preview_chars, 3800);
+        assert!(cfg.embeddings.enabled);
+        assert!(cfg
+            .embeddings
+            .models_dir
+            .ends_with(Path::new("orca").join("models")));
+        assert!(!cfg.embeddings.models_dir.to_string_lossy().starts_with("~/"));
+        assert!(cfg.embeddings.ort_dylib_path.as_os_str().is_empty());
+        assert_eq!(cfg.embeddings.model_filename, "bge-small-en-v1.5-int8.onnx");
+        assert_eq!(cfg.embeddings.vocab_filename, "bge-small-en-v1.5-vocab.txt");
+        assert_eq!(cfg.embeddings.intra_threads, 4);
+        assert_eq!(cfg.embeddings.max_seq_len, 256);
+        assert_eq!(cfg.embeddings.idle_unload_secs, 300);
+        assert_eq!(cfg.embeddings.max_embedded_files, 15_000);
+        assert_eq!(cfg.embeddings.max_embedded_memories, 10_000);
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -413,6 +464,33 @@ models_dir = "~/custom-models"
         assert!(!cfg.jobs.allowed_workdirs[0]
             .to_string_lossy()
             .starts_with("~/"));
+        assert!(cfg.files.enabled);
+        assert!(cfg
+            .files
+            .db_path
+            .ends_with(Path::new("orca").join("file_index.db")));
+        assert!(!cfg.files.db_path.to_string_lossy().starts_with("~/"));
+        assert_eq!(cfg.files.roots.len(), 7);
+        assert!(cfg.files.roots.iter().all(|r| !r.starts_with("~/")));
+        assert!(cfg.files.index_document_text);
+        assert!(cfg.files.watch_enabled);
+        assert_eq!(cfg.files.max_watches, 4096);
+        assert_eq!(cfg.files.max_pdf_bytes, 50 * 1024 * 1024);
+        assert_eq!(cfg.files.max_text_preview_chars, 3800);
+        assert!(cfg.embeddings.enabled);
+        assert!(cfg
+            .embeddings
+            .models_dir
+            .ends_with(Path::new("orca").join("models")));
+        assert!(!cfg.embeddings.models_dir.to_string_lossy().starts_with("~/"));
+        assert!(cfg.embeddings.ort_dylib_path.as_os_str().is_empty());
+        assert_eq!(cfg.embeddings.model_filename, "bge-small-en-v1.5-int8.onnx");
+        assert_eq!(cfg.embeddings.vocab_filename, "bge-small-en-v1.5-vocab.txt");
+        assert_eq!(cfg.embeddings.intra_threads, 4);
+        assert_eq!(cfg.embeddings.max_seq_len, 256);
+        assert_eq!(cfg.embeddings.idle_unload_secs, 300);
+        assert_eq!(cfg.embeddings.max_embedded_files, 15_000);
+        assert_eq!(cfg.embeddings.max_embedded_memories, 10_000);
     }
 
     #[test]
@@ -635,6 +713,227 @@ min_ptt_duration_ms = 300
         };
         assert!((nan_cfg.effective_barge_in_vad_threshold() - 0.85).abs() < 1e-6);
         assert!((nan_cfg.effective_barge_in_min_rms() - 0.045).abs() < 1e-6);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn files_config_toml_defaults_tilde_expansion_and_env_override() {
+        let dir = std::env::temp_dir().join(format!("orca-cfg-files-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // 1. Omitted `[files]` falls back cleanly to defaults with tilde-expanded paths.
+        let p_default = dir.join("default.toml");
+        std::fs::write(&p_default, "[ledger]\nretention_days = 14\n").unwrap();
+        let cfg_default = load_config_read_only(Some(&p_default)).unwrap();
+        assert!(cfg_default.files.enabled);
+        assert!(cfg_default
+            .files
+            .db_path
+            .ends_with(Path::new("orca").join("file_index.db")));
+        assert!(!cfg_default.files.db_path.to_string_lossy().starts_with("~/"));
+        assert_eq!(cfg_default.files.roots.len(), 7);
+        assert!(cfg_default.files.roots.iter().all(|r| !r.starts_with("~/")));
+        assert!(cfg_default.files.index_document_text);
+        assert!(cfg_default.files.watch_enabled);
+        assert_eq!(cfg_default.files.max_watches, 4096);
+        assert_eq!(cfg_default.files.max_pdf_bytes, 50 * 1024 * 1024);
+        assert_eq!(cfg_default.files.max_text_preview_chars, 3800);
+
+        // 2. Explicit `[files]` TOML fields parse cleanly and expand `~/` on db_path & roots.
+        let p_custom = dir.join("custom.toml");
+        std::fs::write(
+            &p_custom,
+            r#"
+[files]
+enabled = false
+db_path = "~/custom-state/file_index.db"
+roots = ["~/Documents", "  ", "/tmp/shared-docs"]
+index_document_text = false
+watch_enabled = false
+max_watches = 1024
+max_pdf_bytes = 10485760
+max_text_preview_chars = 2000
+"#,
+        )
+        .unwrap();
+        let cfg_custom = load_config_read_only(Some(&p_custom)).unwrap();
+        assert!(!cfg_custom.files.enabled);
+        assert!(cfg_custom
+            .files
+            .db_path
+            .ends_with(Path::new("custom-state").join("file_index.db")));
+        assert!(!cfg_custom.files.db_path.to_string_lossy().starts_with("~/"));
+        assert_eq!(cfg_custom.files.roots.len(), 2);
+        assert!(!cfg_custom.files.roots[0].starts_with("~/"));
+        assert!(cfg_custom.files.roots[0].ends_with("Documents"));
+        assert_eq!(cfg_custom.files.roots[1], "/tmp/shared-docs");
+        assert!(!cfg_custom.files.index_document_text);
+        assert!(!cfg_custom.files.watch_enabled);
+        assert_eq!(cfg_custom.files.max_watches, 1024);
+        assert_eq!(cfg_custom.files.max_pdf_bytes, 10_485_760);
+        assert_eq!(cfg_custom.files.max_text_preview_chars, 2000);
+
+        // 3. `ORCA_FILE_INDEX_DB` env override updates `cfg.files.db_path` (whitespace ignored).
+        let mut cfg_env = Config::default();
+        let empty_env = HashMap::from([("ORCA_FILE_INDEX_DB", "   ".to_string())]);
+        let original_db = cfg_env.files.db_path.clone();
+        apply_env_overrides(&mut cfg_env, |k| empty_env.get(k).cloned());
+        assert_eq!(cfg_env.files.db_path, original_db);
+
+        let override_env = HashMap::from([(
+            "ORCA_FILE_INDEX_DB",
+            "  ~/override-state/custom_index.db  ".to_string(),
+        )]);
+        apply_env_overrides(&mut cfg_env, |k| override_env.get(k).cloned());
+        assert_eq!(
+            cfg_env.files.db_path,
+            PathBuf::from("~/override-state/custom_index.db")
+        );
+        expand_config_paths(&mut cfg_env);
+        assert!(!cfg_env.files.db_path.to_string_lossy().starts_with("~/"));
+        assert!(cfg_env
+            .files
+            .db_path
+            .ends_with(Path::new("override-state").join("custom_index.db")));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn embeddings_config_toml_defaults_tilde_expansion_and_env_overrides() {
+        let dir = std::env::temp_dir().join(format!("orca-cfg-embed-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // 1. Omitted `[embeddings]` falls back cleanly to defaults with tilde-expanded paths.
+        let p_default = dir.join("default.toml");
+        std::fs::write(&p_default, "[ledger]\nretention_days = 14\n").unwrap();
+        let cfg_default = load_config_read_only(Some(&p_default)).unwrap();
+        assert!(cfg_default.embeddings.enabled);
+        assert!(cfg_default
+            .embeddings
+            .models_dir
+            .ends_with(Path::new("orca").join("models")));
+        assert!(!cfg_default
+            .embeddings
+            .models_dir
+            .to_string_lossy()
+            .starts_with("~/"));
+        assert!(cfg_default.embeddings.ort_dylib_path.as_os_str().is_empty());
+        assert_eq!(
+            cfg_default.embeddings.model_filename,
+            "bge-small-en-v1.5-int8.onnx"
+        );
+        assert_eq!(
+            cfg_default.embeddings.vocab_filename,
+            "bge-small-en-v1.5-vocab.txt"
+        );
+        assert_eq!(cfg_default.embeddings.intra_threads, 4);
+        assert_eq!(cfg_default.embeddings.max_seq_len, 256);
+        assert_eq!(cfg_default.embeddings.idle_unload_secs, 300);
+        assert_eq!(cfg_default.embeddings.max_embedded_files, 15_000);
+        assert_eq!(cfg_default.embeddings.max_embedded_memories, 10_000);
+
+        // 2. Explicit `[embeddings]` TOML fields parse cleanly and expand `~/` on both paths.
+        let p_custom = dir.join("custom.toml");
+        std::fs::write(
+            &p_custom,
+            r#"
+[embeddings]
+enabled = false
+models_dir = "~/custom-embed-models"
+ort_dylib_path = "~/custom-ort/libonnxruntime.so"
+model_filename = "custom-embed.onnx"
+vocab_filename = "custom-vocab.txt"
+intra_threads = 2
+max_seq_len = 128
+idle_unload_secs = 60
+max_embedded_files = 5000
+max_embedded_memories = 2500
+"#,
+        )
+        .unwrap();
+        let cfg_custom = load_config_read_only(Some(&p_custom)).unwrap();
+        assert!(!cfg_custom.embeddings.enabled);
+        assert!(cfg_custom
+            .embeddings
+            .models_dir
+            .ends_with("custom-embed-models"));
+        assert!(!cfg_custom
+            .embeddings
+            .models_dir
+            .to_string_lossy()
+            .starts_with("~/"));
+        assert!(cfg_custom
+            .embeddings
+            .ort_dylib_path
+            .ends_with(Path::new("custom-ort").join("libonnxruntime.so")));
+        assert!(!cfg_custom
+            .embeddings
+            .ort_dylib_path
+            .to_string_lossy()
+            .starts_with("~/"));
+        assert_eq!(cfg_custom.embeddings.model_filename, "custom-embed.onnx");
+        assert_eq!(cfg_custom.embeddings.vocab_filename, "custom-vocab.txt");
+        assert_eq!(cfg_custom.embeddings.intra_threads, 2);
+        assert_eq!(cfg_custom.embeddings.max_seq_len, 128);
+        assert_eq!(cfg_custom.embeddings.idle_unload_secs, 60);
+        assert_eq!(cfg_custom.embeddings.max_embedded_files, 5_000);
+        assert_eq!(cfg_custom.embeddings.max_embedded_memories, 2_500);
+
+        // 3. `ORCA_MODELS_DIR` and `ORT_DYLIB_PATH` env overrides propagate to `cfg.embeddings`
+        //    (ignoring whitespace-only values) and expand `~/` cleanly.
+        let mut cfg_env = Config::default();
+        let orig_models_dir = cfg_env.embeddings.models_dir.clone();
+        let orig_ort = cfg_env.embeddings.ort_dylib_path.clone();
+        let blank_env = HashMap::from([
+            ("ORCA_MODELS_DIR", "   ".to_string()),
+            ("ORT_DYLIB_PATH", "\t ".to_string()),
+        ]);
+        apply_env_overrides(&mut cfg_env, |k| blank_env.get(k).cloned());
+        assert_eq!(cfg_env.embeddings.models_dir, orig_models_dir);
+        assert_eq!(cfg_env.embeddings.ort_dylib_path, orig_ort);
+
+        let override_env = HashMap::from([
+            ("ORCA_MODELS_DIR", "  ~/env-models  ".to_string()),
+            (
+                "ORT_DYLIB_PATH",
+                "  ~/env-ort/libonnxruntime.so  ".to_string(),
+            ),
+        ]);
+        apply_env_overrides(&mut cfg_env, |k| override_env.get(k).cloned());
+        assert_eq!(cfg_env.wake.models_dir, PathBuf::from("~/env-models"));
+        assert_eq!(cfg_env.tts.models_dir, PathBuf::from("~/env-models"));
+        assert_eq!(cfg_env.embeddings.models_dir, PathBuf::from("~/env-models"));
+        assert_eq!(
+            cfg_env.wake.ort_dylib_path,
+            PathBuf::from("~/env-ort/libonnxruntime.so")
+        );
+        assert_eq!(
+            cfg_env.tts.ort_dylib_path,
+            PathBuf::from("~/env-ort/libonnxruntime.so")
+        );
+        assert_eq!(
+            cfg_env.embeddings.ort_dylib_path,
+            PathBuf::from("~/env-ort/libonnxruntime.so")
+        );
+
+        expand_config_paths(&mut cfg_env);
+        assert!(!cfg_env
+            .embeddings
+            .models_dir
+            .to_string_lossy()
+            .starts_with("~/"));
+        assert!(cfg_env.embeddings.models_dir.ends_with("env-models"));
+        assert!(!cfg_env
+            .embeddings
+            .ort_dylib_path
+            .to_string_lossy()
+            .starts_with("~/"));
+        assert!(cfg_env
+            .embeddings
+            .ort_dylib_path
+            .ends_with(Path::new("env-ort").join("libonnxruntime.so")));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -37,13 +37,18 @@
   "stat.none": "—",
   "action.listen": "Listen",
   "action.stop": "Stop & Send",
+  "action.stopShort": "Stop",
   "action.cancel": "Cancel",
+  "action.details": "Details",
   "action.wakeOn": "Wake On",
   "action.wakeOff": "Wake Off",
   "action.conversationOn": "Conversation: On",
   "action.conversationOff": "Conversation: Off",
   "action.newTopic": "New Topic",
   "action.usage": "Usage",
+  "tab.now": "Now",
+  "tab.activity": "Activity",
+  "tab.system": "System",
   "usage.todaySummary": {
     "one": "Today: %1 turn · %2% local · ~$%3",
     "other": "Today: %1 turns · %2% local · ~$%3"
@@ -65,6 +70,9 @@
   "section.actionsAndCards": "ACTIONS & CARDS",
   "section.jobs": "JOBS",
   "section.recentTurns": "RECENT TURNS",
+  "section.voiceAndPresence": "VOICE & PRESENCE",
+  "section.fileIndex": "LOCAL FILE INDEX",
+  "section.usageAndTelemetry": "USAGE & TELEMETRY",
   "label.actionCount": {
     "one": "%1 waiting",
     "other": "%1 waiting"
@@ -123,6 +131,16 @@
   "a2ui.category.timer": "Timers",
   "a2ui.category.memory": "Memory",
   "empty.recentTurns": "Hold Right Cmd or press Super+Alt+Space to speak",
+  "empty.activity": "No background jobs or recent turns yet",
+  "now.activeJobsGlance": {
+    "one": "%1 job running · View in Activity",
+    "other": "%1 jobs running · View in Activity"
+  },
+  "whisper.conversationOn": "Conversation On",
+  "whisper.conversationOff": "Conversation Off",
+  "whisper.pair": "%1 · %2",
+  "whisper.triple": "%1 · %2 · %3",
+  "fileIndex.summary": "Files: %1",
   "tooltip.barIdle": "Orca · Ready (Right-click to listen)",
   "tooltip.barBrowserActive": "Orca · Browser · %1",
   "tooltip.barApproval": "Orca · Approval required",
@@ -161,9 +179,13 @@
   "tooltip.jobCancel": "Cancel running job",
   "tooltip.newTopic": "Start a fresh conversation topic",
   "tooltip.usageCard": "Show usage metrics card",
+  "tooltip.fileIndexCard": "Show file index status and reindex card",
+  "tooltip.cancel": "Cancel current request",
+  "tooltip.activeJobsGlance": "View running jobs in Activity",
   "engine.kokoro": "Kokoro FP32",
   "engine.piper": "Piper",
   "engine.noop": "Silent",
   "browser.connected": "Browser connected",
+  "browser.disconnected": "Browser not connected",
   "browser.activity": "Browser · %1"
 }

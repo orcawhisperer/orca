@@ -4,6 +4,7 @@ Local Native Messaging Manifest V3 extension connecting Brave Origin / Chromium 
 
 - **Deterministic Extension ID:** `impkpchfibifmcehmadlbcgchiaccean`
 - **Native Messaging Host:** `com.orca.browser_bridge`
+- **Toolbar & Extension Icons:** Bundled crisp PNG brand icons (`icons/icon16.png`, `icon32.png`, `icon48.png`, `icon128.png`) wired to `manifest.json` (`icons` and `action.default_icon`)
 - **Dependencies:** Zero npm dependencies (pure ES2022 JS + Node built-in `node --test`)
 
 ## Setup

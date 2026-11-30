@@ -37,7 +37,7 @@ test("manifest.json structure and deterministic extension ID", () => {
   const manifest = JSON.parse(readFileSync(manifestPath, "utf8"));
   assert.equal(manifest.manifest_version, 3);
   assert.equal(manifest.name, "Orca Browser Bridge");
-  assert.equal(manifest.version, "0.1.0");
+  assert.equal(manifest.version, "0.2.0");
   assert.deepEqual(manifest.permissions, [
     "tabs",
     "activeTab",
@@ -90,12 +90,12 @@ test("protocol constants and envelope constructors match wire spec", () => {
     "tab_ops",
   ]);
 
-  const hello = makeHello(EXPECTED_EXTENSION_ID, "0.1.0", "Brave/158");
+  const hello = makeHello(EXPECTED_EXTENSION_ID, "0.2.0", "Brave/158");
   assert.deepEqual(hello, {
     v: 1,
     type: "hello",
     extension_id: EXPECTED_EXTENSION_ID,
-    extension_version: "0.1.0",
+    extension_version: "0.2.0",
     browser_user_agent: "Brave/158",
     capabilities: [...CAPABILITIES],
   });
@@ -214,7 +214,7 @@ function createMockChrome(initialTabs) {
     },
     runtime: {
       id: EXPECTED_EXTENSION_ID,
-      getManifest: () => ({ version: "0.1.0" }),
+      getManifest: () => ({ version: "0.2.0" }),
       onStartup: { addListener: () => {} },
       onInstalled: { addListener: () => {} },
     },
@@ -891,7 +891,7 @@ test("bridge controller sends hello, reconnects with exponential backoff, and wi
   const mockChrome = {
     runtime: {
       id: EXPECTED_EXTENSION_ID,
-      getManifest: () => ({ version: "0.1.0" }),
+      getManifest: () => ({ version: "0.2.0" }),
       connectNative(hostName) {
         assert.equal(hostName, NATIVE_HOST_NAME);
         const msgListeners = [];
@@ -2164,4 +2164,274 @@ test("M4 Phase 1B: tab_control handles close_tab (with pinned guard), history, r
   assert.ok(boundedDup.result.tab.url.length <= 2048);
   assert.equal(boundedDup.result.origin, "https://docs.example.com");
   assert.ok(utf8JsonByteLength(boundedDup) <= MAX_NATIVE_FRAME_BYTES);
+});
+
+test("M7a: waitForTabNavigation and waitForTabCreation resolve partial_load on committed SPA host and reject real timeouts", async () => {
+  // Run all timeout scenarios concurrently so the test finishes in ~550ms total.
+  const [
+    navPartial,
+    navSameHostReload,
+    navStuckPrev,
+    navHashMutatedUncommitted,
+    navStuckBlank,
+    openPartial,
+    openBlank,
+  ] = await Promise.all([
+      // 1. Heavy SPA navigate (Gmail): commits https://mail.google.com/mail/u/0/#inbox while status stays "loading"
+      (async () => {
+        const api = createMockChrome([
+          {
+            id: 10,
+            windowId: 1,
+            index: 0,
+            active: true,
+            url: "https://example.com/",
+            title: "Example",
+            audible: false,
+            pinned: false,
+            status: "complete",
+          },
+        ]);
+        api.setUpdateBehavior(async (id, _props, mock) => {
+          const t = mock.tabsMap.get(id);
+          t.url = "https://mail.google.com/mail/u/0/#inbox";
+          t.title = "Inbox - Gmail";
+          t.status = "loading";
+          t.pendingUrl = "";
+          return { ...t };
+        });
+        const { handleRequest } = createRpcDispatcher(api);
+        return handleRequest({
+          v: 1,
+          id: "m7a-nav-partial",
+          type: "navigate",
+          tab_id: 10,
+          url: "https://mail.google.com/",
+          wait_complete_ms: 500,
+        });
+      })(),
+
+      // 2. Same-host Gmail navigate where URL stays on mail.google.com/mail/u/0/#inbox while reloading (no uncommitted pendingUrl)
+      (async () => {
+        const api = createMockChrome([
+          {
+            id: 11,
+            windowId: 1,
+            index: 0,
+            active: true,
+            url: "https://mail.google.com/mail/u/0/#inbox",
+            title: "Inbox - Gmail",
+            audible: false,
+            pinned: false,
+            status: "loading",
+          },
+        ]);
+        api.setUpdateBehavior(async (id, _props, mock) => {
+          const t = mock.tabsMap.get(id);
+          t.status = "loading";
+          return { ...t };
+        });
+        const { handleRequest } = createRpcDispatcher(api);
+        return handleRequest({
+          v: 1,
+          id: "m7a-nav-same-host",
+          type: "navigate",
+          tab_id: 11,
+          url: "https://mail.google.com/",
+          wait_complete_ms: 500,
+        });
+      })(),
+
+      // 3. Real navigate timeout: tab NEVER navigated off prevRawUrl (still on example.com with pendingUrl)
+      (async () => {
+        const api = createMockChrome([
+          {
+            id: 12,
+            windowId: 1,
+            index: 0,
+            active: true,
+            url: "https://example.com/start",
+            title: "Start",
+            audible: false,
+            pinned: false,
+            status: "complete",
+          },
+        ]);
+        api.setUpdateBehavior(async (id, props, mock) => {
+          const t = mock.tabsMap.get(id);
+          t.pendingUrl = props.url;
+          t.status = "loading";
+          return { ...t };
+        });
+        const { handleRequest } = createRpcDispatcher(api);
+        return handleRequest({
+          v: 1,
+          id: "m7a-nav-stuck-prev",
+          type: "navigate",
+          tab_id: 12,
+          url: "https://mail.google.com/",
+          wait_complete_ms: 500,
+        });
+      })(),
+
+      // 3b. Stale prior page mutates its own hash/URL while targetUrl is STILL uncommitted in pendingUrl -> MUST reject!
+      (async () => {
+        const api = createMockChrome([
+          {
+            id: 14,
+            windowId: 1,
+            index: 0,
+            active: true,
+            url: "https://example.com/start",
+            title: "Start",
+            audible: false,
+            pinned: false,
+            status: "complete",
+          },
+        ]);
+        api.setUpdateBehavior(async (id, props, mock) => {
+          const t = mock.tabsMap.get(id);
+          // Prior SPA mutated its hash locally, while navigation to targetUrl never committed!
+          t.url = "https://example.com/start#spinner";
+          t.pendingUrl = props.url;
+          t.status = "loading";
+          return { ...t };
+        });
+        const { handleRequest } = createRpcDispatcher(api);
+        return handleRequest({
+          v: 1,
+          id: "m7a-nav-hash-uncommitted",
+          type: "navigate",
+          tab_id: 14,
+          url: "https://mail.google.com/",
+          wait_complete_ms: 500,
+        });
+      })(),
+
+      // 4. Real navigate timeout: tab stuck on about:blank
+      (async () => {
+        const api = createMockChrome([
+          {
+            id: 13,
+            windowId: 1,
+            index: 0,
+            active: true,
+            url: "about:blank",
+            title: "",
+            audible: false,
+            pinned: false,
+            status: "loading",
+          },
+        ]);
+        api.setUpdateBehavior(async (id, props, mock) => {
+          const t = mock.tabsMap.get(id);
+          t.pendingUrl = props.url;
+          t.status = "loading";
+          return { ...t };
+        });
+        const { handleRequest } = createRpcDispatcher(api);
+        return handleRequest({
+          v: 1,
+          id: "m7a-nav-stuck-blank",
+          type: "navigate",
+          tab_id: 13,
+          url: "https://mail.google.com/",
+          wait_complete_ms: 500,
+        });
+      })(),
+
+      // 5. Heavy SPA open_tab (Gmail): commits mail.google.com/mail/u/0/#inbox while still "loading"
+      (async () => {
+        const api = createMockChrome([]);
+        api.setCreateBehavior(async ({ url, active }, mock, allocId) => {
+          const id = allocId();
+          const tab = {
+            id,
+            windowId: 1,
+            index: 0,
+            active: Boolean(active),
+            url: "",
+            pendingUrl: url,
+            title: "",
+            audible: false,
+            pinned: false,
+            status: "loading",
+          };
+          mock.tabsMap.set(id, tab);
+          setTimeout(() => {
+            tab.url = "https://mail.google.com/mail/u/0/#inbox";
+            tab.pendingUrl = "";
+            tab.title = "Inbox - Gmail";
+            // Intentionally NEVER reaches status: "complete"
+          }, 25);
+          return { ...tab };
+        });
+        const { handleRequest } = createRpcDispatcher(api);
+        return handleRequest({
+          v: 1,
+          id: "m7a-open-partial",
+          type: "open_tab",
+          url: "https://mail.google.com/",
+          active: true,
+          wait_complete_ms: 500,
+        });
+      })(),
+
+      // 6. Real open_tab timeout: stays on about:blank / empty URL
+      (async () => {
+        const api = createMockChrome([]);
+        api.setCreateBehavior(async ({ url, active }, mock, allocId) => {
+          const id = allocId();
+          const tab = {
+            id,
+            windowId: 1,
+            index: 0,
+            active: Boolean(active),
+            url: "about:blank",
+            pendingUrl: url,
+            title: "",
+            audible: false,
+            pinned: false,
+            status: "loading",
+          };
+          mock.tabsMap.set(id, tab);
+          return { ...tab };
+        });
+        const { handleRequest } = createRpcDispatcher(api);
+        return handleRequest({
+          v: 1,
+          id: "m7a-open-blank",
+          type: "open_tab",
+          url: "https://mail.google.com/",
+          active: true,
+          wait_complete_ms: 500,
+        });
+      })(),
+    ]);
+
+  assert.equal(navPartial.ok, true);
+  assert.equal(navPartial.result.url, "https://mail.google.com/mail/u/0/#inbox");
+  assert.equal(navPartial.result.status, "loading");
+  assert.equal(navPartial.result.partial_load, true);
+
+  assert.equal(navSameHostReload.ok, true);
+  assert.equal(navSameHostReload.result.url, "https://mail.google.com/mail/u/0/#inbox");
+  assert.equal(navSameHostReload.result.partial_load, true);
+
+  assert.equal(navStuckPrev.ok, false);
+  assert.equal(navStuckPrev.error.code, ERROR_CODES.navigation_timeout);
+
+  assert.equal(navHashMutatedUncommitted.ok, false);
+  assert.equal(navHashMutatedUncommitted.error.code, ERROR_CODES.navigation_timeout);
+
+  assert.equal(navStuckBlank.ok, false);
+  assert.equal(navStuckBlank.error.code, ERROR_CODES.navigation_timeout);
+
+  assert.equal(openPartial.ok, true);
+  assert.equal(openPartial.result.tab.url, "https://mail.google.com/mail/u/0/#inbox");
+  assert.equal(openPartial.result.tab.title, "Inbox - Gmail");
+  assert.equal(openPartial.result.partial_load, true);
+
+  assert.equal(openBlank.ok, false);
+  assert.equal(openBlank.error.code, ERROR_CODES.navigation_timeout);
 });

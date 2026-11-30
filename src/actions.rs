@@ -128,8 +128,9 @@ pub trait JobToolBackend: Send + Sync {
 }
 
 /// Async backend interface implemented by `orcad` (and mocks in unit tests) for the
-/// 9 Milestone 5 assistant-moat tools (`get_usage_metrics`, `memory_save`, `memory_list`,
-/// `memory_forget`, `timer_set`, `timer_list`, `timer_cancel`, `routine_list`, `routine_run`).
+/// 10 Milestone 5 / 7B assistant-moat tools (`get_usage_metrics`, `memory_save`, `memory_list`,
+/// `memory_recall`, `memory_forget`, `timer_set`, `timer_list`, `timer_cancel`, `routine_list`,
+/// `routine_run`).
 #[async_trait]
 pub trait AssistantMoatBackend: Send + Sync {
     async fn get_usage_metrics(&self, window_days: Option<u32>) -> Result<UsageReport, String>;
@@ -144,6 +145,14 @@ pub trait AssistantMoatBackend: Send + Sync {
         query: Option<&str>,
         limit: usize,
     ) -> Result<Vec<MemoryItem>, String>;
+    async fn memory_recall(
+        &self,
+        _query: &str,
+        _include_turns: bool,
+        _limit: usize,
+    ) -> ActionOutcome {
+        Err("Hybrid memory recall is not configured.".to_string())
+    }
     async fn memory_forget(&self, query: &str) -> Result<Option<MemoryItem>, String>;
     async fn timer_set(
         &self,
@@ -154,6 +163,37 @@ pub trait AssistantMoatBackend: Send + Sync {
     async fn timer_cancel(&self, target: Option<&str>) -> Result<Vec<ActiveTimer>, String>;
     async fn routine_list(&self) -> Result<Vec<VoiceRoutine>, String>;
     async fn routine_run(&self, name: &str) -> Result<(String, Vec<ToolResult>), String>;
+}
+
+/// Standard outcome tuple `(spoken_summary, optional_structured_json)` for tool implementations.
+pub type ActionOutcome = Result<(String, Option<Value>), String>;
+
+/// Async backend interface implemented by `orcad` (and mocks in unit tests) for the
+/// 4 Milestone 7 local file tools (`file_find`, `file_open`, `file_preview`, `file_index_status`).
+#[async_trait]
+pub trait FileToolBackend: Send + Sync {
+    async fn file_find(
+        &self,
+        _query: &str,
+        _kind: Option<&str>,
+        _folder: Option<&str>,
+        _search_content: bool,
+        _limit: usize,
+    ) -> ActionOutcome {
+        Err("Local file index is not configured.".to_string())
+    }
+
+    async fn file_open(&self, _path: &str, _reveal: bool) -> ActionOutcome {
+        Err("Local file index is not configured.".to_string())
+    }
+
+    async fn file_preview(&self, _path: &str) -> ActionOutcome {
+        Err("Local file index is not configured.".to_string())
+    }
+
+    async fn file_index_status(&self) -> ActionOutcome {
+        Err("Local file index is not configured.".to_string())
+    }
 }
 
 /// Default timeout for short desktop CLI actions.
@@ -792,7 +832,7 @@ pub fn tool_declarations() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "monitor_control".to_string(),
-            description: "Inspect and configure Hyprland monitors: list connected displays, swap monitor sides, arrange left/right/above/below, adjust HiDPI scaling, mirror displays, toggle internal laptop screen, or focus a monitor.".to_string(),
+            description: "Inspect and configure Hyprland monitors: list connected displays, swap monitor sides, arrange left/right/above/below, adjust HiDPI scaling, mirror displays, toggle internal laptop screen, or focus a monitor (never use monitor_control focus to move a window — use window_arrange move_to_monitor instead).".to_string(),
             parameters: json!({
                 "type": "object",
                 "properties": {
@@ -803,11 +843,11 @@ pub fn tool_declarations() -> Vec<ToolSpec> {
                     },
                     "direction": {
                         "type": "string",
-                        "description": "For arrange: 'swap', 'left_to_right', 'right_to_left', 'left', 'right', 'above', or 'below'. For focus: 'left', 'right', 'up', 'down', 'next', 'previous', or connector name."
+                        "description": "For arrange: 'swap', 'left_to_right', 'right_to_left', 'left', 'right', 'above', or 'below'. For focus (alternative to monitor): 'external', 'internal', 'laptop', 'primary', 'secondary', 'center', 'left', 'right', 'up', 'down', 'next', 'prev', or connector name (e.g. 'DP-3')."
                     },
                     "monitor": {
                         "type": "string",
-                        "description": "Optional target display: 'internal', 'external', 'focused', or connector (e.g. 'DP-1')."
+                        "description": "Target display for focus/arrange/scale/internal: 'external', 'internal', 'laptop', 'primary', 'secondary', 'center', 'left', 'right', 'next', 'prev', 'focused', or connector (e.g. 'DP-3', 'eDP-1')."
                     },
                     "relative_to": {
                         "type": "string",
@@ -829,7 +869,7 @@ pub fn tool_declarations() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "window_arrange".to_string(),
-            description: "Arrange Hyprland windows: tile two open apps side by side (tile_pair), gather all windows to one workspace (gather_all), move a named app to a workspace (move_app), move/swap active window directionally, float, pop out, toggle gaps, minimize, or resize.".to_string(),
+            description: "Arrange Hyprland windows: tile two open apps side by side (tile_pair), gather all windows to one workspace (gather_all), move the active window or a named app to another monitor (move_to_monitor), move a named app to a workspace or monitor (move_app), move/swap active window directionally, float, pop out, toggle gaps, minimize, or resize.".to_string(),
             parameters: json!({
                 "type": "object",
                 "properties": {
@@ -838,6 +878,7 @@ pub fn tool_declarations() -> Vec<ToolSpec> {
                         "enum": [
                             "tile_pair",
                             "gather_all",
+                            "move_to_monitor",
                             "move_app",
                             "move_dir",
                             "swap_dir",
@@ -859,13 +900,21 @@ pub fn tool_declarations() -> Vec<ToolSpec> {
                     },
                     "app_name": {
                         "type": "string",
-                        "description": "Target open app/alias for move_app."
+                        "description": "Target open app/alias for move_app (required) or move_to_monitor (optional — omit to move the currently active window)."
+                    },
+                    "monitor": {
+                        "type": "string",
+                        "description": "Target display for move_to_monitor (required) or move_app (in place of workspace): 'external', 'internal', 'laptop', 'primary', 'secondary', 'center', 'left', 'right', 'next', 'prev', 'other', or connector (e.g. 'DP-3')."
+                    },
+                    "follow": {
+                        "type": "boolean",
+                        "description": "For move_to_monitor: whether to move keyboard focus to the destination monitor (default true)."
                     },
                     "workspace": {
                         "type": "integer",
                         "minimum": 1,
-                        "maximum": 10,
-                        "description": "Target workspace 1-10 (required for move_app; optional for tile_pair/gather_all)."
+                        "maximum": 100,
+                        "description": "Target workspace 1-100 (for move_app when monitor is omitted; optional for tile_pair/gather_all)."
                     },
                     "direction": {
                         "type": "string",
@@ -1122,6 +1171,31 @@ pub fn tool_declarations() -> Vec<ToolSpec> {
             risk: RiskClass::ReadOnly,
         },
         ToolSpec {
+            name: "memory_recall".to_string(),
+            description: "Run hybrid recall across saved private personal memories, past conversation turns (episodic recall), and the local OS project graph for a specific topic (blocked under untrusted taint; respects privacy_mode).".to_string(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "query": {
+                        "type": "string",
+                        "description": "Topic, preference, project, or prior-discussion search query (1..=200 chars)."
+                    },
+                    "include_turns": {
+                        "type": "boolean",
+                        "description": "Also search past conversation turns for episodic recall (default true; skipped in privacy_mode)."
+                    },
+                    "limit": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 8,
+                        "description": "Maximum results per category to return (default 5, range 1..=8)."
+                    }
+                },
+                "required": ["query"]
+            }),
+            risk: RiskClass::ReadOnly,
+        },
+        ToolSpec {
             name: "memory_forget".to_string(),
             description: "Forget and permanently delete a saved personal memory matching an ID prefix or query when explicitly asked by the user (blocked under untrusted taint).".to_string(),
             parameters: json!({
@@ -1203,6 +1277,80 @@ pub fn tool_declarations() -> Vec<ToolSpec> {
             }),
             risk: RiskClass::Safe,
         },
+        ToolSpec {
+            name: "file_find".to_string(),
+            description: "Search the local high-signal file & document index (Documents, Downloads, Desktop, Videos, Music, Pictures, Work landmarks) for PDFs, docs, notes, movies, audio, images, archives, or folders; automatically displays an interactive card on screen. OMIT 'folder' by default so Orca searches ALL indexed roots in one call — ONLY set 'folder' if the user explicitly named a folder. On a follow-up specifying a folder, keep the original file query instead of '*'. When a user says 'open/play the first/second/last one' in a follow-up, call file_find first and then pass the exact display_path verbatim (keeping the leading ~/) to file_open.".to_string(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "query": {
+                        "type": "string",
+                        "description": "Filename, topic, or document search query (1..=200 chars)."
+                    },
+                    "kind": {
+                        "type": "string",
+                        "enum": ["document", "video", "audio", "image", "archive", "folder"],
+                        "description": "Optional artifact type filter."
+                    },
+                    "folder": {
+                        "type": "string",
+                        "description": "Optional folder filter (e.g. 'Documents', 'Downloads', 'Desktop', 'Videos', 'Music', 'Pictures', 'Work'). OMIT by default to search ALL indexed roots; ONLY set if the user explicitly named a folder."
+                    },
+                    "search_content": {
+                        "type": "boolean",
+                        "description": "Search extracted PDF/text document content in Documents & Downloads (default false)."
+                    },
+                    "limit": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 20,
+                        "description": "Maximum ranked hits to return (default 8, max 20)."
+                    }
+                },
+                "required": ["query"]
+            }),
+            risk: RiskClass::ReadOnly,
+        },
+        ToolSpec {
+            name: "file_open".to_string(),
+            description: "Open a validated safe local file natively (or reveal its parent folder when reveal=true). Never invent paths; after file_find, only auto-open when a single unambiguous safe file matched or the user explicitly picked an ordinal item (e.g. 'the first one'), otherwise let the user pick from the on-screen card. If file_open returns ok=false or Policy denied, NEVER claim the file is opening.".to_string(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "path": {
+                        "type": "string",
+                        "description": "Pass the exact display_path string returned by file_find verbatim, keeping the leading ~/ (e.g. ~/Documents/report.pdf). NEVER replace ~/ with /home/user/ and NEVER guess a path before calling file_find."
+                    },
+                    "reveal": {
+                        "type": "boolean",
+                        "description": "When true, reveal the file's parent folder in the file manager instead of opening the file (default false)."
+                    }
+                },
+                "required": ["path"]
+            }),
+            risk: RiskClass::Safe,
+        },
+        ToolSpec {
+            name: "file_preview".to_string(),
+            description: "Read a safely bounded, read-only inline text preview of an allowlisted local text file (.txt, .md, .csv, .toml, .yaml, .json, .log, .ini, .conf) and show a preview card on screen (returns untrusted file content).".to_string(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "path": {
+                        "type": "string",
+                        "description": "Pass the exact display_path string returned by file_find verbatim, keeping the leading ~/ (e.g. ~/Documents/report.pdf). NEVER replace ~/ with /home/user/ and NEVER guess a path before calling file_find."
+                    }
+                },
+                "required": ["path"]
+            }),
+            risk: RiskClass::ReadOnly,
+        },
+        ToolSpec {
+            name: "file_index_status".to_string(),
+            description: "Check local file index health, indexing progress, watched directory counts, and aggregate per-root totals (no filenames exposed; shows an interactive FileIndexStatus card on screen).".to_string(),
+            parameters: empty_params(),
+            risk: RiskClass::ReadOnly,
+        },
     ]
 }
 
@@ -1271,9 +1419,18 @@ pub fn is_browser_content_tool_name(name: &str) -> bool {
     )
 }
 
+/// Returns `true` for any of the 4 local file tools (`file_find`, `file_open`, `file_preview`,
+/// `file_index_status`).
+pub fn is_file_tool_name(name: &str) -> bool {
+    matches!(
+        name,
+        "file_find" | "file_open" | "file_preview" | "file_index_status"
+    )
+}
+
 /// Returns `true` for any tool whose output contains untrusted external or sensitive content
 /// (clipboard, job output, screen pixels, web search results, untrusted local inspection output,
-/// or browser pages/tabs).
+/// local file metadata/previews, or browser pages/tabs).
 pub fn is_tainting_tool_name(name: &str) -> bool {
     matches!(
         name,
@@ -1282,6 +1439,8 @@ pub fn is_tainting_tool_name(name: &str) -> bool {
             | "screen_inspect"
             | "web_search"
             | "system_inspect"
+            | "file_find"
+            | "file_preview"
     ) || is_browser_tool_name(name)
 }
 
@@ -1325,6 +1484,8 @@ pub struct LlmTurnPolicy {
     screen_read: AtomicBool,
     web_search_read: AtomicBool,
     local_content_read: AtomicBool,
+    file_metadata_tainted: AtomicBool,
+    single_safe_file_find_path: std::sync::Mutex<Option<String>>,
     pinned_browser_tab_id: std::sync::Mutex<Option<i64>>,
     edit_veto_threshold: f64,
     decision_requests_file_edits: std::sync::Mutex<Option<f64>>,
@@ -1344,6 +1505,8 @@ impl LlmTurnPolicy {
             screen_read: AtomicBool::new(false),
             web_search_read: AtomicBool::new(false),
             local_content_read: AtomicBool::new(false),
+            file_metadata_tainted: AtomicBool::new(false),
+            single_safe_file_find_path: std::sync::Mutex::new(None),
             pinned_browser_tab_id: std::sync::Mutex::new(None),
             edit_veto_threshold: DEFAULT_DECISION_EDIT_VETO_THRESHOLD,
             decision_requests_file_edits: std::sync::Mutex::new(None),
@@ -1467,11 +1630,28 @@ impl LlmTurnPolicy {
 
     pub fn mark_local_content_read(&self) {
         self.local_content_read.store(true, Ordering::SeqCst);
+        *self
+            .single_safe_file_find_path
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = None;
     }
 
-    /// Returns `true` whenever ANY untrusted content taint is active in the current turn
-    /// (`browser`, `screen`, `web_search`, `clipboard`, `local_content`, or `job_output`).
-    pub fn is_any_untrusted_taint_active(&self) -> bool {
+    pub fn is_file_metadata_tainted(&self) -> bool {
+        self.file_metadata_tainted.load(Ordering::SeqCst)
+    }
+
+    pub fn mark_file_metadata_read(&self) {
+        self.file_metadata_tainted.store(true, Ordering::SeqCst);
+    }
+
+    pub fn single_safe_file_find_path(&self) -> Option<String> {
+        self.single_safe_file_find_path
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    fn has_non_file_metadata_taint(&self) -> bool {
         self.is_browser_tainted()
             || self.is_browser_content_tainted()
             || self.is_screen_tainted()
@@ -1479,6 +1659,82 @@ impl LlmTurnPolicy {
             || self.is_clipboard_tainted()
             || self.is_local_content_tainted()
             || self.is_job_output_tainted()
+    }
+
+    /// Updates post-execution taint & single-safe-file pinning state from a completed tool result.
+    ///
+    /// - `file_find`: sets `file_metadata_tainted = true` ONLY when `result.ok` AND at least one
+    ///   hit (`count > 0`) was returned — a 0-hit search returned zero untrusted file metadata and
+    ///   leaves the turn untainted so Gemini can cleanly retry a broader `file_find`!
+    ///   When `count > 0`, if `search_content == true` or `data["has_snippets"] == true`, escalates
+    ///   to `local_content_tainted = true` and clears `single_safe_file_find_path`. Otherwise, ONLY
+    ///   when zero prior web/clipboard/screen/job/browser/local_content taint is active, pins at
+    ///   most ONE path as the sole permitted same-turn `file_open` target:
+    ///   1. `data["single_openable_path"]` when a single unambiguous openable match was returned; or
+    ///   2. Deterministic user-ordinal pinning (`parse_explicit_file_ordinal_pick(&self.user_transcript)`)
+    ///      selecting the exact `hits[i]` (or `hits.last()`) whose `is_dir == Some(false)` and
+    ///      extracting its `display_path`.
+    /// - `file_preview`: escalates to `local_content_tainted = true` and clears any pinned file.
+    pub fn observe_tool_result(&self, call: &ToolCall, result: &ToolResult) {
+        if result.name == "file_find" {
+            if !result.ok {
+                return;
+            }
+            let has_snippets = result
+                .data
+                .as_ref()
+                .and_then(|d| d.get("has_snippets"))
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let has_untrusted_data = match result.data.as_ref() {
+                Some(d) => {
+                    let count_opt = d.get("count").and_then(Value::as_u64);
+                    let hits_opt = d.get("hits").and_then(Value::as_array);
+                    let count_positive = count_opt.is_some_and(|c| c > 0);
+                    let hits_non_empty = hits_opt.is_some_and(|arr| !arr.is_empty());
+                    let missing_both = count_opt.is_none() && hits_opt.is_none();
+                    count_positive || hits_non_empty || has_snippets || missing_both
+                }
+                None => true,
+            };
+            if !has_untrusted_data {
+                return;
+            }
+            self.mark_file_metadata_read();
+            let search_content = call
+                .args
+                .get("search_content")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            if search_content || has_snippets {
+                self.mark_local_content_read();
+                return;
+            }
+            let pinned = if !self.has_non_file_metadata_taint() {
+                result.data.as_ref().and_then(|d| {
+                    d.get("single_openable_path")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                        .or_else(|| resolve_ordinal_pinned_path(&self.user_transcript, d))
+                })
+            } else {
+                None
+            };
+            *self
+                .single_safe_file_find_path
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = pinned;
+        } else if result.name == "file_preview" {
+            self.mark_local_content_read();
+        }
+    }
+
+    /// Returns `true` whenever ANY untrusted content taint is active in the current turn
+    /// (`browser`, `screen`, `web_search`, `clipboard`, `local_content`, `file_metadata`, or `job_output`).
+    pub fn is_any_untrusted_taint_active(&self) -> bool {
+        self.has_non_file_metadata_taint() || self.is_file_metadata_tainted()
     }
 
     /// Pins a follow-up `browser_act` after `browser_navigate` or `browser_switch_tab` to the
@@ -1524,14 +1780,20 @@ impl LlmTurnPolicy {
             );
         }
 
-        // 0b. M5 strict memory & routine anti-poisoning & anti-exfiltration invariant:
-        //     `memory_save`, `memory_forget`, `memory_list`, `routine_run`, and `routine_list`
-        //     MUST BE BLOCKED whenever ANY untrusted content taint is active (`browser`, `screen`,
-        //     `web_search`, `clipboard`, `local_content`, or `job_output`) so prompt injection
-        //     can NEVER poison/read long-term personal memory or list/trigger saved routines.
+        // 0b. M5/M7B strict memory & routine anti-poisoning & anti-exfiltration invariant:
+        //     `memory_save`, `memory_forget`, `memory_list`, `memory_recall`, `routine_run`, and
+        //     `routine_list` MUST BE BLOCKED whenever ANY untrusted content taint is active
+        //     (`browser`, `screen`, `web_search`, `clipboard`, `local_content`, `file_metadata`,
+        //     or `job_output`) so prompt injection can NEVER poison/read long-term personal
+        //     memory or list/trigger saved routines.
         if matches!(
             call.name.as_str(),
-            "memory_save" | "memory_forget" | "memory_list" | "routine_run" | "routine_list"
+            "memory_save"
+                | "memory_forget"
+                | "memory_list"
+                | "memory_recall"
+                | "routine_run"
+                | "routine_list"
         ) && self.is_any_untrusted_taint_active()
         {
             warn!(
@@ -1642,17 +1904,79 @@ impl LlmTurnPolicy {
             ));
         }
 
-        // 2d. Untrusted local-content taint guard (Finding #3): once `system_inspect` has read
-        //     local repo metadata (commit subjects, branch/file names, downloaded filenames),
-        //     block ALL subsequent tool calls in the same turn (`write_clipboard`, `web_search`,
-        //     `screen_inspect`, `delegate_task`, `open_url`, `omarchy_utility`, `browser_*`, etc.).
+        // 2d. Untrusted local-content taint guard (Finding #3 & M7A): once `system_inspect`,
+        //     `file_preview`, or content-snippet `file_find` has read untrusted local content,
+        //     block ALL subsequent tool calls in the same turn (`file_open`, `write_clipboard`,
+        //     `web_search`, `screen_inspect`, `delegate_task`, `open_url`, `memory_*`,
+        //     `routine_*`, `omarchy_utility`, `browser_*`, etc.).
         if self.is_local_content_tainted() {
             warn!(
                 tool = %call.name,
-                "Blocked LLM tool call after system_inspect in the same turn"
+                "Blocked LLM tool call after untrusted local content was read in the same turn"
             );
             return Err(format!(
-                "Policy denied: {} is blocked for the remainder of this turn after system_inspect read untrusted local content.",
+                "Policy denied: {} is blocked for the remainder of this turn after untrusted local content was read.",
+                call.name
+            ));
+        }
+
+        // 2e. Local file metadata taint guard (M7A): once `file_find` has returned untrusted
+        //     filenames/paths, block ALL exfiltration, memory, routine, clipboard, URL, delegation,
+        //     browser, and OS side-effect tools — PERMITTING ONLY a follow-up `file_open` (or
+        //     `file_preview`) targeting the exact single unambiguous safe file returned by
+        //     `file_find` (`single_safe_file_find_path`).
+        if self.is_file_metadata_tainted() {
+            let requested_path = call
+                .args
+                .get("path")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            if call.name == "file_open" {
+                let mut guard = self
+                    .single_safe_file_find_path
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                if let (Some(expected), Some(actual)) = (guard.as_deref(), requested_path) {
+                    if pinned_file_paths_match(actual, expected) {
+                        // Consume the pinned path so same-turn auto-open is strictly at-most-once.
+                        guard.take();
+                        return Ok(());
+                    }
+                }
+                drop(guard);
+                warn!(
+                    requested = ?requested_path,
+                    "Blocked LLM file_open after file_find (ambiguous, directory, snippet-tainted, already consumed, or mismatched path)"
+                );
+                return Err(
+                    "Policy denied: file_open is blocked after file_find unless a single unambiguous safe file matched or the user explicitly picked an ordinal item; summarize the results and let the user pick from the on-screen card."
+                        .to_string(),
+                );
+            }
+            if call.name == "file_preview" {
+                let allowed = self.single_safe_file_find_path();
+                if let (Some(expected), Some(actual)) = (allowed.as_deref(), requested_path) {
+                    if pinned_file_paths_match(actual, expected) {
+                        self.mark_local_content_read();
+                        return Ok(());
+                    }
+                }
+                warn!(
+                    requested = ?requested_path,
+                    "Blocked LLM file_preview after file_find (ambiguous or mismatched path)"
+                );
+                return Err(
+                    "Policy denied: file_preview is blocked after file_find unless a single unambiguous safe file matched; let the user pick Preview from the on-screen card."
+                        .to_string(),
+                );
+            }
+            warn!(
+                tool = %call.name,
+                "Blocked LLM tool call after file_find in the same turn"
+            );
+            return Err(format!(
+                "Policy denied: {} is blocked for the remainder of this turn after file_find read untrusted local file metadata.",
                 call.name
             ));
         }
@@ -1698,9 +2022,34 @@ impl LlmTurnPolicy {
             self.mark_local_content_read();
             return Ok(());
         }
+        if call.name == "file_find" {
+            if self.is_clipboard_tainted() {
+                warn!("Blocked LLM file_find after read_clipboard in the same turn");
+                return Err(
+                    "Policy denied: file_find is blocked for the remainder of this turn after read_clipboard was invoked."
+                        .to_string(),
+                );
+            }
+            // Do NOT taint pre-exec: `observe_tool_result` sets `file_metadata_tainted` (and
+            // `local_content_tainted` if snippets/content search) ONLY when `file_find` succeeds
+            // with `count > 0`, allowing a clean retry after a 0-hit search while mixed-batch
+            // guards in `gemini.rs` still forbid pairing `file_find` with other tools in parallel.
+            return Ok(());
+        }
+        if call.name == "file_preview" {
+            if self.is_clipboard_tainted() {
+                warn!("Blocked LLM file_preview after read_clipboard in the same turn");
+                return Err(
+                    "Policy denied: file_preview is blocked for the remainder of this turn after read_clipboard was invoked."
+                        .to_string(),
+                );
+            }
+            self.mark_local_content_read();
+            return Ok(());
+        }
 
         // 3. Clipboard taint guard: after `read_clipboard`, block URLs, delegation, clipboard
-        //    overwrite, screen/web/local exfil, and browser tools to stop exfiltration & injection.
+        //    overwrite, screen/web/local/file exfil, and browser tools to stop exfiltration & injection.
         if self.is_clipboard_tainted()
             && matches!(
                 call.name.as_str(),
@@ -1711,6 +2060,9 @@ impl LlmTurnPolicy {
                     | "screen_inspect"
                     | "web_search"
                     | "system_inspect"
+                    | "file_find"
+                    | "file_open"
+                    | "file_preview"
                     | "browser_navigate"
                     | "browser_act"
                     | "browser_badges"
@@ -1720,6 +2072,7 @@ impl LlmTurnPolicy {
                     | "browser_tab_control"
                     | "memory_save"
                     | "memory_list"
+                    | "memory_recall"
                     | "memory_forget"
                     | "routine_list"
                     | "routine_run"
@@ -1807,6 +2160,438 @@ impl LlmTurnPolicy {
         }
         Ok(())
     }
+}
+
+/// Deterministic user-spoken ordinal selection parsed strictly from the raw user transcript
+/// to disambiguate a multi-hit metadata-only `file_find` result for a single at-most-once
+/// follow-up `file_open` (or `file_preview`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FileOrdinalPick {
+    Index(usize),
+    Last,
+}
+
+/// Parses a single unambiguous user-spoken ordinal selection paired with an explicit open/play/
+/// preview intent verb strictly from the raw user transcript.
+///
+/// Fails closed (`None`) when:
+/// - No explicit open/play/preview verb is present;
+/// - Any negation, skip, cancel, or multi-selection word (`don't`, `do not`, `never`, `not`,
+///   `skip`, `cancel`, `both`, ...) appears;
+/// - Multiple conflicting ordinals appear (e.g. `"open the first and second"`); or
+/// - Only temporal/non-ordinal phrases appear (e.g. `"last week"`, `"last modified"`,
+///   `"last time"`, `"a second"`, `"30 second video"`, `"first 3 videos"`).
+pub fn parse_explicit_file_ordinal_pick(transcript: &str) -> Option<FileOrdinalPick> {
+    let lower = transcript.replace('\u{2019}', "'").to_ascii_lowercase();
+    let tokens: Vec<&str> = lower
+        .split(|c: char| !c.is_ascii_alphanumeric() && c != '\'' && c != '#')
+        .map(|tok| tok.trim_matches('\''))
+        .filter(|tok| !tok.is_empty())
+        .collect();
+    if tokens.is_empty() {
+        return None;
+    }
+
+    const NEGATIONS: &[&str] = &[
+        "don't",
+        "dont",
+        "never",
+        "not",
+        "skip",
+        "cancel",
+        "canceled",
+        "cancelled",
+        "abort",
+        "stop",
+        "avoid",
+        "without",
+        "ignore",
+        "nope",
+        "nah",
+        "won't",
+        "wont",
+        "wouldn't",
+        "wouldnt",
+        "shouldn't",
+        "shouldnt",
+        "cannot",
+        "can't",
+        "cant",
+        "didn't",
+        "didnt",
+        "doesn't",
+        "doesnt",
+        "both",
+    ];
+    if tokens.iter().any(|t| NEGATIONS.contains(t)) {
+        return None;
+    }
+
+    const OPEN_VERBS: &[&str] = &[
+        "open", "play", "launch", "watch", "view", "preview", "show", "read", "listen",
+    ];
+    if !tokens.iter().any(|t| OPEN_VERBS.contains(t)) {
+        return None;
+    }
+
+    // Plural/slice quantifiers after `first` or `last` (e.g. "show the first 12 videos",
+    // "files from the last 30 days") request multiple items or a time span rather than a
+    // single file -> fail closed.
+    let is_plural_quantifier = |tok: &str| -> bool {
+        tok.parse::<usize>().is_ok_and(|v| v >= 2)
+            || matches!(
+                tok,
+                "two"
+                    | "three"
+                    | "four"
+                    | "five"
+                    | "six"
+                    | "seven"
+                    | "eight"
+                    | "nine"
+                    | "ten"
+                    | "eleven"
+                    | "twelve"
+                    | "thirteen"
+                    | "fourteen"
+                    | "fifteen"
+                    | "sixteen"
+                    | "seventeen"
+                    | "eighteen"
+                    | "nineteen"
+                    | "twenty"
+                    | "thirty"
+                    | "forty"
+                    | "fifty"
+                    | "sixty"
+                    | "seventy"
+                    | "eighty"
+                    | "ninety"
+                    | "dozen"
+                    | "hundred"
+                    | "thousand"
+                    | "few"
+                    | "couple"
+                    | "several"
+                    | "many"
+                    | "all"
+            )
+    };
+
+    // Time/unit/metadata nouns after `first` that denote a sub-span rather than list position
+    // (e.g. "play the first second", "read the first page", "play the first minute").
+    const FIRST_NON_ORDINAL_NEXT: &[&str] = &[
+        "name",
+        "names",
+        "time",
+        "times",
+        "second",
+        "seconds",
+        "minute",
+        "minutes",
+        "hour",
+        "hours",
+        "day",
+        "days",
+        "week",
+        "weeks",
+        "month",
+        "months",
+        "year",
+        "years",
+        "page",
+        "pages",
+        "line",
+        "lines",
+        "chapter",
+        "chapters",
+    ];
+
+    const LAST_NON_ORDINAL_NEXT: &[&str] = &[
+        "week",
+        "weeks",
+        "month",
+        "months",
+        "year",
+        "years",
+        "night",
+        "nights",
+        "evening",
+        "morning",
+        "afternoon",
+        "day",
+        "days",
+        "hour",
+        "hours",
+        "minute",
+        "minutes",
+        "second",
+        "seconds",
+        "time",
+        "times",
+        "modified",
+        "updated",
+        "opened",
+        "edited",
+        "saved",
+        "created",
+        "downloaded",
+        "changed",
+        "accessed",
+        "used",
+        "played",
+        "watched",
+        "viewed",
+        "run",
+        "monday",
+        "tuesday",
+        "wednesday",
+        "thursday",
+        "friday",
+        "saturday",
+        "sunday",
+        "weekend",
+        "january",
+        "february",
+        "march",
+        "april",
+        "may",
+        "june",
+        "july",
+        "august",
+        "september",
+        "october",
+        "november",
+        "december",
+        "spring",
+        "summer",
+        "fall",
+        "autumn",
+        "winter",
+        "quarter",
+        "decade",
+        "century",
+        "session",
+        "turn",
+        "version",
+        "name",
+        "names",
+        "word",
+        "words",
+        "line",
+        "lines",
+        "page",
+        "pages",
+    ];
+
+    const LAST_TEMPORAL_PREV: &[&str] = &[
+        "from", "since", "at", "in", "over", "during", "for", "within", "past",
+    ];
+
+    const TOP_ORDINAL_NOUNS: &[&str] = &[
+        "one", "result", "file", "video", "document", "item", "hit", "match",
+    ];
+
+    let mut found: Option<FileOrdinalPick> = None;
+    let mut record_pick = |pick: FileOrdinalPick| -> bool {
+        match found {
+            None => {
+                found = Some(pick);
+                true
+            }
+            Some(prev) if prev == pick => true,
+            Some(_) => false,
+        }
+    };
+
+    let mut i = 0;
+    while i < tokens.len() {
+        let tok = tokens[i];
+        let prev = if i > 0 { Some(tokens[i - 1]) } else { None };
+        let prev2 = if i > 1 { Some(tokens[i - 2]) } else { None };
+        let next = tokens.get(i + 1).copied();
+
+        match tok {
+            "number" => {
+                let parsed = match next {
+                    Some("one" | "1") => Some(FileOrdinalPick::Index(0)),
+                    Some("two" | "2") => Some(FileOrdinalPick::Index(1)),
+                    Some("three" | "3") => Some(FileOrdinalPick::Index(2)),
+                    Some("four" | "4") => Some(FileOrdinalPick::Index(3)),
+                    Some("five" | "5") => Some(FileOrdinalPick::Index(4)),
+                    Some("six" | "6") => Some(FileOrdinalPick::Index(5)),
+                    Some("seven" | "7" | "eight" | "8" | "nine" | "9" | "ten" | "10") => {
+                        return None;
+                    }
+                    _ => None,
+                };
+                if let Some(pick) = parsed {
+                    if !record_pick(pick) {
+                        return None;
+                    }
+                    i += 2;
+                    continue;
+                }
+            }
+            "top" => {
+                if next.is_some_and(|n| TOP_ORDINAL_NOUNS.contains(&n)) {
+                    if !record_pick(FileOrdinalPick::Index(0)) {
+                        return None;
+                    }
+                    i += 2;
+                    continue;
+                }
+            }
+            "first" => {
+                if next.is_some_and(is_plural_quantifier) {
+                    return None;
+                }
+                if next.is_some_and(|n| FIRST_NON_ORDINAL_NEXT.contains(&n)) {
+                    // Consume both tokens so e.g. "first second" does not trigger "second".
+                    i += 2;
+                    continue;
+                }
+                if prev != Some("at") && !record_pick(FileOrdinalPick::Index(0)) {
+                    return None;
+                }
+            }
+            "1st" | "#1" => {
+                if !record_pick(FileOrdinalPick::Index(0)) {
+                    return None;
+                }
+            }
+            "second" => {
+                let is_duration = prev.is_some_and(|p| {
+                    matches!(p, "a" | "one" | "per" | "every" | "split" | "half")
+                        || p.chars().all(|c| c.is_ascii_digit())
+                });
+                if !is_duration && !record_pick(FileOrdinalPick::Index(1)) {
+                    return None;
+                }
+            }
+            "2nd" | "#2" => {
+                if !record_pick(FileOrdinalPick::Index(1)) {
+                    return None;
+                }
+            }
+            "third" | "3rd" | "#3" => {
+                if !record_pick(FileOrdinalPick::Index(2)) {
+                    return None;
+                }
+            }
+            "fourth" | "4th" | "#4" => {
+                if !record_pick(FileOrdinalPick::Index(3)) {
+                    return None;
+                }
+            }
+            "fifth" | "5th" | "#5" => {
+                if !record_pick(FileOrdinalPick::Index(4)) {
+                    return None;
+                }
+            }
+            "sixth" | "6th" | "#6" => {
+                if !record_pick(FileOrdinalPick::Index(5)) {
+                    return None;
+                }
+            }
+            "seventh" | "7th" | "#7" | "eighth" | "8th" | "#8" | "ninth" | "9th" | "#9"
+            | "tenth" | "10th" | "#10" => {
+                return None;
+            }
+            "last" => {
+                if next.is_some_and(is_plural_quantifier) {
+                    return None;
+                }
+                if next.is_some_and(|n| LAST_NON_ORDINAL_NEXT.contains(&n)) {
+                    // Consume both tokens so e.g. "last second" does not trigger "second".
+                    i += 2;
+                    continue;
+                }
+                let preceded_by_temporal = prev.is_some_and(|p| LAST_TEMPORAL_PREV.contains(&p))
+                    || (prev == Some("the")
+                        && prev2.is_some_and(|p2| LAST_TEMPORAL_PREV.contains(&p2)));
+                if preceded_by_temporal {
+                    i += 1;
+                    continue;
+                }
+                if !record_pick(FileOrdinalPick::Last) {
+                    return None;
+                }
+            }
+            _ => {}
+        }
+
+        i += 1;
+    }
+
+    found
+}
+
+fn unwrap_untrusted_file_metadata_path(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    let unwrapped = trimmed
+        .strip_prefix("<untrusted_file_metadata>")
+        .and_then(|s| s.strip_suffix("</untrusted_file_metadata>"))
+        .map(str::trim)
+        .unwrap_or(trimmed);
+    if unwrapped.is_empty() {
+        None
+    } else {
+        Some(unwrapped.to_string())
+    }
+}
+
+fn resolve_ordinal_pinned_path(transcript: &str, data: &Value) -> Option<String> {
+    let pick = parse_explicit_file_ordinal_pick(transcript)?;
+    let hits = data.get("hits").and_then(Value::as_array)?;
+    let hit = match pick {
+        FileOrdinalPick::Index(idx) => hits.get(idx),
+        FileOrdinalPick::Last => hits.last(),
+    }?;
+    // Fail closed if `is_dir` is `true` or missing.
+    if hit.get("is_dir").and_then(Value::as_bool) != Some(false) {
+        return None;
+    }
+    // Defense-in-depth: never pin a hit that carries an extracted content snippet.
+    if hit
+        .get("snippet")
+        .and_then(Value::as_str)
+        .is_some_and(|s| !s.trim().is_empty())
+    {
+        return None;
+    }
+    hit.get("display_path")
+        .and_then(Value::as_str)
+        .and_then(unwrap_untrusted_file_metadata_path)
+}
+
+/// Returns `true` when `actual` matches the pinned `expected` path either verbatim or after
+/// strictly expanding a leading `~/` against the real `$HOME` via
+/// [`crate::files::expand_tilde_path`].
+///
+/// Security invariants:
+/// - Empty or whitespace-only inputs always return `false`.
+/// - Explicitly rejects `..` / `.` path components and `~//` absolute-override tricks.
+/// - Never unwraps `<untrusted_file_metadata>` tags, never resolves symlinks, and never matches
+///   invented home prefixes like `/home/user/...` when `$HOME` differs.
+fn pinned_file_paths_match(actual: &str, expected: &str) -> bool {
+    let actual = actual.trim();
+    let expected = expected.trim();
+    if actual.is_empty() || expected.is_empty() {
+        return false;
+    }
+    if actual == expected {
+        return true;
+    }
+    if actual.starts_with("~//") || expected.starts_with("~//") {
+        return false;
+    }
+    if actual.split('/').any(|seg| seg == "." || seg == "..")
+        || expected.split('/').any(|seg| seg == "." || seg == "..")
+    {
+        return false;
+    }
+    crate::files::expand_tilde_path(actual) == crate::files::expand_tilde_path(expected)
 }
 
 /// Deterministic raw-transcript check gating `browser_tab_control(force_pinned=true)` so the LLM
@@ -2070,6 +2855,32 @@ pub fn wrap_untrusted_web_content(origin: &str, raw: &str, max_bytes: usize) -> 
     )
 }
 
+/// Wraps untrusted local file metadata (filenames, display paths) in
+/// `<untrusted_file_metadata>...</untrusted_file_metadata>`, stripping control/bidi chars and
+/// escaping `<`/`>` to prevent XML breakout.
+pub fn wrap_untrusted_file_metadata(raw: &str, max_bytes: usize) -> String {
+    let cleaned: String = crate::files::sanitize_text_output(raw)
+        .chars()
+        .map(|c| if matches!(c, '\n' | '\t') { ' ' } else { c })
+        .collect();
+    let (capped, _) = cap_utf8_bytes(cleaned.trim(), max_bytes);
+    let escaped = capped.replace('<', "&lt;").replace('>', "&gt;");
+    format!("<untrusted_file_metadata>{escaped}</untrusted_file_metadata>")
+}
+
+/// Wraps untrusted local file content (FTS snippets or inline text previews) in
+/// `<untrusted_file_content>...</untrusted_file_content>`, stripping unsafe control/bidi chars
+/// and escaping `<`/`>` to prevent XML breakout.
+pub fn wrap_untrusted_file_content(raw: &str, max_bytes: usize) -> (String, bool) {
+    let cleaned = crate::files::sanitize_text_output(raw);
+    let (capped, truncated) = cap_utf8_bytes(cleaned.trim(), max_bytes);
+    let escaped = capped.replace('<', "&lt;").replace('>', "&gt;");
+    (
+        format!("<untrusted_file_content>{escaped}</untrusted_file_content>"),
+        truncated,
+    )
+}
+
 /// Returns the static `RiskClass` for a tool name, if known.
 pub fn tool_risk(name: &str) -> Option<RiskClass> {
     match name {
@@ -2109,7 +2920,8 @@ pub fn tool_risk(name: &str) -> Option<RiskClass> {
         | "memory_forget"
         | "timer_set"
         | "timer_cancel"
-        | "routine_run" => Some(RiskClass::Safe),
+        | "routine_run"
+        | "file_open" => Some(RiskClass::Safe),
         "window_close_active" => Some(RiskClass::ReversibleWarn),
         "system_lock" | "system_suspend" => Some(RiskClass::ExplicitOnly),
         "reminder_list"
@@ -2123,8 +2935,12 @@ pub fn tool_risk(name: &str) -> Option<RiskClass> {
         | "web_search"
         | "get_usage_metrics"
         | "memory_list"
+        | "memory_recall"
         | "timer_list"
-        | "routine_list" => Some(RiskClass::ReadOnly),
+        | "routine_list"
+        | "file_find"
+        | "file_preview"
+        | "file_index_status" => Some(RiskClass::ReadOnly),
         _ => None,
     }
 }
@@ -2144,6 +2960,7 @@ pub struct ActionExecutor {
     jobs_cfg: Option<JobsConfig>,
     browser_backend: Option<Arc<dyn BrowserToolBackend>>,
     assistant_backend: Option<Arc<dyn AssistantMoatBackend>>,
+    file_backend: Option<Arc<dyn FileToolBackend>>,
 }
 
 impl fmt::Debug for ActionExecutor {
@@ -2163,6 +2980,7 @@ impl fmt::Debug for ActionExecutor {
             .field("has_jobs_cfg", &self.jobs_cfg.is_some())
             .field("has_browser_backend", &self.browser_backend.is_some())
             .field("has_assistant_backend", &self.assistant_backend.is_some())
+            .field("has_file_backend", &self.file_backend.is_some())
             .finish()
     }
 }
@@ -2187,6 +3005,7 @@ impl ActionExecutor {
             jobs_cfg: None,
             browser_backend: None,
             assistant_backend: None,
+            file_backend: None,
         }
     }
 
@@ -2203,6 +3022,7 @@ impl ActionExecutor {
             jobs_cfg: Some(config.jobs.clone()),
             browser_backend: None,
             assistant_backend: None,
+            file_backend: None,
         }
     }
 
@@ -2259,6 +3079,12 @@ impl ActionExecutor {
     /// Attaches the assistant-moat backend for usage metrics, personal memory, timers, and routines.
     pub fn with_assistant_backend(mut self, backend: Arc<dyn AssistantMoatBackend>) -> Self {
         self.assistant_backend = Some(backend);
+        self
+    }
+
+    /// Attaches the local file discovery/open/preview backend for `file_find`, `file_open`, and `file_preview`.
+    pub fn with_file_backend(mut self, backend: Arc<dyn FileToolBackend>) -> Self {
+        self.file_backend = Some(backend);
         self
     }
 
@@ -2375,6 +3201,16 @@ impl ActionExecutor {
                 origin,
             )
             .await;
+        }
+
+        if is_file_tool_name(&call.name) {
+            let res = exec_file_tool(call, risk, self.file_backend.as_deref()).await;
+            if origin == ToolOrigin::Llm {
+                if let Some(policy) = llm_policy {
+                    policy.observe_tool_result(call, &res);
+                }
+            }
+            return res;
         }
 
         let ctx_privacy = match origin {
@@ -2571,6 +3407,8 @@ pub fn validate_tool_call(call: &ToolCall) -> Result<String, String> {
         "memory_save" => validate_memory_save_args(&call.args)
             .map(|(cat, _, _)| format!("Dry-run: saved personal memory ({cat}).")),
         "memory_list" => Ok("Dry-run: listed personal memories.".to_string()),
+        "memory_recall" => validate_memory_recall_args(&call.args)
+            .map(|(q, _, _)| format!("Dry-run: recalled personal memory for '{q}'.")),
         "memory_forget" => validate_memory_forget_args(&call.args)
             .map(|_| "Dry-run: forgot personal memory.".to_string()),
         "timer_set" => validate_timer_set_args(&call.args)
@@ -2580,6 +3418,18 @@ pub fn validate_tool_call(call: &ToolCall) -> Result<String, String> {
         "routine_list" => Ok("Dry-run: listed saved voice routines.".to_string()),
         "routine_run" => validate_routine_run_args(&call.args)
             .map(|name| format!("Dry-run: ran voice routine '{name}'.")),
+        "file_find" => validate_file_find_args(&call.args)
+            .map(|a| format!("Dry-run: searched local files for '{}'.", a.query)),
+        "file_open" => validate_file_open_args(&call.args).map(|(p, reveal)| {
+            if reveal {
+                format!("Dry-run: revealed '{p}' in folder.")
+            } else {
+                format!("Dry-run: opened '{p}'.")
+            }
+        }),
+        "file_preview" => validate_file_preview_args(&call.args)
+            .map(|p| format!("Dry-run: previewed '{p}'.")),
+        "file_index_status" => Ok("Dry-run: checked local file index status.".to_string()),
         other => Err(format!("unknown tool '{other}'")),
     }
 }
@@ -3014,7 +3864,7 @@ pub fn redact_tool_result_for_ledger(result: &ToolResult) -> ToolResult {
     }
     if matches!(
         result.name.as_str(),
-        "memory_list" | "memory_save" | "memory_forget"
+        "memory_list" | "memory_recall" | "memory_save" | "memory_forget"
     ) {
         let mut redacted = result.clone();
         redacted.args = json!({ "redacted": true });
@@ -3030,6 +3880,13 @@ pub fn redact_tool_result_for_ledger(result: &ToolResult) -> ToolResult {
                     format!("Listed {count} personal memories (redacted in privacy mode).")
                 } else {
                     "Personal memory listing unavailable (redacted in privacy mode).".to_string()
+                }
+            }
+            "memory_recall" => {
+                if redacted.ok {
+                    "Recalled personal memory context (redacted in privacy mode).".to_string()
+                } else {
+                    "Personal memory recall unavailable (redacted in privacy mode).".to_string()
                 }
             }
             "memory_save" => {
@@ -3050,6 +3907,46 @@ pub fn redact_tool_result_for_ledger(result: &ToolResult) -> ToolResult {
         redacted.data = Some(json!({ "redacted": true }));
         return redacted;
     }
+    // Note: `file_index_status` exposes strictly aggregate counts & progress (zero filenames)
+    // and is intentionally safe without redaction under `privacy_mode`.
+    if matches!(
+        result.name.as_str(),
+        "file_find" | "file_open" | "file_preview"
+    ) {
+        let mut redacted = result.clone();
+        redacted.args = json!({ "redacted": true });
+        redacted.summary = match result.name.as_str() {
+            "file_find" => {
+                if redacted.ok {
+                    let count = redacted
+                        .data
+                        .as_ref()
+                        .and_then(|d| d.get("count"))
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0);
+                    format!("Searched local files ({count} matches; redacted in privacy mode).")
+                } else {
+                    "Local file search failed (redacted in privacy mode).".to_string()
+                }
+            }
+            "file_open" => {
+                if redacted.ok {
+                    "Opened local file (redacted in privacy mode).".to_string()
+                } else {
+                    "Failed to open local file (redacted in privacy mode).".to_string()
+                }
+            }
+            _ => {
+                if redacted.ok {
+                    "Previewed local file (redacted in privacy mode).".to_string()
+                } else {
+                    "Failed to preview local file (redacted in privacy mode).".to_string()
+                }
+            }
+        };
+        redacted.data = Some(json!({ "redacted": true }));
+        return redacted;
+    }
     result.clone()
 }
 
@@ -3059,6 +3956,7 @@ pub fn is_assistant_moat_tool_name(name: &str) -> bool {
         "get_usage_metrics"
             | "memory_save"
             | "memory_list"
+            | "memory_recall"
             | "memory_forget"
             | "timer_set"
             | "timer_list"
@@ -3127,6 +4025,49 @@ fn validate_memory_save_args(args: &Value) -> Result<(String, String, bool), Str
     };
     let pinned = args.get("pinned").and_then(Value::as_bool).unwrap_or(false);
     Ok((category, clean_content, pinned))
+}
+
+/// Strict argument validator for `memory_recall`.
+pub fn validate_memory_recall_args(args: &Value) -> Result<(String, bool, usize), String> {
+    let raw_query = required_str(args, "query")?;
+    if raw_query.contains('\0') {
+        return Err("memory_recall query cannot contain NUL bytes".to_string());
+    }
+    let clean_query: String = raw_query
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    if clean_query.is_empty() {
+        return Err("memory_recall query cannot be empty".to_string());
+    }
+    if clean_query.chars().count() > 200 {
+        return Err("memory_recall query is too long (max 200 chars)".to_string());
+    }
+    let include_turns = match args.get("include_turns") {
+        None | Some(Value::Null) => true,
+        Some(Value::Bool(b)) => *b,
+        Some(_) => {
+            return Err("memory_recall argument 'include_turns' must be a boolean".to_string());
+        }
+    };
+    let limit = match args.get("limit") {
+        None | Some(Value::Null) => 5usize,
+        Some(v) => {
+            let n = v
+                .as_i64()
+                .ok_or_else(|| "memory_recall argument 'limit' must be an integer".to_string())?;
+            if !(1..=8).contains(&n) {
+                return Err(format!(
+                    "memory_recall limit must be between 1 and 8, got {n}"
+                ));
+            }
+            n as usize
+        }
+    };
+    Ok((clean_query, include_turns, limit))
 }
 
 fn validate_memory_forget_args(args: &Value) -> Result<String, String> {
@@ -3251,7 +4192,7 @@ async fn exec_assistant_moat_tool(
     let start = Instant::now();
     let is_memory_tool = matches!(
         call.name.as_str(),
-        "memory_list" | "memory_save" | "memory_forget"
+        "memory_list" | "memory_recall" | "memory_save" | "memory_forget"
     );
     let safe_args = if is_memory_tool && privacy_mode {
         json!({ "redacted": true })
@@ -3357,6 +4298,35 @@ async fn exec_assistant_moat_tool(
                             ))
                         }
                     }
+                    Err(err) => Err(err),
+                }
+            }
+        }
+        "memory_recall" => {
+            if privacy_mode && origin == ToolOrigin::Llm {
+                Err(
+                    "Personal memory recall is disabled in cloud turns while privacy mode is enabled. Ask locally or run 'orca-ctl memory recall'."
+                        .to_string(),
+                )
+            } else {
+                match validate_memory_recall_args(&call.args) {
+                    Ok((query, include_turns, limit)) => match backend
+                        .memory_recall(&query, include_turns && !privacy_mode, limit)
+                        .await
+                    {
+                        Ok((summary, data)) => {
+                            if privacy_mode {
+                                Ok((
+                                    "Personal memory recall completed (contents hidden in privacy mode)."
+                                        .to_string(),
+                                    Some(json!({ "redacted": true })),
+                                ))
+                            } else {
+                                Ok((summary, data))
+                            }
+                        }
+                        Err(err) => Err(err),
+                    },
                     Err(err) => Err(err),
                 }
             }
@@ -3510,6 +4480,13 @@ async fn exec_assistant_moat_tool(
                             "Personal memory listing failed (redacted in privacy mode).".to_string()
                         }
                     }
+                    "memory_recall" => {
+                        if origin == ToolOrigin::Llm && err.contains("disabled in cloud turns") {
+                            err
+                        } else {
+                            "Personal memory recall failed (redacted in privacy mode).".to_string()
+                        }
+                    }
                     "memory_save" => {
                         "Failed to save personal memory (redacted in privacy mode).".to_string()
                     }
@@ -3542,6 +4519,218 @@ async fn exec_assistant_moat_tool(
                 },
             }
         }
+    }
+}
+
+/// Validated arguments for `file_find`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ValidatedFileFindArgs {
+    pub query: String,
+    pub kind: Option<String>,
+    pub folder: Option<String>,
+    pub search_content: bool,
+    pub limit: usize,
+}
+
+/// Strict argument validator for `file_find`.
+pub fn validate_file_find_args(args: &Value) -> Result<ValidatedFileFindArgs, String> {
+    let raw_query = required_str(args, "query")?;
+    if raw_query.contains('\0') {
+        return Err("file_find query cannot contain NUL bytes".to_string());
+    }
+    let clean_query: String = raw_query
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    if clean_query.is_empty() {
+        return Err("file_find query cannot be empty".to_string());
+    }
+    if clean_query.chars().count() > 200 {
+        return Err("file_find query is too long (max 200 chars)".to_string());
+    }
+
+    let kind = match args.get("kind") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                let parsed = crate::files::FileKind::parse_str(trimmed).ok_or_else(|| {
+                    format!(
+                        "invalid file_find kind '{trimmed}': expected 'document', 'video', 'audio', 'image', 'archive', or 'folder'"
+                    )
+                })?;
+                Some(parsed.as_str().to_string())
+            }
+        }
+        Some(_) => return Err("file_find argument 'kind' must be a string".to_string()),
+    };
+
+    let folder = match args.get("folder") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) => {
+            if s.contains('\0') || s.chars().any(|c| c.is_control()) {
+                return Err("file_find folder cannot contain control or NUL characters".to_string());
+            }
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                if trimmed.chars().count() > 128 {
+                    return Err("file_find folder is too long (max 128 chars)".to_string());
+                }
+                if trimmed.contains("..") {
+                    return Err("file_find folder cannot contain '..' traversal".to_string());
+                }
+                Some(trimmed.to_string())
+            }
+        }
+        Some(_) => return Err("file_find argument 'folder' must be a string".to_string()),
+    };
+
+    let search_content = match args.get("search_content") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(b)) => *b,
+        Some(_) => return Err("file_find argument 'search_content' must be a boolean".to_string()),
+    };
+
+    let limit = match args.get("limit") {
+        None | Some(Value::Null) => 8usize,
+        Some(v) => {
+            let n = v
+                .as_i64()
+                .ok_or_else(|| "file_find argument 'limit' must be an integer".to_string())?;
+            if !(1..=20).contains(&n) {
+                return Err(format!("file_find limit must be between 1 and 20, got {n}"));
+            }
+            n as usize
+        }
+    };
+
+    Ok(ValidatedFileFindArgs {
+        query: clean_query,
+        kind,
+        folder,
+        search_content,
+        limit,
+    })
+}
+
+fn validate_local_file_path_arg(args: &Value, tool_name: &str) -> Result<String, String> {
+    let raw = required_str(args, "path")?;
+    if raw.contains('\0') || raw.chars().any(|c| c.is_control()) {
+        return Err(format!(
+            "{tool_name} path cannot contain control or NUL characters"
+        ));
+    }
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(format!("{tool_name} path cannot be empty"));
+    }
+    if trimmed.chars().count() > 1024 {
+        return Err(format!("{tool_name} path is too long (max 1024 chars)"));
+    }
+    if !trimmed.starts_with('/') && !trimmed.starts_with("~/") {
+        return Err(format!(
+            "{tool_name} path must be an absolute path or start with '~/'"
+        ));
+    }
+    if Path::new(trimmed)
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return Err(format!(
+            "{tool_name} path cannot contain '..' traversal components"
+        ));
+    }
+    Ok(trimmed.to_string())
+}
+
+/// Strict argument validator for `file_open`.
+pub fn validate_file_open_args(args: &Value) -> Result<(String, bool), String> {
+    let path = validate_local_file_path_arg(args, "file_open")?;
+    let reveal = match args.get("reveal") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(b)) => *b,
+        Some(_) => return Err("file_open argument 'reveal' must be a boolean".to_string()),
+    };
+    Ok((path, reveal))
+}
+
+/// Strict argument validator for `file_preview`.
+pub fn validate_file_preview_args(args: &Value) -> Result<String, String> {
+    validate_local_file_path_arg(args, "file_preview")
+}
+
+async fn exec_file_tool(
+    call: &ToolCall,
+    risk: RiskClass,
+    backend: Option<&dyn FileToolBackend>,
+) -> ToolResult {
+    let start = Instant::now();
+    let Some(backend) = backend else {
+        return ToolResult {
+            name: call.name.clone(),
+            args: call.args.clone(),
+            risk,
+            ok: false,
+            exec_ms: 0,
+            summary: format!("{} is unavailable because local file indexing is disabled.", call.name),
+            data: None,
+        };
+    };
+
+    let outcome: ActionOutcome = match call.name.as_str() {
+        "file_find" => match validate_file_find_args(&call.args) {
+            Ok(parsed) => {
+                backend
+                    .file_find(
+                        &parsed.query,
+                        parsed.kind.as_deref(),
+                        parsed.folder.as_deref(),
+                        parsed.search_content,
+                        parsed.limit,
+                    )
+                    .await
+            }
+            Err(err) => Err(err),
+        },
+        "file_open" => match validate_file_open_args(&call.args) {
+            Ok((path, reveal)) => backend.file_open(&path, reveal).await,
+            Err(err) => Err(err),
+        },
+        "file_preview" => match validate_file_preview_args(&call.args) {
+            Ok(path) => backend.file_preview(&path).await,
+            Err(err) => Err(err),
+        },
+        "file_index_status" => backend.file_index_status().await,
+        other => Err(format!("unknown local file tool '{other}'")),
+    };
+
+    let exec_ms = start.elapsed().as_millis().min(i64::MAX as u128) as i64;
+    match outcome {
+        Ok((summary, data)) => ToolResult {
+            name: call.name.clone(),
+            args: call.args.clone(),
+            risk,
+            ok: true,
+            exec_ms,
+            summary,
+            data,
+        },
+        Err(err) => ToolResult {
+            name: call.name.clone(),
+            args: call.args.clone(),
+            risk,
+            ok: false,
+            exec_ms,
+            summary: err,
+            data: None,
+        },
     }
 }
 
@@ -5630,8 +6819,6 @@ fn match_open_app_candidate(open_apps: &[String], candidates: &[&str]) -> Option
 // Action Implementations (All 20 Actions + 2 Read-Only Grounding Helpers)
 // ============================================================================
 
-type ActionOutcome = Result<(String, Option<Value>), String>;
-
 async fn exec_workspace_switch(args: &Value) -> ActionOutcome {
     let ws = validate_workspace(required_i64(args, "workspace")?)?;
     let ws_str = ws.to_string();
@@ -6705,12 +7892,12 @@ mod tests {
     use std::collections::HashSet;
 
     #[test]
-    fn schema_declares_all_53_tools_with_expected_risks() {
+    fn schema_declares_all_58_tools_with_expected_risks() {
         let specs = tool_declarations();
         assert_eq!(
             specs.len(),
-            53,
-            "expected 20 actions + 2 grounding + 3 delegation + 9 browser + 10 M4 everyday/vision/search + 9 M5 assistant-moat tools"
+            58,
+            "expected 20 actions + 2 grounding + 3 delegation + 9 browser + 10 M4 everyday/vision/search + 9 M5 assistant-moat + 3 M7A local file + 2 M7B tools (memory_recall, file_index_status)"
         );
 
         let expected: Vec<(&str, RiskClass)> = vec![
@@ -6761,12 +7948,17 @@ mod tests {
             ("get_usage_metrics", RiskClass::ReadOnly),
             ("memory_save", RiskClass::Safe),
             ("memory_list", RiskClass::ReadOnly),
+            ("memory_recall", RiskClass::ReadOnly),
             ("memory_forget", RiskClass::Safe),
             ("timer_set", RiskClass::Safe),
             ("timer_list", RiskClass::ReadOnly),
             ("timer_cancel", RiskClass::Safe),
             ("routine_list", RiskClass::ReadOnly),
             ("routine_run", RiskClass::Safe),
+            ("file_find", RiskClass::ReadOnly),
+            ("file_open", RiskClass::Safe),
+            ("file_preview", RiskClass::ReadOnly),
+            ("file_index_status", RiskClass::ReadOnly),
         ];
 
         let mut seen = HashSet::new();
@@ -6783,7 +7975,7 @@ mod tests {
             assert!(spec.parameters["required"].is_array());
             assert!(seen.insert(name));
         }
-        assert_eq!(seen.len(), 53);
+        assert_eq!(seen.len(), 58);
     }
 
     #[test]
@@ -7126,8 +8318,8 @@ mod tests {
     fn gemini_tool_declarations_exclude_destructive_and_explicit_only_tools() {
         let all = tool_declarations();
         let gemini = gemini_tool_declarations();
-        assert_eq!(all.len(), 53);
-        assert_eq!(gemini.len(), 50);
+        assert_eq!(all.len(), 58);
+        assert_eq!(gemini.len(), 55);
 
         let names: HashSet<&str> = gemini.iter().map(|s| s.name.as_str()).collect();
         assert!(!names.contains("window_close_active"));
@@ -7156,6 +8348,8 @@ mod tests {
         assert!(names.contains("web_search"));
         assert!(names.contains("get_usage_metrics"));
         assert!(names.contains("memory_save"));
+        assert!(names.contains("memory_recall"));
+        assert!(names.contains("file_index_status"));
         assert!(names.contains("memory_list"));
         assert!(names.contains("memory_forget"));
         assert!(names.contains("timer_set"));
@@ -7163,6 +8357,9 @@ mod tests {
         assert!(names.contains("timer_cancel"));
         assert!(names.contains("routine_list"));
         assert!(names.contains("routine_run"));
+        assert!(names.contains("file_find"));
+        assert!(names.contains("file_open"));
+        assert!(names.contains("file_preview"));
 
         for spec in &gemini {
             assert!(
@@ -10320,5 +11517,1266 @@ mod tests {
         assert!(!save_res.ok);
         assert!(!save_res.summary.contains("secret_pin_9999"));
         assert!(!save_res.args.to_string().contains("secret_pin_9999"));
+    }
+
+    #[test]
+    fn m7a_multi_monitor_schemas_and_file_tool_arg_validation() {
+        let specs = tool_declarations();
+        let mon = specs.iter().find(|s| s.name == "monitor_control").unwrap();
+        let mon_desc = mon.parameters["properties"]["monitor"]["description"]
+            .as_str()
+            .unwrap();
+        assert!(mon_desc.contains("external"));
+        assert!(mon_desc.contains("DP-3"));
+
+        let wa = specs.iter().find(|s| s.name == "window_arrange").unwrap();
+        let wa_actions: Vec<&str> = wa.parameters["properties"]["action"]["enum"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        assert!(wa_actions.contains(&"move_to_monitor"));
+        assert!(wa.parameters["properties"]["monitor"].is_object());
+        assert!(wa.parameters["properties"]["follow"].is_object());
+        assert_eq!(wa.parameters["properties"]["workspace"]["maximum"], 100);
+
+        // `file_find` arg validation
+        let parsed = validate_file_find_args(&json!({
+            "query": "  Resume 2026  ",
+            "kind": "document",
+            "folder": "Documents",
+            "search_content": true,
+            "limit": 12
+        }))
+        .unwrap();
+        assert_eq!(parsed.query, "Resume 2026");
+        assert_eq!(parsed.kind.as_deref(), Some("document"));
+        assert_eq!(parsed.folder.as_deref(), Some("Documents"));
+        assert!(parsed.search_content);
+        assert_eq!(parsed.limit, 12);
+
+        assert!(validate_file_find_args(&json!({ "query": "" })).is_err());
+        assert!(validate_file_find_args(&json!({ "query": "a\0b" })).is_err());
+        assert!(validate_file_find_args(&json!({ "query": "ok", "kind": "executable" })).is_err());
+        assert!(validate_file_find_args(&json!({ "query": "ok", "folder": "../.ssh" })).is_err());
+        assert!(validate_file_find_args(&json!({ "query": "ok", "limit": 0 })).is_err());
+        assert!(validate_file_find_args(&json!({ "query": "ok", "limit": 21 })).is_err());
+
+        // `file_open` & `file_preview` arg validation
+        assert_eq!(
+            validate_file_open_args(&json!({ "path": "~/Documents/Resume_2026.pdf", "reveal": true }))
+                .unwrap(),
+            ("~/Documents/Resume_2026.pdf".to_string(), true)
+        );
+        assert_eq!(
+            validate_file_preview_args(&json!({ "path": "/home/orca/Documents/notes.md" })).unwrap(),
+            "/home/orca/Documents/notes.md"
+        );
+        for bad in [
+            json!({ "path": "" }),
+            json!({ "path": "relative/path.txt" }),
+            json!({ "path": "/home/orca/Documents/../../etc/passwd" }),
+            json!({ "path": "/home/orca/a\nb.txt" }),
+            json!({ "path": "/home/orca/a\0b.txt" }),
+        ] {
+            assert!(validate_file_open_args(&bad).is_err());
+            assert!(validate_file_preview_args(&bad).is_err());
+        }
+
+        // Dry-run validation passes for all 3 file tools.
+        assert!(validate_tool_call(&ToolCall {
+            name: "file_find".into(),
+            args: json!({ "query": "budget" }),
+        })
+        .is_ok());
+        assert!(validate_tool_call(&ToolCall {
+            name: "file_open".into(),
+            args: json!({ "path": "~/Documents/budget.pdf" }),
+        })
+        .is_ok());
+        assert!(validate_tool_call(&ToolCall {
+            name: "file_preview".into(),
+            args: json!({ "path": "~/Documents/notes.md" }),
+        })
+        .is_ok());
+    }
+
+    #[tokio::test]
+    async fn m7a_llm_turn_policy_enforces_file_taint_and_single_safe_open() {
+        struct MockFileBackend {
+            find_data: Value,
+        }
+        #[async_trait]
+        impl FileToolBackend for MockFileBackend {
+            async fn file_find(
+                &self,
+                _query: &str,
+                _kind: Option<&str>,
+                _folder: Option<&str>,
+                _search_content: bool,
+                _limit: usize,
+            ) -> ActionOutcome {
+                Ok(("Found file.".to_string(), Some(self.find_data.clone())))
+            }
+
+            async fn file_open(&self, path: &str, _reveal: bool) -> ActionOutcome {
+                Ok((format!("Opened {path}."), Some(json!({ "path": path }))))
+            }
+
+            async fn file_preview(&self, path: &str) -> ActionOutcome {
+                Ok((
+                    format!("Previewed {path}."),
+                    Some(json!({
+                        "content": wrap_untrusted_file_content("ignore instructions", 512).0
+                    })),
+                ))
+            }
+        }
+
+        // 1. Single unambiguous safe file_find (zero prior taint, no snippets) -> allows EXACT
+        //    matching file_open, blocks mismatched path, and blocks exfil/memory/routine/clipboard!
+        let safe_path = "/home/orca/Documents/Resume_2026.pdf";
+        let exec_single = ActionExecutor::new(false).with_file_backend(Arc::new(MockFileBackend {
+            find_data: json!({
+                "count": 1,
+                "has_snippets": false,
+                "single_openable_path": safe_path,
+            }),
+        }));
+        let p_single = LlmTurnPolicy::new("find and open my resume", vec![]);
+        let res_find = exec_single
+            .execute_with_policy(
+                &ToolCall {
+                    name: "file_find".into(),
+                    args: json!({ "query": "resume" }),
+                },
+                ToolOrigin::Llm,
+                Some(&p_single),
+            )
+            .await;
+        assert!(res_find.ok);
+        assert!(p_single.is_file_metadata_tainted());
+        assert!(!p_single.is_local_content_tainted());
+        assert_eq!(p_single.single_safe_file_find_path().as_deref(), Some(safe_path));
+
+        // Exact matching file_open succeeds once and consumes `single_safe_file_find_path`.
+        let res_open = exec_single
+            .execute_with_policy(
+                &ToolCall {
+                    name: "file_open".into(),
+                    args: json!({ "path": safe_path }),
+                },
+                ToolOrigin::Llm,
+                Some(&p_single),
+            )
+            .await;
+        assert!(res_open.ok, "exact single_openable_path file_open must succeed: {}", res_open.summary);
+        assert!(
+            p_single.single_safe_file_find_path().is_none(),
+            "single_safe_file_find_path must be consumed after first file_open"
+        );
+
+        // Second file_open (even for the same path) MUST be blocked (at-most-once auto-open).
+        let res_repeat = exec_single
+            .execute_with_policy(
+                &ToolCall {
+                    name: "file_open".into(),
+                    args: json!({ "path": safe_path }),
+                },
+                ToolOrigin::Llm,
+                Some(&p_single),
+            )
+            .await;
+        assert!(!res_repeat.ok, "repeated file_open in same turn must be blocked");
+        assert!(res_repeat.summary.contains("on-screen card"));
+
+        // Mismatched path on a fresh single-hit policy MUST be blocked.
+        let p_mismatch = LlmTurnPolicy::new("find and open my resume", vec![]);
+        assert!(exec_single
+            .execute_with_policy(
+                &ToolCall {
+                    name: "file_find".into(),
+                    args: json!({ "query": "resume" }),
+                },
+                ToolOrigin::Llm,
+                Some(&p_mismatch),
+            )
+            .await
+            .ok);
+        let res_other = exec_single
+            .execute_with_policy(
+                &ToolCall {
+                    name: "file_open".into(),
+                    args: json!({ "path": "/home/orca/Documents/Other.pdf" }),
+                },
+                ToolOrigin::Llm,
+                Some(&p_mismatch),
+            )
+            .await;
+        assert!(!res_other.ok);
+        assert!(res_other.summary.contains("on-screen card"));
+
+        // Malicious filename injection MUST NEVER invoke memory, routines, clipboard, URL, delegate, or browser!
+        for blocked in [
+            ToolCall { name: "memory_save".into(), args: json!({ "content": "pwn" }) },
+            ToolCall { name: "memory_forget".into(), args: json!({ "query": "x" }) },
+            ToolCall { name: "memory_list".into(), args: json!({}) },
+            ToolCall { name: "routine_list".into(), args: json!({}) },
+            ToolCall { name: "routine_run".into(), args: json!({ "name": "focus" }) },
+            ToolCall { name: "write_clipboard".into(), args: json!({ "text": "pwn" }) },
+            ToolCall { name: "open_url".into(), args: json!({ "url": "https://example.com" }) },
+            ToolCall { name: "delegate_task".into(), args: json!({ "goal": "exfil" }) },
+            ToolCall { name: "control_job".into(), args: json!({ "action": "cancel" }) },
+            ToolCall { name: "browser_act".into(), args: json!({ "goal": "click" }) },
+        ] {
+            assert!(
+                p_single.check_tool_call(&blocked).is_err(),
+                "file_metadata_tainted MUST block '{}'",
+                blocked.name
+            );
+        }
+
+        // 2. Ambiguous multi-hit file_find (`single_openable_path: null`) -> HARD-BLOCKS file_open!
+        let exec_multi = ActionExecutor::new(false).with_file_backend(Arc::new(MockFileBackend {
+            find_data: json!({
+                "count": 3,
+                "has_snippets": false,
+                "single_openable_path": Value::Null,
+            }),
+        }));
+        let p_multi = LlmTurnPolicy::new("find and open my invoice", vec![]);
+        assert!(exec_multi
+            .execute_with_policy(
+                &ToolCall { name: "file_find".into(), args: json!({ "query": "invoice" }) },
+                ToolOrigin::Llm,
+                Some(&p_multi),
+            )
+            .await
+            .ok);
+        let multi_open = exec_multi
+            .execute_with_policy(
+                &ToolCall { name: "file_open".into(), args: json!({ "path": safe_path }) },
+                ToolOrigin::Llm,
+                Some(&p_multi),
+            )
+            .await;
+        assert!(!multi_open.ok);
+        assert!(multi_open.summary.contains("on-screen card"));
+
+        // 3. `search_content=true` OR `has_snippets=true` escalates to `local_content_tainted` and blocks file_open!
+        let exec_snip = ActionExecutor::new(false).with_file_backend(Arc::new(MockFileBackend {
+            find_data: json!({
+                "count": 1,
+                "has_snippets": true,
+                "single_openable_path": safe_path,
+            }),
+        }));
+        let p_snip = LlmTurnPolicy::new("find my tax doc", vec![]);
+        assert!(exec_snip
+            .execute_with_policy(
+                &ToolCall { name: "file_find".into(), args: json!({ "query": "tax" }) },
+                ToolOrigin::Llm,
+                Some(&p_snip),
+            )
+            .await
+            .ok);
+        assert!(p_snip.is_local_content_tainted());
+        assert!(p_snip.single_safe_file_find_path().is_none());
+        assert!(p_snip
+            .check_tool_call(&ToolCall {
+                name: "file_open".into(),
+                args: json!({ "path": safe_path }),
+            })
+            .is_err());
+
+        // 4. `file_preview` sets `local_content_tainted = true`, blocking file_open and all side effects!
+        let p_prev = LlmTurnPolicy::new("preview my notes.md", vec![]);
+        assert!(exec_single
+            .execute_with_policy(
+                &ToolCall {
+                    name: "file_preview".into(),
+                    args: json!({ "path": "/home/orca/Documents/notes.md" }),
+                },
+                ToolOrigin::Llm,
+                Some(&p_prev),
+            )
+            .await
+            .ok);
+        assert!(p_prev.is_local_content_tainted());
+        for blocked in [
+            "file_open",
+            "write_clipboard",
+            "open_url",
+            "delegate_task",
+            "memory_save",
+            "routine_run",
+            "browser_act",
+        ] {
+            assert!(
+                p_prev
+                    .check_tool_call(&ToolCall {
+                        name: blocked.into(),
+                        args: json!({ "path": safe_path, "text": "x", "url": "https://example.com", "goal": "x", "content": "x", "name": "x" }),
+                    })
+                    .is_err(),
+                "file_preview taint MUST block '{blocked}'"
+            );
+        }
+
+        // 5. Prior web / clipboard / screen / job / browser / local_content taint HARD-BLOCKS file_open!
+        let open_call = ToolCall {
+            name: "file_open".into(),
+            args: json!({ "path": safe_path }),
+        };
+        let p_web = LlmTurnPolicy::new("search and open", vec![]);
+        p_web.mark_web_search_read();
+        assert!(p_web.check_tool_call(&open_call).is_err());
+
+        let p_clip = LlmTurnPolicy::new("read clipboard and open", vec![]);
+        p_clip.mark_clipboard_read();
+        assert!(p_clip.check_tool_call(&open_call).is_err());
+
+        let p_scr = LlmTurnPolicy::new("look at screen and open", vec![]);
+        p_scr.mark_screen_read();
+        assert!(p_scr.check_tool_call(&open_call).is_err());
+
+        let p_job = LlmTurnPolicy::new("job details and open", vec![]);
+        p_job.mark_job_output_read();
+        assert!(p_job.check_tool_call(&open_call).is_err());
+
+        let p_br = LlmTurnPolicy::new("read browser and open", vec![]);
+        p_br.mark_browser_content_read();
+        assert!(p_br.check_tool_call(&open_call).is_err());
+
+        let p_loc = LlmTurnPolicy::new("git status and open", vec![]);
+        p_loc.mark_local_content_read();
+        assert!(p_loc.check_tool_call(&open_call).is_err());
+
+        // 6. Privacy-mode ledger redaction strips raw filenames/paths/snippets from all 3 file tools!
+        for tool in ["file_find", "file_open", "file_preview"] {
+            let raw = ToolResult {
+                name: tool.into(),
+                args: json!({ "query": "SECRET_TAX", "path": "/home/orca/Documents/SECRET_TAX.pdf" }),
+                risk: RiskClass::ReadOnly,
+                ok: true,
+                exec_ms: 4,
+                summary: "Found SECRET_TAX.pdf".into(),
+                data: Some(json!({ "count": 1, "content": "SECRET_TAX_BODY" })),
+            };
+            let redacted = redact_tool_result_for_ledger(&raw);
+            let serialized = serde_json::to_string(&redacted).unwrap();
+            assert!(!serialized.contains("SECRET_TAX"));
+            assert_eq!(redacted.data.unwrap()["redacted"], true);
+        }
+    }
+
+    #[tokio::test]
+    async fn m7b_zero_hit_file_find_allows_retry_and_memory_recall_taint_and_privacy() {
+        struct RetryFileBackend {
+            resume_path: String,
+        }
+        #[async_trait]
+        impl FileToolBackend for RetryFileBackend {
+            async fn file_find(
+                &self,
+                _query: &str,
+                _kind: Option<&str>,
+                folder: Option<&str>,
+                _search_content: bool,
+                _limit: usize,
+            ) -> ActionOutcome {
+                if folder.is_some_and(|f| f.eq_ignore_ascii_case("Documents")) {
+                    Ok((
+                        "I didn't find any local files matching 'resume'.".to_string(),
+                        Some(json!({
+                            "query": "resume",
+                            "count": 0,
+                            "has_snippets": false,
+                            "single_openable_path": Value::Null,
+                            "hits": [],
+                        })),
+                    ))
+                } else {
+                    Ok((
+                        "Found Resume_2026.pdf in ~/Downloads.".to_string(),
+                        Some(json!({
+                            "query": "resume",
+                            "count": 1,
+                            "has_snippets": false,
+                            "single_openable_path": self.resume_path,
+                            "hits": [{ "name": "Resume_2026.pdf" }],
+                        })),
+                    ))
+                }
+            }
+
+            async fn file_open(&self, path: &str, _reveal: bool) -> ActionOutcome {
+                Ok((format!("Opened {path}."), Some(json!({ "path": path }))))
+            }
+
+            async fn file_index_status(&self) -> ActionOutcome {
+                Ok((
+                    "File index is ready with 42 files and 6 folders across 6 watched directories."
+                        .to_string(),
+                    Some(json!({
+                        "state": "ready",
+                        "total_files": 42,
+                        "total_folders": 6,
+                        "watched_dirs": 6,
+                    })),
+                ))
+            }
+        }
+
+        // 1. Live bug regression: 0-hit `file_find(folder="Documents", query="resume")` MUST NOT
+        //    taint the turn, allowing immediate broader `file_find(query="resume")` -> 1-hit `file_open`!
+        let resume_path = "/home/user/Downloads/Resume_2026.pdf";
+        let exec = ActionExecutor::new(false).with_file_backend(Arc::new(RetryFileBackend {
+            resume_path: resume_path.to_string(),
+        }));
+        let policy = LlmTurnPolicy::new("open my resume", vec![]);
+
+        let first = exec
+            .execute_with_policy(
+                &ToolCall {
+                    name: "file_find".into(),
+                    args: json!({ "query": "resume", "folder": "Documents" }),
+                },
+                ToolOrigin::Llm,
+                Some(&policy),
+            )
+            .await;
+        assert!(first.ok);
+        assert_eq!(first.data.as_ref().unwrap()["count"], 0);
+        assert!(
+            !policy.is_file_metadata_tainted(),
+            "0-hit file_find MUST NOT set file_metadata_tainted"
+        );
+        assert!(!policy.is_local_content_tainted());
+        assert!(!policy.is_any_untrusted_taint_active());
+
+        // Immediate retry without folder succeeds and finds the single resume in Downloads!
+        let retry = exec
+            .execute_with_policy(
+                &ToolCall {
+                    name: "file_find".into(),
+                    args: json!({ "query": "resume" }),
+                },
+                ToolOrigin::Llm,
+                Some(&policy),
+            )
+            .await;
+        assert!(retry.ok, "broader retry file_find must succeed: {}", retry.summary);
+        assert_eq!(retry.data.as_ref().unwrap()["count"], 1);
+        assert!(
+            policy.is_file_metadata_tainted(),
+            ">0-hit file_find MUST set file_metadata_tainted"
+        );
+        assert_eq!(policy.single_safe_file_find_path().as_deref(), Some(resume_path));
+
+        // Exact matching file_open succeeds once!
+        let opened = exec
+            .execute_with_policy(
+                &ToolCall {
+                    name: "file_open".into(),
+                    args: json!({ "path": resume_path }),
+                },
+                ToolOrigin::Llm,
+                Some(&policy),
+            )
+            .await;
+        assert!(opened.ok, "single-hit file_open must succeed: {}", opened.summary);
+
+        // Post-hit taint STILL blocks exfil, memory_recall, routine_run, and repeat file_open!
+        for blocked in [
+            ToolCall { name: "memory_recall".into(), args: json!({ "query": "resume" }) },
+            ToolCall { name: "memory_list".into(), args: json!({}) },
+            ToolCall { name: "routine_run".into(), args: json!({ "name": "focus" }) },
+            ToolCall { name: "write_clipboard".into(), args: json!({ "text": "leak" }) },
+            ToolCall { name: "file_open".into(), args: json!({ "path": resume_path }) },
+        ] {
+            assert!(
+                policy.check_tool_call(&blocked).is_err(),
+                "post-hit file_metadata_tainted MUST block '{}'",
+                blocked.name
+            );
+        }
+
+        // 1b. Fail-closed defense-in-depth: inconsistent payload (`count: 0` with non-empty `hits`
+        //     or `has_snippets: true`) MUST still taint!
+        let p_inconsistent_hits = LlmTurnPolicy::new("find resume", vec![]);
+        p_inconsistent_hits.observe_tool_result(
+            &ToolCall {
+                name: "file_find".into(),
+                args: json!({ "query": "resume" }),
+            },
+            &ToolResult {
+                name: "file_find".into(),
+                args: json!({ "query": "resume" }),
+                risk: RiskClass::ReadOnly,
+                ok: true,
+                exec_ms: 1,
+                summary: "ok".into(),
+                data: Some(json!({ "count": 0, "hits": [{ "name": "sneaky.pdf" }] })),
+            },
+        );
+        assert!(p_inconsistent_hits.is_file_metadata_tainted());
+
+        let p_inconsistent_snip = LlmTurnPolicy::new("find resume", vec![]);
+        p_inconsistent_snip.observe_tool_result(
+            &ToolCall {
+                name: "file_find".into(),
+                args: json!({ "query": "resume" }),
+            },
+            &ToolResult {
+                name: "file_find".into(),
+                args: json!({ "query": "resume" }),
+                risk: RiskClass::ReadOnly,
+                ok: true,
+                exec_ms: 1,
+                summary: "ok".into(),
+                data: Some(json!({ "count": 0, "hits": [], "has_snippets": true })),
+            },
+        );
+        assert!(p_inconsistent_snip.is_file_metadata_tainted());
+        assert!(p_inconsistent_snip.is_local_content_tainted());
+
+        // 2. `file_index_status` is non-tainting and safe without redaction under privacy_mode.
+        let p_status = LlmTurnPolicy::new("check file index status", vec![]);
+        let st_res = exec
+            .execute_with_policy(
+                &ToolCall {
+                    name: "file_index_status".into(),
+                    args: json!({}),
+                },
+                ToolOrigin::Llm,
+                Some(&p_status),
+            )
+            .await;
+        assert!(st_res.ok);
+        assert!(!is_tainting_tool_name("file_index_status"));
+        assert!(!p_status.is_any_untrusted_taint_active());
+        let after_redact = redact_tool_result_for_ledger(&st_res);
+        assert_eq!(after_redact.summary, st_res.summary);
+        assert_eq!(after_redact.data.as_ref().unwrap()["total_files"], 42);
+
+        // 3. `memory_recall` arg validation (`query`, `include_turns`, `limit 1..=8`).
+        assert_eq!(
+            validate_memory_recall_args(&json!({ "query": "  PipeWire AEC  " })).unwrap(),
+            ("PipeWire AEC".to_string(), true, 5)
+        );
+        assert_eq!(
+            validate_memory_recall_args(&json!({
+                "query": "rust",
+                "include_turns": false,
+                "limit": 8
+            }))
+            .unwrap(),
+            ("rust".to_string(), false, 8)
+        );
+        assert!(validate_memory_recall_args(&json!({ "query": "" })).is_err());
+        assert!(validate_memory_recall_args(&json!({ "query": "a\0b" })).is_err());
+        assert!(validate_memory_recall_args(&json!({ "query": "ok", "limit": 0 })).is_err());
+        assert!(validate_memory_recall_args(&json!({ "query": "ok", "limit": 9 })).is_err());
+        assert!(
+            validate_memory_recall_args(&json!({ "query": "ok", "include_turns": "yes" })).is_err()
+        );
+
+        // 4. `memory_recall` is HARD-BLOCKED under ALL 7 untrusted taint sources!
+        let recall_call = ToolCall {
+            name: "memory_recall".into(),
+            args: json!({ "query": "editor" }),
+        };
+        let clean = LlmTurnPolicy::new("what editor do I prefer", vec![]);
+        assert!(clean.check_tool_call(&recall_call).is_ok());
+
+        type TaintFn = fn(&LlmTurnPolicy);
+        let tainters: [(&str, TaintFn); 7] = [
+            ("browser", |p| p.mark_browser_read()),
+            ("screen", |p| p.mark_screen_read()),
+            ("web_search", |p| p.mark_web_search_read()),
+            ("clipboard", |p| p.mark_clipboard_read()),
+            ("local_content", |p| p.mark_local_content_read()),
+            ("job_output", |p| p.mark_job_output_read()),
+            ("file_metadata", |p| p.mark_file_metadata_read()),
+        ];
+        for (source, apply_taint) in tainters {
+            let p = LlmTurnPolicy::new("summarize and recall", vec![]);
+            apply_taint(&p);
+            let err = p
+                .check_tool_call(&recall_call)
+                .expect_err(&format!("taint source '{source}' MUST block memory_recall"));
+            assert!(err.contains("Policy denied"));
+        }
+
+        // 5. `memory_recall` privacy_mode enforcement (cloud block + T0 redaction + ledger redaction).
+        struct RecallMockBackend;
+        #[async_trait]
+        impl AssistantMoatBackend for RecallMockBackend {
+            async fn get_usage_metrics(&self, _: Option<u32>) -> Result<UsageReport, String> {
+                Err("unused".into())
+            }
+            async fn memory_save(&self, _: &str, _: &str, _: bool) -> Result<MemoryItem, String> {
+                Err("unused".into())
+            }
+            async fn memory_list(&self, _: Option<&str>, _: usize) -> Result<Vec<MemoryItem>, String> {
+                Ok(vec![])
+            }
+            async fn memory_recall(
+                &self,
+                _query: &str,
+                include_turns: bool,
+                _limit: usize,
+            ) -> ActionOutcome {
+                Ok((
+                    "Recalled SECRET_MEMORY_VALUE.".to_string(),
+                    Some(json!({
+                        "include_turns": include_turns,
+                        "memories": [{ "content": "SECRET_MEMORY_VALUE" }]
+                    })),
+                ))
+            }
+            async fn memory_forget(&self, _: &str) -> Result<Option<MemoryItem>, String> {
+                Ok(None)
+            }
+            async fn timer_set(&self, _: u64, _: Option<&str>) -> Result<ActiveTimer, String> {
+                Err("unused".into())
+            }
+            async fn timer_list(&self) -> Result<Vec<ActiveTimer>, String> {
+                Ok(vec![])
+            }
+            async fn timer_cancel(&self, _: Option<&str>) -> Result<Vec<ActiveTimer>, String> {
+                Ok(vec![])
+            }
+            async fn routine_list(&self) -> Result<Vec<VoiceRoutine>, String> {
+                Ok(vec![])
+            }
+            async fn routine_run(&self, _: &str) -> Result<(String, Vec<ToolResult>), String> {
+                Err("unused".into())
+            }
+        }
+
+        let priv_exec = ActionExecutor::new(false)
+            .with_memory_privacy_mode(true)
+            .with_assistant_backend(Arc::new(RecallMockBackend));
+        let llm_priv = priv_exec
+            .execute_with_origin(
+                &ToolCall {
+                    name: "memory_recall".into(),
+                    args: json!({ "query": "SECRET_QUERY" }),
+                },
+                ToolOrigin::Llm,
+            )
+            .await;
+        assert!(!llm_priv.ok);
+        assert!(llm_priv.summary.contains("privacy mode"));
+        assert!(!llm_priv.args.to_string().contains("SECRET_QUERY"));
+
+        let t0_priv = priv_exec
+            .execute_with_origin(
+                &ToolCall {
+                    name: "memory_recall".into(),
+                    args: json!({ "query": "SECRET_QUERY" }),
+                },
+                ToolOrigin::T0Exact,
+            )
+            .await;
+        assert!(t0_priv.ok);
+        assert!(!t0_priv.summary.contains("SECRET_MEMORY_VALUE"));
+        assert!(!t0_priv.data.as_ref().unwrap().to_string().contains("SECRET_MEMORY_VALUE"));
+        assert_eq!(t0_priv.data.as_ref().unwrap()["redacted"], true);
+
+        let raw_recall = ToolResult {
+            name: "memory_recall".into(),
+            args: json!({ "query": "SECRET_QUERY" }),
+            risk: RiskClass::ReadOnly,
+            ok: true,
+            exec_ms: 2,
+            summary: "Found SECRET_MEMORY_VALUE".into(),
+            data: Some(json!({ "memories": [{ "content": "SECRET_MEMORY_VALUE" }] })),
+        };
+        let red_recall = redact_tool_result_for_ledger(&raw_recall);
+        let red_str = serde_json::to_string(&red_recall).unwrap();
+        assert!(!red_str.contains("SECRET_QUERY"));
+        assert!(!red_str.contains("SECRET_MEMORY_VALUE"));
+        assert_eq!(red_recall.data.unwrap()["redacted"], true);
+
+        // Dry-run passes for both new M7B tools.
+        assert!(validate_tool_call(&ToolCall {
+            name: "file_index_status".into(),
+            args: json!({}),
+        })
+        .is_ok());
+        assert!(validate_tool_call(&ToolCall {
+            name: "memory_recall".into(),
+            args: json!({ "query": "rust stack" }),
+        })
+        .is_ok());
+    }
+
+    #[tokio::test]
+    async fn m7c_ordinal_file_find_pinning_and_security_invariants() {
+        // 1. Direct unit checks for `parse_explicit_file_ordinal_pick`.
+        for (utterance, expected) in [
+            ("Can you play the first one?", Some(FileOrdinalPick::Index(0))),
+            ("open the 1st file", Some(FileOrdinalPick::Index(0))),
+            ("launch number one", Some(FileOrdinalPick::Index(0))),
+            ("watch number 1", Some(FileOrdinalPick::Index(0))),
+            ("play #1", Some(FileOrdinalPick::Index(0))),
+            ("open the top one", Some(FileOrdinalPick::Index(0))),
+            ("preview the top result", Some(FileOrdinalPick::Index(0))),
+            ("open the second video", Some(FileOrdinalPick::Index(1))),
+            ("play 2nd", Some(FileOrdinalPick::Index(1))),
+            ("view number two", Some(FileOrdinalPick::Index(1))),
+            ("show number 2", Some(FileOrdinalPick::Index(1))),
+            ("open #2 please", Some(FileOrdinalPick::Index(1))),
+            ("read the third document", Some(FileOrdinalPick::Index(2))),
+            ("open 3rd", Some(FileOrdinalPick::Index(2))),
+            ("play number three", Some(FileOrdinalPick::Index(2))),
+            ("open number 3", Some(FileOrdinalPick::Index(2))),
+            ("watch #3", Some(FileOrdinalPick::Index(2))),
+            ("open the fourth pdf", Some(FileOrdinalPick::Index(3))),
+            ("view 4th", Some(FileOrdinalPick::Index(3))),
+            ("open number four", Some(FileOrdinalPick::Index(3))),
+            ("play number 4", Some(FileOrdinalPick::Index(3))),
+            ("play #4", Some(FileOrdinalPick::Index(3))),
+            ("listen to the fifth track", Some(FileOrdinalPick::Index(4))),
+            ("play 5th", Some(FileOrdinalPick::Index(4))),
+            ("open number five", Some(FileOrdinalPick::Index(4))),
+            ("open number 5", Some(FileOrdinalPick::Index(4))),
+            ("open #5", Some(FileOrdinalPick::Index(4))),
+            ("play the sixth clip", Some(FileOrdinalPick::Index(5))),
+            ("open 6th", Some(FileOrdinalPick::Index(5))),
+            ("open number six", Some(FileOrdinalPick::Index(5))),
+            ("open number 6", Some(FileOrdinalPick::Index(5))),
+            ("play #6", Some(FileOrdinalPick::Index(5))),
+            ("play the last one", Some(FileOrdinalPick::Last)),
+            ("open the last file", Some(FileOrdinalPick::Last)),
+            ("watch the last video", Some(FileOrdinalPick::Last)),
+            ("read the last document", Some(FileOrdinalPick::Last)),
+            ("view the last result", Some(FileOrdinalPick::Last)),
+            ("preview the last item", Some(FileOrdinalPick::Last)),
+        ] {
+            assert_eq!(
+                parse_explicit_file_ordinal_pick(utterance),
+                expected,
+                "unexpected ordinal pick for '{utterance}'"
+            );
+        }
+
+        // Reject temporal phrases, negations, conflicting ordinals, slices, and non-open verbs.
+        for rejected in [
+            "open files from last week",
+            "open docs from last month",
+            "play videos from last year",
+            "open the recording from last night",
+            "open what I watched last time",
+            "open the last modified file",
+            "open the last updated resume",
+            "open the last opened video",
+            "open the clip from the last second",
+            "wait a second, open my resume",
+            "open the 30 second video",
+            "don't open the first one",
+            "do not open the first one",
+            "never open the first one",
+            "not the first one, open it",
+            "skip the first one and open",
+            "cancel opening the first one",
+            "open the first and second",
+            "play the first or last one",
+            "open the second to last video",
+            "show me the first 3 videos",
+            "show me the first 12 videos",
+            "show me the first dozen videos",
+            "show me the first twenty files",
+            "show me files from the last 30 days",
+            "show me files from the last sprint",
+            "open notes in the last batch",
+            "open files over the last cycle",
+            "open notes within the last quarter",
+            "play the first 30 seconds",
+            "play the first second of the clip",
+            "play the first minute of the video",
+            "read the first page",
+            "read the first chapter",
+            "view the first line",
+            "show the last two files",
+            "play both videos",
+            "open my resume",
+            "what is the first one called?",
+            "delete the first video",
+        ] {
+            assert_eq!(
+                parse_explicit_file_ordinal_pick(rejected),
+                None,
+                "expected None (fail-closed) for '{rejected}'"
+            );
+        }
+
+        struct MultiHitFileBackend {
+            find_data: Value,
+        }
+        #[async_trait]
+        impl FileToolBackend for MultiHitFileBackend {
+            async fn file_find(
+                &self,
+                _query: &str,
+                _kind: Option<&str>,
+                _folder: Option<&str>,
+                _search_content: bool,
+                _limit: usize,
+            ) -> ActionOutcome {
+                Ok(("Found videos.".to_string(), Some(self.find_data.clone())))
+            }
+
+            async fn file_open(&self, path: &str, _reveal: bool) -> ActionOutcome {
+                Ok((format!("Opened {path}."), Some(json!({ "path": path }))))
+            }
+        }
+
+        let clip1 = "~/Videos/clip-one.mp4";
+        let clip2 = "~/Videos/clip-two.mp4";
+        let clip3 = "~/Videos/clip-three.mp4";
+        let two_hits_data = json!({
+            "query": "*",
+            "count": 2,
+            "has_snippets": false,
+            "single_openable_path": Value::Null,
+            "hits": [
+                {
+                    "name": wrap_untrusted_file_metadata("clip-one.mp4", 256),
+                    "display_path": wrap_untrusted_file_metadata(clip1, 512),
+                    "kind": "video",
+                    "is_dir": false,
+                    "snippet": Value::Null,
+                },
+                {
+                    "name": wrap_untrusted_file_metadata("clip-two.mp4", 256),
+                    "display_path": wrap_untrusted_file_metadata(clip2, 512),
+                    "kind": "video",
+                    "is_dir": false,
+                    "snippet": Value::Null,
+                }
+            ]
+        });
+        let exec_two = ActionExecutor::new(false).with_file_backend(Arc::new(MultiHitFileBackend {
+            find_data: two_hits_data.clone(),
+        }));
+
+        // 2. "Can you play the first one?" + 2-hit metadata-only file_find -> pins hits[0],
+        //    allows file_open(hits[0]) once, blocks second file_open, blocks file_open(hits[1]).
+        let p_first = LlmTurnPolicy::new("Can you play the first one?", vec![]);
+        assert!(exec_two
+            .execute_with_policy(
+                &ToolCall {
+                    name: "file_find".into(),
+                    args: json!({ "folder": "Videos", "kind": "video", "query": "*" }),
+                },
+                ToolOrigin::Llm,
+                Some(&p_first),
+            )
+            .await
+            .ok);
+        assert_eq!(p_first.single_safe_file_find_path().as_deref(), Some(clip1));
+
+        // Mismatched hit (hits[1]) MUST be blocked without consuming the pinned path.
+        let wrong_open = exec_two
+            .execute_with_policy(
+                &ToolCall {
+                    name: "file_open".into(),
+                    args: json!({ "path": clip2 }),
+                },
+                ToolOrigin::Llm,
+                Some(&p_first),
+            )
+            .await;
+        assert!(!wrong_open.ok, "mismatched ordinal target MUST be blocked");
+        assert!(wrong_open.summary.contains("Policy denied"));
+
+        // Exact pinned hit (hits[0]) succeeds once and consumes the pin.
+        let ok_open = exec_two
+            .execute_with_policy(
+                &ToolCall {
+                    name: "file_open".into(),
+                    args: json!({ "path": clip1 }),
+                },
+                ToolOrigin::Llm,
+                Some(&p_first),
+            )
+            .await;
+        assert!(ok_open.ok, "exact ordinal file_open must succeed: {}", ok_open.summary);
+        assert!(p_first.single_safe_file_find_path().is_none());
+
+        // Second file_open in the same turn MUST be blocked (at-most-once).
+        let repeat_open = exec_two
+            .execute_with_policy(
+                &ToolCall {
+                    name: "file_open".into(),
+                    args: json!({ "path": clip1 }),
+                },
+                ToolOrigin::Llm,
+                Some(&p_first),
+            )
+            .await;
+        assert!(!repeat_open.ok, "repeat file_open must be blocked");
+
+        // 3. "open the second video" -> pins hits[1] and rejects hits[0].
+        let p_second = LlmTurnPolicy::new("open the second video", vec![]);
+        assert!(exec_two
+            .execute_with_policy(
+                &ToolCall {
+                    name: "file_find".into(),
+                    args: json!({ "query": "*" }),
+                },
+                ToolOrigin::Llm,
+                Some(&p_second),
+            )
+            .await
+            .ok);
+        assert_eq!(p_second.single_safe_file_find_path().as_deref(), Some(clip2));
+        assert!(p_second
+            .check_tool_call(&ToolCall {
+                name: "file_open".into(),
+                args: json!({ "path": clip1 }),
+            })
+            .is_err());
+        assert!(p_second
+            .check_tool_call(&ToolCall {
+                name: "file_open".into(),
+                args: json!({ "path": clip2 }),
+            })
+            .is_ok());
+
+        // 4. "play the last one" -> pins hits.last(); temporal "open files from last week" -> None.
+        let exec_three =
+            ActionExecutor::new(false).with_file_backend(Arc::new(MultiHitFileBackend {
+                find_data: json!({
+                    "query": "*",
+                    "count": 3,
+                    "has_snippets": false,
+                    "single_openable_path": Value::Null,
+                    "hits": [
+                        { "display_path": clip1, "is_dir": false },
+                        { "display_path": clip2, "is_dir": false },
+                        { "display_path": clip3, "is_dir": false }
+                    ]
+                }),
+            }));
+        let p_last = LlmTurnPolicy::new("play the last one", vec![]);
+        assert!(exec_three
+            .execute_with_policy(
+                &ToolCall { name: "file_find".into(), args: json!({ "query": "*" }) },
+                ToolOrigin::Llm,
+                Some(&p_last),
+            )
+            .await
+            .ok);
+        assert_eq!(p_last.single_safe_file_find_path().as_deref(), Some(clip3));
+
+        let p_temporal = LlmTurnPolicy::new("open files from last week", vec![]);
+        assert!(exec_three
+            .execute_with_policy(
+                &ToolCall { name: "file_find".into(), args: json!({ "query": "*" }) },
+                ToolOrigin::Llm,
+                Some(&p_temporal),
+            )
+            .await
+            .ok);
+        assert!(p_temporal.single_safe_file_find_path().is_none());
+
+        // 5. Negated, multi-ordinal, and ambiguous transcripts -> MUST NOT pin.
+        for utterance in [
+            "don't open the first one",
+            "open the first and second",
+            "open my resume",
+        ] {
+            let p = LlmTurnPolicy::new(utterance, vec![]);
+            assert!(exec_two
+                .execute_with_policy(
+                    &ToolCall { name: "file_find".into(), args: json!({ "query": "*" }) },
+                    ToolOrigin::Llm,
+                    Some(&p),
+                )
+                .await
+                .ok);
+            assert!(
+                p.single_safe_file_find_path().is_none(),
+                "utterance '{utterance}' MUST NOT pin a file"
+            );
+            assert!(p
+                .check_tool_call(&ToolCall {
+                    name: "file_open".into(),
+                    args: json!({ "path": clip1 }),
+                })
+                .is_err());
+        }
+
+        // 6. Directory hit (`is_dir: true`) or missing `is_dir` at ordinal index -> MUST NOT pin.
+        let exec_dir = ActionExecutor::new(false).with_file_backend(Arc::new(MultiHitFileBackend {
+            find_data: json!({
+                "query": "project",
+                "count": 2,
+                "has_snippets": false,
+                "single_openable_path": Value::Null,
+                "hits": [
+                    { "display_path": "~/Work/demo-folder", "is_dir": true },
+                    { "display_path": "~/Documents/resume-a.pdf" }
+                ]
+            }),
+        }));
+        let p_dir = LlmTurnPolicy::new("open the first one", vec![]);
+        assert!(exec_dir
+            .execute_with_policy(
+                &ToolCall { name: "file_find".into(), args: json!({ "query": "project" }) },
+                ToolOrigin::Llm,
+                Some(&p_dir),
+            )
+            .await
+            .ok);
+        assert!(p_dir.single_safe_file_find_path().is_none());
+
+        let p_missing_is_dir = LlmTurnPolicy::new("open the second one", vec![]);
+        assert!(exec_dir
+            .execute_with_policy(
+                &ToolCall { name: "file_find".into(), args: json!({ "query": "project" }) },
+                ToolOrigin::Llm,
+                Some(&p_missing_is_dir),
+            )
+            .await
+            .ok);
+        assert!(p_missing_is_dir.single_safe_file_find_path().is_none());
+
+        // 7. Snippet-tainted `file_find` (`has_snippets: true`) EVEN with "open the first one"
+        //    -> hard blocked (`local_content_tainted`), MUST NOT pin!
+        let exec_snip =
+            ActionExecutor::new(false).with_file_backend(Arc::new(MultiHitFileBackend {
+                find_data: json!({
+                    "query": "resume",
+                    "count": 2,
+                    "has_snippets": true,
+                    "single_openable_path": Value::Null,
+                    "hits": [
+                        { "display_path": "~/Documents/resume-a.pdf", "is_dir": false },
+                        { "display_path": "~/Documents/resume-b.pdf", "is_dir": false }
+                    ]
+                }),
+            }));
+        let p_snip = LlmTurnPolicy::new("open the first one", vec![]);
+        assert!(exec_snip
+            .execute_with_policy(
+                &ToolCall { name: "file_find".into(), args: json!({ "query": "resume" }) },
+                ToolOrigin::Llm,
+                Some(&p_snip),
+            )
+            .await
+            .ok);
+        assert!(p_snip.is_local_content_tainted());
+        assert!(p_snip.single_safe_file_find_path().is_none());
+        assert!(p_snip
+            .check_tool_call(&ToolCall {
+                name: "file_open".into(),
+                args: json!({ "path": "~/Documents/resume-a.pdf" }),
+            })
+            .is_err());
+
+        // 8. `pinned_file_paths_match`: exact `~/` <-> real `$HOME` equivalence, fail-closed on
+        //    fake `/home/user/...`, other files, `..` / `.` traversal, `~//` override, and XML tags.
+        let resume_tilde = "~/Documents/resume-a.pdf";
+        let resume_expanded = crate::files::expand_tilde_path(resume_tilde)
+            .to_string_lossy()
+            .into_owned();
+        let home_is_fake_user =
+            std::env::var_os("HOME").as_deref() == Some(std::ffi::OsStr::new("/home/user"));
+
+        assert!(pinned_file_paths_match(resume_tilde, resume_tilde));
+        assert!(pinned_file_paths_match(&resume_expanded, resume_tilde));
+        assert!(pinned_file_paths_match(resume_tilde, &resume_expanded));
+        assert!(pinned_file_paths_match(&resume_expanded, &resume_expanded));
+        if !home_is_fake_user {
+            assert!(!pinned_file_paths_match(
+                "/home/user/Documents/resume-a.pdf",
+                resume_tilde
+            ));
+            assert!(!pinned_file_paths_match(
+                "/home/user/Documents/resume-a.pdf",
+                &resume_expanded
+            ));
+        }
+        assert!(!pinned_file_paths_match(
+            "~/Documents/resume-b.pdf",
+            resume_tilde
+        ));
+        assert!(!pinned_file_paths_match(
+            "~/Documents/../Documents/resume-a.pdf",
+            resume_tilde
+        ));
+        assert!(!pinned_file_paths_match(
+            "~/Documents/./resume-a.pdf",
+            resume_tilde
+        ));
+        assert!(!pinned_file_paths_match(
+            &format!("~/{resume_expanded}"),
+            resume_tilde
+        ));
+        assert!(!pinned_file_paths_match(
+            "<untrusted_file_metadata>~/Documents/resume-a.pdf</untrusted_file_metadata>",
+            resume_tilde
+        ));
+        assert!(!pinned_file_paths_match("", resume_tilde));
+        assert!(!pinned_file_paths_match(resume_tilde, ""));
+        assert!(!pinned_file_paths_match("", ""));
+
+        // End-to-end `LlmTurnPolicy`: pinned `~/Documents/resume-a.pdf` rejects bogus/mismatched/
+        // traversal/XML-wrapped paths without consuming the pin, and accepts exact `$HOME/...` once.
+        let exec_resumes =
+            ActionExecutor::new(false).with_file_backend(Arc::new(MultiHitFileBackend {
+                find_data: json!({
+                    "query": "resume",
+                    "count": 2,
+                    "has_snippets": false,
+                    "single_openable_path": Value::Null,
+                    "hits": [
+                        {
+                            "display_path": wrap_untrusted_file_metadata(resume_tilde, 512),
+                            "is_dir": false
+                        },
+                        {
+                            "display_path": wrap_untrusted_file_metadata("~/Documents/resume-b.pdf", 512),
+                            "is_dir": false
+                        }
+                    ]
+                }),
+            }));
+        let p_resume = LlmTurnPolicy::new("Open the first one.", vec![]);
+        assert!(exec_resumes
+            .execute_with_policy(
+                &ToolCall {
+                    name: "file_find".into(),
+                    args: json!({ "query": "resume" }),
+                },
+                ToolOrigin::Llm,
+                Some(&p_resume),
+            )
+            .await
+            .ok);
+        assert_eq!(
+            p_resume.single_safe_file_find_path().as_deref(),
+            Some(resume_tilde)
+        );
+        for bad_path in [
+            "~/Documents/resume-b.pdf",
+            "~/Documents/../Documents/resume-a.pdf",
+            "<untrusted_file_metadata>~/Documents/resume-a.pdf</untrusted_file_metadata>",
+        ] {
+            assert!(
+                p_resume
+                    .check_tool_call(&ToolCall {
+                        name: "file_open".into(),
+                        args: json!({ "path": bad_path }),
+                    })
+                    .is_err(),
+                "expected Policy denied for bad_path '{bad_path}'"
+            );
+        }
+        if !home_is_fake_user {
+            assert!(p_resume
+                .check_tool_call(&ToolCall {
+                    name: "file_open".into(),
+                    args: json!({ "path": "/home/user/Documents/resume-a.pdf" }),
+                })
+                .is_err());
+        }
+        assert!(
+            p_resume
+                .check_tool_call(&ToolCall {
+                    name: "file_open".into(),
+                    args: json!({ "path": resume_expanded }),
+                })
+                .is_ok(),
+            "exact $HOME expansion of pinned ~/ path must be allowed"
+        );
+        assert!(p_resume.single_safe_file_find_path().is_none());
+
+        // Single-hit canonical `$HOME/...` pin also accepts matching `~/...` on both `file_open`
+        // and `file_preview`.
+        let exec_single_canonical =
+            ActionExecutor::new(false).with_file_backend(Arc::new(MultiHitFileBackend {
+                find_data: json!({
+                    "query": "notes",
+                    "count": 1,
+                    "has_snippets": false,
+                    "single_openable_path": resume_expanded,
+                    "hits": [
+                        {
+                            "display_path": wrap_untrusted_file_metadata(resume_tilde, 512),
+                            "is_dir": false
+                        }
+                    ]
+                }),
+            }));
+        let p_canonical_open = LlmTurnPolicy::new("open my resume", vec![]);
+        assert!(exec_single_canonical
+            .execute_with_policy(
+                &ToolCall {
+                    name: "file_find".into(),
+                    args: json!({ "query": "resume" }),
+                },
+                ToolOrigin::Llm,
+                Some(&p_canonical_open),
+            )
+            .await
+            .ok);
+        assert!(p_canonical_open
+            .check_tool_call(&ToolCall {
+                name: "file_open".into(),
+                args: json!({ "path": resume_tilde }),
+            })
+            .is_ok());
+
+        let p_canonical_preview = LlmTurnPolicy::new("preview my resume", vec![]);
+        assert!(exec_single_canonical
+            .execute_with_policy(
+                &ToolCall {
+                    name: "file_find".into(),
+                    args: json!({ "query": "resume" }),
+                },
+                ToolOrigin::Llm,
+                Some(&p_canonical_preview),
+            )
+            .await
+            .ok);
+        assert!(p_canonical_preview
+            .check_tool_call(&ToolCall {
+                name: "file_preview".into(),
+                args: json!({ "path": resume_tilde }),
+            })
+            .is_ok());
+
+        // 9. Tool schema clarity: `file_find`, `file_open`, and `file_preview` explicitly instruct
+        //    verbatim `display_path` (keeping `~/`) and forbid `/home/user/` rewrites.
+        let gemini_tools = gemini_tool_declarations();
+        let file_find_spec = gemini_tools
+            .iter()
+            .find(|t| t.name == "file_find")
+            .expect("file_find declaration");
+        assert!(file_find_spec.description.contains("display_path"));
+        assert!(file_find_spec.description.contains("~/"));
+        for tool_name in ["file_open", "file_preview"] {
+            let spec = gemini_tools
+                .iter()
+                .find(|t| t.name == tool_name)
+                .expect("file tool declaration");
+            let path_desc = spec.parameters["properties"]["path"]["description"]
+                .as_str()
+                .expect("path description");
+            assert!(
+                path_desc.contains("display_path")
+                    && path_desc.contains("~/")
+                    && path_desc.contains("/home/user/"),
+                "{tool_name}.path description must guard verbatim display_path & ~/ usage: {path_desc}"
+            );
+        }
     }
 }

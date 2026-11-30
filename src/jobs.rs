@@ -1814,7 +1814,8 @@ impl JobManager {
         Ok(adapter)
     }
 
-    fn effective_home_dir(&self) -> PathBuf {
+    /// Returns the effective home directory used by workdir validation and expansion.
+    pub fn effective_home_dir(&self) -> PathBuf {
         if let Some(ref custom) = self.inner.home_dir_override {
             return custom.clone();
         }

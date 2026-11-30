@@ -971,11 +971,7 @@ fn is_clarification_reply(norm: &str, tokens: &[&str]) -> bool {
         "what", "what's", "whats", "who", "who's", "where", "where's", "when", "why", "how", "is",
         "are", "can", "could", "would", "will", "does", "did",
     ];
-    if tokens.len() <= 10 && !STANDALONE_QUESTION_STARTERS.contains(&tokens[0]) {
-        return true;
-    }
-
-    false
+    tokens.len() <= 10 && !STANDALONE_QUESTION_STARTERS.contains(&tokens[0])
 }
 
 fn contains_word_phrase(haystack: &str, phrase: &str) -> bool {

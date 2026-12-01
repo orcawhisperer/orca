@@ -586,8 +586,9 @@ pub fn open_plain_terminal_with_config(
 
 /// Spawns a detached terminal process in its own process group with null stdio and
 /// `kill_on_drop(false)` so the terminal outlives `orcad`, enforcing the exact `orcad`-owned
-/// [`SandboxConfig`] credential policy while unconditionally scrubbing `GOOGLE_API_KEY`, `ORCA_*`,
-/// and any dedicated `agy_gemini_api_key_env` variable.
+/// [`SandboxConfig`] credential policy while unconditionally scrubbing `GOOGLE_API_KEY`,
+/// `OPENROUTER_API_KEY`, `OLLAMA_API_KEY`, `ORCA_*`, any dedicated `agy_gemini_api_key_env`
+/// variable, and any configured `extra_scrub_env_vars`.
 pub(crate) fn spawn_detached_for_harness(
     program: &Path,
     args: &[String],
@@ -596,6 +597,8 @@ pub(crate) fn spawn_detached_for_harness(
     sandbox_config: &SandboxConfig,
 ) -> Result<(), HarnessError> {
     use std::process::Stdio;
+
+    sandbox_config.validate()?;
 
     debug!(
         program = %program.display(),
@@ -1092,12 +1095,21 @@ mod tests {
         let cfg = SandboxConfig {
             agy_pass_gemini_api_key: true,
             agy_gemini_api_key_env: Some("CUSTOM_PLAIN_TERM_AGY_KEY".to_string()),
+            claude_pass_anthropic_api_key: true,
+            codex_pass_openai_api_key: true,
+            extra_scrub_env_vars: vec!["CUSTOM_PLAIN_TERM_BRAIN_KEY".to_string()],
             isolate_worker_loopback: true,
         };
 
         let spawn_res = {
+            let _env_lock = sandbox::ENV_TEST_LOCK.lock().unwrap();
             let _orca = ScopedEnv::set("ORCA_PLAIN_TERM_SECRET", "plain-term-orca-secret");
             let _custom = ScopedEnv::set("CUSTOM_PLAIN_TERM_AGY_KEY", "plain-term-custom-secret");
+            let _anthropic = ScopedEnv::set("ANTHROPIC_API_KEY", "plain-term-anthropic-secret");
+            let _openai = ScopedEnv::set("OPENAI_API_KEY", "plain-term-openai-secret");
+            let _openrouter = ScopedEnv::set("OPENROUTER_API_KEY", "plain-term-openrouter-secret");
+            let _ollama = ScopedEnv::set("OLLAMA_API_KEY", "plain-term-ollama-secret");
+            let _extra = ScopedEnv::set("CUSTOM_PLAIN_TERM_BRAIN_KEY", "plain-term-brain-secret");
             spawn_detached_for_harness(&script, &[], Some(&tmp), None, &cfg)
         };
 
@@ -1110,9 +1122,19 @@ mod tests {
         let dumped = std::fs::read_to_string(&env_dump).unwrap();
         assert!(!dumped.contains("GEMINI_API_KEY="));
         assert!(!dumped.contains("GOOGLE_API_KEY="));
+        assert!(!dumped.contains("ANTHROPIC_API_KEY="));
+        assert!(!dumped.contains("OPENAI_API_KEY="));
+        assert!(!dumped.contains("OPENROUTER_API_KEY="));
+        assert!(!dumped.contains("OLLAMA_API_KEY="));
         assert!(!dumped.contains("ORCA_PLAIN_TERM_SECRET="));
         assert!(!dumped.contains("CUSTOM_PLAIN_TERM_AGY_KEY="));
+        assert!(!dumped.contains("CUSTOM_PLAIN_TERM_BRAIN_KEY="));
         assert!(!dumped.contains("plain-term-custom-secret"));
+        assert!(!dumped.contains("plain-term-anthropic-secret"));
+        assert!(!dumped.contains("plain-term-openai-secret"));
+        assert!(!dumped.contains("plain-term-openrouter-secret"));
+        assert!(!dumped.contains("plain-term-ollama-secret"));
+        assert!(!dumped.contains("plain-term-brain-secret"));
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

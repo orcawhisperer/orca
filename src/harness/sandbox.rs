@@ -3,20 +3,28 @@
 //! (`agy`, `claude`, `codex`).
 //!
 //! Security invariants enforced unconditionally:
-//! - **Mandatory env scrubbing (all harnesses, all modes including `Off`):** `GEMINI_API_KEY`,
-//!   `GOOGLE_API_KEY`, every `ORCA_*` environment variable, and any configured dedicated
-//!   `agy_gemini_api_key_env` variable are stripped from child processes via `Command::env_remove`,
-//!   and ALSO via `bwrap --unsetenv` when `bwrap` is active.
-//! - **`orcad`-owned `agy` Gemini key policy (secure by default):** `GEMINI_API_KEY` is scrubbed
-//!   for **all** harnesses (including `agy`) unless explicitly opted in through trusted daemon
-//!   configuration (`[jobs].agy_pass_gemini_api_key = true` or `[jobs].agy_gemini_api_key_env`),
-//!   NEVER derived from sandbox-writable `~/.gemini/antigravity-cli/settings.json`. When a
-//!   dedicated `[jobs].agy_gemini_api_key_env` variable is configured, its value is injected via
-//!   process environment (never argv) as `GEMINI_API_KEY` ONLY into `agy` while the dedicated
-//!   variable itself is scrubbed from every harness. Inside `agy`'s `bwrap` sandbox,
-//!   `~/.gemini/antigravity-cli/settings.json` (when present as a regular non-symlink file, checked
-//!   via `symlink_metadata` without opening) is overlaid `--ro-bind` so workers cannot tamper with
-//!   provider settings.
+//! - **Mandatory multi-provider env scrubbing (all harnesses, plain children, and all modes
+//!   including `Off`):** `GEMINI_API_KEY`, `GOOGLE_API_KEY`, `ANTHROPIC_API_KEY`,
+//!   `OPENAI_API_KEY`, `OPENROUTER_API_KEY`, `OLLAMA_API_KEY`, every `ORCA_*` environment
+//!   variable, any configured dedicated `agy_gemini_api_key_env` variable, and any validated
+//!   custom `SandboxConfig::extra_scrub_env_vars` entries are stripped from child processes via
+//!   `Command::env_remove`, and ALSO via `bwrap --unsetenv` when `bwrap` is active.
+//! - **`orcad`-owned per-harness key pass-through policy (secure by default):** All provider API
+//!   keys are scrubbed for **all** harnesses and plain children by default (`false` across all
+//!   opt-in flags), keeping `claude` and `codex` on user subscriptions and preventing credential
+//!   leakage:
+//!   - `GEMINI_API_KEY`: passed/injected ONLY into `agy` when explicitly opted in via trusted
+//!     daemon config (`[jobs].agy_pass_gemini_api_key = true` or `[jobs].agy_gemini_api_key_env`),
+//!     NEVER derived from sandbox-writable `~/.gemini/antigravity-cli/settings.json`. When a
+//!     dedicated `[jobs].agy_gemini_api_key_env` variable is configured, its value is injected via
+//!     process environment (never argv) as `GEMINI_API_KEY` ONLY into `agy` while the dedicated
+//!     variable itself is scrubbed from every harness. Inside `agy`'s `bwrap` sandbox,
+//!     `~/.gemini/antigravity-cli/settings.json` (when present as a regular non-symlink file,
+//!     checked via `symlink_metadata` without opening) is overlaid `--ro-bind` so workers cannot
+//!     tamper with provider settings.
+//!   - `ANTHROPIC_API_KEY`: passed ONLY into `claude` when `[jobs].claude_pass_anthropic_api_key = true`.
+//!   - `OPENAI_API_KEY`: passed ONLY into `codex` when `[jobs].codex_pass_openai_api_key = true`.
+//!   - `GOOGLE_API_KEY`, `OPENROUTER_API_KEY`, `OLLAMA_API_KEY`, and `ORCA_*`: ALWAYS scrubbed.
 //! - **Loopback network isolation via `/usr/bin/pasta` (enabled by default):** When
 //!   `[jobs].isolate_worker_loopback = true` and `/usr/bin/pasta` is available and passes its
 //!   unprivileged user/net namespace probe, `bwrap` workers are wrapped in
@@ -164,6 +172,19 @@ pub struct SandboxConfig {
     /// `"ORCA_AGY_GEMINI_API_KEY"`) whose value is injected as `GEMINI_API_KEY` ONLY into `agy`
     /// while being scrubbed from `claude`, `codex`, and all other child processes.
     pub agy_gemini_api_key_env: Option<String>,
+    /// Explicitly pass `orcad`'s `ANTHROPIC_API_KEY` through to `claude` workers (default: `false`).
+    /// When `false`, `ANTHROPIC_API_KEY` is scrubbed from ALL harnesses (including `claude`) and
+    /// plain child processes so `claude` jobs stay on the user's Claude subscription.
+    pub claude_pass_anthropic_api_key: bool,
+    /// Explicitly pass `orcad`'s `OPENAI_API_KEY` through to `codex` workers (default: `false`).
+    /// When `false`, `OPENAI_API_KEY` is scrubbed from ALL harnesses (including `codex`) and
+    /// plain child processes so `codex` jobs stay on the user's Codex subscription.
+    pub codex_pass_openai_api_key: bool,
+    /// Additional custom environment variable names (each strictly ASCII `[A-Z0-9_]+`, `<= 128`
+    /// bytes, e.g. a custom `[brain].api_key_env`) unconditionally scrubbed via both
+    /// `Command::env_remove` and `bwrap --unsetenv` (unless equal to an explicitly opted-in
+    /// pass-through key for that exact harness).
+    pub extra_scrub_env_vars: Vec<String>,
     /// Isolate `bwrap` worker network namespaces via `/usr/bin/pasta` so host `127.0.0.1` / `::1`
     /// loopback ports are unreachable while outbound internet still works (default: `true`).
     pub isolate_worker_loopback: bool,
@@ -174,6 +195,9 @@ impl Default for SandboxConfig {
         Self {
             agy_pass_gemini_api_key: false,
             agy_gemini_api_key_env: None,
+            claude_pass_anthropic_api_key: false,
+            codex_pass_openai_api_key: false,
+            extra_scrub_env_vars: Vec::new(),
             isolate_worker_loopback: true,
         }
     }
@@ -185,6 +209,9 @@ impl SandboxConfig {
         Self {
             agy_pass_gemini_api_key: cfg.agy_pass_gemini_api_key,
             agy_gemini_api_key_env: cfg.agy_gemini_api_key_env.clone(),
+            claude_pass_anthropic_api_key: cfg.claude_pass_anthropic_api_key,
+            codex_pass_openai_api_key: cfg.codex_pass_openai_api_key,
+            extra_scrub_env_vars: Vec::new(),
             isolate_worker_loopback: cfg.isolate_worker_loopback,
         }
     }
@@ -205,6 +232,13 @@ impl SandboxConfig {
             if !trimmed.is_empty() && !is_valid_env_var_name(trimmed) {
                 return Err(HarnessError::InvalidInput(format!(
                     "invalid agy_gemini_api_key_env '{trimmed}' (expected ASCII [A-Z0-9_]+, <= 128 bytes)"
+                )));
+            }
+        }
+        for raw in &self.extra_scrub_env_vars {
+            if !is_valid_env_var_name(raw) {
+                return Err(HarnessError::InvalidInput(format!(
+                    "invalid extra_scrub_env_vars entry '{raw}' (expected ASCII [A-Z0-9_]+, <= 128 bytes)"
                 )));
             }
         }
@@ -323,8 +357,15 @@ pub struct HarnessEnvPlan {
     pub inject_gemini_api_key: Option<OsString>,
 }
 
+fn push_unique_os_key(keys: &mut Vec<OsString>, key: OsString) {
+    if !keys.iter().any(|existing| existing == &key) {
+        keys.push(key);
+    }
+}
+
 /// Computes the strict `orcad`-owned environment plan for `harness` given `config`:
-/// - ALWAYS strips `GOOGLE_API_KEY` and every currently set `ORCA_*` key.
+/// - ALWAYS strips `GOOGLE_API_KEY`, `OPENROUTER_API_KEY`, `OLLAMA_API_KEY`, and every currently
+///   set `ORCA_*` key.
 /// - ALWAYS strips any configured `agy_gemini_api_key_env` key from ALL harnesses (except when
 ///   `agy_gemini_api_key_env == "GEMINI_API_KEY"` for `Agy`).
 /// - Strips `GEMINI_API_KEY` for `Claude`, `Codex`, `None`, and default `Agy`.
@@ -334,6 +375,12 @@ pub struct HarnessEnvPlan {
 ///     `GEMINI_API_KEY` without ever leaking it on argv); if unset/empty, fails closed and scrubs
 ///     `GEMINI_API_KEY` so `orcad`'s primary key is never silently exposed.
 ///   - Else if `agy_pass_gemini_api_key` is `true`: preserves parent `GEMINI_API_KEY`.
+/// - Strips `ANTHROPIC_API_KEY` for ALL harnesses and plain children unless
+///   `harness == Some(HarnessKind::Claude) && config.claude_pass_anthropic_api_key`.
+/// - Strips `OPENAI_API_KEY` for ALL harnesses and plain children unless
+///   `harness == Some(HarnessKind::Codex) && config.codex_pass_openai_api_key`.
+/// - Strips every validated entry in `config.extra_scrub_env_vars` (deduplicated) unless equal to
+///   an explicitly opted-in pass-through key for that exact harness.
 pub fn resolve_harness_env_plan(
     harness: Option<HarnessKind>,
     config: &SandboxConfig,
@@ -355,22 +402,44 @@ pub fn resolve_harness_env_plan(
         (false, None)
     };
 
-    let mut remove_keys: Vec<OsString> = Vec::with_capacity(5);
+    let preserve_anthropic_key =
+        harness == Some(HarnessKind::Claude) && config.claude_pass_anthropic_api_key;
+    let preserve_openai_key =
+        harness == Some(HarnessKind::Codex) && config.codex_pass_openai_api_key;
+
+    let is_opted_in_passthrough = |name: &str| -> bool {
+        (preserve_gemini_key && name == "GEMINI_API_KEY")
+            || (preserve_anthropic_key && name == "ANTHROPIC_API_KEY")
+            || (preserve_openai_key && name == "OPENAI_API_KEY")
+    };
+
+    let mut remove_keys: Vec<OsString> =
+        Vec::with_capacity(8 + config.extra_scrub_env_vars.len());
     if !preserve_gemini_key {
-        remove_keys.push(OsString::from("GEMINI_API_KEY"));
+        push_unique_os_key(&mut remove_keys, OsString::from("GEMINI_API_KEY"));
     }
-    remove_keys.push(OsString::from("GOOGLE_API_KEY"));
+    push_unique_os_key(&mut remove_keys, OsString::from("GOOGLE_API_KEY"));
+    if !preserve_anthropic_key {
+        push_unique_os_key(&mut remove_keys, OsString::from("ANTHROPIC_API_KEY"));
+    }
+    if !preserve_openai_key {
+        push_unique_os_key(&mut remove_keys, OsString::from("OPENAI_API_KEY"));
+    }
+    push_unique_os_key(&mut remove_keys, OsString::from("OPENROUTER_API_KEY"));
+    push_unique_os_key(&mut remove_keys, OsString::from("OLLAMA_API_KEY"));
     if let Some(var_name) = dedicated_name {
-        let os_name = OsString::from(var_name);
-        if !(preserve_gemini_key && var_name == "GEMINI_API_KEY")
-            && !remove_keys.iter().any(|existing| existing == &os_name)
-        {
-            remove_keys.push(os_name);
+        if !(preserve_gemini_key && var_name == "GEMINI_API_KEY") {
+            push_unique_os_key(&mut remove_keys, OsString::from(var_name));
+        }
+    }
+    for var_name in &config.extra_scrub_env_vars {
+        if is_valid_env_var_name(var_name) && !is_opted_in_passthrough(var_name) {
+            push_unique_os_key(&mut remove_keys, OsString::from(var_name));
         }
     }
     for (k, _) in std::env::vars_os() {
-        if is_orca_env_key(&k) && !remove_keys.iter().any(|existing| existing == &k) {
-            remove_keys.push(k);
+        if is_orca_env_key(&k) {
+            push_unique_os_key(&mut remove_keys, k);
         }
     }
 
@@ -390,7 +459,8 @@ pub fn collect_scrubbed_env_keys_for_harness(
 }
 
 /// Collects all environment variable names that MUST be stripped from every non-allowlisted child:
-/// `GEMINI_API_KEY`, `GOOGLE_API_KEY`, and every currently set `ORCA_*` key.
+/// `GEMINI_API_KEY`, `GOOGLE_API_KEY`, `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`,
+/// `OPENROUTER_API_KEY`, `OLLAMA_API_KEY`, and every currently set `ORCA_*` key.
 pub fn collect_scrubbed_env_keys() -> Vec<OsString> {
     collect_scrubbed_env_keys_for_harness(None, &SandboxConfig::default())
 }
@@ -425,7 +495,8 @@ fn apply_std_harness_env_plan(cmd: &mut std::process::Command, plan: &HarnessEnv
     }
 }
 
-/// Strips `GEMINI_API_KEY`, `GOOGLE_API_KEY`, and every `ORCA_*` environment variable from a
+/// Strips `GEMINI_API_KEY`, `GOOGLE_API_KEY`, `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`,
+/// `OPENROUTER_API_KEY`, `OLLAMA_API_KEY`, and every `ORCA_*` environment variable from a
 /// `tokio::process::Command`. Applied unconditionally even when `WorkerSandboxMode::Off`.
 pub fn scrub_child_env(cmd: &mut tokio::process::Command) {
     for key in collect_scrubbed_env_keys() {
@@ -434,8 +505,10 @@ pub fn scrub_child_env(cmd: &mut tokio::process::Command) {
 }
 
 /// Harness-aware variant of [`scrub_child_env`]: enforces `orcad`-owned [`SandboxConfig`] policy,
-/// always stripping `GOOGLE_API_KEY`, `ORCA_*`, and any dedicated `agy_gemini_api_key_env` var,
-/// while passing or injecting `GEMINI_API_KEY` ONLY into `HarnessKind::Agy` when opted in.
+/// always stripping `GOOGLE_API_KEY`, `OPENROUTER_API_KEY`, `OLLAMA_API_KEY`, `ORCA_*`, any
+/// dedicated `agy_gemini_api_key_env` var, and any custom `extra_scrub_env_vars`, while passing
+/// `GEMINI_API_KEY`, `ANTHROPIC_API_KEY`, or `OPENAI_API_KEY` ONLY into their respective harness
+/// when explicitly opted in.
 pub fn scrub_child_env_for_harness(
     cmd: &mut tokio::process::Command,
     harness: Option<HarnessKind>,
@@ -445,7 +518,8 @@ pub fn scrub_child_env_for_harness(
     apply_harness_env_plan(cmd, &plan);
 }
 
-/// Strips `GEMINI_API_KEY`, `GOOGLE_API_KEY`, and every `ORCA_*` environment variable from a
+/// Strips `GEMINI_API_KEY`, `GOOGLE_API_KEY`, `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`,
+/// `OPENROUTER_API_KEY`, `OLLAMA_API_KEY`, and every `ORCA_*` environment variable from a
 /// `std::process::Command`.
 pub fn scrub_std_child_env(cmd: &mut std::process::Command) {
     for key in collect_scrubbed_env_keys() {
@@ -902,8 +976,9 @@ pub fn wrap_command_with_systemd_scope(
 
 /// Builds a hardened [`tokio::process::Command`] for `program` + `args` according to `spec`.
 ///
-/// Always scrubs `GEMINI_API_KEY`, `GOOGLE_API_KEY`, and `ORCA_*` from the child environment.
-/// Never invokes a shell (`sh -c`).
+/// Always scrubs provider API keys (`GEMINI_API_KEY`, `GOOGLE_API_KEY`, `ANTHROPIC_API_KEY`,
+/// `OPENAI_API_KEY`, `OPENROUTER_API_KEY`, `OLLAMA_API_KEY`), `ORCA_*`, and configured custom
+/// scrub variables according to [`SandboxConfig`]. Never invokes a shell (`sh -c`).
 pub fn build_sandboxed_command<S: AsRef<OsStr>>(
     program: &Path,
     args: &[S],
@@ -2055,16 +2130,16 @@ fn build_bwrap_command<S: AsRef<OsStr>>(
 }
 
 #[cfg(test)]
+pub(super) static ENV_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[cfg(test)]
 mod tests {
     use super::*;
     #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
     use std::process::Stdio;
-    use std::sync::Mutex;
 
     use crate::harness::terminate_process_group;
-
-    static ENV_TEST_LOCK: Mutex<()> = Mutex::new(());
 
     struct EnvVarGuard {
         saved: Vec<(String, Option<OsString>)>,
@@ -2128,8 +2203,10 @@ mod tests {
     }
 
     /// Test 1 (Env Scrub — N3 hardened): Spawn `/usr/bin/env` under real `bwrap` strictly INSIDE
-    /// `EnvVarGuard` while `GEMINI_API_KEY`, `GOOGLE_API_KEY`, and `ORCA_*` are live in the parent
-    /// process environment -> assert NONE appear in child stdout.
+    /// `EnvVarGuard` while all provider API keys (`GEMINI_API_KEY`, `GOOGLE_API_KEY`,
+    /// `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `OPENROUTER_API_KEY`, `OLLAMA_API_KEY`), `ORCA_*`,
+    /// and a custom `extra_scrub_env_vars` key are live in the parent process environment ->
+    /// assert NONE appear in child stdout.
     #[tokio::test]
     async fn bwrap_env_scrub_strips_api_keys_and_orca_vars() {
         let bwrap = require_host_bwrap();
@@ -2143,6 +2220,11 @@ mod tests {
             let _guard = EnvVarGuard::set(&[
                 ("GEMINI_API_KEY", "test-secret-gemini-key"),
                 ("GOOGLE_API_KEY", "test-secret-google-key"),
+                ("ANTHROPIC_API_KEY", "test-secret-anthropic-key"),
+                ("OPENAI_API_KEY", "test-secret-openai-key"),
+                ("OPENROUTER_API_KEY", "test-secret-openrouter-key"),
+                ("OLLAMA_API_KEY", "test-secret-ollama-key"),
+                ("CUSTOM_BRAIN_API_KEY", "test-secret-custom-brain-key"),
                 ("ORCA_TEST_SECRET", "1"),
                 ("ORCA_INTERNAL_TOKEN", "should-never-leak"),
             ]);
@@ -2155,7 +2237,10 @@ mod tests {
                 worktree_git_admin_dir: None,
                 bwrap_bin: Some(bwrap),
                 pasta_bin: None,
-                config: SandboxConfig::default(),
+                config: SandboxConfig {
+                    extra_scrub_env_vars: vec!["CUSTOM_BRAIN_API_KEY".to_string()],
+                    ..SandboxConfig::default()
+                },
             };
             let argv = build_bwrap_argv(
                 Path::new("/usr/bin/env"),
@@ -2183,18 +2268,22 @@ mod tests {
             .iter()
             .map(|s| s.to_string_lossy().into_owned())
             .collect();
-        assert!(argv_strs
-            .windows(2)
-            .any(|w| w == ["--unsetenv", "GEMINI_API_KEY"]));
-        assert!(argv_strs
-            .windows(2)
-            .any(|w| w == ["--unsetenv", "GOOGLE_API_KEY"]));
-        assert!(argv_strs
-            .windows(2)
-            .any(|w| w == ["--unsetenv", "ORCA_TEST_SECRET"]));
-        assert!(argv_strs
-            .windows(2)
-            .any(|w| w == ["--unsetenv", "ORCA_INTERNAL_TOKEN"]));
+        for key in [
+            "GEMINI_API_KEY",
+            "GOOGLE_API_KEY",
+            "ANTHROPIC_API_KEY",
+            "OPENAI_API_KEY",
+            "OPENROUTER_API_KEY",
+            "OLLAMA_API_KEY",
+            "CUSTOM_BRAIN_API_KEY",
+            "ORCA_TEST_SECRET",
+            "ORCA_INTERNAL_TOKEN",
+        ] {
+            assert!(
+                argv_strs.windows(2).any(|w| w == ["--unsetenv", key]),
+                "missing bwrap --unsetenv for {key}"
+            );
+        }
 
         let out = child.wait_with_output().await.unwrap();
         assert!(
@@ -2203,18 +2292,22 @@ mod tests {
             String::from_utf8_lossy(&out.stderr)
         );
         let stdout = String::from_utf8_lossy(&out.stdout);
-        assert!(!stdout.contains("GEMINI_API_KEY="), "leaked GEMINI_API_KEY");
-        assert!(!stdout.contains("GOOGLE_API_KEY="), "leaked GOOGLE_API_KEY");
-        assert!(
-            !stdout.contains("ORCA_TEST_SECRET="),
-            "leaked ORCA_TEST_SECRET"
-        );
-        assert!(
-            !stdout.contains("ORCA_INTERNAL_TOKEN="),
-            "leaked ORCA_INTERNAL_TOKEN"
-        );
-        assert!(!stdout.contains("test-secret-gemini-key"));
-        assert!(!stdout.contains("should-never-leak"));
+        for (key, val) in [
+            ("GEMINI_API_KEY", "test-secret-gemini-key"),
+            ("GOOGLE_API_KEY", "test-secret-google-key"),
+            ("ANTHROPIC_API_KEY", "test-secret-anthropic-key"),
+            ("OPENAI_API_KEY", "test-secret-openai-key"),
+            ("OPENROUTER_API_KEY", "test-secret-openrouter-key"),
+            ("OLLAMA_API_KEY", "test-secret-ollama-key"),
+            ("CUSTOM_BRAIN_API_KEY", "test-secret-custom-brain-key"),
+            ("ORCA_TEST_SECRET", "1"),
+            ("ORCA_INTERNAL_TOKEN", "should-never-leak"),
+        ] {
+            assert!(!stdout.contains(&format!("{key}=")), "leaked {key}");
+            if val.len() > 4 {
+                assert!(!stdout.contains(val), "leaked secret value for {key}");
+            }
+        }
         assert!(stdout.contains("CARGO_TARGET_DIR=/tmp/cargo-target"));
         assert!(stdout.contains("TMPDIR=/tmp"));
         assert!(stdout.contains("MISE_CACHE_DIR=/tmp/mise-cache"));
@@ -3081,32 +3174,31 @@ mod tests {
         let default_cfg = SandboxConfig::default();
         assert!(!default_cfg.agy_pass_gemini_api_key);
         assert_eq!(default_cfg.agy_gemini_api_key_env, None);
+        assert!(!default_cfg.claude_pass_anthropic_api_key);
+        assert!(!default_cfg.codex_pass_openai_api_key);
+        assert!(default_cfg.extra_scrub_env_vars.is_empty());
         assert!(default_cfg.isolate_worker_loopback);
 
         let opt_in_cfg = SandboxConfig {
             agy_pass_gemini_api_key: true,
-            agy_gemini_api_key_env: None,
-            isolate_worker_loopback: true,
+            ..SandboxConfig::default()
         };
         let dedicated_orca_cfg = SandboxConfig {
-            agy_pass_gemini_api_key: false,
             agy_gemini_api_key_env: Some("ORCA_AGY_GEMINI_API_KEY".to_string()),
-            isolate_worker_loopback: true,
+            ..SandboxConfig::default()
         };
         let dedicated_custom_cfg = SandboxConfig {
-            agy_pass_gemini_api_key: false,
             agy_gemini_api_key_env: Some("CUSTOM_AGY_GEMINI_KEY".to_string()),
-            isolate_worker_loopback: true,
+            ..SandboxConfig::default()
         };
         let dedicated_unset_cfg = SandboxConfig {
             agy_pass_gemini_api_key: true,
             agy_gemini_api_key_env: Some("ORCA_UNSET_AGY_KEY".to_string()),
-            isolate_worker_loopback: true,
+            ..SandboxConfig::default()
         };
         let invalid_env_cfg = SandboxConfig {
-            agy_pass_gemini_api_key: false,
             agy_gemini_api_key_env: Some("bad-env-name".to_string()),
-            isolate_worker_loopback: true,
+            ..SandboxConfig::default()
         };
 
         let to_strs = |v: Vec<OsString>| -> Vec<String> {
@@ -3635,6 +3727,7 @@ mod tests {
                     agy_pass_gemini_api_key: false,
                     agy_gemini_api_key_env: Some("ORCA_AGY_GEMINI_API_KEY".to_string()),
                     isolate_worker_loopback: true,
+                    ..SandboxConfig::default()
                 },
             };
             let inner = build_bwrap_command(
@@ -4355,6 +4448,555 @@ mod tests {
         .join()
         .unwrap();
         assert_killed_by_pdeathsig(wrapped_child, "systemd-scope wrapped command");
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn extra_scrub_env_vars_validation_fails_closed() {
+        let tmp = std::env::temp_dir().join(format!("orca-sandbox-val-{}", uuid::Uuid::new_v4()));
+        let fake_home = tmp.join("home");
+        let workdir = fake_home.join("Work").join("proj");
+        fs::create_dir_all(&workdir).unwrap();
+
+        let valid_cfg = SandboxConfig {
+            extra_scrub_env_vars: vec![
+                "CUSTOM_BRAIN_KEY".to_string(),
+                "PROVIDER_2_TOKEN".to_string(),
+                "A".repeat(128),
+            ],
+            ..SandboxConfig::default()
+        };
+        assert!(valid_cfg.validate().is_ok());
+
+        let too_long = "A".repeat(129);
+        for bad in [
+            "",
+            "   ",
+            "lower_case",
+            "BAD-NAME",
+            "FOO=BAR",
+            "HAS SPACE",
+            "FOO$BAR",
+            " LEADING",
+            "TRAILING ",
+            too_long.as_str(),
+        ] {
+            let bad_cfg = SandboxConfig {
+                extra_scrub_env_vars: vec!["VALID_KEY".to_string(), bad.to_string()],
+                ..SandboxConfig::default()
+            };
+            let err = bad_cfg.validate().unwrap_err();
+            assert!(
+                matches!(err, HarnessError::InvalidInput(_)),
+                "expected InvalidInput for extra_scrub_env_vars entry '{bad}', got: {err:?}"
+            );
+
+            for mode in [WorkerSandboxMode::Off, WorkerSandboxMode::Bwrap] {
+                let spec = SandboxSpec {
+                    mode,
+                    harness: HarnessKind::Claude,
+                    job_mode: JobMode::Plan,
+                    exec_workdir: workdir.clone(),
+                    worktree_path: None,
+                    worktree_git_admin_dir: None,
+                    bwrap_bin: None,
+                    pasta_bin: None,
+                    config: bad_cfg.clone(),
+                };
+                assert!(
+                    matches!(
+                        build_sandboxed_command_with_home(
+                            Path::new("/usr/bin/env"),
+                            &[] as &[&str],
+                            &spec,
+                            Some(&fake_home),
+                        ),
+                        Err(HarnessError::InvalidInput(_))
+                    ),
+                    "expected build_sandboxed_command_with_home to fail closed for '{bad}' in {mode:?}"
+                );
+                assert!(
+                    matches!(
+                        build_bwrap_argv(
+                            Path::new("/usr/bin/env"),
+                            &[] as &[&str],
+                            &spec,
+                            Some(&fake_home),
+                        ),
+                        Err(HarnessError::InvalidInput(_))
+                    ),
+                    "expected build_bwrap_argv to fail closed for '{bad}'"
+                );
+            }
+        }
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn multi_provider_env_scrub_plan_and_per_harness_opt_in_matrix() {
+        let tmp =
+            std::env::temp_dir().join(format!("orca-sandbox-multi-{}", uuid::Uuid::new_v4()));
+        let fake_home = tmp.join("home");
+        let workdir = fake_home.join("Work").join("proj");
+        fs::create_dir_all(&workdir).unwrap();
+
+        let _env_lock = ENV_TEST_LOCK.lock().unwrap();
+        let _guard = EnvVarGuard::set(&[
+            ("GEMINI_API_KEY", "test-gemini-key"),
+            ("GOOGLE_API_KEY", "test-google-key"),
+            ("ANTHROPIC_API_KEY", "test-anthropic-key"),
+            ("OPENAI_API_KEY", "test-openai-key"),
+            ("OPENROUTER_API_KEY", "test-openrouter-key"),
+            ("OLLAMA_API_KEY", "test-ollama-key"),
+            ("ORCA_MULTI_KEY_SECRET", "test-orca-secret"),
+            ("CUSTOM_BRAIN_API_KEY", "test-custom-brain-key"),
+            ("HARMLESS_KEEP_VAR", "keep-value"),
+        ]);
+
+        let all_six_keys = [
+            "GEMINI_API_KEY",
+            "GOOGLE_API_KEY",
+            "ANTHROPIC_API_KEY",
+            "OPENAI_API_KEY",
+            "OPENROUTER_API_KEY",
+            "OLLAMA_API_KEY",
+        ];
+
+        // 1. Plain `scrub_child_env` and `scrub_std_child_env` strip all 6 keys + ORCA_*.
+        let mut tokio_cmd = tokio::process::Command::new("/usr/bin/env");
+        scrub_child_env(&mut tokio_cmd);
+        let removed_tokio: Vec<String> = tokio_cmd
+            .as_std()
+            .get_envs()
+            .filter(|(_, v)| v.is_none())
+            .map(|(k, _)| k.to_string_lossy().into_owned())
+            .collect();
+        for key in all_six_keys.iter().chain(["ORCA_MULTI_KEY_SECRET"].iter()) {
+            assert!(
+                removed_tokio.iter().any(|k| k == key),
+                "scrub_child_env must remove {key}"
+            );
+        }
+        assert!(!removed_tokio.iter().any(|k| k == "HARMLESS_KEEP_VAR"));
+
+        let mut std_cmd = std::process::Command::new("/usr/bin/env");
+        scrub_std_child_env(&mut std_cmd);
+        let removed_std: Vec<String> = std_cmd
+            .get_envs()
+            .filter(|(_, v)| v.is_none())
+            .map(|(k, _)| k.to_string_lossy().into_owned())
+            .collect();
+        for key in all_six_keys.iter().chain(["ORCA_MULTI_KEY_SECRET"].iter()) {
+            assert!(
+                removed_std.iter().any(|k| k == key),
+                "scrub_std_child_env must remove {key}"
+            );
+        }
+
+        let assert_unique = |keys: &[OsString], label: &str| {
+            let mut seen = HashSet::new();
+            for k in keys {
+                assert!(
+                    seen.insert(k.clone()),
+                    "{label}: duplicate key {:?} in remove_keys",
+                    k
+                );
+            }
+        };
+
+        let bwrap_unsetenv_keys = |harness: HarnessKind, cfg: &SandboxConfig| -> Vec<String> {
+            let spec = SandboxSpec {
+                mode: WorkerSandboxMode::Bwrap,
+                harness,
+                job_mode: JobMode::Plan,
+                exec_workdir: workdir.clone(),
+                worktree_path: None,
+                worktree_git_admin_dir: None,
+                bwrap_bin: None,
+                pasta_bin: None,
+                config: cfg.clone(),
+            };
+            let argv: Vec<String> = build_bwrap_argv(
+                Path::new("/usr/bin/env"),
+                &[] as &[&str],
+                &spec,
+                Some(&fake_home),
+            )
+            .unwrap()
+            .into_iter()
+            .map(|s| s.to_string_lossy().into_owned())
+            .collect();
+            argv.windows(2)
+                .filter(|w| w[0] == "--unsetenv")
+                .map(|w| w[1].clone())
+                .collect()
+        };
+
+        // 2. Default policy + duplicate `extra_scrub_env_vars` strips everything across all harnesses
+        //    and plain children, with strict deduplication.
+        let default_with_extra = SandboxConfig {
+            extra_scrub_env_vars: vec![
+                "CUSTOM_BRAIN_API_KEY".to_string(),
+                "CUSTOM_BRAIN_API_KEY".to_string(),
+                "OPENAI_API_KEY".to_string(),
+            ],
+            ..SandboxConfig::default()
+        };
+        for harness in [
+            Some(HarnessKind::Agy),
+            Some(HarnessKind::Claude),
+            Some(HarnessKind::Codex),
+            None,
+        ] {
+            let plan = resolve_harness_env_plan(harness, &default_with_extra);
+            assert_unique(&plan.remove_keys, "default_with_extra");
+            assert!(plan.inject_gemini_api_key.is_none());
+            for key in all_six_keys
+                .iter()
+                .chain(["ORCA_MULTI_KEY_SECRET", "CUSTOM_BRAIN_API_KEY"].iter())
+            {
+                assert!(
+                    plan.remove_keys.contains(&OsString::from(key)),
+                    "default policy must strip {key} for {harness:?}"
+                );
+            }
+            if let Some(h) = harness {
+                let unset = bwrap_unsetenv_keys(h, &default_with_extra);
+                for key in all_six_keys
+                    .iter()
+                    .chain(["ORCA_MULTI_KEY_SECRET", "CUSTOM_BRAIN_API_KEY"].iter())
+                {
+                    assert!(
+                        unset.iter().any(|k| k == key),
+                        "bwrap --unsetenv must strip {key} for {h:?}"
+                    );
+                }
+            }
+        }
+
+        // 3. `claude_pass_anthropic_api_key = true`: passes `ANTHROPIC_API_KEY` ONLY to `Claude`
+        //    (even when also listed in `extra_scrub_env_vars`), still strips all other keys, and
+        //    NEVER passes `ANTHROPIC_API_KEY` to `Agy`, `Codex`, or plain children.
+        let claude_opt_in = SandboxConfig {
+            claude_pass_anthropic_api_key: true,
+            extra_scrub_env_vars: vec![
+                "ANTHROPIC_API_KEY".to_string(),
+                "CUSTOM_BRAIN_API_KEY".to_string(),
+            ],
+            ..SandboxConfig::default()
+        };
+        let claude_plan = resolve_harness_env_plan(Some(HarnessKind::Claude), &claude_opt_in);
+        assert_unique(&claude_plan.remove_keys, "claude_opt_in");
+        assert!(
+            !claude_plan
+                .remove_keys
+                .contains(&OsString::from("ANTHROPIC_API_KEY")),
+            "claude opt-in must preserve ANTHROPIC_API_KEY for Claude"
+        );
+        let claude_unset = bwrap_unsetenv_keys(HarnessKind::Claude, &claude_opt_in);
+        assert!(!claude_unset.iter().any(|k| k == "ANTHROPIC_API_KEY"));
+        for key in [
+            "GEMINI_API_KEY",
+            "GOOGLE_API_KEY",
+            "OPENAI_API_KEY",
+            "OPENROUTER_API_KEY",
+            "OLLAMA_API_KEY",
+            "ORCA_MULTI_KEY_SECRET",
+            "CUSTOM_BRAIN_API_KEY",
+        ] {
+            assert!(
+                claude_plan.remove_keys.contains(&OsString::from(key)),
+                "claude opt-in must still strip {key}"
+            );
+            assert!(
+                claude_unset.iter().any(|k| k == key),
+                "claude opt-in bwrap --unsetenv must still strip {key}"
+            );
+        }
+        for other in [Some(HarnessKind::Agy), Some(HarnessKind::Codex), None] {
+            let plan = resolve_harness_env_plan(other, &claude_opt_in);
+            assert_unique(&plan.remove_keys, "claude_opt_in_other");
+            assert!(
+                plan.remove_keys
+                    .contains(&OsString::from("ANTHROPIC_API_KEY")),
+                "claude_pass_anthropic_api_key must NEVER pass ANTHROPIC_API_KEY to {other:?}"
+            );
+            if let Some(h) = other {
+                let unset = bwrap_unsetenv_keys(h, &claude_opt_in);
+                assert!(unset.iter().any(|k| k == "ANTHROPIC_API_KEY"));
+            }
+        }
+
+        // 4. `codex_pass_openai_api_key = true`: passes `OPENAI_API_KEY` ONLY to `Codex`
+        //    (even when also listed in `extra_scrub_env_vars`), still strips all other keys, and
+        //    NEVER passes `OPENAI_API_KEY` to `Agy`, `Claude`, or plain children.
+        let codex_opt_in = SandboxConfig {
+            codex_pass_openai_api_key: true,
+            extra_scrub_env_vars: vec![
+                "OPENAI_API_KEY".to_string(),
+                "CUSTOM_BRAIN_API_KEY".to_string(),
+            ],
+            ..SandboxConfig::default()
+        };
+        let codex_plan = resolve_harness_env_plan(Some(HarnessKind::Codex), &codex_opt_in);
+        assert_unique(&codex_plan.remove_keys, "codex_opt_in");
+        assert!(
+            !codex_plan
+                .remove_keys
+                .contains(&OsString::from("OPENAI_API_KEY")),
+            "codex opt-in must preserve OPENAI_API_KEY for Codex"
+        );
+        let codex_unset = bwrap_unsetenv_keys(HarnessKind::Codex, &codex_opt_in);
+        assert!(!codex_unset.iter().any(|k| k == "OPENAI_API_KEY"));
+        for key in [
+            "GEMINI_API_KEY",
+            "GOOGLE_API_KEY",
+            "ANTHROPIC_API_KEY",
+            "OPENROUTER_API_KEY",
+            "OLLAMA_API_KEY",
+            "ORCA_MULTI_KEY_SECRET",
+            "CUSTOM_BRAIN_API_KEY",
+        ] {
+            assert!(
+                codex_plan.remove_keys.contains(&OsString::from(key)),
+                "codex opt-in must still strip {key}"
+            );
+            assert!(
+                codex_unset.iter().any(|k| k == key),
+                "codex opt-in bwrap --unsetenv must still strip {key}"
+            );
+        }
+        for other in [Some(HarnessKind::Agy), Some(HarnessKind::Claude), None] {
+            let plan = resolve_harness_env_plan(other, &codex_opt_in);
+            assert_unique(&plan.remove_keys, "codex_opt_in_other");
+            assert!(
+                plan.remove_keys.contains(&OsString::from("OPENAI_API_KEY")),
+                "codex_pass_openai_api_key must NEVER pass OPENAI_API_KEY to {other:?}"
+            );
+            if let Some(h) = other {
+                let unset = bwrap_unsetenv_keys(h, &codex_opt_in);
+                assert!(unset.iter().any(|k| k == "OPENAI_API_KEY"));
+            }
+        }
+
+        // 5. `agy_pass_gemini_api_key = true` also exempts `GEMINI_API_KEY` from
+        //    `extra_scrub_env_vars` ONLY for `Agy`.
+        let agy_opt_in = SandboxConfig {
+            agy_pass_gemini_api_key: true,
+            extra_scrub_env_vars: vec![
+                "GEMINI_API_KEY".to_string(),
+                "CUSTOM_BRAIN_API_KEY".to_string(),
+            ],
+            ..SandboxConfig::default()
+        };
+        let agy_plan = resolve_harness_env_plan(Some(HarnessKind::Agy), &agy_opt_in);
+        assert!(!agy_plan
+            .remove_keys
+            .contains(&OsString::from("GEMINI_API_KEY")));
+        assert!(agy_plan
+            .remove_keys
+            .contains(&OsString::from("CUSTOM_BRAIN_API_KEY")));
+        assert!(
+            resolve_harness_env_plan(Some(HarnessKind::Claude), &agy_opt_in)
+                .remove_keys
+                .contains(&OsString::from("GEMINI_API_KEY"))
+        );
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    /// Spawn-inside-guard non-bwrap `Off` mode + plain `scrub_child_env` verification (runs in
+    /// both sandboxed CI and host): proves all 6 provider keys, `ORCA_*`, and custom
+    /// `extra_scrub_env_vars` are absent inside live spawned child processes by default, while
+    /// per-harness opt-in flags pass ONLY their own key to their own harness.
+    #[tokio::test]
+    async fn off_mode_env_scrub_strips_all_provider_keys_orca_and_extra_vars() {
+        let tmp = std::env::temp_dir().join(format!("orca-sandbox-off-{}", uuid::Uuid::new_v4()));
+        let fake_home = tmp.join("home");
+        let workdir = fake_home.join("Work").join("proj");
+        fs::create_dir_all(&workdir).unwrap();
+
+        let secrets = [
+            ("GEMINI_API_KEY", "off-secret-gemini"),
+            ("GOOGLE_API_KEY", "off-secret-google"),
+            ("ANTHROPIC_API_KEY", "off-secret-anthropic"),
+            ("OPENAI_API_KEY", "off-secret-openai"),
+            ("OPENROUTER_API_KEY", "off-secret-openrouter"),
+            ("OLLAMA_API_KEY", "off-secret-ollama"),
+            ("ORCA_OFF_MULTI_SECRET", "off-secret-orca"),
+            ("CUSTOM_BRAIN_OFF_KEY", "off-secret-custom-brain"),
+        ];
+
+        let mk_off_spec = |harness, config| SandboxSpec {
+            mode: WorkerSandboxMode::Off,
+            harness,
+            job_mode: JobMode::Plan,
+            exec_workdir: workdir.clone(),
+            worktree_path: None,
+            worktree_git_admin_dir: None,
+            bwrap_bin: None,
+            pasta_bin: None,
+            config,
+        };
+
+        let (
+            plain_child,
+            default_children,
+            claude_optin_claude,
+            claude_optin_agy,
+            claude_optin_codex,
+            codex_optin_codex,
+            codex_optin_agy,
+            codex_optin_claude,
+        ) = {
+            let _env_lock = ENV_TEST_LOCK.lock().unwrap();
+            let mut env_pairs: Vec<(&str, &str)> = secrets.to_vec();
+            env_pairs.push(("HARMLESS_OFF_VAR", "visible-to-child"));
+            let _guard = EnvVarGuard::set(&env_pairs);
+
+            let mut plain_cmd = tokio::process::Command::new("/usr/bin/env");
+            plain_cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+            scrub_child_env(&mut plain_cmd);
+            let plain_child = plain_cmd.spawn().unwrap();
+
+            let spawn_off = |harness, cfg| {
+                let mut cmd = build_sandboxed_command_with_home(
+                    Path::new("/usr/bin/env"),
+                    &[] as &[&str],
+                    &mk_off_spec(harness, cfg),
+                    Some(&fake_home),
+                )
+                .unwrap();
+                cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+                cmd.spawn().unwrap()
+            };
+
+            let default_cfg = SandboxConfig {
+                extra_scrub_env_vars: vec!["CUSTOM_BRAIN_OFF_KEY".to_string()],
+                ..SandboxConfig::default()
+            };
+            let default_children = [
+                (HarnessKind::Agy, spawn_off(HarnessKind::Agy, default_cfg.clone())),
+                (
+                    HarnessKind::Claude,
+                    spawn_off(HarnessKind::Claude, default_cfg.clone()),
+                ),
+                (HarnessKind::Codex, spawn_off(HarnessKind::Codex, default_cfg)),
+            ];
+
+            let claude_optin_cfg = SandboxConfig {
+                claude_pass_anthropic_api_key: true,
+                extra_scrub_env_vars: vec!["CUSTOM_BRAIN_OFF_KEY".to_string()],
+                ..SandboxConfig::default()
+            };
+            let claude_optin_claude = spawn_off(HarnessKind::Claude, claude_optin_cfg.clone());
+            let claude_optin_agy = spawn_off(HarnessKind::Agy, claude_optin_cfg.clone());
+            let claude_optin_codex = spawn_off(HarnessKind::Codex, claude_optin_cfg);
+
+            let codex_optin_cfg = SandboxConfig {
+                codex_pass_openai_api_key: true,
+                extra_scrub_env_vars: vec!["CUSTOM_BRAIN_OFF_KEY".to_string()],
+                ..SandboxConfig::default()
+            };
+            let codex_optin_codex = spawn_off(HarnessKind::Codex, codex_optin_cfg.clone());
+            let codex_optin_agy = spawn_off(HarnessKind::Agy, codex_optin_cfg.clone());
+            let codex_optin_claude = spawn_off(HarnessKind::Claude, codex_optin_cfg);
+
+            (
+                plain_child,
+                default_children,
+                claude_optin_claude,
+                claude_optin_agy,
+                claude_optin_codex,
+                codex_optin_codex,
+                codex_optin_agy,
+                codex_optin_claude,
+            )
+        };
+
+        // 1. Plain `scrub_child_env` child sees HARMLESS_OFF_VAR and NONE of the 6 keys / ORCA_*.
+        let plain_out = plain_child.wait_with_output().await.unwrap();
+        assert!(plain_out.status.success());
+        let plain_stdout = String::from_utf8_lossy(&plain_out.stdout);
+        assert!(plain_stdout.contains("HARMLESS_OFF_VAR=visible-to-child"));
+        for (key, val) in &secrets[..7] {
+            assert!(
+                !plain_stdout.contains(&format!("{key}=")),
+                "plain scrub_child_env leaked {key}"
+            );
+            assert!(
+                !plain_stdout.contains(val),
+                "plain scrub_child_env leaked value for {key}"
+            );
+        }
+
+        // 2. Default Off-mode harness spawns strip ALL 6 keys + ORCA_* + custom extra_scrub_env_vars.
+        for (harness, child) in default_children {
+            let out = child.wait_with_output().await.unwrap();
+            assert!(out.status.success());
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            assert!(stdout.contains("HARMLESS_OFF_VAR=visible-to-child"));
+            for (key, val) in &secrets {
+                assert!(
+                    !stdout.contains(&format!("{key}=")),
+                    "default Off mode for {harness:?} leaked {key}"
+                );
+                assert!(
+                    !stdout.contains(val),
+                    "default Off mode for {harness:?} leaked value for {key}"
+                );
+            }
+        }
+
+        // 3. `claude_pass_anthropic_api_key = true` passes ONLY ANTHROPIC_API_KEY to Claude.
+        let co_claude_stdout =
+            String::from_utf8_lossy(&claude_optin_claude.wait_with_output().await.unwrap().stdout)
+                .into_owned();
+        assert!(co_claude_stdout.contains("ANTHROPIC_API_KEY=off-secret-anthropic"));
+        for (key, val) in &secrets {
+            if *key != "ANTHROPIC_API_KEY" {
+                assert!(!co_claude_stdout.contains(&format!("{key}=")));
+                assert!(!co_claude_stdout.contains(val));
+            }
+        }
+        for (label, child) in [("agy", claude_optin_agy), ("codex", claude_optin_codex)] {
+            let stdout =
+                String::from_utf8_lossy(&child.wait_with_output().await.unwrap().stdout)
+                    .into_owned();
+            for (key, val) in &secrets {
+                assert!(
+                    !stdout.contains(&format!("{key}=")),
+                    "claude_pass_anthropic_api_key leaked {key} to {label}"
+                );
+                assert!(!stdout.contains(val));
+            }
+        }
+
+        // 4. `codex_pass_openai_api_key = true` passes ONLY OPENAI_API_KEY to Codex.
+        let xo_codex_stdout =
+            String::from_utf8_lossy(&codex_optin_codex.wait_with_output().await.unwrap().stdout)
+                .into_owned();
+        assert!(xo_codex_stdout.contains("OPENAI_API_KEY=off-secret-openai"));
+        for (key, val) in &secrets {
+            if *key != "OPENAI_API_KEY" {
+                assert!(!xo_codex_stdout.contains(&format!("{key}=")));
+                assert!(!xo_codex_stdout.contains(val));
+            }
+        }
+        for (label, child) in [("agy", codex_optin_agy), ("claude", codex_optin_claude)] {
+            let stdout =
+                String::from_utf8_lossy(&child.wait_with_output().await.unwrap().stdout)
+                    .into_owned();
+            for (key, val) in &secrets {
+                assert!(
+                    !stdout.contains(&format!("{key}=")),
+                    "codex_pass_openai_api_key leaked {key} to {label}"
+                );
+                assert!(!stdout.contains(val));
+            }
+        }
 
         let _ = fs::remove_dir_all(&tmp);
     }

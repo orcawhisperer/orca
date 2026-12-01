@@ -515,6 +515,18 @@ pub struct JobsConfig {
     /// while being scrubbed from `claude`, `codex`, and all other child processes (default: `None`).
     #[serde(default, deserialize_with = "deserialize_optional_env_var_name")]
     pub agy_gemini_api_key_env: Option<String>,
+    /// Explicitly pass `orcad`'s `ANTHROPIC_API_KEY` through to `claude` workers (default: `false`).
+    ///
+    /// Secure by default: `ANTHROPIC_API_KEY` is scrubbed across ALL harnesses (including `claude`)
+    /// so delegated `claude` jobs stay on the user's Claude subscription unless explicitly opted in.
+    #[serde(default)]
+    pub claude_pass_anthropic_api_key: bool,
+    /// Explicitly pass `orcad`'s `OPENAI_API_KEY` through to `codex` workers (default: `false`).
+    ///
+    /// Secure by default: `OPENAI_API_KEY` is scrubbed across ALL harnesses (including `codex`)
+    /// so delegated `codex` jobs stay on the user's Codex subscription unless explicitly opted in.
+    #[serde(default)]
+    pub codex_pass_openai_api_key: bool,
     /// Isolate `bwrap` worker network namespaces via `/usr/bin/pasta` so host `127.0.0.1` loopback
     /// ports (such as browser DevTools) are unreachable while outbound internet still works
     /// (default: `true`).
@@ -539,6 +551,8 @@ impl Default for JobsConfig {
             worker_sandbox: crate::harness::WorkerSandboxMode::Auto,
             agy_pass_gemini_api_key: false,
             agy_gemini_api_key_env: None,
+            claude_pass_anthropic_api_key: false,
+            codex_pass_openai_api_key: false,
             isolate_worker_loopback: true,
         }
     }
@@ -2324,6 +2338,8 @@ mod tests {
         assert!(!cfg.agy_pass_gemini_api_key);
         assert_eq!(cfg.agy_gemini_api_key_env, None);
         assert_eq!(cfg.validated_agy_gemini_api_key_env(), None);
+        assert!(!cfg.claude_pass_anthropic_api_key);
+        assert!(!cfg.codex_pass_openai_api_key);
         assert!(cfg.isolate_worker_loopback);
 
         assert!(is_valid_env_var_name("ORCA_AGY_GEMINI_API_KEY"));

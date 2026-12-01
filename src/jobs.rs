@@ -252,8 +252,8 @@ fn build_default_adapters(cfg: &JobsConfig) -> (AgyAdapter, ClaudeAdapter, Codex
 }
 
 /// Launches a detached plain interactive shell terminal in `workdir` while enforcing the
-/// daemon's [`SandboxConfig`] environment scrubbing policy (e.g. stripping any configured
-/// dedicated `agy_gemini_api_key_env` alongside `GEMINI_API_KEY`, `GOOGLE_API_KEY`, and `ORCA_*`).
+/// daemon's [`SandboxConfig`] environment scrubbing policy (stripping all provider API keys,
+/// `ORCA_*`, any configured `agy_gemini_api_key_env`, and any `extra_scrub_env_vars`).
 fn open_plain_terminal_with_sandbox_config(
     workdir: Option<&Path>,
     cfg: &JobsConfig,
@@ -5171,6 +5171,9 @@ mod tests {
         let expected_default = SandboxConfig::from_jobs_config(&default_cfg);
         assert!(!expected_default.agy_pass_gemini_api_key);
         assert_eq!(expected_default.agy_gemini_api_key_env, None);
+        assert!(!expected_default.claude_pass_anthropic_api_key);
+        assert!(!expected_default.codex_pass_openai_api_key);
+        assert!(expected_default.extra_scrub_env_vars.is_empty());
         assert!(expected_default.isolate_worker_loopback);
 
         let (agy_def, claude_def, codex_def) = build_default_adapters(&default_cfg);
@@ -5198,6 +5201,8 @@ mod tests {
         let custom_cfg = JobsConfig {
             agy_pass_gemini_api_key: true,
             agy_gemini_api_key_env: Some("CUSTOM_AGY_KEY".to_string()),
+            claude_pass_anthropic_api_key: true,
+            codex_pass_openai_api_key: true,
             isolate_worker_loopback: false,
             ..JobsConfig::default()
         };
@@ -5207,6 +5212,9 @@ mod tests {
             expected_custom.agy_gemini_api_key_env.as_deref(),
             Some("CUSTOM_AGY_KEY")
         );
+        assert!(expected_custom.claude_pass_anthropic_api_key);
+        assert!(expected_custom.codex_pass_openai_api_key);
+        assert!(expected_custom.extra_scrub_env_vars.is_empty());
         assert!(!expected_custom.isolate_worker_loopback);
 
         let (agy_cust, claude_cust, codex_cust) = build_default_adapters(&custom_cfg);
@@ -5228,16 +5236,22 @@ mod tests {
         assert!(mgr_cust.inner.adapters.contains_key("claude"));
         assert!(mgr_cust.inner.adapters.contains_key("codex"));
 
-        // 3. Dedicated key env var is scrubbed from plain-shell/non-agy env plans.
+        // 3. Dedicated key env var and all provider keys are scrubbed from plain-shell env plans.
         let plain_plan = crate::harness::sandbox::resolve_harness_env_plan(None, &mgr_sandbox_cfg);
-        assert!(plain_plan
-            .remove_keys
-            .iter()
-            .any(|k| k == "CUSTOM_AGY_KEY"));
-        assert!(plain_plan
-            .remove_keys
-            .iter()
-            .any(|k| k == "GEMINI_API_KEY"));
+        for key in [
+            "CUSTOM_AGY_KEY",
+            "GEMINI_API_KEY",
+            "GOOGLE_API_KEY",
+            "ANTHROPIC_API_KEY",
+            "OPENAI_API_KEY",
+            "OPENROUTER_API_KEY",
+            "OLLAMA_API_KEY",
+        ] {
+            assert!(
+                plain_plan.remove_keys.iter().any(|k| k == key),
+                "plain-shell env plan must strip {key}"
+            );
+        }
         assert!(plain_plan.inject_gemini_api_key.is_none());
 
         let _ = fs::remove_dir_all(&root);

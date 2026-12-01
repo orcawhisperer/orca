@@ -447,6 +447,8 @@ models_dir = "~/custom-models"
         );
         assert!(!cfg.jobs.agy_pass_gemini_api_key);
         assert_eq!(cfg.jobs.agy_gemini_api_key_env, None);
+        assert!(!cfg.jobs.claude_pass_anthropic_api_key);
+        assert!(!cfg.jobs.codex_pass_openai_api_key);
         assert!(cfg.jobs.isolate_worker_loopback);
         assert!(cfg.events.crash_triage_enabled);
         assert_eq!(cfg.events.crash_cooldown_secs, 300);
@@ -625,6 +627,8 @@ min_ptt_duration_ms = 300
         let cfg_default = load_config_read_only(Some(&p_default)).unwrap();
         assert!(!cfg_default.jobs.agy_pass_gemini_api_key);
         assert_eq!(cfg_default.jobs.agy_gemini_api_key_env, None);
+        assert!(!cfg_default.jobs.claude_pass_anthropic_api_key);
+        assert!(!cfg_default.jobs.codex_pass_openai_api_key);
         assert!(cfg_default.jobs.isolate_worker_loopback);
 
         // 2. Explicit opt-in fields parse cleanly.
@@ -635,6 +639,8 @@ min_ptt_duration_ms = 300
 [jobs]
 agy_pass_gemini_api_key = true
 agy_gemini_api_key_env = "ORCA_AGY_GEMINI_API_KEY"
+claude_pass_anthropic_api_key = true
+codex_pass_openai_api_key = true
 isolate_worker_loopback = false
 "#,
         )
@@ -649,6 +655,8 @@ isolate_worker_loopback = false
             cfg_custom.jobs.validated_agy_gemini_api_key_env(),
             Some("ORCA_AGY_GEMINI_API_KEY")
         );
+        assert!(cfg_custom.jobs.claude_pass_anthropic_api_key);
+        assert!(cfg_custom.jobs.codex_pass_openai_api_key);
         assert!(!cfg_custom.jobs.isolate_worker_loopback);
 
         // 3. Blank `agy_gemini_api_key_env` normalizes to `None`.

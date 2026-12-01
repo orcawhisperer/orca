@@ -3067,6 +3067,277 @@ test("M7a: Gmail-like 220-row inbox NEVER evicts bottom-of-body Compose role=dia
       (a) => a.kind === "type_text" && a.label === "Quick Reply Editor",
     );
     assert.ok(quickReplyAct, "doc.activeElement editable field MUST survive 200-action cap");
+    assert.equal(quickReplyAct.focused, true);
+  } finally {
+    dom.unmount();
+  }
+});
+
+test("R2 Finding #17: dialog buttons preserve BOTH dialog label AND aria-describedby / in-dialog headings", async () => {
+  const dom = createMockDom({
+    url: "https://app.example.com/projects",
+    title: "Projects",
+    width: 1280,
+    height: 800,
+    scrollHeight: 800,
+  });
+  dom.mount();
+  try {
+    // 1. Exact reproduction: role="alertdialog" with aria-label="Are you sure?" + button aria-describedby="d1"
+    const alertDlg = dom.el(
+      "div",
+      { role: "alertdialog", "aria-label": "Are you sure?" },
+      { rect: { x: 300, y: 200, width: 420, height: 180 } },
+      [
+        dom.el(
+          "span",
+          { id: "d1" },
+          { rect: { x: 320, y: 240, width: 380, height: 24 } },
+          ["This will permanently delete 42 files."],
+        ),
+        dom.el(
+          "button",
+          { "aria-describedby": "d1" },
+          { rect: { x: 600, y: 320, width: 80, height: 34 } },
+          ["OK"],
+        ),
+      ],
+    );
+    dom.body.appendChild(alertDlg);
+
+    const serialized = new Function(`return (${executeOrcaPageCommand.toString()});`)();
+    const snap1 = await serialized("snapshot", {});
+    const okBtn = snap1.actions.find((a) => a.kind === "click" && a.label === "OK");
+    assert.ok(okBtn, "OK button inside alertdialog must be present");
+    assert.equal(okBtn.in_dialog, true);
+    assert.ok(
+      okBtn.context.includes("in dialog: Are you sure?"),
+      `expected dialog label in context, got: ${okBtn.context}`,
+    );
+    assert.ok(
+      okBtn.context.includes("This will permanently delete 42 files."),
+      `expected aria-describedby warning in context, got: ${okBtn.context}`,
+    );
+
+    // 2. Dialog with generic aria-label="Confirm" + nested <h2>Delete project?</h2> inside wrapper div
+    alertDlg.remove();
+    const confirmDlg = dom.el(
+      "div",
+      { role: "dialog", "aria-label": "Confirm" },
+      { rect: { x: 300, y: 200, width: 420, height: 200 } },
+      [
+        dom.el("div", {}, { rect: { x: 320, y: 210, width: 380, height: 40 } }, [
+          dom.el("h2", {}, { rect: { x: 320, y: 215, width: 360, height: 28 } }, ["Delete project?"]),
+        ]),
+        dom.el("div", {}, { rect: { x: 320, y: 330, width: 380, height: 44 } }, [
+          dom.el("button", {}, { rect: { x: 580, y: 335, width: 90, height: 32 } }, ["Continue"]),
+        ]),
+      ],
+    );
+    dom.body.appendChild(confirmDlg);
+
+    const snap2 = await serialized("snapshot", {});
+    const contBtn = snap2.actions.find((a) => a.kind === "click" && a.label === "Continue");
+    assert.ok(contBtn, "Continue button inside confirm dialog must be present");
+    assert.ok(
+      contBtn.context.includes("in dialog: Confirm"),
+      `expected dialog label in context, got: ${contBtn.context}`,
+    );
+    assert.ok(
+      contBtn.context.includes("Delete project?"),
+      `expected inner <h2> heading in context, got: ${contBtn.context}`,
+    );
+
+    // 3. Dialog with aria-describedby on the dialog container itself
+    confirmDlg.remove();
+    const describedDlg = dom.el(
+      "div",
+      { role: "alertdialog", "aria-label": "Warning", "aria-describedby": "dlg-desc" },
+      { rect: { x: 300, y: 200, width: 420, height: 200 } },
+      [
+        dom.el(
+          "p",
+          { id: "dlg-desc" },
+          { rect: { x: 320, y: 240, width: 380, height: 24 } },
+          ["Erase workspace data forever."],
+        ),
+        dom.el("button", {}, { rect: { x: 580, y: 335, width: 90, height: 32 } }, ["Yes"]),
+      ],
+    );
+    dom.body.appendChild(describedDlg);
+
+    const snap3 = await serialized("snapshot", {});
+    const yesBtn = snap3.actions.find((a) => a.kind === "click" && a.label === "Yes");
+    assert.ok(yesBtn, "Yes button inside alertdialog must be present");
+    assert.ok(yesBtn.context.includes("in dialog: Warning"));
+    assert.ok(yesBtn.context.includes("Erase workspace data forever."));
+
+    // 4. Modal boundary isolation: background-page headings outside dialog MUST NOT bleed into dialog button context
+    describedDlg.remove();
+    const bgHeading = dom.el(
+      "h1",
+      {},
+      { rect: { x: 20, y: 20, width: 400, height: 36 } },
+      ["Background Danger Heading"],
+    );
+    const benignDlg = dom.el(
+      "div",
+      { role: "dialog", "aria-label": "New Message" },
+      { rect: { x: 300, y: 200, width: 420, height: 200 } },
+      [
+        dom.el("button", {}, { rect: { x: 580, y: 335, width: 110, height: 32 } }, ["Save Draft"]),
+      ],
+    );
+    dom.body.appendChild(bgHeading);
+    dom.body.appendChild(benignDlg);
+
+    const snap4 = await serialized("snapshot", {});
+    const draftBtn = snap4.actions.find((a) => a.kind === "click" && a.label === "Save Draft");
+    assert.ok(draftBtn, "Save Draft button inside dialog must be present");
+    assert.equal(draftBtn.context, "in dialog: New Message");
+
+    // 5. Dialog with BOTH an inner heading AND aria-describedby preserves the warning description
+    bgHeading.remove();
+    benignDlg.remove();
+    const headingAndDescDlg = dom.el(
+      "div",
+      { role: "alertdialog", "aria-label": "Are you sure?", "aria-describedby": "hd-desc" },
+      { rect: { x: 300, y: 200, width: 420, height: 220 } },
+      [
+        dom.el("h2", {}, { rect: { x: 320, y: 210, width: 380, height: 28 } }, ["Confirm Action"]),
+        dom.el(
+          "p",
+          { id: "hd-desc" },
+          { rect: { x: 320, y: 250, width: 380, height: 24 } },
+          ["This will permanently delete 42 files."],
+        ),
+        dom.el("button", {}, { rect: { x: 580, y: 340, width: 90, height: 32 } }, ["Proceed"]),
+      ],
+    );
+    dom.body.appendChild(headingAndDescDlg);
+
+    const snap5 = await serialized("snapshot", {});
+    const proceedBtn = snap5.actions.find((a) => a.kind === "click" && a.label === "Proceed");
+    assert.ok(proceedBtn, "Proceed button inside alertdialog must be present");
+    assert.ok(proceedBtn.context.includes("in dialog: Are you sure?"));
+    assert.ok(
+      proceedBtn.context.includes("This will permanently delete 42 files."),
+      `expected dialog aria-describedby preserved alongside inner heading, got: ${proceedBtn.context}`,
+    );
+  } finally {
+    dom.unmount();
+  }
+});
+
+test("R2 Secondary: large editable table and large <select> NEVER starve page toolbar or dialog buttons", async () => {
+  const dom = createMockDom({
+    url: "https://app.example.com/sheet",
+    title: "Sheet Editor",
+    width: 1440,
+    height: 900,
+    scrollHeight: 900,
+  });
+  dom.mount();
+  try {
+    // Part A: 140 editable table cells (280+ actions) BEFORE AND AFTER page toolbar buttons
+    const table = dom.el("table", {}, { rect: { x: 20, y: 80, width: 1360, height: 700 } });
+    for (let r = 0; r < 140; r += 1) {
+      const y = 90 + (r % 25) * 26;
+      const tr = dom.el("tr", {}, { rect: { x: 20, y, width: 1360, height: 24 } }, [
+        dom.el(
+          "td",
+          { contenteditable: "true", "aria-label": `Row ${r} Name` },
+          { rect: { x: 30, y, width: 300, height: 22 } },
+          [`Item ${r}`],
+        ),
+        dom.el("td", {}, { rect: { x: 340, y, width: 300, height: 22 } }, [
+          dom.el(
+            "input",
+            { type: "text", "aria-label": `Row ${r} Amount` },
+            { rect: { x: 345, y, width: 280, height: 20 } },
+          ),
+        ]),
+      ]);
+      table.appendChild(tr);
+    }
+    const toolbar = dom.el(
+      "header",
+      { role: "toolbar" },
+      { rect: { x: 0, y: 0, width: 1440, height: 60 } },
+      [
+        dom.el("button", {}, { rect: { x: 20, y: 12, width: 90, height: 34 } }, ["Save"]),
+        dom.el("button", {}, { rect: { x: 120, y: 12, width: 90, height: 34 } }, ["Export"]),
+        dom.el("button", {}, { rect: { x: 220, y: 12, width: 90, height: 34 } }, ["Add Row"]),
+      ],
+    );
+    // Intentionally append giant editable table BEFORE toolbar in DOM order!
+    dom.body.appendChild(table);
+    dom.body.appendChild(toolbar);
+
+    const serialized = new Function(`return (${executeOrcaPageCommand.toString()});`)();
+    const snapTable = await serialized("snapshot", {});
+    assert.equal(snapTable.actions.filter((a) => a.node_id !== null).length, 200);
+    for (const label of ["Save", "Export", "Add Row"]) {
+      assert.ok(
+        snapTable.actions.some((a) => a.kind === "click" && a.label === label),
+        `Toolbar button "${label}" MUST NOT be evicted by 140-row editable table`,
+      );
+    }
+
+    // Part B: 250-option <select> BEFORE page toolbar buttons -> toolbar buttons MUST survive!
+    table.remove();
+    toolbar.remove();
+    const optionEls = [];
+    for (let i = 0; i < 250; i += 1) {
+      optionEls.push(
+        dom.el("option", { value: `c${i}` }, { selected: i === 0 }, [`Country ${i}`]),
+      );
+    }
+    const bigSelect = dom.el(
+      "select",
+      { "aria-label": "Country" },
+      { rect: { x: 20, y: 100, width: 260, height: 32 }, selectedIndex: 0, value: "c0" },
+      optionEls,
+    );
+    dom.body.appendChild(bigSelect);
+    dom.body.appendChild(toolbar);
+
+    const snapSelect = await serialized("snapshot", {});
+    assert.equal(snapSelect.actions.filter((a) => a.node_id !== null).length, 200);
+    for (const label of ["Save", "Export", "Add Row"]) {
+      assert.ok(
+        snapSelect.actions.some((a) => a.kind === "click" && a.label === label),
+        `Toolbar button "${label}" MUST NOT be evicted by 250-option <select>`,
+      );
+    }
+    assert.ok(
+      snapSelect.actions.some((a) => a.kind === "select" && a.label.startsWith("Country:")),
+      "Country <select> options should still fill remaining action budget",
+    );
+
+    // Part C: 250-option <select> INSIDE a dialog BEFORE Confirm/Cancel buttons -> dialog buttons MUST survive!
+    bigSelect.remove();
+    const dlg = dom.el(
+      "div",
+      { role: "dialog", "aria-label": "Select Region" },
+      { rect: { x: 300, y: 150, width: 500, height: 300 } },
+      [
+        bigSelect,
+        dom.el("button", {}, { rect: { x: 560, y: 390, width: 90, height: 34 } }, ["Apply"]),
+        dom.el("button", {}, { rect: { x: 660, y: 390, width: 90, height: 34 } }, ["Cancel"]),
+      ],
+    );
+    dom.body.appendChild(dlg);
+
+    const snapDlg = await serialized("snapshot", {});
+    assert.ok(
+      snapDlg.actions.some((a) => a.kind === "click" && a.label === "Apply" && a.in_dialog === true),
+      "Dialog Apply button MUST NOT be evicted by 250-option <select> inside same dialog",
+    );
+    assert.ok(
+      snapDlg.actions.some((a) => a.kind === "click" && a.label === "Cancel" && a.in_dialog === true),
+      "Dialog Cancel button MUST NOT be evicted by 250-option <select> inside same dialog",
+    );
   } finally {
     dom.unmount();
   }

@@ -822,6 +822,7 @@ kbd {
   background: var(--bg-surface);
   color: var(--text-primary);
   border-bottom-color: var(--cyan);
+  box-shadow: inset 0 -2px 0 0 var(--cyan);
 }
 
 .tab-title {
@@ -2003,6 +2004,7 @@ kbd {
   color: var(--cyan);
   background: var(--cyan-soft);
   border-color: var(--cyan-border);
+  box-shadow: inset 0 -2px 0 0 var(--cyan);
 }
 
 .cli-ref-bar {
@@ -2164,6 +2166,11 @@ kbd {
   .gallery-tab:nth-child(-n+3) {
     border-bottom: 1px solid var(--border-hairline);
   }
+
+  .gallery-tab.is-active {
+    border-bottom-color: var(--cyan);
+    box-shadow: inset 0 -2px 0 0 var(--cyan);
+  }
 }
 
 @media (max-width: 760px) {
@@ -2236,6 +2243,11 @@ kbd {
   .gallery-tab {
     border-right: 0;
     border-bottom: 1px solid var(--border-hairline);
+  }
+
+  .gallery-tab.is-active {
+    border-bottom-color: var(--cyan);
+    box-shadow: inset 0 -2px 0 0 var(--cyan);
   }
 
   .ambient-pill {

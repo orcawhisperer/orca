@@ -14,7 +14,7 @@
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -998,21 +998,31 @@ fn deterministic_baseline_audio(sample_count: usize) -> Vec<i16> {
     samples
 }
 
-/// Maximum rolling pre-buffer tail retained by [`WakeCommandCapture`] as boundary cushion for
-/// fast continuous one-breath speech (`96 ms` = 3 × 32 ms frames = `1,536` samples at 16 kHz).
-/// Never retains the full 1,000 ms `"Hey Orca"` wake phrase!
+/// Legacy lead-in cushion constant retained for compatibility (`96 ms` = 3 × 32 ms frames).
 pub const POST_WAKE_LEADIN_MS: u64 = 96;
 /// Sample count corresponding to [`POST_WAKE_LEADIN_MS`] at 16 kHz (`3 * 512 = 1,536`).
 pub const POST_WAKE_LEADIN_SAMPLES: usize = 3 * VAD_FRAME_SAMPLES;
-/// Grace window immediately after wake trigger (`6 × 32 ms = 192 ms`) during which trailing
-/// vowel energy from `"Orca"` is buffered for continuous speech but does NOT count toward
-/// post-wake command speech detection.
+/// Early wake-tail grace window (`4 × 32 ms = 128 ms`) used to distinguish bare `"Hey Orca"`
+/// vowel decay (0–3 frames) from continuous one-breath wake commands like `"Hey Orca, mute"`.
+pub const CONTINUOUS_GRACE_FRAMES: usize = 4;
+/// Minimum voiced frames inside [`CONTINUOUS_GRACE_FRAMES`] (`1..=4`) required for one-breath
+/// continuous speech detection across the wake trigger.
+pub const MIN_CONTINUOUS_GRACE_VOICED_FRAMES: usize = 2;
+/// Minimum voiced frames after [`CONTINUOUS_GRACE_FRAMES`] (`> 4`, without an intervening pause)
+/// required alongside [`MIN_CONTINUOUS_GRACE_VOICED_FRAMES`] to detect one-breath continuous
+/// speech (e.g. `"Hey Orca, mute"` voicing frames `1..=8`).
+pub const MIN_CONTINUOUS_POST_GRACE_VOICED_FRAMES: usize = 2;
+/// Consecutive unvoiced frames (`3 × 32 ms = 96 ms`) that break continuous one-breath chaining
+/// from the wake trigger so paused commands trim cleanly without `"Hey Orca"` pre-buffer bleed.
+pub const CONTINUOUS_BREAK_SILENCE_FRAMES: usize = 3;
+/// Grace window immediately after wake trigger (`6 × 32 ms = 192 ms`) for paused post-wake
+/// commands so trailing `"Orca"` vowel energy never triggers paused-command detection.
 pub const WAKE_TAIL_GRACE_FRAMES: usize = 6;
 /// Minimum voiced frames AFTER [`WAKE_TAIL_GRACE_FRAMES`] (`3 × 32 ms = 96 ms`) required to
-/// treat the capture as a real spoken command instead of a bare wake word.
+/// classify a paused post-wake utterance as a spoken command instead of a bare wake word.
 pub const MIN_POST_WAKE_SPEECH_FRAMES: usize = 3;
 /// Pre-speech padding (`6 × 32 ms = 192 ms` = `3,072` samples) retained before the first
-/// post-grace voiced frame when trimming command audio.
+/// post-grace voiced frame when trimming paused command audio.
 pub const PRE_SPEECH_PAD_SAMPLES: usize = 6 * VAD_FRAME_SAMPLES;
 /// Minimum silent listening window after wake trigger (`5,000 ms` / 32 ms = `156` frames, ~5 s)
 /// before declaring a bare wake word, letting the user speak naturally anytime within 5 seconds
@@ -1021,27 +1031,35 @@ pub const MIN_POST_WAKE_LISTEN_MS: u64 = 5_000;
 
 /// Pure end-of-speech state machine after a wake-word detection.
 ///
-/// Discards the full 1,000 ms rolling `"Hey Orca"` pre-buffer (retaining at most
-/// [`POST_WAKE_LEADIN_SAMPLES`] = 96 ms as boundary cushion for continuous speech), ignores
-/// wake-tail vowel energy during [`WAKE_TAIL_GRACE_FRAMES`] (192 ms), requires at least
-/// [`MIN_POST_WAKE_SPEECH_FRAMES`] (96 ms) of genuine post-grace speech to classify the capture
-/// as a command rather than a bare wake, waits silently up to [`MIN_POST_WAKE_LISTEN_MS`] (~5 s)
-/// before declaring a bare wake, and endpoints on `trailing_silence_ms` or
-/// `MIN_POST_WAKE_LISTEN_MS + max_command_ms`.
+/// Stores the full rolling `pre_buffer` (~1,000 ms) separately from `post_wake_samples`:
+/// - **One-breath continuous speech right through the trigger** (e.g. `"Hey Orca, mute"` where
+///   voicing continues across `1..=4` and past `128 ms` into `>= 192 ms` without an intervening
+///   pause): classifies as `heard_speech_after_wake = true` with `continuous_from_trigger = true`
+///   and concatenates `pre_buffer + post_wake_samples` so short one-breath commands never clip
+///   (`strip_wake_prefix` cleanly strips `"Hey Orca"`).
+/// - **Paused command after wake** (user pauses after `"Hey Orca"` and speaks anytime within 5 s
+///   with `>= 3` voiced frames after `192 ms`): returns ONLY the trimmed `post_wake_samples`
+///   starting `PRE_SPEECH_PAD_SAMPLES` before the first command frame (zero `"Hey Orca"` bleed).
+/// - **Bare `"Hey Orca"` + silence** (trailing vowel decays within `<= 128 ms` with `< 2`
+///   post-grace voiced frames): waits silently up to `MIN_POST_WAKE_LISTEN_MS` (~5 s) and returns
+///   an empty `Vec` so `orcad` handles `BareWake` locally with zero ASR call.
 #[derive(Debug, Clone)]
 pub struct WakeCommandCapture {
-    samples: Vec<i16>,
+    pre_buffer: Vec<i16>,
+    post_wake_samples: Vec<i16>,
     wake_score: f64,
     silence_frames: usize,
     trailing_silence_frames_limit: usize,
-    max_samples: usize,
+    max_post_samples: usize,
     heard_speech_after_wake: bool,
     min_post_wake_frames: usize,
     post_wake_frames: usize,
-    grace_speech_frames: usize,
-    post_wake_speech_frames: usize,
+    grace_voiced_frames: usize,
+    post_grace_voiced_frames: usize,
+    voiced_after_192ms: usize,
     first_command_sample_idx: Option<usize>,
-    continuous_from_wake: bool,
+    continuous_chain_broken: bool,
+    continuous_from_trigger: bool,
 }
 
 impl WakeCommandCapture {
@@ -1052,35 +1070,29 @@ impl WakeCommandCapture {
         // Wait silently for ~5 seconds (5,000 ms / 32 ms = 156 frames) after wake trigger before
         // declaring a bare wake so the user can speak naturally anytime within those 5 seconds.
         let min_post_wake_frames = (MIN_POST_WAKE_LISTEN_MS / frame_ms).max(1) as usize;
-        // Trim any 1,000 ms rolling pre-buffer to at most 96 ms (1,536 samples) boundary cushion
-        // so the spoken "Hey Orca" wake phrase is NEVER forwarded to ASR!
-        let leadin = if pre_buffer.len() > POST_WAKE_LEADIN_SAMPLES {
-            pre_buffer[pre_buffer.len() - POST_WAKE_LEADIN_SAMPLES..].to_vec()
-        } else {
-            pre_buffer
-        };
         // Budget the full 5s initial silent wait PLUS `config.max_command_ms` so pausing 4.5s
         // before speaking a full-length command is never cut off early.
         let max_post_ms = MIN_POST_WAKE_LISTEN_MS.saturating_add(config.max_command_ms);
         let max_post_samples =
-            ((max_post_ms as u128 * CAPTURE_SAMPLE_RATE_HZ as u128) / 1000) as usize;
-        let max_samples = leadin
-            .len()
-            .saturating_add(max_post_samples.max(VAD_FRAME_SAMPLES));
+            (((max_post_ms as u128 * CAPTURE_SAMPLE_RATE_HZ as u128) / 1000) as usize)
+                .max(VAD_FRAME_SAMPLES);
 
         Self {
-            samples: leadin,
+            pre_buffer,
+            post_wake_samples: Vec::new(),
             wake_score,
             silence_frames: 0,
             trailing_silence_frames_limit,
-            max_samples,
+            max_post_samples,
             heard_speech_after_wake: false,
             min_post_wake_frames,
             post_wake_frames: 0,
-            grace_speech_frames: 0,
-            post_wake_speech_frames: 0,
+            grace_voiced_frames: 0,
+            post_grace_voiced_frames: 0,
+            voiced_after_192ms: 0,
             first_command_sample_idx: None,
-            continuous_from_wake: false,
+            continuous_chain_broken: false,
+            continuous_from_trigger: false,
         }
     }
 
@@ -1088,36 +1100,44 @@ impl WakeCommandCapture {
     /// Returns `true` when post-wake listening has endpointed (either as a spoken command or as a
     /// bare wake word — inspect [`Self::has_post_wake_speech`] to distinguish).
     pub fn push_frame(&mut self, frame: &[i16], vad_prob: f32, vad_threshold: f32) -> bool {
-        let frame_start_idx = self.samples.len();
-        self.samples.extend_from_slice(frame);
+        let frame_start_idx = self.post_wake_samples.len();
+        self.post_wake_samples.extend_from_slice(frame);
         self.post_wake_frames += 1;
 
         if vad_prob >= vad_threshold {
             self.silence_frames = 0;
-            if self.post_wake_frames <= WAKE_TAIL_GRACE_FRAMES {
-                // Buffer frames during the wake-tail grace window so continuous one-breath
-                // speech never drops a syllable, but do NOT count trailing "Orca" vowel energy
-                // as genuine post-wake command speech.
-                self.grace_speech_frames += 1;
+            if self.post_wake_frames <= CONTINUOUS_GRACE_FRAMES {
+                self.grace_voiced_frames += 1;
             } else {
-                self.post_wake_speech_frames += 1;
-                if self.first_command_sample_idx.is_none() {
-                    self.first_command_sample_idx = Some(frame_start_idx);
-                    if self.post_wake_frames == WAKE_TAIL_GRACE_FRAMES + 1
-                        && self.grace_speech_frames == WAKE_TAIL_GRACE_FRAMES
+                if !self.continuous_chain_broken {
+                    self.post_grace_voiced_frames += 1;
+                    if self.grace_voiced_frames >= MIN_CONTINUOUS_GRACE_VOICED_FRAMES
+                        && self.post_grace_voiced_frames >= MIN_CONTINUOUS_POST_GRACE_VOICED_FRAMES
                     {
-                        self.continuous_from_wake = true;
+                        self.heard_speech_after_wake = true;
+                        self.continuous_from_trigger = true;
                     }
                 }
-                if self.post_wake_speech_frames >= MIN_POST_WAKE_SPEECH_FRAMES {
-                    self.heard_speech_after_wake = true;
+                if self.post_wake_frames > WAKE_TAIL_GRACE_FRAMES {
+                    self.voiced_after_192ms += 1;
+                    if self.first_command_sample_idx.is_none() {
+                        self.first_command_sample_idx = Some(frame_start_idx);
+                    }
+                    if self.voiced_after_192ms >= MIN_POST_WAKE_SPEECH_FRAMES {
+                        self.heard_speech_after_wake = true;
+                    }
                 }
             }
         } else {
             self.silence_frames += 1;
+            if !self.continuous_from_trigger
+                && self.silence_frames >= CONTINUOUS_BREAK_SILENCE_FRAMES
+            {
+                self.continuous_chain_broken = true;
+            }
         }
 
-        if self.samples.len() >= self.max_samples {
+        if self.post_wake_samples.len() >= self.max_post_samples {
             return true;
         }
 
@@ -1126,27 +1146,41 @@ impl WakeCommandCapture {
         ready_to_endpoint && self.silence_frames >= self.trailing_silence_frames_limit
     }
 
-    /// Returns `true` when at least [`MIN_POST_WAKE_SPEECH_FRAMES`] of genuine speech were heard
-    /// after the [`WAKE_TAIL_GRACE_FRAMES`] wake-tail grace window.
+    /// Returns `true` when post-wake speech was detected (either continuous one-breath speech
+    /// across the trigger or paused post-wake speech within the 5-second listening window).
     pub fn has_post_wake_speech(&self) -> bool {
         self.heard_speech_after_wake
     }
 
-    /// Returns trimmed post-wake command samples when [`Self::has_post_wake_speech`] is `true`,
-    /// or an empty `Vec` when only a bare wake word was spoken.
+    /// Returns `true` when speech continued uninterrupted across the wake trigger (one-breath
+    /// command like `"Hey Orca, mute"`), causing the full rolling `pre_buffer` to be prepended.
+    pub fn is_continuous_from_trigger(&self) -> bool {
+        self.continuous_from_trigger
+    }
+
+    /// Returns post-wake command samples when [`Self::has_post_wake_speech`] is `true`, or an
+    /// empty `Vec` when only a bare wake word was spoken:
+    /// - Continuous one-breath commands prepend the full rolling `pre_buffer` so early syllables
+    ///   (e.g. `"mute"` or `"open"`) are never clipped.
+    /// - Paused commands return ONLY the trimmed `post_wake_samples` starting
+    ///   [`PRE_SPEECH_PAD_SAMPLES`] before the first post-grace voiced frame.
     pub fn into_command_samples_and_score(self) -> (Vec<i16>, f64) {
         if !self.heard_speech_after_wake {
             return (Vec::new(), self.wake_score);
         }
-        let start_idx = if self.continuous_from_wake {
-            0
-        } else {
-            self.first_command_sample_idx
-                .map(|idx| idx.saturating_sub(PRE_SPEECH_PAD_SAMPLES))
-                .unwrap_or(0)
-                .min(self.samples.len())
-        };
-        (self.samples[start_idx..].to_vec(), self.wake_score)
+        if self.continuous_from_trigger {
+            let mut combined =
+                Vec::with_capacity(self.pre_buffer.len() + self.post_wake_samples.len());
+            combined.extend_from_slice(&self.pre_buffer);
+            combined.extend_from_slice(&self.post_wake_samples);
+            return (combined, self.wake_score);
+        }
+        let start_idx = self
+            .first_command_sample_idx
+            .map(|idx| idx.saturating_sub(PRE_SPEECH_PAD_SAMPLES))
+            .unwrap_or(0)
+            .min(self.post_wake_samples.len());
+        (self.post_wake_samples[start_idx..].to_vec(), self.wake_score)
     }
 
     /// Returns trimmed post-wake command samples (or empty `Vec` on bare wake) and wake score.
@@ -1541,6 +1575,7 @@ pub struct WakeController {
     available: bool,
     paused: Arc<AtomicBool>,
     duplex_paused: Arc<AtomicBool>,
+    cancel_epoch: Arc<AtomicU64>,
     status_note: Option<String>,
     resolved_models: Option<ResolvedWakeModels>,
     engine: Option<Arc<Mutex<LoadedWakeEngine>>>,
@@ -1609,6 +1644,7 @@ impl WakeController {
             available,
             paused: Arc::new(AtomicBool::new(false)),
             duplex_paused: Arc::new(AtomicBool::new(false)),
+            cancel_epoch: Arc::new(AtomicU64::new(0)),
             status_note,
             resolved_models,
             engine,
@@ -1649,6 +1685,24 @@ impl WakeController {
         if prev != paused {
             self.state_notify.notify_waiters();
         }
+    }
+
+    /// Immediately cancels any in-flight post-wake command capture (e.g. when the user presses
+    /// Escape while `"Listening..."`), bumping the monotonic cancel epoch and waking the capture
+    /// loop so no `SegmentReady` or `BareWake` can be emitted for the aborted capture.
+    pub fn cancel_active_capture(&self) -> u64 {
+        let next = self
+            .cancel_epoch
+            .fetch_add(1, Ordering::SeqCst)
+            .wrapping_add(1);
+        self.state_notify.notify_waiters();
+        next
+    }
+
+    /// Returns the current monotonic wake-capture cancel epoch so callers can also ignore any
+    /// stale notifications that raced with an Escape cancellation.
+    pub fn current_cancel_epoch(&self) -> u64 {
+        self.cancel_epoch.load(Ordering::SeqCst)
     }
 
     /// Applies runtime `orca-ctl wake on|off|toggle` and returns the resulting enabled state.
@@ -1701,6 +1755,7 @@ impl WakeController {
         let enabled = Arc::clone(&self.enabled);
         let paused = Arc::clone(&self.paused);
         let duplex_paused = Arc::clone(&self.duplex_paused);
+        let cancel_epoch = Arc::clone(&self.cancel_epoch);
         let notify = Arc::clone(&self.state_notify);
 
         Some(tokio::spawn(async move {
@@ -1711,6 +1766,7 @@ impl WakeController {
                 enabled,
                 paused,
                 duplex_paused,
+                cancel_epoch,
                 notify,
                 notifications_tx,
                 shutdown,
@@ -1756,7 +1812,7 @@ impl WakeController {
 }
 
 async fn abort_active_wake_capture(
-    active_capture: &mut Option<WakeCommandCapture>,
+    active_capture: &mut Option<(WakeCommandCapture, u64)>,
     notifications_tx: &mpsc::Sender<WakeNotification>,
     shutdown: &CancellationToken,
 ) {
@@ -1765,6 +1821,163 @@ async fn abort_active_wake_capture(
             biased;
             _ = shutdown.cancelled() => {}
             _ = notifications_tx.send(WakeNotification::CaptureAborted) => {}
+        }
+    }
+}
+
+#[inline]
+fn is_capture_cancelled(cancel_epoch: &AtomicU64, capture_epoch: u64) -> bool {
+    cancel_epoch.load(Ordering::SeqCst) != capture_epoch
+}
+
+async fn emit_capture_aborted(
+    notifications_tx: &mpsc::Sender<WakeNotification>,
+    shutdown: &CancellationToken,
+) {
+    tokio::select! {
+        biased;
+        _ = shutdown.cancelled() => {}
+        _ = notifications_tx.send(WakeNotification::CaptureAborted) => {}
+    }
+}
+
+async fn abort_cancelled_capture_if_needed(
+    active_capture: &mut Option<(WakeCommandCapture, u64)>,
+    cancel_epoch: &AtomicU64,
+    pre_buffer: &mut AudioRingBuffer,
+    on_finished: impl FnOnce(),
+    notifications_tx: &mpsc::Sender<WakeNotification>,
+    shutdown: &CancellationToken,
+) -> bool {
+    let cancelled = active_capture
+        .as_ref()
+        .is_some_and(|(_, epoch)| is_capture_cancelled(cancel_epoch, *epoch));
+    if cancelled {
+        active_capture.take();
+        pre_buffer.clear();
+        on_finished();
+        emit_capture_aborted(notifications_tx, shutdown).await;
+        return true;
+    }
+    false
+}
+
+/// Processes one Silero VAD frame during an active post-wake capture, enforcing immediate
+/// `cancel_epoch` checks before processing, before WAV write, and right before emitting
+/// `BareWake` or `SegmentReady` so an Escape cancellation NEVER emits a stale segment or bare wake.
+///
+/// Returns `false` only if `notifications_tx` was closed or `shutdown` fired while sending.
+#[allow(clippy::too_many_arguments)]
+async fn handle_command_capture_vad_frame(
+    active_capture: &mut Option<(WakeCommandCapture, u64)>,
+    frame: &[i16],
+    vad_prob: f32,
+    vad_threshold: f32,
+    model_used: String,
+    wake_wav_path: &Path,
+    cancel_epoch: &AtomicU64,
+    pre_buffer: &mut AudioRingBuffer,
+    on_finished: impl FnOnce(),
+    notifications_tx: &mpsc::Sender<WakeNotification>,
+    shutdown: &CancellationToken,
+) -> bool {
+    let Some((mut capture, capture_epoch)) = active_capture.take() else {
+        return true;
+    };
+    if is_capture_cancelled(cancel_epoch, capture_epoch) {
+        pre_buffer.clear();
+        on_finished();
+        emit_capture_aborted(notifications_tx, shutdown).await;
+        return true;
+    }
+
+    if !capture.push_frame(frame, vad_prob, vad_threshold) {
+        if is_capture_cancelled(cancel_epoch, capture_epoch) {
+            pre_buffer.clear();
+            on_finished();
+            emit_capture_aborted(notifications_tx, shutdown).await;
+        } else {
+            *active_capture = Some((capture, capture_epoch));
+        }
+        return true;
+    }
+
+    if is_capture_cancelled(cancel_epoch, capture_epoch) {
+        pre_buffer.clear();
+        on_finished();
+        emit_capture_aborted(notifications_tx, shutdown).await;
+        return true;
+    }
+
+    if !capture.has_post_wake_speech() {
+        let (_, score) = capture.into_command_samples_and_score();
+        if is_capture_cancelled(cancel_epoch, capture_epoch) {
+            pre_buffer.clear();
+            on_finished();
+            emit_capture_aborted(notifications_tx, shutdown).await;
+            return true;
+        }
+        info!(
+            score,
+            model = %model_used,
+            "Bare wake word detected with no trailing command"
+        );
+        let sent = tokio::select! {
+            biased;
+            _ = shutdown.cancelled() => false,
+            res = notifications_tx.send(WakeNotification::BareWake {
+                wake_score: score,
+                model_used,
+            }) => res.is_ok(),
+        };
+        pre_buffer.clear();
+        on_finished();
+        return sent;
+    }
+
+    let (samples, score) = capture.into_command_samples_and_score();
+    if is_capture_cancelled(cancel_epoch, capture_epoch) {
+        pre_buffer.clear();
+        on_finished();
+        emit_capture_aborted(notifications_tx, shutdown).await;
+        return true;
+    }
+
+    match write_wav_i16(wake_wav_path, &samples, CAPTURE_SAMPLE_RATE_HZ) {
+        Ok(audio_duration_ms) => {
+            if is_capture_cancelled(cancel_epoch, capture_epoch) {
+                pre_buffer.clear();
+                on_finished();
+                emit_capture_aborted(notifications_tx, shutdown).await;
+                return true;
+            }
+            debug!(
+                score,
+                audio_duration_ms,
+                wav = %wake_wav_path.display(),
+                "wake command segment captured"
+            );
+            let event = WakeEvent {
+                wav_path: wake_wav_path.to_path_buf(),
+                wake_score: score,
+                audio_duration_ms,
+                model_used,
+            };
+            let sent = tokio::select! {
+                biased;
+                _ = shutdown.cancelled() => false,
+                res = notifications_tx.send(WakeNotification::SegmentReady(event)) => res.is_ok(),
+            };
+            pre_buffer.clear();
+            on_finished();
+            sent
+        }
+        Err(err) => {
+            warn!(error = %err, "failed writing wake command WAV");
+            pre_buffer.clear();
+            on_finished();
+            emit_capture_aborted(notifications_tx, shutdown).await;
+            true
         }
     }
 }
@@ -1782,6 +1995,7 @@ async fn run_wake_loop(
     enabled: Arc<AtomicBool>,
     paused: Arc<AtomicBool>,
     duplex_paused: Arc<AtomicBool>,
+    cancel_epoch: Arc<AtomicU64>,
     notify: Arc<Notify>,
     notifications_tx: mpsc::Sender<WakeNotification>,
     shutdown: CancellationToken,
@@ -1789,7 +2003,7 @@ async fn run_wake_loop(
     let wake_wav_path = wake_wav_output_path(&audio_cfg);
     let mut pre_buffer =
         AudioRingBuffer::for_duration_ms(wake_cfg.pre_buffer_ms, CAPTURE_SAMPLE_RATE_HZ);
-    let mut active_capture: Option<WakeCommandCapture> = None;
+    let mut active_capture: Option<(WakeCommandCapture, u64)> = None;
     let mut last_mute_check = Instant::now() - Duration::from_secs(10);
     let mut mic_muted = false;
 
@@ -1855,6 +2069,23 @@ async fn run_wake_loop(
                 break;
             }
 
+            if abort_cancelled_capture_if_needed(
+                &mut active_capture,
+                &cancel_epoch,
+                &mut pre_buffer,
+                || {
+                    if let Ok(mut guard) = engine.lock() {
+                        guard.on_command_capture_finished();
+                    }
+                },
+                &notifications_tx,
+                &shutdown,
+            )
+            .await
+            {
+                continue;
+            }
+
             let frame = tokio::select! {
                 biased;
                 _ = shutdown.cancelled() => break,
@@ -1865,6 +2096,19 @@ async fn run_wake_loop(
                     {
                         break;
                     }
+                    let _ = abort_cancelled_capture_if_needed(
+                        &mut active_capture,
+                        &cancel_epoch,
+                        &mut pre_buffer,
+                        || {
+                            if let Ok(mut guard) = engine.lock() {
+                                guard.on_command_capture_finished();
+                            }
+                        },
+                        &notifications_tx,
+                        &shutdown,
+                    )
+                    .await;
                     continue;
                 }
                 res = stream.next_frame(&shutdown) => match res {
@@ -1891,6 +2135,23 @@ async fn run_wake_loop(
             if mic_muted {
                 abort_active_wake_capture(&mut active_capture, &notifications_tx, &shutdown).await;
                 pre_buffer.clear();
+                continue;
+            }
+
+            if abort_cancelled_capture_if_needed(
+                &mut active_capture,
+                &cancel_epoch,
+                &mut pre_buffer,
+                || {
+                    if let Ok(mut guard) = engine.lock() {
+                        guard.on_command_capture_finished();
+                    }
+                },
+                &notifications_tx,
+                &shutdown,
+            )
+            .await
+            {
                 continue;
             }
 
@@ -1937,81 +2198,36 @@ async fn run_wake_loop(
                     vad_prob,
                     model_used,
                 } => {
-                    if let Some(mut capture) = active_capture.take() {
-                        if capture.push_frame(&frame, vad_prob, wake_cfg.vad_threshold) {
-                            if !capture.has_post_wake_speech() {
-                                let (_, score) = capture.into_command_samples_and_score();
-                                info!(
-                                    score,
-                                    model = %model_used,
-                                    "Bare wake word detected with no trailing command"
-                                );
-                                let sent = tokio::select! {
-                                    biased;
-                                    _ = shutdown.cancelled() => false,
-                                    res = notifications_tx.send(WakeNotification::BareWake {
-                                        wake_score: score,
-                                        model_used,
-                                    }) => res.is_ok(),
-                                };
-                                pre_buffer.clear();
-                                if let Ok(mut guard) = engine.lock() {
-                                    guard.on_command_capture_finished();
-                                }
-                                if !sent {
-                                    stream.stop().await;
-                                    return;
-                                }
-                            } else {
-                                let (samples, score) = capture.into_command_samples_and_score();
-                                match write_wav_i16(&wake_wav_path, &samples, CAPTURE_SAMPLE_RATE_HZ)
-                                {
-                                    Ok(audio_duration_ms) => {
-                                        debug!(
-                                            score,
-                                            audio_duration_ms,
-                                            wav = %wake_wav_path.display(),
-                                            "wake command segment captured"
-                                        );
-                                        let event = WakeEvent {
-                                            wav_path: wake_wav_path.clone(),
-                                            wake_score: score,
-                                            audio_duration_ms,
-                                            model_used,
-                                        };
-                                        let sent = tokio::select! {
-                                            biased;
-                                            _ = shutdown.cancelled() => false,
-                                            res = notifications_tx.send(WakeNotification::SegmentReady(event)) => res.is_ok(),
-                                        };
-                                        if !sent {
-                                            stream.stop().await;
-                                            return;
-                                        }
-                                    }
-                                    Err(err) => {
-                                        warn!(error = %err, "failed writing wake command WAV");
-                                        tokio::select! {
-                                            biased;
-                                            _ = shutdown.cancelled() => {}
-                                            _ = notifications_tx.send(WakeNotification::CaptureAborted) => {}
-                                        }
-                                    }
-                                }
-                                pre_buffer.clear();
-                                if let Ok(mut guard) = engine.lock() {
-                                    guard.on_command_capture_finished();
-                                }
+                    let keep_going = handle_command_capture_vad_frame(
+                        &mut active_capture,
+                        &frame,
+                        vad_prob,
+                        wake_cfg.vad_threshold,
+                        model_used,
+                        &wake_wav_path,
+                        &cancel_epoch,
+                        &mut pre_buffer,
+                        || {
+                            if let Ok(mut guard) = engine.lock() {
+                                guard.on_command_capture_finished();
                             }
-                        } else {
-                            active_capture = Some(capture);
-                        }
+                        },
+                        &notifications_tx,
+                        &shutdown,
+                    )
+                    .await;
+                    if !keep_going {
+                        stream.stop().await;
+                        return;
                     }
                 }
                 WakeStepOutcome::Listening {
                     triggered: Some((score, model_used)),
                 } => {
                     info!(score, model = %model_used, "wake word detected");
+                    // Snapshot cancel epoch BEFORE emitting `Detected` so an immediate Escape
+                    // pressed right after `Detected` aborts this capture cleanly.
+                    let capture_epoch = cancel_epoch.load(Ordering::SeqCst);
                     // Emit immediate barge-in notification BEFORE capturing trailing speech
                     // so `orcad` cancels active TTS (<2ms) and shows "Listening...".
                     // Note: `process_listening_frame` already reset VAD + OWW and armed cooldown.
@@ -2025,10 +2241,13 @@ async fn run_wake_loop(
                         stream.stop().await;
                         return;
                     }
-                    active_capture = Some(WakeCommandCapture::start(
-                        pre_buffer.snapshot(),
-                        f64::from(score),
-                        &wake_cfg,
+                    active_capture = Some((
+                        WakeCommandCapture::start(
+                            pre_buffer.snapshot(),
+                            f64::from(score),
+                            &wake_cfg,
+                        ),
+                        capture_epoch,
                     ));
                 }
                 WakeStepOutcome::Listening { triggered: None } => {}
@@ -2280,9 +2499,10 @@ mod tests {
             ..WakeConfig::default()
         };
 
-        // Test 1..=6 voiced frames immediately after trigger (final vowel "a" of "Orca")
-        // followed by silence: every case MUST wait ~5s and stay a bare wake!
-        for tail_frames in [1usize, 4, WAKE_TAIL_GRACE_FRAMES] {
+        // Test 1..=5 voiced frames immediately after trigger (final vowel "a" of "Orca" decaying
+        // within 128 ms grace window or with < 2 post-grace frames) followed by silence:
+        // every case MUST wait ~5s and stay a bare wake!
+        for tail_frames in [1usize, 3, CONTINUOUS_GRACE_FRAMES, CONTINUOUS_GRACE_FRAMES + 1] {
             let pre = vec![42i16; 16_000];
             let mut cap = WakeCommandCapture::start(pre, 0.88, &cfg);
 
@@ -2367,8 +2587,10 @@ mod tests {
         assert!(!samples.contains(&42));
         assert!((score - 0.87).abs() < 1e-6);
 
-        // Case 2: Continuous one-breath speech right across trigger keeps AT MOST the tiny
-        // 96 ms boundary cushion (1,536 samples), NEVER the 1,000 ms pre-buffer.
+        // Case 2: Continuous one-breath speech right across trigger prepends the FULL rolling
+        // pre_buffer (~1,000 ms) + post_wake_samples so short commands ("Hey Orca, mute" /
+        // "Hey Orca, open Firefox") NEVER lose their first word (`strip_wake_prefix` strips
+        // "Hey Orca" cleanly downstream).
         let mut cap_fast = WakeCommandCapture::start(vec![42i16; 16_000], 0.93, &cfg);
         for _ in 0..WAKE_TAIL_GRACE_FRAMES {
             assert!(!cap_fast.push_frame(&[150i16; VAD_FRAME_SAMPLES], 0.92, 0.5));
@@ -2385,15 +2607,14 @@ mod tests {
         }
         assert_eq!(ended_fast, Some(17));
         assert!(cap_fast.has_post_wake_speech());
+        assert!(cap_fast.is_continuous_from_trigger());
         let (fast_samples, _) = cap_fast.into_command_samples_and_score();
         assert_eq!(
             fast_samples.len(),
-            POST_WAKE_LEADIN_SAMPLES + (6 + 5 + 17) * VAD_FRAME_SAMPLES
+            16_000 + (6 + 5 + 17) * VAD_FRAME_SAMPLES
         );
-        assert_eq!(
-            fast_samples.iter().take_while(|&&s| s == 42).count(),
-            POST_WAKE_LEADIN_SAMPLES
-        );
+        assert_eq!(fast_samples.iter().take_while(|&&s| s == 42).count(), 16_000);
+        assert_eq!(fast_samples[16_000], 150);
     }
 
     #[test]
@@ -2958,5 +3179,246 @@ mod tests {
             combined_ms_per_80ms,
             (combined_ms_per_80ms / 80.0) * 100.0,
         );
+    }
+
+    #[test]
+    fn r2_finding_8_short_one_breath_wake_command_8_frames_captured_while_bare_wake_stays_silent() {
+        let cfg = WakeConfig {
+            trailing_silence_ms: 550,
+            max_command_ms: 5000,
+            vad_threshold: 0.5,
+            ..WakeConfig::default()
+        };
+
+        // 1. Short one-breath `"Hey Orca, mute"` voicing 8 frames (256 ms: frames 1..=8) —
+        //    previously discarded because only 2 frames fell after 192 ms (< 3)!
+        let pre = vec![42i16; 16_000];
+        let mut cap = WakeCommandCapture::start(pre, 0.94, &cfg);
+        for _ in 0..8 {
+            assert!(!cap.push_frame(&[220i16; VAD_FRAME_SAMPLES], 0.92, 0.5));
+        }
+        assert!(cap.has_post_wake_speech());
+        assert!(cap.is_continuous_from_trigger());
+        let mut ended_at = None;
+        for i in 1..=25 {
+            if cap.push_frame(&[0i16; VAD_FRAME_SAMPLES], 0.04, 0.5) {
+                ended_at = Some(i);
+                break;
+            }
+        }
+        assert_eq!(ended_at, Some(17));
+        let (samples, score) = cap.into_command_samples_and_score();
+        assert_eq!(samples.len(), 16_000 + (8 + 17) * VAD_FRAME_SAMPLES);
+        assert_eq!(&samples[..16_000], &[42i16; 16_000]);
+        assert_eq!(samples[16_000], 220);
+        assert!((score - 0.94).abs() < 1e-6);
+
+        // 2. Short one-breath `"Hey Orca, mute"` with brief 2-frame (64 ms) stop-consonant dip
+        //    between `"Orca"` (frames 1..=2) and `"mute"` (frames 5..=8): still continuous!
+        let mut cap_dip = WakeCommandCapture::start(vec![42i16; 16_000], 0.91, &cfg);
+        for _ in 0..2 {
+            assert!(!cap_dip.push_frame(&[180i16; VAD_FRAME_SAMPLES], 0.90, 0.5));
+        }
+        for _ in 0..2 {
+            assert!(!cap_dip.push_frame(&[0i16; VAD_FRAME_SAMPLES], 0.05, 0.5));
+        }
+        for _ in 0..4 {
+            assert!(!cap_dip.push_frame(&[240i16; VAD_FRAME_SAMPLES], 0.93, 0.5));
+        }
+        assert!(cap_dip.has_post_wake_speech());
+        assert!(cap_dip.is_continuous_from_trigger());
+        for i in 1..=25 {
+            if cap_dip.push_frame(&[0i16; VAD_FRAME_SAMPLES], 0.04, 0.5) {
+                assert_eq!(i, 17);
+                break;
+            }
+        }
+        let (dip_samples, _) = cap_dip.into_command_samples_and_score();
+        assert_eq!(dip_samples.len(), 16_000 + (8 + 17) * VAD_FRAME_SAMPLES);
+
+        // 3. Bare `"Hey Orca"` decaying in 3 frames (<= 96 ms) + 4 frames silence + 2-frame cough
+        //    MUST NOT trigger continuous mode and MUST remain BareWake after 5 s silence!
+        let mut cap_bare = WakeCommandCapture::start(vec![42i16; 16_000], 0.86, &cfg);
+        for _ in 0..3 {
+            assert!(!cap_bare.push_frame(&[500i16; VAD_FRAME_SAMPLES], 0.90, 0.5));
+        }
+        for _ in 0..4 {
+            assert!(!cap_bare.push_frame(&[0i16; VAD_FRAME_SAMPLES], 0.03, 0.5));
+        }
+        for _ in 0..2 {
+            assert!(!cap_bare.push_frame(&[300i16; VAD_FRAME_SAMPLES], 0.80, 0.5));
+        }
+        assert!(!cap_bare.has_post_wake_speech());
+        assert!(!cap_bare.is_continuous_from_trigger());
+        let mut bare_end = None;
+        for i in 10..=200 {
+            if cap_bare.push_frame(&[0i16; VAD_FRAME_SAMPLES], 0.03, 0.5) {
+                bare_end = Some(i);
+                break;
+            }
+        }
+        assert_eq!(bare_end, Some(156));
+        assert!(!cap_bare.has_post_wake_speech());
+        assert!(cap_bare.into_command_samples_and_score().0.is_empty());
+    }
+
+    #[tokio::test]
+    async fn r2_finding_19_cancel_active_capture_aborts_immediately_and_blocks_segment_and_bare_wake()
+    {
+        // 1. WakeController exposes monotonic `cancel_active_capture` + `current_cancel_epoch`
+        //    and immediately notifies `state_notify`.
+        let missing_dir = std::env::temp_dir().join(format!(
+            "orca-r2-cancel-epoch-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let ctrl = WakeController::new(
+            WakeConfig {
+                enabled: false,
+                models_dir: missing_dir,
+                ..WakeConfig::default()
+            },
+            AudioConfig::default(),
+        );
+        assert_eq!(ctrl.current_cancel_epoch(), 0);
+        let notify = Arc::clone(&ctrl.state_notify);
+        let waiter = tokio::spawn(async move {
+            notify.notified().await;
+            true
+        });
+        tokio::task::yield_now().await;
+        assert_eq!(ctrl.cancel_active_capture(), 1);
+        assert_eq!(ctrl.current_cancel_epoch(), 1);
+        assert_eq!(ctrl.cancel_active_capture(), 2);
+        assert_eq!(ctrl.current_cancel_epoch(), 2);
+        assert!(
+            tokio::time::timeout(Duration::from_secs(1), waiter)
+                .await
+                .expect("cancel_active_capture must wake state_notify")
+                .unwrap()
+        );
+
+        // 2. Mid-capture Escape cancellation during an active command capture immediately discards
+        //    `active_capture`, clears `pre_buffer`, runs `on_finished`, emits `CaptureAborted`,
+        //    and NEVER emits `SegmentReady` or `BareWake`!
+        let cfg = WakeConfig {
+            trailing_silence_ms: 550,
+            max_command_ms: 5000,
+            vad_threshold: 0.5,
+            ..WakeConfig::default()
+        };
+        let wav_path = std::env::temp_dir().join(format!(
+            "orca-r2-cancel-test-{}.wav",
+            uuid::Uuid::new_v4()
+        ));
+        let cancel_epoch = Arc::new(AtomicU64::new(7));
+        let (tx, mut rx) = mpsc::channel::<WakeNotification>(8);
+        let shutdown = CancellationToken::new();
+
+        // Scenario A: Cancel right before the endpointing frame of a spoken command!
+        let mut pre_buf = AudioRingBuffer::for_duration_ms(1000, CAPTURE_SAMPLE_RATE_HZ);
+        pre_buf.push_slice(&vec![42i16; 16_000]);
+        let mut cap = WakeCommandCapture::start(pre_buf.snapshot(), 0.95, &cfg);
+        for _ in 0..8 {
+            assert!(!cap.push_frame(&[220i16; VAD_FRAME_SAMPLES], 0.92, 0.5));
+        }
+        // Push 16 of 17 trailing silence frames (one frame away from endpointing).
+        for _ in 0..16 {
+            assert!(!cap.push_frame(&[0i16; VAD_FRAME_SAMPLES], 0.03, 0.5));
+        }
+        let mut active_capture = Some((cap, 7u64));
+        // User presses Escape!
+        cancel_epoch.fetch_add(1, Ordering::SeqCst);
+        let mut finished_called = false;
+        let keep_going = handle_command_capture_vad_frame(
+            &mut active_capture,
+            &[0i16; VAD_FRAME_SAMPLES],
+            0.03,
+            0.5,
+            "hey_orca.onnx".to_string(),
+            &wav_path,
+            &cancel_epoch,
+            &mut pre_buf,
+            || finished_called = true,
+            &tx,
+            &shutdown,
+        )
+        .await;
+        assert!(keep_going);
+        assert!(active_capture.is_none());
+        assert!(finished_called);
+        assert!(pre_buf.snapshot().is_empty());
+        assert!(!wav_path.exists(), "cancelled capture must NEVER write wake WAV");
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(WakeNotification::CaptureAborted)
+        ));
+        assert!(
+            rx.try_recv().is_err(),
+            "cancelled capture must NEVER emit SegmentReady or BareWake"
+        );
+
+        // Scenario B: Immediate `abort_cancelled_capture_if_needed` (on state_notify wakeup)
+        // aborts a pending bare-wake capture cleanly before 5s silence completes.
+        let epoch_b = cancel_epoch.load(Ordering::SeqCst);
+        pre_buf.push_slice(&vec![11i16; 512]);
+        let mut active_bare = Some((
+            WakeCommandCapture::start(pre_buf.snapshot(), 0.88, &cfg),
+            epoch_b,
+        ));
+        cancel_epoch.fetch_add(1, Ordering::SeqCst);
+        let mut finished_b = false;
+        let aborted = abort_cancelled_capture_if_needed(
+            &mut active_bare,
+            &cancel_epoch,
+            &mut pre_buf,
+            || finished_b = true,
+            &tx,
+            &shutdown,
+        )
+        .await;
+        assert!(aborted);
+        assert!(active_bare.is_none());
+        assert!(finished_b);
+        assert!(pre_buf.snapshot().is_empty());
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(WakeNotification::CaptureAborted)
+        ));
+        assert!(rx.try_recv().is_err());
+
+        // Scenario C: Uncancelled command capture DOES emit `SegmentReady` normally.
+        let epoch_c = cancel_epoch.load(Ordering::SeqCst);
+        let mut cap_ok = WakeCommandCapture::start(vec![42i16; 16_000], 0.96, &cfg);
+        for _ in 0..8 {
+            assert!(!cap_ok.push_frame(&[220i16; VAD_FRAME_SAMPLES], 0.92, 0.5));
+        }
+        for _ in 0..16 {
+            assert!(!cap_ok.push_frame(&[0i16; VAD_FRAME_SAMPLES], 0.03, 0.5));
+        }
+        let mut active_ok = Some((cap_ok, epoch_c));
+        let mut finished_c = false;
+        assert!(
+            handle_command_capture_vad_frame(
+                &mut active_ok,
+                &[0i16; VAD_FRAME_SAMPLES],
+                0.03,
+                0.5,
+                "hey_orca.onnx".to_string(),
+                &wav_path,
+                &cancel_epoch,
+                &mut pre_buf,
+                || finished_c = true,
+                &tx,
+                &shutdown,
+            )
+            .await
+        );
+        assert!(active_ok.is_none());
+        assert!(finished_c);
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(WakeNotification::SegmentReady(_))
+        ));
+        let _ = std::fs::remove_file(&wav_path);
     }
 }

@@ -986,17 +986,26 @@ fn match_exact_actions(norm: &str) -> Option<RouterDecision> {
         "float this window"
         | "float window"
         | "float the window"
-        | "toggle floating"
-        | "toggle window floating"
         | "floating mode"
         | "switch to floating mode"
-        | "window to floating mode"
-        | "tiling mode"
+        | "window to floating mode" => Some(action(
+            "window_set_floating",
+            "window_arrange",
+            json!({ "action": "set_floating" }),
+        )),
+
+        "tiling mode"
         | "switch to tiling mode"
         | "window to tiling mode"
         | "tile this window"
         | "unfloat window"
         | "unfloat this window" => Some(action(
+            "window_set_tiled",
+            "window_arrange",
+            json!({ "action": "set_tiled" }),
+        )),
+
+        "toggle floating" | "toggle window floating" => Some(action(
             "window_toggle_floating",
             "window_arrange",
             json!({ "action": "toggle_floating" }),
@@ -1628,12 +1637,31 @@ fn has_file_find_negative_guard(norm: &str) -> bool {
         " and send",
         " and email",
         " and share",
+        " and print",
+        " and copy",
         " and delete",
         " and remove",
+        " and rename",
+        " and move",
+        " and compress",
+        " and zip",
         " then open",
         " then play",
         " then read",
         " then preview",
+        " then print",
+        " then email",
+        " then send",
+        " then share",
+        " then copy",
+        " then delete",
+        " then remove",
+        " then rename",
+        " then move",
+        " then edit",
+        " then summarize",
+        " then compress",
+        " then zip",
     ];
     if COMPOUND_INTENT_PHRASES.iter().any(|p| norm.contains(p)) {
         return true;
@@ -2844,20 +2872,33 @@ mod tests {
             "float this window",
             "float window",
             "float the window",
-            "toggle floating",
-            "toggle window floating",
             "floating mode",
             "switch to floating mode",
             "window to floating mode",
+            "Hey Orca, switch to floating mode",
+        ] {
+            assert_action(
+                phrase,
+                "window_arrange",
+                json!({ "action": "set_floating" }),
+            );
+        }
+        for phrase in [
             "tiling mode",
             "switch to tiling mode",
             "window to tiling mode",
             "tile this window",
             "unfloat window",
             "unfloat this window",
-            "Hey Orca, switch to floating mode",
             "Hey Orca, tile this window.",
         ] {
+            assert_action(
+                phrase,
+                "window_arrange",
+                json!({ "action": "set_tiled" }),
+            );
+        }
+        for phrase in ["toggle floating", "toggle window floating"] {
             assert_action(
                 phrase,
                 "window_arrange",
@@ -3093,10 +3134,25 @@ mod tests {
             json!({ "query": "orca", "kind": "folder" }),
         );
 
-        // Compound multi-step intents MUST escalate to Gemini Flash (find + open/play/read/preview).
+        // Compound multi-step intents MUST escalate to Gemini Flash (find + open/play/read/preview/
+        // print/email/send/share/copy/delete/remove/rename/move/edit/summarize/compress/zip).
         let compound_traps = [
             "where is my resume and open it",
             "find my resume and open it",
+            "find my resume and print it",
+            "find my resume and email it",
+            "find my resume and send it to Alex",
+            "find my resume and share it",
+            "find my resume and copy it",
+            "find my resume and delete it",
+            "find my resume and remove it",
+            "find my resume and rename it",
+            "find my resume and move it to desktop",
+            "find my resume and edit it",
+            "find my resume and summarize it",
+            "find my resume and compress it",
+            "find my resume and zip it",
+            "find my resume then print it",
             "find movie interstellar and play it",
             "find my notes and read them",
             "find my document budget and preview it",

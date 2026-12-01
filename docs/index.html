@@ -1025,17 +1025,17 @@ args = { workspace = 2 }</code></pre>
               <p class="cli-ref-sub">Sub-2&nbsp;ms Unix socket controller with automatic offline SQLite fallback.</p>
             </div>
             <div class="cli-tabs" role="tablist" aria-label="CLI command categories">
-              <button type="button" class="cli-tab is-active" role="tab" aria-selected="true" data-cli-tab="voice">Voice &amp; Audio</button>
-              <button type="button" class="cli-tab" role="tab" aria-selected="false" data-cli-tab="files">Files &amp; Index</button>
-              <button type="button" class="cli-tab" role="tab" aria-selected="false" data-cli-tab="memory">Memory &amp; Graph</button>
-              <button type="button" class="cli-tab" role="tab" aria-selected="false" data-cli-tab="models">Models &amp; Usage</button>
-              <button type="button" class="cli-tab" role="tab" aria-selected="false" data-cli-tab="jobs">Browser &amp; Jobs</button>
+              <button type="button" class="cli-tab is-active" role="tab" id="cli-tab-voice" aria-selected="true" aria-controls="cli-ref-panel" tabindex="0" data-cli-tab="voice">Voice &amp; Audio</button>
+              <button type="button" class="cli-tab" role="tab" id="cli-tab-files" aria-selected="false" aria-controls="cli-ref-panel" tabindex="-1" data-cli-tab="files">Files &amp; Index</button>
+              <button type="button" class="cli-tab" role="tab" id="cli-tab-memory" aria-selected="false" aria-controls="cli-ref-panel" tabindex="-1" data-cli-tab="memory">Memory &amp; Graph</button>
+              <button type="button" class="cli-tab" role="tab" id="cli-tab-models" aria-selected="false" aria-controls="cli-ref-panel" tabindex="-1" data-cli-tab="models">Models &amp; Usage</button>
+              <button type="button" class="cli-tab" role="tab" id="cli-tab-jobs" aria-selected="false" aria-controls="cli-ref-panel" tabindex="-1" data-cli-tab="jobs">Browser &amp; Jobs</button>
             </div>
           </div>
-          <div class="cli-ref-body">
+          <div class="cli-ref-body" id="cli-ref-panel" role="tabpanel" aria-labelledby="cli-tab-voice">
             <div class="cli-ref-bar">
               <span class="cli-ref-caption" id="cli-ref-caption">Push-to-Talk, Wake Word, Full-Duplex Conversation Mode &amp; PipeWire AEC</span>
-              <button type="button" class="btn btn-xs btn-secondary" id="btn-copy-cli">Copy Commands</button>
+              <button type="button" class="btn btn-xs btn-secondary" id="btn-copy-cli" title="Copy safe, runnable example commands for this category">Copy Commands</button>
             </div>
             <pre class="code-pre"><code id="cli-ref-code"></code></pre>
           </div>

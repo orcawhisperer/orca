@@ -23,16 +23,43 @@
 
   // ---------------------------------------------------------------------------
   // Safe clipboard copy with transient button feedback (DOM-only).
+  // Tracks per-button timer + original label via WeakMap & dataset.restoreLabel
+  // so rapid double-clicks reset the timer without overwriting the label.
   // ---------------------------------------------------------------------------
-  function copyTextToClipboard(text, triggerButton, statusMessage) {
-    var restoreLabel = triggerButton ? triggerButton.textContent : "";
+  var copyButtonState = typeof WeakMap === "function" ? new WeakMap() : null;
 
+  function copyTextToClipboard(text, triggerButton, statusMessage) {
     function markCopied() {
       if (triggerButton) {
+        var entry = copyButtonState ? copyButtonState.get(triggerButton) : null;
+        if (entry && entry.timerId !== null) {
+          window.clearTimeout(entry.timerId);
+        } else {
+          var originalLabel =
+            triggerButton.dataset && triggerButton.dataset.restoreLabel
+              ? triggerButton.dataset.restoreLabel
+              : triggerButton.textContent || "";
+          entry = {
+            label: originalLabel,
+            timerId: null
+          };
+          if (triggerButton.dataset) {
+            triggerButton.dataset.restoreLabel = originalLabel;
+          }
+        }
         triggerButton.textContent = "Copied";
-        window.setTimeout(function () {
-          triggerButton.textContent = restoreLabel;
+        entry.timerId = window.setTimeout(function () {
+          triggerButton.textContent = entry.label;
+          if (triggerButton.dataset) {
+            delete triggerButton.dataset.restoreLabel;
+          }
+          if (copyButtonState) {
+            copyButtonState.delete(triggerButton);
+          }
         }, 1600);
+        if (copyButtonState) {
+          copyButtonState.set(triggerButton, entry);
+        }
       }
       if (statusMessage) {
         setIpcLog(statusMessage);
@@ -298,13 +325,19 @@
         "orca-ctl status",
         "orca-ctl ask \"what time is it\"",
         "orca-ctl ask --no-tts \"move browser to second monitor\"",
-        "orca-ctl ptt-start | ptt-stop | ptt-toggle",
-        "orca-ctl wake on | off | toggle",
-        "orca-ctl duplex status | on | off | toggle [--json]",
+        "orca-ctl ptt-toggle                  # also: ptt-start, ptt-stop",
+        "orca-ctl wake toggle                 # also: wake on, wake off",
+        "orca-ctl duplex status --json        # also: duplex on, duplex off, duplex toggle",
         "orca-ctl cancel",
         "orca-ctl new-topic",
-        "orca-ctl audio aec-status [--print-config]",
-        "orca-ctl audio aec-enable | aec-disable | download-vad"
+        "orca-ctl audio aec-status --print-config",
+        "orca-ctl audio aec-enable            # also: aec-disable, download-vad"
+      ].join("\n"),
+      copyText: [
+        "orca-ctl status",
+        "orca-ctl duplex status --json",
+        "orca-ctl audio aec-status --print-config",
+        "orca-ctl ask \"what time is it\""
       ].join("\n")
     },
     files: {
@@ -318,19 +351,33 @@
         "orca-ctl files preview ~/Documents/Release_Notes.md --card",
         "orca-ctl files stats --card",
         "orca-ctl files reindex"
+      ].join("\n"),
+      copyText: [
+        "orca-ctl files stats --card",
+        "orca-ctl files find \"resume\" --card",
+        "orca-ctl files find \"demo\" --kind video"
       ].join("\n")
     },
     memory: {
       caption: "Private Personal Memory, Hybrid Episodic Recall, OS Entity Graph, Routines & Timers",
       commands: [
-        "orca-ctl memory list [--query <text>]",
+        "orca-ctl memory list",
+        "orca-ctl memory list --query \"orca\"",
         "orca-ctl memory add --category preference --pin \"Use concise bullet replies\"",
         "orca-ctl memory recall \"pipewire ducking\"",
         "orca-ctl memory recall --no-turns \"orca workspace\"",
         "orca-ctl memory graph --query orca",
-        "orca-ctl memory forget <id-or-query>",
-        "orca-ctl routines list | run <name>",
-        "orca-ctl timers list | cancel [target]"
+        "orca-ctl routines list               # run one: orca-ctl routines run <name>",
+        "orca-ctl timers list                 # cancel one: orca-ctl timers cancel [target]",
+        "# Targeted removal (run individually with a specific ID or query):",
+        "# orca-ctl memory forget <id-or-query>"
+      ].join("\n"),
+      copyText: [
+        "orca-ctl memory list",
+        "orca-ctl memory recall \"pipewire ducking\"",
+        "orca-ctl memory graph --query orca",
+        "orca-ctl routines list",
+        "orca-ctl timers list"
       ].join("\n")
     },
     models: {
@@ -340,26 +387,43 @@
         "orca-ctl download-models --embed        # bge-small-en-v1.5 INT8 ONNX + vocab",
         "orca-ctl download-models --kokoro       # Kokoro-82M FP32 local neural TTS",
         "orca-ctl download-models --wake         # Silero VAD + openWakeWord",
-        "orca-ctl usage --days 1|7|30|all --card",
+        "orca-ctl usage --days 7 --card          # days: 1, 7, 30, or all",
         "orca-ctl stats",
         "orca-ctl tail -n 10",
-        "orca-ctl mark-bad <turn-id> \"wrong tool selected\"",
         "orca-ctl export-dataset --out training.jsonl --since-days 30",
-        "orca-ctl purge --older-than 30 | --all"
+        "# Destructive / turn-specific commands (run individually, never batch-pasted):",
+        "# orca-ctl mark-bad <turn-id> \"wrong tool selected\"",
+        "# orca-ctl purge --older-than 30",
+        "# orca-ctl purge --all"
+      ].join("\n"),
+      copyText: [
+        "orca-ctl download-models --list",
+        "orca-ctl usage --days 7 --card",
+        "orca-ctl stats",
+        "orca-ctl tail -n 10"
       ].join("\n")
     },
     jobs: {
       caption: "Zero-CDP MV3 Browser Bridge & Kernel-Sandboxed Multi-Harness Delegation",
       commands: [
+        "orca-ctl browser status                 # also: browser tabs, browser snapshot",
         "orca-ctl browser install-host",
-        "orca-ctl browser status | tabs | snapshot",
         "orca-ctl browser run \"Find the latest release tag\"",
-        "orca-ctl browser badges show | hide | click 3",
+        "orca-ctl browser badges show            # also: badges hide, badges click 3",
         "orca-ctl jobs",
         "orca-ctl job-run --mode plan --effort low --workdir ~/Work/demo-app \"Summarize src/\"",
-        "orca-ctl job-show | job-cancel | job-open [job-id]",
-        "orca-ctl job-apply | job-discard [job-id]",
-        "orca-ctl job-followup [job-id] \"Add unit tests for edge cases\""
+        "# Job-specific commands (substitute a real job-id from `orca-ctl jobs`):",
+        "# orca-ctl job-show <job-id>",
+        "# orca-ctl job-open <job-id>",
+        "# orca-ctl job-cancel <job-id>",
+        "# orca-ctl job-apply <job-id>",
+        "# orca-ctl job-discard <job-id>",
+        "# orca-ctl job-followup <job-id> \"Add unit tests for edge cases\""
+      ].join("\n"),
+      copyText: [
+        "orca-ctl browser status",
+        "orca-ctl browser tabs",
+        "orca-ctl jobs"
       ].join("\n")
     }
   };
@@ -2091,9 +2155,14 @@
 
     var cliTabs = document.querySelectorAll("[data-cli-tab]");
     for (var i = 0; i < cliTabs.length; i++) {
-      var active = cliTabs[i].getAttribute("data-cli-tab") === state.cliTab;
-      cliTabs[i].classList.toggle("is-active", active);
-      cliTabs[i].setAttribute("aria-selected", active ? "true" : "false");
+      var btn = cliTabs[i];
+      var active = btn.getAttribute("data-cli-tab") === state.cliTab;
+      btn.classList.toggle("is-active", active);
+      btn.setAttribute("aria-selected", active ? "true" : "false");
+      btn.setAttribute("tabindex", active ? "0" : "-1");
+      if (active && els.cliRefPanel && btn.id) {
+        els.cliRefPanel.setAttribute("aria-labelledby", btn.id);
+      }
     }
   }
 
@@ -2179,6 +2248,7 @@
     els.btnToggleJson = document.getElementById("btn-toggle-json");
     els.btnRemintNonce = document.getElementById("btn-remint-nonce");
     els.btnCopyJson = document.getElementById("btn-copy-json");
+    els.cliRefPanel = document.getElementById("cli-ref-panel");
     els.cliRefCaption = document.getElementById("cli-ref-caption");
     els.cliRefCode = document.getElementById("cli-ref-code");
     els.btnCopyCli = document.getElementById("btn-copy-cli");
@@ -2342,19 +2412,35 @@
       });
     }
 
-    // Categorized CLI Reference tabs
-    var cliTabBtns = document.querySelectorAll("[data-cli-tab]");
-    for (var ci = 0; ci < cliTabBtns.length; ci++) {
-      cliTabBtns[ci].addEventListener("click", function (ev) {
-        state.cliTab = ev.currentTarget.getAttribute("data-cli-tab");
+    // Categorized CLI Reference tabs + accessible ArrowLeft/ArrowRight/Home/End keyboard navigation
+    var cliTabBtns = Array.prototype.slice.call(document.querySelectorAll("[data-cli-tab]"));
+    cliTabBtns.forEach(function (btn, index) {
+      btn.addEventListener("click", function () {
+        state.cliTab = btn.getAttribute("data-cli-tab");
         renderCliReference();
       });
-    }
+
+      btn.addEventListener("keydown", function (ev) {
+        var targetIndex = null;
+        if (ev.key === "ArrowRight") targetIndex = (index + 1) % cliTabBtns.length;
+        else if (ev.key === "ArrowLeft") targetIndex = (index - 1 + cliTabBtns.length) % cliTabBtns.length;
+        else if (ev.key === "Home") targetIndex = 0;
+        else if (ev.key === "End") targetIndex = cliTabBtns.length - 1;
+
+        if (targetIndex !== null) {
+          ev.preventDefault();
+          var nextBtn = cliTabBtns[targetIndex];
+          state.cliTab = nextBtn.getAttribute("data-cli-tab");
+          renderCliReference();
+          nextBtn.focus();
+        }
+      });
+    });
 
     if (els.btnCopyCli) {
       els.btnCopyCli.addEventListener("click", function () {
         var section = CLI_SECTIONS[state.cliTab] || CLI_SECTIONS.voice;
-        copyTextToClipboard(section.commands, els.btnCopyCli, null);
+        copyTextToClipboard(section.copyText, els.btnCopyCli, null);
       });
     }
 

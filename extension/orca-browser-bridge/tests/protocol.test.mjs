@@ -2166,15 +2166,20 @@ test("M4 Phase 1B: tab_control handles close_tab (with pinned guard), history, r
   assert.ok(utf8JsonByteLength(boundedDup) <= MAX_NATIVE_FRAME_BYTES);
 });
 
-test("M7a: waitForTabNavigation and waitForTabCreation resolve partial_load on committed SPA host and reject real timeouts", async () => {
+test("M7a: waitForTabNavigation and waitForTabCreation resolve partial_load on committed SPA target and reject unchanged/wrong-path timeouts", async () => {
   // Run all timeout scenarios concurrently so the test finishes in ~550ms total.
   const [
     navPartial,
-    navSameHostReload,
+    navUnchangedSameHost,
+    navWrongPathSameHost,
+    navMutatedWrongPath,
+    navMutatedWrongHostNoPending,
+    navChangedExactPath,
     navStuckPrev,
     navHashMutatedUncommitted,
     navStuckBlank,
     openPartial,
+    openWrongPath,
     openBlank,
   ] = await Promise.all([
       // 1. Heavy SPA navigate (Gmail): commits https://mail.google.com/mail/u/0/#inbox while status stays "loading"
@@ -2211,7 +2216,7 @@ test("M7a: waitForTabNavigation and waitForTabCreation resolve partial_load on c
         });
       })(),
 
-      // 2. Same-host Gmail navigate where URL stays on mail.google.com/mail/u/0/#inbox while reloading (no uncommitted pendingUrl)
+      // 2. Unchanged URL on same host (never left old page) -> MUST reject with navigation_timeout!
       (async () => {
         const api = createMockChrome([
           {
@@ -2234,10 +2239,141 @@ test("M7a: waitForTabNavigation and waitForTabCreation resolve partial_load on c
         const { handleRequest } = createRpcDispatcher(api);
         return handleRequest({
           v: 1,
-          id: "m7a-nav-same-host",
+          id: "m7a-nav-unchanged-same-host",
           type: "navigate",
           tab_id: 11,
           url: "https://mail.google.com/",
+          wait_complete_ms: 500,
+        });
+      })(),
+
+      // 2b. Navigating /mail/u/0 -> /mail/u/1 where URL never left /mail/u/0 -> MUST reject with navigation_timeout!
+      (async () => {
+        const api = createMockChrome([
+          {
+            id: 15,
+            windowId: 1,
+            index: 0,
+            active: true,
+            url: "https://mail.google.com/mail/u/0/#inbox",
+            title: "Inbox - Gmail",
+            audible: false,
+            pinned: false,
+            status: "complete",
+          },
+        ]);
+        api.setUpdateBehavior(async (id, _props, mock) => {
+          const t = mock.tabsMap.get(id);
+          t.status = "loading";
+          return { ...t };
+        });
+        const { handleRequest } = createRpcDispatcher(api);
+        return handleRequest({
+          v: 1,
+          id: "m7a-nav-wrong-path-same-host",
+          type: "navigate",
+          tab_id: 15,
+          url: "https://mail.google.com/mail/u/1/",
+          wait_complete_ms: 500,
+        });
+      })(),
+
+      // 2c. Navigating /mail/u/0/#inbox -> /mail/u/1/ where old page mutates hash to /mail/u/0/#sent -> MUST reject!
+      (async () => {
+        const api = createMockChrome([
+          {
+            id: 16,
+            windowId: 1,
+            index: 0,
+            active: true,
+            url: "https://mail.google.com/mail/u/0/#inbox",
+            title: "Inbox - Gmail",
+            audible: false,
+            pinned: false,
+            status: "complete",
+          },
+        ]);
+        api.setUpdateBehavior(async (id, _props, mock) => {
+          const t = mock.tabsMap.get(id);
+          t.url = "https://mail.google.com/mail/u/0/#sent";
+          t.pendingUrl = "";
+          t.status = "loading";
+          return { ...t };
+        });
+        const { handleRequest } = createRpcDispatcher(api);
+        return handleRequest({
+          v: 1,
+          id: "m7a-nav-mutated-wrong-path",
+          type: "navigate",
+          tab_id: 16,
+          url: "https://mail.google.com/mail/u/1/",
+          wait_complete_ms: 500,
+        });
+      })(),
+
+      // 2d. Old host SPA mutates path without pendingUrl while target is another host -> MUST reject!
+      (async () => {
+        const api = createMockChrome([
+          {
+            id: 17,
+            windowId: 1,
+            index: 0,
+            active: true,
+            url: "https://example.com/start",
+            title: "Start",
+            audible: false,
+            pinned: false,
+            status: "complete",
+          },
+        ]);
+        api.setUpdateBehavior(async (id, _props, mock) => {
+          const t = mock.tabsMap.get(id);
+          t.url = "https://example.com/other";
+          t.pendingUrl = "";
+          t.status = "loading";
+          return { ...t };
+        });
+        const { handleRequest } = createRpcDispatcher(api);
+        return handleRequest({
+          v: 1,
+          id: "m7a-nav-mutated-wrong-host",
+          type: "navigate",
+          tab_id: 17,
+          url: "https://mail.google.com/",
+          wait_complete_ms: 500,
+        });
+      })(),
+
+      // 2e. Navigating /mail/u/0/#inbox -> /mail/u/1/ where tab actually commits /mail/u/1/#inbox -> partial_load OK!
+      (async () => {
+        const api = createMockChrome([
+          {
+            id: 18,
+            windowId: 1,
+            index: 0,
+            active: true,
+            url: "https://mail.google.com/mail/u/0/#inbox",
+            title: "Inbox - Gmail",
+            audible: false,
+            pinned: false,
+            status: "complete",
+          },
+        ]);
+        api.setUpdateBehavior(async (id, _props, mock) => {
+          const t = mock.tabsMap.get(id);
+          t.url = "https://mail.google.com/mail/u/1/#inbox";
+          t.pendingUrl = "";
+          t.title = "Work Inbox - Gmail";
+          t.status = "loading";
+          return { ...t };
+        });
+        const { handleRequest } = createRpcDispatcher(api);
+        return handleRequest({
+          v: 1,
+          id: "m7a-nav-changed-exact-path",
+          type: "navigate",
+          tab_id: 18,
+          url: "https://mail.google.com/mail/u/1/",
           wait_complete_ms: 500,
         });
       })(),
@@ -2377,6 +2513,42 @@ test("M7a: waitForTabNavigation and waitForTabCreation resolve partial_load on c
         });
       })(),
 
+      // 5b. open_tab commits wrong path (/spreadsheets/d/BBB instead of /spreadsheets/d/AAA) -> MUST reject!
+      (async () => {
+        const api = createMockChrome([]);
+        api.setCreateBehavior(async ({ url, active }, mock, allocId) => {
+          const id = allocId();
+          const tab = {
+            id,
+            windowId: 1,
+            index: 0,
+            active: Boolean(active),
+            url: "",
+            pendingUrl: url,
+            title: "",
+            audible: false,
+            pinned: false,
+            status: "loading",
+          };
+          mock.tabsMap.set(id, tab);
+          setTimeout(() => {
+            tab.url = "https://docs.google.com/spreadsheets/d/BBB/edit";
+            tab.pendingUrl = "";
+            tab.title = "Wrong Sheet";
+          }, 25);
+          return { ...tab };
+        });
+        const { handleRequest } = createRpcDispatcher(api);
+        return handleRequest({
+          v: 1,
+          id: "m7a-open-wrong-path",
+          type: "open_tab",
+          url: "https://docs.google.com/spreadsheets/d/AAA/edit",
+          active: true,
+          wait_complete_ms: 500,
+        });
+      })(),
+
       // 6. Real open_tab timeout: stays on about:blank / empty URL
       (async () => {
         const api = createMockChrome([]);
@@ -2414,9 +2586,21 @@ test("M7a: waitForTabNavigation and waitForTabCreation resolve partial_load on c
   assert.equal(navPartial.result.status, "loading");
   assert.equal(navPartial.result.partial_load, true);
 
-  assert.equal(navSameHostReload.ok, true);
-  assert.equal(navSameHostReload.result.url, "https://mail.google.com/mail/u/0/#inbox");
-  assert.equal(navSameHostReload.result.partial_load, true);
+  assert.equal(navUnchangedSameHost.ok, false);
+  assert.equal(navUnchangedSameHost.error.code, ERROR_CODES.navigation_timeout);
+
+  assert.equal(navWrongPathSameHost.ok, false);
+  assert.equal(navWrongPathSameHost.error.code, ERROR_CODES.navigation_timeout);
+
+  assert.equal(navMutatedWrongPath.ok, false);
+  assert.equal(navMutatedWrongPath.error.code, ERROR_CODES.navigation_timeout);
+
+  assert.equal(navMutatedWrongHostNoPending.ok, false);
+  assert.equal(navMutatedWrongHostNoPending.error.code, ERROR_CODES.navigation_timeout);
+
+  assert.equal(navChangedExactPath.ok, true);
+  assert.equal(navChangedExactPath.result.url, "https://mail.google.com/mail/u/1/#inbox");
+  assert.equal(navChangedExactPath.result.partial_load, true);
 
   assert.equal(navStuckPrev.ok, false);
   assert.equal(navStuckPrev.error.code, ERROR_CODES.navigation_timeout);
@@ -2432,6 +2616,35 @@ test("M7a: waitForTabNavigation and waitForTabCreation resolve partial_load on c
   assert.equal(openPartial.result.tab.title, "Inbox - Gmail");
   assert.equal(openPartial.result.partial_load, true);
 
+  assert.equal(openWrongPath.ok, false);
+  assert.equal(openWrongPath.error.code, ERROR_CODES.navigation_timeout);
+
   assert.equal(openBlank.ok, false);
   assert.equal(openBlank.error.code, ERROR_CODES.navigation_timeout);
+
+  // Verify list_tabs NEVER leaks uncommitted pendingUrl as committed url
+  const pendingApi = createMockChrome([
+    {
+      id: 99,
+      windowId: 1,
+      index: 0,
+      active: true,
+      url: "",
+      pendingUrl: "https://mail.google.com/mail/u/1/",
+      title: "",
+      audible: false,
+      pinned: false,
+      status: "loading",
+    },
+  ]);
+  const { handleRequest: handlePending } = createRpcDispatcher(pendingApi);
+  const listed = await handlePending({
+    v: 1,
+    id: "m7a-list-uncommitted",
+    type: "list_tabs",
+    active_window_only: false,
+  });
+  assert.equal(listed.ok, true);
+  assert.equal(listed.result.tabs.length, 1);
+  assert.equal(listed.result.tabs[0].url, "");
 });

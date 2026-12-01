@@ -1694,6 +1694,7 @@ impl JobManager {
                     [],
                 )?;
                 if deleted > 0 && self.inner.db_path.is_some() {
+                    let _ = conn.execute_batch("VACUUM;");
                     let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
                 }
                 Ok(deleted)
@@ -1767,6 +1768,7 @@ impl JobManager {
         tx.commit()?;
 
         if deleted > 0 && self.inner.db_path.is_some() {
+            let _ = conn.execute_batch("VACUUM;");
             let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
         }
         Ok(deleted)
@@ -2767,6 +2769,7 @@ fn configure_and_migrate(conn: &Connection, enable_wal: bool) -> Result<(), JobE
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.pragma_update(None, "synchronous", "NORMAL")?;
     }
+    conn.pragma_update(None, "secure_delete", "ON")?;
     conn.pragma_update(None, "busy_timeout", 5000)?;
     conn.execute_batch(JOBS_SCHEMA_SQL)?;
     ensure_worktree_columns(conn)?;
@@ -4535,5 +4538,58 @@ mod tests {
         assert_eq!(dir_opens.lock().unwrap().len(), dir_opens_before);
 
         let _ = fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn jobs_sqlite_enables_secure_delete_and_scrubs_purged_rows_on_disk() {
+        let dir = std::env::temp_dir().join(format!("orca-jobs-secure-del-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("ledger.db");
+
+        let secret = "zebrasecrettoken99123";
+        let mgr = JobManager::open_without_recovery(&db_path, JobsConfig::default()).unwrap();
+
+        {
+            let conn = mgr.inner.conn.lock().unwrap();
+            let secure_delete: i64 = conn
+                .query_row("PRAGMA secure_delete;", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(secure_delete, 1, "PRAGMA secure_delete must be ON");
+
+            conn.execute(
+                "INSERT INTO jobs (id, harness, conversation_id, title, goal, workdir, mode, effort, status, steps_json, summary, full_response, created_at_utc) VALUES ('job-scrub-1', 'agy', NULL, ?1, ?2, '/tmp', 'plan', 'low', 'completed', '[]', ?3, ?4, '2026-11-29T00:00:00Z')",
+                params![secret, format!("goal {secret}"), format!("summary {secret}"), format!("response {secret}")],
+            )
+            .unwrap();
+            conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
+                .unwrap();
+        }
+
+        let needle = secret.as_bytes();
+        let pre_bytes = fs::read(&db_path).unwrap();
+        assert!(
+            pre_bytes.windows(needle.len()).any(|w| w == needle),
+            "sanity check: secret token must exist on disk prior to purge"
+        );
+
+        let deleted = mgr.purge(None).unwrap();
+        assert_eq!(deleted, 1);
+        drop(mgr);
+
+        for suffix in ["", "-wal", "-shm"] {
+            let mut path_os = db_path.as_os_str().to_os_string();
+            path_os.push(suffix);
+            let p = PathBuf::from(path_os);
+            if p.exists() {
+                let raw = fs::read(&p).unwrap();
+                assert!(
+                    !raw.windows(needle.len()).any(|w| w == needle),
+                    "secret token leaked in raw bytes of '{}'",
+                    p.display()
+                );
+            }
+        }
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

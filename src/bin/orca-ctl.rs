@@ -1,4 +1,4 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Duration;
 
@@ -931,14 +931,14 @@ async fn main() -> ExitCode {
             ),
             FilesCmd::Open { path, reveal } => (
                 IpcRequest::FilesOpen {
-                    path: path.clone(),
+                    path: resolve_cli_file_path(path),
                     reveal: *reveal,
                 },
                 Duration::from_secs(10),
             ),
             FilesCmd::Preview { path, card } => (
                 IpcRequest::FilesPreview {
-                    path: path.clone(),
+                    path: resolve_cli_file_path(path),
                     card: *card,
                 },
                 Duration::from_secs(10),
@@ -1203,6 +1203,21 @@ async fn main() -> ExitCode {
             print_timers(&timers);
             ExitCode::SUCCESS
         }
+    }
+}
+
+fn resolve_cli_file_path(raw: &str) -> String {
+    let cwd = std::env::current_dir().ok();
+    resolve_cli_file_path_from(raw, cwd.as_deref())
+}
+
+fn resolve_cli_file_path_from(raw: &str, cwd: Option<&Path>) -> String {
+    if raw.is_empty() || raw == "~" || raw.starts_with("~/") || Path::new(raw).is_absolute() {
+        return raw.to_string();
+    }
+    match cwd {
+        Some(dir) => dir.join(raw).to_string_lossy().into_owned(),
+        None => raw.to_string(),
     }
 }
 
@@ -3384,6 +3399,50 @@ mod tests {
         assert_eq!(
             format_embeddings_status_line(&loaded_status),
             "Embeddings: ready (loaded, 1 vector)"
+        );
+    }
+
+    #[test]
+    fn r2_cli_files_resolves_relative_paths_against_caller_cwd_only() {
+        let cwd = Path::new("/tmp/caller-workspace");
+
+        // Relative paths resolve directly against caller's CWD before IPC dispatch to orcad.
+        assert_eq!(
+            resolve_cli_file_path_from("./report.pdf", Some(cwd)),
+            "/tmp/caller-workspace/./report.pdf"
+        );
+        assert_eq!(
+            resolve_cli_file_path_from("docs/a.txt", Some(cwd)),
+            "/tmp/caller-workspace/docs/a.txt"
+        );
+        assert_eq!(
+            resolve_cli_file_path_from("notes.md", Some(cwd)),
+            "/tmp/caller-workspace/notes.md"
+        );
+        assert_eq!(
+            resolve_cli_file_path_from("../sibling.txt", Some(cwd)),
+            "/tmp/caller-workspace/../sibling.txt"
+        );
+        // Leading/trailing spaces in filenames are preserved untouched.
+        assert_eq!(
+            resolve_cli_file_path_from(" report.pdf", Some(cwd)),
+            "/tmp/caller-workspace/ report.pdf"
+        );
+
+        // Absolute `/` and tilde `~` / `~/` paths remain completely untouched.
+        assert_eq!(
+            resolve_cli_file_path_from("/tmp/x.txt", Some(cwd)),
+            "/tmp/x.txt"
+        );
+        assert_eq!(
+            resolve_cli_file_path_from("~/Downloads/a.pdf", Some(cwd)),
+            "~/Downloads/a.pdf"
+        );
+        assert_eq!(resolve_cli_file_path_from("~", Some(cwd)), "~");
+        assert_eq!(resolve_cli_file_path_from("", Some(cwd)), "");
+        assert_eq!(
+            resolve_cli_file_path_from("docs/a.txt", None),
+            "docs/a.txt"
         );
     }
 }

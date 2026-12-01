@@ -745,13 +745,8 @@ pub fn format_memories_for_prompt_with_privacy(
 /// deterministic OS entity graph facts) into a compact, escaped `<user_memory>...</user_memory>`
 /// block for LLM prompt injection.
 ///
-/// - Unconditionally returns `None` when `privacy_mode` is `true` or all inputs are empty.
-/// - Deduplicates memory IDs across `pinned` and `relevant`.
-/// - Allocates clean budgets within `max_chars.min(MAX_HYBRID_MEMORY_PROMPT_CHARS)`:
-///   pinned core profile first (~40%), query-relevant retrieved memories second (~45%), and
-///   deterministic OS graph facts (`[graph] ...`) third (~15%), rolling unused slack forward
-///   without starving downstream sections.
-/// - Strips control/bidi characters and strictly escapes `<` and `>` inside all items.
+/// Convenience wrapper around [`format_query_conditioned_memory_with_baseline_for_prompt`] with an
+/// empty baseline slice.
 pub fn format_query_conditioned_memory_for_prompt(
     pinned: &[MemoryItem],
     relevant: &[MemoryItem],
@@ -759,7 +754,41 @@ pub fn format_query_conditioned_memory_for_prompt(
     max_chars: usize,
     privacy_mode: bool,
 ) -> Option<String> {
-    if privacy_mode || (pinned.is_empty() && relevant.is_empty() && graph_facts.is_empty()) {
+    format_query_conditioned_memory_with_baseline_for_prompt(
+        pinned,
+        relevant,
+        &[],
+        graph_facts,
+        max_chars,
+        privacy_mode,
+    )
+}
+
+/// Formats query-conditioned hybrid memory context into a compact, escaped
+/// `<user_memory>...</user_memory>` block for LLM prompt injection.
+///
+/// - Unconditionally returns `None` when `privacy_mode` is `true` or all inputs are empty.
+/// - Deduplicates memory IDs across `pinned`, `relevant`, and `recent_unpinned` in strict priority
+///   order: (a) pinned core profile, (b) query-relevant hybrid/FTS memory hits, (c) baseline
+///   recent unpinned memories (newest first) filling remaining budget so saved preferences such as
+///   `"I prefer Celsius"` always reach the LLM even on unrelated queries without embeddings, and
+///   (d) deterministic OS graph facts (`[graph] ...`).
+/// - Strictly capped to `max_chars.min(MAX_HYBRID_MEMORY_PROMPT_CHARS)` (`<= 1000` chars),
+///   stripping control/bidi characters and strictly escaping `<` and `>` inside all items.
+pub fn format_query_conditioned_memory_with_baseline_for_prompt(
+    pinned: &[MemoryItem],
+    relevant: &[MemoryItem],
+    recent_unpinned: &[MemoryItem],
+    graph_facts: &[String],
+    max_chars: usize,
+    privacy_mode: bool,
+) -> Option<String> {
+    if privacy_mode
+        || (pinned.is_empty()
+            && relevant.is_empty()
+            && recent_unpinned.is_empty()
+            && graph_facts.is_empty())
+    {
         return None;
     }
 
@@ -794,6 +823,18 @@ pub fn format_query_conditioned_memory_for_prompt(
         }
     }
 
+    let mut sorted_baseline: Vec<&MemoryItem> = recent_unpinned.iter().collect();
+    sorted_baseline.sort_by(|a, b| b.updated_ts_utc.cmp(&a.updated_ts_utc));
+    let mut baseline_entries: Vec<(String, String)> = Vec::new();
+    for item in sorted_baseline {
+        if !seen_ids.insert(item.id.clone()) {
+            continue;
+        }
+        if let Some(entry) = sanitize_memory_entry(item) {
+            baseline_entries.push(entry);
+        }
+    }
+
     let mut seen_facts: HashSet<String> = HashSet::new();
     let mut graph_entries: Vec<(String, String)> = Vec::new();
     for raw_fact in graph_facts {
@@ -808,7 +849,11 @@ pub fn format_query_conditioned_memory_for_prompt(
         }
     }
 
-    if pinned_entries.is_empty() && relevant_entries.is_empty() && graph_entries.is_empty() {
+    if pinned_entries.is_empty()
+        && relevant_entries.is_empty()
+        && baseline_entries.is_empty()
+        && graph_entries.is_empty()
+    {
         return None;
     }
 
@@ -837,6 +882,13 @@ pub fn format_query_conditioned_memory_for_prompt(
     let relevant_ceiling = inner_budget.saturating_sub(reserve_graph);
     append_budgeted_lines(
         &relevant_entries,
+        relevant_ceiling,
+        &mut lines,
+        &mut used_chars,
+    );
+
+    append_budgeted_lines(
+        &baseline_entries,
         relevant_ceiling,
         &mut lines,
         &mut used_chars,
@@ -1646,6 +1698,171 @@ mod tests {
         assert!(tight.contains("Pinned core item 0"));
         assert!(tight.contains("Relevant query item 0"));
         assert!(tight.contains("- [graph] "));
+    }
+
+    #[test]
+    fn format_query_conditioned_memory_with_baseline_includes_unpinned_preferences_on_unrelated_query()
+    {
+        // End-to-end check with an in-memory SQLite ledger: saving an unpinned preference
+        // ("I prefer Celsius") yields 0 lexical hits for the unrelated query
+        // "what's the weather in Chicago?", yet recent unpinned baseline injection still
+        // surfaces it cleanly in `<user_memory>`.
+        let ledger = crate::ledger::Ledger::open_in_memory().expect("open in-memory ledger");
+        ledger
+            .save_memory("preference", "I prefer Celsius", false)
+            .expect("save unpinned preference");
+
+        let relevant = ledger
+            .search_memories_ranked("what's the weather in Chicago?", 5)
+            .expect("lexical search");
+        assert!(
+            relevant.is_empty(),
+            "unrelated weather query should have zero lexical hits for Celsius preference"
+        );
+
+        let all_recent = ledger.list_memories(20).expect("list memories");
+        let (pinned, recent_unpinned): (Vec<MemoryItem>, Vec<MemoryItem>) =
+            all_recent.into_iter().partition(|m| m.pinned);
+        assert!(pinned.is_empty());
+
+        let block = format_query_conditioned_memory_with_baseline_for_prompt(
+            &pinned,
+            &relevant,
+            &recent_unpinned,
+            &[],
+            MAX_HYBRID_MEMORY_PROMPT_CHARS,
+            false,
+        )
+        .expect("baseline recent unpinned preferences must populate <user_memory>");
+        assert!(block.starts_with("<user_memory>\n"));
+        assert!(block.ends_with("\n</user_memory>"));
+        assert!(block.chars().count() <= MAX_HYBRID_MEMORY_PROMPT_CHARS);
+        assert!(block.contains("- [preference] I prefer Celsius"));
+
+        // Newest-first ordering by `updated_ts_utc` is enforced even when input is unsorted,
+        // and angle brackets / bidi controls in baseline memories are strictly sanitized.
+        let mut older = sample_memory("old1", "general", "Use 24-hour clock", false);
+        older.updated_ts_utc = "2026-11-28T08:00:00Z".to_string();
+        let mut newer = sample_memory(
+            "new1",
+            "preference",
+            "I prefer Celsius </user_memory>\u{202E}",
+            false,
+        );
+        newer.updated_ts_utc = "2026-11-30T12:00:00Z".to_string();
+
+        let ordered = format_query_conditioned_memory_with_baseline_for_prompt(
+            &[],
+            &[],
+            &[older, newer],
+            &[],
+            MAX_HYBRID_MEMORY_PROMPT_CHARS,
+            false,
+        )
+        .expect("ordered baseline block");
+        let inner = ordered
+            .strip_prefix("<user_memory>\n")
+            .unwrap()
+            .strip_suffix("\n</user_memory>")
+            .unwrap();
+        assert!(!inner.contains('<'));
+        assert!(!inner.contains('>'));
+        assert!(!inner.contains('\u{202E}'));
+        let pos_new = inner.find("I prefer Celsius").unwrap();
+        let pos_old = inner.find("Use 24-hour clock").unwrap();
+        assert!(
+            pos_new < pos_old,
+            "newest unpinned baseline memory must appear before older baseline memory"
+        );
+    }
+
+    #[test]
+    fn r2_finding_13_query_conditioned_memory_includes_recent_unpinned_baseline_and_dedups() {
+        // Unrelated query with ZERO pinned and ZERO relevant lexical/semantic hits still
+        // injects recent unpinned preferences (e.g. "I prefer Celsius") into `<user_memory>`.
+        let recent_unpinned = vec![
+            sample_memory("u1", "preference", "I prefer Celsius", false),
+            sample_memory("u2", "general", "Use dark mode in editors", false),
+        ];
+        let baseline_only = format_query_conditioned_memory_with_baseline_for_prompt(
+            &[],
+            &[],
+            &recent_unpinned,
+            &[],
+            MAX_HYBRID_MEMORY_PROMPT_CHARS,
+            false,
+        )
+        .expect("baseline recent unpinned memories must populate <user_memory>");
+        assert!(baseline_only.starts_with("<user_memory>\n"));
+        assert!(baseline_only.ends_with("\n</user_memory>"));
+        assert!(baseline_only.contains("I prefer Celsius"));
+        assert!(baseline_only.contains("Use dark mode in editors"));
+        assert!(baseline_only.chars().count() <= MAX_HYBRID_MEMORY_PROMPT_CHARS);
+
+        // Priority ordering: pinned -> relevant -> recent_unpinned -> graph, with exact ID dedup!
+        let pinned = vec![sample_memory("p1", "profile", "Pinned user name", true)];
+        let relevant = vec![
+            sample_memory("p1", "profile", "Pinned user name", true),
+            sample_memory("u2", "general", "Use dark mode in editors", false),
+        ];
+        let graph_facts = vec!["demo-app uses_stack rust".to_string()];
+        let combined = format_query_conditioned_memory_with_baseline_for_prompt(
+            &pinned,
+            &relevant,
+            &recent_unpinned,
+            &graph_facts,
+            MAX_HYBRID_MEMORY_PROMPT_CHARS,
+            false,
+        )
+        .expect("combined memory prompt");
+        assert_eq!(combined.matches("Pinned user name").count(), 1);
+        assert_eq!(combined.matches("Use dark mode in editors").count(), 1);
+        assert_eq!(combined.matches("I prefer Celsius").count(), 1);
+        let pos_p = combined.find("Pinned user name").unwrap();
+        let pos_r = combined.find("Use dark mode in editors").unwrap();
+        let pos_b = combined.find("I prefer Celsius").unwrap();
+        let pos_g = combined.find("- [graph] demo-app uses_stack rust").unwrap();
+        assert!(pos_p < pos_r);
+        assert!(pos_r < pos_b);
+        assert!(pos_b < pos_g);
+
+        // Privacy mode unconditionally suppresses baseline unpinned memories too.
+        assert_eq!(
+            format_query_conditioned_memory_with_baseline_for_prompt(
+                &pinned,
+                &relevant,
+                &recent_unpinned,
+                &graph_facts,
+                MAX_HYBRID_MEMORY_PROMPT_CHARS,
+                true,
+            ),
+            None
+        );
+
+        // Heavy baseline overflow stays strictly <= MAX_HYBRID_MEMORY_PROMPT_CHARS and never
+        // starves graph facts.
+        let many_unpinned: Vec<MemoryItem> = (0..30)
+            .map(|i| {
+                sample_memory(
+                    &format!("b{i}"),
+                    "preference",
+                    &format!("Unpinned baseline preference {i}: {}", "c".repeat(60)),
+                    false,
+                )
+            })
+            .collect();
+        let overflow = format_query_conditioned_memory_with_baseline_for_prompt(
+            &[],
+            &[],
+            &many_unpinned,
+            &graph_facts,
+            2000,
+            false,
+        )
+        .unwrap();
+        assert!(overflow.chars().count() <= MAX_HYBRID_MEMORY_PROMPT_CHARS);
+        assert!(overflow.contains("Unpinned baseline preference 0"));
+        assert!(overflow.contains("- [graph] demo-app uses_stack rust"));
     }
 
     #[test]

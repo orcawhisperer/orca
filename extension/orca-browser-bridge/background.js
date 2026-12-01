@@ -183,6 +183,52 @@ function sameHostFamily(urlA, urlB) {
   return false;
 }
 
+function normalizePathPrefix(pathname) {
+  const raw = String(pathname || "/");
+  return raw.replace(/\/+$/, "");
+}
+
+function matchesTargetUrl(currentUrl, targetUrl) {
+  if (!isAllowedHttpUrl(currentUrl) || !isAllowedHttpUrl(targetUrl)) {
+    return false;
+  }
+  if (!sameHostFamily(currentUrl, targetUrl)) {
+    return false;
+  }
+  try {
+    const cur = new URL(currentUrl);
+    const req = new URL(targetUrl);
+    // Never accept an HTTPS -> HTTP downgrade
+    if (req.protocol === "https:" && cur.protocol !== "https:") {
+      return false;
+    }
+    // Explicit non-default ports must match (default ports 80/443 both normalize to "")
+    if (req.port !== cur.port) {
+      return false;
+    }
+    // Segment-boundary path prefix match (e.g. /mail/u/1 MUST NOT match /mail/u/0 or /mail/u/10)
+    const reqPath = normalizePathPrefix(req.pathname);
+    const curPath = normalizePathPrefix(cur.pathname);
+    if (
+      reqPath !== "" &&
+      curPath !== reqPath &&
+      !curPath.startsWith(`${reqPath}/`)
+    ) {
+      return false;
+    }
+    // If targetUrl specifies query params, the committed URL must preserve them
+    for (const [k, v] of req.searchParams.entries()) {
+      const curVals = cur.searchParams.getAll(k);
+      if (!curVals.includes(v)) {
+        return false;
+      }
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 /**
  * Slice a JS string so its UTF-8 encoding fits within `maxBytes` without
  * splitting UTF-16 surrogate pairs.
@@ -211,13 +257,15 @@ export function sliceUtf8Bytes(str, maxBytes) {
   return s.slice(0, lo);
 }
 
-export function serializeTab(tab) {
+export function serializeTab(tab, { allowPendingFallback = true } = {}) {
+  const committedUrl = String(tab.url || "");
+  const effectiveUrl = committedUrl || (allowPendingFallback ? String(tab.pendingUrl || "") : "");
   return {
     tab_id: tab.id,
     window_id: tab.windowId,
     index: Number.isInteger(tab.index) ? tab.index : 0,
     active: Boolean(tab.active),
-    url: capField(tab.url || tab.pendingUrl || "", MAX_TAB_URL_CHARS),
+    url: capField(effectiveUrl, MAX_TAB_URL_CHARS),
     title: capField(tab.title || "", MAX_TAB_TITLE_CHARS),
     audible: Boolean(tab.audible),
     pinned: Boolean(tab.pinned),
@@ -672,12 +720,12 @@ export function createRpcDispatcher(chromeApi) {
         const pendingUrl = String(currentTab?.pendingUrl || "");
         const hasUncommittedPending = Boolean(pendingUrl && pendingUrl !== currentUrl);
         const hasChanged = prevRawUrl ? currentUrl !== prevRawUrl : currentUrl.length > 0;
-        const matchesTargetHost = sameHostFamily(currentUrl, targetUrl);
         if (
           hasValidTabId(currentTab) &&
           isAllowedHttpUrl(currentUrl) &&
           !hasUncommittedPending &&
-          (hasChanged || matchesTargetHost)
+          hasChanged &&
+          matchesTargetUrl(currentUrl, targetUrl)
         ) {
           finishOk({ ...currentTab, partial_load: true });
           return;
@@ -685,7 +733,7 @@ export function createRpcDispatcher(chromeApi) {
         finishErr(
           new RpcError(
             ERROR_CODES.navigation_timeout,
-            `Navigation to ${targetUrl} timed out after ${timeoutMs}ms`,
+            `Navigation on tab ${tab.id} to ${targetUrl} timed out after ${timeoutMs}ms`,
             false,
           ),
         );
@@ -814,14 +862,22 @@ export function createRpcDispatcher(chromeApi) {
         }
         if (settled) return;
         const currentUrl = String(currentTab?.url || "");
-        if (hasValidTabId(currentTab) && isAllowedHttpUrl(currentUrl)) {
+        const pendingUrl = String(currentTab?.pendingUrl || "");
+        const hasUncommittedPending = Boolean(pendingUrl && pendingUrl !== currentUrl);
+        if (
+          hasValidTabId(currentTab) &&
+          isAllowedHttpUrl(currentUrl) &&
+          !hasUncommittedPending &&
+          matchesTargetUrl(currentUrl, targetUrl)
+        ) {
           finishOk({ ...currentTab, partial_load: true });
           return;
         }
+        const tabSuffix = targetTabId !== null ? ` ${targetTabId}` : "";
         finishErr(
           new RpcError(
             ERROR_CODES.navigation_timeout,
-            `Opening tab to ${targetUrl} timed out after ${timeoutMs}ms`,
+            `Opening tab${tabSuffix} to ${targetUrl} timed out after ${timeoutMs}ms`,
             false,
           ),
         );
@@ -902,7 +958,9 @@ export function createRpcDispatcher(chromeApi) {
             tabs = await chromeApi.tabs.query({ currentWindow: true });
           }
           return makeOkResponse(id, {
-            tabs: (tabs || []).filter(hasValidTabId).map(serializeTab),
+            tabs: (tabs || [])
+              .filter(hasValidTabId)
+              .map((t) => serializeTab(t, { allowPendingFallback: false })),
           });
         }
 
@@ -941,7 +999,9 @@ export function createRpcDispatcher(chromeApi) {
             assertAllowedUrl(finalUrl, "opened tab URL");
           }
           return makeOkResponse(id, {
-            tab: serializeTab(finalTab),
+            tab: serializeTab(finalTab, {
+              allowPendingFallback: !waitedForCommit,
+            }),
             ...(waited?.partial_load ? { partial_load: true } : {}),
           });
         }

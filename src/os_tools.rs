@@ -658,11 +658,14 @@ fn validate_monitor_selector(raw: &str) -> Result<String, String> {
     }
     let norm = normalize_monitor_selector_keyword(trimmed);
     match norm.as_str() {
-        "external" | "secondary" | "second" | "2nd" => Ok("external monitor".to_string()),
+        "external" | "secondary" | "second" | "2nd" | "outer" => {
+            Ok("external monitor".to_string())
+        }
         "internal" | "laptop" | "builtin" | "built-in" | "built_in" => {
             Ok("internal monitor".to_string())
         }
         "primary" | "main" | "first" | "1st" => Ok("primary monitor".to_string()),
+        "focused" | "current" | "active" => Ok("focused monitor".to_string()),
         "center" | "middle" => Ok("center monitor".to_string()),
         "left" | "leftmost" | "l" => Ok("left monitor".to_string()),
         "right" | "rightmost" | "r" => Ok("right monitor".to_string()),
@@ -672,7 +675,7 @@ fn validate_monitor_selector(raw: &str) -> Result<String, String> {
         "prev" | "previous" | "-1" => Ok("previous monitor".to_string()),
         _ if is_valid_monitor_connector(trimmed) => Ok(format!("monitor {trimmed}")),
         _ => Err(format!(
-            "invalid monitor selector '{trimmed}': expected 'external', 'secondary', 'internal', 'primary', 'center', 'left', 'right', 'top', 'bottom', 'next', 'other', 'prev', or a valid connector name"
+            "invalid monitor selector '{trimmed}': expected 'external', 'secondary', 'internal', 'primary', 'focused', 'center', 'left', 'right', 'top', 'bottom', 'next', 'other', 'prev', or a valid connector name"
         )),
     }
 }
@@ -726,7 +729,7 @@ pub fn resolve_target_monitor<'a>(
 
     let norm = normalize_monitor_selector_keyword(trimmed);
     match norm.as_str() {
-        "external" | "secondary" | "second" | "2nd" => {
+        "external" | "secondary" | "second" | "2nd" | "outer" => {
             let externals: Vec<&HyprMonitor> = active
                 .iter()
                 .copied()
@@ -764,6 +767,11 @@ pub fn resolve_target_monitor<'a>(
                 .or_else(|| active.iter().copied().find(|m| m.is_internal()))
                 .unwrap_or(active[0]))
         }
+        "focused" | "current" | "active" => Ok(active
+            .iter()
+            .copied()
+            .find(|m| m.focused)
+            .unwrap_or(active[0])),
         "center" | "middle" => {
             if active.len() >= 3 {
                 Ok(active[active.len() / 2])
@@ -860,33 +868,183 @@ pub fn format_monitor_lua_rule(p: &PlannedMonitorPlacement) -> Result<String, St
     }
 }
 
-fn resolve_monitor_index(active: &[&MonitorInfo], selector: &str) -> Option<usize> {
-    let trimmed = selector.trim();
-    if trimmed.is_empty() {
-        return None;
+/// Formats a validated legacy Hyprland `hyprctl keyword monitor ...` specification
+/// (`<name>,<w>x<h>@<hz>,<x>x<y>,<scale>[,transform,<t>]`) preserving exact mode, position,
+/// scale, and transform.
+pub fn format_monitor_keyword_rule(p: &PlannedMonitorPlacement) -> Result<String, String> {
+    if !is_valid_monitor_connector(&p.name) {
+        return Err(format!("refusing unsafe monitor connector name '{}'", p.name));
     }
-    let lower = trimmed.to_ascii_lowercase();
-    match lower.as_str() {
-        "internal" | "laptop" | "builtin" | "built-in" | "built_in" => {
-            return active.iter().position(|m| m.is_internal());
-        }
-        "external" | "secondary" | "outer" => {
-            return active.iter().position(|m| !m.is_internal());
-        }
-        "focused" | "current" | "active" => {
-            return active.iter().position(|m| m.focused);
-        }
-        _ => {}
+    if p.width == 0 || p.height == 0 {
+        return Err(format!(
+            "invalid resolution {}x{} for monitor '{}'",
+            p.width, p.height, p.name
+        ));
     }
-    if let Some(idx) = active
-        .iter()
-        .position(|m| m.name.eq_ignore_ascii_case(trimmed))
-    {
-        return Some(idx);
+    if !p.scale.is_finite() || !(0.5..=4.0).contains(&p.scale) {
+        return Err(format!("invalid scale {} for monitor '{}'", p.scale, p.name));
     }
+    if p.transform > 7 {
+        return Err(format!(
+            "invalid transform {} for monitor '{}' (expected 0..=7)",
+            p.transform, p.name
+        ));
+    }
+    let refresh = if p.refresh_rate.is_finite() && p.refresh_rate > 0.0 {
+        format_clean_float(p.refresh_rate)
+    } else {
+        "60".to_string()
+    };
+    let scale_str = format_clean_float(p.scale);
+    let mode = format!("{}x{}@{refresh}", p.width, p.height);
+    let pos = format!("{}x{}", p.x, p.y);
+    if p.transform != 0 {
+        Ok(format!(
+            "{},{mode},{pos},{scale_str},transform,{}",
+            p.name, p.transform
+        ))
+    } else {
+        Ok(format!("{},{mode},{pos},{scale_str}", p.name))
+    }
+}
+
+async fn apply_monitor_placement(p: &PlannedMonitorPlacement) -> Result<String, String> {
+    let lua_rule = format_monitor_lua_rule(p)?;
+    if run_hyprctl_eval(&lua_rule).await.is_ok() {
+        return Ok(lua_rule);
+    }
+    let kw_rule = format_monitor_keyword_rule(p)?;
+    let out = run_argv("hyprctl", &["--", "keyword", "monitor", &kw_rule], SHORT_CMD_TIMEOUT)
+        .await?;
+    if !out.success {
+        let detail =
+            first_non_empty(&[&out.stderr, &out.stdout]).unwrap_or("hyprctl keyword monitor failed");
+        return Err(format!("hyprctl keyword monitor failed: {detail}"));
+    }
+    let trimmed = out.stdout.trim();
+    if trimmed.to_ascii_lowercase().starts_with("error") {
+        return Err(format!("hyprctl keyword monitor returned error: {trimmed}"));
+    }
+    Ok(kw_rule)
+}
+
+fn clean_hypr_scale_step(scale: f64, width: u32, height: u32) -> f64 {
+    if width == 0 || height == 0 || !scale.is_finite() {
+        return scale.clamp(0.5, 4.0);
+    }
+    fn gcd(mut a: u64, mut b: u64) -> u64 {
+        while b != 0 {
+            let t = a % b;
+            a = b;
+            b = t;
+        }
+        a
+    }
+    let g = gcd(u64::from(width) * 120, u64::from(height) * 120);
+    if g == 0 {
+        return scale.clamp(0.5, 4.0);
+    }
+    let mut k = ((scale * 120.0) + 0.5).floor().max(60.0) as u64;
+    if k > g {
+        k = g;
+    }
+    while k <= g && !g.is_multiple_of(k) {
+        k += 1;
+    }
+    (k as f64 / 120.0).clamp(0.5, 4.0)
+}
+
+/// Computes the next higher or lower Hyprland-clean scale factor for a monitor using Omarchy's
+/// standard preset ladder (`1.0, 1.25, 1.6, 2.0, 3.0, 4.0`).
+pub fn compute_stepped_monitor_scale(monitor: &MonitorInfo, up: bool) -> f64 {
+    const PRESETS: &[f64] = &[1.0, 1.25, 1.6, 2.0, 3.0, 4.0];
+    let current = if monitor.scale.is_finite() && monitor.scale > 0.0 {
+        monitor.scale
+    } else {
+        1.0
+    };
+    let mut steps: Vec<f64> = Vec::with_capacity(PRESETS.len());
+    for &preset in PRESETS {
+        let eff = clean_hypr_scale_step(preset, monitor.width, monitor.height);
+        if steps.last().is_none_or(|&prev| (eff - prev).abs() > 1e-4) {
+            steps.push(eff);
+        }
+    }
+    if steps.is_empty() {
+        return current.clamp(0.5, 4.0);
+    }
+    if up {
+        steps
+            .iter()
+            .copied()
+            .find(|&s| s > current + 0.01)
+            .unwrap_or(*steps.last().unwrap())
+    } else {
+        steps
+            .iter()
+            .copied()
+            .rev()
+            .find(|&s| s < current - 0.01)
+            .unwrap_or(steps[0])
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct PlannedMonitorScale {
+    pub monitor_name: String,
+    pub is_focused: bool,
+    pub previous_scale: f64,
+    pub new_scale: f64,
+    pub placement: PlannedMonitorPlacement,
+}
+
+/// Pure planner for `monitor_control(action="scale", monitor=..., value=...)`.
+///
+/// Resolves `selector` via [`resolve_target_monitor`] over active monitors and builds a
+/// [`PlannedMonitorPlacement`] preserving the exact target monitor's mode, position, and transform.
+pub fn plan_monitor_scale_placement(
+    monitors: &[MonitorInfo],
+    selector: &str,
+    arg: &MonitorScaleArg,
+) -> Result<PlannedMonitorScale, String> {
+    let target = resolve_target_monitor(monitors, selector, None)?;
+    if !is_valid_monitor_connector(&target.name) {
+        return Err(format!("unsafe monitor connector name '{}'", target.name));
+    }
+    let new_scale = match *arg {
+        MonitorScaleArg::Up => compute_stepped_monitor_scale(target, true),
+        MonitorScaleArg::Down => compute_stepped_monitor_scale(target, false),
+        MonitorScaleArg::Numeric(scale) => scale,
+    };
+    let placement = PlannedMonitorPlacement {
+        name: target.name.clone(),
+        width: target.width,
+        height: target.height,
+        refresh_rate: target.refresh_rate,
+        x: target.x,
+        y: target.y,
+        scale: new_scale,
+        transform: target.transform,
+    };
+    Ok(PlannedMonitorScale {
+        monitor_name: target.name.clone(),
+        is_focused: target.focused,
+        previous_scale: target.scale,
+        new_scale,
+        placement,
+    })
+}
+
+fn resolve_arrange_monitor_index(
+    active: &[&MonitorInfo],
+    active_owned: &[MonitorInfo],
+    selector: &str,
+) -> Result<usize, String> {
+    let target = resolve_target_monitor(active_owned, selector, None)?;
     active
         .iter()
-        .position(|m| m.name.to_ascii_lowercase().contains(&lower))
+        .position(|m| m.name.eq_ignore_ascii_case(&target.name))
+        .ok_or_else(|| format!("monitor '{selector}' was not found among active displays"))
 }
 
 fn pick_default_target_and_anchor(active: &[&MonitorInfo]) -> (usize, usize) {
@@ -961,19 +1119,14 @@ pub fn plan_monitor_positions(
 
     let dir = direction.trim().to_ascii_lowercase();
     let (default_target, default_anchor) = pick_default_target_and_anchor(&active);
+    let active_owned: Vec<MonitorInfo> = active.iter().map(|m| (*m).clone()).collect();
 
     let resolved_target = match target_monitor.map(str::trim).filter(|s| !s.is_empty()) {
-        Some(sel) => Some(
-            resolve_monitor_index(&active, sel)
-                .ok_or_else(|| format!("monitor '{sel}' was not found among active displays"))?,
-        ),
+        Some(sel) => Some(resolve_arrange_monitor_index(&active, &active_owned, sel)?),
         None => None,
     };
     let resolved_rel = match relative_to.map(str::trim).filter(|s| !s.is_empty()) {
-        Some(sel) => Some(
-            resolve_monitor_index(&active, sel)
-                .ok_or_else(|| format!("reference monitor '{sel}' was not found among active displays"))?,
-        ),
+        Some(sel) => Some(resolve_arrange_monitor_index(&active, &active_owned, sel)?),
         None => None,
     };
 
@@ -1222,16 +1375,28 @@ pub fn validate_monitor_control_args(args: &Value) -> Result<String, String> {
             match dir.to_ascii_lowercase().as_str() {
                 "swap" | "swap_sides" | "flip" | "reverse" | "left_to_right" | "right_to_left"
                 | "left" | "left_of" | "right" | "right_of" | "above" | "top" | "below"
-                | "bottom" => Ok(format!("Dry-run: arranged monitors ({dir}).")),
-                other => Err(format!("invalid monitor arrange direction '{other}'")),
+                | "bottom" => {}
+                other => return Err(format!("invalid monitor arrange direction '{other}'")),
             }
+            if let Some(sel) = optional_str(args, "monitor") {
+                validate_monitor_selector(sel)?;
+            }
+            if let Some(rel) = optional_str(args, "relative_to") {
+                validate_monitor_selector(rel)?;
+            }
+            Ok(format!("Dry-run: arranged monitors ({dir})."))
         }
         "scale" => {
             let val = args
                 .get("value")
                 .ok_or_else(|| "missing required argument 'value' for monitor scale".to_string())?;
             let parsed = validate_monitor_scale_value(val)?;
-            Ok(format!("Dry-run: updated monitor scale ({parsed:?})."))
+            if let Some(sel) = optional_str(args, "monitor") {
+                let label = validate_monitor_selector(sel)?;
+                Ok(format!("Dry-run: updated {label} scale ({parsed:?})."))
+            } else {
+                Ok(format!("Dry-run: updated monitor scale ({parsed:?})."))
+            }
         }
         "mirror" => {
             let state = validate_toggle_state(optional_str(args, "state"))?;
@@ -1403,6 +1568,91 @@ pub async fn exec_monitor_control(args: &Value) -> ActionOutcome {
                 .get("value")
                 .ok_or_else(|| "missing required argument 'value' for monitor scale".to_string())?;
             let parsed = validate_monitor_scale_value(val)?;
+            if let Some(selector) = optional_str(args, "monitor") {
+                validate_monitor_selector(selector)?;
+                let raw = read_hyprctl_json(&["monitors", "all", "-j"]).await?;
+                let monitors = parse_monitors_json(&raw)?;
+                let planned = plan_monitor_scale_placement(&monitors, selector, &parsed)?;
+                let mon_name = planned.monitor_name.clone();
+                let new_scale_str = format_clean_float(planned.new_scale);
+
+                if planned.is_focused {
+                    match parsed {
+                        MonitorScaleArg::Up => {
+                            run_omarchy_checked(
+                                &["hyprland", "monitor", "scaling", "up"],
+                                CMD_TIMEOUT,
+                            )
+                            .await?;
+                            return Ok((
+                                format!("Increased {mon_name} scale."),
+                                Some(json!({
+                                    "monitor": mon_name,
+                                    "selector": selector,
+                                    "value": "up"
+                                })),
+                            ));
+                        }
+                        MonitorScaleArg::Down => {
+                            run_omarchy_checked(
+                                &["hyprland", "monitor", "scaling", "down"],
+                                CMD_TIMEOUT,
+                            )
+                            .await?;
+                            return Ok((
+                                format!("Decreased {mon_name} scale."),
+                                Some(json!({
+                                    "monitor": mon_name,
+                                    "selector": selector,
+                                    "value": "down"
+                                })),
+                            ));
+                        }
+                        MonitorScaleArg::Numeric(scale) if scale >= 1.0 => {
+                            let s = format_clean_float(scale);
+                            run_omarchy_checked(
+                                &["hyprland", "monitor", "scaling", &s],
+                                CMD_TIMEOUT,
+                            )
+                            .await?;
+                            return Ok((
+                                format!("Set {mon_name} scale to {s}x."),
+                                Some(json!({
+                                    "monitor": mon_name,
+                                    "selector": selector,
+                                    "value": scale
+                                })),
+                            ));
+                        }
+                        MonitorScaleArg::Numeric(_) => {}
+                    }
+                }
+
+                // Target is a non-focused display (or sub-1.0 scale): rescale ONLY the
+                // requested monitor directly via `hl.monitor` / `hyprctl keyword monitor`
+                // preserving its exact current mode, position, and transform!
+                let applied_rule = apply_monitor_placement(&planned.placement).await?;
+                let summary = match parsed {
+                    MonitorScaleArg::Up => format!("Increased {mon_name} scale to {new_scale_str}x."),
+                    MonitorScaleArg::Down => {
+                        format!("Decreased {mon_name} scale to {new_scale_str}x.")
+                    }
+                    MonitorScaleArg::Numeric(_) => {
+                        format!("Set {mon_name} scale to {new_scale_str}x.")
+                    }
+                };
+                return Ok((
+                    summary,
+                    Some(json!({
+                        "monitor": mon_name,
+                        "selector": selector,
+                        "previous_scale": planned.previous_scale,
+                        "value": planned.new_scale,
+                        "rule": applied_rule
+                    })),
+                ));
+            }
+
             match parsed {
                 MonitorScaleArg::Up => {
                     run_omarchy_checked(&["hyprland", "monitor", "scaling", "up"], CMD_TIMEOUT)
@@ -1449,12 +1699,11 @@ pub async fn exec_monitor_control(args: &Value) -> ActionOutcome {
                         scale,
                         transform: focused.transform,
                     };
-                    let rule = format_monitor_lua_rule(&placement)?;
-                    run_hyprctl_eval(&rule).await?;
+                    let rule = apply_monitor_placement(&placement).await?;
                     let s = format_clean_float(scale);
                     Ok((
                         format!("Set {} scale to {s}x.", focused.name),
-                        Some(json!({ "monitor": focused.name, "value": scale })),
+                        Some(json!({ "monitor": focused.name, "value": scale, "rule": rule })),
                     ))
                 }
             }
@@ -2025,6 +2274,20 @@ async fn prepare_window_for_tiling(win: &HyprClientInfo, target_ws: u8) -> Resul
     Ok(())
 }
 
+/// Pure idempotent state-transition helper for `window_arrange(action="set_floating" | "set_tiled")`.
+/// Returns `(should_dispatch_togglefloating, spoken_summary)`.
+pub fn plan_window_floating_transition(
+    current_floating: bool,
+    want_floating: bool,
+) -> (bool, &'static str) {
+    match (current_floating, want_floating) {
+        (false, true) => (true, "Switched the active window to floating mode."),
+        (true, true) => (false, "Window is already floating."),
+        (true, false) => (true, "Switched the active window to tiling mode."),
+        (false, false) => (false, "Window is already tiled."),
+    }
+}
+
 /// Pure dry-run argument validator for `window_arrange`.
 pub fn validate_window_arrange_args(args: &Value) -> Result<String, String> {
     let action = required_str(args, "action")?.to_ascii_lowercase();
@@ -2075,6 +2338,8 @@ pub fn validate_window_arrange_args(args: &Value) -> Result<String, String> {
             let (_, label) = validate_cardinal_direction(required_str(args, "direction")?)?;
             Ok(format!("Dry-run: swapped active window {label}."))
         }
+        "set_floating" => Ok("Dry-run: set active window to floating mode.".to_string()),
+        "set_tiled" => Ok("Dry-run: set active window to tiled mode.".to_string()),
         "toggle_floating" => Ok("Dry-run: toggled window floating state.".to_string()),
         "pop_out" => Ok("Dry-run: toggled window pop-out.".to_string()),
         "toggle_gaps" => Ok("Dry-run: toggled window gaps.".to_string()),
@@ -2086,7 +2351,7 @@ pub fn validate_window_arrange_args(args: &Value) -> Result<String, String> {
             Ok(format!("Dry-run: resized active window {label}."))
         }
         other => Err(format!(
-            "invalid window_arrange action '{other}': expected 'tile_pair', 'gather_all', 'move_to_monitor', 'move_app', 'move_dir', 'swap_dir', 'toggle_floating', 'pop_out', 'toggle_gaps', 'minimize', or 'resize'"
+            "invalid window_arrange action '{other}': expected 'tile_pair', 'gather_all', 'move_to_monitor', 'move_app', 'move_dir', 'swap_dir', 'set_floating', 'set_tiled', 'toggle_floating', 'pop_out', 'toggle_gaps', 'minimize', or 'resize'"
         )),
     }
 }
@@ -2247,6 +2512,29 @@ pub async fn exec_window_arrange(args: &Value) -> ActionOutcome {
                 Some(json!({ "direction": label })),
             ))
         }
+        "set_floating" | "set_tiled" => {
+            let want_floating = action == "set_floating";
+            let raw_active = read_hyprctl_json(&["activewindow", "-j"]).await?;
+            let active = parse_active_window_json(&raw_active)?;
+            let (should_toggle, summary) =
+                plan_window_floating_transition(active.floating, want_floating);
+            if should_toggle {
+                hypr_dispatch_lua_or_legacy(
+                    "hl.dsp.window.float({ action = \"toggle\" })",
+                    &["togglefloating"],
+                )
+                .await?;
+            }
+            Ok((
+                summary.to_string(),
+                Some(json!({
+                    "address": active.address,
+                    "class": active.class,
+                    "floating": want_floating,
+                    "changed": should_toggle
+                })),
+            ))
+        }
         "toggle_floating" => {
             hypr_dispatch_lua_or_legacy(
                 "hl.dsp.window.float({ action = \"toggle\" })",
@@ -2281,7 +2569,7 @@ pub async fn exec_window_arrange(args: &Value) -> ActionOutcome {
             ))
         }
         other => Err(format!(
-            "invalid window_arrange action '{other}': expected 'tile_pair', 'gather_all', 'move_to_monitor', 'move_app', 'move_dir', 'swap_dir', 'toggle_floating', 'pop_out', 'toggle_gaps', 'minimize', or 'resize'"
+            "invalid window_arrange action '{other}': expected 'tile_pair', 'gather_all', 'move_to_monitor', 'move_app', 'move_dir', 'swap_dir', 'set_floating', 'set_tiled', 'toggle_floating', 'pop_out', 'toggle_gaps', 'minimize', or 'resize'"
         )),
     }
 }
@@ -5645,5 +5933,181 @@ mod tests {
             "monitor": "DP-1\" }) os.execute()"
         }))
         .is_err());
+    }
+
+    #[test]
+    fn r2_finding_14_monitor_arrange_and_scale_resolve_semantic_selectors_accurately() {
+        let monitors = vec![
+            MonitorInfo {
+                id: 0,
+                name: "eDP-1".to_string(),
+                width: 3024,
+                height: 1964,
+                refresh_rate: 120.0,
+                x: 0,
+                y: 0,
+                scale: 2.0,
+                transform: 0,
+                focused: true,
+                disabled: false,
+                mirror_of: None,
+                active_workspace_id: 1,
+            },
+            MonitorInfo {
+                id: 1,
+                name: "DP-1".to_string(),
+                width: 2560,
+                height: 1440,
+                refresh_rate: 60.0,
+                x: 1512,
+                y: 0,
+                scale: 1.0,
+                transform: 0,
+                focused: false,
+                disabled: false,
+                mirror_of: None,
+                active_workspace_id: 11,
+            },
+            MonitorInfo {
+                id: 2,
+                name: "DP-3".to_string(),
+                width: 3840,
+                height: 2160,
+                refresh_rate: 60.0,
+                x: 4072,
+                y: 0,
+                scale: 1.5,
+                transform: 1,
+                focused: false,
+                disabled: false,
+                mirror_of: None,
+                active_workspace_id: 21,
+            },
+        ];
+
+        // 1. `arrange` accepts ALL semantic selectors (`primary`, `center`, `right`, `left`,
+        //    `external`, `internal`, `next`, `prev`, `focused`, connector).
+        let right_left_of_primary =
+            plan_monitor_positions(&monitors, "left", Some("right"), Some("primary")).unwrap();
+        assert_eq!(right_left_of_primary[0].name, "DP-3");
+        assert_eq!(right_left_of_primary[1].name, "eDP-1");
+
+        let center_above_primary =
+            plan_monitor_positions(&monitors, "above", Some("center"), Some("primary")).unwrap();
+        assert_eq!(center_above_primary[0].name, "DP-1");
+        assert_eq!(center_above_primary[1].name, "eDP-1");
+        assert!(center_above_primary[1].y > center_above_primary[0].y);
+
+        let next_left_of_focused =
+            plan_monitor_positions(&monitors, "left", Some("next"), Some("focused")).unwrap();
+        assert_eq!(next_left_of_focused[0].name, "DP-1");
+        assert_eq!(next_left_of_focused[1].name, "eDP-1");
+
+        let prev_right_of_left =
+            plan_monitor_positions(&monitors, "right", Some("prev"), Some("left")).unwrap();
+        assert_eq!(prev_right_of_left[0].name, "eDP-1");
+        assert_eq!(prev_right_of_left[1].name, "DP-3");
+
+        // 2. `scale` targeting `"external"` / `"right"` / `"DP-3"` while `eDP-1` is focused
+        //    plans scaling ONLY for the requested external display, NEVER `eDP-1`!
+        let ext_scale =
+            plan_monitor_scale_placement(&monitors, "right", &MonitorScaleArg::Numeric(2.0))
+                .unwrap();
+        assert_eq!(ext_scale.monitor_name, "DP-3");
+        assert!(!ext_scale.is_focused);
+        assert_eq!(ext_scale.placement.width, 3840);
+        assert_eq!(ext_scale.placement.height, 2160);
+        assert_eq!(ext_scale.placement.x, 4072);
+        assert_eq!(ext_scale.placement.y, 0);
+        assert_eq!(ext_scale.placement.scale, 2.0);
+        assert_eq!(ext_scale.placement.transform, 1);
+
+        let lua_rule = format_monitor_lua_rule(&ext_scale.placement).unwrap();
+        assert_eq!(
+            lua_rule,
+            "hl.monitor({ output = \"DP-3\", mode = \"3840x2160@60\", position = \"4072x0\", scale = 2, transform = 1 })"
+        );
+        let kw_rule = format_monitor_keyword_rule(&ext_scale.placement).unwrap();
+        assert_eq!(kw_rule, "DP-3,3840x2160@60,4072x0,2,transform,1");
+
+        // Stepping `up` / `down` on DP-3 (currently 1.5x) computes clean steps on DP-3.
+        let ext_up =
+            plan_monitor_scale_placement(&monitors, "DP-3", &MonitorScaleArg::Up).unwrap();
+        assert_eq!(ext_up.monitor_name, "DP-3");
+        assert!((ext_up.new_scale - 1.6).abs() < 1e-6);
+        let ext_down =
+            plan_monitor_scale_placement(&monitors, "DP-3", &MonitorScaleArg::Down).unwrap();
+        assert_eq!(ext_down.monitor_name, "DP-3");
+        assert!((ext_down.new_scale - 1.25).abs() < 1e-6);
+
+        // Targeting `"primary"` resolves to focused `eDP-1`.
+        let pri_scale =
+            plan_monitor_scale_placement(&monitors, "primary", &MonitorScaleArg::Numeric(1.6))
+                .unwrap();
+        assert_eq!(pri_scale.monitor_name, "eDP-1");
+        assert!(pri_scale.is_focused);
+
+        // Unknown monitor fails cleanly instead of silently rescaling `eDP-1`.
+        assert!(plan_monitor_scale_placement(
+            &monitors,
+            "HDMI-A-9",
+            &MonitorScaleArg::Numeric(1.5)
+        )
+        .is_err());
+
+        // 3. Dry-run validator accepts semantic selectors on `arrange` and `scale` and rejects injection.
+        assert!(validate_monitor_control_args(&json!({
+            "action": "arrange",
+            "direction": "left",
+            "monitor": "center",
+            "relative_to": "primary"
+        }))
+        .is_ok());
+        assert!(validate_monitor_control_args(&json!({
+            "action": "scale",
+            "monitor": "external",
+            "value": "1.5"
+        }))
+        .is_ok());
+        assert!(validate_monitor_control_args(&json!({
+            "action": "scale",
+            "monitor": "DP-3; rm -rf /",
+            "value": "1.5"
+        }))
+        .is_err());
+        assert!(validate_monitor_control_args(&json!({
+            "action": "arrange",
+            "direction": "left",
+            "monitor": "DP-1\" }) os.execute()"
+        }))
+        .is_err());
+        assert!(plan_monitor_positions(&monitors, "left", Some("bogus"), None).is_err());
+    }
+
+    #[test]
+    fn r2_window_arrange_set_floating_and_set_tiled_are_idempotent() {
+        assert!(validate_window_arrange_args(&json!({ "action": "set_floating" })).is_ok());
+        assert!(validate_window_arrange_args(&json!({ "action": "set_tiled" })).is_ok());
+        assert!(validate_window_arrange_args(&json!({ "action": "toggle_floating" })).is_ok());
+
+        // set_floating: toggles ONLY when currently tiled (floating == false).
+        assert_eq!(
+            plan_window_floating_transition(false, true),
+            (true, "Switched the active window to floating mode.")
+        );
+        assert_eq!(
+            plan_window_floating_transition(true, true),
+            (false, "Window is already floating.")
+        );
+
+        // set_tiled: toggles ONLY when currently floating (floating == true).
+        assert_eq!(
+            plan_window_floating_transition(true, false),
+            (true, "Switched the active window to tiling mode.")
+        );
+        assert_eq!(
+            plan_window_floating_transition(false, false),
+            (false, "Window is already tiled.")
+        );
     }
 }

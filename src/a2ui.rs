@@ -551,6 +551,7 @@ pub struct ConsumedSurfaceAction {
     pub category: String,
     pub placement: A2UiPlacement,
     pub payload: SurfacePayload,
+    pub surface: A2UiSurface,
 }
 
 #[derive(Clone)]
@@ -832,11 +833,12 @@ impl SurfaceRegistry {
             }
             let consumed = inner.active_overlay.take().expect("checked above");
             return Ok(ConsumedSurfaceAction {
-                surface_id: consumed.surface.surface_id,
+                surface_id: consumed.surface.surface_id.clone(),
                 action_id: action_id.to_string(),
-                category: consumed.surface.category,
+                category: consumed.surface.category.clone(),
                 placement: consumed.surface.placement,
                 payload: consumed.payload,
+                surface: consumed.surface,
             });
         }
 
@@ -878,11 +880,12 @@ impl SurfaceRegistry {
                 inner.active_glance = None;
             }
             return Ok(ConsumedSurfaceAction {
-                surface_id: consumed.surface.surface_id,
+                surface_id: consumed.surface.surface_id.clone(),
                 action_id: action_id.to_string(),
-                category: consumed.surface.category,
+                category: consumed.surface.category.clone(),
                 placement: consumed.surface.placement,
                 payload: consumed.payload,
+                surface: consumed.surface,
             });
         }
 
@@ -914,11 +917,12 @@ impl SurfaceRegistry {
             }
             let consumed = inner.active_glance.take().expect("checked above");
             return Ok(ConsumedSurfaceAction {
-                surface_id: consumed.surface.surface_id,
+                surface_id: consumed.surface.surface_id.clone(),
                 action_id: action_id.to_string(),
-                category: consumed.surface.category,
+                category: consumed.surface.category.clone(),
                 placement: consumed.surface.placement,
                 payload: consumed.payload,
+                surface: consumed.surface,
             });
         }
 
@@ -1028,6 +1032,75 @@ impl SurfaceRegistry {
         };
         prune_expired_locked(&mut inner, now_ms);
         inner.active_glance.as_ref().map(|g| g.surface.clone())
+    }
+
+    /// Returns `true` when any active (non-expired) Drawer surface or Glance Card matches `dedup_key`.
+    pub fn has_active_dedup_key(&self, dedup_key: &str) -> bool {
+        self.has_active_dedup_key_at(dedup_key, Utc::now().timestamp_millis())
+    }
+
+    /// Deterministic-clock variant of [`Self::has_active_dedup_key`].
+    pub fn has_active_dedup_key_at(&self, dedup_key: &str, now_ms: i64) -> bool {
+        let Ok(mut inner) = self.inner.lock() else {
+            return false;
+        };
+        prune_expired_locked(&mut inner, now_ms);
+        inner
+            .drawer_surfaces
+            .iter()
+            .any(|e| e.dedup_key.as_deref() == Some(dedup_key))
+            || inner
+                .active_glance
+                .as_ref()
+                .is_some_and(|g| g.dedup_key.as_deref() == Some(dedup_key))
+    }
+
+    /// Returns `true` when the currently active (non-expired) Glance Card matches `dedup_key`.
+    pub fn active_glance_has_dedup_key(&self, dedup_key: &str) -> bool {
+        self.active_glance_has_dedup_key_at(dedup_key, Utc::now().timestamp_millis())
+    }
+
+    /// Deterministic-clock variant of [`Self::active_glance_has_dedup_key`].
+    pub fn active_glance_has_dedup_key_at(&self, dedup_key: &str, now_ms: i64) -> bool {
+        let Ok(mut inner) = self.inner.lock() else {
+            return false;
+        };
+        prune_expired_locked(&mut inner, now_ms);
+        inner
+            .active_glance
+            .as_ref()
+            .is_some_and(|g| g.dedup_key.as_deref() == Some(dedup_key))
+    }
+
+    /// Re-registers a previously consumed Drawer surface with a freshly minted cryptographic
+    /// single-use `nonce` and `surface_id` so the card stays visible and interactive while replay
+    /// of the already-consumed nonce remains strictly impossible.
+    pub fn preserve_drawer_surface_with_fresh_nonce(
+        &self,
+        mut surface: A2UiSurface,
+        payload: SurfacePayload,
+        dedup_key: Option<String>,
+        show_glance: bool,
+    ) -> Result<A2UiSurface, A2UiError> {
+        let prefix = surface
+            .surface_id
+            .rsplit_once('_')
+            .map(|(p, _)| p)
+            .filter(|p| !p.is_empty())
+            .unwrap_or("surface");
+        let now_ms = Utc::now().timestamp_millis();
+        surface.surface_id = generate_surface_id(prefix);
+        surface.nonce = generate_nonce();
+        surface.created_at_ms = now_ms;
+        surface.expires_at_ms = None;
+        self.register_response_surface_with_ttl_at(
+            surface,
+            payload,
+            dedup_key,
+            show_glance,
+            None,
+            now_ms,
+        )
     }
 
     /// Returns a cloned snapshot `(active_overlay, drawer_surfaces)` after pruning expired entries.
@@ -3835,9 +3908,23 @@ pub fn build_file_results_surface(
     items: &[FileResultCardItem],
     nonce: &str,
 ) -> Result<A2UiSurface, A2UiError> {
+    build_file_results_surface_with_total(query, items, items.len(), nonce)
+}
+
+/// Variant of [`build_file_results_surface`] accepting the untruncated `total_count` of local
+/// matches so cards displaying the top `<= 5` items accurately report `"Showing top 5 of N local matches"`
+/// even when the caller already sliced `items` to the 5 visible card entries.
+pub fn build_file_results_surface_with_total(
+    query: &str,
+    items: &[FileResultCardItem],
+    total_count: usize,
+    nonce: &str,
+) -> Result<A2UiSurface, A2UiError> {
     let now_ms = Utc::now().timestamp_millis();
     let clean_query = sanitize_single_line(query, 64);
-    let displayed = &items[..items.len().min(5)];
+    let max_visible = crate::actions::MAX_VISIBLE_FILE_RESULTS_CARD_ITEMS;
+    let displayed = &items[..items.len().min(max_visible)];
+    let effective_total = total_count.max(items.len());
 
     let mut children = Vec::new();
     let (title, subtitle) = if displayed.is_empty() {
@@ -3979,7 +4066,9 @@ pub fn build_file_results_surface(
         });
 
         let title = sanitize_single_line(&name_display, MAX_SURFACE_TITLE_CHARS);
-        let subtitle = if clean_query.is_empty() {
+        let subtitle = if effective_total > 1 {
+            Some(format!("Showing top 1 of {effective_total} local matches"))
+        } else if clean_query.is_empty() {
             Some("1 local match".to_string())
         } else {
             Some(sanitize_single_line(
@@ -4092,8 +4181,12 @@ pub fn build_file_results_surface(
         } else {
             sanitize_single_line(&format!("Files: {clean_query}"), MAX_SURFACE_TITLE_CHARS)
         };
-        let subtitle = if items.len() > 5 {
-            Some(format!("Showing top 5 of {} matches", items.len()))
+        let subtitle = if effective_total > displayed.len() {
+            Some(format!(
+                "Showing top {} of {} local matches",
+                displayed.len(),
+                effective_total
+            ))
         } else {
             Some(format!("{} local matches", displayed.len()))
         };
@@ -6504,5 +6597,122 @@ mod tests {
             .expect("reindex action must consume valid nonce");
         assert_eq!(consumed.action_id, "reindex");
         assert_eq!(consumed.payload, SurfacePayload::FileIndexStatus);
+    }
+
+    #[test]
+    fn r2_file_results_total_count_subtitle_and_preserve_drawer_surface_with_fresh_nonce() {
+        let five_items: Vec<FileResultCardItem> = (0..5)
+            .map(|i| sample_file_item(i, "document", i == 0))
+            .collect();
+
+        // 5 items passed with untruncated total_count = 8 must report "Showing top 5 of 8 local matches".
+        let s_trunc =
+            build_file_results_surface_with_total("report", &five_items, 8, &generate_nonce())
+                .expect("truncated file results must build");
+        assert_eq!(
+            s_trunc.subtitle.as_deref(),
+            Some("Showing top 5 of 8 local matches")
+        );
+
+        // 5 items with exact total_count = 5 reports "5 local matches".
+        let s_exact =
+            build_file_results_surface_with_total("report", &five_items, 5, &generate_nonce())
+                .expect("exact file results must build");
+        assert_eq!(s_exact.subtitle.as_deref(), Some("5 local matches"));
+
+        // Single visible item when total_count = 3 reports "Showing top 1 of 3 local matches".
+        let s_one_of_three = build_file_results_surface_with_total(
+            "report",
+            &five_items[..1],
+            3,
+            &generate_nonce(),
+        )
+        .expect("1-of-3 file results must build");
+        assert_eq!(
+            s_one_of_three.subtitle.as_deref(),
+            Some("Showing top 1 of 3 local matches")
+        );
+
+        // SurfaceRegistry dedup-key queries + preserve_drawer_surface_with_fresh_nonce:
+        // old nonce replay stays strictly rejected while preserved card stays interactive.
+        let reg = SurfaceRegistry::new();
+        let payload = file_results_payload(&five_items);
+        reg.register_response_surface_with_key(
+            s_trunc.clone(),
+            payload.clone(),
+            Some("category:file_results".to_string()),
+            true,
+        )
+        .unwrap();
+        assert!(reg.has_active_dedup_key("category:file_results"));
+        assert!(reg.active_glance_has_dedup_key("category:file_results"));
+
+        let consumed = reg
+            .consume_action(&s_trunc.surface_id, "reveal_0", &s_trunc.nonce)
+            .expect("reveal_0 must consume");
+        assert_eq!(consumed.surface.surface_id, s_trunc.surface_id);
+        assert!(!reg.has_active_dedup_key("category:file_results"));
+
+        let preserved = reg
+            .preserve_drawer_surface_with_fresh_nonce(
+                consumed.surface,
+                consumed.payload,
+                Some("category:file_results".to_string()),
+                true,
+            )
+            .expect("preserve must succeed");
+        assert_ne!(preserved.surface_id, s_trunc.surface_id);
+        assert_ne!(preserved.nonce, s_trunc.nonce);
+        assert!(reg.has_active_dedup_key("category:file_results"));
+        assert!(reg.active_glance_has_dedup_key("category:file_results"));
+
+        // Replay of old consumed nonce MUST still fail!
+        assert!(reg
+            .consume_action(&s_trunc.surface_id, "reveal_0", &s_trunc.nonce)
+            .is_err());
+        assert!(reg
+            .consume_action(&preserved.surface_id, "reveal_0", &s_trunc.nonce)
+            .is_err());
+
+        // New nonce on preserved card works cleanly!
+        let next = reg
+            .consume_action(&preserved.surface_id, "preview_0", &preserved.nonce)
+            .expect("preserved card must accept fresh nonce");
+        assert_eq!(next.action_id, "preview_0");
+
+        // Preserving with `show_glance: false` keeps the Drawer card active without setting Glance.
+        let preserved_drawer_only = reg
+            .preserve_drawer_surface_with_fresh_nonce(
+                next.surface,
+                next.payload,
+                Some("category:file_results".to_string()),
+                false,
+            )
+            .expect("drawer-only preserve must succeed");
+        assert!(reg.has_active_dedup_key("category:file_results"));
+        assert!(!reg.active_glance_has_dedup_key("category:file_results"));
+        assert!(preserved_drawer_only.surface_id.starts_with("file_results_"));
+
+        // Deterministic expiry check: once Glance TTL elapses, `active_glance_has_dedup_key_at`
+        // turns false while `has_active_dedup_key_at` stays true for the persistent Drawer card.
+        let now = Utc::now().timestamp_millis();
+        let reg_ttl = SurfaceRegistry::new();
+        let ttl_card =
+            build_file_results_surface_with_total("report", &five_items, 8, &generate_nonce())
+                .unwrap();
+        reg_ttl
+            .register_response_surface_at(
+                ttl_card,
+                payload,
+                Some("category:file_results".to_string()),
+                true,
+                now,
+            )
+            .unwrap();
+        assert!(reg_ttl.has_active_dedup_key_at("category:file_results", now + 1));
+        assert!(reg_ttl.active_glance_has_dedup_key_at("category:file_results", now + 1));
+        let after_glance_ttl = now + A2UI_FILE_RESULTS_TTL_MS + 1;
+        assert!(reg_ttl.has_active_dedup_key_at("category:file_results", after_glance_ttl));
+        assert!(!reg_ttl.active_glance_has_dedup_key_at("category:file_results", after_glance_ttl));
     }
 }

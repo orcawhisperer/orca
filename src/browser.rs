@@ -12,7 +12,7 @@
 //!   stale-snapshot recovery, 3x loop/wait guards, prompt-injection hard abort, optional low-res
 //!   screenshot safety verification, and Polkit-style A2UI `ApprovalOverlay` gating.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
@@ -1191,6 +1191,8 @@ pub struct SnapshotAction {
     pub selected: Option<bool>,
     #[serde(default)]
     pub expanded: Option<bool>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub focused: bool,
     #[serde(default)]
     pub delta_y: Option<i32>,
     #[serde(default)]
@@ -3791,11 +3793,8 @@ impl BrowserManager {
             let mut select_elem_indices: HashMap<u64, (usize, usize)> = HashMap::new();
             let mut next_select_elem = 0usize;
             let is_compose_goal = goal_is_compose_or_draft(goal);
-            let has_compose_text_target = is_compose_goal
-                && snap
-                    .actions
-                    .iter()
-                    .any(|a| a.kind == "type_text" && compose_target_score(a) > 0);
+            let has_compose_text_target =
+                is_compose_goal && has_active_compose_text_target(goal, &snap.actions);
 
             for action in &snap.actions {
                 match action.kind.as_str() {
@@ -4692,6 +4691,7 @@ impl BrowserManager {
         &self,
         safe_url: &str,
         host_label: &str,
+        target: RecoveryTabFilter<'_>,
         cancel: &CancellationToken,
     ) -> Result<Option<(i64, String, String, String)>, BrowserError> {
         let tabs = match self.list_tabs(false, cancel).await {
@@ -4699,11 +4699,32 @@ impl BrowserManager {
             Err(BrowserError::Cancelled) => return Err(BrowserError::Cancelled),
             Err(_) => return Ok(None),
         };
-        let Some(committed) = tabs
-            .into_iter()
-            .filter(|t| is_allowed_http_url(&t.url).is_ok() && same_host_family(&t.url, safe_url))
-            .max_by_key(|t| (u8::from(t.active), t.tab_id))
-        else {
+        let committed = match target {
+            RecoveryTabFilter::ExactTab(expected_tab_id) => tabs.into_iter().find(|t| {
+                t.tab_id == expected_tab_id
+                    && is_allowed_http_url(&t.url).is_ok()
+                    && url_matches_target_host_and_path(&t.url, safe_url)
+            }),
+            RecoveryTabFilter::NewlyOpened {
+                preexisting_tab_ids,
+            } => tabs
+                .into_iter()
+                .filter(|t| {
+                    if let Some(existing_ids) = preexisting_tab_ids {
+                        if existing_ids.contains(&t.tab_id) {
+                            return false;
+                        }
+                    } else if !t.active {
+                        // Without a pre-existing tab snapshot or explicit tab ID, never jump
+                        // to an unrelated background tab — only consider an active tab.
+                        return false;
+                    }
+                    is_allowed_http_url(&t.url).is_ok()
+                        && url_matches_target_host_and_path(&t.url, safe_url)
+                })
+                .max_by_key(|t| (u8::from(t.active), t.tab_id)),
+        };
+        let Some(committed) = committed else {
             return Ok(None);
         };
         if let Err(err) = self.focus_tab(committed.tab_id, cancel).await {
@@ -4719,7 +4740,7 @@ impl BrowserManager {
         debug!(
             tab_id = committed.tab_id,
             url = %committed.url,
-            "Recovered from navigation_timeout by reusing already-committed tab on target host family"
+            "Recovered from navigation_timeout on exact committed tab matching target host and path"
         );
         Ok(Some((
             committed.tab_id,
@@ -4752,8 +4773,14 @@ impl BrowserManager {
                     ));
                 }
                 Err(err) if is_navigation_timeout_err(&err) => {
+                    let filter = match parse_timeout_tab_id(&err) {
+                        Some(tid) => RecoveryTabFilter::ExactTab(tid),
+                        None => RecoveryTabFilter::NewlyOpened {
+                            preexisting_tab_ids: None,
+                        },
+                    };
                     if let Some(recovered) = self
-                        .recover_timed_out_start_url(safe_url, &host_label, cancel)
+                        .recover_timed_out_start_url(safe_url, &host_label, filter, cancel)
                         .await?
                     {
                         return Ok(recovered);
@@ -4763,6 +4790,8 @@ impl BrowserManager {
                 Err(err) => return Err(err),
             }
         }
+
+        let mut preexisting_tab_ids: Option<HashSet<i64>> = None;
 
         if let Some(tid) = explicit_tab_id {
             match self
@@ -4780,24 +4809,36 @@ impl BrowserManager {
                 Err(BrowserError::Cancelled) => return Err(BrowserError::Cancelled),
                 Err(err) if is_navigation_timeout_err(&err) => {
                     if let Some(recovered) = self
-                        .recover_timed_out_start_url(safe_url, &host_label, cancel)
+                        .recover_timed_out_start_url(
+                            safe_url,
+                            &host_label,
+                            RecoveryTabFilter::ExactTab(tid),
+                            cancel,
+                        )
                         .await?
                     {
                         return Ok(recovered);
                     }
-                    debug!(tab_id = tid, error = %err, "Explicit tab navigate timed out without committed host; falling back to open_tab");
+                    return Err(err);
                 }
                 Err(err) => {
                     debug!(tab_id = tid, error = %err, "Explicit tab navigate failed; falling back to open_tab");
                 }
             }
         } else if let Ok(tabs) = self.list_tabs(false, cancel).await {
+            preexisting_tab_ids = Some(tabs.iter().map(|t| t.tab_id).collect());
+
             // 1. Reuse an open tab on the same host family across ALL browser windows
-            //    (preferring an already-active tab when multiple match).
+            //    (preferring an exact path-prefix match, then an already-active tab).
             if let Some(existing) = tabs
                 .iter()
                 .filter(|t| is_allowed_http_url(&t.url).is_ok() && same_host_family(&t.url, safe_url))
-                .max_by_key(|t| u8::from(t.active))
+                .max_by_key(|t| {
+                    (
+                        u8::from(url_matches_target_host_and_path(&t.url, safe_url)),
+                        u8::from(t.active),
+                    )
+                })
             {
                 if !existing.active {
                     let _ = self.focus_tab(existing.tab_id, cancel).await?;
@@ -4824,7 +4865,12 @@ impl BrowserManager {
                         }
                         Err(err) if is_navigation_timeout_err(&err) => {
                             if let Some(recovered) = self
-                                .recover_timed_out_start_url(safe_url, &host_label, cancel)
+                                .recover_timed_out_start_url(
+                                    safe_url,
+                                    &host_label,
+                                    RecoveryTabFilter::ExactTab(existing.tab_id),
+                                    cancel,
+                                )
                                 .await?
                             {
                                 return Ok(recovered);
@@ -4865,7 +4911,12 @@ impl BrowserManager {
                         }
                         Err(err) if is_navigation_timeout_err(&err) => {
                             if let Some(recovered) = self
-                                .recover_timed_out_start_url(safe_url, &host_label, cancel)
+                                .recover_timed_out_start_url(
+                                    safe_url,
+                                    &host_label,
+                                    RecoveryTabFilter::ExactTab(active.tab_id),
+                                    cancel,
+                                )
                                 .await?
                             {
                                 return Ok(recovered);
@@ -4891,8 +4942,14 @@ impl BrowserManager {
                 format!("open {host_label}"),
             )),
             Err(err) if is_navigation_timeout_err(&err) => {
+                let filter = match parse_timeout_tab_id(&err) {
+                    Some(tid) => RecoveryTabFilter::ExactTab(tid),
+                    None => RecoveryTabFilter::NewlyOpened {
+                        preexisting_tab_ids: preexisting_tab_ids.as_ref(),
+                    },
+                };
                 if let Some(recovered) = self
-                    .recover_timed_out_start_url(safe_url, &host_label, cancel)
+                    .recover_timed_out_start_url(safe_url, &host_label, filter, cancel)
                     .await?
                 {
                     return Ok(recovered);
@@ -4968,6 +5025,7 @@ fn synthetic_scroll_action(kind: &str, delta_y: Option<i32>) -> SnapshotAction {
         checked: None,
         selected: None,
         expanded: None,
+        focused: false,
         delta_y,
         rect: None,
     }
@@ -5046,8 +5104,38 @@ fn normalize_host_for_match(url_str: &str) -> Option<String> {
     Some(host.strip_prefix("www.").unwrap_or(&host).to_string())
 }
 
+enum RecoveryTabFilter<'a> {
+    /// Recover ONLY the exact tab ID that was navigated (or opened, when known).
+    ExactTab(i64),
+    /// Recover ONLY a newly opened tab (excluding `preexisting_tab_ids`; when no pre-existing
+    /// snapshot is available, restrict to an active tab).
+    NewlyOpened {
+        preexisting_tab_ids: Option<&'a HashSet<i64>>,
+    },
+}
+
 fn is_navigation_timeout_err(err: &BrowserError) -> bool {
     matches!(err, BrowserError::Rpc { code, .. } if code == "navigation_timeout")
+}
+
+fn parse_timeout_tab_id(err: &BrowserError) -> Option<i64> {
+    let BrowserError::Rpc { code, message, .. } = err else {
+        return None;
+    };
+    if code != "navigation_timeout" {
+        return None;
+    }
+    for prefix in ["Opening tab ", "Navigation on tab "] {
+        if let Some(rest) = message.strip_prefix(prefix) {
+            let digits = rest.split_whitespace().next()?;
+            if let Ok(tid) = digits.parse::<i64>() {
+                if tid >= 0 {
+                    return Some(tid);
+                }
+            }
+        }
+    }
+    None
 }
 
 /// Returns `true` when `label` looks like a modal/composer-opening control (e.g. Gmail's
@@ -5261,13 +5349,33 @@ fn compose_target_score(action: &SnapshotAction) -> u8 {
     0
 }
 
+/// Returns `true` when `action` is a `type_text` compose target that is actively in scope —
+/// i.e., inside a visible non-search dialog (`context` contains `"in dialog:"` or equals
+/// `"in dialog"`) OR currently focused (`focused == true`). Unfocused inline composers outside
+/// dialogs (e.g. an already-open WhatsApp Web chat or X's home composer) MUST NOT trigger
+/// search-bar suppression so goals like `"send a message to Alice"` can still use search!
+fn is_active_compose_text_target(action: &SnapshotAction) -> bool {
+    if action.kind != "type_text" || compose_target_score(action) == 0 {
+        return false;
+    }
+    let in_dialog = action.context.as_deref().is_some_and(|ctx| {
+        let lower = ctx.trim().to_ascii_lowercase();
+        !lower.contains("search") && (lower.contains("in dialog:") || lower == "in dialog")
+    });
+    in_dialog || action.focused
+}
+
+fn has_active_compose_text_target(goal: &str, actions: &[SnapshotAction]) -> bool {
+    goal_is_compose_or_draft(goal) && actions.iter().any(is_active_compose_text_target)
+}
+
 fn best_compose_text_target(type_map: &HashMap<String, SnapshotAction>) -> Option<SnapshotAction> {
     let mut best: Option<(u8, usize, &SnapshotAction)> = None;
     for (k, action) in type_map {
-        let score = compose_target_score(action);
-        if score == 0 {
+        if !is_active_compose_text_target(action) {
             continue;
         }
+        let score = compose_target_score(action);
         let idx = k.parse::<usize>().unwrap_or(usize::MAX);
         if best.as_ref().is_none_or(|(best_score, best_idx, _)| {
             score > *best_score || (score == *best_score && idx < *best_idx)
@@ -5293,6 +5401,53 @@ fn same_host_family(url_a: &str, url_b: &str) -> bool {
             | ("gmail.com", "mail.google.com")
             | ("mail.google.com", "gmail.com")
     )
+}
+
+/// Returns `true` ONLY when `committed_url` matches `requested_url` on:
+/// - allowed HTTP(S) scheme (no HTTPS -> HTTP downgrade),
+/// - host family + explicit non-default port,
+/// - segment-boundary path prefix (so `/mail/u/1` NEVER matches `/mail/u/0` or `/mail/u/10`,
+///   `/spreadsheets/d/AAA` NEVER matches `/spreadsheets/d/BBB`, `/org/b` NEVER matches `/org/a`),
+/// - all requested query parameters (if any).
+fn url_matches_target_host_and_path(committed_url: &str, requested_url: &str) -> bool {
+    if is_allowed_http_url(committed_url).is_err() || is_allowed_http_url(requested_url).is_err() {
+        return false;
+    }
+    if !same_host_family(committed_url, requested_url) {
+        return false;
+    }
+    let (Ok(cur), Ok(req)) = (Url::parse(committed_url), Url::parse(requested_url)) else {
+        return false;
+    };
+    if req.scheme() == "https" && cur.scheme() != "https" {
+        return false;
+    }
+    if req.port() != cur.port() {
+        return false;
+    }
+    let req_path = req.path().trim_end_matches('/');
+    let cur_path = cur.path().trim_end_matches('/');
+    if !req_path.is_empty()
+        && cur_path != req_path
+        && !cur_path
+            .strip_prefix(req_path)
+            .is_some_and(|rest| rest.starts_with('/'))
+    {
+        return false;
+    }
+    let cur_pairs: Vec<(String, String)> = cur
+        .query_pairs()
+        .map(|(k, v)| (k.into_owned(), v.into_owned()))
+        .collect();
+    for (rk, rv) in req.query_pairs() {
+        if !cur_pairs
+            .iter()
+            .any(|(ck, cv)| ck == rk.as_ref() && cv == rv.as_ref())
+        {
+            return false;
+        }
+    }
+    true
 }
 
 fn url_has_specific_path_or_query(raw_url: &str) -> bool {
@@ -5753,6 +5908,7 @@ mod tests {
                     checked: None,
                     selected: None,
                     expanded: None,
+                    focused: false,
                     delta_y: None,
                     rect: Some(ActionRect {
                         x: 10.0,
@@ -5774,6 +5930,7 @@ mod tests {
                     checked: None,
                     selected: None,
                     expanded: None,
+                    focused: false,
                     delta_y: None,
                     rect: Some(ActionRect {
                         x: 10.0,
@@ -5795,6 +5952,7 @@ mod tests {
                     checked: None,
                     selected: None,
                     expanded: None,
+                    focused: false,
                     delta_y: Some(560),
                     rect: None,
                 },
@@ -6917,6 +7075,7 @@ mod tests {
                 checked: None,
                 selected: Some(true),
                 expanded: None,
+                focused: false,
                 delta_y: None,
                 rect: None,
             });
@@ -6933,6 +7092,7 @@ mod tests {
                 checked: None,
                 selected: Some(false),
                 expanded: None,
+                focused: false,
                 delta_y: None,
                 rect: None,
             });
@@ -6949,6 +7109,7 @@ mod tests {
                 checked: None,
                 selected: None,
                 expanded: None,
+                focused: false,
                 delta_y: None,
                 rect: None,
             });
@@ -7301,6 +7462,7 @@ mod tests {
             checked: None,
             selected: None,
             expanded: None,
+            focused: false,
             delta_y: None,
             rect: None,
         };
@@ -7521,6 +7683,7 @@ mod tests {
                                 checked: None,
                                 selected: None,
                                 expanded: None,
+                                focused: false,
                                 delta_y: None,
                                 rect: None,
                             },
@@ -7537,6 +7700,7 @@ mod tests {
                                 checked: None,
                                 selected: None,
                                 expanded: None,
+                                focused: false,
                                 delta_y: None,
                                 rect: None,
                             },
@@ -9317,6 +9481,7 @@ mod tests {
             checked: None,
             selected: None,
             expanded: None,
+            focused: false,
             delta_y: None,
             rect: None,
         };
@@ -9757,6 +9922,553 @@ mod tests {
             .filter(|entry| entry.contains(": wait"))
             .count();
         assert_eq!(wait_count, MAX_COMPOSE_GUARD_DEFERS);
+
+        shutdown.cancel();
+        ext.abort();
+        let _ = srv_handle.await;
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn r2_finding15_recover_timed_out_start_url_requires_exact_tab_and_path_prefix() {
+        // 1. Pure unit assertions on path-prefix, query, scheme, port, and timeout tab-ID parsing
+        assert!(url_matches_target_host_and_path(
+            "https://mail.google.com/mail/u/1/#inbox",
+            "https://mail.google.com/mail/u/1"
+        ));
+        assert!(url_matches_target_host_and_path(
+            "https://mail.google.com/mail/u/0/#inbox",
+            "https://gmail.com/"
+        ));
+        assert!(url_matches_target_host_and_path(
+            "https://docs.google.com/spreadsheets/d/AAA/edit#gid=0",
+            "https://docs.google.com/spreadsheets/d/AAA"
+        ));
+        assert!(url_matches_target_host_and_path(
+            "https://app.example.com/org/b/dashboard",
+            "https://app.example.com/org/b"
+        ));
+        assert!(url_matches_target_host_and_path(
+            "https://www.youtube.com/watch?v=AAA&t=12s",
+            "https://www.youtube.com/watch?v=AAA"
+        ));
+
+        // Reject wrong paths, segment-prefix collisions, wrong query params, port mismatch, HTTPS downgrade
+        assert!(!url_matches_target_host_and_path(
+            "https://mail.google.com/mail/u/0/#inbox",
+            "https://mail.google.com/mail/u/1"
+        ));
+        assert!(!url_matches_target_host_and_path(
+            "https://mail.google.com/mail/u/10/#inbox",
+            "https://mail.google.com/mail/u/1"
+        ));
+        assert!(!url_matches_target_host_and_path(
+            "https://docs.google.com/spreadsheets/d/BBB/edit",
+            "https://docs.google.com/spreadsheets/d/AAA"
+        ));
+        assert!(!url_matches_target_host_and_path(
+            "https://app.example.com/org/a",
+            "https://app.example.com/org/b"
+        ));
+        assert!(!url_matches_target_host_and_path(
+            "https://www.youtube.com/watch?v=BBB",
+            "https://www.youtube.com/watch?v=AAA"
+        ));
+        assert!(!url_matches_target_host_and_path(
+            "http://example.com/org/b",
+            "https://example.com/org/b"
+        ));
+        assert!(!url_matches_target_host_and_path(
+            "http://localhost:8080/app",
+            "http://localhost:3000/app"
+        ));
+
+        assert_eq!(
+            parse_timeout_tab_id(&BrowserError::Rpc {
+                code: "navigation_timeout".to_string(),
+                message: "Opening tab 55 to https://app.example.com/org/b timed out after 12000ms"
+                    .to_string(),
+                stale: false,
+            }),
+            Some(55)
+        );
+        assert_eq!(
+            parse_timeout_tab_id(&BrowserError::Rpc {
+                code: "navigation_timeout".to_string(),
+                message: "Opening tab to https://app.example.com/org/b timed out after 12000ms"
+                    .to_string(),
+                stale: false,
+            }),
+            None
+        );
+
+        // 2. Integration over mock Unix socket verifying all recovery rejections + exact-tab success
+        let dir = std::env::temp_dir().join(format!("orca-br-r2-f15-{}", uuid::Uuid::new_v4()));
+        let sock = dir.join("browser.sock");
+        let cfg = BrowserConfig {
+            socket_path: Some(sock.to_string_lossy().into_owned()),
+            ..BrowserConfig::default()
+        };
+        let shutdown = CancellationToken::new();
+        let (mgr, srv_handle) = BrowserManager::start(cfg, shutdown.clone(), None)
+            .await
+            .unwrap();
+
+        // Phases:
+        // 0 = tab 41 stays on /mail/u/0 while navigating to /mail/u/1 -> MUST reject!
+        // 1 = tab 41 stays on example.com while navigating to /d/AAA, even though unrelated tab 99 has /d/AAA -> MUST reject!
+        // 2 = new_tab=true opens tab 55 (still about:blank) while pre-existing tab 10 has /org/b -> MUST reject!
+        // 3 = tab 41 navigates example.com -> /d/AAA and commits /d/AAA/edit#gid=0 -> MUST recover on tab 41!
+        let phase = Arc::new(AtomicUsize::new(0));
+        let ph_bg = Arc::clone(&phase);
+        let list_calls = Arc::new(AtomicUsize::new(0));
+        let lc_bg = Arc::clone(&list_calls);
+        let focused_tabs = Arc::new(Mutex::new(Vec::<i64>::new()));
+        let ft_bg = Arc::clone(&focused_tabs);
+
+        let ext = spawn_mock_extension(sock.clone(), move |req| {
+            let id = req["id"].as_str().unwrap_or("").to_string();
+            let p = ph_bg.load(Ordering::SeqCst);
+            match req["type"].as_str().unwrap_or("") {
+                "list_tabs" => {
+                    let call_n = lc_bg.fetch_add(1, Ordering::SeqCst);
+                    let tabs = match p {
+                        0 => json!([{
+                            "tab_id": 41, "window_id": 1, "index": 0, "active": true,
+                            "url": "https://mail.google.com/mail/u/0/#inbox",
+                            "title": "Account 0 - Gmail", "audible": false, "pinned": false
+                        }]),
+                        1 => json!([
+                            {
+                                "tab_id": 41, "window_id": 1, "index": 0, "active": true,
+                                "url": "https://example.com/", "title": "Example",
+                                "audible": false, "pinned": false
+                            },
+                            {
+                                "tab_id": 98, "window_id": 1, "index": 1, "active": false,
+                                "url": "https://docs.google.com/spreadsheets/d/BBB/edit",
+                                "title": "Sheet BBB", "audible": false, "pinned": false
+                            },
+                            {
+                                "tab_id": 99, "window_id": 1, "index": 2, "active": false,
+                                "url": "https://docs.google.com/spreadsheets/d/AAA/edit",
+                                "title": "Sheet AAA", "audible": false, "pinned": false
+                            }
+                        ]),
+                        2 => json!([
+                            {
+                                "tab_id": 10, "window_id": 1, "index": 0, "active": false,
+                                "url": "https://app.example.com/org/b/dashboard",
+                                "title": "Org B", "audible": false, "pinned": false
+                            },
+                            {
+                                "tab_id": 55, "window_id": 1, "index": 1, "active": true,
+                                "url": "about:blank", "title": "",
+                                "audible": false, "pinned": false
+                            }
+                        ]),
+                        3 if call_n == 0 => json!([{
+                            "tab_id": 41, "window_id": 1, "index": 0, "active": true,
+                            "url": "https://example.com/", "title": "Example",
+                            "audible": false, "pinned": false
+                        }]),
+                        _ => json!([
+                            {
+                                "tab_id": 41, "window_id": 1, "index": 0, "active": true,
+                                "url": "https://docs.google.com/spreadsheets/d/AAA/edit#gid=0",
+                                "title": "Sheet AAA", "audible": false, "pinned": false
+                            },
+                            {
+                                "tab_id": 98, "window_id": 1, "index": 1, "active": false,
+                                "url": "https://docs.google.com/spreadsheets/d/BBB/edit",
+                                "title": "Sheet BBB", "audible": false, "pinned": false
+                            }
+                        ]),
+                    };
+                    json!({ "v": 1, "type": "response", "id": id, "ok": true, "result": { "tabs": tabs } })
+                }
+                "navigate" => json!({
+                    "v": 1, "type": "response", "id": id, "ok": false,
+                    "error": {
+                        "code": "navigation_timeout",
+                        "message": "Navigation timed out after 12000ms",
+                        "stale": false
+                    }
+                }),
+                "open_tab" => json!({
+                    "v": 1, "type": "response", "id": id, "ok": false,
+                    "error": {
+                        "code": "navigation_timeout",
+                        "message": "Opening tab 55 to https://app.example.com/org/b timed out after 12000ms",
+                        "stale": false
+                    }
+                }),
+                "focus_tab" => {
+                    let tid = req["tab_id"].as_i64().unwrap_or(0);
+                    ft_bg.lock().unwrap().push(tid);
+                    json!({ "v": 1, "type": "response", "id": id, "ok": true, "result": { "tab_id": tid, "window_id": 1 } })
+                }
+                "snapshot" => {
+                    let tid = req["tab_id"].as_i64().unwrap_or(41);
+                    json!({
+                        "v": 1, "type": "response", "id": id, "ok": true,
+                        "result": {
+                            "tab_id": tid, "window_id": 1,
+                            "url": "https://docs.google.com/spreadsheets/d/AAA/edit#gid=0",
+                            "origin": "https://docs.google.com",
+                            "title": "Sheet AAA",
+                            "snapshot_epoch": 1,
+                            "viewport": { "w": 1280.0, "h": 800.0, "scroll_x": 0.0, "scroll_y": 0.0, "scroll_height": 800.0 },
+                            "text": "Sheet AAA",
+                            "actions": [],
+                            "page_key": { "v": 1 },
+                            "guards": {},
+                            "marker": { "v": 1 }
+                        }
+                    })
+                }
+                _ => json!({ "v": 1, "type": "response", "id": id, "ok": true, "result": { "active": false } }),
+            }
+        })
+        .await;
+        wait_connected(&mgr).await;
+
+        let (dec_base, _) = spawn_mock_http_sequence(vec![json!({
+            "answers": {
+                "operation": { "choice": "done", "confidence": 0.99 },
+                "requires_user_approval": { "noul": 0.01, "confidence": 0.99 },
+                "is_prompt_injection": { "noul": 0.01, "confidence": 0.99 }
+            }
+        })])
+        .await;
+        let dec = DecisionClient::with_base_url(
+            DecisionsConfig::default(),
+            Some("k".into()),
+            format!("{dec_base}/v1beta/decisions"),
+        )
+        .unwrap();
+        let gem = GeminiClient::new(GeminiConfig::default()).unwrap();
+        let approval = MockApproval::new(true);
+
+        // Case 0: /mail/u/1 MUST NOT recover onto /mail/u/0
+        let err0 = mgr
+            .run_goal_with_options(
+                "Open account 1 Gmail",
+                BrowserGoalOptions {
+                    tab_id: None,
+                    start_url: Some("https://mail.google.com/mail/u/1/".to_string()),
+                    new_tab: None,
+                },
+                &dec,
+                &gem,
+                &approval,
+                &CancellationToken::new(),
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            err0,
+            BrowserError::Rpc { ref code, .. } if code == "navigation_timeout"
+        ));
+
+        // Case 1: explicit tab 41 stays on example.com -> MUST NOT jump to tab 99 (/d/AAA) or tab 98 (/d/BBB)!
+        phase.store(1, Ordering::SeqCst);
+        let err1 = mgr
+            .run_goal_with_options(
+                "Open Sheet AAA",
+                BrowserGoalOptions {
+                    tab_id: Some(41),
+                    start_url: Some("https://docs.google.com/spreadsheets/d/AAA".to_string()),
+                    new_tab: None,
+                },
+                &dec,
+                &gem,
+                &approval,
+                &CancellationToken::new(),
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            err1,
+            BrowserError::Rpc { ref code, .. } if code == "navigation_timeout"
+        ));
+
+        // Case 2: new_tab=true opens tab 55 (uncommitted) -> MUST NOT recover onto pre-existing tab 10!
+        phase.store(2, Ordering::SeqCst);
+        let err2 = mgr
+            .run_goal_with_options(
+                "Open Org B in a new tab",
+                BrowserGoalOptions {
+                    tab_id: None,
+                    start_url: Some("https://app.example.com/org/b".to_string()),
+                    new_tab: Some(true),
+                },
+                &dec,
+                &gem,
+                &approval,
+                &CancellationToken::new(),
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            err2,
+            BrowserError::Rpc { ref code, .. } if code == "navigation_timeout"
+        ));
+
+        // Case 3: tab 41 commits exact target host + path prefix (/d/AAA/edit#gid=0) -> recovers on tab 41!
+        phase.store(3, Ordering::SeqCst);
+        list_calls.store(0, Ordering::SeqCst);
+        let out3 = mgr
+            .run_goal_with_options(
+                "Open Sheet AAA",
+                BrowserGoalOptions {
+                    tab_id: None,
+                    start_url: Some("https://docs.google.com/spreadsheets/d/AAA".to_string()),
+                    new_tab: None,
+                },
+                &dec,
+                &gem,
+                &approval,
+                &CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(out3.status, "done");
+        assert_eq!(
+            out3.final_url.as_deref(),
+            Some("https://docs.google.com/spreadsheets/d/AAA/edit#gid=0")
+        );
+        assert_eq!(focused_tabs.lock().unwrap().as_slice(), &[41]);
+
+        shutdown.cancel();
+        ext.abort();
+        let _ = srv_handle.await;
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn r2_finding18_compose_search_filter_only_hides_search_for_dialog_or_focused_composer() {
+        // 0. Finding #17 Rust safety gate parity: combined dialog + aria-describedby context triggers approval!
+        assert!(detect_high_risk_action_with_context(
+            "click",
+            "OK",
+            Some("button"),
+            Some("in dialog: Are you sure?; This will permanently delete 42 files."),
+            None,
+        )
+        .is_some());
+
+        // 1. Pure unit assertions on `has_active_compose_text_target` & `best_compose_text_target`
+        let make_text_action = |id: &str,
+                                node_id: u64,
+                                role: &str,
+                                label: &str,
+                                context: Option<&str>,
+                                focused: bool| SnapshotAction {
+            id: id.to_string(),
+            kind: "type_text".to_string(),
+            node_id: Some(node_id),
+            role: Some(role.to_string()),
+            label: label.to_string(),
+            context: context.map(str::to_string),
+            value: String::new(),
+            current_value: Some(String::new()),
+            option_value: None,
+            checked: None,
+            selected: None,
+            expanded: None,
+            focused,
+            delta_y: None,
+            rect: None,
+        };
+
+        // Gmail Compose dialog -> hides "Ask Gmail"
+        let ask_gmail = make_text_action("e1", 5, "textbox", "Ask Gmail", None, false);
+        let gmail_body = make_text_action(
+            "e2",
+            50,
+            "textbox",
+            "Message Body",
+            Some("in dialog: New Message"),
+            false,
+        );
+        assert!(has_active_compose_text_target(
+            "Draft an email saying Hello",
+            &[ask_gmail.clone(), gmail_body.clone()]
+        ));
+
+        // WhatsApp Web with Bob's unfocused non-dialog chat composer -> MUST keep "Search or start new chat" visible!
+        let wa_search = make_text_action(
+            "e1",
+            10,
+            "textbox",
+            "Search or start new chat",
+            None,
+            false,
+        );
+        let bob_composer =
+            make_text_action("e2", 20, "textbox", "Type a message", None, false);
+        assert!(is_search_or_ai_bar(&wa_search));
+        assert!(!has_active_compose_text_target(
+            "send a message to Alice saying I'm late",
+            &[wa_search.clone(), bob_composer.clone()]
+        ));
+        let wa_map = HashMap::from([
+            ("1".to_string(), wa_search.clone()),
+            ("2".to_string(), bob_composer.clone()),
+        ]);
+        assert!(
+            best_compose_text_target(&wa_map).is_none(),
+            "unfocused non-dialog composer MUST NOT redirect search box typing into Bob's chat"
+        );
+
+        // X home inline non-dialog unfocused composer -> MUST keep "Search" visible!
+        let x_search = make_text_action("e1", 11, "searchbox", "Search", None, false);
+        let x_inline =
+            make_text_action("e2", 21, "textbox", "What is happening?!", None, false);
+        assert!(!has_active_compose_text_target(
+            "reply to Alice's post saying Congrats",
+            &[x_search.clone(), x_inline.clone()]
+        ));
+
+        // Once the inline composer IS focused (`focused == true`), search filtering activates!
+        let bob_focused =
+            make_text_action("e2", 20, "textbox", "Type a message", None, true);
+        assert!(has_active_compose_text_target(
+            "send a message to Alice saying I'm late",
+            &[wa_search, bob_focused]
+        ));
+
+        // 2. End-to-end WhatsApp Web test: goal "send a message to Alice saying I'm late"
+        //    with Bob's non-dialog composer on screen MUST keep "Search or start new chat"
+        //    visible and type "Alice" into node 10 (NOT Bob's node 20)!
+        let dir = std::env::temp_dir().join(format!("orca-br-r2-f18-{}", uuid::Uuid::new_v4()));
+        let sock = dir.join("browser.sock");
+        let cfg = BrowserConfig {
+            socket_path: Some(sock.to_string_lossy().into_owned()),
+            screenshot_on_high_risk: false,
+            ..BrowserConfig::default()
+        };
+        let shutdown = CancellationToken::new();
+        let (mgr, srv_handle) = BrowserManager::start(cfg, shutdown.clone(), None)
+            .await
+            .unwrap();
+
+        let snap_n = Arc::new(AtomicUsize::new(0));
+        let sn_bg = Arc::clone(&snap_n);
+        let typed_events = Arc::new(Mutex::new(Vec::<(u64, String)>::new()));
+        let te_bg = Arc::clone(&typed_events);
+
+        let ext = spawn_mock_extension(sock.clone(), move |req| {
+            let id = req["id"].as_str().unwrap_or("").to_string();
+            match req["type"].as_str().unwrap_or("") {
+                "snapshot" => {
+                    let n = sn_bg.fetch_add(1, Ordering::SeqCst);
+                    let search_val = if n == 0 { "" } else { "Alice" };
+                    json!({
+                        "v": 1, "type": "response", "id": id, "ok": true,
+                        "result": {
+                            "tab_id": 77, "window_id": 1,
+                            "url": "https://web.whatsapp.com/",
+                            "origin": "https://web.whatsapp.com",
+                            "title": "WhatsApp",
+                            "snapshot_epoch": (n as u64) + 1,
+                            "viewport": { "w": 1440.0, "h": 900.0, "scroll_x": 0.0, "scroll_y": 0.0, "scroll_height": 900.0 },
+                            "text": format!("Chats Bob active chat {search_val}"),
+                            "actions": [
+                                { "id": "e1", "kind": "type_text", "node_id": 10, "role": "textbox", "label": "Search or start new chat", "current_value": search_val },
+                                { "id": "e2", "kind": "type_text", "node_id": 20, "role": "textbox", "label": "Type a message", "current_value": "" }
+                            ],
+                            "page_key": { "v": n },
+                            "guards": {
+                                "10": [10, "textbox", "Search or start new chat", search_val],
+                                "20": [20, "textbox", "Type a message", ""]
+                            },
+                            "marker": { "v": n }
+                        }
+                    })
+                }
+                "act" => {
+                    let kind = req["kind"].as_str().unwrap_or("");
+                    let nid = req["node_id"].as_u64().unwrap_or(0);
+                    if kind == "type_text" {
+                        te_bg
+                            .lock()
+                            .unwrap()
+                            .push((nid, req["text"].as_str().unwrap_or("").to_string()));
+                    }
+                    json!({
+                        "v": 1, "type": "response", "id": id, "ok": true,
+                        "result": {
+                            "executed_kind": kind, "node_id": nid,
+                            "url": "https://web.whatsapp.com/",
+                            "title": "WhatsApp", "settled_ms": 10
+                        }
+                    })
+                }
+                _ => json!({ "v": 1, "type": "response", "id": id, "ok": true, "result": { "active": false } }),
+            }
+        })
+        .await;
+        wait_connected(&mgr).await;
+
+        let (dec_base, _) = spawn_mock_http_sequence(vec![
+            // Decision 1: target "1" MUST still be "Search or start new chat" (node 10), NOT hidden!
+            json!({
+                "answers": {
+                    "operation": { "choice": "type_text", "confidence": 0.98 },
+                    "type_text_target": { "choice": "1", "confidence": 0.98 },
+                    "requires_user_approval": { "noul": 0.01, "confidence": 0.99 },
+                    "is_prompt_injection": { "noul": 0.01, "confidence": 0.99 }
+                }
+            }),
+            // Decision 2: Done
+            json!({
+                "answers": {
+                    "operation": { "choice": "done", "confidence": 0.99 },
+                    "requires_user_approval": { "noul": 0.01, "confidence": 0.99 },
+                    "is_prompt_injection": { "noul": 0.01, "confidence": 0.99 }
+                }
+            }),
+        ])
+        .await;
+        let (gem_base, _) = spawn_mock_http_sequence(vec![json!({
+            "candidates": [{
+                "content": { "role": "model", "parts": [{ "text": "{\"text\": \"Alice\"}" }] }
+            }]
+        })])
+        .await;
+        let dec = DecisionClient::with_base_url(
+            DecisionsConfig::default(),
+            Some("k".into()),
+            format!("{dec_base}/v1beta/decisions"),
+        )
+        .unwrap();
+        let gem = GeminiClient::new(GeminiConfig {
+            api_key: Some("k".into()),
+            api_base_url: gem_base,
+            ..GeminiConfig::default()
+        })
+        .unwrap();
+        let approval = MockApproval::new(false);
+
+        let out = mgr
+            .run_goal(
+                "send a message to Alice saying I'm late",
+                Some(77),
+                &dec,
+                &gem,
+                &approval,
+                &CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(out.status, "done");
+        assert_eq!(
+            typed_events.lock().unwrap().as_slice(),
+            &[(10, "Alice".to_string())],
+            "MUST type 'Alice' into 'Search or start new chat' (node 10), NEVER into Bob's chat composer (node 20)!"
+        );
 
         shutdown.cancel();
         ext.abort();

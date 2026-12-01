@@ -141,6 +141,17 @@
   "whisper.pair": "%1 · %2",
   "whisper.triple": "%1 · %2 · %3",
   "fileIndex.summary": "Files: %1",
+  "fileIndex.scanning": "Indexing…",
+  "fileIndex.scanningProgress": "Indexing %1/%2…",
+  "fileIndex.ready": {
+    "one": "Ready · %1 item · %2 watched",
+    "other": "Ready · %1 items · %2 watched"
+  },
+  "fileIndex.idleCount": {
+    "one": "Idle · %1 item",
+    "other": "Idle · %1 items"
+  },
+  "fileIndex.idle": "Idle",
   "tooltip.barIdle": "Orca · Ready (Right-click to listen)",
   "tooltip.barBrowserActive": "Orca · Browser · %1",
   "tooltip.barApproval": "Orca · Approval required",

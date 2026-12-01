@@ -98,21 +98,28 @@ Ui.KeyboardPanel {
 
   // Active drawer tab ("now" | "activity" | "system") and smart auto-focus tracking.
   property string activeTab: "now"
-  property int _lastDrawerSurfaceCount: 0
+  property var _lastDrawerSurfaceSigs: []
   property bool _focusNowOnCardArrival: false
 
-  // Tab-scoped keyboard cursor row mappings.
-  readonly property int nowThreadRow: hasActiveThread ? 1 : -1
-  readonly property int nowJobsGlanceRow: hasActiveJobs ? (hasActiveThread ? 2 : 1) : -1
-  readonly property int nowMaxRow: nowJobsGlanceRow >= 0 ? nowJobsGlanceRow : (nowThreadRow >= 0 ? nowThreadRow : 0)
-  readonly property int systemFileIndexRow: hasFileIndexSummary ? 1 : -1
-  readonly property int systemUsageRow: hasUsageSummary ? (hasFileIndexSummary ? 2 : 1) : -1
+  // Pinned header + tab-scoped keyboard cursor row mappings (-1 = pinned header, -2 = absent).
+  readonly property int headerCursorRow: -1
+  readonly property int nowThreadRow: hasActiveThread ? 0 : -2
+  readonly property int nowJobsGlanceRow: hasActiveJobs ? (hasActiveThread ? 1 : 0) : -2
+  readonly property int nowMaxRow: nowJobsGlanceRow >= 0 ? nowJobsGlanceRow : (nowThreadRow >= 0 ? nowThreadRow : headerCursorRow)
+  readonly property int systemFileIndexRow: hasFileIndexSummary ? 1 : -2
+  readonly property int systemUsageRow: hasUsageSummary ? (hasFileIndexSummary ? 2 : 1) : -2
   readonly property int systemMaxRow: systemUsageRow >= 0 ? systemUsageRow : (systemFileIndexRow >= 0 ? systemFileIndexRow : 0)
+
+  function clearFocusNowPending() {
+    _focusNowOnCardArrival = false
+    focusNowArrivalTimer.stop()
+  }
 
   function selectTab(tab) {
     activeTab = Model.normalizeDrawerTab(tab)
+    clearFocusNowPending()
     cursorActive = false
-    cursorRow = 0
+    cursorRow = headerCursorRow
     cursorCol = 0
     Qt.callLater(resetScroll)
   }
@@ -138,6 +145,15 @@ Ui.KeyboardPanel {
       .arg(costText)
   }
 
+  function formatFileIndexSummaryText() {
+    if (!root.hasFileIndexSummary) return ""
+    return Model.formatFileIndexSummary(
+      root.fileIndexSummary,
+      root.strings,
+      function(n) { return Commons.I18n.formatNumber(n) }
+    )
+  }
+
   function nowStatusWhisper() {
     var stateLabel = strings.t("state.idle")
     var convLabel = conversationMode
@@ -153,12 +169,13 @@ Ui.KeyboardPanel {
   // Live clock for elapsed time on running jobs (active ONLY while open + jobs running).
   property double nowMs: Date.now()
 
-  // Keyboard cursor scoped to the active tab:
-  // - Now:      row 0 = header Listen/Cancel, optional Thread New Topic, optional Active Jobs chip
+  // Keyboard cursor spanning the pinned header + active tab:
+  // - All tabs: row -1 (headerCursorRow) = pinned header Listen (col 0) / Cancel (col 1)
+  // - Now:      row 0.. = optional Thread New Topic, optional Active Jobs chip
   // - Activity: row 0..jobs.length-1 = job cards, row jobs.length..end = recent turn cards
   // - System:   row 0 = Wake / Conversation toggles, optional File Index Details, optional Usage Card
   property bool cursorActive: false
-  property int cursorRow: 0
+  property int cursorRow: -1
   property int cursorCol: 0
 
   // Brief confirmation state after copying a turn reply, flagging a turn, cancelling/opening a job,
@@ -244,7 +261,7 @@ Ui.KeyboardPanel {
 
   Component.onCompleted: {
     syncPanelOpenToStore()
-    _lastDrawerSurfaceCount = Model.asList(drawerSurfaces).length
+    _lastDrawerSurfaceSigs = Model.surfaceSignatureList(drawerSurfaces)
   }
   Component.onDestruction: {
     if (_registeredStore && typeof _registeredStore.registerPanelOpen === "function") {
@@ -258,11 +275,11 @@ Ui.KeyboardPanel {
     syncPanelOpenToStore()
     if (open) {
       activeTab = "now"
-      _lastDrawerSurfaceCount = Model.asList(drawerSurfaces).length
-      _focusNowOnCardArrival = false
+      _lastDrawerSurfaceSigs = Model.surfaceSignatureList(drawerSurfaces)
+      clearFocusNowPending()
       nowMs = Date.now()
       cursorActive = false
-      cursorRow = 0
+      cursorRow = headerCursorRow
       cursorCol = 0
       expandedTurnKey = ""
       clearOpenJobError()
@@ -270,7 +287,7 @@ Ui.KeyboardPanel {
       pruneCancellingIds()
       Qt.callLater(resetScroll)
     } else {
-      _focusNowOnCardArrival = false
+      clearFocusNowPending()
       expandedTurnKey = ""
       clearOpenJobError()
       clearTurnActionError()
@@ -278,7 +295,7 @@ Ui.KeyboardPanel {
   }
 
   onIsBusyChanged: {
-    if (!isBusy && activeTab === "now" && cursorRow === 0 && cursorCol > 0) {
+    if (!isBusy && cursorRow === headerCursorRow && cursorCol > 0) {
       cursorCol = 0
     }
   }
@@ -292,23 +309,22 @@ Ui.KeyboardPanel {
   }
   onDrawerSurfacesChanged: {
     var list = Model.asList(drawerSurfaces)
-    var nextCount = list.length
     var shouldFocus = Model.shouldAutoFocusNowTab(
       root.open,
-      _lastDrawerSurfaceCount,
-      nextCount,
+      _lastDrawerSurfaceSigs,
+      list,
       _focusNowOnCardArrival
     )
-    _lastDrawerSurfaceCount = nextCount
+    _lastDrawerSurfaceSigs = Model.surfaceSignatureList(list)
     if (shouldFocus) {
-      _focusNowOnCardArrival = false
+      clearFocusNowPending()
       if (root.activeTab !== "now") {
         root.selectTab("now")
       } else {
         Qt.callLater(resetScroll)
       }
-    } else if (nextCount === 0) {
-      _focusNowOnCardArrival = false
+    } else if (list.length === 0) {
+      clearFocusNowPending()
     }
     if (uiActionSurfaceId !== "" && !uiActionProcess.running) {
       var stillPresent = false
@@ -390,13 +406,22 @@ Ui.KeyboardPanel {
           root.clearUiActionState()
           return
         }
-        if (aid === "open_terminal" || aid === "open_workdir") {
+        if (Model.shouldCloseDrawerAfterUiAction(aid)) {
           root.clearUiActionState()
           root.close()
           return
         }
         uiActionSuccessResetTimer.restart()
       }
+    }
+
+    // Bounded arrival window so _focusNowOnCardArrival can never stay stuck
+    // and unexpectedly yank tabs if no new surface snapshot arrives.
+    Timer {
+      id: focusNowArrivalTimer
+      interval: 3500
+      repeat: false
+      onTriggered: root._focusNowOnCardArrival = false
     }
 
     Timer {
@@ -406,7 +431,7 @@ Ui.KeyboardPanel {
       onTriggered: {
         if (usageCardProcess.running) usageCardProcess.running = false
         root.requestingUsageCard = false
-        root._focusNowOnCardArrival = false
+        if (!fileIndexCardProcess.running) root.clearFocusNowPending()
       }
     }
 
@@ -416,7 +441,11 @@ Ui.KeyboardPanel {
       onExited: function(exitCode, exitStatus) {
         usageCardTimeoutTimer.stop()
         root.requestingUsageCard = false
-        if (exitCode !== 0) root._focusNowOnCardArrival = false
+        if (exitCode !== 0) {
+          if (!fileIndexCardProcess.running) root.clearFocusNowPending()
+        } else if (root._focusNowOnCardArrival) {
+          focusNowArrivalTimer.restart()
+        }
       }
     }
 
@@ -427,7 +456,7 @@ Ui.KeyboardPanel {
       onTriggered: {
         if (fileIndexCardProcess.running) fileIndexCardProcess.running = false
         root.requestingFileIndexCard = false
-        root._focusNowOnCardArrival = false
+        if (!usageCardProcess.running) root.clearFocusNowPending()
       }
     }
 
@@ -437,7 +466,11 @@ Ui.KeyboardPanel {
       onExited: function(exitCode, exitStatus) {
         fileIndexCardTimeoutTimer.stop()
         root.requestingFileIndexCard = false
-        if (exitCode !== 0) root._focusNowOnCardArrival = false
+        if (exitCode !== 0) {
+          if (!usageCardProcess.running) root.clearFocusNowPending()
+        } else if (root._focusNowOnCardArrival) {
+          focusNowArrivalTimer.restart()
+        }
       }
     }
 
@@ -682,6 +715,7 @@ Ui.KeyboardPanel {
     if (requestingUsageCard || usageCardProcess.running) return
     requestingUsageCard = true
     _focusNowOnCardArrival = true
+    focusNowArrivalTimer.stop()
     usageCardTimeoutTimer.restart()
     usageCardProcess.command = ["orca-ctl", "usage", "--card"]
     usageCardProcess.running = true
@@ -691,6 +725,7 @@ Ui.KeyboardPanel {
     if (requestingFileIndexCard || fileIndexCardProcess.running) return
     requestingFileIndexCard = true
     _focusNowOnCardArrival = true
+    focusNowArrivalTimer.stop()
     fileIndexCardTimeoutTimer.restart()
     fileIndexCardProcess.command = ["orca-ctl", "files", "stats", "--card"]
     fileIndexCardProcess.running = true
@@ -849,23 +884,22 @@ Ui.KeyboardPanel {
   }
 
   function moveCursor(dx, dy) {
+    var maxHeaderCol = isBusy ? 1 : 0
+
     if (activeTab === "activity") {
       var totalRows = jobs.length + turns.length
-      if (totalRows <= 0) {
-        cursorActive = false
-        cursorRow = 0
-        cursorCol = 0
-        return
-      }
+      var maxActRow = totalRows - 1
       if (!cursorActive) {
         cursorActive = true
-        cursorRow = 0
+        cursorRow = totalRows > 0 ? 0 : headerCursorRow
         cursorCol = 0
         return
       }
       if (dy !== 0) {
-        cursorRow = Math.max(0, Math.min(totalRows - 1, cursorRow + dy))
-        cursorCol = 0
+        cursorRow = Math.max(headerCursorRow, Math.min(maxActRow, cursorRow + dy))
+        cursorCol = cursorRow === headerCursorRow ? Math.min(cursorCol, maxHeaderCol) : 0
+      } else if (dx !== 0 && cursorRow === headerCursorRow) {
+        cursorCol = Math.max(0, Math.min(maxHeaderCol, cursorCol + dx))
       }
       return
     }
@@ -879,33 +913,43 @@ Ui.KeyboardPanel {
         return
       }
       if (dy !== 0) {
-        cursorRow = Math.max(0, Math.min(maxSysRow, cursorRow + dy))
-        if (cursorRow > 0) cursorCol = 0
-      } else if (dx !== 0 && cursorRow === 0) {
-        cursorCol = Math.max(0, Math.min(1, cursorCol + dx))
+        cursorRow = Math.max(headerCursorRow, Math.min(maxSysRow, cursorRow + dy))
+        if (cursorRow === headerCursorRow) cursorCol = Math.min(cursorCol, maxHeaderCol)
+        else if (cursorRow > 0) cursorCol = 0
+      } else if (dx !== 0) {
+        if (cursorRow === headerCursorRow) {
+          cursorCol = Math.max(0, Math.min(maxHeaderCol, cursorCol + dx))
+        } else if (cursorRow === 0) {
+          cursorCol = Math.max(0, Math.min(1, cursorCol + dx))
+        }
       }
       return
     }
 
     // Active tab: "now"
     var maxNRow = nowMaxRow
-    var maxHeaderCol = isBusy ? 1 : 0
     if (!cursorActive) {
       cursorActive = true
-      cursorRow = 0
+      cursorRow = headerCursorRow
       cursorCol = 0
       return
     }
     if (dy !== 0) {
-      cursorRow = Math.max(0, Math.min(maxNRow, cursorRow + dy))
-      cursorCol = cursorRow === 0 ? Math.min(cursorCol, maxHeaderCol) : 0
-    } else if (dx !== 0 && cursorRow === 0) {
+      cursorRow = Math.max(headerCursorRow, Math.min(maxNRow, cursorRow + dy))
+      cursorCol = cursorRow === headerCursorRow ? Math.min(cursorCol, maxHeaderCol) : 0
+    } else if (dx !== 0 && cursorRow === headerCursorRow) {
       cursorCol = Math.max(0, Math.min(maxHeaderCol, cursorCol + dx))
     }
   }
 
   function activateCursor() {
     if (!cursorActive) return
+    if (cursorRow === headerCursorRow) {
+      if (cursorCol === 0) triggerListenToggle()
+      else if (cursorCol === 1 && isBusy) triggerCancel()
+      return
+    }
+
     if (activeTab === "activity") {
       if (cursorRow >= 0 && cursorRow < jobs.length) {
         var job = jobs[cursorRow]
@@ -927,27 +971,22 @@ Ui.KeyboardPanel {
         else if (cursorCol === 1) triggerDuplexToggle()
         return
       }
-      if (cursorRow === systemFileIndexRow) {
+      if (systemFileIndexRow >= 0 && cursorRow === systemFileIndexRow) {
         triggerFileIndexCard()
         return
       }
-      if (cursorRow === systemUsageRow) {
+      if (systemUsageRow >= 0 && cursorRow === systemUsageRow) {
         triggerUsageCard()
       }
       return
     }
 
     // Active tab: "now"
-    if (cursorRow === 0) {
-      if (cursorCol === 0) triggerListenToggle()
-      else if (cursorCol === 1 && isBusy) triggerCancel()
-      return
-    }
-    if (cursorRow === nowThreadRow) {
+    if (nowThreadRow >= 0 && cursorRow === nowThreadRow) {
       triggerNewTopic()
       return
     }
-    if (cursorRow === nowJobsGlanceRow) {
+    if (nowJobsGlanceRow >= 0 && cursorRow === nowJobsGlanceRow) {
       selectTab("activity")
     }
   }
@@ -977,7 +1016,9 @@ Ui.KeyboardPanel {
       if (t === "1") root.selectTab("now")
       else if (t === "2") root.selectTab("activity")
       else if (t === "3") root.selectTab("system")
-      else if (t === "l" || t === "L") root.triggerListenToggle()
+      // Ui.PanelKeyCatcher intercepts lowercase h/j/k/l for vim cursor nav,
+      // so t/T (Talk) provides an unambiguous lowercase shortcut alongside Shift+L.
+      else if (t === "t" || t === "T" || t === "L") root.triggerListenToggle()
       else if (t === "c" || t === "C") root.triggerCancel()
       else if (t === "w" || t === "W") root.triggerWakeToggle()
       else if (t === "d" || t === "D") root.triggerDuplexToggle()
@@ -1138,7 +1179,7 @@ Ui.KeyboardPanel {
             id: headerListenButton
             bordered: true
             selected: root.isListening
-            hasCursor: root.activeTab === "now" && root.cursorActive && root.cursorRow === 0 && root.cursorCol === 0
+            hasCursor: root.cursorActive && root.cursorRow === root.headerCursorRow && root.cursorCol === 0
             horizontalPadding: Style.space(9)
             verticalPadding: Style.space(4)
             fontSize: Style.font.bodySmall
@@ -1153,9 +1194,9 @@ Ui.KeyboardPanel {
               80
             )
             onHovered: function(on) {
-              if (on && root.activeTab === "now") {
+              if (on) {
                 root.cursorActive = true
-                root.cursorRow = 0
+                root.cursorRow = root.headerCursorRow
                 root.cursorCol = 0
               }
             }
@@ -1166,7 +1207,7 @@ Ui.KeyboardPanel {
             id: headerCancelButton
             visible: root.isBusy
             bordered: true
-            hasCursor: root.activeTab === "now" && root.cursorActive && root.cursorRow === 0 && root.cursorCol === 1
+            hasCursor: root.cursorActive && root.cursorRow === root.headerCursorRow && root.cursorCol === 1
             horizontalPadding: Style.space(6)
             verticalPadding: Style.space(4)
             fontSize: Style.font.bodySmall
@@ -1177,9 +1218,9 @@ Ui.KeyboardPanel {
             iconText: "󰜺"
             tooltipText: Model.sanitizeForSharedUi(root.strings.t("tooltip.cancel"), 80)
             onHovered: function(on) {
-              if (on && root.activeTab === "now") {
+              if (on) {
                 root.cursorActive = true
-                root.cursorRow = 0
+                root.cursorRow = root.headerCursorRow
                 root.cursorCol = 1
               }
             }
@@ -1898,7 +1939,7 @@ Ui.KeyboardPanel {
                 bordered: true
                 enabled: !root.resettingTopic
                 opacity: root.resettingTopic ? 0.45 : 1.0
-                hasCursor: root.activeTab === "now" && root.cursorActive && root.cursorRow === root.nowThreadRow
+                hasCursor: root.activeTab === "now" && root.cursorActive && root.nowThreadRow >= 0 && root.cursorRow === root.nowThreadRow
                 horizontalPadding: Style.space(8)
                 verticalPadding: Style.space(3)
                 fontSize: Style.font.caption
@@ -1926,7 +1967,7 @@ Ui.KeyboardPanel {
             id: activeJobsGlanceChip
             visible: root.hasActiveJobs
             readonly property bool hot: activeJobsGlanceMouse.containsMouse
-              || (root.activeTab === "now" && root.cursorActive && root.cursorRow === root.nowJobsGlanceRow)
+              || (root.activeTab === "now" && root.cursorActive && root.nowJobsGlanceRow >= 0 && root.cursorRow === root.nowJobsGlanceRow)
             width: parent.width
             implicitHeight: Math.max(activeJobsGlanceRow.implicitHeight, activeJobsGlanceChevron.implicitHeight) + Style.space(12) + borderTop + borderBottom
             radius: Style.cornerRadius
@@ -3187,7 +3228,7 @@ Ui.KeyboardPanel {
               id: fileIndexStatusStrip
               visible: root.hasFileIndexSummary
               readonly property bool hot: (fileIndexStripMouse.containsMouse && !root.requestingFileIndexCard)
-                || (root.activeTab === "system" && root.cursorActive && root.cursorRow === root.systemFileIndexRow)
+                || (root.activeTab === "system" && root.cursorActive && root.systemFileIndexRow >= 0 && root.cursorRow === root.systemFileIndexRow)
               width: parent.width
               implicitHeight: Math.max(fileIndexInfoRow.implicitHeight, fileIndexCardButton.implicitHeight) + Style.space(12) + borderTop + borderBottom
               radius: Style.cornerRadius
@@ -3270,9 +3311,7 @@ Ui.KeyboardPanel {
                     id: fileIndexSummaryText
                     width: Math.max(0, fileIndexInfoRow.width - fileIndexDot.width - fileIndexInfoRow.spacing)
                     anchors.verticalCenter: parent.verticalCenter
-                    text: root.hasFileIndexSummary
-                      ? Model.formatFileIndexSummary(root.fileIndexSummary)
-                      : ""
+                    text: root.formatFileIndexSummaryText()
                     color: root.isFileIndexScanning ? Commons.Color.accent : root.dimColor
                     font.family: root.fontFamily
                     font.pixelSize: Style.font.caption
@@ -3289,7 +3328,7 @@ Ui.KeyboardPanel {
                   bordered: true
                   enabled: !root.requestingFileIndexCard
                   opacity: root.requestingFileIndexCard ? 0.50 : 1.0
-                  hasCursor: root.activeTab === "system" && root.cursorActive && root.cursorRow === root.systemFileIndexRow
+                  hasCursor: root.activeTab === "system" && root.cursorActive && root.systemFileIndexRow >= 0 && root.cursorRow === root.systemFileIndexRow
                   horizontalPadding: Style.space(8)
                   verticalPadding: Style.space(3)
                   fontSize: Style.font.caption
@@ -3300,6 +3339,13 @@ Ui.KeyboardPanel {
                   iconText: "󰋽"
                   text: root.strings.t("action.details")
                   tooltipText: Model.sanitizeForSharedUi(root.strings.t("tooltip.fileIndexCard"), 120)
+                  onHovered: function(on) {
+                    if (on && root.activeTab === "system" && root.systemFileIndexRow >= 0) {
+                      root.cursorActive = true
+                      root.cursorRow = root.systemFileIndexRow
+                      root.cursorCol = 0
+                    }
+                  }
                   onClicked: root.triggerFileIndexCard()
                 }
               }
@@ -3493,7 +3539,7 @@ Ui.KeyboardPanel {
                     bordered: true
                     enabled: !root.requestingUsageCard
                     opacity: root.requestingUsageCard ? 0.50 : 1.0
-                    hasCursor: root.activeTab === "system" && root.cursorActive && root.cursorRow === root.systemUsageRow
+                    hasCursor: root.activeTab === "system" && root.cursorActive && root.systemUsageRow >= 0 && root.cursorRow === root.systemUsageRow
                     horizontalPadding: Style.space(8)
                     verticalPadding: Style.space(3)
                     fontSize: Style.font.caption

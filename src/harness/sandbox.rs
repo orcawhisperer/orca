@@ -24,8 +24,10 @@
 //!   (still with env scrubbing) with a warning.
 //! - **Transient systemd scope cgroup isolation:** When user `systemd-run --user --scope` is
 //!   available on the host, delegated workers are wrapped in a unique transient `.scope` cgroup
-//!   with `ManagedOOMSwap=kill`, `ManagedOOMMemoryPressure=kill`, and `OOMPolicy=kill` so
-//!   `systemd-oomd` reaps a runaway worker without killing `orcad.service`.
+//!   with `--expand-environment=no`, a static `--description=Orca <harness> worker`, and
+//!   `ManagedOOMSwap=kill`, `ManagedOOMMemoryPressure=kill`, and `OOMPolicy=kill` so
+//!   `systemd-oomd` reaps a runaway worker without killing `orcad.service` (while never
+//!   rewriting `$VAR`/`${VAR}`/`$$` arguments or leaking prompts into the systemd journal).
 
 use std::collections::HashSet;
 use std::ffi::{OsStr, OsString};
@@ -414,14 +416,9 @@ pub fn resolve_systemd_run_bin() -> Option<PathBuf> {
     find_in_path("systemd-run")
 }
 
-/// Runs a fast, bounded smoke probe (`systemd-run --user --scope ... -- /usr/bin/true`)
-/// to verify transient user `.scope` cgroup isolation with OOM properties works on this host.
-pub fn probe_systemd_scope_binary(systemd_run_bin: &Path) -> bool {
-    if !is_executable_file(systemd_run_bin) || !has_non_empty_xdg_runtime_dir() {
-        return false;
-    }
+fn build_systemd_scope_probe_command(systemd_run_bin: &Path) -> std::process::Command {
     let mut cmd = std::process::Command::new(systemd_run_bin);
-    cmd.args(["--user", "--scope", "--quiet"])
+    cmd.args(["--user", "--scope", "--quiet", "--expand-environment=no"])
         .args(SYSTEMD_SCOPE_OOM_PROPERTIES)
         .arg("--")
         .arg(resolve_true_bin())
@@ -429,6 +426,21 @@ pub fn probe_systemd_scope_binary(systemd_run_bin: &Path) -> bool {
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null());
     scrub_std_child_env(&mut cmd);
+    cmd
+}
+
+/// Runs a fast, bounded smoke probe (`systemd-run --user --scope --quiet --expand-environment=no ... -- /usr/bin/true`)
+/// to verify transient user `.scope` cgroup isolation with `--expand-environment=no` and OOM
+/// properties works on this host.
+///
+/// Including `--expand-environment=no` in the probe ensures older systemd (< 254) that rejects
+/// the flag fails the probe cleanly and falls back to running without a scope wrapper instead of
+/// failing later at job launch.
+pub fn probe_systemd_scope_binary(systemd_run_bin: &Path) -> bool {
+    if !is_executable_file(systemd_run_bin) || !has_non_empty_xdg_runtime_dir() {
+        return false;
+    }
+    let mut cmd = build_systemd_scope_probe_command(systemd_run_bin);
 
     let Ok(mut child) = cmd.spawn() else {
         return false;
@@ -487,12 +499,60 @@ pub fn probe_systemd_scope_available() -> Option<PathBuf> {
         .clone()
 }
 
+/// Warms the one-time `systemd-run --user --scope` availability probe (`OnceLock`).
+///
+/// Intended to be called inside `tokio::task::spawn_blocking` during daemon startup so the
+/// bounded (up to 2s) probe does not block a Tokio worker thread on the first delegated job.
+pub fn warmup_systemd_scope_probe() {
+    let _ = probe_systemd_scope_available();
+}
+
+/// Attaches `PR_SET_PDEATHSIG(SIGKILL)` via `pre_exec` on Linux so a child subprocess is
+/// terminated immediately by the kernel if its parent dies unexpectedly.
+#[cfg(target_os = "linux")]
+fn attach_pdeathsig(cmd: &mut tokio::process::Command) {
+    use std::ffi::{c_int, c_ulong};
+
+    const PR_SET_PDEATHSIG: c_int = 1;
+    const SIGKILL: c_int = 9;
+    const ZERO: c_ulong = 0;
+
+    extern "C" {
+        fn getpid() -> c_int;
+        fn getppid() -> c_int;
+        fn prctl(option: c_int, ...) -> c_int;
+        fn _exit(status: c_int) -> !;
+    }
+
+    // Capture the parent PID before `fork()` so we also catch a parent exit in the narrow window
+    // between `fork()` and `prctl(PR_SET_PDEATHSIG, SIGKILL)`.
+    // SAFETY: `getpid` is always safe to call and has no preconditions.
+    let parent_pid = unsafe { getpid() };
+
+    // SAFETY: Runs in the forked child before `execve` and invokes ONLY async-signal-safe
+    // syscalls (`prctl`, `getppid`, `_exit`) plus zero-allocation `io::Error::last_os_error()`.
+    unsafe {
+        cmd.pre_exec(move || {
+            if prctl(PR_SET_PDEATHSIG, SIGKILL as c_ulong, ZERO, ZERO, ZERO) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            if getppid() != parent_pid {
+                _exit(128 + SIGKILL);
+            }
+            Ok(())
+        });
+    }
+}
+
 /// Wraps `inner_cmd` in an isolated transient user systemd `.scope` via
-/// `systemd-run --user --scope` so `systemd-oomd` reaps a runaway worker without killing
-/// `orcad.service`.
+/// `systemd-run --user --scope --quiet --expand-environment=no` with a static
+/// `--description=Orca <harness> worker` so `systemd-oomd` reaps a runaway worker without killing
+/// `orcad.service`, systemd >= 258 never expands `$VAR`/`${VAR}`/`$$` in delegated arguments, and
+/// plaintext delegated goals are never leaked to the persistent systemd journal.
 ///
 /// Copies `inner_cmd`'s program, arguments, `current_dir`, and ALL `env` / `env_remove` mutations
-/// verbatim onto the wrapper command (preserving both secret scrubbing and user systemd bus env).
+/// verbatim onto the wrapper command (preserving both secret scrubbing and user systemd bus env),
+/// and re-attaches `PR_SET_PDEATHSIG(SIGKILL)` on Linux so parent-death cleanup is preserved.
 pub fn wrap_command_with_systemd_scope(
     systemd_run_bin: &Path,
     harness: HarnessKind,
@@ -501,12 +561,14 @@ pub fn wrap_command_with_systemd_scope(
     let mut uuid_buf = uuid::Uuid::encode_buffer();
     let short_id = &uuid::Uuid::new_v4().simple().encode_lower(&mut uuid_buf)[..8];
     let unit_name = format!("orca-worker-{}-{short_id}", harness.as_str());
+    let description = format!("Orca {} worker", harness.as_str());
 
     let std_inner = inner_cmd.as_std();
     let mut wrapped = tokio::process::Command::new(systemd_run_bin);
     wrapped
-        .args(["--user", "--scope", "--quiet"])
+        .args(["--user", "--scope", "--quiet", "--expand-environment=no"])
         .arg(format!("--unit={unit_name}"))
+        .arg(format!("--description={description}"))
         .args(SYSTEMD_SCOPE_OOM_PROPERTIES)
         .arg("--")
         .arg(std_inner.get_program())
@@ -526,6 +588,9 @@ pub fn wrap_command_with_systemd_scope(
             }
         }
     }
+
+    #[cfg(target_os = "linux")]
+    attach_pdeathsig(&mut wrapped);
 
     info!(
         unit = %unit_name,
@@ -632,6 +697,8 @@ fn build_direct_command<S: AsRef<OsStr>>(
     let mut cmd = tokio::process::Command::new(program);
     cmd.args(args).current_dir(exec_workdir);
     scrub_child_env_for_harness(&mut cmd, Some(harness), home_override);
+    #[cfg(target_os = "linux")]
+    attach_pdeathsig(&mut cmd);
     cmd
 }
 
@@ -2777,7 +2844,8 @@ mod tests {
                 ("ORCA_SCOPE_SECRET", "test-scope-orca"),
             ]);
 
-            // 1. Direct command (`WorkerSandboxMode::Off`, `HarnessKind::Agy`).
+            // 1. Direct command (`WorkerSandboxMode::Off`, `HarnessKind::Agy`) with `$VAR`/`${VAR}`/`$$`
+            //    and sensitive goal text to verify neither expansion flags nor journal leaks occur.
             let direct_spec = SandboxSpec {
                 mode: WorkerSandboxMode::Off,
                 harness: HarnessKind::Agy,
@@ -2787,9 +2855,11 @@ mod tests {
                 worktree_git_admin_dir: None,
                 bwrap_bin: None,
             };
+            let sensitive_goal =
+                "inspect ${HOME} and $GEMINI_API_KEY with literal $$ top-secret-goal";
             let mut inner_direct = build_sandboxed_command_with_home(
                 Path::new("/usr/bin/env"),
-                &["--null", "-u", "FOO"],
+                &["--null", "-u", "FOO", sensitive_goal],
                 &direct_spec,
                 Some(&fake_home),
             )
@@ -2811,7 +2881,7 @@ mod tests {
             let inner_bwrap = build_bwrap_command(
                 Path::new("/usr/bin/bwrap"),
                 Path::new("/usr/bin/claude"),
-                &["--version"],
+                &["--version", sensitive_goal],
                 &bwrap_spec,
                 Some(&fake_home),
             )
@@ -2819,10 +2889,10 @@ mod tests {
             let wrapped_bwrap =
                 wrap_command_with_systemd_scope(systemd_run, HarnessKind::Claude, inner_bwrap);
 
-            // 3. Two Codex wraps to verify unique unit names.
+            // 3. Two Codex wraps to verify unique unit names and static description.
             let codex_a = build_direct_command(
                 Path::new("/usr/bin/codex"),
-                &["--help"],
+                &["--help", sensitive_goal],
                 &workdir,
                 HarnessKind::Codex,
                 Some(&fake_home),
@@ -2847,49 +2917,89 @@ mod tests {
             )
         };
 
-        let assert_scope_header = |cmd: &tokio::process::Command, expected_harness: &str| -> (String, Vec<String>) {
-            let std_cmd = cmd.as_std();
-            assert_eq!(std_cmd.get_program(), OsStr::new("/usr/bin/systemd-run"));
-            assert_eq!(std_cmd.get_current_dir(), Some(workdir.as_path()));
-            let args: Vec<String> = std_cmd
-                .get_args()
-                .map(|a| a.to_string_lossy().into_owned())
-                .collect();
-            assert!(
-                args.len() >= 9,
-                "expected systemd-run header + separator + inner program, got: {args:?}"
-            );
-            assert_eq!(&args[0..3], &["--user", "--scope", "--quiet"]);
-            let prefix = format!("--unit=orca-worker-{expected_harness}-");
-            let suffix = args[3]
-                .strip_prefix(&prefix)
-                .unwrap_or_else(|| panic!("expected unit arg starting with '{prefix}', got '{}'", args[3]));
-            assert_eq!(suffix.len(), 8, "expected 8-char hex suffix, got '{suffix}'");
-            assert!(
-                suffix
-                    .chars()
-                    .all(|c| matches!(c, '0'..='9' | 'a'..='f')),
-                "expected lowercase hex suffix, got '{suffix}'"
-            );
-            assert_eq!(
-                &args[4..8],
-                &[
-                    "--property=ManagedOOMSwap=kill",
-                    "--property=ManagedOOMMemoryPressure=kill",
-                    "--property=OOMPolicy=kill",
-                    "--",
-                ]
-            );
-            assert!(
-                !args.iter().any(|a| a.contains("OOMScoreAdjust")),
-                "systemd-run --scope rejects OOMScoreAdjust and must never receive it"
-            );
-            (args[3].clone(), args[8..].to_vec())
-        };
+        let sensitive_goal =
+            "inspect ${HOME} and $GEMINI_API_KEY with literal $$ top-secret-goal";
+        let workdir_str = workdir.to_string_lossy().into_owned();
+
+        let assert_scope_header =
+            |cmd: &tokio::process::Command, expected_harness: &str| -> (String, Vec<String>) {
+                let std_cmd = cmd.as_std();
+                assert_eq!(std_cmd.get_program(), OsStr::new("/usr/bin/systemd-run"));
+                assert_eq!(std_cmd.get_current_dir(), Some(workdir.as_path()));
+                let args: Vec<String> = std_cmd
+                    .get_args()
+                    .map(|a| a.to_string_lossy().into_owned())
+                    .collect();
+                assert!(
+                    args.len() >= 11,
+                    "expected systemd-run header + separator + inner program, got: {args:?}"
+                );
+                let sep_idx = args
+                    .iter()
+                    .position(|a| a == "--")
+                    .expect("systemd-run wrapper argv must include `--` separator");
+                let header = &args[..sep_idx];
+
+                assert_eq!(
+                    &args[0..4],
+                    &["--user", "--scope", "--quiet", "--expand-environment=no"]
+                );
+                let expand_idx = header
+                    .iter()
+                    .position(|a| a == "--expand-environment=no")
+                    .expect("wrapper must pass --expand-environment=no before `--`");
+                assert!(expand_idx < sep_idx);
+
+                let prefix = format!("--unit=orca-worker-{expected_harness}-");
+                let suffix = args[4]
+                    .strip_prefix(&prefix)
+                    .unwrap_or_else(|| {
+                        panic!("expected unit arg starting with '{prefix}', got '{}'", args[4])
+                    });
+                assert_eq!(suffix.len(), 8, "expected 8-char hex suffix, got '{suffix}'");
+                assert!(
+                    suffix
+                        .chars()
+                        .all(|c| matches!(c, '0'..='9' | 'a'..='f')),
+                    "expected lowercase hex suffix, got '{suffix}'"
+                );
+
+                let expected_desc = format!("--description=Orca {expected_harness} worker");
+                assert_eq!(args[5], expected_desc);
+                let desc_idx = header
+                    .iter()
+                    .position(|a| a == &expected_desc)
+                    .expect("wrapper must pass static --description before `--`");
+                assert!(desc_idx < sep_idx);
+
+                assert_eq!(
+                    &args[6..10],
+                    &[
+                        "--property=ManagedOOMSwap=kill",
+                        "--property=ManagedOOMMemoryPressure=kill",
+                        "--property=OOMPolicy=kill",
+                        "--",
+                    ]
+                );
+                assert!(
+                    !header.iter().any(|a| a.contains("OOMScoreAdjust")),
+                    "systemd-run --scope rejects OOMScoreAdjust and must never receive it"
+                );
+                assert!(
+                    !header
+                        .iter()
+                        .any(|a| a.contains("top-secret-goal") || a.contains(&workdir_str)),
+                    "systemd-run header (unit/description) MUST NEVER include goal, prompt, or workdir: {header:?}"
+                );
+                (args[4].clone(), args[10..].to_vec())
+            };
 
         // Verify direct wrapped command argv + env preservation + scrubbing.
         let (_agy_unit, direct_tail) = assert_scope_header(&wrapped_direct, "agy");
-        assert_eq!(direct_tail, vec!["/usr/bin/env", "--null", "-u", "FOO"]);
+        assert_eq!(
+            direct_tail,
+            vec!["/usr/bin/env", "--null", "-u", "FOO", sensitive_goal]
+        );
         let direct_envs: Vec<(String, Option<String>)> = wrapped_direct
             .as_std()
             .get_envs()
@@ -2928,8 +3038,9 @@ mod tests {
                 "--".to_string(),
                 "/usr/bin/claude".to_string(),
                 "--version".to_string(),
+                sensitive_goal.to_string(),
             ]),
-            "expected inner bwrap argv ending with -- /usr/bin/claude --version, got: {bwrap_tail:?}"
+            "expected inner bwrap argv ending with -- /usr/bin/claude --version <goal>, got: {bwrap_tail:?}"
         );
         let bwrap_envs: Vec<(String, Option<String>)> = wrapped_bwrap
             .as_std()
@@ -2948,7 +3059,10 @@ mod tests {
         // Verify unique unit names per spawn for Codex.
         let (codex_unit_a, codex_tail_a) = assert_scope_header(&wrapped_codex_a, "codex");
         let (codex_unit_b, _) = assert_scope_header(&wrapped_codex_b, "codex");
-        assert_eq!(codex_tail_a, vec!["/usr/bin/codex", "--help"]);
+        assert_eq!(
+            codex_tail_a,
+            vec!["/usr/bin/codex", "--help", sensitive_goal]
+        );
         assert_ne!(
             codex_unit_a, codex_unit_b,
             "consecutive transient scope wraps must generate unique unit names"
@@ -2969,5 +3083,253 @@ mod tests {
             !probe_systemd_scope_binary(Path::new(resolve_true_bin())),
             "probe must fail gracefully when XDG_RUNTIME_DIR is empty"
         );
+    }
+
+    #[test]
+    fn systemd_scope_probe_passes_expand_environment_no_before_separator_and_rejects_old_systemd() {
+        // 1. Static probe command inspection: `--expand-environment=no` MUST appear BEFORE `--`.
+        let probe_cmd = build_systemd_scope_probe_command(Path::new("/usr/bin/systemd-run"));
+        assert_eq!(probe_cmd.get_program(), OsStr::new("/usr/bin/systemd-run"));
+        let args: Vec<String> = probe_cmd
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        let sep_idx = args
+            .iter()
+            .position(|a| a == "--")
+            .expect("probe argv must include `--` separator");
+        let expand_idx = args
+            .iter()
+            .position(|a| a == "--expand-environment=no")
+            .expect("probe argv must include --expand-environment=no");
+        assert!(
+            expand_idx < sep_idx,
+            "--expand-environment=no (idx {expand_idx}) must appear before `--` (idx {sep_idx}): {args:?}"
+        );
+        assert_eq!(
+            args,
+            vec![
+                "--user",
+                "--scope",
+                "--quiet",
+                "--expand-environment=no",
+                "--property=ManagedOOMSwap=kill",
+                "--property=ManagedOOMMemoryPressure=kill",
+                "--property=OOMPolicy=kill",
+                "--",
+                resolve_true_bin(),
+            ]
+        );
+
+        // 2. End-to-end mock probes:
+        //    - modern systemd-run accepts `--expand-environment=no` before `--` (probe -> true).
+        //    - older systemd < 254 rejects `--expand-environment=no` (probe -> false, clean fallback).
+        #[cfg(unix)]
+        {
+            let tmp = std::env::temp_dir()
+                .join(format!("orca-sandbox-probe-{}", uuid::Uuid::new_v4()));
+            fs::create_dir_all(&tmp).unwrap();
+            let recorded_args = tmp.join("recorded_args.txt");
+            let mock_modern = tmp.join("mock-systemd-run-modern");
+            let mock_legacy = tmp.join("mock-systemd-run-legacy");
+
+            fs::write(
+                &mock_modern,
+                format!(
+                    "#!/bin/sh\n\
+                     printf '%s\\n' \"$@\" > \"{}\"\n\
+                     seen_expand=0\n\
+                     for arg in \"$@\"; do\n\
+                       if [ \"$arg\" = \"--\" ]; then break; fi\n\
+                       if [ \"$arg\" = \"--expand-environment=no\" ]; then seen_expand=1; fi\n\
+                     done\n\
+                     [ \"$seen_expand\" -eq 1 ]\n",
+                    recorded_args.display()
+                ),
+            )
+            .unwrap();
+            fs::write(
+                &mock_legacy,
+                "#!/bin/sh\n\
+                 for arg in \"$@\"; do\n\
+                   if [ \"$arg\" = \"--\" ]; then break; fi\n\
+                   if [ \"$arg\" = \"--expand-environment=no\" ]; then exit 1; fi\n\
+                 done\n\
+                 exit 0\n",
+            )
+            .unwrap();
+            fs::set_permissions(&mock_modern, fs::Permissions::from_mode(0o755)).unwrap();
+            fs::set_permissions(&mock_legacy, fs::Permissions::from_mode(0o755)).unwrap();
+
+            let (modern_ok, legacy_ok) = {
+                let _env_lock = ENV_TEST_LOCK.lock().unwrap();
+                let _guard = EnvVarGuard::set(&[("XDG_RUNTIME_DIR", &tmp.to_string_lossy())]);
+                (
+                    probe_systemd_scope_binary(&mock_modern),
+                    probe_systemd_scope_binary(&mock_legacy),
+                )
+            };
+
+            assert!(
+                modern_ok,
+                "probe must succeed when systemd-run accepts --expand-environment=no"
+            );
+            assert!(
+                !legacy_ok,
+                "probe must fail cleanly when legacy systemd (< 254) rejects --expand-environment=no"
+            );
+            let lines: Vec<String> = fs::read_to_string(&recorded_args)
+                .unwrap()
+                .lines()
+                .map(str::to_string)
+                .collect();
+            let rec_sep = lines.iter().position(|a| a == "--").unwrap();
+            let rec_exp = lines
+                .iter()
+                .position(|a| a == "--expand-environment=no")
+                .unwrap();
+            assert!(rec_exp < rec_sep);
+
+            let _ = fs::remove_dir_all(&tmp);
+        }
+    }
+
+    #[test]
+    fn warmup_systemd_scope_probe_is_idempotent() {
+        let _env_lock = ENV_TEST_LOCK.lock().unwrap();
+        warmup_systemd_scope_probe();
+        warmup_systemd_scope_probe();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn direct_command_sets_pdeathsig_and_bwrap_passes_die_with_parent() {
+        use std::os::unix::process::ExitStatusExt;
+
+        let tmp =
+            std::env::temp_dir().join(format!("orca-sandbox-pdeath-{}", uuid::Uuid::new_v4()));
+        let fake_home = tmp.join("home");
+        let workdir = fake_home.join("Work").join("proj");
+        fs::create_dir_all(&workdir).unwrap();
+
+        // 1. Verify `bwrap` argv always includes `--die-with-parent` before `--`.
+        let bwrap_spec = SandboxSpec {
+            mode: WorkerSandboxMode::Bwrap,
+            harness: HarnessKind::Agy,
+            job_mode: JobMode::Plan,
+            exec_workdir: workdir.clone(),
+            worktree_path: None,
+            worktree_git_admin_dir: None,
+            bwrap_bin: Some(PathBuf::from("/usr/bin/bwrap")),
+        };
+        let bwrap_argv: Vec<String> = build_bwrap_argv(
+            Path::new("/usr/bin/true"),
+            &[] as &[&str],
+            &bwrap_spec,
+            Some(&fake_home),
+        )
+        .unwrap()
+        .into_iter()
+        .map(|s| s.to_string_lossy().into_owned())
+        .collect();
+        let bwrap_sep = bwrap_argv.iter().position(|a| a == "--").unwrap();
+        let dwp_idx = bwrap_argv
+            .iter()
+            .position(|a| a == "--die-with-parent")
+            .expect("bwrap argv must include --die-with-parent");
+        assert!(dwp_idx < bwrap_sep);
+
+        let assert_killed_by_pdeathsig = |mut child: std::process::Child, label: &str| {
+            let deadline = Instant::now() + Duration::from_secs(2);
+            loop {
+                match child.try_wait().unwrap() {
+                    Some(status) => {
+                        assert_eq!(
+                            status.signal(),
+                            Some(9),
+                            "{label}: expected SIGKILL (9) from PR_SET_PDEATHSIG, got {status:?}"
+                        );
+                        break;
+                    }
+                    None => {
+                        if Instant::now() >= deadline {
+                            let _ = child.kill();
+                            let _ = child.wait();
+                            panic!(
+                                "{label}: child survived spawning thread exit (PR_SET_PDEATHSIG not effective)"
+                            );
+                        }
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                }
+            }
+        };
+
+        // 2. Direct (non-bwrap) command spawned on a short-lived thread must die immediately with
+        //    SIGKILL when its parent thread exits.
+        let direct_workdir = workdir.clone();
+        let direct_home = fake_home.clone();
+        let direct_child = std::thread::spawn(move || {
+            let mut cmd = build_direct_command(
+                Path::new("/usr/bin/sleep"),
+                &["30"],
+                &direct_workdir,
+                HarnessKind::Agy,
+                Some(&direct_home),
+            );
+            cmd.as_std_mut()
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap()
+        })
+        .join()
+        .unwrap();
+        assert_killed_by_pdeathsig(direct_child, "direct command");
+
+        // 3. `wrap_command_with_systemd_scope` must preserve PR_SET_PDEATHSIG across the wrapper
+        //    (simulated with an exec-in-place wrapper script mirroring `systemd-run --scope`).
+        let mock_wrapper = tmp.join("mock-scope-exec");
+        fs::write(
+            &mock_wrapper,
+            "#!/bin/sh\n\
+             while [ \"$#\" -gt 0 ]; do\n\
+               if [ \"$1\" = \"--\" ]; then\n\
+                 shift\n\
+                 exec \"$@\"\n\
+               fi\n\
+               shift\n\
+             done\n\
+             exit 2\n",
+        )
+        .unwrap();
+        fs::set_permissions(&mock_wrapper, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let wrapped_workdir = workdir.clone();
+        let wrapped_home = fake_home.clone();
+        let wrapped_child = std::thread::spawn(move || {
+            let inner = build_direct_command(
+                Path::new("/usr/bin/sleep"),
+                &["30"],
+                &wrapped_workdir,
+                HarnessKind::Codex,
+                Some(&wrapped_home),
+            );
+            let mut wrapped =
+                wrap_command_with_systemd_scope(&mock_wrapper, HarnessKind::Codex, inner);
+            wrapped
+                .as_std_mut()
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap()
+        })
+        .join()
+        .unwrap();
+        assert_killed_by_pdeathsig(wrapped_child, "systemd-scope wrapped command");
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

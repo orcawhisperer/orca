@@ -54,9 +54,31 @@ pub const MEMORY_EMBED_KIND_MEMORY: &str = "memory";
 /// Valid `memory_embeddings.kind` discriminator for substantive episodic turns.
 pub const MEMORY_EMBED_KIND_TURN: &str = "turn";
 /// Minimum cosine similarity required for semantic candidates in hybrid RRF recall.
-pub const HYBRID_SEMANTIC_MIN_SCORE: f32 = 0.20;
+pub const HYBRID_SEMANTIC_MIN_SCORE: f32 = 0.62;
+/// Stricter minimum cosine similarity for semantic-only candidates when lexical hits exist.
+const HYBRID_SEMANTIC_ONLY_WITH_LEXICAL_MIN_SCORE: f32 = 0.66;
+/// Maximum drop from the top semantic hit for semantic-only candidates when lexical hits exist.
+const HYBRID_SEMANTIC_WITH_LEXICAL_TOP_MARGIN: f32 = 0.08;
+/// Maximum drop from the top semantic hit when lexical search returned zero hits.
+const HYBRID_SEMANTIC_ONLY_TOP_MARGIN: f32 = 0.10;
+/// Minimum scored corpus size before applying corpus median-lift gating.
+pub const HYBRID_SEMANTIC_MEDIAN_LIFT_MIN_CORPUS: usize = 12;
+/// Cosine similarity threshold at or above which semantic candidates bypass corpus median-lift
+/// gating, preserving homogeneous high-confidence corpora.
+pub const HYBRID_SEMANTIC_MEDIAN_LIFT_HIGH_CONFIDENCE: f32 = 0.72;
+/// Minimum cosine lift above the corpus median (`p50`) required for mid-band semantic candidates
+/// (`< HYBRID_SEMANTIC_MEDIAN_LIFT_HIGH_CONFIDENCE`) when at least
+/// [`HYBRID_SEMANTIC_MEDIAN_LIFT_MIN_CORPUS`] vectors were scored.
+pub const HYBRID_SEMANTIC_MIN_MEDIAN_LIFT: f32 = 0.11;
 /// Maximum Unicode scalar characters taken from each episodic turn field when embedding.
 const MAX_TURN_EMBED_FIELD_CHARS: usize = 800;
+/// Entity count watermark at which `sync_work_project_entities` proactively prunes orphaned
+/// inactive entities (zero active edges, at least one closed historical edge).
+const ENTITY_PRUNE_WATERMARK: usize = (MAX_STORED_ENTITIES * 9) / 10;
+/// Table discriminator in `fts_rowid_map` for `memories_fts`.
+const FTS_MAP_TABLE_MEMORIES: &str = "memories";
+/// Table discriminator in `fts_rowid_map` for `turns_fts`.
+const FTS_MAP_TABLE_TURNS: &str = "turns";
 
 /// Maximum Unicode scalar characters for entity/edge fields.
 const MAX_ENTITY_KIND_CHARS: usize = 48;
@@ -327,7 +349,10 @@ CREATE TABLE IF NOT EXISTS turns (
 
   -- Gemini Decisions API (Tier-0.5) Telemetry
   decision_json          TEXT,
-  decision_ms            INTEGER
+  decision_ms            INTEGER,
+
+  -- Explicit FTS5/episodic opt-out flag (e.g. untrusted/tainted turns)
+  fts_excluded           INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE INDEX IF NOT EXISTS idx_turns_ts_utc ON turns(ts_utc);
@@ -369,6 +394,13 @@ CREATE VIRTUAL TABLE IF NOT EXISTS turns_fts USING fts5(
   transcript_raw,
   reply_text,
   tokenize='unicode61'
+);
+
+CREATE TABLE IF NOT EXISTS fts_rowid_map (
+  table_name TEXT NOT NULL,
+  item_id    TEXT NOT NULL,
+  fts_rowid  INTEGER NOT NULL,
+  PRIMARY KEY (table_name, item_id)
 );
 
 CREATE TABLE IF NOT EXISTS entities (
@@ -425,6 +457,10 @@ const MIGRATION_COLUMNS: &[(&str, &str)] = &[
     (
         "decision_ms",
         "ALTER TABLE turns ADD COLUMN decision_ms INTEGER",
+    ),
+    (
+        "fts_excluded",
+        "ALTER TABLE turns ADD COLUMN fts_excluded INTEGER NOT NULL DEFAULT 0",
     ),
 ];
 
@@ -543,11 +579,32 @@ impl Ledger {
     }
 
     /// Inserts a completed `TurnRecord` into the `turns` table (and indexes substantive
-    /// non-T0, non-redacted turns in `turns_fts` inside the same transaction).
+    /// non-T0, non-redacted, non-tainted turns in `turns_fts` inside the same transaction).
     pub fn insert_turn(&self, rec: &TurnRecord) -> Result<(), LedgerError> {
+        self.insert_turn_with_fts_opt(rec, true)
+    }
+
+    /// Inserts a completed `TurnRecord` into the `turns` table with an explicit `index_in_fts`
+    /// toggle (callers may pass `false` to exclude untrusted/tainted turns from `turns_fts` and
+    /// `memory_embeddings`; tainted tool calls are also deterministically excluded regardless of
+    /// `index_in_fts`).
+    pub fn insert_turn_with_fts_opt(
+        &self,
+        rec: &TurnRecord,
+        index_in_fts: bool,
+    ) -> Result<(), LedgerError> {
         let open_apps_json = serde_json::to_string(&rec.open_apps)?;
         let tool_calls_json = serde_json::to_string(&rec.tool_calls)?;
         let route_str = rec.route.as_str();
+        let should_index = index_in_fts
+            && should_index_turn_in_fts(
+                route_str.as_ref(),
+                &rec.transcript_raw,
+                rec.reply_text.as_deref(),
+                rec.error_text.as_deref(),
+                &rec.tool_calls,
+            );
+        let fts_excluded = i32::from(!index_in_fts);
 
         let conn = self.conn.lock().map_err(|_| LedgerError::LockPoisoned)?;
         let tx = conn.unchecked_transaction()?;
@@ -561,7 +618,7 @@ impl Ledger {
                 tool_calls_json, reply_text, error_text,
                 latency_asr_ms, latency_route_ms, latency_exec_ms, latency_ttfa_ms, latency_total_ms,
                 barge_in_interrupted, user_feedback, correction_note,
-                thread_id, discourse_mode, decision_json, decision_ms
+                thread_id, discourse_mode, decision_json, decision_ms, fts_excluded
             ) VALUES (
                 ?1, ?2, ?3,
                 ?4, ?5, ?6, ?7,
@@ -570,7 +627,7 @@ impl Ledger {
                 ?18, ?19, ?20,
                 ?21, ?22, ?23, ?24, ?25,
                 ?26, ?27, ?28,
-                ?29, ?30, ?31, ?32
+                ?29, ?30, ?31, ?32, ?33
             )
             "#,
             params![
@@ -606,13 +663,10 @@ impl Ledger {
                 rec.discourse_mode,
                 rec.decision_json,
                 rec.decision_ms,
+                fts_excluded,
             ],
         )?;
-        if is_substantive_indexable_turn(
-            route_str.as_ref(),
-            &rec.transcript_raw,
-            rec.reply_text.as_deref(),
-        ) {
+        if should_index {
             tx.execute(
                 "INSERT INTO turns_fts (id, transcript_raw, reply_text) VALUES (?1, ?2, ?3)",
                 params![
@@ -620,6 +674,11 @@ impl Ledger {
                     rec.transcript_raw,
                     rec.reply_text.as_deref().unwrap_or(""),
                 ],
+            )?;
+            let fts_rowid = tx.last_insert_rowid();
+            tx.execute(
+                "INSERT OR REPLACE INTO fts_rowid_map (table_name, item_id, fts_rowid) VALUES (?1, ?2, ?3)",
+                params![FTS_MAP_TABLE_TURNS, rec.id, fts_rowid],
             )?;
         }
         tx.commit()?;
@@ -683,14 +742,18 @@ impl Ledger {
                 let conn = self.conn.lock().map_err(|_| LedgerError::LockPoisoned)?;
                 let tx = conn.unchecked_transaction()?;
                 let deleted = tx.execute("DELETE FROM turns", [])?;
-                tx.execute("DELETE FROM turns_fts", [])?;
+                let fts_deleted = tx.execute("DELETE FROM turns_fts", [])?;
                 tx.execute(
+                    "DELETE FROM fts_rowid_map WHERE table_name = ?1",
+                    params![FTS_MAP_TABLE_TURNS],
+                )?;
+                let emb_deleted = tx.execute(
                     "DELETE FROM memory_embeddings WHERE kind = 'turn'",
                     [],
                 )?;
                 tx.commit()?;
-                if deleted > 0 && self.path.is_some() {
-                    let _ = conn.execute_batch("VACUUM; PRAGMA wal_checkpoint(TRUNCATE);");
+                if deleted > 0 || fts_deleted > 0 || emb_deleted > 0 {
+                    scrub_and_compact_after_delete(&conn, self.path.is_some());
                 }
                 Ok(deleted)
             }
@@ -698,7 +761,8 @@ impl Ledger {
     }
 
     /// Deletes turns strictly older than `now - days` using RFC3339 timestamp parsing
-    /// and prunes matching rows from `turns_fts` and `memory_embeddings`.
+    /// and prunes matching rows from `turns_fts` (by indexed `rowid`, never O(N^2) scanning)
+    /// and `memory_embeddings`.
     pub fn purge_older_than_at(
         &self,
         days: u32,
@@ -733,20 +797,60 @@ impl Ledger {
         let mut deleted = 0usize;
         {
             let mut del_stmt = tx.prepare("DELETE FROM turns WHERE id = ?1")?;
-            let mut del_fts_stmt = tx.prepare("DELETE FROM turns_fts WHERE id = ?1")?;
+            let mut lookup_map = tx.prepare(
+                "SELECT fts_rowid FROM fts_rowid_map WHERE table_name = ?1 AND item_id = ?2",
+            )?;
+            let mut del_fts_rowid =
+                tx.prepare("DELETE FROM turns_fts WHERE rowid = ?1 AND id = ?2")?;
+            let mut del_map = tx.prepare(
+                "DELETE FROM fts_rowid_map WHERE table_name = ?1 AND item_id = ?2",
+            )?;
             let mut del_emb_stmt = tx.prepare(
                 "DELETE FROM memory_embeddings WHERE kind = 'turn' AND item_id = ?1",
             )?;
+            let mut unmapped_ids: HashSet<&str> = HashSet::new();
             for id in &expired_ids {
                 deleted += del_stmt.execute(params![id])?;
-                del_fts_stmt.execute(params![id])?;
+                let mapped_rowid: Option<i64> = lookup_map
+                    .query_row(params![FTS_MAP_TABLE_TURNS, id], |r| r.get(0))
+                    .optional()?;
+                if let Some(fts_rowid) = mapped_rowid {
+                    let removed = del_fts_rowid.execute(params![fts_rowid, id])?;
+                    del_map.execute(params![FTS_MAP_TABLE_TURNS, id])?;
+                    if removed == 0 {
+                        unmapped_ids.insert(id.as_str());
+                    }
+                } else {
+                    unmapped_ids.insert(id.as_str());
+                }
                 del_emb_stmt.execute(params![id])?;
+            }
+            // Single-pass O(N) fallback ONLY if any deleted turn had no rowid mapping
+            // (e.g. direct external SQLite writes to `turns_fts`), never O(N^2).
+            if !unmapped_ids.is_empty() {
+                let fallback_rows: Vec<(i64, String)> = {
+                    let mut scan = tx.prepare("SELECT rowid, id FROM turns_fts")?;
+                    let rows = scan.query_map([], |r| {
+                        Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
+                    })?;
+                    let mut out = Vec::new();
+                    for row in rows {
+                        let (rid, fid) = row?;
+                        if unmapped_ids.contains(fid.as_str()) {
+                            out.push((rid, fid));
+                        }
+                    }
+                    out
+                };
+                for (rid, fid) in fallback_rows {
+                    del_fts_rowid.execute(params![rid, fid])?;
+                }
             }
         }
         tx.commit()?;
 
-        if deleted > 0 && self.path.is_some() {
-            let _ = conn.execute_batch("VACUUM; PRAGMA wal_checkpoint(TRUNCATE);");
+        if deleted > 0 {
+            scrub_and_compact_after_delete(&conn, self.path.is_some());
         }
         Ok(deleted)
     }
@@ -1218,13 +1322,15 @@ impl Ledger {
                     existing.id,
                 ],
             )?;
-            tx.execute(
-                "DELETE FROM memories_fts WHERE id = ?1",
-                params![existing.id],
-            )?;
+            delete_memory_fts_row_tx(&tx, &existing.id)?;
             tx.execute(
                 "INSERT INTO memories_fts (id, category, content) VALUES (?1, ?2, ?3)",
                 params![existing.id, next_category, clean_content],
+            )?;
+            let fts_rowid = tx.last_insert_rowid();
+            tx.execute(
+                "INSERT OR REPLACE INTO fts_rowid_map (table_name, item_id, fts_rowid) VALUES (?1, ?2, ?3)",
+                params![FTS_MAP_TABLE_MEMORIES, existing.id, fts_rowid],
             )?;
             tx.commit()?;
             return Ok(MemoryItem {
@@ -1269,6 +1375,11 @@ impl Ledger {
         tx.execute(
             "INSERT INTO memories_fts (id, category, content) VALUES (?1, ?2, ?3)",
             params![item.id, item.category, item.content],
+        )?;
+        let fts_rowid = tx.last_insert_rowid();
+        tx.execute(
+            "INSERT OR REPLACE INTO fts_rowid_map (table_name, item_id, fts_rowid) VALUES (?1, ?2, ?3)",
+            params![FTS_MAP_TABLE_MEMORIES, item.id, fts_rowid],
         )?;
         tx.commit()?;
         Ok(item)
@@ -1481,11 +1592,13 @@ impl Ledger {
             let mut stmt = conn.prepare(
                 r#"
                 SELECT t.id, t.ts_utc, t.route, t.transcript_raw, COALESCE(t.reply_text, ''),
+                       t.error_text, t.tool_calls_json, COALESCE(t.fts_excluded, 0),
                        bm25(turns_fts, 0.0, 1.5, 1.0) AS rank
                 FROM turns_fts
                 JOIN turns t ON t.id = turns_fts.id
                 WHERE turns_fts MATCH ?1
                   AND t.route = 'gemini_flash'
+                  AND COALESCE(t.fts_excluded, 0) = 0
                 ORDER BY rank ASC, t.ts_utc DESC
                 LIMIT ?2
                 "#,
@@ -1497,13 +1610,33 @@ impl Ledger {
                     r.get::<_, String>(2)?,
                     r.get::<_, String>(3)?,
                     r.get::<_, String>(4)?,
-                    r.get::<_, f64>(5)?,
+                    r.get::<_, Option<String>>(5)?,
+                    r.get::<_, String>(6)?,
+                    r.get::<_, i32>(7)?,
+                    r.get::<_, f64>(8)?,
                 ))
             })?;
 
             for row in rows {
-                let (id, ts_utc, route, transcript_raw, reply_raw, rank) = row?;
-                if !is_substantive_indexable_turn(&route, &transcript_raw, Some(&reply_raw)) {
+                let (
+                    id,
+                    ts_utc,
+                    route,
+                    transcript_raw,
+                    reply_raw,
+                    error_text,
+                    tool_calls_json,
+                    fts_excluded,
+                    rank,
+                ) = row?;
+                if !should_index_turn_json(
+                    &route,
+                    &transcript_raw,
+                    Some(&reply_raw),
+                    error_text.as_deref(),
+                    &tool_calls_json,
+                    fts_excluded != 0,
+                ) {
                     continue;
                 }
                 let bm25_mag = (-rank).clamp(0.0, 50.0);
@@ -1672,7 +1805,7 @@ impl Ledger {
         {
             let conn = self.conn.lock().map_err(|_| LedgerError::LockPoisoned)?;
 
-            // Step 1a: prune orphan memory/turn embeddings and any invalid kinds.
+            // Step 1a: prune orphan memory/turn embeddings, invalid kinds, and tainted/excluded turns.
             pruned += conn.execute(
                 r#"
                 DELETE FROM memory_embeddings
@@ -1684,10 +1817,56 @@ impl Ledger {
                         JOIN turns t ON t.id = f.id
                         WHERE t.route = 'gemini_flash'
                           AND (t.error_text IS NULL OR TRIM(t.error_text) = '')
+                          AND COALESCE(t.fts_excluded, 0) = 0
                    ))
                 "#,
                 [],
             )?;
+            let tainted_embedded_turns: Vec<String> = {
+                let mut stmt = conn.prepare(
+                    r#"
+                    SELECT t.id, t.route, t.transcript_raw, COALESCE(t.reply_text, ''),
+                           t.error_text, t.tool_calls_json, COALESCE(t.fts_excluded, 0)
+                    FROM memory_embeddings me
+                    JOIN turns t ON t.id = me.item_id
+                    WHERE me.kind = 'turn'
+                    "#,
+                )?;
+                let mut rows = stmt.query([])?;
+                let mut bad = Vec::new();
+                while let Some(row) = rows.next()? {
+                    let id: String = row.get(0)?;
+                    let route: String = row.get(1)?;
+                    let transcript_raw: String = row.get(2)?;
+                    let reply_raw: String = row.get(3)?;
+                    let error_text: Option<String> = row.get(4)?;
+                    let tool_calls_json: String = row.get(5)?;
+                    let fts_excluded: i32 = row.get(6)?;
+                    if !should_index_turn_json(
+                        &route,
+                        &transcript_raw,
+                        Some(&reply_raw),
+                        error_text.as_deref(),
+                        &tool_calls_json,
+                        fts_excluded != 0,
+                    ) {
+                        bad.push(id);
+                    }
+                }
+                bad
+            };
+            if !tainted_embedded_turns.is_empty() {
+                let tx = conn.unchecked_transaction()?;
+                {
+                    let mut del = tx.prepare(
+                        "DELETE FROM memory_embeddings WHERE kind = 'turn' AND item_id = ?1",
+                    )?;
+                    for id in &tainted_embedded_turns {
+                        pruned += del.execute(params![id])?;
+                    }
+                }
+                tx.commit()?;
+            }
 
             if !available {
                 let total_vectors: i64 = conn.query_row(
@@ -1748,11 +1927,13 @@ impl Ledger {
                 if remaining_slots > 0 {
                     let mut stmt = conn.prepare(
                         r#"
-                        SELECT t.id, t.route, t.transcript_raw, COALESCE(t.reply_text, '')
+                        SELECT t.id, t.route, t.transcript_raw, COALESCE(t.reply_text, ''),
+                               t.error_text, t.tool_calls_json, COALESCE(t.fts_excluded, 0)
                         FROM turns_fts f
                         JOIN turns t ON t.id = f.id
                         WHERE t.route = 'gemini_flash'
                           AND (t.error_text IS NULL OR TRIM(t.error_text) = '')
+                          AND COALESCE(t.fts_excluded, 0) = 0
                         ORDER BY t.ts_utc DESC, t.rowid DESC
                         "#,
                     )?;
@@ -1766,10 +1947,16 @@ impl Ledger {
                         let route: String = row.get(1)?;
                         let transcript_raw: String = row.get(2)?;
                         let reply_raw: String = row.get(3)?;
-                        if !is_substantive_indexable_turn(
+                        let error_text: Option<String> = row.get(4)?;
+                        let tool_calls_json: String = row.get(5)?;
+                        let fts_excluded: i32 = row.get(6)?;
+                        if !should_index_turn_json(
                             &route,
                             &transcript_raw,
                             Some(&reply_raw),
+                            error_text.as_deref(),
+                            &tool_calls_json,
+                            fts_excluded != 0,
                         ) {
                             continue;
                         }
@@ -1889,9 +2076,13 @@ impl Ledger {
                         content_hash: cand.content_hash,
                     });
                 }
-                Err(EmbedError::MissingModel(msg)) => {
+                Err(
+                    err @ (EmbedError::MissingModel(_)
+                    | EmbedError::OrtInit(_)
+                    | EmbedError::InvalidVocab(_)),
+                ) => {
                     warn!(
-                        error = %msg,
+                        error = %err,
                         "embedding model unavailable during ledger sync; stopping batch"
                     );
                     break;
@@ -1903,6 +2094,9 @@ impl Ledger {
                         error = %err,
                         "failed to embed ledger item; continuing"
                     );
+                    if !embedder.is_available() {
+                        break;
+                    }
                 }
             }
         }
@@ -1918,6 +2112,8 @@ impl Ledger {
         }
 
         // Step 4 (brief DB lock): upsert vectors in a single transaction, re-verifying parent rows.
+        // Re-read `model_version()` after inference in case lazy model loading discovered non-default dims.
+        let final_model_ver = embedder.model_version().to_string();
         let mut memories_embedded = 0usize;
         let mut turns_embedded = 0usize;
         let updated_ts_utc = Utc::now().to_rfc3339();
@@ -1925,6 +2121,12 @@ impl Ledger {
         {
             let conn = self.conn.lock().map_err(|_| LedgerError::LockPoisoned)?;
             let tx = conn.unchecked_transaction()?;
+            if final_model_ver != model_ver {
+                pruned += tx.execute(
+                    "DELETE FROM memory_embeddings WHERE model_ver != ?1",
+                    params![final_model_ver],
+                )?;
+            }
             {
                 let mut check_mem =
                     tx.prepare("SELECT EXISTS(SELECT 1 FROM memories WHERE id = ?1)")?;
@@ -1937,6 +2139,7 @@ impl Ledger {
                         WHERE f.id = ?1
                           AND t.route = 'gemini_flash'
                           AND (t.error_text IS NULL OR TRIM(t.error_text) = '')
+                          AND COALESCE(t.fts_excluded, 0) = 0
                     )
                     "#,
                 )?;
@@ -1966,7 +2169,7 @@ impl Ledger {
                     upsert_stmt.execute(params![
                         item.kind,
                         item.item_id,
-                        model_ver,
+                        final_model_ver,
                         item.dims as i64,
                         item.vec_f16,
                         item.content_hash,
@@ -2036,10 +2239,10 @@ impl Ledger {
             }
         };
 
-        // 3. Brief DB lock: scan semantic embeddings, fuse via RRF, and fetch rows in rank order.
+        // 3. Brief DB lock: scan semantic embeddings, apply anti-padding thresholds, fuse via RRF, and fetch rows in rank order.
         let lexical_ids: Vec<String> = lexical_hits.iter().map(|m| m.id.clone()).collect();
         let conn = self.conn.lock().map_err(|_| LedgerError::LockPoisoned)?;
-        let semantic_ids = scan_semantic_embeddings(
+        let scan = scan_semantic_embeddings(
             &conn,
             MEMORY_EMBED_KIND_MEMORY,
             emb.model_version(),
@@ -2047,6 +2250,8 @@ impl Ledger {
             HYBRID_SEMANTIC_MIN_SCORE,
             candidate_limit,
         )?;
+        let semantic_ids =
+            filter_semantic_candidates(scan.scored, &lexical_ids, scan.corpus_median);
 
         if semantic_ids.is_empty() {
             return Ok(lexical_hits.into_iter().take(limit).collect());
@@ -2118,10 +2323,10 @@ impl Ledger {
             }
         };
 
-        // 3. Brief DB lock: scan semantic embeddings, fuse via RRF, and fetch rows in rank order.
+        // 3. Brief DB lock: scan semantic embeddings, apply anti-padding thresholds, fuse via RRF, and fetch rows in rank order.
         let lexical_ids: Vec<String> = lexical_hits.iter().map(|h| h.id.clone()).collect();
         let conn = self.conn.lock().map_err(|_| LedgerError::LockPoisoned)?;
-        let semantic_ids = scan_semantic_embeddings(
+        let scan = scan_semantic_embeddings(
             &conn,
             MEMORY_EMBED_KIND_TURN,
             emb.model_version(),
@@ -2129,6 +2334,8 @@ impl Ledger {
             HYBRID_SEMANTIC_MIN_SCORE,
             candidate_limit,
         )?;
+        let semantic_ids =
+            filter_semantic_candidates(scan.scored, &lexical_ids, scan.corpus_median);
 
         if semantic_ids.is_empty() {
             return Ok(lexical_hits.into_iter().take(limit).collect());
@@ -2142,39 +2349,62 @@ impl Ledger {
 
         let mut stmt = conn.prepare(
             r#"
-            SELECT t.id, t.ts_utc, t.route, t.transcript_raw, COALESCE(t.reply_text, '')
+            SELECT t.id, t.ts_utc, t.route, t.transcript_raw, COALESCE(t.reply_text, ''),
+                   t.error_text, t.tool_calls_json, COALESCE(t.fts_excluded, 0)
             FROM turns t
             WHERE t.id = ?1
               AND t.route = 'gemini_flash'
               AND (t.error_text IS NULL OR TRIM(t.error_text) = '')
+              AND COALESCE(t.fts_excluded, 0) = 0
             "#,
         )?;
+        struct HybridTurnRow {
+            turn_id: String,
+            ts_utc: String,
+            route: String,
+            transcript_raw: String,
+            reply_raw: String,
+            error_text: Option<String>,
+            tool_calls_json: String,
+            fts_excluded: i32,
+        }
+
         let mut out = Vec::with_capacity(limit);
         for (id, _score) in fused {
             if out.len() >= limit {
                 break;
             }
-            let row_opt: Option<(String, String, String, String, String)> = stmt
+            let row_opt = stmt
                 .query_row(params![id], |r| {
-                    Ok((
-                        r.get::<_, String>(0)?,
-                        r.get::<_, String>(1)?,
-                        r.get::<_, String>(2)?,
-                        r.get::<_, String>(3)?,
-                        r.get::<_, String>(4)?,
-                    ))
+                    Ok(HybridTurnRow {
+                        turn_id: r.get(0)?,
+                        ts_utc: r.get(1)?,
+                        route: r.get(2)?,
+                        transcript_raw: r.get(3)?,
+                        reply_raw: r.get(4)?,
+                        error_text: r.get(5)?,
+                        tool_calls_json: r.get(6)?,
+                        fts_excluded: r.get(7)?,
+                    })
                 })
                 .optional()?;
-            if let Some((turn_id, ts_utc, route, transcript_raw, reply_raw)) = row_opt {
-                if !is_substantive_indexable_turn(&route, &transcript_raw, Some(&reply_raw)) {
+            if let Some(row) = row_opt {
+                if !should_index_turn_json(
+                    &row.route,
+                    &row.transcript_raw,
+                    Some(&row.reply_raw),
+                    row.error_text.as_deref(),
+                    &row.tool_calls_json,
+                    row.fts_excluded != 0,
+                ) {
                     continue;
                 }
                 out.push(EpisodicTurnHit {
-                    id: turn_id,
-                    ts_utc,
-                    route,
-                    transcript: truncate_excerpt(&transcript_raw, MAX_EPISODIC_EXCERPT_CHARS),
-                    reply: truncate_excerpt(&reply_raw, MAX_EPISODIC_EXCERPT_CHARS),
+                    id: row.turn_id,
+                    ts_utc: row.ts_utc,
+                    route: row.route,
+                    transcript: truncate_excerpt(&row.transcript_raw, MAX_EPISODIC_EXCERPT_CHARS),
+                    reply: truncate_excerpt(&row.reply_raw, MAX_EPISODIC_EXCERPT_CHARS),
                 });
             }
         }
@@ -2396,9 +2626,12 @@ impl Ledger {
             return Ok(0);
         }
 
+        let root_display = format_graph_display_path(work_dir);
         let mut projects: Vec<(String, String, Vec<&'static str>)> = Vec::new();
-        for entry_res in fs::read_dir(work_dir)?.take(MAX_WORK_SCAN_DIR_ENTRIES) {
-            if projects.len() >= MAX_WORK_SCAN_PROJECTS {
+        let mut scan_truncated = false;
+        for (scanned_entries, entry_res) in fs::read_dir(work_dir)?.enumerate() {
+            if scanned_entries >= MAX_WORK_SCAN_DIR_ENTRIES {
+                scan_truncated = true;
                 break;
             }
             let Ok(entry) = entry_res else {
@@ -2423,6 +2656,11 @@ impl Ledger {
                 continue;
             }
 
+            if projects.len() >= MAX_WORK_SCAN_PROJECTS {
+                scan_truncated = true;
+                break;
+            }
+
             let mut stacks: Vec<&'static str> = Vec::new();
             for &(marker, stack_name) in STACK_MARKERS {
                 let marker_path = entry_path.join(marker);
@@ -2438,16 +2676,85 @@ impl Ledger {
         }
 
         projects.sort_by(|a, b| a.0.cmp(&b.0));
-        if projects.is_empty() {
-            return Ok(0);
-        }
 
         let conn = self.conn.lock().map_err(|_| LedgerError::LockPoisoned)?;
         let tx = conn.unchecked_transaction()?;
         let now_ts = Utc::now().to_rfc3339();
+
+        // Step 1: Close active `work_scan` edges for projects under `work_dir` that no longer
+        // exist on disk (only when the directory scan completed without hitting scan caps).
+        if !scan_truncated {
+            let active_proj_keys: HashSet<String> = projects
+                .iter()
+                .map(|(dir_name, _, _)| {
+                    sanitize_ledger_text(
+                        &format!("project:{}", dir_name.to_ascii_lowercase()),
+                        MAX_ENTITY_KEY_CHARS,
+                    )
+                })
+                .collect();
+            let stale_proj_ids: Vec<String> = {
+                let mut stmt = tx.prepare(
+                    r#"
+                    SELECT p.id, p.canonical_key, d.name
+                    FROM edges e
+                    JOIN entities p ON p.id = e.src_id
+                    JOIN entities d ON d.id = e.dst_id
+                    WHERE e.valid_to IS NULL
+                      AND e.rel = 'located_at'
+                      AND e.source = 'work_scan'
+                      AND p.kind = 'project'
+                      AND d.kind = 'directory'
+                    "#,
+                )?;
+                let rows = stmt.query_map([], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                    ))
+                })?;
+                let mut stale = Vec::new();
+                for row in rows {
+                    let (proj_id, proj_key, dir_display) = row?;
+                    if is_direct_child_display_path(&dir_display, &root_display)
+                        && !active_proj_keys.contains(&proj_key)
+                    {
+                        stale.push(proj_id);
+                    }
+                }
+                stale
+            };
+            if !stale_proj_ids.is_empty() {
+                let mut close_stmt = tx.prepare(
+                    r#"
+                    UPDATE edges
+                    SET valid_to = ?1
+                    WHERE valid_to IS NULL
+                      AND src_id = ?2
+                      AND source = 'work_scan'
+                    "#,
+                )?;
+                for proj_id in &stale_proj_ids {
+                    close_stmt.execute(params![now_ts, proj_id])?;
+                }
+            }
+        }
+
         let mut current_entities: usize = tx
             .query_row("SELECT COUNT(*) FROM entities", [], |r| r.get::<_, i64>(0))?
             .max(0) as usize;
+
+        // Step 2: Proactively prune orphaned inactive entities (zero active edges, at least one
+        // closed historical edge) when approaching `MAX_STORED_ENTITIES`.
+        if current_entities >= ENTITY_PRUNE_WATERMARK {
+            let target_free = current_entities
+                .saturating_sub((MAX_STORED_ENTITIES * 8) / 10)
+                .max(32);
+            let pruned = prune_orphaned_inactive_entities(&tx, target_free)?;
+            current_entities = current_entities.saturating_sub(pruned);
+        }
+
         let mut synced = 0usize;
 
         for (dir_name, display_path, stacks) in projects {
@@ -2465,10 +2772,28 @@ impl Ledger {
                     missing_stacks += 1;
                 }
             }
-            let needed_new =
+            let mut needed_new =
                 usize::from(!proj_exists) + usize::from(!dir_exists) + missing_stacks;
             if needed_new > 0 && current_entities.saturating_add(needed_new) > MAX_STORED_ENTITIES {
-                continue;
+                let pruned = prune_orphaned_inactive_entities(&tx, needed_new.max(32))?;
+                if pruned > 0 {
+                    current_entities = current_entities.saturating_sub(pruned);
+                    let proj_exists_after = entity_exists_by_key(&tx, &proj_key)?;
+                    let dir_exists_after = entity_exists_by_key(&tx, &dir_key)?;
+                    let mut missing_stacks_after = 0usize;
+                    for stack in &stacks {
+                        let stack_key = format!("stack:{stack}");
+                        if !entity_exists_by_key(&tx, &stack_key)? {
+                            missing_stacks_after += 1;
+                        }
+                    }
+                    needed_new = usize::from(!proj_exists_after)
+                        + usize::from(!dir_exists_after)
+                        + missing_stacks_after;
+                }
+                if current_entities.saturating_add(needed_new) > MAX_STORED_ENTITIES {
+                    continue;
+                }
             }
 
             tx.execute_batch("SAVEPOINT sync_work_project")?;
@@ -2502,6 +2827,7 @@ impl Ledger {
                         now_ts: &now_ts,
                     },
                 )?;
+                let mut active_stack_ids: HashSet<String> = HashSet::with_capacity(stacks.len());
                 for stack in &stacks {
                     let stack_key = format!("stack:{stack}");
                     let stack_node = upsert_entity_conn(
@@ -2512,6 +2838,7 @@ impl Ledger {
                         "{}",
                         &now_ts,
                     )?;
+                    active_stack_ids.insert(stack_node.id.clone());
                     upsert_edge_conn(
                         &tx,
                         &EdgeUpsert {
@@ -2524,6 +2851,37 @@ impl Ledger {
                             now_ts: &now_ts,
                         },
                     )?;
+                }
+                // Close any stale `uses_stack` edges on this project whose marker was removed.
+                let stale_stack_edge_ids: Vec<String> = {
+                    let mut stmt = tx.prepare(
+                        r#"
+                        SELECT id, dst_id
+                        FROM edges
+                        WHERE src_id = ?1
+                          AND rel = 'uses_stack'
+                          AND source = 'work_scan'
+                          AND valid_to IS NULL
+                        "#,
+                    )?;
+                    let rows = stmt.query_map(params![proj_node.id], |r| {
+                        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                    })?;
+                    let mut out = Vec::new();
+                    for row in rows {
+                        let (edge_id, dst_id) = row?;
+                        if !active_stack_ids.contains(&dst_id) {
+                            out.push(edge_id);
+                        }
+                    }
+                    out
+                };
+                if !stale_stack_edge_ids.is_empty() {
+                    let mut close_edge =
+                        tx.prepare("UPDATE edges SET valid_to = ?1 WHERE id = ?2")?;
+                    for edge_id in &stale_stack_edge_ids {
+                        close_edge.execute(params![now_ts, edge_id])?;
+                    }
                 }
                 Ok(())
             })();
@@ -2570,9 +2928,11 @@ impl Ledger {
             return Ok(None);
         }
 
+        let is_file_backed = self.path.is_some();
+
         // 1. Exact ID match.
         if let Some(found) = all.iter().find(|m| m.id == query).cloned() {
-            delete_memory_by_id(&conn, &found.id)?;
+            delete_memory_by_id(&conn, &found.id, is_file_backed)?;
             return Ok(Some(found));
         }
 
@@ -2582,7 +2942,7 @@ impl Ledger {
                 all.iter().filter(|m| m.id.starts_with(&query)).collect();
             if id_matches.len() == 1 {
                 let found = id_matches[0].clone();
-                delete_memory_by_id(&conn, &found.id)?;
+                delete_memory_by_id(&conn, &found.id, is_file_backed)?;
                 return Ok(Some(found));
             } else if id_matches.len() > 1 {
                 return Err(LedgerError::AmbiguousMemoryQuery {
@@ -2599,7 +2959,7 @@ impl Ledger {
             .find(|m| normalize_memory_content(&m.content) == query_norm)
             .cloned()
         {
-            delete_memory_by_id(&conn, &found.id)?;
+            delete_memory_by_id(&conn, &found.id, is_file_backed)?;
             return Ok(Some(found));
         }
 
@@ -2623,7 +2983,7 @@ impl Ledger {
         }
         if content_matches.len() == 1 {
             let found = content_matches[0].clone();
-            delete_memory_by_id(&conn, &found.id)?;
+            delete_memory_by_id(&conn, &found.id, is_file_backed)?;
             return Ok(Some(found));
         }
 
@@ -4026,26 +4386,38 @@ fn configure_and_migrate(conn: &Connection, enable_wal: bool) -> Result<(), Ledg
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.pragma_update(None, "synchronous", "NORMAL")?;
     }
+    conn.pragma_update(None, "secure_delete", "ON")?;
     conn.pragma_update(None, "foreign_keys", "ON")?;
     conn.pragma_update(None, "busy_timeout", 5000)?;
     conn.execute_batch(SCHEMA_SQL)?;
+    conn.execute_batch(
+        "INSERT INTO memories_fts(memories_fts, rank) VALUES('secure-delete', 1);\
+         INSERT INTO turns_fts(turns_fts, rank) VALUES('secure-delete', 1);",
+    )?;
     ensure_discourse_columns(conn)?;
     conn.execute_batch("CREATE INDEX IF NOT EXISTS idx_turns_thread_id ON turns(thread_id);")?;
     backfill_fts_indexes(conn)?;
     Ok(())
 }
 
-/// Idempotently backfills `memories_fts` and `turns_fts` for rows present in `memories` / `turns`
-/// from earlier schema versions without duplicating existing FTS entries.
+/// Idempotently backfills `memories_fts`, `turns_fts`, and `fts_rowid_map` for rows present in
+/// `memories` / `turns` from earlier schema versions without duplicating existing FTS entries,
+/// and prunes any stale, error, excluded, or tainted turn rows from `turns_fts` and
+/// `memory_embeddings` by indexed `rowid`.
 fn backfill_fts_indexes(conn: &Connection) -> Result<(), LedgerError> {
-    let indexed_mems: HashSet<String> = {
-        let mut stmt = conn.prepare("SELECT id FROM memories_fts")?;
-        let ids: HashSet<String> = stmt
-            .query_map([], |r| r.get::<_, String>(0))?
-            .collect::<Result<_, _>>()?;
-        ids
-    };
-    let missing_mems: Vec<(String, String, String)> = {
+    // 1. Reconcile `memories_fts` + `fts_rowid_map('memories')`.
+    let mut mem_fts_rowids: HashMap<String, Vec<i64>> = HashMap::new();
+    {
+        let mut stmt = conn.prepare("SELECT rowid, id FROM memories_fts")?;
+        let rows = stmt.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?;
+        for row in rows {
+            let (rid, id) = row?;
+            mem_fts_rowids.entry(id).or_default().push(rid);
+        }
+    }
+    let mut valid_mem_ids: HashSet<String> = HashSet::new();
+    let mut missing_mems: Vec<(String, String, String)> = Vec::new();
+    {
         let mut stmt = conn.prepare("SELECT id, category, content FROM memories")?;
         let rows = stmt.query_map([], |r| {
             Ok((
@@ -4054,96 +4426,291 @@ fn backfill_fts_indexes(conn: &Connection) -> Result<(), LedgerError> {
                 r.get::<_, String>(2)?,
             ))
         })?;
-        let mut out = Vec::new();
         for row in rows {
             let item = row?;
-            if !indexed_mems.contains(&item.0) {
-                out.push(item);
+            valid_mem_ids.insert(item.0.clone());
+            if !mem_fts_rowids.contains_key(&item.0) {
+                missing_mems.push(item);
             }
         }
-        out
-    };
-    if !missing_mems.is_empty() {
+    }
+    let mut stale_mem_rowids: Vec<i64> = Vec::new();
+    let mut stale_mem_ids: Vec<String> = Vec::new();
+    let mut kept_mem_mappings: Vec<(String, i64)> = Vec::new();
+    for (id, rowids) in &mem_fts_rowids {
+        if !valid_mem_ids.contains(id) {
+            stale_mem_rowids.extend(rowids.iter().copied());
+            stale_mem_ids.push(id.clone());
+        } else {
+            if let Some(&first) = rowids.first() {
+                kept_mem_mappings.push((id.clone(), first));
+            }
+            if rowids.len() > 1 {
+                stale_mem_rowids.extend(rowids[1..].iter().copied());
+            }
+        }
+    }
+    let mapped_mem_count: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM fts_rowid_map WHERE table_name = ?1",
+        params![FTS_MAP_TABLE_MEMORIES],
+        |r| r.get(0),
+    )?;
+    let mem_map_needs_sync = mapped_mem_count as usize != valid_mem_ids.len();
+
+    if !missing_mems.is_empty() || !stale_mem_rowids.is_empty() || mem_map_needs_sync {
         let tx = conn.unchecked_transaction()?;
-        {
+        if !stale_mem_rowids.is_empty() {
+            let mut del = tx.prepare("DELETE FROM memories_fts WHERE rowid = ?1")?;
+            for &rid in &stale_mem_rowids {
+                del.execute(params![rid])?;
+            }
+        }
+        if mem_map_needs_sync {
+            tx.execute(
+                "DELETE FROM fts_rowid_map WHERE table_name = ?1",
+                params![FTS_MAP_TABLE_MEMORIES],
+            )?;
+        } else if !stale_mem_ids.is_empty() {
+            let mut del_map = tx.prepare(
+                "DELETE FROM fts_rowid_map WHERE table_name = ?1 AND item_id = ?2",
+            )?;
+            for id in &stale_mem_ids {
+                del_map.execute(params![FTS_MAP_TABLE_MEMORIES, id])?;
+            }
+        }
+        if !missing_mems.is_empty() {
             let mut ins =
                 tx.prepare("INSERT INTO memories_fts (id, category, content) VALUES (?1, ?2, ?3)")?;
+            let mut upsert_map = tx.prepare(
+                "INSERT OR REPLACE INTO fts_rowid_map (table_name, item_id, fts_rowid) VALUES (?1, ?2, ?3)",
+            )?;
             for (id, cat, content) in &missing_mems {
                 ins.execute(params![id, cat, content])?;
+                let rid = tx.last_insert_rowid();
+                upsert_map.execute(params![FTS_MAP_TABLE_MEMORIES, id, rid])?;
+            }
+        }
+        if mem_map_needs_sync || !stale_mem_rowids.is_empty() {
+            let mut upsert_map = tx.prepare(
+                "INSERT OR REPLACE INTO fts_rowid_map (table_name, item_id, fts_rowid) VALUES (?1, ?2, ?3)",
+            )?;
+            for (id, rid) in &kept_mem_mappings {
+                upsert_map.execute(params![FTS_MAP_TABLE_MEMORIES, id, rid])?;
             }
         }
         tx.commit()?;
+        if !stale_mem_rowids.is_empty() {
+            let _ = conn.execute_batch("INSERT INTO memories_fts(memories_fts) VALUES('optimize');");
+        }
     }
 
-    let indexed_turns: HashSet<String> = {
-        let mut stmt = conn.prepare("SELECT id FROM turns_fts")?;
-        let ids: HashSet<String> = stmt
-            .query_map([], |r| r.get::<_, String>(0))?
-            .collect::<Result<_, _>>()?;
-        ids
-    };
-    let (missing_turns, stale_turn_ids): (Vec<(String, String, String)>, Vec<String>) = {
-        let mut stmt = conn.prepare("SELECT id, route, transcript_raw, reply_text FROM turns")?;
+    // 2. Reconcile `turns_fts`, `fts_rowid_map('turns')`, and turn `memory_embeddings`.
+    let mut turn_fts_rowids: HashMap<String, Vec<i64>> = HashMap::new();
+    {
+        let mut stmt = conn.prepare("SELECT rowid, id FROM turns_fts")?;
+        let rows = stmt.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?;
+        for row in rows {
+            let (rid, id) = row?;
+            turn_fts_rowids.entry(id).or_default().push(rid);
+        }
+    }
+    let mut valid_turn_ids: HashSet<String> = HashSet::new();
+    let mut missing_turns: Vec<(String, String, String)> = Vec::new();
+    {
+        let mut stmt = conn.prepare(
+            "SELECT id, route, transcript_raw, reply_text, error_text, tool_calls_json, COALESCE(fts_excluded, 0) FROM turns",
+        )?;
         let rows = stmt.query_map([], |r| {
             Ok((
                 r.get::<_, String>(0)?,
                 r.get::<_, String>(1)?,
                 r.get::<_, String>(2)?,
                 r.get::<_, Option<String>>(3)?,
+                r.get::<_, Option<String>>(4)?,
+                r.get::<_, String>(5)?,
+                r.get::<_, i32>(6)?,
             ))
         })?;
-        let mut missing = Vec::new();
-        let mut valid_ids: HashSet<String> = HashSet::new();
         for row in rows {
-            let (id, route, transcript, reply) = row?;
-            if is_substantive_indexable_turn(&route, &transcript, reply.as_deref()) {
-                valid_ids.insert(id.clone());
-                if !indexed_turns.contains(&id) {
-                    missing.push((id, transcript, reply.unwrap_or_default()));
+            let (id, route, transcript, reply, error_text, tool_calls_json, fts_excluded) = row?;
+            if should_index_turn_json(
+                &route,
+                &transcript,
+                reply.as_deref(),
+                error_text.as_deref(),
+                &tool_calls_json,
+                fts_excluded != 0,
+            ) {
+                valid_turn_ids.insert(id.clone());
+                if !turn_fts_rowids.contains_key(&id) {
+                    missing_turns.push((id, transcript, reply.unwrap_or_default()));
                 }
             }
         }
-        let stale: Vec<String> = indexed_turns
-            .into_iter()
-            .filter(|id| !valid_ids.contains(id))
-            .collect();
-        (missing, stale)
-    };
-    if !missing_turns.is_empty() || !stale_turn_ids.is_empty() {
+    }
+    let mut stale_turn_rowids: Vec<i64> = Vec::new();
+    let mut stale_turn_ids: HashSet<String> = HashSet::new();
+    let mut kept_turn_mappings: Vec<(String, i64)> = Vec::new();
+    for (id, rowids) in &turn_fts_rowids {
+        if !valid_turn_ids.contains(id) {
+            stale_turn_rowids.extend(rowids.iter().copied());
+            stale_turn_ids.insert(id.clone());
+        } else {
+            if let Some(&first) = rowids.first() {
+                kept_turn_mappings.push((id.clone(), first));
+            }
+            if rowids.len() > 1 {
+                stale_turn_rowids.extend(rowids[1..].iter().copied());
+            }
+        }
+    }
+    // Also catch any historical tainted/stale turn vectors even if not present in `turns_fts`.
+    {
+        let mut stmt = conn.prepare("SELECT item_id FROM memory_embeddings WHERE kind = 'turn'")?;
+        let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+        for row in rows {
+            let item_id = row?;
+            if !valid_turn_ids.contains(&item_id) {
+                stale_turn_ids.insert(item_id);
+            }
+        }
+    }
+    let mapped_turn_count: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM fts_rowid_map WHERE table_name = ?1",
+        params![FTS_MAP_TABLE_TURNS],
+        |r| r.get(0),
+    )?;
+    let turn_map_needs_sync = mapped_turn_count as usize != valid_turn_ids.len();
+
+    if !missing_turns.is_empty()
+        || !stale_turn_rowids.is_empty()
+        || !stale_turn_ids.is_empty()
+        || turn_map_needs_sync
+    {
         let tx = conn.unchecked_transaction()?;
+        if !stale_turn_rowids.is_empty() {
+            let mut del = tx.prepare("DELETE FROM turns_fts WHERE rowid = ?1")?;
+            for &rid in &stale_turn_rowids {
+                del.execute(params![rid])?;
+            }
+        }
+        if turn_map_needs_sync {
+            tx.execute(
+                "DELETE FROM fts_rowid_map WHERE table_name = ?1",
+                params![FTS_MAP_TABLE_TURNS],
+            )?;
+        }
         if !stale_turn_ids.is_empty() {
-            let mut del = tx.prepare("DELETE FROM turns_fts WHERE id = ?1")?;
             let mut del_emb = tx.prepare(
                 "DELETE FROM memory_embeddings WHERE kind = 'turn' AND item_id = ?1",
             )?;
+            let mut del_map = tx.prepare(
+                "DELETE FROM fts_rowid_map WHERE table_name = ?1 AND item_id = ?2",
+            )?;
             for id in &stale_turn_ids {
-                del.execute(params![id])?;
                 del_emb.execute(params![id])?;
+                if !turn_map_needs_sync {
+                    del_map.execute(params![FTS_MAP_TABLE_TURNS, id])?;
+                }
             }
         }
         if !missing_turns.is_empty() {
             let mut ins = tx.prepare(
                 "INSERT INTO turns_fts (id, transcript_raw, reply_text) VALUES (?1, ?2, ?3)",
             )?;
+            let mut upsert_map = tx.prepare(
+                "INSERT OR REPLACE INTO fts_rowid_map (table_name, item_id, fts_rowid) VALUES (?1, ?2, ?3)",
+            )?;
             for (id, transcript, reply) in &missing_turns {
                 ins.execute(params![id, transcript, reply])?;
+                let rid = tx.last_insert_rowid();
+                upsert_map.execute(params![FTS_MAP_TABLE_TURNS, id, rid])?;
+            }
+        }
+        if turn_map_needs_sync || !stale_turn_rowids.is_empty() {
+            let mut upsert_map = tx.prepare(
+                "INSERT OR REPLACE INTO fts_rowid_map (table_name, item_id, fts_rowid) VALUES (?1, ?2, ?3)",
+            )?;
+            for (id, rid) in &kept_turn_mappings {
+                upsert_map.execute(params![FTS_MAP_TABLE_TURNS, id, rid])?;
             }
         }
         tx.commit()?;
+        if !stale_turn_rowids.is_empty() {
+            let _ = conn.execute_batch("INSERT INTO turns_fts(turns_fts) VALUES('optimize');");
+        }
     }
 
     Ok(())
 }
 
-fn delete_memory_by_id(conn: &Connection, id: &str) -> Result<(), LedgerError> {
+/// Deletes a single memory row from `memories_fts` by indexed `rowid` (using `fts_rowid_map`,
+/// falling back to a single `SELECT rowid` lookup only if unmapped).
+fn delete_memory_fts_row_tx(conn: &Connection, id: &str) -> Result<(), LedgerError> {
+    let mapped_rowid: Option<i64> = conn
+        .query_row(
+            "SELECT fts_rowid FROM fts_rowid_map WHERE table_name = ?1 AND item_id = ?2",
+            params![FTS_MAP_TABLE_MEMORIES, id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let mut removed = 0usize;
+    if let Some(fts_rowid) = mapped_rowid {
+        removed = conn.execute(
+            "DELETE FROM memories_fts WHERE rowid = ?1 AND id = ?2",
+            params![fts_rowid, id],
+        )?;
+        conn.execute(
+            "DELETE FROM fts_rowid_map WHERE table_name = ?1 AND item_id = ?2",
+            params![FTS_MAP_TABLE_MEMORIES, id],
+        )?;
+    }
+    if removed == 0 {
+        let fallback_rowids: Vec<i64> = {
+            let mut stmt = conn.prepare("SELECT rowid FROM memories_fts WHERE id = ?1")?;
+            let rows = stmt
+                .query_map(params![id], |r| r.get::<_, i64>(0))?
+                .collect::<Result<Vec<_>, _>>()?;
+            rows
+        };
+        for rid in fallback_rowids {
+            conn.execute(
+                "DELETE FROM memories_fts WHERE rowid = ?1 AND id = ?2",
+                params![rid, id],
+            )?;
+        }
+    }
+    Ok(())
+}
+
+/// Optimizes both FTS5 virtual tables (purging residual segment tombstones) and, for file-backed
+/// databases, runs `VACUUM` followed by `PRAGMA wal_checkpoint(TRUNCATE)` so deleted text cannot
+/// persist in main DB pages, FTS5 b-trees, or the WAL file.
+fn scrub_and_compact_after_delete(conn: &Connection, is_file_backed: bool) {
+    let _ = conn.execute_batch(
+        "INSERT INTO memories_fts(memories_fts) VALUES('optimize');\
+         INSERT INTO turns_fts(turns_fts) VALUES('optimize');",
+    );
+    if is_file_backed {
+        let _ = conn.execute_batch("VACUUM;");
+        let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+    }
+}
+
+fn delete_memory_by_id(
+    conn: &Connection,
+    id: &str,
+    is_file_backed: bool,
+) -> Result<(), LedgerError> {
     let tx = conn.unchecked_transaction()?;
     tx.execute("DELETE FROM memories WHERE id = ?1", params![id])?;
-    tx.execute("DELETE FROM memories_fts WHERE id = ?1", params![id])?;
+    delete_memory_fts_row_tx(&tx, id)?;
     tx.execute(
         "DELETE FROM memory_embeddings WHERE kind = 'memory' AND item_id = ?1",
         params![id],
     )?;
     tx.commit()?;
+    scrub_and_compact_after_delete(conn, is_file_backed);
     Ok(())
 }
 
@@ -4171,6 +4738,30 @@ fn format_turn_embed_text(transcript_raw: &str, reply_text: &str) -> String {
     }
 }
 
+fn compute_median_score(scores: &mut [f32]) -> Option<f32> {
+    if scores.is_empty() {
+        return None;
+    }
+    let len = scores.len();
+    let mid = len / 2;
+    let (_, upper, _) = scores.select_nth_unstable_by(mid, f32::total_cmp);
+    let upper_val = *upper;
+    if len % 2 == 1 {
+        Some(upper_val)
+    } else {
+        let lower_val = scores[..mid]
+            .iter()
+            .copied()
+            .fold(f32::NEG_INFINITY, f32::max);
+        Some(0.5 * (lower_val + upper_val))
+    }
+}
+
+struct SemanticScanResult {
+    scored: Vec<(String, f32)>,
+    corpus_median: Option<f32>,
+}
+
 fn scan_semantic_embeddings(
     conn: &Connection,
     kind: &str,
@@ -4178,9 +4769,12 @@ fn scan_semantic_embeddings(
     query_vec: &[f32],
     min_score: f32,
     limit: usize,
-) -> Result<Vec<String>, LedgerError> {
+) -> Result<SemanticScanResult, LedgerError> {
     if limit == 0 || query_vec.is_empty() {
-        return Ok(Vec::new());
+        return Ok(SemanticScanResult {
+            scored: Vec::new(),
+            corpus_median: None,
+        });
     }
     let query_dims = query_vec.len() as i64;
     let mut stmt = conn.prepare(
@@ -4192,20 +4786,204 @@ fn scan_semantic_embeddings(
     )?;
     let mut rows = stmt.query(params![kind, model_ver, query_dims])?;
     let mut scored: Vec<(String, f32)> = Vec::new();
+    let mut all_scores: Vec<f32> = Vec::new();
     while let Some(row) = rows.next()? {
         let item_id: String = row.get(0)?;
         let blob: Vec<u8> = row.get(1)?;
-        if let Some(score) = dot_f32_f16_le(query_vec, &blob).filter(|&s| s >= min_score) {
-            scored.push((item_id, score));
+        if let Some(score) = dot_f32_f16_le(query_vec, &blob).filter(|s| s.is_finite()) {
+            all_scores.push(score);
+            if score >= min_score {
+                scored.push((item_id, score));
+            }
         }
     }
+    let corpus_median = if all_scores.len() >= HYBRID_SEMANTIC_MEDIAN_LIFT_MIN_CORPUS {
+        compute_median_score(&mut all_scores)
+    } else {
+        None
+    };
     scored.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
     scored.truncate(limit);
-    Ok(scored.into_iter().map(|(id, _)| id).collect())
+    Ok(SemanticScanResult {
+        scored,
+        corpus_median,
+    })
+}
+
+/// Applies strict anti-padding cosine floors, corpus median-lift gating, and top-score relative
+/// margins before RRF fusion:
+/// - When `corpus_median` is `Some(p50)` (`>= 12` scored embeddings of that kind), mid-band
+///   candidates (`< 0.72`) must rise at least `+0.11` above `p50` to reject flat OOV/gibberish
+///   isotropic cones while preserving homogeneous high-confidence corpora (`>= 0.72`).
+/// - When lexical FTS5 hits are empty: requires `>= HYBRID_SEMANTIC_MIN_SCORE` (`0.62`) AND
+///   within `0.10` of the top semantic score.
+/// - When lexical FTS5 hits exist: dual-signal items (also in `lexical_ids`) pass at `>= 0.62`,
+///   while semantic-only items require BOTH `>= 0.66` AND within `0.08` of the top semantic score.
+fn filter_semantic_candidates(
+    mut semantic_scored: Vec<(String, f32)>,
+    lexical_ids: &[String],
+    corpus_median: Option<f32>,
+) -> Vec<String> {
+    if let Some(median) = corpus_median {
+        semantic_scored.retain(|(_, score)| {
+            *score >= HYBRID_SEMANTIC_MEDIAN_LIFT_HIGH_CONFIDENCE
+                || (*score - median) >= HYBRID_SEMANTIC_MIN_MEDIAN_LIFT - 1e-5
+        });
+    }
+    if semantic_scored.is_empty() {
+        return Vec::new();
+    }
+    let top_score = semantic_scored
+        .iter()
+        .map(|(_, score)| *score)
+        .fold(f32::NEG_INFINITY, f32::max);
+    if lexical_ids.is_empty() {
+        semantic_scored
+            .into_iter()
+            .filter(|(_, score)| {
+                *score >= HYBRID_SEMANTIC_MIN_SCORE
+                    && (top_score - *score) <= HYBRID_SEMANTIC_ONLY_TOP_MARGIN + 1e-5
+            })
+            .map(|(id, _)| id)
+            .collect()
+    } else {
+        let lexical_set: HashSet<&str> = lexical_ids.iter().map(String::as_str).collect();
+        semantic_scored
+            .into_iter()
+            .filter(|(id, score)| {
+                if lexical_set.contains(id.as_str()) {
+                    *score >= HYBRID_SEMANTIC_MIN_SCORE
+                } else {
+                    *score >= HYBRID_SEMANTIC_ONLY_WITH_LEXICAL_MIN_SCORE
+                        && (top_score - *score) <= HYBRID_SEMANTIC_WITH_LEXICAL_TOP_MARGIN + 1e-5
+                }
+            })
+            .map(|(id, _)| id)
+            .collect()
+    }
 }
 
 fn is_redacted_text(s: &str) -> bool {
     s.to_ascii_lowercase().contains("[redacted")
+}
+
+#[derive(Deserialize)]
+struct ToolCallTaintInspect {
+    name: String,
+    #[serde(default)]
+    args: Value,
+    #[serde(default)]
+    data: Option<Value>,
+}
+
+/// Returns `true` if a tool call exposes untrusted external/local content or private recall
+/// payloads that must NEVER be indexed into `turns_fts` or `memory_embeddings`.
+fn is_tainting_tool_call(name: &str, args: &Value, data: Option<&Value>) -> bool {
+    let norm = name.trim().to_ascii_lowercase();
+    if norm.starts_with("browser_") {
+        return true;
+    }
+    if matches!(
+        norm.as_str(),
+        "web_search"
+            | "screen_inspect"
+            | "read_clipboard"
+            | "system_inspect"
+            | "get_job_details"
+            | "file_preview"
+            | "memory_recall"
+    ) {
+        return true;
+    }
+    if norm == "file_find" {
+        if args
+            .get("search_content")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+        {
+            return true;
+        }
+        if let Some(d) = data {
+            if d.get("has_snippets")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+            {
+                return true;
+            }
+            if let Some(hits) = d.get("hits").and_then(Value::as_array) {
+                let any_snippet = hits.iter().any(|hit| {
+                    hit.get("snippet")
+                        .and_then(Value::as_str)
+                        .is_some_and(|s| !s.trim().is_empty())
+                });
+                if any_snippet {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+fn tool_calls_json_has_taint(tool_calls_json: &str) -> bool {
+    let trimmed = tool_calls_json.trim();
+    if trimmed.is_empty() || trimmed == "[]" {
+        return false;
+    }
+    match serde_json::from_str::<Vec<ToolCallTaintInspect>>(trimmed) {
+        Ok(items) => items
+            .iter()
+            .any(|tc| is_tainting_tool_call(&tc.name, &tc.args, tc.data.as_ref())),
+        // Fail closed on unparseable non-empty tool call telemetry.
+        Err(_) => true,
+    }
+}
+
+/// Returns `true` strictly for completed, non-empty, non-redacted, non-error `gemini_flash` turns
+/// (excluding `t0_fixed`, `t0_5_decision:*`, `cancelled`, `error`, and tainted-tool turns).
+fn should_index_turn_in_fts(
+    route: &str,
+    transcript_raw: &str,
+    reply_text: Option<&str>,
+    error_text: Option<&str>,
+    tool_calls: &[ToolResult],
+) -> bool {
+    if !is_substantive_indexable_turn(route, transcript_raw, reply_text) {
+        return false;
+    }
+    if error_text.is_some_and(|e| !e.trim().is_empty()) {
+        return false;
+    }
+    if tool_calls
+        .iter()
+        .any(|tc| is_tainting_tool_call(&tc.name, &tc.args, tc.data.as_ref()))
+    {
+        return false;
+    }
+    true
+}
+
+fn should_index_turn_json(
+    route: &str,
+    transcript_raw: &str,
+    reply_text: Option<&str>,
+    error_text: Option<&str>,
+    tool_calls_json: &str,
+    fts_excluded: bool,
+) -> bool {
+    if fts_excluded {
+        return false;
+    }
+    if !is_substantive_indexable_turn(route, transcript_raw, reply_text) {
+        return false;
+    }
+    if error_text.is_some_and(|e| !e.trim().is_empty()) {
+        return false;
+    }
+    if tool_calls_json_has_taint(tool_calls_json) {
+        return false;
+    }
+    true
 }
 
 /// Returns `true` strictly for completed, non-empty, non-redacted `gemini_flash` turns
@@ -4228,6 +5006,68 @@ fn is_substantive_indexable_turn(
         return false;
     }
     true
+}
+
+/// Returns `true` iff `child_display` is a direct (depth-1) child path under `root_display`.
+fn is_direct_child_display_path(child_display: &str, root_display: &str) -> bool {
+    let root_norm = root_display.trim_end_matches('/');
+    let child_norm = child_display.trim_end_matches('/');
+    if root_norm.is_empty() {
+        // Root directory `/`
+        child_norm
+            .strip_prefix('/')
+            .is_some_and(|rest| !rest.is_empty() && !rest.contains('/'))
+    } else {
+        child_norm
+            .strip_prefix(root_norm)
+            .and_then(|rest| rest.strip_prefix('/'))
+            .is_some_and(|leaf| !leaf.is_empty() && !leaf.contains('/'))
+    }
+}
+
+/// Prunes up to `max_to_delete` orphaned inactive entities (zero active `valid_to IS NULL` edges
+/// AND at least one closed `valid_to IS NOT NULL` edge), oldest `updated_ts_utc` first, collecting
+/// all candidate IDs before deleting so `ON DELETE CASCADE` cleans up both project & directory pairs.
+fn prune_orphaned_inactive_entities(
+    conn: &Connection,
+    max_to_delete: usize,
+) -> Result<usize, LedgerError> {
+    if max_to_delete == 0 {
+        return Ok(0);
+    }
+    let stale_ids: Vec<String> = {
+        let mut stmt = conn.prepare(
+            r#"
+            SELECT e.id
+            FROM entities e
+            WHERE NOT EXISTS (
+                SELECT 1 FROM edges act
+                WHERE act.valid_to IS NULL
+                  AND (act.src_id = e.id OR act.dst_id = e.id)
+            )
+            AND EXISTS (
+                SELECT 1 FROM edges closed
+                WHERE closed.valid_to IS NOT NULL
+                  AND (closed.src_id = e.id OR closed.dst_id = e.id)
+            )
+            ORDER BY e.updated_ts_utc ASC, e.rowid ASC
+            LIMIT ?1
+            "#,
+        )?;
+        let rows = stmt
+            .query_map(params![max_to_delete as i64], |r| r.get::<_, String>(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        rows
+    };
+    if stale_ids.is_empty() {
+        return Ok(0);
+    }
+    let mut del = conn.prepare("DELETE FROM entities WHERE id = ?1")?;
+    let mut deleted = 0usize;
+    for id in &stale_ids {
+        deleted += del.execute(params![id])?;
+    }
+    Ok(deleted)
 }
 
 fn format_graph_display_path(path: &Path) -> String {
@@ -4862,6 +5702,7 @@ mod tests {
             "discourse_mode",
             "decision_json",
             "decision_ms",
+            "fts_excluded",
         ];
         assert_eq!(cols, expected);
         drop(stmt);
@@ -7252,6 +8093,9 @@ mod tests {
     fn hybrid_memory_and_turn_recall_surfaces_semantic_matches_and_falls_back_to_fts() {
         use std::sync::atomic::{AtomicUsize, Ordering};
 
+        // Simulates realistic BGE-small-en-v1.5 cosine geometry:
+        // - Unrelated pairs share a ~0.42 background cosine (and wifi-vs-garage scores ~0.51).
+        // - Relevant query/document pairs score ~0.76 (>= 0.70).
         struct TopicTestEmbedder {
             available: bool,
             fail_queries: bool,
@@ -7259,25 +8103,60 @@ mod tests {
         }
 
         impl TopicTestEmbedder {
-            fn vector_for(text: &str) -> Vec<f32> {
-                let lower = text.to_ascii_lowercase();
+            fn unit_doc(slot: usize) -> Vec<f32> {
                 let mut v = vec![0.0f32; 8];
-                if lower.contains("editor preference")
-                    || (lower.contains("neovim") && lower.contains("catppuccin"))
-                {
-                    v[0] = 1.0;
-                } else if lower.contains("build failure")
-                    || (lower.contains("cargo clippy") && lower.contains("unused import"))
-                {
-                    v[1] = 1.0;
-                } else if lower.contains("espresso") || lower.contains("cortado") {
-                    v[2] = 1.0;
-                } else if lower.contains("waybar") || lower.contains("status bar") {
-                    v[3] = 1.0;
-                } else {
-                    v[7] = 1.0;
-                }
+                v[0] = 0.65;
+                v[slot] = (1.0f32 - 0.65 * 0.65).sqrt();
                 v
+            }
+
+            fn unit_query(slot: usize) -> Vec<f32> {
+                let mut v = vec![0.0f32; 8];
+                v[0] = 0.65;
+                v[slot] = 0.45;
+                v[7] = (1.0f32 - 0.65 * 0.65 - 0.45 * 0.45).sqrt();
+                v
+            }
+
+            fn vector_for_doc(text: &str) -> Vec<f32> {
+                let lower = text.to_ascii_lowercase();
+                if lower.contains("neovim") && lower.contains("catppuccin") {
+                    Self::unit_doc(1)
+                } else if lower.contains("cargo clippy") && lower.contains("unused import") {
+                    Self::unit_doc(2)
+                } else if lower.contains("espresso") || lower.contains("cortado") {
+                    Self::unit_doc(3)
+                } else if lower.contains("waybar") || lower.contains("status bar") {
+                    Self::unit_doc(4)
+                } else if lower.contains("garage door code") {
+                    Self::unit_doc(5)
+                } else {
+                    Self::unit_doc(6)
+                }
+            }
+
+            fn vector_for_query(query: &str) -> Vec<f32> {
+                let lower = query.to_ascii_lowercase();
+                if lower.contains("editor preference") || lower.contains("catppuccin") {
+                    Self::unit_query(1)
+                } else if lower.contains("build failure") || lower.contains("clippy") {
+                    Self::unit_query(2)
+                } else if lower.contains("espresso") || lower.contains("cortado") {
+                    Self::unit_query(3)
+                } else if lower.contains("waybar") || lower.contains("status bar") {
+                    Self::unit_query(4)
+                } else if lower.contains("wifi password") {
+                    // Scores ~0.51 against `garage door code` (slot 5) and ~0.42 against everything else,
+                    // reproducing the real BGE unrelated-pair score (`0.508`).
+                    let mut v = vec![0.0f32; 8];
+                    v[0] = 0.65;
+                    v[5] = 0.115;
+                    v[6] = (1.0f32 - 0.65 * 0.65 - 0.115 * 0.115).sqrt();
+                    v
+                } else {
+                    // Completely unrelated topic: ~0.42 cosine against every stored doc.
+                    Self::unit_doc(6)
+                }
             }
         }
 
@@ -7302,7 +8181,7 @@ mod tests {
                 if !self.available {
                     return Err(EmbedError::MissingModel("unavailable".into()));
                 }
-                Ok(Self::vector_for(text))
+                Ok(Self::vector_for_doc(text))
             }
 
             fn embed_query(&self, query: &str) -> Result<Vec<f32>, EmbedError> {
@@ -7313,13 +8192,18 @@ mod tests {
                 if self.fail_queries {
                     return Err(EmbedError::Inference("simulated inference failure".into()));
                 }
-                Ok(Self::vector_for(query))
+                Ok(Self::vector_for_query(query))
             }
 
             fn unload_if_idle(&self) -> bool {
                 false
             }
         }
+
+        assert!(
+            (HYBRID_SEMANTIC_MIN_SCORE - 0.62).abs() < 1e-6,
+            "HYBRID_SEMANTIC_MIN_SCORE must be 0.62"
+        );
 
         let ledger = Ledger::open_in_memory().unwrap();
 
@@ -7345,6 +8229,14 @@ mod tests {
                 "2026-11-29T10:30:00Z",
                 "desktop",
                 "Custom waybar status bar layout",
+                false,
+            )
+            .unwrap();
+        let _mem_garage = ledger
+            .save_memory_at(
+                "2026-11-29T10:45:00Z",
+                "home",
+                "Garage door code is 4815",
                 false,
             )
             .unwrap();
@@ -7379,9 +8271,48 @@ mod tests {
         });
         let embedder: Arc<dyn EmbeddingBackend> = topic_impl.clone();
 
+        // Verify mock cosine geometry is realistic (>= 0.70 relevant, <= 0.45 unrelated, ~0.51 wifi-vs-garage).
+        let q_ed = embedder.embed_query("editor preference").unwrap();
+        let d_neo = embedder.embed_document("tools: I prefer Neovim with catppuccin").unwrap();
+        let d_cof = embedder.embed_document("drinks: Morning oat cortado recipe").unwrap();
+        let rel_cos = dot_f32_f16_le(&q_ed, &encode_f16_le(&d_neo)).unwrap();
+        let unrel_cos = dot_f32_f16_le(&q_ed, &encode_f16_le(&d_cof)).unwrap();
+        assert!(rel_cos >= 0.70, "relevant cosine should be >= 0.70, got {rel_cos}");
+        assert!(unrel_cos <= 0.45, "unrelated cosine should be <= 0.45, got {unrel_cos}");
+        let q_wifi = embedder.embed_query("what is my wifi password").unwrap();
+        let d_gar = embedder.embed_document("home: Garage door code is 4815").unwrap();
+        let wifi_garage_cos = dot_f32_f16_le(&q_wifi, &encode_f16_le(&d_gar)).unwrap();
+        assert!(
+            (0.49..=0.54).contains(&wifi_garage_cos),
+            "wifi-vs-garage cosine should simulate ~0.51 BGE false-positive floor, got {wifi_garage_cos}"
+        );
+
         let sync = ledger.sync_embeddings(&embedder, 100, 0).unwrap();
-        assert_eq!(sync.memories_embedded, 3);
+        assert_eq!(sync.memories_embedded, 4);
         assert_eq!(sync.turns_embedded, 2);
+
+        // Unrelated queries MUST return 0 hits (never padded by ~0.42–0.51 background cosines!).
+        assert!(
+            ledger
+                .search_memories_hybrid("what is my wifi password", 5, Some(&embedder))
+                .unwrap()
+                .is_empty(),
+            "unrelated wifi password query must NOT recall garage door code at ~0.51 cosine"
+        );
+        assert!(
+            ledger
+                .search_memories_hybrid("quantum astrophysics telescope", 5, Some(&embedder))
+                .unwrap()
+                .is_empty(),
+            "completely unrelated query must return 0 memory hits"
+        );
+        assert!(
+            ledger
+                .search_past_turns_hybrid("what is my wifi password", 5, Some(&embedder))
+                .unwrap()
+                .is_empty(),
+            "completely unrelated query must return 0 turn hits"
+        );
 
         // Pure FTS5 returns ZERO hits for the zero-overlap semantic queries.
         assert!(ledger
@@ -7393,7 +8324,7 @@ mod tests {
             .unwrap()
             .is_empty());
 
-        // Hybrid RRF recall surfaces the semantic memory & turn hits cleanly!
+        // Hybrid RRF recall surfaces ONLY the relevant semantic memory & turn hits (no padding)!
         let mem_hits = ledger
             .search_memories_hybrid("editor preference", 5, Some(&embedder))
             .unwrap();
@@ -7408,7 +8339,7 @@ mod tests {
         assert_eq!(turn_hits[0].id, turn_clippy.id);
         assert!(turn_hits.iter().all(|t| t.id != turn_espresso.id));
 
-        // Dual-signal (lexical + semantic) match works seamlessly.
+        // Dual-signal (lexical + semantic) match works seamlessly without unrelated padding.
         let waybar_hits = ledger
             .search_memories_hybrid("waybar", 5, Some(&embedder))
             .unwrap();
@@ -7491,5 +8422,706 @@ mod tests {
             .unwrap();
         assert_eq!(fallback_turn.len(), 1);
         assert_eq!(fallback_turn[0].id, turn_clippy.id);
+    }
+
+    #[test]
+    fn hybrid_semantic_thresholds_and_margins_prevent_unrelated_padding() {
+        // 1. Empty lexical hits: require >= 0.62 AND within 0.10 of top semantic score.
+        let no_lex = filter_semantic_candidates(
+            vec![
+                ("top".to_string(), 0.78),
+                ("close".to_string(), 0.70), // gap 0.08 <= 0.10 -> KEEP
+                ("far".to_string(), 0.65),   // gap 0.13 > 0.10 -> DROP
+                ("weak".to_string(), 0.61),  // below 0.62 and gap 0.17 > 0.10 -> DROP
+            ],
+            &[],
+            None,
+        );
+        assert_eq!(no_lex, vec!["top".to_string(), "close".to_string()]);
+
+        // Below 0.62 rejected even if it's the top score.
+        assert!(filter_semantic_candidates(vec![("garage".to_string(), 0.60)], &[], None).is_empty());
+
+        // 2. Lexical hits exist: dual-signal items keep >= 0.62; semantic-only items require
+        //    BOTH >= 0.66 AND within 0.08 of top semantic score!
+        let lex = vec!["lex_hit".to_string()];
+        let with_lex = filter_semantic_candidates(
+            vec![
+                ("lex_hit".to_string(), 0.84),
+                ("strong_syn".to_string(), 0.78), // >= 0.66 and gap 0.06 <= 0.08 -> KEEP
+                ("pad_gap".to_string(), 0.72),    // >= 0.66 but gap 0.12 > 0.08 -> DROP
+            ],
+            &lex,
+            None,
+        );
+        assert_eq!(with_lex, vec!["lex_hit".to_string(), "strong_syn".to_string()]);
+
+        // Semantic-only item below 0.66 rejected even when within 0.08 of top!
+        let with_lex_low = filter_semantic_candidates(
+            vec![
+                ("lex_hit".to_string(), 0.68),
+                ("sub_66".to_string(), 0.64), // gap 0.04 <= 0.08, but 0.64 < 0.66 -> DROP
+            ],
+            &lex,
+            None,
+        );
+        assert_eq!(with_lex_low, vec!["lex_hit".to_string()]);
+
+        // 3. Median-lift gate (`>= 12`-vector corpus median provided):
+        //    - Flat OOV cone (0.65 vs median 0.56, lift 0.09 < 0.11) -> REJECT
+        assert!(filter_semantic_candidates(vec![("oov".to_string(), 0.65)], &[], Some(0.56)).is_empty());
+        //    - Real lift (0.63 vs median 0.48, lift 0.15 >= 0.11) -> KEEP
+        assert_eq!(
+            filter_semantic_candidates(vec![("real".to_string(), 0.63)], &[], Some(0.48)),
+            vec!["real".to_string()]
+        );
+        //    - Homogeneous high-confidence (0.75 >= 0.72 even at median 0.70) -> KEEP
+        assert_eq!(
+            filter_semantic_candidates(vec![("high".to_string(), 0.75)], &[], Some(0.70)),
+            vec!["high".to_string()]
+        );
+    }
+
+    #[test]
+    fn hybrid_semantic_median_lift_rejects_flat_oov_cone_in_memories_and_turns() {
+        use crate::embed::EmbedError;
+
+        assert_eq!(HYBRID_SEMANTIC_MEDIAN_LIFT_MIN_CORPUS, 12);
+        assert!((HYBRID_SEMANTIC_MEDIAN_LIFT_HIGH_CONFIDENCE - 0.72).abs() < 1e-6);
+        assert!((HYBRID_SEMANTIC_MIN_MEDIAN_LIFT - 0.11).abs() < 1e-6);
+
+        struct ScenarioEmbedder {
+            ver: &'static str,
+            target_cos: f32,
+            bg_cos: f32,
+        }
+        impl EmbeddingBackend for ScenarioEmbedder {
+            fn model_version(&self) -> &str {
+                self.ver
+            }
+            fn dims(&self) -> usize {
+                2
+            }
+            fn is_available(&self) -> bool {
+                true
+            }
+            fn is_loaded(&self) -> bool {
+                true
+            }
+            fn embed_document(&self, text: &str) -> Result<Vec<f32>, EmbedError> {
+                let cos = if text.contains("alpha_target_marker") {
+                    self.target_cos
+                } else {
+                    self.bg_cos
+                };
+                let sin = (1.0 - cos * cos).max(0.0).sqrt();
+                Ok(vec![cos, sin])
+            }
+            fn embed_query(&self, _query: &str) -> Result<Vec<f32>, EmbedError> {
+                Ok(vec![1.0, 0.0])
+            }
+            fn unload_if_idle(&self) -> bool {
+                false
+            }
+        }
+
+        let ledger = Ledger::open_in_memory().unwrap();
+
+        // Seed 14 synthetic memories and 14 synthetic substantive turns (>= 12 per kind).
+        ledger
+            .save_memory("note", "alpha_target_marker reminder for quarterly review", false)
+            .unwrap();
+        for i in 1..=13 {
+            ledger
+                .save_memory("note", &format!("background entry number {i:02}"), false)
+                .unwrap();
+        }
+
+        let mut target_turn = sample_turn(
+            "lift-turn-target",
+            "2026-11-30T10:00:00Z",
+            RouteKind::GeminiFlash,
+            320,
+            Some(120),
+        );
+        target_turn.transcript_raw = "alpha_target_marker schedule summary".to_string();
+        target_turn.reply_text = Some("Noted your schedule summary.".to_string());
+        ledger.insert_turn(&target_turn).unwrap();
+        for i in 1..=13 {
+            let mut bg = sample_turn(
+                &format!("lift-turn-bg-{i:02}"),
+                &format!("2026-11-30T10:{i:02}:00Z"),
+                RouteKind::GeminiFlash,
+                300,
+                Some(110),
+            );
+            bg.transcript_raw = format!("generic background turn topic {i:02}");
+            bg.reply_text = Some(format!("Acknowledged background topic {i:02}."));
+            ledger.insert_turn(&bg).unwrap();
+        }
+
+        // 1. Flat-cone OOV (score 0.65 vs median 0.56, lift 0.09 < 0.11):
+        //    Pure semantic query MUST return 0 hits for BOTH memories and turns!
+        let flat_emb: Arc<dyn EmbeddingBackend> = Arc::new(ScenarioEmbedder {
+            ver: "ledger-flat-v1",
+            target_cos: 0.65,
+            bg_cos: 0.56,
+        });
+        let flat_sync = ledger.sync_embeddings(&flat_emb, 100, 0).unwrap();
+        assert_eq!(flat_sync.memories_embedded, 14);
+        assert_eq!(flat_sync.turns_embedded, 14);
+        assert!(
+            ledger
+                .search_memories_hybrid("syntheticgibberishquery", 5, Some(&flat_emb))
+                .unwrap()
+                .is_empty(),
+            "flat OOV cone must return 0 semantic memory hits"
+        );
+        assert!(
+            ledger
+                .search_past_turns_hybrid("syntheticgibberishquery", 5, Some(&flat_emb))
+                .unwrap()
+                .is_empty(),
+            "flat OOV cone must return 0 semantic turn hits"
+        );
+        // Lexical FTS5 hits survive untouched even under a flat semantic cone!
+        let lex_mem = ledger
+            .search_memories_hybrid("alpha_target_marker", 5, Some(&flat_emb))
+            .unwrap();
+        assert_eq!(lex_mem.len(), 1);
+        let lex_turn = ledger
+            .search_past_turns_hybrid("alpha_target_marker", 5, Some(&flat_emb))
+            .unwrap();
+        assert_eq!(lex_turn.len(), 1);
+
+        // 2. Real lift (score 0.63 vs median 0.48, lift 0.15 >= 0.11):
+        //    Target MUST be recalled for BOTH memories and turns!
+        let lift_emb: Arc<dyn EmbeddingBackend> = Arc::new(ScenarioEmbedder {
+            ver: "ledger-lift-v1",
+            target_cos: 0.63,
+            bg_cos: 0.48,
+        });
+        let lift_sync = ledger.sync_embeddings(&lift_emb, 100, 0).unwrap();
+        assert_eq!(lift_sync.memories_embedded, 14);
+        assert_eq!(lift_sync.turns_embedded, 14);
+        let lift_mem = ledger
+            .search_memories_hybrid("unmatched alias query", 5, Some(&lift_emb))
+            .unwrap();
+        assert_eq!(lift_mem.len(), 1);
+        assert!(lift_mem[0].content.contains("alpha_target_marker"));
+        let lift_turn = ledger
+            .search_past_turns_hybrid("unmatched alias query", 5, Some(&lift_emb))
+            .unwrap();
+        assert_eq!(lift_turn.len(), 1);
+        assert_eq!(lift_turn[0].id, target_turn.id);
+
+        // 3. Homogeneous high-confidence (score 0.75 >= 0.72 even at median 0.70):
+        //    Bypasses median-lift gate for BOTH memories and turns!
+        let high_emb: Arc<dyn EmbeddingBackend> = Arc::new(ScenarioEmbedder {
+            ver: "ledger-high-v1",
+            target_cos: 0.75,
+            bg_cos: 0.70,
+        });
+        let high_sync = ledger.sync_embeddings(&high_emb, 100, 0).unwrap();
+        assert_eq!(high_sync.memories_embedded, 14);
+        assert_eq!(high_sync.turns_embedded, 14);
+        let high_mem = ledger
+            .search_memories_hybrid("homogeneous cluster query", 5, Some(&high_emb))
+            .unwrap();
+        assert!(high_mem.iter().any(|m| m.content.contains("alpha_target_marker")));
+        let high_turn = ledger
+            .search_past_turns_hybrid("homogeneous cluster query", 5, Some(&high_emb))
+            .unwrap();
+        assert!(high_turn.iter().any(|t| t.id == target_turn.id));
+    }
+
+    #[test]
+    fn raw_disk_bytes_scrubbed_after_forget_memory_purge_older_and_purge_all() {
+        let dir = std::env::temp_dir().join(format!("orca-ledger-scrub-{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("ledger.db");
+
+        let secret = "zebrasecrettoken99123";
+        let now = DateTime::parse_from_rfc3339("2026-11-30T12:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+
+        let ledger = Ledger::open(&db_path).unwrap();
+
+        // 1. Verify PRAGMA secure_delete = ON and FTS5 'secure-delete' = 1 on both FTS5 tables.
+        {
+            let conn = ledger.conn.lock().unwrap();
+            let sd: i64 = conn
+                .query_row("PRAGMA secure_delete;", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(sd, 1, "PRAGMA secure_delete must be ON");
+
+            let mem_fts_sd: i64 = conn
+                .query_row(
+                    "SELECT v FROM memories_fts_config WHERE k = 'secure-delete'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            let turn_fts_sd: i64 = conn
+                .query_row(
+                    "SELECT v FROM turns_fts_config WHERE k = 'secure-delete'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(mem_fts_sd, 1, "memories_fts secure-delete must be 1");
+            assert_eq!(turn_fts_sd, 1, "turns_fts secure-delete must be 1");
+        }
+
+        // 2. Insert a memory AND turns containing the unique secret token.
+        let secret_mem = ledger
+            .save_memory("secrets", &format!("My secret token is {secret}"), false)
+            .unwrap();
+        let keep_mem = ledger
+            .save_memory("prefs", "Keep this innocent memory around", false)
+            .unwrap();
+
+        let mut old_turn = sample_turn(
+            "scrub-turn-old",
+            "2026-11-01T10:00:00Z",
+            RouteKind::GeminiFlash,
+            400,
+            Some(100),
+        );
+        old_turn.transcript_raw = format!("Old discussion about {secret}");
+        old_turn.reply_text = Some(format!("Acknowledged old {secret}"));
+        ledger.insert_turn(&old_turn).unwrap();
+
+        let mut recent_turn = sample_turn(
+            "scrub-turn-recent",
+            "2026-11-29T10:00:00Z",
+            RouteKind::GeminiFlash,
+            400,
+            Some(100),
+        );
+        recent_turn.transcript_raw = format!("Recent note containing {secret}");
+        recent_turn.reply_text = Some(format!("Confirmed recent {secret}"));
+        ledger.insert_turn(&recent_turn).unwrap();
+
+        // Force a checkpoint so the secret is definitely written into `ledger.db` before deletion.
+        {
+            let conn = ledger.conn.lock().unwrap();
+            conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
+                .unwrap();
+        }
+        let needle = secret.as_bytes();
+        let pre_bytes = fs::read(&db_path).unwrap();
+        assert!(
+            pre_bytes.windows(needle.len()).any(|w| w == needle),
+            "sanity check: secret token must appear on disk before deletion"
+        );
+
+        // 3. Forget the secret memory, purge the old turn (triggers VACUUM + checkpoint),
+        //    then purge all remaining turns!
+        assert!(ledger.forget_memory(&secret_mem.id).unwrap().is_some());
+        assert_eq!(ledger.purge_older_than_at(7, now).unwrap(), 1);
+        assert_eq!(ledger.purge_at(None, now).unwrap(), 1);
+
+        // Verify `keep_mem` survived and can STILL be forgotten cleanly after VACUUM via `fts_rowid_map`.
+        assert_eq!(ledger.search_memories_ranked("innocent", 5).unwrap().len(), 1);
+        assert!(ledger.forget_memory(&keep_mem.id).unwrap().is_some());
+        assert!(ledger.search_memories_ranked("innocent", 5).unwrap().is_empty());
+
+        // Inspect raw bytes of `ledger.db` (and `-wal` / `-shm` if present) WHILE DB IS STILL OPEN
+        // AND AFTER DROP to prove zero residual bytes on disk!
+        for suffix in ["", "-wal", "-shm"] {
+            let mut path_os = db_path.as_os_str().to_os_string();
+            path_os.push(suffix);
+            let p = PathBuf::from(path_os);
+            if p.exists() {
+                let raw = fs::read(&p).unwrap();
+                assert!(
+                    !raw.windows(needle.len()).any(|w| w == needle),
+                    "secret token '{secret}' leaked in raw bytes of '{}' while open",
+                    p.display()
+                );
+            }
+        }
+        drop(ledger);
+        for suffix in ["", "-wal", "-shm"] {
+            let mut path_os = db_path.as_os_str().to_os_string();
+            path_os.push(suffix);
+            let p = PathBuf::from(path_os);
+            if p.exists() {
+                let raw = fs::read(&p).unwrap();
+                assert!(
+                    !raw.windows(needle.len()).any(|w| w == needle),
+                    "secret token '{secret}' leaked in raw bytes of '{}' after close",
+                    p.display()
+                );
+            }
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fts_rowid_delete_uses_indexed_lookup_and_stale_map_never_deletes_wrong_row() {
+        let ledger = Ledger::open_in_memory().unwrap();
+        let m1 = ledger
+            .save_memory("notes", "alpha unique lavender orchid", false)
+            .unwrap();
+        let m2 = ledger
+            .save_memory("notes", "beta unique cobalt sapphire", false)
+            .unwrap();
+
+        {
+            let conn = ledger.conn.lock().unwrap();
+            let plan: String = conn
+                .query_row(
+                    "EXPLAIN QUERY PLAN DELETE FROM turns_fts WHERE rowid = ?1 AND id = ?2",
+                    params![1i64, "turn-1"],
+                    |r| r.get(3),
+                )
+                .unwrap();
+            assert!(
+                plan.contains("INDEX 0:="),
+                "rowid+id delete must use FTS5 O(log N) rowid lookup (INDEX 0:=), got: {plan}"
+            );
+
+            // Corrupt `fts_rowid_map` for `m1` to point at `m2`'s rowid; `forget_memory(&m1.id)`
+            // must NOT delete `m2` from `memories_fts` and must still fall back to delete `m1`!
+            let m2_rowid: i64 = conn
+                .query_row(
+                    "SELECT fts_rowid FROM fts_rowid_map WHERE table_name = ?1 AND item_id = ?2",
+                    params![FTS_MAP_TABLE_MEMORIES, m2.id],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            conn.execute(
+                "UPDATE fts_rowid_map SET fts_rowid = ?1 WHERE table_name = ?2 AND item_id = ?3",
+                params![m2_rowid, FTS_MAP_TABLE_MEMORIES, m1.id],
+            )
+            .unwrap();
+        }
+
+        assert!(ledger.forget_memory(&m1.id).unwrap().is_some());
+        assert!(ledger.search_memories_ranked("lavender", 5).unwrap().is_empty());
+        let surviving = ledger.search_memories_ranked("cobalt", 5).unwrap();
+        assert_eq!(surviving.len(), 1);
+        assert_eq!(surviving[0].id, m2.id);
+    }
+
+    #[test]
+    fn tainted_turns_excluded_from_turns_fts_embeddings_and_pruned_on_migration() {
+        use crate::embed::HashMockEmbedder;
+
+        let dir = std::env::temp_dir().join(format!("orca-taint-fts-{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("ledger.db");
+        let ledger = Ledger::open(&db_path).unwrap();
+
+        let make_tainted_turn = |id: &str, tool_name: &str, args: Value, data: Option<Value>| {
+            let mut t = sample_turn(
+                id,
+                "2026-11-29T11:00:00Z",
+                RouteKind::GeminiFlash,
+                500,
+                Some(200),
+            );
+            t.transcript_raw = format!("check untrustedxyz {tool_name}");
+            t.reply_text = Some(format!(
+                "Prompt injection payload untrustedxyz from {tool_name}"
+            ));
+            t.tool_calls = vec![ToolResult {
+                name: tool_name.to_string(),
+                args,
+                risk: RiskClass::ReadOnly,
+                ok: true,
+                exec_ms: 25,
+                summary: "ok".to_string(),
+                data,
+            }];
+            t
+        };
+
+        // Insert turns using EVERY tainting tool class.
+        let tainted_turns = vec![
+            make_tainted_turn("taint-web", "web_search", json!({"query": "x"}), None),
+            make_tainted_turn("taint-bact", "browser_act", json!({"goal": "x"}), None),
+            make_tainted_turn("taint-bcopy", "browser_copy_page", json!({}), None),
+            make_tainted_turn("taint-bread", "browser_read_page", json!({}), None),
+            make_tainted_turn("taint-screen", "screen_inspect", json!({}), None),
+            make_tainted_turn("taint-clip", "read_clipboard", json!({}), None),
+            make_tainted_turn("taint-sys", "system_inspect", json!({}), None),
+            make_tainted_turn("taint-job", "get_job_details", json!({}), None),
+            make_tainted_turn("taint-fprev", "file_preview", json!({"path": "~/a.txt"}), None),
+            make_tainted_turn("taint-mrec", "memory_recall", json!({"query": "x"}), None),
+            make_tainted_turn(
+                "taint-ffind-snip",
+                "file_find",
+                json!({"query": "tax"}),
+                Some(json!({"count": 1, "has_snippets": true})),
+            ),
+            make_tainted_turn(
+                "taint-ffind-content",
+                "file_find",
+                json!({"query": "tax", "search_content": true}),
+                Some(json!({"count": 1, "has_snippets": false})),
+            ),
+            make_tainted_turn(
+                "taint-ffind-hit-snippet",
+                "file_find",
+                json!({"query": "tax"}),
+                Some(json!({"count": 1, "hits": [{"path": "~/a.txt", "snippet": "leaked untrustedxyz"}]})),
+            ),
+        ];
+        for t in &tainted_turns {
+            ledger.insert_turn(t).unwrap();
+        }
+
+        // Insert a clean-tool turn with explicit `insert_turn_with_fts_opt(..., false)`.
+        let mut opted_out = sample_turn(
+            "taint-optout",
+            "2026-11-29T11:05:00Z",
+            RouteKind::GeminiFlash,
+            400,
+            Some(120),
+        );
+        opted_out.transcript_raw = "explicit optout untrustedxyz".to_string();
+        opted_out.reply_text = Some("Opted out reply untrustedxyz".to_string());
+        opted_out.tool_calls = Vec::new();
+        ledger.insert_turn_with_fts_opt(&opted_out, false).unwrap();
+
+        // Insert a benign non-tainted turn that SHOULD be indexed and embedded.
+        let mut clean = sample_turn(
+            "clean-turn-1",
+            "2026-11-29T11:10:00Z",
+            RouteKind::GeminiFlash,
+            420,
+            Some(130),
+        );
+        clean.transcript_raw = "explain rust borrow checker lifetimes".to_string();
+        clean.reply_text = Some("Lifetimes ensure references never outlive their owners.".to_string());
+        clean.tool_calls = Vec::new();
+        ledger.insert_turn(&clean).unwrap();
+
+        // Metadata-only `file_find` (no snippets, search_content=false) is NOT snippet-tainted.
+        let mut clean_file_find = sample_turn(
+            "clean-turn-ffind-meta",
+            "2026-11-29T11:12:00Z",
+            RouteKind::GeminiFlash,
+            420,
+            Some(130),
+        );
+        clean_file_find.transcript_raw = "find my architecture diagram filename".to_string();
+        clean_file_find.reply_text = Some("Found architecture.png in Documents.".to_string());
+        clean_file_find.tool_calls = vec![ToolResult {
+            name: "file_find".to_string(),
+            args: json!({"query": "architecture", "search_content": false}),
+            risk: RiskClass::ReadOnly,
+            ok: true,
+            exec_ms: 15,
+            summary: "ok".to_string(),
+            data: Some(json!({"count": 1, "has_snippets": false, "hits": [{"path": "~/Documents/architecture.png"}]})),
+        }];
+        ledger.insert_turn(&clean_file_find).unwrap();
+
+        // All turns are persisted in `turns` table, but ONLY the 2 clean turns are in `turns_fts`!
+        assert_eq!(ledger.all_turns().unwrap().len(), tainted_turns.len() + 3);
+        {
+            let conn = ledger.conn.lock().unwrap();
+            let mut fts_ids: Vec<String> = conn
+                .prepare("SELECT id FROM turns_fts")
+                .unwrap()
+                .query_map([], |r| r.get(0))
+                .unwrap()
+                .collect::<Result<_, _>>()
+                .unwrap();
+            fts_ids.sort();
+            assert_eq!(
+                fts_ids,
+                vec![
+                    "clean-turn-1".to_string(),
+                    "clean-turn-ffind-meta".to_string()
+                ]
+            );
+        }
+
+        // Sync embeddings and verify ZERO tainted turns are embedded or returned by hybrid recall.
+        let embedder: Arc<dyn EmbeddingBackend> = Arc::new(HashMockEmbedder::new(64));
+        let rep = ledger.sync_embeddings(&embedder, 100, 0).unwrap();
+        assert_eq!(rep.turns_embedded, 2);
+        assert!(ledger.search_past_turns("untrustedxyz", 10).unwrap().is_empty());
+        assert!(ledger
+            .search_past_turns_hybrid("untrustedxyz", 10, Some(&embedder))
+            .unwrap()
+            .is_empty());
+        let clean_hits = ledger
+            .search_past_turns_hybrid("borrow checker lifetimes", 5, Some(&embedder))
+            .unwrap();
+        assert_eq!(clean_hits.len(), 1);
+        assert_eq!(clean_hits[0].id, "clean-turn-1");
+
+        // Simulate a historical pre-fix DB that ALREADY indexed `taint-web` in `turns_fts` AND
+        // `memory_embeddings`; reopening via `Ledger::open` MUST prune both and NOT resurrect `taint-optout`!
+        {
+            let conn = ledger.conn.lock().unwrap();
+            conn.execute(
+                "INSERT INTO turns_fts (id, transcript_raw, reply_text) VALUES ('taint-web', 'untrustedxyz', 'injected')",
+                [],
+            )
+            .unwrap();
+        }
+        ledger
+            .upsert_memory_embedding("turn", "taint-web", embedder.model_version(), &vec![0.125; 64], "stale")
+            .unwrap();
+        drop(ledger);
+
+        let reopened = Ledger::open(&db_path).unwrap();
+        {
+            let conn = reopened.conn.lock().unwrap();
+            let mut fts_ids: Vec<String> = conn
+                .prepare("SELECT id FROM turns_fts")
+                .unwrap()
+                .query_map([], |r| r.get(0))
+                .unwrap()
+                .collect::<Result<_, _>>()
+                .unwrap();
+            fts_ids.sort();
+            assert_eq!(
+                fts_ids,
+                vec![
+                    "clean-turn-1".to_string(),
+                    "clean-turn-ffind-meta".to_string()
+                ],
+                "backfill migration must prune historical tainted turns and respect fts_excluded"
+            );
+            let mut emb_ids: Vec<String> = conn
+                .prepare("SELECT item_id FROM memory_embeddings WHERE kind = 'turn'")
+                .unwrap()
+                .query_map([], |r| r.get(0))
+                .unwrap()
+                .collect::<Result<_, _>>()
+                .unwrap();
+            emb_ids.sort();
+            assert_eq!(
+                emb_ids,
+                vec![
+                    "clean-turn-1".to_string(),
+                    "clean-turn-ffind-meta".to_string()
+                ],
+                "backfill migration must prune historical tainted turn embeddings"
+            );
+        }
+        assert!(reopened
+            .search_past_turns_hybrid("untrustedxyz", 10, Some(&embedder))
+            .unwrap()
+            .is_empty());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sync_work_project_entities_closes_deleted_projects_and_prunes_inactive_near_cap() {
+        let root_a = std::env::temp_dir().join(format!("orca-work-a-{}", Uuid::new_v4()));
+        let root_b = std::env::temp_dir().join(format!("orca-work-b-{}", Uuid::new_v4()));
+        fs::create_dir_all(root_a.join("alpha-rust")).unwrap();
+        fs::write(root_a.join("alpha-rust").join("Cargo.toml"), "[package]\n").unwrap();
+        fs::create_dir_all(root_a.join("beta-hybrid")).unwrap();
+        fs::write(root_a.join("beta-hybrid").join("Cargo.toml"), "[package]\n").unwrap();
+        fs::write(root_a.join("beta-hybrid").join("package.json"), "{}").unwrap();
+        fs::create_dir_all(root_b.join("other-py")).unwrap();
+        fs::write(root_b.join("other-py").join("pyproject.toml"), "[project]\n").unwrap();
+
+        let ledger = Ledger::open_in_memory().unwrap();
+        assert_eq!(ledger.sync_work_project_entities(&root_a).unwrap(), 2);
+        assert_eq!(ledger.sync_work_project_entities(&root_b).unwrap(), 1);
+
+        // 1. Removing a stack marker (`package.json`) from `beta-hybrid` closes its `node` edge.
+        fs::remove_file(root_a.join("beta-hybrid").join("package.json")).unwrap();
+        assert_eq!(ledger.sync_work_project_entities(&root_a).unwrap(), 2);
+        let after_marker_rm = ledger.query_graph_facts(None, 50).unwrap();
+        assert!(!after_marker_rm.iter().any(|f| {
+            f.subject == "beta-hybrid" && f.relation == "uses_stack" && f.object == "node"
+        }));
+        assert!(after_marker_rm.iter().any(|f| {
+            f.subject == "beta-hybrid" && f.relation == "uses_stack" && f.object == "rust"
+        }));
+
+        // 2. Deleting `beta-hybrid` from `root_a` closes ALL its active `work_scan` edges
+        //    (preserving history via `valid_to IS NOT NULL`), without touching `alpha-rust` or `other-py`!
+        fs::remove_dir_all(root_a.join("beta-hybrid")).unwrap();
+        assert_eq!(ledger.sync_work_project_entities(&root_a).unwrap(), 1);
+        let active_facts = ledger.query_graph_facts(None, 50).unwrap();
+        assert!(
+            active_facts.iter().all(|f| f.subject != "beta-hybrid"),
+            "deleted project must have no active edges"
+        );
+        assert!(active_facts.iter().any(|f| f.subject == "alpha-rust"));
+        assert!(active_facts.iter().any(|f| f.subject == "other-py"));
+
+        // Verify `beta-hybrid`'s historical edges exist with `valid_to IS NOT NULL`.
+        {
+            let conn = ledger.conn.lock().unwrap();
+            let closed_cnt: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM edges e JOIN entities p ON p.id = e.src_id \
+                     WHERE p.canonical_key = 'project:beta-hybrid' AND e.valid_to IS NOT NULL",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            let open_cnt: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM edges e JOIN entities p ON p.id = e.src_id \
+                     WHERE p.canonical_key = 'project:beta-hybrid' AND e.valid_to IS NULL",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert!(closed_cnt >= 2, "deleted project edges must be closed with valid_to");
+            assert_eq!(open_cnt, 0);
+        }
+
+        // 3. Deleting the LAST remaining project in `root_a` (empty workspace) STILL closes its edges
+        //    without affecting `other-py` in `root_b`!
+        fs::remove_dir_all(root_a.join("alpha-rust")).unwrap();
+        assert_eq!(ledger.sync_work_project_entities(&root_a).unwrap(), 0);
+        let after_empty = ledger.query_graph_facts(None, 50).unwrap();
+        assert!(after_empty.iter().all(|f| f.subject != "alpha-rust"));
+        assert!(after_empty.iter().any(|f| f.subject == "other-py"));
+
+        // 4. Approaching `MAX_STORED_ENTITIES` prunes orphaned inactive entities (closed edges,
+        //    zero active edges) so new projects can still sync without wedging at 1000!
+        let cap_ledger = Ledger::open_in_memory().unwrap();
+        let cap_root = std::env::temp_dir().join(format!("orca-work-cap-{}", Uuid::new_v4()));
+        fs::create_dir_all(&cap_root).unwrap();
+        for i in 0..5 {
+            fs::create_dir(cap_root.join(format!("old-proj-{i}"))).unwrap();
+        }
+        assert_eq!(cap_ledger.sync_work_project_entities(&cap_root).unwrap(), 5);
+        // Delete all 5 old projects and re-sync -> creates 10 orphaned inactive entities (5 proj + 5 dir).
+        for i in 0..5 {
+            fs::remove_dir_all(cap_root.join(format!("old-proj-{i}"))).unwrap();
+        }
+        assert_eq!(cap_ledger.sync_work_project_entities(&cap_root).unwrap(), 0);
+        // Fill remaining slots up to `MAX_STORED_ENTITIES` with plain entities.
+        for i in 0..(MAX_STORED_ENTITIES - 10) {
+            cap_ledger
+                .upsert_entity("item", &format!("Item {i}"), &format!("item:{i}"), "{}")
+                .unwrap();
+        }
+        // Now at 1000/1000 entities: create a new project `fresh-rust` and sync!
+        fs::create_dir_all(cap_root.join("fresh-rust")).unwrap();
+        fs::write(cap_root.join("fresh-rust").join("Cargo.toml"), "[package]\n").unwrap();
+        assert_eq!(
+            cap_ledger.sync_work_project_entities(&cap_root).unwrap(),
+            1,
+            "pruning orphaned inactive entities near cap must free room for new project"
+        );
+        let fresh_facts = cap_ledger.query_graph_facts(Some("fresh-rust"), 10).unwrap();
+        assert!(fresh_facts.iter().any(|f| f.subject == "fresh-rust" && f.relation == "located_at"));
+        assert!(fresh_facts.iter().any(|f| f.subject == "fresh-rust" && f.object == "rust"));
+
+        let _ = fs::remove_dir_all(&root_a);
+        let _ = fs::remove_dir_all(&root_b);
+        let _ = fs::remove_dir_all(&cap_root);
     }
 }

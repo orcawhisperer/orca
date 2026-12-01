@@ -15,9 +15,10 @@ ExecStart=%h/.local/bin/orcad
 Restart=on-failure
 RestartSec=2
 NoNewPrivileges=true
-# Keep orcad lightweight and protected from OOM kills; delegated workers run in
-# isolated transient .scope cgroups so systemd-oomd never kills the voice daemon first.
-OOMScoreAdjust=-200
+# Unprivileged user units cannot lower OOMScoreAdjust without CAP_SYS_RESOURCE;
+# delegated workers instead run in isolated transient .scope cgroups configured
+# with ManagedOOMSwap=kill, ManagedOOMMemoryPressure=kill, and OOMPolicy=kill so
+# systemd-oomd reaps runaway workers without killing the voice daemon.
 
 [Install]
 WantedBy=graphical-session.target

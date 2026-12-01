@@ -26,7 +26,7 @@ use std::os::unix::process::CommandExt;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command as StdCommand, Stdio};
 use std::str::FromStr;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -57,7 +57,30 @@ pub const MAX_PREVIEW_LINES: usize = 60;
 pub const DEFAULT_MAX_EMBEDDED_FILES: usize = 15_000;
 
 /// Minimum cosine similarity threshold for semantic vector candidates in [`FileIndex::search_hybrid`].
-pub const MIN_SEMANTIC_COSINE: f32 = 0.20;
+pub const MIN_SEMANTIC_COSINE: f32 = 0.61;
+
+/// Minimum cosine similarity threshold for semantic-only additions (not already present in lexical
+/// BM25 hits) when lexical matches already exist in [`FileIndex::search_hybrid`].
+pub const MIN_SEMANTIC_ONLY_WHEN_LEXICAL_PRESENT: f32 = 0.66;
+
+/// Minimum scored semantic vector corpus size before applying corpus median-lift gating.
+pub const SEMANTIC_MEDIAN_LIFT_MIN_CORPUS: usize = 12;
+
+/// Cosine similarity threshold at or above which semantic candidates bypass corpus median-lift
+/// gating, preserving homogeneous high-confidence folders/collections.
+pub const SEMANTIC_MEDIAN_LIFT_HIGH_CONFIDENCE: f32 = 0.72;
+
+/// Minimum cosine lift above the corpus median (`p50`) required for mid-band semantic candidates
+/// (`< SEMANTIC_MEDIAN_LIFT_HIGH_CONFIDENCE`) when at least [`SEMANTIC_MEDIAN_LIFT_MIN_CORPUS`]
+/// vectors were scored, rejecting flat OOV/gibberish isotropic cones.
+pub const SEMANTIC_MIN_MEDIAN_LIFT: f32 = 0.11;
+
+/// Maximum cosine drop below the top semantic hit allowed for semantic-only additions when lexical
+/// matches already exist.
+const SEMANTIC_WITH_LEXICAL_TOP_DELTA: f32 = 0.08;
+
+/// Maximum cosine drop below the top semantic hit allowed for pure-semantic queries (no lexical hits).
+const SEMANTIC_ONLY_TOP_DELTA: f32 = 0.10;
 
 /// Maximum Unicode scalar characters in the compact text representation passed to the embedder.
 const MAX_FILE_EMBED_TEXT_CHARS: usize = 1000;
@@ -83,8 +106,11 @@ const PDFTOTEXT_TIMEOUT: Duration = Duration::from_secs(2);
 /// Coalescing debounce window for `inotify` events.
 const WATCHER_DEBOUNCE: Duration = Duration::from_millis(350);
 
-/// Per-directory event-rate circuit breaker threshold (events per 1-second window).
+/// Per-directory event-rate circuit breaker threshold (filtered events per 1-second window).
 const WATCHER_CIRCUIT_BREAKER_PER_SEC: usize = 200;
+
+/// Automatic cooldown before re-arming a burst-degraded directory watch via scoped rescan.
+const WATCHER_DEGRADED_COOLDOWN: Duration = Duration::from_secs(15);
 
 /// Linux `O_NOFOLLOW` constant (architecture-dependent on Linux).
 #[cfg(any(
@@ -142,8 +168,8 @@ const BLOCKED_OPEN_EXTS: &[&str] = &[
     "sh", "bash", "zsh", "fish", "ksh", "csh", "tcsh", "dash", "py", "pyw", "pyc", "js", "mjs",
     "cjs", "jsx", "ts", "tsx", "rb", "pl", "php", "lua", "awk", "ps1", "vbs", "wsf", "desktop",
     "appimage", "flatpakref", "snap", "apk", "command", "url", "lnk", "service", "html", "htm",
-    "bin", "run", "elf", "so", "exe", "msi", "bat", "cmd", "jar", "class", "out", "deb", "rpm",
-    "pkg",
+    "xhtml", "mhtml", "mht", "svgz", "bin", "run", "elf", "so", "exe", "msi", "bat", "cmd", "jar",
+    "class", "out", "deb", "rpm", "pkg",
 ];
 
 /// Temporary in-progress download/editor suffixes ignored by indexing and `inotify`.
@@ -170,6 +196,8 @@ pub enum FileError {
     LaunchFailed(String),
     #[error("file watcher error: {0}")]
     Watcher(String),
+    #[error("file index scan cancelled")]
+    Cancelled,
 }
 
 /// Configuration for [`FileIndex`].
@@ -457,6 +485,8 @@ pub struct FileEmbedSyncReport {
     pub skipped_unchanged: usize,
     pub pruned: usize,
     pub total_vectors: usize,
+    #[serde(default)]
+    pub remaining: usize,
 }
 
 /// Bounded inline text preview returned by [`read_file_preview`].
@@ -685,9 +715,33 @@ pub fn is_network_or_fuse_mount(_path: &Path) -> bool {
     false
 }
 
-fn is_forbidden_system_root(canon: &Path) -> bool {
+fn is_forbidden_system_root_with_home(canon: &Path, canon_home: Option<&Path>) -> bool {
     if canon == Path::new("/") {
         return true;
+    }
+    // Check `$HOME` containment BEFORE rejecting `/var` so immutable Linux systems with
+    // `/home -> /var/home` (e.g. Fedora Silverblue / Atomic) allow subdirectories inside `$HOME`
+    // while still rejecting `$HOME` itself, `/var/...` outside `$HOME`, and other system roots.
+    if let Some(home) = canon_home {
+        if canon == home {
+            return true;
+        }
+        if canon.starts_with(home)
+            && home != Path::new("/")
+            && home != Path::new("/var")
+            && home != Path::new("/var/home")
+        {
+            let home_in_other_forbidden = FORBIDDEN_SYSTEM_PREFIXES
+                .iter()
+                .filter(|&&p| p != "/var")
+                .any(|&p| {
+                    let pp = Path::new(p);
+                    home == pp || home.starts_with(pp)
+                });
+            if !home_in_other_forbidden {
+                return false;
+            }
+        }
     }
     for prefix in FORBIDDEN_SYSTEM_PREFIXES {
         let p = Path::new(prefix);
@@ -773,15 +827,24 @@ fn root_has_symlink_or_parent_traversal(expanded_root: &Path) -> bool {
 /// system directories). Subdirectories of `std::env::temp_dir()` are ONLY accepted in
 /// `#[cfg(test)]` or explicit `open_for_tests` calls.
 fn is_root_confined_inner(canon_root: &Path, allow_temp_roots: bool) -> bool {
-    if is_forbidden_system_root(canon_root) {
+    let home = canonical_home_dir();
+    is_root_confined_with_home(canon_root, home.as_deref(), allow_temp_roots)
+}
+
+fn is_root_confined_with_home(
+    canon_root: &Path,
+    canon_home: Option<&Path>,
+    allow_temp_roots: bool,
+) -> bool {
+    if is_forbidden_system_root_with_home(canon_root, canon_home) {
         return false;
     }
-    if let Some(home) = canonical_home_dir() {
+    if let Some(home) = canon_home {
         if canon_root == home {
             return false;
         }
-        if canon_root.starts_with(&home) {
-            return !has_hidden_or_sensitive_relative(canon_root, &home);
+        if canon_root.starts_with(home) {
+            return !has_hidden_or_sensitive_relative(canon_root, home);
         }
     }
     if allow_temp_roots {
@@ -1001,13 +1064,13 @@ CREATE VIRTUAL TABLE IF NOT EXISTS file_snippets_fts USING fts5(
 CREATE TRIGGER IF NOT EXISTS trg_files_after_delete
 AFTER DELETE ON files
 BEGIN
-    DELETE FROM files_fts WHERE path = OLD.path;
+    DELETE FROM files_fts WHERE rowid = OLD.rowid;
 END;
 
 CREATE TRIGGER IF NOT EXISTS trg_file_snippets_after_delete
 AFTER DELETE ON file_snippets
 BEGIN
-    DELETE FROM file_snippets_fts WHERE path = OLD.path;
+    DELETE FROM file_snippets_fts WHERE rowid = OLD.rowid;
 END;
 
 CREATE TABLE IF NOT EXISTS file_embeddings (
@@ -1033,6 +1096,8 @@ CREATE TABLE IF NOT EXISTS index_meta (
 );
 "#;
 
+const FILE_INDEX_SCHEMA_VERSION: i64 = 2;
+
 fn configure_sqlite_connection(conn: &Connection) -> Result<(), FileError> {
     conn.execute_batch(
         "PRAGMA journal_mode = WAL;
@@ -1042,6 +1107,44 @@ fn configure_sqlite_connection(conn: &Connection) -> Result<(), FileError> {
          PRAGMA busy_timeout = 2000;
          PRAGMA wal_autocheckpoint = 1000;",
     )?;
+    Ok(())
+}
+
+/// Idempotently upgrades existing `file_index.db` schemas (`user_version < 2`) so both
+/// `files_fts` and `file_snippets_fts` are keyed by parent table `rowid` (`O(log N)` deletes
+/// instead of `O(N)` full-table scans on `path UNINDEXED`), enables FTS5 internal `secure-delete`,
+/// and stamps `PRAGMA user_version = 2`.
+fn migrate_file_index_schema(conn: &mut Connection) -> Result<(), FileError> {
+    let ver: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+    if ver < FILE_INDEX_SCHEMA_VERSION {
+        let tx = conn.transaction()?;
+        tx.execute_batch(
+            "DROP TRIGGER IF EXISTS trg_files_after_delete;
+             DROP TRIGGER IF EXISTS trg_file_snippets_after_delete;
+             CREATE TRIGGER trg_files_after_delete
+             AFTER DELETE ON files
+             BEGIN
+                 DELETE FROM files_fts WHERE rowid = OLD.rowid;
+             END;
+             CREATE TRIGGER trg_file_snippets_after_delete
+             AFTER DELETE ON file_snippets
+             BEGIN
+                 DELETE FROM file_snippets_fts WHERE rowid = OLD.rowid;
+             END;
+             DELETE FROM files_fts;
+             INSERT INTO files_fts(rowid, path, name, stem_tokens, dir, kind)
+             SELECT rowid, path, name, stem_tokens, dir, kind FROM files;
+             DELETE FROM file_snippets_fts;
+             INSERT INTO file_snippets_fts(rowid, path, snippet)
+             SELECT rowid, path, snippet FROM file_snippets;",
+        )?;
+        tx.commit()?;
+        conn.execute_batch(&format!(
+            "INSERT INTO files_fts(files_fts, rank) VALUES('secure-delete', 1);
+             INSERT INTO file_snippets_fts(file_snippets_fts, rank) VALUES('secure-delete', 1);
+             PRAGMA user_version = {FILE_INDEX_SCHEMA_VERSION};"
+        ))?;
+    }
     Ok(())
 }
 
@@ -1252,6 +1355,8 @@ pub struct FileIndex {
     scan_lock: Mutex<()>,
     progress: Arc<Mutex<ScanProgressState>>,
     db_generation: AtomicU64,
+    watch_reseed_gen: AtomicU64,
+    files_dirty_gen: AtomicU64,
     watched_dirs: AtomicUsize,
     non_utf8_skipped: AtomicU64,
 }
@@ -1299,9 +1404,16 @@ impl FileIndex {
         }
         set_db_permissions_0600(&db_path);
 
-        let writer = Connection::open(&db_path)?;
+        let mut writer = Connection::open(&db_path)?;
         configure_sqlite_connection(&writer)?;
         writer.execute_batch(FILE_INDEX_SCHEMA)?;
+        migrate_file_index_schema(&mut writer)?;
+        if !config.index_document_text {
+            let tx = writer.transaction()?;
+            tx.execute("DELETE FROM file_snippets", [])?;
+            tx.execute("DELETE FROM file_snippets_fts", [])?;
+            tx.commit()?;
+        }
         set_db_permissions_0600(&db_path);
 
         let reader = Connection::open(&db_path)?;
@@ -1350,6 +1462,8 @@ impl FileIndex {
             scan_lock: Mutex::new(()),
             progress,
             db_generation: AtomicU64::new(0),
+            watch_reseed_gen: AtomicU64::new(0),
+            files_dirty_gen: AtomicU64::new(0),
             watched_dirs: AtomicUsize::new(0),
             non_utf8_skipped: AtomicU64::new(0),
         })
@@ -1440,20 +1554,48 @@ impl FileIndex {
     where
         F: FnMut(FileIndexStatus),
     {
+        let never_cancel = AtomicBool::new(false);
         let _scan_guard = self.scan_lock.lock().map_err(|_| FileError::LockPoisoned)?;
-        self.reindex_locked(&mut on_progress)
+        self.reindex_locked(&never_cancel, &mut on_progress)
     }
 
-    fn reindex_locked<F>(&self, on_progress: &mut F) -> Result<FileIndexStats, FileError>
+    fn purge_all_snippets_if_disabled(&self) -> Result<(), FileError> {
+        if self.config.index_document_text {
+            return Ok(());
+        }
+        let mut conn = self.writer.lock().map_err(|_| FileError::LockPoisoned)?;
+        let tx = conn.transaction()?;
+        let deleted = tx.execute("DELETE FROM file_snippets", [])?;
+        tx.execute("DELETE FROM file_snippets_fts", [])?;
+        tx.commit()?;
+        if deleted > 0 {
+            self.db_generation.fetch_add(1, Ordering::Release);
+            self.files_dirty_gen.fetch_add(1, Ordering::Release);
+        }
+        Ok(())
+    }
+
+    fn reindex_locked<F>(
+        &self,
+        cancel: &AtomicBool,
+        on_progress: &mut F,
+    ) -> Result<FileIndexStats, FileError>
     where
         F: FnMut(FileIndexStatus),
     {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(FileError::Cancelled);
+        }
+        self.purge_all_snippets_if_disabled()?;
+
         let state_guard = ScanStateGuard::begin(&self.progress, self.allowed_roots.len());
         on_progress(self.snapshot_progress_status());
 
+        let scan_started_at = now_unix_secs();
         let mut collected_rows: Vec<IndexRow> = Vec::new();
         let mut collected_dirs: Vec<DirRecord> = Vec::new();
         let mut visited_real_dirs: HashSet<PathBuf> = HashSet::new();
+        let mut pruned_prefixes: Vec<PathBuf> = Vec::new();
         let mut snippets: HashMap<String, String> = HashMap::new();
         let existing_snippets = if self.config.index_document_text {
             self.load_existing_snippet_meta()?
@@ -1462,22 +1604,38 @@ impl FileIndex {
         };
 
         for root in &self.allowed_roots {
+            if cancel.load(Ordering::Relaxed) {
+                return Err(FileError::Cancelled);
+            }
             let row_start = collected_rows.len();
             self.walk_root_subtree(
                 root,
                 root,
                 0,
+                cancel,
                 &mut visited_real_dirs,
+                &mut pruned_prefixes,
                 &mut collected_rows,
                 &mut collected_dirs,
             );
+            if cancel.load(Ordering::Relaxed) {
+                return Err(FileError::Cancelled);
+            }
             // Extract snippets per root outside write lock so progress reflects real extraction work.
             self.extract_snippets_into(
                 &collected_rows[row_start..],
                 &existing_snippets,
+                cancel,
                 &mut snippets,
             );
+            if cancel.load(Ordering::Relaxed) {
+                return Err(FileError::Cancelled);
+            }
             on_progress(self.bump_root_done_snapshot());
+        }
+
+        if cancel.load(Ordering::Relaxed) {
+            return Err(FileError::Cancelled);
         }
 
         let seen_paths: HashSet<String> = collected_rows.iter().map(|r| r.path.clone()).collect();
@@ -1490,6 +1648,7 @@ impl FileIndex {
             &collected_dirs,
             &seen_paths,
             &seen_dirs,
+            scan_started_at,
             indexed_at,
         )?;
         self.finish_scan_and_notify(state_guard, on_progress)
@@ -1499,7 +1658,17 @@ impl FileIndex {
     ///
     /// Falls back to [`Self::reindex`] when no directories have been indexed yet.
     pub fn reconcile_startup(&self) -> Result<FileIndexStats, FileError> {
-        self.reconcile_startup_with_progress(|_| {})
+        let never_cancel = AtomicBool::new(false);
+        self.reconcile_startup_cancellable(&never_cancel)
+    }
+
+    /// Cancellable variant of [`Self::reconcile_startup`] that checks `cancel` during directory
+    /// walks and snippet extraction, returning [`FileError::Cancelled`] cleanly on shutdown.
+    pub fn reconcile_startup_cancellable(
+        &self,
+        cancel: &AtomicBool,
+    ) -> Result<FileIndexStats, FileError> {
+        self.reconcile_startup_with_progress_cancellable(cancel, |_| {})
     }
 
     /// Fast startup reconciliation with live per-root progress callbacks (`"scanning"` -> `"ready"`).
@@ -1507,12 +1676,33 @@ impl FileIndex {
     /// Falls back to [`Self::reindex_with_progress`] when no directories have been indexed yet.
     pub fn reconcile_startup_with_progress<F>(
         &self,
+        on_progress: F,
+    ) -> Result<FileIndexStats, FileError>
+    where
+        F: FnMut(FileIndexStatus),
+    {
+        let never_cancel = AtomicBool::new(false);
+        self.reconcile_startup_with_progress_cancellable(&never_cancel, on_progress)
+    }
+
+    /// Cancellable variant of [`Self::reconcile_startup_with_progress`] for graceful daemon
+    /// shutdown during cold or warm startup reconciliation.
+    pub fn reconcile_startup_with_progress_cancellable<F>(
+        &self,
+        cancel: &AtomicBool,
         mut on_progress: F,
     ) -> Result<FileIndexStats, FileError>
     where
         F: FnMut(FileIndexStatus),
     {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(FileError::Cancelled);
+        }
         let _scan_guard = self.scan_lock.lock().map_err(|_| FileError::LockPoisoned)?;
+        if cancel.load(Ordering::Relaxed) {
+            return Err(FileError::Cancelled);
+        }
+        self.purge_all_snippets_if_disabled()?;
 
         let tracked: HashMap<String, (i64, bool)> = {
             let conn = self.reader.lock().map_err(|_| FileError::LockPoisoned)?;
@@ -1533,13 +1723,14 @@ impl FileIndex {
         };
 
         if tracked.is_empty() {
-            return self.reindex_locked(&mut on_progress);
+            return self.reindex_locked(cancel, &mut on_progress);
         }
 
         let state_guard = ScanStateGuard::begin(&self.progress, self.allowed_roots.len());
         on_progress(self.snapshot_progress_status());
 
-        // Partition tracked directories by owner root (orphaned dirs outside roots -> missing_dirs).
+        // Partition tracked directories by deepest matching owner root (orphaned dirs outside
+        // roots -> missing_dirs).
         let mut tracked_by_root: Vec<Vec<(String, i64, bool)>> =
             vec![Vec::new(); self.allowed_roots.len()];
         let mut missing_dirs: Vec<String> = Vec::new();
@@ -1549,7 +1740,10 @@ impl FileIndex {
             match self
                 .allowed_roots
                 .iter()
-                .position(|root| dir_path.starts_with(root))
+                .enumerate()
+                .filter(|(_, root)| dir_path.starts_with(root))
+                .max_by_key(|(_, root)| root.as_os_str().len())
+                .map(|(idx, _)| idx)
             {
                 Some(idx) => tracked_by_root[idx].push((dir_str.clone(), *old_mtime, *degraded)),
                 None => missing_dirs.push(dir_str.clone()),
@@ -1557,6 +1751,7 @@ impl FileIndex {
         }
 
         let mut visited: HashSet<PathBuf> = HashSet::new();
+        let mut pruned_prefixes: Vec<PathBuf> = Vec::new();
         let mut rows: Vec<IndexRow> = Vec::new();
         let mut dirs: Vec<DirRecord> = Vec::new();
         let mut scopes: Vec<String> = Vec::new();
@@ -1564,9 +1759,15 @@ impl FileIndex {
         let mut existing_snippets: Option<HashMap<String, (i64, u64)>> = None;
 
         for (root, root_tracked) in self.allowed_roots.iter().zip(tracked_by_root) {
+            if cancel.load(Ordering::Relaxed) {
+                return Err(FileError::Cancelled);
+            }
             let mut root_changed: Vec<(PathBuf, usize)> = Vec::new();
 
             for (dir_str, old_mtime, degraded) in root_tracked {
+                if cancel.load(Ordering::Relaxed) {
+                    return Err(FileError::Cancelled);
+                }
                 let dir_path = PathBuf::from(&dir_str);
                 let Ok(meta) = fs::symlink_metadata(&dir_path) else {
                     missing_dirs.push(dir_str);
@@ -1579,8 +1780,11 @@ impl FileIndex {
                     missing_dirs.push(dir_str);
                     continue;
                 }
+                // Honor `.orcaignore` / `CACHEDIR.TAG` even if directory mtime was preserved.
+                let opt_out_present = fs::symlink_metadata(dir_path.join(".orcaignore")).is_ok()
+                    || fs::symlink_metadata(dir_path.join("CACHEDIR.TAG")).is_ok();
                 let cur_mtime = metadata_mtime_ns(&meta);
-                if degraded || cur_mtime != old_mtime {
+                if degraded || opt_out_present || cur_mtime != old_mtime {
                     let depth = dir_path
                         .strip_prefix(root)
                         .map(|r| r.components().count())
@@ -1597,17 +1801,61 @@ impl FileIndex {
             root_changed.sort_by_key(|(_, depth)| *depth);
             let row_start = rows.len();
             for (dir_path, depth) in root_changed {
+                if cancel.load(Ordering::Relaxed) {
+                    return Err(FileError::Cancelled);
+                }
+                if pruned_prefixes
+                    .iter()
+                    .any(|p| dir_path == *p || dir_path.starts_with(p))
+                {
+                    continue;
+                }
+                // Check strict ancestors up to `root` so a subdirectory beneath a newly ignored
+                // or landmark-boundary ancestor can never bypass opt-out/boundary pruning.
+                if let Some((anc_path, anc_insp)) = self.find_blocking_ancestor(&dir_path, root) {
+                    if !pruned_prefixes
+                        .iter()
+                        .any(|p| anc_path == *p || anc_path.starts_with(p))
+                    {
+                        pruned_prefixes.push(anc_path.clone());
+                        scopes.push(anc_path.to_string_lossy().to_string());
+                        if anc_insp == DirInspection::LandmarkBoundary && !visited.contains(&anc_path)
+                        {
+                            let anc_depth = anc_path
+                                .strip_prefix(root)
+                                .map(|r| r.components().count())
+                                .unwrap_or(0);
+                            self.walk_root_subtree(
+                                root,
+                                &anc_path,
+                                anc_depth,
+                                cancel,
+                                &mut visited,
+                                &mut pruned_prefixes,
+                                &mut rows,
+                                &mut dirs,
+                            );
+                        }
+                    }
+                    continue;
+                }
                 if !visited.contains(&dir_path) {
                     scopes.push(dir_path.to_string_lossy().to_string());
                     self.walk_root_subtree(
                         root,
                         &dir_path,
                         depth,
+                        cancel,
                         &mut visited,
+                        &mut pruned_prefixes,
                         &mut rows,
                         &mut dirs,
                     );
                 }
+            }
+
+            if cancel.load(Ordering::Relaxed) {
+                return Err(FileError::Cancelled);
             }
 
             let new_slice = &rows[row_start..];
@@ -1618,28 +1866,82 @@ impl FileIndex {
                     Some(map) => map,
                     None => existing_snippets.insert(self.load_existing_snippet_meta()?),
                 };
-                self.extract_snippets_into(new_slice, existing, &mut snippets);
+                self.extract_snippets_into(new_slice, existing, cancel, &mut snippets);
+            }
+
+            if cancel.load(Ordering::Relaxed) {
+                return Err(FileError::Cancelled);
             }
 
             on_progress(self.bump_root_done_snapshot());
+        }
+
+        if cancel.load(Ordering::Relaxed) {
+            return Err(FileError::Cancelled);
         }
 
         if !missing_dirs.is_empty() {
             let mut conn = self.writer.lock().map_err(|_| FileError::LockPoisoned)?;
             let tx = conn.transaction()?;
             for d in &missing_dirs {
+                let d_path = Path::new(d);
+                let has_descendant_root = self
+                    .allowed_roots
+                    .iter()
+                    .any(|r| r != d_path && r.starts_with(d_path));
                 let prefix = format!("{d}/");
-                tx.execute(
-                    "DELETE FROM files WHERE path = ?1 OR dir = ?1 OR substr(path, 1, length(?2)) = ?2",
-                    params![d, prefix],
-                )?;
-                tx.execute(
-                    "DELETE FROM directories WHERE path = ?1 OR substr(path, 1, length(?2)) = ?2",
-                    params![d, prefix],
-                )?;
+                if !has_descendant_root {
+                    tx.execute(
+                        "DELETE FROM files WHERE path = ?1 OR dir = ?1 OR substr(path, 1, length(?2)) = ?2",
+                        params![d, prefix],
+                    )?;
+                    tx.execute(
+                        "DELETE FROM directories WHERE path = ?1 OR substr(path, 1, length(?2)) = ?2",
+                        params![d, prefix],
+                    )?;
+                } else {
+                    // Never delete rows belonging to a still-configured descendant root!
+                    let to_delete_files: Vec<String> = {
+                        let mut stmt = tx.prepare(
+                            "SELECT path FROM files WHERE path = ?1 OR dir = ?1 OR substr(path, 1, length(?2)) = ?2",
+                        )?;
+                        let iter =
+                            stmt.query_map(params![d, prefix], |r| r.get::<_, String>(0))?;
+                        let mut out = Vec::new();
+                        for p in iter {
+                            let p = p?;
+                            if self.owner_root_for(Path::new(&p)).is_none() {
+                                out.push(p);
+                            }
+                        }
+                        out
+                    };
+                    for p in to_delete_files {
+                        tx.execute("DELETE FROM files WHERE path = ?1", params![p])?;
+                    }
+                    let to_delete_dirs: Vec<String> = {
+                        let mut stmt = tx.prepare(
+                            "SELECT path FROM directories WHERE path = ?1 OR substr(path, 1, length(?2)) = ?2",
+                        )?;
+                        let iter =
+                            stmt.query_map(params![d, prefix], |r| r.get::<_, String>(0))?;
+                        let mut out = Vec::new();
+                        for p in iter {
+                            let p = p?;
+                            if self.owner_root_for(Path::new(&p)).is_none() {
+                                out.push(p);
+                            }
+                        }
+                        out
+                    };
+                    for p in to_delete_dirs {
+                        tx.execute("DELETE FROM directories WHERE path = ?1", params![p])?;
+                    }
+                }
             }
             tx.commit()?;
             self.db_generation.fetch_add(1, Ordering::Release);
+            self.files_dirty_gen.fetch_add(1, Ordering::Release);
         }
 
         if !scopes.is_empty() {
@@ -1678,6 +1980,8 @@ impl FileIndex {
     where
         F: FnMut(FileIndexStatus),
     {
+        // Signal any running watcher loop to re-seed watches for newly indexed subdirectories.
+        self.watch_reseed_gen.fetch_add(1, Ordering::Release);
         let (snap, generation) = {
             let conn = self.reader.lock().map_err(|_| FileError::LockPoisoned)?;
             let g = self.db_generation.load(Ordering::Acquire);
@@ -1740,15 +2044,141 @@ impl FileIndex {
     fn owner_root_for<'a>(&'a self, path: &Path) -> Option<&'a PathBuf> {
         self.allowed_roots
             .iter()
-            .find(|root| path.starts_with(root))
+            .filter(|root| path.starts_with(root))
+            .max_by_key(|root| root.as_os_str().len())
     }
 
+    /// Walks strict ancestors of `canon_dir` from `root` (inclusive) down to `canon_dir.parent()`.
+    /// Returns the shallowest ancestor that is NOT [`DirInspection::Traverse`]
+    /// (`IgnoreCompletely` or `LandmarkBoundary`), if any.
+    fn find_blocking_ancestor(
+        &self,
+        canon_dir: &Path,
+        root: &Path,
+    ) -> Option<(PathBuf, DirInspection)> {
+        let rel = canon_dir.strip_prefix(root).ok()?;
+        let mut segments: Vec<&OsStr> = Vec::new();
+        for comp in rel.components() {
+            match comp {
+                Component::Normal(seg) => segments.push(seg),
+                _ => return Some((canon_dir.to_path_buf(), DirInspection::IgnoreCompletely)),
+            }
+        }
+        if segments.is_empty() {
+            return None;
+        }
+        let work_root = is_work_root(root);
+        let (root_insp, _) = inspect_directory(root, 0, work_root, &self.non_utf8_skipped);
+        if root_insp != DirInspection::Traverse {
+            return Some((root.to_path_buf(), root_insp));
+        }
+        let mut cur = root.to_path_buf();
+        for (idx, seg) in segments[..segments.len() - 1].iter().enumerate() {
+            cur.push(seg);
+            let depth = idx + 1;
+            let (insp, _) = inspect_directory(&cur, depth, work_root, &self.non_utf8_skipped);
+            if insp != DirInspection::Traverse {
+                return Some((cur, insp));
+            }
+        }
+        None
+    }
+
+    /// Evaluates the effective indexing/watching policy for `canon_dir` under `root`, walking
+    /// every ancestor from `root` down to `canon_dir` so `.orcaignore`, `CACHEDIR.TAG`, and
+    /// `LandmarkBoundary` markers on any ancestor can never be bypassed for subdirectories.
+    fn evaluate_dir_policy(&self, canon_dir: &Path, root: &Path) -> DirInspection {
+        let Ok(rel) = canon_dir.strip_prefix(root) else {
+            return DirInspection::IgnoreCompletely;
+        };
+        if self.find_blocking_ancestor(canon_dir, root).is_some() {
+            return DirInspection::IgnoreCompletely;
+        }
+        let depth = rel.components().count();
+        inspect_directory(canon_dir, depth, is_work_root(root), &self.non_utf8_skipped).0
+    }
+
+    /// Returns `true` iff `dir` is a non-symlink local directory under an allowed root with no
+    /// hidden/sensitive segments and no `.orcaignore`/`CACHEDIR.TAG`/`LandmarkBoundary` on itself
+    /// or any ancestor up to its owner root.
+    fn is_dir_watchable(&self, dir: &Path) -> bool {
+        let Some(root) = self.owner_root_for(dir) else {
+            return false;
+        };
+        let Ok(meta) = fs::symlink_metadata(dir) else {
+            return false;
+        };
+        if meta.file_type().is_symlink() || !meta.is_dir() || is_network_or_fuse_mount(dir) {
+            return false;
+        }
+        let Ok(canon) = fs::canonicalize(dir) else {
+            return false;
+        };
+        if !canon.starts_with(root) {
+            return false;
+        }
+        if canon != *root && has_hidden_or_sensitive_relative(&canon, root) {
+            return false;
+        }
+        self.evaluate_dir_policy(&canon, root) == DirInspection::Traverse
+    }
+
+    /// Checks whether a currently indexed path on disk is still live and eligible for indexing
+    /// (used to preserve concurrent watcher additions during `apply_full_scan`).
+    fn is_live_indexed_path_eligible(&self, path: &Path) -> bool {
+        let Some(root) = self.owner_root_for(path) else {
+            return false;
+        };
+        let Ok(meta) = fs::symlink_metadata(path) else {
+            return false;
+        };
+        if meta.file_type().is_symlink() {
+            return false;
+        }
+        let Ok(canon) = fs::canonicalize(path) else {
+            return false;
+        };
+        if canon != path
+            || !canon.starts_with(root)
+            || is_network_or_fuse_mount(&canon)
+            || has_hidden_or_sensitive_relative(&canon, root)
+        {
+            return false;
+        }
+        if meta.is_dir() {
+            return self.evaluate_dir_policy(&canon, root) == DirInspection::LandmarkBoundary;
+        }
+        if !meta.is_file() {
+            return false;
+        }
+        let Some(name) = canon.file_name().and_then(OsStr::to_str) else {
+            return false;
+        };
+        if is_hidden_or_sensitive_name(name) || is_temp_artifact_name(name) {
+            return false;
+        }
+        if classify_extension(&path_ext_lowercase(&canon)).is_none() {
+            return false;
+        }
+        let Some(parent) = canon.parent() else {
+            return false;
+        };
+        match self.evaluate_dir_policy(parent, root) {
+            DirInspection::Traverse => true,
+            DirInspection::LandmarkBoundary => is_landmark_top_doc(name),
+            DirInspection::IgnoreCompletely => false,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn walk_root_subtree(
         &self,
         root: &Path,
         start_dir: &Path,
         start_depth: usize,
+        cancel: &AtomicBool,
         visited_real_dirs: &mut HashSet<PathBuf>,
+        pruned_prefixes: &mut Vec<PathBuf>,
         rows: &mut Vec<IndexRow>,
         dirs: &mut Vec<DirRecord>,
     ) {
@@ -1758,6 +2188,9 @@ impl FileIndex {
         let mut stack: Vec<(PathBuf, usize)> = vec![(start_dir.to_path_buf(), start_depth)];
 
         while let Some((dir, depth)) = stack.pop() {
+            if cancel.load(Ordering::Relaxed) {
+                return;
+            }
             let Ok(meta) = fs::symlink_metadata(&dir) else {
                 continue;
             };
@@ -1777,8 +2210,12 @@ impl FileIndex {
             let (inspection, children) =
                 inspect_directory(&canon_dir, depth, work_root, &self.non_utf8_skipped);
             match inspection {
-                DirInspection::IgnoreCompletely => continue,
+                DirInspection::IgnoreCompletely => {
+                    pruned_prefixes.push(canon_dir);
+                    continue;
+                }
                 DirInspection::LandmarkBoundary => {
+                    pruned_prefixes.push(canon_dir.clone());
                     if let Some(row) = build_folder_row(&canon_dir, &meta) {
                         rows.push(row);
                     }
@@ -1841,12 +2278,16 @@ impl FileIndex {
         &self,
         rows: &[IndexRow],
         existing: &HashMap<String, (i64, u64)>,
+        cancel: &AtomicBool,
         out: &mut HashMap<String, String>,
     ) {
         if !self.config.index_document_text {
             return;
         }
         for row in rows {
+            if cancel.load(Ordering::Relaxed) {
+                return;
+            }
             if !row.extract_text || row.is_dir {
                 continue;
             }
@@ -1877,7 +2318,8 @@ impl FileIndex {
             return Ok(extracted);
         }
         let existing = self.load_existing_snippet_meta()?;
-        self.extract_snippets_into(rows, &existing, &mut extracted);
+        let never_cancel = AtomicBool::new(false);
+        self.extract_snippets_into(rows, &existing, &never_cancel, &mut extracted);
         Ok(extracted)
     }
 
@@ -1894,6 +2336,7 @@ impl FileIndex {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn apply_full_scan(
         &self,
         rows: &[IndexRow],
@@ -1901,33 +2344,98 @@ impl FileIndex {
         dirs: &[DirRecord],
         seen_paths: &HashSet<String>,
         seen_dirs: &HashSet<String>,
+        scan_started_at: i64,
         indexed_at: i64,
     ) -> Result<(), FileError> {
         let mut conn = self.writer.lock().map_err(|_| FileError::LockPoisoned)?;
+
+        // Load existing (mtime_ns, size_bytes, dev, ino, is_dir) to skip unchanged FTS rewrites.
+        let existing_files: HashMap<String, (i64, u64, u64, u64, bool)> = {
+            let mut stmt = conn.prepare(
+                "SELECT path, mtime_ns, size_bytes, dev, ino, is_dir FROM files",
+            )?;
+            let iter = stmt.query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    (
+                        r.get::<_, i64>(1)?,
+                        r.get::<_, i64>(2)?.max(0) as u64,
+                        r.get::<_, i64>(3)?.max(0) as u64,
+                        r.get::<_, i64>(4)?.max(0) as u64,
+                        r.get::<_, i64>(5)? != 0,
+                    ),
+                ))
+            })?;
+            let mut map = HashMap::new();
+            for item in iter {
+                let (p, meta) = item?;
+                map.insert(p, meta);
+            }
+            map
+        };
 
         // Upsert files in chunked transactions (<= 500 rows/tx).
         for chunk in rows.chunks(SCAN_TX_CHUNK_SIZE) {
             let tx = conn.transaction()?;
             for row in chunk {
-                let carried = find_rename_carried_snippet(&tx, row)?;
-                upsert_file_row(&tx, row, indexed_at)?;
-                if let Some(text) = snippets.get(&row.path) {
-                    upsert_snippet_row(&tx, &row.path, row.mtime_ns, row.size_bytes, text)?;
-                } else if let Some(text) = carried {
-                    upsert_snippet_row(&tx, &row.path, row.mtime_ns, row.size_bytes, &text)?;
+                let unchanged = existing_files.get(&row.path).is_some_and(|&(mt, sz, d, i, dir)| {
+                    mt == row.mtime_ns
+                        && sz == row.size_bytes
+                        && d == row.dev
+                        && i == row.ino
+                        && dir == row.is_dir
+                });
+                let carried = if self.config.index_document_text
+                    && row.extract_text
+                    && !snippets.contains_key(&row.path)
+                    && !unchanged
+                {
+                    find_rename_carried_snippet(&tx, row)?
+                } else {
+                    None
+                };
+                if !unchanged {
+                    upsert_file_row(&tx, row, indexed_at)?;
+                }
+                if self.config.index_document_text && row.extract_text {
+                    if let Some(text) = snippets.get(&row.path) {
+                        upsert_snippet_row(&tx, &row.path, row.mtime_ns, row.size_bytes, text)?;
+                    } else if let Some(text) = carried {
+                        upsert_snippet_row(&tx, &row.path, row.mtime_ns, row.size_bytes, &text)?;
+                    } else {
+                        // Purge any stale snippet whose (mtime_ns, size_bytes) no longer match
+                        // (e.g. emptied file, password-protected PDF, size cap, or timeout).
+                        tx.execute(
+                            "DELETE FROM file_snippets WHERE path = ?1 AND (mtime_ns != ?2 OR size_bytes != ?3)",
+                            params![row.path, row.mtime_ns, row.size_bytes as i64],
+                        )?;
+                    }
+                } else {
+                    tx.execute(
+                        "DELETE FROM file_snippets WHERE path = ?1",
+                        params![row.path],
+                    )?;
                 }
             }
             tx.commit()?;
         }
 
-        // Remove stale files and update tracked directories in chunked transactions.
+        // Remove stale files (never wiping files added concurrently by the watcher mid-scan!)
+        // and update tracked directories in chunked transactions.
         let stale_paths: Vec<String> = {
-            let mut stmt = conn.prepare("SELECT path FROM files")?;
-            let iter = stmt.query_map([], |r| r.get::<_, String>(0))?;
+            let mut stmt = conn.prepare("SELECT path, indexed_at FROM files")?;
+            let iter = stmt.query_map([], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
+            })?;
             let mut stale = Vec::new();
-            for p in iter {
-                let p = p?;
+            for item in iter {
+                let (p, row_indexed_at) = item?;
                 if !seen_paths.contains(&p) {
+                    if row_indexed_at >= scan_started_at
+                        && self.is_live_indexed_path_eligible(Path::new(&p))
+                    {
+                        continue;
+                    }
                     stale.push(p);
                 }
             }
@@ -1945,9 +2453,12 @@ impl FileIndex {
             let mut stmt = conn.prepare("SELECT path FROM directories")?;
             let iter = stmt.query_map([], |r| r.get::<_, String>(0))?;
             let mut stale = Vec::new();
-            for d in iter {
-                let d = d?;
+            for item in iter {
+                let d = item?;
                 if !seen_dirs.contains(&d) {
+                    if self.is_dir_watchable(Path::new(&d)) {
+                        continue;
+                    }
                     stale.push(d);
                 }
             }
@@ -1972,6 +2483,7 @@ impl FileIndex {
         )?;
         tx.commit()?;
         self.db_generation.fetch_add(1, Ordering::Release);
+        self.files_dirty_gen.fetch_add(1, Ordering::Release);
         set_db_permissions_0600(&self.config.db_path);
 
         Ok(())
@@ -1993,31 +2505,76 @@ impl FileIndex {
         for chunk in rows.chunks(SCAN_TX_CHUNK_SIZE) {
             let tx = conn.transaction()?;
             for row in chunk {
-                let carried = find_rename_carried_snippet(&tx, row)?;
-                upsert_file_row(&tx, row, indexed_at)?;
-                if let Some(text) = snippets.get(&row.path) {
-                    upsert_snippet_row(&tx, &row.path, row.mtime_ns, row.size_bytes, text)?;
-                } else if let Some(text) = carried {
-                    upsert_snippet_row(&tx, &row.path, row.mtime_ns, row.size_bytes, &text)?;
+                let existing_unchanged: bool = tx
+                    .query_row(
+                        "SELECT mtime_ns, size_bytes, dev, ino, is_dir FROM files WHERE path = ?1",
+                        params![row.path],
+                        |r| {
+                            Ok((
+                                r.get::<_, i64>(0)?,
+                                r.get::<_, i64>(1)?.max(0) as u64,
+                                r.get::<_, i64>(2)?.max(0) as u64,
+                                r.get::<_, i64>(3)?.max(0) as u64,
+                                r.get::<_, i64>(4)? != 0,
+                            ))
+                        },
+                    )
+                    .optional()?
+                    .is_some_and(|(mt, sz, d, i, dir)| {
+                        mt == row.mtime_ns
+                            && sz == row.size_bytes
+                            && d == row.dev
+                            && i == row.ino
+                            && dir == row.is_dir
+                    });
+                let carried = if self.config.index_document_text
+                    && row.extract_text
+                    && !snippets.contains_key(&row.path)
+                    && !existing_unchanged
+                {
+                    find_rename_carried_snippet(&tx, row)?
+                } else {
+                    None
+                };
+                if !existing_unchanged {
+                    upsert_file_row(&tx, row, indexed_at)?;
+                }
+                if self.config.index_document_text && row.extract_text {
+                    if let Some(text) = snippets.get(&row.path) {
+                        upsert_snippet_row(&tx, &row.path, row.mtime_ns, row.size_bytes, text)?;
+                    } else if let Some(text) = carried {
+                        upsert_snippet_row(&tx, &row.path, row.mtime_ns, row.size_bytes, &text)?;
+                    } else {
+                        tx.execute(
+                            "DELETE FROM file_snippets WHERE path = ?1 AND (mtime_ns != ?2 OR size_bytes != ?3)",
+                            params![row.path, row.mtime_ns, row.size_bytes as i64],
+                        )?;
+                    }
+                } else {
+                    tx.execute(
+                        "DELETE FROM file_snippets WHERE path = ?1",
+                        params![row.path],
+                    )?;
                 }
             }
             tx.commit()?;
         }
 
-        // Prune stale rows within rescanned scopes only.
-        let mut stale_paths = Vec::new();
-        let mut stale_dirs = Vec::new();
+        // Prune stale rows within rescanned scopes only (including `path = ?1` so a directory
+        // that transitions from a Folder landmark to `.orcaignore` is cleanly purged too).
+        let mut stale_paths_set = HashSet::new();
+        let mut stale_dirs_set = HashSet::new();
         for scope in scopes {
             let prefix = format!("{scope}/");
             {
                 let mut stmt = conn.prepare(
-                    "SELECT path FROM files WHERE dir = ?1 OR substr(path, 1, length(?2)) = ?2",
+                    "SELECT path FROM files WHERE path = ?1 OR dir = ?1 OR substr(path, 1, length(?2)) = ?2",
                 )?;
                 let iter = stmt.query_map(params![scope, prefix], |r| r.get::<_, String>(0))?;
                 for p in iter {
                     let p = p?;
                     if !seen_paths.contains(&p) {
-                        stale_paths.push(p);
+                        stale_paths_set.insert(p);
                     }
                 }
             }
@@ -2029,11 +2586,13 @@ impl FileIndex {
                 for d in iter {
                     let d = d?;
                     if !seen_dirs.contains(&d) {
-                        stale_dirs.push(d);
+                        stale_dirs_set.insert(d);
                     }
                 }
             }
         }
+        let stale_paths: Vec<String> = stale_paths_set.into_iter().collect();
+        let stale_dirs: Vec<String> = stale_dirs_set.into_iter().collect();
 
         for chunk in stale_paths.chunks(SCAN_TX_CHUNK_SIZE) {
             let tx = conn.transaction()?;
@@ -2056,6 +2615,7 @@ impl FileIndex {
         }
         tx.commit()?;
         self.db_generation.fetch_add(1, Ordering::Release);
+        self.files_dirty_gen.fetch_add(1, Ordering::Release);
         set_db_permissions_0600(&self.config.db_path);
         Ok(())
     }
@@ -2078,25 +2638,53 @@ impl FileIndex {
         if !canon.starts_with(root) || is_network_or_fuse_mount(&canon) {
             return Ok(());
         }
-        if has_hidden_or_sensitive_relative(&canon, root) {
+        if canon != *root && has_hidden_or_sensitive_relative(&canon, root) {
             return Ok(());
         }
 
         if meta.is_dir() {
+            // Walk ancestors up to `root` — REFUSE if any strict ancestor is opted out or a
+            // landmark boundary, and purge if `canon` itself is opted out!
+            match self.evaluate_dir_policy(&canon, root) {
+                DirInspection::IgnoreCompletely => {
+                    self.delete_path(&canon)?;
+                    return Ok(());
+                }
+                DirInspection::LandmarkBoundary | DirInspection::Traverse => {}
+            }
             let depth = canon
                 .strip_prefix(root)
                 .map(|r| r.components().count())
                 .unwrap_or(0);
+            let never_cancel = AtomicBool::new(false);
             let mut visited = HashSet::new();
+            let mut pruned_prefixes = Vec::new();
             let mut rows = Vec::new();
             let mut dirs = Vec::new();
-            self.walk_root_subtree(root, &canon, depth, &mut visited, &mut rows, &mut dirs);
+            self.walk_root_subtree(
+                root,
+                &canon,
+                depth,
+                &never_cancel,
+                &mut visited,
+                &mut pruned_prefixes,
+                &mut rows,
+                &mut dirs,
+            );
             let snippets = self.extract_needed_snippets(&rows)?;
             let indexed_at = now_unix_secs();
             let seen_paths: HashSet<String> = rows.iter().map(|r| r.path.clone()).collect();
             let seen_dirs: HashSet<String> = dirs.iter().map(|d| d.path.clone()).collect();
             let scope = vec![canon.to_string_lossy().to_string()];
-            return self.apply_scoped_update(&scope, &rows, &snippets, &dirs, &seen_paths, &seen_dirs, indexed_at);
+            return self.apply_scoped_update(
+                &scope,
+                &rows,
+                &snippets,
+                &dirs,
+                &seen_paths,
+                &seen_dirs,
+                indexed_at,
+            );
         }
 
         if !meta.is_file() {
@@ -2109,13 +2697,30 @@ impl FileIndex {
         if is_hidden_or_sensitive_name(name) || is_temp_artifact_name(name) {
             return Ok(());
         }
+        // Walk ancestors of the file's parent up to `root` to enforce `.orcaignore`,
+        // `CACHEDIR.TAG`, and `LandmarkBoundary`!
+        let Some(parent_dir) = canon.parent() else {
+            return Ok(());
+        };
+        match self.evaluate_dir_policy(parent_dir, root) {
+            DirInspection::IgnoreCompletely => {
+                self.delete_path(&canon)?;
+                return Ok(());
+            }
+            DirInspection::LandmarkBoundary if !is_landmark_top_doc(name) => {
+                self.delete_path(&canon)?;
+                return Ok(());
+            }
+            DirInspection::LandmarkBoundary | DirInspection::Traverse => {}
+        }
+
         let text_allowed =
             self.config.index_document_text && root_allows_text_extraction(root, &self.allowed_roots);
         let Some(row) = build_file_row(&canon, name, root, text_allowed) else {
             return Ok(());
         };
 
-        let existing_match = {
+        let existing_match = if self.config.index_document_text && row.extract_text {
             let conn = self.reader.lock().map_err(|_| FileError::LockPoisoned)?;
             conn.query_row(
                 "SELECT mtime_ns, size_bytes FROM file_snippets WHERE path = ?1",
@@ -2124,9 +2729,11 @@ impl FileIndex {
             )
             .optional()?
             .is_some_and(|(mt, sz)| mt == row.mtime_ns && sz == row.size_bytes)
+        } else {
+            false
         };
 
-        let snippet = if row.extract_text && !existing_match {
+        let snippet = if self.config.index_document_text && row.extract_text && !existing_match {
             self.extract_snippet_for_file(Path::new(&row.path), &row.ext, row.size_bytes)
         } else {
             None
@@ -2134,19 +2741,35 @@ impl FileIndex {
 
         let mut conn = self.writer.lock().map_err(|_| FileError::LockPoisoned)?;
         let tx = conn.transaction()?;
-        let carried = if snippet.is_none() && !existing_match {
+        let carried = if self.config.index_document_text
+            && row.extract_text
+            && snippet.is_none()
+            && !existing_match
+        {
             find_rename_carried_snippet(&tx, &row)?
         } else {
             None
         };
         upsert_file_row(&tx, &row, now_unix_secs())?;
-        if let Some(text) = snippet.or(carried) {
-            if !text.trim().is_empty() {
+        if self.config.index_document_text && row.extract_text {
+            if let Some(text) = snippet.or(carried).filter(|t| !t.trim().is_empty()) {
                 upsert_snippet_row(&tx, &row.path, row.mtime_ns, row.size_bytes, &text)?;
+            } else if !existing_match {
+                // Explicitly remove any stale snippet when extraction returns None/empty!
+                tx.execute(
+                    "DELETE FROM file_snippets WHERE path = ?1",
+                    params![row.path],
+                )?;
             }
+        } else {
+            tx.execute(
+                "DELETE FROM file_snippets WHERE path = ?1",
+                params![row.path],
+            )?;
         }
         tx.commit()?;
         self.db_generation.fetch_add(1, Ordering::Release);
+        self.files_dirty_gen.fetch_add(1, Ordering::Release);
         set_db_permissions_0600(&self.config.db_path);
         Ok(())
     }
@@ -2165,15 +2788,60 @@ impl FileIndex {
         let Ok(canon_new) = fs::canonicalize(new_path) else {
             return self.delete_path(old_path);
         };
-        if !canon_new.starts_with(root) || has_hidden_or_sensitive_relative(&canon_new, root) {
+        if !canon_new.starts_with(root)
+            || is_network_or_fuse_mount(&canon_new)
+            || (canon_new != *root && has_hidden_or_sensitive_relative(&canon_new, root))
+        {
             return self.delete_path(old_path);
         }
 
         if meta.is_dir() {
             let old_str = old_path.to_string_lossy().to_string();
             let new_str = canon_new.to_string_lossy().to_string();
-            self.rename_directory_prefix(&old_str, &new_str)?;
-            return Ok(());
+            match self.evaluate_dir_policy(&canon_new, root) {
+                DirInspection::IgnoreCompletely => {
+                    return self.delete_path(old_path);
+                }
+                DirInspection::LandmarkBoundary => {
+                    if old_str != new_str {
+                        self.delete_path(old_path)?;
+                    }
+                    return self.upsert_single_path(&canon_new);
+                }
+                DirInspection::Traverse => {
+                    // Check whether `old_path` was previously tracked as a traversed directory
+                    // under a compatible text-extraction policy. When moving a directory from a
+                    // landmark root (e.g. `~/Work`) into a full-index root (e.g. `~/Documents`),
+                    // `old_path` was NOT in `directories` — walk & index its full contents!
+                    let old_is_tracked_dir = {
+                        let conn = self.reader.lock().map_err(|_| FileError::LockPoisoned)?;
+                        conn.query_row(
+                            "SELECT 1 FROM directories WHERE path = ?1",
+                            params![old_str],
+                            |_| Ok(()),
+                        )
+                        .optional()?
+                        .is_some()
+                    };
+                    let old_text_allowed = self.owner_root_for(old_path).is_some_and(|r| {
+                        self.config.index_document_text
+                            && root_allows_text_extraction(r, &self.allowed_roots)
+                    });
+                    let new_text_allowed = self.config.index_document_text
+                        && root_allows_text_extraction(root, &self.allowed_roots);
+                    if !old_is_tracked_dir || (!old_text_allowed && new_text_allowed) {
+                        // Index new location FIRST so any existing snippets can carry over by (dev, ino),
+                        // then delete old rows cleanly.
+                        self.upsert_single_path(&canon_new)?;
+                        if old_str != new_str {
+                            self.delete_path(old_path)?;
+                        }
+                        return Ok(());
+                    }
+                    self.rename_directory_prefix(&old_str, &new_str, new_text_allowed)?;
+                    return Ok(());
+                }
+            }
         }
 
         let Some(new_name) = canon_new.file_name().and_then(OsStr::to_str) else {
@@ -2181,6 +2849,16 @@ impl FileIndex {
         };
         if is_hidden_or_sensitive_name(new_name) || is_temp_artifact_name(new_name) {
             return self.delete_path(old_path);
+        }
+        let Some(parent_dir) = canon_new.parent() else {
+            return self.delete_path(old_path);
+        };
+        match self.evaluate_dir_policy(parent_dir, root) {
+            DirInspection::IgnoreCompletely => return self.delete_path(old_path),
+            DirInspection::LandmarkBoundary if !is_landmark_top_doc(new_name) => {
+                return self.delete_path(old_path);
+            }
+            DirInspection::LandmarkBoundary | DirInspection::Traverse => {}
         }
 
         let text_allowed =
@@ -2193,22 +2871,26 @@ impl FileIndex {
         let mut conn = self.writer.lock().map_err(|_| FileError::LockPoisoned)?;
         let tx = conn.transaction()?;
 
-        let preserved_snippet: Option<(i64, u64, String)> = tx
-            .query_row(
-                "SELECT mtime_ns, size_bytes, snippet FROM file_snippets WHERE path = ?1",
-                params![old_str],
-                |r| {
-                    Ok((
-                        r.get::<_, i64>(0)?,
-                        r.get::<_, i64>(1)?.max(0) as u64,
-                        r.get::<_, String>(2)?,
-                    ))
-                },
-            )
-            .optional()?;
+        let preserved_snippet: Option<(i64, u64, String)> =
+            if self.config.index_document_text && row.extract_text {
+                tx.query_row(
+                    "SELECT mtime_ns, size_bytes, snippet FROM file_snippets WHERE path = ?1",
+                    params![old_str],
+                    |r| {
+                        Ok((
+                            r.get::<_, i64>(0)?,
+                            r.get::<_, i64>(1)?.max(0) as u64,
+                            r.get::<_, String>(2)?,
+                        ))
+                    },
+                )
+                .optional()?
+            } else {
+                None
+            };
 
         let preserved_valid = preserved_snippet.and_then(|(mt, sz, text)| {
-            (mt == row.mtime_ns && sz == row.size_bytes).then_some(text)
+            (mt == row.mtime_ns && sz == row.size_bytes && !text.trim().is_empty()).then_some(text)
         });
 
         if old_str != row.path {
@@ -2220,15 +2902,21 @@ impl FileIndex {
             upsert_snippet_row(&tx, &row.path, row.mtime_ns, row.size_bytes, &text)?;
             tx.commit()?;
             self.db_generation.fetch_add(1, Ordering::Release);
+            self.files_dirty_gen.fetch_add(1, Ordering::Release);
             return Ok(());
         }
+        tx.execute(
+            "DELETE FROM file_snippets WHERE path = ?1",
+            params![row.path],
+        )?;
         tx.commit()?;
         self.db_generation.fetch_add(1, Ordering::Release);
+        self.files_dirty_gen.fetch_add(1, Ordering::Release);
         drop(conn);
 
         // Defense-in-depth: if the old row was already purged (e.g. concurrent read-time stat())
         // or didn't yet have a snippet, extract it outside the DB lock.
-        if row.extract_text {
+        if self.config.index_document_text && row.extract_text {
             if let Some(text) =
                 self.extract_snippet_for_file(Path::new(&row.path), &row.ext, row.size_bytes)
             {
@@ -2238,13 +2926,19 @@ impl FileIndex {
                     upsert_snippet_row(&tx, &row.path, row.mtime_ns, row.size_bytes, &text)?;
                     tx.commit()?;
                     self.db_generation.fetch_add(1, Ordering::Release);
+                    self.files_dirty_gen.fetch_add(1, Ordering::Release);
                 }
             }
         }
         Ok(())
     }
 
-    fn rename_directory_prefix(&self, old_dir: &str, new_dir: &str) -> Result<(), FileError> {
+    fn rename_directory_prefix(
+        &self,
+        old_dir: &str,
+        new_dir: &str,
+        keep_snippets: bool,
+    ) -> Result<(), FileError> {
         struct RenamedRow {
             old_path: String,
             ext: String,
@@ -2266,18 +2960,19 @@ impl FileIndex {
                 "SELECT f.path, f.ext, f.kind, f.size_bytes, f.mtime_ns, f.dev, f.ino, f.is_dir,
                         s.mtime_ns, s.size_bytes, s.snippet
                  FROM files f
-                 LEFT JOIN file_snippets s ON s.path = f.path
+                 LEFT JOIN file_snippets s
+                   ON s.path = f.path AND s.mtime_ns = f.mtime_ns AND s.size_bytes = f.size_bytes
                  WHERE f.path = ?1 OR substr(f.path, 1, length(?2)) = ?2",
             )?;
             let iter = stmt.query_map(params![old_dir, old_prefix], |r| {
                 let snip: Option<String> = r.get(10)?;
                 let snippet = match snip {
-                    Some(text) => Some((
+                    Some(text) if keep_snippets => Some((
                         r.get::<_, i64>(8)?,
                         r.get::<_, i64>(9)?.max(0) as u64,
                         text,
                     )),
-                    None => None,
+                    _ => None,
                 };
                 Ok(RenamedRow {
                     old_path: r.get::<_, String>(0)?,
@@ -2387,6 +3082,7 @@ impl FileIndex {
         }
         tx.commit()?;
         self.db_generation.fetch_add(1, Ordering::Release);
+        self.files_dirty_gen.fetch_add(1, Ordering::Release);
         set_db_permissions_0600(&self.config.db_path);
         Ok(())
     }
@@ -2407,6 +3103,7 @@ impl FileIndex {
         )?;
         tx.commit()?;
         self.db_generation.fetch_add(1, Ordering::Release);
+        self.files_dirty_gen.fetch_add(1, Ordering::Release);
         set_db_permissions_0600(&self.config.db_path);
         Ok(())
     }
@@ -2553,7 +3250,7 @@ fn upsert_file_row(
     row: &IndexRow,
     indexed_at: i64,
 ) -> Result<(), FileError> {
-    tx.execute(
+    let rowid: i64 = tx.query_row(
         "INSERT INTO files(path, dir, name, stem_tokens, ext, kind, size_bytes, mtime_ns, dev, ino, is_dir, indexed_at)
          VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
          ON CONFLICT(path) DO UPDATE SET
@@ -2567,7 +3264,8 @@ fn upsert_file_row(
             dev = excluded.dev,
             ino = excluded.ino,
             is_dir = excluded.is_dir,
-            indexed_at = excluded.indexed_at",
+            indexed_at = excluded.indexed_at
+         RETURNING rowid",
         params![
             row.path,
             row.dir,
@@ -2582,11 +3280,13 @@ fn upsert_file_row(
             i64::from(row.is_dir),
             indexed_at,
         ],
+        |r| r.get(0),
     )?;
-    tx.execute("DELETE FROM files_fts WHERE path = ?1", params![row.path])?;
+    tx.execute("DELETE FROM files_fts WHERE rowid = ?1", params![rowid])?;
     tx.execute(
-        "INSERT INTO files_fts(path, name, stem_tokens, dir, kind) VALUES(?1, ?2, ?3, ?4, ?5)",
+        "INSERT INTO files_fts(rowid, path, name, stem_tokens, dir, kind) VALUES(?1, ?2, ?3, ?4, ?5, ?6)",
         params![
+            rowid,
             row.path,
             row.name,
             row.stem_tokens,
@@ -2605,22 +3305,24 @@ fn upsert_snippet_row(
     snippet: &str,
 ) -> Result<(), FileError> {
     let cleaned = truncate_chars(&sanitize_text_output(snippet), MAX_STORED_SNIPPET_CHARS);
-    tx.execute(
+    let rowid: i64 = tx.query_row(
         "INSERT INTO file_snippets(path, mtime_ns, size_bytes, snippet)
          VALUES(?1, ?2, ?3, ?4)
          ON CONFLICT(path) DO UPDATE SET
             mtime_ns = excluded.mtime_ns,
             size_bytes = excluded.size_bytes,
-            snippet = excluded.snippet",
+            snippet = excluded.snippet
+         RETURNING rowid",
         params![path, mtime_ns, size_bytes as i64, cleaned],
+        |r| r.get(0),
     )?;
     tx.execute(
-        "DELETE FROM file_snippets_fts WHERE path = ?1",
-        params![path],
+        "DELETE FROM file_snippets_fts WHERE rowid = ?1",
+        params![rowid],
     )?;
     tx.execute(
-        "INSERT INTO file_snippets_fts(path, snippet) VALUES(?1, ?2)",
-        params![path, cleaned],
+        "INSERT INTO file_snippets_fts(rowid, path, snippet) VALUES(?1, ?2, ?3)",
+        params![rowid, path, cleaned],
     )?;
     Ok(())
 }
@@ -3060,6 +3762,19 @@ impl FileIndex {
     where
         F: FnOnce(FileIndexStatus) + Send + 'static,
     {
+        self.spawn_watcher_with_options(cancel, WATCHER_DEGRADED_COOLDOWN, on_ready)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn spawn_watcher_with_options<F>(
+        self: &Arc<Self>,
+        cancel: CancellationToken,
+        degraded_cooldown: Duration,
+        on_ready: F,
+    ) -> Result<tokio::task::JoinHandle<()>, FileError>
+    where
+        F: FnOnce(FileIndexStatus) + Send + 'static,
+    {
         if !self.config.watch_enabled {
             let index = Arc::clone(self);
             return Ok(tokio::spawn(async move {
@@ -3072,7 +3787,7 @@ impl FileIndex {
 
         let index = Arc::clone(self);
         let join = tokio::task::spawn_blocking(move || {
-            index.run_watcher_loop(handle, cancel, on_ready);
+            index.run_watcher_loop(handle, cancel, degraded_cooldown, on_ready);
         });
         Ok(join)
     }
@@ -3097,6 +3812,7 @@ impl FileIndex {
         &self,
         handle: inotify_ffi::InotifyHandle,
         cancel: CancellationToken,
+        degraded_cooldown: Duration,
         on_ready: F,
     ) where
         F: FnOnce(FileIndexStatus),
@@ -3107,7 +3823,8 @@ impl FileIndex {
         let mut wd_to_path: HashMap<i32, PathBuf> = HashMap::new();
         let mut path_to_wd: HashMap<PathBuf, i32> = HashMap::new();
         let mut dir_rates: HashMap<i32, (Instant, usize)> = HashMap::new();
-        let mut pending_moves: HashMap<u32, (PathBuf, Instant)> = HashMap::new();
+        let mut degraded_at: HashMap<PathBuf, Instant> = HashMap::new();
+        let mut pending_moves: HashMap<u32, (PathBuf, bool, Instant)> = HashMap::new();
         let mut debounced: HashMap<PathBuf, (PendingEvent, Instant)> = HashMap::new();
 
         let register_watch = |dir: &Path,
@@ -3116,32 +3833,12 @@ impl FileIndex {
             if path_to_wd.contains_key(dir) {
                 return;
             }
+            // Walk ancestors up to matching allowed root — refuse if opted out or inside landmark.
+            if !self.is_dir_watchable(dir) {
+                return;
+            }
             if wd_to_path.len() >= max_watches {
                 let _ = self.mark_dir_degraded(dir);
-                return;
-            }
-            let Some(root) = self.owner_root_for(dir) else {
-                return;
-            };
-            let Ok(meta) = fs::symlink_metadata(dir) else {
-                return;
-            };
-            if meta.file_type().is_symlink()
-                || !meta.is_dir()
-                || is_network_or_fuse_mount(dir)
-            {
-                return;
-            }
-            if dir != root && has_hidden_or_sensitive_relative(dir, root) {
-                return;
-            }
-            let depth = dir
-                .strip_prefix(root)
-                .map(|r| r.components().count())
-                .unwrap_or(0);
-            let (inspection, _) =
-                inspect_directory(dir, depth, is_work_root(root), &self.non_utf8_skipped);
-            if inspection != DirInspection::Traverse {
                 return;
             }
             if let Ok(wd) = handle.add_watch(dir) {
@@ -3153,8 +3850,84 @@ impl FileIndex {
             }
         };
 
-        // Seed watches from tracked non-degraded directories (plus allowed roots).
-        let seed_dirs: Vec<PathBuf> = {
+        let register_watch_recursive = |start_dir: &Path,
+                                        wd_to_path: &mut HashMap<i32, PathBuf>,
+                                        path_to_wd: &mut HashMap<PathBuf, i32>| {
+            let Some(root) = self.owner_root_for(start_dir) else {
+                return;
+            };
+            if !self.is_dir_watchable(start_dir) {
+                return;
+            }
+            let Ok(start_canon) = fs::canonicalize(start_dir) else {
+                return;
+            };
+            let start_depth = start_canon
+                .strip_prefix(root)
+                .map(|r| r.components().count())
+                .unwrap_or(0);
+            let work_root = is_work_root(root);
+            let mut visited: HashSet<PathBuf> = HashSet::new();
+            let mut stack: Vec<(PathBuf, usize)> = vec![(start_canon, start_depth)];
+
+            while let Some((dir, depth)) = stack.pop() {
+                let Ok(meta) = fs::symlink_metadata(&dir) else {
+                    continue;
+                };
+                if meta.file_type().is_symlink() || !meta.is_dir() {
+                    continue;
+                }
+                let Ok(canon_dir) = fs::canonicalize(&dir) else {
+                    continue;
+                };
+                if !canon_dir.starts_with(root) || is_network_or_fuse_mount(&canon_dir) {
+                    continue;
+                }
+                if canon_dir != *root && has_hidden_or_sensitive_relative(&canon_dir, root) {
+                    continue;
+                }
+                if !visited.insert(canon_dir.clone()) {
+                    continue;
+                }
+                let (inspection, children) =
+                    inspect_directory(&canon_dir, depth, work_root, &self.non_utf8_skipped);
+                if inspection != DirInspection::Traverse {
+                    continue;
+                }
+                register_watch(&canon_dir, wd_to_path, path_to_wd);
+                for child in children {
+                    if child.is_dir {
+                        stack.push((child.path, depth + 1));
+                    }
+                }
+            }
+        };
+
+        let unwatch_subtree = |prefix: &Path,
+                               wd_to_path: &mut HashMap<i32, PathBuf>,
+                               path_to_wd: &mut HashMap<PathBuf, i32>,
+                               dir_rates: &mut HashMap<i32, (Instant, usize)>,
+                               degraded_at: &mut HashMap<PathBuf, Instant>| {
+            let removed: Vec<(i32, PathBuf)> = wd_to_path
+                .iter()
+                .filter(|(_, p)| *p == prefix || p.starts_with(prefix))
+                .map(|(&w, p)| (w, p.clone()))
+                .collect();
+            for (w, p) in removed {
+                handle.rm_watch(w);
+                wd_to_path.remove(&w);
+                path_to_wd.remove(&p);
+                dir_rates.remove(&w);
+                degraded_at.remove(&p);
+            }
+            degraded_at.retain(|p, _| p != prefix && !p.starts_with(prefix));
+            self.watched_dirs.store(wd_to_path.len(), Ordering::Relaxed);
+        };
+
+        let seed_all_watches = |wd_to_path: &mut HashMap<i32, PathBuf>,
+                                path_to_wd: &mut HashMap<PathBuf, i32>,
+                                dir_rates: &mut HashMap<i32, (Instant, usize)>,
+                                degraded_at: &mut HashMap<PathBuf, Instant>| {
             let mut list = Vec::new();
             if let Ok(conn) = self.reader.lock() {
                 if let Ok(mut stmt) =
@@ -3170,11 +3943,37 @@ impl FileIndex {
             for root in &self.allowed_roots {
                 list.push(root.clone());
             }
-            list
+            for dir in list {
+                register_watch(&dir, wd_to_path, path_to_wd);
+                if path_to_wd.contains_key(&dir) {
+                    degraded_at.remove(&dir);
+                }
+            }
+            // Drop any previously held watches that became opted-out or deleted during scan.
+            let stale: Vec<(i32, PathBuf)> = wd_to_path
+                .iter()
+                .filter(|(_, p)| !self.is_dir_watchable(p))
+                .map(|(&w, p)| (w, p.clone()))
+                .collect();
+            for (w, p) in stale {
+                handle.rm_watch(w);
+                wd_to_path.remove(&w);
+                path_to_wd.remove(&p);
+                dir_rates.remove(&w);
+                degraded_at.remove(&p);
+            }
+            self.watched_dirs.store(wd_to_path.len(), Ordering::Relaxed);
         };
-        for dir in seed_dirs {
-            register_watch(&dir, &mut wd_to_path, &mut path_to_wd);
-        }
+
+        // Snapshot reseed generation BEFORE initial seed so any concurrent startup reconcile
+        // finishing mid-seed triggers a re-seed pass on the first loop tick (zero race window).
+        let mut last_reseed_gen = self.watch_reseed_gen.load(Ordering::Acquire);
+        seed_all_watches(
+            &mut wd_to_path,
+            &mut path_to_wd,
+            &mut dir_rates,
+            &mut degraded_at,
+        );
         on_ready(self.status());
 
         let mut buf = vec![0u8; 32 * 1024];
@@ -3214,7 +4013,9 @@ impl FileIndex {
 
                         if (hdr.mask & IN_IGNORED) != 0 {
                             if let Some(old_p) = wd_to_path.remove(&hdr.wd) {
-                                path_to_wd.remove(&old_p);
+                                if path_to_wd.get(&old_p) == Some(&hdr.wd) {
+                                    path_to_wd.remove(&old_p);
+                                }
                                 dir_rates.remove(&hdr.wd);
                                 self.watched_dirs.store(wd_to_path.len(), Ordering::Relaxed);
                             }
@@ -3225,32 +4026,14 @@ impl FileIndex {
                             continue;
                         };
 
-                        // Per-directory circuit breaker (> 200 events/sec -> rm_watch + degraded = 1).
-                        let rate = dir_rates.entry(hdr.wd).or_insert((now, 0));
-                        if now.duration_since(rate.0) >= Duration::from_secs(1) {
-                            *rate = (now, 1);
-                        } else {
-                            rate.1 += 1;
-                            if rate.1 > WATCHER_CIRCUIT_BREAKER_PER_SEC {
-                                handle.rm_watch(hdr.wd);
-                                wd_to_path.remove(&hdr.wd);
-                                path_to_wd.remove(&dir_path);
-                                dir_rates.remove(&hdr.wd);
-                                self.watched_dirs.store(wd_to_path.len(), Ordering::Relaxed);
-                                let _ = self.mark_dir_degraded(&dir_path);
-                                tracing::warn!(
-                                    dir = %dir_path.display(),
-                                    "inotify circuit breaker tripped (>200 events/s); marked degraded"
-                                );
-                                continue;
-                            }
-                        }
-
                         if (hdr.mask & IN_DELETE_SELF) != 0 {
                             handle.rm_watch(hdr.wd);
                             wd_to_path.remove(&hdr.wd);
-                            path_to_wd.remove(&dir_path);
+                            if path_to_wd.get(&dir_path) == Some(&hdr.wd) {
+                                path_to_wd.remove(&dir_path);
+                            }
                             dir_rates.remove(&hdr.wd);
+                            degraded_at.remove(&dir_path);
                             self.watched_dirs.store(wd_to_path.len(), Ordering::Relaxed);
                             debounced.insert(dir_path, (PendingEvent::Delete, now));
                             continue;
@@ -3282,75 +4065,232 @@ impl FileIndex {
                         };
 
                         if name_str == ".orcaignore" || name_str == "CACHEDIR.TAG" {
-                            // Only unwatch & purge subtree when an opt-out marker is added/written
-                            // (never when `.orcaignore` / `CACHEDIR.TAG` is deleted).
+                            if hdr.cookie != 0 && (hdr.mask & IN_MOVED_TO) != 0 {
+                                if let Some((old_path, old_ignored, _)) =
+                                    pending_moves.remove(&hdr.cookie)
+                                {
+                                    if !old_ignored
+                                        && old_path != dir_path
+                                        && !old_path.starts_with(&dir_path)
+                                    {
+                                        unwatch_subtree(
+                                            &old_path,
+                                            &mut wd_to_path,
+                                            &mut path_to_wd,
+                                            &mut dir_rates,
+                                            &mut degraded_at,
+                                        );
+                                        debounced.insert(old_path, (PendingEvent::Delete, now));
+                                    }
+                                }
+                            }
+                            // Only unwatch & purge entire subtree when an opt-out marker is
+                            // added/written (never when `.orcaignore` / `CACHEDIR.TAG` is deleted).
                             if (hdr.mask & (IN_CREATE | IN_MOVED_TO | IN_CLOSE_WRITE)) != 0 {
-                                handle.rm_watch(hdr.wd);
-                                wd_to_path.remove(&hdr.wd);
-                                path_to_wd.remove(&dir_path);
-                                dir_rates.remove(&hdr.wd);
-                                self.watched_dirs.store(wd_to_path.len(), Ordering::Relaxed);
-                                debounced.insert(dir_path, (PendingEvent::Delete, now));
+                                unwatch_subtree(
+                                    &dir_path,
+                                    &mut wd_to_path,
+                                    &mut path_to_wd,
+                                    &mut dir_rates,
+                                    &mut degraded_at,
+                                );
+                                debounced
+                                    .retain(|p, _| p != &dir_path && !p.starts_with(&dir_path));
+                                pending_moves.retain(|_, (p, _, _)| {
+                                    p != &dir_path && !p.starts_with(&dir_path)
+                                });
+                                let _ = self.delete_path(&dir_path);
                             }
                             continue;
                         }
 
-                        if is_hidden_or_sensitive_name(name_str) || is_temp_artifact_name(name_str)
-                        {
-                            continue;
-                        }
-
+                        let child_ignored =
+                            is_hidden_or_sensitive_name(name_str) || is_temp_artifact_name(name_str);
                         let child_path = dir_path.join(name_str);
                         let is_dir_evt = (hdr.mask & IN_ISDIR) != 0;
 
+                        // Per-directory burst circuit breaker (> 200 filtered events/s -> rm_watch
+                        // + degraded = 1, automatically re-armed after cooldown). Never double-counts
+                        // regular-file `IN_CREATE` + `IN_CLOSE_WRITE` and ignores temp/hidden noise.
+                        let counts_for_rate = !child_ignored
+                            && ((hdr.mask
+                                & (IN_CLOSE_WRITE | IN_MOVED_TO | IN_MOVED_FROM | IN_DELETE))
+                                != 0
+                                || ((hdr.mask & IN_CREATE) != 0 && is_dir_evt));
+                        if counts_for_rate {
+                            let rate = dir_rates.entry(hdr.wd).or_insert((now, 0));
+                            if now.duration_since(rate.0) >= Duration::from_secs(1) {
+                                *rate = (now, 1);
+                            } else {
+                                rate.1 += 1;
+                                if rate.1 > WATCHER_CIRCUIT_BREAKER_PER_SEC {
+                                    handle.rm_watch(hdr.wd);
+                                    wd_to_path.remove(&hdr.wd);
+                                    path_to_wd.remove(&dir_path);
+                                    dir_rates.remove(&hdr.wd);
+                                    self.watched_dirs.store(wd_to_path.len(), Ordering::Relaxed);
+                                    let _ = self.mark_dir_degraded(&dir_path);
+                                    degraded_at.insert(dir_path.clone(), now);
+                                    tracing::warn!(
+                                        dir = %dir_path.display(),
+                                        "inotify circuit breaker tripped (>200 filtered events/s); marked degraded"
+                                    );
+                                    continue;
+                                }
+                            }
+                        }
+
+                        // Pair `IN_MOVED_FROM` / `IN_MOVED_TO` cookies BEFORE applying the
+                        // temp/hidden filename filter so editor backup saves (`notes.md -> notes.md~`)
+                        // and atomic saves (`notes.md.tmp -> notes.md`) consume cookies cleanly.
                         if (hdr.mask & IN_MOVED_FROM) != 0 {
                             if hdr.cookie != 0 {
-                                pending_moves.insert(hdr.cookie, (child_path, now));
-                            } else {
+                                pending_moves.insert(hdr.cookie, (child_path, child_ignored, now));
+                            } else if !child_ignored {
                                 debounced.insert(child_path, (PendingEvent::Delete, now));
                             }
                         } else if (hdr.mask & IN_MOVED_TO) != 0 {
                             if hdr.cookie != 0 {
-                                if let Some((old_path, _)) = pending_moves.remove(&hdr.cookie) {
-                                    debounced.remove(&old_path);
-                                    debounced.remove(&child_path);
-                                    let _ = self.rename_entry(&old_path, &child_path);
-                                    // Remap both the renamed directory AND all descendant watched
-                                    // subdirectories so child watches stay synced with disk paths.
-                                    let moved_watches: Vec<(i32, PathBuf)> = wd_to_path
-                                        .iter()
-                                        .filter(|(_, p)| *p == &old_path || p.starts_with(&old_path))
-                                        .map(|(&w, p)| (w, p.clone()))
-                                        .collect();
-                                    if !moved_watches.is_empty() {
-                                        for (w, old_p) in moved_watches {
-                                            path_to_wd.remove(&old_p);
-                                            let new_p = if old_p == old_path {
-                                                child_path.clone()
-                                            } else if let Ok(rel) = old_p.strip_prefix(&old_path) {
-                                                child_path.join(rel)
-                                            } else {
-                                                continue;
-                                            };
-                                            wd_to_path.insert(w, new_p.clone());
-                                            path_to_wd.insert(new_p, w);
+                                if let Some((old_path, old_ignored, _)) =
+                                    pending_moves.remove(&hdr.cookie)
+                                {
+                                    match (old_ignored, child_ignored) {
+                                        (false, true) => {
+                                            // Moved to temp/hidden (e.g. vim `notes.md -> notes.md~`
+                                            // or `Dir -> .Dir`): consume cookie cleanly!
+                                            unwatch_subtree(
+                                                &old_path,
+                                                &mut wd_to_path,
+                                                &mut path_to_wd,
+                                                &mut dir_rates,
+                                                &mut degraded_at,
+                                            );
+                                            let keep_newer_upsert = matches!(
+                                                debounced.get(&old_path),
+                                                Some((PendingEvent::Upsert, up_ts)) if *up_ts > now
+                                            );
+                                            if !keep_newer_upsert {
+                                                debounced
+                                                    .insert(old_path, (PendingEvent::Delete, now));
+                                            }
                                         }
-                                    } else if is_dir_evt {
-                                        register_watch(&child_path, &mut wd_to_path, &mut path_to_wd);
+                                        (true, false) => {
+                                            // Atomic save (`notes.md.tmp -> notes.md`): upsert target!
+                                            debounced.insert(
+                                                child_path.clone(),
+                                                (PendingEvent::Upsert, now),
+                                            );
+                                            if is_dir_evt {
+                                                register_watch_recursive(
+                                                    &child_path,
+                                                    &mut wd_to_path,
+                                                    &mut path_to_wd,
+                                                );
+                                            }
+                                        }
+                                        (true, true) => {
+                                            // Temp-to-temp rename: consume cookie and ignore.
+                                        }
+                                        (false, false) => {
+                                            debounced.remove(&old_path);
+                                            debounced.remove(&child_path);
+                                            let _ = self.rename_entry(&old_path, &child_path);
+                                            // Remap both the renamed directory AND all descendant watched
+                                            // subdirectories so child watches stay synced with disk paths.
+                                            let moved_watches: Vec<(i32, PathBuf)> = wd_to_path
+                                                .iter()
+                                                .filter(|(_, p)| {
+                                                    *p == &old_path || p.starts_with(&old_path)
+                                                })
+                                                .map(|(&w, p)| (w, p.clone()))
+                                                .collect();
+                                            // If overwriting an existing watched directory (e.g.
+                                            // `rename(DirA, EmptyDirB)`), drop the overwritten
+                                            // target's stale `wd` BEFORE remapping so its impending
+                                            // `IN_DELETE_SELF` never purges the moved subtree!
+                                            let stale_target_wds: Vec<(i32, PathBuf)> = wd_to_path
+                                                .iter()
+                                                .filter(|(w, p)| {
+                                                    (*p == &child_path
+                                                        || p.starts_with(&child_path))
+                                                        && !moved_watches
+                                                            .iter()
+                                                            .any(|(mw, _)| mw == *w)
+                                                })
+                                                .map(|(&w, p)| (w, p.clone()))
+                                                .collect();
+                                            for (stale_wd, stale_p) in stale_target_wds {
+                                                handle.rm_watch(stale_wd);
+                                                wd_to_path.remove(&stale_wd);
+                                                path_to_wd.remove(&stale_p);
+                                                dir_rates.remove(&stale_wd);
+                                                degraded_at.remove(&stale_p);
+                                            }
+                                            if !moved_watches.is_empty() {
+                                                if self.is_dir_watchable(&child_path) {
+                                                    for (w, old_p) in moved_watches {
+                                                        path_to_wd.remove(&old_p);
+                                                        let new_p = if old_p == old_path {
+                                                            child_path.clone()
+                                                        } else if let Ok(rel) =
+                                                            old_p.strip_prefix(&old_path)
+                                                        {
+                                                            child_path.join(rel)
+                                                        } else {
+                                                            continue;
+                                                        };
+                                                        wd_to_path.insert(w, new_p.clone());
+                                                        path_to_wd.insert(new_p, w);
+                                                    }
+                                                } else {
+                                                    // Moved into a landmark root or opted-out dir -> unwatch.
+                                                    for (w, old_p) in moved_watches {
+                                                        handle.rm_watch(w);
+                                                        wd_to_path.remove(&w);
+                                                        path_to_wd.remove(&old_p);
+                                                        dir_rates.remove(&w);
+                                                        degraded_at.remove(&old_p);
+                                                    }
+                                                }
+                                                self.watched_dirs
+                                                    .store(wd_to_path.len(), Ordering::Relaxed);
+                                            } else if is_dir_evt {
+                                                // Moved in from a landmark root (`~/Work`) or previously
+                                                // unwatched dir -> recursively watch eligible subdirs!
+                                                register_watch_recursive(
+                                                    &child_path,
+                                                    &mut wd_to_path,
+                                                    &mut path_to_wd,
+                                                );
+                                            }
+                                        }
                                     }
                                     continue;
                                 }
                             }
+                            if child_ignored {
+                                continue;
+                            }
                             debounced.insert(child_path.clone(), (PendingEvent::Upsert, now));
                             if is_dir_evt {
-                                register_watch(&child_path, &mut wd_to_path, &mut path_to_wd);
+                                register_watch_recursive(
+                                    &child_path,
+                                    &mut wd_to_path,
+                                    &mut path_to_wd,
+                                );
                             }
+                        } else if child_ignored {
+                            continue;
                         } else if (hdr.mask & IN_DELETE) != 0 {
                             debounced.insert(child_path, (PendingEvent::Delete, now));
                         } else if (hdr.mask & (IN_CREATE | IN_CLOSE_WRITE)) != 0 {
                             debounced.insert(child_path.clone(), (PendingEvent::Upsert, now));
                             if is_dir_evt && (hdr.mask & IN_CREATE) != 0 {
-                                register_watch(&child_path, &mut wd_to_path, &mut path_to_wd);
+                                register_watch_recursive(
+                                    &child_path,
+                                    &mut wd_to_path,
+                                    &mut path_to_wd,
+                                );
                             }
                         }
                     }
@@ -3360,48 +4300,58 @@ impl FileIndex {
                     tracing::warn!("inotify queue overflow detected; reconciling index");
                     pending_moves.clear();
                     debounced.clear();
+                    degraded_at.clear();
                     let _ = self.reconcile_startup();
-                    if let Ok(conn) = self.reader.lock() {
-                        if let Ok(mut stmt) =
-                            conn.prepare("SELECT path FROM directories WHERE degraded = 0")
-                        {
-                            if let Ok(iter) = stmt.query_map([], |r| r.get::<_, String>(0)) {
-                                for p in iter.flatten() {
-                                    register_watch(
-                                        Path::new(&p),
-                                        &mut wd_to_path,
-                                        &mut path_to_wd,
-                                    );
-                                }
-                            }
-                        }
-                    }
+                    last_reseed_gen = self.watch_reseed_gen.load(Ordering::Acquire);
+                    seed_all_watches(
+                        &mut wd_to_path,
+                        &mut path_to_wd,
+                        &mut dir_rates,
+                        &mut degraded_at,
+                    );
                 }
             }
 
+            // Re-seed watches whenever startup reconciliation or full reindex completes so
+            // first-start subdirectories discovered after watcher launch are always watched.
+            let cur_reseed_gen = self.watch_reseed_gen.load(Ordering::Acquire);
+            if cur_reseed_gen != last_reseed_gen {
+                last_reseed_gen = cur_reseed_gen;
+                seed_all_watches(
+                    &mut wd_to_path,
+                    &mut path_to_wd,
+                    &mut dir_rates,
+                    &mut degraded_at,
+                );
+            }
+
             // Expire unpaired IN_MOVED_FROM events into deletes after debounce window, and drop
-            // any watches under directories moved outside watched roots.
+            // any watches under directories moved outside watched roots. Never overwrite a newer
+            // pending Upsert for the same path!
             let now = Instant::now();
             let expired_cookies: Vec<u32> = pending_moves
                 .iter()
-                .filter(|(_, (_, ts))| now.duration_since(*ts) >= WATCHER_DEBOUNCE)
+                .filter(|(_, (_, _, ts))| now.duration_since(*ts) >= WATCHER_DEBOUNCE)
                 .map(|(&c, _)| c)
                 .collect();
             for c in expired_cookies {
-                if let Some((old_path, ts)) = pending_moves.remove(&c) {
-                    let removed_watches: Vec<(i32, PathBuf)> = wd_to_path
-                        .iter()
-                        .filter(|(_, p)| *p == &old_path || p.starts_with(&old_path))
-                        .map(|(&w, p)| (w, p.clone()))
-                        .collect();
-                    for (w, p) in removed_watches {
-                        handle.rm_watch(w);
-                        wd_to_path.remove(&w);
-                        path_to_wd.remove(&p);
-                        dir_rates.remove(&w);
+                if let Some((old_path, old_ignored, ts)) = pending_moves.remove(&c) {
+                    unwatch_subtree(
+                        &old_path,
+                        &mut wd_to_path,
+                        &mut path_to_wd,
+                        &mut dir_rates,
+                        &mut degraded_at,
+                    );
+                    if !old_ignored {
+                        let keep_newer_upsert = matches!(
+                            debounced.get(&old_path),
+                            Some((PendingEvent::Upsert, up_ts)) if *up_ts >= ts
+                        );
+                        if !keep_newer_upsert {
+                            debounced.insert(old_path, (PendingEvent::Delete, ts));
+                        }
                     }
-                    self.watched_dirs.store(wd_to_path.len(), Ordering::Relaxed);
-                    debounced.insert(old_path, (PendingEvent::Delete, ts));
                 }
             }
 
@@ -3419,7 +4369,47 @@ impl FileIndex {
                         let _ = self.upsert_single_path(&path);
                     }
                     PendingEvent::Delete => {
-                        let _ = self.delete_path(&path);
+                        // Before deleting from DB, verify on disk: if a regular file/dir still
+                        // exists (e.g. editor save replaced file via rename+recreate), upsert it!
+                        match fs::symlink_metadata(&path) {
+                            Ok(meta)
+                                if !meta.file_type().is_symlink()
+                                    && (meta.is_file() || meta.is_dir()) =>
+                            {
+                                let _ = self.upsert_single_path(&path);
+                                if meta.is_dir() {
+                                    register_watch_recursive(
+                                        &path,
+                                        &mut wd_to_path,
+                                        &mut path_to_wd,
+                                    );
+                                }
+                            }
+                            _ => {
+                                let _ = self.delete_path(&path);
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Automatically re-arm burst-degraded directories after cooldown via scoped rescan.
+            if !degraded_at.is_empty() {
+                let rearm_dirs: Vec<PathBuf> = degraded_at
+                    .iter()
+                    .filter(|(_, ts)| now.duration_since(**ts) >= degraded_cooldown)
+                    .map(|(p, _)| p.clone())
+                    .collect();
+                for dir in rearm_dirs {
+                    degraded_at.remove(&dir);
+                    match fs::symlink_metadata(&dir) {
+                        Ok(meta) if !meta.file_type().is_symlink() && meta.is_dir() => {
+                            let _ = self.upsert_single_path(&dir);
+                            register_watch_recursive(&dir, &mut wd_to_path, &mut path_to_wd);
+                        }
+                        _ => {
+                            let _ = self.delete_path(&dir);
+                        }
                     }
                 }
             }
@@ -3717,7 +4707,8 @@ impl FileIndex {
                     "SELECT f.path, f.dir, f.name, f.stem_tokens, f.ext, f.kind,
                             f.mtime_ns, f.is_dir, s.snippet
                      FROM files f
-                     LEFT JOIN file_snippets s ON s.path = f.path
+                     LEFT JOIN file_snippets s
+                       ON s.path = f.path AND s.mtime_ns = f.mtime_ns AND s.size_bytes = f.size_bytes
                      WHERE (?1 IS NULL OR f.kind = ?1)
                        AND (?2 IS NULL
                             OR lower(f.dir) = ?2
@@ -3932,6 +4923,42 @@ impl FileIndex {
         .unwrap_or(0)
     }
 
+    /// Monotonically increasing generation counter bumped whenever `files` or `file_snippets`
+    /// change (via scans, watcher upserts/renames/deletes, or snippet purges), NOT bumped by
+    /// `sync_embeddings`. Callers can compare this against their last-synced generation in O(1)
+    /// without acquiring SQLite locks to know when watcher mutations need re-embedding.
+    pub fn embeddings_dirty_generation(&self) -> u64 {
+        self.files_dirty_gen.load(Ordering::Acquire)
+    }
+
+    /// Counts how many of the top `max_embedded_files` eligible files/folders lack an embedding
+    /// row for `model_ver` (fast SQLite read for deciding whether another backfill batch is needed).
+    pub fn pending_embeddings_count(
+        &self,
+        model_ver: &str,
+        max_embedded_files: usize,
+    ) -> Result<usize, FileError> {
+        if max_embedded_files == 0 {
+            return Ok(0);
+        }
+        let max_limit_i64 = i64::try_from(max_embedded_files).unwrap_or(i64::MAX);
+        let conn = self.reader.lock().map_err(|_| FileError::LockPoisoned)?;
+        let count: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM (
+                 SELECT f.path, e.model_ver
+                 FROM files f
+                 LEFT JOIN file_embeddings e ON e.path = f.path
+                 WHERE f.kind IN ('document', 'video', 'audio', 'image', 'folder')
+                 ORDER BY f.mtime_ns DESC, f.path ASC
+                 LIMIT ?1
+             ) sub
+             WHERE sub.model_ver IS NULL OR sub.model_ver != ?2",
+            params![max_limit_i64, model_ver],
+            |r| r.get(0),
+        )?;
+        Ok(count.max(0) as usize)
+    }
+
     /// Incrementally synchronizes `f16` semantic vectors in `file_embeddings` for eligible
     /// user-facing files and folder landmarks (`document`, `video`, `audio`, `image`, `folder`),
     /// capped at the `max_embedded_files` newest entries (`mtime_ns DESC`).
@@ -3945,16 +4972,30 @@ impl FileIndex {
         max_embedded_files: usize,
         batch_limit: usize,
     ) -> Result<FileEmbedSyncReport, FileError> {
-        if !embedder.is_available() {
+        let never_cancel = AtomicBool::new(false);
+        self.sync_embeddings_cancellable(embedder, max_embedded_files, batch_limit, &never_cancel)
+    }
+
+    /// Cancellable variant of [`Self::sync_embeddings`] that stops cleanly between inference
+    /// items when `cancel` is set, persisting already-computed vectors and reporting `remaining`.
+    pub fn sync_embeddings_cancellable(
+        &self,
+        embedder: &Arc<dyn EmbeddingBackend>,
+        max_embedded_files: usize,
+        batch_limit: usize,
+        cancel: &AtomicBool,
+    ) -> Result<FileEmbedSyncReport, FileError> {
+        if !embedder.is_available() || cancel.load(Ordering::Relaxed) {
             return Ok(FileEmbedSyncReport {
                 embedded: 0,
                 skipped_unchanged: 0,
                 pruned: 0,
                 total_vectors: self.embedded_count(),
+                remaining: 0,
             });
         }
 
-        let model_ver = embedder.model_version();
+        let model_ver = embedder.model_version().to_string();
         let max_limit_i64 = i64::try_from(max_embedded_files).unwrap_or(i64::MAX);
 
         if max_embedded_files == 0 {
@@ -3974,6 +5015,7 @@ impl FileIndex {
                 skipped_unchanged: 0,
                 pruned,
                 total_vectors: 0,
+                remaining: 0,
             });
         }
 
@@ -3983,7 +5025,8 @@ impl FileIndex {
             let mut stmt = conn.prepare(
                 "SELECT f.path, f.name, f.kind, f.ext, s.snippet, e.model_ver, e.content_hash
                  FROM files f
-                 LEFT JOIN file_snippets s ON s.path = f.path
+                 LEFT JOIN file_snippets s
+                   ON s.path = f.path AND s.mtime_ns = f.mtime_ns AND s.size_bytes = f.size_bytes
                  LEFT JOIN file_embeddings e ON e.path = f.path
                  WHERE f.kind IN ('document', 'video', 'audio', 'image', 'folder')
                  ORDER BY f.mtime_ns DESC, f.path ASC
@@ -4004,7 +5047,7 @@ impl FileIndex {
         };
 
         // 2. Lock writer briefly to prune stale model versions, non-eligible kinds, and rows past cap.
-        let pruned = {
+        let mut pruned = {
             let mut conn = self.writer.lock().map_err(|_| FileError::LockPoisoned)?;
             let tx = conn.transaction()?;
             let deleted = tx.execute(
@@ -4028,10 +5071,12 @@ impl FileIndex {
 
         // 3. Outside all DB locks: hash embed text, skip unchanged, collect up to `batch_limit`.
         let mut skipped_unchanged = 0usize;
+        let mut remaining = 0usize;
         let mut to_embed: Vec<(String, String, String)> = Vec::new();
         for row in eligible {
-            let model_matches = row.existing_model_ver.as_deref() == Some(model_ver);
+            let model_matches = row.existing_model_ver.as_deref() == Some(model_ver.as_str());
             if !model_matches && batch_limit > 0 && to_embed.len() >= batch_limit {
+                remaining += 1;
                 continue;
             }
             let display_path = format_display_path(Path::new(&row.path));
@@ -4049,13 +5094,20 @@ impl FileIndex {
             }
             if batch_limit == 0 || to_embed.len() < batch_limit {
                 to_embed.push((row.path, hash, embed_text));
+            } else {
+                remaining += 1;
             }
         }
 
         // 4. Outside all DB locks: run embedding inference and `f16` encoding.
         let mut computed: Vec<(String, usize, Vec<u8>, String)> =
             Vec::with_capacity(to_embed.len());
-        for (path, content_hash, embed_text) in to_embed {
+        let total_planned = to_embed.len();
+        for (idx, (path, content_hash, embed_text)) in to_embed.into_iter().enumerate() {
+            if cancel.load(Ordering::Relaxed) {
+                remaining += total_planned.saturating_sub(idx);
+                break;
+            }
             match embedder.embed_document(&embed_text) {
                 Ok(vec) if !vec.is_empty() => {
                     let dims = vec.len();
@@ -4068,6 +5120,7 @@ impl FileIndex {
                 Err(err) => {
                     tracing::warn!(path = %path, error = %err, "file embedding failed; skipping");
                     if !embedder.is_available() {
+                        remaining += total_planned.saturating_sub(idx + 1);
                         break;
                     }
                 }
@@ -4076,12 +5129,25 @@ impl FileIndex {
 
         // 5. Re-acquire writer briefly to upsert computed vectors in one transaction,
         //    verifying `files.path` still exists so concurrent deletions never fail FK checks.
+        //    Re-read `model_version()` after inference in case lazy model loading discovered
+        //    non-default dimensions (mirroring `Ledger::sync_embeddings`).
+        let final_model_ver = embedder.model_version().to_string();
+        let version_changed = final_model_ver != model_ver;
         let mut embedded = 0usize;
-        let total_vectors = if !computed.is_empty() {
+        let total_vectors = if !computed.is_empty() || version_changed {
             let updated_at = now_unix_secs();
             let mut conn = self.writer.lock().map_err(|_| FileError::LockPoisoned)?;
             let tx = conn.transaction()?;
-            {
+            let mut version_pruned = 0usize;
+            if version_changed {
+                version_pruned = tx.execute(
+                    "DELETE FROM file_embeddings WHERE model_ver != ?1",
+                    params![final_model_ver],
+                )?;
+                pruned += version_pruned;
+                skipped_unchanged = 0;
+            }
+            if !computed.is_empty() {
                 let mut upsert_stmt = tx.prepare(
                     "INSERT INTO file_embeddings(path, model_ver, dims, vec_f16, content_hash, updated_at)
                      SELECT f.path, ?2, ?3, ?4, ?5, ?6
@@ -4097,7 +5163,7 @@ impl FileIndex {
                 for (path, dims, blob, content_hash) in &computed {
                     let changed = upsert_stmt.execute(params![
                         path,
-                        model_ver,
+                        final_model_ver,
                         *dims as i64,
                         blob,
                         content_hash,
@@ -4106,10 +5172,26 @@ impl FileIndex {
                     embedded += changed;
                 }
             }
+            if version_changed {
+                let pending_i64: i64 = tx.query_row(
+                    "SELECT COUNT(*) FROM (
+                         SELECT f.path, e.model_ver
+                         FROM files f
+                         LEFT JOIN file_embeddings e ON e.path = f.path
+                         WHERE f.kind IN ('document', 'video', 'audio', 'image', 'folder')
+                         ORDER BY f.mtime_ns DESC, f.path ASC
+                         LIMIT ?1
+                     ) sub
+                     WHERE sub.model_ver IS NULL OR sub.model_ver != ?2",
+                    params![max_limit_i64, final_model_ver],
+                    |r| r.get(0),
+                )?;
+                remaining = pending_i64.max(0) as usize;
+            }
             let total: i64 =
                 tx.query_row("SELECT COUNT(*) FROM file_embeddings", [], |r| r.get(0))?;
             tx.commit()?;
-            if embedded > 0 {
+            if embedded > 0 || version_pruned > 0 {
                 self.db_generation.fetch_add(1, Ordering::Release);
                 set_db_permissions_0600(&self.config.db_path);
             }
@@ -4123,6 +5205,7 @@ impl FileIndex {
             skipped_unchanged,
             pruned,
             total_vectors,
+            remaining,
         })
     }
 
@@ -4224,7 +5307,7 @@ impl FileIndex {
             .as_ref()
             .and_then(|f| f.seg_mid_like.as_deref());
 
-        let mut semantic_scored: Vec<(String, f32)> = {
+        let (mut semantic_scored, mut all_scores): (Vec<(String, f32)>, Vec<f32>) = {
             let conn = self.reader.lock().map_err(|_| FileError::LockPoisoned)?;
             let mut stmt = conn.prepare(
                 "SELECT f.path, f.dir, e.vec_f16
@@ -4240,6 +5323,7 @@ impl FileIndex {
                         OR (?7 IS NOT NULL AND lower(f.dir) LIKE ?7 ESCAPE '\\'))",
             )?;
             let mut scored = Vec::new();
+            let mut all_scores = Vec::new();
             let mut rows = stmt.query(params![
                 model_ver,
                 query_dims,
@@ -4269,19 +5353,73 @@ impl FileIndex {
                 }
                 if let rusqlite::types::ValueRef::Blob(blob) = row.get_ref(2)? {
                     if let Some(cos) = dot_f32_f16_le(&query_vec, blob) {
-                        if cos >= MIN_SEMANTIC_COSINE {
-                            scored.push((path_str.to_string(), cos));
+                        if cos.is_finite() {
+                            all_scores.push(cos);
+                            if cos >= MIN_SEMANTIC_COSINE {
+                                scored.push((path_str.to_string(), cos));
+                            }
                         }
                     }
                 }
             }
-            scored
+            (scored, all_scores)
         };
+
+        // Corpus median-lift anti-cone gate: when >= 12 vectors were scored, require mid-band
+        // semantic candidates (< 0.72) to rise at least +0.11 above the corpus p50 median so
+        // flat OOV/gibberish isotropic cones return 0 semantic hits while high-confidence folders
+        // (>= 0.72) and lexical BM25 hits are preserved untouched.
+        if all_scores.len() >= SEMANTIC_MEDIAN_LIFT_MIN_CORPUS {
+            all_scores.sort_by(f32::total_cmp);
+            let mid = all_scores.len() / 2;
+            let median = if all_scores.len() % 2 == 1 {
+                all_scores[mid]
+            } else {
+                0.5 * (all_scores[mid - 1] + all_scores[mid])
+            };
+            semantic_scored.retain(|(_, score)| {
+                *score >= SEMANTIC_MEDIAN_LIFT_HIGH_CONFIDENCE
+                    || (*score - median) >= SEMANTIC_MIN_MEDIAN_LIFT - 1e-5
+            });
+        }
 
         semantic_scored.sort_by(|(pa, sa), (pb, sb)| sb.total_cmp(sa).then_with(|| pa.cmp(pb)));
         semantic_scored.truncate(candidate_limit);
 
-        if lexical_hits.is_empty() && semantic_scored.is_empty() {
+        let lexical_ids: Vec<String> = lexical_hits
+            .iter()
+            .map(|h| h.path.to_string_lossy().to_string())
+            .collect();
+        let lexical_id_set: HashSet<&str> = lexical_ids.iter().map(String::as_str).collect();
+
+        // Calibrated semantic gating:
+        // - When lexical BM25 already returned matches, only admit semantic-only additions
+        //   scoring >= MIN_SEMANTIC_ONLY_WHEN_LEXICAL_PRESENT (0.66) AND within 0.08 of the top
+        //   semantic hit so single exact matches never get padded with unrelated files.
+        // - When lexical BM25 is empty (pure semantic query), keep semantic candidates >=
+        //   MIN_SEMANTIC_COSINE (0.61) and within 0.10 of the top semantic score.
+        let top_semantic = semantic_scored.first().map(|(_, s)| *s).unwrap_or(0.0);
+        let semantic_ids: Vec<String> = if !lexical_hits.is_empty() {
+            let min_with_top = (top_semantic - SEMANTIC_WITH_LEXICAL_TOP_DELTA)
+                .max(MIN_SEMANTIC_ONLY_WHEN_LEXICAL_PRESENT);
+            semantic_scored
+                .into_iter()
+                .filter(|(p, score)| {
+                    *score >= MIN_SEMANTIC_COSINE
+                        && (lexical_id_set.contains(p.as_str()) || *score >= min_with_top)
+                })
+                .map(|(p, _)| p)
+                .collect()
+        } else {
+            let min_with_top = (top_semantic - SEMANTIC_ONLY_TOP_DELTA).max(MIN_SEMANTIC_COSINE);
+            semantic_scored
+                .into_iter()
+                .filter(|(_, score)| *score >= min_with_top)
+                .map(|(p, _)| p)
+                .collect()
+        };
+
+        if lexical_hits.is_empty() && semantic_ids.is_empty() {
             return Ok(Vec::new());
         }
 
@@ -4297,11 +5435,6 @@ impl FileIndex {
             });
         let semantic_weight = if has_exact_filename_match { 0.85 } else { 1.0 };
 
-        let lexical_ids: Vec<String> = lexical_hits
-            .iter()
-            .map(|h| h.path.to_string_lossy().to_string())
-            .collect();
-        let semantic_ids: Vec<String> = semantic_scored.into_iter().map(|(p, _)| p).collect();
         let rrf_limit = (limit * 2).max(candidate_limit);
         let fused = rrf_fuse(
             &[(&lexical_ids, 1.0), (&semantic_ids, semantic_weight)],
@@ -4329,7 +5462,8 @@ impl FileIndex {
                 let mut stmt = conn.prepare(
                     "SELECT f.path, f.name, f.ext, f.kind, f.mtime_ns, f.is_dir, s.snippet
                      FROM files f
-                     LEFT JOIN file_snippets s ON s.path = f.path
+                     LEFT JOIN file_snippets s
+                       ON s.path = f.path AND s.mtime_ns = f.mtime_ns AND s.size_bytes = f.size_bytes
                      WHERE f.path = ?1",
                 )?;
                 for path in missing_paths {
@@ -4572,8 +5706,9 @@ fn query_files_fts(
         "SELECT f.path, f.dir, f.name, f.stem_tokens, f.ext, f.kind,
                 f.mtime_ns, f.is_dir, s.snippet, bm25(files_fts, 0.0, 6.0, 5.0, 1.5, 1.0) AS rank
          FROM files_fts
-         JOIN files f ON f.path = files_fts.path
-         LEFT JOIN file_snippets s ON s.path = f.path
+         JOIN files f ON f.rowid = files_fts.rowid
+         LEFT JOIN file_snippets s
+           ON s.path = f.path AND s.mtime_ns = f.mtime_ns AND s.size_bytes = f.size_bytes
          WHERE files_fts MATCH ?1
            AND (?2 IS NULL OR f.kind = ?2)
            AND (?3 IS NULL
@@ -4645,8 +5780,9 @@ fn query_snippets_fts(
         "SELECT f.path, f.dir, f.name, f.stem_tokens, f.ext, f.kind,
                 f.mtime_ns, f.is_dir, s.snippet, bm25(file_snippets_fts) AS rank
          FROM file_snippets_fts
-         JOIN files f ON f.path = file_snippets_fts.path
-         JOIN file_snippets s ON s.path = f.path
+         JOIN file_snippets s ON s.rowid = file_snippets_fts.rowid
+         JOIN files f
+           ON f.path = s.path AND s.mtime_ns = f.mtime_ns AND s.size_bytes = f.size_bytes
          WHERE file_snippets_fts MATCH ?1
            AND (?2 IS NULL OR f.kind = ?2)
            AND (?3 IS NULL
@@ -4967,6 +6103,97 @@ pub fn validate_safe_open_path(
     validate_safe_open_path_inner(path, allowed_roots, cfg!(test))
 }
 
+const MAX_SVG_OPEN_SCAN_BYTES: u64 = 8 * 1024 * 1024;
+const SVG_SCAN_CHUNK_BYTES: usize = 64 * 1024;
+const SVG_SCAN_OVERLAP_BYTES: usize = 64;
+
+/// Sniffs an `.svg` payload chunk for embedded HTML, `<script>`, `javascript:` URIs, NUL/UTF-16
+/// smuggling, or inline DOM event handlers (`onload=`, `onerror=`, etc.).
+fn svg_contains_active_content(data: &[u8]) -> bool {
+    if data.contains(&0) {
+        return true;
+    }
+    let lower = String::from_utf8_lossy(data).to_ascii_lowercase();
+    for marker in [
+        "<!doctype html",
+        "<html",
+        "<script",
+        "<foreignobject",
+        "<iframe",
+        "<object",
+        "<embed",
+        "javascript:",
+        "vbscript:",
+        "data:text/html",
+    ] {
+        if lower.contains(marker) {
+            return true;
+        }
+    }
+    let bytes = lower.as_bytes();
+    for attr in [
+        "onload",
+        "onerror",
+        "onclick",
+        "onmouseover",
+        "onfocus",
+        "onbegin",
+        "onend",
+        "onactivate",
+    ] {
+        let mut search_from = 0usize;
+        while let Some(rel) = lower[search_from..].find(attr) {
+            let pos = search_from + rel;
+            let before_ok = pos == 0 || !bytes[pos - 1].is_ascii_alphanumeric();
+            let mut after = pos + attr.len();
+            while after < bytes.len() && bytes[after].is_ascii_whitespace() {
+                after += 1;
+            }
+            if before_ok && after < bytes.len() && bytes[after] == b'=' {
+                return true;
+            }
+            search_from = pos + attr.len();
+        }
+    }
+    false
+}
+
+/// Scans an entire `.svg` file up to `MAX_SVG_OPEN_SCAN_BYTES` in overlapping 64 KiB windows so
+/// leading comment padding or chunk-boundary splits cannot smuggle active HTML/script payloads.
+fn svg_file_contains_active_content(file: &mut fs::File, initial: &[u8]) -> Result<bool, FileError> {
+    if initial.len() >= 2 && initial[0] == 0x1F && initial[1] == 0x8B {
+        return Ok(true);
+    }
+    if svg_contains_active_content(initial) {
+        return Ok(true);
+    }
+    let mut total_read = initial.len() as u64;
+    if total_read < SVG_SCAN_CHUNK_BYTES as u64 {
+        return Ok(false);
+    }
+    let overlap_start = initial.len().saturating_sub(SVG_SCAN_OVERLAP_BYTES);
+    let mut window: Vec<u8> = Vec::with_capacity(SVG_SCAN_OVERLAP_BYTES + SVG_SCAN_CHUNK_BYTES);
+    window.extend_from_slice(&initial[overlap_start..]);
+    let mut chunk = vec![0u8; SVG_SCAN_CHUNK_BYTES];
+    loop {
+        let n = read_bounded(file, &mut chunk)?;
+        if n == 0 {
+            return Ok(false);
+        }
+        total_read = total_read.saturating_add(n as u64);
+        if total_read > MAX_SVG_OPEN_SCAN_BYTES {
+            return Ok(true);
+        }
+        window.extend_from_slice(&chunk[..n]);
+        if svg_contains_active_content(&window) {
+            return Ok(true);
+        }
+        let keep_from = window.len().saturating_sub(SVG_SCAN_OVERLAP_BYTES);
+        window.copy_within(keep_from.., 0);
+        window.truncate(window.len() - keep_from);
+    }
+}
+
 fn validate_safe_open_path_inner(
     path: &Path,
     allowed_roots: &[PathBuf],
@@ -5012,21 +6239,37 @@ fn validate_safe_open_path_inner(
         }
 
         let mut f = open_file_nofollow(&canon_path)?;
-        let mut magic = [0u8; 5];
-        let n = read_bounded(&mut f, &mut magic)?;
-        if n >= 4 && &magic[..4] == b"\x7fELF" {
+        if ext == "svg" && meta.len() > MAX_SVG_OPEN_SCAN_BYTES {
+            return Err(FileError::PathRejected(
+                "refusing to open oversized SVG exceeding active-content scan limit".to_string(),
+            ));
+        }
+        let sniff_cap = if ext == "svg" || ext == "svgz" {
+            SVG_SCAN_CHUNK_BYTES
+        } else {
+            5
+        };
+        let mut header = vec![0u8; sniff_cap];
+        let n = read_bounded(&mut f, &mut header)?;
+        let slice = &header[..n];
+        if n >= 4 && &slice[..4] == b"\x7fELF" {
             return Err(FileError::PathRejected(
                 "refusing to open ELF executable binary".to_string(),
             ));
         }
-        if n >= 2 && &magic[..2] == b"#!" {
+        if n >= 2 && &slice[..2] == b"#!" {
             return Err(FileError::PathRejected(
                 "refusing to open script with '#!' shebang header".to_string(),
             ));
         }
-        if n >= 5 && magic == [0xEF, 0xBB, 0xBF, b'#', b'!'] {
+        if n >= 5 && slice[..5] == [0xEF, 0xBB, 0xBF, b'#', b'!'] {
             return Err(FileError::PathRejected(
                 "refusing to open UTF-8 BOM script with '#!' shebang header".to_string(),
+            ));
+        }
+        if ext == "svgz" || (ext == "svg" && svg_file_contains_active_content(&mut f, slice)?) {
+            return Err(FileError::PathRejected(
+                "refusing to open SVG containing active HTML/script content".to_string(),
             ));
         }
     } else if !meta.is_dir() {
@@ -5154,6 +6397,12 @@ fn extract_safe_desktop_exec_bin(exec_line: &str) -> Option<String> {
     Some(basename.to_string())
 }
 
+fn is_versioned_interpreter(lower: &str, prefix: &str) -> bool {
+    lower
+        .strip_prefix(prefix)
+        .is_some_and(|rest| !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit() || c == '.'))
+}
+
 fn is_safe_exec_basename(name: &str) -> bool {
     if name.is_empty() || name.len() > 64 || name.starts_with('-') {
         return false;
@@ -5165,10 +6414,50 @@ fn is_safe_exec_basename(name: &str) -> bool {
         return false;
     }
     let lower = name.to_ascii_lowercase();
-    !matches!(
+    if matches!(
         lower.as_str(),
-        "sh" | "bash" | "zsh" | "fish" | "dash" | "csh" | "tcsh" | "ksh" | "env"
-    )
+        "sh" | "bash"
+            | "zsh"
+            | "fish"
+            | "dash"
+            | "csh"
+            | "tcsh"
+            | "ksh"
+            | "env"
+            | "python"
+            | "python2"
+            | "python3"
+            | "pypy"
+            | "pypy3"
+            | "perl"
+            | "ruby"
+            | "node"
+            | "nodejs"
+            | "deno"
+            | "bun"
+            | "php"
+            | "lua"
+            | "luajit"
+            | "awk"
+            | "gawk"
+            | "mawk"
+            | "nawk"
+            | "tclsh"
+            | "wish"
+            | "expect"
+            | "rscript"
+            | "pwsh"
+            | "powershell"
+    ) {
+        return false;
+    }
+    !(is_versioned_interpreter(&lower, "python")
+        || is_versioned_interpreter(&lower, "pypy")
+        || is_versioned_interpreter(&lower, "perl")
+        || is_versioned_interpreter(&lower, "ruby")
+        || is_versioned_interpreter(&lower, "node")
+        || is_versioned_interpreter(&lower, "php")
+        || is_versioned_interpreter(&lower, "lua"))
 }
 
 fn desktop_search_dirs() -> Vec<PathBuf> {
@@ -5277,6 +6566,150 @@ fn resolve_uwsm_app() -> Option<PathBuf> {
     })
 }
 
+fn path_contains_dollar(path: &Path) -> bool {
+    path.as_os_str().as_bytes().contains(&b'$')
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct LaunchPlan {
+    program: PathBuf,
+    args: Vec<std::ffi::OsString>,
+    launcher: String,
+    mode: String,
+}
+
+fn plan_open_launch(
+    canon: &Path,
+    desktop_entry: Option<&DesktopEntryInfo>,
+    uwsm_bin: Option<&Path>,
+    xte_bin: Option<&Path>,
+    xdg_open_bin: Option<&Path>,
+) -> Result<LaunchPlan, FileError> {
+    // SECURITY: `uwsm-app` routes through `systemd-run`, which expands `$VAR`/`${VAR}`/`$$`
+    // on systemd 258+. NEVER route any path containing `$` through `uwsm-app`!
+    let effective_uwsm = if path_contains_dollar(canon) {
+        None
+    } else {
+        uwsm_bin
+    };
+
+    if let Some(entry) = desktop_entry {
+        if entry.terminal {
+            if let Some(xte) = xte_bin {
+                if let Some(uwsm) = effective_uwsm {
+                    return Ok(LaunchPlan {
+                        program: uwsm.to_path_buf(),
+                        args: vec![
+                            std::ffi::OsString::from("--"),
+                            xte.as_os_str().to_os_string(),
+                            std::ffi::OsString::from("--"),
+                            std::ffi::OsString::from(&entry.exec_bin),
+                            std::ffi::OsString::from("--"),
+                            canon.as_os_str().to_os_string(),
+                        ],
+                        launcher: format!("uwsm-app xdg-terminal-exec {}", entry.exec_bin),
+                        mode: "terminal".to_string(),
+                    });
+                }
+                return Ok(LaunchPlan {
+                    program: xte.to_path_buf(),
+                    args: vec![
+                        std::ffi::OsString::from("--"),
+                        std::ffi::OsString::from(&entry.exec_bin),
+                        std::ffi::OsString::from("--"),
+                        canon.as_os_str().to_os_string(),
+                    ],
+                    launcher: format!("xdg-terminal-exec {}", entry.exec_bin),
+                    mode: "terminal".to_string(),
+                });
+            }
+        }
+    }
+
+    let xdg_open = xdg_open_bin
+        .ok_or_else(|| FileError::LaunchFailed("xdg-open not found in PATH".to_string()))?;
+    if let Some(uwsm) = effective_uwsm {
+        Ok(LaunchPlan {
+            program: uwsm.to_path_buf(),
+            args: vec![
+                std::ffi::OsString::from("--"),
+                xdg_open.as_os_str().to_os_string(),
+                canon.as_os_str().to_os_string(),
+            ],
+            launcher: "uwsm-app xdg-open".to_string(),
+            mode: "gui".to_string(),
+        })
+    } else {
+        Ok(LaunchPlan {
+            program: xdg_open.to_path_buf(),
+            args: vec![canon.as_os_str().to_os_string()],
+            launcher: "xdg-open".to_string(),
+            mode: "gui".to_string(),
+        })
+    }
+}
+
+fn plan_reveal_launch(
+    target_dir: &Path,
+    uwsm_bin: Option<&Path>,
+    flea_bin: Option<&Path>,
+    xdg_open_bin: Option<&Path>,
+) -> Result<LaunchPlan, FileError> {
+    // SECURITY: NEVER route paths containing `$` through `uwsm-app` (`systemd-run` expands `$`).
+    let effective_uwsm = if path_contains_dollar(target_dir) {
+        None
+    } else {
+        uwsm_bin
+    };
+
+    if let Some(flea) = flea_bin {
+        if let Some(uwsm) = effective_uwsm {
+            return Ok(LaunchPlan {
+                program: uwsm.to_path_buf(),
+                args: vec![
+                    std::ffi::OsString::from("--"),
+                    flea.as_os_str().to_os_string(),
+                    std::ffi::OsString::from("--gui"),
+                    target_dir.as_os_str().to_os_string(),
+                ],
+                launcher: "uwsm-app flea --gui".to_string(),
+                mode: "reveal".to_string(),
+            });
+        }
+        return Ok(LaunchPlan {
+            program: flea.to_path_buf(),
+            args: vec![
+                std::ffi::OsString::from("--gui"),
+                target_dir.as_os_str().to_os_string(),
+            ],
+            launcher: "flea --gui".to_string(),
+            mode: "reveal".to_string(),
+        });
+    }
+
+    let xdg_open = xdg_open_bin
+        .ok_or_else(|| FileError::LaunchFailed("xdg-open not found in PATH".to_string()))?;
+    if let Some(uwsm) = effective_uwsm {
+        Ok(LaunchPlan {
+            program: uwsm.to_path_buf(),
+            args: vec![
+                std::ffi::OsString::from("--"),
+                xdg_open.as_os_str().to_os_string(),
+                target_dir.as_os_str().to_os_string(),
+            ],
+            launcher: "uwsm-app xdg-open".to_string(),
+            mode: "reveal".to_string(),
+        })
+    } else {
+        Ok(LaunchPlan {
+            program: xdg_open.to_path_buf(),
+            args: vec![target_dir.as_os_str().to_os_string()],
+            launcher: "xdg-open".to_string(),
+            mode: "reveal".to_string(),
+        })
+    }
+}
+
 fn spawn_detached(program: &Path, args: &[&OsStr]) -> Result<(), FileError> {
     let mut cmd = StdCommand::new(program);
     scrub_std_child_env(&mut cmd);
@@ -5285,9 +6718,15 @@ fn spawn_detached(program: &Path, args: &[&OsStr]) -> Result<(), FileError> {
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .process_group(0);
-    cmd.spawn().map_err(|e| {
+    let mut child = cmd.spawn().map_err(|e| {
         FileError::LaunchFailed(format!("failed to spawn '{}': {e}", program.display()))
     })?;
+    // Reap detached viewer/app asynchronously on exit so the daemon never accumulates zombies.
+    let _ = std::thread::Builder::new()
+        .name("orca-open-reap".to_string())
+        .spawn(move || {
+            let _ = child.wait();
+        });
     Ok(())
 }
 
@@ -5295,7 +6734,8 @@ fn spawn_detached(program: &Path, args: &[&OsStr]) -> Result<(), FileError> {
 ///
 /// - If the default `.desktop` entry has `Terminal=true` (e.g. `nvim.desktop`), launches
 ///   detached via `uwsm-app -- xdg-terminal-exec -- <bin> -- <canonical_path>` (falling back to
-///   `xdg-terminal-exec -- <bin> -- <canonical_path>`).
+///   `xdg-terminal-exec -- <bin> -- <canonical_path>`, and always bypassing `uwsm-app` for paths
+///   containing `$`).
 /// - Otherwise launches detached via `uwsm-app -- xdg-open <canonical_path>` (falling back to
 ///   `xdg-open <canonical_path>`).
 pub fn open_file(path: &Path, allowed_roots: &[PathBuf]) -> Result<FileOpenOutcome, FileError> {
@@ -5309,78 +6749,46 @@ fn open_file_inner(
 ) -> Result<FileOpenOutcome, FileError> {
     let canon = validate_safe_open_path_inner(path, allowed_roots, allow_temp_roots)?;
     let display_path = format_display_path(&canon);
-    let uwsm = resolve_uwsm_app();
-
-    if canon.is_file() {
-        if let Some(entry) = detect_default_desktop_entry(&canon) {
-            if entry.terminal {
-                if let Some(xte) = find_in_path("xdg-terminal-exec") {
-                    if let Some(uwsm_bin) = uwsm.as_deref() {
-                        spawn_detached(
-                            uwsm_bin,
-                            &[
-                                OsStr::new("--"),
-                                xte.as_os_str(),
-                                OsStr::new("--"),
-                                OsStr::new(&entry.exec_bin),
-                                OsStr::new("--"),
-                                canon.as_os_str(),
-                            ],
-                        )?;
-                        return Ok(FileOpenOutcome {
-                            path: canon,
-                            display_path,
-                            launcher: format!("uwsm-app xdg-terminal-exec {}", entry.exec_bin),
-                            mode: "terminal".to_string(),
-                        });
-                    }
-                    spawn_detached(
-                        &xte,
-                        &[
-                            OsStr::new("--"),
-                            OsStr::new(&entry.exec_bin),
-                            OsStr::new("--"),
-                            canon.as_os_str(),
-                        ],
-                    )?;
-                    return Ok(FileOpenOutcome {
-                        path: canon,
-                        display_path,
-                        launcher: format!("xdg-terminal-exec {}", entry.exec_bin),
-                        mode: "terminal".to_string(),
-                    });
-                }
-            }
-        }
-    }
-
-    let xdg_open = find_in_path("xdg-open")
-        .ok_or_else(|| FileError::LaunchFailed("xdg-open not found in PATH".to_string()))?;
-    if let Some(uwsm_bin) = uwsm.as_deref() {
-        spawn_detached(
-            uwsm_bin,
-            &[OsStr::new("--"), xdg_open.as_os_str(), canon.as_os_str()],
-        )?;
-        Ok(FileOpenOutcome {
-            path: canon,
-            display_path,
-            launcher: "uwsm-app xdg-open".to_string(),
-            mode: "gui".to_string(),
-        })
+    let uwsm = if path_contains_dollar(&canon) {
+        None
     } else {
-        spawn_detached(&xdg_open, &[canon.as_os_str()])?;
-        Ok(FileOpenOutcome {
-            path: canon,
-            display_path,
-            launcher: "xdg-open".to_string(),
-            mode: "gui".to_string(),
-        })
-    }
+        resolve_uwsm_app()
+    };
+    let desktop_entry = if canon.is_file() {
+        detect_default_desktop_entry(&canon)
+    } else {
+        None
+    };
+    let xte = if desktop_entry.as_ref().is_some_and(|e| e.terminal) {
+        find_in_path("xdg-terminal-exec")
+    } else {
+        None
+    };
+    let xdg_open = if xte.is_some() {
+        None
+    } else {
+        find_in_path("xdg-open")
+    };
+    let plan = plan_open_launch(
+        &canon,
+        desktop_entry.as_ref(),
+        uwsm.as_deref(),
+        xte.as_deref(),
+        xdg_open.as_deref(),
+    )?;
+    let arg_refs: Vec<&OsStr> = plan.args.iter().map(std::ffi::OsString::as_os_str).collect();
+    spawn_detached(&plan.program, &arg_refs)?;
+    Ok(FileOpenOutcome {
+        path: canon,
+        display_path,
+        launcher: plan.launcher,
+        mode: plan.mode,
+    })
 }
 
 /// Validates confinement and reveals `path`'s parent folder (or the folder itself if `path` is a
 /// directory) via detached `uwsm-app -- flea --gui <dir>` (if `flea` is in `$PATH`) or
-/// `uwsm-app -- xdg-open <dir>`.
+/// `uwsm-app -- xdg-open <dir>` (always bypassing `uwsm-app` for paths containing `$`).
 pub fn reveal_file(path: &Path, allowed_roots: &[PathBuf]) -> Result<FileOpenOutcome, FileError> {
     reveal_file_inner(path, allowed_roots, cfg!(test))
 }
@@ -5392,6 +6800,7 @@ fn reveal_file_inner(
 ) -> Result<FileOpenOutcome, FileError> {
     let (canon, matched_root) =
         validate_confined_path_inner(path, allowed_roots, allow_temp_roots)?;
+    let canon_has_dollar = path_contains_dollar(&canon);
     let target_dir = if canon.is_dir() {
         canon
     } else {
@@ -5408,57 +6817,31 @@ fn reveal_file_inner(
     };
 
     let display_path = format_display_path(&target_dir);
-    let uwsm = resolve_uwsm_app();
-
-    if let Some(flea) = find_in_path("flea") {
-        if let Some(uwsm_bin) = uwsm.as_deref() {
-            spawn_detached(
-                uwsm_bin,
-                &[
-                    OsStr::new("--"),
-                    flea.as_os_str(),
-                    OsStr::new("--gui"),
-                    target_dir.as_os_str(),
-                ],
-            )?;
-            return Ok(FileOpenOutcome {
-                path: target_dir,
-                display_path,
-                launcher: "uwsm-app flea --gui".to_string(),
-                mode: "reveal".to_string(),
-            });
-        }
-        spawn_detached(&flea, &[OsStr::new("--gui"), target_dir.as_os_str()])?;
-        return Ok(FileOpenOutcome {
-            path: target_dir,
-            display_path,
-            launcher: "flea --gui".to_string(),
-            mode: "reveal".to_string(),
-        });
-    }
-
-    let xdg_open = find_in_path("xdg-open")
-        .ok_or_else(|| FileError::LaunchFailed("xdg-open not found in PATH".to_string()))?;
-    if let Some(uwsm_bin) = uwsm.as_deref() {
-        spawn_detached(
-            uwsm_bin,
-            &[OsStr::new("--"), xdg_open.as_os_str(), target_dir.as_os_str()],
-        )?;
-        Ok(FileOpenOutcome {
-            path: target_dir,
-            display_path,
-            launcher: "uwsm-app xdg-open".to_string(),
-            mode: "reveal".to_string(),
-        })
+    let uwsm = if canon_has_dollar || path_contains_dollar(&target_dir) {
+        None
     } else {
-        spawn_detached(&xdg_open, &[target_dir.as_os_str()])?;
-        Ok(FileOpenOutcome {
-            path: target_dir,
-            display_path,
-            launcher: "xdg-open".to_string(),
-            mode: "reveal".to_string(),
-        })
-    }
+        resolve_uwsm_app()
+    };
+    let flea = find_in_path("flea");
+    let xdg_open = if flea.is_some() {
+        None
+    } else {
+        find_in_path("xdg-open")
+    };
+    let plan = plan_reveal_launch(
+        &target_dir,
+        uwsm.as_deref(),
+        flea.as_deref(),
+        xdg_open.as_deref(),
+    )?;
+    let arg_refs: Vec<&OsStr> = plan.args.iter().map(std::ffi::OsString::as_os_str).collect();
+    spawn_detached(&plan.program, &arg_refs)?;
+    Ok(FileOpenOutcome {
+        path: target_dir,
+        display_path,
+        launcher: plan.launcher,
+        mode: plan.mode,
+    })
 }
 
 /// Reads a bounded, sanitized inline text preview for allowlisted text extensions only.
@@ -6005,8 +7388,7 @@ mod tests {
         let orig = docs.join("DesignSpec.pdf");
         write_bytes(&orig, b"%PDF-1.4\nplaceholder");
 
-        let mut cfg = test_config(tmp.path(), vec![docs.clone()]);
-        cfg.index_document_text = false; // Disable live extractor so only carryover can populate snippet
+        let cfg = test_config(tmp.path(), vec![docs.clone()]);
         let idx = FileIndex::open(cfg).unwrap();
         idx.reindex().unwrap();
 
@@ -7729,5 +9111,1478 @@ Terminal=true
             "runtime embed_query error fallback must strip snippet when !search_content"
         );
         mock_concrete.fail_queries.store(false, Ordering::Relaxed);
+    }
+
+    #[test]
+    fn uwsm_app_bypassed_for_dollar_paths_in_open_and_reveal() {
+        let uwsm = Path::new("/usr/bin/uwsm-app");
+        let xte = Path::new("/usr/bin/xdg-terminal-exec");
+        let xdg_open = Path::new("/usr/bin/xdg-open");
+        let flea = Path::new("/usr/bin/flea");
+        let term_entry = DesktopEntryInfo {
+            terminal: true,
+            exec_bin: "nvim".to_string(),
+        };
+
+        // Normal safe paths still route through `uwsm-app`.
+        let normal_file = Path::new("/home/alice/Downloads/Report_2026.pdf");
+        let normal_gui =
+            plan_open_launch(normal_file, None, Some(uwsm), Some(xte), Some(xdg_open)).unwrap();
+        assert_eq!(normal_gui.program, uwsm);
+        assert_eq!(normal_gui.launcher, "uwsm-app xdg-open");
+
+        let normal_term = plan_open_launch(
+            normal_file,
+            Some(&term_entry),
+            Some(uwsm),
+            Some(xte),
+            Some(xdg_open),
+        )
+        .unwrap();
+        assert_eq!(normal_term.program, uwsm);
+        assert_eq!(normal_term.launcher, "uwsm-app xdg-terminal-exec nvim");
+
+        let normal_reveal = plan_reveal_launch(
+            Path::new("/home/alice/Downloads"),
+            Some(uwsm),
+            Some(flea),
+            Some(xdg_open),
+        )
+        .unwrap();
+        assert_eq!(normal_reveal.program, uwsm);
+        assert_eq!(normal_reveal.launcher, "uwsm-app flea --gui");
+
+        // Paths containing `$` (systemd-run `${VAR}` / `$VAR` / `$$` expansion vector!) MUST
+        // NEVER route through `uwsm-app` across GUI open, terminal open, and folder reveal!
+        for dollar_path in [
+            Path::new("/home/alice/Downloads/${X}../${X}.config/orca/config.toml"),
+            Path::new("/home/alice/Downloads/$HOME/notes.txt"),
+            Path::new("/home/alice/Downloads/invoice$$2026.pdf"),
+            Path::new("/home/alice/Documents/price$100.md"),
+        ] {
+            assert!(path_contains_dollar(dollar_path));
+
+            let gui_plan =
+                plan_open_launch(dollar_path, None, Some(uwsm), Some(xte), Some(xdg_open)).unwrap();
+            assert_eq!(gui_plan.program, xdg_open);
+            assert!(!gui_plan.launcher.contains("uwsm-app"));
+            assert_eq!(gui_plan.args, vec![dollar_path.as_os_str()]);
+
+            let term_plan = plan_open_launch(
+                dollar_path,
+                Some(&term_entry),
+                Some(uwsm),
+                Some(xte),
+                Some(xdg_open),
+            )
+            .unwrap();
+            assert_eq!(term_plan.program, xte);
+            assert!(!term_plan.launcher.contains("uwsm-app"));
+            assert_eq!(term_plan.args.last().map(std::ffi::OsString::as_os_str), Some(dollar_path.as_os_str()));
+
+            let reveal_flea =
+                plan_reveal_launch(dollar_path, Some(uwsm), Some(flea), Some(xdg_open)).unwrap();
+            assert_eq!(reveal_flea.program, flea);
+            assert!(!reveal_flea.launcher.contains("uwsm-app"));
+
+            let reveal_xdg =
+                plan_reveal_launch(dollar_path, Some(uwsm), None, Some(xdg_open)).unwrap();
+            assert_eq!(reveal_xdg.program, xdg_open);
+            assert!(!reveal_xdg.launcher.contains("uwsm-app"));
+        }
+    }
+
+    #[test]
+    fn orcaignore_cachedir_and_landmark_purge_subdirectories_and_block_upsert_and_watch() {
+        let tmp = TestTempDir::new("optout-subtrees");
+        let docs = tmp.path().join("Documents");
+
+        let priv_dir = docs.join("Private");
+        let priv_nested = priv_dir.join("Sub").join("Deep");
+        write_bytes(&priv_nested.join("old_private.pdf"), b"%PDF-1.4\n");
+
+        let cache_dir = docs.join("CacheRoot");
+        let cache_sub = cache_dir.join("Layer");
+        write_bytes(&cache_sub.join("cached_doc.md"), b"cached body");
+
+        let proj_dir = docs.join("ProjectBox");
+        let proj_sub = proj_dir.join("NestedDocs");
+        write_bytes(&proj_dir.join("README.md"), b"project readme");
+        write_bytes(&proj_sub.join("internal_spec.pdf"), b"%PDF-1.4\n");
+
+        write_bytes(&docs.join("Visible.md"), b"visible document");
+
+        let idx = FileIndex::open(test_config(tmp.path(), vec![docs.clone()])).unwrap();
+        let s1 = idx.reindex().unwrap();
+        assert_eq!(s1.total_files, 5);
+
+        // Sleep briefly so directory mtimes advance, then opt out `Private` & `CacheRoot` AND
+        // convert `ProjectBox` into a LandmarkBoundary — while ALSO mutating their subdirectories
+        // so both parent and descendant appear in `root_changed` during `reconcile_startup`!
+        std::thread::sleep(Duration::from_millis(25));
+        write_bytes(&priv_dir.join(".orcaignore"), b"");
+        write_bytes(&priv_nested.join("sneaky_new.pdf"), b"%PDF-1.4\n");
+
+        write_bytes(&cache_dir.join("CACHEDIR.TAG"), b"Signature: 8a477f597d28d172789f06886806bc55\n");
+        write_bytes(&cache_sub.join("sneaky_cache.md"), b"should skip");
+
+        write_bytes(&proj_dir.join("Cargo.toml"), b"[package]\nname = \"box\"\n");
+        write_bytes(&proj_sub.join("sneaky_deep.pdf"), b"%PDF-1.4\n");
+
+        let s2 = idx.reconcile_startup().unwrap();
+        // Surviving files: Visible.md + ProjectBox/README.md (landmark top doc).
+        assert_eq!(s2.total_files, 2);
+        // Surviving folder landmarks: ProjectBox.
+        assert_eq!(s2.total_folders, 1);
+
+        // All descendant `directories` rows under Private, CacheRoot, and ProjectBox must be purged!
+        {
+            let conn = idx.reader.lock().unwrap();
+            for forbidden in [&priv_dir, &priv_nested, &cache_dir, &cache_sub, &proj_dir, &proj_sub] {
+                let p = forbidden.to_string_lossy().to_string();
+                let count: i64 = conn
+                    .query_row("SELECT COUNT(*) FROM directories WHERE path = ?1", params![p], |r| r.get(0))
+                    .unwrap();
+                assert_eq!(count, 0, "directory '{p}' must be purged from directories table");
+            }
+        }
+
+        // Direct `upsert_single_path` & `is_dir_watchable` MUST walk ancestors and REFUSE!
+        idx.upsert_single_path(&priv_nested.join("sneaky_new.pdf")).unwrap();
+        idx.upsert_single_path(&priv_nested).unwrap();
+        idx.upsert_single_path(&cache_sub.join("sneaky_cache.md")).unwrap();
+        idx.upsert_single_path(&proj_sub.join("sneaky_deep.pdf")).unwrap();
+        idx.upsert_single_path(&proj_sub).unwrap();
+        // Non-top-doc directly inside landmark boundary also refused:
+        let non_top = proj_dir.join("scratch.txt");
+        write_bytes(&non_top, b"not a readme or pdf");
+        idx.upsert_single_path(&non_top).unwrap();
+
+        assert_eq!(idx.stats().unwrap().total_files, 2);
+        assert!(!idx.is_dir_watchable(&priv_dir));
+        assert!(!idx.is_dir_watchable(&priv_nested));
+        assert!(!idx.is_dir_watchable(&cache_dir));
+        assert!(!idx.is_dir_watchable(&cache_sub));
+        assert!(!idx.is_dir_watchable(&proj_dir));
+        assert!(!idx.is_dir_watchable(&proj_sub));
+        assert!(idx.is_dir_watchable(&docs));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn watcher_orcaignore_unwatches_entire_subtree_and_purges_sqlite() {
+        struct CancelOnDrop(CancellationToken);
+        impl Drop for CancelOnDrop {
+            fn drop(&mut self) {
+                self.0.cancel();
+            }
+        }
+
+        let tmp = TestTempDir::new("watcher-orcaignore");
+        let docs = tmp.path().join("Documents");
+        let secret_dir = docs.join("Vault");
+        let nested_dir = secret_dir.join("Level1").join("Level2");
+        write_bytes(&nested_dir.join("classified.md"), b"top secret vault text");
+        write_bytes(&docs.join("public.md"), b"public doc");
+
+        let idx = Arc::new(FileIndex::open(test_config(tmp.path(), vec![docs.clone()])).unwrap());
+        idx.reindex().unwrap();
+        assert_eq!(idx.stats().unwrap().total_files, 2);
+
+        let cancel = CancellationToken::new();
+        let _guard = CancelOnDrop(cancel.clone());
+        let handle = idx.spawn_watcher(cancel.clone()).unwrap();
+
+        // Wait until all 4 dirs (Documents, Vault, Level1, Level2) are watched.
+        for _ in 0..40 {
+            if idx.stats().unwrap().watched_dirs == 4 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert_eq!(idx.stats().unwrap().watched_dirs, 4);
+
+        // Queue a pending file event inside Level2 immediately before adding `.orcaignore` to Vault.
+        write_bytes(&nested_dir.join("racy_file.md"), b"racy content");
+        write_bytes(&secret_dir.join(".orcaignore"), b"");
+
+        // Wait for watcher to process `.orcaignore` and drop all 3 watches under Vault.
+        let mut purged = false;
+        for _ in 0..50 {
+            let st = idx.stats().unwrap();
+            if st.watched_dirs == 1 && st.total_files == 1 {
+                purged = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(40)).await;
+        }
+        assert!(purged, "creating .orcaignore must unwatch Vault + descendants and purge DB");
+
+        // Writing another file inside Level2 after debounce must NEVER be indexed.
+        write_bytes(&nested_dir.join("after_ignore.md"), b"must stay ignored");
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert_eq!(idx.stats().unwrap().total_files, 1);
+        assert_eq!(idx.stats().unwrap().watched_dirs, 1);
+
+        cancel.cancel();
+        handle.await.unwrap();
+    }
+
+    #[test]
+    fn calibrated_semantic_cosine_rejects_unrelated_and_preserves_single_lexical_match() {
+        use crate::embed::EmbedError;
+
+        assert!((MIN_SEMANTIC_COSINE - 0.61).abs() < 1e-6);
+        assert!((MIN_SEMANTIC_ONLY_WHEN_LEXICAL_PRESENT - 0.66).abs() < 1e-6);
+
+        // Emits deterministic unit-normalized 2D vectors with exact cosine similarity to `[1, 0]`:
+        // `vec(cos) = [cos, sqrt(1 - cos^2)]`, so `dot([1, 0], vec(cos)) == cos`!
+        fn unit_vec_for_cos(cos: f32) -> Vec<f32> {
+            let sin = (1.0 - cos * cos).max(0.0).sqrt();
+            vec![cos, sin, 0.0, 0.0]
+        }
+
+        struct CalibratedMockEmbedder;
+        impl EmbeddingBackend for CalibratedMockEmbedder {
+            fn model_version(&self) -> &str {
+                "calibrated-mock-v1"
+            }
+            fn dims(&self) -> usize {
+                4
+            }
+            fn is_available(&self) -> bool {
+                true
+            }
+            fn is_loaded(&self) -> bool {
+                true
+            }
+            fn embed_document(&self, text: &str) -> Result<Vec<f32>, EmbedError> {
+                // Realistic bge-small-en-v1.5 cosine distribution:
+                // unrelated files score 0.35–0.56; weak neighbor 0.62; strong match 0.78.
+                let cos = if text.contains("Resume_2026.pdf") {
+                    0.78
+                } else if text.contains("Old_Resume.pdf") {
+                    0.70
+                } else if text.contains("CoverLetter.pdf") {
+                    0.62
+                } else if text.contains("Tax_2025.pdf") {
+                    0.56
+                } else if text.contains("Receipt.pdf") {
+                    0.48
+                } else {
+                    0.35
+                };
+                Ok(unit_vec_for_cos(cos))
+            }
+            fn embed_query(&self, query: &str) -> Result<Vec<f32>, EmbedError> {
+                if query.contains("quantum") {
+                    // Unrelated / OOV query calibrated against live bge-small-en-v1.5 INT8:
+                    // dot([0.77, 0.0, sqrt(1 - 0.77^2), 0.0], [0.78, ...]) = 0.6006 (< 0.61)!
+                    Ok(vec![0.77, 0.0, (1.0f32 - 0.77 * 0.77).sqrt(), 0.0])
+                } else {
+                    Ok(vec![1.0, 0.0, 0.0, 0.0])
+                }
+            }
+            fn unload_if_idle(&self) -> bool {
+                false
+            }
+        }
+
+        let tmp = TestTempDir::new("calibrated-cosine");
+        let docs = tmp.path().join("Documents");
+        write_bytes(&docs.join("Resume_2026.pdf"), b"%PDF-1.4\n");
+        write_bytes(&docs.join("Old_Resume.pdf"), b"%PDF-1.4\n");
+        write_bytes(&docs.join("CoverLetter.pdf"), b"%PDF-1.4\n");
+        write_bytes(&docs.join("Tax_2025.pdf"), b"%PDF-1.4\n");
+        write_bytes(&docs.join("Receipt.pdf"), b"%PDF-1.4\n");
+        write_bytes(&docs.join("Notes.txt"), b"random notes");
+
+        let idx = FileIndex::open(test_config(tmp.path(), vec![docs])).unwrap();
+        idx.reindex().unwrap();
+
+        let embedder: Arc<dyn EmbeddingBackend> = Arc::new(CalibratedMockEmbedder);
+        let rep = idx.sync_embeddings(&embedder, 100, 0).unwrap();
+        assert_eq!(rep.embedded, 6);
+        assert_eq!(rep.remaining, 0);
+
+        // 1. Unrelated query (all cosines <= 0.601 < 0.61) -> MUST return 0 hits!
+        let unrelated = idx
+            .search_hybrid(
+                &FileSearchQuery {
+                    query: "quantum thermodynamics".to_string(),
+                    limit: 10,
+                    ..Default::default()
+                },
+                Some(&embedder),
+            )
+            .unwrap();
+        assert!(
+            unrelated.is_empty(),
+            "unrelated query with <= 0.60 cosine must return 0 hits, got: {unrelated:?}"
+        );
+
+        // 2. Single lexical match ("Resume_2026") -> top semantic is 0.78 (`Resume_2026.pdf`),
+        //    `Old_Resume.pdf` is 0.70 (exactly at 0.78 - 0.08 -> check strict delta; let's test
+        //    with `Resume_2026` where `CoverLetter.pdf` (0.62), `Tax_2025.pdf` (0.56),
+        //    `Receipt.pdf` (0.48), `Notes.txt` (0.35) MUST ALL BE EXCLUDED!).
+        let single_lex = idx
+            .search_hybrid(
+                &FileSearchQuery {
+                    query: "Resume_2026".to_string(),
+                    limit: 10,
+                    ..Default::default()
+                },
+                Some(&embedder),
+            )
+            .unwrap();
+        // `Resume_2026.pdf` (0.78) is #1; `CoverLetter.pdf` (0.62 < 0.66) and all <=0.56 files
+        // are NEVER padded! (`Old_Resume.pdf` at 0.70 vs 0.78 - 0.08 = 0.70: due to f16 rounding,
+        // check specifically that NONE of CoverLetter, Tax_2025, Receipt, Notes are included!)
+        assert_eq!(single_lex[0].name, "Resume_2026.pdf");
+        for noisy in ["CoverLetter.pdf", "Tax_2025.pdf", "Receipt.pdf", "Notes.txt"] {
+            assert!(
+                !single_lex.iter().any(|h| h.name == noisy),
+                "lexical match must not be padded with weak/unrelated file '{noisy}'"
+            );
+        }
+
+        // Remove `Old_Resume.pdf` so ONLY `Resume_2026.pdf` is a strong semantic match ->
+        // proves single lexical match stays strictly 1 hit (`single_openable_path` preserved!).
+        fs::remove_file(idx.allowed_roots()[0].join("Old_Resume.pdf")).unwrap();
+        let strictly_one = idx
+            .search_hybrid(
+                &FileSearchQuery {
+                    query: "Resume_2026".to_string(),
+                    limit: 10,
+                    ..Default::default()
+                },
+                Some(&embedder),
+            )
+            .unwrap();
+        assert_eq!(strictly_one.len(), 1);
+        assert_eq!(strictly_one[0].name, "Resume_2026.pdf");
+
+        // 3. Pure semantic query ("curriculum vitae", 0 lexical hits):
+        //    `Resume_2026.pdf` (0.78) survives, while `CoverLetter.pdf` (0.62 < 0.78 - 0.10 = 0.68)
+        //    and `Tax_2025.pdf` (0.56 < 0.61) are filtered out!
+        let pure_sem = idx
+            .search_hybrid(
+                &FileSearchQuery {
+                    query: "curriculum vitae".to_string(),
+                    limit: 10,
+                    ..Default::default()
+                },
+                Some(&embedder),
+            )
+            .unwrap();
+        assert_eq!(pure_sem.len(), 1);
+        assert_eq!(pure_sem[0].name, "Resume_2026.pdf");
+    }
+
+    #[test]
+    fn semantic_median_lift_rejects_flat_oov_cone_and_keeps_real_lift_and_high_confidence() {
+        use crate::embed::EmbedError;
+
+        assert_eq!(SEMANTIC_MEDIAN_LIFT_MIN_CORPUS, 12);
+        assert!((SEMANTIC_MEDIAN_LIFT_HIGH_CONFIDENCE - 0.72).abs() < 1e-6);
+        assert!((SEMANTIC_MIN_MEDIAN_LIFT - 0.11).abs() < 1e-6);
+
+        struct ScenarioEmbedder {
+            ver: &'static str,
+            target_cos: f32,
+            bg_cos: f32,
+        }
+        impl EmbeddingBackend for ScenarioEmbedder {
+            fn model_version(&self) -> &str {
+                self.ver
+            }
+            fn dims(&self) -> usize {
+                2
+            }
+            fn is_available(&self) -> bool {
+                true
+            }
+            fn is_loaded(&self) -> bool {
+                true
+            }
+            fn embed_document(&self, text: &str) -> Result<Vec<f32>, EmbedError> {
+                let cos = if text.contains("target_doc.pdf") {
+                    self.target_cos
+                } else {
+                    self.bg_cos
+                };
+                let sin = (1.0 - cos * cos).max(0.0).sqrt();
+                Ok(vec![cos, sin])
+            }
+            fn embed_query(&self, _query: &str) -> Result<Vec<f32>, EmbedError> {
+                Ok(vec![1.0, 0.0])
+            }
+            fn unload_if_idle(&self) -> bool {
+                false
+            }
+        }
+
+        let tmp = TestTempDir::new("semantic-median-lift");
+        let docs = tmp.path().join("Documents");
+        write_bytes(&docs.join("target_doc.pdf"), b"%PDF-1.4\n");
+        for i in 1..=13 {
+            write_bytes(&docs.join(format!("background_{i:02}.pdf")), b"%PDF-1.4\n");
+        }
+        let idx = FileIndex::open(test_config(tmp.path(), vec![docs])).unwrap();
+        idx.reindex().unwrap();
+
+        // 1. Flat-cone OOV query (14 vectors >= 12, score 0.65, median 0.56, lift 0.09 < 0.11):
+        //    Pure semantic query MUST return 0 hits!
+        let flat_emb: Arc<dyn EmbeddingBackend> = Arc::new(ScenarioEmbedder {
+            ver: "flat-cone-v1",
+            target_cos: 0.65,
+            bg_cos: 0.56,
+        });
+        assert_eq!(idx.sync_embeddings(&flat_emb, 100, 0).unwrap().embedded, 14);
+        let flat_hits = idx
+            .search_hybrid(
+                &FileSearchQuery {
+                    query: "syntheticgibberishquery".to_string(),
+                    limit: 10,
+                    ..Default::default()
+                },
+                Some(&flat_emb),
+            )
+            .unwrap();
+        assert!(
+            flat_hits.is_empty(),
+            "flat OOV cone (0.65 vs median 0.56) must return 0 semantic hits, got: {flat_hits:?}"
+        );
+
+        // Lexical BM25 hits are NEVER gated by median lift even when the semantic cone is flat!
+        let lex_under_flat = idx
+            .search_hybrid(
+                &FileSearchQuery {
+                    query: "target_doc".to_string(),
+                    limit: 10,
+                    ..Default::default()
+                },
+                Some(&flat_emb),
+            )
+            .unwrap();
+        assert_eq!(lex_under_flat.len(), 1);
+        assert_eq!(lex_under_flat[0].name, "target_doc.pdf");
+
+        // 2. Real semantic lift (14 vectors >= 12, score 0.62, median 0.48, lift 0.14 >= 0.11):
+        //    Target MUST be kept!
+        let lift_emb: Arc<dyn EmbeddingBackend> = Arc::new(ScenarioEmbedder {
+            ver: "real-lift-v1",
+            target_cos: 0.62,
+            bg_cos: 0.48,
+        });
+        assert_eq!(idx.sync_embeddings(&lift_emb, 100, 0).unwrap().embedded, 14);
+        let lift_hits = idx
+            .search_hybrid(
+                &FileSearchQuery {
+                    query: "unmatched lexical alias".to_string(),
+                    limit: 10,
+                    ..Default::default()
+                },
+                Some(&lift_emb),
+            )
+            .unwrap();
+        assert_eq!(lift_hits.len(), 1);
+        assert_eq!(lift_hits[0].name, "target_doc.pdf");
+
+        // 3. Homogeneous high-confidence folder (14 vectors >= 12, score 0.75, median 0.70):
+        //    0.75 >= 0.72 bypasses median-lift gate so target MUST be kept!
+        let high_emb: Arc<dyn EmbeddingBackend> = Arc::new(ScenarioEmbedder {
+            ver: "high-conf-v1",
+            target_cos: 0.75,
+            bg_cos: 0.70,
+        });
+        assert_eq!(idx.sync_embeddings(&high_emb, 100, 0).unwrap().embedded, 14);
+        let high_hits = idx
+            .search_hybrid(
+                &FileSearchQuery {
+                    query: "homogeneous collection".to_string(),
+                    limit: 10,
+                    ..Default::default()
+                },
+                Some(&high_emb),
+            )
+            .unwrap();
+        assert!(
+            high_hits.iter().any(|h| h.name == "target_doc.pdf"),
+            "high-confidence >= 0.72 hit must bypass median lift even at median 0.70, got: {high_hits:?}"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn inotify_nvim_backup_save_preserves_file_in_index() {
+        struct CancelOnDrop(CancellationToken);
+        impl Drop for CancelOnDrop {
+            fn drop(&mut self) {
+                self.0.cancel();
+            }
+        }
+
+        let tmp = TestTempDir::new("nvim-save");
+        let docs = tmp.path().join("Documents");
+        let notes = docs.join("notes.md");
+        write_bytes(&notes, b"initial draft v1");
+
+        let idx = Arc::new(FileIndex::open(test_config(tmp.path(), vec![docs.clone()])).unwrap());
+        idx.reindex().unwrap();
+        assert_eq!(idx.stats().unwrap().total_files, 1);
+
+        let cancel = CancellationToken::new();
+        let _guard = CancelOnDrop(cancel.clone());
+        let handle = idx.spawn_watcher(cancel.clone()).unwrap();
+
+        for _ in 0..40 {
+            if idx.stats().unwrap().watched_dirs >= 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert_eq!(idx.stats().unwrap().watched_dirs, 1);
+
+        // Simulate vim/nvim `:w` backup-rename + recreate + delete backup!
+        let backup = docs.join("notes.md~");
+        fs::rename(&notes, &backup).unwrap();
+        write_bytes(&notes, b"updated nvim content zqvimsavedalpha");
+        fs::remove_file(&backup).unwrap();
+
+        // Wait well past 350ms cookie expiry + debounce window.
+        let mut found_updated = false;
+        for _ in 0..40 {
+            let hits = idx
+                .search(&FileSearchQuery {
+                    query: "zqvimsavedalpha".to_string(),
+                    search_content: true,
+                    limit: 5,
+                    ..Default::default()
+                })
+                .unwrap();
+            if hits.len() == 1 && hits[0].name == "notes.md" {
+                found_updated = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(
+            found_updated,
+            "nvim `:w` backup rename (`notes.md -> notes.md~`) must never delete saved file from index"
+        );
+        // Wait an extra 500ms to confirm no delayed orphan-cookie delete wipes it!
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert_eq!(idx.stats().unwrap().total_files, 1);
+
+        // Also verify atomic editor save (`report.md.tmp -> report.md`).
+        let tmp_file = docs.join("report.md.tmp");
+        let final_file = docs.join("report.md");
+        write_bytes(&tmp_file, b"zqatomicsentinelbeta");
+        fs::rename(&tmp_file, &final_file).unwrap();
+        let mut found_atomic = false;
+        for _ in 0..40 {
+            let hits = idx
+                .search(&FileSearchQuery {
+                    query: "zqatomicsentinelbeta".to_string(),
+                    search_content: true,
+                    limit: 5,
+                    ..Default::default()
+                })
+                .unwrap();
+            if hits.len() == 1 && hits[0].name == "report.md" {
+                found_atomic = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(found_atomic, "atomic rename from .tmp -> .md must be indexed");
+
+        cancel.cancel();
+        handle.await.unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn watcher_reseeds_first_start_subdirs_and_handles_moved_trees_and_overwrite_rename() {
+        struct CancelOnDrop(CancellationToken);
+        impl Drop for CancelOnDrop {
+            fn drop(&mut self) {
+                self.0.cancel();
+            }
+        }
+
+        let tmp = TestTempDir::new("watcher-reseed-trees");
+        let docs = tmp.path().join("Documents");
+        let work = tmp.path().join("Work");
+        let outside = tmp.path().join("Outside");
+        let pre_deep = docs.join("PreExisting").join("Deep");
+        write_bytes(&pre_deep.join("initial.md"), b"pre-existing deep doc");
+        fs::create_dir_all(&work).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+
+        // 1. First-start race: spawn watcher BEFORE startup reconcile runs!
+        let idx = Arc::new(
+            FileIndex::open(test_config(tmp.path(), vec![docs.clone(), work.clone()])).unwrap(),
+        );
+        let cancel = CancellationToken::new();
+        let _guard = CancelOnDrop(cancel.clone());
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let handle = idx
+            .spawn_watcher_with_on_ready(cancel.clone(), move |st| {
+                let _ = tx.send(st);
+            })
+            .unwrap();
+        let initial_st = tokio::time::timeout(Duration::from_secs(3), rx)
+            .await
+            .unwrap()
+            .unwrap();
+        // Only the 2 top roots exist in watch list before reconcile populates `directories`.
+        assert_eq!(initial_st.watched_dirs, 2);
+
+        // Now run startup reconcile -> bumps `watch_reseed_gen` -> watcher must auto-reseed
+        // watches for `PreExisting` and `PreExisting/Deep` (total 4 watches)!
+        idx.reconcile_startup().unwrap();
+        let mut reseeded = false;
+        for _ in 0..40 {
+            if idx.stats().unwrap().watched_dirs == 4 {
+                reseeded = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(
+            reseeded,
+            "watcher must auto-reseed watches for first-start subdirs after reconcile_startup"
+        );
+
+        // 2. Moved-in directory tree from outside root -> recursively watched & indexed!
+        let incoming_src = outside.join("IncomingTree");
+        let incoming_nested_src = incoming_src.join("SubFolder");
+        write_bytes(&incoming_nested_src.join("moved_in.md"), b"zqmovedtreemarker");
+        let incoming_dst = docs.join("IncomingTree");
+        fs::rename(&incoming_src, &incoming_dst).unwrap();
+
+        let mut caught_moved_tree = false;
+        for _ in 0..50 {
+            let hits = idx
+                .search(&FileSearchQuery {
+                    query: "zqmovedtreemarker".to_string(),
+                    search_content: true,
+                    limit: 5,
+                    ..Default::default()
+                })
+                .unwrap();
+            if hits.len() == 1 && idx.stats().unwrap().watched_dirs >= 6 {
+                caught_moved_tree = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(caught_moved_tree, "moved-in directory tree must be recursively watched & indexed");
+
+        // Verify nested subdir inside moved-in tree is actively watched:
+        write_bytes(
+            &incoming_dst.join("SubFolder").join("live_child.md"),
+            b"zqlivenestedmarker",
+        );
+        let mut caught_live_child = false;
+        for _ in 0..40 {
+            let hits = idx
+                .search(&FileSearchQuery {
+                    query: "zqlivenestedmarker".to_string(),
+                    search_content: true,
+                    limit: 5,
+                    ..Default::default()
+                })
+                .unwrap();
+            if hits.len() == 1 && hits[0].name == "live_child.md" {
+                caught_live_child = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(caught_live_child, "nested dir inside moved-in tree must catch live writes");
+
+        // 3. Paired rename overwriting an existing empty watched directory (Edge Case #3):
+        let empty_target = docs.join("EmptyTarget");
+        fs::create_dir_all(&empty_target).unwrap();
+        let src_dir = docs.join("SourceDir");
+        write_bytes(&src_dir.join("precious.md"), b"zqpreciousoverwritemarker");
+        // Wait for both dirs to be indexed & watched.
+        for _ in 0..40 {
+            let hits = idx
+                .search(&FileSearchQuery {
+                    query: "zqpreciousoverwritemarker".to_string(),
+                    search_content: true,
+                    limit: 5,
+                    ..Default::default()
+                })
+                .unwrap();
+            if hits.len() == 1 && idx.stats().unwrap().watched_dirs >= 8 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        fs::rename(&src_dir, &empty_target).unwrap();
+        // Wait well past debounce so any erroneous IN_DELETE_SELF on old `empty_target` would have fired.
+        tokio::time::sleep(Duration::from_millis(650)).await;
+        let survived = idx
+            .search(&FileSearchQuery {
+                query: "zqpreciousoverwritemarker".to_string(),
+                search_content: true,
+                limit: 5,
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(
+            survived.len(),
+            1,
+            "rename onto existing empty watched dir must not let stale DELETE_SELF purge moved subtree"
+        );
+        assert_eq!(survived[0].path, empty_target.join("precious.md"));
+
+        // 4. Move directory from landmark root (`Work`) into full-index root (`Documents`) (Edge Case #4):
+        let work_proj = work.join("ProjectMove");
+        write_bytes(&work_proj.join("Sub").join("handbook.md"), b"zqlandmarktofullmarker");
+        idx.reconcile_startup().unwrap();
+        // In `Work`, `ProjectMove` is a LandmarkBoundary so `Sub/handbook.md` is NOT indexed yet.
+        assert!(idx
+            .search(&FileSearchQuery {
+                query: "zqlandmarktofullmarker".to_string(),
+                search_content: true,
+                limit: 5,
+                ..Default::default()
+            })
+            .unwrap()
+            .is_empty());
+
+        let docs_proj = docs.join("ProjectMove");
+        fs::rename(&work_proj, &docs_proj).unwrap();
+        let mut walked_moved_landmark = false;
+        for _ in 0..50 {
+            let hits = idx
+                .search(&FileSearchQuery {
+                    query: "zqlandmarktofullmarker".to_string(),
+                    search_content: true,
+                    limit: 5,
+                    ..Default::default()
+                })
+                .unwrap();
+            if hits.len() == 1 && hits[0].path == docs_proj.join("Sub").join("handbook.md") {
+                walked_moved_landmark = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(
+            walked_moved_landmark,
+            "moving directory from landmark root into full-index root must walk & index its contents"
+        );
+
+        cancel.cancel();
+        handle.await.unwrap();
+    }
+
+    #[test]
+    fn stale_snippets_purged_on_empty_file_disabled_text_and_freshness_join() {
+        let tmp = TestTempDir::new("stale-snippets");
+        let docs = tmp.path().join("Documents");
+        let memo = docs.join("memo.md");
+        write_bytes(&memo, b"zqbodyalpha");
+
+        let idx = FileIndex::open(test_config(tmp.path(), vec![docs.clone()])).unwrap();
+        idx.reindex().unwrap();
+        assert_eq!(idx.stats().unwrap().total_snippets, 1);
+
+        // 1. Empty file -> `upsert_single_path` must explicitly DELETE stale snippet & FTS row!
+        std::thread::sleep(Duration::from_millis(20));
+        write_bytes(&memo, b"");
+        idx.upsert_single_path(&memo).unwrap();
+        assert_eq!(idx.stats().unwrap().total_snippets, 0);
+        let after_empty_upsert = idx
+            .search(&FileSearchQuery {
+                query: "zqbodyalpha".to_string(),
+                search_content: true,
+                limit: 5,
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(after_empty_upsert.is_empty());
+
+        // 2. Re-populate then empty -> `apply_full_scan` (`reindex`) must also DELETE stale snippet!
+        std::thread::sleep(Duration::from_millis(20));
+        write_bytes(&memo, b"zqquartzbeta");
+        idx.reindex().unwrap();
+        assert_eq!(idx.stats().unwrap().total_snippets, 1);
+
+        std::thread::sleep(Duration::from_millis(20));
+        write_bytes(&memo, b"   \n\t  ");
+        idx.reindex().unwrap();
+        assert_eq!(idx.stats().unwrap().total_snippets, 0);
+        assert!(idx
+            .search(&FileSearchQuery {
+                query: "zqquartzbeta".to_string(),
+                search_content: true,
+                limit: 5,
+                ..Default::default()
+            })
+            .unwrap()
+            .is_empty());
+
+        // 3. Freshness join guard: a manually corrupted stale snippet `(mtime_ns + 1)` must never
+        //    match snippet search!
+        std::thread::sleep(Duration::from_millis(20));
+        write_bytes(&memo, b"zqcurrenttextok");
+        idx.reindex().unwrap();
+        {
+            let mut conn = idx.writer.lock().unwrap();
+            let tx = conn.transaction().unwrap();
+            let memo_str = memo.to_string_lossy().to_string();
+            upsert_snippet_row(&tx, &memo_str, 12345, 99999, "zqcorruptedmismatch").unwrap();
+            tx.commit().unwrap();
+        }
+        let stale_join_hits = idx
+            .search(&FileSearchQuery {
+                query: "zqcorruptedmismatch".to_string(),
+                search_content: true,
+                limit: 5,
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(
+            stale_join_hits.is_empty(),
+            "freshness join must reject file_snippets rows whose (mtime_ns, size_bytes) do not match files"
+        );
+
+        // 4. Opening / reindexing with `index_document_text = false` purges existing snippets & FTS!
+        idx.reindex().unwrap();
+        assert_eq!(idx.stats().unwrap().total_snippets, 1);
+        drop(idx);
+
+        let mut disabled_cfg = test_config(tmp.path(), vec![docs]);
+        disabled_cfg.index_document_text = false;
+        let idx_disabled = FileIndex::open(disabled_cfg).unwrap();
+        assert_eq!(idx_disabled.stats().unwrap().total_snippets, 0);
+        idx_disabled.reindex().unwrap();
+        {
+            let conn = idx_disabled.reader.lock().unwrap();
+            let c_s: i64 = conn
+                .query_row("SELECT COUNT(*) FROM file_snippets", [], |r| r.get(0))
+                .unwrap();
+            let c_sfts: i64 = conn
+                .query_row("SELECT COUNT(*) FROM file_snippets_fts", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!((c_s, c_sfts), (0, 0));
+        }
+    }
+
+    #[test]
+    fn fts5_rowid_migration_from_v1_is_idempotent_and_cleans_on_delete() {
+        let tmp = TestTempDir::new("fts-v1-migrate");
+        let docs = tmp.path().join("Documents");
+        let doc = docs.join("LegacyReport.md");
+        write_bytes(&doc, b"legacy migration sentinel text");
+
+        let cfg = test_config(tmp.path(), vec![docs.clone()]);
+        fs::create_dir_all(cfg.db_path.parent().unwrap()).unwrap();
+
+        // Build a legacy v1 DB (user_version = 0, old `WHERE path = OLD.path` triggers,
+        // intentionally misaligned FTS rowids = 777 & 888).
+        {
+            let conn = Connection::open(&cfg.db_path).unwrap();
+            configure_sqlite_connection(&conn).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE files (
+                    path TEXT PRIMARY KEY, dir TEXT NOT NULL, name TEXT NOT NULL,
+                    stem_tokens TEXT NOT NULL, ext TEXT NOT NULL, kind TEXT NOT NULL,
+                    size_bytes INTEGER NOT NULL, mtime_ns INTEGER NOT NULL,
+                    dev INTEGER NOT NULL, ino INTEGER NOT NULL,
+                    is_dir INTEGER NOT NULL, indexed_at INTEGER NOT NULL
+                 );
+                 CREATE VIRTUAL TABLE files_fts USING fts5(
+                    path UNINDEXED, name, stem_tokens, dir, kind, tokenize = 'unicode61'
+                 );
+                 CREATE TABLE file_snippets (
+                    path TEXT PRIMARY KEY REFERENCES files(path) ON DELETE CASCADE,
+                    mtime_ns INTEGER NOT NULL, size_bytes INTEGER NOT NULL, snippet TEXT NOT NULL
+                 );
+                 CREATE VIRTUAL TABLE file_snippets_fts USING fts5(
+                    path UNINDEXED, snippet, tokenize = 'unicode61'
+                 );
+                 CREATE TRIGGER trg_files_after_delete AFTER DELETE ON files
+                 BEGIN DELETE FROM files_fts WHERE path = OLD.path; END;
+                 CREATE TRIGGER trg_file_snippets_after_delete AFTER DELETE ON file_snippets
+                 BEGIN DELETE FROM file_snippets_fts WHERE path = OLD.path; END;
+                 CREATE TABLE file_embeddings (
+                    path TEXT PRIMARY KEY REFERENCES files(path) ON DELETE CASCADE,
+                    model_ver TEXT NOT NULL, dims INTEGER NOT NULL, vec_f16 BLOB NOT NULL,
+                    content_hash TEXT NOT NULL, updated_at INTEGER NOT NULL
+                 );
+                 CREATE TABLE directories (
+                    path TEXT PRIMARY KEY, mtime_ns INTEGER NOT NULL, degraded INTEGER NOT NULL DEFAULT 0
+                 );
+                 CREATE TABLE index_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);",
+            )
+            .unwrap();
+            let meta = fs::symlink_metadata(&doc).unwrap();
+            let doc_str = doc.to_string_lossy().to_string();
+            let dir_str = docs.to_string_lossy().to_string();
+            conn.execute(
+                "INSERT INTO files VALUES(?1, ?2, 'LegacyReport.md', 'legacy report md', 'md', 'document', ?3, ?4, ?5, ?6, 0, 100)",
+                params![doc_str, dir_str, meta.len() as i64, metadata_mtime_ns(&meta), meta.dev() as i64, meta.ino() as i64],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO files_fts(rowid, path, name, stem_tokens, dir, kind) VALUES(777, ?1, 'LegacyReport.md', 'legacy report md', ?2, 'document')",
+                params![doc_str, dir_str],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO file_snippets VALUES(?1, ?2, ?3, 'legacy migration sentinel text')",
+                params![doc_str, metadata_mtime_ns(&meta), meta.len() as i64],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO file_snippets_fts(rowid, path, snippet) VALUES(888, ?1, 'legacy migration sentinel text')",
+                params![doc_str],
+            )
+            .unwrap();
+            let ver: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
+            assert_eq!(ver, 0);
+        }
+
+        // Open with `FileIndex::open` -> must migrate to user_version = 2 and align rowids!
+        let idx = FileIndex::open(cfg.clone()).unwrap();
+        {
+            let conn = idx.reader.lock().unwrap();
+            let ver: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
+            assert_eq!(ver, FILE_INDEX_SCHEMA_VERSION);
+            let f_rowid: i64 = conn.query_row("SELECT rowid FROM files", [], |r| r.get(0)).unwrap();
+            let fts_rowid: i64 = conn.query_row("SELECT rowid FROM files_fts", [], |r| r.get(0)).unwrap();
+            assert_eq!(f_rowid, fts_rowid);
+            let s_rowid: i64 = conn.query_row("SELECT rowid FROM file_snippets", [], |r| r.get(0)).unwrap();
+            let sfts_rowid: i64 = conn.query_row("SELECT rowid FROM file_snippets_fts", [], |r| r.get(0)).unwrap();
+            assert_eq!(s_rowid, sfts_rowid);
+            let trig_sql: String = conn
+                .query_row(
+                    "SELECT sql FROM sqlite_master WHERE type='trigger' AND name='trg_files_after_delete'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert!(trig_sql.contains("OLD.rowid"));
+        }
+
+        // Verify both filename and snippet FTS searches work immediately post-migration!
+        let f_hits = idx
+            .search(&FileSearchQuery {
+                query: "LegacyReport".to_string(),
+                limit: 5,
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(f_hits.len(), 1);
+        let s_hits = idx
+            .search(&FileSearchQuery {
+                query: "sentinel".to_string(),
+                search_content: true,
+                limit: 5,
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(s_hits.len(), 1);
+
+        // Deleting via `delete_path` must cleanly clear FTS tables via OLD.rowid triggers!
+        idx.delete_path(&doc).unwrap();
+        {
+            let conn = idx.reader.lock().unwrap();
+            let c_fts: i64 = conn.query_row("SELECT COUNT(*) FROM files_fts", [], |r| r.get(0)).unwrap();
+            let c_sfts: i64 = conn.query_row("SELECT COUNT(*) FROM file_snippets_fts", [], |r| r.get(0)).unwrap();
+            assert_eq!((c_fts, c_sfts), (0, 0));
+        }
+
+        // Re-opening is idempotent.
+        drop(idx);
+        let _idx2 = FileIndex::open(cfg).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn burst_circuit_breaker_ignores_temp_noise_and_auto_rearms_after_cooldown() {
+        struct CancelOnDrop(CancellationToken);
+        impl Drop for CancelOnDrop {
+            fn drop(&mut self) {
+                self.0.cancel();
+            }
+        }
+
+        let tmp = TestTempDir::new("burst-rearm");
+        let docs = tmp.path().join("Documents");
+        fs::create_dir_all(&docs).unwrap();
+
+        let idx = Arc::new(FileIndex::open(test_config(tmp.path(), vec![docs.clone()])).unwrap());
+        idx.reindex().unwrap();
+
+        let cancel = CancellationToken::new();
+        let _guard = CancelOnDrop(cancel.clone());
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let handle = idx
+            .spawn_watcher_with_options(cancel.clone(), Duration::from_millis(600), move |st| {
+                let _ = tx.send(st);
+            })
+            .unwrap();
+        let _ = tokio::time::timeout(Duration::from_secs(3), rx).await.unwrap();
+
+        // 1. Burst of 240 temp files MUST NOT trip the circuit breaker (filtered events only)!
+        for i in 0..240 {
+            write_bytes(&docs.join(format!("noise_{i}.tmp")), b"tmp");
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        assert_eq!(
+            idx.stats().unwrap().degraded_dirs,
+            0,
+            "temp/hidden file churn must never trip burst circuit breaker"
+        );
+
+        // 2. Burst of 230 real `.txt` files trips the circuit breaker, marks dir degraded,
+        //    and then AUTOMATICALLY re-arms after cooldown!
+        for i in 0..230 {
+            write_bytes(&docs.join(format!("burst_{i}.txt")), b"burst payload");
+        }
+        let mut tripped = false;
+        for _ in 0..30 {
+            if idx.stats().unwrap().degraded_dirs >= 1 {
+                tripped = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(tripped, "burst of >200 filtered file writes/s should trip circuit breaker");
+
+        // Wait for 600ms cooldown + scoped rescan + watch re-arm!
+        let mut rearmed = false;
+        for _ in 0..50 {
+            let st = idx.stats().unwrap();
+            if st.degraded_dirs == 0 && st.watched_dirs >= 1 {
+                rearmed = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(rearmed, "degraded directory must auto-rearm after cooldown");
+
+        // Confirm watch is genuinely live again after re-arm!
+        write_bytes(&docs.join("after_rearm.md"), b"zqpostrearmmarker");
+        let mut caught = false;
+        for _ in 0..40 {
+            let hits = idx
+                .search(&FileSearchQuery {
+                    query: "zqpostrearmmarker".to_string(),
+                    search_content: true,
+                    limit: 5,
+                    ..Default::default()
+                })
+                .unwrap();
+            if hits.len() == 1 && hits[0].name == "after_rearm.md" {
+                caught = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(caught, "re-armed watch must detect new files written after recovery");
+
+        cancel.cancel();
+        handle.await.unwrap();
+    }
+
+    #[test]
+    fn svg_active_content_blocked_and_benign_svg_allowed() {
+        let tmp = TestTempDir::new("svg-guard");
+        let pics = tmp.path().join("Pictures");
+        fs::create_dir_all(&pics).unwrap();
+        let roots = vec![pics.clone()];
+
+        // Benign SVG must be allowed.
+        let clean_svg = pics.join("diagram.svg");
+        write_bytes(
+            &clean_svg,
+            br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10"><circle cx="5" cy="5" r="4"/></svg>"#,
+        );
+        assert!(validate_safe_open_path(&clean_svg, &roots).is_ok());
+
+        // Malicious / active-content SVGs & SVGZ/XHTML/MHTML must ALL be rejected!
+        let evil_payloads: &[(&str, &[u8])] = &[
+            ("script.svg", b"<svg><script>alert(1)</script></svg>"),
+            ("html_doctype.svg", b"<!DOCTYPE html><html><body>hi</body></html>"),
+            ("html_tag.svg", b"<HTML><BODY>hi</BODY></HTML>"),
+            ("onload.svg", b"<svg onload=\"fetch('http://evil')\"></svg>"),
+            ("onerror_space.svg", b"<svg><image href='x' onerror = 'alert(1)'/></svg>"),
+            ("js_uri.svg", b"<svg><a href=\"javascript:alert(1)\">x</a></svg>"),
+            ("foreign.svg", b"<svg><foreignObject><div>x</div></foreignObject></svg>"),
+            ("gzip_disguised.svg", b"\x1f\x8b\x08\x00fake-gzip-svg"),
+            ("compressed.svgz", b"<svg/>"),
+            ("page.xhtml", b"<html/>"),
+            ("archive.mhtml", b"MIME-Version: 1.0"),
+        ];
+        for (name, bytes) in evil_payloads {
+            let p = pics.join(name);
+            write_bytes(&p, bytes);
+            assert!(
+                validate_safe_open_path(&p, &roots).is_err(),
+                "active/blocked file '{name}' must be rejected by validate_safe_open_path"
+            );
+        }
+
+        // Comment-padded SVG > 64 KiB and boundary-split `<script>` must ALSO be rejected!
+        let mut padded = Vec::from(&b"<svg><!-- "[..]);
+        padded.resize(SVG_SCAN_CHUNK_BYTES + 1024, b'a');
+        padded.extend_from_slice(b" --><script>alert(1)</script></svg>");
+        let padded_svg = pics.join("padded_evil.svg");
+        write_bytes(&padded_svg, &padded);
+        assert!(validate_safe_open_path(&padded_svg, &roots).is_err());
+
+        let mut split = Vec::from(&b"<svg><!-- "[..]);
+        split.resize(SVG_SCAN_CHUNK_BYTES - 3, b'b');
+        split.extend_from_slice(b"<script>alert(1)</script> --></svg>");
+        let split_svg = pics.join("split_evil.svg");
+        write_bytes(&split_svg, &split);
+        assert!(validate_safe_open_path(&split_svg, &roots).is_err());
+
+        // Large benign SVG (> 64 KiB) remains allowed.
+        let mut large_benign = Vec::from(&b"<svg xmlns=\"http://www.w3.org/2000/svg\"><!-- "[..]);
+        large_benign.resize(SVG_SCAN_CHUNK_BYTES + 2048, b'c');
+        large_benign.extend_from_slice(b" --><rect width=\"10\" height=\"10\"/></svg>");
+        let benign_large_svg = pics.join("large_clean.svg");
+        write_bytes(&benign_large_svg, &large_benign);
+        assert!(validate_safe_open_path(&benign_large_svg, &roots).is_ok());
+    }
+
+    #[test]
+    fn desktop_entry_parser_blocks_scripting_interpreters() {
+        for interp in [
+            "python",
+            "python2",
+            "python3",
+            "python3.12",
+            "perl",
+            "ruby",
+            "node",
+            "nodejs",
+            "deno",
+            "bun",
+            "php",
+            "lua",
+            "luajit",
+            "awk",
+            "gawk",
+            "mawk",
+            "tclsh",
+            "wish",
+            "expect",
+            "Rscript",
+        ] {
+            let direct = format!("[Desktop Entry]\nExec=/usr/bin/{interp} %F\nTerminal=true\n");
+            assert!(
+                parse_desktop_entry(&direct).is_none(),
+                "interpreter '{interp}' must be rejected in Desktop Entry Exec="
+            );
+            let via_env = format!("[Desktop Entry]\nExec=env {interp} %F\nTerminal=true\n");
+            assert!(
+                parse_desktop_entry(&via_env).is_none(),
+                "env-wrapped interpreter '{interp}' must be rejected"
+            );
+        }
+
+        // Legitimate terminal editors remain allowed.
+        for editor in ["nvim", "vim", "helix", "nano", "micro"] {
+            let ok_desktop = format!("[Desktop Entry]\nExec={editor} %F\nTerminal=true\n");
+            let parsed = parse_desktop_entry(&ok_desktop).expect("editor should be allowed");
+            assert!(parsed.terminal);
+            assert_eq!(parsed.exec_bin, editor);
+        }
+    }
+
+    #[test]
+    fn var_home_confinement_concurrent_add_removed_root_and_cancellable_reconcile() {
+        // 1. `/var/home` support (Fedora Silverblue / Atomic): `$HOME` checked BEFORE `/var`.
+        let var_home = Path::new("/var/home/alice");
+        assert!(
+            is_root_confined_with_home(Path::new("/var/home/alice/Documents"), Some(var_home), false),
+            "/var/home/alice/Documents must be allowed when HOME=/var/home/alice"
+        );
+        assert!(
+            !is_root_confined_with_home(var_home, Some(var_home), false),
+            "$HOME itself (/var/home/alice) must still be rejected"
+        );
+        assert!(
+            !is_root_confined_with_home(Path::new("/var/home/alice/.ssh"), Some(var_home), false),
+            "hidden subdir under /var/home must still be rejected"
+        );
+        assert!(
+            !is_root_confined_with_home(Path::new("/var/log"), Some(var_home), false),
+            "/var/log outside $HOME must still be rejected"
+        );
+        assert!(
+            !is_root_confined_with_home(Path::new("/var/home/bob/Documents"), Some(var_home), false),
+            "other user's dir under /var/home must still be rejected"
+        );
+
+        // 2. Concurrent watcher add mid-scan is NEVER wiped by `apply_full_scan` (Edge Case #1)!
+        let tmp = TestTempDir::new("edge-cases");
+        let root_a = tmp.path().join("Documents");
+        let root_b = tmp.path().join("Downloads");
+        write_bytes(&root_a.join("existing_a.md"), b"existing a");
+        write_bytes(&root_b.join("existing_b.md"), b"existing b");
+
+        let idx = FileIndex::open(test_config(tmp.path(), vec![root_a.clone(), root_b.clone()])).unwrap();
+        let added_mid_scan = root_a.join("mid_scan_watcher_add.md");
+        let mut injected = false;
+        let gen_before = idx.embeddings_dirty_generation();
+        idx.reindex_with_progress(|st| {
+            if st.roots_done == 1 && !injected {
+                injected = true;
+                write_bytes(&added_mid_scan, b"added by watcher mid scan");
+                idx.upsert_single_path(&added_mid_scan).unwrap();
+            }
+        })
+        .unwrap();
+        assert!(injected);
+        assert!(idx.embeddings_dirty_generation() > gen_before);
+        assert_eq!(
+            idx.stats().unwrap().total_files,
+            3,
+            "file added by watcher mid-scan must never be wiped by apply_full_scan"
+        );
+
+        // 3. Narrowing configured roots from `[Documents]` to `[Documents/Projects]` MUST NOT
+        //    delete rows under still-configured descendant root `Documents/Projects` (Edge Case #2)!
+        let tmp_narrow = TestTempDir::new("narrow-roots");
+        let parent_root = tmp_narrow.path().join("Documents");
+        let child_root = parent_root.join("Projects");
+        write_bytes(&parent_root.join("outside_projects.md"), b"will be purged");
+        write_bytes(&child_root.join("keep_project.md"), b"must survive narrowing");
+
+        let idx_wide = FileIndex::open(test_config(tmp_narrow.path(), vec![parent_root.clone()])).unwrap();
+        idx_wide.reindex().unwrap();
+        assert_eq!(idx_wide.stats().unwrap().total_files, 2);
+        drop(idx_wide);
+
+        let idx_narrow = FileIndex::open(test_config(tmp_narrow.path(), vec![child_root.clone()])).unwrap();
+        let st_narrow = idx_narrow.reconcile_startup().unwrap();
+        assert_eq!(
+            st_narrow.total_files, 1,
+            "narrowing root must purge parent-only files while preserving descendant root files"
+        );
+        let kept = idx_narrow
+            .search(&FileSearchQuery {
+                query: "keep_project".to_string(),
+                limit: 5,
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0].name, "keep_project.md");
+
+        // 4. Cancellable startup reconcile aborts cleanly without mutating DB!
+        let cancel_true = AtomicBool::new(true);
+        let cancelled = idx_narrow.reconcile_startup_cancellable(&cancel_true);
+        assert!(matches!(cancelled, Err(FileError::Cancelled)));
+        assert_eq!(idx_narrow.stats().unwrap().total_files, 1);
+
+        // 5. Pending embeddings count & cancellable sync report `remaining`.
+        use crate::embed::HashMockEmbedder;
+        let embedder: Arc<dyn EmbeddingBackend> = Arc::new(HashMockEmbedder::new(16));
+        assert_eq!(
+            idx_narrow
+                .pending_embeddings_count(embedder.model_version(), 100)
+                .unwrap(),
+            1
+        );
+        let cancel_sync = AtomicBool::new(true);
+        let cancelled_sync = idx_narrow
+            .sync_embeddings_cancellable(&embedder, 100, 10, &cancel_sync)
+            .unwrap();
+        assert_eq!(cancelled_sync.embedded, 0);
+        let done_sync = idx_narrow
+            .sync_embeddings_cancellable(&embedder, 100, 10, &AtomicBool::new(false))
+            .unwrap();
+        assert_eq!(done_sync.embedded, 1);
+        assert_eq!(done_sync.remaining, 0);
+        assert_eq!(
+            idx_narrow
+                .pending_embeddings_count(embedder.model_version(), 100)
+                .unwrap(),
+            0
+        );
+    }
+
+    #[test]
+    fn sync_embeddings_uses_post_inference_model_version_and_prunes_stale_rows() {
+        use crate::embed::EmbedError;
+
+        struct LazyDimShiftEmbedder {
+            loaded: AtomicBool,
+        }
+
+        impl LazyDimShiftEmbedder {
+            fn new() -> Self {
+                Self {
+                    loaded: AtomicBool::new(false),
+                }
+            }
+        }
+
+        impl EmbeddingBackend for LazyDimShiftEmbedder {
+            fn model_version(&self) -> &str {
+                if self.loaded.load(Ordering::Acquire) {
+                    "custom-lazy.onnx:8"
+                } else {
+                    "custom-lazy.onnx:4"
+                }
+            }
+
+            fn dims(&self) -> usize {
+                if self.loaded.load(Ordering::Acquire) {
+                    8
+                } else {
+                    4
+                }
+            }
+
+            fn is_available(&self) -> bool {
+                true
+            }
+
+            fn is_loaded(&self) -> bool {
+                self.loaded.load(Ordering::Acquire)
+            }
+
+            fn embed_document(&self, text: &str) -> Result<Vec<f32>, EmbedError> {
+                // Simulate lazy first-load discovering non-default 8 dims on first inference.
+                self.loaded.store(true, Ordering::Release);
+                if text.contains("TargetGuide.md") {
+                    Ok(vec![1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0])
+                } else if text.contains("PreExisting.md") {
+                    Ok(vec![0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0])
+                } else {
+                    Ok(vec![0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0])
+                }
+            }
+
+            fn embed_query(&self, _query: &str) -> Result<Vec<f32>, EmbedError> {
+                self.loaded.store(true, Ordering::Release);
+                Ok(vec![1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0])
+            }
+
+            fn unload_if_idle(&self) -> bool {
+                false
+            }
+        }
+
+        let tmp = TestTempDir::new("lazy-model-ver");
+        let docs = tmp.path().join("Documents");
+        let stale_doc = docs.join("PreExisting.md");
+        let third_doc = docs.join("BacklogNote.md");
+        let target_doc = docs.join("TargetGuide.md");
+        write_bytes(&stale_doc, b"older pre-existing note");
+        std::thread::sleep(Duration::from_millis(20));
+        write_bytes(&third_doc, b"second backlog note");
+        std::thread::sleep(Duration::from_millis(20));
+        // Write `TargetGuide.md` newest so `ORDER BY mtime_ns DESC` picks it first in batch 1!
+        write_bytes(&target_doc, b"newest target guide");
+
+        let idx = FileIndex::open(test_config(tmp.path(), vec![docs])).unwrap();
+        idx.reindex().unwrap();
+
+        // Seed a stale row matching the pre-inference `model_version` ("custom-lazy.onnx:4")
+        // AND matching `PreExisting.md`'s content hash so Step 3 initially marks it `skipped_unchanged`.
+        let stale_path = stale_doc.to_string_lossy().to_string();
+        let stale_embed_text = build_file_embed_text(
+            "PreExisting.md",
+            &format_display_path(&stale_doc),
+            "document",
+            "md",
+            "older pre-existing note",
+        );
+        let stale_hash = content_hash_hex(&stale_embed_text);
+        {
+            let conn = idx.writer.lock().unwrap();
+            let stale_blob = encode_f16_le(&[1.0, 0.0, 0.0, 0.0]);
+            conn.execute(
+                "INSERT INTO file_embeddings(path, model_ver, dims, vec_f16, content_hash, updated_at)
+                 VALUES(?1, 'custom-lazy.onnx:4', 4, ?2, ?3, 100)",
+                params![stale_path, stale_blob, stale_hash],
+            )
+            .unwrap();
+        }
+
+        let embedder: Arc<dyn EmbeddingBackend> = Arc::new(LazyDimShiftEmbedder::new());
+        assert_eq!(embedder.model_version(), "custom-lazy.onnx:4");
+        let cancel = AtomicBool::new(false);
+
+        // Batch 1 (`batch_limit = 1`): embeds `TargetGuide.md`, triggers lazy model version flip
+        // to `custom-lazy.onnx:8`, MUST write `TargetGuide.md` under `custom-lazy.onnx:8`,
+        // MUST prune the stale `custom-lazy.onnx:4` row for `PreExisting.md`, and MUST report
+        // `remaining == 2` (`PreExisting.md` + `BacklogNote.md`) against `custom-lazy.onnx:8`!
+        let rep1 = idx
+            .sync_embeddings_cancellable(&embedder, 100, 1, &cancel)
+            .unwrap();
+        assert_eq!(embedder.model_version(), "custom-lazy.onnx:8");
+        assert_eq!(rep1.embedded, 1);
+        assert_eq!(rep1.pruned, 1);
+        assert_eq!(rep1.skipped_unchanged, 0);
+        assert_eq!(rep1.total_vectors, 1);
+        assert_eq!(rep1.remaining, 2);
+
+        {
+            let conn = idx.reader.lock().unwrap();
+            let rows: Vec<(String, String, i64)> = {
+                let mut stmt = conn
+                    .prepare("SELECT path, model_ver, dims FROM file_embeddings")
+                    .unwrap();
+                stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+                    .unwrap()
+                    .collect::<Result<Vec<_>, _>>()
+                    .unwrap()
+            };
+            assert_eq!(
+                rows,
+                vec![(
+                    target_doc.to_string_lossy().to_string(),
+                    "custom-lazy.onnx:8".to_string(),
+                    8
+                )]
+            );
+        }
+
+        // Batch 1's vector must be IMMEDIATELY visible to `search_hybrid` (pure semantic query)!
+        let sem_hits = idx
+            .search_hybrid(
+                &FileSearchQuery {
+                    query: "unrelated semantic concept".to_string(),
+                    limit: 5,
+                    ..Default::default()
+                },
+                Some(&embedder),
+            )
+            .unwrap();
+        assert_eq!(sem_hits.len(), 1);
+        assert_eq!(sem_hits[0].name, "TargetGuide.md");
+
+        // Batch 2 drains the remaining 2 files under `custom-lazy.onnx:8` with zero stale rows left.
+        let rep2 = idx
+            .sync_embeddings_cancellable(&embedder, 100, 10, &cancel)
+            .unwrap();
+        assert_eq!(rep2.embedded, 2);
+        assert_eq!(rep2.skipped_unchanged, 1);
+        assert_eq!(rep2.pruned, 0);
+        assert_eq!(rep2.total_vectors, 3);
+        assert_eq!(rep2.remaining, 0);
+        assert_eq!(
+            idx.pending_embeddings_count(embedder.model_version(), 100)
+                .unwrap(),
+            0
+        );
     }
 }

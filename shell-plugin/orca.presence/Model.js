@@ -508,8 +508,8 @@ function isSameFileIndexSummary(a, b) {
     && a.last_scan_label === b.last_scan_label
 }
 
-function formatFileIndexSummary(summary) {
-  if (!summary || typeof summary !== "object") return ""
+function decomposeFileIndexSummary(summary) {
+  if (!summary || typeof summary !== "object") return null
   var state = typeof summary.state === "string" && VALID_FILE_INDEX_STATES[summary.state]
     ? summary.state
     : "idle"
@@ -517,19 +517,79 @@ function formatFileIndexSummary(summary) {
     var totalRoots = Math.max(0, Math.round(Number(summary.roots_total) || 0))
     var doneRoots = Math.max(0, Math.round(Number(summary.roots_done) || 0))
     if (totalRoots > 0) {
-      return "Indexing " + Math.min(doneRoots, totalRoots) + "/" + totalRoots + "…"
+      return {
+        kind: "scanningProgress",
+        key: "fileIndex.scanningProgress",
+        doneRoots: Math.min(doneRoots, totalRoots),
+        totalRoots: totalRoots
+      }
     }
-    return "Indexing…"
+    return {
+      kind: "scanning",
+      key: "fileIndex.scanning"
+    }
   }
   var totalFiles = Math.max(0, Math.round(Number(summary.total_files) || 0))
   var totalFolders = Math.max(0, Math.round(Number(summary.total_folders) || 0))
   var totalItems = totalFiles + totalFolders
-  var itemWord = totalItems === 1 ? "item" : "items"
   if (state === "ready") {
     var watched = Math.max(0, Math.round(Number(summary.watched_dirs) || 0))
-    return "Ready · " + totalItems + " " + itemWord + " · " + watched + " watched"
+    return {
+      kind: "ready",
+      key: "fileIndex.ready",
+      totalItems: totalItems,
+      watchedDirs: watched
+    }
   }
-  return totalItems > 0 ? ("Idle · " + totalItems + " " + itemWord) : "Idle"
+  if (totalItems > 0) {
+    return {
+      kind: "idleCount",
+      key: "fileIndex.idleCount",
+      totalItems: totalItems
+    }
+  }
+  return {
+    kind: "idle",
+    key: "fileIndex.idle"
+  }
+}
+
+function _formatPlaceholders(template, args) {
+  return String(template || "").replace(/%([1-9])/g, function(match, idx) {
+    var val = args[Number(idx) - 1]
+    return val !== undefined ? String(val) : match
+  })
+}
+
+function formatFileIndexSummary(summary, strings, formatNumber) {
+  var parts = decomposeFileIndexSummary(summary)
+  if (!parts) return ""
+  var fmtNum = typeof formatNumber === "function"
+    ? formatNumber
+    : function(n) { return String(n) }
+  var hasT = !!strings && typeof strings.t === "function"
+  var hasTn = !!strings && typeof strings.tn === "function"
+
+  if (parts.kind === "scanningProgress") {
+    var scanTmpl = hasT ? strings.t(parts.key) : "Indexing %1/%2…"
+    return _formatPlaceholders(scanTmpl, [fmtNum(parts.doneRoots), fmtNum(parts.totalRoots)])
+  }
+  if (parts.kind === "scanning") {
+    return hasT ? strings.t(parts.key) : "Indexing…"
+  }
+  if (parts.kind === "ready") {
+    var readyTmpl = hasTn
+      ? strings.tn(parts.key, parts.totalItems)
+      : (parts.totalItems === 1 ? "Ready · %1 item · %2 watched" : "Ready · %1 items · %2 watched")
+    return _formatPlaceholders(readyTmpl, [fmtNum(parts.totalItems), fmtNum(parts.watchedDirs)])
+  }
+  if (parts.kind === "idleCount") {
+    var idleCountTmpl = hasTn
+      ? strings.tn(parts.key, parts.totalItems)
+      : (parts.totalItems === 1 ? "Idle · %1 item" : "Idle · %1 items")
+    return _formatPlaceholders(idleCountTmpl, [fmtNum(parts.totalItems)])
+  }
+  return hasT ? strings.t(parts.key) : "Idle"
 }
 
 function defaultState() {
@@ -1309,12 +1369,91 @@ function normalizeDrawerTab(tab) {
   return typeof tab === "string" && VALID_DRAWER_TABS[tab] ? tab : "now"
 }
 
-function shouldAutoFocusNowTab(panelOpen, prevSurfaceCount, nextSurfaceCount, awaitingCard) {
+function surfaceSignature(surface) {
+  if (!surface || typeof surface !== "object") return ""
+  var id = typeof surface.surface_id === "string" ? surface.surface_id.trim() : ""
+  if (id === "") return ""
+  var nonce = typeof surface.nonce === "string" ? surface.nonce.trim() : ""
+  return id + ":" + nonce
+}
+
+function surfaceSignatureList(surfaces) {
+  var items = asList(surfaces)
+  var seen = {}
+  var out = []
+  for (var i = 0; i < items.length; i++) {
+    var sig = surfaceSignature(items[i])
+    if (sig !== "" && !seen[sig]) {
+      seen[sig] = true
+      out.push(sig)
+    }
+  }
+  out.sort()
+  return out
+}
+
+function _signatureMapFrom(sigSet) {
+  var map = {}
+  var count = 0
+  if (typeof sigSet === "string") {
+    if (sigSet !== "") {
+      var parts = sigSet.split("\n")
+      for (var p = 0; p < parts.length; p++) {
+        if (parts[p] !== "" && !map[parts[p]]) {
+          map[parts[p]] = true
+          count += 1
+        }
+      }
+    }
+  } else if (sigSet && typeof sigSet.has === "function" && typeof sigSet.forEach === "function") {
+    sigSet.forEach(function(k) {
+      if (typeof k === "string" && k !== "" && !map[k]) {
+        map[k] = true
+        count += 1
+      }
+    })
+  } else if (isListLike(sigSet)) {
+    var list = asList(sigSet)
+    for (var i = 0; i < list.length; i++) {
+      var s = list[i]
+      if (typeof s === "string" && s !== "" && !map[s]) {
+        map[s] = true
+        count += 1
+      }
+    }
+  } else if (sigSet && typeof sigSet === "object") {
+    for (var key in sigSet) {
+      if (Object.prototype.hasOwnProperty.call(sigSet, key) && sigSet[key] && !map[key]) {
+        map[key] = true
+        count += 1
+      }
+    }
+  }
+  return { map: map, count: count }
+}
+
+function hasNewSurfaceArrival(prevSigSet, nextSurfaces) {
+  var nextSigs = surfaceSignatureList(nextSurfaces)
+  if (nextSigs.length === 0) return false
+  var prev = _signatureMapFrom(prevSigSet)
+  for (var i = 0; i < nextSigs.length; i++) {
+    if (!prev.map[nextSigs[i]]) return true
+  }
+  return false
+}
+
+function shouldAutoFocusNowTab(panelOpen, prevSigSet, nextSurfaces, awaitingCard) {
   if (panelOpen !== true) return false
-  var prev = Math.max(0, Math.floor(Number(prevSurfaceCount) || 0))
-  var next = Math.max(0, Math.floor(Number(nextSurfaceCount) || 0))
-  if (next > prev) return true
-  return awaitingCard === true && next > 0
+  var nextSigs = surfaceSignatureList(nextSurfaces)
+  if (nextSigs.length === 0) return false
+  if (hasNewSurfaceArrival(prevSigSet, nextSurfaces)) return true
+  var prev = _signatureMapFrom(prevSigSet)
+  return awaitingCard === true && nextSigs.length >= prev.count
+}
+
+function shouldCloseDrawerAfterUiAction(actionId) {
+  if (typeof actionId !== "string" || actionId === "") return false
+  return actionId.indexOf("open_") === 0 || actionId.indexOf("reveal_") === 0
 }
 
 function formatTurnTime(tsUtc, locale) {

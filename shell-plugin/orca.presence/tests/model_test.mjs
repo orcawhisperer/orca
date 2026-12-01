@@ -1389,6 +1389,64 @@ assert.equal(ctx.isSameFileIndexSummary(stateReadyFileIndex.file_index_summary, 
 assert.equal(ctx.isSameFileIndexSummary(null, null), true);
 assert.equal(ctx.isSameFileIndexSummary(stateReadyFileIndex.file_index_summary, null), false);
 
+// i18n-backed formatFileIndexSummary using en.json keys + singular/plural + custom catalog verification
+const enStringsMock = {
+  t: (key) => (typeof enCatalog[key] === "string" ? enCatalog[key] : key),
+  tn: (key, count) => {
+    const entry = enCatalog[key];
+    if (entry && typeof entry === "object") {
+      return count === 1 ? entry.one : entry.other;
+    }
+    return key;
+  },
+};
+const fmtNumMock = (n) => Number(n).toLocaleString("en-US");
+assert.equal(
+  ctx.formatFileIndexSummary(stateReadyFileIndex.file_index_summary, enStringsMock, fmtNumMock),
+  "Ready · 150 items · 6 watched",
+);
+assert.equal(
+  ctx.formatFileIndexSummary(
+    { state: "ready", total_files: 1, total_folders: 0, watched_dirs: 1 },
+    enStringsMock,
+    fmtNumMock,
+  ),
+  "Ready · 1 item · 1 watched",
+);
+assert.equal(
+  ctx.formatFileIndexSummary(stateScanningFileIndex.file_index_summary, enStringsMock, fmtNumMock),
+  "Indexing 3/6…",
+);
+assert.equal(
+  ctx.formatFileIndexSummary({ state: "scanning", roots_done: 0, roots_total: 0 }, enStringsMock, fmtNumMock),
+  "Indexing…",
+);
+assert.equal(
+  ctx.formatFileIndexSummary({ state: "idle", total_files: 1, total_folders: 0 }, enStringsMock, fmtNumMock),
+  "Idle · 1 item",
+);
+assert.equal(
+  ctx.formatFileIndexSummary({ state: "idle", total_files: 1200, total_folders: 5 }, enStringsMock, fmtNumMock),
+  "Idle · 1,205 items",
+);
+assert.equal(
+  ctx.formatFileIndexSummary({ state: "idle", total_files: 0, total_folders: 0 }, enStringsMock, fmtNumMock),
+  "Idle",
+);
+const customStringsMock = {
+  t: (key) => ({ "fileIndex.scanning": "Scan…", "fileIndex.scanningProgress": "Scan %1/%2", "fileIndex.idle": "Inactif" }[key] || key),
+  tn: (key, n) => ({ "fileIndex.ready": n === 1 ? "Prêt %1/%2" : "Prêts %1/%2", "fileIndex.idleCount": "Inactif %1" }[key] || key),
+};
+assert.equal(
+  ctx.formatFileIndexSummary(stateReadyFileIndex.file_index_summary, customStringsMock),
+  "Prêts 150/6",
+  "formatFileIndexSummary must resolve labels strictly from provided i18n strings object",
+);
+assert.equal(
+  ctx.formatFileIndexSummary(stateScanningFileIndex.file_index_summary, customStringsMock),
+  "Scan 3/6",
+);
+
 // Ensure StateStore.qml deduplicates fileIndexSummary via Model.isSameFileIndexSummary
 assert.equal(storeSrc.includes("property var fileIndexSummary: null"), true, "StateStore must expose fileIndexSummary");
 assert.equal(storeSrc.includes("Model.isSameFileIndexSummary"), true, "StateStore must diff fileIndexSummary cleanly");
@@ -1405,17 +1463,24 @@ assert.equal(panelSrc.includes('root.strings.t("action.details")'), true, "Panel
 assert.equal(panelSrc.includes('root.strings.t("tooltip.fileIndexCard")'), true, "Panel.qml must use i18n key tooltip.fileIndexCard");
 assert.equal(panelSrc.includes("id: fileIndexCardProcess"), true, "Panel.qml must host fileIndexCardProcess inside runtimeHelpers");
 assert.equal(panelSrc.includes('["orca-ctl", "files", "stats", "--card"]'), true, "Panel.qml must invoke argv-only orca-ctl files stats --card");
-assert.equal(panelSrc.includes("Model.formatFileIndexSummary(root.fileIndexSummary)"), true, "Panel.qml must format File Index strip via Model.formatFileIndexSummary");
+assert.equal(panelSrc.includes("Model.formatFileIndexSummary("), true, "Panel.qml must format File Index strip via Model.formatFileIndexSummary with root.strings");
+assert.equal(panelSrc.includes("root.formatFileIndexSummaryText()"), true, "Panel.qml must bind fileIndexSummaryText through i18n formatFileIndexSummaryText()");
 const runtimeHelpersIdx = panelSrc.indexOf("id: runtimeHelpers");
 const fileIndexProcIdx = panelSrc.indexOf("id: fileIndexCardProcess");
+const focusNowTimerIdx = panelSrc.indexOf("id: focusNowArrivalTimer");
 const contentAnchorIdx = panelSrc.indexOf("content: Ui.PanelKeyCatcher");
 assert.equal(
   runtimeHelpersIdx > 0 && fileIndexProcIdx > runtimeHelpersIdx && fileIndexProcIdx < contentAnchorIdx,
   true,
   "fileIndexCardProcess must live inside runtimeHelpers (never a direct non-Item child of Ui.KeyboardPanel)",
 );
+assert.equal(
+  runtimeHelpersIdx > 0 && focusNowTimerIdx > runtimeHelpersIdx && focusNowTimerIdx < contentAnchorIdx,
+  true,
+  "focusNowArrivalTimer must live inside runtimeHelpers",
+);
 
-// 12. Milestone 7C: 3-tab drawer helpers, i18n keys, pinned chrome above ScrollView, and auto-focus invariants
+// 12. Milestone 7C: 3-tab drawer helpers, i18n keys, pinned chrome above ScrollView, and signature-based auto-focus
 assert.equal(ctx.normalizeDrawerTab("now"), "now");
 assert.equal(ctx.normalizeDrawerTab("activity"), "activity");
 assert.equal(ctx.normalizeDrawerTab("system"), "system");
@@ -1425,14 +1490,104 @@ assert.equal(ctx.normalizeDrawerTab(null), "now");
 assert.equal(ctx.normalizeDrawerTab(undefined), "now");
 assert.equal(ctx.normalizeDrawerTab(42), "now");
 
-assert.equal(ctx.shouldAutoFocusNowTab(false, 0, 1, false), false, "closed panel must never auto-focus");
-assert.equal(ctx.shouldAutoFocusNowTab(true, 0, 1, false), true, "new drawer surface added while open must auto-focus Now");
-assert.equal(ctx.shouldAutoFocusNowTab(true, 1, 2, false), true, "additional drawer surface added while open must auto-focus Now");
-assert.equal(ctx.shouldAutoFocusNowTab(true, 2, 2, false), false, "unchanged count without pending card request must not switch tab");
-assert.equal(ctx.shouldAutoFocusNowTab(true, 2, 1, false), false, "dismissing a card must not auto-switch tab");
-assert.equal(ctx.shouldAutoFocusNowTab(true, 1, 1, true), true, "re-minted card after clicking Usage/Details must auto-focus Now");
-assert.equal(ctx.shouldAutoFocusNowTab(true, 2, 1, true), true, "requested card arriving as another expires (prev=2 -> next=1, awaitingCard=true) must still auto-focus Now");
-assert.equal(ctx.shouldAutoFocusNowTab(true, 0, 0, true), false, "zero surfaces must not trigger auto-focus");
+// Surface signature list & arrival detection (including cap-6 replacement and dedup re-mint!)
+const mkSurf = (id, nonceSeed) => ({ surface_id: id, nonce: String(nonceSeed).repeat(32).slice(0, 32) });
+const surfA1 = mkSurf("card_a", "a");
+const surfA2 = mkSurf("card_a", "b"); // same surface_id, re-minted nonce
+const surfB1 = mkSurf("card_b", "1");
+const surfC1 = mkSurf("card_c", "2");
+const capSixPrev = [
+  mkSurf("s1", "1"),
+  mkSurf("s2", "2"),
+  mkSurf("s3", "3"),
+  mkSurf("s4", "4"),
+  mkSurf("s5", "5"),
+  mkSurf("s6", "6"),
+];
+const capSixEvictAndAdd = [
+  mkSurf("s2", "2"),
+  mkSurf("s3", "3"),
+  mkSurf("s4", "4"),
+  mkSurf("s5", "5"),
+  mkSurf("s6", "6"),
+  mkSurf("s7", "7"),
+];
+const capSixDedupRemint = [
+  mkSurf("s1", "1"),
+  mkSurf("s2", "2"),
+  mkSurf("s3", "3"),
+  mkSurf("s4", "4"),
+  mkSurf("s5", "5"),
+  mkSurf("s6", "f"), // s6 re-minted with new nonce at cap 6
+];
+
+const sigList = Array.from(ctx.surfaceSignatureList([surfB1, surfA1, surfB1]));
+assert.deepEqual(
+  sigList,
+  [`card_a:${surfA1.nonce}`, `card_b:${surfB1.nonce}`],
+  "surfaceSignatureList must deduplicate and sort surface_id:nonce signatures",
+);
+assert.equal(ctx.hasNewSurfaceArrival([], [surfA1]), true, "first card arrival must be detected");
+assert.equal(ctx.hasNewSurfaceArrival([`card_a:${surfA1.nonce}`], [surfA1]), false, "identical signature must not count as new arrival");
+assert.equal(
+  ctx.hasNewSurfaceArrival([`card_a:${surfA1.nonce}`, `card_b:${surfB1.nonce}`], [surfB1, surfA1]),
+  false,
+  "reordering identical signatures must not count as new arrival",
+);
+assert.equal(
+  ctx.hasNewSurfaceArrival([`card_a:${surfA1.nonce}`], [surfA2]),
+  true,
+  "deduped card replaced with new nonce (same count 1 -> 1) must detect new arrival",
+);
+const prevCapSixSigs = ctx.surfaceSignatureList(capSixPrev);
+assert.equal(
+  ctx.hasNewSurfaceArrival(prevCapSixSigs, capSixEvictAndAdd),
+  true,
+  "new card arriving at cap 6 (count stays 6 -> 6) must detect new arrival",
+);
+assert.equal(
+  ctx.hasNewSurfaceArrival(prevCapSixSigs, capSixDedupRemint),
+  true,
+  "re-minted card nonce at cap 6 (count stays 6 -> 6) must detect new arrival",
+);
+assert.equal(
+  ctx.hasNewSurfaceArrival({ 0: `card_a:${surfA1.nonce}`, length: 1 }, { 0: surfA2, length: 1 }),
+  true,
+  "hasNewSurfaceArrival must support Qt V4Sequence-like prev/next lists",
+);
+assert.equal(
+  ctx.hasNewSurfaceArrival([`card_a:${surfA1.nonce}`, `card_b:${surfB1.nonce}`], [surfA1]),
+  false,
+  "dismissing a card must not count as new arrival",
+);
+
+assert.equal(ctx.shouldAutoFocusNowTab(false, [], [surfA1], false), false, "closed panel must never auto-focus");
+assert.equal(ctx.shouldAutoFocusNowTab(true, [], [surfA1], false), true, "new drawer surface added while open must auto-focus Now");
+assert.equal(ctx.shouldAutoFocusNowTab(true, [`card_a:${surfA1.nonce}`], [surfA1, surfB1], false), true, "additional drawer surface added while open must auto-focus Now");
+assert.equal(ctx.shouldAutoFocusNowTab(true, prevCapSixSigs, capSixEvictAndAdd, false), true, "new card arriving at cap 6 must auto-focus Now even without awaitingCard");
+assert.equal(ctx.shouldAutoFocusNowTab(true, prevCapSixSigs, capSixDedupRemint, false), true, "deduped card re-minted with new nonce at cap 6 must auto-focus Now");
+assert.equal(ctx.shouldAutoFocusNowTab(true, [`card_a:${surfA1.nonce}`], [surfA2], false), true, "deduped card re-minted with new nonce (1 -> 1) must auto-focus Now");
+assert.equal(ctx.shouldAutoFocusNowTab(true, [`card_a:${surfA1.nonce}`, `card_b:${surfB1.nonce}`], [surfA1, surfB1], false), false, "unchanged signatures without pending card request must not switch tab");
+assert.equal(ctx.shouldAutoFocusNowTab(true, [`card_a:${surfA1.nonce}`, `card_b:${surfB1.nonce}`], [surfA1], false), false, "dismissing a card must not auto-switch tab");
+assert.equal(ctx.shouldAutoFocusNowTab(true, [`card_a:${surfA1.nonce}`, `card_b:${surfB1.nonce}`], [surfA1], true), false, "unrelated dismissal while awaitingCard is true must not falsely yank tab");
+assert.equal(ctx.shouldAutoFocusNowTab(true, [`card_a:${surfA1.nonce}`], [surfA1], true), true, "same-nonce TTL refresh while awaitingCard is true still focuses Now");
+assert.equal(ctx.shouldAutoFocusNowTab(true, [`card_a:${surfA1.nonce}`, `card_b:${surfB1.nonce}`], [surfC1], true), true, "requested new card arriving as others expire (2 -> 1) must auto-focus Now");
+assert.equal(ctx.shouldAutoFocusNowTab(true, [], [], true), false, "zero surfaces must not trigger auto-focus");
+
+// Drawer close-after-action policy: close on open_* and reveal_*, keep open for preview_*, dismiss, reindex, etc.
+assert.equal(ctx.shouldCloseDrawerAfterUiAction("open_terminal"), true);
+assert.equal(ctx.shouldCloseDrawerAfterUiAction("open_workdir"), true);
+assert.equal(ctx.shouldCloseDrawerAfterUiAction("open_0"), true);
+assert.equal(ctx.shouldCloseDrawerAfterUiAction("open_file"), true);
+assert.equal(ctx.shouldCloseDrawerAfterUiAction("reveal_0"), true);
+assert.equal(ctx.shouldCloseDrawerAfterUiAction("reveal_folder"), true);
+assert.equal(ctx.shouldCloseDrawerAfterUiAction("preview_0"), false, "preview_* must keep drawer open");
+assert.equal(ctx.shouldCloseDrawerAfterUiAction("dismiss"), false, "dismiss must keep drawer open");
+assert.equal(ctx.shouldCloseDrawerAfterUiAction("reindex"), false, "reindex must keep drawer open");
+assert.equal(ctx.shouldCloseDrawerAfterUiAction("reindex_now"), false, "reindex_now must keep drawer open");
+assert.equal(ctx.shouldCloseDrawerAfterUiAction("apply_changes"), false);
+assert.equal(ctx.shouldCloseDrawerAfterUiAction(""), false);
+assert.equal(ctx.shouldCloseDrawerAfterUiAction(null), false);
 
 for (const key of [
   "tab.now",
@@ -1453,8 +1608,13 @@ for (const key of [
   "whisper.pair",
   "whisper.triple",
   "empty.activity",
+  "fileIndex.scanning",
+  "fileIndex.scanningProgress",
+  "fileIndex.ready",
+  "fileIndex.idleCount",
+  "fileIndex.idle",
 ]) {
-  assert.ok(key in enCatalog, `i18n/en.json missing 3-tab drawer key: ${key}`);
+  assert.ok(key in enCatalog, `i18n/en.json missing 3-tab drawer/file-index key: ${key}`);
 }
 
 const pinnedHeaderIdx = panelSrc.indexOf("id: pinnedHeader");
@@ -1466,11 +1626,17 @@ assert.equal(
   "Panel.qml must pin header + segmented 3-tab bar ABOVE ScrollView",
 );
 assert.equal(panelSrc.includes('property string activeTab: "now"'), true, "Panel.qml must define activeTab defaulting to now");
-assert.equal(panelSrc.includes("property int _lastDrawerSurfaceCount: 0"), true, "Panel.qml must track _lastDrawerSurfaceCount for smart auto-focus");
+assert.equal(panelSrc.includes("property var _lastDrawerSurfaceSigs: []"), true, "Panel.qml must track _lastDrawerSurfaceSigs by surface_id:nonce");
+assert.equal(panelSrc.includes("Model.surfaceSignatureList"), true, "Panel.qml must compute surface signatures via Model.surfaceSignatureList");
 assert.equal(panelSrc.includes("Model.shouldAutoFocusNowTab"), true, "Panel.qml must auto-focus Now tab on drawer surface arrival");
+assert.equal(panelSrc.includes("clearFocusNowPending"), true, "Panel.qml must clear _focusNowOnCardArrival cleanly on arrival/timeout/close/tab-switch");
+assert.equal(panelSrc.includes("Model.shouldCloseDrawerAfterUiAction(aid)"), true, "Panel.qml must close drawer on open_* and reveal_* ui-actions while keeping preview_*/dismiss/reindex open");
+assert.equal(panelSrc.includes("readonly property int headerCursorRow: -1"), true, "Panel.qml must scope pinned header cursor cleanly to headerCursorRow across all tabs");
+assert.equal(panelSrc.includes("if (cursorRow === headerCursorRow)"), true, "Panel.qml activateCursor must dispatch headerCursorRow before tab-specific rows");
 assert.equal(panelSrc.includes('if (t === "1") root.selectTab("now")'), true, "Panel.qml must bind hotkey 1 to Now tab");
 assert.equal(panelSrc.includes('else if (t === "2") root.selectTab("activity")'), true, "Panel.qml must bind hotkey 2 to Activity tab");
 assert.equal(panelSrc.includes('else if (t === "3") root.selectTab("system")'), true, "Panel.qml must bind hotkey 3 to System tab");
+assert.equal(panelSrc.includes('else if (t === "t" || t === "T" || t === "L") root.triggerListenToggle()'), true, "Panel.qml must bind unambiguous lowercase t/T alongside Shift+L for Listen");
 assert.equal(panelSrc.includes('else if (t === "f" || t === "F") root.triggerFileIndexCard()'), true, "Panel.qml must bind hotkey f/F to triggerFileIndexCard()");
 assert.equal(panelSrc.includes("id: activeJobsGlanceChip"), true, "Panel.qml Now tab must include activeJobsGlanceChip linking to Activity");
 assert.equal(panelSrc.includes("id: nowEmptyState"), true, "Panel.qml Now tab must include serene nowEmptyState");

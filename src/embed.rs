@@ -14,7 +14,7 @@ use std::fs::{File, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, TryLockError};
+use std::sync::{Arc, Mutex, OnceLock, TryLockError};
 use std::time::{Duration, Instant};
 
 use ort::session::builder::GraphOptimizationLevel;
@@ -22,7 +22,7 @@ use ort::session::Session;
 use ort::value::Tensor;
 use thiserror::Error;
 use tokio_util::sync::CancellationToken;
-use tracing::{debug, info};
+use tracing::{debug, info, warn};
 
 use crate::wake::{ensure_ort_initialized, ModelDownloadSpec};
 
@@ -50,6 +50,8 @@ const MAX_EMBED_DOWNLOAD_BYTES: u64 = 100 * 1024 * 1024;
 const WORDPIECE_MAX_CHARS_PER_WORD: usize = 100;
 /// Polling cadence for [`OnnxEmbedder::spawn_idle_reaper`].
 const IDLE_REAPER_POLL_SECS: u64 = 30;
+/// Cooldown window after a fatal ONNX/vocab load failure before retrying session init.
+const LOAD_FAILURE_COOLDOWN: Duration = Duration::from_secs(60);
 /// Minimum allowed sequence length for [`WordPieceTokenizer::encode`].
 const MIN_SEQ_LEN: usize = 4;
 /// Maximum allowed sequence length for [`WordPieceTokenizer::encode`].
@@ -403,7 +405,7 @@ fn basic_tokenize(text: &str) -> Vec<String> {
         }
         for lower in ch.to_lowercase() {
             if !is_combining_diacritic(lower) {
-                cleaned.push(lower);
+                cleaned.push(fold_latin_accent(lower));
             }
         }
     }
@@ -445,6 +447,74 @@ fn is_bidi_or_format_char(ch: char) -> bool {
 #[inline]
 fn is_combining_diacritic(ch: char) -> bool {
     matches!(ch, '\u{0300}'..='\u{036F}')
+}
+
+/// Folds precomposed Latin-1 Supplement (`À..ÿ`), Latin Extended-A (`Ā..ž`), and common
+/// European Latin diacritic letters to their base ASCII letters so BERT uncased WordPiece
+/// tokenizes words like `"Résumé"`, `"José"`, and `"café"` cleanly instead of `[UNK]`.
+#[inline]
+fn fold_latin_accent(ch: char) -> char {
+    match ch {
+        // Latin-1 Supplement (U+00C0..=U+00FF)
+        'À' | 'Á' | 'Â' | 'Ã' | 'Ä' | 'Å' => 'A',
+        'à' | 'á' | 'â' | 'ã' | 'ä' | 'å' => 'a',
+        'Ç' => 'C',
+        'ç' => 'c',
+        'È' | 'É' | 'Ê' | 'Ë' => 'E',
+        'è' | 'é' | 'ê' | 'ë' => 'e',
+        'Ì' | 'Í' | 'Î' | 'Ï' => 'I',
+        'ì' | 'í' | 'î' | 'ï' => 'i',
+        'Ð' => 'D',
+        'ð' => 'd',
+        'Ñ' => 'N',
+        'ñ' => 'n',
+        'Ò' | 'Ó' | 'Ô' | 'Õ' | 'Ö' | 'Ø' => 'O',
+        'ò' | 'ó' | 'ô' | 'õ' | 'ö' | 'ø' => 'o',
+        'Ù' | 'Ú' | 'Û' | 'Ü' => 'U',
+        'ù' | 'ú' | 'û' | 'ü' => 'u',
+        'Ý' => 'Y',
+        'ý' | 'ÿ' => 'y',
+        // Latin Extended-A (U+0100..=U+017F) + Romanian S/T comma below
+        'Ā' | 'Ă' | 'Ą' => 'A',
+        'ā' | 'ă' | 'ą' => 'a',
+        'Ć' | 'Ĉ' | 'Ċ' | 'Č' => 'C',
+        'ć' | 'ĉ' | 'ċ' | 'č' => 'c',
+        'Ď' | 'Đ' => 'D',
+        'ď' | 'đ' => 'd',
+        'Ē' | 'Ĕ' | 'Ė' | 'Ę' | 'Ě' => 'E',
+        'ē' | 'ĕ' | 'ė' | 'ę' | 'ě' => 'e',
+        'Ĝ' | 'Ğ' | 'Ġ' | 'Ģ' => 'G',
+        'ĝ' | 'ğ' | 'ġ' | 'ģ' => 'g',
+        'Ĥ' | 'Ħ' => 'H',
+        'ĥ' | 'ħ' => 'h',
+        'Ĩ' | 'Ī' | 'Ĭ' | 'Į' | 'İ' => 'I',
+        'ĩ' | 'ī' | 'ĭ' | 'į' | 'ı' => 'i',
+        'Ĵ' => 'J',
+        'ĵ' => 'j',
+        'Ķ' => 'K',
+        'ķ' => 'k',
+        'Ĺ' | 'Ļ' | 'Ľ' | 'Ŀ' | 'Ł' => 'L',
+        'ĺ' | 'ļ' | 'ľ' | 'ŀ' | 'ł' => 'l',
+        'Ń' | 'Ņ' | 'Ň' => 'N',
+        'ń' | 'ņ' | 'ň' => 'n',
+        'Ō' | 'Ŏ' | 'Ő' => 'O',
+        'ō' | 'ŏ' | 'ő' => 'o',
+        'Ŕ' | 'Ŗ' | 'Ř' => 'R',
+        'ŕ' | 'ŗ' | 'ř' => 'r',
+        'Ś' | 'Ŝ' | 'Ş' | 'Š' | '\u{0218}' => 'S',
+        'ś' | 'ŝ' | 'ş' | 'š' | '\u{0219}' => 's',
+        'Ţ' | 'Ť' | 'Ŧ' | '\u{021A}' => 'T',
+        'ţ' | 'ť' | 'ŧ' | '\u{021B}' => 't',
+        'Ũ' | 'Ū' | 'Ŭ' | 'Ů' | 'Ű' | 'Ų' => 'U',
+        'ũ' | 'ū' | 'ŭ' | 'ů' | 'ű' | 'ų' => 'u',
+        'Ŵ' => 'W',
+        'ŵ' => 'w',
+        'Ŷ' | 'Ÿ' => 'Y',
+        'ŷ' => 'y',
+        'Ź' | 'Ż' | 'Ž' => 'Z',
+        'ź' | 'ż' | 'ž' => 'z',
+        other => other,
+    }
 }
 
 #[inline]
@@ -861,10 +931,14 @@ struct LoadedOnnxState {
 /// automatically dropped by [`EmbeddingBackend::unload_if_idle`] after `idle_unload_secs`.
 pub struct OnnxEmbedder {
     cfg: OnnxEmbedderConfig,
+    base_model_version: String,
+    loaded_model_version: OnceLock<String>,
     available: AtomicBool,
     loaded: AtomicBool,
     dims: AtomicUsize,
     state: Mutex<Option<LoadedOnnxState>>,
+    load_failure: Mutex<Option<(Instant, String)>>,
+    load_failure_cooldown: Duration,
 }
 
 impl OnnxEmbedder {
@@ -873,13 +947,100 @@ impl OnnxEmbedder {
         let ready = cfg.enabled
             && is_regular_non_symlink_file(&cfg.model_path)
             && is_regular_non_symlink_file(&cfg.vocab_path);
+        let base_model_version = derive_onnx_model_version(
+            &cfg.model_path,
+            &cfg.model_version,
+            DEFAULT_EMBED_DIMS,
+        );
         Self {
             cfg,
+            base_model_version,
+            loaded_model_version: OnceLock::new(),
             available: AtomicBool::new(ready),
             loaded: AtomicBool::new(false),
             dims: AtomicUsize::new(DEFAULT_EMBED_DIMS),
             state: Mutex::new(None),
+            load_failure: Mutex::new(None),
+            load_failure_cooldown: LOAD_FAILURE_COOLDOWN,
         }
+    }
+
+    #[cfg(test)]
+    fn with_load_failure_cooldown(mut self, cooldown: Duration) -> Self {
+        self.load_failure_cooldown = cooldown;
+        self
+    }
+
+    fn is_in_load_failure_backoff(&self, now: Instant) -> Option<String> {
+        let guard = match self.load_failure.try_lock() {
+            Ok(guard) => guard,
+            Err(TryLockError::WouldBlock) | Err(TryLockError::Poisoned(_)) => return None,
+        };
+        guard.as_ref().and_then(|(failed_at, reason)| {
+            if now.saturating_duration_since(*failed_at) < self.load_failure_cooldown {
+                Some(reason.clone())
+            } else {
+                None
+            }
+        })
+    }
+
+    fn record_load_failure(&self, reason: String) {
+        if let Ok(mut guard) = self.load_failure.lock() {
+            *guard = Some((Instant::now(), reason));
+        }
+        self.available.store(false, Ordering::Relaxed);
+    }
+
+    fn clear_load_failure(&self) {
+        if let Ok(mut guard) = self.load_failure.lock() {
+            *guard = None;
+        }
+    }
+
+    fn load_session(&self) -> Result<LoadedOnnxState, EmbedError> {
+        let tokenizer = WordPieceTokenizer::from_vocab_file(&self.cfg.vocab_path)?;
+        ensure_ort_initialized(&self.cfg.ort_dylib_path).map_err(EmbedError::OrtInit)?;
+
+        let threads = self.cfg.intra_threads.max(1);
+        let session = Session::builder()
+            .map_err(|e| EmbedError::OrtInit(e.to_string()))?
+            .with_optimization_level(GraphOptimizationLevel::Level3)
+            .map_err(|e| EmbedError::OrtInit(e.to_string()))?
+            .with_intra_threads(threads)
+            .map_err(|e| EmbedError::OrtInit(e.to_string()))?
+            .with_inter_threads(1)
+            .map_err(|e| EmbedError::OrtInit(e.to_string()))?
+            .with_parallel_execution(false)
+            .map_err(|e| EmbedError::OrtInit(e.to_string()))?
+            .commit_from_file(&self.cfg.model_path)
+            .map_err(|e| {
+                EmbedError::OrtInit(format!(
+                    "failed to load embedding ONNX model {}: {e}",
+                    self.cfg.model_path.display()
+                ))
+            })?;
+
+        let has_token_type_ids = session
+            .inputs()
+            .iter()
+            .any(|inp| inp.name() == "token_type_ids");
+
+        info!(
+            model = %self.cfg.model_path.display(),
+            vocab_size = tokenizer.vocab_size(),
+            has_token_type_ids,
+            intra_threads = threads,
+            "loaded local ONNX embedding session"
+        );
+
+        Ok(LoadedOnnxState {
+            session,
+            tokenizer,
+            has_token_type_ids,
+            dims: DEFAULT_EMBED_DIMS,
+            last_used: Instant::now(),
+        })
     }
 
     /// Returns the immutable configuration for this embedder.
@@ -934,50 +1095,31 @@ impl OnnxEmbedder {
             .map_err(|_| EmbedError::Inference("embedding session mutex poisoned".into()))?;
 
         if guard.is_none() {
+            if let Some(reason) = self.is_in_load_failure_backoff(Instant::now()) {
+                return Err(EmbedError::OrtInit(format!(
+                    "ONNX embedding session load paused during failure cooldown: {reason}"
+                )));
+            }
             self.validate_files_for_load()?;
-            let tokenizer = WordPieceTokenizer::from_vocab_file(&self.cfg.vocab_path)?;
-            ensure_ort_initialized(&self.cfg.ort_dylib_path).map_err(EmbedError::OrtInit)?;
-
-            let threads = self.cfg.intra_threads.max(1);
-            let session = Session::builder()
-                .map_err(|e| EmbedError::OrtInit(e.to_string()))?
-                .with_optimization_level(GraphOptimizationLevel::Level3)
-                .map_err(|e| EmbedError::OrtInit(e.to_string()))?
-                .with_intra_threads(threads)
-                .map_err(|e| EmbedError::OrtInit(e.to_string()))?
-                .with_inter_threads(1)
-                .map_err(|e| EmbedError::OrtInit(e.to_string()))?
-                .with_parallel_execution(false)
-                .map_err(|e| EmbedError::OrtInit(e.to_string()))?
-                .commit_from_file(&self.cfg.model_path)
-                .map_err(|e| {
-                    EmbedError::OrtInit(format!(
-                        "failed to load embedding ONNX model {}: {e}",
-                        self.cfg.model_path.display()
-                    ))
-                })?;
-
-            let has_token_type_ids = session
-                .inputs()
-                .iter()
-                .any(|inp| inp.name() == "token_type_ids");
-
-            info!(
-                model = %self.cfg.model_path.display(),
-                vocab_size = tokenizer.vocab_size(),
-                has_token_type_ids,
-                intra_threads = threads,
-                "loaded local ONNX embedding session"
-            );
+            let loaded_state = match self.load_session() {
+                Ok(state) => {
+                    self.clear_load_failure();
+                    state
+                }
+                Err(err) => {
+                    warn!(
+                        model = %self.cfg.model_path.display(),
+                        cooldown_secs = self.load_failure_cooldown.as_secs(),
+                        error = %err,
+                        "ONNX embedding session load failed; entering cooldown"
+                    );
+                    self.record_load_failure(err.to_string());
+                    return Err(err);
+                }
+            };
 
             self.available.store(true, Ordering::Relaxed);
-            *guard = Some(LoadedOnnxState {
-                session,
-                tokenizer,
-                has_token_type_ids,
-                dims: DEFAULT_EMBED_DIMS,
-                last_used: Instant::now(),
-            });
+            *guard = Some(loaded_state);
             self.loaded.store(true, Ordering::Release);
         }
 
@@ -1033,13 +1175,26 @@ impl OnnxEmbedder {
         loaded.dims = dims;
         loaded.last_used = Instant::now();
         self.dims.store(dims, Ordering::Relaxed);
+        if dims != DEFAULT_EMBED_DIMS {
+            let derived = derive_onnx_model_version(
+                &self.cfg.model_path,
+                &self.cfg.model_version,
+                dims,
+            );
+            if derived != self.base_model_version {
+                let _ = self.loaded_model_version.set(derived);
+            }
+        }
         Ok(embedding)
     }
 }
 
 impl EmbeddingBackend for OnnxEmbedder {
     fn model_version(&self) -> &str {
-        &self.cfg.model_version
+        self.loaded_model_version
+            .get()
+            .map(String::as_str)
+            .unwrap_or(&self.base_model_version)
     }
 
     fn dims(&self) -> usize {
@@ -1054,6 +1209,10 @@ impl EmbeddingBackend for OnnxEmbedder {
         if self.is_loaded() {
             self.available.store(true, Ordering::Relaxed);
             return true;
+        }
+        if self.is_in_load_failure_backoff(Instant::now()).is_some() {
+            self.available.store(false, Ordering::Relaxed);
+            return false;
         }
         let ready = is_regular_non_symlink_file(&self.cfg.model_path)
             && is_regular_non_symlink_file(&self.cfg.vocab_path);
@@ -1100,6 +1259,28 @@ impl EmbeddingBackend for OnnxEmbedder {
         } else {
             false
         }
+    }
+}
+
+fn derive_onnx_model_version(
+    model_path: &Path,
+    configured_version: &str,
+    dims: usize,
+) -> String {
+    let trimmed_ver = configured_version.trim();
+    if !trimmed_ver.is_empty() && trimmed_ver != DEFAULT_EMBED_MODEL_VER {
+        return trimmed_ver.to_string();
+    }
+    let filename = model_path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(DEFAULT_EMBED_MODEL_FILENAME);
+    if filename == DEFAULT_EMBED_MODEL_FILENAME && dims == DEFAULT_EMBED_DIMS {
+        DEFAULT_EMBED_MODEL_VER.to_string()
+    } else {
+        format!("{filename}:{dims}")
     }
 }
 
@@ -1427,6 +1608,7 @@ pub async fn download_embed_models(models_dir: &Path) -> Result<Vec<PathBuf>, Em
             )));
         }
         tmp_file.flush()?;
+        tmp_file.sync_all()?;
         drop(tmp_file);
 
         reject_symlink_ancestors_and_leaf(&dest)?;
@@ -1490,6 +1672,7 @@ fn atomic_write_artifact_bytes(
     let mut guard = TempFileGuard::new(tmp_path.clone());
     file.write_all(bytes)?;
     file.flush()?;
+    file.sync_all()?;
     drop(file);
     reject_symlink_ancestors_and_leaf(&dest)?;
     std::fs::rename(&tmp_path, &dest)?;
@@ -2064,6 +2247,16 @@ mod tests {
             return;
         }
 
+        let tok = WordPieceTokenizer::from_vocab_file(&vocab_path)
+            .expect("load real bge-small-en-v1.5 vocab");
+        let unk_id = tok.token_id("[UNK]").unwrap();
+        let accented = tok.encode("Résumé café José", DEFAULT_EMBED_MAX_SEQ_LEN);
+        assert!(
+            !accented.input_ids.contains(&unk_id),
+            "real BGE vocab must tokenize accented Latin words without [UNK]: {:?}",
+            accented.input_ids
+        );
+
         let embedder = OnnxEmbedder::new(OnnxEmbedderConfig {
             enabled: true,
             model_path,
@@ -2113,5 +2306,180 @@ mod tests {
         std::thread::sleep(Duration::from_millis(1100));
         assert!(embedder.unload_if_idle(), "idle session should unload");
         assert!(!embedder.is_loaded());
+    }
+
+    #[test]
+    fn wordpiece_folds_latin_diacritics_and_combining_marks_without_unk() {
+        let vocab = concat!(
+            "[PAD]\n",
+            "[UNK]\n",
+            "[CLS]\n",
+            "[SEP]\n",
+            "resume\n",
+            "cafe\n",
+            "jose\n",
+            "naive\n",
+            "uber\n",
+            "facade\n",
+            "lodz\n",
+            "czesc\n",
+            "istanbul\n",
+            "sgo\n",
+            "##u\n",
+        );
+        let tok = WordPieceTokenizer::from_vocab_str(vocab).expect("parse accented test vocab");
+        let cls = tok.token_id("[CLS]").unwrap();
+        let sep = tok.token_id("[SEP]").unwrap();
+        let unk = tok.token_id("[UNK]").unwrap();
+
+        // Precomposed NFC Latin-1 Supplement: "Résumé café José" -> zero [UNK] tokens!
+        let enc_nfc = tok.encode("Résumé café José", DEFAULT_EMBED_MAX_SEQ_LEN);
+        assert!(
+            !enc_nfc.input_ids.contains(&unk),
+            "accented Latin words must not produce [UNK]: {:?}",
+            enc_nfc.input_ids
+        );
+        assert_eq!(
+            enc_nfc.input_ids,
+            vec![
+                cls,
+                tok.token_id("resume").unwrap(),
+                tok.token_id("cafe").unwrap(),
+                tok.token_id("jose").unwrap(),
+                sep,
+            ]
+        );
+
+        // Decomposed NFD combining marks (e + U+0301) must match NFC identically.
+        let enc_nfd = tok.encode("Re\u{0301}sume\u{0301} cafe\u{0301} Jose\u{0301}", 32);
+        assert_eq!(enc_nfd.input_ids, enc_nfc.input_ids);
+
+        // Additional Latin-1 Supplement & Latin Extended-A words (naïve, über, façade, Łódź, część, İstanbul).
+        let enc_ext = tok.encode("naïve Über façade Łódź część İstanbul şğőű", 64);
+        assert!(
+            !enc_ext.input_ids.contains(&unk),
+            "Latin Extended-A words must fold cleanly without [UNK]: {:?}",
+            enc_ext.input_ids
+        );
+        assert_eq!(
+            enc_ext.input_ids,
+            vec![
+                cls,
+                tok.token_id("naive").unwrap(),
+                tok.token_id("uber").unwrap(),
+                tok.token_id("facade").unwrap(),
+                tok.token_id("lodz").unwrap(),
+                tok.token_id("czesc").unwrap(),
+                tok.token_id("istanbul").unwrap(),
+                tok.token_id("sgo").unwrap(),
+                tok.token_id("##u").unwrap(),
+                sep,
+            ]
+        );
+
+        // Spot-check direct `fold_latin_accent` mappings including Turkish dotless i (`ı`) and Polish (`ź`/`ż`/`ń`/`ś`).
+        assert_eq!(fold_latin_accent('É'), 'E');
+        assert_eq!(fold_latin_accent('é'), 'e');
+        assert_eq!(fold_latin_accent('ı'), 'i');
+        assert_eq!(fold_latin_accent('ł'), 'l');
+        assert_eq!(fold_latin_accent('ń'), 'n');
+        assert_eq!(fold_latin_accent('ś'), 's');
+        assert_eq!(fold_latin_accent('ź'), 'z');
+        assert_eq!(fold_latin_accent('ż'), 'z');
+        assert_eq!(fold_latin_accent('ő'), 'o');
+        assert_eq!(fold_latin_accent('ű'), 'u');
+    }
+
+    #[test]
+    fn onnx_embedder_derives_dynamic_model_version_from_filename_and_dims() {
+        let dir = unique_temp_dir("dyn-ver");
+
+        // 1. Default filename + default dims keeps canonical DEFAULT_EMBED_MODEL_VER.
+        let default_emb = OnnxEmbedder::new(OnnxEmbedderConfig {
+            model_path: dir.join(DEFAULT_EMBED_MODEL_FILENAME),
+            vocab_path: dir.join(DEFAULT_EMBED_VOCAB_FILENAME),
+            ..OnnxEmbedderConfig::default()
+        });
+        assert_eq!(default_emb.model_version(), DEFAULT_EMBED_MODEL_VER);
+
+        // 2. Changing model_filename automatically derives `{filename}:{dims}` even when config
+        //    still holds DEFAULT_EMBED_MODEL_VER, invalidating stale cached vectors.
+        let custom_emb = OnnxEmbedder::new(OnnxEmbedderConfig {
+            model_path: dir.join("bge-base-en-v1.5-int8.onnx"),
+            vocab_path: dir.join(DEFAULT_EMBED_VOCAB_FILENAME),
+            model_version: DEFAULT_EMBED_MODEL_VER.to_string(),
+            ..OnnxEmbedderConfig::default()
+        });
+        assert_eq!(
+            custom_emb.model_version(),
+            format!("bge-base-en-v1.5-int8.onnx:{DEFAULT_EMBED_DIMS}")
+        );
+        assert_ne!(custom_emb.model_version(), DEFAULT_EMBED_MODEL_VER);
+
+        // 3. Explicit custom model_version override is respected verbatim.
+        let pinned_emb = OnnxEmbedder::new(OnnxEmbedderConfig {
+            model_path: dir.join("custom.onnx"),
+            vocab_path: dir.join(DEFAULT_EMBED_VOCAB_FILENAME),
+            model_version: "custom-pinned-v3".to_string(),
+            ..OnnxEmbedderConfig::default()
+        });
+        assert_eq!(pinned_emb.model_version(), "custom-pinned-v3");
+
+        // 4. Non-default runtime dims derive `{filename}:{dims}` even for default filename.
+        assert_eq!(
+            derive_onnx_model_version(
+                &dir.join(DEFAULT_EMBED_MODEL_FILENAME),
+                DEFAULT_EMBED_MODEL_VER,
+                768,
+            ),
+            format!("{DEFAULT_EMBED_MODEL_FILENAME}:768")
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn onnx_embedder_caches_load_failure_with_cooldown_and_recovers_after_expiry() {
+        let dir = unique_temp_dir("load-fail-cooldown");
+        let model_path = dir.join(DEFAULT_EMBED_MODEL_FILENAME);
+        let vocab_path = dir.join(DEFAULT_EMBED_VOCAB_FILENAME);
+        // Write regular files on disk so `is_available()` starts true, but vocab is invalid
+        // (missing [CLS]/[SEP]/[UNK]) so load fails deterministically without requiring ORT.
+        std::fs::write(&model_path, b"not-a-valid-onnx-model").unwrap();
+        std::fs::write(&vocab_path, "invalid_vocab_without_special_tokens\n").unwrap();
+
+        let embedder = OnnxEmbedder::new(OnnxEmbedderConfig {
+            enabled: true,
+            model_path,
+            vocab_path,
+            ..OnnxEmbedderConfig::default()
+        })
+        .with_load_failure_cooldown(Duration::from_millis(80));
+
+        assert!(embedder.is_available(), "files exist before first load attempt");
+
+        // First attempt hits InvalidVocab and caches the load failure.
+        let err1 = embedder.embed_document("hello world").unwrap_err();
+        assert!(matches!(err1, EmbedError::InvalidVocab(_)));
+
+        // During cooldown, `is_available()` returns false and direct calls fail fast from cache.
+        assert!(
+            !embedder.is_available(),
+            "is_available() must return false while in load-failure cooldown"
+        );
+        let err2 = embedder.embed_document("hello again").unwrap_err();
+        assert!(
+            matches!(err2, EmbedError::OrtInit(ref msg) if msg.contains("cooldown")),
+            "second attempt during cooldown must short-circuit with cooldown error, got: {err2:?}"
+        );
+
+        // After cooldown expires, `is_available()` flips back to true so callers can retry.
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(
+            embedder.is_available(),
+            "is_available() must recover once load-failure cooldown expires"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

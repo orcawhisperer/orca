@@ -18,7 +18,8 @@ use crate::a2ui::{A2UiSurface, A2UI_MAX_DRAWER_SURFACES};
 use crate::ledger::Ledger;
 use crate::metrics::UiUsageSummary;
 use crate::types::{
-    JobEffort, JobMode, JobStatus, JobSummary, LedgerStats, RouteKind, TriggerMode, TurnRecord,
+    GlowMode, JobEffort, JobMode, JobStatus, JobSummary, LedgerStats, RouteKind, TriggerMode,
+    TurnRecord,
 };
 
 /// Schema version for `~/.local/state/orca/ui_state.json`.
@@ -273,6 +274,8 @@ pub struct UiStateSnapshot {
     pub duplex_barge_in_armed: bool,
     #[serde(default)]
     pub awaiting_followup: bool,
+    #[serde(default)]
+    pub glow_mode: GlowMode,
 }
 
 /// Strips control & bidi override characters, normalizes whitespace to single spaces,
@@ -692,7 +695,8 @@ pub struct UiStatePublisher {
 }
 
 impl UiStatePublisher {
-    /// Creates a new publisher initialized to `Idle` and immediately persists `ui_state.json`.
+    /// Creates a new publisher initialized to `Idle` with `GlowMode::Pill` and immediately
+    /// persists `ui_state.json`.
     pub fn new(
         path: PathBuf,
         default_model_id: Option<&str>,
@@ -701,6 +705,31 @@ impl UiStatePublisher {
         wake_available: bool,
         privacy_mode: bool,
         ledger: Option<&Ledger>,
+    ) -> Arc<Self> {
+        Self::new_with_glow_mode(
+            path,
+            default_model_id,
+            tts_engine,
+            wake_enabled,
+            wake_available,
+            privacy_mode,
+            ledger,
+            GlowMode::Pill,
+        )
+    }
+
+    /// Creates a new publisher initialized to `Idle` with the configured [`GlowMode`] and
+    /// immediately persists `ui_state.json`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_with_glow_mode(
+        path: PathBuf,
+        default_model_id: Option<&str>,
+        tts_engine: &str,
+        wake_enabled: bool,
+        wake_available: bool,
+        privacy_mode: bool,
+        ledger: Option<&Ledger>,
+        glow_mode: GlowMode,
     ) -> Arc<Self> {
         let clean_model = sanitize_optional(default_model_id, MAX_LABEL_CHARS);
         let clean_tts = sanitize_bounded(tts_engine, MAX_LABEL_CHARS);
@@ -750,6 +779,7 @@ impl UiStatePublisher {
             conversation_mode: false,
             duplex_barge_in_armed: false,
             awaiting_followup: false,
+            glow_mode,
         };
 
         let publisher = Arc::new(Self {
@@ -764,6 +794,24 @@ impl UiStatePublisher {
         });
         publisher.flush_current();
         publisher
+    }
+
+    /// Updates `glow_mode` in `ui_state.json` without disturbing the live presence state,
+    /// skipping redundant disk writes when unchanged.
+    pub fn set_glow_mode(&self, glow_mode: GlowMode) {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if inner.snapshot.glow_mode == glow_mode {
+            return;
+        }
+        inner.snapshot.glow_mode = glow_mode;
+        inner.snapshot.updated_at_ms = Utc::now().timestamp_millis();
+        self.persist_locked(&mut inner.snapshot);
+    }
+
+    /// Builder-style helper applying `glow_mode` onto an existing publisher handle.
+    pub fn with_glow_mode(self: Arc<Self>, glow_mode: GlowMode) -> Arc<Self> {
+        self.set_glow_mode(glow_mode);
+        self
     }
 
     pub fn path(&self) -> &Path {
@@ -2258,5 +2306,60 @@ mod tests {
         let sens_priv_ui = recent_turn_from_record(&sens_long_turn, true);
         assert!(sens_priv_ui.full_transcript.is_none());
         assert_eq!(sens_priv_ui.reply.as_deref(), Some(PRIVACY_REDACTED_REPLY));
+    }
+
+    #[test]
+    fn glow_mode_serializes_survives_transitions_and_defaults_on_legacy_json() {
+        let root = std::env::temp_dir().join(format!("orca-ui-glow-{}", uuid::Uuid::new_v4()));
+        let path = root.join("orca").join("ui_state.json");
+
+        // Default publisher uses `GlowMode::Pill`.
+        let pub_default = UiStatePublisher::new(
+            path.clone(),
+            Some("gemini-3.5-flash-lite"),
+            "noop",
+            false,
+            false,
+            false,
+            None,
+        );
+        assert_eq!(pub_default.snapshot().glow_mode, GlowMode::Pill);
+        let raw_default: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(raw_default["glow_mode"], "pill");
+
+        // Updating to `Edge` persists and survives transient pill transitions.
+        pub_default.set_glow_mode(GlowMode::Edge);
+        pub_default.set_listening(UiTriggerMode::Ptt);
+        pub_default.set_idle();
+        assert_eq!(pub_default.snapshot().glow_mode, GlowMode::Edge);
+        let raw_edge: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(raw_edge["glow_mode"], "edge");
+
+        // `new_with_glow_mode` persists `Off` immediately on creation.
+        let path_off = root.join("orca").join("ui_state_off.json");
+        let pub_off = UiStatePublisher::new_with_glow_mode(
+            path_off.clone(),
+            Some("gemini-3.5-flash-lite"),
+            "noop",
+            false,
+            false,
+            false,
+            None,
+            GlowMode::Off,
+        );
+        assert_eq!(pub_off.snapshot().glow_mode, GlowMode::Off);
+        let raw_off: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&path_off).unwrap()).unwrap();
+        assert_eq!(raw_off["glow_mode"], "off");
+
+        // Legacy JSON missing `glow_mode` deserializes cleanly to `GlowMode::Pill`.
+        let mut legacy = raw_off;
+        legacy.as_object_mut().unwrap().remove("glow_mode");
+        let parsed: UiStateSnapshot = serde_json::from_value(legacy).unwrap();
+        assert_eq!(parsed.glow_mode, GlowMode::Pill);
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

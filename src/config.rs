@@ -86,7 +86,12 @@ fn load_config_inner(
 
     apply_env_overrides(&mut cfg, |k| std::env::var(k).ok());
     expand_config_paths(&mut cfg);
+    normalize_config_values(&mut cfg);
     Ok(cfg)
+}
+
+fn normalize_config_values(cfg: &mut Config) {
+    cfg.audio.chime_volume = cfg.audio.effective_chime_volume();
 }
 
 /// Pure helper used by `load_config` and unit tests so env overrides can be tested
@@ -282,9 +287,12 @@ models_dir = "~/custom-models"
         let cfg = load_config(Some(&path)).unwrap();
         assert_eq!(cfg.effective_hyprland_escape_submap(), Some("orca_active"));
         assert_eq!(cfg.audio.min_ptt_duration_ms, 120);
+        assert!((cfg.audio.chime_volume - 0.65).abs() < 1e-6);
+        assert!((cfg.audio.effective_chime_volume() - 0.65).abs() < 1e-6);
         assert!(cfg.audio.duck_on_listen);
         assert_eq!(cfg.audio.duck_volume_pct, 18);
         assert_eq!(cfg.audio.effective_duck_volume_pct(), 18);
+        assert_eq!(cfg.ui.glow_mode, crate::types::GlowMode::Pill);
         assert_eq!(cfg.gemini.model, "gemini-3.5-flash-lite");
         assert_eq!(cfg.gemini.max_history_turns, 6);
         assert_eq!(cfg.gemini.thread_idle_secs, 120);
@@ -396,9 +404,12 @@ models_dir = "~/custom-models"
         let cfg = load_config(Some(&example)).unwrap();
         assert_eq!(cfg.effective_hyprland_escape_submap(), Some("orca_active"));
         assert_eq!(cfg.audio.min_ptt_duration_ms, 120);
+        assert!((cfg.audio.chime_volume - 0.65).abs() < 1e-6);
+        assert!((cfg.audio.effective_chime_volume() - 0.65).abs() < 1e-6);
         assert!(cfg.audio.duck_on_listen);
         assert_eq!(cfg.audio.duck_volume_pct, 18);
         assert_eq!(cfg.audio.effective_duck_volume_pct(), 18);
+        assert_eq!(cfg.ui.glow_mode, crate::types::GlowMode::Pill);
         assert_eq!(cfg.gemini.model, "gemini-3.5-flash-lite");
         assert_eq!(cfg.gemini.thinking_level, "MINIMAL");
         assert_eq!(cfg.gemini.thread_idle_secs, 120);
@@ -995,6 +1006,69 @@ max_embedded_memories = 2500
             .embeddings
             .ort_dylib_path
             .ends_with(Path::new("env-ort").join("libonnxruntime.so")));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn chime_volume_and_ui_glow_mode_defaults_clamping_and_serde() {
+        use crate::types::{AudioConfig, GlowMode, UiConfig};
+
+        // 1. Default values match specification.
+        let default_audio = AudioConfig::default();
+        assert!((default_audio.chime_volume - 0.65).abs() < 1e-6);
+        assert!((default_audio.effective_chime_volume() - 0.65).abs() < 1e-6);
+        assert_eq!(UiConfig::default().glow_mode, GlowMode::Pill);
+
+        let dir = std::env::temp_dir().join(format!("orca-cfg-chime-ui-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // 2. Omitted `[audio].chime_volume` and `[ui]` default cleanly.
+        let p_default = dir.join("default.toml");
+        std::fs::write(&p_default, "[audio]\nchimes_enabled = true\n").unwrap();
+        let cfg_default = load_config_read_only(Some(&p_default)).unwrap();
+        assert!((cfg_default.audio.chime_volume - 0.65).abs() < 1e-6);
+        assert_eq!(cfg_default.ui.glow_mode, GlowMode::Pill);
+
+        // 3. Out-of-range low and high `chime_volume` values clamp to 0.0..=1.0 on load.
+        let p_low = dir.join("low.toml");
+        std::fs::write(&p_low, "[audio]\nchime_volume = -0.4\n[ui]\nglow_mode = \"edge\"\n")
+            .unwrap();
+        let cfg_low = load_config_read_only(Some(&p_low)).unwrap();
+        assert!((cfg_low.audio.chime_volume - 0.0).abs() < 1e-6);
+        assert_eq!(cfg_low.ui.glow_mode, GlowMode::Edge);
+
+        let p_high = dir.join("high.toml");
+        std::fs::write(&p_high, "[audio]\nchime_volume = 1.9\n[ui]\nglow_mode = \"off\"\n")
+            .unwrap();
+        let cfg_high = load_config_read_only(Some(&p_high)).unwrap();
+        assert!((cfg_high.audio.chime_volume - 1.0).abs() < 1e-6);
+        assert_eq!(cfg_high.ui.glow_mode, GlowMode::Off);
+
+        let p_mid = dir.join("mid.toml");
+        std::fs::write(&p_mid, "[audio]\nchime_volume = 0.35\n[ui]\nglow_mode = \"pill\"\n")
+            .unwrap();
+        let cfg_mid = load_config_read_only(Some(&p_mid)).unwrap();
+        assert!((cfg_mid.audio.chime_volume - 0.35).abs() < 1e-6);
+        assert_eq!(cfg_mid.ui.glow_mode, GlowMode::Pill);
+
+        // 4. Non-finite `chime_volume` falls back cleanly to default 0.65.
+        let nan_audio = AudioConfig {
+            chime_volume: f32::NAN,
+            ..AudioConfig::default()
+        };
+        assert!((nan_audio.effective_chime_volume() - 0.65).abs() < 1e-6);
+        let inf_audio = AudioConfig {
+            chime_volume: f32::INFINITY,
+            ..AudioConfig::default()
+        };
+        assert!((inf_audio.effective_chime_volume() - 0.65).abs() < 1e-6);
+
+        // 5. Invalid `glow_mode` fails cleanly with ConfigError::Parse.
+        let p_bad = dir.join("bad_glow.toml");
+        std::fs::write(&p_bad, "[ui]\nglow_mode = \"rainbow\"\n").unwrap();
+        let err = load_config_read_only(Some(&p_bad)).unwrap_err();
+        assert!(matches!(err, ConfigError::Parse { .. }));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

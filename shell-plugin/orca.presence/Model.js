@@ -39,6 +39,12 @@ var VALID_DISCOURSE_MODES = {
   ephemeral_t0: true
 }
 
+var VALID_GLOW_MODES = {
+  pill: true,
+  edge: true,
+  off: true
+}
+
 var VALID_JOB_MODES = {
   plan: true,
   execute: true
@@ -699,7 +705,8 @@ function defaultState() {
     browser_activity: "",
     conversation_mode: false,
     duplex_barge_in_armed: false,
-    awaiting_followup: false
+    awaiting_followup: false,
+    glow_mode: "pill"
   }
 }
 
@@ -1231,6 +1238,9 @@ function parseUiState(rawText) {
   var discourseMode = typeof obj.discourse_mode === "string" && VALID_DISCOURSE_MODES[obj.discourse_mode]
     ? obj.discourse_mode
     : null
+  var glowMode = typeof obj.glow_mode === "string" && VALID_GLOW_MODES[obj.glow_mode] === true
+    ? obj.glow_mode
+    : "pill"
 
   return {
     version: 1,
@@ -1268,7 +1278,8 @@ function parseUiState(rawText) {
     browser_activity: boundedString(obj.browser_activity, MAX_BROWSER_ACTIVITY),
     conversation_mode: obj.conversation_mode === true,
     duplex_barge_in_armed: obj.duplex_barge_in_armed === true,
-    awaiting_followup: obj.awaiting_followup === true
+    awaiting_followup: obj.awaiting_followup === true,
+    glow_mode: glowMode
   }
 }
 
@@ -1311,6 +1322,22 @@ function pillVisible(state) {
     return true
   }
   return isBrowserActive(state)
+}
+
+function pillGlowActive(snapshot) {
+  if (!snapshot || typeof snapshot !== "object") return false
+  return snapshot.glow_mode !== "off" && pillVisible(snapshot)
+}
+
+function edgeGlowActive(snapshot) {
+  if (!snapshot || typeof snapshot !== "object") return false
+  if (snapshot.glow_mode !== "edge") return false
+  if (snapshot.active_overlay !== null && snapshot.active_overlay !== undefined) return false
+  return snapshot.state === "listening"
+    || snapshot.state === "transcribing"
+    || snapshot.state === "thinking"
+    || snapshot.state === "tool_running"
+    || snapshot.awaiting_followup === true
 }
 
 function isJobActiveStatus(status) {

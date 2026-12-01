@@ -81,7 +81,7 @@ use orca::events::{
 };
 use orca::gemini::{
     guard_failed_browser_act_reply, guard_failed_file_open_reply, guard_unminted_approval_reply,
-    synthesize_fallback_reply, GeminiClient, GeminiError, TurnPromptContext,
+    join_heard_sentences, synthesize_fallback_reply, GeminiClient, GeminiError, TurnPromptContext,
 };
 use orca::harness::{open_plain_terminal_with_config, SandboxConfig};
 use orca::harness::sandbox::{scrub_child_env, warmup_pasta_probe, warmup_systemd_scope_probe};
@@ -4199,6 +4199,7 @@ struct DaemonBrowserApprovalRequester {
     overlay_expiry_cancel: Arc<Mutex<Option<CancellationToken>>>,
     ui: Arc<UiStatePublisher>,
     pending: PendingBrowserApprovals,
+    audio: Option<Arc<AudioManager>>,
 }
 
 #[async_trait]
@@ -4260,6 +4261,9 @@ impl BrowserApprovalRequester for DaemonBrowserApprovalRequester {
         };
 
         sync_surfaces_to_ui(&self.surfaces, &self.ui);
+        if let Some(ref audio) = self.audio {
+            audio.spawn_chime(ChimeKind::ApprovalPrompt);
+        }
         schedule_overlay_expiry(
             &self.overlay_expiry_cancel,
             Arc::clone(&self.surfaces),
@@ -4524,6 +4528,7 @@ struct DaemonJobBridge {
     surfaces: Arc<SurfaceRegistry>,
     overlay_expiry_cancel: Arc<Mutex<Option<CancellationToken>>>,
     ui: Arc<UiStatePublisher>,
+    audio: Option<Arc<AudioManager>>,
 }
 
 impl DaemonJobBridge {
@@ -4610,6 +4615,9 @@ impl JobToolBackend for DaemonJobBridge {
                 )
                 .map_err(|e| e.to_string())?;
             sync_surfaces_to_ui(&self.surfaces, &self.ui);
+            if let Some(ref audio) = self.audio {
+                audio.spawn_chime(ChimeKind::ApprovalPrompt);
+            }
             schedule_overlay_expiry(
                 &self.overlay_expiry_cancel,
                 Arc::clone(&self.surfaces),
@@ -4739,6 +4747,9 @@ impl JobToolBackend for DaemonJobBridge {
                     )
                     .map_err(|e| e.to_string())?;
                 sync_surfaces_to_ui(&self.surfaces, &self.ui);
+                if let Some(ref audio) = self.audio {
+                    audio.spawn_chime(ChimeKind::ApprovalPrompt);
+                }
                 schedule_overlay_expiry(
                     &self.overlay_expiry_cancel,
                     Arc::clone(&self.surfaces),
@@ -5419,6 +5430,36 @@ fn should_carry_prior_pinned_tab_refusal(
     last_turn_refused_pinned_tab: bool,
 ) -> bool {
     !clear_history && mode == DiscourseMode::ContinueThread && last_turn_refused_pinned_tab
+}
+
+/// Returns `true` when a cancelled mid-stream turn should record TTS interruption context in
+/// short-term history (voice barge-in capture, executed tools, or at least one heard sentence
+/// from PTT/Escape cancellation).
+fn should_record_cancelled_interruption(
+    has_barge_in_capture: bool,
+    has_executed_tools: bool,
+    heard: &str,
+) -> bool {
+    has_barge_in_capture || has_executed_tools || !heard.is_empty()
+}
+
+/// Selects the assistant reply string committed to `SessionService` on a cancelled voice barge-in,
+/// redacting sensitive replies consistently with normal `privacy_mode` turns.
+fn cancelled_barge_in_session_reply(
+    redact_sensitive_reply: bool,
+    tts_outcome: Option<&SpeakOutcome>,
+    streamed_reply: &Mutex<String>,
+) -> String {
+    if redact_sensitive_reply {
+        return PRIVACY_REDACTED_REPLY.to_string();
+    }
+    match tts_outcome {
+        Some(o) => join_heard_sentences(&o.spoken_sentences),
+        None => streamed_reply
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone(),
+    }
 }
 
 struct SingleTurnExecution {
@@ -8054,6 +8095,7 @@ impl DaemonState {
             || cancelled_browser
             || dismissed_overlay
         {
+            self.audio.spawn_chime(ChimeKind::Cancel);
             self.ui.set_cancelled(Some("Cancelled."));
         } else {
             self.ui.set_idle_if_active();
@@ -9302,6 +9344,9 @@ impl DaemonState {
                 record.reply_text = Some("Cancelled.".to_string());
                 record.barge_in_interrupted = prev_interrupted;
                 allow_followup = false;
+                if speak {
+                    self.audio.spawn_chime(ChimeKind::Cancel);
+                }
                 self.notify_status("Cancelled");
             }
             RouterDecision::ResetThread { rule_id } => {
@@ -10179,6 +10224,9 @@ impl DaemonState {
 
                             match gemini_res.unwrap_or(Err(GeminiError::Cancelled)) {
                                 Ok(mut out) => {
+                                    let gemini_recorded_history =
+                                        !out.cancelled && !out.reply_text.is_empty();
+                                    let mut overrode_by_safety_guard = false;
                                     let overlay_after =
                                         self.surfaces.snapshot().0.map(|s| s.surface_id);
                                     let overlay_minted_this_turn =
@@ -10191,6 +10239,7 @@ impl DaemonState {
                                         ) {
                                             warn!("Post-turn authoritative overlay guard overrode unminted approval claim");
                                             out.reply_text = safe_reply.clone();
+                                            overrode_by_safety_guard = true;
                                             self.gemini
                                                 .replace_last_assistant_reply(&safe_reply)
                                                 .await;
@@ -10201,6 +10250,7 @@ impl DaemonState {
                                         ) {
                                             warn!("Post-turn browser no-hallucination guard overrode fabricated success claim");
                                             out.reply_text = safe_reply.clone();
+                                            overrode_by_safety_guard = true;
                                             self.gemini
                                                 .replace_last_assistant_reply(&safe_reply)
                                                 .await;
@@ -10211,6 +10261,7 @@ impl DaemonState {
                                         ) {
                                             warn!("Post-turn file_open no-hallucination guard overrode fabricated success claim");
                                             out.reply_text = safe_reply.clone();
+                                            overrode_by_safety_guard = true;
                                             self.gemini
                                                 .replace_last_assistant_reply(&safe_reply)
                                                 .await;
@@ -10269,6 +10320,7 @@ impl DaemonState {
                                         )
                                         .await;
                                     }
+                                    let mut fallback_tts_outcome: Option<SpeakOutcome> = None;
                                     if let Some(fallback) = fallback_reply {
                                         if redact_sensitive_reply {
                                             self.notify_status(PRIVACY_REDACTED_REPLY);
@@ -10308,7 +10360,7 @@ impl DaemonState {
                                                     turn_cancel,
                                                 )
                                                 .await;
-                                            if let Some(outcome) = outcome {
+                                            if let Some(ref outcome) = outcome {
                                                 if record.latency_ttfa_ms.is_none() {
                                                     record.latency_ttfa_ms =
                                                         outcome.latency_ttfa_ms;
@@ -10317,6 +10369,7 @@ impl DaemonState {
                                                     record.barge_in_interrupted = true;
                                                 }
                                             }
+                                            fallback_tts_outcome = outcome;
                                             if cap.is_some() {
                                                 record.barge_in_interrupted = true;
                                                 barge_in_capture = cap;
@@ -10338,6 +10391,83 @@ impl DaemonState {
                                     // the unified LlmTurnPolicy (never false-tainted by refused
                                     // `pinned_tab` closes or failed `screen_inspect` calls).
                                     turn_tainted = policy_for_race.is_any_untrusted_taint_active();
+                                    let omit_sensitive = turn_tainted || redact_sensitive_reply;
+
+                                    // Keep only what was actually heard when TTS was interrupted
+                                    // by barge-in or cancel: preserve plain clean spoken narration
+                                    // (zero `[interrupted]` tags), record executed tools, and queue
+                                    // a one-shot `[CONTEXT]` interruption note for the next turn.
+                                    let executed_tools: Vec<(String, bool)> = out
+                                        .tool_results
+                                        .iter()
+                                        .map(|t| (t.name.clone(), t.ok))
+                                        .collect();
+                                    if !out.cancelled && !overrode_by_safety_guard {
+                                        let interrupted_outcome = fallback_tts_outcome
+                                            .as_ref()
+                                            .filter(|o| o.interrupted)
+                                            .or_else(|| tts_outcome.as_ref().filter(|o| o.interrupted));
+                                        if let Some(interrupted) = interrupted_outcome {
+                                            let heard =
+                                                join_heard_sentences(&interrupted.spoken_sentences);
+                                            self.gemini
+                                                .record_tts_interruption_with_context(
+                                                    gemini_recorded_history,
+                                                    Some(&transcript_raw),
+                                                    &interrupted.spoken_sentences,
+                                                    executed_tools,
+                                                    omit_sensitive,
+                                                )
+                                                .await;
+                                            if !redact_sensitive_reply {
+                                                record.reply_text = if heard.is_empty() {
+                                                    None
+                                                } else {
+                                                    Some(heard)
+                                                };
+                                            }
+                                        }
+                                    } else if out.cancelled {
+                                        if let Some(interrupted) =
+                                            tts_outcome.as_ref().filter(|o| o.interrupted)
+                                        {
+                                            let heard =
+                                                join_heard_sentences(&interrupted.spoken_sentences);
+                                            if should_record_cancelled_interruption(
+                                                barge_in_capture.is_some(),
+                                                !executed_tools.is_empty(),
+                                                &heard,
+                                            ) {
+                                                self.gemini
+                                                    .record_tts_interruption_with_context(
+                                                        false,
+                                                        Some(&transcript_raw),
+                                                        &interrupted.spoken_sentences,
+                                                        executed_tools,
+                                                        omit_sensitive,
+                                                    )
+                                                    .await;
+                                            }
+                                            if !redact_sensitive_reply && record.reply_text.is_some()
+                                            {
+                                                record.reply_text = if heard.is_empty() {
+                                                    None
+                                                } else {
+                                                    Some(heard)
+                                                };
+                                            }
+                                        } else if !executed_tools.is_empty() {
+                                            self.gemini
+                                                .record_tts_interruption_with_context(
+                                                    false,
+                                                    Some(&transcript_raw),
+                                                    &[],
+                                                    executed_tools,
+                                                    omit_sensitive,
+                                                )
+                                                .await;
+                                        }
+                                    }
 
                                     if !out.cancelled {
                                         if let Some(recent_ctx) = out
@@ -10361,7 +10491,7 @@ impl DaemonState {
                                         }
                                         let committed_reply =
                                             record.reply_text.as_deref().unwrap_or("");
-                                        reply_asks_question = !turn_tainted
+                                        reply_asks_question = !omit_sensitive
                                             && (extract_assistant_question(committed_reply)
                                                 .is_some()
                                                 || reply_ends_with_question(committed_reply));
@@ -10373,7 +10503,7 @@ impl DaemonState {
                                                 &prepared.thread_id,
                                                 &transcript_raw,
                                                 committed_reply,
-                                                turn_tainted,
+                                                omit_sensitive,
                                             );
                                         self.ui.update_thread_state(
                                             active_turns,
@@ -10381,11 +10511,14 @@ impl DaemonState {
                                         );
                                         self.schedule_thread_expiry();
                                     } else if barge_in_capture.is_some() {
-                                        // Preserve thread continuity on mid-stream voice barge-in.
-                                        let partial = streamed_reply
-                                            .lock()
-                                            .unwrap_or_else(|e| e.into_inner())
-                                            .clone();
+                                        // Preserve thread continuity on mid-stream voice barge-in
+                                        // using only clean spoken words (no `[interrupted]` tags),
+                                        // while redacting sensitive replies consistently in privacy_mode.
+                                        let partial = cancelled_barge_in_session_reply(
+                                            redact_sensitive_reply,
+                                            tts_outcome.as_ref(),
+                                            &streamed_reply,
+                                        );
                                         let active_turns = self
                                             .session
                                             .lock()
@@ -10394,7 +10527,7 @@ impl DaemonState {
                                                 &prepared.thread_id,
                                                 &transcript_raw,
                                                 &partial,
-                                                turn_tainted,
+                                                omit_sensitive,
                                             );
                                         self.ui.update_thread_state(
                                             active_turns,
@@ -10408,11 +10541,33 @@ impl DaemonState {
                                     record.model_id = Some(self.gemini.model_id().to_string());
                                     record.barge_in_interrupted = true;
                                     turn_tainted = policy_for_race.is_any_untrusted_taint_active();
+                                    let redact_sensitive_reply =
+                                        privacy_mode && saw_sensitive_tool.load(Ordering::Relaxed);
+                                    let omit_sensitive = turn_tainted || redact_sensitive_reply;
+                                    if let Some(o) = tts_outcome.as_ref() {
+                                        let heard = join_heard_sentences(&o.spoken_sentences);
+                                        if should_record_cancelled_interruption(
+                                            barge_in_capture.is_some(),
+                                            false,
+                                            &heard,
+                                        ) {
+                                            self.gemini
+                                                .record_tts_interruption_with_context(
+                                                    false,
+                                                    Some(&transcript_raw),
+                                                    &o.spoken_sentences,
+                                                    Vec::new(),
+                                                    omit_sensitive,
+                                                )
+                                                .await;
+                                        }
+                                    }
                                     if barge_in_capture.is_some() {
-                                        let partial = streamed_reply
-                                            .lock()
-                                            .unwrap_or_else(|e| e.into_inner())
-                                            .clone();
+                                        let partial = cancelled_barge_in_session_reply(
+                                            redact_sensitive_reply,
+                                            tts_outcome.as_ref(),
+                                            &streamed_reply,
+                                        );
                                         let active_turns = self
                                             .session
                                             .lock()
@@ -10421,7 +10576,7 @@ impl DaemonState {
                                                 &prepared.thread_id,
                                                 &transcript_raw,
                                                 &partial,
-                                                turn_tainted,
+                                                omit_sensitive,
                                             );
                                         self.ui.update_thread_state(
                                             active_turns,
@@ -11062,7 +11217,7 @@ async fn main() -> ExitCode {
         cfg.audio.min_ptt_duration_ms,
     );
     audio.reset_audio_level();
-    let ui = UiStatePublisher::new(
+    let ui = UiStatePublisher::new_with_glow_mode(
         default_ui_state_path(),
         Some(gemini.model_id()),
         tts.name(),
@@ -11070,6 +11225,7 @@ async fn main() -> ExitCode {
         wake.is_available(),
         cfg.ledger.privacy_mode,
         Some(&ledger),
+        cfg.ui.glow_mode,
     );
     let surfaces = Arc::new(SurfaceRegistry::new());
     let overlay_expiry_cancel: Arc<Mutex<Option<CancellationToken>>> = Arc::new(Mutex::new(None));
@@ -11089,6 +11245,7 @@ async fn main() -> ExitCode {
         overlay_expiry_cancel: Arc::clone(&overlay_expiry_cancel),
         ui: Arc::clone(&ui),
         pending: Arc::clone(&pending_browser_approvals),
+        audio: Some(Arc::clone(&audio)),
     };
 
     let shutdown = CancellationToken::new();
@@ -11206,6 +11363,7 @@ async fn main() -> ExitCode {
             surfaces: Arc::clone(&surfaces),
             overlay_expiry_cancel: Arc::clone(&overlay_expiry_cancel),
             ui: Arc::clone(&ui),
+            audio: Some(Arc::clone(&audio)),
         }));
     }
     if let Some(ref browser_mgr) = browser {
@@ -12688,6 +12846,7 @@ mod tests {
             surfaces: Arc::clone(&surfaces),
             overlay_expiry_cancel: Arc::clone(&timer_slot),
             ui: Arc::clone(&ui),
+            audio: None,
         };
 
         // 1. Disallowed workdir (/etc) MUST be rejected BEFORE minting any approval overlay!
@@ -12842,6 +13001,7 @@ mod tests {
             surfaces: Arc::clone(&surfaces),
             overlay_expiry_cancel: Arc::clone(&timer_slot),
             ui: Arc::clone(&ui),
+            audio: None,
         };
         // Without edit intent -> refused!
         let no_edit = fu_bridge
@@ -12920,6 +13080,7 @@ mod tests {
             overlay_expiry_cancel: Arc::clone(&timer_slot),
             ui: Arc::clone(&ui),
             pending: Arc::clone(&pending),
+            audio: None,
         };
 
         // 1. Approve flow
@@ -16523,5 +16684,38 @@ args = { action = "status" }
         assert!(is_privacy_sensitive_tool_result(&ledger_res));
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn cancelled_interruption_gate_and_privacy_session_redaction() {
+        // PTT/Escape mid-stream interruption (`has_barge_in_capture = false`, no tools) MUST
+        // still record interruption context whenever at least one sentence was heard.
+        assert!(should_record_cancelled_interruption(
+            false,
+            false,
+            "I checked your schedule."
+        ));
+        assert!(should_record_cancelled_interruption(true, false, ""));
+        assert!(should_record_cancelled_interruption(false, true, ""));
+        assert!(!should_record_cancelled_interruption(false, false, ""));
+
+        // When `redact_sensitive_reply` is true, `SessionService` MUST receive
+        // `PRIVACY_REDACTED_REPLY` rather than raw spoken partial text.
+        let outcome = SpeakOutcome {
+            latency_ttfa_ms: Some(120),
+            sentences_spoken: 1,
+            spoken_sentences: vec!["Should I copy secret-key-123?".to_string()],
+            interrupted: true,
+        };
+        let streamed = Mutex::new("Should I copy secret-key-123?".to_string());
+        let redacted = cancelled_barge_in_session_reply(true, Some(&outcome), &streamed);
+        assert_eq!(redacted, PRIVACY_REDACTED_REPLY);
+        assert!(!redacted.contains("secret-key-123"));
+
+        let redacted_streamed = cancelled_barge_in_session_reply(true, None, &streamed);
+        assert_eq!(redacted_streamed, PRIVACY_REDACTED_REPLY);
+
+        let clean = cancelled_barge_in_session_reply(false, Some(&outcome), &streamed);
+        assert_eq!(clean, "Should I copy secret-key-123?");
     }
 }

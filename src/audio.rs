@@ -31,6 +31,11 @@ pub const VAD_FRAME_SAMPLES: usize = 512;
 pub const OWW_FRAME_SAMPLES: usize = 1280;
 /// Default chime synthesis sample rate (24 kHz matches Kokoro).
 pub const CHIME_SAMPLE_RATE_HZ: u32 = 24_000;
+/// Silent lead-in (ms) prepended to synthesized chimes so PipeWire and hardware DSP
+/// filters (e.g. `j316-convolver`) wake cleanly without clipping the initial acoustic onset.
+pub const CHIME_LEAD_IN_MS: u32 = 25;
+/// Minimum chime volume below which chime playback is skipped completely (zero process spawn).
+pub const CHIME_SILENT_THRESHOLD: f32 = 0.001;
 
 #[derive(Debug, Error)]
 pub enum AudioError {
@@ -185,85 +190,146 @@ pub fn is_below_min_ptt_duration(
     effective_ms < min_ptt_duration_ms
 }
 
-/// Subtle synthesized audio feedback cues (pure math sine waves, zero external assets).
+/// Subtle synthesized acoustic feedback cues (warm marimba/water-drop partials, zero external assets).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ChimeKind {
     PttStart,
     PttStop,
     WakeStart,
     Error,
+    Cancel,
+    ApprovalPrompt,
 }
 
-/// Synthesizes a short, click-free mono S16_LE PCM chime using raised-cosine envelopes.
+/// Number of leading silent mono PCM samples prepended to every synthesized chime at `sample_rate_hz`.
+pub fn chime_lead_in_samples(sample_rate_hz: u32) -> usize {
+    ((sample_rate_hz as u64 * CHIME_LEAD_IN_MS as u64) / 1000) as usize
+}
+
+/// Synthesizes a short, click-free mono S16_LE PCM chime at unit gain with warm water-drop /
+/// marimba partials (`1.0x` fundamental + `0.18x` 2nd harmonic + `0.05x` fast-decaying 3rd
+/// harmonic), ~6 ms raised-cosine onset, dual-exponential decay, and a [`CHIME_LEAD_IN_MS`]
+/// silent lead-in so PipeWire + hardware DSP filters never clip the onset.
 pub fn synthesize_chime(kind: ChimeKind, sample_rate_hz: u32) -> Vec<i16> {
+    let mut out = vec![0i16; chime_lead_in_samples(sample_rate_hz)];
     match kind {
         ChimeKind::PttStart => {
-            // Crisp ascending two-tone ping (D5 -> A5, ~70 ms total)
-            let mut out = synth_tone(587.33, 32, sample_rate_hz, 0.22);
-            out.extend(synth_tone(880.0, 38, sample_rate_hz, 0.20));
-            out
+            // Warm ascending two-tone ping (D5 -> A5, ~70 ms tone)
+            out.extend(synth_warm_tone(587.33, 32, sample_rate_hz, 0.24));
+            out.extend(synth_warm_tone(880.0, 38, sample_rate_hz, 0.22));
         }
         ChimeKind::PttStop => {
-            // Crisp tactile "got it" confirmation cue (A5 -> E5, ~62 ms total with fast 3ms attack
-            // and smooth natural decay, harmonically resolving PttStart's D5 -> A5).
-            let mut out = synth_crisp_tone(880.0, 24, sample_rate_hz, 0.21);
-            out.extend(synth_crisp_tone(659.25, 38, sample_rate_hz, 0.19));
-            out
+            // Warm tactile "got it" confirmation cue (A5 -> E5, ~62 ms tone, resolving PttStart)
+            out.extend(synth_warm_tone(880.0, 24, sample_rate_hz, 0.23));
+            out.extend(synth_warm_tone(659.25, 38, sample_rate_hz, 0.21));
         }
         ChimeKind::WakeStart => {
-            // Warm harmonic chime (C5 -> G5, ~85 ms total)
-            let mut out = synth_tone(523.25, 40, sample_rate_hz, 0.20);
-            out.extend(synth_tone(783.99, 45, sample_rate_hz, 0.22));
-            out
+            // Warm harmonic chime (C5 -> G5, ~85 ms tone)
+            out.extend(synth_warm_tone(523.25, 40, sample_rate_hz, 0.22));
+            out.extend(synth_warm_tone(783.99, 45, sample_rate_hz, 0.24));
         }
         ChimeKind::Error => {
-            // Subtle muted double low pulse (E4 -> C4, ~110 ms total)
-            let mut out = synth_tone(329.63, 45, sample_rate_hz, 0.20);
+            // Subtle muted double low pulse (E4 -> C4, ~110 ms tone)
+            out.extend(synth_warm_tone(329.63, 45, sample_rate_hz, 0.22));
             out.extend(vec![0i16; (sample_rate_hz as usize * 15) / 1000]);
-            out.extend(synth_tone(261.63, 50, sample_rate_hz, 0.18));
-            out
+            out.extend(synth_warm_tone(261.63, 50, sample_rate_hz, 0.20));
+        }
+        ChimeKind::Cancel => {
+            // Muted low descending tap (E4 -> B3, ~55 ms tone, ~half gain)
+            out.extend(synth_warm_tone(329.63, 25, sample_rate_hz, 0.11));
+            out.extend(synth_warm_tone(246.94, 30, sample_rate_hz, 0.10));
+        }
+        ChimeKind::ApprovalPrompt => {
+            // Calm two-pulse harmonic bell (F5 · A5, ~95 ms tone)
+            out.extend(synth_warm_tone(698.46, 42, sample_rate_hz, 0.21));
+            out.extend(vec![0i16; (sample_rate_hz as usize * 11) / 1000]);
+            out.extend(synth_warm_tone(880.0, 42, sample_rate_hz, 0.22));
         }
     }
+    out
 }
 
-/// Returns a lazily cached pre-encoded S16_LE PCM byte slice for `kind` at `CHIME_SAMPLE_RATE_HZ`,
-/// avoiding per-trigger trigonometric synthesis and buffer conversion on the PTT hot path.
-fn cached_chime_bytes(kind: ChimeKind) -> &'static [u8] {
-    static PTT_START: OnceLock<Vec<u8>> = OnceLock::new();
-    static PTT_STOP: OnceLock<Vec<u8>> = OnceLock::new();
-    static WAKE_START: OnceLock<Vec<u8>> = OnceLock::new();
-    static ERROR: OnceLock<Vec<u8>> = OnceLock::new();
+/// Returns a lazily cached unit-gain `i16` PCM slice for `kind` at [`CHIME_SAMPLE_RATE_HZ`],
+/// avoiding per-trigger trigonometric synthesis on the PTT/wake/cancel hot paths.
+fn cached_chime_pcm(kind: ChimeKind) -> &'static [i16] {
+    static PTT_START: OnceLock<Vec<i16>> = OnceLock::new();
+    static PTT_STOP: OnceLock<Vec<i16>> = OnceLock::new();
+    static WAKE_START: OnceLock<Vec<i16>> = OnceLock::new();
+    static ERROR: OnceLock<Vec<i16>> = OnceLock::new();
+    static CANCEL: OnceLock<Vec<i16>> = OnceLock::new();
+    static APPROVAL_PROMPT: OnceLock<Vec<i16>> = OnceLock::new();
 
     let cell = match kind {
         ChimeKind::PttStart => &PTT_START,
         ChimeKind::PttStop => &PTT_STOP,
         ChimeKind::WakeStart => &WAKE_START,
         ChimeKind::Error => &ERROR,
+        ChimeKind::Cancel => &CANCEL,
+        ChimeKind::ApprovalPrompt => &APPROVAL_PROMPT,
     };
-    cell.get_or_init(|| i16_slice_to_le_bytes(&synthesize_chime(kind, CHIME_SAMPLE_RATE_HZ)))
+    cell.get_or_init(|| synthesize_chime(kind, CHIME_SAMPLE_RATE_HZ))
         .as_slice()
 }
 
-/// Tactile percussive tone with fast raised-cosine onset (~3 ms) and smooth natural decay.
-fn synth_crisp_tone(freq_hz: f32, duration_ms: u32, sample_rate_hz: u32, amplitude: f32) -> Vec<i16> {
+/// Scales unit-gain mono `i16` PCM samples by `volume` (`0.0..=1.0`) and encodes little-endian
+/// `S16_LE` bytes ready for `pw-play`.
+///
+/// Returns `None` when `volume` is non-finite or `<= CHIME_SILENT_THRESHOLD` (`0.001`) so callers
+/// skip spawning `pw-play` completely.
+pub fn encode_chime_pcm_scaled(samples: &[i16], volume: f32) -> Option<Vec<u8>> {
+    if !volume.is_finite() {
+        return None;
+    }
+    let gain = volume.clamp(0.0, 1.0);
+    if gain <= CHIME_SILENT_THRESHOLD {
+        return None;
+    }
+    let mut bytes = Vec::with_capacity(samples.len() * 2);
+    if (gain - 1.0).abs() <= f32::EPSILON {
+        for &s in samples {
+            bytes.extend_from_slice(&s.to_le_bytes());
+        }
+    } else {
+        for &s in samples {
+            let scaled = (f32::from(s) * gain)
+                .round()
+                .clamp(f32::from(i16::MIN), f32::from(i16::MAX)) as i16;
+            bytes.extend_from_slice(&scaled.to_le_bytes());
+        }
+    }
+    Some(bytes)
+}
+
+/// Warm water-drop / marimba acoustic tone:
+/// - `1.0x` fundamental + `0.18x` 2nd harmonic + `0.05x` fast-decaying 3rd harmonic
+/// - ~6 ms raised-cosine onset (click-free mallet attack)
+/// - dual-exponential decay (fast transient + warm body sustain) with smooth zero-ending tail.
+fn synth_warm_tone(freq_hz: f32, duration_ms: u32, sample_rate_hz: u32, amplitude: f32) -> Vec<i16> {
     let total_samples = ((sample_rate_hz as u64 * duration_ms as u64) / 1000).max(1) as usize;
-    let attack_samples = ((sample_rate_hz as u64 * 3) / 1000).clamp(1, (total_samples / 3).max(1) as u64) as usize;
-    let tail_samples = (total_samples / 4).max(1);
+    let attack_samples = ((sample_rate_hz as u64 * 6) / 1000)
+        .clamp(1, (total_samples / 3).max(1) as u64) as usize;
+    let tail_samples = (total_samples / 5).max(1);
+    let decay_span = total_samples.saturating_sub(attack_samples).max(1) as f32;
     let mut pcm = Vec::with_capacity(total_samples);
     let amp = amplitude.clamp(0.0, 0.95);
     let sr = sample_rate_hz as f32;
 
     for i in 0..total_samples {
         let t = i as f32 / sr;
-        let progress = i as f32 / total_samples as f32;
-        let carrier = (2.0 * std::f32::consts::PI * freq_hz * t).sin()
-            + 0.12 * (4.0 * std::f32::consts::PI * freq_hz * t).sin();
+        let decay_progress = if i <= attack_samples {
+            0.0
+        } else {
+            (i - attack_samples) as f32 / decay_span
+        };
+        let third_harmonic_env = (-8.0 * decay_progress).exp();
+        let w = 2.0 * std::f32::consts::PI * freq_hz * t;
+        let carrier = w.sin() + 0.18 * (2.0 * w).sin() + 0.05 * third_harmonic_env * (3.0 * w).sin();
         let attack = if i < attack_samples {
             0.5 * (1.0 - (std::f32::consts::PI * i as f32 / attack_samples as f32).cos())
         } else {
             1.0
         };
-        let decay = (-2.2 * progress).exp();
+        let decay = 0.55 * (-5.0 * decay_progress).exp() + 0.45 * (-1.6 * decay_progress).exp();
         let tail = if i >= total_samples - tail_samples {
             let rem = total_samples - 1 - i;
             0.5 * (1.0 - (std::f32::consts::PI * rem as f32 / tail_samples as f32).cos())
@@ -271,32 +337,6 @@ fn synth_crisp_tone(freq_hz: f32, duration_ms: u32, sample_rate_hz: u32, amplitu
             1.0
         };
         let env = attack * decay * tail;
-        let sample = (carrier * amp * env * i16::MAX as f32)
-            .clamp(i16::MIN as f32, i16::MAX as f32) as i16;
-        pcm.push(sample);
-    }
-    pcm
-}
-
-fn synth_tone(freq_hz: f32, duration_ms: u32, sample_rate_hz: u32, amplitude: f32) -> Vec<i16> {
-    let total_samples = ((sample_rate_hz as u64 * duration_ms as u64) / 1000).max(1) as usize;
-    let fade_samples = (total_samples / 5).max(1);
-    let mut pcm = Vec::with_capacity(total_samples);
-    let amp = amplitude.clamp(0.0, 0.95);
-    let sr = sample_rate_hz as f32;
-
-    for i in 0..total_samples {
-        let t = i as f32 / sr;
-        let carrier = (2.0 * std::f32::consts::PI * freq_hz * t).sin()
-            + 0.15 * (4.0 * std::f32::consts::PI * freq_hz * t).sin();
-        let env = if i < fade_samples {
-            0.5 * (1.0 - (std::f32::consts::PI * i as f32 / fade_samples as f32).cos())
-        } else if i >= total_samples - fade_samples {
-            let rem = total_samples - 1 - i;
-            0.5 * (1.0 - (std::f32::consts::PI * rem as f32 / fade_samples as f32).cos())
-        } else {
-            1.0
-        };
         let sample = (carrier * amp * env * i16::MAX as f32)
             .clamp(i16::MIN as f32, i16::MAX as f32) as i16;
         pcm.push(sample);
@@ -977,6 +1017,12 @@ impl AudioManager {
         args: &[String],
         token: CancellationToken,
     ) -> Result<StreamingPlayer, AudioError> {
+        if token.is_cancelled() {
+            return Err(AudioError::ProcessFailed("cancelled before playback".into()));
+        }
+        // Always cancel any in-flight chime (e.g. ApprovalPrompt spawned during tool calls
+        // after `begin_playback_token`) before starting TTS playback so chime and TTS never overlap.
+        self.cancel_chime();
         let active_slot_id = self.active_playback_cancel.lock().ok().and_then(|guard| {
             if token.is_cancelled() {
                 None
@@ -1008,6 +1054,8 @@ impl AudioManager {
                 return Err(err);
             }
         };
+        // Re-cancel after `self.speaking` is true to close any race with a concurrent chime.
+        self.cancel_chime();
         let hook = self
             .playback_start_hook
             .lock()
@@ -1051,15 +1099,24 @@ impl AudioManager {
         player.finish().await
     }
 
-    /// Plays a subtle pre-cached audio chime if `config.chimes_enabled` is true.
+    /// Plays a subtle pre-cached audio chime if `config.chimes_enabled` is true and
+    /// `config.effective_chime_volume() > CHIME_SILENT_THRESHOLD`.
     /// Automatically cancels any prior chime and aborts immediately if TTS playback starts.
     /// Failures are logged at debug level and never fail a voice turn.
     pub async fn play_chime(&self, kind: ChimeKind) {
         if !self.config.chimes_enabled {
             return;
         }
+        if kind == ChimeKind::ApprovalPrompt && self.is_speaking() {
+            debug!("skipping approval prompt chime while TTS playback is active");
+            return;
+        }
+        let volume = self.config.effective_chime_volume();
+        if volume <= CHIME_SILENT_THRESHOLD {
+            return;
+        }
         let token = self.register_chime_token();
-        play_chime_with_token(kind, self.config.playback_target.clone(), token).await;
+        play_chime_with_token(kind, volume, self.config.playback_target.clone(), token).await;
     }
 
     /// Fires a crisp pre-cached audio chime on a non-blocking background task immediately.
@@ -1069,11 +1126,19 @@ impl AudioManager {
         if !self.config.chimes_enabled {
             return;
         }
+        if kind == ChimeKind::ApprovalPrompt && self.is_speaking() {
+            debug!("skipping approval prompt chime while TTS playback is active");
+            return;
+        }
+        let volume = self.config.effective_chime_volume();
+        if volume <= CHIME_SILENT_THRESHOLD {
+            return;
+        }
         let token = self.register_chime_token();
         let target = self.config.playback_target.clone();
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
             handle.spawn(async move {
-                play_chime_with_token(kind, target, token).await;
+                play_chime_with_token(kind, volume, target, token).await;
             });
         }
     }
@@ -1242,13 +1307,16 @@ impl AudioManager {
 
 async fn play_chime_with_token(
     kind: ChimeKind,
+    chime_volume: f32,
     playback_target: Option<String>,
     cancel: CancellationToken,
 ) {
     if cancel.is_cancelled() {
         return;
     }
-    let bytes = cached_chime_bytes(kind);
+    let Some(bytes) = encode_chime_pcm_scaled(cached_chime_pcm(kind), chime_volume) else {
+        return;
+    };
     let args = build_pw_play_chime_args(CHIME_SAMPLE_RATE_HZ, playback_target.as_deref());
     let mut child = match Command::new("pw-play")
         .args(&args)
@@ -1274,7 +1342,7 @@ async fn play_chime_with_token(
                 return;
             }
             _ = async {
-                let _ = stdin.write_all(bytes).await;
+                let _ = stdin.write_all(&bytes).await;
                 let _ = stdin.flush().await;
             } => {}
         }
@@ -3698,20 +3766,51 @@ mod tests {
 
     #[test]
     fn chime_generation_is_bounded_and_click_free() {
+        let lead_in = chime_lead_in_samples(CHIME_SAMPLE_RATE_HZ);
+        assert_eq!(lead_in, 600, "25 ms silent lead-in at 24 kHz is 600 samples");
+
+        let mut ptt_start_peak = 0u16;
+        let mut cancel_peak = 0u16;
+
         for kind in [
             ChimeKind::PttStart,
             ChimeKind::PttStop,
             ChimeKind::WakeStart,
             ChimeKind::Error,
+            ChimeKind::Cancel,
+            ChimeKind::ApprovalPrompt,
         ] {
             let pcm = synthesize_chime(kind, CHIME_SAMPLE_RATE_HZ);
-            assert!(pcm.len() > 1000, "{kind:?} chime should have audible length");
-            // Raised-cosine envelope starts at 0 and ends near 0 (no DC pop/click).
-            assert_eq!(pcm[0], 0);
+            assert!(
+                pcm.len() > lead_in + 1000,
+                "{kind:?} chime should have silent lead-in plus audible tone"
+            );
+            // Exact silent lead-in prevents PipeWire + j316-convolver onset clipping.
+            assert!(
+                pcm[..lead_in].iter().all(|&s| s == 0),
+                "{kind:?} must begin with {CHIME_LEAD_IN_MS}ms of pure silence"
+            );
+            // Raised-cosine envelope starts at 0 after lead-in and ends near 0 (no DC pop/click).
+            assert_eq!(pcm[lead_in], 0);
             assert!(pcm[pcm.len() - 1].abs() <= 5);
-            let peak = pcm.iter().map(|s| s.unsigned_abs()).max().unwrap_or(0);
+            let peak = pcm[lead_in..]
+                .iter()
+                .map(|s| s.unsigned_abs())
+                .max()
+                .unwrap_or(0);
             assert!(peak > 1000 && peak < 15_000, "{kind:?} peak={peak}");
+            if kind == ChimeKind::PttStart {
+                ptt_start_peak = peak;
+            }
+            if kind == ChimeKind::Cancel {
+                cancel_peak = peak;
+            }
         }
+
+        assert!(
+            cancel_peak * 3 < ptt_start_peak * 2,
+            "Cancel chime (peak={cancel_peak}) should be muted (~half gain) vs PttStart (peak={ptt_start_peak})"
+        );
     }
 
     #[test]
@@ -3766,15 +3865,49 @@ mod tests {
 
     #[test]
     fn chime_cache_and_low_latency_args_and_non_overlap_cancellation() {
+        let mut total_cached_bytes = 0usize;
         for kind in [
             ChimeKind::PttStart,
             ChimeKind::PttStop,
             ChimeKind::WakeStart,
             ChimeKind::Error,
+            ChimeKind::Cancel,
+            ChimeKind::ApprovalPrompt,
         ] {
-            let expected = i16_slice_to_le_bytes(&synthesize_chime(kind, CHIME_SAMPLE_RATE_HZ));
-            assert_eq!(cached_chime_bytes(kind), expected.as_slice());
+            let expected = synthesize_chime(kind, CHIME_SAMPLE_RATE_HZ);
+            let cached = cached_chime_pcm(kind);
+            assert_eq!(cached, expected.as_slice());
+            total_cached_bytes += std::mem::size_of_val(cached);
+
+            // Unit-gain encoding matches exact LE bytes.
+            let unit_bytes = encode_chime_pcm_scaled(cached, 1.0).expect("volume=1.0 encodes");
+            assert_eq!(unit_bytes, i16_slice_to_le_bytes(&expected));
+
+            // Half volume scales peak amplitude proportionally (~50%).
+            let half_bytes = encode_chime_pcm_scaled(cached, 0.5).expect("volume=0.5 encodes");
+            let half_pcm = le_bytes_to_i16_vec(&half_bytes);
+            let unit_peak = cached.iter().map(|s| s.unsigned_abs()).max().unwrap_or(0);
+            let half_peak = half_pcm.iter().map(|s| s.unsigned_abs()).max().unwrap_or(0);
+            assert!(
+                (i32::from(half_peak) - i32::from(unit_peak / 2)).abs() <= 2,
+                "{kind:?} half_peak={half_peak} vs expected ~{}",
+                unit_peak / 2
+            );
+
+            // Values > 1.0 clamp safely to unit gain.
+            let clamped_bytes = encode_chime_pcm_scaled(cached, 2.5).expect("volume=2.5 clamps");
+            assert_eq!(clamped_bytes, unit_bytes);
+
+            // Values <= 0.001 or non-finite skip playback completely (`None`).
+            assert!(encode_chime_pcm_scaled(cached, 0.0).is_none());
+            assert!(encode_chime_pcm_scaled(cached, 0.001).is_none());
+            assert!(encode_chime_pcm_scaled(cached, -0.25).is_none());
+            assert!(encode_chime_pcm_scaled(cached, f32::NAN).is_none());
         }
+        assert!(
+            total_cached_bytes > 0 && total_cached_bytes < 100 * 1024,
+            "total cached PCM across all 6 chimes ({total_cached_bytes} B) must stay under 100 KiB budget"
+        );
 
         let chime_args = build_pw_play_chime_args(CHIME_SAMPLE_RATE_HZ, None);
         assert!(chime_args.contains(&"10ms".to_string()));
@@ -3794,6 +3927,22 @@ mod tests {
         assert!(
             second_chime.is_cancelled(),
             "TTS playback must cancel any lingering chime to avoid audio overlap"
+        );
+    }
+
+    #[tokio::test]
+    async fn audio_manager_skips_chime_when_volume_zero() {
+        let silent_cfg = AudioConfig {
+            chimes_enabled: true,
+            chime_volume: 0.0,
+            ..AudioConfig::default()
+        };
+        let mgr = AudioManager::new(silent_cfg);
+        mgr.play_chime(ChimeKind::Cancel).await;
+        mgr.spawn_chime(ChimeKind::ApprovalPrompt);
+        assert!(
+            mgr.active_chime_cancel.lock().unwrap().is_none(),
+            "chime_volume <= 0.001 must skip playback completely without registering a chime slot"
         );
     }
 
@@ -5631,6 +5780,58 @@ Sink Input #99
         assert!(
             !mgr.cancel_playback(),
             "cancel_playback() must return false after a failed player spawn"
+        );
+
+        let _ = std::fs::remove_dir_all(&level_dir);
+    }
+
+    #[tokio::test]
+    async fn approval_prompt_chime_and_tts_never_overlap_in_either_direction() {
+        let level_dir = std::env::temp_dir().join(format!(
+            "orca-audio-approval-overlap-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let level_path = level_dir.join("orca").join("level");
+        let mgr = AudioManager::new(AudioConfig::default()).with_level_path(level_path);
+        let root = CancellationToken::new();
+
+        // Direction 1 (chime -> TTS): `begin_playback_token` runs at turn start BEFORE tools run;
+        // a tool then triggers an `ApprovalPrompt` chime, and post-tool TTS later spawns its
+        // streaming player via `spawn_player_command_with_token` -> MUST cancel the in-flight chime!
+        let tts_tok = mgr.begin_playback_token(&root);
+        let approval_chime_tok = mgr.register_chime_token();
+        assert!(!approval_chime_tok.is_cancelled());
+
+        let player = mgr
+            .spawn_player_command_with_token("cat", &[], tts_tok)
+            .expect("spawn cat sink");
+        assert!(
+            approval_chime_tok.is_cancelled(),
+            "spawning TTS playback must immediately cancel any in-flight ApprovalPrompt chime"
+        );
+        assert!(mgr.is_speaking());
+
+        // Direction 2 (TTS -> ApprovalPrompt): while live TTS is actively speaking,
+        // both `spawn_chime(ApprovalPrompt)` and `play_chime(ApprovalPrompt)` MUST be skipped.
+        assert!(mgr.active_chime_cancel.lock().unwrap().is_none());
+        mgr.spawn_chime(ChimeKind::ApprovalPrompt);
+        mgr.play_chime(ChimeKind::ApprovalPrompt).await;
+        assert!(
+            mgr.active_chime_cancel.lock().unwrap().is_none(),
+            "ApprovalPrompt chime must be skipped while TTS is actively speaking"
+        );
+
+        // Stale pre-cancelled TTS token must NOT cancel an unrelated active chime (e.g. PttStart).
+        drop(player);
+        assert!(!mgr.is_speaking());
+        let ptt_chime_tok = mgr.register_chime_token();
+        let stale_tok = CancellationToken::new();
+        stale_tok.cancel();
+        let err = mgr.spawn_player_command_with_token("cat", &[], stale_tok);
+        assert!(err.is_err());
+        assert!(
+            !ptt_chime_tok.is_cancelled(),
+            "already-cancelled TTS token must not cancel a newly registered chime"
         );
 
         let _ = std::fs::remove_dir_all(&level_dir);

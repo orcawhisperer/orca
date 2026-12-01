@@ -36,6 +36,8 @@ pub struct Config {
     pub files: FilesConfig,
     #[serde(default)]
     pub embeddings: EmbeddingsConfig,
+    #[serde(default)]
+    pub ui: UiConfig,
 }
 
 impl Default for Config {
@@ -57,6 +59,7 @@ impl Default for Config {
             duplex: DuplexConfig::default(),
             files: FilesConfig::default(),
             embeddings: EmbeddingsConfig::default(),
+            ui: UiConfig::default(),
         }
     }
 }
@@ -189,8 +192,19 @@ pub const MIN_DUCK_VOLUME_PCT: u32 = 5;
 /// Maximum clamped PipeWire ducking volume percentage (`80%`).
 pub const MAX_DUCK_VOLUME_PCT: u32 = 80;
 
+/// Default synthesized chime output volume multiplier (`0.65`, clamped `0.0..=1.0`).
+pub const DEFAULT_CHIME_VOLUME: f32 = 0.65;
+/// Minimum clamped chime volume (`0.0` = silent).
+pub const MIN_CHIME_VOLUME: f32 = 0.0;
+/// Maximum clamped chime volume (`1.0` = unit gain).
+pub const MAX_CHIME_VOLUME: f32 = 1.0;
+
 fn default_duck_volume_pct() -> u32 {
     DEFAULT_DUCK_VOLUME_PCT
+}
+
+fn default_chime_volume() -> f32 {
+    DEFAULT_CHIME_VOLUME
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -203,6 +217,10 @@ pub struct AudioConfig {
     pub playback_target: Option<String>,
     /// Play subtle synthesized chimes on PTT/wake start & stop.
     pub chimes_enabled: bool,
+    /// Synthesized chime volume multiplier (default `0.65`, clamped `0.0..=1.0`;
+    /// values `<= 0.001` skip chime playback completely).
+    #[serde(default = "default_chime_volume")]
+    pub chime_volume: f32,
     /// Override path for Push-to-Talk WAV capture (defaults to `$XDG_RUNTIME_DIR/orca/ptt.wav`).
     pub ptt_wav_path: Option<PathBuf>,
     /// Minimum Push-to-Talk capture duration (ms) before transcribing.
@@ -225,6 +243,7 @@ impl Default for AudioConfig {
             capture_target: None,
             playback_target: None,
             chimes_enabled: true,
+            chime_volume: DEFAULT_CHIME_VOLUME,
             ptt_wav_path: None,
             min_ptt_duration_ms: 120,
             duck_on_listen: true,
@@ -238,6 +257,14 @@ impl AudioConfig {
     pub fn effective_duck_volume_pct(&self) -> u32 {
         self.duck_volume_pct
             .clamp(MIN_DUCK_VOLUME_PCT, MAX_DUCK_VOLUME_PCT)
+    }
+
+    /// Returns `chime_volume` safely clamped to `0.0..=1.0` (falling back to `0.65` on NaN/inf).
+    pub fn effective_chime_volume(&self) -> f32 {
+        if !self.chime_volume.is_finite() {
+            return DEFAULT_CHIME_VOLUME;
+        }
+        self.chime_volume.clamp(MIN_CHIME_VOLUME, MAX_CHIME_VOLUME)
     }
 }
 
@@ -832,6 +859,24 @@ impl Default for EmbeddingsConfig {
             max_embedded_memories: 10_000,
         }
     }
+}
+
+/// Visual presence feedback mode rendered by Orca's native `omarchy-shell` plugin.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GlowMode {
+    #[default]
+    Pill,
+    Edge,
+    Off,
+}
+
+/// Visual UI configuration for Orca's native `omarchy-shell` presence plugin.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct UiConfig {
+    #[serde(default)]
+    pub glow_mode: GlowMode,
 }
 
 pub fn default_browser_socket_path() -> PathBuf {

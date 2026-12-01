@@ -21,6 +21,34 @@ pub use crate::wake::ModelDownloadSpec;
 pub use kokoro::KokoroEngine;
 pub use piper::{NoopTtsEngine, PiperEngine};
 
+/// Estimated PipeWire + DSP output latency (ms) subtracted from wall-clock playback elapsed
+/// time when determining which queued sentences actually reached the speakers before barge-in.
+pub const TTS_OUTPUT_LATENCY_MS: u64 = 120;
+
+/// Returns ONLY the queued sentences whose audio actually finished playing at the speakers
+/// before interruption, accounting for `output_latency_ms` (PipeWire + convolver delay).
+///
+/// Each tuple in `queued` is `(clean_sentence, end_offset_ms)`, where `end_offset_ms` is the
+/// cumulative audio end timestamp in milliseconds from the first PCM chunk written to the sink.
+pub fn compute_heard_sentences(
+    queued: &[(String, u64)],
+    elapsed_ms: u64,
+    output_latency_ms: u64,
+) -> Vec<String> {
+    let audible_cutoff_ms = elapsed_ms.saturating_sub(output_latency_ms);
+    queued
+        .iter()
+        .filter(|(_, end_offset_ms)| *end_offset_ms <= audible_cutoff_ms)
+        .map(|(text, _)| text.clone())
+        .collect()
+}
+
+struct QueuedSentence {
+    text: String,
+    end_offset_ms: u64,
+    has_audio: bool,
+}
+
 /// Telemetry returned after speaking a stream or full reply.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SpeakOutcome {
@@ -28,6 +56,9 @@ pub struct SpeakOutcome {
     pub latency_ttfa_ms: Option<i64>,
     /// Number of sentences synthesized and played.
     pub sentences_spoken: usize,
+    /// Cleaned sentences whose audio was actually played (never includes prefetched
+    /// or unsent sentences cut off by barge-in).
+    pub spoken_sentences: Vec<String>,
     /// True if playback was cut short by barge-in cancellation.
     pub interrupted: bool,
 }
@@ -494,19 +525,44 @@ pub async fn speak_stream(
 async fn speak_stream_with_sink_factory<F>(
     engine: Arc<dyn TtsEngine>,
     audio: Arc<AudioManager>,
-    mut sentence_rx: mpsc::Receiver<String>,
+    sentence_rx: mpsc::Receiver<String>,
     cancel: CancellationToken,
-    mut make_sink: F,
+    make_sink: F,
 ) -> Result<SpeakOutcome, TtsError>
 where
     F: FnMut(u32, CancellationToken) -> Result<Box<dyn PlaybackSink>, AudioError>,
 {
-    let started = Instant::now();
+    let origin = Instant::now();
+    speak_stream_with_sink_factory_and_clock(
+        engine,
+        audio,
+        sentence_rx,
+        cancel,
+        make_sink,
+        move || origin.elapsed().as_millis() as u64,
+    )
+    .await
+}
+
+async fn speak_stream_with_sink_factory_and_clock<F, C>(
+    engine: Arc<dyn TtsEngine>,
+    audio: Arc<AudioManager>,
+    mut sentence_rx: mpsc::Receiver<String>,
+    cancel: CancellationToken,
+    mut make_sink: F,
+    mut now_ms: C,
+) -> Result<SpeakOutcome, TtsError>
+where
+    F: FnMut(u32, CancellationToken) -> Result<Box<dyn PlaybackSink>, AudioError>,
+    C: FnMut() -> u64,
+{
+    let started_ms = now_ms();
     let playback_token = audio.begin_playback_token(&cancel);
     if playback_token.is_cancelled() {
         return Ok(SpeakOutcome {
             latency_ttfa_ms: None,
             sentences_spoken: 0,
+            spoken_sentences: Vec::new(),
             interrupted: true,
         });
     }
@@ -516,7 +572,7 @@ where
     // Synthesize into a bounded channel of size 2 so sentence N+1 synthesizes while N plays.
     // Every `recv` and `send` is guarded by `playback_token.cancelled()` so interrupting a long
     // reply can NEVER deadlock a full channel behind `synth_task.await`.
-    let (pcm_tx, mut pcm_rx) = mpsc::channel::<Result<TtsAudio, TtsError>>(2);
+    let (pcm_tx, mut pcm_rx) = mpsc::channel::<(String, Result<TtsAudio, TtsError>)>(2);
     let synth_engine = Arc::clone(&engine);
     let synth_cancel = playback_token.clone();
 
@@ -543,7 +599,7 @@ where
             let sent = tokio::select! {
                 biased;
                 _ = synth_cancel.cancelled() => false,
-                send_res = pcm_tx.send(res) => send_res.is_ok(),
+                send_res = pcm_tx.send((clean, res)) => send_res.is_ok(),
             };
             if !sent || is_err {
                 break;
@@ -554,24 +610,30 @@ where
     let mut outcome = SpeakOutcome::default();
     let mut player: Option<Box<dyn PlaybackSink>> = None;
     let mut fatal_err: Option<TtsError> = None;
+    let mut playback_started_ms: Option<u64> = None;
+    let mut interrupted_ms: Option<u64> = None;
+    let mut cumulative_audio_ms: u64 = 0;
+    let mut queued: Vec<QueuedSentence> = Vec::new();
 
     loop {
         let next_audio = tokio::select! {
             biased;
             _ = playback_token.cancelled() => {
+                interrupted_ms.get_or_insert_with(&mut now_ms);
                 outcome.interrupted = true;
                 break;
             }
             item = pcm_rx.recv() => item,
         };
 
-        let Some(item) = next_audio else {
+        let Some((clean_sentence, item)) = next_audio else {
             break;
         };
 
         let audio_chunk = match item {
             Ok(a) => a,
             Err(TtsError::Cancelled) => {
+                interrupted_ms.get_or_insert_with(&mut now_ms);
                 outcome.interrupted = true;
                 break;
             }
@@ -583,23 +645,30 @@ where
 
         if audio_chunk.pcm_i16.is_empty() {
             outcome.sentences_spoken += 1;
+            queued.push(QueuedSentence {
+                text: clean_sentence,
+                end_offset_ms: cumulative_audio_ms,
+                has_audio: false,
+            });
             continue;
         }
 
         if outcome.latency_ttfa_ms.is_none() {
-            outcome.latency_ttfa_ms = Some(started.elapsed().as_millis() as i64);
+            outcome.latency_ttfa_ms = Some(now_ms().saturating_sub(started_ms) as i64);
         }
 
+        let chunk_sr = if audio_chunk.sample_rate_hz > 0 {
+            audio_chunk.sample_rate_hz
+        } else {
+            sample_rate
+        };
+
         if player.is_none() {
-            let chunk_sr = if audio_chunk.sample_rate_hz > 0 {
-                audio_chunk.sample_rate_hz
-            } else {
-                sample_rate
-            };
             match make_sink(chunk_sr, playback_token.clone()) {
                 Ok(sink) => player = Some(sink),
                 Err(e) => {
                     if playback_token.is_cancelled() {
+                        interrupted_ms.get_or_insert_with(&mut now_ms);
                         outcome.interrupted = true;
                     } else {
                         fatal_err = Some(TtsError::SynthesisFailed(format!(
@@ -612,17 +681,34 @@ where
         }
 
         if let Some(p) = player.as_mut() {
+            let now = now_ms();
+            let start_ms = *playback_started_ms.get_or_insert(now);
+            let write_start_ms = now.saturating_sub(start_ms);
             match p.write_pcm(&audio_chunk.pcm_i16).await {
                 Ok(true) => {
+                    let sentence_ms =
+                        (audio_chunk.pcm_i16.len() as u64 * 1000) / u64::from(chunk_sr.max(1));
+                    cumulative_audio_ms = cumulative_audio_ms
+                        .max(write_start_ms)
+                        .saturating_add(sentence_ms.max(1));
                     outcome.sentences_spoken += 1;
+                    queued.push(QueuedSentence {
+                        text: clean_sentence,
+                        end_offset_ms: cumulative_audio_ms,
+                        has_audio: true,
+                    });
                 }
                 Ok(false) => {
+                    interrupted_ms.get_or_insert_with(&mut now_ms);
                     outcome.interrupted = true;
                     break;
                 }
                 Err(err) => {
                     warn!(error = %err, "pw-play write failed during TTS stream");
                     outcome.interrupted = playback_token.is_cancelled();
+                    if outcome.interrupted {
+                        interrupted_ms.get_or_insert_with(&mut now_ms);
+                    }
                     break;
                 }
             }
@@ -638,16 +724,36 @@ where
 
     if let Some(mut p) = player.take() {
         if fatal_err.is_some() || outcome.interrupted || playback_token.is_cancelled() {
+            interrupted_ms.get_or_insert_with(&mut now_ms);
             p.kill_now().await;
             if fatal_err.is_none() {
                 outcome.interrupted = true;
             }
         } else if let Ok(completed) = p.finish().await {
             if !completed {
+                interrupted_ms.get_or_insert_with(&mut now_ms);
                 outcome.interrupted = true;
                 playback_token.cancel();
             }
         }
+    }
+
+    // Account for real speaker playback time on interruption rather than Linux pipe buffering:
+    // `write_pcm` returning `Ok(true)` only confirms copying into `pw-play`'s ~64 KiB pipe.
+    if !outcome.interrupted {
+        outcome.spoken_sentences = queued.into_iter().map(|q| q.text).collect();
+    } else {
+        let end_ms = interrupted_ms.unwrap_or_else(&mut now_ms);
+        let elapsed_ms = playback_started_ms
+            .map(|start| end_ms.saturating_sub(start))
+            .unwrap_or(0);
+        let audible_queued: Vec<(String, u64)> = queued
+            .into_iter()
+            .filter(|q| q.has_audio)
+            .map(|q| (q.text, q.end_offset_ms))
+            .collect();
+        outcome.spoken_sentences =
+            compute_heard_sentences(&audible_queued, elapsed_ms, TTS_OUTPUT_LATENCY_MS);
     }
 
     // Ensure the spawned synthesizer task always terminates cleanly before returning so nothing
@@ -677,6 +783,7 @@ pub async fn speak_text(
         return Ok(SpeakOutcome {
             latency_ttfa_ms: None,
             sentences_spoken: 0,
+            spoken_sentences: Vec::new(),
             interrupted: true,
         });
     }
@@ -823,6 +930,13 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(outcome.sentences_spoken, 2);
+        assert_eq!(
+            outcome.spoken_sentences,
+            vec![
+                "Switched to workspace 2.".to_string(),
+                "Ready for your next command.".to_string(),
+            ]
+        );
         assert!(!outcome.interrupted);
 
         // Pre-cancelled token exits immediately without speaking.
@@ -833,6 +947,7 @@ mod tests {
             .unwrap();
         assert!(outcome2.interrupted);
         assert_eq!(outcome2.sentences_spoken, 0);
+        assert!(outcome2.spoken_sentences.is_empty());
     }
 
     #[tokio::test]
@@ -1140,5 +1255,416 @@ mod tests {
         let (engine, note) = create_tts_engine(&cfg);
         assert_eq!(engine.name(), "noop");
         assert!(note.is_some());
+    }
+
+    #[test]
+    fn compute_heard_sentences_accounts_for_pipe_buffering_and_output_latency() {
+        // (a) Written into pipe (elapsed = 50ms) with 600ms sentences -> 0 heard!
+        let queued_a = vec![
+            ("First buffered sentence.".to_string(), 600),
+            ("Second buffered sentence.".to_string(), 1200),
+        ];
+        assert!(
+            compute_heard_sentences(&queued_a, 50, TTS_OUTPUT_LATENCY_MS).is_empty(),
+            "sentences merely copied into pw-play's pipe within 50ms must count as 0 heard"
+        );
+
+        // (b) Elapsed 900ms, output latency 120ms -> audible cutoff 780ms:
+        //     sentence ending at 500ms heard; sentence ending at 1400ms NOT heard.
+        let queued_b = vec![
+            ("First audible sentence.".to_string(), 500),
+            ("Second cut-off sentence.".to_string(), 1400),
+        ];
+        assert_eq!(
+            compute_heard_sentences(&queued_b, 900, 120),
+            vec!["First audible sentence."]
+        );
+
+        // Exact boundary checks (end_offset_ms <= elapsed_ms - latency).
+        assert_eq!(
+            compute_heard_sentences(&queued_b, 620, 120),
+            vec!["First audible sentence."]
+        );
+        assert!(compute_heard_sentences(&queued_b, 619, 120).is_empty());
+    }
+
+    #[tokio::test]
+    async fn speak_outcome_tracks_only_heard_sentences_across_full_partial_and_zero_barge_in() {
+        struct SizedMockTtsEngine {
+            samples_per_sentence: usize,
+        }
+
+        #[async_trait]
+        impl TtsEngine for SizedMockTtsEngine {
+            fn name(&self) -> &'static str {
+                "mock-sized"
+            }
+
+            fn sample_rate_hz(&self) -> u32 {
+                24_000
+            }
+
+            async fn synthesize(&self, _text: &str) -> Result<TtsAudio, TtsError> {
+                Ok(TtsAudio {
+                    pcm_i16: vec![123i16; self.samples_per_sentence],
+                    sample_rate_hz: 24_000,
+                })
+            }
+        }
+
+        struct StepBlockingSink {
+            cancel: CancellationToken,
+            block_on_write_idx: usize,
+            entered_blocked_write: Arc<Notify>,
+            writes: usize,
+        }
+
+        #[async_trait]
+        impl PlaybackSink for StepBlockingSink {
+            async fn write_pcm(&mut self, _pcm_i16: &[i16]) -> Result<bool, AudioError> {
+                self.writes += 1;
+                if self.writes == self.block_on_write_idx {
+                    self.entered_blocked_write.notify_waiters();
+                    return tokio::select! {
+                        biased;
+                        _ = self.cancel.cancelled() => Ok(false),
+                        _ = tokio::time::sleep(Duration::from_secs(10)) => Ok(true),
+                    };
+                }
+                Ok(!self.cancel.is_cancelled())
+            }
+
+            async fn finish(self: Box<Self>) -> Result<bool, AudioError> {
+                Ok(!self.cancel.is_cancelled())
+            }
+
+            async fn kill_now(&mut self) {}
+        }
+
+        let audio = Arc::new(AudioManager::new(AudioConfig::default()));
+        // 480 samples at 24 kHz = 20 ms per sentence (short audio for fast post-latency test).
+        let short_engine: Arc<dyn TtsEngine> = Arc::new(SizedMockTtsEngine {
+            samples_per_sentence: 480,
+        });
+        // 14_400 samples at 24 kHz = 600 ms per sentence (realistic sentence buffered into pipe).
+        let long_engine: Arc<dyn TtsEngine> = Arc::new(SizedMockTtsEngine {
+            samples_per_sentence: 14_400,
+        });
+
+        // 1. Clean un-interrupted stream: ALL cleaned sentences are recorded in exact order.
+        let (tx_full, rx_full) = mpsc::channel::<String>(8);
+        tx_full.send("**First** sentence.".into()).await.unwrap();
+        tx_full.send("Second sentence.".into()).await.unwrap();
+        tx_full.send("Third sentence.".into()).await.unwrap();
+        drop(tx_full);
+
+        let full = speak_stream_with_sink_factory(
+            Arc::clone(&long_engine),
+            Arc::clone(&audio),
+            rx_full,
+            CancellationToken::new(),
+            move |_sr, tok| {
+                Ok(Box::new(StepBlockingSink {
+                    cancel: tok,
+                    block_on_write_idx: usize::MAX,
+                    entered_blocked_write: Arc::new(Notify::new()),
+                    writes: 0,
+                }))
+            },
+        )
+        .await
+        .unwrap();
+        assert!(!full.interrupted);
+        assert_eq!(full.sentences_spoken, 3);
+        assert_eq!(
+            full.spoken_sentences,
+            vec!["First sentence.", "Second sentence.", "Third sentence."]
+        );
+
+        // 2. Pipe-buffered interrupt: 600ms sentence 1 returned Ok(true) from write_pcm
+        //    immediately, then cancelled ~5ms later while writing sentence 2 -> 0 heard!
+        let (tx_buf, rx_buf) = mpsc::channel::<String>(8);
+        tx_buf
+            .send("Buffered but unheard sentence.".into())
+            .await
+            .unwrap();
+        tx_buf.send("Second unheard sentence.".into()).await.unwrap();
+        drop(tx_buf);
+
+        let cancel_buf = CancellationToken::new();
+        let cancel_buf_task = cancel_buf.clone();
+        let entered_buf_second = Arc::new(Notify::new());
+        let entered_buf_second_sink = Arc::clone(&entered_buf_second);
+        let wait_buf_second = entered_buf_second.notified();
+        tokio::pin!(wait_buf_second);
+        wait_buf_second.as_mut().enable();
+
+        let eng_buf = Arc::clone(&long_engine);
+        let aud_buf = Arc::clone(&audio);
+        let h_buf = tokio::spawn(async move {
+            speak_stream_with_sink_factory(
+                eng_buf,
+                aud_buf,
+                rx_buf,
+                cancel_buf_task,
+                move |_sr, tok| {
+                    Ok(Box::new(StepBlockingSink {
+                        cancel: tok,
+                        block_on_write_idx: 2,
+                        entered_blocked_write: Arc::clone(&entered_buf_second_sink),
+                        writes: 0,
+                    }))
+                },
+            )
+            .await
+        });
+
+        tokio::time::timeout(Duration::from_secs(1), wait_buf_second)
+            .await
+            .expect("should finish buffering sentence 1 and enter sentence 2 write");
+        cancel_buf.cancel();
+        let buf_outcome = h_buf.await.unwrap().unwrap();
+        assert!(buf_outcome.interrupted);
+        assert_eq!(buf_outcome.sentences_spoken, 1);
+        assert!(
+            buf_outcome.spoken_sentences.is_empty(),
+            "600ms sentence cancelled immediately after pipe write must NOT be counted as heard"
+        );
+
+        // 3. Interrupted AFTER 1st sentence actually finished playing past output latency:
+        //    20ms sentence 1 + 120ms latency = 140ms; wait 180ms before cancelling sentence 2.
+        let (tx_after1, rx_after1) = mpsc::channel::<String>(8);
+        tx_after1.send("First heard sentence.".into()).await.unwrap();
+        tx_after1
+            .send("Second interrupted sentence.".into())
+            .await
+            .unwrap();
+        tx_after1
+            .send("Third unheard sentence.".into())
+            .await
+            .unwrap();
+        drop(tx_after1);
+
+        let cancel_after1 = CancellationToken::new();
+        let cancel_after1_task = cancel_after1.clone();
+        let entered_second = Arc::new(Notify::new());
+        let entered_second_sink = Arc::clone(&entered_second);
+        let wait_second = entered_second.notified();
+        tokio::pin!(wait_second);
+        wait_second.as_mut().enable();
+
+        let eng_after1 = Arc::clone(&short_engine);
+        let aud_after1 = Arc::clone(&audio);
+        let h_after1 = tokio::spawn(async move {
+            speak_stream_with_sink_factory(
+                eng_after1,
+                aud_after1,
+                rx_after1,
+                cancel_after1_task,
+                move |_sr, tok| {
+                    Ok(Box::new(StepBlockingSink {
+                        cancel: tok,
+                        block_on_write_idx: 2,
+                        entered_blocked_write: Arc::clone(&entered_second_sink),
+                        writes: 0,
+                    }))
+                },
+            )
+            .await
+        });
+
+        tokio::time::timeout(Duration::from_secs(1), wait_second)
+            .await
+            .expect("should complete sentence 1 and enter sentence 2 write");
+        tokio::time::sleep(Duration::from_millis(180)).await;
+        cancel_after1.cancel();
+        let after1 = h_after1.await.unwrap().unwrap();
+        assert!(after1.interrupted);
+        assert_eq!(after1.sentences_spoken, 1);
+        assert_eq!(after1.spoken_sentences, vec!["First heard sentence."]);
+
+        // 4. Interrupted BEFORE 1st sentence finishes writing: `spoken_sentences` is empty.
+        let (tx_before1, rx_before1) = mpsc::channel::<String>(8);
+        tx_before1
+            .send("First cut-off sentence.".into())
+            .await
+            .unwrap();
+        tx_before1.send("Second unheard sentence.".into()).await.unwrap();
+        drop(tx_before1);
+
+        let cancel_before1 = CancellationToken::new();
+        let cancel_before1_task = cancel_before1.clone();
+        let entered_first = Arc::new(Notify::new());
+        let entered_first_sink = Arc::clone(&entered_first);
+        let wait_first = entered_first.notified();
+        tokio::pin!(wait_first);
+        wait_first.as_mut().enable();
+
+        let h_before1 = tokio::spawn(async move {
+            speak_stream_with_sink_factory(
+                short_engine,
+                audio,
+                rx_before1,
+                cancel_before1_task,
+                move |_sr, tok| {
+                    Ok(Box::new(StepBlockingSink {
+                        cancel: tok,
+                        block_on_write_idx: 1,
+                        entered_blocked_write: Arc::clone(&entered_first_sink),
+                        writes: 0,
+                    }))
+                },
+            )
+            .await
+        });
+
+        tokio::time::timeout(Duration::from_secs(1), wait_first)
+            .await
+            .expect("should enter sentence 1 write");
+        cancel_before1.cancel();
+        let before1 = h_before1.await.unwrap().unwrap();
+        assert!(before1.interrupted);
+        assert_eq!(before1.sentences_spoken, 0);
+        assert!(before1.spoken_sentences.is_empty());
+    }
+
+    #[tokio::test]
+    async fn speak_outcome_underrun_gap_and_kill_teardown_do_not_falsely_mark_sentence_heard() {
+        use std::sync::atomic::AtomicU64;
+
+        struct PerSentenceSizedTtsEngine;
+
+        #[async_trait]
+        impl TtsEngine for PerSentenceSizedTtsEngine {
+            fn name(&self) -> &'static str {
+                "mock-per-sentence-sized"
+            }
+
+            fn sample_rate_hz(&self) -> u32 {
+                24_000
+            }
+
+            async fn synthesize(&self, text: &str) -> Result<TtsAudio, TtsError> {
+                // Sentence 1: 700 ms (16_800 samples at 24 kHz)
+                // Sentence 2: 1500 ms (36_000 samples at 24 kHz)
+                let samples = if text.contains("First") {
+                    16_800
+                } else {
+                    36_000
+                };
+                Ok(TtsAudio {
+                    pcm_i16: vec![123i16; samples],
+                    sample_rate_hz: 24_000,
+                })
+            }
+        }
+
+        struct SlowKillTrackingSink {
+            writes: Arc<AtomicUsize>,
+            write_notify: Arc<Notify>,
+            clock_ms: Arc<AtomicU64>,
+            kill_advance_ms: u64,
+        }
+
+        #[async_trait]
+        impl PlaybackSink for SlowKillTrackingSink {
+            async fn write_pcm(&mut self, _pcm_i16: &[i16]) -> Result<bool, AudioError> {
+                self.writes.fetch_add(1, Ordering::SeqCst);
+                self.write_notify.notify_waiters();
+                Ok(true)
+            }
+
+            async fn finish(self: Box<Self>) -> Result<bool, AudioError> {
+                Ok(true)
+            }
+
+            async fn kill_now(&mut self) {
+                // Advance the clock during teardown by 2000 ms (far exceeding sentence 2 duration)
+                // to prove `interrupted_ms` is captured BEFORE `p.kill_now().await`.
+                self.clock_ms
+                    .fetch_add(self.kill_advance_ms, Ordering::SeqCst);
+            }
+        }
+
+        let audio = Arc::new(AudioManager::new(AudioConfig::default()));
+        let engine: Arc<dyn TtsEngine> = Arc::new(PerSentenceSizedTtsEngine);
+        let (tx, rx) = mpsc::channel::<String>(8);
+        let cancel = CancellationToken::new();
+        let cancel_task = cancel.clone();
+        let clock_ms = Arc::new(AtomicU64::new(0));
+        let clock_for_stream = Arc::clone(&clock_ms);
+        let clock_for_sink = Arc::clone(&clock_ms);
+        let writes = Arc::new(AtomicUsize::new(0));
+        let writes_sink = Arc::clone(&writes);
+        let write_notify = Arc::new(Notify::new());
+        let write_notify_sink = Arc::clone(&write_notify);
+
+        let stream_task = tokio::spawn(async move {
+            speak_stream_with_sink_factory_and_clock(
+                engine,
+                audio,
+                rx,
+                cancel_task,
+                move |_sr, _tok| {
+                    Ok(Box::new(SlowKillTrackingSink {
+                        writes: Arc::clone(&writes_sink),
+                        write_notify: Arc::clone(&write_notify_sink),
+                        clock_ms: Arc::clone(&clock_for_sink),
+                        kill_advance_ms: 2_000,
+                    }))
+                },
+                move || clock_for_stream.load(Ordering::SeqCst),
+            )
+            .await
+        });
+
+        // Send sentence 1 (700 ms) and wait until it is written to the sink at t = 0 ms.
+        let wait_w1 = write_notify.notified();
+        tokio::pin!(wait_w1);
+        wait_w1.as_mut().enable();
+        tx.send("First sentence before tool pause.".into())
+            .await
+            .unwrap();
+        if writes.load(Ordering::SeqCst) < 1 {
+            tokio::time::timeout(Duration::from_secs(1), wait_w1)
+                .await
+                .expect("sentence 1 should be written");
+        }
+
+        // Simulate a 2500 ms pipe underrun gap (e.g. multi-round tool calls between sentences).
+        clock_ms.store(2_500, Ordering::SeqCst);
+
+        // Send sentence 2 (1500 ms) at t = 2500 ms and wait until written to the pipe.
+        let wait_w2 = write_notify.notified();
+        tokio::pin!(wait_w2);
+        wait_w2.as_mut().enable();
+        tx.send("Second sentence interrupted right after pipe write.".into())
+            .await
+            .unwrap();
+        if writes.load(Ordering::SeqCst) < 2 {
+            tokio::time::timeout(Duration::from_secs(1), wait_w2)
+                .await
+                .expect("sentence 2 should be written");
+        }
+
+        // Interrupt 50 ms after sentence 2 was written (t = 2550 ms):
+        // Sentence 1 ended at 700 ms (<= 2550 - 120 = 2430 ms -> HEARD).
+        // Sentence 2 started at 2500 ms and ends at 4000 ms (> 2430 ms -> NOT HEARD),
+        // even though `kill_now()` advances the clock by 2000 ms of teardown time.
+        clock_ms.store(2_550, Ordering::SeqCst);
+        cancel.cancel();
+
+        let outcome = tokio::time::timeout(Duration::from_secs(1), stream_task)
+            .await
+            .expect("stream task should finish promptly")
+            .unwrap()
+            .unwrap();
+        assert!(outcome.interrupted);
+        assert_eq!(outcome.sentences_spoken, 2);
+        assert_eq!(
+            outcome.spoken_sentences,
+            vec!["First sentence before tool pause.".to_string()],
+            "2500 ms underrun gap before 1500 ms sentence 2 interrupted 50 ms after write must mark ONLY sentence 1 as heard"
+        );
     }
 }

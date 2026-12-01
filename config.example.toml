@@ -47,10 +47,14 @@ sample_rate_hz = 16000
 # capture_target = ""               # Optional PipeWire echo-cancel source node name
 # playback_target = ""              # Optional PipeWire playback sink node name
 chimes_enabled = true               # Synthesized start/stop cues (zero external audio files)
+chime_volume = 0.65                 # Synthesized chime gain multiplier (0.0..=1.0; <=0.001 mutes chimes)
 # ptt_wav_path = ""                 # Defaults to $XDG_RUNTIME_DIR/orca/ptt.wav
 min_ptt_duration_ms = 120           # Silently discard tiny accidental Super_R taps (<120ms)
 duck_on_listen = true               # Automatically duck loud external PipeWire playback streams during voice turns
 duck_volume_pct = 18                # Target playback volume % while ducked (clamped 5..=80; original volume always restored)
+
+[ui]
+glow_mode = "pill"                  # Visual presence indicator: "pill" (floating pill) | "edge" (screen-edge glow) | "off"
 
 [asr]
 superwhisper_bin = "superwhisper"   # Always invoked WITHOUT --insert (zero auto-paste)

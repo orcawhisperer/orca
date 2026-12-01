@@ -1841,4 +1841,169 @@ assert.equal(
   "SurfaceRenderer.qml copy_button must pass Ui.Button.text through Model.sanitizeForSharedUi",
 );
 
-console.log(`PASS: ${qmlFiles.length} QML files + Model.js A2UI v1.1/glance/usage/file-index/3-tab-drawer/job/browser/duplex/safety/markup/stale-seq tests passed.`);
+// 14. Ambient Glow modes ("pill" | "edge" | "off"), pillGlowActive, edgeGlowActive, and QML invariants
+assert.equal(ctx.defaultState().glow_mode, "pill", "defaultState glow_mode must default to pill");
+assert.equal(invalid.glow_mode, "pill", "malformed JSON fallback glow_mode must default to pill");
+
+assert.equal(ctx.parseUiState(JSON.stringify({ version: 1, state: "idle" })).glow_mode, "pill", "missing glow_mode defaults to pill");
+assert.equal(ctx.parseUiState(JSON.stringify({ version: 1, state: "idle", glow_mode: "pill" })).glow_mode, "pill");
+assert.equal(ctx.parseUiState(JSON.stringify({ version: 1, state: "idle", glow_mode: "edge" })).glow_mode, "edge");
+assert.equal(ctx.parseUiState(JSON.stringify({ version: 1, state: "idle", glow_mode: "off" })).glow_mode, "off");
+
+for (const badGlow of ["", "PILL", "EDGE", "rainbow", "full", "toString", "__proto__", null, 123, true, {}, []]) {
+  const parsedBadGlow = ctx.parseUiState(JSON.stringify({ version: 1, state: "listening", glow_mode: badGlow }));
+  assert.equal(parsedBadGlow.glow_mode, "pill", `invalid glow_mode ${JSON.stringify(badGlow)} must normalize to pill`);
+}
+
+// pillGlowActive across every state and glow_mode
+assert.equal(ctx.pillGlowActive(null), false);
+assert.equal(ctx.pillGlowActive(undefined), false);
+
+const allValidStates = [
+  "idle",
+  "listening",
+  "transcribing",
+  "thinking",
+  "tool_running",
+  "speaking",
+  "done",
+  "job_done",
+  "cancelled",
+  "error",
+];
+
+for (const st of allValidStates) {
+  const pillSnap = ctx.parseUiState(JSON.stringify({ version: 1, state: st, glow_mode: "pill" }));
+  const edgeSnap = ctx.parseUiState(JSON.stringify({ version: 1, state: st, glow_mode: "edge" }));
+  const offSnap = ctx.parseUiState(JSON.stringify({ version: 1, state: st, glow_mode: "off" }));
+  const expectedPillVis = st !== "idle";
+  assert.equal(ctx.pillGlowActive(pillSnap), expectedPillVis, `pillGlowActive(pill, ${st}) must equal ${expectedPillVis}`);
+  assert.equal(ctx.pillGlowActive(edgeSnap), expectedPillVis, `pillGlowActive(edge, ${st}) must equal ${expectedPillVis}`);
+  assert.equal(ctx.pillGlowActive(offSnap), false, `pillGlowActive(off, ${st}) must always be false`);
+}
+
+assert.equal(
+  ctx.pillGlowActive(ctx.parseUiState(JSON.stringify({ version: 1, state: "idle", awaiting_followup: true, glow_mode: "pill" }))),
+  true,
+  "pillGlowActive must be true on idle + awaiting_followup when glow_mode is pill",
+);
+assert.equal(
+  ctx.pillGlowActive(ctx.parseUiState(JSON.stringify({ version: 1, state: "idle", awaiting_followup: true, glow_mode: "off" }))),
+  false,
+  "pillGlowActive must be false on idle + awaiting_followup when glow_mode is off",
+);
+assert.equal(
+  ctx.pillGlowActive(ctx.parseUiState(JSON.stringify({ version: 1, state: "idle", browser_activity: "Clicking…", glow_mode: "pill" }))),
+  true,
+  "pillGlowActive must be true on idle + browser_activity when glow_mode is pill",
+);
+assert.equal(
+  ctx.pillGlowActive(ctx.parseUiState(JSON.stringify({ version: 1, state: "idle", browser_activity: "Clicking…", glow_mode: "off" }))),
+  false,
+  "pillGlowActive must be false on idle + browser_activity when glow_mode is off",
+);
+assert.equal(ctx.pillGlowActive({ state: "listening" }), true, "pillGlowActive allows omitted glow_mode as non-off");
+
+// edgeGlowActive across every state, awaiting_followup, glow_mode, and active_overlay interaction
+assert.equal(ctx.edgeGlowActive(null), false);
+assert.equal(ctx.edgeGlowActive(undefined), false);
+
+const edgeActiveStates = new Set(["listening", "transcribing", "thinking", "tool_running"]);
+for (const st of allValidStates) {
+  const edgeSnap = ctx.parseUiState(JSON.stringify({ version: 1, state: st, glow_mode: "edge" }));
+  const pillSnap = ctx.parseUiState(JSON.stringify({ version: 1, state: st, glow_mode: "pill" }));
+  const offSnap = ctx.parseUiState(JSON.stringify({ version: 1, state: st, glow_mode: "off" }));
+  const edgeWithOverlaySnap = ctx.parseUiState(JSON.stringify({
+    version: 1,
+    state: st,
+    glow_mode: "edge",
+    active_overlay: approvalOverlayPayload,
+  }));
+
+  const expectedEdge = edgeActiveStates.has(st);
+  assert.equal(ctx.edgeGlowActive(edgeSnap), expectedEdge, `edgeGlowActive(edge, ${st}, no overlay) must be ${expectedEdge}`);
+  assert.equal(ctx.edgeGlowActive(pillSnap), false, `edgeGlowActive(pill, ${st}) must always be false`);
+  assert.equal(ctx.edgeGlowActive(offSnap), false, `edgeGlowActive(off, ${st}) must always be false`);
+  assert.equal(ctx.edgeGlowActive(edgeWithOverlaySnap), false, `edgeGlowActive(edge, ${st}, active_overlay!=null) must always be false`);
+}
+
+assert.equal(
+  ctx.edgeGlowActive(ctx.parseUiState(JSON.stringify({ version: 1, state: "idle", awaiting_followup: true, glow_mode: "edge" }))),
+  true,
+  "edgeGlowActive must be true on idle + awaiting_followup when glow_mode is edge and active_overlay is null",
+);
+assert.equal(
+  ctx.edgeGlowActive(ctx.parseUiState(JSON.stringify({
+    version: 1,
+    state: "idle",
+    awaiting_followup: true,
+    glow_mode: "edge",
+    active_overlay: approvalOverlayPayload,
+  }))),
+  false,
+  "edgeGlowActive must be false on awaiting_followup when active_overlay is present",
+);
+assert.equal(
+  ctx.edgeGlowActive(ctx.parseUiState(JSON.stringify({ version: 1, state: "idle", awaiting_followup: true, glow_mode: "pill" }))),
+  false,
+  "edgeGlowActive must be false on awaiting_followup when glow_mode is pill",
+);
+assert.equal(
+  ctx.edgeGlowActive(ctx.parseUiState(JSON.stringify({ version: 1, state: "idle", browser_activity: "Scrolling…", glow_mode: "edge" }))),
+  false,
+  "edgeGlowActive must be false on browser-only idle state",
+);
+assert.equal(
+  ctx.edgeGlowActive({ glow_mode: "edge", state: "bogus", active_overlay: null, awaiting_followup: false }),
+  false,
+  "edgeGlowActive must be false on unknown state",
+);
+
+// QML invariants for glow_mode, OverlayPill halo, AmbientGlow, StateStore, and Service
+assert.equal(qmlFiles.includes("AmbientGlow.qml"), true, "AmbientGlow.qml must exist");
+
+assert.equal(storeSrc.includes("readonly property string glowMode:"), true, "StateStore must expose glowMode");
+assert.equal(storeSrc.includes("readonly property bool pillGlowActive: Model.pillGlowActive(snapshot)"), true, "StateStore must expose pillGlowActive");
+assert.equal(storeSrc.includes("readonly property bool edgeGlowActive: Model.edgeGlowActive(snapshot)"), true, "StateStore must expose edgeGlowActive");
+
+assert.equal(serviceSrc.includes("AmbientGlow"), true, "Service.qml must mount AmbientGlow");
+
+assert.equal(pillSrc.includes("import QtQuick.Effects"), true, "OverlayPill must import QtQuick.Effects");
+assert.equal(pillSrc.includes("Qt5Compat.GraphicalEffects"), false, "OverlayPill must NOT use Qt5Compat.GraphicalEffects");
+assert.equal(pillSrc.includes("MultiEffect"), true, "OverlayPill must use MultiEffect for pill halo");
+assert.equal(pillSrc.includes("blurEnabled: true"), true, "OverlayPill pillHalo must set blurEnabled: true");
+assert.equal(pillSrc.includes("blurMax: 32"), true, "OverlayPill pillHalo must set blurMax: 32");
+assert.equal(pillSrc.includes("blur: 0.72"), true, "OverlayPill pillHalo must set blur: 0.72");
+assert.equal(pillSrc.includes("shadowEnabled: false"), true, "OverlayPill pillHalo must set shadowEnabled: false");
+assert.equal(pillSrc.includes("autoPaddingEnabled: true"), true, "OverlayPill pillHalo must set autoPaddingEnabled: true");
+assert.equal(pillSrc.includes("store.glowMode !== \"off\""), true, "OverlayPill must gate pill glow on glowMode !== off");
+assert.equal(pillSrc.includes("Style.reduceMotion"), true, "OverlayPill must honor Style.reduceMotion");
+assert.equal(pillSrc.includes("Style.duration(90)"), true, "OverlayPill pillHalo must use Style.duration(90)");
+assert.equal(/#[0-9A-Fa-f]{3,8}\b/.test(pillSrc), false, "OverlayPill.qml must contain zero hardcoded hex colors");
+
+const glowSrc = fs.readFileSync(path.join(pluginDir, "AmbientGlow.qml"), "utf8");
+assert.equal(glowSrc.includes("import QtQuick.Shapes"), true, "AmbientGlow must import QtQuick.Shapes");
+assert.equal(glowSrc.includes("Qt5Compat.GraphicalEffects"), false, "AmbientGlow must NOT use Qt5Compat.GraphicalEffects");
+assert.equal(glowSrc.includes("Ui.OverlayWindow"), true, "AmbientGlow must use Ui.OverlayWindow");
+assert.equal(/\bPanelWindow\s*\{/.test(glowSrc), false, "AmbientGlow must NOT use bare PanelWindow");
+assert.equal(glowSrc.includes("shown: root.glowActive || glowRoot.opacity > 0.005"), true, "AmbientGlow must unmap whenever inactive");
+assert.equal(glowSrc.includes("shownLayer: WlrLayer.Overlay"), true, "AmbientGlow must render on WlrLayer.Overlay");
+assert.equal(glowSrc.includes("shownKeyboardFocus: WlrKeyboardFocus.None"), true, "AmbientGlow MUST use WlrKeyboardFocus.None");
+assert.equal(glowSrc.includes("WlrKeyboardFocus.Exclusive"), false, "AmbientGlow MUST NEVER claim Exclusive keyboard focus");
+assert.equal(glowSrc.includes('WlrLayershell.namespace: "orca-presence-glow"'), true, "AmbientGlow must set namespace orca-presence-glow");
+assert.equal(glowSrc.includes("mask: Region {}"), true, "AmbientGlow must keep 100% click-through empty mask");
+assert.equal(glowSrc.includes("store.edgeGlowActive"), true, "AmbientGlow must drive glowActive from store.edgeGlowActive");
+assert.equal(glowSrc.includes("ShapePath"), true, "AmbientGlow must draw perimeter aura via ShapePath");
+assert.equal(glowSrc.includes("LinearGradient"), true, "AmbientGlow must use LinearGradient");
+assert.equal(glowSrc.includes("Commons.Color.accent"), true, "AmbientGlow must tint strictly with Commons.Color.accent");
+assert.equal(glowSrc.includes("Style.reduceMotion"), true, "AmbientGlow must support Style.reduceMotion");
+assert.equal(glowSrc.includes("Style.duration(180)"), true, "AmbientGlow must use Style.duration(180) fade-in/out");
+assert.equal(glowSrc.includes("readonly property bool isListeningGlow: glowActive &&"), true, "AmbientGlow must gate isListeningGlow on glowActive");
+assert.equal(glowSrc.includes("readonly property real audioLevel: isListeningGlow &&"), true, "AmbientGlow must gate audioLevel on isListeningGlow");
+assert.equal(glowSrc.includes("if (!glowActive) {\n      return 0.10"), true, "AmbientGlow auraTargetOpacity must return static 0.10 when !glowActive");
+assert.equal(glowSrc.includes("enabled: !Style.reduceMotion && overlay.shown"), true, "AmbientGlow perimeterAura Behavior on opacity must disable when !overlay.shown");
+assert.equal(/\bTimer\s*\{/.test(glowSrc), false, "AmbientGlow must have zero Timers");
+assert.equal(/\bCanvas\s*\{/.test(glowSrc), false, "AmbientGlow must have zero Canvas items");
+assert.equal(/#[0-9A-Fa-f]{3,8}\b/.test(glowSrc), false, "AmbientGlow.qml must contain zero hardcoded hex colors");
+
+console.log(`PASS: ${qmlFiles.length} QML files + Model.js A2UI v1.1/glance/usage/file-index/3-tab-drawer/job/browser/duplex/glow/safety/markup/stale-seq tests passed.`);

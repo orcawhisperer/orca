@@ -65,7 +65,10 @@ Item {
   readonly property bool conversationMode: snapshot.conversation_mode === true
   readonly property bool duplexBargeInArmed: snapshot.duplex_barge_in_armed === true
   readonly property bool awaitingFollowup: snapshot.awaiting_followup === true
+  readonly property string glowMode: snapshot.glow_mode || "pill"
   readonly property bool pillVisible: Model.pillVisible(snapshot)
+  readonly property bool pillGlowActive: Model.pillGlowActive(snapshot)
+  readonly property bool edgeGlowActive: Model.edgeGlowActive(snapshot)
 
   readonly property bool active: state !== "idle"
   readonly property bool busy: Model.isBusyState(state)

@@ -29,6 +29,11 @@ Item {
     shell: root.shell
   }
 
+  AmbientGlow {
+    store: store
+    shell: root.shell
+  }
+
   ApprovalOverlay {
     store: store
     strings: strings

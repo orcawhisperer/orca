@@ -1,4 +1,5 @@
 import QtQuick
+import QtQuick.Effects
 import Quickshell
 import Quickshell.Wayland
 import qs.Commons
@@ -35,6 +36,17 @@ Item {
 
   readonly property bool pillActive: !!store && store.pillVisible
   readonly property bool visualShown: pillActive && overlay.contentRevealed
+  readonly property bool pillGlowEnabled: !!store && store.glowMode !== "off"
+  readonly property bool pillGlowActive: pillGlowEnabled && store.pillGlowActive && visualShown
+  readonly property real pillGlowTargetOpacity: {
+    if (!pillGlowActive) return 0.0
+    if (Style.reduceMotion) return 0.20
+    if (isListeningVisual || isSpeaking) {
+      var level = store ? store.audioLevel : 0.0
+      return 0.20 + Math.min(0.18, Math.max(0.0, level) * 0.24)
+    }
+    return 0.16
+  }
   readonly property bool isAwaitingFollowup: displayAwaitingFollowup && (displayState === "listening" || displayState === "idle")
   readonly property bool isListening: displayState === "listening"
   readonly property bool isListeningVisual: isListening || isAwaitingFollowup
@@ -165,8 +177,68 @@ Item {
     // Visual-only surface: empty input region so clicks pass straight through.
     mask: Region {}
 
+    // Hidden rounded backdrop matching pillCard's exact bounds and corner radius,
+    // blurred outward by pillHalo without shifting pillCard's layout.
+    Rectangle {
+      id: pillHaloBackdrop
+      anchors.fill: pillCard
+      radius: Style.cornerRadius
+      color: root.accentTint
+      visible: false
+      antialiasing: true
+    }
+
+    // Subtle sibling halo behind pillCard (normal motion, glowMode !== "off").
+    // Unmapped with overlay whenever idle -> 0% idle GPU/CPU.
+    MultiEffect {
+      id: pillHalo
+      z: 0
+      anchors.fill: pillHaloBackdrop
+      source: (root.pillGlowEnabled && !Style.reduceMotion && overlay.shown) ? pillHaloBackdrop : null
+      autoPaddingEnabled: true
+      blurEnabled: true
+      blurMax: 32
+      blur: 0.72
+      shadowEnabled: false
+      scale: pillCard.scale
+      transformOrigin: pillCard.transformOrigin
+      opacity: Style.reduceMotion ? 0.0 : root.pillGlowTargetOpacity
+      visible: root.pillGlowEnabled
+        && !Style.reduceMotion
+        && pillCard.width > 0
+        && pillCard.height > 0
+        && (root.pillGlowActive || opacity > 0.001)
+
+      Behavior on opacity {
+        enabled: !Style.reduceMotion
+        NumberAnimation {
+          duration: Style.duration(90)
+          easing.type: Easing.OutCubic
+        }
+      }
+    }
+
+    // Reduced-motion fallback: crisp static subtle rim with zero blur/animation.
+    Rectangle {
+      id: pillHaloRim
+      z: 0
+      readonly property int rimWidth: Math.max(2, Style.space(2))
+      anchors.fill: pillCard
+      anchors.margins: -rimWidth
+      radius: Style.cornerRadius > 0 ? Style.cornerRadius + rimWidth : 0
+      color: "transparent"
+      border.width: rimWidth
+      border.color: root.accentTint
+      opacity: 0.20
+      visible: root.pillGlowActive
+        && Style.reduceMotion
+        && pillCard.width > 0
+        && pillCard.height > 0
+    }
+
     Ui.BorderSurface {
       id: pillCard
+      z: 1
 
       readonly property int padX: Style.space(14)
       readonly property int padY: Style.space(10)

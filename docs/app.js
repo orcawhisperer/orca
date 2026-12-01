@@ -116,6 +116,7 @@
   var pillTool = byId('pill-tool');
   var pillCloud = byId('pill-cloud');
   var bars = all('#pill-bars span');
+  var orbs = all('.orb');
   var brave = byId('brave-window');
   var laptop = byId('tiles-laptop');
   var second = byId('tiles-second');
@@ -175,6 +176,7 @@
         bar.style.height = h + 'px';
       });
     }
+    orbs.forEach(function (orb) { orb.classList.toggle('orb--live', showing); });
     var target = tick >= MOVE_AT ? second : laptop;
     if (brave.parentNode !== target) target.appendChild(brave);
     lines.forEach(function (words) {

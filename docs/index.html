@@ -66,21 +66,32 @@
     <figure class="monitor">
       <div class="bezel">
         <div class="screen">
-          <div class="topbar"><span class="ws ws--active">1</span><span class="ws">2</span><span class="ws">3</span><span class="ws">4</span><span class="ws">5</span></div>
+          <span class="wallpaper"><span class="wp-ripples"></span><span class="wp-orca"></span></span>
+          <div class="topbar"><span class="ws ws--active">1</span><span class="ws">2</span><span class="ws">3</span><span class="ws">4</span><span class="ws">5</span><span class="clock">Tue 10:42</span><span class="orb"><i></i><i></i><i></i></span></div>
           <div class="tiles" id="tiles-laptop">
             <div class="win win--term win--focused">
-              <span class="term-strong">~/Work/orca</span>
-              <span>$ git status</span>
-              <span>On branch main</span>
-              <span>nothing to commit</span>
-              <span class="term-strong">$</span>
+              <span><b>~/Work/orca</b> $ git log --oneline -3</span>
+              <span><b>3cb0460</b> ci(pages): split upload and deploy into separate jobs</span>
+              <span><b>b972372</b> docs: redesign the site around the talking-orca logo</span>
+              <span><b>2e93480</b> hardening: sandbox loopback/key isolation, git probe confinement</span>
+              <span><b>~/Work/orca</b> $ orca-ctl status</span>
+              <span>orcad running (pid 2817, uptime 15120s)</span>
+              <span>  wake: enabled=true available=true</span>
+              <span>  tts_engine: kokoro</span>
+              <span>  gemini: model=gemini-3.5-flash-lite configured=true</span>
+              <span>  browser_connected: true</span>
+              <span>  active_jobs: 0</span>
+              <span><b>~/Work/orca</b> $ <span class="cursor"></span></span>
             </div>
             <div class="win win--browser" id="brave-window">
               <span class="urlbar">orcawhisperer.github.io/orca</span>
-              <span class="block"></span>
-              <span class="line" style="--w: 82%"></span>
-              <span class="line" style="--w: 68%"></span>
-              <span class="line" style="--w: 74%"></span>
+              <span class="mini-site">
+                <span class="mini-nav"><img src="logo.svg" alt="" width="10" height="10"><b>orca</b></span>
+                <span class="mini-title">Talk to your Omarchy desktop.</span>
+                <span class="mini-line"></span>
+                <span class="mini-line mini-line--short"></span>
+                <span class="mini-btn">Install Orca</span>
+              </span>
             </div>
           </div>
           <div class="pill pill--live" id="pill" hidden>
@@ -101,7 +112,8 @@
     <figure class="monitor">
       <div class="bezel">
         <div class="screen">
-          <div class="topbar"><span class="ws">1</span><span class="ws ws--active">2</span><span class="ws">3</span><span class="ws">4</span><span class="ws">5</span></div>
+          <span class="wallpaper"><span class="wp-ripples"></span><span class="wp-orca"></span></span>
+          <div class="topbar"><span class="ws">1</span><span class="ws ws--active">2</span><span class="ws">3</span><span class="ws">4</span><span class="ws">5</span><span class="clock">Tue 10:42</span><span class="orb"><i></i><i></i><i></i></span></div>
           <div class="tiles" id="tiles-second"></div>
         </div>
       </div>

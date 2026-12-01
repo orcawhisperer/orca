@@ -2,6 +2,7 @@ pub mod a2ui;
 pub mod actions;
 pub mod asr;
 pub mod audio;
+pub mod brain;
 pub mod browser;
 pub mod config;
 pub mod context;

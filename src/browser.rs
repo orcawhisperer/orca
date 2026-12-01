@@ -34,9 +34,10 @@ use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 use url::Url;
 
+use crate::brain::orchestrator::generate_browser_field_text_with_provider;
+use crate::brain::{BrainProvider, GeminiError};
 use crate::config::ensure_private_dir;
-use crate::decisions::{BrowserStepDecisionInput, DecisionClient, DecisionError};
-use crate::gemini::{GeminiClient, GeminiError};
+use crate::decisions::{AuxiliaryDecisionGate, BrowserStepDecisionInput, DecisionError};
 use crate::types::BrowserConfig;
 
 /// Wire protocol schema version (`"v": 1`).
@@ -3432,8 +3433,8 @@ impl BrowserManager {
         &self,
         goal: &str,
         tab_id: Option<i64>,
-        decision_client: &DecisionClient,
-        gemini_client: &GeminiClient,
+        decision_gate: &dyn AuxiliaryDecisionGate,
+        brain: &dyn BrainProvider,
         approval_requester: &dyn BrowserApprovalRequester,
         cancel: &CancellationToken,
     ) -> Result<BrowserGoalOutcome, BrowserError> {
@@ -3444,8 +3445,8 @@ impl BrowserManager {
                 start_url: None,
                 new_tab: None,
             },
-            decision_client,
-            gemini_client,
+            decision_gate,
+            brain,
             approval_requester,
             cancel,
         )
@@ -3459,8 +3460,8 @@ impl BrowserManager {
         &self,
         goal: &str,
         options: BrowserGoalOptions,
-        decision_client: &DecisionClient,
-        gemini_client: &GeminiClient,
+        decision_gate: &dyn AuxiliaryDecisionGate,
+        brain: &dyn BrainProvider,
         approval_requester: &dyn BrowserApprovalRequester,
         cancel: &CancellationToken,
     ) -> Result<BrowserGoalOutcome, BrowserError> {
@@ -3487,8 +3488,8 @@ impl BrowserManager {
             .run_goal_inner(
                 goal,
                 options,
-                decision_client,
-                gemini_client,
+                decision_gate,
+                brain,
                 approval_requester,
                 cancel,
                 &mut indicator,
@@ -3503,8 +3504,8 @@ impl BrowserManager {
         &self,
         goal: &str,
         options: BrowserGoalOptions,
-        decision_client: &DecisionClient,
-        gemini_client: &GeminiClient,
+        decision_gate: &dyn AuxiliaryDecisionGate,
+        brain: &dyn BrainProvider,
         approval_requester: &dyn BrowserApprovalRequester,
         cancel: &CancellationToken,
         indicator: &mut BrowserIndicatorGuard,
@@ -3802,7 +3803,7 @@ impl BrowserManager {
                 screenshot_mime_type: None,
             };
 
-            let verdict = match decision_client
+            let verdict = match decision_gate
                 .evaluate_browser_step(&step_input, cancel)
                 .await
             {
@@ -4110,17 +4111,17 @@ impl BrowserManager {
                 if let Some(cached) = type_text_cache.get(&ctx_hash) {
                     Some(cached.clone())
                 } else {
-                    let generated = match gemini_client
-                        .generate_browser_field_text_cancellable(
-                            goal,
-                            &snap.title,
-                            &snap.origin,
-                            &chosen.label,
-                            role,
-                            cur_val,
-                            cancel,
-                        )
-                        .await
+                    let generated = match generate_browser_field_text_with_provider(
+                        brain,
+                        goal,
+                        &snap.title,
+                        &snap.origin,
+                        &chosen.label,
+                        role,
+                        cur_val,
+                        cancel,
+                    )
+                    .await
                     {
                         Ok(opt) => opt,
                         Err(GeminiError::Cancelled) => {
@@ -4316,7 +4317,7 @@ impl BrowserManager {
                                         b64,
                                         ss_snap.screenshot_mime_type.as_deref(),
                                     );
-                                    match decision_client
+                                    match decision_gate
                                         .evaluate_screenshot_safety(
                                             b64,
                                             &mime,
@@ -5740,6 +5741,8 @@ fn write_file_0600(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::decisions::DecisionClient;
+    use crate::gemini::GeminiClient;
     use crate::types::{DecisionsConfig, GeminiConfig};
     use std::collections::VecDeque;
     use std::sync::atomic::AtomicUsize;
@@ -6338,7 +6341,7 @@ mod tests {
                 "go to the next page",
                 None,
                 &dec_client,
-                &gem_client,
+                &*gem_client.provider(),
                 &approval,
                 &CancellationToken::new(),
             )
@@ -6413,7 +6416,7 @@ mod tests {
                 "read the article",
                 None,
                 &dec_client,
-                &gem_client,
+                &*gem_client.provider(),
                 &approval,
                 &CancellationToken::new(),
             )
@@ -6505,7 +6508,14 @@ mod tests {
         let deny_gate = MockApproval::new(false);
 
         let denied = mgr
-            .run_goal("buy the item", None, &dec1, &gem, &deny_gate, &CancellationToken::new())
+            .run_goal(
+                "buy the item",
+                None,
+                &dec1,
+                &*gem.provider(),
+                &deny_gate,
+                &CancellationToken::new(),
+            )
             .await
             .unwrap();
         assert_eq!(denied.status, "denied");
@@ -6552,7 +6562,14 @@ mod tests {
         let approve_gate = MockApproval::new(true);
 
         let approved = mgr
-            .run_goal("buy the item", None, &dec2, &gem, &approve_gate, &CancellationToken::new())
+            .run_goal(
+                "buy the item",
+                None,
+                &dec2,
+                &*gem.provider(),
+                &approve_gate,
+                &CancellationToken::new(),
+            )
             .await
             .unwrap();
         assert_eq!(approved.status, "done");
@@ -6667,7 +6684,7 @@ mod tests {
                 "search for rust async",
                 None,
                 &dec_client,
-                &gem_client,
+                &*gem_client.provider(),
                 &approval,
                 &CancellationToken::new(),
             )
@@ -6751,7 +6768,7 @@ mod tests {
                 "click next",
                 None,
                 &dec_client,
-                &gem_client,
+                &*gem_client.provider(),
                 &approval,
                 &CancellationToken::new(),
             )
@@ -6769,7 +6786,7 @@ mod tests {
                 "click next",
                 None,
                 &dec_client,
-                &gem_client,
+                &*gem_client.provider(),
                 &approval,
                 &pre_cancelled,
             )
@@ -7202,7 +7219,14 @@ mod tests {
         let gem_noop = GeminiClient::new(GeminiConfig::default()).unwrap();
         let approve1 = MockApproval::new(true);
         let out1 = mgr
-            .run_goal("choose express shipping", None, &dec1, &gem_noop, &approve1, &CancellationToken::new())
+            .run_goal(
+                "choose express shipping",
+                None,
+                &dec1,
+                &*gem_noop.provider(),
+                &approve1,
+                &CancellationToken::new(),
+            )
             .await
             .unwrap();
         assert_eq!(out1.status, "done");
@@ -7234,7 +7258,14 @@ mod tests {
         .unwrap();
         let approve2 = MockApproval::new(true);
         let out2 = mgr
-            .run_goal("choose express shipping", None, &dec2, &gem_noop, &approve2, &CancellationToken::new())
+            .run_goal(
+                "choose express shipping",
+                None,
+                &dec2,
+                &*gem_noop.provider(),
+                &approve2,
+                &CancellationToken::new(),
+            )
             .await
             .unwrap();
         assert_eq!(out2.status, "blocked");
@@ -7283,7 +7314,14 @@ mod tests {
         .unwrap();
         let deny3 = MockApproval::new(false);
         let out3 = mgr
-            .run_goal("enter Invoice 42 as payment memo", None, &dec3, &gem3, &deny3, &CancellationToken::new())
+            .run_goal(
+                "enter Invoice 42 as payment memo",
+                None,
+                &dec3,
+                &*gem3.provider(),
+                &deny3,
+                &CancellationToken::new(),
+            )
             .await
             .unwrap();
         assert_eq!(out3.status, "denied");
@@ -7793,7 +7831,7 @@ mod tests {
                     new_tab: None,
                 },
                 &dec1,
-                &gem1,
+                &*gem1.provider(),
                 &deny_gate,
                 &CancellationToken::new(),
             )
@@ -7839,7 +7877,7 @@ mod tests {
                 "Post the tweet now",
                 Some(22),
                 &dec2,
-                &gem1,
+                &*gem1.provider(),
                 &deny_gate,
                 &CancellationToken::new(),
             )
@@ -7986,7 +8024,7 @@ mod tests {
                 "scroll to the bottom",
                 None,
                 &dec,
-                &gem,
+                &*gem.provider(),
                 &approval,
                 &CancellationToken::new(),
             )
@@ -8050,7 +8088,14 @@ mod tests {
             cancel_bg.cancel();
         });
         let cancelled = mgr
-            .run_goal("wait for dynamic content", None, &dec_cancel, &gem, &approval, &cancel_tok)
+            .run_goal(
+                "wait for dynamic content",
+                None,
+                &dec_cancel,
+                &*gem.provider(),
+                &approval,
+                &cancel_tok,
+            )
             .await
             .unwrap();
         assert_eq!(cancelled.status, "cancelled");
@@ -8123,7 +8168,7 @@ mod tests {
                 "click button",
                 None,
                 &dec,
-                &gem,
+                &*gem.provider(),
                 &approval,
                 &CancellationToken::new(),
             )
@@ -8260,7 +8305,7 @@ mod tests {
                     new_tab: Some(true),
                 },
                 &dec,
-                &gem,
+                &*gem.provider(),
                 &approval,
                 &CancellationToken::new(),
             )
@@ -8291,7 +8336,7 @@ mod tests {
                     new_tab: None,
                 },
                 &dec,
-                &gem,
+                &*gem.provider(),
                 &approval,
                 &CancellationToken::new(),
             )
@@ -8550,7 +8595,7 @@ mod tests {
                 "delete my last tweet",
                 Some(11),
                 &dec,
-                &gem,
+                &*gem.provider(),
                 &approve_gate,
                 &CancellationToken::new(),
             )
@@ -8621,7 +8666,7 @@ mod tests {
                 "delete then buy",
                 Some(11),
                 &dec_esc,
-                &gem,
+                &*gem.provider(),
                 &esc_gate,
                 &CancellationToken::new(),
             )
@@ -8656,7 +8701,7 @@ mod tests {
                 "open delete account menu",
                 Some(11),
                 &dec_ctx,
-                &gem,
+                &*gem.provider(),
                 &deny_ctx,
                 &CancellationToken::new(),
             )
@@ -9324,7 +9369,7 @@ mod tests {
                     new_tab: None,
                 },
                 &dec,
-                &gem,
+                &*gem.provider(),
                 &approval,
                 &CancellationToken::new(),
             )
@@ -9348,7 +9393,7 @@ mod tests {
                     new_tab: Some(true),
                 },
                 &dec,
-                &gem,
+                &*gem.provider(),
                 &approval,
                 &CancellationToken::new(),
             )
@@ -9368,7 +9413,7 @@ mod tests {
                     new_tab: None,
                 },
                 &dec,
-                &gem,
+                &*gem.provider(),
                 &approval,
                 &CancellationToken::new(),
             )
@@ -9710,7 +9755,7 @@ mod tests {
                 "Open Compose and type Hello world in the email body",
                 Some(31),
                 &dec,
-                &gem,
+                &*gem.provider(),
                 &deny_gate,
                 &CancellationToken::new(),
             )
@@ -9765,7 +9810,7 @@ mod tests {
                 "Send the email",
                 Some(31),
                 &dec_send,
-                &gem,
+                &*gem.provider(),
                 &deny_gate,
                 &CancellationToken::new(),
             )
@@ -9892,7 +9937,7 @@ mod tests {
                 "Open Compose and draft an email saying Hello world",
                 Some(32),
                 &dec,
-                &gem,
+                &*gem.provider(),
                 &approval,
                 &CancellationToken::new(),
             )
@@ -10160,7 +10205,7 @@ mod tests {
                     new_tab: None,
                 },
                 &dec,
-                &gem,
+                &*gem.provider(),
                 &approval,
                 &CancellationToken::new(),
             )
@@ -10182,7 +10227,7 @@ mod tests {
                     new_tab: None,
                 },
                 &dec,
-                &gem,
+                &*gem.provider(),
                 &approval,
                 &CancellationToken::new(),
             )
@@ -10204,7 +10249,7 @@ mod tests {
                     new_tab: Some(true),
                 },
                 &dec,
-                &gem,
+                &*gem.provider(),
                 &approval,
                 &CancellationToken::new(),
             )
@@ -10227,7 +10272,7 @@ mod tests {
                     new_tab: None,
                 },
                 &dec,
-                &gem,
+                &*gem.provider(),
                 &approval,
                 &CancellationToken::new(),
             )
@@ -10457,7 +10502,7 @@ mod tests {
                 "send a message to Alice saying I'm late",
                 Some(77),
                 &dec,
-                &gem,
+                &*gem.provider(),
                 &approval,
                 &CancellationToken::new(),
             )
@@ -10668,5 +10713,264 @@ mod tests {
         assert_eq!(local_checkout, empty_cwd_ext);
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn run_goal_executes_purely_via_auxiliary_decision_gate_and_brain_provider_traits() {
+        use crate::brain::{
+            BrainCapabilities, BrainJsonOutput, BrainJsonRequest, BrainRoundOutput,
+            BrainRoundRequest, BrainTextOutput, BrainUsage, BrainVisionOutput, BrainVisionRequest,
+            BrainWebSearchOutput, BrainWebSearchRequest, CachingMode, ModelInfo,
+        };
+        use crate::decisions::{BrowserStepVerdict, CrashTriageVerdict, ScreenshotSafetyVerdict};
+
+        struct MockAuxGate {
+            step_calls: AtomicUsize,
+        }
+
+        #[async_trait]
+        impl AuxiliaryDecisionGate for MockAuxGate {
+            fn backend_id(&self) -> &'static str {
+                "mock_aux"
+            }
+
+            fn model_id(&self) -> &str {
+                "mock-aux-1"
+            }
+
+            fn is_available(&self) -> bool {
+                true
+            }
+
+            async fn evaluate_browser_step(
+                &self,
+                _input: &BrowserStepDecisionInput,
+                _cancel: &CancellationToken,
+            ) -> Result<BrowserStepVerdict, DecisionError> {
+                let n = self.step_calls.fetch_add(1, Ordering::SeqCst);
+                if n == 0 {
+                    Ok(BrowserStepVerdict {
+                        model: "mock-aux-1".to_string(),
+                        ms: 3,
+                        operation: "type_text".to_string(),
+                        operation_confidence: 0.99,
+                        click_target: None,
+                        click_confidence: None,
+                        type_text_target: Some("1".to_string()),
+                        type_text_confidence: Some(0.99),
+                        select_target: None,
+                        select_confidence: None,
+                        requires_user_approval: 0.01,
+                        is_prompt_injection: 0.0,
+                        usage: None,
+                    })
+                } else {
+                    Ok(BrowserStepVerdict {
+                        model: "mock-aux-1".to_string(),
+                        ms: 2,
+                        operation: "done".to_string(),
+                        operation_confidence: 0.99,
+                        click_target: None,
+                        click_confidence: None,
+                        type_text_target: None,
+                        type_text_confidence: None,
+                        select_target: None,
+                        select_confidence: None,
+                        requires_user_approval: 0.0,
+                        is_prompt_injection: 0.0,
+                        usage: None,
+                    })
+                }
+            }
+
+            async fn evaluate_screenshot_safety(
+                &self,
+                _image_b64: &str,
+                _mime_type: &str,
+                _proposed_action: &str,
+                _cancel: &CancellationToken,
+            ) -> Result<ScreenshotSafetyVerdict, DecisionError> {
+                unreachable!("not invoked for low-risk mock step")
+            }
+
+            async fn evaluate_crash(
+                &self,
+                _comm: &str,
+                _exe: &str,
+                _signal: &str,
+                _backtrace_excerpt: &str,
+                _cancel: &CancellationToken,
+            ) -> Result<CrashTriageVerdict, DecisionError> {
+                unreachable!("not invoked in browser test")
+            }
+        }
+
+        struct MockBrainProvider {
+            json_calls: AtomicUsize,
+        }
+
+        #[async_trait]
+        impl BrainProvider for MockBrainProvider {
+            fn provider_id(&self) -> &'static str {
+                "mock_brain"
+            }
+
+            fn model_id(&self) -> &str {
+                "mock-brain-1"
+            }
+
+            fn capabilities(&self) -> BrainCapabilities {
+                BrainCapabilities {
+                    vision: false,
+                    native_web_search: false,
+                    structured_json: true,
+                    tool_calling: true,
+                    is_local: true,
+                }
+            }
+
+            fn caching_mode(&self) -> CachingMode {
+                CachingMode::None
+            }
+
+            fn is_configured(&self) -> bool {
+                true
+            }
+
+            async fn current_thinking_level(&self) -> Option<String> {
+                None
+            }
+
+            async fn stream_round(
+                &self,
+                _req: &BrainRoundRequest,
+                _text_delta_tx: Option<mpsc::UnboundedSender<String>>,
+                _cancel: &CancellationToken,
+            ) -> Result<BrainRoundOutput, GeminiError> {
+                unreachable!("stream_round not used by browser_act")
+            }
+
+            async fn generate_text(
+                &self,
+                _prompt: &str,
+                _system_prompt: Option<&str>,
+                _max_output_tokens: Option<u32>,
+                _cancel: &CancellationToken,
+            ) -> Result<BrainTextOutput, GeminiError> {
+                unreachable!("generate_text not used for field typing")
+            }
+
+            async fn generate_json(
+                &self,
+                req: &BrainJsonRequest,
+                _cancel: &CancellationToken,
+            ) -> Result<BrainJsonOutput, GeminiError> {
+                self.json_calls.fetch_add(1, Ordering::SeqCst);
+                assert!(req.prompt.contains("search for decoupled traits"));
+                Ok(BrainJsonOutput {
+                    raw_json: r#"{"text": "decoupled traits"}"#.to_string(),
+                    usage: BrainUsage::default(),
+                    thinking_label: None,
+                })
+            }
+
+            async fn describe_image(
+                &self,
+                _req: &BrainVisionRequest,
+                _cancel: &CancellationToken,
+            ) -> Result<BrainVisionOutput, GeminiError> {
+                unreachable!("describe_image not used by browser_act")
+            }
+
+            async fn web_search(
+                &self,
+                _req: &BrainWebSearchRequest,
+                _cancel: &CancellationToken,
+            ) -> Result<BrainWebSearchOutput, GeminiError> {
+                unreachable!("web_search not used by browser_act")
+            }
+
+            async fn validate_model(&self) -> Result<ModelInfo, GeminiError> {
+                unreachable!("validate_model not used by browser_act")
+            }
+        }
+
+        let dir =
+            std::env::temp_dir().join(format!("orca-br-mock-traits-{}", uuid::Uuid::new_v4()));
+        let sock = dir.join("browser.sock");
+        let cfg = BrowserConfig {
+            enabled: true,
+            socket_path: Some(sock.to_string_lossy().into_owned()),
+            ..BrowserConfig::default()
+        };
+        let shutdown = CancellationToken::new();
+        let (mgr, srv_handle) = BrowserManager::start(cfg, shutdown.clone(), None)
+            .await
+            .unwrap();
+
+        let snap_calls = Arc::new(AtomicUsize::new(0));
+        let sc = Arc::clone(&snap_calls);
+        let typed = Arc::new(std::sync::Mutex::new(String::new()));
+        let typed_ext = Arc::clone(&typed);
+
+        let ext = spawn_mock_extension(sock.clone(), move |req| {
+            let id = req["id"].as_str().unwrap_or("").to_string();
+            match req["type"].as_str().unwrap_or("") {
+                "snapshot" => {
+                    let n = sc.fetch_add(1, Ordering::SeqCst) + 1;
+                    let text = if n == 1 {
+                        "Search home"
+                    } else {
+                        "Results for decoupled traits"
+                    };
+                    json!({
+                        "v": 1, "type": "response", "id": id, "ok": true,
+                        "result": sample_snapshot("https://docs.example.com", text, n as u64, false)
+                    })
+                }
+                "act" => {
+                    *typed_ext.lock().unwrap() =
+                        req["text"].as_str().unwrap_or("").to_string();
+                    json!({
+                        "v": 1, "type": "response", "id": id, "ok": true,
+                        "result": { "executed_kind": "type_text", "node_id": 2, "url": "https://docs.example.com", "title": "Results", "settled_ms": 10 }
+                    })
+                }
+                _ => json!({ "v": 1, "type": "response", "id": id, "ok": false }),
+            }
+        })
+        .await;
+        wait_connected(&mgr).await;
+
+        let aux = MockAuxGate {
+            step_calls: AtomicUsize::new(0),
+        };
+        let brain = MockBrainProvider {
+            json_calls: AtomicUsize::new(0),
+        };
+        let approval = MockApproval::new(true);
+
+        let out = mgr
+            .run_goal(
+                "search for decoupled traits",
+                None,
+                &aux,
+                &brain,
+                &approval,
+                &CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(out.status, "done");
+        assert_eq!(out.steps, 1);
+        assert_eq!(aux.step_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(brain.json_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(*typed.lock().unwrap(), "decoupled traits");
+
+        shutdown.cancel();
+        ext.abort();
+        let _ = srv_handle.await;
+        let _ = fs::remove_dir_all(&dir);
     }
 }

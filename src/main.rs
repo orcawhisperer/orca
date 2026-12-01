@@ -47,6 +47,11 @@ use orca::asr::AsrEngine;
 use orca::audio::{
     AudioDuckLease, AudioDucker, AudioError, AudioManager, ChimeKind, PttRecording, PttStopResult,
 };
+use orca::brain::{
+    guard_failed_browser_act_reply, guard_failed_file_open_reply, guard_unminted_approval_reply,
+    join_heard_sentences, synthesize_fallback_reply, BrainOrchestrator, BrainProvider, GeminiError,
+    GeminiProvider, OrchestratorConfig, TurnPromptContext,
+};
 use orca::browser::{
     ActivityCallback, BrowserApprovalRequest, BrowserApprovalRequester, BrowserError,
     BrowserGoalOptions, BrowserGoalOutcome, BrowserManager, BrowserMediaResult, BrowserSnapshot,
@@ -59,8 +64,8 @@ use orca::config::{
 };
 use orca::context::{hyprland_reset_submap, hyprland_set_submap, read_desktop_context};
 use orca::decisions::{
-    DecisionClient, DecisionError, OsReflexAction, SpeculativeRaceGate, TurnGateInput,
-    TurnGateVerdict,
+    AuxiliaryDecisionGate, DecisionClient, DecisionError, OsReflexAction, SpeculativeRaceGate,
+    TurnGate, TurnGateInput, TurnGateVerdict,
 };
 use orca::discourse::{
     extract_assistant_question, has_explicit_reset_phrase, reply_ends_with_question, DiscourseMode,
@@ -78,10 +83,6 @@ use orca::embed::{
 use orca::events::{
     build_crash_diagnose_goal, fetch_coredump_excerpt, parse_coredumpctl_list_json,
     sanitize_crash_event, CrashTriageBeginOutcome, CrashTriageTracker,
-};
-use orca::gemini::{
-    guard_failed_browser_act_reply, guard_failed_file_open_reply, guard_unminted_approval_reply,
-    join_heard_sentences, synthesize_fallback_reply, GeminiClient, GeminiError, TurnPromptContext,
 };
 use orca::harness::{open_plain_terminal_with_config, SandboxConfig};
 use orca::harness::sandbox::{scrub_child_env, warmup_pasta_probe, warmup_systemd_scope_probe};
@@ -4290,12 +4291,13 @@ impl BrowserApprovalRequester for DaemonBrowserApprovalRequester {
     }
 }
 
-/// Bridges `ActionExecutor`'s `BrowserToolBackend` trait to `BrowserManager`, `DecisionClient`,
-/// `GeminiClient`, A2UI `ApprovalOverlay`, and the active turn's `CancellationToken`.
+/// Bridges `ActionExecutor`'s `BrowserToolBackend` trait to `BrowserManager`,
+/// `AuxiliaryDecisionGate`, `BrainProvider`, A2UI `ApprovalOverlay`, and the active turn's
+/// `CancellationToken`.
 struct DaemonBrowserBridge {
     browser: BrowserManager,
-    decisions: DecisionClient,
-    gemini: Arc<GeminiClient>,
+    aux_decisions: Arc<dyn AuxiliaryDecisionGate>,
+    brain_provider: Arc<dyn BrainProvider>,
     approver: DaemonBrowserApprovalRequester,
     active_turn: Arc<Mutex<Option<ActiveTurn>>>,
 }
@@ -4399,8 +4401,8 @@ impl BrowserToolBackend for DaemonBrowserBridge {
                         .map(str::to_string),
                     new_tab: Some(new_tab),
                 },
-                &self.decisions,
-                self.gemini.as_ref(),
+                self.aux_decisions.as_ref(),
+                self.brain_provider.as_ref(),
                 &self.approver,
                 &cancel,
             )
@@ -5484,14 +5486,16 @@ struct DaemonState {
     wake: WakeController,
     tts: Arc<dyn TtsEngine>,
     tts_status_note: Option<String>,
-    gemini: Arc<GeminiClient>,
-    decisions: DecisionClient,
+    brain: Arc<BrainOrchestrator>,
+    brain_provider: Arc<dyn BrainProvider>,
+    turn_gate: Arc<dyn TurnGate>,
+    aux_decisions: Arc<dyn AuxiliaryDecisionGate>,
     actions: ActionExecutor,
     tools: Vec<ToolSpec>,
     turns_this_session: AtomicU64,
     next_turn_seq: AtomicU64,
     active_turn: Arc<Mutex<Option<ActiveTurn>>>,
-    turn_gate: AsyncMutex<()>,
+    turn_mutex: AsyncMutex<()>,
     submap: Arc<SubmapController>,
     ducker: Arc<AudioDucker>,
     ptt: PttSessionManager,
@@ -6036,7 +6040,7 @@ impl DaemonState {
 
             let gate = tokio::select! {
                 _ = self.shutdown.cancelled() => return,
-                g = self.turn_gate.lock() => g,
+                g = self.turn_mutex.lock() => g,
             };
 
             if self.shutdown.is_cancelled() {
@@ -6190,7 +6194,7 @@ impl DaemonState {
     ) -> (IpcResponse, bool) {
         ingest_crash_notification_inner(
             &self.crash_triage,
-            &self.decisions,
+            self.aux_decisions.as_ref(),
             &self.surfaces,
             &self.ui,
             &self.shutdown,
@@ -6759,7 +6763,7 @@ impl DaemonState {
             return;
         };
         let session = Arc::clone(&self.session);
-        let gemini = Arc::clone(&self.gemini);
+        let brain = Arc::clone(&self.brain);
         let ui = Arc::clone(&self.ui);
         handle.spawn(async move {
             tokio::select! {
@@ -6772,7 +6776,7 @@ impl DaemonState {
                             .unwrap_or_else(|e| e.into_inner())
                             .active_thread_turns();
                         if active == 0 {
-                            gemini.set_prior_turn_refused_pinned_tab(false);
+                            brain.set_prior_turn_refused_pinned_tab(false);
                             ui.update_thread_state(0, None);
                         }
                     }
@@ -6791,7 +6795,7 @@ impl DaemonState {
             .last_file_results
             .lock()
             .unwrap_or_else(|e| e.into_inner()) = None;
-        self.gemini.clear_history().await;
+        self.brain.clear_history().await;
         self.ui.update_thread_state(0, None);
     }
 
@@ -7099,8 +7103,8 @@ impl DaemonState {
             wake_available: self.wake.is_available(),
             wake_status_note: wake_note,
             tts_engine,
-            gemini_model: self.gemini.model_id().to_string(),
-            gemini_configured: self.gemini.is_configured(),
+            gemini_model: self.brain.model_id().to_string(),
+            gemini_configured: self.brain.is_configured(),
             turns_this_session: self.turns_this_session.load(Ordering::Relaxed),
             active_jobs: self.jobs.active_jobs().map(|v| v.len()).unwrap_or(0),
             active_thread_turns: self
@@ -7574,8 +7578,8 @@ impl DaemonState {
                     .run_goal(
                         &goal,
                         None,
-                        &self.decisions,
-                        self.gemini.as_ref(),
+                        self.aux_decisions.as_ref(),
+                        self.brain_provider.as_ref(),
                         &self.browser_approver,
                         &cancel,
                     )
@@ -8429,7 +8433,7 @@ impl DaemonState {
         self.spawn_tts_prewarm();
 
         self.cancel_active_turn();
-        let gate = self.turn_gate.lock().await;
+        let gate = self.turn_mutex.lock().await;
         if self.should_abort_bare_wake(cancel_epoch) {
             drop(duck_lease);
             if !self.ptt.is_active() {
@@ -8855,7 +8859,7 @@ impl DaemonState {
         mut duck_lease: Option<AudioDuckLease>,
     ) {
         let prev_interrupted = self.cancel_active_turn();
-        let _gate = self.turn_gate.lock().await;
+        let _gate = self.turn_mutex.lock().await;
         let (burst_seq, burst_cancel) = self.install_turn_cancel();
         let _active_turn_guard = ActiveTurnGuard {
             state: Arc::clone(self),
@@ -9534,7 +9538,7 @@ impl DaemonState {
                         )
                     };
                     if let Some(turns) = recorded_turns {
-                        self.gemini.clear_history().await;
+                        self.brain.clear_history().await;
                         self.ui.update_thread_state(
                             turns,
                             Some(DiscourseMode::EphemeralT0.as_str()),
@@ -9594,7 +9598,7 @@ impl DaemonState {
                 }
             }
             RouterDecision::EscalateToLlm => {
-                if !self.gemini.is_configured() {
+                if !self.brain.is_configured() {
                     let msg = "Gemini API key is not configured. Export GEMINI_API_KEY or set [gemini].api_key in ~/.config/orca/config.toml.".to_string();
                     record.route = RouteKind::Error;
                     record.error_text = Some(msg.clone());
@@ -9631,7 +9635,7 @@ impl DaemonState {
                         speaking_guard.release().await;
                     }
                 } else {
-                    let configured_model = self.gemini.model_id().to_string();
+                    let configured_model = self.brain.model_id().to_string();
                     let recent_hints = self.recent_prior_job_hints();
                     let active_thread_snapshot = self
                         .session
@@ -9640,7 +9644,7 @@ impl DaemonState {
                         .active_thread()
                         .cloned();
                     let has_active_thread = active_thread_snapshot.is_some();
-                    let decisions_available = self.decisions.is_available();
+                    let decisions_available = self.turn_gate.is_available();
                     let recent_file_snapshot = self
                         .last_file_results
                         .lock()
@@ -9673,7 +9677,7 @@ impl DaemonState {
                         self.ui.set_thinking(
                             turn_gen,
                             Some(UiRoute::GeminiFlash),
-                            Some(&self.decisions.config().model),
+                            Some(self.turn_gate.model_id()),
                         );
                         let active_job_labels: Vec<String> = recent_hints
                             .iter()
@@ -9691,7 +9695,7 @@ impl DaemonState {
                             active_jobs: active_job_labels,
                         };
                         match self
-                            .decisions
+                            .turn_gate
                             .evaluate_turn_cancellable(&gate_input, turn_cancel)
                             .await
                         {
@@ -9769,7 +9773,7 @@ impl DaemonState {
                                 discourse_override,
                             );
                         if prepared.clear_history {
-                            self.gemini.clear_history().await;
+                            self.brain.clear_history().await;
                             *self
                                 .last_file_results
                                 .lock()
@@ -9931,7 +9935,7 @@ impl DaemonState {
                         let prior_turn_refused_pinned_tab = should_carry_prior_pinned_tab_refusal(
                             prepared.clear_history,
                             prepared.mode,
-                            self.gemini.last_turn_refused_pinned_tab(),
+                            self.brain.last_turn_refused_pinned_tab(),
                         );
                         let turn_policy = Arc::new(
                             LlmTurnPolicy::new(
@@ -9979,7 +9983,7 @@ impl DaemonState {
                         let gate_tool = race_gate.clone();
                         let state_for_audio_refresh = Arc::clone(self);
 
-                        let flash_fut = self.gemini.run_turn_with_policy(
+                        let flash_fut = self.brain.run_turn_with_policy(
                             &transcript_raw,
                             &desktop_ctx,
                             &prompt_extras,
@@ -10085,7 +10089,7 @@ impl DaemonState {
                                 active_jobs: Vec::new(),
                             };
                             let mut decision_fut = Box::pin(
-                                self.decisions
+                                self.turn_gate
                                     .evaluate_turn_cancellable(&gate_input, &decision_cancel),
                             );
                             let mut decision_done = false;
@@ -10171,7 +10175,7 @@ impl DaemonState {
                                 guard.release().await;
                             }
                             // Active thread was empty before Path B; clear any partial Flash history.
-                            self.gemini.clear_history().await;
+                            self.brain.clear_history().await;
                             record.thread_id = None;
                             barge_in_capture = self
                                 .execute_decision_reflex(
@@ -10240,7 +10244,7 @@ impl DaemonState {
                                             warn!("Post-turn authoritative overlay guard overrode unminted approval claim");
                                             out.reply_text = safe_reply.clone();
                                             overrode_by_safety_guard = true;
-                                            self.gemini
+                                            self.brain
                                                 .replace_last_assistant_reply(&safe_reply)
                                                 .await;
                                         }
@@ -10251,7 +10255,7 @@ impl DaemonState {
                                             warn!("Post-turn browser no-hallucination guard overrode fabricated success claim");
                                             out.reply_text = safe_reply.clone();
                                             overrode_by_safety_guard = true;
-                                            self.gemini
+                                            self.brain
                                                 .replace_last_assistant_reply(&safe_reply)
                                                 .await;
                                         }
@@ -10262,7 +10266,7 @@ impl DaemonState {
                                             warn!("Post-turn file_open no-hallucination guard overrode fabricated success claim");
                                             out.reply_text = safe_reply.clone();
                                             overrode_by_safety_guard = true;
-                                            self.gemini
+                                            self.brain
                                                 .replace_last_assistant_reply(&safe_reply)
                                                 .await;
                                         }
@@ -10410,7 +10414,7 @@ impl DaemonState {
                                         if let Some(interrupted) = interrupted_outcome {
                                             let heard =
                                                 join_heard_sentences(&interrupted.spoken_sentences);
-                                            self.gemini
+                                            self.brain
                                                 .record_tts_interruption_with_context(
                                                     gemini_recorded_history,
                                                     Some(&transcript_raw),
@@ -10438,7 +10442,7 @@ impl DaemonState {
                                                 !executed_tools.is_empty(),
                                                 &heard,
                                             ) {
-                                                self.gemini
+                                                self.brain
                                                     .record_tts_interruption_with_context(
                                                         false,
                                                         Some(&transcript_raw),
@@ -10457,7 +10461,7 @@ impl DaemonState {
                                                 };
                                             }
                                         } else if !executed_tools.is_empty() {
-                                            self.gemini
+                                            self.brain
                                                 .record_tts_interruption_with_context(
                                                     false,
                                                     Some(&transcript_raw),
@@ -10538,7 +10542,7 @@ impl DaemonState {
                                 }
                                 Err(GeminiError::Cancelled) => {
                                     record.route = RouteKind::Cancelled;
-                                    record.model_id = Some(self.gemini.model_id().to_string());
+                                    record.model_id = Some(self.brain.model_id().to_string());
                                     record.barge_in_interrupted = true;
                                     turn_tainted = policy_for_race.is_any_untrusted_taint_active();
                                     let redact_sensitive_reply =
@@ -10551,7 +10555,7 @@ impl DaemonState {
                                             false,
                                             &heard,
                                         ) {
-                                            self.gemini
+                                            self.brain
                                                 .record_tts_interruption_with_context(
                                                     false,
                                                     Some(&transcript_raw),
@@ -10595,7 +10599,7 @@ impl DaemonState {
                                         && (turn_tainted
                                             || saw_sensitive_tool.load(Ordering::Relaxed));
                                     record.route = RouteKind::Error;
-                                    record.model_id = Some(self.gemini.model_id().to_string());
+                                    record.model_id = Some(self.brain.model_id().to_string());
                                     record.error_text = Some(if redact_sensitive {
                                         PRIVACY_REDACTED_REPLY.to_string()
                                     } else {
@@ -10616,7 +10620,7 @@ impl DaemonState {
                                             turn_gen,
                                             Some(&spoken),
                                             None,
-                                            Some(self.gemini.model_id()),
+                                            Some(self.brain.model_id()),
                                             None,
                                             None,
                                             redact_sensitive,
@@ -10835,7 +10839,7 @@ fn spoken_gemini_error(err: &GeminiError) -> String {
 ///    atomically reserve an in-flight `CrashTriagePermit` via `CrashTriageTracker::begin` -> spends
 ///    0 `coredumpctl` or Decisions API calls when gated or saturated.
 /// 2. With zero mutexes held across `.await`, optionally fetch a bounded `coredumpctl info`
-///    excerpt and score the crash with `DecisionClient::evaluate_crash`.
+///    excerpt and score the crash with `AuxiliaryDecisionGate::evaluate_crash`.
 /// 3. Commit the permit ONLY when low-severity noise is intentionally suppressed OR `surfaces.register`
 ///    succeeds; roll back the permit (restoring prior cooldown & releasing the in-flight slot) on
 ///    `DrawerFull` or daemon shutdown cancellation so unsurfaced crashes are never permanently dropped.
@@ -10843,7 +10847,7 @@ fn spoken_gemini_error(err: &GeminiError) -> String {
 #[allow(clippy::too_many_arguments)]
 async fn ingest_crash_notification_with_fetcher<F, Fut>(
     crash_triage: &CrashTriageTracker,
-    decisions: &DecisionClient,
+    aux_decisions: &dyn AuxiliaryDecisionGate,
     surfaces: &SurfaceRegistry,
     ui: &UiStatePublisher,
     shutdown: &CancellationToken,
@@ -10859,7 +10863,7 @@ where
 {
     ingest_crash_notification_inner(
         crash_triage,
-        decisions,
+        aux_decisions,
         surfaces,
         ui,
         shutdown,
@@ -10876,7 +10880,7 @@ where
 #[allow(clippy::too_many_arguments)]
 async fn ingest_crash_notification_inner<F, Fut>(
     crash_triage: &CrashTriageTracker,
-    decisions: &DecisionClient,
+    aux_decisions: &dyn AuxiliaryDecisionGate,
     surfaces: &SurfaceRegistry,
     ui: &UiStatePublisher,
     shutdown: &CancellationToken,
@@ -10948,7 +10952,7 @@ where
     let event = permit.event().clone();
     let dedup_key = permit.dedup_key().to_string();
 
-    let assessment = if decisions.is_available() {
+    let assessment = if aux_decisions.is_available() {
         let cancel = shutdown.child_token();
         let excerpt_res = tokio::select! {
             biased;
@@ -10964,7 +10968,7 @@ where
                 true,
             );
         };
-        match decisions
+        match aux_decisions
             .evaluate_crash(&event.comm, &event.exe, &event.signal, &excerpt, &cancel)
             .await
         {
@@ -10972,7 +10976,7 @@ where
                 if let Some(l) = ledger {
                     let _ = l.record_api_usage(
                         API_USAGE_KIND_CRASH_TRIAGE,
-                        &decisions.config().model,
+                        aux_decisions.model_id(),
                         0,
                         0,
                         Some(verdict.decision_ms.min(i64::MAX as u64) as i64),
@@ -11138,27 +11142,36 @@ async fn main() -> ExitCode {
         }
     };
 
-    let gemini = match GeminiClient::new(cfg.gemini.clone()) {
-        Ok(g) => Arc::new(g),
+    let brain_provider: Arc<dyn BrainProvider> = match GeminiProvider::new(cfg.gemini.clone()) {
+        Ok(p) => Arc::new(p),
         Err(err) => {
             error!(error = %err, "Failed to initialize Gemini HTTP/2 client");
             return ExitCode::FAILURE;
         }
     };
+    let brain = Arc::new(BrainOrchestrator::with_provider(
+        Arc::clone(&brain_provider),
+        OrchestratorConfig::from(&cfg.gemini),
+    ));
 
-    let decisions = match DecisionClient::new(cfg.decisions.clone(), cfg.gemini.api_key.clone()) {
-        Ok(d) => d,
-        Err(err) => {
-            warn!(error = %err, "Failed to initialize Decisions API client; running fail-open without Decisions");
-            let mut disabled = cfg.decisions.clone();
-            disabled.enabled = false;
-            DecisionClient::new(disabled, None).expect("disabled DecisionClient must initialize")
-        }
-    };
+    let decision_client = Arc::new(
+        match DecisionClient::new(cfg.decisions.clone(), cfg.gemini.api_key.clone()) {
+            Ok(d) => d,
+            Err(err) => {
+                warn!(error = %err, "Failed to initialize Decisions API client; running fail-open without Decisions");
+                let mut disabled = cfg.decisions.clone();
+                disabled.enabled = false;
+                DecisionClient::new(disabled, None).expect("disabled DecisionClient must initialize")
+            }
+        },
+    );
+    let turn_gate: Arc<dyn TurnGate> = Arc::clone(&decision_client) as Arc<dyn TurnGate>;
+    let aux_decisions: Arc<dyn AuxiliaryDecisionGate> =
+        Arc::clone(&decision_client) as Arc<dyn AuxiliaryDecisionGate>;
 
     if cli.validate_model {
-        if gemini.is_configured() {
-            match gemini.validate_model().await {
+        if brain.is_configured() {
+            match brain.validate_model().await {
                 Ok(info) => info!(model = %info.model_id, "Validated Gemini model against /v1beta/models"),
                 Err(err) => {
                     error!(error = %err, "Gemini model validation failed");
@@ -11219,7 +11232,7 @@ async fn main() -> ExitCode {
     audio.reset_audio_level();
     let ui = UiStatePublisher::new_with_glow_mode(
         default_ui_state_path(),
-        Some(gemini.model_id()),
+        Some(brain.model_id()),
         tts.name(),
         wake.is_enabled(),
         wake.is_available(),
@@ -11336,7 +11349,7 @@ async fn main() -> ExitCode {
     let mut actions = ActionExecutor::new(false)
         .with_llm_context_privacy(cfg.gemini.send_window_title, cfg.gemini.send_open_apps)
         .with_jobs_config(cfg.jobs.clone())
-        .with_gemini_config(cfg.gemini.clone())
+        .with_brain_provider(Arc::clone(&brain_provider))
         .with_screen_inspect_privacy_mode(cfg.ledger.privacy_mode)
         .with_memory_privacy_mode(cfg.ledger.privacy_mode);
     let routine_actions = actions.clone();
@@ -11369,8 +11382,8 @@ async fn main() -> ExitCode {
     if let Some(ref browser_mgr) = browser {
         actions = actions.with_browser_backend(Arc::new(DaemonBrowserBridge {
             browser: browser_mgr.clone(),
-            decisions: decisions.clone(),
-            gemini: Arc::clone(&gemini),
+            aux_decisions: Arc::clone(&aux_decisions),
+            brain_provider: Arc::clone(&brain_provider),
             approver: browser_approver.clone(),
             active_turn: Arc::clone(&active_turn),
         }));
@@ -11415,10 +11428,10 @@ async fn main() -> ExitCode {
         tts = tts.name(),
         wake_enabled = wake.is_enabled(),
         wake_available = wake.is_available(),
-        gemini_model = gemini.model_id(),
-        gemini_configured = gemini.is_configured(),
-        decisions_enabled = decisions.is_available(),
-        decisions_model = %decisions.config().model,
+        gemini_model = brain.model_id(),
+        gemini_configured = brain.is_configured(),
+        decisions_enabled = turn_gate.is_available(),
+        decisions_model = %turn_gate.model_id(),
         worker_sandbox = jobs.worker_sandbox().as_str(),
         conversation_mode = initial_conv_mode,
         vad_loaded = vad_session.is_some(),
@@ -11457,14 +11470,16 @@ async fn main() -> ExitCode {
         wake,
         tts,
         tts_status_note,
-        gemini,
-        decisions,
+        brain,
+        brain_provider,
+        turn_gate,
+        aux_decisions,
         actions,
         tools,
         turns_this_session: AtomicU64::new(0),
         next_turn_seq: AtomicU64::new(0),
         active_turn,
-        turn_gate: AsyncMutex::new(()),
+        turn_mutex: AsyncMutex::new(()),
         submap,
         ducker,
         ptt,
@@ -11759,10 +11774,10 @@ async fn main() -> ExitCode {
     });
 
     // Non-blocking background model validation when API key is configured.
-    if state.gemini.is_configured() && !cli.validate_model {
+    if state.brain.is_configured() && !cli.validate_model {
         let bg = Arc::clone(&state);
         tokio::spawn(async move {
-            match bg.gemini.validate_model().await {
+            match bg.brain.validate_model().await {
                 Ok(info) => {
                     info!(model = %info.model_id, "Verified Gemini model against /v1beta/models");
                 }
@@ -11899,13 +11914,13 @@ async fn main() -> ExitCode {
                 }
             }
 
-            // Serialize cleanly with active voice turns via turn_gate.
+            // Serialize cleanly with active voice turns via turn_mutex.
             let gate = tokio::select! {
                 _ = ann_shutdown.cancelled() => break,
-                g = ann_state.turn_gate.lock() => g,
+                g = ann_state.turn_mutex.lock() => g,
             };
 
-            // Re-check PTT & follow-up listening after acquiring turn_gate so we never talk over a just-started hold.
+            // Re-check PTT & follow-up listening after acquiring turn_mutex so we never talk over a just-started hold.
             if ann_state.ptt.is_active()
                 || ann_state.audio.is_ptt_active()
                 || ann_state.is_awaiting_followup()
@@ -11921,11 +11936,11 @@ async fn main() -> ExitCode {
             if let Some(coalesced) =
                 format_coalesced_announcement(&items, Instant::now(), STALE_ANNOUNCEMENT_WINDOW)
             {
-                // Inject strictly (job_id, user-derived short title, status) into Gemini history
+                // Inject strictly (job_id, user-derived short title, status) into brain history
                 // right as the announcement is delivered (NEVER untrusted summary/full_response).
                 for item in &items {
                     ann_state
-                        .gemini
+                        .brain
                         .record_background_job_note(&item.job_id, &item.title, item.status)
                         .await;
                 }
@@ -16309,7 +16324,11 @@ args = { value = "70%" }
     async fn m4_wire_n9_pinned_tab_refusal_turn_to_turn_state_and_resets() {
         use orca::types::GeminiConfig;
 
-        let gemini = GeminiClient::new(GeminiConfig::default()).unwrap();
+        let default_cfg = GeminiConfig::default();
+        let gemini = BrainOrchestrator::with_provider(
+            Arc::new(GeminiProvider::new(default_cfg.clone()).unwrap()),
+            OrchestratorConfig::from(&default_cfg),
+        );
         assert!(!gemini.last_turn_refused_pinned_tab());
 
         // Turn 1: pinned_tab refusal -> untainted question committed to SessionService + gemini flag set.

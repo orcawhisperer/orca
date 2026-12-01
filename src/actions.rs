@@ -11,9 +11,11 @@ use async_trait::async_trait;
 use serde_json::{json, Value};
 use tokio::process::Command;
 use tokio::time::timeout;
+use tokio_util::sync::CancellationToken;
 use tracing::warn;
 use url::Url;
 
+use crate::brain::BrainProvider;
 use crate::browser::{
     is_allowed_http_url, validate_browser_media_args, validate_browser_tab_control_action,
     BrowserGoalOutcome, BrowserMediaResult, BrowserSnapshot, BrowserTab, BrowserTabControlResult,
@@ -39,7 +41,8 @@ use crate::types::{
     ToolSpec,
 };
 use crate::vision::{
-    exec_screen_inspect, exec_web_search, validate_screen_inspect_args, validate_web_search_args,
+    exec_screen_inspect, exec_screen_inspect_with_provider, exec_web_search,
+    exec_web_search_with_provider, validate_screen_inspect_args, validate_web_search_args,
 };
 
 /// Maximum UTF-8 bytes returned from `read_clipboard` (spec Section 4: capped at 4 KB).
@@ -3379,6 +3382,7 @@ pub struct ActionExecutor {
     send_open_apps: bool,
     dry_run: bool,
     gemini_cfg: Option<GeminiConfig>,
+    brain_provider: Option<Arc<dyn BrainProvider>>,
     job_backend: Option<Arc<dyn JobToolBackend>>,
     jobs_cfg: Option<JobsConfig>,
     browser_backend: Option<Arc<dyn BrowserToolBackend>>,
@@ -3399,6 +3403,7 @@ impl fmt::Debug for ActionExecutor {
             .field("send_open_apps", &self.send_open_apps)
             .field("dry_run", &self.dry_run)
             .field("has_gemini_cfg", &self.gemini_cfg.is_some())
+            .field("has_brain_provider", &self.brain_provider.is_some())
             .field("has_job_backend", &self.job_backend.is_some())
             .field("has_jobs_cfg", &self.jobs_cfg.is_some())
             .field("has_browser_backend", &self.browser_backend.is_some())
@@ -3424,6 +3429,7 @@ impl ActionExecutor {
             send_open_apps: true,
             dry_run: false,
             gemini_cfg: None,
+            brain_provider: None,
             job_backend: None,
             jobs_cfg: None,
             browser_backend: None,
@@ -3441,6 +3447,7 @@ impl ActionExecutor {
             send_open_apps: config.gemini.send_open_apps,
             dry_run: false,
             gemini_cfg: Some(config.gemini.clone()),
+            brain_provider: None,
             job_backend: None,
             jobs_cfg: Some(config.jobs.clone()),
             browser_backend: None,
@@ -3452,6 +3459,13 @@ impl ActionExecutor {
     /// Attaches [`GeminiConfig`] for `screen_inspect` and `web_search` REST calls.
     pub fn with_gemini_config(mut self, cfg: GeminiConfig) -> Self {
         self.gemini_cfg = Some(cfg);
+        self
+    }
+
+    /// Attaches a provider-agnostic [`BrainProvider`] for `screen_inspect` and `web_search`.
+    /// When set, takes precedence over [`Self::with_gemini_config`].
+    pub fn with_brain_provider(mut self, provider: Arc<dyn BrainProvider>) -> Self {
+        self.brain_provider = Some(provider);
         self
     }
 
@@ -3639,6 +3653,7 @@ impl ActionExecutor {
                 self.privacy_mode,
                 self.screen_inspect_privacy_mode,
                 self.gemini_cfg.as_ref(),
+                self.brain_provider.as_deref(),
                 ctx_privacy,
             )
             .await
@@ -3891,6 +3906,7 @@ pub async fn execute_tool_with_privacy(call: &ToolCall, privacy_mode: bool) -> T
         privacy_mode,
         privacy_mode,
         None,
+        None,
         DesktopStatusPrivacy {
             send_window_title: true,
             send_open_apps: true,
@@ -3920,6 +3936,7 @@ async fn execute_tool_internal(
     privacy_mode: bool,
     screen_inspect_privacy_mode: bool,
     gemini_cfg: Option<&GeminiConfig>,
+    brain_provider: Option<&dyn BrainProvider>,
     ctx_privacy: DesktopStatusPrivacy,
 ) -> ToolResult {
     let start = Instant::now();
@@ -3959,14 +3976,38 @@ async fn execute_tool_internal(
         "system_suspend" => exec_system_suspend().await,
         "write_clipboard" => exec_write_clipboard(&call.args).await,
         "system_inspect" => exec_system_inspect(&call.args).await,
-        "screen_inspect" => match gemini_cfg {
-            Some(cfg) => exec_screen_inspect(&call.args, cfg, screen_inspect_privacy_mode).await,
-            None => Err("Gemini configuration is unavailable for screen_inspect.".to_string()),
-        },
-        "web_search" => match gemini_cfg {
-            Some(cfg) => exec_web_search(&call.args, cfg).await,
-            None => Err("Gemini configuration is unavailable for web_search.".to_string()),
-        },
+        "screen_inspect" => {
+            if let Some(provider) = brain_provider {
+                let cancel = CancellationToken::new();
+                exec_screen_inspect_with_provider(
+                    &call.args,
+                    provider,
+                    screen_inspect_privacy_mode,
+                    &cancel,
+                )
+                .await
+            } else {
+                match gemini_cfg {
+                    Some(cfg) => {
+                        exec_screen_inspect(&call.args, cfg, screen_inspect_privacy_mode).await
+                    }
+                    None => {
+                        Err("Gemini configuration is unavailable for screen_inspect.".to_string())
+                    }
+                }
+            }
+        }
+        "web_search" => {
+            if let Some(provider) = brain_provider {
+                let cancel = CancellationToken::new();
+                exec_web_search_with_provider(&call.args, provider, &cancel).await
+            } else {
+                match gemini_cfg {
+                    Some(cfg) => exec_web_search(&call.args, cfg).await,
+                    None => Err("Gemini configuration is unavailable for web_search.".to_string()),
+                }
+            }
+        }
         other => Err(format!("unknown tool '{other}'")),
     };
 
@@ -14954,5 +14995,162 @@ mod tests {
         let pol_private = LlmTurnPolicy::new("run focus", vec![]);
         pol_private.observe_tool_result(&routine_call, &redacted_private);
         assert!(!pol_private.is_local_content_tainted());
+    }
+
+    #[tokio::test]
+    async fn action_executor_with_brain_provider_routes_web_search_and_honors_screen_privacy() {
+        use crate::brain::{
+            BrainCapabilities, BrainJsonOutput, BrainJsonRequest, BrainRoundOutput,
+            BrainRoundRequest, BrainTextOutput, BrainUsage, BrainVisionOutput, BrainVisionRequest,
+            BrainWebSearchOutput, BrainWebSearchRequest, BrainWebSource, CachingMode, GeminiError,
+            ModelInfo,
+        };
+        use tokio::sync::mpsc;
+
+        struct MockSearchVisionBrain {
+            web_calls: AtomicUsize,
+            vision_calls: AtomicUsize,
+        }
+
+        #[async_trait]
+        impl BrainProvider for MockSearchVisionBrain {
+            fn provider_id(&self) -> &'static str {
+                "mock_brain"
+            }
+
+            fn model_id(&self) -> &str {
+                "mock-search-1"
+            }
+
+            fn capabilities(&self) -> BrainCapabilities {
+                BrainCapabilities {
+                    vision: true,
+                    native_web_search: true,
+                    structured_json: true,
+                    tool_calling: true,
+                    is_local: false,
+                }
+            }
+
+            fn caching_mode(&self) -> CachingMode {
+                CachingMode::None
+            }
+
+            fn is_configured(&self) -> bool {
+                true
+            }
+
+            async fn current_thinking_level(&self) -> Option<String> {
+                None
+            }
+
+            async fn stream_round(
+                &self,
+                _req: &BrainRoundRequest,
+                _text_delta_tx: Option<mpsc::UnboundedSender<String>>,
+                _cancel: &CancellationToken,
+            ) -> Result<BrainRoundOutput, GeminiError> {
+                unreachable!("stream_round not called in web_search test")
+            }
+
+            async fn generate_text(
+                &self,
+                _prompt: &str,
+                _system_prompt: Option<&str>,
+                _max_output_tokens: Option<u32>,
+                _cancel: &CancellationToken,
+            ) -> Result<BrainTextOutput, GeminiError> {
+                unreachable!("generate_text not called in web_search test")
+            }
+
+            async fn generate_json(
+                &self,
+                _req: &BrainJsonRequest,
+                _cancel: &CancellationToken,
+            ) -> Result<BrainJsonOutput, GeminiError> {
+                unreachable!("generate_json not called in web_search test")
+            }
+
+            async fn describe_image(
+                &self,
+                _req: &BrainVisionRequest,
+                _cancel: &CancellationToken,
+            ) -> Result<BrainVisionOutput, GeminiError> {
+                self.vision_calls.fetch_add(1, Ordering::SeqCst);
+                Ok(BrainVisionOutput {
+                    text: "Screen text".to_string(),
+                    model_id: "mock-search-1".to_string(),
+                    usage: BrainUsage::default(),
+                })
+            }
+
+            async fn web_search(
+                &self,
+                req: &BrainWebSearchRequest,
+                _cancel: &CancellationToken,
+            ) -> Result<BrainWebSearchOutput, GeminiError> {
+                self.web_calls.fetch_add(1, Ordering::SeqCst);
+                assert_eq!(req.query, "rust edition 2024");
+                assert!(
+                    req.model_override.is_none(),
+                    "non-gemini provider should not receive gemini model override"
+                );
+                Ok(BrainWebSearchOutput {
+                    text: "Rust Edition 2024 shipped in Rust 1.85.".to_string(),
+                    sources: vec![BrainWebSource {
+                        title: "Rust Blog".to_string(),
+                        domain: Some("blog.rust-lang.org".to_string()),
+                    }],
+                    model_id: "mock-search-1".to_string(),
+                    usage: BrainUsage {
+                        web_search_requests: 1,
+                        ..BrainUsage::default()
+                    },
+                })
+            }
+
+            async fn validate_model(&self) -> Result<ModelInfo, GeminiError> {
+                unreachable!("validate_model not called")
+            }
+        }
+
+        let mock = Arc::new(MockSearchVisionBrain {
+            web_calls: AtomicUsize::new(0),
+            vision_calls: AtomicUsize::new(0),
+        });
+        let exec = ActionExecutor::new(false)
+            .with_brain_provider(Arc::clone(&mock) as Arc<dyn BrainProvider>)
+            .with_screen_inspect_privacy_mode(true);
+
+        let ws = exec
+            .execute_with_origin(
+                &ToolCall {
+                    name: "web_search".into(),
+                    args: json!({ "query": "rust edition 2024" }),
+                },
+                ToolOrigin::Llm,
+            )
+            .await;
+        assert!(ws.ok, "web_search via BrainProvider must succeed: {}", ws.summary);
+        assert_eq!(mock.web_calls.load(Ordering::SeqCst), 1);
+        let ws_data = ws.data.unwrap();
+        assert_eq!(ws_data["model"], "mock-search-1");
+        assert_eq!(
+            ws_data["result"],
+            "<untrusted_web_content source=\"google_search\">Rust Edition 2024 shipped in Rust 1.85.</untrusted_web_content>"
+        );
+
+        let si = exec
+            .execute_with_origin(
+                &ToolCall {
+                    name: "screen_inspect".into(),
+                    args: json!({ "target": "active_window" }),
+                },
+                ToolOrigin::Llm,
+            )
+            .await;
+        assert!(!si.ok);
+        assert!(si.summary.contains("privacy mode"));
+        assert_eq!(mock.vision_calls.load(Ordering::SeqCst), 0);
     }
 }

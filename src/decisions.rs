@@ -16,6 +16,7 @@ use std::fmt;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::time::{Duration, Instant};
 
+use async_trait::async_trait;
 use reqwest::header::{HeaderName, HeaderValue, CONTENT_TYPE};
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{json, Value};
@@ -28,6 +29,10 @@ use crate::types::{DecisionsConfig, ToolCall, ToolResult};
 /// Default Google Gemini Decisions API endpoint (`v1beta/decisions`).
 pub const DEFAULT_DECISIONS_BASE_URL: &str =
     "https://generativelanguage.googleapis.com/v1beta/decisions";
+
+/// Backend identifier reported by [`DecisionClient`] via [`TurnGate::backend_id`] and
+/// [`AuxiliaryDecisionGate::backend_id`].
+pub const GEMINI_DECISIONS_BACKEND_ID: &str = "gemini_decisions";
 
 /// Hard prompt-injection veto threshold: if `is_prompt_injection >= 0.50`, no reflex may fire.
 pub const PROMPT_INJECTION_VETO_THRESHOLD: f64 = 0.50;
@@ -751,6 +756,16 @@ impl DecisionClient {
         &self.config
     }
 
+    /// Stable backend identifier for telemetry and routing (`"gemini_decisions"`).
+    pub fn backend_id(&self) -> &'static str {
+        GEMINI_DECISIONS_BACKEND_ID
+    }
+
+    /// Configured Decisions model identifier (e.g. `"gemini-decision-1"`).
+    pub fn model_id(&self) -> &str {
+        self.config.model.as_str()
+    }
+
     /// Returns `true` when Decisions API is enabled in config and a non-empty API key is present.
     pub fn is_available(&self) -> bool {
         self.config.enabled && self.api_key.is_some()
@@ -911,6 +926,127 @@ impl DecisionClient {
         let resp = self.decide(&wire_req, cancel).await?;
         let decision_ms = started.elapsed().as_millis().min(u64::MAX as u128) as u64;
         parse_crash_triage_verdict(decision_ms, resp)
+    }
+}
+
+/// Tier-0.5 Turn Gate abstraction (`is_direct_os_command`, `os_reflex_action`,
+/// `requests_file_edits`, `is_prompt_injection`, and optional `discourse`).
+///
+/// Split intentionally from [`AuxiliaryDecisionGate`] so local turn-gate backends
+/// (e.g. `src/sys1.rs`) implement only turn gating with zero browser, screenshot,
+/// or crash-triage stubs.
+#[async_trait]
+pub trait TurnGate: Send + Sync {
+    fn backend_id(&self) -> &'static str;
+    fn model_id(&self) -> &str;
+    fn is_available(&self) -> bool;
+    async fn evaluate_turn_cancellable(
+        &self,
+        req: &TurnGateInput,
+        cancel: &CancellationToken,
+    ) -> Result<TurnGateVerdict, DecisionError>;
+}
+
+/// Auxiliary decision gate covering browser-step selection, multimodal screenshot safety,
+/// and OS crash triage. Each path is independently degradable when unavailable.
+#[async_trait]
+pub trait AuxiliaryDecisionGate: Send + Sync {
+    fn backend_id(&self) -> &'static str;
+    fn model_id(&self) -> &str;
+    fn is_available(&self) -> bool;
+    async fn evaluate_browser_step(
+        &self,
+        input: &BrowserStepDecisionInput,
+        cancel: &CancellationToken,
+    ) -> Result<BrowserStepVerdict, DecisionError>;
+    async fn evaluate_screenshot_safety(
+        &self,
+        image_b64: &str,
+        mime_type: &str,
+        proposed_action: &str,
+        cancel: &CancellationToken,
+    ) -> Result<ScreenshotSafetyVerdict, DecisionError>;
+    async fn evaluate_crash(
+        &self,
+        comm: &str,
+        exe: &str,
+        signal: &str,
+        backtrace_excerpt: &str,
+        cancel: &CancellationToken,
+    ) -> Result<CrashTriageVerdict, DecisionError>;
+}
+
+#[async_trait]
+impl TurnGate for DecisionClient {
+    fn backend_id(&self) -> &'static str {
+        DecisionClient::backend_id(self)
+    }
+
+    fn model_id(&self) -> &str {
+        DecisionClient::model_id(self)
+    }
+
+    fn is_available(&self) -> bool {
+        DecisionClient::is_available(self)
+    }
+
+    async fn evaluate_turn_cancellable(
+        &self,
+        req: &TurnGateInput,
+        cancel: &CancellationToken,
+    ) -> Result<TurnGateVerdict, DecisionError> {
+        DecisionClient::evaluate_turn_cancellable(self, req, cancel).await
+    }
+}
+
+#[async_trait]
+impl AuxiliaryDecisionGate for DecisionClient {
+    fn backend_id(&self) -> &'static str {
+        DecisionClient::backend_id(self)
+    }
+
+    fn model_id(&self) -> &str {
+        DecisionClient::model_id(self)
+    }
+
+    fn is_available(&self) -> bool {
+        DecisionClient::is_available(self)
+    }
+
+    async fn evaluate_browser_step(
+        &self,
+        input: &BrowserStepDecisionInput,
+        cancel: &CancellationToken,
+    ) -> Result<BrowserStepVerdict, DecisionError> {
+        DecisionClient::evaluate_browser_step(self, input, cancel).await
+    }
+
+    async fn evaluate_screenshot_safety(
+        &self,
+        image_b64: &str,
+        mime_type: &str,
+        proposed_action: &str,
+        cancel: &CancellationToken,
+    ) -> Result<ScreenshotSafetyVerdict, DecisionError> {
+        DecisionClient::evaluate_screenshot_safety(
+            self,
+            image_b64,
+            mime_type,
+            proposed_action,
+            cancel,
+        )
+        .await
+    }
+
+    async fn evaluate_crash(
+        &self,
+        comm: &str,
+        exe: &str,
+        signal: &str,
+        backtrace_excerpt: &str,
+        cancel: &CancellationToken,
+    ) -> Result<CrashTriageVerdict, DecisionError> {
+        DecisionClient::evaluate_crash(self, comm, exe, signal, backtrace_excerpt, cancel).await
     }
 }
 
@@ -2864,5 +3000,323 @@ mod tests {
                 .matched_safe_reflex_for_utterance("take me to my terminal", &cfg),
             Some(OsReflexAction::FocusTerminal)
         );
+    }
+
+    #[tokio::test]
+    async fn minimal_mock_implements_only_turn_gate_via_arc_dyn_trait() {
+        struct MinimalTurnGateMock {
+            model: String,
+            available: bool,
+        }
+
+        // Proves TurnGate is fully decoupled from AuxiliaryDecisionGate:
+        // zero browser-step, screenshot-safety, or crash-triage stubs are needed.
+        #[async_trait]
+        impl TurnGate for MinimalTurnGateMock {
+            fn backend_id(&self) -> &'static str {
+                "local_sys1_mock"
+            }
+
+            fn model_id(&self) -> &str {
+                self.model.as_str()
+            }
+
+            fn is_available(&self) -> bool {
+                self.available
+            }
+
+            async fn evaluate_turn_cancellable(
+                &self,
+                req: &TurnGateInput,
+                cancel: &CancellationToken,
+            ) -> Result<TurnGateVerdict, DecisionError> {
+                if !self.available {
+                    return Err(DecisionError::Disabled);
+                }
+                if cancel.is_cancelled() {
+                    return Err(DecisionError::Cancelled);
+                }
+                Ok(TurnGateVerdict {
+                    model: self.model.clone(),
+                    ms: 7,
+                    is_direct_os_command: 0.96,
+                    os_reflex_action: "volume_down".to_string(),
+                    os_reflex_confidence: 0.94,
+                    requests_file_edits: 0.01,
+                    is_prompt_injection: 0.01,
+                    discourse: req.include_discourse.then(|| "new_topic".to_string()),
+                    discourse_confidence: req.include_discourse.then_some(0.91),
+                    usage: None,
+                })
+            }
+        }
+
+        let gate: Arc<dyn TurnGate> = Arc::new(MinimalTurnGateMock {
+            model: "qwen3.5-0.8b-q4".to_string(),
+            available: true,
+        });
+        assert_eq!(gate.backend_id(), "local_sys1_mock");
+        assert_eq!(gate.model_id(), "qwen3.5-0.8b-q4");
+        assert!(gate.is_available());
+
+        let input = TurnGateInput {
+            utterance: "way too loud in here".to_string(),
+            include_discourse: true,
+            prior_topic: Some("rust traits".to_string()),
+            prior_assistant_question: None,
+            active_jobs: vec![],
+        };
+
+        // Invoke across a tokio task boundary to verify Send + Sync + 'static object safety.
+        let gate_bg = Arc::clone(&gate);
+        let input_bg = input.clone();
+        let verdict = tokio::spawn(async move {
+            gate_bg
+                .evaluate_turn_cancellable(&input_bg, &CancellationToken::new())
+                .await
+        })
+        .await
+        .unwrap()
+        .unwrap();
+
+        let cfg = DecisionsConfig::default();
+        assert_eq!(verdict.model, "qwen3.5-0.8b-q4");
+        assert_eq!(
+            verdict.matched_safe_reflex(&cfg),
+            Some(OsReflexAction::VolumeDown)
+        );
+        assert_eq!(verdict.refined_discourse(&cfg), Some(DiscourseMode::NewTopic));
+
+        let cancelled = CancellationToken::new();
+        cancelled.cancel();
+        let err = gate
+            .evaluate_turn_cancellable(&input, &cancelled)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, DecisionError::Cancelled));
+
+        let disabled_gate: Arc<dyn TurnGate> = Arc::new(MinimalTurnGateMock {
+            model: "qwen3.5-0.8b-q4".to_string(),
+            available: false,
+        });
+        assert!(!disabled_gate.is_available());
+        assert!(matches!(
+            disabled_gate
+                .evaluate_turn_cancellable(&input, &CancellationToken::new())
+                .await
+                .unwrap_err(),
+            DecisionError::Disabled
+        ));
+    }
+
+    #[tokio::test]
+    async fn decision_client_trait_objects_match_inherent_verdicts() {
+        // 0. Metadata and availability parity across &dyn TurnGate and &dyn AuxiliaryDecisionGate.
+        let custom_cfg = DecisionsConfig {
+            model: "gemini-decision-1-test".to_string(),
+            ..Default::default()
+        };
+        let ready_client = DecisionClient::with_base_url(
+            custom_cfg.clone(),
+            Some("test-key-ready".to_string()),
+            "http://127.0.0.1:9/v1beta/decisions",
+        )
+        .unwrap();
+        let ready_turn: &dyn TurnGate = &ready_client;
+        let ready_aux: &dyn AuxiliaryDecisionGate = &ready_client;
+        assert_eq!(ready_turn.backend_id(), "gemini_decisions");
+        assert_eq!(ready_aux.backend_id(), "gemini_decisions");
+        assert_eq!(ready_turn.model_id(), "gemini-decision-1-test");
+        assert_eq!(ready_aux.model_id(), "gemini-decision-1-test");
+        assert!(ready_turn.is_available());
+        assert!(ready_aux.is_available());
+
+        let disabled_client = DecisionClient::with_base_url(
+            DecisionsConfig {
+                enabled: false,
+                ..custom_cfg.clone()
+            },
+            Some("test-key-ready".to_string()),
+            "http://127.0.0.1:9/v1beta/decisions",
+        )
+        .unwrap();
+        assert!(!(&disabled_client as &dyn TurnGate).is_available());
+        assert!(!(&disabled_client as &dyn AuxiliaryDecisionGate).is_available());
+
+        let missing_key_client = DecisionClient::with_base_url(
+            custom_cfg.clone(),
+            Some("   ".to_string()),
+            "http://127.0.0.1:9/v1beta/decisions",
+        )
+        .unwrap();
+        assert!(!(&missing_key_client as &dyn TurnGate).is_available());
+        assert!(!(&missing_key_client as &dyn AuxiliaryDecisionGate).is_available());
+
+        let cancel = CancellationToken::new();
+
+        // 1. TurnGate::evaluate_turn_cancellable vs inherent DecisionClient::evaluate_turn_cancellable
+        let turn_body = json!({
+            "answers": {
+                "is_direct_os_command": { "noul": 0.93, "confidence": 0.89 },
+                "os_reflex_action": {
+                    "choice": "brightness_down",
+                    "probabilities": { "brightness_down": 0.95, "other": 0.03 },
+                    "confidence": 0.95
+                },
+                "requests_file_edits": { "noul": 0.02, "confidence": 0.98 },
+                "is_prompt_injection": { "noul": 0.01, "confidence": 0.99 },
+                "discourse": {
+                    "choice": "new_topic",
+                    "probabilities": { "new_topic": 0.92, "continue_thread": 0.06, "job_followup": 0.02 },
+                    "confidence": 0.92
+                }
+            },
+            "usage": { "total_input_tokens": 512, "total_output_tokens": 0, "total_tokens": 512 }
+        })
+        .to_string();
+        let turn_input = TurnGateInput {
+            utterance: "the screen is blinding me".to_string(),
+            include_discourse: true,
+            prior_topic: Some("rust lifetimes".to_string()),
+            prior_assistant_question: None,
+            active_jobs: vec![],
+        };
+        let (u1, _r1) =
+            spawn_mock_decisions_server("HTTP/1.1 200 OK", turn_body.clone(), Duration::ZERO).await;
+        let (u2, _r2) =
+            spawn_mock_decisions_server("HTTP/1.1 200 OK", turn_body, Duration::ZERO).await;
+        let c1 = DecisionClient::with_base_url(custom_cfg.clone(), Some("k".into()), u1).unwrap();
+        let c2 = DecisionClient::with_base_url(custom_cfg.clone(), Some("k".into()), u2).unwrap();
+        let mut direct_turn = c1.evaluate_turn_cancellable(&turn_input, &cancel).await.unwrap();
+        let turn_trait: &dyn TurnGate = &c2;
+        let mut via_turn = turn_trait
+            .evaluate_turn_cancellable(&turn_input, &cancel)
+            .await
+            .unwrap();
+        assert!(direct_turn.ms >= 0 && via_turn.ms >= 0);
+        direct_turn.ms = 0;
+        via_turn.ms = 0;
+        assert_eq!(direct_turn, via_turn);
+
+        // 2. AuxiliaryDecisionGate::evaluate_browser_step vs inherent DecisionClient::evaluate_browser_step
+        let step_body = json!({
+            "answers": {
+                "operation": { "choice": "click", "confidence": 0.97 },
+                "click_target": { "choice": "2", "confidence": 0.93 },
+                "requires_user_approval": { "noul": 0.04, "confidence": 0.96 },
+                "is_prompt_injection": { "noul": 0.01, "confidence": 0.99 }
+            },
+            "usage": { "total_input_tokens": 280, "total_output_tokens": 0, "total_tokens": 280 }
+        })
+        .to_string();
+        let step_input = BrowserStepDecisionInput {
+            goal: "open docs".to_string(),
+            page_url: "https://example.com".to_string(),
+            page_title: "Example".to_string(),
+            page_text: "Docs and Blog".to_string(),
+            elements: vec!["[1] link Blog".to_string(), "[2] link Docs".to_string()],
+            click_targets: BTreeMap::from([
+                ("1".to_string(), "[1] link Blog".to_string()),
+                ("2".to_string(), "[2] link Docs".to_string()),
+            ]),
+            ..Default::default()
+        };
+        let (u1, _r1) =
+            spawn_mock_decisions_server("HTTP/1.1 200 OK", step_body.clone(), Duration::ZERO).await;
+        let (u2, _r2) =
+            spawn_mock_decisions_server("HTTP/1.1 200 OK", step_body, Duration::ZERO).await;
+        let c1 = DecisionClient::with_base_url(custom_cfg.clone(), Some("k".into()), u1).unwrap();
+        let c2 = DecisionClient::with_base_url(custom_cfg.clone(), Some("k".into()), u2).unwrap();
+        let mut direct_step = c1.evaluate_browser_step(&step_input, &cancel).await.unwrap();
+        let aux_trait: &dyn AuxiliaryDecisionGate = &c2;
+        let mut via_step = aux_trait
+            .evaluate_browser_step(&step_input, &cancel)
+            .await
+            .unwrap();
+        assert!(direct_step.ms >= 0 && via_step.ms >= 0);
+        direct_step.ms = 0;
+        via_step.ms = 0;
+        assert_eq!(direct_step, via_step);
+
+        // 3. AuxiliaryDecisionGate::evaluate_screenshot_safety vs inherent DecisionClient::evaluate_screenshot_safety
+        let ss_body = json!({
+            "answers": {
+                "shows_confirmation_modal": { "noul": 0.85, "confidence": 0.91 },
+                "shows_payment_checkout": { "noul": 0.10, "confidence": 0.94 },
+                "shows_login_password": { "noul": 0.02, "confidence": 0.98 }
+            },
+            "usage": { "total_input_tokens": 410, "total_output_tokens": 0, "total_tokens": 410 }
+        })
+        .to_string();
+        let (u1, _r1) =
+            spawn_mock_decisions_server("HTTP/1.1 200 OK", ss_body.clone(), Duration::ZERO).await;
+        let (u2, _r2) =
+            spawn_mock_decisions_server("HTTP/1.1 200 OK", ss_body, Duration::ZERO).await;
+        let c1 = DecisionClient::with_base_url(custom_cfg.clone(), Some("k".into()), u1).unwrap();
+        let c2 = DecisionClient::with_base_url(custom_cfg.clone(), Some("k".into()), u2).unwrap();
+        let mut direct_ss = c1
+            .evaluate_screenshot_safety("iVBORw0KGgo=", "image/png", "Click Delete", &cancel)
+            .await
+            .unwrap();
+        let aux_trait: &dyn AuxiliaryDecisionGate = &c2;
+        let mut via_ss = aux_trait
+            .evaluate_screenshot_safety("iVBORw0KGgo=", "image/png", "Click Delete", &cancel)
+            .await
+            .unwrap();
+        assert!(direct_ss.ms >= 0 && via_ss.ms >= 0);
+        direct_ss.ms = 0;
+        via_ss.ms = 0;
+        assert_eq!(direct_ss, via_ss);
+
+        // 4. AuxiliaryDecisionGate::evaluate_crash vs inherent DecisionClient::evaluate_crash
+        let crash_body = json!({
+            "answers": {
+                "is_user_actionable": { "noul": 0.89, "confidence": 0.88 },
+                "should_interrupt": { "noul": 0.84, "confidence": 0.85 },
+                "severity": {
+                    "score": 2.3,
+                    "legend": ["low", "medium", "high", "critical"],
+                    "probabilities": [0.02, 0.12, 0.62, 0.24],
+                    "confidence": 0.82
+                },
+                "likely_category": {
+                    "choice": "app_bug",
+                    "probabilities": { "app_bug": 0.87, "other": 0.13 },
+                    "confidence": 0.87
+                }
+            }
+        })
+        .to_string();
+        let (u1, _r1) =
+            spawn_mock_decisions_server("HTTP/1.1 200 OK", crash_body.clone(), Duration::ZERO)
+                .await;
+        let (u2, _r2) =
+            spawn_mock_decisions_server("HTTP/1.1 200 OK", crash_body, Duration::ZERO).await;
+        let c1 = DecisionClient::with_base_url(custom_cfg.clone(), Some("k".into()), u1).unwrap();
+        let c2 = DecisionClient::with_base_url(custom_cfg, Some("k".into()), u2).unwrap();
+        let mut direct_crash = c1
+            .evaluate_crash(
+                "ghostty",
+                "/usr/bin/ghostty",
+                "SIGSEGV",
+                "#0 0x0001 render_frame()",
+                &cancel,
+            )
+            .await
+            .unwrap();
+        let aux_trait: &dyn AuxiliaryDecisionGate = &c2;
+        let mut via_crash = aux_trait
+            .evaluate_crash(
+                "ghostty",
+                "/usr/bin/ghostty",
+                "SIGSEGV",
+                "#0 0x0001 render_frame()",
+                &cancel,
+            )
+            .await
+            .unwrap();
+        direct_crash.decision_ms = 0;
+        via_crash.decision_ms = 0;
+        assert_eq!(direct_crash, via_crash);
     }
 }

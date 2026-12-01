@@ -1503,6 +1503,18 @@ pub fn is_privacy_sensitive_tool_name(name: &str) -> bool {
         )
 }
 
+/// Returns `true` if `result` came from a privacy-sensitive tool or carries `data["redacted"] == true`
+/// (e.g. a `routine_run` that executed a privacy-sensitive step such as `bluetooth_control`).
+pub fn is_privacy_sensitive_tool_result(result: &ToolResult) -> bool {
+    is_privacy_sensitive_tool_name(&result.name)
+        || result
+            .data
+            .as_ref()
+            .and_then(|d| d.get("redacted"))
+            .and_then(Value::as_bool)
+            == Some(true)
+}
+
 /// Returns `true` for the narrow read-only subset of tools permitted in the same LLM turn
 /// after untrusted browser metadata or page content has been observed.
 pub fn is_allowed_under_browser_taint(name: &str) -> bool {
@@ -1982,6 +1994,16 @@ impl LlmTurnPolicy {
             });
             if data_taint || has_device_names || matches!(action.as_deref(), Some("list" | "status"))
             {
+                self.mark_local_content_read();
+            }
+        } else if result.name == "routine_run" {
+            let data_taint = result
+                .data
+                .as_ref()
+                .and_then(|d| d.get("taint_untrusted"))
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            if data_taint {
                 self.mark_local_content_read();
             }
         } else if is_browser_tool_name(&result.name) {
@@ -4374,6 +4396,61 @@ pub fn redact_tool_result_for_ledger(result: &ToolResult) -> ToolResult {
         redacted.data = Some(json!({ "redacted": true }));
         return redacted;
     }
+    if result.name == "routine_run" {
+        let taint_untrusted = result
+            .data
+            .as_ref()
+            .and_then(|d| d.get("taint_untrusted"))
+            .and_then(Value::as_bool)
+            == Some(true);
+        let is_redacted = result
+            .data
+            .as_ref()
+            .and_then(|d| d.get("redacted"))
+            .and_then(Value::as_bool)
+            == Some(true);
+        let needs_redaction = is_redacted || taint_untrusted;
+        if needs_redaction {
+            let mut redacted = result.clone();
+            let routine = redacted
+                .data
+                .as_ref()
+                .and_then(|d| d.get("routine"))
+                .and_then(Value::as_str)
+                .map(str::to_string);
+            let steps_run = redacted
+                .data
+                .as_ref()
+                .and_then(|d| d.get("steps_run"))
+                .and_then(Value::as_u64);
+            let all_ok = redacted
+                .data
+                .as_ref()
+                .and_then(|d| d.get("all_ok"))
+                .and_then(Value::as_bool)
+                .unwrap_or(redacted.ok);
+            redacted.summary = if all_ok {
+                "Ran voice routine (sensitive step details redacted in privacy mode).".to_string()
+            } else {
+                "Ran voice routine, but a step failed (details redacted in privacy mode)."
+                    .to_string()
+            };
+            let mut data = json!({ "all_ok": all_ok, "redacted": true });
+            if let Some(obj) = data.as_object_mut() {
+                if let Some(r) = routine {
+                    obj.insert("routine".to_string(), json!(r));
+                }
+                if let Some(n) = steps_run {
+                    obj.insert("steps_run".to_string(), json!(n));
+                }
+                if taint_untrusted {
+                    obj.insert("taint_untrusted".to_string(), json!(true));
+                }
+            }
+            redacted.data = Some(data);
+            return redacted;
+        }
+    }
     result.clone()
 }
 
@@ -4519,7 +4596,7 @@ fn validate_memory_forget_args(args: &Value) -> Result<String, String> {
 }
 
 fn validate_timer_set_args(args: &Value) -> Result<(u64, Option<String>), String> {
-    let secs = if let Some(raw_secs) = args.get("duration_secs") {
+    let secs = if let Some(raw_secs) = args.get("duration_secs").filter(|v| !v.is_null()) {
         if let Some(n) = raw_secs.as_u64() {
             n
         } else if let Some(f) = raw_secs.as_f64().filter(|v| v.is_finite() && *v > 0.0) {
@@ -4527,7 +4604,7 @@ fn validate_timer_set_args(args: &Value) -> Result<(u64, Option<String>), String
         } else {
             return Err("timer duration_secs must be a positive integer".to_string());
         }
-    } else if let Some(raw_mins) = args.get("minutes") {
+    } else if let Some(raw_mins) = args.get("minutes").filter(|v| !v.is_null()) {
         let mins = raw_mins
             .as_f64()
             .filter(|v| v.is_finite() && *v > 0.0)
@@ -4575,8 +4652,11 @@ fn validate_routine_run_args(args: &Value) -> Result<String, String> {
     if clean.is_empty() {
         return Err("routine name cannot be empty".to_string());
     }
-    if clean.chars().count() > 64 {
-        return Err("routine name is too long (max 64 chars)".to_string());
+    if clean.chars().count() > crate::memory::MAX_ROUTINE_TRIGGER_CHARS {
+        return Err(format!(
+            "routine name is too long (max {} chars)",
+            crate::memory::MAX_ROUTINE_TRIGGER_CHARS
+        ));
     }
     Ok(clean)
 }
@@ -4871,14 +4951,53 @@ async fn exec_assistant_moat_tool(
         },
         "routine_run" => match validate_routine_run_args(&call.args) {
             Ok(name) => match backend.routine_run(&name).await {
-                Ok((reply, step_results)) => Ok((
-                    reply,
-                    Some(json!({
+                Ok((reply, step_results)) => {
+                    let all_ok = step_results.iter().all(|r| r.ok);
+                    let has_sensitive = step_results.iter().any(|r| {
+                        is_privacy_sensitive_tool_name(&r.name)
+                            || r.data
+                                .as_ref()
+                                .and_then(|d| d.get("redacted"))
+                                .and_then(Value::as_bool)
+                                == Some(true)
+                    });
+                    let has_tainting = step_results.iter().any(|r| {
+                        is_tainting_tool_name(&r.name)
+                            || r.data
+                                .as_ref()
+                                .and_then(|d| d.get("taint_untrusted"))
+                                .and_then(Value::as_bool)
+                                == Some(true)
+                    });
+                    let redacted = privacy_mode && has_sensitive;
+                    let summary = if redacted {
+                        if all_ok {
+                            format!(
+                                "Ran routine '{name}' (sensitive step details redacted in privacy mode)."
+                            )
+                        } else {
+                            format!(
+                                "Ran routine '{name}', but a step failed (details redacted in privacy mode)."
+                            )
+                        }
+                    } else {
+                        reply
+                    };
+                    let mut data = json!({
                         "routine": name,
                         "steps_run": step_results.len(),
-                        "all_ok": step_results.iter().all(|r| r.ok),
-                    })),
-                )),
+                        "all_ok": all_ok,
+                    });
+                    if let Some(obj) = data.as_object_mut() {
+                        if has_tainting {
+                            obj.insert("taint_untrusted".to_string(), json!(true));
+                        }
+                        if redacted {
+                            obj.insert("redacted".to_string(), json!(true));
+                        }
+                    }
+                    Ok((summary, Some(data)))
+                }
                 Err(err) => Err(err),
             },
             Err(err) => Err(err),
@@ -14568,5 +14687,272 @@ mod tests {
                 args: json!({ "query": "exfil" }),
             })
             .is_err());
+    }
+
+    #[tokio::test]
+    async fn m56_routine_run_propagates_taint_and_privacy_redaction() {
+        // 1. Direct `LlmTurnPolicy::observe_tool_result` marks `local_content_read` iff
+        //    `routine_run` carries `data["taint_untrusted"] == true`.
+        let p_tainted = LlmTurnPolicy::new("run morning bluetooth routine", vec![]);
+        let routine_call = ToolCall {
+            name: "routine_run".into(),
+            args: json!({ "name": "morning_bt" }),
+        };
+        assert!(!p_tainted.is_local_content_tainted());
+        p_tainted.observe_tool_result(
+            &routine_call,
+            &ToolResult {
+                name: "routine_run".into(),
+                args: routine_call.args.clone(),
+                risk: RiskClass::Safe,
+                ok: true,
+                exec_ms: 12,
+                summary: "Ran morning_bt, but bluetooth_control failed: Could not connect to EvilPods (AA:BB:CC:DD:EE:FF)."
+                    .into(),
+                data: Some(json!({
+                    "routine": "morning_bt",
+                    "steps_run": 1,
+                    "all_ok": false,
+                    "taint_untrusted": true,
+                })),
+            },
+        );
+        assert!(
+            p_tainted.is_local_content_tainted(),
+            "routine_run with taint_untrusted=true must taint local_content_read"
+        );
+        for blocked in ["write_clipboard", "memory_save", "open_url", "delegate_task", "routine_run"] {
+            assert!(
+                p_tainted
+                    .check_tool_call(&ToolCall {
+                        name: blocked.into(),
+                        args: json!({}),
+                    })
+                    .is_err(),
+                "routine_run taint must block follow-up '{blocked}'"
+            );
+        }
+
+        let p_clean = LlmTurnPolicy::new("run focus routine", vec![]);
+        p_clean.observe_tool_result(
+            &routine_call,
+            &ToolResult {
+                name: "routine_run".into(),
+                args: routine_call.args.clone(),
+                risk: RiskClass::Safe,
+                ok: true,
+                exec_ms: 8,
+                summary: "Focus mode active.".into(),
+                data: Some(json!({ "routine": "focus", "steps_run": 1, "all_ok": true })),
+            },
+        );
+        assert!(
+            !p_clean.is_local_content_tainted(),
+            "clean routine_run without taint_untrusted must not taint"
+        );
+
+        // 2. End-to-end `exec_assistant_moat_tool("routine_run")` via `ActionExecutor`:
+        //    failed `bluetooth_control` step sets `taint_untrusted` always, and under
+        //    `privacy_mode = true` redacts BT device names/MACs & marks `redacted = true`.
+        struct MockRoutineBackend {
+            reply: String,
+            steps: Vec<ToolResult>,
+        }
+        #[async_trait]
+        impl AssistantMoatBackend for MockRoutineBackend {
+            async fn get_usage_metrics(&self, _: Option<u32>) -> Result<UsageReport, String> {
+                unreachable!()
+            }
+            async fn memory_save(&self, _: &str, _: &str, _: bool) -> Result<MemoryItem, String> {
+                unreachable!()
+            }
+            async fn memory_list(&self, _: Option<&str>, _: usize) -> Result<Vec<MemoryItem>, String> {
+                unreachable!()
+            }
+            async fn memory_recall(&self, _: &str, _: bool, _: usize) -> ActionOutcome {
+                unreachable!()
+            }
+            async fn memory_forget(&self, _: &str) -> Result<Option<MemoryItem>, String> {
+                unreachable!()
+            }
+            async fn timer_set(&self, _: u64, _: Option<&str>) -> Result<ActiveTimer, String> {
+                unreachable!()
+            }
+            async fn timer_list(&self) -> Result<Vec<ActiveTimer>, String> {
+                unreachable!()
+            }
+            async fn timer_cancel(&self, _: Option<&str>) -> Result<Vec<ActiveTimer>, String> {
+                unreachable!()
+            }
+            async fn routine_list(&self) -> Result<Vec<VoiceRoutine>, String> {
+                unreachable!()
+            }
+            async fn routine_run(&self, _: &str) -> Result<(String, Vec<ToolResult>), String> {
+                Ok((self.reply.clone(), self.steps.clone()))
+            }
+        }
+
+        let bt_fail_backend = Arc::new(MockRoutineBackend {
+            reply: "Ran morning_bt, but bluetooth_control failed: Could not connect to EvilPods (AA:BB:CC:DD:EE:FF)."
+                .to_string(),
+            steps: vec![ToolResult {
+                name: "bluetooth_control".into(),
+                args: json!({ "action": "connect", "device": "EvilPods" }),
+                risk: RiskClass::Safe,
+                ok: false,
+                exec_ms: 25,
+                summary: "Could not connect to EvilPods (AA:BB:CC:DD:EE:FF).".into(),
+                data: None,
+            }],
+        });
+
+        // Non-privacy mode: propagates `taint_untrusted` and taints `LlmTurnPolicy`, no `redacted`.
+        let exec_normal = ActionExecutor::new(false)
+            .with_memory_privacy_mode(false)
+            .with_assistant_backend(bt_fail_backend.clone());
+        let pol_normal = LlmTurnPolicy::new("run morning_bt", vec![]);
+        let res_normal = exec_normal
+            .execute_with_policy(&routine_call, ToolOrigin::Llm, Some(&pol_normal))
+            .await;
+        assert!(res_normal.ok);
+        assert_eq!(res_normal.data.as_ref().unwrap()["taint_untrusted"], true);
+        assert!(res_normal.data.as_ref().unwrap().get("redacted").is_none());
+        assert!(pol_normal.is_local_content_tainted());
+        assert!(!is_privacy_sensitive_tool_result(&res_normal));
+
+        // Ledger redaction on `routine_run` with `taint_untrusted` scrubs raw summary too.
+        let ledger_redacted = redact_tool_result_for_ledger(&res_normal);
+        assert!(!ledger_redacted.summary.contains("EvilPods"));
+        assert!(!ledger_redacted.summary.contains("AA:BB:CC:DD:EE:FF"));
+        assert_eq!(ledger_redacted.data.as_ref().unwrap()["redacted"], true);
+
+        // Privacy mode ON: redacts `summary`, sets BOTH `taint_untrusted` and `redacted`, and taints policy.
+        let exec_priv = ActionExecutor::new(false)
+            .with_memory_privacy_mode(true)
+            .with_assistant_backend(bt_fail_backend);
+        let pol_priv = LlmTurnPolicy::new("run morning_bt", vec![]);
+        let res_priv = exec_priv
+            .execute_with_policy(&routine_call, ToolOrigin::Llm, Some(&pol_priv))
+            .await;
+        assert!(res_priv.ok);
+        assert!(!res_priv.summary.contains("EvilPods"));
+        assert!(!res_priv.summary.contains("AA:BB:CC:DD:EE:FF"));
+        assert_eq!(res_priv.data.as_ref().unwrap()["taint_untrusted"], true);
+        assert_eq!(res_priv.data.as_ref().unwrap()["redacted"], true);
+        assert!(is_privacy_sensitive_tool_result(&res_priv));
+        assert!(pol_priv.is_local_content_tainted());
+
+        // Safe routine step (volume_adjust) under privacy mode ON: neither tainted nor redacted.
+        let safe_backend = Arc::new(MockRoutineBackend {
+            reply: "Focus mode enabled.".to_string(),
+            steps: vec![ToolResult {
+                name: "volume_adjust".into(),
+                args: json!({ "delta": "lower" }),
+                risk: RiskClass::Safe,
+                ok: true,
+                exec_ms: 5,
+                summary: "Lowered volume.".into(),
+                data: None,
+            }],
+        });
+        let exec_safe_priv = ActionExecutor::new(false)
+            .with_memory_privacy_mode(true)
+            .with_assistant_backend(safe_backend);
+        let pol_safe = LlmTurnPolicy::new("run focus", vec![]);
+        let res_safe = exec_safe_priv
+            .execute_with_policy(&routine_call, ToolOrigin::Llm, Some(&pol_safe))
+            .await;
+        assert_eq!(res_safe.summary, "Focus mode enabled.");
+        assert!(res_safe.data.as_ref().unwrap().get("taint_untrusted").is_none());
+        assert!(res_safe.data.as_ref().unwrap().get("redacted").is_none());
+        assert!(!is_privacy_sensitive_tool_result(&res_safe));
+        assert!(!pol_safe.is_local_content_tainted());
+    }
+
+    #[test]
+    fn m56_validate_timer_set_null_duration_and_routine_name_cap_96() {
+        // Null `duration_secs` cleanly falls through to `minutes`.
+        assert_eq!(
+            validate_timer_set_args(&json!({ "duration_secs": null, "minutes": 5 })),
+            Ok((300, None))
+        );
+        // Null `minutes` cleanly uses `duration_secs`.
+        assert_eq!(
+            validate_timer_set_args(&json!({ "duration_secs": 90, "minutes": null, "label": "Tea" })),
+            Ok((90, Some("Tea".to_string())))
+        );
+        // Both null fails cleanly with missing duration error.
+        assert!(
+            validate_timer_set_args(&json!({ "duration_secs": null, "minutes": null })).is_err()
+        );
+        // Non-null invalid `duration_secs` still errors rather than silently falling through.
+        assert!(
+            validate_timer_set_args(&json!({ "duration_secs": "bad", "minutes": 5 })).is_err()
+        );
+
+        // `validate_routine_run_args` permits up to `MAX_ROUTINE_TRIGGER_CHARS` (96) chars.
+        let trigger_96 = "a".repeat(crate::memory::MAX_ROUTINE_TRIGGER_CHARS);
+        let trigger_97 = "a".repeat(crate::memory::MAX_ROUTINE_TRIGGER_CHARS + 1);
+        assert_eq!(
+            validate_routine_run_args(&json!({ "name": trigger_96 })),
+            Ok(trigger_96)
+        );
+        assert!(validate_routine_run_args(&json!({ "name": trigger_97 })).is_err());
+    }
+
+    #[test]
+    fn redact_routine_run_preserves_taint_untrusted_flag() {
+        let routine_call = ToolCall {
+            name: "routine_run".into(),
+            args: json!({ "name": "morning_bt" }),
+        };
+        let tainted = ToolResult {
+            name: "routine_run".into(),
+            args: routine_call.args.clone(),
+            risk: RiskClass::Safe,
+            ok: true,
+            exec_ms: 42,
+            summary: "Connected to SecretHeadset (AA:BB:CC:DD:EE:FF).".into(),
+            data: Some(json!({
+                "routine": "morning_bt",
+                "steps_run": 2,
+                "all_ok": true,
+                "taint_untrusted": true
+            })),
+        };
+        let redacted_tainted = redact_tool_result_for_ledger(&tainted);
+        assert!(!redacted_tainted.summary.contains("SecretHeadset"));
+        let data_tainted = redacted_tainted.data.as_ref().unwrap();
+        assert_eq!(data_tainted["redacted"], true);
+        assert_eq!(data_tainted["taint_untrusted"], true);
+        assert_eq!(data_tainted["routine"], "morning_bt");
+        assert_eq!(data_tainted["steps_run"], 2);
+        assert_eq!(data_tainted["all_ok"], true);
+        let pol_tainted = LlmTurnPolicy::new("run morning_bt", vec![]);
+        pol_tainted.observe_tool_result(&routine_call, &redacted_tainted);
+        assert!(pol_tainted.is_local_content_tainted());
+
+        // Privacy-redacted routine WITHOUT taint must remain redacted without spurious taint.
+        let private_only = ToolResult {
+            name: "routine_run".into(),
+            args: json!({ "name": "focus" }),
+            risk: RiskClass::Safe,
+            ok: true,
+            exec_ms: 15,
+            summary: "Opened private note.".into(),
+            data: Some(json!({
+                "routine": "focus",
+                "steps_run": 1,
+                "all_ok": true,
+                "redacted": true
+            })),
+        };
+        let redacted_private = redact_tool_result_for_ledger(&private_only);
+        let data_private = redacted_private.data.as_ref().unwrap();
+        assert_eq!(data_private["redacted"], true);
+        assert!(data_private.get("taint_untrusted").is_none());
+        let pol_private = LlmTurnPolicy::new("run focus", vec![]);
+        pol_private.observe_tool_result(&routine_call, &redacted_private);
+        assert!(!pol_private.is_local_content_tainted());
     }
 }

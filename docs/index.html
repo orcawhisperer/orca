@@ -306,6 +306,7 @@
     <div class="note">
       <h3>Use a paid Gemini key.</h3>
       <p>On Google’s free tier, your requests may be used to improve Google’s models, including by human reviewers. Paid-tier requests aren’t used for training. For even more privacy, turn on privacy mode: it keeps clipboard text out of your history and switches off screen reading.</p>
+      <p>Because wake word, speech-to-text, Kokoro’s voice, embeddings, routines and built-in commands all run locally, cloud usage is tiny: a real week of daily use (337 requests) cost $0.39, about 6 cents a day. You can check your own spend anytime with <code>orca-ctl usage</code>.</p>
     </div>
   </div>
 </section>
@@ -332,10 +333,10 @@
       <div class="needs">
         <h3>You’ll need</h3>
         <ul class="plain">
-          <li>Omarchy: Arch Linux with Hyprland and omarchy-shell</li>
+          <li>Omarchy: Arch Linux with Hyprland, PipeWire and omarchy-shell</li>
+          <li>Superwhisper for Linux, from Omarchy’s package repository — its free tier includes unlimited offline transcription with Whisper and Cohere models (no paid Pro plan required)</li>
+          <li>A paid Gemini API key (billing enabled so requests aren’t used for training — a real week of daily use, 337 requests, cost $0.39, about 6 cents a day)</li>
           <li>The Rust toolchain, to build Orca</li>
-          <li>Superwhisper for speech-to-text, from Omarchy’s package repository</li>
-          <li>A Gemini API key, ideally on the paid tier</li>
           <li>bubblewrap, and passt so coding jobs can’t reach services on your machine</li>
         </ul>
         <h3>Where it runs</h3>
@@ -405,7 +406,11 @@ hyprctl reload &amp;&amp; hyprctl configerrors</code></pre>
       </details>
       <details>
         <summary>Why do you recommend a paid Gemini key?</summary>
-        <p>On Google’s free tier, prompts may be used to improve Google’s models, including by human reviewers. Under the paid-tier terms they aren’t used for training. For an assistant that hears your desktop, that difference matters.</p>
+        <p>On Google’s free tier, prompts may be used to improve Google’s models, including by human reviewers. Under the paid-tier terms they aren’t used for training. For an assistant that hears your desktop, that difference matters. Because wake word, speech-to-text, Kokoro’s voice, embeddings, routines and built-in commands all run locally, cloud usage stays tiny: a real week of daily use (337 requests) cost $0.39, about 6 cents a day, and you can check yours anytime with <code>orca-ctl usage</code>.</p>
+      </details>
+      <details>
+        <summary>Do I need Superwhisper Pro?</summary>
+        <p>No. Superwhisper for Linux includes unlimited offline local transcription with Whisper and Cohere models on its free tier, which is all Orca uses. A paid Pro plan is only needed for Superwhisper’s optional cloud and AI modes.</p>
       </details>
       <details>
         <summary>Can I just say “Hey Orca”?</summary>
@@ -437,6 +442,7 @@ hyprctl reload &amp;&amp; hyprctl configerrors</code></pre>
   <div class="wrap footer-row">
     <span class="brand brand--footer"><img src="logo.svg" alt="" width="30" height="30"><span class="brand-name">orca</span></span>
     <a href="https://github.com/orcawhisperer/orca">GitHub</a>
+    <a href="https://github.com/orcawhisperer/orca/discussions">Discussions</a>
     <a href="https://github.com/orcawhisperer/orca/issues">Issues</a>
     <a href="https://github.com/orcawhisperer/orca/blob/main/SECURITY.md">Security</a>
     <a href="https://github.com/orcawhisperer/orca/blob/main/CHANGELOG.md">Changelog</a>

@@ -4,6 +4,51 @@ All notable changes to **Orca** are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.1] - 2026-12-01
+
+### Security
+
+- **Delegated Worker Key & Network Isolation:** Added `orcad`-owned `[jobs].agy_pass_gemini_api_key` (default `false`) with dedicated `agy_gemini_api_key_env` scoping and read-only `settings.json` bind mounts, plus `/usr/bin/pasta` host-loopback network isolation for `bwrap` coding workers.
+- **Process Lifecycle & Transient Scope Hardening:** Hardened `systemd-run` worker invocation with `--expand-environment=no` and static `--description`, enforced direct `PR_SET_PDEATHSIG(SIGKILL)` child cleanup, and bypassed `uwsm-app` for paths containing `$` to avoid unit/shell expansion edge cases.
+- **Read-Only `system_inspect` Git Probe Confinement:** Confined `system_inspect` git probes inside read-only `bwrap` sandboxes with gitfile, `commondir`, symlink, and config-override hardening.
+- **Taint Propagation, Privacy Mode & Forensic SQLite Deletion:**
+  - Switched `read_clipboard` to default-deny untrusted taint propagation.
+  - Tainted `memory_recall` results, wrapped recalled turns in `<untrusted_recalled_turn>` delimiters, and excluded tainted turns from FTS5 and semantic embedding indexes.
+  - Restricted `bluetooth_control` to paired devices only with explicit ambiguity errors and untrusted taint propagation.
+  - Unified `is_privacy_sensitive_tool_name` across live turns, UI snapshots, ledger storage, and reflex candidate promotion, and propagated taint and `privacy_mode` redaction through `routine_run`.
+  - Enforced forensic `PRAGMA secure_delete = ON` with FTS5 `'secure-delete'` and `'optimize'` maintenance before `VACUUM`.
+- **Native File Open, UI & Terminal Sanitization:**
+  - Added `.svg` active-content and `Terminal=true` desktop-entry interpreter guards to `file_open`.
+  - Sanitized ANSI CSI/OSC and C1 control sequences across `orca-ctl files find`, `orca-ctl usage`, and `omarchy-shell` A2UI `Model.js` / `copy_button` shared-UI labels.
+
+### Performance & Footprint
+
+- **Event-Driven Mic-Mute Watcher:** Replaced 500 ms `wpctl` subprocess polling with a debounced PipeWire `pactl subscribe` watcher (falling back to 30 s polling only when `pactl` is unavailable), eliminating idle subprocess spawns (`0` idle spawns/hr).
+- **Silence-Gated Wake Inference & Dedicated Thread:** Moved wake-word ONNX inference onto a dedicated `orca-wake-infer` OS thread with pre-allocated tensor views and added silence-gated openWakeWord CNN inference with lossless 1.44 s PCM backfill (`~28 ms` backfill, `max_score_diff < 0.0001`).
+- **Lazy ONNX Sessions, Idle Unload & Heap Trimming:** Added lazy-loading and automatic idle-unloading (`[tts].idle_unload_secs = 300`) for Kokoro-82M FP32 (`with_memory_pattern(false)`) and full-duplex Silero VAD sessions with asynchronous pre-warming on push-to-talk and wake triggers, glibc `malloc_trim(0)` heap reclamation on ONNX unload (Kokoro, BGE embedder, and Silero VAD), and `MALLOC_ARENA_MAX=2` in `orcad.service` — cutting idle daemon memory footprint from ~717 MiB down to ~40–60 MiB.
+
+### Fixed
+
+- **PipeWire / WirePlumber Audio, Recording & Hyprland Controls:**
+  - Added an event-driven `pactl subscribe` idle ducking self-healer to restore WirePlumber-persisted ducked media streams automatically.
+  - Switched screen recording child processes to `Stdio::null()`, deduplicated microphone aliases with automatic PipeWire WebRTC AEC re-pinning, unified `monitor_control` selectors, enforced explicit fullscreen `set`/`unset`, and bounded workspace controls to `1..=100`.
+- **Local File Search, Watcher & Quantized Semantic Embeddings:**
+  - Live-calibrated `bge-small-en-v1.5` INT8 semantic thresholds (`0.61` files / `0.62` ledger) with a median-lift anti-cone gate, Latin accent folding, and full background embedding backfill.
+  - Upgraded FTS5 updates to `O(log N)` rowid-keyed maintenance, preserved `nvim` `:w` saves, dynamically unwatched and purged `.orcaignore` subtrees, added watcher auto-reseed with a 15 s burst-breaker cooldown, cleaned up stale snippets, and made startup reconciliation cancellable.
+- **Wake Capture, Timers & Memory Recall:**
+  - Improved one-breath post-wake capture, added epoch-guarded `Escape` `cancel_active_capture()`, guarded timer completions with wake-pause and active-wake quiet-slot checks, and added a recent unpinned baseline to `<user_memory>` prompt injection.
+- **MV3 Browser Bridge Resilience:**
+  - Added strict exact-tab and path-prefix recovery for navigation timeouts, preserved modal `aria-describedby` context, gated compose search filtering by dialog/focus state, switched tab search to score-first ranking, and scoped tab control actions to the focused window.
+- **Drawer UX, Terminal Handoff & Packaging:**
+  - Made `Open Folder` non-cancelling on starting background jobs, launched terminal handoffs via `uwsm-app -t service`, preserved untruncated `Ask Again` transcript replay, and added `y` / `r` keyboard shortcuts for selected `Activity` turns.
+  - Made `install.sh` binary and plugin installation atomic, rejected `systemd` `ExecStart=` metacharacters in custom `XDG_BIN_HOME`, excluded `tests/` from installed plugin and package trees, and updated `packaging/PKGBUILD` with complete runtime/optional dependencies and the MV3 browser bridge extension payload.
+
+### Changed
+
+- **Docs, Website & Community:** Redesigned the project website around the talking-orca mark, rewrote `README.md` in plain English with upfront requirements and real-world Gemini API usage cost estimates, and enabled GitHub Discussions.
+
+---
+
 ## [0.2.0] - 2026-11-30
 
 ### Added

@@ -1099,7 +1099,7 @@ Item {
         foreground: copyWrap.copied ? root.accentColor : root.foregroundColor
         accent: root.accentColor
         iconText: copyWrap.copied ? "󰄬" : "󰆏"
-        text: copyWrap.copied ? root.copiedLabel : copyWrap.btnLabel
+        text: Model.sanitizeForSharedUi(copyWrap.copied ? root.copiedLabel : copyWrap.btnLabel, Model.MAX_A2UI_BUTTON_LABEL)
         onClicked: {
           var argv = Model.buildCopyArgv(copyWrap.copyText)
           if (!argv) return

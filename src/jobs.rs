@@ -1791,7 +1791,13 @@ impl JobManager {
     }
 
     fn purge_older_than_at(&self, days: u32, now: DateTime<Utc>) -> Result<usize, JobError> {
-        let cutoff = now - chrono::Duration::days(i64::from(days));
+        let cutoff = chrono::Duration::try_days(i64::from(days))
+            .and_then(|d| now.checked_sub_signed(d))
+            .ok_or_else(|| {
+                JobError::InvalidRequest(format!(
+                    "older_than_days value {days} is out of representable date range"
+                ))
+            })?;
         let cutoff_str = cutoff.to_rfc3339();
         let wt_root = self.effective_worktrees_root();
 
@@ -5233,6 +5239,29 @@ mod tests {
             .iter()
             .any(|k| k == "GEMINI_API_KEY"));
         assert!(plain_plan.inject_gemini_api_key.is_none());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn purge_older_than_at_rejects_out_of_range_days_without_panicking() {
+        let root = std::env::temp_dir().join(format!("orca-jobs-purge-oob-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&root).unwrap();
+        let db = root.join("jobs.db");
+        let (mgr, _rx) = JobManager::open(&db, JobsConfig::default(), 0).unwrap();
+        let now = Utc::now();
+
+        let err_max = mgr
+            .purge_at(Some(u32::MAX), now)
+            .expect_err("u32::MAX days must return InvalidRequest rather than panicking");
+        assert!(matches!(err_max, JobError::InvalidRequest(_)));
+
+        let err_huge = mgr
+            .prune_older_than_at(200_000_000, now)
+            .expect_err("out-of-range days must return InvalidRequest rather than panicking");
+        assert!(matches!(err_huge, JobError::InvalidRequest(_)));
+
+        assert_eq!(mgr.purge_at(Some(30), now).unwrap(), 0);
 
         let _ = fs::remove_dir_all(&root);
     }

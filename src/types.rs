@@ -304,6 +304,14 @@ impl Default for WakeConfig {
     }
 }
 
+/// Default Kokoro TTS ONNX session idle unload timeout (`300` seconds = 5 minutes).
+/// Set to `0` to keep the session permanently loaded in memory.
+pub const DEFAULT_TTS_IDLE_UNLOAD_SECS: u64 = 300;
+
+fn default_tts_idle_unload_secs() -> u64 {
+    DEFAULT_TTS_IDLE_UNLOAD_SECS
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct TtsConfig {
@@ -324,6 +332,10 @@ pub struct TtsConfig {
     pub speed: f32,
     /// ONNX intra-op thread count (8 tuned for Apple M1 Pro 8 Firestorm performance cores).
     pub intra_threads: usize,
+    /// Idle timeout in seconds before unloading the Kokoro ONNX session to reclaim RAM
+    /// (default: `300` = 5 minutes; `0` keeps the session permanently loaded).
+    #[serde(default = "default_tts_idle_unload_secs")]
+    pub idle_unload_secs: u64,
     /// Piper binary name/path for Piper fallback.
     pub piper_bin: String,
     /// Piper ONNX model filename inside `models_dir`.
@@ -341,6 +353,7 @@ impl Default for TtsConfig {
             voice: "af_heart".to_string(),
             speed: 1.05,
             intra_threads: 8,
+            idle_unload_secs: default_tts_idle_unload_secs(),
             piper_bin: "piper".to_string(),
             piper_model: "en_US-lessac-medium.onnx".to_string(),
         }
@@ -1291,6 +1304,21 @@ pub trait TtsEngine: Send + Sync {
     fn sample_rate_hz(&self) -> u32;
     /// Synthesize a single sentence or phrase into mono S16_LE PCM.
     async fn synthesize(&self, text: &str) -> Result<TtsAudio, TtsError>;
+    /// Idempotently pre-loads any lazy TTS model session so subsequent synthesis avoids cold-load
+    /// latency. Returns `Ok(true)` if a session was newly loaded, `Ok(false)` if already loaded
+    /// or not applicable.
+    fn prewarm(&self) -> Result<bool, TtsError> {
+        Ok(false)
+    }
+    /// Drops any idle heavy TTS model session to reclaim RAM. Returns `true` if a session was
+    /// unloaded.
+    fn unload_if_idle(&self) -> bool {
+        false
+    }
+    /// Returns `true` when the engine's heavy synthesis session is currently resident in RAM.
+    fn is_session_loaded(&self) -> bool {
+        false
+    }
 }
 
 /// Complete telemetry & training record matching Section 5 of `v0_build_spec.md`.
@@ -2261,5 +2289,59 @@ mod tests {
         assert!(!is_valid_env_var_name("BAD=VALUE"));
         assert!(!is_valid_env_var_name("BAD SPACE"));
         assert!(!is_valid_env_var_name(&"A".repeat(129)));
+    }
+
+    #[test]
+    fn tts_config_idle_unload_secs_default_and_override() {
+        let cfg = TtsConfig::default();
+        assert_eq!(cfg.idle_unload_secs, DEFAULT_TTS_IDLE_UNLOAD_SECS);
+        assert_eq!(cfg.idle_unload_secs, 300);
+        assert_eq!(Config::default().tts.idle_unload_secs, 300);
+
+        let partial_json: TtsConfig =
+            serde_json::from_str(r#"{"engine":"kokoro","voice":"af_heart"}"#)
+                .expect("partial TtsConfig JSON should default idle_unload_secs");
+        assert_eq!(partial_json.idle_unload_secs, 300);
+
+        let disabled_json: TtsConfig = serde_json::from_str(r#"{"idle_unload_secs":0}"#)
+            .expect("explicit 0 override should deserialize");
+        assert_eq!(disabled_json.idle_unload_secs, 0);
+
+        let partial_toml: Config = toml::from_str("[tts]\nengine = \"kokoro\"\n")
+            .expect("partial [tts] TOML should default idle_unload_secs");
+        assert_eq!(partial_toml.tts.idle_unload_secs, 300);
+
+        let override_toml: Config =
+            toml::from_str("[tts]\nidle_unload_secs = 0\n")
+                .expect("explicit TOML override idle_unload_secs = 0");
+        assert_eq!(override_toml.tts.idle_unload_secs, 0);
+    }
+
+    #[test]
+    fn tts_engine_trait_default_lifecycle_methods_are_backward_compatible() {
+        struct MinimalTts;
+
+        #[async_trait]
+        impl TtsEngine for MinimalTts {
+            fn name(&self) -> &'static str {
+                "minimal"
+            }
+
+            fn sample_rate_hz(&self) -> u32 {
+                24_000
+            }
+
+            async fn synthesize(&self, _text: &str) -> Result<TtsAudio, TtsError> {
+                Ok(TtsAudio {
+                    pcm_i16: Vec::new(),
+                    sample_rate_hz: 24_000,
+                })
+            }
+        }
+
+        let engine: Box<dyn TtsEngine> = Box::new(MinimalTts);
+        assert!(!engine.is_session_loaded());
+        assert!(!engine.prewarm().expect("default prewarm succeeds"));
+        assert!(!engine.unload_if_idle());
     }
 }

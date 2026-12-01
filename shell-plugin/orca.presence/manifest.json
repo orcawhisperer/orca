@@ -2,10 +2,10 @@
   "schemaVersion": 1,
   "id": "orca.presence",
   "name": "Orca",
-  "version": "1.0.0",
+  "version": "0.2.1",
   "author": "Orca",
   "license": "Apache-2.0",
-  "description": "Ambient presence pill, bar orb, and live voice drawer for Orca v0",
+  "description": "Ambient presence pill, bar orb, and live voice drawer for Orca",
   "kinds": [
     "service",
     "bar-widget"

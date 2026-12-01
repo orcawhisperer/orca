@@ -768,7 +768,13 @@ impl Ledger {
         days: u32,
         now: DateTime<Utc>,
     ) -> Result<usize, LedgerError> {
-        let cutoff = now - chrono::Duration::days(i64::from(days));
+        let cutoff = chrono::Duration::try_days(i64::from(days))
+            .and_then(|d| now.checked_sub_signed(d))
+            .ok_or_else(|| {
+                LedgerError::InvalidInput(format!(
+                    "older_than_days value {days} is out of representable date range"
+                ))
+            })?;
         let cutoff_str = cutoff.to_rfc3339();
 
         let conn = self.conn.lock().map_err(|_| LedgerError::LockPoisoned)?;
@@ -1064,9 +1070,9 @@ impl Ledger {
     ) -> Result<ExportDatasetStats, LedgerError> {
         let validated_out = validate_export_path(out_path, self.path.as_deref(), None)?;
         let turns = self.all_turns()?;
-        let cutoff = opts
-            .since_days
-            .map(|days| now - chrono::Duration::days(i64::from(days)));
+        let cutoff = opts.since_days.and_then(|days| {
+            chrono::Duration::try_days(i64::from(days)).and_then(|d| now.checked_sub_signed(d))
+        });
         let cutoff_str = cutoff.map(|dt| dt.to_rfc3339());
 
         let (tmp_path, file) = create_private_export_temp_file(&validated_out)?;
@@ -3015,11 +3021,9 @@ impl Ledger {
         let since_dt = since_clean
             .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
             .map(|dt| dt.with_timezone(&Utc));
-        let coarse_sql_cutoff = since_dt.map(|dt| {
-            (dt - chrono::Duration::days(1))
-                .format("%Y-%m-%d")
-                .to_string()
-        });
+        let coarse_sql_cutoff = since_dt
+            .and_then(|dt| dt.checked_sub_signed(chrono::Duration::days(1)))
+            .map(|dt| dt.format("%Y-%m-%d").to_string());
 
         let conn = self.conn.lock().map_err(|_| LedgerError::LockPoisoned)?;
         let mut snap = RawUsageSnapshot::default();
@@ -3452,11 +3456,9 @@ fn query_api_usage_rows(
     let since_dt = since_clean
         .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
         .map(|dt| dt.with_timezone(&Utc));
-    let coarse_sql_cutoff = since_dt.map(|dt| {
-        (dt - chrono::Duration::days(1))
-            .format("%Y-%m-%d")
-            .to_string()
-    });
+    let coarse_sql_cutoff = since_dt
+        .and_then(|dt| dt.checked_sub_signed(chrono::Duration::days(1)))
+        .map(|dt| dt.format("%Y-%m-%d").to_string());
 
     let sql = if coarse_sql_cutoff.is_some() {
         r#"
@@ -3624,8 +3626,15 @@ fn sanitize_reflex_candidate_phrase(
     tool_names: &[String],
     privacy_mode: bool,
 ) -> Option<String> {
+    // Zero-tool conversational prompts cannot become local `routines.toml` macros.
+    if tool_names.is_empty() {
+        return None;
+    }
     if privacy_mode {
-        if tool_names.iter().any(|t| is_sensitive_reflex_tool(t)) {
+        if !tool_names.iter().all(|t| {
+            let norm = t.trim().to_ascii_lowercase();
+            crate::memory::is_routine_tool_allowed(&norm) && !is_sensitive_reflex_tool(&norm)
+        }) {
             return None;
         }
         if reply_text
@@ -4915,6 +4924,12 @@ fn is_tainting_tool_call(name: &str, args: &Value, data: Option<&Value>) -> bool
         return data_taint
             || has_device_names
             || matches!(action.as_deref(), Some("list" | "status"));
+    }
+    if norm == "routine_run" {
+        return data
+            .and_then(|d| d.get("taint_untrusted"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
     }
     if norm == "file_find" {
         if args
@@ -9199,5 +9214,130 @@ mod tests {
         }
         assert!(!is_sensitive_reflex_tool("set_volume"));
         assert!(!is_sensitive_reflex_tool("monitor_control"));
+    }
+
+    #[test]
+    fn m56_reflex_candidates_reject_zero_tool_and_non_routine_in_privacy_mode() {
+        let ledger = Ledger::open_in_memory().unwrap();
+        let add_repeated = |prefix: &str, phrase: &str, tools: &[&str]| {
+            for i in 0..3 {
+                let mut t = sample_turn(
+                    &format!("{prefix}-{i}"),
+                    &format!("2026-11-29T12:0{i}:00Z"),
+                    RouteKind::GeminiFlash,
+                    500,
+                    Some(100),
+                );
+                t.transcript_raw = phrase.to_string();
+                t.tool_calls = tools
+                    .iter()
+                    .map(|name| ToolResult {
+                        name: (*name).to_string(),
+                        args: json!({}),
+                        risk: RiskClass::Safe,
+                        ok: true,
+                        exec_ms: 10,
+                        summary: "ok".to_string(),
+                        data: None,
+                    })
+                    .collect();
+                ledger.insert_turn(&t).unwrap();
+            }
+        };
+
+        // Zero-tool private conversational prompt (cannot be a routine in ANY mode).
+        add_repeated("zero", "explain my private lab results", &[]);
+        // Non-routine tools (`timer_set`, `open_url`) must not leak in privacy mode.
+        add_repeated("timer", "set a timer for ten minutes", &["timer_set"]);
+        add_repeated("url", "open secret internal wiki", &["open_url"]);
+        // Routine-allowed but privacy-sensitive (`bluetooth_control`) must not leak in privacy mode.
+        add_repeated("bt", "connect my private headphones", &["bluetooth_control"]);
+        // Mixed routine + non-routine tool turn must not leak in privacy mode.
+        add_repeated(
+            "mixed",
+            "launch spotify and open secret link",
+            &["launch_app", "open_url"],
+        );
+        // Safe routine-allowlisted, non-sensitive tool turn stays eligible.
+        add_repeated("safe", "open spotify", &["launch_app"]);
+
+        let normal_snap = ledger
+            .query_usage_snapshot_with_privacy(Some("2026-11-29T00:00:00Z"), false)
+            .unwrap();
+        assert!(
+            normal_snap
+                .reflex_candidates
+                .iter()
+                .all(|c| c.phrase != "explain my private lab results"),
+            "zero-tool conversational turns must never become reflex candidates"
+        );
+
+        let priv_snap = ledger
+            .query_usage_snapshot_with_privacy(Some("2026-11-29T00:00:00Z"), true)
+            .unwrap();
+        assert_eq!(priv_snap.reflex_candidates.len(), 1);
+        assert_eq!(priv_snap.reflex_candidates[0].phrase, "open spotify");
+        assert_eq!(
+            priv_snap.reflex_candidates[0].top_tool.as_deref(),
+            Some("launch_app")
+        );
+    }
+
+    #[test]
+    fn m56_purge_and_export_handle_oversized_days_without_panic() {
+        let ledger = Ledger::open_in_memory().unwrap();
+        let now = DateTime::parse_from_rfc3339("2026-11-29T15:30:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        ledger
+            .insert_turn(&sample_turn(
+                "keep-0001",
+                "2026-11-29T10:00:00Z",
+                RouteKind::T0Fixed,
+                120,
+                None,
+            ))
+            .unwrap();
+
+        for huge in [200_000_000u32, u32::MAX] {
+            let err = ledger
+                .purge_older_than_at(huge, now)
+                .expect_err("oversized older_than_days must return InvalidInput instead of panicking");
+            assert!(
+                matches!(err, LedgerError::InvalidInput(_)),
+                "expected LedgerError::InvalidInput for days={huge}, got {err:?}"
+            );
+        }
+
+        // Export with oversized since_days falls back cleanly to all-time without panicking.
+        let out_dir = std::env::temp_dir().join(format!("orca_export_huge_{}", Uuid::new_v4()));
+        fs::create_dir_all(&out_dir).unwrap();
+        let out_file = out_dir.join("dataset.jsonl");
+        let stats = ledger
+            .export_dataset_at(
+                &out_file,
+                &ExportDatasetOptions {
+                    format: ExportFormat::Raw,
+                    since_days: Some(u32::MAX),
+                    only_with_decisions: false,
+                    exclude_errors: false,
+                },
+                now,
+            )
+            .unwrap();
+        assert_eq!(stats.rows_exported, 1);
+        let _ = fs::remove_dir_all(&out_dir);
+
+        // `is_tainting_tool_call` syncs `routine_run` `taint_untrusted` flag.
+        assert!(is_tainting_tool_call(
+            "routine_run",
+            &json!({ "name": "bt_connect" }),
+            Some(&json!({ "routine": "bt_connect", "taint_untrusted": true })),
+        ));
+        assert!(!is_tainting_tool_call(
+            "routine_run",
+            &json!({ "name": "focus" }),
+            Some(&json!({ "routine": "focus" })),
+        ));
     }
 }

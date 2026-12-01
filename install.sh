@@ -11,7 +11,7 @@ omarchy-shell presence plugin, and the systemd user service.
 Options:
   --skip-build          Skip `cargo build --release` and install existing binaries
   --no-enable           Install systemd unit without enabling or starting it
-  --with-browser-host   Register Chrome/Brave Native Messaging host manifests
+  --with-browser-host   Register Brave/Chromium Native Messaging host manifests
   -h, --help            Show this help message and exit
 
 Environment overrides:
@@ -111,8 +111,8 @@ STATE_HOME="$(strip_trailing_slashes "$RAW_STATE_HOME")"
 DATA_HOME="$(strip_trailing_slashes "$RAW_DATA_HOME")"
 
 if [[ "$BIN_DIR" != "$HOME_DIR/.local/bin" ]]; then
-  if [[ "$BIN_DIR" =~ [[:space:]] || "$BIN_DIR" == *%* ]]; then
-    printf 'Error: custom XDG_BIN_HOME (%s) must not contain whitespace or %% specifiers (unsafe for systemd ExecStart=).\n' "$BIN_DIR" >&2
+  if [[ "$BIN_DIR" =~ [[:space:]] || "$BIN_DIR" == *%* || "$BIN_DIR" == *\\* || "$BIN_DIR" == *\"* || "$BIN_DIR" == *\'* ]]; then
+    printf 'Error: custom XDG_BIN_HOME (%s) must not contain whitespace, %%, \\, ", or '\'' characters (unsafe for systemd ExecStart=).\n' "$BIN_DIR" >&2
     exit 1
   fi
 fi
@@ -126,18 +126,31 @@ PLUGIN_DST="$PLUGIN_PARENT/orca.presence"
 UNIT_SRC="$SCRIPT_DIR/systemd/orcad.service"
 UNIT_DST="$CONFIG_HOME/systemd/user/orcad.service"
 
+TMP_BIN=""
 TMP_PLUGIN=""
+OLD_PLUGIN_DIR=""
 TMP_UNIT=""
 
 cleanup() {
+  if [[ -n "$TMP_BIN" && -e "$TMP_BIN" ]]; then
+    rm -f -- "$TMP_BIN"
+  fi
   if [[ -n "$TMP_PLUGIN" && -d "$TMP_PLUGIN" ]]; then
     rm -rf -- "$TMP_PLUGIN"
+  fi
+  if [[ -n "$OLD_PLUGIN_DIR" && -d "$OLD_PLUGIN_DIR" ]]; then
+    if [[ ! -e "$PLUGIN_DST" && -e "$OLD_PLUGIN_DIR/orca.presence" ]]; then
+      mv -- "$OLD_PLUGIN_DIR/orca.presence" "$PLUGIN_DST" 2>/dev/null || true
+    fi
+    rm -rf -- "$OLD_PLUGIN_DIR"
   fi
   if [[ -n "$TMP_UNIT" && -f "$TMP_UNIT" ]]; then
     rm -f -- "$TMP_UNIT"
   fi
 }
 trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 if [[ "$SKIP_BUILD" -eq 0 ]]; then
   if ! command -v cargo >/dev/null 2>&1; then
@@ -159,7 +172,11 @@ done
 printf '==> Installing binaries to %s...\n' "$BIN_DIR"
 install -dm755 "$BIN_DIR"
 for bin in orcad orca-ctl orca-browser-host; do
-  install -Dm755 "$SCRIPT_DIR/target/release/$bin" "$BIN_DIR/$bin"
+  src_bin="$SCRIPT_DIR/target/release/$bin"
+  TMP_BIN="$(mktemp "$BIN_DIR/.${bin}.staging.XXXXXX")"
+  install -m755 "$src_bin" "$TMP_BIN"
+  mv -f -- "$TMP_BIN" "$BIN_DIR/$bin"
+  TMP_BIN=""
 done
 
 if [[ ! -f "$PLUGIN_SRC/manifest.json" ]]; then
@@ -175,10 +192,24 @@ printf '==> Syncing omarchy-shell plugin to %s...\n' "$PLUGIN_DST"
 install -dm755 "$PLUGIN_PARENT"
 TMP_PLUGIN="$(mktemp -d "$PLUGIN_PARENT/.orca.presence.staging.XXXXXX")"
 cp -a "$PLUGIN_SRC/." "$TMP_PLUGIN/"
+rm -rf -- "$TMP_PLUGIN/tests"
+chmod 755 "$TMP_PLUGIN"
 chmod -R go-w "$TMP_PLUGIN"
-rm -rf -- "$PLUGIN_DST"
-mv -- "$TMP_PLUGIN" "$PLUGIN_DST"
-TMP_PLUGIN=""
+if [[ -e "$PLUGIN_DST" ]]; then
+  OLD_PLUGIN_DIR="$(mktemp -d "$PLUGIN_PARENT/.orca.presence.previous.XXXXXX")"
+  mv -- "$PLUGIN_DST" "$OLD_PLUGIN_DIR/orca.presence"
+  if mv -- "$TMP_PLUGIN" "$PLUGIN_DST"; then
+    TMP_PLUGIN=""
+    rm -rf -- "$OLD_PLUGIN_DIR"
+    OLD_PLUGIN_DIR=""
+  else
+    mv -- "$OLD_PLUGIN_DIR/orca.presence" "$PLUGIN_DST" 2>/dev/null || true
+    exit 1
+  fi
+else
+  mv -- "$TMP_PLUGIN" "$PLUGIN_DST"
+  TMP_PLUGIN=""
+fi
 
 if [[ ! -f "$UNIT_SRC" ]]; then
   printf 'Error: systemd unit template missing at %s.\n' "$UNIT_SRC" >&2
@@ -221,7 +252,7 @@ else
 fi
 
 if [[ "$WITH_BROWSER_HOST" -eq 1 ]]; then
-  printf '==> Installing Chrome/Brave Native Messaging host manifest...\n'
+  printf '==> Installing Brave/Chromium Native Messaging host manifest...\n'
   "$BIN_DIR/orca-ctl" browser install-host --host-bin "$BIN_DIR/orca-browser-host"
 fi
 

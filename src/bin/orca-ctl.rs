@@ -13,10 +13,10 @@ use orca::config::{expand_tilde, load_config, load_config_read_only};
 use orca::ipc::{send_request, IpcError};
 use orca::jobs::JobManager;
 use orca::ledger::{validate_export_path, ExportDatasetOptions, ExportFormat, Ledger, MemoryItem};
-use orca::memory::{ActiveTimer, RoutineStore, VoiceRoutine};
+use orca::memory::{format_timer_mmss, ActiveTimer, RoutineStore, VoiceRoutine};
 use orca::metrics::{
-    build_usage_report, format_usage_cli_table, window_label_for_days, window_since_utc,
-    UsagePricing,
+    build_usage_report_with_privacy, format_usage_cli_table, sanitize_terminal_text,
+    window_label_for_days, window_since_utc, UsagePricing,
 };
 use orca::types::{
     default_config_path, Config, DaemonStatus, IpcRequest, IpcResponse, JobDetail, JobEffort,
@@ -1073,20 +1073,25 @@ async fn main() -> ExitCode {
             cached_badges_count,
         } => {
             println!(
-                "browser: enabled={enabled} connected={connected} socket={socket_path}"
+                "browser: enabled={enabled} connected={connected} socket={}",
+                sanitize_terminal_text(&socket_path)
             );
             if let Some(ext_id) = extension_id {
                 println!(
                     "  extension: {} v{}",
-                    ext_id,
-                    extension_version.as_deref().unwrap_or("?")
+                    sanitize_terminal_text(&ext_id),
+                    sanitize_terminal_text(extension_version.as_deref().unwrap_or("?"))
                 );
             }
             if let Some(ua) = browser_user_agent.filter(|s| !s.is_empty()) {
-                println!("  browser_ua: {ua}");
+                println!("  browser_ua: {}", sanitize_terminal_text(&ua));
             }
             if !capabilities.is_empty() {
-                println!("  capabilities: {}", capabilities.join(", "));
+                let clean_caps: Vec<String> = capabilities
+                    .iter()
+                    .map(|c| sanitize_terminal_text(c))
+                    .collect();
+                println!("  capabilities: {}", clean_caps.join(", "));
             }
             println!("  cached_badges: {cached_badges_count}");
             ExitCode::SUCCESS
@@ -1102,16 +1107,16 @@ async fn main() -> ExitCode {
                     } else {
                         " "
                     };
-                    let title = tab["title"].as_str().unwrap_or("");
-                    let url = tab["url"].as_str().unwrap_or("");
+                    let title = sanitize_terminal_text(tab["title"].as_str().unwrap_or(""));
+                    let url = sanitize_terminal_text(tab["url"].as_str().unwrap_or(""));
                     println!("{active} [{id}] {title} — {url}");
                 }
             }
             ExitCode::SUCCESS
         }
         IpcResponse::BrowserSnapshot { snapshot } => {
-            let title = snapshot["title"].as_str().unwrap_or("");
-            let url = snapshot["url"].as_str().unwrap_or("");
+            let title = sanitize_terminal_text(snapshot["title"].as_str().unwrap_or(""));
+            let url = sanitize_terminal_text(snapshot["url"].as_str().unwrap_or(""));
             let epoch = snapshot["snapshot_epoch"].as_u64().unwrap_or(0);
             let actions = snapshot["actions"].as_array().map(Vec::len).unwrap_or(0);
             let text_len = snapshot["text"].as_str().map(str::len).unwrap_or(0);
@@ -1120,10 +1125,10 @@ async fn main() -> ExitCode {
             println!("  interactive actions: {actions}  visible text: {text_len} bytes");
             if let Some(arr) = snapshot["actions"].as_array() {
                 for act in arr.iter().take(25) {
-                    let id = act["id"].as_str().unwrap_or("?");
-                    let kind = act["kind"].as_str().unwrap_or("?");
-                    let role = act["role"].as_str().unwrap_or("-");
-                    let label = act["label"].as_str().unwrap_or("");
+                    let id = sanitize_terminal_text(act["id"].as_str().unwrap_or("?"));
+                    let kind = sanitize_terminal_text(act["kind"].as_str().unwrap_or("?"));
+                    let role = sanitize_terminal_text(act["role"].as_str().unwrap_or("-"));
+                    let label = sanitize_terminal_text(act["label"].as_str().unwrap_or(""));
                     println!("  [{id}] {kind:<11} ({role}) {label}");
                 }
             }
@@ -1137,14 +1142,16 @@ async fn main() -> ExitCode {
             approval_requested,
             aborted_injection,
         } => {
-            println!("{summary}");
-            println!(
-                "[status={status} steps={steps} approval_requested={approval_requested} aborted_injection={aborted_injection}{}]",
-                final_url
-                    .as_deref()
-                    .map(|u| format!(" url={u}"))
-                    .unwrap_or_default()
+            let (summary_line, meta_line) = format_browser_run_lines(
+                &status,
+                &summary,
+                steps,
+                final_url.as_deref(),
+                approval_requested,
+                aborted_injection,
             );
+            println!("{summary_line}");
+            println!("{meta_line}");
             if status == "done" {
                 ExitCode::SUCCESS
             } else {
@@ -1152,7 +1159,7 @@ async fn main() -> ExitCode {
             }
         }
         IpcResponse::BrowserBadges { message, .. } => {
-            println!("{message}");
+            println!("{}", sanitize_terminal_text(&message));
             ExitCode::SUCCESS
         }
         IpcResponse::ConversationMode {
@@ -1190,9 +1197,14 @@ async fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         IpcResponse::MemoryItem(item) => {
-            let short = &item.id[..item.id.len().min(8)];
+            let clean_id = sanitize_terminal_text(&item.id);
+            let short: String = clean_id.chars().take(8).collect();
             let pin = if item.pinned { " [pinned]" } else { "" };
-            println!("Saved memory [{short}] [{}]{pin}: {}", item.category, item.content);
+            println!(
+                "Saved memory [{short}] [{}]{pin}: {}",
+                sanitize_terminal_text(&item.category),
+                sanitize_terminal_text(&item.content)
+            );
             ExitCode::SUCCESS
         }
         IpcResponse::Routines { routines } => {
@@ -1236,16 +1248,26 @@ fn parse_usage_days_arg(raw: &str) -> Result<Option<u32>, String> {
     }
 }
 
-fn print_memories(items: &[MemoryItem]) {
+fn format_memories_table(items: &[MemoryItem]) -> String {
     if items.is_empty() {
-        println!("(no saved memories)");
-        return;
+        return "(no saved memories)".to_string();
     }
+    let mut lines = Vec::with_capacity(items.len());
     for item in items {
-        let short = &item.id[..item.id.len().min(8)];
+        let clean_id = sanitize_terminal_text(&item.id);
+        let short: String = clean_id.chars().take(8).collect();
         let pin = if item.pinned { " *" } else { "" };
-        println!("  {short}{pin} [{}] {}", item.category, item.content);
+        lines.push(format!(
+            "  {short}{pin} [{}] {}",
+            sanitize_terminal_text(&item.category),
+            sanitize_terminal_text(&item.content)
+        ));
     }
+    lines.join("\n")
+}
+
+fn print_memories(items: &[MemoryItem]) {
+    println!("{}", format_memories_table(items));
 }
 
 fn format_offline_memory_recall(
@@ -1255,28 +1277,39 @@ fn format_offline_memory_recall(
     facts: &[orca::ledger::GraphFact],
     turns_skipped_privacy: bool,
 ) -> String {
+    let clean_query = sanitize_terminal_text(query);
     if memories.is_empty() && turns.is_empty() && facts.is_empty() {
         if turns_skipped_privacy {
             return format!(
-                "No matching saved memories or graph facts for '{query}' (past-turn recall skipped in privacy mode)."
+                "No matching saved memories or graph facts for '{clean_query}' (past-turn recall skipped in privacy mode)."
             );
         }
-        return format!("No matching memories, past turns, or graph facts for '{query}'.");
+        return format!("No matching memories, past turns, or graph facts for '{clean_query}'.");
     }
     let mut sections = Vec::new();
     if !memories.is_empty() {
         let mut lines = vec![format!("Memories ({}):", memories.len())];
         for m in memories {
-            let short = &m.id[..m.id.len().min(8)];
+            let clean_id = sanitize_terminal_text(&m.id);
+            let short: String = clean_id.chars().take(8).collect();
             let pin = if m.pinned { " *" } else { "" };
-            lines.push(format!("  {short}{pin} [{}] {}", m.category, m.content));
+            lines.push(format!(
+                "  {short}{pin} [{}] {}",
+                sanitize_terminal_text(&m.category),
+                sanitize_terminal_text(&m.content)
+            ));
         }
         sections.push(lines.join("\n"));
     }
     if !turns.is_empty() {
         let mut lines = vec![format!("Past turns ({}):", turns.len())];
         for t in turns {
-            lines.push(format!("  [{}] Q: {} -> A: {}", t.ts_utc, t.transcript, t.reply));
+            lines.push(format!(
+                "  [{}] Q: {} -> A: {}",
+                sanitize_terminal_text(&t.ts_utc),
+                sanitize_terminal_text(&t.transcript),
+                sanitize_terminal_text(&t.reply)
+            ));
         }
         sections.push(lines.join("\n"));
     } else if turns_skipped_privacy {
@@ -1287,7 +1320,10 @@ fn format_offline_memory_recall(
         for f in facts {
             lines.push(format!(
                 "  {} —[{}]→ {} ({})",
-                f.subject, f.relation, f.object, f.source
+                sanitize_terminal_text(&f.subject),
+                sanitize_terminal_text(&f.relation),
+                sanitize_terminal_text(&f.object),
+                sanitize_terminal_text(&f.source)
             ));
         }
         sections.push(lines.join("\n"));
@@ -1301,7 +1337,10 @@ fn format_offline_memory_graph(
 ) -> String {
     if facts.is_empty() {
         return match query {
-            Some(q) => format!("No active OS entity graph facts matched '{q}'."),
+            Some(q) => format!(
+                "No active OS entity graph facts matched '{}'.",
+                sanitize_terminal_text(q)
+            ),
             None => "(no active OS entity graph facts)".to_string(),
         };
     }
@@ -1309,35 +1348,63 @@ fn format_offline_memory_graph(
     for f in facts {
         lines.push(format!(
             "  {} —[{}]→ {} (source={})",
-            f.subject, f.relation, f.object, f.source
+            sanitize_terminal_text(&f.subject),
+            sanitize_terminal_text(&f.relation),
+            sanitize_terminal_text(&f.object),
+            sanitize_terminal_text(&f.source)
+        ));
+    }
+    lines.join("\n")
+}
+
+fn format_routines_table(routines: &[VoiceRoutine]) -> String {
+    if routines.is_empty() {
+        return "(no saved voice routines in ~/.config/orca/routines.toml)".to_string();
+    }
+    let mut lines = Vec::with_capacity(routines.len());
+    for r in routines {
+        let clean_name = sanitize_terminal_text(&r.name);
+        let triggers: Vec<String> = r
+            .triggers
+            .iter()
+            .map(|t| sanitize_terminal_text(t))
+            .collect();
+        let tools: Vec<String> = r
+            .steps
+            .iter()
+            .map(|s| sanitize_terminal_text(&s.tool))
+            .collect();
+        lines.push(format!(
+            "  {} — triggers: [{}] -> steps: [{}]",
+            clean_name,
+            triggers.join(", "),
+            tools.join(" -> ")
         ));
     }
     lines.join("\n")
 }
 
 fn print_routines(routines: &[VoiceRoutine]) {
-    if routines.is_empty() {
-        println!("(no saved voice routines in ~/.config/orca/routines.toml)");
-        return;
+    println!("{}", format_routines_table(routines));
+}
+
+fn format_timers_table(timers: &[ActiveTimer]) -> String {
+    if timers.is_empty() {
+        return "(no active timers)".to_string();
     }
-    for r in routines {
-        let triggers = r.triggers.join(", ");
-        let tools: Vec<&str> = r.steps.iter().map(|s| s.tool.as_str()).collect();
-        println!("  {} — triggers: [{}] -> steps: [{}]", r.name, triggers, tools.join(" -> "));
+    let mut lines = Vec::with_capacity(timers.len());
+    for t in timers {
+        let clean_id = sanitize_terminal_text(&t.id);
+        let short: String = clean_id.chars().take(8).collect();
+        let clean_label = sanitize_terminal_text(&t.label);
+        let rem = format_timer_mmss(t.remaining_secs);
+        lines.push(format!("  {short} {:<24} {rem} remaining", clean_label));
     }
+    lines.join("\n")
 }
 
 fn print_timers(timers: &[ActiveTimer]) {
-    if timers.is_empty() {
-        println!("(no active timers)");
-        return;
-    }
-    for t in timers {
-        let short = &t.id[..t.id.len().min(8)];
-        let mins = t.remaining_secs / 60;
-        let secs = t.remaining_secs % 60;
-        println!("  {short} {:<24} {:02}:{:02} remaining", t.label, mins, secs);
-    }
+    println!("{}", format_timers_table(timers));
 }
 
 #[cfg_attr(not(test), allow(dead_code))]
@@ -1458,7 +1525,13 @@ fn offline_ledger_fallback_with_privacy(
                 .query_usage_snapshot_with_privacy(since.as_deref(), privacy_mode)
                 .map_err(|e| e.to_string())?;
             let label = window_label_for_days(*window_days);
-            let report = build_usage_report(&raw, &label, *window_days, &UsagePricing::default());
+            let report = build_usage_report_with_privacy(
+                &raw,
+                &label,
+                *window_days,
+                &UsagePricing::default(),
+                privacy_mode,
+            );
             Ok(IpcResponse::Usage(Box::new(report)))
         })()),
         IpcRequest::MemoryList { query, limit } => Some((|| {
@@ -1641,15 +1714,17 @@ fn format_duration_opt(ms: Option<i64>) -> String {
     }
 }
 
-fn print_job_row(j: &JobSummary) {
-    let short_id = &j.id[..j.id.len().min(8)];
+fn format_job_row(j: &JobSummary) -> String {
+    let clean_id = sanitize_terminal_text(&j.id);
+    let short_id: String = clean_id.chars().take(8).collect();
     let detail = j
         .current_step
         .as_deref()
         .filter(|_| j.status.is_active())
         .or(j.summary.as_deref())
         .or(j.error_text.as_deref())
-        .unwrap_or("");
+        .map(sanitize_terminal_text)
+        .unwrap_or_default();
     let conv_tag = if j.conversation_id.is_some() {
         " [resumable]"
     } else {
@@ -1661,15 +1736,15 @@ fn print_job_row(j: &JobSummary) {
         Some("discarded") => " [discarded]",
         _ => "",
     };
-    println!(
+    format!(
         "  {} {:<9} {:<6} {:<7} {:<6} {:>7} | {}{}{}{}",
         short_id,
         j.status.as_str(),
-        j.harness,
+        sanitize_terminal_text(&j.harness),
         j.mode.as_str(),
         j.effort.as_str(),
         format_duration_opt(j.duration_ms),
-        j.title,
+        sanitize_terminal_text(&j.title),
         conv_tag,
         wt_tag,
         if detail.is_empty() {
@@ -1677,7 +1752,11 @@ fn print_job_row(j: &JobSummary) {
         } else {
             format!(" — {detail}")
         }
-    );
+    )
+}
+
+fn print_job_row(j: &JobSummary) {
+    println!("{}", format_job_row(j));
 }
 
 fn print_jobs(active: &[JobSummary], recent: &[JobSummary]) {
@@ -1703,72 +1782,82 @@ fn print_jobs(active: &[JobSummary], recent: &[JobSummary]) {
 }
 
 fn print_job_submitted(j: &JobSummary) {
-    let short_id = &j.id[..j.id.len().min(8)];
+    let clean_id = sanitize_terminal_text(&j.id);
+    let short_id: String = clean_id.chars().take(8).collect();
     println!(
         "Started job {} ({}, mode={}, effort={}): {}",
         short_id,
-        j.harness,
+        sanitize_terminal_text(&j.harness),
         j.mode.as_str(),
         j.effort.as_str(),
-        j.title
+        sanitize_terminal_text(&j.title)
     );
-    println!("  id: {}", j.id);
-    println!("  workdir: {}", j.workdir);
+    println!("  id: {clean_id}");
+    println!("  workdir: {}", sanitize_terminal_text(&j.workdir));
     println!("  status: {}", j.status.as_str());
 }
 
 fn print_job_detail(d: &JobDetail) {
     let j = &d.job;
-    println!("Job {} — {}", j.id, j.title);
+    println!(
+        "Job {} — {}",
+        sanitize_terminal_text(&j.id),
+        sanitize_terminal_text(&j.title)
+    );
     println!(
         "  status: {}  harness: {}  mode: {}  effort: {}  duration: {}",
         j.status.as_str(),
-        j.harness,
+        sanitize_terminal_text(&j.harness),
         j.mode.as_str(),
         j.effort.as_str(),
         format_duration_opt(j.duration_ms)
     );
-    println!("  workdir: {}", j.workdir);
+    println!("  workdir: {}", sanitize_terminal_text(&j.workdir));
     if let Some(ref conv) = j.conversation_id {
-        println!("  conversation_id: {conv}");
+        println!("  conversation_id: {}", sanitize_terminal_text(conv));
     }
     if let Some(ref wt_state) = j.worktree_state {
         if wt_state != "none" {
-            println!("  worktree_state: {wt_state}");
+            println!("  worktree_state: {}", sanitize_terminal_text(wt_state));
         }
     }
     if let Some(ref wt_branch) = d.worktree_branch {
-        println!("  worktree_branch: {wt_branch}");
+        println!("  worktree_branch: {}", sanitize_terminal_text(wt_branch));
     }
     if let Some(ref diff_stat) = j.diff_stat {
-        println!("  diff_stat: {diff_stat}");
+        println!("  diff_stat: {}", sanitize_terminal_text(diff_stat));
     }
-    println!("  created: {}", j.created_at_utc);
+    println!("  created: {}", sanitize_terminal_text(&j.created_at_utc));
     if let Some(ref started) = j.started_at_utc {
-        println!("  started: {started}");
+        println!("  started: {}", sanitize_terminal_text(started));
     }
     if let Some(ref finished) = j.finished_at_utc {
-        println!("  finished: {finished}");
+        println!("  finished: {}", sanitize_terminal_text(finished));
     }
-    println!("  goal: {}", j.goal);
+    println!("  goal: {}", sanitize_terminal_text(&j.goal));
     if let Some(ref step) = j.current_step {
-        println!("  current_step: {step}");
+        println!("  current_step: {}", sanitize_terminal_text(step));
     }
     if let Some(ref summary) = j.summary {
-        println!("\nSummary:\n  {summary}");
+        println!("\nSummary:\n  {}", sanitize_terminal_text(summary));
     }
     if let Some(ref err) = j.error_text {
-        println!("\nError:\n  {err}");
+        println!("\nError:\n  {}", sanitize_terminal_text(err));
     }
     if !d.steps.is_empty() {
         println!("\nSteps ({}):", d.steps.len());
         for s in &d.steps {
-            println!("  [{}] {}", s.ts_utc, s.label);
+            println!(
+                "  [{}] {}",
+                sanitize_terminal_text(&s.ts_utc),
+                sanitize_terminal_text(&s.label)
+            );
         }
     }
     if let Some(ref resp) = d.full_response {
         if !resp.trim().is_empty() {
-            println!("\nFull Response:\n{resp}");
+            let safe_lines: Vec<String> = resp.lines().map(sanitize_terminal_text).collect();
+            println!("\nFull Response:\n{}", safe_lines.join("\n"));
         }
     }
 }
@@ -1781,29 +1870,73 @@ fn turn_exit_code(turn: &TurnRecord) -> ExitCode {
     }
 }
 
-fn print_turn(t: &TurnRecord) {
-    if let Some(reply) = &t.reply_text {
-        println!("{reply}");
-    } else if let Some(err) = &t.error_text {
-        eprintln!("error: {err}");
-    }
+fn format_browser_run_lines(
+    status: &str,
+    summary: &str,
+    steps: usize,
+    final_url: Option<&str>,
+    approval_requested: bool,
+    aborted_injection: bool,
+) -> (String, String) {
+    let clean_summary = sanitize_terminal_text(summary);
+    let clean_status = sanitize_terminal_text(status);
+    let url_part = final_url
+        .map(|u| format!(" url={}", sanitize_terminal_text(u)))
+        .unwrap_or_default();
+    let meta = format!(
+        "[status={clean_status} steps={steps} approval_requested={approval_requested} aborted_injection={aborted_injection}{url_part}]"
+    );
+    (clean_summary, meta)
+}
+
+fn format_turn_lines(t: &TurnRecord) -> (Option<String>, Option<String>, String) {
+    let stdout_line = t.reply_text.as_deref().map(sanitize_terminal_text);
+    let stderr_line = if stdout_line.is_none() {
+        t.error_text
+            .as_deref()
+            .map(|err| format!("error: {}", sanitize_terminal_text(err)))
+    } else {
+        None
+    };
+    let clean_id = sanitize_terminal_text(&t.id);
+    let short_id: String = clean_id.chars().take(8).collect();
     let route_str = t.route.to_string();
     let route_info = match &t.matched_rule {
-        Some(rule) if !route_str.ends_with(&format!(":{rule}")) => format!("{route_str}:{rule}"),
-        _ => route_str,
+        Some(rule) => {
+            let clean_rule = sanitize_terminal_text(rule);
+            if !clean_rule.is_empty() && !route_str.ends_with(&format!(":{clean_rule}")) {
+                format!("{route_str}:{clean_rule}")
+            } else {
+                route_str
+            }
+        }
+        None => route_str,
     };
     let mode_tag = t
         .discourse_mode
         .as_deref()
+        .map(sanitize_terminal_text)
+        .filter(|m| !m.is_empty())
         .map(|m| format!(" mode={m}"))
         .unwrap_or_default();
-    println!(
+    let meta_line = format!(
         "[id={} route={}{} total={}ms]",
-        &t.id[..t.id.len().min(8)],
+        short_id,
         route_info,
         mode_tag,
         t.latency_total_ms.unwrap_or(0)
     );
+    (stdout_line, stderr_line, meta_line)
+}
+
+fn print_turn(t: &TurnRecord) {
+    let (stdout_line, stderr_line, meta_line) = format_turn_lines(t);
+    if let Some(reply) = stdout_line {
+        println!("{reply}");
+    } else if let Some(err) = stderr_line {
+        eprintln!("{err}");
+    }
+    println!("{meta_line}");
 }
 
 fn print_stats(s: &LedgerStats) {
@@ -1835,7 +1968,8 @@ fn print_tail(turns: &[TurnRecord]) {
         return;
     }
     for t in turns {
-        let short_id = &t.id[..t.id.len().min(8)];
+        let clean_id = sanitize_terminal_text(&t.id);
+        let short_id: String = clean_id.chars().take(8).collect();
         let reply = t
             .reply_text
             .as_deref()
@@ -1844,12 +1978,14 @@ fn print_tail(turns: &[TurnRecord]) {
         let fb = t
             .user_feedback
             .as_deref()
+            .map(sanitize_terminal_text)
+            .filter(|s| !s.is_empty())
             .map(|f| format!(" [{f}]"))
             .unwrap_or_default();
         println!(
             "{} {} {:<12} {:<9} {:>5}ms | {:?} -> {:?}{}",
             short_id,
-            t.ts_utc,
+            sanitize_terminal_text(&t.ts_utc),
             t.route.as_str(),
             t.trigger_mode.as_str(),
             t.latency_total_ms.unwrap_or(0),
@@ -3444,5 +3580,166 @@ mod tests {
             resolve_cli_file_path_from("docs/a.txt", None),
             "docs/a.txt"
         );
+    }
+
+    #[test]
+    fn m56_cli_table_and_timer_printers_format_hours_and_strip_ansi() {
+        let timers = vec![
+            ActiveTimer {
+                id: "tmr_12345678".to_string(),
+                label: "\x1b[31mRED\x1b[0m \x1b]0;pwn\x07Roast".to_string(),
+                duration_secs: 7200,
+                remaining_secs: 7200,
+                started_at_utc: "2026-12-01T10:00:00Z".to_string(),
+                expires_at_utc: "2026-12-01T12:00:00Z".to_string(),
+                progress_pct: 0,
+            },
+            ActiveTimer {
+                id: "tmr_abcdef01".to_string(),
+                label: "Tea\n\u{202E}timer".to_string(),
+                duration_secs: 300,
+                remaining_secs: 125,
+                started_at_utc: "2026-12-01T10:00:00Z".to_string(),
+                expires_at_utc: "2026-12-01T10:05:00Z".to_string(),
+                progress_pct: 58,
+            },
+        ];
+        let timers_out = format_timers_table(&timers);
+        assert!(!timers_out.contains('\x1b'));
+        assert!(!timers_out.contains('\x07'));
+        assert!(!timers_out.contains('\u{202E}'));
+        assert!(!timers_out.contains("pwn"));
+        assert!(
+            timers_out.contains("2:00:00 remaining"),
+            "expected H:MM:SS for >= 3600s, got: {timers_out}"
+        );
+        assert!(
+            timers_out.contains("02:05 remaining"),
+            "expected MM:SS for < 3600s, got: {timers_out}"
+        );
+        assert!(timers_out.contains("RED Roast"));
+        assert!(timers_out.contains("Tea timer"));
+
+        let routines = vec![VoiceRoutine {
+            name: "\x1b[31mFocus\x1b[0m".to_string(),
+            triggers: vec!["\x1b]0;pwn\x07focus mode\nnow".to_string()],
+            steps: vec![orca::memory::RoutineStep {
+                tool: "dnd_toggle".to_string(),
+                args: serde_json::json!({}),
+            }],
+            reply: None,
+        }];
+        let routines_out = format_routines_table(&routines);
+        assert!(!routines_out.contains('\x1b'));
+        assert!(!routines_out.contains("pwn"));
+        assert!(routines_out.contains("Focus — triggers: [focus mode now] -> steps: [dnd_toggle]"));
+
+        let mems = vec![MemoryItem {
+            id: "mem_12345678".to_string(),
+            ts_utc: "2026-12-01T10:00:00Z".to_string(),
+            updated_ts_utc: "2026-12-01T10:00:00Z".to_string(),
+            category: "\x1b[32mpref\x1b[0m".to_string(),
+            content: "\x1b]0;pwn\x07Likes\nCelsius".to_string(),
+            pinned: true,
+        }];
+        let mems_out = format_memories_table(&mems);
+        assert!(!mems_out.contains('\x1b'));
+        assert!(!mems_out.contains("pwn"));
+        assert!(mems_out.contains("mem_1234 * [pref] Likes Celsius"));
+
+        let job = JobSummary {
+            id: "job_12345678".to_string(),
+            harness: "\x1b[31magy\x1b[0m".to_string(),
+            mode: JobMode::Plan,
+            effort: JobEffort::Medium,
+            workdir: "/tmp".to_string(),
+            title: "\x1b]0;pwn\x07Audit\nrepo".to_string(),
+            goal: "audit".to_string(),
+            status: orca::types::JobStatus::Completed,
+            created_at_utc: "2026-12-01T10:00:00Z".to_string(),
+            started_at_utc: None,
+            finished_at_utc: None,
+            duration_ms: Some(1500),
+            current_step: None,
+            summary: Some("\x1b[33mDone\x1b[0m".to_string()),
+            error_text: None,
+            conversation_id: None,
+            worktree_state: None,
+            diff_stat: None,
+        };
+        let job_out = format_job_row(&job);
+        assert!(!job_out.contains('\x1b'));
+        assert!(!job_out.contains("pwn"));
+        assert!(job_out.contains("agy"));
+        assert!(job_out.contains("Audit repo — Done"));
+    }
+
+    #[test]
+    fn browser_run_and_turn_printers_sanitize_ansi_and_slice_utf8_id_safely() {
+        let (summary_line, meta_line) = format_browser_run_lines(
+            "\x1b[32mdone\x1b[0m",
+            "\x1b]0;pwn\x07Clicked\nSubmit",
+            3,
+            Some("https://example.com/\x1b[31mpath\x1b[0m"),
+            false,
+            false,
+        );
+        assert_eq!(summary_line, "Clicked Submit");
+        assert!(!meta_line.contains('\x1b'));
+        assert!(!meta_line.contains("pwn"));
+        assert!(meta_line.contains("status=done"));
+        assert!(meta_line.contains("url=https://example.com/path"));
+
+        // Multibyte UTF-8 turn ID + ANSI/OSC sequences in reply, matched_rule, and discourse_mode.
+        let turn = TurnRecord {
+            id: "\x1b[31m🐋🐋🐋🐋🐋🐋🐋🐋🐋\x1b[0m".into(),
+            ts_utc: "2026-12-01T00:00:00Z".into(),
+            session_id: "s1".into(),
+            trigger_mode: orca::types::TriggerMode::CliText,
+            wake_score: None,
+            transcript_raw: "hi".into(),
+            audio_duration_ms: None,
+            active_window_class: None,
+            active_window_title: None,
+            active_workspace: None,
+            open_apps: vec![],
+            route: orca::types::RouteKind::T0Fixed,
+            matched_rule: Some("\x1b]0;pwn\x07rule_ok".into()),
+            model_id: None,
+            thinking_level: None,
+            prompt_tokens: None,
+            completion_tokens: None,
+            tool_calls: vec![],
+            reply_text: Some("\x1b[31mHello\x1b[0m\u{009B}2J world".into()),
+            error_text: None,
+            latency_asr_ms: None,
+            latency_route_ms: None,
+            latency_exec_ms: None,
+            latency_ttfa_ms: None,
+            latency_total_ms: Some(12),
+            barge_in_interrupted: false,
+            user_feedback: None,
+            correction_note: None,
+            thread_id: None,
+            discourse_mode: Some("\x1b[33mchat\x1b[0m".into()),
+            decision_json: None,
+            decision_ms: None,
+        };
+        let (out, err, meta) = format_turn_lines(&turn);
+        assert_eq!(out.as_deref(), Some("Hello world"));
+        assert!(err.is_none());
+        assert!(!meta.contains('\x1b'));
+        assert!(!meta.contains("pwn"));
+        assert!(meta.contains("id=🐋🐋🐋🐋🐋🐋🐋🐋 "));
+        assert!(meta.contains(":rule_ok"));
+        assert!(meta.contains("mode=chat"));
+
+        // Error branch also sanitizes error_text.
+        let mut err_turn = turn;
+        err_turn.reply_text = None;
+        err_turn.error_text = Some("\x1b]0;pwn\x07boom\x1b[0m".into());
+        let (out2, err2, _) = format_turn_lines(&err_turn);
+        assert!(out2.is_none());
+        assert_eq!(err2.as_deref(), Some("error: boom"));
     }
 }

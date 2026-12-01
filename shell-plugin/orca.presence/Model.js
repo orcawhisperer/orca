@@ -233,7 +233,7 @@ function areSameSurfaceLists(listA, listB) {
 function stripControlChars(value) {
   return String(value === undefined || value === null ? "" : value)
     .replace(/[\r\n\t]+/g, " ")
-    .replace(/[\x00-\x1f\x7f\u061C\u200E\u200F\u202A-\u202E\u2066-\u2069]/g, "")
+    .replace(/[\x00-\x1f\x7f-\x9f\u061C\u200E\u200F\u202A-\u202E\u2066-\u2069]/g, "")
     .trim()
 }
 
@@ -263,7 +263,7 @@ function sanitizeCodeText(value, maxLen, maxLines) {
   for (var i = 0; i < limit; i++) {
     var cleanLine = rawLines[i]
       .replace(/\t/g, "  ")
-      .replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f\u061C\u200E\u200F\u202A-\u202E\u2066-\u2069]/g, "")
+      .replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f\u061C\u200E\u200F\u202A-\u202E\u2066-\u2069]/g, "")
     outLines.push(cleanLine)
   }
 
@@ -286,7 +286,7 @@ function sanitizeCopyText(value, maxLen) {
   var clean = value
     .replace(/\r\n/g, "\n")
     .replace(/\r/g, "\n")
-    .replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f\u061C\u200E\u200F\u202A-\u202E\u2066-\u2069]/g, "")
+    .replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f\u061C\u200E\u200F\u202A-\u202E\u2066-\u2069]/g, "")
   if (clean.length > cap) {
     clean = clean.slice(0, cap)
   }

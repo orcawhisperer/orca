@@ -20,8 +20,9 @@ use std::time::{Duration, Instant};
 
 use ort::session::builder::GraphOptimizationLevel;
 use ort::session::Session;
-use ort::value::Tensor;
+use ort::value::TensorRef;
 use thiserror::Error;
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, BufReader, Lines};
 use tokio::process::Command;
 use tokio::sync::{mpsc, Notify};
 use tokio::task::JoinHandle;
@@ -66,6 +67,37 @@ pub const OWW_VAD_LOOKBACK_FRAMES: usize = 7;
 /// Post-trigger cooldown duration in 80 ms openWakeWord steps (`15 * 80 ms = 1200 ms`) so a
 /// single wake utterance never double-triggers.
 pub const OWW_TRIGGER_COOLDOWN_STEPS: usize = 15;
+
+/// Minimum normalized frame RMS (`~-55 dBFS`) required to wake Silero VAD during dead room
+/// silence. Calibrated well below whispered speech on laptop microphones so soft utterances wake
+/// cleanly while quiet room silence executes zero ONNX calls.
+pub const SILENCE_RMS_GATE: f32 = 0.0018;
+/// Fast-onset normalized RMS safety net (`~-38 dBFS`) that immediately enters the active speech
+/// window even if Silero VAD lags 1–2 frames on sudden plosive speech onset.
+pub const FAST_ONSET_RMS_THRESHOLD: f32 = 0.012;
+/// Silero VAD probability threshold required to enter or extend the active listening speech window.
+pub const SILENCE_GATE_VAD_THRESHOLD: f32 = 0.15;
+/// Trailing active window duration in 32 ms frames (`48 * 32 ms = 1,536 ms` ≈ 1.5 s) before
+/// putting openWakeWord back to sleep during silence.
+pub const SILENCE_GATE_ACTIVE_TAIL_FRAMES: usize = 48;
+/// Rolling raw PCM ring buffer capacity retained during wake listening (`2.5 s` at 16 kHz =
+/// `40,000` samples) for lossless openWakeWord backfill on speech onset.
+pub const SILENCE_GATE_PCM_RING_SAMPLES: usize = 40_000;
+/// Exact backfill window replayed through openWakeWord upon waking from silence
+/// (`18 * 1,280 = 23,040` samples = `1.44 s`), re-priming all 16 embedding frames cleanly.
+pub const OWW_BACKFILL_SAMPLES: usize = 18 * OWW_FRAME_SAMPLES;
+
+/// Debounce window coalescing rapid PipeWire `pactl subscribe` source/server bursts into a single
+/// `wpctl` mute query.
+const MIC_MUTE_DEBOUNCE: Duration = Duration::from_millis(150);
+/// Hard upper bound on trailing-edge coalescing so continuous volume slider drags never starve
+/// mic mute detection.
+const MIC_MUTE_MAX_DEBOUNCE: Duration = Duration::from_millis(400);
+/// Slow fallback mute-polling interval used ONLY if `pactl subscribe` is unavailable or exits.
+const MIC_MUTE_FALLBACK_POLL: Duration = Duration::from_secs(30);
+/// Backoff before retrying a failed lazy `silero_vad.onnx` load so a corrupt model never hammers
+/// disk on every 32 ms frame.
+const SILERO_LAZY_LOAD_RETRY_BACKOFF: Duration = Duration::from_secs(30);
 
 /// System ONNX Runtime shared library path (preferred over third-party app bundles).
 pub const SYSTEM_ORT_DYLIB_PATH: &str = "/usr/lib/libonnxruntime.so";
@@ -309,27 +341,42 @@ pub fn wake_model_specs() -> Vec<ModelDownloadSpec> {
     ]
 }
 
-/// Non-fatally attempts to load `~/.local/share/orca/models/silero_vad.onnx` (if present).
+/// Non-fatally configures a lazy full-duplex `silero_vad.onnx` session (if the model file and
+/// ONNX Runtime library are present on disk).
+///
+/// The heavy ONNX Runtime session (`~2.2 MiB` model + ORT arena/graph state) is NOT eagerly loaded
+/// at daemon startup so `orcad` avoids holding a duplicate permanently resident `silero_vad.onnx`
+/// session when `conversation_mode = false`; it loads transparently on the first full-duplex
+/// [`SileroVadSession::infer`] call and can be released again via [`SileroVadSession::unload`] or
+/// [`SileroVadSession::unload_if_idle`].
 pub fn try_load_silero_vad(models_dir: &Path, ort_dylib_path: &Path) -> Option<SileroVadSession> {
     let path = models_dir.join(silero_vad_model_spec().filename);
-    if !path.is_file() {
-        debug!(path = %path.display(), "silero_vad.onnx absent; using RMS fallback for follow-up VAD");
-        return None;
+    match std::fs::metadata(&path) {
+        Ok(meta) if meta.is_file() && meta.len() > 0 => {}
+        _ => {
+            debug!(path = %path.display(), "silero_vad.onnx absent; using RMS fallback for follow-up VAD");
+            return None;
+        }
     }
-    if let Err(err) = ensure_ort_initialized(ort_dylib_path) {
+    if let Some(Err(err)) = ORT_INIT_RESULT.get() {
         warn!(error = %err, "ONNX Runtime unavailable for Silero VAD");
         return None;
     }
-    match SileroVadSession::load(&path) {
-        Ok(session) => {
-            info!(path = %path.display(), "Loaded Silero VAD ONNX session for full-duplex audio");
-            Some(session)
-        }
-        Err(err) => {
-            warn!(path = %path.display(), error = %err, "Failed to load Silero VAD ONNX session");
-            None
-        }
+    if !resolve_ort_candidates(ort_dylib_path)
+        .iter()
+        .any(|p| p.is_file())
+    {
+        warn!("ONNX Runtime shared library not found for Silero VAD");
+        return None;
     }
+    debug!(
+        path = %path.display(),
+        "Configured lazy Silero VAD ONNX session for full-duplex audio (loads on first capture)"
+    );
+    Some(SileroVadSession::new_lazy(
+        path,
+        ort_dylib_path.to_path_buf(),
+    ))
 }
 
 fn reject_symlink_ancestors_and_leaf(dir: &Path, leaf: &Path) -> Result<(), WakeError> {
@@ -437,6 +484,14 @@ pub fn ensure_ort_initialized(configured_path: &Path) -> Result<PathBuf, String>
             Ok(chosen)
         })
         .clone()
+}
+
+/// Returns the cached fatal ONNX Runtime initialization error, if [`ensure_ort_initialized`]
+/// has already failed in this process. Never triggers dynamic library loading.
+pub fn ort_init_error() -> Option<String> {
+    ORT_INIT_RESULT
+        .get()
+        .and_then(|res| res.as_ref().err().cloned())
 }
 
 /// Computes the ordered `libonnxruntime.so` candidate paths for dynamic loading.
@@ -600,6 +655,243 @@ pub async fn is_mic_muted() -> bool {
     parse_wpctl_muted(&stdout)
 }
 
+/// Returns `true` when a `pactl subscribe` (`LC_ALL=C`) line represents a PipeWire / PulseAudio
+/// `source` or `server` event that may affect the default microphone's mute state.
+///
+/// Explicitly ignores high-frequency unrelated facilities (`sink-input`, `source-output`, `sink`,
+/// `client`, `module`, `card`) so idle wake listening executes zero redundant `wpctl` queries.
+pub fn is_mic_mute_subscribe_event(line: &str) -> bool {
+    let Some((_, after_on)) = line.split_once(" on ") else {
+        return false;
+    };
+    let facility = after_on
+        .trim_start()
+        .split(|c: char| c.is_ascii_whitespace() || c == '#')
+        .next()
+        .unwrap_or("");
+    matches!(facility, "source" | "server")
+}
+
+/// Event-driven PipeWire/PulseAudio microphone mute watcher backed by a single lightweight
+/// `pactl subscribe` child process (0 subprocess spawns/hour while idle in a quiet room).
+///
+/// Coalesces rapid `source`/`server` event bursts over a ~150 ms trailing-edge debounce window
+/// (bounded by 400 ms max debounce) into a single `wpctl` mute query. Falls back to a slow 30 s
+/// poll ONLY if `pactl` is unavailable or exits unexpectedly, logging a single `warn!`.
+struct MicMuteWatcher<R = BufReader<tokio::process::ChildStdout>> {
+    child: Option<tokio::process::Child>,
+    lines: Option<Lines<R>>,
+    debounce: Duration,
+    max_debounce: Duration,
+    fallback_poll: Duration,
+    first_event_at: Option<tokio::time::Instant>,
+    debounce_deadline: Option<tokio::time::Instant>,
+    fallback_interval: Option<tokio::time::Interval>,
+    fallback_warned: bool,
+}
+
+impl MicMuteWatcher<BufReader<tokio::process::ChildStdout>> {
+    fn spawn() -> Self {
+        match Command::new("pactl")
+            .env("LC_ALL", "C")
+            .arg("subscribe")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+        {
+            Ok(mut child) => {
+                if let Some(stdout) = child.stdout.take() {
+                    return Self {
+                        child: Some(child),
+                        lines: Some(BufReader::new(stdout).lines()),
+                        debounce: MIC_MUTE_DEBOUNCE,
+                        max_debounce: MIC_MUTE_MAX_DEBOUNCE,
+                        fallback_poll: MIC_MUTE_FALLBACK_POLL,
+                        first_event_at: None,
+                        debounce_deadline: None,
+                        fallback_interval: None,
+                        fallback_warned: false,
+                    };
+                }
+                let _ = child.start_kill();
+                warn!("pactl subscribe stdout unavailable; falling back to 30s mic mute polling");
+                Self::fallback_only(Some(child), MIC_MUTE_FALLBACK_POLL)
+            }
+            Err(err) => {
+                warn!(
+                    error = %err,
+                    "pactl subscribe unavailable; falling back to 30s mic mute polling"
+                );
+                Self::fallback_only(None, MIC_MUTE_FALLBACK_POLL)
+            }
+        }
+    }
+
+    fn fallback_only(child: Option<tokio::process::Child>, fallback_poll: Duration) -> Self {
+        let mut interval =
+            tokio::time::interval_at(tokio::time::Instant::now() + fallback_poll, fallback_poll);
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        Self {
+            child,
+            lines: None,
+            debounce: MIC_MUTE_DEBOUNCE,
+            max_debounce: MIC_MUTE_MAX_DEBOUNCE,
+            fallback_poll,
+            first_event_at: None,
+            debounce_deadline: None,
+            fallback_interval: Some(interval),
+            fallback_warned: true,
+        }
+    }
+}
+
+impl<R: AsyncBufRead + Unpin> MicMuteWatcher<R> {
+    #[cfg(test)]
+    fn from_reader_for_test(
+        reader: R,
+        debounce: Duration,
+        max_debounce: Duration,
+        fallback_poll: Duration,
+    ) -> Self {
+        Self {
+            child: None,
+            lines: Some(reader.lines()),
+            debounce,
+            max_debounce,
+            fallback_poll,
+            first_event_at: None,
+            debounce_deadline: None,
+            fallback_interval: None,
+            fallback_warned: false,
+        }
+    }
+
+    #[cfg(test)]
+    fn is_fallback_active(&self) -> bool {
+        self.lines.is_none() && self.fallback_interval.is_some()
+    }
+
+    fn transition_to_fallback(&mut self, reason: Option<std::io::Error>) {
+        self.lines = None;
+        if let Some(mut child) = self.child.take() {
+            let _ = child.start_kill();
+            if child.try_wait().ok().flatten().is_none() {
+                tokio::spawn(async move {
+                    let _ = tokio::time::timeout(Duration::from_millis(500), child.wait()).await;
+                });
+            }
+        }
+        if !self.fallback_warned {
+            self.fallback_warned = true;
+            match reason {
+                Some(err) => warn!(
+                    error = %err,
+                    "pactl subscribe stream error; falling back to 30s mic mute polling"
+                ),
+                None => warn!(
+                    "pactl subscribe exited unexpectedly; falling back to 30s mic mute polling"
+                ),
+            }
+        }
+        if self.fallback_interval.is_none() {
+            let mut interval = tokio::time::interval_at(
+                tokio::time::Instant::now() + self.fallback_poll,
+                self.fallback_poll,
+            );
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            self.fallback_interval = Some(interval);
+        }
+    }
+
+    fn record_matching_event(&mut self) {
+        let now = tokio::time::Instant::now();
+        let first = *self.first_event_at.get_or_insert(now);
+        let max_deadline = first + self.max_debounce;
+        self.debounce_deadline = Some((now + self.debounce).min(max_deadline));
+    }
+
+    /// Cancel-safe waiter that resolves ONLY when a debounced `source`/`server` event fires
+    /// (or when the 30 s fallback poll ticks after `pactl` failure).
+    async fn wait_for_refresh(&mut self) {
+        loop {
+            if let Some(deadline) = self.debounce_deadline {
+                if let Some(lines) = self.lines.as_mut() {
+                    tokio::select! {
+                        biased;
+                        _ = tokio::time::sleep_until(deadline) => {
+                            self.debounce_deadline = None;
+                            self.first_event_at = None;
+                            return;
+                        }
+                        next = lines.next_line() => match next {
+                            Ok(Some(line)) => {
+                                if is_mic_mute_subscribe_event(&line) {
+                                    self.record_matching_event();
+                                }
+                            }
+                            Ok(None) => {
+                                self.debounce_deadline = None;
+                                self.first_event_at = None;
+                                self.transition_to_fallback(None);
+                                return;
+                            }
+                            Err(err) => {
+                                self.debounce_deadline = None;
+                                self.first_event_at = None;
+                                self.transition_to_fallback(Some(err));
+                                return;
+                            }
+                        }
+                    }
+                } else {
+                    tokio::time::sleep_until(deadline).await;
+                    self.debounce_deadline = None;
+                    self.first_event_at = None;
+                    return;
+                }
+            } else if let Some(lines) = self.lines.as_mut() {
+                match lines.next_line().await {
+                    Ok(Some(line)) => {
+                        if is_mic_mute_subscribe_event(&line) {
+                            self.record_matching_event();
+                        }
+                    }
+                    Ok(None) => {
+                        self.transition_to_fallback(None);
+                    }
+                    Err(err) => {
+                        self.transition_to_fallback(Some(err));
+                    }
+                }
+            } else if let Some(interval) = self.fallback_interval.as_mut() {
+                interval.tick().await;
+                return;
+            } else {
+                std::future::pending::<()>().await;
+            }
+        }
+    }
+
+    /// Cleanly terminates and reaps the `pactl subscribe` child process.
+    async fn stop(mut self) {
+        self.lines = None;
+        if let Some(mut child) = self.child.take() {
+            let _ = child.start_kill();
+            let _ = tokio::time::timeout(Duration::from_millis(250), child.wait()).await;
+        }
+    }
+}
+
+impl<R> Drop for MicMuteWatcher<R> {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.child.take() {
+            let _ = child.start_kill();
+        }
+    }
+}
+
 /// Mandatory openWakeWord mel-spectrogram scaling transform: `x / 10.0 + 2.0`.
 #[inline]
 pub fn scale_oww_mel(x: f32) -> f32 {
@@ -629,16 +921,25 @@ impl SileroFrameBuffer {
     /// context tail, updates the context tail, and returns the 576-sample v5 input buffer.
     pub fn push_i16_frame(&mut self, frame_512: &[i16]) -> Vec<f32> {
         let mut out = Vec::with_capacity(SILERO_V5_INPUT_SAMPLES);
+        self.push_i16_frame_into(frame_512, &mut out);
+        out
+    }
+
+    /// Zero-allocation variant of [`Self::push_i16_frame`] reusing a caller-owned scratch buffer.
+    pub fn push_i16_frame_into(&mut self, frame_512: &[i16], out: &mut Vec<f32>) {
+        out.clear();
+        if out.capacity() < SILERO_V5_INPUT_SAMPLES {
+            out.reserve(SILERO_V5_INPUT_SAMPLES - out.capacity());
+        }
         out.extend_from_slice(&self.context);
         for &s in frame_512.iter().take(VAD_FRAME_SAMPLES) {
             out.push(s as f32 / 32768.0);
         }
-        while out.len() < SILERO_V5_INPUT_SAMPLES {
-            out.push(0.0);
+        if out.len() < SILERO_V5_INPUT_SAMPLES {
+            out.resize(SILERO_V5_INPUT_SAMPLES, 0.0);
         }
         self.context
             .copy_from_slice(&out[SILERO_V5_INPUT_SAMPLES - SILERO_CONTEXT_SAMPLES..]);
-        out
     }
 
     pub fn reset(&mut self) {
@@ -710,40 +1011,65 @@ impl OwwFeatureBuffers {
         self.reset();
     }
 
+    /// Appends raw 16 kHz `i16` samples to the internal staging queue without allocating chunks.
+    fn push_raw_audio(&mut self, samples: &[i16]) {
+        self.raw_audio.extend(samples.iter().copied());
+    }
+
+    /// Pops the next complete `1760`-sample (`480` STFT overlap + `1280` new) int16-scale `f32`
+    /// window into the pre-allocated `out` scratch buffer. Returns `false` when fewer than
+    /// `OWW_FRAME_SAMPLES` remain queued.
+    fn pop_next_audio_chunk_into(&mut self, out: &mut Vec<f32>) -> bool {
+        if self.raw_audio.len() < OWW_FRAME_SAMPLES {
+            return false;
+        }
+        let mut new_i16 = [0i16; OWW_FRAME_SAMPLES];
+        for slot in &mut new_i16 {
+            if let Some(s) = self.raw_audio.pop_front() {
+                *slot = s;
+            }
+        }
+        out.clear();
+        if out.capacity() < OWW_MEL_CHUNK_INPUT_SAMPLES {
+            out.reserve(OWW_MEL_CHUNK_INPUT_SAMPLES - out.capacity());
+        }
+        for &s in &self.audio_overlap {
+            out.push(s as f32);
+        }
+        for &s in &new_i16 {
+            out.push(s as f32);
+        }
+        self.audio_overlap
+            .copy_from_slice(&new_i16[OWW_FRAME_SAMPLES - OWW_MEL_OVERLAP_SAMPLES..]);
+        true
+    }
+
     /// Pushes 16 kHz `i16` samples and yields every complete `1760`-sample (`480` overlap +
     /// `1280` new) window converted to raw int16-scale `f32` (`-32768.0..=32767.0`), matching
     /// `openWakeWord`'s `melspectrogram.onnx` training distribution and STFT lookback.
     pub fn push_audio_and_drain_chunks(&mut self, samples: &[i16]) -> Vec<Vec<f32>> {
-        self.raw_audio.extend(samples.iter().copied());
+        self.push_raw_audio(samples);
         let mut chunks = Vec::new();
-        while self.raw_audio.len() >= OWW_FRAME_SAMPLES {
-            let mut new_i16 = [0i16; OWW_FRAME_SAMPLES];
-            for slot in &mut new_i16 {
-                if let Some(s) = self.raw_audio.pop_front() {
-                    *slot = s;
-                }
-            }
-
+        loop {
             let mut chunk = Vec::with_capacity(OWW_MEL_CHUNK_INPUT_SAMPLES);
-            for &s in &self.audio_overlap {
-                chunk.push(s as f32);
+            if !self.pop_next_audio_chunk_into(&mut chunk) {
+                break;
             }
-            for &s in &new_i16 {
-                chunk.push(s as f32);
-            }
-
-            self.audio_overlap
-                .copy_from_slice(&new_i16[OWW_FRAME_SAMPLES - OWW_MEL_OVERLAP_SAMPLES..]);
             chunks.push(chunk);
         }
         chunks
     }
 
-    /// Appends raw `melspectrogram.onnx` output values (flat `[frames * 32]`), applies the
-    /// mandatory openWakeWord transform `x / 10.0 + 2.0`, and returns any ready `[1, 76, 32, 1]`
-    /// flattened embedding input windows (stepped every 8 frames).
-    pub fn push_mel_raw_and_drain_windows(&mut self, raw_mel_flat: &[f32]) -> Vec<Vec<f32>> {
-        let mut windows = Vec::new();
+    /// Zero-allocation variant of [`Self::push_mel_raw_and_drain_windows`]: scales raw mel output
+    /// into the rolling mel ring, materializes each ready `[1, 76, 32, 1]` window into `scratch`,
+    /// and invokes `on_window(window_slice, self)` in chronological order.
+    fn push_mel_raw_and_process_windows<E>(
+        &mut self,
+        raw_mel_flat: &[f32],
+        scratch: &mut Vec<f32>,
+        mut on_window: impl FnMut(&[f32], &mut Self) -> Result<(), E>,
+    ) -> Result<(), E> {
+        let win_len = OWW_MEL_WINDOW_FRAMES * OWW_MEL_BINS;
         for frame in raw_mel_flat.as_chunks::<OWW_MEL_BINS>().0 {
             let mut scaled = [0.0f32; OWW_MEL_BINS];
             for (dst, &val) in scaled.iter_mut().zip(frame.iter()) {
@@ -762,21 +1088,38 @@ impl OwwFeatureBuffers {
             {
                 self.mel_since_last_embed = 0;
                 let start = self.mel_frames.len() - OWW_MEL_WINDOW_FRAMES;
-                let mut flat = Vec::with_capacity(OWW_MEL_WINDOW_FRAMES * OWW_MEL_BINS);
-                for frame in self.mel_frames.iter().skip(start) {
-                    flat.extend_from_slice(frame);
+                scratch.clear();
+                if scratch.capacity() < win_len {
+                    scratch.reserve(win_len - scratch.capacity());
                 }
-                windows.push(flat);
+                for mel_frame in self.mel_frames.iter().skip(start) {
+                    scratch.extend_from_slice(mel_frame);
+                }
+                on_window(scratch.as_slice(), self)?;
             }
         }
+        Ok(())
+    }
+
+    /// Appends raw `melspectrogram.onnx` output values (flat `[frames * 32]`), applies the
+    /// mandatory openWakeWord transform `x / 10.0 + 2.0`, and returns any ready `[1, 76, 32, 1]`
+    /// flattened embedding input windows (stepped every 8 frames).
+    pub fn push_mel_raw_and_drain_windows(&mut self, raw_mel_flat: &[f32]) -> Vec<Vec<f32>> {
+        let mut windows = Vec::new();
+        let mut scratch = Vec::with_capacity(OWW_MEL_WINDOW_FRAMES * OWW_MEL_BINS);
+        let _: Result<(), ()> =
+            self.push_mel_raw_and_process_windows(raw_mel_flat, &mut scratch, |win, _| {
+                windows.push(win.to_vec());
+                Ok(())
+            });
         windows
     }
 
-    /// Appends a 96-dim speech embedding and returns a flattened `[1, 16, 96]` tensor slice
-    /// ready for the wake-word classifier.
-    pub fn push_embedding(&mut self, embedding_96: &[f32]) -> Option<Vec<f32>> {
+    /// Zero-allocation variant of [`Self::push_embedding`] writing the flattened `[1, 16, 96]`
+    /// tensor slice into a pre-allocated scratch buffer.
+    fn push_embedding_into(&mut self, embedding_96: &[f32], out: &mut Vec<f32>) -> bool {
         if embedding_96.len() < OWW_EMBEDDING_DIM {
-            return None;
+            return false;
         }
         let mut arr = [0.0f32; OWW_EMBEDDING_DIM];
         arr.copy_from_slice(&embedding_96[..OWW_EMBEDDING_DIM]);
@@ -785,10 +1128,25 @@ impl OwwFeatureBuffers {
             self.embeddings.pop_front();
         }
         if self.embeddings.len() == OWW_EMBEDDING_WINDOW {
-            let mut flat = Vec::with_capacity(OWW_EMBEDDING_WINDOW * OWW_EMBEDDING_DIM);
-            for emb in &self.embeddings {
-                flat.extend_from_slice(emb);
+            let flat_len = OWW_EMBEDDING_WINDOW * OWW_EMBEDDING_DIM;
+            out.clear();
+            if out.capacity() < flat_len {
+                out.reserve(flat_len - out.capacity());
             }
+            for emb in &self.embeddings {
+                out.extend_from_slice(emb);
+            }
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Appends a 96-dim speech embedding and returns a flattened `[1, 16, 96]` tensor slice
+    /// ready for the wake-word classifier.
+    pub fn push_embedding(&mut self, embedding_96: &[f32]) -> Option<Vec<f32>> {
+        let mut flat = Vec::with_capacity(OWW_EMBEDDING_WINDOW * OWW_EMBEDDING_DIM);
+        if self.push_embedding_into(embedding_96, &mut flat) {
             Some(flat)
         } else {
             None
@@ -926,6 +1284,20 @@ impl ContinuousWakeGate {
         self.evaluate_oww_step(wake_score)
     }
 
+    /// Advances the look-back ring and post-trigger cooldown by one silent 80 ms step without
+    /// running openWakeWord inference (used while the silence gate keeps OWW asleep so stale VAD
+    /// history and cooldown expire identically to always-on mode).
+    pub fn advance_silent_step(&mut self) {
+        self.pending_step_max_vad = 0.0;
+        self.vad_lookback.push_back(0.0);
+        while self.vad_lookback.len() > self.lookback_len {
+            self.vad_lookback.pop_front();
+        }
+        if self.cooldown_remaining_steps > 0 {
+            self.cooldown_remaining_steps -= 1;
+        }
+    }
+
     /// Clears the look-back ring and arms a full post-trigger cooldown window.
     pub fn arm_cooldown(&mut self) {
         self.pending_step_max_vad = 0.0;
@@ -951,11 +1323,100 @@ impl ContinuousWakeGate {
     }
 }
 
-/// Internal abstraction allowing the production continuous-feed listening step
-/// ([`process_listening_frame`]) to be unit-tested deterministically without ONNX files.
+/// Computes normalized root-mean-square energy (`0.0..=1.0`) for a 16-bit PCM frame.
+#[inline]
+pub fn rms_f32(frame: &[i16]) -> f32 {
+    if frame.is_empty() {
+        return 0.0;
+    }
+    let sum_sq: f64 = frame
+        .iter()
+        .map(|&s| {
+            let v = f64::from(s) / 32768.0;
+            v * v
+        })
+        .sum();
+    let rms = (sum_sq / frame.len() as f64).sqrt() as f32;
+    if rms.is_finite() && rms > 0.0 {
+        rms
+    } else {
+        0.0
+    }
+}
+
+/// Silence-gated openWakeWord state machine with lossless 1.44 s PCM backfill.
+///
+/// - Continuously records raw 16 kHz PCM into a lightweight rolling 2.5 s ring buffer (`40,000`
+///   samples = ~80 KB).
+/// - In dead room silence (`active_tail_frames == 0` and `rms < SILENCE_RMS_GATE`), skips BOTH
+///   `silero_vad.onnx` and `OpenWakeWordPipeline::predict` (0 ONNX calls).
+/// - When RMS exceeds `SILENCE_RMS_GATE`, runs cheap `silero_vad.onnx`; once speech is detected
+///   (`vad_prob >= 0.15 || rms >= 0.012`), enters a 48-frame (~1.5 s) active speech window and
+///   replays the last `1.44 s` (`23,040` samples = `18 x 80 ms` chunks) strictly prior to the
+///   current frame through OWW so all 16 embedding frames are identically primed to always-on mode.
+/// - After 1.5 s of trailing silence (`active_tail_frames` reaches `0`), marks `oww_sleeping = true`
+///   so idle wake listening drops back to ~0% CPU.
+#[derive(Debug, Clone)]
+pub struct SilenceGateState {
+    pcm_ring: AudioRingBuffer,
+    active_tail_frames: usize,
+    oww_sleeping: bool,
+    skipped_oww_samples: usize,
+}
+
+impl Default for SilenceGateState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl SilenceGateState {
+    pub fn new() -> Self {
+        Self {
+            pcm_ring: AudioRingBuffer::new(SILENCE_GATE_PCM_RING_SAMPLES),
+            active_tail_frames: 0,
+            oww_sleeping: true,
+            skipped_oww_samples: 0,
+        }
+    }
+
+    pub fn is_oww_sleeping(&self) -> bool {
+        self.oww_sleeping
+    }
+
+    pub fn active_tail_frames(&self) -> usize {
+        self.active_tail_frames
+    }
+
+    pub fn pcm_ring_len(&self) -> usize {
+        self.pcm_ring.len()
+    }
+
+    /// Resets active speech tail and puts OWW back to sleep while clearing buffered PCM so stale
+    /// pre-command or pre-pause audio is never replayed on subsequent wake-ups.
+    pub fn reset(&mut self) {
+        self.pcm_ring.clear();
+        self.active_tail_frames = 0;
+        self.oww_sleeping = true;
+        self.skipped_oww_samples = 0;
+    }
+
+    fn advance_sleeping_clock(&mut self, gate: &mut ContinuousWakeGate, samples: usize) {
+        self.skipped_oww_samples += samples;
+        while self.skipped_oww_samples >= OWW_FRAME_SAMPLES {
+            self.skipped_oww_samples -= OWW_FRAME_SAMPLES;
+            gate.advance_silent_step();
+        }
+    }
+}
+
+/// Internal abstraction allowing the production continuous-feed and silence-gated listening steps
+/// ([`process_listening_frame`], [`process_silence_gated_listening_frame`]) to be unit-tested
+/// deterministically without ONNX files.
 trait WakeInferenceBackend {
     fn infer_vad(&mut self, frame_512: &[i16]) -> Result<f32, WakeError>;
     fn predict_oww(&mut self, samples: &[i16]) -> Result<Option<f32>, WakeError>;
+    fn reset_oww(&mut self);
     fn reset(&mut self);
     fn model_name(&self) -> &str;
 }
@@ -967,6 +1428,7 @@ trait WakeInferenceBackend {
 ///   rolling buffers advance continuously on live silence and speech with zero onset clipping.
 /// - Never resets `oww` during silence; calls `backend.reset()` ONLY when a wake trigger fires
 ///   (alongside `gate`'s cooldown) or on explicit pause/resume handled by the caller.
+#[cfg_attr(not(test), allow(dead_code))]
 fn process_listening_frame<B: WakeInferenceBackend>(
     backend: &mut B,
     gate: &mut ContinuousWakeGate,
@@ -981,6 +1443,92 @@ fn process_listening_frame<B: WakeInferenceBackend>(
             backend.reset();
             return Ok(Some((score, model_name)));
         }
+    }
+    Ok(None)
+}
+
+/// Production silence-gated listening step with lossless `1.44 s` PCM backfill:
+///
+/// - Skips BOTH `silero_vad.onnx` and `OpenWakeWordPipeline::predict` when idle in dead room
+///   silence (`active_tail_frames == 0 && rms < SILENCE_RMS_GATE`).
+/// - On speech onset (`vad_prob >= 0.15 || rms >= 0.012`), replays up to `23,040` samples
+///   (`18 * 80 ms = 1.44 s`) from the rolling `2.5 s` PCM ring buffer into freshly reset OWW
+///   feature buffers right before scoring `frame_512`.
+/// - Stays continuously active for `48` frames (`~1.5 s`) after the last speech activity, then
+///   puts OWW back to sleep.
+fn process_silence_gated_listening_frame<B: WakeInferenceBackend>(
+    backend: &mut B,
+    gate: &mut ContinuousWakeGate,
+    silence_gate: &mut SilenceGateState,
+    frame_512: &[i16],
+) -> Result<Option<(f32, String)>, WakeError> {
+    let rms = rms_f32(frame_512);
+
+    if silence_gate.active_tail_frames == 0 {
+        if rms < SILENCE_RMS_GATE {
+            // Dead room silence: 0 ONNX calls.
+            silence_gate.pcm_ring.push_slice(frame_512);
+            silence_gate.advance_sleeping_clock(gate, frame_512.len());
+            return Ok(None);
+        }
+
+        let vad_prob = backend.infer_vad(frame_512)?;
+        if vad_prob < SILENCE_GATE_VAD_THRESHOLD && rms < FAST_ONSET_RMS_THRESHOLD {
+            // Non-speech room noise: keep OWW asleep while preserving raw PCM for backfill.
+            silence_gate.pcm_ring.push_slice(frame_512);
+            silence_gate.advance_sleeping_clock(gate, frame_512.len());
+            return Ok(None);
+        }
+
+        // Speech onset detected: enter ~1.5 s active window and losslessly re-prime OWW if asleep.
+        silence_gate.active_tail_frames = SILENCE_GATE_ACTIVE_TAIL_FRAMES;
+        silence_gate.skipped_oww_samples = 0;
+
+        if silence_gate.oww_sleeping {
+            backend.reset_oww();
+            let backfill = silence_gate.pcm_ring.last_n(OWW_BACKFILL_SAMPLES);
+            if !backfill.is_empty() {
+                let _ = backend.predict_oww(&backfill)?;
+            }
+            silence_gate.oww_sleeping = false;
+        }
+
+        silence_gate.pcm_ring.push_slice(frame_512);
+        gate.observe_vad_frame(vad_prob);
+        if let Some(score) = backend.predict_oww(frame_512)? {
+            if gate.evaluate_oww_step(score) {
+                let model_name = backend.model_name().to_string();
+                backend.reset();
+                silence_gate.reset();
+                return Ok(Some((score, model_name)));
+            }
+        }
+        return Ok(None);
+    }
+
+    // Active speech window: run Silero VAD + OWW continuously while keeping PCM ring current.
+    silence_gate.pcm_ring.push_slice(frame_512);
+    let vad_prob = backend.infer_vad(frame_512)?;
+    if vad_prob >= SILENCE_GATE_VAD_THRESHOLD || rms >= FAST_ONSET_RMS_THRESHOLD {
+        silence_gate.active_tail_frames = SILENCE_GATE_ACTIVE_TAIL_FRAMES;
+    } else {
+        silence_gate.active_tail_frames = silence_gate.active_tail_frames.saturating_sub(1);
+    }
+
+    gate.observe_vad_frame(vad_prob);
+    let wake_score = backend.predict_oww(frame_512)?;
+    if let Some(score) = wake_score {
+        if gate.evaluate_oww_step(score) {
+            let model_name = backend.model_name().to_string();
+            backend.reset();
+            silence_gate.reset();
+            return Ok(Some((score, model_name)));
+        }
+    }
+
+    if silence_gate.active_tail_frames == 0 {
+        silence_gate.oww_sleeping = true;
+        silence_gate.skipped_oww_samples = 0;
     }
     Ok(None)
 }
@@ -1227,18 +1775,33 @@ pub enum WakeNotification {
     CaptureAborted,
 }
 
-/// Silero VAD ONNX session supporting both v5 (`state` [2,1,128], 576 samples) and v4 (`h`/`c`).
-pub struct SileroVadSession {
+struct LoadedSileroOrt {
     session: Session,
     is_v5: bool,
+}
+
+/// Silero VAD ONNX session supporting both v5 (`state` [2,1,128], 576 samples) and v4 (`h`/`c`).
+///
+/// Supports both eager loading ([`Self::load`], used by wake-word initialization and download
+/// verification) and lazy loading ([`Self::new_lazy`] / [`try_load_silero_vad`], used by
+/// full-duplex follow-up/barge-in so `orcad` avoids holding a duplicate `silero_vad.onnx` session
+/// when `conversation_mode = false`). Reuses pre-allocated input scratch buffers across frames.
+pub struct SileroVadSession {
+    model_path: PathBuf,
+    ort_dylib_path: Option<PathBuf>,
+    loaded: Option<LoadedSileroOrt>,
+    last_load_failure: Option<Instant>,
+    last_used: Option<Instant>,
     frame_buf: SileroFrameBuffer,
     state: Vec<f32>,
     h: Vec<f32>,
     c: Vec<f32>,
+    input_scratch: Vec<f32>,
+    sr_scalar: [i64; 1],
 }
 
 impl SileroVadSession {
-    pub fn load(path: &Path) -> Result<Self, WakeError> {
+    fn load_ort_session(path: &Path) -> Result<LoadedSileroOrt, WakeError> {
         let session = Session::builder()
             .map_err(|e| WakeError::OrtRuntime(e.to_string()))?
             .with_optimization_level(GraphOptimizationLevel::Level3)
@@ -1249,14 +1812,121 @@ impl SileroVadSession {
             .map_err(|e| WakeError::OrtRuntime(format!("silero_vad load failed: {e}")))?;
 
         let is_v5 = session.inputs().iter().any(|inp| inp.name() == "state");
+        Ok(LoadedSileroOrt { session, is_v5 })
+    }
+
+    pub fn load(path: &Path) -> Result<Self, WakeError> {
+        let loaded = Self::load_ort_session(path)?;
         Ok(Self {
-            session,
-            is_v5,
+            model_path: path.to_path_buf(),
+            ort_dylib_path: None,
+            loaded: Some(loaded),
+            last_load_failure: None,
+            last_used: Some(Instant::now()),
             frame_buf: SileroFrameBuffer::new(),
             state: vec![0.0f32; SILERO_STATE_LEN],
             h: vec![0.0f32; 2 * 64],
             c: vec![0.0f32; 2 * 64],
+            input_scratch: Vec::with_capacity(SILERO_V5_INPUT_SAMPLES),
+            sr_scalar: [CAPTURE_SAMPLE_RATE_HZ as i64],
         })
+    }
+
+    /// Creates a lazy-loading Silero VAD session handle whose ONNX Runtime session is not loaded
+    /// until the first [`Self::infer`] call.
+    pub fn new_lazy(path: PathBuf, ort_dylib_path: PathBuf) -> Self {
+        Self {
+            model_path: path,
+            ort_dylib_path: Some(ort_dylib_path),
+            loaded: None,
+            last_load_failure: None,
+            last_used: None,
+            frame_buf: SileroFrameBuffer::new(),
+            state: vec![0.0f32; SILERO_STATE_LEN],
+            h: vec![0.0f32; 2 * 64],
+            c: vec![0.0f32; 2 * 64],
+            input_scratch: Vec::with_capacity(SILERO_V5_INPUT_SAMPLES),
+            sr_scalar: [CAPTURE_SAMPLE_RATE_HZ as i64],
+        }
+    }
+
+    /// Returns `true` when the underlying ONNX Runtime session is currently resident in memory.
+    pub fn is_loaded(&self) -> bool {
+        self.loaded.is_some()
+    }
+
+    /// Drops the resident ONNX Runtime session (if loaded) and resets LSTM state.
+    /// Returns `true` if a loaded session was released.
+    ///
+    /// Callers that guard this session with a mutex should release the lock before calling
+    /// [`crate::embed::trim_glibc_heap`] to reclaim freed glibc heap pages back to the OS.
+    pub fn unload(&mut self) -> bool {
+        let was_loaded = self.loaded.take().is_some();
+        self.reset();
+        if was_loaded {
+            self.last_used = None;
+            debug!(
+                path = %self.model_path.display(),
+                "Unloaded Silero VAD ONNX session"
+            );
+        }
+        was_loaded
+    }
+
+    /// Drops the resident ONNX Runtime session if it has been idle for at least `max_idle`.
+    /// Returns `true` if a loaded session was released; callers should drop any surrounding
+    /// mutex guard before calling [`crate::embed::trim_glibc_heap`].
+    pub fn unload_if_idle(&mut self, max_idle: Duration) -> bool {
+        if !self.is_loaded() {
+            return false;
+        }
+        if self
+            .last_used
+            .is_some_and(|used| used.elapsed() >= max_idle)
+        {
+            return self.unload();
+        }
+        false
+    }
+
+    fn ensure_loaded(&mut self) -> Result<(), WakeError> {
+        if self.loaded.is_some() {
+            return Ok(());
+        }
+        if let Some(failed_at) = self.last_load_failure {
+            if failed_at.elapsed() < SILERO_LAZY_LOAD_RETRY_BACKOFF {
+                return Err(WakeError::OrtRuntime(
+                    "silero_vad lazy load recently failed (backing off)".into(),
+                ));
+            }
+        }
+        if let Some(ref ort_path) = self.ort_dylib_path {
+            if let Err(err) = ensure_ort_initialized(ort_path) {
+                self.last_load_failure = Some(Instant::now());
+                return Err(WakeError::OrtInit(err));
+            }
+        }
+        match Self::load_ort_session(&self.model_path) {
+            Ok(loaded) => {
+                self.loaded = Some(loaded);
+                self.last_load_failure = None;
+                self.last_used = Some(Instant::now());
+                info!(
+                    path = %self.model_path.display(),
+                    "Loaded Silero VAD ONNX session on demand"
+                );
+                Ok(())
+            }
+            Err(err) => {
+                self.last_load_failure = Some(Instant::now());
+                warn!(
+                    path = %self.model_path.display(),
+                    error = %err,
+                    "Failed to lazy-load Silero VAD ONNX session"
+                );
+                Err(err)
+            }
+        }
     }
 
     pub fn reset(&mut self) {
@@ -1267,94 +1937,139 @@ impl SileroVadSession {
     }
 
     pub fn infer(&mut self, frame_512: &[i16]) -> Result<f32, WakeError> {
-        if self.is_v5 {
-            let audio_576 = self.frame_buf.push_i16_frame(frame_512);
-            let input_tensor = Tensor::from_array(([1usize, SILERO_V5_INPUT_SAMPLES], audio_576))
-                .map_err(|e| WakeError::OrtRuntime(e.to_string()))?;
-            let state_tensor = Tensor::from_array(([2usize, 1, 128], self.state.clone()))
-                .map_err(|e| WakeError::OrtRuntime(e.to_string()))?;
-            let sr_tensor = Tensor::from_array(((), vec![CAPTURE_SAMPLE_RATE_HZ as i64]))
-                .map_err(|e| WakeError::OrtRuntime(e.to_string()))?;
+        self.ensure_loaded()?;
+        let loaded = self
+            .loaded
+            .as_mut()
+            .expect("Silero VAD session present after ensure_loaded");
 
-            let outputs = self
-                .session
-                .run(ort::inputs![
-                    "input" => input_tensor,
-                    "state" => state_tensor,
-                    "sr" => sr_tensor,
-                ])
-                .map_err(|e| WakeError::OrtRuntime(format!("silero_vad v5 run failed: {e}")))?;
-
-            let (_, prob_slice) = outputs[0]
-                .try_extract_tensor::<f32>()
+        if loaded.is_v5 {
+            self.frame_buf
+                .push_i16_frame_into(frame_512, &mut self.input_scratch);
+            let (prob, next_state_buf) = {
+                let input_tensor = TensorRef::from_array_view((
+                    [1usize, SILERO_V5_INPUT_SAMPLES],
+                    self.input_scratch.as_slice(),
+                ))
                 .map_err(|e| WakeError::OrtRuntime(e.to_string()))?;
-            let prob = prob_slice.first().copied().unwrap_or(0.0);
+                let state_tensor =
+                    TensorRef::from_array_view(([2usize, 1, 128], self.state.as_slice()))
+                        .map_err(|e| WakeError::OrtRuntime(e.to_string()))?;
+                let sr_tensor = TensorRef::from_array_view(((), self.sr_scalar.as_slice()))
+                    .map_err(|e| WakeError::OrtRuntime(e.to_string()))?;
 
-            if outputs.len() > 1 {
-                let (_, next_state) = outputs[1]
+                let outputs = loaded
+                    .session
+                    .run(ort::inputs![
+                        "input" => input_tensor,
+                        "state" => state_tensor,
+                        "sr" => sr_tensor,
+                    ])
+                    .map_err(|e| WakeError::OrtRuntime(format!("silero_vad v5 run failed: {e}")))?;
+
+                let (_, prob_slice) = outputs[0]
                     .try_extract_tensor::<f32>()
                     .map_err(|e| WakeError::OrtRuntime(e.to_string()))?;
-                if next_state.len() == self.state.len() {
-                    self.state.copy_from_slice(next_state);
+                let prob = prob_slice.first().copied().unwrap_or(0.0);
+
+                let mut next_state = [0.0f32; SILERO_STATE_LEN];
+                let mut has_next_state = false;
+                if outputs.len() > 1 {
+                    let (_, next_slice) = outputs[1]
+                        .try_extract_tensor::<f32>()
+                        .map_err(|e| WakeError::OrtRuntime(e.to_string()))?;
+                    if next_slice.len() == next_state.len() {
+                        next_state.copy_from_slice(next_slice);
+                        has_next_state = true;
+                    }
                 }
+                (prob, has_next_state.then_some(next_state))
+            };
+            if let Some(next_state) = next_state_buf {
+                self.state.copy_from_slice(&next_state);
             }
+            self.last_used = Some(Instant::now());
             Ok(prob)
         } else {
-            let mut audio_512: Vec<f32> = frame_512
-                .iter()
-                .take(VAD_FRAME_SAMPLES)
-                .map(|&s| s as f32 / 32768.0)
-                .collect();
-            audio_512.resize(VAD_FRAME_SAMPLES, 0.0);
-
-            let input_tensor = Tensor::from_array(([1usize, VAD_FRAME_SAMPLES], audio_512))
-                .map_err(|e| WakeError::OrtRuntime(e.to_string()))?;
-            let h_tensor = Tensor::from_array(([2usize, 1, 64], self.h.clone()))
-                .map_err(|e| WakeError::OrtRuntime(e.to_string()))?;
-            let c_tensor = Tensor::from_array(([2usize, 1, 64], self.c.clone()))
-                .map_err(|e| WakeError::OrtRuntime(e.to_string()))?;
-            let sr_tensor = Tensor::from_array(([1usize], vec![CAPTURE_SAMPLE_RATE_HZ as i64]))
-                .map_err(|e| WakeError::OrtRuntime(e.to_string()))?;
-
-            let outputs = self
-                .session
-                .run(ort::inputs![
-                    "input" => input_tensor,
-                    "h" => h_tensor,
-                    "c" => c_tensor,
-                    "sr" => sr_tensor,
-                ])
-                .map_err(|e| WakeError::OrtRuntime(format!("silero_vad v4 run failed: {e}")))?;
-
-            let (_, prob_slice) = outputs[0]
-                .try_extract_tensor::<f32>()
-                .map_err(|e| WakeError::OrtRuntime(e.to_string()))?;
-            let prob = prob_slice.first().copied().unwrap_or(0.0);
-
-            if outputs.len() >= 3 {
-                if let Ok((_, hn)) = outputs[1].try_extract_tensor::<f32>() {
-                    if hn.len() == self.h.len() {
-                        self.h.copy_from_slice(hn);
-                    }
-                }
-                if let Ok((_, cn)) = outputs[2].try_extract_tensor::<f32>() {
-                    if cn.len() == self.c.len() {
-                        self.c.copy_from_slice(cn);
-                    }
-                }
+            self.input_scratch.clear();
+            for &s in frame_512.iter().take(VAD_FRAME_SAMPLES) {
+                self.input_scratch.push(s as f32 / 32768.0);
             }
+            if self.input_scratch.len() < VAD_FRAME_SAMPLES {
+                self.input_scratch.resize(VAD_FRAME_SAMPLES, 0.0);
+            }
+
+            let (prob, next_hc) = {
+                let input_tensor = TensorRef::from_array_view((
+                    [1usize, VAD_FRAME_SAMPLES],
+                    &self.input_scratch[..VAD_FRAME_SAMPLES],
+                ))
+                .map_err(|e| WakeError::OrtRuntime(e.to_string()))?;
+                let h_tensor = TensorRef::from_array_view(([2usize, 1, 64], self.h.as_slice()))
+                    .map_err(|e| WakeError::OrtRuntime(e.to_string()))?;
+                let c_tensor = TensorRef::from_array_view(([2usize, 1, 64], self.c.as_slice()))
+                    .map_err(|e| WakeError::OrtRuntime(e.to_string()))?;
+                let sr_tensor = TensorRef::from_array_view(([1usize], self.sr_scalar.as_slice()))
+                    .map_err(|e| WakeError::OrtRuntime(e.to_string()))?;
+
+                let outputs = loaded
+                    .session
+                    .run(ort::inputs![
+                        "input" => input_tensor,
+                        "h" => h_tensor,
+                        "c" => c_tensor,
+                        "sr" => sr_tensor,
+                    ])
+                    .map_err(|e| WakeError::OrtRuntime(format!("silero_vad v4 run failed: {e}")))?;
+
+                let (_, prob_slice) = outputs[0]
+                    .try_extract_tensor::<f32>()
+                    .map_err(|e| WakeError::OrtRuntime(e.to_string()))?;
+                let prob = prob_slice.first().copied().unwrap_or(0.0);
+
+                let mut next_h = None;
+                let mut next_c = None;
+                if outputs.len() >= 3 {
+                    if let Ok((_, hn)) = outputs[1].try_extract_tensor::<f32>() {
+                        if hn.len() == 2 * 64 {
+                            let mut buf = [0.0f32; 2 * 64];
+                            buf.copy_from_slice(hn);
+                            next_h = Some(buf);
+                        }
+                    }
+                    if let Ok((_, cn)) = outputs[2].try_extract_tensor::<f32>() {
+                        if cn.len() == 2 * 64 {
+                            let mut buf = [0.0f32; 2 * 64];
+                            buf.copy_from_slice(cn);
+                            next_c = Some(buf);
+                        }
+                    }
+                }
+                (prob, (next_h, next_c))
+            };
+            if let Some(hn) = next_hc.0 {
+                self.h.copy_from_slice(&hn);
+            }
+            if let Some(cn) = next_hc.1 {
+                self.c.copy_from_slice(&cn);
+            }
+            self.last_used = Some(Instant::now());
             Ok(prob)
         }
     }
 }
 
-/// 3-stage openWakeWord ONNX inference pipeline (`melspectrogram` -> `embedding` -> `wake`).
+/// 3-stage openWakeWord ONNX inference pipeline (`melspectrogram` -> `embedding` -> `wake`)
+/// reusing pre-allocated mel, embedding, and wake-window scratch buffers across 80 ms steps.
 struct OpenWakeWordPipeline {
     mel_session: Session,
     emb_session: Session,
     wake_session: Session,
     buffers: OwwFeatureBuffers,
     model_name: String,
+    mel_input_scratch: Vec<f32>,
+    emb_window_scratch: Vec<f32>,
+    wake_window_scratch: Vec<f32>,
 }
 
 impl OpenWakeWordPipeline {
@@ -1376,6 +2091,9 @@ impl OpenWakeWordPipeline {
             wake_session: load_session(&models.wake_classifier, &models.wake_model_name)?,
             buffers: OwwFeatureBuffers::new(),
             model_name: models.wake_model_name.clone(),
+            mel_input_scratch: Vec::with_capacity(OWW_MEL_CHUNK_INPUT_SAMPLES),
+            emb_window_scratch: Vec::with_capacity(OWW_MEL_WINDOW_FRAMES * OWW_MEL_BINS),
+            wake_window_scratch: Vec::with_capacity(OWW_EMBEDDING_WINDOW * OWW_EMBEDDING_DIM),
         };
         if let Err(err) = pipeline.preseed_silence_baselines() {
             debug!(
@@ -1396,9 +2114,13 @@ impl OpenWakeWordPipeline {
         let mut mel_history = Vec::new();
         let mut emb_history = Vec::new();
 
-        for chunk in scratch.push_audio_and_drain_chunks(&warmup_samples) {
-            let mel_in = Tensor::from_array(([1usize, chunk.len()], chunk))
-                .map_err(|e| WakeError::OrtRuntime(e.to_string()))?;
+        scratch.push_raw_audio(&warmup_samples);
+        while scratch.pop_next_audio_chunk_into(&mut self.mel_input_scratch) {
+            let mel_in = TensorRef::from_array_view((
+                [1usize, self.mel_input_scratch.len()],
+                self.mel_input_scratch.as_slice(),
+            ))
+            .map_err(|e| WakeError::OrtRuntime(e.to_string()))?;
             let mel_out = self
                 .mel_session
                 .run(ort::inputs![mel_in])
@@ -1415,24 +2137,30 @@ impl OpenWakeWordPipeline {
                 mel_history.push(scaled);
             }
 
-            let emb_windows = scratch.push_mel_raw_and_drain_windows(mel_raw);
-            for window in emb_windows {
-                let emb_in =
-                    Tensor::from_array(([1usize, OWW_MEL_WINDOW_FRAMES, OWW_MEL_BINS, 1], window))
-                        .map_err(|e| WakeError::OrtRuntime(e.to_string()))?;
-                let emb_out = self
-                    .emb_session
-                    .run(ort::inputs![emb_in])
-                    .map_err(|e| WakeError::OrtRuntime(format!("embedding_model warmup: {e}")))?;
-                let (_, emb_vec) = emb_out[0]
-                    .try_extract_tensor::<f32>()
+            let emb_session = &mut self.emb_session;
+            scratch.push_mel_raw_and_process_windows(
+                mel_raw,
+                &mut self.emb_window_scratch,
+                |window, _| {
+                    let emb_in = TensorRef::from_array_view((
+                        [1usize, OWW_MEL_WINDOW_FRAMES, OWW_MEL_BINS, 1],
+                        window,
+                    ))
                     .map_err(|e| WakeError::OrtRuntime(e.to_string()))?;
-                if emb_vec.len() >= OWW_EMBEDDING_DIM {
-                    let mut arr = [0.0f32; OWW_EMBEDDING_DIM];
-                    arr.copy_from_slice(&emb_vec[..OWW_EMBEDDING_DIM]);
-                    emb_history.push(arr);
-                }
-            }
+                    let emb_out = emb_session
+                        .run(ort::inputs![emb_in])
+                        .map_err(|e| WakeError::OrtRuntime(format!("embedding_model warmup: {e}")))?;
+                    let (_, emb_vec) = emb_out[0]
+                        .try_extract_tensor::<f32>()
+                        .map_err(|e| WakeError::OrtRuntime(e.to_string()))?;
+                    if emb_vec.len() >= OWW_EMBEDDING_DIM {
+                        let mut arr = [0.0f32; OWW_EMBEDDING_DIM];
+                        arr.copy_from_slice(&emb_vec[..OWW_EMBEDDING_DIM]);
+                        emb_history.push(arr);
+                    }
+                    Ok::<(), WakeError>(())
+                },
+            )?;
         }
 
         if mel_history.len() >= OWW_MEL_WINDOW_FRAMES && emb_history.len() >= OWW_EMBEDDING_WINDOW {
@@ -1446,14 +2174,21 @@ impl OpenWakeWordPipeline {
     }
 
     /// Feeds 16 kHz `i16` samples continuously (draining every complete 1280-sample / 80 ms step
-    /// through `melspectrogram -> embedding -> wake`) and returns the highest wake score produced.
+    /// through `melspectrogram -> embedding -> wake` using pre-allocated scratch buffers) and
+    /// returns the highest wake score produced.
     fn predict(&mut self, samples: &[i16]) -> Result<Option<f32>, WakeError> {
-        let chunks = self.buffers.push_audio_and_drain_chunks(samples);
+        self.buffers.push_raw_audio(samples);
         let mut best_score: Option<f32> = None;
 
-        for chunk in chunks {
-            let mel_in = Tensor::from_array(([1usize, chunk.len()], chunk))
-                .map_err(|e| WakeError::OrtRuntime(e.to_string()))?;
+        while self
+            .buffers
+            .pop_next_audio_chunk_into(&mut self.mel_input_scratch)
+        {
+            let mel_in = TensorRef::from_array_view((
+                [1usize, self.mel_input_scratch.len()],
+                self.mel_input_scratch.as_slice(),
+            ))
+            .map_err(|e| WakeError::OrtRuntime(e.to_string()))?;
             let mel_out = self
                 .mel_session
                 .run(ort::inputs![mel_in])
@@ -1462,37 +2197,48 @@ impl OpenWakeWordPipeline {
                 .try_extract_tensor::<f32>()
                 .map_err(|e| WakeError::OrtRuntime(e.to_string()))?;
 
-            let emb_windows = self.buffers.push_mel_raw_and_drain_windows(mel_raw);
-            for window in emb_windows {
-                let emb_in =
-                    Tensor::from_array(([1usize, OWW_MEL_WINDOW_FRAMES, OWW_MEL_BINS, 1], window))
-                        .map_err(|e| WakeError::OrtRuntime(e.to_string()))?;
-                let emb_out = self
-                    .emb_session
-                    .run(ort::inputs![emb_in])
-                    .map_err(|e| WakeError::OrtRuntime(format!("embedding_model run: {e}")))?;
-                let (_, emb_vec) = emb_out[0]
-                    .try_extract_tensor::<f32>()
-                    .map_err(|e| WakeError::OrtRuntime(e.to_string()))?;
+            let emb_session = &mut self.emb_session;
+            let wake_session = &mut self.wake_session;
+            let emb_window_scratch = &mut self.emb_window_scratch;
+            let wake_window_scratch = &mut self.wake_window_scratch;
 
-                if let Some(wake_window) = self.buffers.push_embedding(emb_vec) {
-                    let wake_in = Tensor::from_array((
-                        [1usize, OWW_EMBEDDING_WINDOW, OWW_EMBEDDING_DIM],
-                        wake_window,
+            self.buffers.push_mel_raw_and_process_windows(
+                mel_raw,
+                emb_window_scratch,
+                |window, buffers| {
+                    let emb_in = TensorRef::from_array_view((
+                        [1usize, OWW_MEL_WINDOW_FRAMES, OWW_MEL_BINS, 1],
+                        window,
                     ))
                     .map_err(|e| WakeError::OrtRuntime(e.to_string()))?;
-                    let wake_out = self
-                        .wake_session
-                        .run(ort::inputs![wake_in])
-                        .map_err(|e| WakeError::OrtRuntime(format!("wake classifier run: {e}")))?;
-                    let (_, score_slice) = wake_out[0]
+                    let emb_out = emb_session
+                        .run(ort::inputs![emb_in])
+                        .map_err(|e| WakeError::OrtRuntime(format!("embedding_model run: {e}")))?;
+                    let (_, emb_vec) = emb_out[0]
                         .try_extract_tensor::<f32>()
                         .map_err(|e| WakeError::OrtRuntime(e.to_string()))?;
-                    if let Some(&score) = score_slice.first() {
-                        best_score = Some(best_score.map_or(score, |prev| prev.max(score)));
+
+                    if buffers.push_embedding_into(emb_vec, wake_window_scratch) {
+                        let wake_in = TensorRef::from_array_view((
+                            [1usize, OWW_EMBEDDING_WINDOW, OWW_EMBEDDING_DIM],
+                            wake_window_scratch.as_slice(),
+                        ))
+                        .map_err(|e| WakeError::OrtRuntime(e.to_string()))?;
+                        let wake_out = wake_session
+                            .run(ort::inputs![wake_in])
+                            .map_err(|e| {
+                                WakeError::OrtRuntime(format!("wake classifier run: {e}"))
+                            })?;
+                        let (_, score_slice) = wake_out[0]
+                            .try_extract_tensor::<f32>()
+                            .map_err(|e| WakeError::OrtRuntime(e.to_string()))?;
+                        if let Some(&score) = score_slice.first() {
+                            best_score = Some(best_score.map_or(score, |prev| prev.max(score)));
+                        }
                     }
-                }
-            }
+                    Ok::<(), WakeError>(())
+                },
+            )?;
         }
 
         Ok(best_score)
@@ -1513,6 +2259,10 @@ impl WakeInferenceBackend for OrtWakeBackend {
         self.oww.predict(samples)
     }
 
+    fn reset_oww(&mut self) {
+        self.oww.reset();
+    }
+
     fn reset(&mut self) {
         self.vad.reset();
         self.oww.reset();
@@ -1526,6 +2276,7 @@ impl WakeInferenceBackend for OrtWakeBackend {
 struct LoadedWakeEngine {
     backend: OrtWakeBackend,
     gate: ContinuousWakeGate,
+    silence_gate: SilenceGateState,
 }
 
 impl LoadedWakeEngine {
@@ -1538,6 +2289,7 @@ impl LoadedWakeEngine {
         Self {
             backend: OrtWakeBackend { vad, oww },
             gate: ContinuousWakeGate::new(threshold, vad_threshold),
+            silence_gate: SilenceGateState::new(),
         }
     }
 
@@ -1545,7 +2297,12 @@ impl LoadedWakeEngine {
         &mut self,
         frame_512: &[i16],
     ) -> Result<Option<(f32, String)>, WakeError> {
-        process_listening_frame(&mut self.backend, &mut self.gate, frame_512)
+        process_silence_gated_listening_frame(
+            &mut self.backend,
+            &mut self.gate,
+            &mut self.silence_gate,
+            frame_512,
+        )
     }
 
     fn infer_command_vad(&mut self, frame_512: &[i16]) -> Result<(f32, String), WakeError> {
@@ -1556,11 +2313,13 @@ impl LoadedWakeEngine {
     fn on_command_capture_finished(&mut self) {
         self.backend.reset();
         self.gate.arm_cooldown();
+        self.silence_gate.reset();
     }
 
     fn reset_all(&mut self) {
         self.backend.reset();
         self.gate.reset();
+        self.silence_gate.reset();
     }
 }
 
@@ -1982,9 +2741,202 @@ async fn handle_command_capture_vad_frame(
     }
 }
 
+trait WakeEngineOps: Send + 'static {
+    fn process_listening_frame(
+        &mut self,
+        frame_512: &[i16],
+    ) -> Result<Option<(f32, String)>, WakeError>;
+    fn infer_command_vad(&mut self, frame_512: &[i16]) -> Result<(f32, String), WakeError>;
+    fn on_command_capture_finished(&mut self);
+    fn reset_all(&mut self);
+}
+
+impl WakeEngineOps for LoadedWakeEngine {
+    fn process_listening_frame(
+        &mut self,
+        frame_512: &[i16],
+    ) -> Result<Option<(f32, String)>, WakeError> {
+        LoadedWakeEngine::process_listening_frame(self, frame_512)
+    }
+
+    fn infer_command_vad(&mut self, frame_512: &[i16]) -> Result<(f32, String), WakeError> {
+        LoadedWakeEngine::infer_command_vad(self, frame_512)
+    }
+
+    fn on_command_capture_finished(&mut self) {
+        LoadedWakeEngine::on_command_capture_finished(self);
+    }
+
+    fn reset_all(&mut self) {
+        LoadedWakeEngine::reset_all(self);
+    }
+}
+
+/// Bounded channel depth between the async PipeWire capture loop and the dedicated
+/// `orca-wake-infer` OS inference thread.
+const WAKE_INFER_CHANNEL_CAP: usize = 8;
+
+enum WakeInferRequest {
+    ListeningFrame(Vec<i16>),
+    CommandVadFrame(Vec<i16>),
+    CommandCaptureFinished,
+    ResetAll,
+}
+
 enum WakeStepOutcome {
-    CommandVad { vad_prob: f32, model_used: String },
-    Listening { triggered: Option<(f32, String)> },
+    CommandVad {
+        frame: Vec<i16>,
+        vad_prob: f32,
+        model_used: String,
+    },
+    Listening {
+        triggered: Option<(f32, String)>,
+    },
+}
+
+/// Dedicated OS thread (`orca-wake-infer`) owning wake-word / Silero VAD inference for the
+/// duration of an active listening session, eliminating 31.25×/sec `tokio::task::spawn_blocking`
+/// dispatch and cross-worker contention.
+///
+/// Dropping or calling [`Self::shutdown`] closes the bounded request channel and cleanly joins the
+/// OS thread.
+struct WakeInferWorker {
+    req_tx: Option<mpsc::Sender<WakeInferRequest>>,
+    resp_rx: Option<mpsc::Receiver<Result<WakeStepOutcome, WakeError>>>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl WakeInferWorker {
+    fn spawn<E: WakeEngineOps>(engine: Arc<Mutex<E>>) -> Result<Self, std::io::Error> {
+        let (req_tx, mut req_rx) = mpsc::channel::<WakeInferRequest>(WAKE_INFER_CHANNEL_CAP);
+        let (resp_tx, resp_rx) =
+            mpsc::channel::<Result<WakeStepOutcome, WakeError>>(WAKE_INFER_CHANNEL_CAP);
+
+        let thread = std::thread::Builder::new()
+            .name("orca-wake-infer".into())
+            .spawn(move || {
+                let mut guard = match engine.lock() {
+                    Ok(g) => g,
+                    Err(poisoned) => {
+                        warn!("wake engine mutex poisoned; recovering inner state");
+                        poisoned.into_inner()
+                    }
+                };
+                while let Some(req) = req_rx.blocking_recv() {
+                    match req {
+                        WakeInferRequest::ListeningFrame(frame) => {
+                            let res = guard
+                                .process_listening_frame(&frame)
+                                .map(|triggered| WakeStepOutcome::Listening { triggered });
+                            if resp_tx.blocking_send(res).is_err() {
+                                break;
+                            }
+                        }
+                        WakeInferRequest::CommandVadFrame(frame) => {
+                            let res =
+                                guard
+                                    .infer_command_vad(&frame)
+                                    .map(|(vad_prob, model_used)| WakeStepOutcome::CommandVad {
+                                        frame,
+                                        vad_prob,
+                                        model_used,
+                                    });
+                            if resp_tx.blocking_send(res).is_err() {
+                                break;
+                            }
+                        }
+                        WakeInferRequest::CommandCaptureFinished => {
+                            guard.on_command_capture_finished();
+                        }
+                        WakeInferRequest::ResetAll => {
+                            guard.reset_all();
+                        }
+                    }
+                }
+                guard.reset_all();
+            })?;
+
+        Ok(Self {
+            req_tx: Some(req_tx),
+            resp_rx: Some(resp_rx),
+            thread: Some(thread),
+        })
+    }
+
+    async fn process_listening_frame(
+        &mut self,
+        frame: Vec<i16>,
+        shutdown: &CancellationToken,
+    ) -> Option<Result<WakeStepOutcome, WakeError>> {
+        self.send_and_recv(WakeInferRequest::ListeningFrame(frame), shutdown)
+            .await
+    }
+
+    async fn infer_command_vad(
+        &mut self,
+        frame: Vec<i16>,
+        shutdown: &CancellationToken,
+    ) -> Option<Result<WakeStepOutcome, WakeError>> {
+        self.send_and_recv(WakeInferRequest::CommandVadFrame(frame), shutdown)
+            .await
+    }
+
+    async fn send_and_recv(
+        &mut self,
+        req: WakeInferRequest,
+        shutdown: &CancellationToken,
+    ) -> Option<Result<WakeStepOutcome, WakeError>> {
+        let tx = self.req_tx.as_ref()?;
+        let sent = tokio::select! {
+            biased;
+            _ = shutdown.cancelled() => return None,
+            res = tx.send(req) => res.is_ok(),
+        };
+        if !sent {
+            return None;
+        }
+        let rx = self.resp_rx.as_mut()?;
+        tokio::select! {
+            biased;
+            _ = shutdown.cancelled() => None,
+            res = rx.recv() => res,
+        }
+    }
+
+    fn on_command_capture_finished(&self) {
+        if let Some(ref tx) = self.req_tx {
+            let _ = tx.try_send(WakeInferRequest::CommandCaptureFinished);
+        }
+    }
+
+    fn reset_all(&self) {
+        if let Some(ref tx) = self.req_tx {
+            let _ = tx.try_send(WakeInferRequest::ResetAll);
+        }
+    }
+
+    /// Closes the request channel and joins the dedicated `orca-wake-infer` OS thread without
+    /// blocking the Tokio async worker.
+    async fn shutdown(mut self) {
+        self.req_tx.take();
+        self.resp_rx.take();
+        if let Some(handle) = self.thread.take() {
+            let _ = tokio::task::spawn_blocking(move || {
+                let _ = handle.join();
+            })
+            .await;
+        }
+    }
+}
+
+impl Drop for WakeInferWorker {
+    fn drop(&mut self) {
+        self.req_tx.take();
+        self.resp_rx.take();
+        if let Some(handle) = self.thread.take() {
+            let _ = handle.join();
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2004,8 +2956,6 @@ async fn run_wake_loop(
     let mut pre_buffer =
         AudioRingBuffer::for_duration_ms(wake_cfg.pre_buffer_ms, CAPTURE_SAMPLE_RATE_HZ);
     let mut active_capture: Option<(WakeCommandCapture, u64)> = None;
-    let mut last_mute_check = Instant::now() - Duration::from_secs(10);
-    let mut mic_muted = false;
 
     loop {
         if shutdown.is_cancelled() {
@@ -2013,7 +2963,8 @@ async fn run_wake_loop(
             break;
         }
 
-        // Sleep with zero CPU when wake-word is toggled off or paused.
+        // Sleep with zero CPU (no pw-record, no pactl subscribe, no inference thread) when
+        // wake-word is toggled off or paused.
         let wake_wait = notify.notified();
         tokio::pin!(wake_wait);
         wake_wait.as_mut().enable();
@@ -2033,6 +2984,18 @@ async fn run_wake_loop(
             }
         }
 
+        let mut infer_worker = match WakeInferWorker::spawn(Arc::clone(&engine)) {
+            Ok(w) => w,
+            Err(err) => {
+                warn!(error = %err, "failed to spawn wake inference thread; retrying in 2s");
+                tokio::select! {
+                    biased;
+                    _ = shutdown.cancelled() => break,
+                    _ = tokio::time::sleep(Duration::from_secs(2)) => continue,
+                }
+            }
+        };
+
         let mut stream = match CaptureStream::spawn(
             CAPTURE_SAMPLE_RATE_HZ,
             audio_cfg.capture_target.as_deref(),
@@ -2040,6 +3003,7 @@ async fn run_wake_loop(
         ) {
             Ok(s) => s,
             Err(err) => {
+                infer_worker.shutdown().await;
                 warn!(error = %err, "failed to start pw-record for wake listener; retrying in 2s");
                 tokio::select! {
                     biased;
@@ -2051,9 +3015,22 @@ async fn run_wake_loop(
 
         // Ensure fresh rolling buffers whenever a new capture stream starts or resumes.
         pre_buffer.clear();
-        if let Ok(mut guard) = engine.lock() {
-            guard.reset_all();
-        }
+        infer_worker.reset_all();
+
+        // Start event-driven `pactl subscribe` BEFORE seeding initial mute state so toggles
+        // racing with startup are never missed (0 `wpctl` spawns/hour while idle!).
+        let mut mute_watcher = MicMuteWatcher::spawn();
+        let mut mic_muted = tokio::select! {
+            biased;
+            _ = shutdown.cancelled() => {
+                mute_watcher.stop().await;
+                stream.stop().await;
+                infer_worker.shutdown().await;
+                break;
+            }
+            muted = is_mic_muted() => muted,
+        };
+        let mut exit_loop = false;
 
         // Inner capture loop while enabled and unpaused.
         loop {
@@ -2073,11 +3050,7 @@ async fn run_wake_loop(
                 &mut active_capture,
                 &cancel_epoch,
                 &mut pre_buffer,
-                || {
-                    if let Ok(mut guard) = engine.lock() {
-                        guard.on_command_capture_finished();
-                    }
-                },
+                || infer_worker.on_command_capture_finished(),
                 &notifications_tx,
                 &shutdown,
             )
@@ -2100,15 +3073,30 @@ async fn run_wake_loop(
                         &mut active_capture,
                         &cancel_epoch,
                         &mut pre_buffer,
-                        || {
-                            if let Ok(mut guard) = engine.lock() {
-                                guard.on_command_capture_finished();
-                            }
-                        },
+                        || infer_worker.on_command_capture_finished(),
                         &notifications_tx,
                         &shutdown,
                     )
                     .await;
+                    continue;
+                }
+                () = mute_watcher.wait_for_refresh() => {
+                    let now_muted = tokio::select! {
+                        biased;
+                        _ = shutdown.cancelled() => break,
+                        muted = is_mic_muted() => muted,
+                    };
+                    if now_muted && !mic_muted {
+                        abort_active_wake_capture(
+                            &mut active_capture,
+                            &notifications_tx,
+                            &shutdown,
+                        )
+                        .await;
+                        pre_buffer.clear();
+                        infer_worker.reset_all();
+                    }
+                    mic_muted = now_muted;
                     continue;
                 }
                 res = stream.next_frame(&shutdown) => match res {
@@ -2121,17 +3109,6 @@ async fn run_wake_loop(
                 }
             };
 
-            // Refresh hardware mic mute state every 500 ms.
-            if last_mute_check.elapsed() >= Duration::from_millis(500) {
-                let now_muted = is_mic_muted().await;
-                if now_muted && !mic_muted {
-                    if let Ok(mut guard) = engine.lock() {
-                        guard.reset_all();
-                    }
-                }
-                mic_muted = now_muted;
-                last_mute_check = Instant::now();
-            }
             if mic_muted {
                 abort_active_wake_capture(&mut active_capture, &notifications_tx, &shutdown).await;
                 pre_buffer.clear();
@@ -2142,11 +3119,7 @@ async fn run_wake_loop(
                 &mut active_capture,
                 &cancel_epoch,
                 &mut pre_buffer,
-                || {
-                    if let Ok(mut guard) = engine.lock() {
-                        guard.on_command_capture_finished();
-                    }
-                },
+                || infer_worker.on_command_capture_finished(),
                 &notifications_tx,
                 &shutdown,
             )
@@ -2159,42 +3132,24 @@ async fn run_wake_loop(
             pre_buffer.push_slice(&frame);
 
             let in_command = active_capture.is_some();
-            let engine_clone = Arc::clone(&engine);
-            let frame_for_ort = frame.clone();
-
-            let infer_res = tokio::task::spawn_blocking(
-                move || -> Result<WakeStepOutcome, WakeError> {
-                    let mut guard = engine_clone
-                        .lock()
-                        .map_err(|_| WakeError::OrtRuntime("wake engine mutex poisoned".into()))?;
-                    if in_command {
-                        let (vad_prob, model_used) = guard.infer_command_vad(&frame_for_ort)?;
-                        Ok(WakeStepOutcome::CommandVad {
-                            vad_prob,
-                            model_used,
-                        })
-                    } else {
-                        let triggered = guard.process_listening_frame(&frame_for_ort)?;
-                        Ok(WakeStepOutcome::Listening { triggered })
-                    }
-                },
-            )
-            .await;
+            let infer_res = if in_command {
+                infer_worker.infer_command_vad(frame, &shutdown).await
+            } else {
+                infer_worker.process_listening_frame(frame, &shutdown).await
+            };
 
             let outcome = match infer_res {
-                Ok(Ok(outcome)) => outcome,
-                Ok(Err(err)) => {
+                Some(Ok(outcome)) => outcome,
+                Some(Err(err)) => {
                     warn!(error = %err, "wake ONNX inference error");
                     continue;
                 }
-                Err(err) => {
-                    warn!(error = %err, "wake inference task join error");
-                    continue;
-                }
+                None => break,
             };
 
             match outcome {
                 WakeStepOutcome::CommandVad {
+                    frame,
                     vad_prob,
                     model_used,
                 } => {
@@ -2207,18 +3162,14 @@ async fn run_wake_loop(
                         &wake_wav_path,
                         &cancel_epoch,
                         &mut pre_buffer,
-                        || {
-                            if let Ok(mut guard) = engine.lock() {
-                                guard.on_command_capture_finished();
-                            }
-                        },
+                        || infer_worker.on_command_capture_finished(),
                         &notifications_tx,
                         &shutdown,
                     )
                     .await;
                     if !keep_going {
-                        stream.stop().await;
-                        return;
+                        exit_loop = true;
+                        break;
                     }
                 }
                 WakeStepOutcome::Listening {
@@ -2230,7 +3181,8 @@ async fn run_wake_loop(
                     let capture_epoch = cancel_epoch.load(Ordering::SeqCst);
                     // Emit immediate barge-in notification BEFORE capturing trailing speech
                     // so `orcad` cancels active TTS (<2ms) and shows "Listening...".
-                    // Note: `process_listening_frame` already reset VAD + OWW and armed cooldown.
+                    // Note: `process_silence_gated_listening_frame` already reset VAD + OWW and
+                    // armed cooldown.
                     let detected = WakeNotification::Detected {
                         wake_score: f64::from(score),
                         model_used,
@@ -2238,8 +3190,8 @@ async fn run_wake_loop(
                     if let Err(mpsc::error::TrySendError::Closed(_)) =
                         notifications_tx.try_send(detected)
                     {
-                        stream.stop().await;
-                        return;
+                        exit_loop = true;
+                        break;
                     }
                     active_capture = Some((
                         WakeCommandCapture::start(
@@ -2255,7 +3207,12 @@ async fn run_wake_loop(
         }
 
         abort_active_wake_capture(&mut active_capture, &notifications_tx, &shutdown).await;
+        mute_watcher.stop().await;
         stream.stop().await;
+        infer_worker.shutdown().await;
+        if exit_loop {
+            return;
+        }
     }
 }
 
@@ -2867,18 +3824,22 @@ mod tests {
     }
 
     /// Deterministic fake backend backed by real [`OwwFeatureBuffers`] for verifying continuous
-    /// 80 ms feature feeding, VAD look-back gating, and reset/cooldown invariants.
+    /// 80 ms feature feeding, silence-gated backfill, VAD look-back gating, and reset/cooldown
+    /// invariants.
     struct FakeContinuousWakeBackend {
         buffers: OwwFeatureBuffers,
         vad_schedule: VecDeque<f32>,
         score_schedule: VecDeque<f32>,
         default_vad: f32,
         default_score: f32,
+        vad_calls: usize,
         predict_calls: usize,
+        predict_sample_lens: Vec<usize>,
         chunks_drained: usize,
         mel_windows_produced: usize,
         embeddings_pushed: usize,
         last_wake_window_tail: f32,
+        oww_reset_calls: usize,
         reset_calls: usize,
     }
 
@@ -2890,11 +3851,14 @@ mod tests {
                 score_schedule: VecDeque::new(),
                 default_vad,
                 default_score,
+                vad_calls: 0,
                 predict_calls: 0,
+                predict_sample_lens: Vec::new(),
                 chunks_drained: 0,
                 mel_windows_produced: 0,
                 embeddings_pushed: 0,
                 last_wake_window_tail: 0.0,
+                oww_reset_calls: 0,
                 reset_calls: 0,
             }
         }
@@ -2902,11 +3866,13 @@ mod tests {
 
     impl WakeInferenceBackend for FakeContinuousWakeBackend {
         fn infer_vad(&mut self, _frame_512: &[i16]) -> Result<f32, WakeError> {
+            self.vad_calls += 1;
             Ok(self.vad_schedule.pop_front().unwrap_or(self.default_vad))
         }
 
         fn predict_oww(&mut self, samples: &[i16]) -> Result<Option<f32>, WakeError> {
             self.predict_calls += 1;
+            self.predict_sample_lens.push(samples.len());
             let chunks = self.buffers.push_audio_and_drain_chunks(samples);
             let mut best: Option<f32> = None;
             for chunk in chunks {
@@ -2936,6 +3902,12 @@ mod tests {
                 }
             }
             Ok(best)
+        }
+
+        fn reset_oww(&mut self) {
+            self.oww_reset_calls += 1;
+            self.buffers.reset();
+            self.last_wake_window_tail = 0.0;
         }
 
         fn reset(&mut self) {
@@ -3420,5 +4392,576 @@ mod tests {
             Ok(WakeNotification::SegmentReady(_))
         ));
         let _ = std::fs::remove_file(&wav_path);
+    }
+
+    #[test]
+    fn pactl_subscribe_mic_mute_line_filter_matches_source_and_server_only() {
+        // Must trigger mute refresh: source & server events.
+        assert!(is_mic_mute_subscribe_event(
+            "Event 'change' on source #52\n"
+        ));
+        assert!(is_mic_mute_subscribe_event("Event 'new' on source #55"));
+        assert!(is_mic_mute_subscribe_event("Event 'remove' on source #55"));
+        assert!(is_mic_mute_subscribe_event(
+            "Event 'change' on server #0\n"
+        ));
+        assert!(is_mic_mute_subscribe_event("Event 'change' on server"));
+
+        // Must be ignored (0 redundant wpctl queries): sink-input, source-output, client, sink, card.
+        assert!(!is_mic_mute_subscribe_event(
+            "Event 'new' on sink-input #34\n"
+        ));
+        assert!(!is_mic_mute_subscribe_event(
+            "Event 'change' on sink-input #34\n"
+        ));
+        assert!(!is_mic_mute_subscribe_event(
+            "Event 'remove' on sink-input #34\n"
+        ));
+        assert!(!is_mic_mute_subscribe_event(
+            "Event 'new' on client #12\n"
+        ));
+        assert!(!is_mic_mute_subscribe_event(
+            "Event 'change' on client #12\n"
+        ));
+        assert!(!is_mic_mute_subscribe_event(
+            "Event 'new' on source-output #91\n"
+        ));
+        assert!(!is_mic_mute_subscribe_event(
+            "Event 'change' on sink #40\n"
+        ));
+        assert!(!is_mic_mute_subscribe_event(
+            "Event 'change' on card #1\n"
+        ));
+        assert!(!is_mic_mute_subscribe_event(
+            "Event 'new' on module #3\n"
+        ));
+        assert!(!is_mic_mute_subscribe_event(""));
+        assert!(!is_mic_mute_subscribe_event("unrelated log output"));
+    }
+
+    #[tokio::test]
+    async fn mic_mute_watcher_debounces_source_bursts_ignores_noise_and_falls_back_on_eof() {
+        use tokio::io::AsyncWriteExt;
+
+        let (mut writer, reader) = tokio::io::duplex(4096);
+        let mut watcher = MicMuteWatcher::from_reader_for_test(
+            BufReader::new(reader),
+            Duration::from_millis(40),
+            Duration::from_millis(120),
+            Duration::from_millis(60),
+        );
+
+        // 1. Unrelated events (sink-input / client / source-output) must NOT trigger a refresh.
+        writer
+            .write_all(
+                b"Event 'new' on sink-input #12\nEvent 'change' on client #7\nEvent 'new' on source-output #3\n",
+            )
+            .await
+            .unwrap();
+        let ignored = tokio::time::timeout(
+            Duration::from_millis(90),
+            watcher.wait_for_refresh(),
+        )
+        .await;
+        assert!(
+            ignored.is_err(),
+            "sink-input/client/source-output lines must never wake mute refresh"
+        );
+
+        // 2. Rapid burst of 5 `source` events must coalesce into ONE debounced refresh.
+        for i in 0..5 {
+            writer
+                .write_all(format!("Event 'change' on source #{i}\n").as_bytes())
+                .await
+                .unwrap();
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        tokio::time::timeout(Duration::from_millis(250), watcher.wait_for_refresh())
+            .await
+            .expect("debounced source burst must trigger one refresh");
+        assert!(
+            tokio::time::timeout(Duration::from_millis(90), watcher.wait_for_refresh())
+                .await
+                .is_err(),
+            "burst must coalesce into exactly 1 refresh, not 5"
+        );
+
+        // 3. `server` default-source change triggers a refresh.
+        writer
+            .write_all(b"Event 'change' on server #0\n")
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_millis(200), watcher.wait_for_refresh())
+            .await
+            .expect("server event must trigger mute refresh");
+
+        // 4. Unexpected EOF switches cleanly to fallback polling without spinning.
+        drop(writer);
+        tokio::time::timeout(Duration::from_millis(250), watcher.wait_for_refresh())
+            .await
+            .expect("fallback interval must tick after unexpected pactl EOF");
+        assert!(watcher.is_fallback_active());
+    }
+
+    #[test]
+    fn silence_gate_skips_onnx_in_dead_silence_backfills_1440ms_on_onset_and_sleeps_after_1500ms() {
+        let mut backend = FakeContinuousWakeBackend::new(0.05, 0.01);
+        let mut gate = ContinuousWakeGate::new(0.90, 0.50);
+        let mut sg = SilenceGateState::new();
+
+        assert!(sg.is_oww_sleeping());
+        assert_eq!(sg.active_tail_frames(), 0);
+
+        // 1. Dead room silence (100 x 32 ms = 3.2 s, RMS = 0 and RMS = 40/32768 ≈ 0.00122 < 0.0018):
+        //    MUST execute 0 Silero VAD calls and 0 OWW calls while keeping the 2.5 s PCM ring warm!
+        let digital_silence = [0i16; VAD_FRAME_SAMPLES];
+        let quiet_floor = [40i16; VAD_FRAME_SAMPLES];
+        assert!(rms_f32(&quiet_floor) < SILENCE_RMS_GATE);
+        for i in 0..100 {
+            let frame = if i < 50 {
+                &digital_silence
+            } else {
+                &quiet_floor
+            };
+            let hit =
+                process_silence_gated_listening_frame(&mut backend, &mut gate, &mut sg, frame)
+                    .unwrap();
+            assert!(hit.is_none());
+        }
+        assert_eq!(backend.vad_calls, 0, "dead silence must run 0 VAD calls");
+        assert_eq!(
+            backend.predict_calls, 0,
+            "dead silence must run 0 OWW calls"
+        );
+        assert_eq!(backend.oww_reset_calls, 0);
+        assert!(sg.is_oww_sleeping());
+        assert_eq!(sg.pcm_ring_len(), SILENCE_GATE_PCM_RING_SAMPLES);
+
+        // 2. Soft non-speech room noise (RMS = 100/32768 ≈ 0.00305 >= 0.0018, < 0.012) with
+        //    low VAD (0.04 < 0.15): runs Silero VAD ONLY, keeps OWW sleeping (0 OWW calls!).
+        let room_noise = [100i16; VAD_FRAME_SAMPLES];
+        assert!(rms_f32(&room_noise) >= SILENCE_RMS_GATE);
+        assert!(rms_f32(&room_noise) < FAST_ONSET_RMS_THRESHOLD);
+        backend.default_vad = 0.04;
+        for _ in 0..5 {
+            let hit = process_silence_gated_listening_frame(
+                &mut backend,
+                &mut gate,
+                &mut sg,
+                &room_noise,
+            )
+            .unwrap();
+            assert!(hit.is_none());
+        }
+        assert_eq!(backend.vad_calls, 5);
+        assert_eq!(
+            backend.predict_calls, 0,
+            "non-speech noise below VAD threshold must keep OWW asleep"
+        );
+        assert!(sg.is_oww_sleeping());
+
+        // 3. Soft speech onset (RMS ≈ 0.0061 >= 0.0018, VAD = 0.65 >= 0.15):
+        //    MUST reset OWW only, replay exact 1.44 s (23,040 samples = 18 x 80 ms chunks) from
+        //    rolling PCM ring strictly prior to onset, then feed the current 512-sample frame!
+        let soft_speech = [200i16; VAD_FRAME_SAMPLES];
+        backend.default_vad = 0.65;
+        let hit = process_silence_gated_listening_frame(
+            &mut backend,
+            &mut gate,
+            &mut sg,
+            &soft_speech,
+        )
+        .unwrap();
+        assert!(hit.is_none());
+        assert!(!sg.is_oww_sleeping());
+        assert_eq!(sg.active_tail_frames(), SILENCE_GATE_ACTIVE_TAIL_FRAMES);
+        assert_eq!(backend.oww_reset_calls, 1);
+        assert_eq!(backend.reset_calls, 0);
+        assert_eq!(
+            backend.predict_sample_lens,
+            vec![OWW_BACKFILL_SAMPLES, VAD_FRAME_SAMPLES],
+            "wake-up must backfill exactly 23,040 samples (18 x 80 ms) before scoring current frame"
+        );
+        assert_eq!(backend.chunks_drained, 18);
+        assert_eq!(backend.embeddings_pushed, 18);
+
+        // 4. Subsequent speech frames score normally and fire a wake trigger cleanly.
+        //    Feed 2 more frames (total 3 x 512 = 1536 >= 1280 -> 1 fresh 80 ms step) with score 0.95!
+        backend.score_schedule = VecDeque::from(vec![0.95]);
+        assert!(process_silence_gated_listening_frame(
+            &mut backend,
+            &mut gate,
+            &mut sg,
+            &soft_speech,
+        )
+        .unwrap()
+        .is_none());
+        let fired = process_silence_gated_listening_frame(
+            &mut backend,
+            &mut gate,
+            &mut sg,
+            &soft_speech,
+        )
+        .unwrap()
+        .expect("wake phrase after silence-gate backfill must trigger cleanly");
+        assert!((fired.0 - 0.95).abs() < 1e-6);
+        assert_eq!(fired.1, "hey_orca.onnx");
+        assert_eq!(backend.reset_calls, 1);
+        assert!(sg.is_oww_sleeping());
+
+        // 5. Re-enter active window via speech, then feed 48 trailing silent frames (~1.536 s):
+        //    OWW MUST stay awake for all 48 frames and return to sleep on frame 48, then run
+        //    0 ONNX calls during subsequent dead silence!
+        gate.reset();
+        backend.default_vad = 0.70;
+        backend.default_score = 0.05;
+        let _ = process_silence_gated_listening_frame(
+            &mut backend,
+            &mut gate,
+            &mut sg,
+            &soft_speech,
+        )
+        .unwrap();
+        assert!(!sg.is_oww_sleeping());
+        assert_eq!(sg.active_tail_frames(), SILENCE_GATE_ACTIVE_TAIL_FRAMES);
+
+        backend.default_vad = 0.02;
+        for step in 1..SILENCE_GATE_ACTIVE_TAIL_FRAMES {
+            let _ = process_silence_gated_listening_frame(
+                &mut backend,
+                &mut gate,
+                &mut sg,
+                &digital_silence,
+            )
+            .unwrap();
+            assert!(
+                !sg.is_oww_sleeping(),
+                "OWW must remain awake during 1.5 s trailing window (frame {step})"
+            );
+            assert_eq!(
+                sg.active_tail_frames(),
+                SILENCE_GATE_ACTIVE_TAIL_FRAMES - step
+            );
+        }
+        // 48th trailing silent frame puts OWW back to sleep.
+        let _ = process_silence_gated_listening_frame(
+            &mut backend,
+            &mut gate,
+            &mut sg,
+            &digital_silence,
+        )
+        .unwrap();
+        assert!(sg.is_oww_sleeping());
+        assert_eq!(sg.active_tail_frames(), 0);
+
+        let vad_after_sleep = backend.vad_calls;
+        let predict_after_sleep = backend.predict_calls;
+        for _ in 0..60 {
+            let _ = process_silence_gated_listening_frame(
+                &mut backend,
+                &mut gate,
+                &mut sg,
+                &digital_silence,
+            )
+            .unwrap();
+        }
+        assert_eq!(
+            backend.vad_calls, vad_after_sleep,
+            "0 VAD calls after returning to sleep"
+        );
+        assert_eq!(
+            backend.predict_calls, predict_after_sleep,
+            "0 OWW calls after returning to sleep"
+        );
+    }
+
+    #[test]
+    fn silence_gate_fast_onset_safety_net_and_sleeping_cooldown_expiry() {
+        let mut backend = FakeContinuousWakeBackend::new(0.02, 0.05);
+        let mut gate = ContinuousWakeGate::with_window(0.90, 0.50, 7, 4);
+        let mut sg = SilenceGateState::new();
+
+        // 1. Arm a 4-step cooldown (5,120 samples = 10 x 512 frames) and sit in dead silence:
+        //    cooldown MUST expire cleanly even while OWW is asleep (0 ONNX calls!).
+        gate.arm_cooldown();
+        assert_eq!(gate.cooldown_remaining_steps(), 4);
+        let silence = [0i16; VAD_FRAME_SAMPLES];
+        for _ in 0..50 {
+            assert!(process_silence_gated_listening_frame(
+                &mut backend,
+                &mut gate,
+                &mut sg,
+                &silence,
+            )
+            .unwrap()
+            .is_none());
+        }
+        assert_eq!(backend.vad_calls, 0);
+        assert_eq!(backend.predict_calls, 0);
+        assert_eq!(
+            gate.cooldown_remaining_steps(),
+            0,
+            "post-trigger cooldown must age out during dead room silence"
+        );
+
+        // 2. Fast plosive onset (RMS = 500/32768 ≈ 0.0153 >= 0.012) MUST wake OWW immediately
+        //    even when Silero VAD lags (`vad_prob = 0.02 < 0.15`)!
+        let plosive = [500i16; VAD_FRAME_SAMPLES];
+        assert!(rms_f32(&plosive) >= FAST_ONSET_RMS_THRESHOLD);
+        backend.default_vad = 0.02;
+        assert!(process_silence_gated_listening_frame(
+            &mut backend,
+            &mut gate,
+            &mut sg,
+            &plosive,
+        )
+        .unwrap()
+        .is_none());
+        assert!(!sg.is_oww_sleeping());
+        assert_eq!(sg.active_tail_frames(), SILENCE_GATE_ACTIVE_TAIL_FRAMES);
+        assert_eq!(backend.oww_reset_calls, 1);
+        assert_eq!(
+            backend.predict_sample_lens,
+            vec![OWW_BACKFILL_SAMPLES, VAD_FRAME_SAMPLES]
+        );
+    }
+
+    #[test]
+    fn try_load_silero_vad_is_lazy_and_unload_is_idempotent() {
+        let tmp = std::env::temp_dir().join(format!(
+            "orca-lazy-vad-test-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let fake_ort = tmp.join("libonnxruntime.so");
+        std::fs::write(&fake_ort, b"stub-ort").unwrap();
+
+        // 1. Missing model -> None.
+        assert!(try_load_silero_vad(&tmp, &fake_ort).is_none());
+
+        // 2. Empty (0-byte) model -> None.
+        let model_path = tmp.join("silero_vad.onnx");
+        std::fs::write(&model_path, b"").unwrap();
+        assert!(try_load_silero_vad(&tmp, &fake_ort).is_none());
+
+        // 3. Non-empty model + present ORT path -> returns lazy session WITHOUT eager ORT load!
+        std::fs::write(&model_path, b"not-yet-loaded-onnx").unwrap();
+        let mut session = try_load_silero_vad(&tmp, &fake_ort)
+            .expect("should return lazy SileroVadSession when model & ORT dylib exist");
+        assert!(
+            !session.is_loaded(),
+            "full-duplex SileroVadSession must NOT eagerly load ORT session at startup"
+        );
+        // `reset()` must not trigger eager loading.
+        session.reset();
+        assert!(!session.is_loaded());
+        assert!(!session.unload());
+        assert!(!session.unload_if_idle(Duration::ZERO));
+
+        let _ = std::fs::remove_dir_all(&tmp);
+
+        // 4. If real local `silero_vad.onnx` and ORT dylib are present, verify full lazy-load ->
+        //    on-demand infer -> unload -> reload lifecycle end to end.
+        let default_cfg = WakeConfig::default();
+        if let Some(mut live) =
+            try_load_silero_vad(&default_cfg.models_dir, &default_cfg.ort_dylib_path)
+        {
+            assert!(!live.is_loaded(), "real model must stay lazy before infer");
+            let prob = live
+                .infer(&[0i16; VAD_FRAME_SAMPLES])
+                .expect("lazy Silero VAD must load on first infer");
+            assert!(prob.is_finite());
+            assert!(live.is_loaded(), "session must be loaded after first infer");
+            assert!(live.unload(), "unload must release loaded ORT session");
+            assert!(!live.is_loaded());
+            let prob2 = live
+                .infer(&[0i16; VAD_FRAME_SAMPLES])
+                .expect("unloaded Silero VAD must reload cleanly on next infer");
+            assert!(prob2.is_finite());
+            assert!(live.is_loaded());
+            assert!(live.unload_if_idle(Duration::ZERO));
+            assert!(!live.is_loaded());
+        }
+    }
+
+    #[tokio::test]
+    async fn wake_infer_worker_runs_on_single_named_os_thread_and_joins_cleanly() {
+        struct RecordingEngine {
+            thread_ids: Vec<std::thread::ThreadId>,
+            thread_names: Vec<Option<String>>,
+            listening_frames: usize,
+            command_frames: usize,
+            finished_calls: usize,
+            reset_calls: usize,
+        }
+
+        impl WakeEngineOps for RecordingEngine {
+            fn process_listening_frame(
+                &mut self,
+                _frame_512: &[i16],
+            ) -> Result<Option<(f32, String)>, WakeError> {
+                let current = std::thread::current();
+                self.thread_ids.push(current.id());
+                self.thread_names.push(current.name().map(str::to_string));
+                self.listening_frames += 1;
+                Ok(None)
+            }
+
+            fn infer_command_vad(
+                &mut self,
+                _frame_512: &[i16],
+            ) -> Result<(f32, String), WakeError> {
+                let current = std::thread::current();
+                self.thread_ids.push(current.id());
+                self.thread_names.push(current.name().map(str::to_string));
+                self.command_frames += 1;
+                Ok((0.82, "hey_orca.onnx".to_string()))
+            }
+
+            fn on_command_capture_finished(&mut self) {
+                self.finished_calls += 1;
+            }
+
+            fn reset_all(&mut self) {
+                self.reset_calls += 1;
+            }
+        }
+
+        let engine = Arc::new(Mutex::new(RecordingEngine {
+            thread_ids: Vec::new(),
+            thread_names: Vec::new(),
+            listening_frames: 0,
+            command_frames: 0,
+            finished_calls: 0,
+            reset_calls: 0,
+        }));
+        let shutdown = CancellationToken::new();
+        let mut worker = WakeInferWorker::spawn(Arc::clone(&engine)).expect("spawn infer worker");
+
+        worker.reset_all();
+        for _ in 0..5 {
+            let out = worker
+                .process_listening_frame(vec![0i16; VAD_FRAME_SAMPLES], &shutdown)
+                .await
+                .expect("worker response")
+                .expect("no error");
+            assert!(matches!(out, WakeStepOutcome::Listening { triggered: None }));
+        }
+        let cmd_out = worker
+            .infer_command_vad(vec![123i16; VAD_FRAME_SAMPLES], &shutdown)
+            .await
+            .expect("command vad response")
+            .expect("no error");
+        match cmd_out {
+            WakeStepOutcome::CommandVad {
+                frame,
+                vad_prob,
+                model_used,
+            } => {
+                assert_eq!(frame.len(), VAD_FRAME_SAMPLES);
+                assert_eq!(frame[0], 123);
+                assert!((vad_prob - 0.82).abs() < 1e-6);
+                assert_eq!(model_used, "hey_orca.onnx");
+            }
+            WakeStepOutcome::Listening { .. } => panic!("expected CommandVad outcome"),
+        }
+        worker.on_command_capture_finished();
+        worker.shutdown().await;
+
+        let guard = engine.lock().expect("engine unlocked after worker join");
+        assert_eq!(guard.listening_frames, 5);
+        assert_eq!(guard.command_frames, 1);
+        assert_eq!(guard.finished_calls, 1);
+        // 1 explicit `reset_all()` + 1 cleanup `reset_all()` on worker exit.
+        assert_eq!(guard.reset_calls, 2);
+        assert_eq!(guard.thread_ids.len(), 6);
+        let first_id = guard.thread_ids[0];
+        assert!(
+            guard.thread_ids.iter().all(|&id| id == first_id),
+            "all frames must run on the exact same dedicated OS thread"
+        );
+        assert_ne!(
+            first_id,
+            std::thread::current().id(),
+            "inference must not run on the async caller thread"
+        );
+        assert!(
+            guard
+                .thread_names
+                .iter()
+                .all(|n| n.as_deref() == Some("orca-wake-infer")),
+            "dedicated thread must be named `orca-wake-infer`"
+        );
+    }
+
+    /// Benchmarks real wall-clock latency of the lossless 1.44 s (`23,040`-sample = 18 × 80 ms)
+    /// openWakeWord backfill and compares silence-gated backfill vs always-on score parity using
+    /// the locally installed ONNX models in `~/.local/share/orca/models/`.
+    #[test]
+    #[ignore = "benchmarks live ONNX backfill latency in ~/.local/share/orca/models"]
+    fn bench_silence_gate_backfill_latency_and_score_parity() {
+        let cfg = WakeConfig::default();
+        let Ok(models) = resolve_wake_models(&cfg) else {
+            eprintln!(
+                "skipping backfill bench: wake models not installed in {}",
+                cfg.models_dir.display()
+            );
+            return;
+        };
+        if let Err(err) = ensure_ort_initialized(&cfg.ort_dylib_path) {
+            eprintln!("skipping backfill bench: {err}");
+            return;
+        }
+
+        let mut oww_always_on = OpenWakeWordPipeline::load(&models).expect("load always-on oww");
+        let mut oww_backfill = OpenWakeWordPipeline::load(&models).expect("load backfill oww");
+
+        // 2.5 s quiet floor + 0.8 s test utterance (10 x 80 ms steps).
+        let quiet = deterministic_baseline_audio(SILENCE_GATE_PCM_RING_SAMPLES);
+        let mut utterance = Vec::with_capacity(OWW_FRAME_SAMPLES * 10);
+        for i in 0..(OWW_FRAME_SAMPLES * 10) {
+            let phase = (i as f32) * 2.0 * std::f32::consts::PI * 320.0 / 16_000.0;
+            utterance.push((phase.sin() * 4500.0) as i16);
+        }
+
+        // Always-on pipeline processes the full 2.5 s quiet prefix + utterance continuously.
+        let _ = oww_always_on.predict(&quiet).unwrap();
+        let mut always_on_scores = Vec::new();
+        for chunk in utterance.as_chunks::<OWW_FRAME_SAMPLES>().0 {
+            always_on_scores.push(oww_always_on.predict(chunk).unwrap().unwrap_or(0.0));
+        }
+
+        // Silence-gated pipeline sleeps during quiet prefix, then backfills exact 23,040 samples.
+        let backfill_slice = &quiet[quiet.len() - OWW_BACKFILL_SAMPLES..];
+        // Warm up ORT once before timing.
+        oww_backfill.reset();
+        let _ = oww_backfill.predict(backfill_slice).unwrap();
+
+        const RUNS: usize = 5;
+        let t0 = Instant::now();
+        for _ in 0..RUNS {
+            oww_backfill.reset();
+            let _ = oww_backfill.predict(backfill_slice).unwrap();
+        }
+        let avg_backfill_ms = t0.elapsed().as_secs_f64() * 1000.0 / RUNS as f64;
+
+        let mut backfill_scores = Vec::new();
+        for chunk in utterance.as_chunks::<OWW_FRAME_SAMPLES>().0 {
+            backfill_scores.push(oww_backfill.predict(chunk).unwrap().unwrap_or(0.0));
+        }
+
+        let max_diff = always_on_scores
+            .iter()
+            .zip(backfill_scores.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        eprintln!(
+            "BENCH lossless 1.44s backfill (18x80ms, model={}): avg={:.2} ms, max_score_diff_vs_always_on={:.6}",
+            models.wake_model_name, avg_backfill_ms, max_diff
+        );
+        assert!(
+            max_diff < 1e-3,
+            "backfilled score diverged from always-on score by {max_diff}"
+        );
     }
 }

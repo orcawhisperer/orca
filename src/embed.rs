@@ -1251,6 +1251,8 @@ impl EmbeddingBackend for OnnxEmbedder {
         if should_unload {
             *guard = None;
             self.loaded.store(false, Ordering::Release);
+            drop(guard);
+            trim_glibc_heap();
             info!(
                 idle_unload_secs = self.cfg.idle_unload_secs,
                 "unloaded idle ONNX embedding session to reclaim RAM"
@@ -1261,6 +1263,23 @@ impl EmbeddingBackend for OnnxEmbedder {
         }
     }
 }
+
+/// Returns freed glibc heap pages back to the OS immediately after dropping a heavy ONNX
+/// Runtime session so idle RSS does not stay pinned in glibc arenas (no-op on non-glibc targets).
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+pub fn trim_glibc_heap() {
+    extern "C" {
+        fn malloc_trim(pad: usize) -> std::ffi::c_int;
+    }
+    // SAFETY: `malloc_trim(0)` is a thread-safe glibc heap-trimming hint taking no pointers.
+    unsafe {
+        let _ = malloc_trim(0);
+    }
+}
+
+/// No-op heap trim fallback on non-glibc targets.
+#[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+pub fn trim_glibc_heap() {}
 
 fn derive_onnx_model_version(
     model_path: &Path,
@@ -2479,6 +2498,42 @@ mod tests {
             embedder.is_available(),
             "is_available() must recover once load-failure cooldown expires"
         );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn trim_glibc_heap_is_safe_and_idempotent() {
+        let mut scratch = vec![0x5Au8; 1024 * 1024];
+        scratch[0] = 1;
+        drop(scratch);
+        trim_glibc_heap();
+        trim_glibc_heap();
+    }
+
+    #[test]
+    fn onnx_embedder_idle_unload_respects_disabled_and_expiry_boundaries() {
+        let now = Instant::now();
+        assert!(!is_idle_expired(now, 0, now + Duration::from_secs(3600)));
+        assert!(!is_idle_expired(now, 300, now + Duration::from_secs(299)));
+        assert!(is_idle_expired(now, 300, now + Duration::from_secs(300)));
+        assert!(is_idle_expired(now, 300, now + Duration::from_secs(301)));
+
+        let dir = unique_temp_dir("idle-unload-disabled");
+        let model_path = dir.join(DEFAULT_EMBED_MODEL_FILENAME);
+        let vocab_path = dir.join(DEFAULT_EMBED_VOCAB_FILENAME);
+        std::fs::write(&model_path, b"fake-onnx").unwrap();
+        std::fs::write(&vocab_path, sample_vocab()).unwrap();
+
+        let keep_resident = OnnxEmbedder::new(OnnxEmbedderConfig {
+            enabled: true,
+            model_path,
+            vocab_path,
+            idle_unload_secs: 0,
+            ..OnnxEmbedderConfig::default()
+        });
+        assert!(!keep_resident.is_loaded());
+        assert!(!keep_resident.unload_if_idle());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

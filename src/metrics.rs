@@ -217,6 +217,9 @@ impl UiUsageSummary {
 
 /// Computes an RFC3339 UTC cutoff timestamp for a usage window (`None` = all time,
 /// `Some(1)` = start of today UTC or rolling 24h when `rolling_day` is true).
+///
+/// Oversized `window_days` values that overflow `chrono::Duration` or `DateTime<Utc>` cleanly
+/// fall back to `None` (all time) instead of panicking.
 pub fn window_since_utc(window_days: Option<u32>, now: DateTime<Utc>) -> Option<String> {
     let days = window_days?;
     if days == 0 {
@@ -233,10 +236,12 @@ pub fn window_since_utc(window_days: Option<u32>, now: DateTime<Utc>) -> Option<
                 0,
             )
             .single()
-            .unwrap_or_else(|| now - Duration::days(1));
+            .or_else(|| now.checked_sub_signed(Duration::days(1)))?;
         return Some(start_of_day.to_rfc3339());
     }
-    Some((now - Duration::days(i64::from(days))).to_rfc3339())
+    Duration::try_days(i64::from(days))
+        .and_then(|d| now.checked_sub_signed(d))
+        .map(|dt| dt.to_rfc3339())
 }
 
 /// Returns the canonical human label for a window duration (`Some(1)` -> `"Today"`, etc.).
@@ -254,6 +259,20 @@ pub fn build_usage_report(
     window_label: &str,
     window_days: Option<u32>,
     pricing: &UsagePricing,
+) -> UsageReport {
+    build_usage_report_with_privacy(raw, window_label, window_days, pricing, false)
+}
+
+/// Privacy-aware variant of [`build_usage_report`].
+///
+/// When `privacy_mode` is `true`, reflex promotion candidates are additionally filtered so only
+/// safe, non-sensitive local routine-allowlisted tools can appear.
+pub fn build_usage_report_with_privacy(
+    raw: &RawUsageSnapshot,
+    window_label: &str,
+    window_days: Option<u32>,
+    pricing: &UsagePricing,
+    privacy_mode: bool,
 ) -> UsageReport {
     let local_pct = if raw.total_turns == 0 {
         0
@@ -276,7 +295,21 @@ pub fn build_usage_report(
     top_tools.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
     top_tools.truncate(MAX_REPORT_TOP_TOOLS);
 
-    let mut reflex_candidates = raw.reflex_candidates.clone();
+    let mut reflex_candidates: Vec<ReflexCandidate> = if privacy_mode {
+        raw.reflex_candidates
+            .iter()
+            .filter(|c| {
+                c.top_tool.as_deref().is_some_and(|tool| {
+                    let norm = tool.trim().to_ascii_lowercase();
+                    crate::memory::is_routine_tool_allowed(&norm)
+                        && !crate::actions::is_privacy_sensitive_tool_name(&norm)
+                })
+            })
+            .cloned()
+            .collect()
+    } else {
+        raw.reflex_candidates.clone()
+    };
     reflex_candidates.sort_by(|a, b| {
         b.count
             .cmp(&a.count)
@@ -414,12 +447,106 @@ fn spoken_cost(cost_usd: f64) -> String {
     }
 }
 
+/// Strips ANSI CSI (`\x1b[...`), OSC (`\x1b]...(\x07|\x1b\\)`), DCS/SOS/PM/APC, 2-byte/multi-byte
+/// ESC sequences, 8-bit C1 controls (`\u{80}..=\u{9f}`, including C1 CSI `\u{9b}` / OSC `\u{9d}`),
+/// C0 controls (`\x00..=\x1f`, `\x7f`), and Unicode bidi override/isolate characters, collapsing
+/// newlines/tabs/whitespace into single spaces safe for terminal output.
+pub fn sanitize_terminal_text(raw: &str) -> String {
+    let mut stripped = String::with_capacity(raw.len());
+    let mut chars = raw.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\x1b' {
+            match chars.peek().copied() {
+                // CSI sequence: ESC [ <param/intermediate>* <final 0x40..=0x7E>
+                Some('[') => {
+                    chars.next();
+                    for c in chars.by_ref() {
+                        if ('@'..='~').contains(&c) {
+                            break;
+                        }
+                    }
+                }
+                // OSC / DCS / SOS / PM / APC string-terminated sequence:
+                // ESC (] | P | X | ^ | _) ... (BEL | ST = ESC \ | 8-bit ST = U+009C)
+                Some(']' | 'P' | 'X' | '^' | '_') => {
+                    chars.next();
+                    while let Some(c) = chars.next() {
+                        if c == '\x07' || c == '\u{009C}' {
+                            break;
+                        }
+                        if c == '\x1b' && chars.peek() == Some(&'\\') {
+                            chars.next();
+                            break;
+                        }
+                    }
+                }
+                // Multi-byte ESC intermediate sequence (e.g. ESC ( B)
+                Some(c) if (' '..='/').contains(&c) => {
+                    chars.next();
+                    for n in chars.by_ref() {
+                        if ('0'..='~').contains(&n) {
+                            break;
+                        }
+                    }
+                }
+                // 2-byte ESC sequence (e.g. ESC c, ESC 7, ESC M)
+                Some(_) => {
+                    chars.next();
+                }
+                None => {}
+            }
+            continue;
+        }
+        // 8-bit C1 CSI (U+009B)
+        if ch == '\u{009B}' {
+            for c in chars.by_ref() {
+                if ('@'..='~').contains(&c) {
+                    break;
+                }
+            }
+            continue;
+        }
+        // 8-bit C1 DCS (U+0090), SOS (U+0098), OSC (U+009D), PM (U+009E), APC (U+009F)
+        if matches!(ch, '\u{0090}' | '\u{0098}' | '\u{009D}' | '\u{009E}' | '\u{009F}') {
+            while let Some(c) = chars.next() {
+                if c == '\x07' || c == '\u{009C}' {
+                    break;
+                }
+                if c == '\x1b' && chars.peek() == Some(&'\\') {
+                    chars.next();
+                    break;
+                }
+            }
+            continue;
+        }
+        match ch {
+            '\n' | '\r' | '\t' | '\u{0085}' | '\u{2028}' | '\u{2029}' => stripped.push(' '),
+            c if c.is_control() => {}
+            '\u{061C}'
+            | '\u{200E}'
+            | '\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2066}'..='\u{2069}' => {}
+            c => stripped.push(c),
+        }
+    }
+    stripped.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
 /// Formats an aligned, human-readable terminal table for `orca-ctl usage`.
 pub fn format_usage_cli_table(report: &UsageReport) -> String {
     let mut out = String::new();
     let total_tokens = report.prompt_tokens.saturating_add(report.completion_tokens);
+    let clean_window = {
+        let s = sanitize_terminal_text(&report.window_label);
+        if s.is_empty() {
+            window_label_for_days(report.window_days)
+        } else {
+            s
+        }
+    };
 
-    out.push_str(&format!("Orca Usage Report ({})\n", report.window_label));
+    out.push_str(&format!("Orca Usage Report ({clean_window})\n"));
     out.push_str("============================================================\n");
     out.push_str(&format!(
         "{:<22} {:>10}   {:<20} {:>7}%\n",
@@ -485,7 +612,11 @@ pub fn format_usage_cli_table(report: &UsageReport) -> String {
         out.push_str("------------------------------------------------------------\n");
         out.push_str("Top Tools:\n");
         for (tool, count) in &report.top_tools {
-            out.push_str(&format!("  {:<32} {:>8}\n", tool, count));
+            let clean_tool = {
+                let s = sanitize_terminal_text(tool);
+                if s.is_empty() { "-".to_string() } else { s }
+            };
+            out.push_str(&format!("  {:<32} {:>8}\n", clean_tool, count));
         }
     }
 
@@ -496,9 +627,17 @@ pub fn format_usage_cli_table(report: &UsageReport) -> String {
             "Harness", "Jobs", "Completed", "Failed", "Duration"
         ));
         for row in &report.jobs_by_harness {
+            let clean_harness = {
+                let s = sanitize_terminal_text(&row.harness);
+                if s.is_empty() {
+                    "unknown".to_string()
+                } else {
+                    s
+                }
+            };
             out.push_str(&format!(
                 "{:<12} {:>8} {:>10} {:>8} {:>12}\n",
-                row.harness,
+                clean_harness,
                 row.total_jobs,
                 row.completed_jobs,
                 row.failed_jobs,
@@ -511,10 +650,16 @@ pub fn format_usage_cli_table(report: &UsageReport) -> String {
         out.push_str("------------------------------------------------------------\n");
         out.push_str("Reflex Promotion Candidates (>= 3 cloud runs):\n");
         for cand in &report.reflex_candidates {
-            let tool = cand.top_tool.as_deref().unwrap_or("-");
+            let clean_phrase = sanitize_terminal_text(&cand.phrase);
+            let clean_tool = cand
+                .top_tool
+                .as_deref()
+                .map(sanitize_terminal_text)
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "-".to_string());
             out.push_str(&format!(
                 "  \"{}\"  ({}x, avg {} ms, tool: {})\n",
-                cand.phrase, cand.count, cand.avg_latency_ms, tool
+                clean_phrase, cand.count, cand.avg_latency_ms, clean_tool
             ));
         }
     }
@@ -828,5 +973,101 @@ mod tests {
             window_since_utc(Some(7), now).as_deref(),
             Some("2026-11-22T15:30:00+00:00")
         );
+        // Oversized window_days must never panic on chrono Duration / DateTime underflow.
+        assert_eq!(window_since_utc(Some(u32::MAX), now), None);
+        assert_eq!(window_since_utc(Some(200_000_000), now), None);
+    }
+
+    #[test]
+    fn m56_sanitize_terminal_text_and_cli_table_strip_ansi_osc_c1_and_bidi() {
+        assert_eq!(sanitize_terminal_text("\x1b[31mRED\x1b[0m"), "RED");
+        assert_eq!(sanitize_terminal_text("\x1b]0;pwn\x07safe"), "safe");
+        assert_eq!(
+            sanitize_terminal_text("before\x1b]52;c;ZGF0YQ==\x1b\\after"),
+            "beforeafter"
+        );
+        assert_eq!(
+            sanitize_terminal_text("\u{009B}31mC1\u{009B}0m \u{009D}0;pwn\u{009C}ok"),
+            "C1 ok"
+        );
+        assert_eq!(
+            sanitize_terminal_text("\x1bcreset\x00\x07\x7f\u{202E}line1\n\tline2"),
+            "resetline1 line2"
+        );
+
+        let mut raw = sample_raw_snapshot();
+        raw.tool_counts = vec![("\x1b[31mRED_TOOL\x1b[0m\nnext".to_string(), 5)];
+        raw.jobs_by_harness = vec![HarnessUsageRow {
+            harness: "\x1b]0;pwn\x07agy".to_string(),
+            total_jobs: 1,
+            completed_jobs: 1,
+            failed_jobs: 0,
+            cancelled_jobs: 0,
+            active_jobs: 0,
+            total_duration_ms: 5_000,
+        }];
+        raw.reflex_candidates = vec![ReflexCandidate {
+            phrase: "\x1b[31mRED\x1b[0m \x1b]0;pwn\x07open\u{202E} app\nnow".to_string(),
+            count: 4,
+            avg_latency_ms: 420,
+            top_tool: Some("\x1b[32mlaunch_app\x1b[0m".to_string()),
+        }];
+        let report = build_usage_report(
+            &raw,
+            "\x1b[31mToday\x1b[0m\x1b]0;pwn\x07",
+            Some(1),
+            &UsagePricing::default(),
+        );
+        let table = format_usage_cli_table(&report);
+        assert!(!table.contains('\x1b'), "ESC leaked into table: {table:?}");
+        assert!(!table.contains('\x07'), "BEL leaked into table: {table:?}");
+        assert!(!table.contains('\u{202E}'), "bidi leaked into table: {table:?}");
+        assert!(!table.contains("pwn"), "OSC payload leaked into table: {table:?}");
+        assert!(table.contains("Orca Usage Report (Today)"));
+        assert!(table.contains("RED_TOOL next"));
+        assert!(table.contains("agy"));
+        assert!(table.contains("\"RED open app now\""));
+        assert!(table.contains("tool: launch_app"));
+    }
+
+    #[test]
+    fn m56_build_usage_report_with_privacy_filters_non_routine_and_zero_tool_reflex_candidates() {
+        let mut raw = sample_raw_snapshot();
+        raw.reflex_candidates = vec![
+            ReflexCandidate {
+                phrase: "private zero tool chat".to_string(),
+                count: 5,
+                avg_latency_ms: 500,
+                top_tool: None,
+            },
+            ReflexCandidate {
+                phrase: "set pasta timer".to_string(),
+                count: 4,
+                avg_latency_ms: 500,
+                top_tool: Some("timer_set".to_string()),
+            },
+            ReflexCandidate {
+                phrase: "connect headphones".to_string(),
+                count: 4,
+                avg_latency_ms: 500,
+                top_tool: Some("bluetooth_control".to_string()),
+            },
+            ReflexCandidate {
+                phrase: "open spotify".to_string(),
+                count: 3,
+                avg_latency_ms: 400,
+                top_tool: Some("launch_app".to_string()),
+            },
+        ];
+
+        let priv_report = build_usage_report_with_privacy(
+            &raw,
+            "Today",
+            Some(1),
+            &UsagePricing::default(),
+            true,
+        );
+        assert_eq!(priv_report.reflex_candidates.len(), 1);
+        assert_eq!(priv_report.reflex_candidates[0].phrase, "open spotify");
     }
 }

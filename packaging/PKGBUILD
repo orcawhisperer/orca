@@ -1,25 +1,31 @@
 # Maintainer: Orca Contributors <https://github.com/orcawhisperer/orca>
 
 pkgname=orca
-pkgver=0.2.0
+pkgver=0.2.1
 pkgrel=1
 pkgdesc='Local-first, low-latency voice assistant daemon and native Omarchy Linux presence layer'
 arch=('aarch64' 'x86_64')
 url='https://github.com/orcawhisperer/orca'
 license=('Apache-2.0')
-depends=('pipewire' 'bubblewrap')
+depends=('pipewire' 'pipewire-audio' 'wireplumber' 'libpulse' 'bubblewrap' 'passt')
 makedepends=('cargo')
 optdepends=(
   'espeak-ng: phonemization support for Kokoro-82M neural TTS'
+  'onnxruntime: local neural speech, wake-word, TTS, and semantic embedding inference'
+  'poppler: sandboxed PDF text extraction (pdftotext) for local file search'
   'wl-clipboard: clipboard read/write tools and A2UI copy buttons'
   'grim: Wayland screenshot capture for screen_inspect vision tool'
   'brightnessctl: display and keyboard backlight control'
   'hyprland: window/workspace management and dynamic orca_active submap'
+  'xdg-utils: native file opening via xdg-open'
+  'libnotify: desktop notification alerts for timers and background jobs'
+  'bluez-utils: Bluetooth audio device discovery and connection (bluetoothctl)'
+  'playerctl: MPRIS media playback control'
   'nodejs: running MV3 browser bridge and shell plugin tests'
 )
 options=('!lto')
 source=("$pkgname-$pkgver.tar.gz::$url/archive/refs/tags/v$pkgver.tar.gz")
-# Placeholder before tagging; run `updpkgsums` once the v0.2.0 release archive is published.
+# Run updpkgsums against the tagged release tarball when publishing to AUR
 sha256sums=('SKIP')
 
 prepare() {
@@ -49,11 +55,17 @@ package() {
     > "$pkgdir/usr/lib/systemd/user/orcad.service"
   chmod 644 "$pkgdir/usr/lib/systemd/user/orcad.service"
 
-  # Native omarchy-shell presence plugin
+  # Native omarchy-shell presence plugin (excluding test suite)
   while IFS= read -r -d '' file; do
     rel="${file#shell-plugin/orca.presence/}"
     install -Dm644 "$file" "$pkgdir/usr/share/orca/shell-plugin/orca.presence/$rel"
-  done < <(find shell-plugin/orca.presence -type f -print0)
+  done < <(find shell-plugin/orca.presence -path 'shell-plugin/orca.presence/tests' -prune -o -type f -print0)
+
+  # MV3 Brave/Chromium browser bridge extension (excluding test suite)
+  while IFS= read -r -d '' file; do
+    rel="${file#extension/orca-browser-bridge/}"
+    install -Dm644 "$file" "$pkgdir/usr/share/orca/extension/orca-browser-bridge/$rel"
+  done < <(find extension/orca-browser-bridge -path 'extension/orca-browser-bridge/tests' -prune -o -type f -print0)
 
   # Configuration and Hyprland snippet templates
   install -Dm644 config.example.toml "$pkgdir/usr/share/orca/config.example.toml"

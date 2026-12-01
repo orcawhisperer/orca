@@ -1844,7 +1844,7 @@ export function createBridgeController(chromeApi, options = {}) {
     const manifest = chromeApi.runtime.getManifest?.() || {};
     const hello = makeHello(
       chromeApi.runtime.id || EXPECTED_EXTENSION_ID,
-      manifest.version || "0.2.0",
+      manifest.version || "0.2.1",
       globalThis.navigator?.userAgent || "",
       CAPABILITIES,
     );

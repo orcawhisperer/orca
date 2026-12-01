@@ -5627,23 +5627,48 @@ pub fn install_native_host_in_home(
     })
 }
 
-fn detect_extension_dir() -> PathBuf {
+const PACKAGED_EXTENSION_DIR: &str = "/usr/share/orca/extension/orca-browser-bridge";
+
+fn has_extension_manifest(dir: &Path) -> bool {
+    dir.is_dir() && dir.join("manifest.json").is_file()
+}
+
+fn detect_extension_dir_from(
+    exe: Option<&Path>,
+    cwd: Option<&Path>,
+    packaged_dir: &Path,
+    manifest_dir: &Path,
+) -> PathBuf {
     let rel = Path::new("extension").join("orca-browser-bridge");
-    if let Ok(exe) = std::env::current_exe() {
+    if let Some(exe) = exe {
         for ancestor in exe.ancestors().skip(1) {
             let candidate = ancestor.join(&rel);
-            if candidate.is_dir() {
+            if has_extension_manifest(&candidate) {
                 return candidate;
             }
         }
     }
-    if let Ok(cwd) = std::env::current_dir() {
+    if let Some(cwd) = cwd {
         let candidate = cwd.join(&rel);
-        if candidate.is_dir() {
+        if has_extension_manifest(&candidate) {
             return candidate;
         }
     }
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(rel)
+    if has_extension_manifest(packaged_dir) {
+        return packaged_dir.to_path_buf();
+    }
+    manifest_dir.join(rel)
+}
+
+fn detect_extension_dir() -> PathBuf {
+    let exe = std::env::current_exe().ok();
+    let cwd = std::env::current_dir().ok();
+    detect_extension_dir_from(
+        exe.as_deref(),
+        cwd.as_deref(),
+        Path::new(PACKAGED_EXTENSION_DIR),
+        Path::new(env!("CARGO_MANIFEST_DIR")),
+    )
 }
 
 /// Symlink-safe atomic `0600` file write: rejects a symlink parent directory, creates a fresh
@@ -10581,5 +10606,67 @@ mod tests {
         ext.abort();
         let _ = srv_handle.await;
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn m56_detect_extension_dir_probes_packaged_share_path_with_manifest() {
+        assert_eq!(
+            PACKAGED_EXTENSION_DIR,
+            "/usr/share/orca/extension/orca-browser-bridge"
+        );
+
+        let root = std::env::temp_dir().join(format!("orca_ext_detect_{}", uuid::Uuid::new_v4()));
+        let fake_exe = root.join("usr/bin/orca-ctl");
+        let fake_cwd = root.join("home/user");
+        let fake_packaged = root.join("usr/share/orca/extension/orca-browser-bridge");
+        let fake_manifest = root.join("build-srcdir");
+        fs::create_dir_all(fake_exe.parent().unwrap()).unwrap();
+        fs::create_dir_all(&fake_cwd).unwrap();
+        fs::create_dir_all(&fake_packaged).unwrap();
+
+        // Empty packaged dir without manifest.json falls back to manifest_dir.
+        let without_manifest = detect_extension_dir_from(
+            Some(&fake_exe),
+            Some(&fake_cwd),
+            &fake_packaged,
+            &fake_manifest,
+        );
+        assert_eq!(
+            without_manifest,
+            fake_manifest.join("extension").join("orca-browser-bridge")
+        );
+
+        // Once manifest.json exists in packaged_dir, Arch PKGBUILD install resolves packaged_dir.
+        fs::write(fake_packaged.join("manifest.json"), "{}").unwrap();
+        let with_packaged = detect_extension_dir_from(
+            Some(&fake_exe),
+            Some(&fake_cwd),
+            &fake_packaged,
+            &fake_manifest,
+        );
+        assert_eq!(with_packaged, fake_packaged);
+
+        // An empty cwd/extension/orca-browser-bridge (missing manifest.json) must not shadow packaged_dir.
+        let empty_cwd_ext = fake_cwd.join("extension/orca-browser-bridge");
+        fs::create_dir_all(&empty_cwd_ext).unwrap();
+        let still_packaged = detect_extension_dir_from(
+            Some(&fake_exe),
+            Some(&fake_cwd),
+            &fake_packaged,
+            &fake_manifest,
+        );
+        assert_eq!(still_packaged, fake_packaged);
+
+        // A real local checkout with manifest.json in cwd takes precedence over packaged_dir.
+        fs::write(empty_cwd_ext.join("manifest.json"), "{}").unwrap();
+        let local_checkout = detect_extension_dir_from(
+            Some(&fake_exe),
+            Some(&fake_cwd),
+            &fake_packaged,
+            &fake_manifest,
+        );
+        assert_eq!(local_checkout, empty_cwd_ext);
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

@@ -1811,4 +1811,34 @@ assert.equal(panelSrc.includes("root.copySelectedTurn()"), true, "Panel.qml must
 assert.equal(panelSrc.includes("root.askSelectedTurnAgain()"), true, "Panel.qml must wire r shortcut to askSelectedTurnAgain()");
 assert.equal(panelSrc.includes("id: expandedTurnKeyHint"), true, "Panel.qml must show subtle y/r keyboard hint in expanded turn actions");
 
+// C1 control characters (\x80-\x9f, including 8-bit CSI \u009b) & copy_button shared-UI RichText neutralization
+assert.equal(
+  ctx.stripControlChars("Hello\u0080\u0085\u009b31m\u009f Café"),
+  "Hello31m Café",
+  "stripControlChars must strip C1 control chars including 8-bit CSI while preserving printable Latin chars",
+);
+assert.equal(
+  ctx.sanitizeCodeText("line1\u009b31m\n\tline2\u0080\u009f—ok", 200, 10),
+  "line131m\n  line2—ok",
+  "sanitizeCodeText must strip C1 control chars while preserving newlines and tabs",
+);
+assert.equal(
+  ctx.sanitizeCopyText("copy\u009b2J\n\t\u0080\u009fCafé", 200),
+  "copy2J\n\tCafé",
+  "sanitizeCopyText must strip C1 control chars while preserving newlines, tabs, and UTF-8",
+);
+const copyBtnRichLabel = `Copy <b>bold</b>\u009b31m`;
+const sanitizedCopyBtnLabel = ctx.sanitizeForSharedUi(copyBtnRichLabel, ctx.MAX_A2UI_BUTTON_LABEL);
+assert.equal(sanitizedCopyBtnLabel.includes("<"), false, "copy_button Ui.Button label must neutralize '<'");
+assert.equal(sanitizedCopyBtnLabel.includes(">"), false, "copy_button Ui.Button label must neutralize '>'");
+assert.equal(sanitizedCopyBtnLabel.includes("\u009b"), false, "copy_button Ui.Button label must strip C1 CSI");
+assert.equal(sanitizedCopyBtnLabel, "Copy \u2039b\u203Abold\u2039/b\u203A31m");
+assert.equal(
+  rendererSrc.includes(
+    "text: Model.sanitizeForSharedUi(copyWrap.copied ? root.copiedLabel : copyWrap.btnLabel, Model.MAX_A2UI_BUTTON_LABEL)",
+  ),
+  true,
+  "SurfaceRenderer.qml copy_button must pass Ui.Button.text through Model.sanitizeForSharedUi",
+);
+
 console.log(`PASS: ${qmlFiles.length} QML files + Model.js A2UI v1.1/glance/usage/file-index/3-tab-drawer/job/browser/duplex/safety/markup/stale-seq tests passed.`);

@@ -33,11 +33,11 @@ use orca::a2ui::{
 use orca::actions::{
     filter_tools_for_privacy_mode, gemini_tool_declarations_for_privacy_mode,
     is_browser_tool_name, is_file_tool_name, is_privacy_sensitive_tool_name,
-    is_tainting_tool_name, redact_tool_result_for_ledger, resolve_focus_app_alias, tool_risk,
-    validate_app_name, validate_tool_call, wrap_untrusted_file_content,
-    wrap_untrusted_file_metadata, wrap_untrusted_recalled_turn, ActionExecutor, ActionOutcome,
-    AssistantMoatBackend, BrowserToolBackend, FileToolBackend, JobToolBackend, LlmTurnPolicy,
-    SubmitJobOutcome, MAX_VISIBLE_FILE_RESULTS_CARD_ITEMS,
+    is_privacy_sensitive_tool_result, is_tainting_tool_name, redact_tool_result_for_ledger,
+    resolve_focus_app_alias, tool_risk, validate_app_name, validate_tool_call,
+    wrap_untrusted_file_content, wrap_untrusted_file_metadata, wrap_untrusted_recalled_turn,
+    ActionExecutor, ActionOutcome, AssistantMoatBackend, BrowserToolBackend, FileToolBackend,
+    JobToolBackend, LlmTurnPolicy, SubmitJobOutcome, MAX_VISIBLE_FILE_RESULTS_CARD_ITEMS,
 };
 use orca::files::{
     expand_tilde_path, format_modified_label, format_size_label, sanitize_text_output, FileError,
@@ -100,8 +100,8 @@ use orca::memory::{
     RoutineStore, TimerCompletion, TimerManager, VoiceRoutine, MAX_HYBRID_MEMORY_PROMPT_CHARS,
 };
 use orca::metrics::{
-    build_usage_report, format_usage_cli_table, window_label_for_days, window_since_utc,
-    UiUsageSummary, UsagePricing, UsageReport,
+    build_usage_report_with_privacy, format_usage_cli_table, window_label_for_days,
+    window_since_utc, UiUsageSummary, UsagePricing, UsageReport,
 };
 use orca::os_tools::{
     detect_builtin_speaker_output_for_target, exec_audio_device, exec_monitor_control,
@@ -751,13 +751,19 @@ struct WakeHoldInner {
 /// release a newer wake hold, or clobber a live PTT UI state.
 struct WakeHoldState {
     inner: AsyncMutex<WakeHoldInner>,
+    active: AtomicBool,
 }
 
 impl WakeHoldState {
     fn new() -> Self {
         Self {
             inner: AsyncMutex::new(WakeHoldInner::default()),
+            active: AtomicBool::new(false),
         }
+    }
+
+    fn is_active(&self) -> bool {
+        self.active.load(Ordering::Acquire)
     }
 
     /// Acquires fresh wake submap + duck holds ONLY if `still_valid()` remains true both before
@@ -798,6 +804,7 @@ impl WakeHoldState {
             if let Some(prev_tok) = inner.watchdog_cancel.replace(token.clone()) {
                 prev_tok.cancel();
             }
+            self.active.store(true, Ordering::Release);
             (gen, token, prev_submap)
         };
 
@@ -842,6 +849,7 @@ impl WakeHoldState {
                 tok.cancel();
             }
             let _ = inner.duck_lease.take();
+            self.active.store(false, Ordering::Release);
             inner.submap_guard.take()
         };
         if let Some(g) = guard {
@@ -864,6 +872,7 @@ impl WakeHoldState {
                 .take()
                 .unwrap_or_else(|| ducker.acquire());
             let guard = inner.submap_guard.take();
+            self.active.store(false, Ordering::Release);
             (lease, guard)
         };
         if let Some(g) = guard {
@@ -892,6 +901,7 @@ impl WakeHoldState {
                 tok.cancel();
             }
             let _ = inner.duck_lease.take();
+            self.active.store(false, Ordering::Release);
             (active, inner.submap_guard.take())
         };
         if let Some(g) = guard {
@@ -1285,6 +1295,69 @@ async fn execute_validated_routine(
     }
 }
 
+fn tool_result_is_tainting(result: &ToolResult) -> bool {
+    is_tainting_tool_name(&result.name)
+        || result
+            .data
+            .as_ref()
+            .and_then(|d| d.get("taint_untrusted"))
+            .and_then(serde_json::Value::as_bool)
+            == Some(true)
+}
+
+fn propagate_routine_privacy_and_taint(
+    routine_name: &str,
+    reply: String,
+    mut step_results: Vec<ToolResult>,
+    privacy_mode: bool,
+) -> (String, Vec<ToolResult>) {
+    let all_ok = step_results.iter().all(|r| r.ok);
+    let has_sensitive = step_results.iter().any(is_privacy_sensitive_tool_result);
+    let has_tainting = step_results.iter().any(tool_result_is_tainting);
+    let redacted = privacy_mode && has_sensitive;
+
+    if has_tainting || redacted {
+        for r in &mut step_results {
+            let step_tainting = tool_result_is_tainting(r);
+            let step_sensitive = is_privacy_sensitive_tool_result(r);
+            if redacted && step_sensitive {
+                *r = redact_tool_result_for_ledger(r);
+            }
+            if step_tainting || (redacted && step_sensitive) {
+                let mut data = r
+                    .data
+                    .take()
+                    .filter(serde_json::Value::is_object)
+                    .unwrap_or_else(|| serde_json::json!({}));
+                if let Some(obj) = data.as_object_mut() {
+                    if step_tainting {
+                        obj.insert("taint_untrusted".to_string(), serde_json::json!(true));
+                    }
+                    if redacted && step_sensitive {
+                        obj.insert("redacted".to_string(), serde_json::json!(true));
+                    }
+                }
+                r.data = Some(data);
+            }
+        }
+    }
+
+    let safe_reply = if redacted {
+        if all_ok {
+            format!(
+                "Ran routine '{routine_name}' (sensitive step details redacted in privacy mode)."
+            )
+        } else {
+            format!(
+                "Ran routine '{routine_name}', but a step failed (details redacted in privacy mode)."
+            )
+        }
+    } else {
+        reply
+    };
+    (safe_reply, step_results)
+}
+
 fn refresh_usage_summary_for(
     ledger: &Ledger,
     timers: &TimerManager,
@@ -1296,7 +1369,8 @@ fn refresh_usage_summary_for(
         return;
     };
     let label = window_label_for_days(Some(1));
-    let report = build_usage_report(&raw, &label, Some(1), &UsagePricing::default());
+    let report =
+        build_usage_report_with_privacy(&raw, &label, Some(1), &UsagePricing::default(), privacy_mode);
     let summary = UiUsageSummary::from_today_report(&report, timers.active_count());
     ui.set_usage_summary(summary);
 }
@@ -1370,7 +1444,6 @@ fn format_timer_mmss(secs: u64) -> String {
 fn active_timers_to_surface_rows(timers: &[ActiveTimer]) -> Vec<TimerSurfaceRow> {
     timers
         .iter()
-        .take(8)
         .map(|t| {
             let elapsed = t.duration_secs.saturating_sub(t.remaining_secs);
             let progress_pct = if t.duration_secs == 0 {
@@ -1394,7 +1467,6 @@ fn active_timers_to_surface_rows(timers: &[ActiveTimer]) -> Vec<TimerSurfaceRow>
 fn memories_to_surface_rows(items: &[MemoryItem]) -> Vec<MemorySurfaceRow> {
     items
         .iter()
-        .take(8)
         .map(|m| MemorySurfaceRow {
             id: m.id.clone(),
             category: if m.pinned {
@@ -2127,14 +2199,27 @@ fn is_cancel_all_timers_target(target: Option<&str>) -> bool {
     })
 }
 
+#[cfg(test)]
 fn build_timer_done_surface(label: &str) -> Result<A2UiSurface, orca::a2ui::A2UiError> {
+    build_timer_done_surface_with_remaining(label, 0)
+}
+
+fn build_timer_done_surface_with_remaining(
+    label: &str,
+    remaining_active: u32,
+) -> Result<A2UiSurface, orca::a2ui::A2UiError> {
     let clean_label = label.trim();
     let body = if clean_label.is_empty() {
         "Timer done.".to_string()
     } else {
         format!("Timer done: {clean_label}.")
     };
-    build_grounded_answer_surface("Timer Done", "Countdown finished", &body, &[], "")
+    let subtitle = match remaining_active {
+        0 => "Countdown finished".to_string(),
+        1 => "Countdown finished · 1 timer still running".to_string(),
+        n => format!("Countdown finished · {n} timers still running"),
+    };
+    build_grounded_answer_surface("Timer Done", &subtitle, &body, &[], "")
 }
 
 const BARE_WAKE_PROMPT: &str = "Okay, I'm listening — what should I do?";
@@ -2421,11 +2506,12 @@ impl AssistantMoatBackend for DaemonAssistantBridge {
             .query_usage_snapshot_with_privacy(since.as_deref(), self.privacy_mode)
             .map_err(|e| e.to_string())?;
         let label = window_label_for_days(window_days);
-        Ok(build_usage_report(
+        Ok(build_usage_report_with_privacy(
             &raw,
             &label,
             window_days,
             &UsagePricing::default(),
+            self.privacy_mode,
         ))
     }
 
@@ -2541,7 +2627,13 @@ impl AssistantMoatBackend for DaemonAssistantBridge {
             .or_else(|| store.match_trigger(&norm))
             .cloned()
             .ok_or_else(|| format!("No saved voice routine named '{trimmed}' found in routines.toml."))?;
-        execute_validated_routine(&routine, &self.routine_actions).await
+        let (reply, step_results) = execute_validated_routine(&routine, &self.routine_actions).await?;
+        Ok(propagate_routine_privacy_and_taint(
+            &routine.name,
+            reply,
+            step_results,
+            self.privacy_mode,
+        ))
     }
 }
 
@@ -5401,6 +5493,51 @@ impl DaemonState {
         self.embedder.is_available().then_some(&self.embedder)
     }
 
+    /// Asynchronously pre-loads any lazy TTS model session (e.g. Kokoro-82M FP32) on a detached
+    /// blocking thread so the `~405 ms` reload overlaps with speech capture, ASR, and LLM TTFT.
+    ///
+    /// Lock-free fast path when the session is already resident in RAM (or for the `noop` engine).
+    fn spawn_tts_prewarm(&self) {
+        if self.tts.name() == "noop" || self.tts.is_session_loaded() {
+            return;
+        }
+        let tts = Arc::clone(&self.tts);
+        tokio::task::spawn_blocking(move || match tts.prewarm() {
+            Ok(true) => debug!(
+                engine = tts.name(),
+                "Pre-warmed lazy TTS session in background"
+            ),
+            Ok(false) => {}
+            Err(err) => warn!(
+                engine = tts.name(),
+                error = %err,
+                "Background TTS prewarm failed"
+            ),
+        });
+    }
+
+    /// Reaps idle heavy ONNX sessions (`tts`, `embedder_onnx`, and duplex `vad_session`), each
+    /// trimming freed glibc heap pages back to the OS outside any session mutex upon unload.
+    ///
+    /// Intended to be invoked inside `tokio::task::spawn_blocking` so ONNX session teardown and
+    /// `malloc_trim(0)` never stall a Tokio async worker thread.
+    fn run_idle_reap_cycle(&self) {
+        let _ = self.tts.unload_if_idle();
+        let _ = self.embedder_onnx.unload_if_idle();
+        if let Some(ref vad) = self.vad_session {
+            let vad_unloaded = if let Ok(mut guard) = vad.try_lock() {
+                let unloaded = guard.unload_if_idle(Duration::from_secs(300));
+                drop(guard);
+                unloaded
+            } else {
+                false
+            };
+            if vad_unloaded {
+                orca::embed::trim_glibc_heap();
+            }
+        }
+    }
+
     fn spawn_file_embed_sync(&self, batch_limit: usize, log_unchanged_as_info: bool) {
         let Some(ref file_index) = self.file_index else {
             return;
@@ -5574,11 +5711,12 @@ impl DaemonState {
             .query_usage_snapshot_with_privacy(since.as_deref(), self.config.ledger.privacy_mode)
             .map_err(|e| e.to_string())?;
         let label = window_label_for_days(window_days);
-        Ok(build_usage_report(
+        Ok(build_usage_report_with_privacy(
             &raw,
             &label,
             window_days,
             &UsagePricing::default(),
+            self.config.ledger.privacy_mode,
         ))
     }
 
@@ -5723,13 +5861,13 @@ impl DaemonState {
         }
     }
 
-    fn publish_timer_done_card(&self, label: &str) {
-        if let Ok(surface) = build_timer_done_surface(label) {
+    fn publish_timer_done_card(&self, label: &str, remaining_active: u32, show_glance: bool) {
+        if let Ok(surface) = build_timer_done_surface_with_remaining(label, remaining_active) {
             self.publish_response_card(
                 surface,
                 SurfacePayload::InfoCard,
                 Some("m5:timer_done".to_string()),
-                true,
+                show_glance,
             );
         }
     }
@@ -5825,18 +5963,27 @@ impl DaemonState {
         let msg = format!("Timer done: {}.", done.label);
         self.notify_status(&msg);
         self.refresh_usage_summary();
-        if self.timers.active_count() == 0 {
+        let remaining_active = self.timers.active_count();
+        let overlay_active = self.surfaces.snapshot().0.is_some();
+        if remaining_active == 0 {
             self.clear_timers_card();
-            self.publish_timer_done_card(&done.label);
         } else {
-            self.publish_timers_card(true);
+            // Keep the Drawer active-timers card synchronized without stealing GlanceCard or
+            // colliding with a modal ApprovalOverlay.
+            self.publish_timers_card(false);
         }
+        // Always update the Drawer with a concise "Timer Done" cue (including remaining count when
+        // 2+ timers were running). When a modal ApprovalOverlay is active, defer the GlanceCard
+        // pop-up until the quiet slot so it never competes with the overlay.
+        self.publish_timer_done_card(&done.label, remaining_active, !overlay_active);
 
-        // Wait for a quiet slot (never chime or speak over active PTT recording, follow-up
-        // listening, an active turn, or a modal ApprovalOverlay) and retry on PTT race.
+        // Wait for a quiet slot (never chime or speak over active PTT recording, open wake-word
+        // capture, follow-up listening, an active turn, or a modal ApprovalOverlay) and retry on
+        // PTT/wake race.
         loop {
             while self.ptt.is_active()
                 || self.audio.is_ptt_active()
+                || self.wake_hold.is_active()
                 || self.is_awaiting_followup()
                 || self.surfaces.snapshot().0.is_some()
             {
@@ -5858,6 +6005,7 @@ impl DaemonState {
 
             if self.ptt.is_active()
                 || self.audio.is_ptt_active()
+                || self.wake_hold.is_active()
                 || self.is_awaiting_followup()
                 || self.surfaces.snapshot().0.is_some()
             {
@@ -5868,13 +6016,24 @@ impl DaemonState {
                 }
             }
 
+            if overlay_active {
+                self.publish_timer_done_card(&done.label, self.timers.active_count(), true);
+            }
+
             let (turn_seq, turn_cancel) = self.install_turn_cancel();
             let speaking_guard = self.submap.enter().await;
+            let _wake_pause = WakeDuplexPauseGuard::new(self);
+            self.spawn_tts_prewarm();
             let chime_cancelled = tokio::select! {
+                biased;
                 _ = self.shutdown.cancelled() => true,
+                _ = turn_cancel.cancelled() => true,
                 _ = self.audio.play_chime(ChimeKind::WakeStart) => false,
             };
-            if !chime_cancelled && !self.shutdown.is_cancelled() {
+            if !chime_cancelled
+                && !turn_cancel.is_cancelled()
+                && !self.shutdown.is_cancelled()
+            {
                 let shutdown_tok = self.shutdown.clone();
                 let speak_cancel = turn_cancel.clone();
                 let bridge = tokio::spawn(async move {
@@ -5889,6 +6048,7 @@ impl DaemonState {
                 }
                 bridge.abort();
             }
+            drop(_wake_pause);
             speaking_guard.release().await;
             self.clear_turn_cancel(turn_seq);
             drop(gate);
@@ -6948,6 +7108,9 @@ impl DaemonState {
                         message: "empty utterance".to_string(),
                     };
                 }
+                if speak {
+                    self.spawn_tts_prewarm();
+                }
                 let turn = self
                     .run_turn_and_duplex_followups_returning_first(
                         TriggerMode::CliText,
@@ -7616,8 +7779,17 @@ impl DaemonState {
                 };
                 match execute_validated_routine(&routine, &self.actions).await {
                     Ok((reply, results)) => {
-                        self.publish_cards_for_turn_tools(&results, &reply).await;
-                        IpcResponse::Ok { message: reply }
+                        let (safe_reply, safe_results) = propagate_routine_privacy_and_taint(
+                            &routine.name,
+                            reply,
+                            results,
+                            self.config.ledger.privacy_mode,
+                        );
+                        self.publish_cards_for_turn_tools(&safe_results, &safe_reply)
+                            .await;
+                        IpcResponse::Ok {
+                            message: safe_reply,
+                        }
                     }
                     Err(message) => IpcResponse::Error { message },
                 }
@@ -7926,6 +8098,7 @@ impl DaemonState {
 
         match res {
             Ok(PttStartOutcome::StartedImmediate) => {
+                self.spawn_tts_prewarm();
                 // Release any lingering wake submap + duck lease AFTER PTT acquired its own duck
                 // lease so ref-count transitions 1 -> 2 -> 1 (zero flapping, zero leaked ref-count).
                 self.release_wake_submap().await;
@@ -7937,6 +8110,7 @@ impl DaemonState {
                 }
             }
             Ok(PttStartOutcome::StartedDeferred) => {
+                self.spawn_tts_prewarm();
                 self.release_wake_submap().await;
                 IpcResponse::Ok {
                     message: "Push-to-talk started.".to_string(),
@@ -8004,6 +8178,7 @@ impl DaemonState {
             .await
         {
             Ok(PttToggleAction::Started) => {
+                self.spawn_tts_prewarm();
                 // Release any lingering wake submap + duck lease AFTER Toggle acquired its own
                 // duck lease so ref-count transitions 1 -> 2 -> 1 (zero flapping, zero leak).
                 self.release_wake_submap().await;
@@ -8144,6 +8319,7 @@ impl DaemonState {
             );
             return;
         }
+        self.spawn_tts_prewarm();
         let interrupted = self.cancel_active_turn();
         info!(
             score = wake_score,
@@ -8183,6 +8359,7 @@ impl DaemonState {
             }
             return;
         }
+        self.spawn_tts_prewarm();
         let duck_lease = Some(
             self.wake_hold
                 .take_duck_lease_and_release_submap(&self.ducker)
@@ -8207,6 +8384,7 @@ impl DaemonState {
             }
             return;
         }
+        self.spawn_tts_prewarm();
 
         self.cancel_active_turn();
         let gate = self.turn_gate.lock().await;
@@ -9049,9 +9227,10 @@ impl DaemonState {
                     record.latency_exec_ms = Some(exec_started.elapsed().as_millis() as i64);
                     self.handle_speaker_cache_refresh_for_results(&results);
                     let redact_reply = privacy_mode
-                        && results
-                            .iter()
-                            .any(|r| is_privacy_sensitive_tool_name(&r.name));
+                        && results.iter().any(is_privacy_sensitive_tool_result);
+                    if results.iter().any(|r| r.ok && tool_result_is_tainting(r)) {
+                        turn_tainted = true;
+                    }
                     if let Some(failed) = results.iter().find(|r| !r.ok) {
                         record.error_text = Some(if redact_reply {
                             PRIVACY_REDACTED_REPLY.to_string()
@@ -9279,7 +9458,7 @@ impl DaemonState {
                 } else {
                     result.summary.clone()
                 };
-                let redact_reply = privacy_mode && is_privacy_sensitive_tool_name(&tool_call.name);
+                let redact_reply = privacy_mode && is_privacy_sensitive_tool_result(&result);
                 if !result.ok {
                     record.error_text = Some(if redact_reply {
                         PRIVACY_REDACTED_REPLY.to_string()
@@ -9287,7 +9466,7 @@ impl DaemonState {
                         result.summary.clone()
                     });
                 }
-                if result.ok && is_tainting_tool_name(&tool_call.name) {
+                if result.ok && tool_result_is_tainting(&result) {
                     turn_tainted = true;
                 }
                 if tool_call.name == "file_find" && result.ok {
@@ -9803,6 +9982,9 @@ impl DaemonState {
                                             Some(&policy),
                                         )
                                         .await;
+                                    if is_privacy_sensitive_tool_result(&res) {
+                                        sensitive.store(true, Ordering::Relaxed);
+                                    }
                                     if res.ok && call.name == "web_search" {
                                         let m = res
                                             .data
@@ -10059,7 +10241,7 @@ impl DaemonState {
                                             || out
                                                 .tool_results
                                                 .iter()
-                                                .any(|tc| is_privacy_sensitive_tool_name(&tc.name)));
+                                                .any(is_privacy_sensitive_tool_result));
                                     record.tool_calls = if privacy_mode {
                                         out.tool_results
                                             .iter()
@@ -10328,7 +10510,7 @@ impl DaemonState {
                 && record
                     .tool_calls
                     .iter()
-                    .any(|tc| is_privacy_sensitive_tool_name(&tc.name)));
+                    .any(is_privacy_sensitive_tool_result));
         if let Err(err) = self.ledger.insert_turn_with_fts_opt(&record, index_in_fts) {
             error!(error = %err, turn_id = %record.id, "Failed to write turn to SQLite ledger");
         } else if !privacy_mode
@@ -10404,7 +10586,7 @@ impl DaemonState {
         record.latency_exec_ms = Some(result.exec_ms);
 
         let spoken = action.spoken_confirmation(&result);
-        let redact_reply = privacy_mode && is_privacy_sensitive_tool_name(&tool_call.name);
+        let redact_reply = privacy_mode && is_privacy_sensitive_tool_result(&result);
         if !result.ok {
             record.error_text = Some(if redact_reply {
                 PRIVACY_REDACTED_REPLY.to_string()
@@ -11161,7 +11343,29 @@ async fn main() -> ExitCode {
         embedder,
         embed_sync_busy,
     });
-    let embed_reaper_handle = state.embedder_onnx.spawn_idle_reaper(shutdown.clone());
+    // Unified lightweight idle-session reaper: ticks every 60s and offloads idle Kokoro TTS,
+    // BGE embedding, and duplex Silero VAD ONNX session teardown + glibc heap trimming onto a
+    // blocking thread so Tokio async workers are never stalled.
+    let idle_reaper_state = Arc::clone(&state);
+    let idle_reaper_shutdown = shutdown.clone();
+    let idle_reaper_handle = tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(Duration::from_secs(60));
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        ticker.tick().await; // skip immediate startup tick
+        loop {
+            tokio::select! {
+                biased;
+                _ = idle_reaper_shutdown.cancelled() => break,
+                _ = ticker.tick() => {
+                    let reap_state = Arc::clone(&idle_reaper_state);
+                    let _ = tokio::task::spawn_blocking(move || {
+                        reap_state.run_idle_reap_cycle();
+                    })
+                    .await;
+                }
+            }
+        }
+    });
     // Populate ui_state.json with persisted recent jobs, pending worktree diff cards & duplex flags right away on startup.
     state
         .ui
@@ -11773,7 +11977,7 @@ async fn main() -> ExitCode {
     let _ = wake_consumer_handle.await;
     let _ = job_event_handle.await;
     let _ = ann_worker_handle.await;
-    let _ = embed_reaper_handle.await;
+    let _ = idle_reaper_handle.await;
     state.audio.reset_audio_level();
     state.ui.set_idle();
     state.submap.force_reset().await;
@@ -13682,11 +13886,12 @@ mod tests {
         }
 
         // 2. Usage metrics produces UsageMetrics card.
-        let usage_report = build_usage_report(
+        let usage_report = build_usage_report_with_privacy(
             &orca::ledger::RawUsageSnapshot::default(),
             "Today",
             Some(1),
             &UsagePricing::default(),
+            false,
         );
         let usage_res = ToolResult {
             name: "get_usage_metrics".to_string(),
@@ -16035,5 +16240,288 @@ args = { value = "70%" }
             t3_policy.check_tool_call(&force_call).is_err(),
             "after NewTopic / clear_history, bare 'sure' must NOT unlock force_pinned=true"
         );
+    }
+
+    #[tokio::test]
+    async fn v021_wake_hold_state_is_active_tracks_lifecycle() {
+        struct NoopDuckBackend;
+        impl orca::audio::SinkInputVolumeBackend for NoopDuckBackend {
+            fn list_sink_inputs(&self) -> Option<String> {
+                Some(String::new())
+            }
+            fn set_sink_input_volume(&self, _id: u32, _pct: u32) -> bool {
+                true
+            }
+        }
+
+        let ducker = AudioDucker::with_backend(
+            true,
+            18,
+            Arc::new(NoopDuckBackend) as Arc<dyn orca::audio::SinkInputVolumeBackend>,
+        );
+        let (submap, _) = recording_submap(Some("orca_active"));
+        let wake_hold = Arc::new(WakeHoldState::new());
+
+        assert!(!wake_hold.is_active());
+
+        // Rejected acquisition must never flip is_active.
+        assert!(!wake_hold
+            .acquire_with_watchdog_if(&submap, &ducker, Duration::from_secs(5), || false, || {})
+            .await);
+        assert!(!wake_hold.is_active());
+
+        // Successful acquisition -> true; explicit release -> false.
+        assert!(wake_hold
+            .acquire_with_watchdog_if(&submap, &ducker, Duration::from_secs(5), || true, || {})
+            .await);
+        assert!(wake_hold.is_active());
+        wake_hold.release().await;
+        assert!(!wake_hold.is_active());
+
+        // Handoff via take_duck_lease_and_release_submap -> false.
+        assert!(wake_hold
+            .acquire_with_watchdog_if(&submap, &ducker, Duration::from_secs(5), || true, || {})
+            .await);
+        assert!(wake_hold.is_active());
+        let lease = wake_hold
+            .take_duck_lease_and_release_submap(&ducker)
+            .await;
+        assert!(!wake_hold.is_active());
+        drop(lease);
+
+        // Watchdog expiry -> false.
+        let timed_out = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&timed_out);
+        assert!(wake_hold
+            .acquire_with_watchdog_if(
+                &submap,
+                &ducker,
+                Duration::from_millis(25),
+                || true,
+                move || {
+                    flag.store(true, Ordering::SeqCst);
+                },
+            )
+            .await);
+        assert!(wake_hold.is_active());
+        for _ in 0..40 {
+            if !wake_hold.is_active() && timed_out.load(Ordering::SeqCst) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(timed_out.load(Ordering::SeqCst));
+        assert!(!wake_hold.is_active());
+    }
+
+    #[test]
+    fn v021_surface_row_helpers_preserve_counts_beyond_eight_and_timer_done_subtitle() {
+        let timers: Vec<ActiveTimer> = (1..=10)
+            .map(|i| ActiveTimer {
+                id: format!("tmr-{i}"),
+                label: format!("Timer {i}"),
+                duration_secs: 300,
+                remaining_secs: 120,
+                progress_pct: 60,
+                started_at_utc: "2026-12-01T12:00:00Z".to_string(),
+                expires_at_utc: "2026-12-01T12:05:00Z".to_string(),
+            })
+            .collect();
+        let timer_rows = active_timers_to_surface_rows(&timers);
+        assert_eq!(timer_rows.len(), 10);
+        let timer_surface = build_timers_surface(&timer_rows).expect("timers surface");
+        let timer_json = serde_json::to_string(&timer_surface).unwrap();
+        assert!(timer_json.contains("Showing 8 of 10 active timers."));
+        assert_eq!(
+            timer_surface.subtitle.as_deref(),
+            Some("10 active timers")
+        );
+        assert!(matches!(
+            timer_list_payload(&timer_rows),
+            SurfacePayload::TimerList { timer_ids } if timer_ids.len() == 8
+        ));
+
+        let memories: Vec<MemoryItem> = (1..=11)
+            .map(|i| MemoryItem {
+                id: format!("mem-{i}"),
+                category: "general".to_string(),
+                content: format!("Saved fact number {i}"),
+                pinned: i == 1,
+                ts_utc: "2026-12-01T12:00:00Z".to_string(),
+                updated_ts_utc: "2026-12-01T12:00:00Z".to_string(),
+            })
+            .collect();
+        let mem_rows = memories_to_surface_rows(&memories);
+        assert_eq!(mem_rows.len(), 11);
+        let mem_surface = build_memory_list_surface(&mem_rows).expect("memory list surface");
+        let mem_json = serde_json::to_string(&mem_surface).unwrap();
+        assert!(mem_json.contains("Showing 8 of 11 saved memories."));
+        assert_eq!(
+            mem_surface.subtitle.as_deref(),
+            Some("11 saved memories")
+        );
+        assert!(matches!(
+            memory_list_payload(&mem_rows),
+            SurfacePayload::MemoryList { memory_ids } if memory_ids.len() == 8
+        ));
+
+        let done_last = build_timer_done_surface_with_remaining("Tea", 0).unwrap();
+        assert_eq!(done_last.title, "Timer Done");
+        assert_eq!(done_last.subtitle.as_deref(), Some("Countdown finished"));
+
+        let done_with_one = build_timer_done_surface_with_remaining("Tea", 1).unwrap();
+        assert_eq!(
+            done_with_one.subtitle.as_deref(),
+            Some("Countdown finished · 1 timer still running")
+        );
+
+        let done_with_two = build_timer_done_surface_with_remaining("Tea", 2).unwrap();
+        assert_eq!(
+            done_with_two.subtitle.as_deref(),
+            Some("Countdown finished · 2 timers still running")
+        );
+    }
+
+    #[tokio::test]
+    async fn v021_routine_run_privacy_and_taint_propagation_end_to_end() {
+        use serde_json::json;
+
+        // 1. Safe routine stays untouched even in privacy_mode.
+        let safe_step = ToolResult {
+            name: "audio_volume".to_string(),
+            args: json!({ "action": "set", "percent": 40 }),
+            risk: RiskClass::Safe,
+            ok: true,
+            exec_ms: 4,
+            summary: "Volume set to 40%.".to_string(),
+            data: Some(json!({ "percent": 40 })),
+        };
+        let (safe_reply, safe_steps) = propagate_routine_privacy_and_taint(
+            "focus",
+            "Focus mode enabled.".to_string(),
+            vec![safe_step],
+            true,
+        );
+        assert_eq!(safe_reply, "Focus mode enabled.");
+        assert!(!is_privacy_sensitive_tool_result(&safe_steps[0]));
+        assert!(!tool_result_is_tainting(&safe_steps[0]));
+
+        // 2. Sensitive + tainting failing step propagates taint_untrusted and redacts in privacy_mode.
+        let bt_fail = ToolResult {
+            name: "bluetooth_control".to_string(),
+            args: json!({ "action": "status" }),
+            risk: RiskClass::Safe,
+            ok: false,
+            exec_ms: 8,
+            summary: "Failed to connect to SecretHeadset 11:22:33:44:55:66".to_string(),
+            data: Some(json!({ "device": "SecretHeadset" })),
+        };
+        let (unredacted_reply, unredacted_steps) = propagate_routine_privacy_and_taint(
+            "bt_check",
+            "Ran bt_check, but bluetooth_control failed: SecretHeadset.".to_string(),
+            vec![bt_fail.clone()],
+            false,
+        );
+        assert!(unredacted_reply.contains("SecretHeadset"));
+        assert_eq!(
+            unredacted_steps[0].data.as_ref().and_then(|d| d.get("taint_untrusted")),
+            Some(&json!(true))
+        );
+        assert_eq!(
+            unredacted_steps[0].data.as_ref().and_then(|d| d.get("redacted")),
+            None
+        );
+
+        let (redacted_reply, redacted_steps) = propagate_routine_privacy_and_taint(
+            "bt_check",
+            "Ran bt_check, but bluetooth_control failed: SecretHeadset.".to_string(),
+            vec![bt_fail],
+            true,
+        );
+        assert!(!redacted_reply.contains("SecretHeadset"));
+        assert!(!redacted_reply.contains("11:22:33"));
+        assert!(redacted_reply.contains("redacted in privacy mode"));
+        assert_eq!(
+            redacted_steps[0].data.as_ref().and_then(|d| d.get("taint_untrusted")),
+            Some(&json!(true))
+        );
+        assert_eq!(
+            redacted_steps[0].data.as_ref().and_then(|d| d.get("redacted")),
+            Some(&json!(true))
+        );
+        assert!(is_privacy_sensitive_tool_result(&redacted_steps[0]));
+
+        // 3. End-to-end DaemonAssistantBridge + ActionExecutor("routine_run") + LlmTurnPolicy.
+        let tmp_dir =
+            std::env::temp_dir().join(format!("orca-v021-routine-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        let routines_path = tmp_dir.join("routines.toml");
+        std::fs::write(
+            &routines_path,
+            r#"
+[[routines]]
+name = "bt_status_check"
+triggers = ["check bluetooth status"]
+reply = "Checked headset SecretName."
+
+[[routines.steps]]
+tool = "bluetooth_control"
+args = { action = "status" }
+"#,
+        )
+        .unwrap();
+        let ledger = Ledger::open(&tmp_dir.join("ledger.db")).unwrap();
+        let (timer_fire_tx, _timer_fire_rx) = mpsc::unbounded_channel();
+        let ui = UiStatePublisher::new(
+            tmp_dir.join("ui_state.json"),
+            None,
+            "noop",
+            false,
+            false,
+            true,
+            Some(&ledger),
+        );
+        let bridge = Arc::new(DaemonAssistantBridge {
+            ledger,
+            privacy_mode: true,
+            timers: TimerManager::new(),
+            timer_fire_tx,
+            routines_path,
+            routines_cache: Arc::new(Mutex::new((None, RoutineStore::empty()))),
+            routine_actions: ActionExecutor::new(false).with_dry_run(true),
+            ui,
+            embedder: Arc::new(orca::embed::HashMockEmbedder::unavailable(32)),
+            max_embedded_memories: 100,
+            embed_sync_busy: Arc::new(AtomicBool::new(false)),
+            shutdown: CancellationToken::new(),
+            shutdown_cancel: Arc::new(AtomicBool::new(false)),
+        });
+        let exec = ActionExecutor::new(false)
+            .with_memory_privacy_mode(true)
+            .with_assistant_backend(bridge);
+        let policy = LlmTurnPolicy::new("run check bluetooth status", vec![]);
+        let call = ToolCall {
+            name: "routine_run".to_string(),
+            args: json!({ "name": "bt_status_check" }),
+        };
+        let res = exec
+            .execute_with_policy(&call, ToolOrigin::Llm, Some(&policy))
+            .await;
+        assert!(res.ok);
+        assert!(!res.summary.contains("SecretName"));
+        assert!(is_privacy_sensitive_tool_result(&res));
+        assert_eq!(
+            res.data.as_ref().and_then(|d| d.get("taint_untrusted")),
+            Some(&json!(true))
+        );
+        assert_eq!(
+            res.data.as_ref().and_then(|d| d.get("redacted")),
+            Some(&json!(true))
+        );
+        assert!(policy.is_any_untrusted_taint_active());
+        let ledger_res = redact_tool_result_for_ledger(&res);
+        assert!(is_privacy_sensitive_tool_result(&ledger_res));
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }

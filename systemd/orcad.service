@@ -6,6 +6,7 @@ PartOf=graphical-session.target
 [Service]
 Type=simple
 Environment=RUST_LOG=orca=info
+Environment=MALLOC_ARENA_MAX=2
 # ONNX Runtime auto-discovers /usr/lib/libonnxruntime.so and ~/.local/share/orca/lib/libonnxruntime.so
 # before falling back to /opt/superwhisper/lib/libonnxruntime.so.
 # Override explicitly in ~/.config/orca/env if needed (e.g. ORT_DYLIB_PATH=/path/to/libonnxruntime.so).

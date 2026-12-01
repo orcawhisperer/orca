@@ -166,7 +166,9 @@ pub fn spawn_warmup(engine: Arc<dyn TtsEngine>) -> Option<tokio::task::JoinHandl
 /// `kokoro` -> `piper` -> `noop` (never crashes `orcad` when models aren't downloaded yet).
 ///
 /// In non-test builds running under Tokio, automatically triggers [`spawn_warmup`] in the
-/// background when Kokoro loads so the first spoken turn skips cold-start ORT/espeak overhead.
+/// background when Kokoro loads with `idle_unload_secs == 0` (always-resident mode) so the first
+/// spoken turn skips cold-start ORT/espeak overhead. When `idle_unload_secs > 0` (default `300`),
+/// Kokoro starts lazy (`~8.4 MiB`) and pre-warms asynchronously on the first voice turn.
 pub fn create_tts_engine(config: &TtsConfig) -> (Arc<dyn TtsEngine>, Option<String>) {
     let preferred = config.engine.trim().to_ascii_lowercase();
     match preferred.as_str() {
@@ -186,7 +188,7 @@ pub fn create_tts_engine(config: &TtsConfig) -> (Arc<dyn TtsEngine>, Option<Stri
             Ok(engine) => {
                 let engine: Arc<dyn TtsEngine> = Arc::new(engine);
                 #[cfg(not(test))]
-                {
+                if config.idle_unload_secs == 0 {
                     let _ = spawn_warmup(Arc::clone(&engine));
                 }
                 (engine, None)

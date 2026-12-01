@@ -585,8 +585,15 @@ fn open_routines_file_nofollow(path: &Path) -> Result<fs::File, RoutineError> {
         )))]
         const O_NOFOLLOW: i32 = 0o400_000;
 
+        /// Linux `O_NONBLOCK` (`0o4000` / `0x800`) so opening a FIFO never blocks before
+        /// regular-file verification.
+        #[cfg(target_os = "linux")]
+        const O_NONBLOCK: i32 = 0x800;
+        #[cfg(not(target_os = "linux"))]
+        const O_NONBLOCK: i32 = 0;
+
         let mut opts = OpenOptions::new();
-        opts.read(true).custom_flags(O_NOFOLLOW);
+        opts.read(true).custom_flags(O_NOFOLLOW | O_NONBLOCK);
         match opts.open(path) {
             Ok(file) => Ok(file),
             Err(err) if err.raw_os_error() == Some(40) => {
@@ -1181,7 +1188,7 @@ impl TimerManager {
         }
 
         if let Some(ref q) = query {
-            let q_lower = q.to_ascii_lowercase();
+            let q_lower = q.to_lowercase();
             if q_lower == "all" || q_lower == "all timers" {
                 let count = guard.timers.len();
                 let mut drained: Vec<TimerEntry> = guard.timers.drain().map(|(_, v)| v).collect();
@@ -1223,12 +1230,12 @@ impl TimerManager {
                 }
             }
 
-            // 3. Exact case-insensitive label match (latest if ties)
+            // 3. Exact case-insensitive label match (soonest-expiring if ties)
             let exact_label_id = guard
                 .timers
                 .values()
                 .filter(|e| e.label.to_lowercase() == q_lower)
-                .max_by_key(|e| e.seq)
+                .min_by_key(|e| (e.deadline, e.seq))
                 .map(|e| e.id.clone());
             if let Some(id) = exact_label_id {
                 let entry = guard.timers.remove(&id).expect("matched key present");
@@ -1236,12 +1243,12 @@ impl TimerManager {
                 return Ok(entry.snapshot_at(now));
             }
 
-            // 4. Case-insensitive label substring match (latest if multiple)
+            // 4. Case-insensitive label substring match (soonest-expiring if multiple)
             let sub_label_id = guard
                 .timers
                 .values()
                 .filter(|e| e.label.to_lowercase().contains(&q_lower))
-                .max_by_key(|e| e.seq)
+                .min_by_key(|e| (e.deadline, e.seq))
                 .map(|e| e.id.clone());
             if let Some(id) = sub_label_id {
                 let entry = guard.timers.remove(&id).expect("matched key present");
@@ -1280,6 +1287,18 @@ impl TimerManager {
                 e.snapshot_at(now)
             })
             .collect()
+    }
+}
+
+/// Formats a countdown timer duration as `MM:SS` (`< 3600s`) or `H:MM:SS` (`>= 3600s`).
+pub fn format_timer_mmss(secs: u64) -> String {
+    let h = secs / 3600;
+    let m = (secs % 3600) / 60;
+    let s = secs % 60;
+    if h > 0 {
+        format!("{h}:{m:02}:{s:02}")
+    } else {
+        format!("{m:02}:{s:02}")
     }
 }
 
@@ -1987,5 +2006,73 @@ mod tests {
         assert_eq!(all.id, "all");
         assert_eq!(mgr.active_count(), 0);
         assert!(mgr.cancel_timer(None).is_err());
+    }
+
+    #[test]
+    fn m56_format_timer_mmss_formats_sub_hour_and_multi_hour() {
+        assert_eq!(format_timer_mmss(0), "00:00");
+        assert_eq!(format_timer_mmss(59), "00:59");
+        assert_eq!(format_timer_mmss(60), "01:00");
+        assert_eq!(format_timer_mmss(125), "02:05");
+        assert_eq!(format_timer_mmss(3599), "59:59");
+        assert_eq!(format_timer_mmss(3600), "1:00:00");
+        assert_eq!(format_timer_mmss(3661), "1:01:01");
+        assert_eq!(format_timer_mmss(7200), "2:00:00");
+    }
+
+    #[tokio::test]
+    async fn m56_timer_cancel_unicode_case_and_soonest_tie_break() {
+        let mgr = TimerManager::new();
+        let (tx, _rx) = mpsc::unbounded_channel();
+
+        // Non-ASCII uppercase query must match mixed-case Unicode label ("CAFÉ" -> "Café").
+        let cafe = mgr.start_timer(300, "Café", tx.clone()).unwrap();
+        let cancelled = mgr.cancel_timer(Some("CAFÉ")).unwrap();
+        assert_eq!(cancelled.id, cafe.id);
+        assert_eq!(mgr.active_count(), 0);
+
+        // Exact label tie-break picks soonest-expiring `(deadline, seq)`, not latest-started.
+        let slow_tea = mgr.start_timer(600, "Tea", tx.clone()).unwrap();
+        let fast_tea = mgr.start_timer(120, "Tea", tx.clone()).unwrap();
+        let first_cancelled = mgr.cancel_timer(Some("tea")).unwrap();
+        assert_eq!(first_cancelled.id, fast_tea.id);
+        let second_cancelled = mgr.cancel_timer(Some("tea")).unwrap();
+        assert_eq!(second_cancelled.id, slow_tea.id);
+        assert_eq!(mgr.active_count(), 0);
+
+        // Substring match tie-break also picks soonest-expiring `(deadline, seq)`.
+        let fast_green = mgr.start_timer(120, "Green tea", tx.clone()).unwrap();
+        let slow_black = mgr.start_timer(600, "Black tea", tx.clone()).unwrap();
+        let sub_first = mgr.cancel_timer(Some("tea")).unwrap();
+        assert_eq!(sub_first.id, fast_green.id);
+        let sub_second = mgr.cancel_timer(Some("tea")).unwrap();
+        assert_eq!(sub_second.id, slow_black.id);
+        assert_eq!(mgr.active_count(), 0);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn m56_open_routines_file_nofollow_rejects_fifo_nonblocking() {
+        let dir = std::env::temp_dir().join(format!("orca_routine_fifo_{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let fifo = dir.join("routines.toml");
+        let status = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .expect("mkfifo should exist on Linux");
+        assert!(status.success());
+
+        // `open_routines_file_nofollow` uses `O_NONBLOCK`, so opening the FIFO returns immediately
+        // without hanging, and `RoutineStore::load` rejects non-regular files cleanly.
+        let opened = open_routines_file_nofollow(&fifo).unwrap();
+        assert!(!opened.metadata().unwrap().is_file());
+        drop(opened);
+
+        let err = RoutineStore::load(&fifo).unwrap_err();
+        assert!(
+            err.to_string().contains("regular file"),
+            "expected regular-file rejection, got: {err}"
+        );
+        let _ = fs::remove_dir_all(&dir);
     }
 }

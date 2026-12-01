@@ -6,8 +6,9 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, TryLockError};
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use ort::session::builder::GraphOptimizationLevel;
@@ -18,8 +19,9 @@ use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 use tokio::sync::Mutex as AsyncMutex;
 use tracing::{debug, info, warn};
 
+use crate::embed::trim_glibc_heap;
 use crate::types::{TtsAudio, TtsConfig, TtsEngine, TtsError};
-use crate::wake::ensure_ort_initialized;
+use crate::wake::{ensure_ort_initialized, ort_init_error, resolve_ort_candidates};
 
 /// Kokoro-82M native output sample rate (24 kHz mono).
 pub const KOKORO_SAMPLE_RATE_HZ: u32 = 24_000;
@@ -1259,21 +1261,222 @@ pub fn resolve_kokoro_model_path(models_dir: &Path, configured: &str) -> Result<
     )))
 }
 
-/// Kokoro-82M ONNX TTS engine (`ort`, 24 kHz mono, Firestorm-tuned threads).
-pub struct KokoroEngine {
-    session: Arc<Mutex<Session>>,
+#[inline]
+fn is_idle_expired(last_used: Instant, idle_unload_secs: u64, now: Instant) -> bool {
+    idle_unload_secs > 0
+        && now.saturating_duration_since(last_used) >= Duration::from_secs(idle_unload_secs)
+}
+
+fn validate_readable_model_file(model_path: &Path) -> Result<(), TtsError> {
+    let file = std::fs::File::open(model_path).map_err(|err| {
+        TtsError::Unavailable(format!(
+            "cannot open Kokoro model at {}: {err}",
+            model_path.display()
+        ))
+    })?;
+    let meta = file.metadata().map_err(|err| {
+        TtsError::Unavailable(format!(
+            "cannot stat Kokoro model at {}: {err}",
+            model_path.display()
+        ))
+    })?;
+    if !meta.is_file() || meta.len() == 0 {
+        return Err(TtsError::Unavailable(format!(
+            "Kokoro model at {} is empty or not a regular file",
+            model_path.display()
+        )));
+    }
+    Ok(())
+}
+
+fn build_kokoro_session(
+    model_path: &Path,
+    ort_dylib_path: &Path,
+    intra_threads: usize,
+) -> Result<(Session, String), TtsError> {
+    ensure_ort_initialized(ort_dylib_path).map_err(TtsError::Unavailable)?;
+
+    let session = Session::builder()
+        .map_err(|e| TtsError::Unavailable(e.to_string()))?
+        .with_optimization_level(GraphOptimizationLevel::Level3)
+        .map_err(|e| TtsError::Unavailable(e.to_string()))?
+        .with_intra_threads(intra_threads)
+        .map_err(|e| TtsError::Unavailable(e.to_string()))?
+        .with_inter_threads(1)
+        .map_err(|e| TtsError::Unavailable(e.to_string()))?
+        .with_parallel_execution(false)
+        .map_err(|e| TtsError::Unavailable(e.to_string()))?
+        .with_memory_pattern(false)
+        .map_err(|e| TtsError::Unavailable(e.to_string()))?
+        .commit_from_file(model_path)
+        .map_err(|e| {
+            TtsError::Unavailable(format!(
+                "failed to load Kokoro ONNX {}: {e}",
+                model_path.display()
+            ))
+        })?;
+
+    // Support both `kokoro-v1.0` (`tokens`) and HuggingFace exports (`input_ids`).
+    let tokens_input_name = session
+        .inputs()
+        .iter()
+        .find(|inp| inp.name() == "tokens" || inp.name() == "input_ids")
+        .map(|inp| inp.name().to_string())
+        .unwrap_or_else(|| "tokens".to_string());
+
+    Ok((session, tokens_input_name))
+}
+
+struct KokoroSessionState {
+    session: Option<Session>,
     tokens_input_name: String,
+    last_used: Option<Instant>,
+}
+
+struct KokoroSessionStore {
+    model_path: PathBuf,
+    ort_dylib_path: PathBuf,
+    intra_threads: usize,
+    idle_unload_secs: AtomicU64,
+    loaded: AtomicBool,
+    state: Mutex<KokoroSessionState>,
+}
+
+impl KokoroSessionStore {
+    fn new(
+        model_path: PathBuf,
+        ort_dylib_path: PathBuf,
+        intra_threads: usize,
+        idle_unload_secs: u64,
+    ) -> Self {
+        Self {
+            model_path,
+            ort_dylib_path,
+            intra_threads: intra_threads.max(1),
+            idle_unload_secs: AtomicU64::new(idle_unload_secs),
+            loaded: AtomicBool::new(false),
+            state: Mutex::new(KokoroSessionState {
+                session: None,
+                tokens_input_name: "tokens".to_string(),
+                last_used: None,
+            }),
+        }
+    }
+
+    fn ensure_loaded_locked(
+        &self,
+        guard: &mut KokoroSessionState,
+    ) -> Result<bool, TtsError> {
+        if guard.session.is_some() {
+            guard.last_used = Some(Instant::now());
+            self.loaded.store(true, Ordering::Release);
+            return Ok(false);
+        }
+
+        let started = Instant::now();
+        let (session, tokens_input_name) =
+            build_kokoro_session(&self.model_path, &self.ort_dylib_path, self.intra_threads)?;
+        guard.session = Some(session);
+        guard.tokens_input_name = tokens_input_name.clone();
+        guard.last_used = Some(Instant::now());
+        self.loaded.store(true, Ordering::Release);
+
+        info!(
+            model = %self.model_path.display(),
+            intra_threads = self.intra_threads,
+            tokens_input = %tokens_input_name,
+            load_ms = started.elapsed().as_millis() as u64,
+            "Kokoro-82M ONNX session loaded"
+        );
+        Ok(true)
+    }
+
+    fn prewarm(&self) -> Result<bool, TtsError> {
+        let mut guard = self
+            .state
+            .lock()
+            .map_err(|_| TtsError::SynthesisFailed("Kokoro session mutex poisoned".into()))?;
+        self.ensure_loaded_locked(&mut guard)
+    }
+
+    fn is_loaded(&self) -> bool {
+        self.loaded.load(Ordering::Acquire)
+    }
+
+    fn unload_if_idle_at(&self, now: Instant) -> bool {
+        let idle_secs = self.idle_unload_secs.load(Ordering::Acquire);
+        if idle_secs == 0 {
+            return false;
+        }
+        let mut guard = match self.state.try_lock() {
+            Ok(guard) => guard,
+            Err(TryLockError::WouldBlock) | Err(TryLockError::Poisoned(_)) => return false,
+        };
+        let should_unload = guard.session.is_some()
+            && guard
+                .last_used
+                .is_some_and(|last_used| is_idle_expired(last_used, idle_secs, now));
+        if should_unload {
+            guard.session = None;
+            guard.last_used = None;
+            self.loaded.store(false, Ordering::Release);
+            drop(guard);
+            trim_glibc_heap();
+            info!(
+                idle_unload_secs = idle_secs,
+                "unloaded idle Kokoro-82M ONNX session to reclaim RAM"
+            );
+            true
+        } else {
+            false
+        }
+    }
+}
+
+/// Kokoro-82M ONNX TTS engine (`ort`, 24 kHz mono, Firestorm-tuned threads) with lazy session
+/// loading, asynchronous [`KokoroEngine::prewarm`], and automatic idle session unloading.
+pub struct KokoroEngine {
+    store: Arc<KokoroSessionStore>,
     voice_table: Arc<VoiceStyleTable>,
     speed: f32,
     phonemizer: Phonemizer,
 }
 
 impl KokoroEngine {
-    /// Loads Kokoro-82M ONNX model and voice style embeddings from `config.models_dir`.
+    /// Initializes a lazy Kokoro-82M TTS engine from `config.models_dir`, validating that the
+    /// ONNX model file is readable, that an ONNX Runtime shared library candidate is present
+    /// (without loading ORT), and parsing the lightweight speaker style table while deferring
+    /// the heavy ORT `Session` allocation until [`Self::prewarm`] or first [`TtsEngine::synthesize`].
     pub fn load(config: &TtsConfig) -> Result<Self, TtsError> {
-        let model_path = resolve_kokoro_model_path(&config.models_dir, &config.kokoro_model)?;
-        let voices_path = config.models_dir.join(&config.kokoro_voices);
+        Self::load_with_idle_unload(config, config.idle_unload_secs)
+    }
 
+    /// Initializes a lazy Kokoro-82M TTS engine with an explicit idle-unload timeout in seconds
+    /// (`0` disables automatic unloading).
+    pub fn load_with_idle_unload(
+        config: &TtsConfig,
+        idle_unload_secs: u64,
+    ) -> Result<Self, TtsError> {
+        let ort_candidates = resolve_ort_candidates(&config.ort_dylib_path);
+        let prior_ort_err = ort_init_error();
+        Self::load_with_idle_unload_checked(
+            config,
+            idle_unload_secs,
+            &ort_candidates,
+            prior_ort_err.as_deref(),
+        )
+    }
+
+    fn load_with_idle_unload_checked(
+        config: &TtsConfig,
+        idle_unload_secs: u64,
+        ort_candidates: &[PathBuf],
+        prior_ort_err: Option<&str>,
+    ) -> Result<Self, TtsError> {
+        let model_path = resolve_kokoro_model_path(&config.models_dir, &config.kokoro_model)?;
+        validate_readable_model_file(&model_path)?;
+
+        let voices_path = config.models_dir.join(&config.kokoro_voices);
         if !voices_path.is_file() {
             return Err(TtsError::Unavailable(format!(
                 "missing Kokoro voices pack at {}",
@@ -1281,53 +1484,78 @@ impl KokoroEngine {
             )));
         }
 
-        ensure_ort_initialized(&config.ort_dylib_path).map_err(TtsError::Unavailable)?;
-
-        let intra_threads = config.intra_threads.max(1);
-        let session = Session::builder()
-            .map_err(|e| TtsError::Unavailable(e.to_string()))?
-            .with_optimization_level(GraphOptimizationLevel::Level3)
-            .map_err(|e| TtsError::Unavailable(e.to_string()))?
-            .with_intra_threads(intra_threads)
-            .map_err(|e| TtsError::Unavailable(e.to_string()))?
-            .with_inter_threads(1)
-            .map_err(|e| TtsError::Unavailable(e.to_string()))?
-            .with_parallel_execution(false)
-            .map_err(|e| TtsError::Unavailable(e.to_string()))?
-            .commit_from_file(&model_path)
-            .map_err(|e| {
-                TtsError::Unavailable(format!(
-                    "failed to load Kokoro ONNX {}: {e}",
-                    model_path.display()
-                ))
-            })?;
-
-        // Support both `kokoro-v1.0` (`tokens`) and HuggingFace exports (`input_ids`).
-        let tokens_input_name = session
-            .inputs()
-            .iter()
-            .find(|inp| inp.name() == "tokens" || inp.name() == "input_ids")
-            .map(|inp| inp.name().to_string())
-            .unwrap_or_else(|| "tokens".to_string());
+        if let Some(err) = prior_ort_err {
+            return Err(TtsError::Unavailable(format!(
+                "ONNX Runtime unavailable for Kokoro: {err}"
+            )));
+        }
+        if !ort_candidates.iter().any(|p| p.is_file()) {
+            let checked = ort_candidates
+                .iter()
+                .map(|p| p.display().to_string())
+                .collect::<Vec<_>>()
+                .join(", ");
+            return Err(TtsError::Unavailable(format!(
+                "ONNX Runtime shared library not found for Kokoro (checked {checked})"
+            )));
+        }
 
         let voice_table = load_voice_style(&voices_path, &config.voice)?;
         let phonemizer = Phonemizer::detect();
+        let intra_threads = config.intra_threads.max(1);
 
         info!(
             model = %model_path.display(),
             voice = %config.voice,
             intra_threads,
-            tokens_input = %tokens_input_name,
-            "Kokoro-82M TTS engine loaded"
+            idle_unload_secs,
+            "Kokoro-82M TTS engine initialized (lazy ONNX session)"
         );
 
         Ok(Self {
-            session: Arc::new(Mutex::new(session)),
-            tokens_input_name,
+            store: Arc::new(KokoroSessionStore::new(
+                model_path,
+                config.ort_dylib_path.clone(),
+                intra_threads,
+                idle_unload_secs,
+            )),
             voice_table: Arc::new(voice_table),
             speed: config.speed.clamp(0.5, 2.0),
             phonemizer,
         })
+    }
+
+    /// Overrides the idle-unload timeout in seconds (`0` keeps the ONNX session loaded).
+    pub fn with_idle_unload_secs(self, secs: u64) -> Self {
+        self.store.idle_unload_secs.store(secs, Ordering::Release);
+        self
+    }
+
+    /// Returns the configured idle-unload timeout in seconds (`0` = disabled).
+    pub fn idle_unload_secs(&self) -> u64 {
+        self.store.idle_unload_secs.load(Ordering::Acquire)
+    }
+
+    /// Idempotently ensures the Kokoro ONNX `Session` is loaded in memory.
+    ///
+    /// Intended to be invoked inside `tokio::task::spawn_blocking` on PTT start or wake trigger
+    /// so any cold reload overlaps with ASR + LLM latency for zero perceived TTS delay.
+    /// Returns `Ok(true)` if the session was freshly loaded, or `Ok(false)` if already resident.
+    pub fn prewarm(&self) -> Result<bool, TtsError> {
+        self.store.prewarm()
+    }
+
+    /// Drops the Kokoro ONNX `Session` and calls glibc `malloc_trim(0)` when `idle_unload_secs > 0`
+    /// and the session has been idle for at least `idle_unload_secs`.
+    ///
+    /// Non-blocking under synthesis contention (`try_lock`); returns `true` when unloaded.
+    pub fn unload_if_idle(&self) -> bool {
+        self.store.unload_if_idle_at(Instant::now())
+    }
+
+    /// Lock-free check indicating whether the heavy Kokoro ONNX `Session` is currently resident.
+    pub fn is_session_loaded(&self) -> bool {
+        self.store.is_loaded()
     }
 }
 
@@ -1339,6 +1567,18 @@ impl TtsEngine for KokoroEngine {
 
     fn sample_rate_hz(&self) -> u32 {
         KOKORO_SAMPLE_RATE_HZ
+    }
+
+    fn prewarm(&self) -> Result<bool, TtsError> {
+        KokoroEngine::prewarm(self)
+    }
+
+    fn unload_if_idle(&self) -> bool {
+        KokoroEngine::unload_if_idle(self)
+    }
+
+    fn is_session_loaded(&self) -> bool {
+        KokoroEngine::is_session_loaded(self)
     }
 
     async fn synthesize(&self, text: &str) -> Result<TtsAudio, TtsError> {
@@ -1362,8 +1602,7 @@ impl TtsEngine for KokoroEngine {
 
         let style = self.voice_table.style_for_len(inner_len).to_vec();
         let speed = self.speed;
-        let session = Arc::clone(&self.session);
-        let tokens_input_name = self.tokens_input_name.clone();
+        let store = Arc::clone(&self.store);
 
         let pcm_i16 = tokio::task::spawn_blocking(move || -> Result<Vec<i16>, TtsError> {
             let token_tensor = Tensor::from_array(([1usize, tokens.len()], tokens))
@@ -1373,24 +1612,38 @@ impl TtsEngine for KokoroEngine {
             let speed_tensor = Tensor::from_array(([1usize], vec![speed]))
                 .map_err(|e| TtsError::SynthesisFailed(e.to_string()))?;
 
-            let mut guard = session
+            let mut guard = store
+                .state
                 .lock()
                 .map_err(|_| TtsError::SynthesisFailed("Kokoro session mutex poisoned".into()))?;
-            let outputs = guard
-                .run(ort::inputs![
-                    tokens_input_name.as_str() => token_tensor,
-                    "style" => style_tensor,
-                    "speed" => speed_tensor,
-                ])
-                .map_err(|e| {
-                    TtsError::SynthesisFailed(format!("Kokoro ORT inference failed: {e}"))
-                })?;
+            store.ensure_loaded_locked(&mut guard)?;
 
-            let (_, samples_f32) = outputs[0]
-                .try_extract_tensor::<f32>()
-                .map_err(|e| TtsError::SynthesisFailed(e.to_string()))?;
+            let tokens_input_name = guard.tokens_input_name.clone();
+            let pcm = {
+                let Some(session) = guard.session.as_mut() else {
+                    return Err(TtsError::SynthesisFailed(
+                        "Kokoro session missing immediately after load".into(),
+                    ));
+                };
 
-            Ok(f32_waveform_to_i16(samples_f32))
+                let outputs = session
+                    .run(ort::inputs![
+                        tokens_input_name.as_str() => token_tensor,
+                        "style" => style_tensor,
+                        "speed" => speed_tensor,
+                    ])
+                    .map_err(|e| {
+                        TtsError::SynthesisFailed(format!("Kokoro ORT inference failed: {e}"))
+                    })?;
+
+                let (_, samples_f32) = outputs[0]
+                    .try_extract_tensor::<f32>()
+                    .map_err(|e| TtsError::SynthesisFailed(e.to_string()))?;
+
+                f32_waveform_to_i16(samples_f32)
+            };
+            guard.last_used = Some(Instant::now());
+            Ok(pcm)
         })
         .await
         .map_err(|e| TtsError::SynthesisFailed(format!("Kokoro task join error: {e}")))??;
@@ -1633,5 +1886,218 @@ mod tests {
         assert!(ipa2.ends_with('?'), "question mark must be preserved: {ipa2}");
         assert!(tokenize_phonemes(&ipa1).len() > 10);
         assert!(tokenize_phonemes(&ipa2).len() > 25);
+    }
+
+    fn write_minimal_kokoro_voice_pack(dir: &Path) -> PathBuf {
+        let header = b"{'descr': '<f4', 'fortran_order': False, 'shape': (2, 1, 256), }\n";
+        let mut npy = Vec::new();
+        npy.extend_from_slice(b"\x93NUMPY");
+        npy.push(1);
+        npy.push(0);
+        npy.extend_from_slice(&(header.len() as u16).to_le_bytes());
+        npy.extend_from_slice(header);
+        for _ in 0..(2 * KOKORO_STYLE_DIM) {
+            npy.extend_from_slice(&0.1f32.to_le_bytes());
+        }
+        let voices_path = dir.join("voices-v1.0.bin");
+        std::fs::write(&voices_path, &npy).unwrap();
+        voices_path
+    }
+
+    #[test]
+    fn kokoro_lazy_load_validates_files_and_tracks_idle_unload_config() {
+        let tmp = std::env::temp_dir().join(format!("orca-kokoro-lazy-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let _voices = write_minimal_kokoro_voice_pack(&tmp);
+        let fake_ort = tmp.join("libonnxruntime.so");
+        std::fs::write(&fake_ort, b"stub-ort").unwrap();
+
+        // Empty model file is rejected eagerly at load time.
+        let model_path = tmp.join(DEFAULT_KOKORO_MODEL);
+        std::fs::write(&model_path, b"").unwrap();
+        let cfg = TtsConfig {
+            models_dir: tmp.clone(),
+            ort_dylib_path: fake_ort,
+            ..TtsConfig::default()
+        };
+        assert!(KokoroEngine::load(&cfg).is_err());
+
+        // Non-empty model file + valid voices pack + stub ORT initializes lazily with 0 ORT session RAM.
+        std::fs::write(&model_path, b"dummy-onnx-header").unwrap();
+        let engine = KokoroEngine::load(&cfg).expect("lazy KokoroEngine::load should succeed");
+        assert!(!engine.is_session_loaded());
+        assert_eq!(engine.idle_unload_secs(), 300);
+        assert!(!engine.unload_if_idle());
+
+        let engine_custom = KokoroEngine::load_with_idle_unload(&cfg, 90)
+            .expect("load_with_idle_unload should succeed");
+        assert!(!engine_custom.is_session_loaded());
+        assert_eq!(engine_custom.idle_unload_secs(), 90);
+
+        let engine_resident = engine_custom.with_idle_unload_secs(0);
+        assert_eq!(engine_resident.idle_unload_secs(), 0);
+        assert!(!engine_resident.unload_if_idle());
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn kokoro_idle_expiry_boundaries_and_contention_safety() {
+        let now = Instant::now();
+        assert!(!is_idle_expired(now, 0, now + Duration::from_secs(3600)));
+        assert!(!is_idle_expired(now, 300, now + Duration::from_secs(299)));
+        assert!(is_idle_expired(now, 300, now + Duration::from_secs(300)));
+        assert!(is_idle_expired(now, 300, now + Duration::from_secs(301)));
+
+        let tmp = std::env::temp_dir().join(format!("orca-kokoro-lock-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let _voices = write_minimal_kokoro_voice_pack(&tmp);
+        std::fs::write(tmp.join(DEFAULT_KOKORO_MODEL), b"dummy-onnx-header").unwrap();
+        let fake_ort = tmp.join("libonnxruntime.so");
+        std::fs::write(&fake_ort, b"stub-ort").unwrap();
+
+        let cfg = TtsConfig {
+            models_dir: tmp.clone(),
+            ort_dylib_path: fake_ort,
+            idle_unload_secs: 1,
+            ..TtsConfig::default()
+        };
+        let engine = KokoroEngine::load(&cfg).unwrap();
+
+        // Hold the session mutex to simulate active synthesis: `unload_if_idle` must return
+        // `false` immediately via `try_lock`, and `is_session_loaded` must remain lock-free.
+        {
+            let _held = engine.store.state.lock().unwrap();
+            assert!(!engine.is_session_loaded());
+            assert!(!engine.unload_if_idle());
+            engine.store.loaded.store(true, Ordering::Release);
+            assert!(engine.is_session_loaded());
+            assert!(!engine.unload_if_idle());
+            engine.store.loaded.store(false, Ordering::Release);
+        }
+
+        trim_glibc_heap();
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn kokoro_lazy_load_rejects_missing_ort_dylib_and_prior_init_error() {
+        let tmp = std::env::temp_dir().join(format!(
+            "orca-kokoro-missing-ort-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let _voices = write_minimal_kokoro_voice_pack(&tmp);
+        std::fs::write(tmp.join(DEFAULT_KOKORO_MODEL), b"dummy-onnx-header").unwrap();
+
+        let missing_ort = tmp.join("nonexistent-libonnxruntime.so");
+        let cfg = TtsConfig {
+            models_dir: tmp.clone(),
+            ort_dylib_path: missing_ort.clone(),
+            ..TtsConfig::default()
+        };
+
+        // No candidate ORT dylib on disk -> Err(Unavailable) so `create_tts_engine` falls back.
+        let err = match KokoroEngine::load_with_idle_unload_checked(
+            &cfg,
+            300,
+            std::slice::from_ref(&missing_ort),
+            None,
+        ) {
+            Ok(_) => panic!("missing ORT dylib candidate must return Err"),
+            Err(err) => err,
+        };
+        assert!(
+            matches!(err, TtsError::Unavailable(ref msg) if msg.contains("ONNX Runtime shared library not found")),
+            "unexpected error for missing ORT dylib: {err}"
+        );
+        assert!(KokoroEngine::load_with_idle_unload_checked(&cfg, 300, &[], None).is_err());
+
+        // Prior process-wide ORT init error -> Err(Unavailable) even when a dylib file exists.
+        let stub_ort = tmp.join("libonnxruntime.so");
+        std::fs::write(&stub_ort, b"stub-ort").unwrap();
+        let init_err = match KokoroEngine::load_with_idle_unload_checked(
+            &cfg,
+            300,
+            &[stub_ort],
+            Some("simulated dlopen failure"),
+        ) {
+            Ok(_) => panic!("prior ORT init error must return Err"),
+            Err(err) => err,
+        };
+        assert!(
+            matches!(init_err, TtsError::Unavailable(ref msg) if msg.contains("simulated dlopen failure")),
+            "unexpected error for prior ORT init error: {init_err}"
+        );
+
+        // On hosts without system/bundled ORT, `KokoroEngine::load` itself also rejects cleanly.
+        if !resolve_ort_candidates(&missing_ort)
+            .iter()
+            .any(|p| p.is_file())
+        {
+            assert!(KokoroEngine::load(&cfg).is_err());
+        }
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn kokoro_live_lazy_prewarm_synthesize_and_idle_unload_if_model_installed() {
+        let cfg = TtsConfig {
+            idle_unload_secs: 300,
+            ..TtsConfig::default()
+        };
+        let Ok(model_path) = resolve_kokoro_model_path(&cfg.models_dir, &cfg.kokoro_model) else {
+            return;
+        };
+        let voices_path = cfg.models_dir.join(&cfg.kokoro_voices);
+        if !model_path.is_file() || !voices_path.is_file() {
+            return;
+        }
+        if crate::wake::ensure_ort_initialized(&cfg.ort_dylib_path).is_err() {
+            return;
+        }
+
+        let engine = KokoroEngine::load(&cfg).expect("lazy Kokoro load");
+        assert!(
+            !engine.is_session_loaded(),
+            "Kokoro must start lazy with no ORT session loaded"
+        );
+
+        // First prewarm loads the session; second is an idempotent no-op.
+        assert!(engine.prewarm().expect("first prewarm"));
+        assert!(engine.is_session_loaded());
+        assert!(!engine.prewarm().expect("second prewarm is idempotent"));
+
+        // Active synthesis succeeds and keeps session loaded.
+        let audio = engine.synthesize("Ready.").await.expect("synthesize");
+        assert_eq!(audio.sample_rate_hz, KOKORO_SAMPLE_RATE_HZ);
+        assert!(!audio.pcm_i16.is_empty());
+        assert!(engine.is_session_loaded());
+
+        // Not idle yet -> must remain loaded.
+        assert!(!engine.store.unload_if_idle_at(Instant::now()));
+        assert!(engine.is_session_loaded());
+
+        // Once idle >= idle_unload_secs -> drops session + trims glibc heap.
+        assert!(
+            engine
+                .store
+                .unload_if_idle_at(Instant::now() + Duration::from_secs(301))
+        );
+        assert!(!engine.is_session_loaded());
+
+        // Subsequent synthesize transparently reloads the ONNX session.
+        let reloaded = engine.synthesize("Done.").await.expect("reloaded synthesize");
+        assert!(!reloaded.pcm_i16.is_empty());
+        assert!(engine.is_session_loaded());
+
+        // Clean up RAM before test returns.
+        assert!(
+            engine
+                .store
+                .unload_if_idle_at(Instant::now() + Duration::from_secs(301))
+        );
+        assert!(!engine.is_session_loaded());
     }
 }

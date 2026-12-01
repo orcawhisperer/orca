@@ -19,10 +19,9 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  deploy:
-    environment:
-      name: github-pages
-      url: ${{ steps.deployment.outputs.page_url }}
+  # Upload and deploy run as separate jobs: in one job, deploy-pages can ask for the artifact
+  # before GitHub lists it ("No artifacts named github-pages were found").
+  build:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -36,6 +35,13 @@ jobs:
         with:
           path: "docs"
 
+  deploy:
+    needs: build
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    runs-on: ubuntu-latest
+    steps:
       - name: Deploy to GitHub Pages
         id: deployment
         uses: actions/deploy-pages@v4

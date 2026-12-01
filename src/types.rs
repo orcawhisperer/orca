@@ -401,6 +401,35 @@ impl Default for NotificationsConfig {
     }
 }
 
+/// Validates that an environment variable name is non-empty ASCII `[A-Z0-9_]+` (at most 128 bytes).
+pub fn is_valid_env_var_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 128
+        && name
+            .bytes()
+            .all(|b| matches!(b, b'A'..=b'Z' | b'0'..=b'9' | b'_'))
+}
+
+fn deserialize_optional_env_var_name<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let opt = Option::<String>::deserialize(deserializer)?;
+    let Some(raw) = opt else {
+        return Ok(None);
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    if !is_valid_env_var_name(trimmed) {
+        return Err(serde::de::Error::custom(format!(
+            "invalid agy_gemini_api_key_env '{trimmed}' (expected ASCII [A-Z0-9_]+, <= 128 bytes)"
+        )));
+    }
+    Ok(Some(trimmed.to_string()))
+}
+
 /// Configuration for async background job delegation (e.g. Antigravity `agy` harness).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -435,6 +464,22 @@ pub struct JobsConfig {
     /// Defaults to `"auto"` (uses `bwrap` when available; scrubs secrets unconditionally).
     #[serde(default)]
     pub worker_sandbox: crate::harness::WorkerSandboxMode,
+    /// Explicitly pass `orcad`'s `GEMINI_API_KEY` through to `agy` workers (default: `false`).
+    ///
+    /// Secure by default: `GEMINI_API_KEY` is scrubbed across ALL harnesses (including `agy`)
+    /// unless explicitly opted in here or via [`Self::agy_gemini_api_key_env`].
+    #[serde(default)]
+    pub agy_pass_gemini_api_key: bool,
+    /// Optional dedicated environment variable name (strictly ASCII `[A-Z0-9_]+`, e.g.
+    /// `"ORCA_AGY_GEMINI_API_KEY"`) whose value is injected as `GEMINI_API_KEY` ONLY into `agy`
+    /// while being scrubbed from `claude`, `codex`, and all other child processes (default: `None`).
+    #[serde(default, deserialize_with = "deserialize_optional_env_var_name")]
+    pub agy_gemini_api_key_env: Option<String>,
+    /// Isolate `bwrap` worker network namespaces via `/usr/bin/pasta` so host `127.0.0.1` loopback
+    /// ports (such as browser DevTools) are unreachable while outbound internet still works
+    /// (default: `true`).
+    #[serde(default = "default_true")]
+    pub isolate_worker_loopback: bool,
 }
 
 impl Default for JobsConfig {
@@ -452,7 +497,21 @@ impl Default for JobsConfig {
             isolate_git_worktree: true,
             usage_dir: None,
             worker_sandbox: crate::harness::WorkerSandboxMode::Auto,
+            agy_pass_gemini_api_key: false,
+            agy_gemini_api_key_env: None,
+            isolate_worker_loopback: true,
         }
+    }
+}
+
+impl JobsConfig {
+    /// Returns the validated `agy_gemini_api_key_env` variable name if configured and strictly
+    /// matching ASCII `[A-Z0-9_]+` (`<= 128` bytes), or `None` otherwise.
+    pub fn validated_agy_gemini_api_key_env(&self) -> Option<&str> {
+        self.agy_gemini_api_key_env
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| is_valid_env_var_name(s))
     }
 }
 
@@ -2184,5 +2243,23 @@ mod tests {
                 limit: None,
             }
         );
+    }
+
+    #[test]
+    fn jobs_config_defaults_are_secure_and_env_var_name_validation_is_strict() {
+        let cfg = JobsConfig::default();
+        assert!(!cfg.agy_pass_gemini_api_key);
+        assert_eq!(cfg.agy_gemini_api_key_env, None);
+        assert_eq!(cfg.validated_agy_gemini_api_key_env(), None);
+        assert!(cfg.isolate_worker_loopback);
+
+        assert!(is_valid_env_var_name("ORCA_AGY_GEMINI_API_KEY"));
+        assert!(is_valid_env_var_name("AGY_KEY_2"));
+        assert!(!is_valid_env_var_name(""));
+        assert!(!is_valid_env_var_name("orca_lower"));
+        assert!(!is_valid_env_var_name("BAD-HYPHEN"));
+        assert!(!is_valid_env_var_name("BAD=VALUE"));
+        assert!(!is_valid_env_var_name("BAD SPACE"));
+        assert!(!is_valid_env_var_name(&"A".repeat(129)));
     }
 }

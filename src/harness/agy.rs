@@ -22,10 +22,10 @@ use tracing::{debug, warn};
 
 use crate::harness::{
     build_plain_terminal_command, build_terminal_wrapper_command, push_bounded_step,
-    resolve_uwsm_app_bin, resolve_xdg_terminal_exec_bin, spawn_detached,
-    spawn_detached_for_harness, summarize_response, truncate_chars, truncate_utf8_bytes,
-    validate_conversation_id, HarnessAdapter, HarnessError, HarnessProgress, HarnessRunOutput,
-    HarnessRunRequest, DEFAULT_POST_RESULT_GRACE_MS, DEFAULT_SIGTERM_GRACE_MS,
+    resolve_uwsm_app_bin, resolve_xdg_terminal_exec_bin, spawn_detached_for_harness,
+    summarize_response, truncate_chars, truncate_utf8_bytes, validate_conversation_id,
+    HarnessAdapter, HarnessError, HarnessProgress, HarnessRunOutput, HarnessRunRequest,
+    SandboxConfig, DEFAULT_POST_RESULT_GRACE_MS, DEFAULT_SIGTERM_GRACE_MS,
     DEFAULT_STDOUT_IDLE_TIMEOUT_SECS, MAX_FULL_RESPONSE_BYTES, MAX_STEPS, MAX_STEP_LABEL_CHARS,
     MAX_SUMMARY_CHARS,
 };
@@ -49,6 +49,7 @@ pub struct AgyAdapter {
     post_result_grace: Duration,
     uwsm_app_bin_override: Option<PathBuf>,
     xdg_terminal_exec_bin_override: Option<PathBuf>,
+    sandbox_config: SandboxConfig,
 }
 
 impl Default for AgyAdapter {
@@ -67,6 +68,7 @@ impl AgyAdapter {
             post_result_grace: Duration::from_millis(DEFAULT_POST_RESULT_GRACE_MS),
             uwsm_app_bin_override: None,
             xdg_terminal_exec_bin_override: None,
+            sandbox_config: SandboxConfig::default(),
         }
     }
 
@@ -104,6 +106,12 @@ impl AgyAdapter {
     ) -> Self {
         self.uwsm_app_bin_override = uwsm_app_bin;
         self.xdg_terminal_exec_bin_override = xdg_terminal_exec_bin;
+        self
+    }
+
+    /// Applies `orcad`-owned [`SandboxConfig`] (credential pass-through and loopback isolation policy).
+    pub fn with_sandbox_config(mut self, config: SandboxConfig) -> Self {
+        self.sandbox_config = config;
         self
     }
 
@@ -287,6 +295,8 @@ impl HarnessAdapter for AgyAdapter {
             worktree_path: req.worktree_path.clone(),
             worktree_git_admin_dir: req.worktree_git_admin_dir.clone(),
             bwrap_bin: None,
+            pasta_bin: None,
+            config: self.sandbox_config.clone(),
         };
         let mut cmd =
             crate::harness::sandbox::build_sandboxed_command(&bin, &argv, &sandbox_spec)?;
@@ -524,6 +534,7 @@ impl HarnessAdapter for AgyAdapter {
             &args,
             workdir,
             Some(crate::harness::sandbox::HarnessKind::Agy),
+            &self.sandbox_config,
         )
     }
 
@@ -537,7 +548,7 @@ impl HarnessAdapter for AgyAdapter {
             terminal_env.as_deref(),
             workdir,
         )?;
-        spawn_detached(&program, &args, workdir)
+        spawn_detached_for_harness(&program, &args, workdir, None, &self.sandbox_config)
     }
 }
 
@@ -1240,9 +1251,11 @@ mod tests {
         assert_eq!(
             args_plan,
             vec![
+                "-t",
+                "service",
                 "--",
                 "/usr/bin/xdg-terminal-exec",
-                "--dir=/home/orca/Work/orca",
+                "--dir=/home/orca/Work/orca/",
                 "--",
                 "/usr/local/bin/agy",
                 "--sandbox",
@@ -1267,7 +1280,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(prog_exec, PathBuf::from("/usr/bin/xdg-terminal-exec"));
-        assert_eq!(args_exec[0], "--dir=/home/orca/Work/orca");
+        assert_eq!(args_exec[0], "--dir=/home/orca/Work/orca/");
         assert_eq!(args_exec[1], "--");
         assert!(args_exec.iter().any(|a| a == "--sandbox"));
         assert!(args_exec

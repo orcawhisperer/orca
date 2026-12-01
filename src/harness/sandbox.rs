@@ -1,10 +1,34 @@
-//! Kernel-enforced unprivileged `bwrap` worker sandbox and mandatory environment scrubbing
-//! for Orca delegated harness subprocesses (`agy`, `claude`, `codex`).
+//! Kernel-enforced unprivileged `bwrap` worker sandbox, `/usr/bin/pasta` loopback network
+//! isolation, and mandatory environment scrubbing for Orca delegated harness subprocesses
+//! (`agy`, `claude`, `codex`).
 //!
 //! Security invariants enforced unconditionally:
-//! - **Mandatory env scrubbing (all modes, including `Off`):** `GEMINI_API_KEY`,
-//!   `GOOGLE_API_KEY`, and every `ORCA_*` environment variable are stripped from child processes
-//!   via `Command::env_remove`, and ALSO via `bwrap --unsetenv` when `bwrap` is active.
+//! - **Mandatory env scrubbing (all harnesses, all modes including `Off`):** `GEMINI_API_KEY`,
+//!   `GOOGLE_API_KEY`, every `ORCA_*` environment variable, and any configured dedicated
+//!   `agy_gemini_api_key_env` variable are stripped from child processes via `Command::env_remove`,
+//!   and ALSO via `bwrap --unsetenv` when `bwrap` is active.
+//! - **`orcad`-owned `agy` Gemini key policy (secure by default):** `GEMINI_API_KEY` is scrubbed
+//!   for **all** harnesses (including `agy`) unless explicitly opted in through trusted daemon
+//!   configuration (`[jobs].agy_pass_gemini_api_key = true` or `[jobs].agy_gemini_api_key_env`),
+//!   NEVER derived from sandbox-writable `~/.gemini/antigravity-cli/settings.json`. When a
+//!   dedicated `[jobs].agy_gemini_api_key_env` variable is configured, its value is injected via
+//!   process environment (never argv) as `GEMINI_API_KEY` ONLY into `agy` while the dedicated
+//!   variable itself is scrubbed from every harness. Inside `agy`'s `bwrap` sandbox,
+//!   `~/.gemini/antigravity-cli/settings.json` (when present as a regular non-symlink file, checked
+//!   via `symlink_metadata` without opening) is overlaid `--ro-bind` so workers cannot tamper with
+//!   provider settings.
+//! - **Loopback network isolation via `/usr/bin/pasta` (enabled by default):** When
+//!   `[jobs].isolate_worker_loopback = true` and `/usr/bin/pasta` is available and passes its
+//!   unprivileged user/net namespace probe, `bwrap` workers are wrapped in
+//!   `pasta --config-net --no-map-gw --tcp-ports none --udp-ports none --tcp-ns none --udp-ns none --dns none --quiet --`
+//!   so host `127.0.0.1` / `::1` loopback listeners (such as browser DevTools ports) and
+//!   gateway-remapped host loopback are unreachable while outbound internet continues to work.
+//!   When host `/etc/resolv.conf` points to `systemd-resolved`'s `127.0.0.53` stub
+//!   (`/run/systemd/resolve/stub-resolv.conf`), `bwrap` overlays `/run/systemd/resolve/resolv.conf`
+//!   read-only onto the stub target so direct UDP/TCP DNS queries succeed inside the isolated netns.
+//!   If `pasta` is absent or fails its probe (e.g. inside a nested sandbox without user namespaces),
+//!   Orca logs a clear warning and falls back to running `bwrap` in the shared host network
+//!   namespace (in which case host loopback ports remain reachable to workers).
 //! - **Read-only root + narrow writable binds:** Mounts `/` read-only (`--ro-bind / /`),
 //!   replaces `/tmp` with a private `--tmpfs /tmp`, masks `/run/user/<euid>`, `~/.config/orca`,
 //!   `~/.local/state/orca`, `~/API_KEYS`, sensitive credential/browser/systemd/keyring dirs, and
@@ -43,7 +67,7 @@ use serde::{Deserialize, Serialize};
 use tracing::{debug, info, warn};
 
 use crate::harness::{find_in_path, is_executable_file, HarnessError};
-use crate::types::JobMode;
+use crate::types::{is_valid_env_var_name, JobMode, JobsConfig};
 
 /// Kernel-enforced worker sandbox mode for delegated harness subprocesses.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -125,6 +149,69 @@ impl HarnessKind {
     }
 }
 
+/// `orcad`-owned security policy for delegated worker sandboxes.
+///
+/// All credential pass-through and network-isolation decisions originate strictly from this
+/// trusted daemon configuration (built from [`JobsConfig`]), NEVER from sandbox-writable harness
+/// files such as `~/.gemini/antigravity-cli/settings.json`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SandboxConfig {
+    /// Explicitly pass `orcad`'s `GEMINI_API_KEY` through to `agy` workers (default: `false`).
+    /// When `false` and `agy_gemini_api_key_env` is `None`, `GEMINI_API_KEY` is scrubbed from
+    /// ALL harnesses including `agy`.
+    pub agy_pass_gemini_api_key: bool,
+    /// Optional dedicated environment variable name (strictly ASCII `[A-Z0-9_]+`, e.g.
+    /// `"ORCA_AGY_GEMINI_API_KEY"`) whose value is injected as `GEMINI_API_KEY` ONLY into `agy`
+    /// while being scrubbed from `claude`, `codex`, and all other child processes.
+    pub agy_gemini_api_key_env: Option<String>,
+    /// Isolate `bwrap` worker network namespaces via `/usr/bin/pasta` so host `127.0.0.1` / `::1`
+    /// loopback ports are unreachable while outbound internet still works (default: `true`).
+    pub isolate_worker_loopback: bool,
+}
+
+impl Default for SandboxConfig {
+    fn default() -> Self {
+        Self {
+            agy_pass_gemini_api_key: false,
+            agy_gemini_api_key_env: None,
+            isolate_worker_loopback: true,
+        }
+    }
+}
+
+impl SandboxConfig {
+    /// Constructs a [`SandboxConfig`] from trusted daemon [`JobsConfig`].
+    pub fn from_jobs_config(cfg: &JobsConfig) -> Self {
+        Self {
+            agy_pass_gemini_api_key: cfg.agy_pass_gemini_api_key,
+            agy_gemini_api_key_env: cfg.agy_gemini_api_key_env.clone(),
+            isolate_worker_loopback: cfg.isolate_worker_loopback,
+        }
+    }
+
+    /// Returns the validated `agy_gemini_api_key_env` variable name if configured and strictly
+    /// matching ASCII `[A-Z0-9_]+` (`<= 128` bytes), or `None` otherwise.
+    pub fn validated_agy_gemini_api_key_env(&self) -> Option<&str> {
+        self.agy_gemini_api_key_env
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| is_valid_env_var_name(s))
+    }
+
+    /// Validates all fields fail-closed before launching a worker subprocess.
+    pub fn validate(&self) -> Result<(), HarnessError> {
+        if let Some(ref raw) = self.agy_gemini_api_key_env {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() && !is_valid_env_var_name(trimmed) {
+                return Err(HarnessError::InvalidInput(format!(
+                    "invalid agy_gemini_api_key_env '{trimmed}' (expected ASCII [A-Z0-9_]+, <= 128 bytes)"
+                )));
+            }
+        }
+        Ok(())
+    }
+}
+
 /// Specification passed to [`build_sandboxed_command`] to construct a hardened harness subprocess.
 #[derive(Debug, Clone)]
 pub struct SandboxSpec {
@@ -135,6 +222,8 @@ pub struct SandboxSpec {
     pub worktree_path: Option<PathBuf>,
     pub worktree_git_admin_dir: Option<PathBuf>,
     pub bwrap_bin: Option<PathBuf>,
+    pub pasta_bin: Option<PathBuf>,
+    pub config: SandboxConfig,
 }
 
 /// Sensitive directories under `$HOME` masked unconditionally with `--tmpfs` when present.
@@ -171,11 +260,41 @@ const FORBIDDEN_LOCAL_BIN_NAMES: &[&str] = &["orcad", "orca-ctl", "orca-browser-
 /// Maximum byte size permitted when reading git worktree pointer files (`gitdir`, `commondir`, `.git`).
 const MAX_GIT_POINTER_FILE_BYTES: u64 = 8 * 1024;
 
-/// Maximum byte size permitted when inspecting `<home>/.gemini/antigravity-cli/settings.json`.
-const MAX_AGY_SETTINGS_BYTES: u64 = 64 * 1024;
-
 /// Cached one-time availability probe for `WorkerSandboxMode::Auto`.
 static AUTO_BWRAP_PROBE: OnceLock<Option<PathBuf>> = OnceLock::new();
+
+/// Cached one-time availability probe for `/usr/bin/pasta` loopback network isolation.
+static PASTA_PROBE: OnceLock<Option<PathBuf>> = OnceLock::new();
+
+/// Maximum duration to wait for the one-time `pasta` smoke probe.
+const PASTA_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Arguments passed to `/usr/bin/pasta` to create an unprivileged isolated network namespace with
+/// outbound internet access while blocking ALL host loopback and gateway-remapped port access:
+/// - `--config-net`: configure the tap interface, IP addresses, and default route inside the netns.
+/// - `--no-map-gw`: prevent gateway IP traffic from being redirected to host `127.0.0.1` / `::1`.
+/// - `--tcp-ports none`, `--udp-ports none`: disable host -> namespace port forwarding.
+/// - `--tcp-ns none`, `--udp-ns none`: disable namespace -> host loopback port forwarding
+///   (`pasta` defaults `-T`/`-U` to `auto`, which would otherwise expose host loopback listeners
+///   such as Brave DevTools `127.0.0.1:9222`!).
+/// - `--dns none`: suppress noisy `Couldn't get any nameserver address` stderr warnings when host
+///   `/etc/resolv.conf` points at `systemd-resolved`'s loopback stub (`127.0.0.53`).
+/// - `--quiet`: suppress informational output on stderr.
+const PASTA_ISOLATION_FLAGS: &[&str] = &[
+    "--config-net",
+    "--no-map-gw",
+    "--tcp-ports",
+    "none",
+    "--udp-ports",
+    "none",
+    "--tcp-ns",
+    "none",
+    "--udp-ns",
+    "none",
+    "--dns",
+    "none",
+    "--quiet",
+];
 
 /// Cached one-time availability probe for user `systemd-run --user --scope` isolation.
 static SYSTEMD_SCOPE_PROBE: OnceLock<Option<PathBuf>> = OnceLock::new();
@@ -194,104 +313,86 @@ const SYSTEMD_SCOPE_OOM_PROPERTIES: &[&str] = &[
     "--property=OOMPolicy=kill",
 ];
 
-/// Least-privilege check: returns `true` ONLY when `<home>/.gemini/antigravity-cli/settings.json`
-/// is a regular, non-symlink file (`<= 64 KiB`) inside non-symlink directories whose JSON
-/// `"modelProvider"` equals `"gemini"` (case-insensitive).
-///
-/// Fails closed (`false`) on any missing, symlinked, oversized, or malformed file, and NEVER
-/// logs or exposes file contents or API keys.
-pub fn agy_requires_gemini_api_key(home: &Path) -> bool {
-    let gemini_dir = home.join(".gemini");
-    let Ok(gemini_meta) = fs::symlink_metadata(&gemini_dir) else {
-        return false;
-    };
-    if gemini_meta.file_type().is_symlink() || !gemini_meta.is_dir() {
-        return false;
-    }
-
-    let agy_dir = gemini_dir.join("antigravity-cli");
-    let Ok(agy_meta) = fs::symlink_metadata(&agy_dir) else {
-        return false;
-    };
-    if agy_meta.file_type().is_symlink() || !agy_meta.is_dir() {
-        return false;
-    }
-
-    let settings_path = agy_dir.join("settings.json");
-    let Ok(sym_meta) = fs::symlink_metadata(&settings_path) else {
-        return false;
-    };
-    if !sym_meta.file_type().is_file()
-        || sym_meta.file_type().is_symlink()
-        || sym_meta.len() > MAX_AGY_SETTINGS_BYTES
-    {
-        return false;
-    }
-
-    let Ok(file) = fs::File::open(&settings_path) else {
-        return false;
-    };
-    let Ok(fd_meta) = file.metadata() else {
-        return false;
-    };
-    if !fd_meta.file_type().is_file() {
-        return false;
-    }
-
-    let mut buf = Vec::with_capacity(sym_meta.len().min(MAX_AGY_SETTINGS_BYTES) as usize);
-    if file
-        .take(MAX_AGY_SETTINGS_BYTES.saturating_add(1))
-        .read_to_end(&mut buf)
-        .is_err()
-    {
-        return false;
-    }
-    if buf.len() as u64 > MAX_AGY_SETTINGS_BYTES {
-        return false;
-    }
-
-    let Ok(val) = serde_json::from_slice::<serde_json::Value>(&buf) else {
-        return false;
-    };
-    val.get("modelProvider")
-        .and_then(serde_json::Value::as_str)
-        .is_some_and(|provider| provider.trim().eq_ignore_ascii_case("gemini"))
+/// Computed environment-scrubbing and optional dedicated-key injection plan for a child process.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HarnessEnvPlan {
+    /// Environment variable names to remove via `Command::env_remove` and `bwrap --unsetenv`.
+    pub remove_keys: Vec<OsString>,
+    /// Optional value injected strictly via `Command::env("GEMINI_API_KEY", ...)` (NEVER in argv)
+    /// when `agy_gemini_api_key_env` provides a dedicated key for `HarnessKind::Agy`.
+    pub inject_gemini_api_key: Option<OsString>,
 }
 
-/// Collects environment variable names that MUST be stripped for a child process:
+/// Computes the strict `orcad`-owned environment plan for `harness` given `config`:
 /// - ALWAYS strips `GOOGLE_API_KEY` and every currently set `ORCA_*` key.
+/// - ALWAYS strips any configured `agy_gemini_api_key_env` key from ALL harnesses (except when
+///   `agy_gemini_api_key_env == "GEMINI_API_KEY"` for `Agy`).
 /// - Strips `GEMINI_API_KEY` for `Claude`, `Codex`, `None`, and default `Agy`.
-/// - ONLY omits `GEMINI_API_KEY` when `harness == Some(HarnessKind::Agy)` AND
-///   [`agy_requires_gemini_api_key`] returns `true` for the resolved user home directory.
-pub fn collect_scrubbed_env_keys_for_harness(
+/// - For `HarnessKind::Agy` ONLY:
+///   - If `agy_gemini_api_key_env` is configured (valid ASCII `[A-Z0-9_]+`): reads that dedicated
+///     host env var; if non-empty, injects its value as `GEMINI_API_KEY` (replacing any parent
+///     `GEMINI_API_KEY` without ever leaking it on argv); if unset/empty, fails closed and scrubs
+///     `GEMINI_API_KEY` so `orcad`'s primary key is never silently exposed.
+///   - Else if `agy_pass_gemini_api_key` is `true`: preserves parent `GEMINI_API_KEY`.
+pub fn resolve_harness_env_plan(
     harness: Option<HarnessKind>,
-    home: Option<&Path>,
-) -> Vec<OsString> {
-    let preserve_gemini_key = harness == Some(HarnessKind::Agy)
-        && match home {
-            Some(h) => agy_requires_gemini_api_key(h),
-            None => resolve_effective_home(None)
-                .ok()
-                .is_some_and(|h| agy_requires_gemini_api_key(&h)),
-        };
+    config: &SandboxConfig,
+) -> HarnessEnvPlan {
+    let dedicated_name = config.validated_agy_gemini_api_key_env();
 
-    let mut keys: Vec<OsString> = Vec::with_capacity(4);
+    let (preserve_gemini_key, inject_gemini_api_key) = if harness == Some(HarnessKind::Agy) {
+        if let Some(var_name) = dedicated_name {
+            match std::env::var_os(var_name)
+                .filter(|v| !v.is_empty() && v.to_str().is_none_or(|s| !s.trim().is_empty()))
+            {
+                Some(val) => (true, Some(val)),
+                None => (false, None),
+            }
+        } else {
+            (config.agy_pass_gemini_api_key, None)
+        }
+    } else {
+        (false, None)
+    };
+
+    let mut remove_keys: Vec<OsString> = Vec::with_capacity(5);
     if !preserve_gemini_key {
-        keys.push(OsString::from("GEMINI_API_KEY"));
+        remove_keys.push(OsString::from("GEMINI_API_KEY"));
     }
-    keys.push(OsString::from("GOOGLE_API_KEY"));
-    for (k, _) in std::env::vars_os() {
-        if is_orca_env_key(&k) && !keys.iter().any(|existing| existing == &k) {
-            keys.push(k);
+    remove_keys.push(OsString::from("GOOGLE_API_KEY"));
+    if let Some(var_name) = dedicated_name {
+        let os_name = OsString::from(var_name);
+        if !(preserve_gemini_key && var_name == "GEMINI_API_KEY")
+            && !remove_keys.iter().any(|existing| existing == &os_name)
+        {
+            remove_keys.push(os_name);
         }
     }
-    keys
+    for (k, _) in std::env::vars_os() {
+        if is_orca_env_key(&k) && !remove_keys.iter().any(|existing| existing == &k) {
+            remove_keys.push(k);
+        }
+    }
+
+    HarnessEnvPlan {
+        remove_keys,
+        inject_gemini_api_key,
+    }
+}
+
+/// Collects environment variable names that MUST be stripped for a child process according to
+/// `orcad`-owned [`SandboxConfig`].
+pub fn collect_scrubbed_env_keys_for_harness(
+    harness: Option<HarnessKind>,
+    config: &SandboxConfig,
+) -> Vec<OsString> {
+    resolve_harness_env_plan(harness, config).remove_keys
 }
 
 /// Collects all environment variable names that MUST be stripped from every non-allowlisted child:
 /// `GEMINI_API_KEY`, `GOOGLE_API_KEY`, and every currently set `ORCA_*` key.
 pub fn collect_scrubbed_env_keys() -> Vec<OsString> {
-    collect_scrubbed_env_keys_for_harness(None, None)
+    collect_scrubbed_env_keys_for_harness(None, &SandboxConfig::default())
 }
 
 fn is_orca_env_key(key: &OsStr) -> bool {
@@ -306,6 +407,24 @@ fn is_orca_env_key(key: &OsStr) -> bool {
     }
 }
 
+fn apply_harness_env_plan(cmd: &mut tokio::process::Command, plan: &HarnessEnvPlan) {
+    for key in &plan.remove_keys {
+        cmd.env_remove(key);
+    }
+    if let Some(ref val) = plan.inject_gemini_api_key {
+        cmd.env("GEMINI_API_KEY", val);
+    }
+}
+
+fn apply_std_harness_env_plan(cmd: &mut std::process::Command, plan: &HarnessEnvPlan) {
+    for key in &plan.remove_keys {
+        cmd.env_remove(key);
+    }
+    if let Some(ref val) = plan.inject_gemini_api_key {
+        cmd.env("GEMINI_API_KEY", val);
+    }
+}
+
 /// Strips `GEMINI_API_KEY`, `GOOGLE_API_KEY`, and every `ORCA_*` environment variable from a
 /// `tokio::process::Command`. Applied unconditionally even when `WorkerSandboxMode::Off`.
 pub fn scrub_child_env(cmd: &mut tokio::process::Command) {
@@ -314,17 +433,16 @@ pub fn scrub_child_env(cmd: &mut tokio::process::Command) {
     }
 }
 
-/// Harness-aware variant of [`scrub_child_env`]: always strips `GOOGLE_API_KEY` and `ORCA_*`,
-/// and strips `GEMINI_API_KEY` unless `harness == Some(HarnessKind::Agy)` and
-/// [`agy_requires_gemini_api_key`] is `true`.
+/// Harness-aware variant of [`scrub_child_env`]: enforces `orcad`-owned [`SandboxConfig`] policy,
+/// always stripping `GOOGLE_API_KEY`, `ORCA_*`, and any dedicated `agy_gemini_api_key_env` var,
+/// while passing or injecting `GEMINI_API_KEY` ONLY into `HarnessKind::Agy` when opted in.
 pub fn scrub_child_env_for_harness(
     cmd: &mut tokio::process::Command,
     harness: Option<HarnessKind>,
-    home: Option<&Path>,
+    config: &SandboxConfig,
 ) {
-    for key in collect_scrubbed_env_keys_for_harness(harness, home) {
-        cmd.env_remove(key);
-    }
+    let plan = resolve_harness_env_plan(harness, config);
+    apply_harness_env_plan(cmd, &plan);
 }
 
 /// Strips `GEMINI_API_KEY`, `GOOGLE_API_KEY`, and every `ORCA_*` environment variable from a
@@ -339,11 +457,10 @@ pub fn scrub_std_child_env(cmd: &mut std::process::Command) {
 pub fn scrub_std_child_env_for_harness(
     cmd: &mut std::process::Command,
     harness: Option<HarnessKind>,
-    home: Option<&Path>,
+    config: &SandboxConfig,
 ) {
-    for key in collect_scrubbed_env_keys_for_harness(harness, home) {
-        cmd.env_remove(key);
-    }
+    let plan = resolve_harness_env_plan(harness, config);
+    apply_std_harness_env_plan(cmd, &plan);
 }
 
 /// Resolves the default host `bwrap` binary (`/usr/bin/bwrap` or `$PATH` lookup).
@@ -400,6 +517,188 @@ pub fn probe_bwrap_available() -> Option<PathBuf> {
             probe_bwrap_binary(&bin).then_some(bin)
         })
         .clone()
+}
+
+/// Resolves the host `pasta` binary (`/usr/bin/pasta` or `$PATH` lookup) for unprivileged
+/// loopback network isolation.
+pub fn resolve_pasta_bin(explicit: Option<&Path>) -> Option<PathBuf> {
+    if let Some(p) = explicit {
+        return is_executable_file(p).then(|| p.to_path_buf());
+    }
+    let standard = PathBuf::from("/usr/bin/pasta");
+    if is_executable_file(&standard) {
+        return Some(standard);
+    }
+    find_in_path("pasta")
+}
+
+fn build_pasta_probe_command(pasta_bin: &Path) -> std::process::Command {
+    let mut cmd = std::process::Command::new(pasta_bin);
+    cmd.args(PASTA_ISOLATION_FLAGS)
+        .arg("--")
+        .arg(resolve_true_bin())
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    scrub_std_child_env(&mut cmd);
+    cmd
+}
+
+/// Runs a fast, bounded smoke probe (`pasta --config-net --no-map-gw --tcp-ports none
+/// --udp-ports none --tcp-ns none --udp-ns none --dns none --quiet -- /usr/bin/true`) to verify
+/// unprivileged user+net namespace isolation via `pasta` works on this host and exits cleanly.
+pub fn probe_pasta_binary(pasta_bin: &Path) -> bool {
+    if !is_executable_file(pasta_bin) {
+        return false;
+    }
+    let mut cmd = build_pasta_probe_command(pasta_bin);
+
+    let Ok(mut child) = cmd.spawn() else {
+        return false;
+    };
+    let deadline = Instant::now() + PASTA_PROBE_TIMEOUT;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return status.success(),
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return false;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return false;
+            }
+        }
+    }
+}
+
+/// Probes host `/usr/bin/pasta` availability once and caches the resolved binary path.
+///
+/// When unavailable or when unprivileged user/net namespaces fail (e.g., inside a nested sandbox),
+/// logs a clear warning and returns `None` so `bwrap` falls back gracefully to the shared host
+/// network namespace.
+pub fn probe_pasta_available() -> Option<PathBuf> {
+    PASTA_PROBE
+        .get_or_init(|| {
+            let Some(bin) = resolve_pasta_bin(None) else {
+                warn!(
+                    "pasta binary not found (/usr/bin/pasta); bwrap workers will share the host network namespace and host loopback ports remain reachable (install 'passt' for loopback isolation)"
+                );
+                return None;
+            };
+            if probe_pasta_binary(&bin) {
+                info!(
+                    pasta = %bin.display(),
+                    "pasta loopback network isolation enabled for bwrap workers"
+                );
+                Some(bin)
+            } else {
+                warn!(
+                    pasta = %bin.display(),
+                    "pasta loopback isolation probe failed (unprivileged user/net namespaces unavailable); falling back to shared host network namespace for bwrap workers"
+                );
+                None
+            }
+        })
+        .clone()
+}
+
+/// Warms the one-time `/usr/bin/pasta` loopback isolation probe (`OnceLock`).
+///
+/// Intended to be called inside `tokio::task::spawn_blocking` during daemon startup so the
+/// bounded (up to 2s) probe does not block a Tokio worker thread on the first delegated job.
+pub fn warmup_pasta_probe() {
+    let _ = probe_pasta_available();
+}
+
+/// Wraps an inner command (typically `bwrap`) in `/usr/bin/pasta` so the worker executes inside a
+/// fresh unprivileged network namespace with outbound internet connectivity while ALL host
+/// `127.0.0.1` / `::1` loopback listeners and gateway-remapped loopback traffic are blocked.
+///
+/// Copies `inner_cmd`'s program, arguments, `current_dir`, and ALL `env` / `env_remove` mutations
+/// verbatim onto the wrapper command, and attaches `PR_SET_PDEATHSIG(SIGKILL)` on Linux.
+pub fn wrap_command_with_pasta(
+    pasta_bin: &Path,
+    inner_cmd: tokio::process::Command,
+) -> tokio::process::Command {
+    let std_inner = inner_cmd.as_std();
+    let mut wrapped = tokio::process::Command::new(pasta_bin);
+    wrapped
+        .args(PASTA_ISOLATION_FLAGS)
+        .arg("--")
+        .arg(std_inner.get_program())
+        .args(std_inner.get_args());
+
+    if let Some(cwd) = std_inner.get_current_dir() {
+        wrapped.current_dir(cwd);
+    }
+
+    for (key, val) in std_inner.get_envs() {
+        match val {
+            Some(v) => {
+                wrapped.env(key, v);
+            }
+            None => {
+                wrapped.env_remove(key);
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    attach_pdeathsig(&mut wrapped);
+
+    wrapped
+}
+
+fn resolve_effective_pasta(spec: &SandboxSpec) -> Option<PathBuf> {
+    if !spec.config.isolate_worker_loopback {
+        return None;
+    }
+    if let Some(ref explicit) = spec.pasta_bin {
+        match resolve_pasta_bin(Some(explicit)).filter(|p| probe_pasta_binary(p)) {
+            Some(bin) => Some(bin),
+            None => {
+                warn!(
+                    pasta = %explicit.display(),
+                    "configured pasta binary unavailable or failed probe; falling back to shared host network namespace for bwrap worker"
+                );
+                None
+            }
+        }
+    } else {
+        probe_pasta_available()
+    }
+}
+
+/// When `pasta` isolates loopback (`--tcp-ns none --udp-ns none`), hosts using `systemd-resolved`'s
+/// loopback stub (`/etc/resolv.conf` -> `/run/systemd/resolve/stub-resolv.conf` containing
+/// `127.0.0.53`) cannot answer direct UDP/TCP DNS queries on `127.0.0.53:53` inside the isolated
+/// netns. Overlaying `/run/systemd/resolve/resolv.conf` read-only onto the canonical stub target
+/// preserves direct DNS resolution over `pasta`'s outbound NAT while keeping host loopback blocked.
+fn maybe_push_pasta_dns_resolv_bind(bwrap_args: &mut Vec<OsString>) {
+    const STUB_RESOLV: &str = "/run/systemd/resolve/stub-resolv.conf";
+    const UPSTREAM_RESOLV: &str = "/run/systemd/resolve/resolv.conf";
+
+    let Ok(canon_etc) = fs::canonicalize("/etc/resolv.conf") else {
+        return;
+    };
+    if canon_etc != Path::new(STUB_RESOLV) {
+        return;
+    }
+    let stub_ok = fs::symlink_metadata(STUB_RESOLV)
+        .is_ok_and(|m| m.file_type().is_file() && !m.file_type().is_symlink());
+    let upstream_ok = fs::symlink_metadata(UPSTREAM_RESOLV)
+        .is_ok_and(|m| m.file_type().is_file() && !m.file_type().is_symlink());
+    if stub_ok && upstream_ok {
+        bwrap_args.push(OsString::from("--ro-bind"));
+        bwrap_args.push(OsString::from(UPSTREAM_RESOLV));
+        bwrap_args.push(OsString::from(STUB_RESOLV));
+    }
 }
 
 fn has_non_empty_xdg_runtime_dir() -> bool {
@@ -624,6 +923,7 @@ pub(crate) fn build_sandboxed_command_with_home<S: AsRef<OsStr>>(
             "sandbox exec_workdir cannot be empty".to_string(),
         ));
     }
+    spec.config.validate()?;
 
     let cmd = match spec.mode {
         WorkerSandboxMode::Off => build_direct_command(
@@ -631,7 +931,7 @@ pub(crate) fn build_sandboxed_command_with_home<S: AsRef<OsStr>>(
             args,
             &spec.exec_workdir,
             spec.harness,
-            home_override,
+            &spec.config,
         ),
         WorkerSandboxMode::Bwrap => {
             let bwrap_bin = resolve_bwrap_bin(spec.bwrap_bin.as_deref()).ok_or_else(|| {
@@ -650,7 +950,19 @@ pub(crate) fn build_sandboxed_command_with_home<S: AsRef<OsStr>>(
                     bwrap_bin.display()
                 )));
             }
-            build_bwrap_command(&bwrap_bin, program, args, spec, home_override)?
+            let pasta_opt = resolve_effective_pasta(spec);
+            let inner = build_bwrap_command(
+                &bwrap_bin,
+                program,
+                args,
+                spec,
+                home_override,
+                pasta_opt.is_some(),
+            )?;
+            match pasta_opt {
+                Some(pasta_bin) => wrap_command_with_pasta(&pasta_bin, inner),
+                None => inner,
+            }
         }
         WorkerSandboxMode::Auto => {
             let bwrap_opt = if let Some(ref explicit) = spec.bwrap_bin {
@@ -659,7 +971,19 @@ pub(crate) fn build_sandboxed_command_with_home<S: AsRef<OsStr>>(
                 probe_bwrap_available()
             };
             if let Some(bwrap_bin) = bwrap_opt {
-                build_bwrap_command(&bwrap_bin, program, args, spec, home_override)?
+                let pasta_opt = resolve_effective_pasta(spec);
+                let inner = build_bwrap_command(
+                    &bwrap_bin,
+                    program,
+                    args,
+                    spec,
+                    home_override,
+                    pasta_opt.is_some(),
+                )?;
+                match pasta_opt {
+                    Some(pasta_bin) => wrap_command_with_pasta(&pasta_bin, inner),
+                    None => inner,
+                }
             } else {
                 warn!(
                     "bwrap worker sandbox unavailable on this host; falling back to direct harness execution with env scrubbing"
@@ -669,7 +993,7 @@ pub(crate) fn build_sandboxed_command_with_home<S: AsRef<OsStr>>(
                     args,
                     &spec.exec_workdir,
                     spec.harness,
-                    home_override,
+                    &spec.config,
                 )
             }
         }
@@ -692,11 +1016,11 @@ fn build_direct_command<S: AsRef<OsStr>>(
     args: &[S],
     exec_workdir: &Path,
     harness: HarnessKind,
-    home_override: Option<&Path>,
+    config: &SandboxConfig,
 ) -> tokio::process::Command {
     let mut cmd = tokio::process::Command::new(program);
     cmd.args(args).current_dir(exec_workdir);
-    scrub_child_env_for_harness(&mut cmd, Some(harness), home_override);
+    scrub_child_env_for_harness(&mut cmd, Some(harness), config);
     #[cfg(target_os = "linux")]
     attach_pdeathsig(&mut cmd);
     cmd
@@ -1215,32 +1539,76 @@ fn push_mask_file(
 }
 
 /// Safely binds an active harness state directory (strictly non-symlink and non-overlapping
-/// with any sensitive mask).
+/// with any sensitive mask). Returns `true` if `--bind` was emitted.
 fn push_active_harness_bind_dir(
     bwrap_args: &mut Vec<OsString>,
     dir: &Path,
     sensitive_paths: &HashSet<PathBuf>,
-) {
+) -> bool {
     let Ok(meta) = fs::symlink_metadata(dir) else {
-        return;
+        return false;
     };
     if meta.file_type().is_symlink() || !meta.is_dir() {
         warn!(
             path = %dir.display(),
             "refusing to bind symlinked or non-directory harness state path"
         );
-        return;
+        return false;
     }
     if is_path_inside_masked(dir, sensitive_paths) {
         warn!(
             path = %dir.display(),
             "refusing to bind harness state directory overlapping sensitive mask"
         );
-        return;
+        return false;
     }
     bwrap_args.push(OsString::from("--bind"));
     bwrap_args.push(dir.as_os_str().to_os_string());
     bwrap_args.push(dir.as_os_str().to_os_string());
+    true
+}
+
+/// Overlays `<gemini_dir>/antigravity-cli/settings.json` strictly read-only (`--ro-bind`) after
+/// `--bind ~/.gemini ~/.gemini` so sandboxed `agy` workers cannot tamper with or overwrite
+/// `settings.json`.
+///
+/// Checks ONLY via `symlink_metadata` (NEVER opens the file), preventing symlink traversal and
+/// FIFO blocking hangs.
+fn push_agy_ro_settings_bind(
+    bwrap_args: &mut Vec<OsString>,
+    gemini_dir: &Path,
+    sensitive_paths: &HashSet<PathBuf>,
+) {
+    let agy_dir = gemini_dir.join("antigravity-cli");
+    let Ok(agy_meta) = fs::symlink_metadata(&agy_dir) else {
+        return;
+    };
+    if agy_meta.file_type().is_symlink() || !agy_meta.is_dir() {
+        warn!(
+            path = %agy_dir.display(),
+            "skipping read-only settings.json bind because antigravity-cli dir is a symlink or non-directory"
+        );
+        return;
+    }
+
+    let settings_path = agy_dir.join("settings.json");
+    let Ok(settings_meta) = fs::symlink_metadata(&settings_path) else {
+        return;
+    };
+    if settings_meta.file_type().is_symlink() || !settings_meta.file_type().is_file() {
+        warn!(
+            path = %settings_path.display(),
+            "skipping read-only settings.json bind because target is a symlink or non-regular file"
+        );
+        return;
+    }
+    if is_path_inside_masked(&settings_path, sensitive_paths) {
+        return;
+    }
+
+    bwrap_args.push(OsString::from("--ro-bind"));
+    bwrap_args.push(settings_path.as_os_str().to_os_string());
+    bwrap_args.push(settings_path.as_os_str().to_os_string());
 }
 
 /// Safely binds an active harness state file (strictly regular non-symlink and non-overlapping
@@ -1303,15 +1671,29 @@ fn is_safe_local_bin_harness(program: &Path, home: &Path) -> bool {
         .is_ok_and(|m| m.file_type().is_file() && !m.file_type().is_symlink())
 }
 
+#[cfg(test)]
 pub(crate) fn build_bwrap_argv<S: AsRef<OsStr>>(
     program: &Path,
     args: &[S],
     spec: &SandboxSpec,
     home_override: Option<&Path>,
 ) -> Result<Vec<OsString>, HarnessError> {
+    spec.config.validate()?;
+    let env_plan = resolve_harness_env_plan(Some(spec.harness), &spec.config);
+    build_bwrap_argv_inner(program, args, spec, home_override, &env_plan, false)
+}
+
+fn build_bwrap_argv_inner<S: AsRef<OsStr>>(
+    program: &Path,
+    args: &[S],
+    spec: &SandboxSpec,
+    home_override: Option<&Path>,
+    env_plan: &HarnessEnvPlan,
+    pasta_active: bool,
+) -> Result<Vec<OsString>, HarnessError> {
     let home = resolve_effective_home(home_override)?;
 
-    let mut bwrap_args: Vec<OsString> = Vec::with_capacity(112);
+    let mut bwrap_args: Vec<OsString> = Vec::with_capacity(116);
 
     // 1. Base read-only root + isolated /dev, /proc, /tmp, PID namespace, and death signal.
     for tok in [
@@ -1329,6 +1711,10 @@ pub(crate) fn build_bwrap_argv<S: AsRef<OsStr>>(
         "--new-session",
     ] {
         bwrap_args.push(OsString::from(tok));
+    }
+
+    if pasta_active {
+        maybe_push_pasta_dns_resolv_bind(&mut bwrap_args);
     }
 
     // 2. Mandatory Masks (applied BEFORE any narrow writable binds!).
@@ -1599,11 +1985,10 @@ pub(crate) fn build_bwrap_argv<S: AsRef<OsStr>>(
     // Toolchains (~/.cargo, ~/.rustup, ~/.local/share/mise, ~/.config/mise) remain READ-ONLY.
     match spec.harness {
         HarnessKind::Agy => {
-            push_active_harness_bind_dir(
-                &mut bwrap_args,
-                &home.join(".gemini"),
-                &sensitive_paths,
-            );
+            let gemini_dir = home.join(".gemini");
+            if push_active_harness_bind_dir(&mut bwrap_args, &gemini_dir, &sensitive_paths) {
+                push_agy_ro_settings_bind(&mut bwrap_args, &gemini_dir, &sensitive_paths);
+            }
         }
         HarnessKind::Claude => {
             push_active_harness_bind_dir(
@@ -1626,10 +2011,11 @@ pub(crate) fn build_bwrap_argv<S: AsRef<OsStr>>(
         }
     }
 
-    // 5. Belt-and-suspenders `--unsetenv` for every scrubbed key.
-    for key in collect_scrubbed_env_keys_for_harness(Some(spec.harness), Some(&home)) {
+    // 5. Belt-and-suspenders `--unsetenv` for every scrubbed key (NEVER passing secret values
+    //    on argv!).
+    for key in &env_plan.remove_keys {
         bwrap_args.push(OsString::from("--unsetenv"));
-        bwrap_args.push(key);
+        bwrap_args.push(key.clone());
     }
 
     // 6. Chdir + separator + target program & argv (zero `sh -c`).
@@ -1650,11 +2036,21 @@ fn build_bwrap_command<S: AsRef<OsStr>>(
     args: &[S],
     spec: &SandboxSpec,
     home_override: Option<&Path>,
+    pasta_active: bool,
 ) -> Result<tokio::process::Command, HarnessError> {
-    let bwrap_args = build_bwrap_argv(program, args, spec, home_override)?;
+    spec.config.validate()?;
+    let env_plan = resolve_harness_env_plan(Some(spec.harness), &spec.config);
+    let bwrap_args = build_bwrap_argv_inner(
+        program,
+        args,
+        spec,
+        home_override,
+        &env_plan,
+        pasta_active,
+    )?;
     let mut cmd = tokio::process::Command::new(bwrap_bin);
     cmd.args(bwrap_args).current_dir(&spec.exec_workdir);
-    scrub_child_env_for_harness(&mut cmd, Some(spec.harness), home_override);
+    apply_harness_env_plan(&mut cmd, &env_plan);
     Ok(cmd)
 }
 
@@ -1731,9 +2127,9 @@ mod tests {
         assert!("bogus".parse::<WorkerSandboxMode>().is_err());
     }
 
-    /// Test 1 (Env Scrub): Spawn `/usr/bin/env` under real `bwrap` with `GEMINI_API_KEY`,
-    /// `GOOGLE_API_KEY`, and `ORCA_TEST_SECRET` set -> assert NONE appear in child stdout
-    /// (isolated from host `~/.gemini/antigravity-cli/settings.json` via a clean `fake_home`).
+    /// Test 1 (Env Scrub — N3 hardened): Spawn `/usr/bin/env` under real `bwrap` strictly INSIDE
+    /// `EnvVarGuard` while `GEMINI_API_KEY`, `GOOGLE_API_KEY`, and `ORCA_*` are live in the parent
+    /// process environment -> assert NONE appear in child stdout.
     #[tokio::test]
     async fn bwrap_env_scrub_strips_api_keys_and_orca_vars() {
         let bwrap = require_host_bwrap();
@@ -1742,7 +2138,7 @@ mod tests {
         let workdir = fake_home.join("Work").join("proj");
         fs::create_dir_all(&workdir).unwrap();
 
-        let (mut cmd, argv) = {
+        let (child, argv) = {
             let _env_lock = ENV_TEST_LOCK.lock().unwrap();
             let _guard = EnvVarGuard::set(&[
                 ("GEMINI_API_KEY", "test-secret-gemini-key"),
@@ -1758,6 +2154,8 @@ mod tests {
                 worktree_path: None,
                 worktree_git_admin_dir: None,
                 bwrap_bin: Some(bwrap),
+                pasta_bin: None,
+                config: SandboxConfig::default(),
             };
             let argv = build_bwrap_argv(
                 Path::new("/usr/bin/env"),
@@ -1766,14 +2164,18 @@ mod tests {
                 Some(&fake_home),
             )
             .unwrap();
-            let cmd = build_sandboxed_command_with_home(
+            let mut cmd = build_sandboxed_command_with_home(
                 Path::new("/usr/bin/env"),
                 &[] as &[&str],
                 &spec,
                 Some(&fake_home),
             )
             .unwrap();
-            (cmd, argv)
+            cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+            // N3: `spawn()` MUST execute while `EnvVarGuard` is still active so the parent
+            // process actually holds the secret env vars during `fork`/`execve`!
+            let child = cmd.spawn().unwrap();
+            (child, argv)
         };
 
         // Verify belt-and-suspenders `--unsetenv` flags were emitted in bwrap argv.
@@ -1794,7 +2196,7 @@ mod tests {
             .windows(2)
             .any(|w| w == ["--unsetenv", "ORCA_INTERNAL_TOKEN"]));
 
-        let out = cmd.output().await.unwrap();
+        let out = child.wait_with_output().await.unwrap();
         assert!(
             out.status.success(),
             "env under bwrap failed: {}",
@@ -1850,6 +2252,8 @@ mod tests {
             worktree_path: None,
             worktree_git_admin_dir: None,
             bwrap_bin: Some(bwrap.clone()),
+            pasta_bin: None,
+            config: SandboxConfig::default(),
         };
 
         // 1) Cannot read ~/.config/orca/env (ENOENT) and ~/.config/orca appears empty if present.
@@ -1966,6 +2370,8 @@ mod tests {
             worktree_path: Some(worktree_dir.clone()),
             worktree_git_admin_dir: None,
             bwrap_bin: Some(bwrap),
+            pasta_bin: None,
+            config: SandboxConfig::default(),
         };
 
         let wt_read = build_sandboxed_command(
@@ -2094,6 +2500,8 @@ mod tests {
             worktree_path: Some(job2.clone()),
             worktree_git_admin_dir: Some(admin_dir.clone()),
             bwrap_bin: Some(bwrap.clone()),
+            pasta_bin: None,
+            config: SandboxConfig::default(),
         };
         assert!(
             build_bwrap_argv(
@@ -2114,6 +2522,8 @@ mod tests {
             worktree_path: Some(job1.clone()),
             worktree_git_admin_dir: Some(admin_dir.clone()),
             bwrap_bin: Some(bwrap),
+            pasta_bin: None,
+            config: SandboxConfig::default(),
         };
 
         // 1) job1 is writable and readable.
@@ -2252,8 +2662,9 @@ mod tests {
         let _ = fs::remove_dir_all(&fake_home);
     }
 
-    /// Test 4: `WorkerSandboxMode::Bwrap` fails closed on missing bwrap binary;
-    /// `WorkerSandboxMode::Off` still strips `GEMINI_API_KEY`, `GOOGLE_API_KEY`, and `ORCA_*`.
+    /// Test 4 (N3 hardened): `WorkerSandboxMode::Bwrap` fails closed on missing bwrap binary;
+    /// `WorkerSandboxMode::Off` still strips `GEMINI_API_KEY`, `GOOGLE_API_KEY`, and `ORCA_*`
+    /// when `spawn()` runs strictly inside `EnvVarGuard`.
     #[tokio::test]
     async fn bwrap_mode_fails_closed_when_missing_and_off_still_scrubs_env() {
         let tmp = std::env::temp_dir().join(format!("orca-sandbox-fail-{}", uuid::Uuid::new_v4()));
@@ -2267,6 +2678,8 @@ mod tests {
             worktree_path: None,
             worktree_git_admin_dir: None,
             bwrap_bin: Some(PathBuf::from("/nonexistent/orca-missing-bwrap-binary")),
+            pasta_bin: None,
+            config: SandboxConfig::default(),
         };
         let err = build_sandboxed_command(Path::new("/usr/bin/env"), &[] as &[&str], &fail_spec)
             .unwrap_err();
@@ -2277,7 +2690,7 @@ mod tests {
 
         let fake_home = tmp.join("home");
         fs::create_dir_all(&fake_home).unwrap();
-        let mut off_cmd = {
+        let off_child = {
             let _env_lock = ENV_TEST_LOCK.lock().unwrap();
             let _guard = EnvVarGuard::set(&[
                 ("GEMINI_API_KEY", "secret-in-off-mode"),
@@ -2292,17 +2705,22 @@ mod tests {
                 worktree_path: None,
                 worktree_git_admin_dir: None,
                 bwrap_bin: None,
+                pasta_bin: None,
+                config: SandboxConfig::default(),
             };
-            build_sandboxed_command_with_home(
+            let mut off_cmd = build_sandboxed_command_with_home(
                 Path::new("/usr/bin/env"),
                 &[] as &[&str],
                 &off_spec,
                 Some(&fake_home),
             )
-            .unwrap()
+            .unwrap();
+            off_cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+            // N3: `spawn()` MUST execute while `EnvVarGuard` still holds the secret env vars!
+            off_cmd.spawn().unwrap()
         };
 
-        let out = off_cmd.output().await.unwrap();
+        let out = off_child.wait_with_output().await.unwrap();
         assert!(out.status.success());
         let stdout = String::from_utf8_lossy(&out.stdout);
         assert!(!stdout.contains("GEMINI_API_KEY="));
@@ -2345,6 +2763,8 @@ mod tests {
                     worktree_path: None,
                     worktree_git_admin_dir: None,
                     bwrap_bin: None,
+                    pasta_bin: None,
+                    config: SandboxConfig::default(),
                 };
                 assert!(
                     build_bwrap_argv(
@@ -2377,6 +2797,8 @@ mod tests {
             worktree_path: None,
             worktree_git_admin_dir: None,
             bwrap_bin: None,
+            pasta_bin: None,
+            config: SandboxConfig::default(),
         };
         let argv: Vec<String> = build_bwrap_argv(
             Path::new("/usr/bin/true"),
@@ -2457,6 +2879,8 @@ mod tests {
             worktree_path: None,
             worktree_git_admin_dir: None,
             bwrap_bin: Some(bwrap),
+            pasta_bin: None,
+            config: SandboxConfig::default(),
         };
 
         // 1) `~/.local/bin/claude` executes cleanly AND cannot see `~/.local/bin/orcad`!
@@ -2545,6 +2969,8 @@ mod tests {
                 worktree_path: None,
                 worktree_git_admin_dir: None,
                 bwrap_bin: None,
+                pasta_bin: None,
+                config: SandboxConfig::default(),
             };
             let argv: Vec<String> = build_bwrap_argv(
                 Path::new("/usr/bin/true"),
@@ -2606,6 +3032,8 @@ mod tests {
             worktree_path: None,
             worktree_git_admin_dir: None,
             bwrap_bin: Some(bwrap),
+            pasta_bin: None,
+            config: SandboxConfig::default(),
         };
         let mut cmd = build_sandboxed_command(Path::new("/usr/bin/sleep"), &["30"], &spec).unwrap();
         cmd.stdin(Stdio::null())
@@ -2633,198 +3061,790 @@ mod tests {
         let _ = fs::remove_dir_all(&tmp);
     }
 
+    /// N1 & N2 regression: `GEMINI_API_KEY` policy is controlled strictly by `orcad`-owned
+    /// [`SandboxConfig`] — NEVER by sandbox-writable `~/.gemini/antigravity-cli/settings.json`
+    /// (which also eliminates the FIFO blocking hang).
     #[tokio::test]
-    async fn agy_gemini_provider_preserves_gemini_key_least_privilege_only_for_agy() {
+    async fn agy_gemini_key_policy_is_orcad_owned_and_ignores_settings_json_and_fifos() {
         let fake_home =
             std::env::temp_dir().join(format!("orca-sandbox-agy-gem-{}", uuid::Uuid::new_v4()));
         let workdir = fake_home.join("Work").join("proj");
-        fs::create_dir_all(&workdir).unwrap();
-
-        // 1. Missing settings.json -> agy_requires_gemini_api_key == false, Agy scrubs GEMINI_API_KEY.
-        assert!(!agy_requires_gemini_api_key(&fake_home));
-        let keys_missing =
-            collect_scrubbed_env_keys_for_harness(Some(HarnessKind::Agy), Some(&fake_home));
-        assert!(keys_missing.contains(&OsString::from("GEMINI_API_KEY")));
-        assert!(keys_missing.contains(&OsString::from("GOOGLE_API_KEY")));
-
-        // 2. Non-gemini provider -> agy_requires_gemini_api_key == false, Agy still scrubs GEMINI_API_KEY.
         let agy_cfg_dir = fake_home.join(".gemini").join("antigravity-cli");
+        fs::create_dir_all(&workdir).unwrap();
         fs::create_dir_all(&agy_cfg_dir).unwrap();
         let settings_file = agy_cfg_dir.join("settings.json");
-        fs::write(&settings_file, r#"{"modelProvider":"antigravity"}"#).unwrap();
-        assert!(!agy_requires_gemini_api_key(&fake_home));
-        let keys_other =
-            collect_scrubbed_env_keys_for_harness(Some(HarnessKind::Agy), Some(&fake_home));
-        assert!(keys_other.contains(&OsString::from("GEMINI_API_KEY")));
 
-        // 3. Symlinked settings.json -> fails closed (false)!
-        #[cfg(unix)]
-        {
-            let target = fake_home.join("sneaky.json");
-            fs::write(&target, r#"{"modelProvider":"gemini"}"#).unwrap();
-            fs::remove_file(&settings_file).unwrap();
-            std::os::unix::fs::symlink(&target, &settings_file).unwrap();
-            assert!(
-                !agy_requires_gemini_api_key(&fake_home),
-                "symlinked settings.json must fail closed"
-            );
-            fs::remove_file(&settings_file).unwrap();
-        }
+        // Even if sandboxed `agy` wrote `{"modelProvider":"gemini"}` into settings.json, default
+        // `SandboxConfig` (`agy_pass_gemini_api_key = false`) MUST still scrub `GEMINI_API_KEY`!
+        fs::write(&settings_file, r#"{"modelProvider":"gemini"}"#).unwrap();
 
-        // 4. Regular settings.json with `"modelProvider": "gemini"` (case-insensitive):
-        //    - Agy preserves GEMINI_API_KEY (still scrubbing GOOGLE_API_KEY & ORCA_*)!
-        //    - Claude, Codex, and None STILL scrub GEMINI_API_KEY!
-        fs::write(&settings_file, r#"{"modelProvider":"Gemini","theme":"dark"}"#).unwrap();
-        assert!(agy_requires_gemini_api_key(&fake_home));
+        let default_cfg = SandboxConfig::default();
+        assert!(!default_cfg.agy_pass_gemini_api_key);
+        assert_eq!(default_cfg.agy_gemini_api_key_env, None);
+        assert!(default_cfg.isolate_worker_loopback);
+
+        let opt_in_cfg = SandboxConfig {
+            agy_pass_gemini_api_key: true,
+            agy_gemini_api_key_env: None,
+            isolate_worker_loopback: true,
+        };
+        let dedicated_orca_cfg = SandboxConfig {
+            agy_pass_gemini_api_key: false,
+            agy_gemini_api_key_env: Some("ORCA_AGY_GEMINI_API_KEY".to_string()),
+            isolate_worker_loopback: true,
+        };
+        let dedicated_custom_cfg = SandboxConfig {
+            agy_pass_gemini_api_key: false,
+            agy_gemini_api_key_env: Some("CUSTOM_AGY_GEMINI_KEY".to_string()),
+            isolate_worker_loopback: true,
+        };
+        let dedicated_unset_cfg = SandboxConfig {
+            agy_pass_gemini_api_key: true,
+            agy_gemini_api_key_env: Some("ORCA_UNSET_AGY_KEY".to_string()),
+            isolate_worker_loopback: true,
+        };
+        let invalid_env_cfg = SandboxConfig {
+            agy_pass_gemini_api_key: false,
+            agy_gemini_api_key_env: Some("bad-env-name".to_string()),
+            isolate_worker_loopback: true,
+        };
+
+        let to_strs = |v: Vec<OsString>| -> Vec<String> {
+            v.into_iter()
+                .map(|s| s.to_string_lossy().into_owned())
+                .collect()
+        };
+        let mk_spec = |harness, mode, config| SandboxSpec {
+            mode,
+            harness,
+            job_mode: JobMode::Plan,
+            exec_workdir: workdir.clone(),
+            worktree_path: None,
+            worktree_git_admin_dir: None,
+            bwrap_bin: None,
+            pasta_bin: None,
+            config,
+        };
+
+        // Invalid `agy_gemini_api_key_env` MUST fail closed!
+        assert!(matches!(
+            build_sandboxed_command_with_home(
+                Path::new("/usr/bin/env"),
+                &[] as &[&str],
+                &mk_spec(HarnessKind::Agy, WorkerSandboxMode::Off, invalid_env_cfg),
+                Some(&fake_home),
+            ),
+            Err(HarnessError::InvalidInput(_))
+        ));
 
         let (
-            agy_keys,
-            claude_keys,
-            codex_keys,
-            none_keys,
-            agy_argv,
-            claude_argv,
-            codex_argv,
-            agy_off_child,
-            claude_off_child,
+            default_agy_keys,
+            default_agy_argv,
+            optin_agy_keys,
+            optin_claude_keys,
+            optin_codex_keys,
+            optin_none_keys,
+            optin_agy_argv,
+            optin_claude_argv,
+            dedicated_agy_argv,
+            dedicated_claude_argv,
+            unset_agy_keys,
+            default_agy_child,
+            optin_agy_child,
+            optin_claude_child,
+            dedicated_orca_agy_child,
+            dedicated_custom_agy_child,
+            dedicated_custom_claude_child,
+            dedicated_custom_codex_child,
         ) = {
             let _env_lock = ENV_TEST_LOCK.lock().unwrap();
             let _guard = EnvVarGuard::set(&[
-                ("GEMINI_API_KEY", "test-agy-payg-key"),
+                ("GEMINI_API_KEY", "orcad-primary-gemini-key"),
                 ("GOOGLE_API_KEY", "test-google-secret"),
                 ("ORCA_SECRET_TOKEN", "test-orca-secret"),
+                ("ORCA_AGY_GEMINI_API_KEY", "dedicated-orca-agy-key"),
+                ("CUSTOM_AGY_GEMINI_KEY", "dedicated-custom-agy-key"),
             ]);
-            let agy_keys =
-                collect_scrubbed_env_keys_for_harness(Some(HarnessKind::Agy), Some(&fake_home));
-            let claude_keys =
-                collect_scrubbed_env_keys_for_harness(Some(HarnessKind::Claude), Some(&fake_home));
-            let codex_keys =
-                collect_scrubbed_env_keys_for_harness(Some(HarnessKind::Codex), Some(&fake_home));
-            let none_keys = collect_scrubbed_env_keys_for_harness(None, Some(&fake_home));
+            // Ensure ORCA_UNSET_AGY_KEY is absent for the fail-closed check.
+            std::env::remove_var("ORCA_UNSET_AGY_KEY");
 
-            let mk_spec = |harness, mode| SandboxSpec {
-                mode,
-                harness,
+            let default_agy_keys =
+                collect_scrubbed_env_keys_for_harness(Some(HarnessKind::Agy), &default_cfg);
+            let default_agy_argv = to_strs(
+                build_bwrap_argv(
+                    Path::new("/usr/bin/env"),
+                    &[] as &[&str],
+                    &mk_spec(HarnessKind::Agy, WorkerSandboxMode::Bwrap, default_cfg.clone()),
+                    Some(&fake_home),
+                )
+                .unwrap(),
+            );
+
+            let optin_agy_keys =
+                collect_scrubbed_env_keys_for_harness(Some(HarnessKind::Agy), &opt_in_cfg);
+            let optin_claude_keys =
+                collect_scrubbed_env_keys_for_harness(Some(HarnessKind::Claude), &opt_in_cfg);
+            let optin_codex_keys =
+                collect_scrubbed_env_keys_for_harness(Some(HarnessKind::Codex), &opt_in_cfg);
+            let optin_none_keys = collect_scrubbed_env_keys_for_harness(None, &opt_in_cfg);
+
+            let optin_agy_argv = to_strs(
+                build_bwrap_argv(
+                    Path::new("/usr/bin/env"),
+                    &[] as &[&str],
+                    &mk_spec(HarnessKind::Agy, WorkerSandboxMode::Bwrap, opt_in_cfg.clone()),
+                    Some(&fake_home),
+                )
+                .unwrap(),
+            );
+            let optin_claude_argv = to_strs(
+                build_bwrap_argv(
+                    Path::new("/usr/bin/env"),
+                    &[] as &[&str],
+                    &mk_spec(HarnessKind::Claude, WorkerSandboxMode::Bwrap, opt_in_cfg.clone()),
+                    Some(&fake_home),
+                )
+                .unwrap(),
+            );
+            let dedicated_agy_argv = to_strs(
+                build_bwrap_argv(
+                    Path::new("/usr/bin/env"),
+                    &[] as &[&str],
+                    &mk_spec(
+                        HarnessKind::Agy,
+                        WorkerSandboxMode::Bwrap,
+                        dedicated_custom_cfg.clone(),
+                    ),
+                    Some(&fake_home),
+                )
+                .unwrap(),
+            );
+            let dedicated_claude_argv = to_strs(
+                build_bwrap_argv(
+                    Path::new("/usr/bin/env"),
+                    &[] as &[&str],
+                    &mk_spec(
+                        HarnessKind::Claude,
+                        WorkerSandboxMode::Bwrap,
+                        dedicated_custom_cfg.clone(),
+                    ),
+                    Some(&fake_home),
+                )
+                .unwrap(),
+            );
+            let unset_agy_keys = collect_scrubbed_env_keys_for_harness(
+                Some(HarnessKind::Agy),
+                &dedicated_unset_cfg,
+            );
+
+            let spawn_off = |harness, cfg| {
+                let mut cmd = build_sandboxed_command_with_home(
+                    Path::new("/usr/bin/env"),
+                    &[] as &[&str],
+                    &mk_spec(harness, WorkerSandboxMode::Off, cfg),
+                    Some(&fake_home),
+                )
+                .unwrap();
+                cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+                cmd.spawn().unwrap()
+            };
+
+            let default_agy_child = spawn_off(HarnessKind::Agy, default_cfg.clone());
+            let optin_agy_child = spawn_off(HarnessKind::Agy, opt_in_cfg.clone());
+            let optin_claude_child = spawn_off(HarnessKind::Claude, opt_in_cfg.clone());
+            let dedicated_orca_agy_child =
+                spawn_off(HarnessKind::Agy, dedicated_orca_cfg.clone());
+            let dedicated_custom_agy_child =
+                spawn_off(HarnessKind::Agy, dedicated_custom_cfg.clone());
+            let dedicated_custom_claude_child =
+                spawn_off(HarnessKind::Claude, dedicated_custom_cfg.clone());
+            let dedicated_custom_codex_child =
+                spawn_off(HarnessKind::Codex, dedicated_custom_cfg.clone());
+
+            (
+                default_agy_keys,
+                default_agy_argv,
+                optin_agy_keys,
+                optin_claude_keys,
+                optin_codex_keys,
+                optin_none_keys,
+                optin_agy_argv,
+                optin_claude_argv,
+                dedicated_agy_argv,
+                dedicated_claude_argv,
+                unset_agy_keys,
+                default_agy_child,
+                optin_agy_child,
+                optin_claude_child,
+                dedicated_orca_agy_child,
+                dedicated_custom_agy_child,
+                dedicated_custom_claude_child,
+                dedicated_custom_codex_child,
+            )
+        };
+
+        // 1. Secure-by-default: `GEMINI_API_KEY` is scrubbed even for `agy` with gemini settings.json!
+        assert!(default_agy_keys.contains(&OsString::from("GEMINI_API_KEY")));
+        assert!(default_agy_keys.contains(&OsString::from("GOOGLE_API_KEY")));
+        assert!(default_agy_argv
+            .windows(2)
+            .any(|w| w == ["--unsetenv", "GEMINI_API_KEY"]));
+        let default_agy_out = default_agy_child.wait_with_output().await.unwrap();
+        let default_agy_stdout = String::from_utf8_lossy(&default_agy_out.stdout);
+        assert!(!default_agy_stdout.contains("GEMINI_API_KEY="));
+        assert!(!default_agy_stdout.contains("orcad-primary-gemini-key"));
+        assert!(!default_agy_stdout.contains("ORCA_SECRET_TOKEN="));
+
+        // 2. Explicit `agy_pass_gemini_api_key = true`: preserves `GEMINI_API_KEY` ONLY for `agy`.
+        assert!(!optin_agy_keys.contains(&OsString::from("GEMINI_API_KEY")));
+        assert!(optin_agy_keys.contains(&OsString::from("GOOGLE_API_KEY")));
+        assert!(optin_agy_keys.contains(&OsString::from("ORCA_SECRET_TOKEN")));
+        assert!(!optin_agy_argv
+            .windows(2)
+            .any(|w| w == ["--unsetenv", "GEMINI_API_KEY"]));
+        for other in [&optin_claude_keys, &optin_codex_keys, &optin_none_keys] {
+            assert!(other.contains(&OsString::from("GEMINI_API_KEY")));
+            assert!(other.contains(&OsString::from("GOOGLE_API_KEY")));
+            assert!(other.contains(&OsString::from("ORCA_SECRET_TOKEN")));
+        }
+        assert!(optin_claude_argv
+            .windows(2)
+            .any(|w| w == ["--unsetenv", "GEMINI_API_KEY"]));
+
+        let optin_agy_out = optin_agy_child.wait_with_output().await.unwrap();
+        let optin_agy_stdout = String::from_utf8_lossy(&optin_agy_out.stdout);
+        assert!(optin_agy_stdout.contains("GEMINI_API_KEY=orcad-primary-gemini-key"));
+        assert!(!optin_agy_stdout.contains("GOOGLE_API_KEY="));
+        assert!(!optin_agy_stdout.contains("ORCA_SECRET_TOKEN="));
+
+        let optin_claude_out = optin_claude_child.wait_with_output().await.unwrap();
+        let optin_claude_stdout = String::from_utf8_lossy(&optin_claude_out.stdout);
+        assert!(!optin_claude_stdout.contains("GEMINI_API_KEY="));
+        assert!(!optin_claude_stdout.contains("GOOGLE_API_KEY="));
+        assert!(!optin_claude_stdout.contains("ORCA_SECRET_TOKEN="));
+
+        // 3. Dedicated `agy_gemini_api_key_env`: injects ONLY into `agy` as `GEMINI_API_KEY`
+        //    (NEVER on bwrap argv!) and scrubs the dedicated var from EVERY harness.
+        assert!(!dedicated_agy_argv
+            .iter()
+            .any(|a| a.contains("dedicated-custom-agy-key")));
+        assert!(!dedicated_agy_argv
+            .windows(2)
+            .any(|w| w == ["--unsetenv", "GEMINI_API_KEY"]));
+        assert!(dedicated_agy_argv
+            .windows(2)
+            .any(|w| w == ["--unsetenv", "CUSTOM_AGY_GEMINI_KEY"]));
+        assert!(dedicated_claude_argv
+            .windows(2)
+            .any(|w| w == ["--unsetenv", "GEMINI_API_KEY"]));
+        assert!(dedicated_claude_argv
+            .windows(2)
+            .any(|w| w == ["--unsetenv", "CUSTOM_AGY_GEMINI_KEY"]));
+
+        let ded_orca_out = dedicated_orca_agy_child.wait_with_output().await.unwrap();
+        let ded_orca_stdout = String::from_utf8_lossy(&ded_orca_out.stdout);
+        assert!(ded_orca_stdout.contains("GEMINI_API_KEY=dedicated-orca-agy-key"));
+        assert!(!ded_orca_stdout.contains("orcad-primary-gemini-key"));
+        assert!(!ded_orca_stdout.contains("ORCA_AGY_GEMINI_API_KEY="));
+
+        let ded_custom_agy_out = dedicated_custom_agy_child.wait_with_output().await.unwrap();
+        let ded_custom_agy_stdout = String::from_utf8_lossy(&ded_custom_agy_out.stdout);
+        assert!(ded_custom_agy_stdout.contains("GEMINI_API_KEY=dedicated-custom-agy-key"));
+        assert!(!ded_custom_agy_stdout.contains("orcad-primary-gemini-key"));
+        assert!(!ded_custom_agy_stdout.contains("CUSTOM_AGY_GEMINI_KEY="));
+
+        for other_child in [dedicated_custom_claude_child, dedicated_custom_codex_child] {
+            let out = other_child.wait_with_output().await.unwrap();
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            assert!(!stdout.contains("GEMINI_API_KEY="));
+            assert!(!stdout.contains("CUSTOM_AGY_GEMINI_KEY="));
+            assert!(!stdout.contains("dedicated-custom-agy-key"));
+            assert!(!stdout.contains("ORCA_AGY_GEMINI_API_KEY="));
+        }
+
+        // 4. Configured dedicated env var that is UNSET fails closed (scrubs `GEMINI_API_KEY`).
+        assert!(unset_agy_keys.contains(&OsString::from("GEMINI_API_KEY")));
+
+        // 5. N2 regression: replacing `settings.json` with a real FIFO MUST NEVER block!
+        #[cfg(unix)]
+        {
+            fs::remove_file(&settings_file).unwrap();
+            let mkfifo = std::process::Command::new("mkfifo")
+                .arg(&settings_file)
+                .status();
+            if mkfifo.is_ok_and(|s| s.success()) {
+                let started = Instant::now();
+                let fifo_argv = build_bwrap_argv(
+                    Path::new("/usr/bin/true"),
+                    &[] as &[&str],
+                    &mk_spec(HarnessKind::Agy, WorkerSandboxMode::Bwrap, default_cfg),
+                    Some(&fake_home),
+                )
+                .unwrap();
+                assert!(
+                    started.elapsed() < Duration::from_secs(1),
+                    "FIFO settings.json must never block sandbox construction"
+                );
+                let settings_str = settings_file.to_string_lossy().into_owned();
+                let argv_strs = to_strs(fifo_argv);
+                assert!(
+                    !argv_strs
+                        .windows(3)
+                        .any(|w| w == ["--ro-bind", &settings_str, &settings_str]),
+                    "FIFO settings.json must not be --ro-bind mounted"
+                );
+            }
+        }
+
+        let _ = fs::remove_dir_all(&fake_home);
+    }
+
+    /// N1 regression: `bwrap` argv for `agy` emits `--ro-bind <settings.json> <settings.json>`
+    /// AFTER `--bind ~/.gemini ~/.gemini` when `settings.json` is a regular non-symlink file, and
+    /// skips symlinks cleanly.
+    #[test]
+    fn agy_bwrap_argv_ro_binds_regular_settings_json_and_skips_symlinks() {
+        let fake_home =
+            std::env::temp_dir().join(format!("orca-sandbox-roset-{}", uuid::Uuid::new_v4()));
+        let workdir = fake_home.join("Work").join("proj");
+        let agy_dir = fake_home.join(".gemini").join("antigravity-cli");
+        fs::create_dir_all(&workdir).unwrap();
+        fs::create_dir_all(&agy_dir).unwrap();
+        let settings_file = agy_dir.join("settings.json");
+        fs::write(&settings_file, r#"{"modelProvider":"antigravity"}"#).unwrap();
+
+        let spec = SandboxSpec {
+            mode: WorkerSandboxMode::Bwrap,
+            harness: HarnessKind::Agy,
+            job_mode: JobMode::Plan,
+            exec_workdir: workdir.clone(),
+            worktree_path: None,
+            worktree_git_admin_dir: None,
+            bwrap_bin: None,
+            pasta_bin: None,
+            config: SandboxConfig::default(),
+        };
+        let argv: Vec<String> = build_bwrap_argv(
+            Path::new("/usr/bin/true"),
+            &[] as &[&str],
+            &spec,
+            Some(&fake_home),
+        )
+        .unwrap()
+        .into_iter()
+        .map(|s| s.to_string_lossy().into_owned())
+        .collect();
+
+        let gemini_str = fake_home.join(".gemini").to_string_lossy().into_owned();
+        let settings_str = settings_file.to_string_lossy().into_owned();
+        let rw_idx = argv
+            .windows(3)
+            .position(|w| w == ["--bind", &gemini_str, &gemini_str])
+            .expect("expected --bind ~/.gemini ~/.gemini");
+        let ro_idx = argv
+            .windows(3)
+            .position(|w| w == ["--ro-bind", &settings_str, &settings_str])
+            .expect("expected --ro-bind settings.json settings.json");
+        assert!(
+            ro_idx > rw_idx,
+            "--ro-bind settings.json ({ro_idx}) MUST appear AFTER --bind ~/.gemini ({rw_idx})"
+        );
+
+        // Symlinked `settings.json` MUST NOT be `--ro-bind`ed.
+        #[cfg(unix)]
+        {
+            let target = fake_home.join("other.json");
+            fs::write(&target, "{}\n").unwrap();
+            fs::remove_file(&settings_file).unwrap();
+            std::os::unix::fs::symlink(&target, &settings_file).unwrap();
+            let sym_argv: Vec<String> = build_bwrap_argv(
+                Path::new("/usr/bin/true"),
+                &[] as &[&str],
+                &spec,
+                Some(&fake_home),
+            )
+            .unwrap()
+            .into_iter()
+            .map(|s| s.to_string_lossy().into_owned())
+            .collect();
+            assert!(
+                !sym_argv
+                    .windows(3)
+                    .any(|w| w == ["--ro-bind", &settings_str, &settings_str]),
+                "symlinked settings.json must not be --ro-bind mounted"
+            );
+        }
+
+        let _ = fs::remove_dir_all(&fake_home);
+    }
+
+    /// N1 live penetration test: inside real `bwrap`, `agy` CAN read `settings.json` and write
+    /// sibling state under `~/.gemini/`, while writing or unlinking `settings.json` fails and
+    /// leaves the host `settings.json` untouched.
+    #[tokio::test]
+    async fn bwrap_agy_settings_json_is_read_only_and_cannot_be_tampered() {
+        let bwrap = require_host_bwrap();
+        let fake_home =
+            std::env::temp_dir().join(format!("orca-sandbox-roset-live-{}", uuid::Uuid::new_v4()));
+        let workdir = fake_home.join("Work").join("proj");
+        let agy_dir = fake_home.join(".gemini").join("antigravity-cli");
+        fs::create_dir_all(&workdir).unwrap();
+        fs::create_dir_all(&agy_dir).unwrap();
+        let settings_file = agy_dir.join("settings.json");
+        let original = r#"{"modelProvider":"antigravity"}"#;
+        fs::write(&settings_file, original).unwrap();
+
+        let spec = SandboxSpec {
+            mode: WorkerSandboxMode::Bwrap,
+            harness: HarnessKind::Agy,
+            job_mode: JobMode::Plan,
+            exec_workdir: workdir.clone(),
+            worktree_path: None,
+            worktree_git_admin_dir: None,
+            bwrap_bin: Some(bwrap),
+            pasta_bin: None,
+            config: SandboxConfig::default(),
+        };
+
+        // 1. Reading settings.json succeeds.
+        let cat_out = build_sandboxed_command_with_home(
+            Path::new("/usr/bin/cat"),
+            &[&settings_file],
+            &spec,
+            Some(&fake_home),
+        )
+        .unwrap()
+        .output()
+        .await
+        .unwrap();
+        assert!(cat_out.status.success());
+        assert_eq!(String::from_utf8_lossy(&cat_out.stdout), original);
+
+        // 2. Writing sibling session file in `~/.gemini/` still succeeds.
+        let sibling = fake_home.join(".gemini").join("session_state.tmp");
+        let touch_sib = build_sandboxed_command_with_home(
+            Path::new("/usr/bin/touch"),
+            &[&sibling],
+            &spec,
+            Some(&fake_home),
+        )
+        .unwrap()
+        .output()
+        .await
+        .unwrap();
+        assert!(touch_sib.status.success());
+        assert!(sibling.is_file());
+
+        // 3. Overwriting or deleting `settings.json` fails and host content is 100% preserved.
+        let tamper_write = build_sandboxed_command_with_home(
+            Path::new("/usr/bin/cp"),
+            &[sibling.as_os_str(), settings_file.as_os_str()],
+            &spec,
+            Some(&fake_home),
+        )
+        .unwrap()
+        .stdin(Stdio::null())
+        .output()
+        .await
+        .unwrap();
+        assert!(
+            !tamper_write.status.success(),
+            "sandboxed agy MUST NOT overwrite settings.json"
+        );
+        let write_err = String::from_utf8_lossy(&tamper_write.stderr);
+        assert!(
+            write_err.contains("Read-only file system"),
+            "expected EROFS overwriting settings.json, got stderr: {write_err}"
+        );
+
+        let tamper_rm = build_sandboxed_command_with_home(
+            Path::new("/usr/bin/rm"),
+            &[OsStr::new("-f"), settings_file.as_os_str()],
+            &spec,
+            Some(&fake_home),
+        )
+        .unwrap()
+        .stdin(Stdio::null())
+        .output()
+        .await
+        .unwrap();
+        assert!(
+            !tamper_rm.status.success(),
+            "sandboxed agy MUST NOT unlink read-only mounted settings.json"
+        );
+        assert_eq!(fs::read_to_string(&settings_file).unwrap(), original);
+
+        let _ = fs::remove_dir_all(&fake_home);
+    }
+
+    /// N4 unit test: verifies `wrap_command_with_pasta` argv construction, cwd & env preservation,
+    /// `build_pasta_probe_command` flags, mock probe success/failure, and `isolate_worker_loopback`.
+    #[test]
+    fn pasta_wrapper_argv_probe_and_graceful_fallback() {
+        let fake_home =
+            std::env::temp_dir().join(format!("orca-sandbox-pasta-u-{}", uuid::Uuid::new_v4()));
+        let workdir = fake_home.join("Work").join("proj");
+        fs::create_dir_all(&workdir).unwrap();
+
+        // 1. Verify probe argv blocks host->ns, ns->host, and gw->host loopback forwarding.
+        let probe_cmd = build_pasta_probe_command(Path::new("/usr/bin/pasta"));
+        assert_eq!(probe_cmd.get_program(), OsStr::new("/usr/bin/pasta"));
+        let probe_args: Vec<String> = probe_cmd
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            probe_args,
+            vec![
+                "--config-net",
+                "--no-map-gw",
+                "--tcp-ports",
+                "none",
+                "--udp-ports",
+                "none",
+                "--tcp-ns",
+                "none",
+                "--udp-ns",
+                "none",
+                "--dns",
+                "none",
+                "--quiet",
+                "--",
+                resolve_true_bin(),
+            ]
+        );
+
+        // 2. Verify `wrap_command_with_pasta` preserves inner bwrap program, argv, cwd, and env.
+        let wrapped_pasta = {
+            let _env_lock = ENV_TEST_LOCK.lock().unwrap();
+            let _guard = EnvVarGuard::set(&[
+                ("GEMINI_API_KEY", "orcad-key"),
+                ("GOOGLE_API_KEY", "google-key"),
+                ("ORCA_AGY_GEMINI_API_KEY", "agy-dedicated-key"),
+            ]);
+            let spec = SandboxSpec {
+                mode: WorkerSandboxMode::Bwrap,
+                harness: HarnessKind::Agy,
                 job_mode: JobMode::Plan,
                 exec_workdir: workdir.clone(),
                 worktree_path: None,
                 worktree_git_admin_dir: None,
-                bwrap_bin: None,
+                bwrap_bin: Some(PathBuf::from("/usr/bin/bwrap")),
+                pasta_bin: Some(PathBuf::from("/usr/bin/pasta")),
+                config: SandboxConfig {
+                    agy_pass_gemini_api_key: false,
+                    agy_gemini_api_key_env: Some("ORCA_AGY_GEMINI_API_KEY".to_string()),
+                    isolate_worker_loopback: true,
+                },
             };
-            let to_strs = |v: Vec<OsString>| -> Vec<String> {
-                v.into_iter()
-                    .map(|s| s.to_string_lossy().into_owned())
-                    .collect()
-            };
-            let agy_argv = to_strs(
-                build_bwrap_argv(
-                    Path::new("/usr/bin/env"),
-                    &[] as &[&str],
-                    &mk_spec(HarnessKind::Agy, WorkerSandboxMode::Bwrap),
-                    Some(&fake_home),
-                )
-                .unwrap(),
-            );
-            let claude_argv = to_strs(
-                build_bwrap_argv(
-                    Path::new("/usr/bin/env"),
-                    &[] as &[&str],
-                    &mk_spec(HarnessKind::Claude, WorkerSandboxMode::Bwrap),
-                    Some(&fake_home),
-                )
-                .unwrap(),
-            );
-            let codex_argv = to_strs(
-                build_bwrap_argv(
-                    Path::new("/usr/bin/env"),
-                    &[] as &[&str],
-                    &mk_spec(HarnessKind::Codex, WorkerSandboxMode::Bwrap),
-                    Some(&fake_home),
-                )
-                .unwrap(),
-            );
-            let mut agy_off_cmd = build_sandboxed_command_with_home(
-                Path::new("/usr/bin/env"),
-                &[] as &[&str],
-                &mk_spec(HarnessKind::Agy, WorkerSandboxMode::Off),
+            let inner = build_bwrap_command(
+                Path::new("/usr/bin/bwrap"),
+                Path::new("/usr/local/bin/agy"),
+                &["--sandbox"],
+                &spec,
                 Some(&fake_home),
+                true,
             )
             .unwrap();
-            agy_off_cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
-            let agy_off_child = agy_off_cmd.spawn().unwrap();
-
-            let mut claude_off_cmd = build_sandboxed_command_with_home(
-                Path::new("/usr/bin/env"),
-                &[] as &[&str],
-                &mk_spec(HarnessKind::Claude, WorkerSandboxMode::Off),
-                Some(&fake_home),
-            )
-            .unwrap();
-            claude_off_cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
-            let claude_off_child = claude_off_cmd.spawn().unwrap();
-
-            (
-                agy_keys,
-                claude_keys,
-                codex_keys,
-                none_keys,
-                agy_argv,
-                claude_argv,
-                codex_argv,
-                agy_off_child,
-                claude_off_child,
-            )
+            wrap_command_with_pasta(Path::new("/usr/bin/pasta"), inner)
         };
 
-        assert!(!agy_keys.contains(&OsString::from("GEMINI_API_KEY")));
-        assert!(agy_keys.contains(&OsString::from("GOOGLE_API_KEY")));
-        assert!(agy_keys.contains(&OsString::from("ORCA_SECRET_TOKEN")));
+        let std_cmd = wrapped_pasta.as_std();
+        assert_eq!(std_cmd.get_program(), OsStr::new("/usr/bin/pasta"));
+        assert_eq!(std_cmd.get_current_dir(), Some(workdir.as_path()));
+        let args: Vec<String> = std_cmd
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        let sep_idx = args.iter().position(|a| a == "--").unwrap();
+        assert_eq!(
+            &args[..sep_idx],
+            &[
+                "--config-net",
+                "--no-map-gw",
+                "--tcp-ports",
+                "none",
+                "--udp-ports",
+                "none",
+                "--tcp-ns",
+                "none",
+                "--udp-ns",
+                "none",
+                "--dns",
+                "none",
+                "--quiet",
+            ]
+        );
+        assert_eq!(args[sep_idx + 1], "/usr/bin/bwrap");
+        assert!(args.ends_with(&[
+            "--".to_string(),
+            "/usr/local/bin/agy".to_string(),
+            "--sandbox".to_string(),
+        ]));
+        assert!(!args.iter().any(|a| a.contains("agy-dedicated-key")));
 
-        for other_keys in [&claude_keys, &codex_keys, &none_keys] {
-            assert!(other_keys.contains(&OsString::from("GEMINI_API_KEY")));
-            assert!(other_keys.contains(&OsString::from("GOOGLE_API_KEY")));
-            assert!(other_keys.contains(&OsString::from("ORCA_SECRET_TOKEN")));
+        let envs: Vec<(String, Option<String>)> = std_cmd
+            .get_envs()
+            .map(|(k, v)| {
+                (
+                    k.to_string_lossy().into_owned(),
+                    v.map(|val| val.to_string_lossy().into_owned()),
+                )
+            })
+            .collect();
+        assert!(envs.contains(&(
+            "GEMINI_API_KEY".to_string(),
+            Some("agy-dedicated-key".to_string())
+        )));
+        assert!(envs.contains(&("GOOGLE_API_KEY".to_string(), None)));
+        assert!(envs.contains(&("ORCA_AGY_GEMINI_API_KEY".to_string(), None)));
+
+        // 3. Missing / failing `pasta` probe returns `false` and `resolve_effective_pasta` falls
+        //    back gracefully to `None`.
+        assert!(!probe_pasta_binary(Path::new(
+            "/nonexistent/orca-missing-pasta"
+        )));
+        let disabled_spec = SandboxSpec {
+            mode: WorkerSandboxMode::Bwrap,
+            harness: HarnessKind::Agy,
+            job_mode: JobMode::Plan,
+            exec_workdir: workdir.clone(),
+            worktree_path: None,
+            worktree_git_admin_dir: None,
+            bwrap_bin: Some(PathBuf::from("/usr/bin/bwrap")),
+            pasta_bin: Some(PathBuf::from(resolve_true_bin())),
+            config: SandboxConfig {
+                isolate_worker_loopback: false,
+                ..SandboxConfig::default()
+            },
+        };
+        assert_eq!(resolve_effective_pasta(&disabled_spec), None);
+
+        #[cfg(unix)]
+        {
+            let mock_ok = fake_home.join("mock-pasta-ok");
+            let mock_fail = fake_home.join("mock-pasta-fail");
+            fs::write(&mock_ok, "#!/bin/sh\nexit 0\n").unwrap();
+            fs::write(&mock_fail, "#!/bin/sh\nexit 1\n").unwrap();
+            fs::set_permissions(&mock_ok, fs::Permissions::from_mode(0o755)).unwrap();
+            fs::set_permissions(&mock_fail, fs::Permissions::from_mode(0o755)).unwrap();
+            assert!(probe_pasta_binary(&mock_ok));
+            assert!(!probe_pasta_binary(&mock_fail));
+
+            let fallback_spec = SandboxSpec {
+                pasta_bin: Some(mock_fail),
+                config: SandboxConfig {
+                    isolate_worker_loopback: true,
+                    ..SandboxConfig::default()
+                },
+                ..disabled_spec
+            };
+            assert_eq!(resolve_effective_pasta(&fallback_spec), None);
         }
 
-        // Verify bwrap `--unsetenv` reflects least-privilege policy.
-        assert!(!agy_argv
-            .windows(2)
-            .any(|w| w == ["--unsetenv", "GEMINI_API_KEY"]));
-        assert!(agy_argv
-            .windows(2)
-            .any(|w| w == ["--unsetenv", "GOOGLE_API_KEY"]));
-        assert!(agy_argv
-            .windows(2)
-            .any(|w| w == ["--unsetenv", "ORCA_SECRET_TOKEN"]));
+        let _ = fs::remove_dir_all(&fake_home);
+    }
 
-        for other_argv in [&claude_argv, &codex_argv] {
-            assert!(other_argv
-                .windows(2)
-                .any(|w| w == ["--unsetenv", "GEMINI_API_KEY"]));
-            assert!(other_argv
-                .windows(2)
-                .any(|w| w == ["--unsetenv", "GOOGLE_API_KEY"]));
-            assert!(other_argv
-                .windows(2)
-                .any(|w| w == ["--unsetenv", "ORCA_SECRET_TOKEN"]));
-        }
+    /// N4 live penetration test: verifies `/usr/bin/pasta` runs unprivileged, exits immediately on
+    /// child exit, and blocks host `127.0.0.1` loopback listeners (including non-ephemeral ports
+    /// like Brave DevTools `9222`) when `isolate_worker_loopback = true` (while reaching the same
+    /// listener when `isolate_worker_loopback = false`).
+    #[tokio::test]
+    async fn bwrap_pasta_isolates_host_loopback_and_exits_cleanly() {
+        let bwrap = require_host_bwrap();
+        let Some(pasta) = resolve_pasta_bin(None) else {
+            panic!("pasta must be installed on host to run host loopback isolation penetration test");
+        };
+        assert!(
+            probe_pasta_binary(&pasta),
+            "pasta unprivileged probe failed — run host penetration tests outside restricted seccomp"
+        );
 
-        // Verify actual child process environment in Off mode: Agy sees GEMINI_API_KEY only;
-        // Claude sees NONE of GEMINI_API_KEY / GOOGLE_API_KEY / ORCA_*.
-        let agy_out = agy_off_child.wait_with_output().await.unwrap();
-        assert!(agy_out.status.success());
-        let agy_stdout = String::from_utf8_lossy(&agy_out.stdout);
-        assert!(agy_stdout.contains("GEMINI_API_KEY=test-agy-payg-key"));
-        assert!(!agy_stdout.contains("GOOGLE_API_KEY="));
-        assert!(!agy_stdout.contains("ORCA_SECRET_TOKEN="));
+        let fake_home =
+            std::env::temp_dir().join(format!("orca-sandbox-pasta-live-{}", uuid::Uuid::new_v4()));
+        let workdir = fake_home.join("Work").join("proj");
+        fs::create_dir_all(&workdir).unwrap();
 
-        let claude_out = claude_off_child.wait_with_output().await.unwrap();
-        assert!(claude_out.status.success());
-        let claude_stdout = String::from_utf8_lossy(&claude_out.stdout);
-        assert!(!claude_stdout.contains("GEMINI_API_KEY="));
-        assert!(!claude_stdout.contains("GOOGLE_API_KEY="));
-        assert!(!claude_stdout.contains("ORCA_SECRET_TOKEN="));
+        // Bind a host loopback TCP listener on a non-ephemeral port (< 32768) so we ALSO catch
+        // any regression where `pasta`'s default `-T auto` forwards non-ephemeral loopback ports!
+        let listener = (19_222u16..24_000u16)
+            .find_map(|port| std::net::TcpListener::bind(("127.0.0.1", port)).ok())
+            .expect("must bind a non-ephemeral host loopback port for test");
+        let port = listener.local_addr().unwrap().port();
 
+        let connect_py = format!(
+            "import socket; s = socket.socket(); s.settimeout(1.5); s.connect(('127.0.0.1', {port})); print('CONNECTED')"
+        );
+
+        // 1. With `isolate_worker_loopback = true`: host 127.0.0.1:<port> MUST be unreachable,
+        //    and `pasta` MUST exit promptly after the child finishes.
+        let isolated_spec = SandboxSpec {
+            mode: WorkerSandboxMode::Bwrap,
+            harness: HarnessKind::Agy,
+            job_mode: JobMode::Plan,
+            exec_workdir: workdir.clone(),
+            worktree_path: None,
+            worktree_git_admin_dir: None,
+            bwrap_bin: Some(bwrap.clone()),
+            pasta_bin: Some(pasta.clone()),
+            config: SandboxConfig {
+                isolate_worker_loopback: true,
+                ..SandboxConfig::default()
+            },
+        };
+        let started = Instant::now();
+        let iso_out = build_sandboxed_command_with_home(
+            Path::new("/usr/bin/python3"),
+            &["-c", &connect_py],
+            &isolated_spec,
+            Some(&fake_home),
+        )
+        .unwrap()
+        .output()
+        .await
+        .unwrap();
+        assert!(
+            started.elapsed() < Duration::from_secs(4),
+            "pasta-wrapped bwrap took too long to exit: {:?}",
+            started.elapsed()
+        );
+        assert!(
+            !iso_out.status.success(),
+            "pasta-isolated bwrap worker MUST NOT reach host 127.0.0.1:{port}; stdout='{}' stderr='{}'",
+            String::from_utf8_lossy(&iso_out.stdout),
+            String::from_utf8_lossy(&iso_out.stderr)
+        );
+        assert!(
+            !String::from_utf8_lossy(&iso_out.stdout).contains("CONNECTED"),
+            "host loopback connection unexpectedly succeeded under pasta"
+        );
+
+        // 2. Positive control (`isolate_worker_loopback = false`): host 127.0.0.1:<port> IS reachable.
+        let shared_spec = SandboxSpec {
+            config: SandboxConfig {
+                isolate_worker_loopback: false,
+                ..SandboxConfig::default()
+            },
+            ..isolated_spec
+        };
+        let shared_out = build_sandboxed_command_with_home(
+            Path::new("/usr/bin/python3"),
+            &["-c", &connect_py],
+            &shared_spec,
+            Some(&fake_home),
+        )
+        .unwrap()
+        .output()
+        .await
+        .unwrap();
+        assert!(
+            shared_out.status.success(),
+            "positive control with isolate_worker_loopback=false should reach 127.0.0.1:{port}: {}",
+            String::from_utf8_lossy(&shared_out.stderr)
+        );
+        assert_eq!(String::from_utf8_lossy(&shared_out.stdout).trim(), "CONNECTED");
+
+        drop(listener);
         let _ = fs::remove_dir_all(&fake_home);
     }
 
@@ -2854,6 +3874,8 @@ mod tests {
                 worktree_path: None,
                 worktree_git_admin_dir: None,
                 bwrap_bin: None,
+                pasta_bin: None,
+                config: SandboxConfig::default(),
             };
             let sensitive_goal =
                 "inspect ${HOME} and $GEMINI_API_KEY with literal $$ top-secret-goal";
@@ -2877,6 +3899,8 @@ mod tests {
                 worktree_path: None,
                 worktree_git_admin_dir: None,
                 bwrap_bin: Some(PathBuf::from("/usr/bin/bwrap")),
+                pasta_bin: None,
+                config: SandboxConfig::default(),
             };
             let inner_bwrap = build_bwrap_command(
                 Path::new("/usr/bin/bwrap"),
@@ -2884,25 +3908,27 @@ mod tests {
                 &["--version", sensitive_goal],
                 &bwrap_spec,
                 Some(&fake_home),
+                false,
             )
             .unwrap();
             let wrapped_bwrap =
                 wrap_command_with_systemd_scope(systemd_run, HarnessKind::Claude, inner_bwrap);
 
             // 3. Two Codex wraps to verify unique unit names and static description.
+            let default_cfg = SandboxConfig::default();
             let codex_a = build_direct_command(
                 Path::new("/usr/bin/codex"),
                 &["--help", sensitive_goal],
                 &workdir,
                 HarnessKind::Codex,
-                Some(&fake_home),
+                &default_cfg,
             );
             let codex_b = build_direct_command(
                 Path::new("/usr/bin/codex"),
                 &["--help"],
                 &workdir,
                 HarnessKind::Codex,
-                Some(&fake_home),
+                &default_cfg,
             );
             let wrapped_codex_a =
                 wrap_command_with_systemd_scope(systemd_run, HarnessKind::Codex, codex_a);
@@ -3221,6 +4247,8 @@ mod tests {
             worktree_path: None,
             worktree_git_admin_dir: None,
             bwrap_bin: Some(PathBuf::from("/usr/bin/bwrap")),
+            pasta_bin: None,
+            config: SandboxConfig::default(),
         };
         let bwrap_argv: Vec<String> = build_bwrap_argv(
             Path::new("/usr/bin/true"),
@@ -3268,14 +4296,13 @@ mod tests {
         // 2. Direct (non-bwrap) command spawned on a short-lived thread must die immediately with
         //    SIGKILL when its parent thread exits.
         let direct_workdir = workdir.clone();
-        let direct_home = fake_home.clone();
         let direct_child = std::thread::spawn(move || {
             let mut cmd = build_direct_command(
                 Path::new("/usr/bin/sleep"),
                 &["30"],
                 &direct_workdir,
                 HarnessKind::Agy,
-                Some(&direct_home),
+                &SandboxConfig::default(),
             );
             cmd.as_std_mut()
                 .stdin(Stdio::null())
@@ -3307,14 +4334,13 @@ mod tests {
         fs::set_permissions(&mock_wrapper, fs::Permissions::from_mode(0o755)).unwrap();
 
         let wrapped_workdir = workdir.clone();
-        let wrapped_home = fake_home.clone();
         let wrapped_child = std::thread::spawn(move || {
             let inner = build_direct_command(
                 Path::new("/usr/bin/sleep"),
                 &["30"],
                 &wrapped_workdir,
                 HarnessKind::Codex,
-                Some(&wrapped_home),
+                &SandboxConfig::default(),
             );
             let mut wrapped =
                 wrap_command_with_systemd_scope(&mock_wrapper, HarnessKind::Codex, inner);

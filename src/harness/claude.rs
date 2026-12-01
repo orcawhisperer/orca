@@ -30,12 +30,12 @@ use tracing::{debug, warn};
 use crate::harness::{
     build_plain_terminal_command, build_terminal_wrapper_command, collect_stderr_bounded,
     find_in_path, format_generic_tool_step, is_executable_file, push_bounded_step,
-    resolve_uwsm_app_bin, resolve_xdg_terminal_exec_bin, spawn_detached, summarize_response,
-    terminate_process_group, truncate_chars, truncate_utf8_bytes, validate_conversation_id,
-    HarnessAdapter, HarnessError, HarnessProgress, HarnessRunOutput, HarnessRunRequest,
-    DEFAULT_POST_RESULT_GRACE_MS, DEFAULT_SIGTERM_GRACE_MS, DEFAULT_STDOUT_IDLE_TIMEOUT_SECS,
-    MAX_FULL_RESPONSE_BYTES, MAX_STDERR_BYTES, MAX_STEPS, MAX_STEP_LABEL_CHARS,
-    MAX_STREAMED_BUFFER_BYTES, MAX_SUMMARY_CHARS, STDERR_DRAIN_TIMEOUT,
+    resolve_uwsm_app_bin, resolve_xdg_terminal_exec_bin, spawn_detached_for_harness,
+    summarize_response, terminate_process_group, truncate_chars, truncate_utf8_bytes,
+    validate_conversation_id, HarnessAdapter, HarnessError, HarnessProgress, HarnessRunOutput,
+    HarnessRunRequest, SandboxConfig, DEFAULT_POST_RESULT_GRACE_MS, DEFAULT_SIGTERM_GRACE_MS,
+    DEFAULT_STDOUT_IDLE_TIMEOUT_SECS, MAX_FULL_RESPONSE_BYTES, MAX_STDERR_BYTES, MAX_STEPS,
+    MAX_STEP_LABEL_CHARS, MAX_STREAMED_BUFFER_BYTES, MAX_SUMMARY_CHARS, STDERR_DRAIN_TIMEOUT,
 };
 use crate::types::{JobEffort, JobMode, JobStep};
 
@@ -48,6 +48,7 @@ pub struct ClaudeAdapter {
     post_result_grace: Duration,
     uwsm_app_bin_override: Option<PathBuf>,
     xdg_terminal_exec_bin_override: Option<PathBuf>,
+    sandbox_config: SandboxConfig,
 }
 
 impl Default for ClaudeAdapter {
@@ -66,6 +67,7 @@ impl ClaudeAdapter {
             post_result_grace: Duration::from_millis(DEFAULT_POST_RESULT_GRACE_MS),
             uwsm_app_bin_override: None,
             xdg_terminal_exec_bin_override: None,
+            sandbox_config: SandboxConfig::default(),
         }
     }
 
@@ -103,6 +105,12 @@ impl ClaudeAdapter {
     ) -> Self {
         self.uwsm_app_bin_override = uwsm_app_bin;
         self.xdg_terminal_exec_bin_override = xdg_terminal_exec_bin;
+        self
+    }
+
+    /// Applies `orcad`-owned [`SandboxConfig`] (credential scrubbing and loopback isolation policy).
+    pub fn with_sandbox_config(mut self, config: SandboxConfig) -> Self {
+        self.sandbox_config = config;
         self
     }
 
@@ -427,6 +435,8 @@ impl HarnessAdapter for ClaudeAdapter {
             worktree_path: req.worktree_path.clone(),
             worktree_git_admin_dir: req.worktree_git_admin_dir.clone(),
             bwrap_bin: None,
+            pasta_bin: None,
+            config: self.sandbox_config.clone(),
         };
         let mut cmd =
             crate::harness::sandbox::build_sandboxed_command(&bin, &argv, &sandbox_spec)?;
@@ -653,7 +663,13 @@ impl HarnessAdapter for ClaudeAdapter {
             mode,
         )?;
 
-        spawn_detached(&program, &args, workdir)
+        spawn_detached_for_harness(
+            &program,
+            &args,
+            workdir,
+            Some(crate::harness::sandbox::HarnessKind::Claude),
+            &self.sandbox_config,
+        )
     }
 
     fn open_directory_in_terminal(&self, workdir: Option<&Path>) -> Result<(), HarnessError> {
@@ -666,7 +682,7 @@ impl HarnessAdapter for ClaudeAdapter {
             terminal_env.as_deref(),
             workdir,
         )?;
-        spawn_detached(&program, &args, workdir)
+        spawn_detached_for_harness(&program, &args, workdir, None, &self.sandbox_config)
     }
 }
 
@@ -1260,9 +1276,11 @@ mod tests {
         assert_eq!(
             args_plan,
             vec![
+                "-t",
+                "service",
                 "--",
                 "/usr/bin/xdg-terminal-exec",
-                "--dir=/home/orca/Work/orca",
+                "--dir=/home/orca/Work/orca/",
                 "--",
                 "/home/orca/.local/share/mise/shims/claude",
                 "--permission-mode",

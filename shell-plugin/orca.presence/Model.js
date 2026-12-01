@@ -146,6 +146,8 @@ var VALID_A2UI_HOTKEYS = {
 }
 
 var MAX_TRANSCRIPT = 400
+var MAX_FULL_TRANSCRIPT = 4096
+var PRIVACY_REDACTED_SENTINEL = "[redacted in privacy mode]"
 var MAX_REPLY = 600
 var MAX_ERROR = 240
 var MAX_MODEL_ID = 80
@@ -342,9 +344,47 @@ function buildUiActionArgv(surfaceId, actionId, nonce) {
   return ["orca-ctl", "ui-action", surfaceId, actionId, nonce]
 }
 
+function isPrivacyRedactedText(value) {
+  if (typeof value !== "string") return false
+  var clean = stripControlChars(value).toLowerCase()
+  return clean === PRIVACY_REDACTED_SENTINEL || clean === "[redacted]"
+}
+
+function replayTranscriptForTurn(turn) {
+  if (!turn || typeof turn !== "object") return ""
+  var rawFull = (typeof turn.full_transcript === "string" && turn.full_transcript !== "")
+    ? turn.full_transcript
+    : turn.fullTranscript
+  var full = boundedString(rawFull, MAX_FULL_TRANSCRIPT)
+  if (full !== "") {
+    if (isPrivacyRedactedText(full)) return ""
+    return full
+  }
+  var display = boundedString(turn.transcript, MAX_TRANSCRIPT)
+  if (display === "" || isPrivacyRedactedText(display)) return ""
+  // Guard legacy or privacy-suppressed truncated snapshots: never silently
+  // replay a 400-char ellipsized transcript when full_transcript is absent.
+  if (display.charAt(display.length - 1) === "…") return ""
+  return display
+}
+
+function canAskTurnAgain(turn) {
+  return replayTranscriptForTurn(turn) !== ""
+}
+
+function copyTextForTurn(turn) {
+  if (!turn || typeof turn !== "object") return ""
+  if (typeof turn.reply === "string" && turn.reply.trim() !== "") return turn.reply
+  var rawFull = (typeof turn.full_transcript === "string" && turn.full_transcript !== "")
+    ? turn.full_transcript
+    : turn.fullTranscript
+  if (typeof rawFull === "string" && rawFull.trim() !== "") return rawFull
+  return typeof turn.transcript === "string" ? turn.transcript : ""
+}
+
 function buildAskAgainArgv(transcript) {
-  var clean = boundedString(transcript, MAX_TRANSCRIPT)
-  if (clean === "") return null
+  var clean = boundedString(transcript, MAX_FULL_TRANSCRIPT)
+  if (clean === "" || isPrivacyRedactedText(clean)) return null
   return ["orca-ctl", "ask", "--", clean]
 }
 
@@ -366,6 +406,36 @@ function canOpenJob(job) {
 function hasResumableSession(job) {
   if (!job || typeof job !== "object") return false
   return isSafeConversationId(job.conversation_id)
+}
+
+function jobOpenActionLabelKey(job) {
+  return hasResumableSession(job) ? "job.action.open" : "job.action.openFolder"
+}
+
+function jobOpenTooltipKey(job) {
+  var active = !!(job && typeof job === "object" && isJobActiveStatus(job.status))
+  if (hasResumableSession(job)) {
+    return active ? "tooltip.jobTakeOver" : "tooltip.jobOpen"
+  }
+  return active ? "tooltip.jobOpenFolderStarting" : "tooltip.jobOpenFolder"
+}
+
+function selectedActivityTurnIndex(activeTab, cursorActive, cursorRow, jobCount, turnCount) {
+  if (activeTab !== "activity" || cursorActive !== true) return -1
+  var jobsLen = Math.max(0, Math.floor(Number(jobCount) || 0))
+  var turnsLen = Math.max(0, Math.floor(Number(turnCount) || 0))
+  var row = Math.floor(Number(cursorRow))
+  if (!isFinite(row) || row < jobsLen) return -1
+  var idx = row - jobsLen
+  return (idx >= 0 && idx < turnsLen) ? idx : -1
+}
+
+function activityTurnActionForKey(key, activeTab, cursorActive, cursorRow, jobCount, turnCount) {
+  var idx = selectedActivityTurnIndex(activeTab, cursorActive, cursorRow, jobCount, turnCount)
+  if (idx < 0 || typeof key !== "string") return null
+  if (key === "y" || key === "Y") return { action: "copy", index: idx }
+  if (key === "r" || key === "R") return { action: "ask_again", index: idx }
+  return null
 }
 
 function extractProcessError(stderrText, stdoutText) {
@@ -690,6 +760,7 @@ function parseTurn(raw) {
     route: route,
     locality: locality,
     transcript: boundedString(raw.transcript, MAX_TRANSCRIPT),
+    full_transcript: boundedString(raw.full_transcript, MAX_FULL_TRANSCRIPT),
     reply: boundedString(raw.reply, MAX_REPLY),
     tool_names: tools,
     ttfa_ms: clampNullableInt(raw.ttfa_ms, 0, 600000),

@@ -843,9 +843,9 @@ Ui.KeyboardPanel {
 
   function copyTurnText(turn, index) {
     if (!turn) return
-    var text = turn.reply !== "" ? turn.reply : turn.transcript
-    if (!text) return
-    Quickshell.execDetached(["wl-copy", "--type", "text/plain;charset=utf-8", "--", text])
+    var argv = Model.buildCopyArgv(Model.copyTextForTurn(turn))
+    if (!argv) return
+    Quickshell.execDetached(argv)
     copiedTurnKey = Model.turnCardKey(turn, index)
     if (root.loadedContent && root.loadedContent.copiedResetTimer) {
       root.loadedContent.copiedResetTimer.restart()
@@ -854,8 +854,12 @@ Ui.KeyboardPanel {
 
   function askTurnAgain(turn, index) {
     if (!turn || askAgainProcess.running || askingTurnKey !== "") return
-    var argv = Model.buildAskAgainArgv(turn.transcript)
-    if (!argv) return
+    var replayText = Model.replayTranscriptForTurn(turn)
+    var argv = Model.buildAskAgainArgv(replayText)
+    if (!argv) {
+      showTurnActionError(root.strings.t("turn.askUnavailable"))
+      return
+    }
     clearTurnActionError()
     askAgainStderrBuf = ""
     askAgainStdoutBuf = ""
@@ -866,6 +870,20 @@ Ui.KeyboardPanel {
     askAgainTimeoutTimer.restart()
     askAgainProcess.command = argv
     askAgainProcess.running = true
+  }
+
+  function copySelectedTurn() {
+    var idx = Model.selectedActivityTurnIndex(activeTab, cursorActive, cursorRow, jobs.length, turns.length)
+    if (idx < 0 || idx >= turns.length) return false
+    copyTurnText(turns[idx], idx)
+    return true
+  }
+
+  function askSelectedTurnAgain() {
+    var idx = Model.selectedActivityTurnIndex(activeTab, cursorActive, cursorRow, jobs.length, turns.length)
+    if (idx < 0 || idx >= turns.length) return false
+    askTurnAgain(turns[idx], idx)
+    return true
   }
 
   function flagTurnBad(turn) {
@@ -1013,6 +1031,19 @@ Ui.KeyboardPanel {
         root.hostPanel.switchPanel(direction)
     }
     onTextKey: function(t) {
+      var turnAction = Model.activityTurnActionForKey(
+        t,
+        root.activeTab,
+        root.cursorActive,
+        root.cursorRow,
+        root.jobs.length,
+        root.turns.length
+      )
+      if (turnAction) {
+        if (turnAction.action === "copy") root.copySelectedTurn()
+        else if (turnAction.action === "ask_again") root.askSelectedTurnAgain()
+        return
+      }
       if (t === "1") root.selectTab("now")
       else if (t === "2") root.selectTab("activity")
       else if (t === "3") root.selectTab("system")
@@ -2466,11 +2497,15 @@ Ui.KeyboardPanel {
                         iconText: "󰆍"
                         text: jobCard.isOpening
                           ? root.strings.t("job.action.opening")
-                          : root.strings.t("job.action.open")
+                          : root.strings.t(Model.jobOpenActionLabelKey(jobCard.job))
                         tooltipText: Model.sanitizeForSharedUi(
                           jobCard.hasConversation
-                            ? root.strings.t("tooltip.jobOpen")
-                            : root.strings.t("tooltip.jobOpenFolder"),
+                            ? (jobCard.isActive
+                              ? root.strings.t("tooltip.jobTakeOver")
+                              : root.strings.t("tooltip.jobOpen"))
+                            : (jobCard.isActive
+                              ? root.strings.t("tooltip.jobOpenFolderStarting")
+                              : root.strings.t("tooltip.jobOpenFolder")),
                           120
                         )
                         onClicked: root.openJob(jobCard.job)
@@ -2659,6 +2694,8 @@ Ui.KeyboardPanel {
                 readonly property bool isCopied: root.copiedTurnKey !== "" && root.copiedTurnKey === cardKey
                 readonly property bool isAsking: root.askingTurnKey !== "" && root.askingTurnKey === cardKey
                 readonly property bool isSent: root.sentTurnKey !== "" && root.sentTurnKey === cardKey
+                readonly property bool canCopy: Model.copyTextForTurn(turn) !== ""
+                readonly property bool canAskAgain: Model.canAskTurnAgain(turn)
                 readonly property var toolList: Model.asList(turn.tool_names)
                 readonly property string routeBadgeText: {
                   if (isLocal) return root.strings.t("badge.localT0")
@@ -2807,7 +2844,7 @@ Ui.KeyboardPanel {
                         hoverColor: root.foregroundColor
                         fontFamily: root.fontFamily
                         fontSize: Style.font.iconSmall
-                        enabled: turnCard.turn.reply !== "" || turnCard.turn.transcript !== ""
+                        enabled: turnCard.canCopy
                         onClicked: root.copyTurnText(turnCard.turn, turnCard.index)
                       }
 
@@ -2844,7 +2881,9 @@ Ui.KeyboardPanel {
                   PlainText {
                     visible: turnCard.turn.transcript !== ""
                     width: parent.width
-                    text: "› " + turnCard.turn.transcript
+                    text: "› " + (turnCard.isExpanded && turnCard.turn.full_transcript !== ""
+                      ? turnCard.turn.full_transcript
+                      : turnCard.turn.transcript)
                     color: root.foregroundColor
                     font.family: root.fontFamily
                     font.pixelSize: Style.font.bodySmall
@@ -2917,55 +2956,83 @@ Ui.KeyboardPanel {
                     }
                   }
 
-                  // Expanded inline actions: Copy + Ask Again with instant visible feedback
-                  Row {
+                  // Expanded inline actions: Copy + Ask Again + subtle keyboard shortcut hint
+                  Item {
                     id: expandedTurnActions
                     visible: turnCard.isExpanded
                     width: parent.width
-                    spacing: Style.space(6)
-                    topPadding: Style.space(2)
+                    implicitHeight: Math.max(expandedTurnButtonsRow.implicitHeight, expandedTurnKeyHint.implicitHeight) + Style.space(2)
 
-                    Ui.Button {
-                      visible: turnCard.turn.reply !== "" || turnCard.turn.transcript !== ""
-                      bordered: true
-                      selected: turnCard.isCopied
-                      horizontalPadding: Style.space(8)
-                      verticalPadding: Style.space(3)
-                      fontSize: Style.font.caption
-                      iconSize: Style.font.iconSmall
-                      fontFamily: root.fontFamily
-                      foreground: turnCard.isCopied ? Commons.Color.accent : root.foregroundColor
-                      accent: Commons.Color.accent
-                      iconText: turnCard.isCopied ? "󰄬" : "󰆏"
-                      text: turnCard.isCopied
-                        ? root.strings.t("badge.copied")
-                        : root.strings.t("turn.action.copy")
-                      tooltipText: Model.sanitizeForSharedUi(
-                        turnCard.isCopied ? root.strings.t("tooltip.copied") : root.strings.t("tooltip.copyReply"),
-                        80
-                      )
-                      onClicked: root.copyTurnText(turnCard.turn, turnCard.index)
+                    Row {
+                      id: expandedTurnButtonsRow
+                      anchors.left: parent.left
+                      anchors.bottom: parent.bottom
+                      spacing: Style.space(6)
+
+                      Ui.Button {
+                        visible: turnCard.canCopy
+                        bordered: true
+                        selected: turnCard.isCopied
+                        horizontalPadding: Style.space(8)
+                        verticalPadding: Style.space(3)
+                        fontSize: Style.font.caption
+                        iconSize: Style.font.iconSmall
+                        fontFamily: root.fontFamily
+                        foreground: turnCard.isCopied ? Commons.Color.accent : root.foregroundColor
+                        accent: Commons.Color.accent
+                        iconText: turnCard.isCopied ? "󰄬" : "󰆏"
+                        text: turnCard.isCopied
+                          ? root.strings.t("badge.copied")
+                          : root.strings.t("turn.action.copy")
+                        tooltipText: Model.sanitizeForSharedUi(
+                          turnCard.isCopied ? root.strings.t("tooltip.copied") : root.strings.t("tooltip.copyReply"),
+                          80
+                        )
+                        onClicked: root.copyTurnText(turnCard.turn, turnCard.index)
+                      }
+
+                      Ui.Button {
+                        visible: turnCard.turn.transcript !== ""
+                        bordered: true
+                        enabled: turnCard.canAskAgain && root.askingTurnKey === ""
+                        selected: turnCard.isAsking || turnCard.isSent
+                        opacity: turnCard.isAsking ? 0.78 : ((!turnCard.canAskAgain || root.askingTurnKey !== "") ? 0.45 : 1.0)
+                        horizontalPadding: Style.space(8)
+                        verticalPadding: Style.space(3)
+                        fontSize: Style.font.caption
+                        iconSize: Style.font.iconSmall
+                        fontFamily: root.fontFamily
+                        foreground: (turnCard.isAsking || turnCard.isSent) ? Commons.Color.accent : root.foregroundColor
+                        accent: Commons.Color.accent
+                        iconText: turnCard.isSent ? "󰄬" : "󰑐"
+                        text: turnCard.isAsking
+                          ? root.strings.t("turn.action.asking")
+                          : (turnCard.isSent ? root.strings.t("turn.badge.sent") : root.strings.t("turn.action.askAgain"))
+                        tooltipText: Model.sanitizeForSharedUi(
+                          turnCard.canAskAgain
+                            ? root.strings.t("tooltip.askAgain")
+                            : root.strings.t("tooltip.askAgainUnavailable"),
+                          120
+                        )
+                        onClicked: root.askTurnAgain(turnCard.turn, turnCard.index)
+                      }
                     }
 
-                    Ui.Button {
-                      visible: turnCard.turn.transcript !== ""
-                      bordered: true
-                      enabled: root.askingTurnKey === ""
-                      selected: turnCard.isAsking || turnCard.isSent
-                      opacity: turnCard.isAsking ? 0.78 : (root.askingTurnKey !== "" ? 0.45 : 1.0)
-                      horizontalPadding: Style.space(8)
-                      verticalPadding: Style.space(3)
-                      fontSize: Style.font.caption
-                      iconSize: Style.font.iconSmall
-                      fontFamily: root.fontFamily
-                      foreground: (turnCard.isAsking || turnCard.isSent) ? Commons.Color.accent : root.foregroundColor
-                      accent: Commons.Color.accent
-                      iconText: turnCard.isSent ? "󰄬" : "󰑐"
-                      text: turnCard.isAsking
-                        ? root.strings.t("turn.action.asking")
-                        : (turnCard.isSent ? root.strings.t("turn.badge.sent") : root.strings.t("turn.action.askAgain"))
-                      tooltipText: Model.sanitizeForSharedUi(root.strings.t("tooltip.askAgain"), 100)
-                      onClicked: root.askTurnAgain(turnCard.turn, turnCard.index)
+                    PlainText {
+                      id: expandedTurnKeyHint
+                      visible: turnCard.canCopy || turnCard.canAskAgain
+                      anchors.right: parent.right
+                      anchors.left: expandedTurnButtonsRow.right
+                      anchors.leftMargin: Style.space(8)
+                      anchors.verticalCenter: expandedTurnButtonsRow.verticalCenter
+                      horizontalAlignment: Text.AlignRight
+                      elide: Text.ElideRight
+                      text: turnCard.canAskAgain
+                        ? root.strings.t("turn.hint.keys")
+                        : root.strings.t("turn.hint.copyOnly")
+                      color: Util.alpha(root.foregroundColor, 0.45)
+                      font.family: root.fontFamily
+                      font.pixelSize: Style.font.caption
                     }
                   }
                 }

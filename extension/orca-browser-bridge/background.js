@@ -25,6 +25,7 @@ import {
 export const KEEPALIVE_ALARM_NAME = "orca-browser-bridge-keepalive";
 export const MIN_RECONNECT_BACKOFF_MS = 500;
 export const MAX_RECONNECT_BACKOFF_MS = 15000;
+export const DEFAULT_HISTORY_NAV_WAIT_MS = 1400;
 
 const MAX_TAB_URL_CHARS = 2048;
 const MAX_TAB_TITLE_CHARS = 500;
@@ -436,7 +437,13 @@ export function enforceFrameBudget(response, maxBytes = MAX_NATIVE_FRAME_BYTES) 
  * Create an RPC dispatcher bound to a Chrome extension API object.
  * Exported for deterministic Node.js testing as well as MV3 runtime use.
  */
-export function createRpcDispatcher(chromeApi) {
+export function createRpcDispatcher(chromeApi, options = {}) {
+  const historyNavWaitMs = Math.min(
+    5000,
+    Math.max(50, Number(options?.historyNavWaitMs) || DEFAULT_HISTORY_NAV_WAIT_MS),
+  );
+  const CONTROLLABLE_WINDOW_TYPES = new Set(["normal", "app"]);
+
   async function resolveTab(tabId) {
     if (tabId !== null && tabId !== undefined) {
       if (!Number.isInteger(tabId) || tabId < 0) {
@@ -495,29 +502,61 @@ export function createRpcDispatcher(chromeApi) {
       return resolveTab(tabId);
     }
 
-    let tabs = await chromeApi.tabs.query({
-      active: true,
-      lastFocusedWindow: true,
-      windowType: "normal",
-    });
-    tabs = (tabs || []).filter(hasValidTabId);
-    if (tabs.length === 0) {
-      tabs = (
-        (await chromeApi.tabs.query({
-          active: true,
-          currentWindow: true,
-          windowType: "normal",
-        })) || []
-      ).filter(hasValidTabId);
+    // K15: Inspect the actual last-focused window so focusing an Omarchy `--app`
+    // web app acts on THAT app window, and focusing a popup/devtools/panel window
+    // returns a clean error instead of silently mutating window 1 (`tabs[0]`)!
+    if (typeof chromeApi.windows?.getLastFocused === "function") {
+      let focusedWindow = null;
+      try {
+        focusedWindow = await chromeApi.windows.getLastFocused({ populate: true });
+      } catch {
+        focusedWindow = null;
+      }
+      if (!focusedWindow) {
+        throw new RpcError(
+          ERROR_CODES.no_active_tab,
+          "No focused browser window available for tab control",
+        );
+      }
+      const winType = String(focusedWindow.type || "");
+      if (!CONTROLLABLE_WINDOW_TYPES.has(winType)) {
+        throw new RpcError(
+          ERROR_CODES.no_active_tab,
+          `Focused window (${winType || "unknown"}) is not a normal browser or web-app window`,
+        );
+      }
+      let activeTabs = Array.isArray(focusedWindow.tabs)
+        ? focusedWindow.tabs.filter((t) => Boolean(t?.active) && hasValidTabId(t))
+        : [];
+      if (activeTabs.length === 0 && Number.isInteger(focusedWindow.id)) {
+        activeTabs = (
+          (await chromeApi.tabs.query({
+            active: true,
+            windowId: focusedWindow.id,
+          })) || []
+        ).filter(hasValidTabId);
+      }
+      if (activeTabs.length === 0) {
+        throw new RpcError(
+          ERROR_CODES.no_active_tab,
+          "Focused browser window has no active tab",
+        );
+      }
+      return activeTabs[0];
     }
-    if (tabs.length === 0) {
-      tabs = (
-        (await chromeApi.tabs.query({
-          active: true,
-          windowType: "normal",
-        })) || []
-      ).filter(hasValidTabId);
-    }
+
+    // Fallback when `windows.getLastFocused` is unavailable: stay strictly inside
+    // the last-focused window (NEVER query across all windows!).
+    const tabs = (
+      (await chromeApi.tabs.query({
+        active: true,
+        lastFocusedWindow: true,
+      })) || []
+    ).filter(
+      (t) =>
+        hasValidTabId(t) &&
+        CONTROLLABLE_WINDOW_TYPES.has(String(t.windowType ?? "normal")),
+    );
     if (tabs.length === 0) {
       throw new RpcError(ERROR_CODES.no_active_tab, "No active browser tab");
     }
@@ -922,6 +961,154 @@ export function createRpcDispatcher(chromeApi) {
               }
             } catch (err) {
               if (!settled) finishErr(classifyChromeError(err));
+            }
+          }
+        })
+        .catch((err) => {
+          finishErr(classifyChromeError(err));
+        });
+    });
+  }
+
+  async function waitForHistoryNavigation(tab, action, invokeHistoryApi) {
+    const prevUrl = String(tab.url || "");
+    const timeoutMs = historyNavWaitMs;
+
+    return new Promise((resolve, reject) => {
+      let settled = false;
+      let timer = null;
+      let sawTransition = false;
+      let sawLoading = false;
+
+      function cleanup() {
+        if (timer !== null) {
+          clearTimeout(timer);
+          timer = null;
+        }
+        chromeApi.tabs.onUpdated?.removeListener(onUpdated);
+        chromeApi.tabs.onRemoved?.removeListener(onRemoved);
+      }
+
+      function finishOk(outcome) {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        resolve(outcome);
+      }
+
+      function finishErr(rpcErr) {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        reject(rpcErr);
+      }
+
+      function onUpdated(updatedTabId, changeInfo, updatedTab) {
+        if (updatedTabId !== tab.id) return;
+        const effectiveTab = updatedTab
+          ? {
+              ...updatedTab,
+              url: updatedTab.url || changeInfo?.url || "",
+              title: updatedTab.title ?? changeInfo?.title ?? "",
+              status: changeInfo?.status || updatedTab.status,
+            }
+          : {
+              ...tab,
+              ...(typeof changeInfo?.url === "string" ? { url: changeInfo.url } : {}),
+              ...(typeof changeInfo?.title === "string" ? { title: changeInfo.title } : {}),
+              ...(typeof changeInfo?.status === "string" ? { status: changeInfo.status } : {}),
+            };
+        const updatedUrl = String(effectiveTab.url || "");
+        const effectiveStatus = String(effectiveTab.status || "");
+        const urlChanged = Boolean(updatedUrl && updatedUrl !== prevUrl);
+
+        if (changeInfo?.status === "loading") {
+          sawLoading = true;
+          sawTransition = true;
+        }
+        if (typeof changeInfo?.url === "string" || urlChanged) {
+          sawTransition = true;
+        }
+
+        if (changeInfo?.status === "complete" && (sawTransition || urlChanged)) {
+          finishOk({
+            tab: effectiveTab,
+            changed: urlChanged || sawLoading,
+            navigating: false,
+          });
+          return;
+        }
+
+        // Same-document SPA / hash history navigation: URL updates while status stays "complete".
+        if (urlChanged && effectiveStatus === "complete" && !sawLoading) {
+          finishOk({
+            tab: effectiveTab,
+            changed: true,
+            navigating: false,
+          });
+        }
+      }
+
+      function onRemoved(removedTabId) {
+        if (removedTabId !== tab.id) return;
+        finishErr(
+          new RpcError(
+            ERROR_CODES.target_not_found,
+            `Tab ${tab.id} was closed during ${action}`,
+            true,
+          ),
+        );
+      }
+
+      chromeApi.tabs.onUpdated?.addListener(onUpdated);
+      chromeApi.tabs.onRemoved?.addListener(onRemoved);
+
+      timer = setTimeout(async () => {
+        if (settled) return;
+        let currentTab = null;
+        if (typeof chromeApi.tabs?.get === "function") {
+          try {
+            const live = await chromeApi.tabs.get(tab.id);
+            if (hasValidTabId(live)) currentTab = live;
+          } catch {
+            currentTab = null;
+          }
+        }
+        if (settled) return;
+        const currentUrl = String(currentTab?.url || "");
+        if (currentUrl && currentUrl !== prevUrl) {
+          finishOk({
+            tab: currentTab,
+            changed: true,
+            navigating: currentTab?.status === "loading",
+          });
+          return;
+        }
+        // Still on the old URL at timeout: report navigating:true without claiming
+        // the old page's URL/title as the destination (K19).
+        finishOk({ tab: null, changed: false, navigating: true });
+      }, timeoutMs);
+
+      Promise.resolve()
+        .then(() => invokeHistoryApi(tab.id))
+        .then(async () => {
+          if (settled) return;
+          if (typeof chromeApi.tabs?.get === "function") {
+            try {
+              const live = await chromeApi.tabs.get(tab.id);
+              if (settled) return;
+              const liveUrl = String(live?.url || "");
+              const liveStatus = String(live?.status || "");
+              if (
+                hasValidTabId(live) &&
+                liveUrl &&
+                liveUrl !== prevUrl &&
+                liveStatus !== "loading"
+              ) {
+                finishOk({ tab: live, changed: true, navigating: false });
+              }
+            } catch {
+              // Keep waiting for onUpdated or timer.
             }
           }
         })
@@ -1412,67 +1599,55 @@ export function createRpcDispatcher(chromeApi) {
               });
             }
 
-            case "go_back": {
-              assertAllowedUrl(tabUrl, "tab URL");
-              if (typeof tab.pendingUrl === "string" && tab.pendingUrl.length > 0) {
-                assertAllowedUrl(tab.pendingUrl, "pending tab URL");
-              }
-              if (typeof chromeApi.tabs?.goBack !== "function") {
-                throw new RpcError(
-                  ERROR_CODES.internal_error,
-                  "chrome.tabs.goBack API is unavailable",
-                );
-              }
-              await chromeApi.tabs.goBack(tab.id);
-              let finalTab = tab;
-              if (typeof chromeApi.tabs?.get === "function") {
-                try {
-                  const live = await chromeApi.tabs.get(tab.id);
-                  if (hasValidTabId(live)) finalTab = live;
-                } catch {
-                  // Keep prior tab snapshot if tab state cannot be re-read immediately.
-                }
-              }
-              const finalUrl = String(finalTab?.url || "");
-              const safeFinal = isAllowedHttpUrl(finalUrl);
-              return makeOkResponse(id, {
-                action: "go_back",
-                tab_id: Number(tab.id),
-                origin: safeFinal ? safeTabOrigin(finalUrl) : "",
-                url: safeFinal ? capField(finalUrl, MAX_TAB_URL_CHARS) : "",
-                title: safeFinal ? capField(finalTab?.title || "", MAX_TAB_TITLE_CHARS) : "",
-              });
-            }
-
+            case "go_back":
             case "go_forward": {
               assertAllowedUrl(tabUrl, "tab URL");
               if (typeof tab.pendingUrl === "string" && tab.pendingUrl.length > 0) {
                 assertAllowedUrl(tab.pendingUrl, "pending tab URL");
               }
-              if (typeof chromeApi.tabs?.goForward !== "function") {
+              const apiName = action === "go_back" ? "goBack" : "goForward";
+              if (typeof chromeApi.tabs?.[apiName] !== "function") {
                 throw new RpcError(
                   ERROR_CODES.internal_error,
-                  "chrome.tabs.goForward API is unavailable",
+                  `chrome.tabs.${apiName} API is unavailable`,
                 );
               }
-              await chromeApi.tabs.goForward(tab.id);
-              let finalTab = tab;
+              const nav = await waitForHistoryNavigation(tab, action, (tid) =>
+                chromeApi.tabs[apiName](tid),
+              );
+              if (!nav.changed || !nav.tab) {
+                return makeOkResponse(id, {
+                  action,
+                  tab_id: Number(tab.id),
+                  origin: "",
+                  navigating: true,
+                });
+              }
+              let finalTab = nav.tab;
+              const observedUrl = String(nav.tab?.url || "");
               if (typeof chromeApi.tabs?.get === "function") {
                 try {
                   const live = await chromeApi.tabs.get(tab.id);
-                  if (hasValidTabId(live)) finalTab = live;
+                  const liveUrl = String(live?.url || "");
+                  if (
+                    hasValidTabId(live) &&
+                    (liveUrl !== tabUrl || observedUrl === tabUrl)
+                  ) {
+                    finalTab = live;
+                  }
                 } catch {
-                  // Keep prior tab snapshot if tab state cannot be re-read immediately.
+                  // Keep observed updated tab snapshot if immediate re-read fails.
                 }
               }
               const finalUrl = String(finalTab?.url || "");
               const safeFinal = isAllowedHttpUrl(finalUrl);
               return makeOkResponse(id, {
-                action: "go_forward",
+                action,
                 tab_id: Number(tab.id),
                 origin: safeFinal ? safeTabOrigin(finalUrl) : "",
                 url: safeFinal ? capField(finalUrl, MAX_TAB_URL_CHARS) : "",
                 title: safeFinal ? capField(finalTab?.title || "", MAX_TAB_TITLE_CHARS) : "",
+                ...(nav.navigating ? { navigating: true } : {}),
               });
             }
 

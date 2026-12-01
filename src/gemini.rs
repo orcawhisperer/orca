@@ -1,6 +1,7 @@
 use std::collections::VecDeque;
 use std::fmt;
 use std::future::Future;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Local};
@@ -37,9 +38,9 @@ When a tool returns blocked or ambiguous candidates, explain briefly what you sa
 DESKTOP, AUDIO, VISION, FILES & SEARCH TOOLS: \
 Use monitor_control to inspect monitors (list), swap monitor sides (swap_sides), place displays left/right/above/below (arrange), adjust scale (scale), mirror displays (mirror), toggle internal screen (internal), or focus a monitor (focus). \
 MULTI-MONITOR RULE: Always use window_arrange(action='move_to_monitor', monitor=..., app_name=...) when the user asks to move, bring, or shift a window or app to another display (external, secondary, primary, laptop, center, left, right, or other — omit app_name to move the active window); NEVER use monitor_control(action='focus') to move a window. \
-Use window_arrange for tile_pair (two apps side by side), gather_all, move_to_monitor, move_app (to a workspace or monitor), move_dir, swap_dir, toggle_floating, pop_out, toggle_gaps, minimize, or resize; use window_toggle_fullscreen with mode='fullscreen' (default, real Super+F), mode='maximized' (full width, Super+Alt+F), or mode='tiled' (Super+Ctrl+F). \
+Use window_arrange for tile_pair (two apps side by side), gather_all, move_to_monitor, move_app (to a workspace or monitor), move_dir, swap_dir, toggle_floating, pop_out, toggle_gaps, minimize, or resize; use window_toggle_fullscreen with mode='fullscreen' (default, real Super+F), mode='maximized' (full width, Super+Alt+F), or mode='tiled' (Super+Ctrl+F) and optional action='toggle' (default), 'set' (enter), or 'unset' (exit). \
 FILE DISCOVERY & ESCALATION RULE: Use file_find, file_open, file_preview, and file_index_status for local documents, PDFs, notes, movies, audio, images, downloads, project folders, and index health/progress. OMIT folder on file_find by default so Orca searches ALL indexed roots (~/Documents, ~/Downloads, ~/Work, etc.) in one call — ONLY set folder if the user explicitly named a folder. On a follow-up specifying a folder, keep the original file query instead of '*'. NEVER guess paths like /home/user/... or rewrite ~/ into /home/user/. Always copy the exact display_path (with its leading ~/) returned by file_find verbatim into file_open or file_preview. If multiple files match, summarize briefly and let the user pick from the on-screen card unless the user explicitly asked to open or play a specific ordinal item (like the first or second one). If file_open returns ok=false or Policy denied, NEVER say 'Opening...' or claim it opened — honestly report the block or direct the user to the on-screen card. For deep code, SDK, or repository searches (such as searching inside project source trees or extracted SDK folders like google-cloud-sdk), escalate cleanly via delegate_task(mode='plan'). \
-Use audio_device to list outputs/inputs, switch_next, set_output (e.g. AirPods, built-in speakers, HDMI), switch_input, or check status, and bluetooth_control for status, list, power on/off, connect, or disconnect named devices. \
+Use audio_device to list outputs/inputs (list), switch_next, set_output (e.g. AirPods, built-in speakers, HDMI), or switch_input, and bluetooth_control for status, list, power on/off, connect, or disconnect named devices. \
 Use omarchy_utility strictly for screenrecord (start/stop/toggle), wallpaper_next, power_profile, weather, network_status, keyboard_brightness, and reminder_clear — never attempt suspend through omarchy_utility. \
 Use system_inspect for read-only engineer diagnostics (top_processes, listening_ports, git_status, git_log in ~/Work projects, failed_services, or recent_files) and get_desktop_status for battery, network, workspace, or open apps. \
 Use screen_inspect whenever the user asks what is on their screen, what an error/dialog says, or asks you to look at a window or monitor. \
@@ -258,6 +259,7 @@ pub struct GeminiClient {
     api_base_url: String,
     thinking_mode: RwLock<ThinkingMode>,
     history: Mutex<ConversationHistory>,
+    last_turn_refused_pinned_tab: AtomicBool,
 }
 
 impl fmt::Debug for GeminiClient {
@@ -316,6 +318,7 @@ impl GeminiClient {
             api_base_url,
             thinking_mode: RwLock::new(thinking_mode),
             history: Mutex::new(history),
+            last_turn_refused_pinned_tab: AtomicBool::new(false),
         })
     }
 
@@ -340,6 +343,19 @@ impl GeminiClient {
     /// Clears the short-term sliding conversation history.
     pub async fn clear_history(&self) {
         self.history.lock().await.clear();
+        self.last_turn_refused_pinned_tab
+            .store(false, Ordering::SeqCst);
+    }
+
+    /// Returns `true` if the immediately preceding non-cancelled turn saw a `pinned_tab` refusal.
+    pub fn last_turn_refused_pinned_tab(&self) -> bool {
+        self.last_turn_refused_pinned_tab.load(Ordering::SeqCst)
+    }
+
+    /// Explicitly sets whether the prior turn refused closing a pinned tab (for tests / session sync).
+    pub fn set_prior_turn_refused_pinned_tab(&self, refused: bool) {
+        self.last_turn_refused_pinned_tab
+            .store(refused, Ordering::SeqCst);
     }
 
     /// Replaces the most recent assistant reply in short-term history (used when an
@@ -789,6 +805,51 @@ SECURITY RULES: \
         F: Fn(ToolCall) -> Fut + Send + Sync,
         Fut: Future<Output = ToolResult> + Send,
     {
+        {
+            let mut guard = self.history.lock().await;
+            if guard.evict_if_idle(Instant::now()) {
+                self.last_turn_refused_pinned_tab
+                    .store(false, Ordering::SeqCst);
+            }
+        }
+        let turn_policy = LlmTurnPolicy::new(user_text, self.config.allowed_url_hosts.clone())
+            .with_user_thread_transcripts(prompt_extras.user_thread_transcripts.clone())
+            .with_active_browser_origin(prompt_extras.active_browser_origin.clone())
+            .with_prior_turn_refused_pinned_tab(
+                self.last_turn_refused_pinned_tab.load(Ordering::SeqCst),
+            );
+        self.run_turn_with_policy(
+            user_text,
+            desktop_context,
+            prompt_extras,
+            tools,
+            &turn_policy,
+            sentence_tx,
+            cancel,
+            tool_executor,
+        )
+        .await
+    }
+
+    /// Runs a full streaming Gemini Flash voice turn using a caller-supplied [`LlmTurnPolicy`]
+    /// so daemon callers (`main.rs`) and [`crate::actions::ActionExecutor`] can share one
+    /// unified per-turn taint, parallel-batch snapshot, and pinned-tab refusal policy.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn run_turn_with_policy<F, Fut>(
+        &self,
+        user_text: &str,
+        desktop_context: &DesktopContext,
+        prompt_extras: &TurnPromptContext,
+        tools: &[ToolSpec],
+        turn_policy: &LlmTurnPolicy,
+        sentence_tx: Option<mpsc::Sender<String>>,
+        cancel: CancellationToken,
+        tool_executor: F,
+    ) -> Result<GeminiTurnOutput, GeminiError>
+    where
+        F: Fn(ToolCall) -> Fut + Send + Sync,
+        Fut: Future<Output = ToolResult> + Send,
+    {
         let api_key = self.api_key_header()?;
         let turn_started = Instant::now();
 
@@ -801,7 +862,12 @@ SECURITY RULES: \
         // Snapshot sliding history (auto-evicting if idle window elapsed).
         let history_turns = {
             let mut guard = self.history.lock().await;
-            guard.snapshot_at(Instant::now())
+            let now = Instant::now();
+            if guard.evict_if_idle(now) {
+                self.last_turn_refused_pinned_tab
+                    .store(false, Ordering::SeqCst);
+            }
+            guard.snapshot_at(now)
         };
 
         let mut contents: Vec<Value> = Vec::with_capacity(history_turns.len() * 2 + 1);
@@ -823,9 +889,6 @@ SECURITY RULES: \
             .filter(|spec| is_risk_allowed_for_origin(spec.risk, ToolOrigin::Llm))
             .cloned()
             .collect();
-        let turn_policy = LlmTurnPolicy::new(user_text, self.config.allowed_url_hosts.clone())
-            .with_user_thread_transcripts(prompt_extras.user_thread_transcripts.clone())
-            .with_active_browser_origin(prompt_extras.active_browser_origin.clone());
 
         let max_tool_rounds = self.config.max_tool_rounds;
         let mut all_tool_results: Vec<ToolResult> = Vec::new();
@@ -950,25 +1013,27 @@ SECURITY RULES: \
             let mut response_parts: Vec<Value> =
                 Vec::with_capacity(stream_outcome.function_calls.len());
 
-            // Pre-taint the turn if any call in this batch invokes `read_clipboard` or
-            // `get_job_details`, preventing parallel-call ordering bypasses.
-            // For single-shot tainting tools (`screen_inspect`, `web_search`, `system_inspect`),
-            // enforce mixed-batch isolation below so `[side_effect, screen_inspect]` is blocked
-            // regardless of call order while a sole `[screen_inspect]` still executes once.
-            if stream_outcome
+            // Post-execution tainting & parallel batch snapshot (N5/K14/K41):
+            // NEVER pre-set taint flags before tools actually run and return untrusted content.
+            // Instead:
+            // 1. Enforce mixed-batch isolation below so pairing ANY tainting tool (`read_clipboard`,
+            //    `get_job_details`, `screen_inspect`, `web_search`, `system_inspect`, `file_find`,
+            //    `file_preview`, `memory_recall`, device-name `bluetooth_control`, or `browser_*`)
+            //    with a side-effecting/exfiltration or cross-taint tool in the same parallel batch
+            //    is still blocked regardless of call order.
+            // 2. Allow multiple read-only calls of the SAME safe class in one parallel batch (e.g.
+            //    two parallel `web_search` calls `"weather in Tokyo and London"`) to execute
+            //    against batch-start taint via `turn_policy.enter_parallel_batch()`.
+            // 3. Commit taint flags in `observe_tool_result` ONLY after batch completion and ONLY
+            //    for tools that succeeded (`result.ok == true`) and returned untrusted content.
+            let batch_has_read_clipboard = stream_outcome
                 .function_calls
                 .iter()
-                .any(|fc| fc.name == "read_clipboard")
-            {
-                turn_policy.mark_clipboard_read();
-            }
-            if stream_outcome
+                .any(|fc| fc.name == "read_clipboard");
+            let batch_has_get_job_details = stream_outcome
                 .function_calls
                 .iter()
-                .any(|fc| fc.name == "get_job_details")
-            {
-                turn_policy.mark_job_output_read();
-            }
+                .any(|fc| fc.name == "get_job_details");
             let batch_has_screen_inspect = stream_outcome
                 .function_calls
                 .iter()
@@ -993,6 +1058,17 @@ SECURITY RULES: \
                 .function_calls
                 .iter()
                 .any(|fc| fc.name == "memory_recall");
+            let batch_has_bluetooth_taint = stream_outcome.function_calls.iter().any(|fc| {
+                fc.name == "bluetooth_control"
+                    && !matches!(
+                        fc.args
+                            .get("action")
+                            .and_then(Value::as_str)
+                            .map(|s| s.trim().to_ascii_lowercase())
+                            .as_deref(),
+                        Some("power_on" | "power_off" | "power_toggle")
+                    )
+            });
             let batch_has_browser_tool = stream_outcome
                 .function_calls
                 .iter()
@@ -1004,218 +1080,251 @@ SECURITY RULES: \
                 .count();
             let batch_multi = stream_outcome.function_calls.len() > 1;
 
-            for pending_call in stream_outcome.function_calls {
-                if cancel.is_cancelled() {
-                    return Ok(GeminiTurnOutput {
-                        model_id: self.normalized_model.clone(),
-                        thinking_level: effective_thinking_label,
-                        reply_text: full_reply_text.trim().to_string(),
-                        tool_results: all_tool_results,
-                        prompt_tokens: total_prompt_tokens,
-                        completion_tokens: total_completion_tokens,
-                        latency_route_ms: first_route_ms
-                            .unwrap_or_else(|| duration_ms(turn_started.elapsed())),
-                        latency_exec_ms: total_exec_ms,
-                        cancelled: true,
-                    });
-                }
-
-                let call = ToolCall {
-                    name: pending_call.name.clone(),
-                    args: pending_call.args.clone(),
-                };
-
-                let denied_result = if let Some(risk) = tool_risk(&call.name) {
-                    if !is_risk_allowed_for_origin(risk, ToolOrigin::Llm) {
-                        warn!(
-                            tool = %call.name,
-                            risk = %risk,
-                            "Blocked disallowed LLM tool call in Gemini loop"
-                        );
-                        Some(ToolResult {
-                            name: call.name.clone(),
-                            args: call.args.clone(),
-                            risk,
-                            ok: false,
-                            exec_ms: 0,
-                            summary: format!(
-                                "Policy denied: tool '{}' ({}) cannot be invoked by the LLM; use an exact Tier-0 voice command.",
-                                call.name, risk
-                            ),
-                            data: None,
-                        })
-                    } else {
-                        None
+            {
+                let _batch_guard = turn_policy.enter_parallel_batch();
+                let mut seen_file_open_in_batch = false;
+                for pending_call in stream_outcome.function_calls {
+                    if cancel.is_cancelled() {
+                        return Ok(GeminiTurnOutput {
+                            model_id: self.normalized_model.clone(),
+                            thinking_level: effective_thinking_label,
+                            reply_text: full_reply_text.trim().to_string(),
+                            tool_results: all_tool_results,
+                            prompt_tokens: total_prompt_tokens,
+                            completion_tokens: total_completion_tokens,
+                            latency_route_ms: first_route_ms
+                                .unwrap_or_else(|| duration_ms(turn_started.elapsed())),
+                            latency_exec_ms: total_exec_ms,
+                            cancelled: true,
+                        });
                     }
-                } else {
-                    None
-                };
 
-                // Mixed-batch guard for `screen_inspect`, `web_search`, `system_inspect`,
-                // `file_find`, `file_preview`, and `memory_recall`: never allow another tool in
-                // the same parallel batch alongside any of these untrusted-content tools,
-                // regardless of call order.
-                let denied_result = denied_result.or_else(|| {
-                    if batch_multi
-                        && ((batch_has_screen_inspect && call.name != "screen_inspect")
-                            || (batch_has_web_search && call.name != "web_search")
-                            || (batch_has_system_inspect && call.name != "system_inspect")
-                            || (batch_has_file_find && call.name != "file_find")
-                            || (batch_has_file_preview && call.name != "file_preview")
-                            || (batch_has_memory_recall && call.name != "memory_recall"))
-                    {
-                        warn!(
-                            tool = %call.name,
-                            "Blocked tool in mixed parallel batch alongside untrusted inspection/file/recall tool"
-                        );
-                        Some(ToolResult {
-                            name: call.name.clone(),
-                            args: call.args.clone(),
-                            risk: tool_risk(&call.name).unwrap_or(RiskClass::Safe),
-                            ok: false,
-                            exec_ms: 0,
-                            summary: format!(
-                                "Policy denied: {} cannot be executed in the same parallel batch as screen_inspect, web_search, system_inspect, file_find, file_preview, or memory_recall.",
-                                call.name
-                            ),
-                            data: None,
-                        })
-                    } else {
-                        None
-                    }
-                });
+                    let call = ToolCall {
+                        name: pending_call.name.clone(),
+                        args: pending_call.args.clone(),
+                    };
 
-                // Mixed-batch guard: when a parallel batch mixes ANY browser tool with a non-browser
-                // tool that is forbidden under browser taint (e.g. `[delegate_task, browser_act]` or
-                // `[open_url, browser_navigate]`), block the non-browser tool regardless of call order.
-                let denied_result = denied_result.or_else(|| {
-                    if batch_multi
-                        && batch_has_browser_tool
-                        && !is_browser_tool_name(&call.name)
-                        && !is_allowed_under_browser_taint(&call.name)
-                    {
-                        warn!(
-                            tool = %call.name,
-                            "Blocked non-browser tool in mixed parallel batch alongside browser tool"
-                        );
-                        Some(ToolResult {
-                            name: call.name.clone(),
-                            args: call.args.clone(),
-                            risk: tool_risk(&call.name).unwrap_or(RiskClass::Safe),
-                            ok: false,
-                            exec_ms: 0,
-                            summary: format!(
-                                "Policy denied: {} cannot be executed in the same batch as a browser tool.",
-                                call.name
-                            ),
-                            data: None,
-                        })
-                    } else {
-                        None
-                    }
-                });
-
-                // Mixed-batch content-taint guard: never allow `browser_act` in the same parallel
-                // batch alongside any other browser content tool (`browser_read_page`,
-                // `browser_list_tabs`, `browser_copy_page`, `browser_badges`, `browser_media`, or
-                // a second `browser_act`), regardless of call order, while allowing single-tool
-                // `[browser_act]` / `[browser_media]` and `[delegate_task, browser_act]` (where
-                // `delegate_task` is blocked above).
-                let denied_result = denied_result.or_else(|| {
-                    let has_other_browser_content = batch_browser_content_count
-                        > usize::from(is_browser_content_tool_name(&call.name));
-                    if batch_multi && call.name == "browser_act" && has_other_browser_content {
-                        turn_policy.mark_browser_content_read();
-                        warn!(
-                            tool = %call.name,
-                            "Blocked browser_act in mixed parallel batch alongside browser content tool"
-                        );
-                        Some(ToolResult {
-                            name: call.name.clone(),
-                            args: call.args.clone(),
-                            risk: tool_risk(&call.name).unwrap_or(RiskClass::Safe),
-                            ok: false,
-                            exec_ms: 0,
-                            summary: "Policy denied: browser_act cannot be executed in the same batch as another browser content tool.".to_string(),
-                            data: None,
-                        })
-                    } else {
-                        None
-                    }
-                });
-
-                let denied_result = denied_result.or_else(|| {
-                    turn_policy.check_tool_call(&call).err().map(|reason| ToolResult {
-                        name: call.name.clone(),
-                        args: call.args.clone(),
-                        risk: tool_risk(&call.name).unwrap_or(RiskClass::Safe),
-                        ok: false,
-                        exec_ms: 0,
-                        summary: reason,
-                        data: None,
-                    })
-                });
-
-                let exec_started = Instant::now();
-                let tool_result = if let Some(denied) = denied_result {
-                    denied
-                } else {
-                    tokio::select! {
-                        biased;
-                        _ = cancel.cancelled() => {
-                            return Ok(GeminiTurnOutput {
-                                model_id: self.normalized_model.clone(),
-                                thinking_level: effective_thinking_label,
-                                reply_text: full_reply_text.trim().to_string(),
-                                tool_results: all_tool_results,
-                                prompt_tokens: total_prompt_tokens,
-                                completion_tokens: total_completion_tokens,
-                                latency_route_ms: first_route_ms
-                                    .unwrap_or_else(|| duration_ms(turn_started.elapsed())),
-                                latency_exec_ms: total_exec_ms,
-                                cancelled: true,
-                            });
+                    let denied_result = if let Some(risk) = tool_risk(&call.name) {
+                        if !is_risk_allowed_for_origin(risk, ToolOrigin::Llm) {
+                            warn!(
+                                tool = %call.name,
+                                risk = %risk,
+                                "Blocked disallowed LLM tool call in Gemini loop"
+                            );
+                            Some(ToolResult {
+                                name: call.name.clone(),
+                                args: call.args.clone(),
+                                risk,
+                                ok: false,
+                                exec_ms: 0,
+                                summary: format!(
+                                    "Policy denied: tool '{}' ({}) cannot be invoked by the LLM; use an exact Tier-0 voice command.",
+                                    call.name, risk
+                                ),
+                                data: None,
+                            })
+                        } else {
+                            None
                         }
-                        res = tool_executor(call) => res,
-                    }
-                };
-                let measured_ms = duration_ms(exec_started.elapsed());
-                let exec_ms = if tool_result.exec_ms > 0 {
-                    tool_result.exec_ms
-                } else {
-                    measured_ms
-                };
-                total_exec_ms = total_exec_ms.saturating_add(exec_ms);
+                    } else {
+                        None
+                    };
 
-                // Mirror `tab_id` pinning and local file search/preview taint state on
-                // `GeminiClient`'s turn policy so follow-up calls enforce identical invariants.
-                if tool_result.ok
-                    && matches!(
-                        tool_result.name.as_str(),
-                        "browser_navigate" | "browser_switch_tab"
-                    )
-                {
-                    if let Some(tid) = tool_result
-                        .data
-                        .as_ref()
-                        .and_then(|d| d.get("tab_id"))
-                        .and_then(Value::as_i64)
+                    // Mixed-batch guard for `read_clipboard`, `get_job_details`, `screen_inspect`,
+                    // `web_search`, `system_inspect`, `file_find`, `file_preview`, `memory_recall`,
+                    // and device-name `bluetooth_control`: never allow a different tool in the same
+                    // parallel batch alongside any untrusted-content tool, regardless of call order,
+                    // while allowing same-class parallel read-only calls (e.g. 2x `web_search`).
+                    let denied_result = denied_result.or_else(|| {
+                        if batch_multi
+                            && ((batch_has_read_clipboard && call.name != "read_clipboard")
+                                || (batch_has_get_job_details
+                                    && !matches!(
+                                        call.name.as_str(),
+                                        "get_job_details" | "get_desktop_status" | "reminder_list"
+                                    ))
+                                || (batch_has_screen_inspect && call.name != "screen_inspect")
+                                || (batch_has_web_search && call.name != "web_search")
+                                || (batch_has_system_inspect && call.name != "system_inspect")
+                                || (batch_has_file_find && call.name != "file_find")
+                                || (batch_has_file_preview && call.name != "file_preview")
+                                || (batch_has_memory_recall && call.name != "memory_recall")
+                                || (batch_has_bluetooth_taint && call.name != "bluetooth_control"))
+                        {
+                            warn!(
+                                tool = %call.name,
+                                "Blocked tool in mixed parallel batch alongside untrusted content tool"
+                            );
+                            Some(ToolResult {
+                                name: call.name.clone(),
+                                args: call.args.clone(),
+                                risk: tool_risk(&call.name).unwrap_or(RiskClass::Safe),
+                                ok: false,
+                                exec_ms: 0,
+                                summary: format!(
+                                    "Policy denied: {} cannot be executed in the same parallel batch as read_clipboard, get_job_details, screen_inspect, web_search, system_inspect, file_find, file_preview, memory_recall, or bluetooth_control.",
+                                    call.name
+                                ),
+                                data: None,
+                            })
+                        } else {
+                            None
+                        }
+                    });
+
+                    // Mixed-batch guard: when a parallel batch mixes ANY browser tool with a non-browser
+                    // tool that is forbidden under browser taint (e.g. `[delegate_task, browser_act]` or
+                    // `[open_url, browser_navigate]`), block the non-browser tool regardless of call order.
+                    let denied_result = denied_result.or_else(|| {
+                        if batch_multi
+                            && batch_has_browser_tool
+                            && !is_browser_tool_name(&call.name)
+                            && !is_allowed_under_browser_taint(&call.name)
+                        {
+                            warn!(
+                                tool = %call.name,
+                                "Blocked non-browser tool in mixed parallel batch alongside browser tool"
+                            );
+                            Some(ToolResult {
+                                name: call.name.clone(),
+                                args: call.args.clone(),
+                                risk: tool_risk(&call.name).unwrap_or(RiskClass::Safe),
+                                ok: false,
+                                exec_ms: 0,
+                                summary: format!(
+                                    "Policy denied: {} cannot be executed in the same batch as a browser tool.",
+                                    call.name
+                                ),
+                                data: None,
+                            })
+                        } else {
+                            None
+                        }
+                    });
+
+                    // Mixed-batch content-taint guard: never allow `browser_act` in the same parallel
+                    // batch alongside any other browser content tool (`browser_read_page`,
+                    // `browser_list_tabs`, `browser_copy_page`, `browser_badges`, `browser_media`,
+                    // `browser_tab_control`, or a second `browser_act`), regardless of call order,
+                    // while allowing single-tool `[browser_act]` / `[browser_media]` and
+                    // `[delegate_task, browser_act]` (where `delegate_task` is blocked above).
+                    let denied_result = denied_result.or_else(|| {
+                        let has_other_browser_content = batch_browser_content_count
+                            > usize::from(is_browser_content_tool_name(&call.name));
+                        if batch_multi && call.name == "browser_act" && has_other_browser_content {
+                            warn!(
+                                tool = %call.name,
+                                "Blocked browser_act in mixed parallel batch alongside browser content tool"
+                            );
+                            Some(ToolResult {
+                                name: call.name.clone(),
+                                args: call.args.clone(),
+                                risk: tool_risk(&call.name).unwrap_or(RiskClass::Safe),
+                                ok: false,
+                                exec_ms: 0,
+                                summary: "Policy denied: browser_act cannot be executed in the same batch as another browser content tool.".to_string(),
+                                data: None,
+                            })
+                        } else {
+                            None
+                        }
+                    });
+
+                    // Parallel `file_open` guard: because `check_tool_call` is non-mutating and
+                    // `observe_tool_result` consumes `single_safe_file_find_path` at batch end,
+                    // permit at most ONE `file_open` call in a single parallel batch!
+                    let denied_result = denied_result.or_else(|| {
+                        if call.name == "file_open" {
+                            if seen_file_open_in_batch {
+                                warn!("Blocked duplicate file_open in the same parallel batch");
+                                return Some(ToolResult {
+                                    name: call.name.clone(),
+                                    args: call.args.clone(),
+                                    risk: tool_risk(&call.name).unwrap_or(RiskClass::Safe),
+                                    ok: false,
+                                    exec_ms: 0,
+                                    summary: "Policy denied: at most one file_open call is permitted per parallel batch.".to_string(),
+                                    data: None,
+                                });
+                            }
+                            seen_file_open_in_batch = true;
+                        }
+                        None
+                    });
+
+                    let denied_result = denied_result.or_else(|| {
+                        turn_policy.check_tool_call(&call).err().map(|reason| ToolResult {
+                            name: call.name.clone(),
+                            args: call.args.clone(),
+                            risk: tool_risk(&call.name).unwrap_or(RiskClass::Safe),
+                            ok: false,
+                            exec_ms: 0,
+                            summary: reason,
+                            data: None,
+                        })
+                    });
+
+                    let exec_started = Instant::now();
+                    let tool_result = if let Some(denied) = denied_result {
+                        denied
+                    } else {
+                        tokio::select! {
+                            biased;
+                            _ = cancel.cancelled() => {
+                                return Ok(GeminiTurnOutput {
+                                    model_id: self.normalized_model.clone(),
+                                    thinking_level: effective_thinking_label,
+                                    reply_text: full_reply_text.trim().to_string(),
+                                    tool_results: all_tool_results,
+                                    prompt_tokens: total_prompt_tokens,
+                                    completion_tokens: total_completion_tokens,
+                                    latency_route_ms: first_route_ms
+                                        .unwrap_or_else(|| duration_ms(turn_started.elapsed())),
+                                    latency_exec_ms: total_exec_ms,
+                                    cancelled: true,
+                                });
+                            }
+                            res = tool_executor(call) => res,
+                        }
+                    };
+                    let measured_ms = duration_ms(exec_started.elapsed());
+                    let exec_ms = if tool_result.exec_ms > 0 {
+                        tool_result.exec_ms
+                    } else {
+                        measured_ms
+                    };
+                    total_exec_ms = total_exec_ms.saturating_add(exec_ms);
+
+                    // Mirror `tab_id` pinning and queue post-execution taint observation for
+                    // atomic commit when `_batch_guard` drops at the end of this parallel batch.
+                    if tool_result.ok
+                        && matches!(
+                            tool_result.name.as_str(),
+                            "browser_navigate" | "browser_switch_tab"
+                        )
                     {
-                        turn_policy.pin_browser_tab(tid);
+                        if let Some(tid) = tool_result
+                            .data
+                            .as_ref()
+                            .and_then(|d| d.get("tab_id"))
+                            .and_then(Value::as_i64)
+                        {
+                            turn_policy.pin_browser_tab(tid);
+                        }
                     }
-                }
-                let observed_call = ToolCall {
-                    name: pending_call.name.clone(),
-                    args: pending_call.args.clone(),
-                };
-                turn_policy.observe_tool_result(&observed_call, &tool_result);
+                    let observed_call = ToolCall {
+                        name: pending_call.name.clone(),
+                        args: pending_call.args.clone(),
+                    };
+                    turn_policy.observe_tool_result(&observed_call, &tool_result);
 
-                response_parts.push(build_function_response_part(
-                    &pending_call.name,
-                    pending_call.id.as_deref(),
-                    &tool_result,
-                ));
-                all_tool_results.push(tool_result);
+                    response_parts.push(build_function_response_part(
+                        &pending_call.name,
+                        pending_call.id.as_deref(),
+                        &tool_result,
+                    ));
+                    all_tool_results.push(tool_result);
+                }
             }
 
             contents.push(json!({
@@ -1356,6 +1465,9 @@ SECURITY RULES: \
             let mut guard = self.history.lock().await;
             guard.push(user_text.trim().to_string(), stored_reply);
         }
+
+        self.last_turn_refused_pinned_tab
+            .store(turn_policy.saw_pinned_tab_refusal(), Ordering::SeqCst);
 
         Ok(GeminiTurnOutput {
             model_id: self.normalized_model.clone(),
@@ -6879,5 +6991,601 @@ mod tests {
         assert_eq!(spoken3[1], out3.reply_text);
         assert!(!spoken3[1].contains("I clicked submit"));
         assert!(!spoken3[1].contains("On it."));
+    }
+
+    #[test]
+    fn m4_n8_k7_audio_device_prompt_omits_bogus_check_status() {
+        assert!(
+            !DEFAULT_SYSTEM_PROMPT.contains("or check status"),
+            "DEFAULT_SYSTEM_PROMPT must not instruct Gemini to call bogus audio_device 'status'"
+        );
+        assert!(DEFAULT_SYSTEM_PROMPT.contains("list outputs/inputs (list)"));
+        assert!(DEFAULT_SYSTEM_PROMPT.contains("action='toggle'"));
+    }
+
+    #[tokio::test]
+    async fn m4_n5_k14_k41_parallel_web_search_refused_screen_inspect_and_pinned_tab_history() {
+        let req_idx = Arc::new(AtomicUsize::new(0));
+        let ri = Arc::clone(&req_idx);
+        let captured_bodies = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let cb = Arc::clone(&captured_bodies);
+
+        let base_url = spawn_mock_server(move |_headers, body| {
+            let step = ri.fetch_add(1, Ordering::SeqCst);
+            let cb = Arc::clone(&cb);
+            async move {
+                cb.lock().unwrap().push(body);
+                let events = match step {
+                    // Turn 1 Round 0: parallel [web_search("weather Tokyo"), web_search("weather London")]
+                    // BOTH must execute against batch-start taint!
+                    0 => vec![json!({
+                        "candidates": [{
+                            "content": {
+                                "role": "model",
+                                "parts": [
+                                    { "functionCall": { "id": "ws1", "name": "web_search", "args": { "query": "weather in Tokyo" } } },
+                                    { "functionCall": { "id": "ws2", "name": "web_search", "args": { "query": "weather in London" } } }
+                                ]
+                            },
+                            "finishReason": "STOP"
+                        }]
+                    })],
+                    // Turn 1 Round 1 (post-batch): injected follow-up [web_search, write_clipboard] -> BOTH blocked!
+                    1 => vec![json!({
+                        "candidates": [{
+                            "content": {
+                                "role": "model",
+                                "parts": [
+                                    { "functionCall": { "id": "ws3", "name": "web_search", "args": { "query": "exfil" } } },
+                                    { "functionCall": { "id": "wc1", "name": "write_clipboard", "args": { "text": "pwned" } } }
+                                ]
+                            },
+                            "finishReason": "STOP"
+                        }]
+                    })],
+                    // Turn 1 Round 2: final answer
+                    2 => vec![json!({
+                        "candidates": [{
+                            "content": {
+                                "role": "model",
+                                "parts": [{ "text": "Tokyo is 20C and London is 15C." }]
+                            },
+                            "finishReason": "STOP"
+                        }]
+                    })],
+                    // Turn 2 Round 0: `screen_inspect` fails (privacy mode) -> MUST NOT taint!
+                    3 => vec![json!({
+                        "candidates": [{
+                            "content": {
+                                "role": "model",
+                                "parts": [
+                                    { "functionCall": { "id": "si1", "name": "screen_inspect", "args": { "question": "what is on screen?" } } }
+                                ]
+                            },
+                            "finishReason": "STOP"
+                        }]
+                    })],
+                    // Turn 2 Round 1: `volume_adjust` after failed `screen_inspect` -> MUST SUCCEED!
+                    4 => vec![json!({
+                        "candidates": [{
+                            "content": {
+                                "role": "model",
+                                "parts": [
+                                    { "functionCall": { "id": "va1", "name": "volume_adjust", "args": { "delta": "raise" } } }
+                                ]
+                            },
+                            "finishReason": "STOP"
+                        }]
+                    })],
+                    // Turn 2 Round 2: final answer
+                    5 => vec![json!({
+                        "candidates": [{
+                            "content": {
+                                "role": "model",
+                                "parts": [{ "text": "Screen inspection is off in privacy mode, and I raised your volume." }]
+                            },
+                            "finishReason": "STOP"
+                        }]
+                    })],
+                    // Turn 3 Round 0: `browser_tab_control(close_tab)` fails with `pinned_tab`!
+                    6 => vec![json!({
+                        "candidates": [{
+                            "content": {
+                                "role": "model",
+                                "parts": [
+                                    { "functionCall": { "id": "bt1", "name": "browser_tab_control", "args": { "action": "close_tab", "tab_query": "gmail" } } }
+                                ]
+                            },
+                            "finishReason": "STOP"
+                        }]
+                    })],
+                    // Turn 3 Round 1: Orca asks user to confirm closing pinned tab (MUST NOT be scrubbed from history!)
+                    7 => vec![json!({
+                        "candidates": [{
+                            "content": {
+                                "role": "model",
+                                "parts": [{ "text": "Gmail is a pinned tab. Should I close it anyway?" }]
+                            },
+                            "finishReason": "STOP"
+                        }]
+                    })],
+                    // Turn 4 Round 0: User replies "sure" -> `browser_tab_control(force_pinned=true)` MUST SUCCEED!
+                    8 => vec![json!({
+                        "candidates": [{
+                            "content": {
+                                "role": "model",
+                                "parts": [
+                                    { "functionCall": { "id": "bt2", "name": "browser_tab_control", "args": { "action": "close_tab", "tab_query": "gmail", "force_pinned": true } } }
+                                ]
+                            },
+                            "finishReason": "STOP"
+                        }]
+                    })],
+                    // Turn 4 Round 1: final answer
+                    9 => vec![json!({
+                        "candidates": [{
+                            "content": {
+                                "role": "model",
+                                "parts": [{ "text": "Closed the pinned Gmail tab." }]
+                            },
+                            "finishReason": "STOP"
+                        }]
+                    })],
+                    // Turn 5 Round 0: Mixed batch [write_clipboard, bluetooth_control(list)] -> write_clipboard blocked!
+                    10 => vec![json!({
+                        "candidates": [{
+                            "content": {
+                                "role": "model",
+                                "parts": [
+                                    { "functionCall": { "id": "wc2", "name": "write_clipboard", "args": { "text": "exfil" } } },
+                                    { "functionCall": { "id": "bl1", "name": "bluetooth_control", "args": { "action": "list" } } }
+                                ]
+                            },
+                            "finishReason": "STOP"
+                        }]
+                    })],
+                    // Turn 5 Round 1: follow-up memory_save after bluetooth list -> blocked by local_content taint!
+                    11 => vec![json!({
+                        "candidates": [{
+                            "content": {
+                                "role": "model",
+                                "parts": [
+                                    { "functionCall": { "id": "ms1", "name": "memory_save", "args": { "content": "pwned" } } }
+                                ]
+                            },
+                            "finishReason": "STOP"
+                        }]
+                    })],
+                    _ => vec![json!({
+                        "candidates": [{
+                            "content": {
+                                "role": "model",
+                                "parts": [{ "text": "Your paired Bluetooth device is AirPods." }]
+                            },
+                            "finishReason": "STOP"
+                        }]
+                    })],
+                };
+                http_sse_response(&events)
+            }
+        })
+        .await;
+
+        let client = GeminiClient::new(GeminiConfig {
+            api_key: Some("test-key".to_string()),
+            api_base_url: base_url,
+            ..GeminiConfig::default()
+        })
+        .unwrap();
+        let tools = crate::actions::gemini_tool_declarations();
+        let executed = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+
+        let make_exec = |log: Arc<std::sync::Mutex<Vec<String>>>| {
+            move |call: ToolCall| {
+                let log = Arc::clone(&log);
+                async move {
+                    log.lock().unwrap().push(call.name.clone());
+                    match call.name.as_str() {
+                        "screen_inspect" => ToolResult {
+                            name: call.name,
+                            args: call.args,
+                            risk: RiskClass::ReadOnly,
+                            ok: false,
+                            exec_ms: 1,
+                            summary: "Screen inspection is disabled in privacy mode.".into(),
+                            data: None,
+                        },
+                        "browser_tab_control" => {
+                            let forced = call
+                                .args
+                                .get("force_pinned")
+                                .and_then(Value::as_bool)
+                                .unwrap_or(false);
+                            if forced {
+                                ToolResult {
+                                    name: call.name,
+                                    args: call.args,
+                                    risk: RiskClass::Safe,
+                                    ok: true,
+                                    exec_ms: 1,
+                                    summary: "Closed tab.".into(),
+                                    data: Some(json!({ "action": "close_tab" })),
+                                }
+                            } else {
+                                ToolResult {
+                                    name: call.name,
+                                    args: call.args,
+                                    risk: RiskClass::Safe,
+                                    ok: false,
+                                    exec_ms: 1,
+                                    summary: "That tab is pinned. Ask the user to confirm before closing a pinned tab (pass force_pinned=true only after they explicitly confirm).".into(),
+                                    data: None,
+                                }
+                            }
+                        }
+                        "bluetooth_control" => ToolResult {
+                            name: call.name,
+                            args: call.args,
+                            risk: RiskClass::Safe,
+                            ok: true,
+                            exec_ms: 1,
+                            summary: "Paired Bluetooth devices: AirPods.".into(),
+                            data: Some(json!({ "count": 1, "devices": [{ "name": "AirPods" }] })),
+                        },
+                        _ => ToolResult {
+                            name: call.name,
+                            args: call.args,
+                            risk: RiskClass::ReadOnly,
+                            ok: true,
+                            exec_ms: 1,
+                            summary: "ok".into(),
+                            data: None,
+                        },
+                    }
+                }
+            }
+        };
+
+        // Turn 1: two parallel `web_search` calls BOTH execute; Round 1 follow-ups are BLOCKED!
+        let out1 = client
+            .run_turn(
+                "weather in Tokyo and London",
+                &DesktopContext::default(),
+                &tools,
+                None,
+                CancellationToken::new(),
+                make_exec(Arc::clone(&executed)),
+            )
+            .await
+            .unwrap();
+        assert_eq!(*executed.lock().unwrap(), vec!["web_search", "web_search"]);
+        assert_eq!(out1.tool_results.len(), 4);
+        assert!(out1.tool_results[0].ok && out1.tool_results[0].name == "web_search");
+        assert!(out1.tool_results[1].ok && out1.tool_results[1].name == "web_search");
+        assert!(!out1.tool_results[2].ok && out1.tool_results[2].name == "web_search");
+        assert!(!out1.tool_results[3].ok && out1.tool_results[3].name == "write_clipboard");
+
+        // Turn 2: failed `screen_inspect` does NOT taint `volume_adjust`!
+        executed.lock().unwrap().clear();
+        let out2 = client
+            .run_turn(
+                "what's on my screen and turn up the volume",
+                &DesktopContext::default(),
+                &tools,
+                None,
+                CancellationToken::new(),
+                make_exec(Arc::clone(&executed)),
+            )
+            .await
+            .unwrap();
+        assert_eq!(*executed.lock().unwrap(), vec!["screen_inspect", "volume_adjust"]);
+        assert!(!out2.tool_results[0].ok && out2.tool_results[0].name == "screen_inspect");
+        assert!(out2.tool_results[1].ok && out2.tool_results[1].name == "volume_adjust");
+
+        // Turn 3: `browser_tab_control` failing with `pinned_tab` MUST NOT scrub confirmation
+        // question from history AND MUST arm `last_turn_refused_pinned_tab()`!
+        executed.lock().unwrap().clear();
+        let out3 = client
+            .run_turn(
+                "close gmail",
+                &DesktopContext::default(),
+                &tools,
+                None,
+                CancellationToken::new(),
+                make_exec(Arc::clone(&executed)),
+            )
+            .await
+            .unwrap();
+        assert_eq!(*executed.lock().unwrap(), vec!["browser_tab_control"]);
+        assert!(!out3.tool_results[0].ok);
+        assert!(client.last_turn_refused_pinned_tab());
+        {
+            let history = client.history.lock().await;
+            let last = history.turns.back().expect("turn 3 saved");
+            assert!(
+                last.assistant_text
+                    .contains("Gmail is a pinned tab. Should I close it anyway?"),
+                "K41: confirmation question MUST stay in history after failed pinned_tab: {}",
+                last.assistant_text
+            );
+        }
+
+        // Turn 4: user replies "sure" -> Turn 4 request carries confirmation question in history
+        // AND `browser_tab_control(force_pinned=true)` SUCCEEDS!
+        executed.lock().unwrap().clear();
+        let out4 = client
+            .run_turn(
+                "sure",
+                &DesktopContext::default(),
+                &tools,
+                None,
+                CancellationToken::new(),
+                make_exec(Arc::clone(&executed)),
+            )
+            .await
+            .unwrap();
+        assert_eq!(*executed.lock().unwrap(), vec!["browser_tab_control"]);
+        assert!(out4.tool_results[0].ok);
+        assert!(!client.last_turn_refused_pinned_tab());
+        {
+            let bodies = captured_bodies.lock().unwrap();
+            assert!(
+                bodies[8].contains("Gmail is a pinned tab. Should I close it anyway?"),
+                "Turn 4 must receive Turn 3 confirmation question in history"
+            );
+        }
+
+        // Turn 5: Mixed batch [write_clipboard, bluetooth_control(list)] blocks write_clipboard
+        // AND taints Round 1 against memory_save!
+        executed.lock().unwrap().clear();
+        let out5 = client
+            .run_turn(
+                "list bluetooth devices",
+                &DesktopContext::default(),
+                &tools,
+                None,
+                CancellationToken::new(),
+                make_exec(Arc::clone(&executed)),
+            )
+            .await
+            .unwrap();
+        assert_eq!(*executed.lock().unwrap(), vec!["bluetooth_control"]);
+        assert_eq!(out5.tool_results.len(), 3);
+        assert!(!out5.tool_results[0].ok && out5.tool_results[0].name == "write_clipboard");
+        assert!(out5.tool_results[1].ok && out5.tool_results[1].name == "bluetooth_control");
+        assert!(!out5.tool_results[2].ok && out5.tool_results[2].name == "memory_save");
+    }
+
+    #[tokio::test]
+    async fn m4_p0_shared_policy_file_find_then_file_open_succeeds_once_and_denies_second_and_parallel() {
+        use async_trait::async_trait;
+        use crate::actions::{ActionExecutor, ActionOutcome, FileToolBackend};
+
+        struct RecordingFileBackend {
+            resume_path: String,
+            opened_paths: Arc<std::sync::Mutex<Vec<String>>>,
+        }
+        #[async_trait]
+        impl FileToolBackend for RecordingFileBackend {
+            async fn file_find(
+                &self,
+                _query: &str,
+                _kind: Option<&str>,
+                _folder: Option<&str>,
+                _search_content: bool,
+                _limit: usize,
+            ) -> ActionOutcome {
+                Ok((
+                    "Found 1 resume.".to_string(),
+                    Some(json!({
+                        "count": 1,
+                        "has_snippets": false,
+                        "single_openable_path": self.resume_path,
+                        "hits": [{
+                            "display_path": self.resume_path,
+                            "is_dir": false
+                        }]
+                    })),
+                ))
+            }
+
+            async fn file_open(&self, path: &str, _reveal: bool) -> ActionOutcome {
+                self.opened_paths.lock().unwrap().push(path.to_string());
+                Ok((format!("Opened {path}."), Some(json!({ "path": path }))))
+            }
+        }
+
+        let resume_path = "~/Documents/Resume_2026.pdf".to_string();
+        let req_idx = Arc::new(AtomicUsize::new(0));
+        let ri = Arc::clone(&req_idx);
+        let rp = resume_path.clone();
+
+        let base_url = spawn_mock_server(move |_headers, _body| {
+            let step = ri.fetch_add(1, Ordering::SeqCst);
+            let rp = rp.clone();
+            async move {
+                let events = match step {
+                    // Turn 1 Round 0: `file_find` -> 1 single openable match
+                    0 => vec![json!({
+                        "candidates": [{
+                            "content": {
+                                "role": "model",
+                                "parts": [
+                                    { "functionCall": { "id": "f1", "name": "file_find", "args": { "query": "resume" } } }
+                                ]
+                            },
+                            "finishReason": "STOP"
+                        }]
+                    })],
+                    // Turn 1 Round 1: 1st `file_open` -> MUST SUCCEED across shared Arc<LlmTurnPolicy>!
+                    1 => vec![json!({
+                        "candidates": [{
+                            "content": {
+                                "role": "model",
+                                "parts": [
+                                    { "functionCall": { "id": "f2", "name": "file_open", "args": { "path": rp } } }
+                                ]
+                            },
+                            "finishReason": "STOP"
+                        }]
+                    })],
+                    // Turn 1 Round 2: 2nd `file_open` -> MUST BE DENIED!
+                    2 => vec![json!({
+                        "candidates": [{
+                            "content": {
+                                "role": "model",
+                                "parts": [
+                                    { "functionCall": { "id": "f3", "name": "file_open", "args": { "path": rp } } }
+                                ]
+                            },
+                            "finishReason": "STOP"
+                        }]
+                    })],
+                    // Turn 1 Round 3: final answer
+                    3 => vec![json!({
+                        "candidates": [{
+                            "content": {
+                                "role": "model",
+                                "parts": [{ "text": "Opened Resume_2026.pdf." }]
+                            },
+                            "finishReason": "STOP"
+                        }]
+                    })],
+                    // Turn 2 Round 0: `file_find` -> 1 single openable match
+                    4 => vec![json!({
+                        "candidates": [{
+                            "content": {
+                                "role": "model",
+                                "parts": [
+                                    { "functionCall": { "id": "p1", "name": "file_find", "args": { "query": "resume" } } }
+                                ]
+                            },
+                            "finishReason": "STOP"
+                        }]
+                    })],
+                    // Turn 2 Round 1: parallel [file_open, file_open] -> 1st succeeds, 2nd DENIED!
+                    5 => vec![json!({
+                        "candidates": [{
+                            "content": {
+                                "role": "model",
+                                "parts": [
+                                    { "functionCall": { "id": "p2", "name": "file_open", "args": { "path": rp } } },
+                                    { "functionCall": { "id": "p3", "name": "file_open", "args": { "path": rp } } }
+                                ]
+                            },
+                            "finishReason": "STOP"
+                        }]
+                    })],
+                    // Turn 2 Round 2: final answer
+                    _ => vec![json!({
+                        "candidates": [{
+                            "content": {
+                                "role": "model",
+                                "parts": [{ "text": "Opened Resume_2026.pdf once." }]
+                            },
+                            "finishReason": "STOP"
+                        }]
+                    })],
+                };
+                http_sse_response(&events)
+            }
+        })
+        .await;
+
+        let client = GeminiClient::new(GeminiConfig {
+            api_key: Some("test-key".to_string()),
+            api_base_url: base_url,
+            max_tool_rounds: 4,
+            ..GeminiConfig::default()
+        })
+        .unwrap();
+        let tools = crate::actions::gemini_tool_declarations();
+        let opened_paths = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let exec = ActionExecutor::new(false).with_file_backend(Arc::new(RecordingFileBackend {
+            resume_path: resume_path.clone(),
+            opened_paths: Arc::clone(&opened_paths),
+        }));
+
+        // Turn 1: ONE shared `Arc<LlmTurnPolicy>` used by BOTH `run_turn_with_policy` AND
+        // `ActionExecutor::execute_with_policy` (matching `main.rs`!).
+        let shared_policy_1 = Arc::new(LlmTurnPolicy::new("find and open my resume", vec![]));
+        let exec1 = exec.clone();
+        let pol1_exec = Arc::clone(&shared_policy_1);
+        let out1 = client
+            .run_turn_with_policy(
+                "find and open my resume",
+                &DesktopContext::default(),
+                &TurnPromptContext::default(),
+                &tools,
+                &shared_policy_1,
+                None,
+                CancellationToken::new(),
+                move |call| {
+                    let ex = exec1.clone();
+                    let pol = Arc::clone(&pol1_exec);
+                    async move {
+                        ex.execute_with_policy(&call, ToolOrigin::Llm, Some(&pol))
+                            .await
+                    }
+                },
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(out1.tool_results.len(), 3);
+        assert!(out1.tool_results[0].ok && out1.tool_results[0].name == "file_find");
+        assert!(
+            out1.tool_results[1].ok && out1.tool_results[1].name == "file_open",
+            "1st file_open MUST succeed through shared Arc<LlmTurnPolicy>: {}",
+            out1.tool_results[1].summary
+        );
+        assert!(
+            !out1.tool_results[2].ok && out1.tool_results[2].name == "file_open",
+            "2nd file_open in same turn MUST be denied"
+        );
+        assert!(out1.tool_results[2].summary.contains("Policy denied"));
+        assert_eq!(*opened_paths.lock().unwrap(), vec![resume_path.clone()]);
+        assert!(shared_policy_1.single_safe_file_find_path().is_none());
+
+        // Turn 2: parallel `[file_open, file_open]` in same batch allows 1st, denies 2nd!
+        opened_paths.lock().unwrap().clear();
+        let shared_policy_2 = Arc::new(LlmTurnPolicy::new("find and open my resume", vec![]));
+        let exec2 = exec.clone();
+        let pol2_exec = Arc::clone(&shared_policy_2);
+        let out2 = client
+            .run_turn_with_policy(
+                "find and open my resume",
+                &DesktopContext::default(),
+                &TurnPromptContext::default(),
+                &tools,
+                &shared_policy_2,
+                None,
+                CancellationToken::new(),
+                move |call| {
+                    let ex = exec2.clone();
+                    let pol = Arc::clone(&pol2_exec);
+                    async move {
+                        ex.execute_with_policy(&call, ToolOrigin::Llm, Some(&pol))
+                            .await
+                    }
+                },
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(out2.tool_results.len(), 3);
+        assert!(out2.tool_results[0].ok && out2.tool_results[0].name == "file_find");
+        assert!(
+            out2.tool_results[1].ok && out2.tool_results[1].name == "file_open",
+            "1st file_open in parallel batch MUST succeed: {}",
+            out2.tool_results[1].summary
+        );
+        assert!(
+            !out2.tool_results[2].ok && out2.tool_results[2].name == "file_open",
+            "2nd file_open in same parallel batch MUST be denied"
+        );
+        assert!(out2.tool_results[2].summary.contains("at most one file_open"));
+        assert_eq!(*opened_paths.lock().unwrap(), vec![resume_path]);
+        assert!(shared_policy_2.single_safe_file_find_path().is_none());
     }
 }

@@ -3029,27 +3029,7 @@ impl BrowserManager {
             let extra_hosts = brand_query_domains(&needle);
             let mut best: Option<(u8, BrowserTab)> = None;
             for tab in tabs {
-                let title_lower = tab.title.to_lowercase();
-                let url_lower = tab.url.to_lowercase();
-                let host_lower = Url::parse(&tab.url)
-                    .ok()
-                    .and_then(|u| u.host_str().map(str::to_ascii_lowercase))
-                    .unwrap_or_default();
-
-                let score = if host_lower == needle
-                    || host_lower.ends_with(&format!(".{needle}"))
-                    || extra_hosts
-                        .iter()
-                        .any(|d| host_lower == *d || host_lower.ends_with(&format!(".{d}")))
-                {
-                    3
-                } else if title_lower.contains(&needle) {
-                    2
-                } else if url_lower.contains(&needle) {
-                    1
-                } else {
-                    0
-                };
+                let score = tab_query_match_score(&tab, &needle, extra_hosts);
 
                 if score > 0 && best.as_ref().is_none_or(|(s, _)| score > *s) {
                     best = Some((score, tab));
@@ -3166,35 +3146,16 @@ impl BrowserManager {
             let tabs = self.list_tabs(false, cancel).await?;
             let needle = raw_q.to_lowercase();
             let extra_hosts = brand_query_domains(&needle);
-            let mut candidates: Vec<((bool, bool, bool, u8), BrowserTab)> = Vec::new();
+            let mut candidates: Vec<((u8, bool, bool), BrowserTab)> = Vec::new();
             for tab in tabs {
                 if is_allowed_http_url(&tab.url).is_err() {
                     continue;
                 }
-                let title_lower = tab.title.to_lowercase();
-                let url_lower = tab.url.to_lowercase();
-                let host_lower = Url::parse(&tab.url)
-                    .ok()
-                    .and_then(|u| u.host_str().map(str::to_ascii_lowercase))
-                    .unwrap_or_default();
-
-                let match_score = if host_lower == needle
-                    || host_lower.ends_with(&format!(".{needle}"))
-                    || extra_hosts
-                        .iter()
-                        .any(|d| host_lower == *d || host_lower.ends_with(&format!(".{d}")))
-                {
-                    3
-                } else if title_lower.contains(&needle) {
-                    2
-                } else if url_lower.contains(&needle) {
-                    1
-                } else {
-                    0
-                };
+                let match_score = tab_query_match_score(&tab, &needle, extra_hosts);
 
                 if match_score > 0 {
-                    let rank = (match_score == 3, tab.audible, tab.active, match_score);
+                    // Rank strictly by match_score first; break ties by audible, then active.
+                    let rank = (match_score, tab.audible, tab.active);
                     candidates.push((rank, tab));
                 }
             }
@@ -3311,37 +3272,19 @@ impl BrowserManager {
             let is_mute_op = matches!(canon_action, "mute_tab" | "unmute_tab");
             let is_close_op = canon_action == "close_tab";
 
-            let mut best: Option<((bool, bool, bool, u8), BrowserTab)> = None;
+            let mut best: Option<((u8, bool, bool), BrowserTab)> = None;
             for tab in tabs {
-                let title_lower = tab.title.to_lowercase();
-                let url_lower = tab.url.to_lowercase();
-                let host_lower = Url::parse(&tab.url)
-                    .ok()
-                    .and_then(|u| u.host_str().map(str::to_ascii_lowercase))
-                    .unwrap_or_default();
-
-                let score = if host_lower == needle
-                    || host_lower.ends_with(&format!(".{needle}"))
-                    || extra_hosts
-                        .iter()
-                        .any(|d| host_lower == *d || host_lower.ends_with(&format!(".{d}")))
-                {
-                    3
-                } else if title_lower.contains(&needle) {
-                    2
-                } else if url_lower.contains(&needle) {
-                    1
-                } else {
-                    0
-                };
+                let score = tab_query_match_score(&tab, &needle, extra_hosts);
 
                 if score > 0 {
+                    // Rank strictly by match score first so title/host matches ALWAYS beat
+                    // an active tab whose URL happens to mention the query.
                     let rank = if is_mute_op {
-                        (score == 3, tab.audible, tab.active, score)
+                        (score, tab.audible, tab.active)
                     } else if is_close_op {
-                        (score == 3, tab.active, !tab.pinned, score)
+                        (score, !tab.pinned, tab.active)
                     } else {
-                        (score == 3, tab.active, false, score)
+                        (score, tab.active, false)
                     };
                     if best.as_ref().is_none_or(|(best_rank, _)| rank > *best_rank) {
                         best = Some((rank, tab));
@@ -5479,6 +5422,38 @@ fn brand_query_domains(query_lower: &str) -> &'static [&'static str] {
         "hacker news" | "hackernews" | "hn" => &["news.ycombinator.com"],
         "stack overflow" | "stackoverflow" => &["stackoverflow.com"],
         _ => &[],
+    }
+}
+
+/// Computes a relevance score for matching a lowercased `needle` query against a browser tab:
+/// - `4`: exact host, subdomain, or known brand domain match
+/// - `3`: exact case-insensitive title match
+/// - `2`: title contains query
+/// - `1`: URL contains query
+/// - `0`: no match
+fn tab_query_match_score(tab: &BrowserTab, needle: &str, extra_hosts: &[&str]) -> u8 {
+    let title_lower = tab.title.trim().to_lowercase();
+    let url_lower = tab.url.to_lowercase();
+    let host_lower = Url::parse(&tab.url)
+        .ok()
+        .and_then(|u| u.host_str().map(str::to_ascii_lowercase))
+        .unwrap_or_default();
+
+    if host_lower == needle
+        || host_lower.ends_with(&format!(".{needle}"))
+        || extra_hosts
+            .iter()
+            .any(|d| host_lower == *d || host_lower.ends_with(&format!(".{d}")))
+    {
+        4
+    } else if title_lower == needle {
+        3
+    } else if title_lower.contains(needle) {
+        2
+    } else if url_lower.contains(needle) {
+        1
+    } else {
+        0
     }
 }
 
@@ -10469,6 +10444,138 @@ mod tests {
             &[(10, "Alice".to_string())],
             "MUST type 'Alice' into 'Search or start new chat' (node 10), NEVER into Bob's chat composer (node 20)!"
         );
+
+        shutdown.cancel();
+        ext.abort();
+        let _ = srv_handle.await;
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn m4_review_sw2_tab_ranking_prioritizes_score_over_active_url_match() {
+        let dir = std::env::temp_dir().join(format!("orca-br-sw2-rank-{}", uuid::Uuid::new_v4()));
+        let sock = dir.join("browser.sock");
+        let cfg = BrowserConfig {
+            socket_path: Some(sock.to_string_lossy().into_owned()),
+            rpc_timeout_ms: 5000,
+            ..BrowserConfig::default()
+        };
+        let shutdown = CancellationToken::new();
+        let (mgr, srv_handle) = BrowserManager::start(cfg, shutdown.clone(), None)
+            .await
+            .unwrap();
+
+        let media_targets = Arc::new(Mutex::new(Vec::<i64>::new()));
+        let mt_clone = Arc::clone(&media_targets);
+
+        let ext = spawn_mock_extension(sock.clone(), move |req| {
+            let id = req["id"].as_str().unwrap_or("").to_string();
+            match req["type"].as_str().unwrap_or("") {
+                "list_tabs" => json!({
+                    "v": 1, "type": "response", "id": id, "ok": true,
+                    "result": {
+                        "tabs": [
+                            {
+                                "tab_id": 101,
+                                "window_id": 1,
+                                "index": 0,
+                                "active": true,
+                                "url": "https://www.google.com/search?q=figma",
+                                "title": "Google Search",
+                                "audible": true,
+                                "pinned": false
+                            },
+                            {
+                                "tab_id": 102,
+                                "window_id": 1,
+                                "index": 1,
+                                "active": false,
+                                "url": "https://www.figma.com/file/abc123/Landing",
+                                "title": "Landing – Figma",
+                                "audible": false,
+                                "pinned": false
+                            },
+                            {
+                                "tab_id": 103,
+                                "window_id": 1,
+                                "index": 2,
+                                "active": false,
+                                "url": "https://www.figma.com/file/pinned999/DesignSystem",
+                                "title": "Design System – Figma",
+                                "audible": false,
+                                "pinned": true
+                            }
+                        ]
+                    }
+                }),
+                "tab_control" => {
+                    let action = req["action"].as_str().unwrap_or("").to_string();
+                    let tab_id = req["tab_id"].as_i64().unwrap_or(-1);
+                    json!({
+                        "v": 1, "type": "response", "id": id, "ok": true,
+                        "result": {
+                            "action": action,
+                            "tab_id": tab_id,
+                            "origin": "https://www.figma.com",
+                            "closed_origin": "https://www.figma.com",
+                            "remaining_tabs": 2
+                        }
+                    })
+                }
+                "media_control" => {
+                    let tab_id = req["tab_id"].as_i64().unwrap_or(-1);
+                    mt_clone.lock().unwrap().push(tab_id);
+                    json!({
+                        "v": 1, "type": "response", "id": id, "ok": true,
+                        "result": {
+                            "tab_id": tab_id,
+                            "origin": "https://www.figma.com",
+                            "action": "pause",
+                            "volume_pct": 100,
+                            "muted": false,
+                            "paused": true,
+                            "playback_rate": 1.0,
+                            "current_time_secs": 0.0,
+                            "duration_secs": 10.0,
+                            "used_youtube_api": false
+                        }
+                    })
+                }
+                _ => json!({ "v": 1, "type": "response", "id": id, "ok": true, "result": {} }),
+            }
+        })
+        .await;
+        wait_connected(&mgr).await;
+
+        // SW2: "Close the Figma tab" MUST pick tab 102 ("Landing – Figma", title match score=2,
+        // unpinned) over active tab 101 (Google Search URL containing "figma", score=1) and
+        // over pinned tab 103 (same score=2, pinned)!
+        let close_res = mgr
+            .tab_control(
+                "close_tab",
+                None,
+                Some("figma"),
+                false,
+                false,
+                &CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            close_res.tab_id, 102,
+            "title-matching unpinned 'Landing – Figma' tab MUST beat active Google search URL match"
+        );
+
+        // SW2: media_control with tab_query MUST also prioritize score over active/audible URL match!
+        let media_res = mgr
+            .media_control(None, Some("figma"), "pause", None, &CancellationToken::new())
+            .await
+            .unwrap();
+        assert_eq!(
+            media_res.tab_id, 102,
+            "title-matching tab MUST beat active+audible URL-only coincidence in media_control"
+        );
+        assert_eq!(media_targets.lock().unwrap().as_slice(), &[102]);
 
         shutdown.cancel();
         ext.abort();

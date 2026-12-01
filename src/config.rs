@@ -434,6 +434,9 @@ models_dir = "~/custom-models"
             cfg.jobs.worker_sandbox,
             crate::harness::WorkerSandboxMode::Auto
         );
+        assert!(!cfg.jobs.agy_pass_gemini_api_key);
+        assert_eq!(cfg.jobs.agy_gemini_api_key_env, None);
+        assert!(cfg.jobs.isolate_worker_loopback);
         assert!(cfg.events.crash_triage_enabled);
         assert_eq!(cfg.events.crash_cooldown_secs, 300);
         assert!(cfg.browser.enabled);
@@ -596,6 +599,64 @@ min_ptt_duration_ms = 300
         std::fs::write(&p_bad, "[jobs]\nworker_sandbox = \"invalid\"\n").unwrap();
         let err = load_config_read_only(Some(&p_bad)).unwrap_err();
         assert!(matches!(err, ConfigError::Parse { .. }));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn jobs_sandbox_policy_defaults_overrides_and_env_var_validation() {
+        let dir = std::env::temp_dir().join(format!("orca-cfg-jobpol-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // 1. Omitted fields default to secure-by-default values (backward compatible).
+        let p_default = dir.join("default.toml");
+        std::fs::write(&p_default, "[jobs]\nmax_concurrent = 2\n").unwrap();
+        let cfg_default = load_config_read_only(Some(&p_default)).unwrap();
+        assert!(!cfg_default.jobs.agy_pass_gemini_api_key);
+        assert_eq!(cfg_default.jobs.agy_gemini_api_key_env, None);
+        assert!(cfg_default.jobs.isolate_worker_loopback);
+
+        // 2. Explicit opt-in fields parse cleanly.
+        let p_custom = dir.join("custom.toml");
+        std::fs::write(
+            &p_custom,
+            r#"
+[jobs]
+agy_pass_gemini_api_key = true
+agy_gemini_api_key_env = "ORCA_AGY_GEMINI_API_KEY"
+isolate_worker_loopback = false
+"#,
+        )
+        .unwrap();
+        let cfg_custom = load_config_read_only(Some(&p_custom)).unwrap();
+        assert!(cfg_custom.jobs.agy_pass_gemini_api_key);
+        assert_eq!(
+            cfg_custom.jobs.agy_gemini_api_key_env.as_deref(),
+            Some("ORCA_AGY_GEMINI_API_KEY")
+        );
+        assert_eq!(
+            cfg_custom.jobs.validated_agy_gemini_api_key_env(),
+            Some("ORCA_AGY_GEMINI_API_KEY")
+        );
+        assert!(!cfg_custom.jobs.isolate_worker_loopback);
+
+        // 3. Blank `agy_gemini_api_key_env` normalizes to `None`.
+        let p_blank = dir.join("blank.toml");
+        std::fs::write(&p_blank, "[jobs]\nagy_gemini_api_key_env = \"   \"\n").unwrap();
+        let cfg_blank = load_config_read_only(Some(&p_blank)).unwrap();
+        assert_eq!(cfg_blank.jobs.agy_gemini_api_key_env, None);
+
+        // 4. Invalid env var names fail cleanly with ConfigError::Parse.
+        for bad in ["lower_case", "BAD-NAME", "FOO=BAR", "HAS SPACE", "FOO$BAR"] {
+            let p_bad = dir.join(format!("bad-{}.toml", uuid::Uuid::new_v4()));
+            std::fs::write(&p_bad, format!("[jobs]\nagy_gemini_api_key_env = \"{bad}\"\n"))
+                .unwrap();
+            let err = load_config_read_only(Some(&p_bad)).unwrap_err();
+            assert!(
+                matches!(err, ConfigError::Parse { .. }),
+                "expected ConfigError::Parse for invalid env var name '{bad}', got {err:?}"
+            );
+        }
 
         let _ = std::fs::remove_dir_all(&dir);
     }

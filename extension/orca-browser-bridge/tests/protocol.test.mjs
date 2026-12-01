@@ -21,6 +21,7 @@ import {
   utf8JsonByteLength,
 } from "../protocol.js";
 import {
+  DEFAULT_HISTORY_NAV_WAIT_MS,
   KEEPALIVE_ALARM_NAME,
   createBridgeController,
   createRpcDispatcher,
@@ -179,9 +180,27 @@ test("isAllowedHttpUrl strictly allows only http:// and https://", () => {
   }
 });
 
-function createMockChrome(initialTabs) {
+function createMockChrome(initialTabs, options = {}) {
   let nextTabId = 100;
   const tabs = new Map(initialTabs.map((t, idx) => [t.id ?? `raw_${idx}`, { ...t }]));
+  const windowsMap = new Map();
+  for (const t of tabs.values()) {
+    if (Number.isInteger(t.windowId) && !windowsMap.has(t.windowId)) {
+      windowsMap.set(t.windowId, {
+        id: t.windowId,
+        type: t.windowType ?? "normal",
+      });
+    }
+  }
+  if (Array.isArray(options.windows)) {
+    for (const w of options.windows) {
+      windowsMap.set(w.id, { id: w.id, type: w.type ?? "normal" });
+    }
+  }
+  if (!windowsMap.has(1) && tabs.size === 0 && !Array.isArray(options.windows)) {
+    windowsMap.set(1, { id: 1, type: "normal" });
+  }
+  let lastFocusedWindowId = options.lastFocusedWindowId ?? 1;
   const updatedListeners = new Set();
   const removedListeners = new Set();
   const executeCalls = [];
@@ -191,12 +210,25 @@ function createMockChrome(initialTabs) {
     `data:image/jpeg;base64,${"A".repeat(opts.quality === 45 ? 100 : 50)}`;
   let customUpdateBehavior = null;
   let customCreateBehavior = null;
+  let customGoBackBehavior = null;
+  let customGoForwardBehavior = null;
+
+  function getWindowType(windowId) {
+    return windowsMap.get(windowId)?.type ?? "normal";
+  }
 
   const chromeApi = {
     tabsMap: tabs,
+    windowsMap,
     executeCalls,
     captureCalls,
     tabActionCalls,
+    setLastFocusedWindow(windowId) {
+      lastFocusedWindowId = windowId;
+    },
+    setWindowType(windowId, type) {
+      windowsMap.set(windowId, { id: windowId, type });
+    },
     setCaptureBehavior(fn) {
       captureBehavior = fn;
     },
@@ -205,6 +237,12 @@ function createMockChrome(initialTabs) {
     },
     setCreateBehavior(fn) {
       customCreateBehavior = fn;
+    },
+    setGoBackBehavior(fn) {
+      customGoBackBehavior = fn;
+    },
+    setGoForwardBehavior(fn) {
+      customGoForwardBehavior = fn;
     },
     emitTabUpdated(tabId, changeInfo, tabObj) {
       for (const fn of updatedListeners) fn(tabId, changeInfo, tabObj);
@@ -223,9 +261,16 @@ function createMockChrome(initialTabs) {
         let list = Array.from(tabs.values());
         if (q.active !== undefined) list = list.filter((t) => Boolean(t.active) === q.active);
         if (q.windowId !== undefined) list = list.filter((t) => t.windowId === q.windowId);
-        if (q.lastFocusedWindow) list = list.filter((t) => t.windowId === 1);
+        if (q.lastFocusedWindow) {
+          list = list.filter((t) => t.windowId === lastFocusedWindowId);
+        }
+        if (q.currentWindow) {
+          list = list.filter((t) => t.windowId === lastFocusedWindowId);
+        }
         if (q.windowType !== undefined) {
-          list = list.filter((t) => (t.windowType ?? "normal") === q.windowType);
+          list = list.filter(
+            (t) => (t.windowType ?? getWindowType(t.windowId)) === q.windowType,
+          );
         }
         return list.map((t) => ({ ...t }));
       },
@@ -291,6 +336,9 @@ function createMockChrome(initialTabs) {
         for (const fn of removedListeners) fn(id);
       },
       async goBack(id) {
+        if (customGoBackBehavior) {
+          return customGoBackBehavior(id, chromeApi);
+        }
         const t = tabs.get(id);
         if (!t) throw new Error(`No tab with id: ${id}`);
         tabActionCalls.push({ op: "goBack", id });
@@ -300,6 +348,9 @@ function createMockChrome(initialTabs) {
         }
       },
       async goForward(id) {
+        if (customGoForwardBehavior) {
+          return customGoForwardBehavior(id, chromeApi);
+        }
         const t = tabs.get(id);
         if (!t) throw new Error(`No tab with id: ${id}`);
         tabActionCalls.push({ op: "goForward", id });
@@ -342,7 +393,31 @@ function createMockChrome(initialTabs) {
       },
     },
     windows: {
+      async getLastFocused(queryInfo = {}) {
+        const allowed = Array.isArray(queryInfo?.windowTypes)
+          ? new Set(queryInfo.windowTypes)
+          : null;
+        let win = windowsMap.get(lastFocusedWindowId) ?? null;
+        if (win && allowed && !allowed.has(win.type)) {
+          win =
+            Array.from(windowsMap.values()).find((w) => allowed.has(w.type)) ??
+            null;
+        }
+        if (!win) {
+          throw new Error("No last-focused window");
+        }
+        const out = { id: win.id, type: win.type, focused: win.id === lastFocusedWindowId };
+        if (queryInfo?.populate) {
+          out.tabs = Array.from(tabs.values())
+            .filter((t) => t.windowId === win.id)
+            .map((t) => ({ ...t }));
+        }
+        return out;
+      },
       async update(id, props) {
+        if (props?.focused) {
+          lastFocusedWindowId = id;
+        }
         return { id, ...props };
       },
     },
@@ -1749,8 +1824,8 @@ test("M4 Phase 1B: tab_control handles close_tab (with pinned guard), history, r
     },
     {
       id: 5,
-      windowId: 1,
-      index: 4,
+      windowId: 2,
+      index: 0,
       active: true,
       windowType: "popup",
       url: "https://popup.example.com/auth",
@@ -2017,7 +2092,7 @@ test("M4 Phase 1B: tab_control handles close_tab (with pinned guard), history, r
     action: "close_tab",
     tab_id: 2,
     closed_origin: "https://mail.example.com",
-    remaining_tabs: 5,
+    remaining_tabs: 4,
   });
   assert.equal(chromeApi.tabsMap.has(2), false);
 
@@ -2036,7 +2111,7 @@ test("M4 Phase 1B: tab_control handles close_tab (with pinned guard), history, r
     action: "close_tab",
     tab_id: 1,
     closed_origin: "https://example.com",
-    remaining_tabs: 4,
+    remaining_tabs: 3,
   });
   assert.equal(chromeApi.tabsMap.has(1), false);
   assert.equal(chromeApi.tabsMap.has(5), true);
@@ -2131,7 +2206,9 @@ test("M4 Phase 1B: tab_control handles close_tab (with pinned guard), history, r
       assert.equal(rejected.ok, false);
       assert.equal(rejected.error.code, ERROR_CODES.restricted_url);
     }
-    const beforeCount = chromeApi.tabsMap.size;
+    const beforeWin1Count = Array.from(chromeApi.tabsMap.values()).filter(
+      (t) => t.windowId === 1,
+    ).length;
     const closedBlank = await handleRequest({
       v: 1,
       id: `tc-blank-close-${bt.id}`,
@@ -2144,7 +2221,7 @@ test("M4 Phase 1B: tab_control handles close_tab (with pinned guard), history, r
       action: "close_tab",
       tab_id: bt.id,
       closed_origin: "",
-      remaining_tabs: beforeCount - 1,
+      remaining_tabs: beforeWin1Count - 1,
     });
     assert.equal(chromeApi.tabsMap.has(bt.id), false);
   }
@@ -2647,4 +2724,321 @@ test("M7a: waitForTabNavigation and waitForTabCreation resolve partial_load on c
   assert.equal(listed.ok, true);
   assert.equal(listed.result.tabs.length, 1);
   assert.equal(listed.result.tabs[0].url, "");
+});
+
+test("M4 review K15: resolveTabForControl acts on focused --app web app and refuses popup/devtools without mutating window 1", async () => {
+  const chromeApi = createMockChrome(
+    [
+      {
+        id: 1,
+        windowId: 1,
+        index: 0,
+        active: true,
+        windowType: "normal",
+        url: "https://forms.example.com/draft",
+        title: "Unsaved Draft Form",
+        audible: false,
+        pinned: false,
+        status: "complete",
+      },
+      {
+        id: 20,
+        windowId: 2,
+        index: 0,
+        active: true,
+        windowType: "app",
+        url: "https://web.whatsapp.com/chat/1",
+        title: "WhatsApp",
+        audible: false,
+        pinned: false,
+        status: "complete",
+        _backUrl: "https://web.whatsapp.com/",
+        _backTitle: "WhatsApp Home",
+      },
+      {
+        id: 30,
+        windowId: 3,
+        index: 0,
+        active: true,
+        windowType: "popup",
+        url: "https://accounts.example.com/oauth",
+        title: "Sign in",
+        audible: false,
+        pinned: false,
+        status: "complete",
+      },
+    ],
+    {
+      windows: [
+        { id: 1, type: "normal" },
+        { id: 2, type: "app" },
+        { id: 3, type: "popup" },
+        { id: 4, type: "devtools" },
+        { id: 5, type: "panel" },
+        { id: 6, type: "normal" }, // normal window with no active tab
+      ],
+      lastFocusedWindowId: 2,
+    },
+  );
+
+  const { handleRequest } = createRpcDispatcher(chromeApi);
+
+  // 1. Focused Omarchy --app web app (window 2): reload_tab and go_back MUST act on tab 20,
+  //    NEVER on window 1's unrelated unsaved form tab!
+  const appReload = await handleRequest({
+    v: 1,
+    id: "k15-app-reload",
+    type: "tab_control",
+    action: "reload_tab",
+  });
+  assert.equal(appReload.ok, true);
+  assert.equal(appReload.result.tab_id, 20);
+  assert.equal(appReload.result.origin, "https://web.whatsapp.com");
+  assert.deepEqual(chromeApi.tabActionCalls[0], {
+    op: "reload",
+    id: 20,
+    opts: { bypassCache: false },
+  });
+
+  const appBack = await handleRequest({
+    v: 1,
+    id: "k15-app-back",
+    type: "tab_control",
+    action: "go_back",
+  });
+  assert.equal(appBack.ok, true);
+  assert.equal(appBack.result.tab_id, 20);
+  assert.equal(appBack.result.url, "https://web.whatsapp.com/");
+
+  const appClose = await handleRequest({
+    v: 1,
+    id: "k15-app-close",
+    type: "tab_control",
+    action: "close_tab",
+  });
+  assert.equal(appClose.ok, true);
+  assert.equal(appClose.result.tab_id, 20);
+  assert.equal(chromeApi.tabsMap.has(20), false);
+  // Window 1's tab 1 was NEVER touched!
+  assert.equal(chromeApi.tabsMap.has(1), true);
+  assert.equal(
+    chromeApi.tabActionCalls.some((c) => c.id === 1),
+    false,
+    "Window 1's tab MUST NEVER be mutated when window 2 (--app) is focused",
+  );
+
+  // 2. Focused popup / devtools / panel / empty normal window: ALL tab_control actions without
+  //    explicit tab_id MUST fail cleanly with no_active_tab and NEVER fall back to window 1!
+  const actionsBeforeRefusals = chromeApi.tabActionCalls.length;
+  const allActions = [
+    "close_tab",
+    "reload_tab",
+    "go_back",
+    "go_forward",
+    "pin_tab",
+    "unpin_tab",
+    "mute_tab",
+    "unmute_tab",
+    "duplicate_tab",
+  ];
+  for (const winId of [3, 4, 5, 6]) {
+    chromeApi.setLastFocusedWindow(winId);
+    for (const action of allActions) {
+      const res = await handleRequest({
+        v: 1,
+        id: `k15-refuse-w${winId}-${action}`,
+        type: "tab_control",
+        action,
+      });
+      assert.equal(
+        res.ok,
+        false,
+        `window ${winId} MUST refuse implicit ${action} rather than hitting window 1`,
+      );
+      assert.equal(res.error.code, ERROR_CODES.no_active_tab);
+    }
+  }
+  assert.equal(chromeApi.tabActionCalls.length, actionsBeforeRefusals);
+  assert.equal(chromeApi.tabsMap.has(1), true);
+});
+
+test("M4 review K19: go_back and go_forward wait for onUpdated and report navigating:true instead of old URL on timeout", async () => {
+  assert.ok(
+    DEFAULT_HISTORY_NAV_WAIT_MS >= 1200 && DEFAULT_HISTORY_NAV_WAIT_MS <= 1500,
+    `expected bounded default wait 1200-1500ms, got ${DEFAULT_HISTORY_NAV_WAIT_MS}`,
+  );
+
+  // 1. Real async go_back: goBack() resolves while tab is STILL on old page; onUpdated fires 30ms later.
+  const asyncBackApi = createMockChrome([
+    {
+      id: 1,
+      windowId: 1,
+      index: 0,
+      active: true,
+      url: "https://news.example.com/article-2",
+      title: "Article Two (Leaving)",
+      audible: false,
+      pinned: false,
+      status: "complete",
+    },
+  ]);
+  asyncBackApi.setGoBackBehavior(async (id, mock) => {
+    mock.tabActionCalls.push({ op: "goBack", id });
+    const t = mock.tabsMap.get(id);
+    // Simulate real Chrome: goBack resolves BEFORE URL changes!
+    setTimeout(() => {
+      t.status = "loading";
+      mock.emitTabUpdated(id, { status: "loading" }, { ...t });
+    }, 10);
+    setTimeout(() => {
+      t.url = "https://news.example.com/article-1";
+      mock.emitTabUpdated(
+        id,
+        { url: "https://news.example.com/article-1" },
+        { ...t },
+      );
+    }, 20);
+    setTimeout(() => {
+      t.title = "Article One (Destination)";
+      t.status = "complete";
+      mock.emitTabUpdated(id, { status: "complete" }, { ...t });
+    }, 35);
+  });
+  const { handleRequest: handleAsyncBack } = createRpcDispatcher(asyncBackApi, {
+    historyNavWaitMs: 300,
+  });
+  const backRes = await handleAsyncBack({
+    v: 1,
+    id: "k19-async-back",
+    type: "tab_control",
+    action: "go_back",
+  });
+  assert.equal(backRes.ok, true);
+  assert.deepEqual(backRes.result, {
+    action: "go_back",
+    tab_id: 1,
+    origin: "https://news.example.com",
+    url: "https://news.example.com/article-1",
+    title: "Article One (Destination)",
+  });
+
+  // 2. SPA go_forward (popstate updates URL while status remains "complete").
+  const spaFwdApi = createMockChrome([
+    {
+      id: 2,
+      windowId: 1,
+      index: 0,
+      active: true,
+      url: "https://app.example.com/step-1",
+      title: "Step 1",
+      audible: false,
+      pinned: false,
+      status: "complete",
+    },
+  ]);
+  spaFwdApi.setGoForwardBehavior(async (id, mock) => {
+    mock.tabActionCalls.push({ op: "goForward", id });
+    const t = mock.tabsMap.get(id);
+    setTimeout(() => {
+      t.url = "https://app.example.com/step-2";
+      t.title = "Step 2";
+      mock.emitTabUpdated(id, { url: t.url }, { ...t });
+    }, 15);
+  });
+  const { handleRequest: handleSpaFwd } = createRpcDispatcher(spaFwdApi, {
+    historyNavWaitMs: 300,
+  });
+  const spaFwdRes = await handleSpaFwd({
+    v: 1,
+    id: "k19-spa-fwd",
+    type: "tab_control",
+    action: "go_forward",
+  });
+  assert.equal(spaFwdRes.ok, true);
+  assert.deepEqual(spaFwdRes.result, {
+    action: "go_forward",
+    tab_id: 2,
+    origin: "https://app.example.com",
+    url: "https://app.example.com/step-2",
+    title: "Step 2",
+  });
+
+  // 3. Slow navigation where URL is STILL unchanged at timeout: MUST report navigating:true
+  //    and NEVER claim the old page's URL, title, or origin as the destination!
+  const slowApi = createMockChrome([
+    {
+      id: 3,
+      windowId: 1,
+      index: 0,
+      active: true,
+      url: "https://old.example.com/still-leaving",
+      title: "Old Page Title",
+      audible: false,
+      pinned: false,
+      status: "complete",
+    },
+  ]);
+  slowApi.setGoBackBehavior(async (id, mock) => {
+    mock.tabActionCalls.push({ op: "goBack", id });
+    // Intentionally leave tab.url unchanged past timeout
+  });
+  slowApi.setGoForwardBehavior(async (id, mock) => {
+    mock.tabActionCalls.push({ op: "goForward", id });
+    // Intentionally leave tab.url unchanged past timeout
+  });
+  const { handleRequest: handleSlow } = createRpcDispatcher(slowApi, {
+    historyNavWaitMs: 80,
+  });
+  const [slowBack, slowFwd] = await Promise.all([
+    handleSlow({ v: 1, id: "k19-slow-back", type: "tab_control", action: "go_back" }),
+    handleSlow({ v: 1, id: "k19-slow-fwd", type: "tab_control", action: "go_forward" }),
+  ]);
+  for (const [label, res, expectedAction] of [
+    ["go_back", slowBack, "go_back"],
+    ["go_forward", slowFwd, "go_forward"],
+  ]) {
+    assert.equal(res.ok, true, `${label} should resolve cleanly on timeout`);
+    assert.deepEqual(res.result, {
+      action: expectedAction,
+      tab_id: 3,
+      origin: "",
+      navigating: true,
+    });
+    assert.equal(res.result.url, undefined);
+    assert.equal(res.result.title, undefined);
+  }
+
+  // 4. Error from chrome.tabs.goBack (no prior page in history) rejects immediately without hanging.
+  const errApi = createMockChrome([
+    {
+      id: 4,
+      windowId: 1,
+      index: 0,
+      active: true,
+      url: "https://example.com/",
+      title: "Home",
+      audible: false,
+      pinned: false,
+      status: "complete",
+    },
+  ]);
+  errApi.setGoBackBehavior(async () => {
+    throw new Error("Cannot find a previous page in history.");
+  });
+  const { handleRequest: handleErr } = createRpcDispatcher(errApi, {
+    historyNavWaitMs: 1400,
+  });
+  const t0 = Date.now();
+  const noHistRes = await handleErr({
+    v: 1,
+    id: "k19-no-history",
+    type: "tab_control",
+    action: "go_back",
+  });
+  assert.equal(noHistRes.ok, false);
+  assert.equal(noHistRes.error.code, ERROR_CODES.internal_error);
+  assert.ok(
+    Date.now() - t0 < 500,
+    "failed goBack must reject immediately without waiting for navigation timeout",
+  );
 });

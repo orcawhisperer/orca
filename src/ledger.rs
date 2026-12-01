@@ -3607,18 +3607,15 @@ fn parse_tool_names(tool_calls_json: &str) -> Vec<String> {
 }
 
 fn is_sensitive_reflex_tool(tool_name: &str) -> bool {
-    matches!(
-        tool_name,
-        "read_clipboard"
-            | "write_clipboard"
-            | "screen_inspect"
-            | "web_search"
-            | "system_inspect"
-            | "get_job_details"
-            | "delegate_task"
-            | "control_job"
-    ) || tool_name.starts_with("browser_")
-        || tool_name.starts_with("memory_")
+    let norm = tool_name.trim().to_ascii_lowercase();
+    crate::actions::is_privacy_sensitive_tool_name(&norm)
+        || matches!(
+            norm.as_str(),
+            "delegate_task" | "control_job" | "bluetooth_control"
+        )
+        || norm.starts_with("browser_")
+        || norm.starts_with("memory_")
+        || norm.starts_with("file_")
 }
 
 fn sanitize_reflex_candidate_phrase(
@@ -4894,6 +4891,30 @@ fn is_tainting_tool_call(name: &str, args: &Value, data: Option<&Value>) -> bool
             | "memory_recall"
     ) {
         return true;
+    }
+    if norm == "bluetooth_control" {
+        let action = args
+            .get("action")
+            .and_then(Value::as_str)
+            .map(|s| s.trim().to_ascii_lowercase());
+        let data_taint = data
+            .and_then(|d| d.get("taint_untrusted"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let has_device_names = data.is_some_and(|d| {
+            d.get("devices")
+                .and_then(Value::as_array)
+                .is_some_and(|a| !a.is_empty())
+                || d.get("connected")
+                    .and_then(Value::as_array)
+                    .is_some_and(|a| !a.is_empty())
+                || d.get("name")
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| !s.trim().is_empty())
+        });
+        return data_taint
+            || has_device_names
+            || matches!(action.as_deref(), Some("list" | "status"));
     }
     if norm == "file_find" {
         if args
@@ -9123,5 +9144,60 @@ mod tests {
         let _ = fs::remove_dir_all(&root_a);
         let _ = fs::remove_dir_all(&root_b);
         let _ = fs::remove_dir_all(&cap_root);
+    }
+
+    #[test]
+    fn m4_p3_ledger_syncs_bluetooth_taint_and_sensitive_reflex_tools() {
+        // `is_tainting_tool_call` matches `actions.rs` for `bluetooth_control`:
+        // `list`, `status`, `taint_untrusted = true`, or any non-empty device name -> true;
+        // pure power toggles with no device names -> false.
+        assert!(is_tainting_tool_call(
+            "bluetooth_control",
+            &json!({ "action": "list" }),
+            None,
+        ));
+        assert!(is_tainting_tool_call(
+            "bluetooth_control",
+            &json!({ "action": "status" }),
+            None,
+        ));
+        assert!(is_tainting_tool_call(
+            "bluetooth_control",
+            &json!({ "action": "connect", "device": "AirPods" }),
+            Some(&json!({ "mac": "11:22:33:44:55:66", "name": "AirPods Pro", "connected": true })),
+        ));
+        assert!(is_tainting_tool_call(
+            "bluetooth_control",
+            &json!({ "action": "other" }),
+            Some(&json!({ "taint_untrusted": true })),
+        ));
+        assert!(!is_tainting_tool_call(
+            "bluetooth_control",
+            &json!({ "action": "power_on" }),
+            Some(&json!({ "powered": true })),
+        ));
+
+        // `is_sensitive_reflex_tool` stays in sync with `actions::is_privacy_sensitive_tool_name`
+        // for Bluetooth, local file tools, memory recall, and job delegation.
+        for tool in [
+            "bluetooth_control",
+            "file_find",
+            "file_open",
+            "file_preview",
+            "memory_recall",
+            "read_clipboard",
+            "write_clipboard",
+            "get_job_details",
+            "delegate_task",
+            "control_job",
+            "browser_read_page",
+        ] {
+            assert!(
+                is_sensitive_reflex_tool(tool),
+                "expected '{tool}' to be sensitive for reflex/privacy filtering"
+            );
+        }
+        assert!(!is_sensitive_reflex_tool("set_volume"));
+        assert!(!is_sensitive_reflex_tool("monitor_control"));
     }
 }

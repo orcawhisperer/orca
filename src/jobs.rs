@@ -23,7 +23,7 @@ use tracing::{info, warn};
 
 use crate::harness::{
     truncate_chars, truncate_utf8_bytes, validate_conversation_id, AgyAdapter, ClaudeAdapter,
-    CodexAdapter, HarnessAdapter, HarnessError, HarnessProgress, HarnessRunRequest,
+    CodexAdapter, HarnessAdapter, HarnessError, HarnessProgress, HarnessRunRequest, SandboxConfig,
     WorkerSandboxMode, MAX_FULL_RESPONSE_BYTES, MAX_STEPS, MAX_SUMMARY_CHARS,
 };
 use crate::quota;
@@ -233,6 +233,34 @@ impl Drop for ActiveJobGuard {
     }
 }
 
+/// Builds the default [`AgyAdapter`], [`ClaudeAdapter`], and [`CodexAdapter`] instances
+/// configured with idle timeout and `orcad`-owned [`SandboxConfig`] from [`JobsConfig`].
+fn build_default_adapters(cfg: &JobsConfig) -> (AgyAdapter, ClaudeAdapter, CodexAdapter) {
+    let idle = Duration::from_secs(cfg.idle_timeout_secs);
+    let sandbox_cfg = SandboxConfig::from_jobs_config(cfg);
+    (
+        AgyAdapter::new()
+            .with_idle_timeout(idle)
+            .with_sandbox_config(sandbox_cfg.clone()),
+        ClaudeAdapter::new()
+            .with_idle_timeout(idle)
+            .with_sandbox_config(sandbox_cfg.clone()),
+        CodexAdapter::new()
+            .with_idle_timeout(idle)
+            .with_sandbox_config(sandbox_cfg),
+    )
+}
+
+/// Launches a detached plain interactive shell terminal in `workdir` while enforcing the
+/// daemon's [`SandboxConfig`] environment scrubbing policy (e.g. stripping any configured
+/// dedicated `agy_gemini_api_key_env` alongside `GEMINI_API_KEY`, `GOOGLE_API_KEY`, and `ORCA_*`).
+fn open_plain_terminal_with_sandbox_config(
+    workdir: Option<&Path>,
+    cfg: &JobsConfig,
+) -> Result<(), HarnessError> {
+    crate::harness::open_plain_terminal_with_config(workdir, &SandboxConfig::from_jobs_config(cfg))
+}
+
 /// Thread-safe, cloneable async background job manager.
 #[derive(Clone)]
 pub struct JobManager {
@@ -248,12 +276,9 @@ impl JobManager {
         cfg: JobsConfig,
         retention_days: u32,
     ) -> Result<(Self, mpsc::UnboundedReceiver<JobEvent>), JobError> {
-        let idle = Duration::from_secs(cfg.idle_timeout_secs);
-        let adapters: Vec<Arc<dyn HarnessAdapter>> = vec![
-            Arc::new(AgyAdapter::new().with_idle_timeout(idle)),
-            Arc::new(ClaudeAdapter::new().with_idle_timeout(idle)),
-            Arc::new(CodexAdapter::new().with_idle_timeout(idle)),
-        ];
+        let (agy, claude, codex) = build_default_adapters(&cfg);
+        let adapters: Vec<Arc<dyn HarnessAdapter>> =
+            vec![Arc::new(agy), Arc::new(claude), Arc::new(codex)];
         Self::open_with_adapters(db_path, cfg, retention_days, adapters)
     }
 
@@ -1223,50 +1248,74 @@ impl JobManager {
     /// Opens an interactive terminal for a job in its target directory (confined `pending_review`
     /// worktree when present, otherwise `workdir`).
     ///
-    /// When the job has a valid `conversation_id` and its harness adapter is available, resumes
-    /// the interactive harness session (`agy`/`claude`/`codex --resume`). If the job has no
-    /// `conversation_id` yet (e.g. failed/cancelled early) OR its harness session cannot be
-    /// resumed, gracefully falls back to opening an interactive shell terminal in `target_dir`.
+    /// When the job has a valid `conversation_id`, its harness adapter is available, and its
+    /// persisted session artifact has not gone missing on disk, resumes the interactive harness
+    /// session (`agy`/`claude`/`codex --resume`). If the job has no `conversation_id` yet OR its
+    /// harness session cannot be resumed (including stale/deleted session files), gracefully falls
+    /// back to opening an interactive shell terminal in `target_dir`.
     ///
     /// If the target job (or another job sharing the same `conversation_id`) is currently running
-    /// headlessly, cleanly cancels and waits for the headless worker to flush & exit BEFORE
-    /// spawning the interactive terminal. Re-checks the lease after waiting and returns
-    /// [`JobError::ConversationBusy`] if the headless worker is still alive.
+    /// headlessly AND already has a valid `conversation_id`, cleanly cancels and waits for the
+    /// headless worker to flush & exit BEFORE spawning the interactive terminal. Re-checks the
+    /// lease after waiting and returns [`JobError::ConversationBusy`] if the headless worker is
+    /// still alive. If the target job is still starting without a `conversation_id`, opens its
+    /// folder in a plain shell WITHOUT cancelling or interrupting the running worker.
     pub async fn open_job_terminal(&self, job_id: Option<&str>) -> Result<JobSummary, JobError> {
         let detail = self.get_job(job_id)?;
-        let initial_valid_conv_id = detail
+        let db_valid_conv_id = detail
             .job
             .conversation_id
             .as_deref()
             .and_then(|raw| validate_conversation_id(raw).ok())
             .map(ToOwned::to_owned);
 
-        // Check if any live worker currently holds this job or conversation lease.
-        let live_wait = {
+        // Check if any live worker currently holds this conversation lease (or this job once a
+        // valid `conversation_id` exists).
+        //
+        // K22: NEVER cancel/interrupt a live starting worker that does NOT have a valid
+        // `conversation_id` yet — there is no session to resume, so open the project folder
+        // safely without touching the running worker.
+        let (initial_valid_conv_id, live_wait, worker_running_without_session) = {
             let active = self
                 .inner
                 .active
                 .lock()
                 .map_err(|_| JobError::LockPoisoned)?;
-            let owner_id = initial_valid_conv_id
-                .as_deref()
-                .and_then(|cid| active.conversation_leases.get(cid).cloned())
-                .or_else(|| {
-                    active
-                        .running
-                        .contains_key(&detail.job.id)
-                        .then(|| detail.job.id.clone())
+            let effective_conv_id = db_valid_conv_id.or_else(|| {
+                active
+                    .running
+                    .get(&detail.job.id)
+                    .and_then(|h| h.conversation_id.as_deref())
+                    .and_then(|raw| validate_conversation_id(raw).ok())
+                    .map(ToOwned::to_owned)
+            });
+
+            if let Some(ref cid) = effective_conv_id {
+                let owner_id = active
+                    .conversation_leases
+                    .get(cid)
+                    .cloned()
+                    .or_else(|| {
+                        active
+                            .running
+                            .contains_key(&detail.job.id)
+                            .then(|| detail.job.id.clone())
+                    });
+                let wait = owner_id.and_then(|oid| {
+                    active.running.get(&oid).map(|h| {
+                        (
+                            oid,
+                            h.cancel.clone(),
+                            h.done_rx.clone(),
+                            h.preserve_worktree_for_terminal.clone(),
+                        )
+                    })
                 });
-            owner_id.and_then(|oid| {
-                active.running.get(&oid).map(|h| {
-                    (
-                        oid,
-                        h.cancel.clone(),
-                        h.done_rx.clone(),
-                        h.preserve_worktree_for_terminal.clone(),
-                    )
-                })
-            })
+                (effective_conv_id, wait, false)
+            } else {
+                let still_starting = active.running.contains_key(&detail.job.id);
+                (None, None, still_starting)
+            }
         };
 
         if let Some((owner_id, cancel_token, mut done_rx, preserve_wt)) = live_wait {
@@ -1315,13 +1364,22 @@ impl JobManager {
         // H2: Re-read `detail` AFTER any active worker exited so we observe the fresh
         // post-cancel `conversation_id`, `worktree_state`, and `worktree_path`!
         let detail = self.get_job(Some(&detail.job.id))?;
-        let valid_conv_id = detail
-            .job
-            .conversation_id
-            .as_deref()
-            .and_then(|raw| validate_conversation_id(raw).ok())
-            .map(ToOwned::to_owned);
+        let valid_conv_id = if worker_running_without_session {
+            // K22: The starting worker was deliberately left running — never race a concurrent
+            // harness resume against it even if a conversation_id arrived right after our check.
+            None
+        } else {
+            detail
+                .job
+                .conversation_id
+                .as_deref()
+                .and_then(|raw| validate_conversation_id(raw).ok())
+                .map(ToOwned::to_owned)
+                .or(initial_valid_conv_id)
+        };
 
+        let home = self.effective_home_dir();
+        let has_custom_home = self.inner.home_dir_override.is_some();
         let wt_root = self.effective_worktrees_root();
         let confined_wt = if detail.job.worktree_state.as_deref() == Some("pending_review") {
             detail
@@ -1336,7 +1394,6 @@ impl JobManager {
         let target_dir = if let Some(wt_dir) = confined_wt {
             wt_dir
         } else {
-            let home = self.effective_home_dir();
             validate_workdir_with_home(
                 Some(Path::new(&detail.job.workdir)),
                 self.inner.cfg.default_workdir.as_deref(),
@@ -1350,27 +1407,58 @@ impl JobManager {
         let harness_key = detail.job.harness.trim().to_ascii_lowercase();
         let registered_adapter = self.inner.adapters.get(&harness_key).cloned();
 
-        if let Some(ref cid) = valid_conv_id {
+        if worker_running_without_session {
+            info!(
+                job_id = %detail.job.id,
+                harness = %detail.job.harness,
+                dir = %target_dir.display(),
+                "job is still starting without conversation_id; opening folder without cancelling worker"
+            );
+        } else if let Some(ref cid) = valid_conv_id {
             if let Some(ref adapter) = registered_adapter {
                 if adapter.is_available() {
-                    match adapter.open_in_terminal(cid, workdir_opt, detail.job.mode) {
-                        Ok(()) => {
-                            info!(
-                                job_id = %detail.job.id,
-                                harness = %detail.job.harness,
-                                dir = %target_dir.display(),
-                                "opened harness session in interactive terminal"
-                            );
-                            return Ok(detail.job);
-                        }
-                        Err(err) => {
-                            warn!(
-                                job_id = %detail.job.id,
-                                harness = %detail.job.harness,
-                                dir = %target_dir.display(),
-                                error = %err,
-                                "failed to resume harness session in terminal; falling back to project directory"
-                            );
+                    let harness_for_check = harness_key.clone();
+                    let cid_for_check = cid.clone();
+                    let home_for_check = home.clone();
+                    let session_likely_exists = tokio::task::spawn_blocking(move || {
+                        harness_session_artifact_likely_exists(
+                            &harness_for_check,
+                            &cid_for_check,
+                            &home_for_check,
+                            has_custom_home,
+                        )
+                    })
+                    .await
+                    .unwrap_or(true);
+
+                    if !session_likely_exists {
+                        warn!(
+                            job_id = %detail.job.id,
+                            harness = %detail.job.harness,
+                            conversation_id = %cid,
+                            dir = %target_dir.display(),
+                            "persisted harness session artifact missing on disk; falling back to project directory"
+                        );
+                    } else {
+                        match adapter.open_in_terminal(cid, workdir_opt, detail.job.mode) {
+                            Ok(()) => {
+                                info!(
+                                    job_id = %detail.job.id,
+                                    harness = %detail.job.harness,
+                                    dir = %target_dir.display(),
+                                    "opened harness session in interactive terminal"
+                                );
+                                return Ok(detail.job);
+                            }
+                            Err(err) => {
+                                warn!(
+                                    job_id = %detail.job.id,
+                                    harness = %detail.job.harness,
+                                    dir = %target_dir.display(),
+                                    error = %err,
+                                    "failed to resume harness session in terminal; falling back to project directory"
+                                );
+                            }
                         }
                     }
                 } else {
@@ -1409,7 +1497,7 @@ impl JobManager {
 
         let fallback_res = match registered_adapter {
             Some(adapter) => adapter.open_directory_in_terminal(Some(existing_dir)),
-            None => crate::harness::open_plain_terminal(Some(existing_dir)),
+            None => open_plain_terminal_with_sandbox_config(Some(existing_dir), &self.inner.cfg),
         };
 
         if let Err(err) = fallback_res {
@@ -2970,6 +3058,181 @@ fn resolve_trusted_worktree_git_admin_dir(
     worktree_path: &Path,
 ) -> Option<PathBuf> {
     worktree::resolve_trusted_worktree_git_dir(repo_root, worktree_path).ok()
+}
+
+/// Maximum directory entries inspected during conservative on-disk harness session pre-checks.
+const MAX_SESSION_SCAN_ENTRIES: usize = 4096;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SessionScanResult {
+    Found,
+    NotFound,
+    Inconclusive,
+}
+
+fn dir_has_prefix_or_exact(dir: &Path, cid: &str, max_entries: usize) -> SessionScanResult {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return SessionScanResult::Inconclusive;
+    };
+    let dot_prefix = format!("{cid}.");
+    for (scanned, entry_res) in entries.enumerate() {
+        if scanned >= max_entries {
+            return SessionScanResult::Inconclusive;
+        }
+        let Ok(entry) = entry_res else {
+            return SessionScanResult::Inconclusive;
+        };
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        if name_str == cid || name_str.starts_with(&dot_prefix) {
+            return SessionScanResult::Found;
+        }
+    }
+    SessionScanResult::NotFound
+}
+
+fn tree_contains_id_in_filename(
+    root: &Path,
+    cid: &str,
+    max_depth: usize,
+    max_entries: usize,
+) -> SessionScanResult {
+    let mut stack = vec![(root.to_path_buf(), 0usize)];
+    let mut scanned = 0usize;
+
+    while let Some((dir, depth)) = stack.pop() {
+        let Ok(entries) = fs::read_dir(&dir) else {
+            return SessionScanResult::Inconclusive;
+        };
+        for entry_res in entries {
+            if scanned >= max_entries {
+                return SessionScanResult::Inconclusive;
+            }
+            scanned += 1;
+            let Ok(entry) = entry_res else {
+                return SessionScanResult::Inconclusive;
+            };
+            let name = entry.file_name();
+            if name.to_string_lossy().contains(cid) {
+                return SessionScanResult::Found;
+            }
+            if depth < max_depth {
+                // Use symlink-safe `file_type()` so symlink loops can never recurse infinitely.
+                match entry.file_type() {
+                    Ok(ft) if ft.is_dir() => stack.push((entry.path(), depth + 1)),
+                    Ok(_) => {}
+                    Err(_) => return SessionScanResult::Inconclusive,
+                }
+            }
+        }
+    }
+    SessionScanResult::NotFound
+}
+
+/// Conservative pre-check for whether a persisted harness session artifact still exists on disk
+/// before launching a detached `--resume` terminal (K25).
+///
+/// Returns `false` ONLY when the harness's known on-disk session root directory exists under
+/// `home` AND a complete, error-free scan finds no matching artifact for `conversation_id`.
+/// Whenever the session root is absent, unreadable, truncated by the scan cap, or belongs to an
+/// unknown harness, returns `true` so valid sessions stored elsewhere are never falsely skipped.
+fn harness_session_artifact_likely_exists(
+    harness_key: &str,
+    conversation_id: &str,
+    home: &Path,
+    has_custom_home: bool,
+) -> bool {
+    let Ok(cid) = validate_conversation_id(conversation_id) else {
+        return false;
+    };
+
+    match harness_key {
+        "agy" => {
+            let agy_cli_root = home.join(".gemini").join("antigravity-cli");
+            let candidate_roots = [
+                agy_cli_root.join("brain"),
+                agy_cli_root.join("conversations"),
+            ];
+            let mut saw_existing_root = false;
+            for root in &candidate_roots {
+                if !root.is_dir() {
+                    continue;
+                }
+                saw_existing_root = true;
+                if root.join(cid).exists() {
+                    return true;
+                }
+                match dir_has_prefix_or_exact(root, cid, MAX_SESSION_SCAN_ENTRIES) {
+                    SessionScanResult::Found | SessionScanResult::Inconclusive => return true,
+                    SessionScanResult::NotFound => {}
+                }
+            }
+            !saw_existing_root
+        }
+        "claude" => {
+            let claude_root = if !has_custom_home {
+                std::env::var_os("CLAUDE_CONFIG_DIR")
+                    .filter(|v| !v.is_empty())
+                    .map(PathBuf::from)
+                    .unwrap_or_else(|| home.join(".claude"))
+            } else {
+                home.join(".claude")
+            };
+            let projects_root = claude_root.join("projects");
+            if !projects_root.is_dir() {
+                return true;
+            }
+            let jsonl_name = format!("{cid}.jsonl");
+            if projects_root.join(&jsonl_name).exists() || projects_root.join(cid).exists() {
+                return true;
+            }
+            let Ok(entries) = fs::read_dir(&projects_root) else {
+                return true;
+            };
+            for (scanned, entry_res) in entries.enumerate() {
+                if scanned >= MAX_SESSION_SCAN_ENTRIES {
+                    return true;
+                }
+                let Ok(entry) = entry_res else {
+                    return true;
+                };
+                let project_dir = entry.path();
+                if project_dir.is_dir()
+                    && (project_dir.join(&jsonl_name).exists() || project_dir.join(cid).exists())
+                {
+                    return true;
+                }
+            }
+            false
+        }
+        "codex" => {
+            let codex_root = if !has_custom_home {
+                std::env::var_os("CODEX_HOME")
+                    .filter(|v| !v.is_empty())
+                    .map(PathBuf::from)
+                    .unwrap_or_else(|| home.join(".codex"))
+            } else {
+                home.join(".codex")
+            };
+            let candidate_roots = [
+                codex_root.join("sessions"),
+                codex_root.join("archived_sessions"),
+            ];
+            let mut saw_existing_root = false;
+            for root in &candidate_roots {
+                if !root.is_dir() {
+                    continue;
+                }
+                saw_existing_root = true;
+                match tree_contains_id_in_filename(root, cid, 4, MAX_SESSION_SCAN_ENTRIES) {
+                    SessionScanResult::Found | SessionScanResult::Inconclusive => return true,
+                    SessionScanResult::NotFound => {}
+                }
+            }
+            !saw_existing_root
+        }
+        _ => true,
+    }
 }
 
 #[cfg(test)]
@@ -4591,5 +4854,386 @@ mod tests {
         }
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn open_job_terminal_does_not_cancel_starting_job_without_conversation_id() {
+        let home = make_fake_home();
+        let proj = home.join("Work").join("orca");
+
+        // K22: A live running/starting job that has NOT emitted a conversation_id yet must NOT
+        // be cancelled when `open_job_terminal` is called; instead a plain shell opens in its
+        // project folder and the running worker continues to completion undisturbed.
+        let starting_adapter = Arc::new(
+            MockAdapter::new("unused-conv")
+                .without_conversation_id()
+                .with_delay(Duration::from_millis(250)),
+        );
+        let term_opens = starting_adapter.terminal_opens.clone();
+        let dir_opens = starting_adapter.directory_opens.clone();
+        let (mgr, mut rx) = JobManager::open_in_memory_with_home(
+            cfg_for_home(&home),
+            vec![starting_adapter],
+            home.clone(),
+        )
+        .unwrap();
+
+        let job = mgr
+            .submit_job(SubmitJobRequest {
+                goal: "Still starting without session id".to_string(),
+                workdir: Some(proj.clone()),
+                mode: JobMode::Plan,
+                effort: JobEffort::Low,
+                harness: None,
+            })
+            .await
+            .unwrap();
+
+        // Let the worker enter Running state (with conversation_id == None).
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let pre = mgr.get_job(Some(&job.id)).unwrap().job;
+        assert_eq!(pre.status, JobStatus::Running);
+        assert!(pre.conversation_id.is_none());
+
+        let opened = mgr.open_job_terminal(Some(&job.id)).await.unwrap();
+        assert_eq!(opened.id, job.id);
+        assert_eq!(
+            opened.status,
+            JobStatus::Running,
+            "open_job_terminal MUST NOT cancel a starting job without conversation_id"
+        );
+        assert!(opened.conversation_id.is_none());
+        assert!(
+            term_opens.lock().unwrap().is_empty(),
+            "must not launch harness --resume when no conversation_id exists"
+        );
+        assert_eq!(
+            dir_opens.lock().unwrap().as_slice(),
+            &[Some(fs::canonicalize(&proj).unwrap())],
+            "must open project directory in plain shell instead"
+        );
+
+        // Verify the worker was genuinely undisturbed and completes cleanly (never Cancelled!).
+        let completed = loop {
+            let ev = tokio::time::timeout(Duration::from_secs(3), rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            match ev {
+                JobEvent::Completed(d) if d.job.id == job.id => break d,
+                JobEvent::Cancelled(s) if s.id == job.id => {
+                    panic!("starting job was unexpectedly cancelled by open_job_terminal!")
+                }
+                _ => {}
+            }
+        };
+        assert_eq!(completed.job.status, JobStatus::Completed);
+
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    #[tokio::test]
+    async fn open_job_terminal_falls_back_to_plain_shell_when_persisted_session_artifact_missing() {
+        let home = make_fake_home();
+        let proj = home.join("Work").join("orca");
+
+        // 1. Conservative behavior: when known session roots do NOT exist yet under `home`,
+        //    pre-check returns `true` so valid sessions in custom locations are never skipped.
+        assert!(harness_session_artifact_likely_exists(
+            "agy",
+            "conv-any-1111",
+            &home,
+            true
+        ));
+        assert!(harness_session_artifact_likely_exists(
+            "claude",
+            "sess-any-1111",
+            &home,
+            true
+        ));
+        assert!(harness_session_artifact_likely_exists(
+            "codex",
+            "thread-any-1111",
+            &home,
+            true
+        ));
+        assert!(harness_session_artifact_likely_exists(
+            "custom-harness",
+            "conv-any-1111",
+            &home,
+            true
+        ));
+
+        // 2. AGY: create `~/.gemini/antigravity-cli/brain` with ONLY a different session.
+        let agy_brain = home.join(".gemini").join("antigravity-cli").join("brain");
+        fs::create_dir_all(agy_brain.join("conv-live-present")).unwrap();
+        assert!(harness_session_artifact_likely_exists(
+            "agy",
+            "conv-live-present",
+            &home,
+            true
+        ));
+        assert!(
+            !harness_session_artifact_likely_exists("agy", "conv-stale-missing", &home, true),
+            "missing AGY session inside existing brain root must be detected as stale"
+        );
+
+        // AGY conversations/<cid>.pb fallback also recognized as present.
+        let agy_convs = home
+            .join(".gemini")
+            .join("antigravity-cli")
+            .join("conversations");
+        fs::create_dir_all(&agy_convs).unwrap();
+        fs::write(agy_convs.join("conv-pb-only.pb"), b"pb").unwrap();
+        assert!(harness_session_artifact_likely_exists(
+            "agy",
+            "conv-pb-only",
+            &home,
+            true
+        ));
+
+        // 3. Claude: `~/.claude/projects/<encoded>/<cid>.jsonl`
+        let claude_proj = home
+            .join(".claude")
+            .join("projects")
+            .join("-home-orca-Work-orca");
+        fs::create_dir_all(&claude_proj).unwrap();
+        fs::write(claude_proj.join("claude-present-1.jsonl"), "{}\n").unwrap();
+        assert!(harness_session_artifact_likely_exists(
+            "claude",
+            "claude-present-1",
+            &home,
+            true
+        ));
+        assert!(!harness_session_artifact_likely_exists(
+            "claude",
+            "claude-stale-999",
+            &home,
+            true
+        ));
+
+        // 4. Codex: `~/.codex/sessions/YYYY/MM/DD/rollout-...-<cid>.jsonl`
+        let codex_day = home
+            .join(".codex")
+            .join("sessions")
+            .join("2026")
+            .join("12")
+            .join("01");
+        fs::create_dir_all(&codex_day).unwrap();
+        fs::write(
+            codex_day.join("rollout-2026-12-01T10-00-00-codex-present-1.jsonl"),
+            "{}\n",
+        )
+        .unwrap();
+        assert!(harness_session_artifact_likely_exists(
+            "codex",
+            "codex-present-1",
+            &home,
+            true
+        ));
+        assert!(!harness_session_artifact_likely_exists(
+            "codex",
+            "codex-stale-999",
+            &home,
+            true
+        ));
+
+        // 5. End-to-end K25 through `open_job_terminal`:
+        //    Stale AGY session (`conv-stale-missing`) falls back to plain shell (`directory_opens`)
+        //    without calling `open_in_terminal`, whereas present session (`conv-live-present`)
+        //    resumes via `open_in_terminal`!
+        let agy_stale_adapter = Arc::new(MockAdapter::named("agy", "conv-stale-missing"));
+        let stale_terms = agy_stale_adapter.terminal_opens.clone();
+        let stale_dirs = agy_stale_adapter.directory_opens.clone();
+        let claude_stale_adapter = Arc::new(MockAdapter::named("claude", "claude-stale-999"));
+        let claude_terms = claude_stale_adapter.terminal_opens.clone();
+        let claude_dirs = claude_stale_adapter.directory_opens.clone();
+        let (mgr, mut rx) = JobManager::open_in_memory_with_home(
+            cfg_for_home(&home),
+            vec![agy_stale_adapter, claude_stale_adapter],
+            home.clone(),
+        )
+        .unwrap();
+
+        let j_agy_stale = mgr
+            .submit_job(SubmitJobRequest {
+                goal: "Stale agy session".to_string(),
+                workdir: Some(proj.clone()),
+                mode: JobMode::Plan,
+                effort: JobEffort::Low,
+                harness: Some("agy".to_string()),
+            })
+            .await
+            .unwrap();
+        loop {
+            let ev = tokio::time::timeout(Duration::from_secs(3), rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            if matches!(ev, JobEvent::Completed(ref d) if d.job.id == j_agy_stale.id) {
+                break;
+            }
+        }
+        let opened_stale = mgr.open_job_terminal(Some(&j_agy_stale.id)).await.unwrap();
+        assert_eq!(opened_stale.id, j_agy_stale.id);
+        assert!(
+            stale_terms.lock().unwrap().is_empty(),
+            "stale AGY session must NOT invoke detached open_in_terminal"
+        );
+        assert_eq!(
+            stale_dirs.lock().unwrap().as_slice(),
+            &[Some(fs::canonicalize(&proj).unwrap())],
+            "stale AGY session must fall back cleanly to plain shell in project dir"
+        );
+
+        let j_claude_stale = mgr
+            .submit_job(SubmitJobRequest {
+                goal: "Stale claude session".to_string(),
+                workdir: Some(proj.clone()),
+                mode: JobMode::Plan,
+                effort: JobEffort::Low,
+                harness: Some("claude".to_string()),
+            })
+            .await
+            .unwrap();
+        loop {
+            let ev = tokio::time::timeout(Duration::from_secs(3), rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            if matches!(ev, JobEvent::Completed(ref d) if d.job.id == j_claude_stale.id) {
+                break;
+            }
+        }
+        let opened_claude_stale = mgr
+            .open_job_terminal(Some(&j_claude_stale.id))
+            .await
+            .unwrap();
+        assert_eq!(opened_claude_stale.id, j_claude_stale.id);
+        assert!(claude_terms.lock().unwrap().is_empty());
+        assert_eq!(
+            claude_dirs.lock().unwrap().as_slice(),
+            &[Some(fs::canonicalize(&proj).unwrap())]
+        );
+
+        // Now verify a PRESENT session still launches `open_in_terminal` normally!
+        let agy_live_adapter = Arc::new(MockAdapter::named("agy", "conv-live-present"));
+        let live_terms = agy_live_adapter.terminal_opens.clone();
+        let live_dirs = agy_live_adapter.directory_opens.clone();
+        let (mgr_live, mut rx_live) = JobManager::open_in_memory_with_home(
+            cfg_for_home(&home),
+            vec![agy_live_adapter],
+            home.clone(),
+        )
+        .unwrap();
+        let j_live = mgr_live
+            .submit_job(SubmitJobRequest {
+                goal: "Present agy session".to_string(),
+                workdir: Some(proj.clone()),
+                mode: JobMode::Plan,
+                effort: JobEffort::Low,
+                harness: Some("agy".to_string()),
+            })
+            .await
+            .unwrap();
+        loop {
+            let ev = tokio::time::timeout(Duration::from_secs(3), rx_live.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            if matches!(ev, JobEvent::Completed(ref d) if d.job.id == j_live.id) {
+                break;
+            }
+        }
+        mgr_live.open_job_terminal(Some(&j_live.id)).await.unwrap();
+        assert_eq!(live_terms.lock().unwrap().len(), 1);
+        assert_eq!(live_terms.lock().unwrap()[0].0, "conv-live-present");
+        assert!(live_dirs.lock().unwrap().is_empty());
+
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn job_manager_propagates_sandbox_config_to_harness_adapters() {
+        let root = std::env::temp_dir().join(format!("orca-jobs-sbxcfg-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&root).unwrap();
+        let db_default = root.join("default.db");
+        let db_custom = root.join("custom.db");
+
+        // 1. Secure-by-default JobsConfig propagates default SandboxConfig to all 3 adapters.
+        let default_cfg = JobsConfig::default();
+        let expected_default = SandboxConfig::from_jobs_config(&default_cfg);
+        assert!(!expected_default.agy_pass_gemini_api_key);
+        assert_eq!(expected_default.agy_gemini_api_key_env, None);
+        assert!(expected_default.isolate_worker_loopback);
+
+        let (agy_def, claude_def, codex_def) = build_default_adapters(&default_cfg);
+        let expected_default_dbg = format!("sandbox_config: {expected_default:?}");
+        for (name, dbg) in [
+            ("agy", format!("{agy_def:?}")),
+            ("claude", format!("{claude_def:?}")),
+            ("codex", format!("{codex_def:?}")),
+        ] {
+            assert!(
+                dbg.contains(&expected_default_dbg),
+                "default {name} adapter missing propagated SandboxConfig: {dbg}"
+            );
+        }
+        let (mgr_def, _rx_def) = JobManager::open(&db_default, default_cfg, 0).unwrap();
+        assert_eq!(
+            SandboxConfig::from_jobs_config(mgr_def.config()),
+            expected_default
+        );
+        assert!(mgr_def.inner.adapters.contains_key("agy"));
+        assert!(mgr_def.inner.adapters.contains_key("claude"));
+        assert!(mgr_def.inner.adapters.contains_key("codex"));
+
+        // 2. Explicit overrides propagate identically to AgyAdapter, ClaudeAdapter, and CodexAdapter.
+        let custom_cfg = JobsConfig {
+            agy_pass_gemini_api_key: true,
+            agy_gemini_api_key_env: Some("CUSTOM_AGY_KEY".to_string()),
+            isolate_worker_loopback: false,
+            ..JobsConfig::default()
+        };
+        let expected_custom = SandboxConfig::from_jobs_config(&custom_cfg);
+        assert!(expected_custom.agy_pass_gemini_api_key);
+        assert_eq!(
+            expected_custom.agy_gemini_api_key_env.as_deref(),
+            Some("CUSTOM_AGY_KEY")
+        );
+        assert!(!expected_custom.isolate_worker_loopback);
+
+        let (agy_cust, claude_cust, codex_cust) = build_default_adapters(&custom_cfg);
+        let expected_custom_dbg = format!("sandbox_config: {expected_custom:?}");
+        for (name, dbg) in [
+            ("agy", format!("{agy_cust:?}")),
+            ("claude", format!("{claude_cust:?}")),
+            ("codex", format!("{codex_cust:?}")),
+        ] {
+            assert!(
+                dbg.contains(&expected_custom_dbg),
+                "custom {name} adapter missing propagated SandboxConfig: {dbg}"
+            );
+        }
+        let (mgr_cust, _rx_cust) = JobManager::open(&db_custom, custom_cfg, 0).unwrap();
+        let mgr_sandbox_cfg = SandboxConfig::from_jobs_config(mgr_cust.config());
+        assert_eq!(mgr_sandbox_cfg, expected_custom);
+        assert!(mgr_cust.inner.adapters.contains_key("agy"));
+        assert!(mgr_cust.inner.adapters.contains_key("claude"));
+        assert!(mgr_cust.inner.adapters.contains_key("codex"));
+
+        // 3. Dedicated key env var is scrubbed from plain-shell/non-agy env plans.
+        let plain_plan = crate::harness::sandbox::resolve_harness_env_plan(None, &mgr_sandbox_cfg);
+        assert!(plain_plan
+            .remove_keys
+            .iter()
+            .any(|k| k == "CUSTOM_AGY_KEY"));
+        assert!(plain_plan
+            .remove_keys
+            .iter()
+            .any(|k| k == "GEMINI_API_KEY"));
+        assert!(plain_plan.inject_gemini_api_key.is_none());
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

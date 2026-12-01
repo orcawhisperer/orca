@@ -11,7 +11,7 @@ pub mod sandbox;
 pub use agy::AgyAdapter;
 pub use claude::ClaudeAdapter;
 pub use codex::CodexAdapter;
-pub use sandbox::WorkerSandboxMode;
+pub use sandbox::{SandboxConfig, WorkerSandboxMode};
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -375,8 +375,9 @@ pub(crate) fn is_executable_file(path: &Path) -> bool {
     }
 }
 
-/// Resolves `uwsm-app` for launching detached Wayland terminals in their own systemd app scope
-/// so opened terminals outlive `orcad.service` restarts.
+/// Resolves `uwsm-app` for launching detached Wayland terminals as transient user systemd
+/// services (`uwsm-app -t service`) so opened terminals outlive `orcad.service` restarts and do
+/// NOT inherit `orcad.service`'s `NoNewPrivileges=true` (allowing interactive `sudo` in shells).
 pub(crate) fn resolve_uwsm_app_bin(explicit: Option<&Path>) -> Option<PathBuf> {
     if let Some(p) = explicit {
         return is_executable_file(p).then(|| p.to_path_buf());
@@ -409,6 +410,24 @@ pub(crate) fn resolve_xdg_terminal_exec_bin(explicit: Option<&Path>) -> Option<P
     None
 }
 
+/// Formats `--dir=<path>/` for `xdg-terminal-exec`.
+///
+/// `xdg-terminal-exec` parses `--dir=*` via POSIX `sh` `IFS='=' read -r _opt XTE__DIRVAL`,
+/// which strips trailing `=` characters from the directory value. Ensuring a single trailing `/`
+/// for non-root directories guarantees `=` is never the final character while keeping the path
+/// semantically identical (leaving `"/"` as `"--dir=/"`).
+pub(crate) fn format_xdg_terminal_dir_arg(dir: &Path) -> Option<String> {
+    let raw = dir.to_string_lossy();
+    if raw.is_empty() {
+        return None;
+    }
+    if raw.ends_with('/') {
+        Some(format!("--dir={raw}"))
+    } else {
+        Some(format!("--dir={raw}/"))
+    }
+}
+
 fn build_terminal_command(
     uwsm_app_bin: Option<&Path>,
     xdg_terminal_exec_bin: Option<&Path>,
@@ -418,8 +437,8 @@ fn build_terminal_command(
 ) -> Result<(PathBuf, Vec<String>), HarnessError> {
     if let Some(xte) = xdg_terminal_exec_bin {
         let mut xte_args = Vec::new();
-        if let Some(dir) = workdir {
-            xte_args.push(format!("--dir={}", dir.display()));
+        if let Some(dir) = workdir.and_then(format_xdg_terminal_dir_arg) {
+            xte_args.push(dir);
         }
         if let Some((harness_bin, harness_args)) = command {
             // Explicit `--` stops `xdg-terminal-exec` from scanning harness args for `-h`/`--help`
@@ -429,7 +448,14 @@ fn build_terminal_command(
             xte_args.extend(harness_args.iter().cloned());
         }
         if let Some(uwsm) = uwsm_app_bin {
-            let mut args = vec!["--".to_string(), xte.to_string_lossy().to_string()];
+            // `-t service` spawns the terminal as a transient systemd user service instead of a
+            // scope forked under `orcad.service`, avoiding inherited `NoNewPrivileges=true`.
+            let mut args = vec![
+                "-t".to_string(),
+                "service".to_string(),
+                "--".to_string(),
+                xte.to_string_lossy().to_string(),
+            ];
             args.extend(xte_args);
             return Ok((uwsm.to_path_buf(), args));
         }
@@ -465,8 +491,8 @@ fn build_terminal_command(
         .is_some_and(|name| name == "xdg-terminal-exec")
     {
         let mut xte_args = Vec::new();
-        if let Some(dir) = workdir {
-            xte_args.push(format!("--dir={}", dir.display()));
+        if let Some(dir) = workdir.and_then(format_xdg_terminal_dir_arg) {
+            xte_args.push(dir);
         }
         if let Some((harness_bin, harness_args)) = command {
             xte_args.push("--".to_string());
@@ -475,6 +501,8 @@ fn build_terminal_command(
         }
         if let Some(uwsm) = uwsm_app_bin {
             let mut args = vec![
+                "-t".to_string(),
+                "service".to_string(),
                 "--".to_string(),
                 resolved_term.to_string_lossy().to_string(),
             ];
@@ -493,8 +521,8 @@ fn build_terminal_command(
     Ok((resolved_term, args))
 }
 
-/// Wraps a harness executable + validated args inside `uwsm-app -- xdg-terminal-exec` (preferred),
-/// direct `xdg-terminal-exec` when `uwsm-app` is unavailable, or `$TERMINAL -e`.
+/// Wraps a harness executable + validated args inside `uwsm-app -t service -- xdg-terminal-exec`
+/// (preferred), direct `xdg-terminal-exec` when `uwsm-app` is unavailable, or `$TERMINAL -e`.
 ///
 /// Strictly argv-only (never `sh -c`) and never invokes `omarchy-launch-terminal`.
 pub(crate) fn build_terminal_wrapper_command(
@@ -515,7 +543,7 @@ pub(crate) fn build_terminal_wrapper_command(
 }
 
 /// Builds a detached interactive shell terminal command in `workdir` using
-/// `uwsm-app -- xdg-terminal-exec --dir=<workdir>` (or `xdg-terminal-exec` / `$TERMINAL`).
+/// `uwsm-app -t service -- xdg-terminal-exec --dir=<workdir>/` (or `xdg-terminal-exec` / `$TERMINAL`).
 pub fn build_plain_terminal_command(
     uwsm_app_bin: Option<&Path>,
     xdg_terminal_exec_bin: Option<&Path>,
@@ -531,9 +559,19 @@ pub fn build_plain_terminal_command(
     )
 }
 
-/// Launches a detached interactive shell terminal in `workdir` (used as a fallback when a job
-/// has no `conversation_id` yet or its harness session cannot be resumed).
+/// Launches a detached interactive shell terminal in `workdir` using the default [`SandboxConfig`]
+/// (used as a fallback when a job has no `conversation_id` yet or its harness session cannot be
+/// resumed).
 pub fn open_plain_terminal(workdir: Option<&Path>) -> Result<(), HarnessError> {
+    open_plain_terminal_with_config(workdir, &SandboxConfig::default())
+}
+
+/// Launches a detached interactive shell terminal in `workdir`, scrubbing secrets according to
+/// `orcad`-owned `sandbox_config` (including any custom `[jobs].agy_gemini_api_key_env`).
+pub fn open_plain_terminal_with_config(
+    workdir: Option<&Path>,
+    sandbox_config: &SandboxConfig,
+) -> Result<(), HarnessError> {
     let uwsm_bin = resolve_uwsm_app_bin(None);
     let xte_bin = resolve_xdg_terminal_exec_bin(None);
     let terminal_env = std::env::var("TERMINAL").ok();
@@ -543,27 +581,19 @@ pub fn open_plain_terminal(workdir: Option<&Path>) -> Result<(), HarnessError> {
         terminal_env.as_deref(),
         workdir,
     )?;
-    spawn_detached(&program, &args, workdir)
+    spawn_detached_for_harness(&program, &args, workdir, None, sandbox_config)
 }
 
 /// Spawns a detached terminal process in its own process group with null stdio and
-/// `kill_on_drop(false)` so the terminal outlives `orcad`.
-pub(crate) fn spawn_detached(
-    program: &Path,
-    args: &[String],
-    workdir: Option<&Path>,
-) -> Result<(), HarnessError> {
-    spawn_detached_for_harness(program, args, workdir, None)
-}
-
-/// Harness-aware variant of [`spawn_detached`] so `AgyAdapter::open_in_terminal` applies the same
-/// least-privilege `GEMINI_API_KEY` policy as sandboxed `agy` jobs while unconditionally scrubbing
-/// `GOOGLE_API_KEY` and `ORCA_*`.
+/// `kill_on_drop(false)` so the terminal outlives `orcad`, enforcing the exact `orcad`-owned
+/// [`SandboxConfig`] credential policy while unconditionally scrubbing `GOOGLE_API_KEY`, `ORCA_*`,
+/// and any dedicated `agy_gemini_api_key_env` variable.
 pub(crate) fn spawn_detached_for_harness(
     program: &Path,
     args: &[String],
     workdir: Option<&Path>,
     harness: Option<sandbox::HarnessKind>,
+    sandbox_config: &SandboxConfig,
 ) -> Result<(), HarnessError> {
     use std::process::Stdio;
 
@@ -581,7 +611,7 @@ pub(crate) fn spawn_detached_for_harness(
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .kill_on_drop(false);
-        sandbox::scrub_child_env_for_harness(&mut cmd, harness, None);
+        sandbox::scrub_child_env_for_harness(&mut cmd, harness, sandbox_config);
         if let Some(dir) = workdir {
             cmd.current_dir(dir);
         }
@@ -609,7 +639,7 @@ pub(crate) fn spawn_detached_for_harness(
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
-        sandbox::scrub_std_child_env_for_harness(&mut cmd, harness, None);
+        sandbox::scrub_std_child_env_for_harness(&mut cmd, harness, sandbox_config);
         if let Some(dir) = workdir {
             cmd.current_dir(dir);
         }
@@ -840,7 +870,7 @@ mod tests {
             "conv-1234".to_string(),
         ];
 
-        // 1. uwsm-app + xdg-terminal-exec (preferred on Omarchy Wayland)
+        // 1. uwsm-app -t service + xdg-terminal-exec (preferred on Omarchy Wayland)
         let (prog, args) = build_terminal_wrapper_command(
             Some(Path::new("/usr/bin/uwsm-app")),
             Some(Path::new("/usr/bin/xdg-terminal-exec")),
@@ -854,9 +884,11 @@ mod tests {
         assert_eq!(
             args,
             vec![
+                "-t",
+                "service",
                 "--",
                 "/usr/bin/xdg-terminal-exec",
-                "--dir=/home/orca/Work/orca",
+                "--dir=/home/orca/Work/orca/",
                 "--",
                 "/usr/local/bin/agy",
                 "--sandbox",
@@ -881,7 +913,7 @@ mod tests {
         assert_eq!(
             args2,
             vec![
-                "--dir=/home/orca/Work/orca",
+                "--dir=/home/orca/Work/orca/",
                 "--",
                 "/usr/local/bin/agy",
                 "--sandbox",
@@ -904,9 +936,11 @@ mod tests {
         assert_eq!(
             plain_args,
             vec![
+                "-t",
+                "service",
                 "--",
                 "/usr/bin/xdg-terminal-exec",
-                "--dir=/home/orca/Work/orca",
+                "--dir=/home/orca/Work/orca/",
             ]
         );
 
@@ -947,5 +981,139 @@ mod tests {
         // 5. Missing both xdg-terminal-exec and $TERMINAL returns Unavailable
         let err = build_plain_terminal_command(None, None, None, None).unwrap_err();
         assert!(matches!(err, HarnessError::Unavailable(_)));
+    }
+
+    /// K24 & K27 regression: `uwsm-app` always receives `-t service` (escaping `orcad.service`'s
+    /// `NoNewPrivileges=true` so interactive `sudo` works) and `--dir=<path>/` always appends a
+    /// trailing `/` so `xdg-terminal-exec`'s `IFS='=' read` never strips trailing `=` characters.
+    #[test]
+    fn terminal_launch_uses_uwsm_service_type_and_preserves_trailing_equals_in_dir() {
+        assert_eq!(
+            format_xdg_terminal_dir_arg(Path::new("/tmp/project=")),
+            Some("--dir=/tmp/project=/".to_string())
+        );
+        assert_eq!(
+            format_xdg_terminal_dir_arg(Path::new("/tmp/project==")),
+            Some("--dir=/tmp/project==/".to_string())
+        );
+        assert_eq!(
+            format_xdg_terminal_dir_arg(Path::new("/tmp/already/")),
+            Some("--dir=/tmp/already/".to_string())
+        );
+        assert_eq!(
+            format_xdg_terminal_dir_arg(Path::new("/")),
+            Some("--dir=/".to_string())
+        );
+        assert_eq!(format_xdg_terminal_dir_arg(Path::new("")), None);
+
+        let (plain_prog, plain_args) = build_plain_terminal_command(
+            Some(Path::new("/usr/bin/uwsm-app")),
+            Some(Path::new("/usr/bin/xdg-terminal-exec")),
+            None,
+            Some(Path::new("/tmp/project=")),
+        )
+        .unwrap();
+        assert_eq!(plain_prog, PathBuf::from("/usr/bin/uwsm-app"));
+        assert_eq!(
+            plain_args,
+            vec![
+                "-t",
+                "service",
+                "--",
+                "/usr/bin/xdg-terminal-exec",
+                "--dir=/tmp/project=/",
+            ]
+        );
+
+        let (wrap_prog, wrap_args) = build_terminal_wrapper_command(
+            Some(Path::new("/usr/bin/uwsm-app")),
+            Some(Path::new("/usr/bin/xdg-terminal-exec")),
+            None,
+            Path::new("/usr/local/bin/agy"),
+            &["--sandbox".to_string()],
+            Some(Path::new("/tmp/project=")),
+        )
+        .unwrap();
+        assert_eq!(wrap_prog, PathBuf::from("/usr/bin/uwsm-app"));
+        assert_eq!(
+            wrap_args,
+            vec![
+                "-t",
+                "service",
+                "--",
+                "/usr/bin/xdg-terminal-exec",
+                "--dir=/tmp/project=/",
+                "--",
+                "/usr/local/bin/agy",
+                "--sandbox",
+            ]
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn detached_plain_terminal_scrubs_custom_agy_gemini_api_key_env() {
+        use std::os::unix::fs::PermissionsExt;
+
+        struct ScopedEnv(&'static str, Option<std::ffi::OsString>);
+        impl ScopedEnv {
+            fn set(key: &'static str, val: &str) -> Self {
+                let prev = std::env::var_os(key);
+                std::env::set_var(key, val);
+                Self(key, prev)
+            }
+        }
+        impl Drop for ScopedEnv {
+            fn drop(&mut self) {
+                match self.1.take() {
+                    Some(v) => std::env::set_var(self.0, v),
+                    None => std::env::remove_var(self.0),
+                }
+            }
+        }
+
+        let tmp =
+            std::env::temp_dir().join(format!("orca-plain-term-scrub-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let env_dump = tmp.join("env.txt");
+        let done_flag = tmp.join("done");
+        let script = tmp.join("fake-term.sh");
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\n/usr/bin/env > \"{}\" && : > \"{}\"\n",
+                env_dump.display(),
+                done_flag.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let cfg = SandboxConfig {
+            agy_pass_gemini_api_key: true,
+            agy_gemini_api_key_env: Some("CUSTOM_PLAIN_TERM_AGY_KEY".to_string()),
+            isolate_worker_loopback: true,
+        };
+
+        let spawn_res = {
+            let _orca = ScopedEnv::set("ORCA_PLAIN_TERM_SECRET", "plain-term-orca-secret");
+            let _custom = ScopedEnv::set("CUSTOM_PLAIN_TERM_AGY_KEY", "plain-term-custom-secret");
+            spawn_detached_for_harness(&script, &[], Some(&tmp), None, &cfg)
+        };
+
+        spawn_res.unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while !done_flag.exists() && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(done_flag.exists(), "fake terminal script did not complete");
+        let dumped = std::fs::read_to_string(&env_dump).unwrap();
+        assert!(!dumped.contains("GEMINI_API_KEY="));
+        assert!(!dumped.contains("GOOGLE_API_KEY="));
+        assert!(!dumped.contains("ORCA_PLAIN_TERM_SECRET="));
+        assert!(!dumped.contains("CUSTOM_PLAIN_TERM_AGY_KEY="));
+        assert!(!dumped.contains("plain-term-custom-secret"));
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

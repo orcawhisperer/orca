@@ -106,6 +106,9 @@ idle_timeout_secs = 120             # Stdout idle watchdog timeout before failin
 require_execute_approval = true     # Gate voice-triggered `execute` jobs behind a Polkit-style A2UI ApprovalOverlay
 isolate_git_worktree = true         # Isolate `execute` jobs in ~/.local/state/orca/worktrees/<id> with 1-click Apply/Discard
 worker_sandbox = "auto"             # Kernel worker sandbox: "auto" (bwrap if available) | "bwrap" (fail-closed) | "off" (env-scrub only)
+# agy_pass_gemini_api_key = false   # Opt-in: pass orcad's GEMINI_API_KEY to `agy` workers (scrubbed by default)
+# agy_gemini_api_key_env = "ORCA_AGY_GEMINI_API_KEY"  # Optional dedicated env var injected as GEMINI_API_KEY into `agy` only
+# isolate_worker_loopback = true    # Isolate bwrap workers from host 127.0.0.1/::1 loopback via `/usr/bin/pasta` (`passt`)
 # usage_dir = "~/.local/state/omarchy/agents/usage"  # Quota telemetry dir used for `harness = "auto"`
 
 [events]

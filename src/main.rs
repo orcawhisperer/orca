@@ -31,12 +31,13 @@ use orca::a2ui::{
     A2UI_APPROVAL_TTL_MS, A2UI_FILE_RESULTS_TTL_MS, A2UI_GLANCE_TTL_MS, A2UI_MAX_DRAWER_SURFACES,
 };
 use orca::actions::{
-    gemini_tool_declarations, is_browser_tool_name, is_file_tool_name, is_tainting_tool_name,
-    redact_tool_result_for_ledger, resolve_focus_app_alias, tool_risk, validate_app_name,
-    validate_tool_call, wrap_untrusted_file_content, wrap_untrusted_file_metadata,
-    wrap_untrusted_recalled_turn, ActionExecutor, ActionOutcome, AssistantMoatBackend,
-    BrowserToolBackend, FileToolBackend, JobToolBackend, LlmTurnPolicy, SubmitJobOutcome,
-    MAX_VISIBLE_FILE_RESULTS_CARD_ITEMS,
+    filter_tools_for_privacy_mode, gemini_tool_declarations_for_privacy_mode,
+    is_browser_tool_name, is_file_tool_name, is_privacy_sensitive_tool_name,
+    is_tainting_tool_name, redact_tool_result_for_ledger, resolve_focus_app_alias, tool_risk,
+    validate_app_name, validate_tool_call, wrap_untrusted_file_content,
+    wrap_untrusted_file_metadata, wrap_untrusted_recalled_turn, ActionExecutor, ActionOutcome,
+    AssistantMoatBackend, BrowserToolBackend, FileToolBackend, JobToolBackend, LlmTurnPolicy,
+    SubmitJobOutcome, MAX_VISIBLE_FILE_RESULTS_CARD_ITEMS,
 };
 use orca::files::{
     expand_tilde_path, format_modified_label, format_size_label, sanitize_text_output, FileError,
@@ -82,8 +83,8 @@ use orca::gemini::{
     guard_failed_browser_act_reply, guard_failed_file_open_reply, guard_unminted_approval_reply,
     synthesize_fallback_reply, GeminiClient, GeminiError, TurnPromptContext,
 };
-use orca::harness::open_plain_terminal;
-use orca::harness::sandbox::{scrub_child_env, warmup_systemd_scope_probe};
+use orca::harness::{open_plain_terminal_with_config, SandboxConfig};
+use orca::harness::sandbox::{scrub_child_env, warmup_pasta_probe, warmup_systemd_scope_probe};
 use orca::ipc::IpcServer;
 use orca::jobs::{
     format_workdirs_context_hint, resolve_delegate_workdir_with_home, validate_workdir_with_home,
@@ -103,7 +104,8 @@ use orca::metrics::{
     UiUsageSummary, UsagePricing, UsageReport,
 };
 use orca::os_tools::{
-    detect_builtin_speaker_output, exec_audio_device, exec_monitor_control, is_safe_pipewire_name,
+    detect_builtin_speaker_output_for_target, exec_audio_device, exec_monitor_control,
+    is_safe_pipewire_name,
 };
 use orca::router_t0::{is_bare_wake_transcript, route_with_context, strip_wake_prefix};
 use orca::tts::{create_tts_engine, speak_stream, speak_text, SpeakOutcome};
@@ -5201,6 +5203,132 @@ fn gate_t0_file_decision(
     }
 }
 
+/// Builds the Gemini tool declaration set for the daemon, applying `privacy_mode` filtering
+/// (which omits `screen_inspect` when `privacy_mode == true`) alongside feature gates for
+/// background jobs, local file indexing, and the native browser bridge.
+fn build_daemon_gemini_tools(
+    privacy_mode: bool,
+    jobs_enabled: bool,
+    file_index_ready: bool,
+    browser_ready: bool,
+) -> Vec<ToolSpec> {
+    gemini_tool_declarations_for_privacy_mode(privacy_mode)
+        .into_iter()
+        .filter(|t| {
+            if !jobs_enabled
+                && matches!(
+                    t.name.as_str(),
+                    "delegate_task" | "get_job_details" | "control_job"
+                )
+            {
+                return false;
+            }
+            if !file_index_ready && is_file_tool_name(&t.name) {
+                return false;
+            }
+            browser_ready || !is_browser_tool_name(&t.name)
+        })
+        .collect()
+}
+
+/// Delay before re-probing PipeWire's default playback sink after a Bluetooth `connect` or
+/// `disconnect` so BlueZ/PipeWire A2DP sink switching completes before caching speaker status.
+const BLUETOOTH_SPEAKER_REPROBE_DELAY: Duration = Duration::from_millis(1800);
+
+/// Classifies how a completed tool result should refresh the cached built-in speaker probe.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SpeakerCacheRefreshKind {
+    None,
+    Immediate,
+    InvalidateAndDelayedBluetooth,
+}
+
+fn classify_speaker_cache_refresh(result: &ToolResult) -> SpeakerCacheRefreshKind {
+    if !result.ok {
+        return SpeakerCacheRefreshKind::None;
+    }
+    match result.name.as_str() {
+        "audio_device" => SpeakerCacheRefreshKind::Immediate,
+        "bluetooth_control" => {
+            let action = result
+                .args
+                .get("action")
+                .and_then(serde_json::Value::as_str)
+                .or_else(|| {
+                    result
+                        .data
+                        .as_ref()
+                        .and_then(|d| d.get("action"))
+                        .and_then(serde_json::Value::as_str)
+                })
+                .map(|s| s.trim().to_ascii_lowercase());
+            match action.as_deref() {
+                Some("connect" | "disconnect") => {
+                    SpeakerCacheRefreshKind::InvalidateAndDelayedBluetooth
+                }
+                Some("power_on" | "power_off" | "power_toggle") => {
+                    SpeakerCacheRefreshKind::Immediate
+                }
+                _ => SpeakerCacheRefreshKind::None,
+            }
+        }
+        _ => SpeakerCacheRefreshKind::None,
+    }
+}
+
+fn invalidate_speaker_cache_timestamp(checked_at: &Mutex<Option<Instant>>) {
+    *checked_at.lock().unwrap_or_else(|e| e.into_inner()) = None;
+}
+
+/// Invalidates the cached speaker probe timestamp immediately, cancels any superseded delayed
+/// Bluetooth re-probe task, and spawns a shutdown-cancellable delayed re-probe task.
+fn schedule_delayed_speaker_reprobe_with<F, Fut>(
+    checked_at: &Mutex<Option<Instant>>,
+    cancel_slot: &Mutex<Option<CancellationToken>>,
+    shutdown: &CancellationToken,
+    delay: Duration,
+    reprobe: F,
+) where
+    F: FnOnce() -> Fut + Send + 'static,
+    Fut: Future<Output = ()> + Send + 'static,
+{
+    invalidate_speaker_cache_timestamp(checked_at);
+    let task_cancel = shutdown.child_token();
+    {
+        let mut guard = cancel_slot.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(prev) = guard.replace(task_cancel.clone()) {
+            prev.cancel();
+        }
+    }
+    let Ok(handle) = tokio::runtime::Handle::try_current() else {
+        return;
+    };
+    handle.spawn(async move {
+        tokio::select! {
+            biased;
+            _ = task_cancel.cancelled() => return,
+            _ = tokio::time::sleep(delay) => {}
+        }
+        if task_cancel.is_cancelled() {
+            return;
+        }
+        reprobe().await;
+    });
+}
+
+/// Returns `true` when the previous non-cancelled turn's `pinned_tab` refusal should unlock
+/// short follow-up confirmations (`"sure"`, `"ok"`, `"close it"`) on the current LLM turn.
+///
+/// Strictly requires continuing the active thread without a history reset so `NewTopic`,
+/// `new-topic`, idle expiry, and unrelated `JobFollowup` turns never inherit pinned-tab approval.
+fn should_carry_prior_pinned_tab_refusal(
+    clear_history: bool,
+    mode: DiscourseMode,
+    last_turn_refused_pinned_tab: bool,
+) -> bool {
+    !clear_history && mode == DiscourseMode::ContinueThread && last_turn_refused_pinned_tab
+}
+
 struct SingleTurnExecution {
     record: TurnRecord,
     barge_in_capture: Option<BargeInCapture>,
@@ -5260,6 +5388,7 @@ struct DaemonState {
     aec_active: AtomicBool,
     builtin_speaker_active: Arc<AtomicBool>,
     builtin_speaker_checked_at: Mutex<Option<Instant>>,
+    bluetooth_speaker_reprobe_cancel: Mutex<Option<CancellationToken>>,
     vad_session: Option<Arc<Mutex<SileroVadSession>>>,
     barge_in_missing_vad_logged: AtomicBool,
     embedder_onnx: Arc<OnnxEmbedder>,
@@ -6274,17 +6403,20 @@ impl DaemonState {
                     &self.config.jobs.allowed_workdirs,
                     &home,
                 ) {
-                    Ok(validated) => match open_plain_terminal(Some(&validated)) {
-                        Ok(()) => IpcResponse::Ok {
-                            message: format!(
-                                "Opened terminal in {}.",
-                                display_path_with_tilde(&validated)
-                            ),
-                        },
-                        Err(err) => IpcResponse::Error {
-                            message: err.to_string(),
-                        },
-                    },
+                    Ok(validated) => {
+                        let sandbox_cfg = SandboxConfig::from_jobs_config(&self.config.jobs);
+                        match open_plain_terminal_with_config(Some(&validated), &sandbox_cfg) {
+                            Ok(()) => IpcResponse::Ok {
+                                message: format!(
+                                    "Opened terminal in {}.",
+                                    display_path_with_tilde(&validated)
+                                ),
+                            },
+                            Err(err) => IpcResponse::Error {
+                                message: err.to_string(),
+                            },
+                        }
+                    }
                     Err(err) => IpcResponse::Error {
                         message: format!("Refused to open workdir: {err}"),
                     },
@@ -6426,6 +6558,7 @@ impl DaemonState {
             return;
         };
         let session = Arc::clone(&self.session);
+        let gemini = Arc::clone(&self.gemini);
         let ui = Arc::clone(&self.ui);
         handle.spawn(async move {
             tokio::select! {
@@ -6438,6 +6571,7 @@ impl DaemonState {
                             .unwrap_or_else(|e| e.into_inner())
                             .active_thread_turns();
                         if active == 0 {
+                            gemini.set_prior_turn_refused_pinned_tab(false);
                             ui.update_thread_state(0, None);
                         }
                     }
@@ -6522,7 +6656,10 @@ impl DaemonState {
                 return self.builtin_speaker_active.load(Ordering::SeqCst);
             }
         }
-        let builtin = detect_builtin_speaker_output().await;
+        let builtin = detect_builtin_speaker_output_for_target(
+            self.config.audio.playback_target.as_deref(),
+        )
+        .await;
         self.builtin_speaker_active.store(builtin, Ordering::SeqCst);
         *self
             .builtin_speaker_checked_at
@@ -6534,7 +6671,7 @@ impl DaemonState {
     }
 
     /// Triggers a non-blocking background speaker-sink refresh whenever the 10 s cache is stale
-    /// (or immediately when `force == true`, e.g. right after `audio_device` / `bluetooth_control`),
+    /// (or immediately when `force == true`, e.g. right after `audio_device`),
     /// ensuring Gemini turn start NEVER blocks synchronously on PipeWire/pactl subprocesses.
     fn spawn_builtin_speaker_refresh_if_stale(self: &Arc<Self>, force: bool) {
         const SPEAKER_CACHE_TTL: Duration = Duration::from_secs(10);
@@ -6553,6 +6690,41 @@ impl DaemonState {
         tokio::spawn(async move {
             let _ = state.refresh_builtin_speaker_status(true).await;
         });
+    }
+
+    /// Invalidates the cached built-in speaker probe immediately and schedules a delayed
+    /// background re-probe (~1.8 s, cancelled cleanly on shutdown or a newer connect/disconnect)
+    /// so PipeWire's A2DP sink switch completes before speaker vs headset status is cached.
+    fn schedule_delayed_bluetooth_speaker_reprobe(self: &Arc<Self>) {
+        let state = Arc::clone(self);
+        schedule_delayed_speaker_reprobe_with(
+            &self.builtin_speaker_checked_at,
+            &self.bluetooth_speaker_reprobe_cancel,
+            &self.shutdown,
+            BLUETOOTH_SPEAKER_REPROBE_DELAY,
+            move || async move {
+                let _ = state.refresh_builtin_speaker_status(true).await;
+            },
+        );
+    }
+
+    /// Dispatches immediate or delayed speaker-cache invalidation/re-probe based on completed
+    /// tool results (`audio_device` vs `bluetooth_control` `connect`/`disconnect`).
+    fn handle_speaker_cache_refresh_for_results(self: &Arc<Self>, results: &[ToolResult]) {
+        let mut saw_immediate = false;
+        let mut saw_bt_delayed = false;
+        for res in results {
+            match classify_speaker_cache_refresh(res) {
+                SpeakerCacheRefreshKind::Immediate => saw_immediate = true,
+                SpeakerCacheRefreshKind::InvalidateAndDelayedBluetooth => saw_bt_delayed = true,
+                SpeakerCacheRefreshKind::None => {}
+            }
+        }
+        if saw_bt_delayed {
+            self.schedule_delayed_bluetooth_speaker_reprobe();
+        } else if saw_immediate {
+            self.spawn_builtin_speaker_refresh_if_stale(true);
+        }
     }
 
     async fn refresh_duplex_status(&self) -> (bool, bool) {
@@ -8875,13 +9047,17 @@ impl DaemonState {
             match execute_validated_routine(&routine, &self.actions).await {
                 Ok((spoken, results)) => {
                     record.latency_exec_ms = Some(exec_started.elapsed().as_millis() as i64);
-                    if results.iter().any(|r| {
-                        r.ok && matches!(r.name.as_str(), "audio_device" | "bluetooth_control")
-                    }) {
-                        self.spawn_builtin_speaker_refresh_if_stale(true);
-                    }
+                    self.handle_speaker_cache_refresh_for_results(&results);
+                    let redact_reply = privacy_mode
+                        && results
+                            .iter()
+                            .any(|r| is_privacy_sensitive_tool_name(&r.name));
                     if let Some(failed) = results.iter().find(|r| !r.ok) {
-                        record.error_text = Some(failed.summary.clone());
+                        record.error_text = Some(if redact_reply {
+                            PRIVACY_REDACTED_REPLY.to_string()
+                        } else {
+                            failed.summary.clone()
+                        });
                     }
                     self.publish_cards_for_turn_tools(&results, &spoken).await;
                     record.tool_calls = if privacy_mode {
@@ -8889,8 +9065,13 @@ impl DaemonState {
                     } else {
                         results
                     };
-                    record.reply_text = Some(spoken.clone());
-                    self.notify_status(&spoken);
+                    if redact_reply {
+                        record.reply_text = Some(PRIVACY_REDACTED_REPLY.to_string());
+                        self.notify_status(PRIVACY_REDACTED_REPLY);
+                    } else {
+                        record.reply_text = Some(spoken.clone());
+                        self.notify_status(&spoken);
+                    }
                     if speak && !spoken.is_empty() {
                         self.ui.set_speaking(
                             turn_gen,
@@ -8899,9 +9080,17 @@ impl DaemonState {
                             None,
                             Some(&routine_tool_label),
                             None,
-                            false,
+                            redact_reply,
                         );
-                        self.install_first_audio_hook(turn_gen, turn_start, Some(spoken.clone()));
+                        self.install_first_audio_hook(
+                            turn_gen,
+                            turn_start,
+                            if redact_reply {
+                                None
+                            } else {
+                                Some(spoken.clone())
+                            },
+                        );
                         let speaking_guard = self.submap.enter().await;
                         let (outcome, cap) = self
                             .speak_with_barge_in(&spoken, duplex_enabled, ui_trigger, turn_cancel)
@@ -9082,14 +9271,7 @@ impl DaemonState {
                     .actions
                     .execute_with_origin(&tool_call, ToolOrigin::T0Exact)
                     .await;
-                if result.ok
-                    && matches!(
-                        tool_call.name.as_str(),
-                        "audio_device" | "bluetooth_control"
-                    )
-                {
-                    self.spawn_builtin_speaker_refresh_if_stale(true);
-                }
+                self.handle_speaker_cache_refresh_for_results(std::slice::from_ref(&result));
                 record.latency_exec_ms = Some(result.exec_ms);
 
                 let spoken = if result.ok {
@@ -9097,17 +9279,7 @@ impl DaemonState {
                 } else {
                     result.summary.clone()
                 };
-                let redact_reply = privacy_mode
-                    && (is_tainting_tool_name(&tool_call.name)
-                        || matches!(
-                            tool_call.name.as_str(),
-                            "write_clipboard"
-                                | "memory_list"
-                                | "memory_recall"
-                                | "memory_save"
-                                | "memory_forget"
-                                | "file_open"
-                        ));
+                let redact_reply = privacy_mode && is_privacy_sensitive_tool_name(&tool_call.name);
                 if !result.ok {
                     record.error_text = Some(if redact_reply {
                         PRIVACY_REDACTED_REPLY.to_string()
@@ -9115,7 +9287,7 @@ impl DaemonState {
                         result.summary.clone()
                     });
                 }
-                if is_tainting_tool_name(&tool_call.name) {
+                if result.ok && is_tainting_tool_name(&tool_call.name) {
                     turn_tainted = true;
                 }
                 if tool_call.name == "file_find" && result.ok {
@@ -9532,6 +9704,11 @@ impl DaemonState {
                         let overlay_before = self.surfaces.snapshot().0.map(|s| s.surface_id);
 
                         let executor = self.actions.clone();
+                        let prior_turn_refused_pinned_tab = should_carry_prior_pinned_tab_refusal(
+                            prepared.clear_history,
+                            prepared.mode,
+                            self.gemini.last_turn_refused_pinned_tab(),
+                        );
                         let turn_policy = Arc::new(
                             LlmTurnPolicy::new(
                                 transcript_raw.clone(),
@@ -9539,6 +9716,7 @@ impl DaemonState {
                             )
                             .with_user_thread_transcripts(prepared.prior_user_transcripts.clone())
                             .with_active_browser_origin(active_browser_origin.clone())
+                            .with_prior_turn_refused_pinned_tab(prior_turn_refused_pinned_tab)
                             .with_edit_veto_threshold(self.config.decisions.edit_veto_threshold),
                         );
                         if let Some(ref v) = path_a_verdict {
@@ -9567,23 +9745,27 @@ impl DaemonState {
                             active_browser_origin,
                             user_memory,
                         };
+                        let turn_tools =
+                            filter_tools_for_privacy_mode(self.tools.clone(), privacy_mode);
                         let policy_for_race = Arc::clone(&turn_policy);
+                        let policy_for_exec = Arc::clone(&turn_policy);
                         let ui_tool = Arc::clone(&self.ui);
                         let model_tool = configured_model.clone();
                         let sensitive_tool = Arc::clone(&saw_sensitive_tool);
                         let gate_tool = race_gate.clone();
                         let state_for_audio_refresh = Arc::clone(self);
 
-                        let flash_fut = self.gemini.run_turn_with_context(
+                        let flash_fut = self.gemini.run_turn_with_policy(
                             &transcript_raw,
                             &desktop_ctx,
                             &prompt_extras,
-                            &self.tools,
+                            &turn_tools,
+                            &turn_policy,
                             sentence_tx,
                             flash_cancel.clone(),
                             move |call| {
                                 let exec = executor.clone();
-                                let policy = Arc::clone(&turn_policy);
+                                let policy = Arc::clone(&policy_for_exec);
                                 let ui = Arc::clone(&ui_tool);
                                 let model = model_tool.clone();
                                 let sensitive = Arc::clone(&sensitive_tool);
@@ -9605,17 +9787,7 @@ impl DaemonState {
                                             };
                                         }
                                     }
-                                    if is_tainting_tool_name(&call.name)
-                                        || matches!(
-                                            call.name.as_str(),
-                                            "write_clipboard"
-                                                | "memory_list"
-                                                | "memory_recall"
-                                                | "memory_save"
-                                                | "memory_forget"
-                                                | "file_open"
-                                        )
-                                    {
+                                    if is_privacy_sensitive_tool_name(&call.name) {
                                         sensitive.store(true, Ordering::Relaxed);
                                     }
                                     ui.set_tool_running(
@@ -9660,15 +9832,9 @@ impl DaemonState {
                                             Some(res.exec_ms),
                                         );
                                     }
-                                    if res.ok
-                                        && matches!(
-                                            call.name.as_str(),
-                                            "audio_device" | "bluetooth_control"
-                                        )
-                                    {
-                                        audio_refresh_state
-                                            .spawn_builtin_speaker_refresh_if_stale(true);
-                                    }
+                                    audio_refresh_state.handle_speaker_cache_refresh_for_results(
+                                        std::slice::from_ref(&res),
+                                    );
                                     ui.set_thinking(
                                         turn_gen,
                                         Some(UiRoute::GeminiFlash),
@@ -9890,18 +10056,10 @@ impl DaemonState {
                                         out.tool_results.last().map(|t| t.name.clone());
                                     let redact_sensitive_reply = privacy_mode
                                         && (saw_sensitive_tool.load(Ordering::Relaxed)
-                                            || out.tool_results.iter().any(|tc| {
-                                                is_tainting_tool_name(&tc.name)
-                                                    || matches!(
-                                                        tc.name.as_str(),
-                                                        "write_clipboard"
-                                                            | "memory_list"
-                                                            | "memory_recall"
-                                                            | "memory_save"
-                                                            | "memory_forget"
-                                                            | "file_open"
-                                                    )
-                                            }));
+                                            || out
+                                                .tool_results
+                                                .iter()
+                                                .any(|tc| is_privacy_sensitive_tool_name(&tc.name)));
                                     record.tool_calls = if privacy_mode {
                                         out.tool_results
                                             .iter()
@@ -9994,12 +10152,10 @@ impl DaemonState {
                                         }
                                     }
 
-                                    turn_tainted = policy_for_race.is_any_untrusted_taint_active()
-                                        || saw_sensitive_tool.load(Ordering::Relaxed)
-                                        || record
-                                            .tool_calls
-                                            .iter()
-                                            .any(|tc| is_tainting_tool_name(&tc.name));
+                                    // Authoritative post-execution untrusted-content taint from
+                                    // the unified LlmTurnPolicy (never false-tainted by refused
+                                    // `pinned_tab` closes or failed `screen_inspect` calls).
+                                    turn_tainted = policy_for_race.is_any_untrusted_taint_active();
 
                                     if !out.cancelled {
                                         if let Some(recent_ctx) = out
@@ -10069,8 +10225,7 @@ impl DaemonState {
                                     record.route = RouteKind::Cancelled;
                                     record.model_id = Some(self.gemini.model_id().to_string());
                                     record.barge_in_interrupted = true;
-                                    turn_tainted = policy_for_race.is_any_untrusted_taint_active()
-                                        || saw_sensitive_tool.load(Ordering::Relaxed);
+                                    turn_tainted = policy_for_race.is_any_untrusted_taint_active();
                                     if barge_in_capture.is_some() {
                                         let partial = streamed_reply
                                             .lock()
@@ -10098,9 +10253,10 @@ impl DaemonState {
                                 Err(err) => {
                                     let err_msg = err.to_string();
                                     warn!(error = %err_msg, "Gemini turn failed");
-                                    turn_tainted = policy_for_race.is_any_untrusted_taint_active()
-                                        || saw_sensitive_tool.load(Ordering::Relaxed);
-                                    let redact_sensitive = privacy_mode && turn_tainted;
+                                    turn_tainted = policy_for_race.is_any_untrusted_taint_active();
+                                    let redact_sensitive = privacy_mode
+                                        && (turn_tainted
+                                            || saw_sensitive_tool.load(Ordering::Relaxed));
                                     record.route = RouteKind::Error;
                                     record.model_id = Some(self.gemini.model_id().to_string());
                                     record.error_text = Some(if redact_sensitive {
@@ -10167,7 +10323,12 @@ impl DaemonState {
 
         self.turns_this_session.fetch_add(1, Ordering::Relaxed);
 
-        let index_in_fts = !turn_tainted;
+        let index_in_fts = !turn_tainted
+            && !(privacy_mode
+                && record
+                    .tool_calls
+                    .iter()
+                    .any(|tc| is_privacy_sensitive_tool_name(&tc.name)));
         if let Err(err) = self.ledger.insert_turn_with_fts_opt(&record, index_in_fts) {
             error!(error = %err, turn_id = %record.id, "Failed to write turn to SQLite ledger");
         } else if !privacy_mode
@@ -10243,8 +10404,13 @@ impl DaemonState {
         record.latency_exec_ms = Some(result.exec_ms);
 
         let spoken = action.spoken_confirmation(&result);
+        let redact_reply = privacy_mode && is_privacy_sensitive_tool_name(&tool_call.name);
         if !result.ok {
-            record.error_text = Some(result.summary.clone());
+            record.error_text = Some(if redact_reply {
+                PRIVACY_REDACTED_REPLY.to_string()
+            } else {
+                result.summary.clone()
+            });
         }
         let ledger_res = if privacy_mode {
             redact_tool_result_for_ledger(&result)
@@ -10252,8 +10418,13 @@ impl DaemonState {
             result
         };
         record.tool_calls.push(ledger_res);
-        record.reply_text = Some(spoken.clone());
-        self.notify_status(&spoken);
+        if redact_reply {
+            record.reply_text = Some(PRIVACY_REDACTED_REPLY.to_string());
+            self.notify_status(PRIVACY_REDACTED_REPLY);
+        } else {
+            record.reply_text = Some(spoken.clone());
+            self.notify_status(&spoken);
+        }
 
         let mut barge_in_capture = None;
         if speak && !spoken.is_empty() && !turn_cancel.is_cancelled() {
@@ -10264,9 +10435,17 @@ impl DaemonState {
                 Some(&verdict.model),
                 Some(&tool_call.name),
                 None,
-                false,
+                redact_reply,
             );
-            self.install_first_audio_hook(turn_gen, turn_start, Some(spoken.clone()));
+            self.install_first_audio_hook(
+                turn_gen,
+                turn_start,
+                if redact_reply {
+                    None
+                } else {
+                    Some(spoken.clone())
+                },
+            );
             let speaking_guard = self.submap.enter().await;
             let (outcome, cap) = self
                 .speak_with_barge_in(&spoken, duplex_enabled, ui_trigger, turn_cancel)
@@ -10682,7 +10861,8 @@ async fn main() -> ExitCode {
     .await
     .unwrap_or(false);
     let initial_conv_mode = cfg.duplex.conversation_mode_default;
-    let initial_builtin_speaker = detect_builtin_speaker_output().await;
+    let initial_builtin_speaker =
+        detect_builtin_speaker_output_for_target(cfg.audio.playback_target.as_deref()).await;
     let initial_barge_in_armed = cfg.duplex.should_arm_barge_in(
         vad_session.is_some(),
         initial_aec_active,
@@ -10739,9 +10919,10 @@ async fn main() -> ExitCode {
             bridge_cancel.store(true, Ordering::SeqCst);
         });
     }
-    // Non-blocking startup probe warmup so the first delegated background job never pays a
-    // synchronous `systemd-run --user --scope` probe stall on the interactive path.
+    // Non-blocking startup probe warmups so the first delegated background job never pays a
+    // synchronous `systemd-run --user --scope` or `pasta` probe stall on the interactive path.
     tokio::task::spawn_blocking(warmup_systemd_scope_probe);
+    tokio::task::spawn_blocking(warmup_pasta_probe);
 
     // Initialize lazy, zero-RAM-when-idle local ONNX embedding backend (`bge-small-en-v1.5` INT8).
     // Never allocates an ONNX session until the first embedding request and falls back cleanly to
@@ -10865,25 +11046,14 @@ async fn main() -> ExitCode {
         }));
     }
     // Only expose ReadOnly & Safe tools to Gemini (excludes window_close_active, system_lock & system_suspend).
-    // Omit delegation tools when `[jobs].enabled = false`, browser tools when disabled, and file
-    // tools when `[files].enabled = false` or FileIndex failed to initialize.
-    let tools: Vec<ToolSpec> = gemini_tool_declarations()
-        .into_iter()
-        .filter(|t| {
-            if !cfg.jobs.enabled
-                && matches!(
-                    t.name.as_str(),
-                    "delegate_task" | "get_job_details" | "control_job"
-                )
-            {
-                return false;
-            }
-            if file_index.is_none() && is_file_tool_name(&t.name) {
-                return false;
-            }
-            browser.is_some() || !is_browser_tool_name(&t.name)
-        })
-        .collect();
+    // Omit `screen_inspect` when `privacy_mode = true`, delegation tools when `[jobs].enabled = false`,
+    // browser tools when disabled, and file tools when `[files].enabled = false` or FileIndex failed.
+    let tools = build_daemon_gemini_tools(
+        cfg.ledger.privacy_mode,
+        cfg.jobs.enabled,
+        file_index.is_some(),
+        browser.is_some(),
+    );
 
     let server = match IpcServer::bind(&cfg.ipc.socket_path).await {
         Ok(s) => s,
@@ -10984,6 +11154,7 @@ async fn main() -> ExitCode {
         aec_active: AtomicBool::new(initial_aec_active),
         builtin_speaker_active: Arc::new(AtomicBool::new(initial_builtin_speaker)),
         builtin_speaker_checked_at: Mutex::new(Some(Instant::now())),
+        bluetooth_speaker_reprobe_cancel: Mutex::new(None),
         vad_session,
         barge_in_missing_vad_logged: AtomicBool::new(false),
         embedder_onnx,
@@ -15470,5 +15641,399 @@ args = { value = "70%" }
                 || {},
             )
             .await);
+    }
+
+    #[test]
+    fn m4_wire_privacy_mode_omits_screen_inspect_from_gemini_tools() {
+        let non_priv = build_daemon_gemini_tools(false, true, true, true);
+        assert!(
+            non_priv.iter().any(|t| t.name == "screen_inspect"),
+            "screen_inspect must remain available when privacy_mode == false"
+        );
+
+        let priv_tools = build_daemon_gemini_tools(true, true, true, true);
+        assert!(
+            !priv_tools.iter().any(|t| t.name == "screen_inspect"),
+            "screen_inspect MUST be omitted when privacy_mode == true"
+        );
+        assert_eq!(priv_tools.len() + 1, non_priv.len());
+
+        // Defensive per-turn filter also strips screen_inspect even from an unfiltered list.
+        let filtered_turn = filter_tools_for_privacy_mode(non_priv.clone(), true);
+        assert!(!filtered_turn.iter().any(|t| t.name == "screen_inspect"));
+        assert_eq!(filtered_turn.len(), priv_tools.len());
+
+        // Feature gates still apply alongside privacy_mode.
+        let gated = build_daemon_gemini_tools(true, false, false, false);
+        assert!(!gated.iter().any(|t| t.name == "screen_inspect"));
+        assert!(!gated
+            .iter()
+            .any(|t| matches!(t.name.as_str(), "delegate_task" | "get_job_details" | "control_job")));
+        assert!(!gated.iter().any(|t| is_file_tool_name(&t.name)));
+        assert!(!gated.iter().any(|t| is_browser_tool_name(&t.name)));
+    }
+
+    #[test]
+    fn m4_wire_privacy_sensitive_tool_name_matches_ui_state_redaction() {
+        use orca::actions::tool_declarations;
+        use orca::ui_state::{recent_turn_from_record, turn_uses_sensitive_grounding};
+
+        for spec in tool_declarations() {
+            let record = TurnRecord {
+                id: format!("t-{}", spec.name),
+                ts_utc: "2026-12-01T00:00:00Z".to_string(),
+                session_id: "s-priv".to_string(),
+                trigger_mode: TriggerMode::CliText,
+                wake_score: None,
+                transcript_raw: "run tool".to_string(),
+                audio_duration_ms: None,
+                active_window_class: None,
+                active_window_title: None,
+                active_workspace: None,
+                open_apps: Vec::new(),
+                route: RouteKind::GeminiFlash,
+                matched_rule: None,
+                model_id: Some("gemini-3.5-flash-lite".to_string()),
+                thinking_level: None,
+                prompt_tokens: None,
+                completion_tokens: None,
+                tool_calls: vec![ToolResult {
+                    name: spec.name.clone(),
+                    args: serde_json::json!({}),
+                    risk: spec.risk,
+                    ok: true,
+                    exec_ms: 1,
+                    summary: "Sensitive summary payload".to_string(),
+                    data: None,
+                }],
+                reply_text: Some("Sensitive reply payload".to_string()),
+                error_text: None,
+                latency_asr_ms: None,
+                latency_route_ms: None,
+                latency_exec_ms: None,
+                latency_ttfa_ms: None,
+                latency_total_ms: None,
+                barge_in_interrupted: false,
+                user_feedback: None,
+                correction_note: None,
+                thread_id: None,
+                discourse_mode: None,
+                decision_json: None,
+                decision_ms: None,
+            };
+
+            let expected_sensitive = is_privacy_sensitive_tool_name(&spec.name);
+            assert_eq!(
+                turn_uses_sensitive_grounding(&record),
+                expected_sensitive,
+                "ui_state::turn_uses_sensitive_grounding drifted from is_privacy_sensitive_tool_name for '{}'",
+                spec.name
+            );
+            let ui_turn = recent_turn_from_record(&record, true);
+            if expected_sensitive {
+                assert_eq!(
+                    ui_turn.reply.as_deref(),
+                    Some(PRIVACY_REDACTED_REPLY),
+                    "expected redacted reply in privacy_mode for '{}'",
+                    spec.name
+                );
+            } else {
+                assert_eq!(
+                    ui_turn.reply.as_deref(),
+                    Some("Sensitive reply payload"),
+                    "did not expect redaction for non-sensitive tool '{}'",
+                    spec.name
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn m4_wire_k16_bluetooth_speaker_cache_invalidation_and_delayed_reprobe() {
+        let mk_res = |name: &str, action: &str, ok: bool| ToolResult {
+            name: name.to_string(),
+            args: serde_json::json!({ "action": action }),
+            risk: RiskClass::Safe,
+            ok,
+            exec_ms: 10,
+            summary: "ok".to_string(),
+            data: None,
+        };
+
+        assert_eq!(
+            classify_speaker_cache_refresh(&mk_res("bluetooth_control", "connect", true)),
+            SpeakerCacheRefreshKind::InvalidateAndDelayedBluetooth
+        );
+        assert_eq!(
+            classify_speaker_cache_refresh(&mk_res("bluetooth_control", "disconnect", true)),
+            SpeakerCacheRefreshKind::InvalidateAndDelayedBluetooth
+        );
+        assert_eq!(
+            classify_speaker_cache_refresh(&mk_res("bluetooth_control", "connect", false)),
+            SpeakerCacheRefreshKind::None
+        );
+        assert_eq!(
+            classify_speaker_cache_refresh(&mk_res("bluetooth_control", "list", true)),
+            SpeakerCacheRefreshKind::None
+        );
+        assert_eq!(
+            classify_speaker_cache_refresh(&mk_res("bluetooth_control", "status", true)),
+            SpeakerCacheRefreshKind::None
+        );
+        assert_eq!(
+            classify_speaker_cache_refresh(&mk_res("audio_device", "set_output", true)),
+            SpeakerCacheRefreshKind::Immediate
+        );
+        assert_eq!(
+            classify_speaker_cache_refresh(&mk_res("volume_adjust", "up", true)),
+            SpeakerCacheRefreshKind::None
+        );
+
+        // 1. Scheduling a delayed Bluetooth re-probe immediately invalidates `checked_at` to None,
+        //    and invokes the background re-probe after the delay.
+        let checked_at = Arc::new(Mutex::new(Some(Instant::now())));
+        let cancel_slot = Mutex::new(None);
+        let shutdown = CancellationToken::new();
+        let reprobe_count = Arc::new(AtomicU64::new(0));
+
+        let checked_clone = Arc::clone(&checked_at);
+        let count_clone = Arc::clone(&reprobe_count);
+        schedule_delayed_speaker_reprobe_with(
+            &checked_at,
+            &cancel_slot,
+            &shutdown,
+            Duration::from_millis(30),
+            move || async move {
+                count_clone.fetch_add(1, Ordering::SeqCst);
+                *checked_clone.lock().unwrap() = Some(Instant::now());
+            },
+        );
+        assert!(
+            checked_at.lock().unwrap().is_none(),
+            "Bluetooth connect/disconnect must invalidate cached speaker timestamp immediately"
+        );
+        assert_eq!(reprobe_count.load(Ordering::SeqCst), 0);
+
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert_eq!(reprobe_count.load(Ordering::SeqCst), 1);
+        assert!(
+            checked_at.lock().unwrap().is_some(),
+            "delayed re-probe must repopulate cached timestamp after completion"
+        );
+
+        // 2. Rapid second connect/disconnect supersedes the earlier pending task (only 1 fires).
+        let count_first = Arc::clone(&reprobe_count);
+        schedule_delayed_speaker_reprobe_with(
+            &checked_at,
+            &cancel_slot,
+            &shutdown,
+            Duration::from_millis(120),
+            move || async move {
+                count_first.fetch_add(10, Ordering::SeqCst);
+            },
+        );
+        let count_second = Arc::clone(&reprobe_count);
+        schedule_delayed_speaker_reprobe_with(
+            &checked_at,
+            &cancel_slot,
+            &shutdown,
+            Duration::from_millis(30),
+            move || async move {
+                count_second.fetch_add(1, Ordering::SeqCst);
+            },
+        );
+        tokio::time::sleep(Duration::from_millis(160)).await;
+        assert_eq!(
+            reprobe_count.load(Ordering::SeqCst),
+            2,
+            "superseded delayed re-probe must be cancelled cleanly"
+        );
+
+        // 3. Shutdown cancels pending delayed re-probe safely before it fires.
+        let count_shutdown = Arc::clone(&reprobe_count);
+        schedule_delayed_speaker_reprobe_with(
+            &checked_at,
+            &cancel_slot,
+            &shutdown,
+            Duration::from_millis(60),
+            move || async move {
+                count_shutdown.fetch_add(100, Ordering::SeqCst);
+            },
+        );
+        shutdown.cancel();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(
+            reprobe_count.load(Ordering::SeqCst),
+            2,
+            "shutdown must cancel pending delayed Bluetooth re-probe"
+        );
+    }
+
+    #[test]
+    fn m4_wire_k18_bridged_browser_t0_gate_and_k26_full_transcript_check() {
+        use orca::types::DesktopContext;
+        use orca::ui_state::{recent_turn_from_record, MAX_TRANSCRIPT_CHARS};
+
+        // K18: T0 pipeline passes focused window class into router_t0 without bypassing bridged-browser gate.
+        let ctx_brave = DesktopContext {
+            active_window_class: Some("brave-browser".to_string()),
+            ..Default::default()
+        };
+        assert!(matches!(
+            gate_t0_file_decision(route_with_context("scroll down", &ctx_brave), true, true),
+            RouterDecision::Action { ref tool_call, .. } if tool_call.name == "browser_act"
+        ));
+
+        for non_bridged in ["firefox", "zen", "org.omarchy.settings", "Alacritty"] {
+            let ctx = DesktopContext {
+                active_window_class: Some(non_bridged.to_string()),
+                ..Default::default()
+            };
+            assert_eq!(
+                gate_t0_file_decision(route_with_context("scroll down", &ctx), true, true),
+                RouterDecision::EscalateToLlm,
+                "non-bridged window class '{non_bridged}' must escalate to LLM"
+            );
+        }
+
+        // K26: Long transcripts (> MAX_TRANSCRIPT_CHARS) preserve `full_transcript` when privacy_mode=false
+        // and suppress it cleanly when privacy_mode=true.
+        let long_prompt = "x".repeat(MAX_TRANSCRIPT_CHARS + 120);
+        let rec = TurnRecord {
+            id: "t-long".to_string(),
+            ts_utc: "2026-12-01T00:00:00Z".to_string(),
+            session_id: "s-long".to_string(),
+            trigger_mode: TriggerMode::CliText,
+            wake_score: None,
+            transcript_raw: long_prompt.clone(),
+            audio_duration_ms: None,
+            active_window_class: None,
+            active_window_title: None,
+            active_workspace: None,
+            open_apps: Vec::new(),
+            route: RouteKind::GeminiFlash,
+            matched_rule: None,
+            model_id: None,
+            thinking_level: None,
+            prompt_tokens: None,
+            completion_tokens: None,
+            tool_calls: Vec::new(),
+            reply_text: Some("Done.".to_string()),
+            error_text: None,
+            latency_asr_ms: None,
+            latency_route_ms: None,
+            latency_exec_ms: None,
+            latency_ttfa_ms: None,
+            latency_total_ms: None,
+            barge_in_interrupted: false,
+            user_feedback: None,
+            correction_note: None,
+            thread_id: None,
+            discourse_mode: None,
+            decision_json: None,
+            decision_ms: None,
+        };
+        let ui_normal = recent_turn_from_record(&rec, false);
+        assert_eq!(ui_normal.full_transcript.as_deref(), Some(long_prompt.as_str()));
+        let ui_private = recent_turn_from_record(&rec, true);
+        assert_eq!(ui_private.full_transcript, None);
+    }
+
+    #[tokio::test]
+    async fn m4_wire_n9_pinned_tab_refusal_turn_to_turn_state_and_resets() {
+        use orca::types::GeminiConfig;
+
+        let gemini = GeminiClient::new(GeminiConfig::default()).unwrap();
+        assert!(!gemini.last_turn_refused_pinned_tab());
+
+        // Turn 1: pinned_tab refusal -> untainted question committed to SessionService + gemini flag set.
+        let mut session = SessionService::new(120);
+        let t1 = session.prepare_llm_turn("close my github tab", &[]);
+        assert!(t1.clear_history);
+        assert!(!should_carry_prior_pinned_tab_refusal(
+            t1.clear_history,
+            t1.mode,
+            gemini.last_turn_refused_pinned_tab(),
+        ));
+
+        let t1_policy = LlmTurnPolicy::new("close my github tab", vec![]);
+        let t1_call = ToolCall {
+            name: "browser_tab_control".to_string(),
+            args: serde_json::json!({ "action": "close_tab", "query": "github" }),
+        };
+        let t1_res = ToolResult {
+            name: "browser_tab_control".to_string(),
+            args: t1_call.args.clone(),
+            risk: RiskClass::Safe,
+            ok: false,
+            exec_ms: 5,
+            summary: "Refused to close pinned tab.".to_string(),
+            data: Some(serde_json::json!({ "code": "pinned_tab" })),
+        };
+        t1_policy.observe_tool_result(&t1_call, &t1_res);
+        assert!(t1_policy.saw_pinned_tab_refusal());
+        assert!(
+            !t1_policy.is_any_untrusted_taint_active(),
+            "pinned_tab refusal must not false-taint the turn"
+        );
+        gemini.set_prior_turn_refused_pinned_tab(t1_policy.saw_pinned_tab_refusal());
+        session.commit_llm_turn_with_taint(
+            &t1.thread_id,
+            "close my github tab",
+            "That tab is pinned. Do you want me to close it anyway?",
+            t1_policy.is_any_untrusted_taint_active(),
+        );
+
+        // Turn 2: Short confirmation ("sure" / "ok" / "close it") in the same thread unlocks force_pinned=true.
+        for short in ["sure", "ok", "close it"] {
+            let t2 = session.prepare_llm_turn(short, &[]);
+            assert_eq!(t2.mode, DiscourseMode::ContinueThread);
+            assert!(!t2.clear_history);
+            let carry = should_carry_prior_pinned_tab_refusal(
+                t2.clear_history,
+                t2.mode,
+                gemini.last_turn_refused_pinned_tab(),
+            );
+            assert!(carry, "expected prior_turn_refused_pinned_tab for {short:?}");
+            let t2_policy = LlmTurnPolicy::new(short, vec![])
+                .with_prior_turn_refused_pinned_tab(carry);
+            let force_call = ToolCall {
+                name: "browser_tab_control".to_string(),
+                args: serde_json::json!({
+                    "action": "close_tab",
+                    "query": "github",
+                    "force_pinned": true
+                }),
+            };
+            assert!(
+                t2_policy.check_tool_call(&force_call).is_ok(),
+                "Turn 2 {short:?} must unlock force_pinned=true after Turn 1 pinned_tab refusal"
+            );
+        }
+
+        // NewTopic / explicit reset clears `last_turn_refused_pinned_tab` cleanly.
+        assert!(!should_carry_prior_pinned_tab_refusal(
+            false,
+            DiscourseMode::JobFollowup,
+            gemini.last_turn_refused_pinned_tab(),
+        ));
+        assert!(!should_carry_prior_pinned_tab_refusal(
+            true,
+            DiscourseMode::NewTopic,
+            gemini.last_turn_refused_pinned_tab(),
+        ));
+        gemini.clear_history().await;
+        assert!(!gemini.last_turn_refused_pinned_tab());
+
+        let t3_policy = LlmTurnPolicy::new("sure", vec![])
+            .with_prior_turn_refused_pinned_tab(gemini.last_turn_refused_pinned_tab());
+        let force_call = ToolCall {
+            name: "browser_tab_control".to_string(),
+            args: serde_json::json!({ "action": "close_tab", "force_pinned": true }),
+        };
+        assert!(
+            t3_policy.check_tool_call(&force_call).is_err(),
+            "after NewTopic / clear_history, bare 'sure' must NOT unlock force_pinned=true"
+        );
     }
 }

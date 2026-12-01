@@ -81,36 +81,65 @@ pub fn route(transcript: &str) -> RouterDecision {
     route_at(transcript, Local::now())
 }
 
-/// Returns `true` when a Hyprland window class belongs to a web browser.
+fn has_class_token(lower: &str, token: &str) -> bool {
+    lower
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|seg| seg == token)
+}
+
+/// Returns `true` when a Hyprland window class belongs to a Chromium-family browser
+/// that can host the Orca MV3 browser bridge extension.
+pub fn is_bridged_browser_window_class(class: &str) -> bool {
+    let cls = class.trim();
+    if cls.is_empty() {
+        return false;
+    }
+    let lower = cls.to_ascii_lowercase();
+    has_class_token(&lower, "brave")
+        || has_class_token(&lower, "chromium")
+        || has_class_token(&lower, "chrome")
+        || has_class_token(&lower, "vivaldi")
+        || has_class_token(&lower, "msedge")
+        || lower == "edge"
+        || (has_class_token(&lower, "microsoft") && has_class_token(&lower, "edge"))
+}
+
+/// Returns `true` when a Hyprland window class belongs to a web browser
+/// (either a bridged Chromium-family browser or a non-bridged browser such as
+/// Firefox, Zen, LibreWolf, or Arc). Uses delimiter-bounded token matching so
+/// substrings like `"arc"` inside `"org.omarchy.*"` never match.
 pub fn is_browser_window_class(window_class: Option<&str>) -> bool {
     let Some(cls) = window_class.map(str::trim).filter(|s| !s.is_empty()) else {
         return false;
     };
+    if is_bridged_browser_window_class(cls) {
+        return true;
+    }
     let lower = cls.to_ascii_lowercase();
-    const BROWSERS: &[&str] = &[
-        "brave",
-        "chromium",
-        "chrome",
-        "firefox",
-        "zen",
-        "vivaldi",
-        "arc",
-        "librewolf",
-        "edge",
-    ];
-    BROWSERS.iter().any(|b| lower.contains(b))
+    has_class_token(&lower, "firefox")
+        || has_class_token(&lower, "librewolf")
+        || has_class_token(&lower, "zen")
+        || lower == "arc"
+        || lower == "arc-browser"
+        || lower.ends_with(".arc")
 }
 
 /// Context-aware entry point matching the daemon pipeline signature.
-/// Adds browser-window-scoped Tier-0 routes (`"scroll down"` / `"scroll up"`) when the active
-/// Hyprland window is a web browser.
+/// Adds browser-window-scoped Tier-0 routes (`"scroll down"`, `"go back"`, `"close tab"`, etc.)
+/// strictly when the active Hyprland window is a bridged Chromium-family browser so non-bridged
+/// browsers (Firefox, Zen, LibreWolf) and Omarchy apps (`org.omarchy.*`) escalate cleanly to the
+/// LLM instead of mutating Brave in the background.
 pub fn route_with_context(transcript: &str, ctx: &DesktopContext) -> RouterDecision {
     let base = route(transcript);
     if base != RouterDecision::EscalateToLlm {
         return base;
     }
 
-    if is_browser_window_class(ctx.active_window_class.as_deref()) {
+    if ctx
+        .active_window_class
+        .as_deref()
+        .is_some_and(is_bridged_browser_window_class)
+    {
         let raw_stripped = strip_wake_prefix(transcript);
         let cleaned_original = trim_outer_punctuation(raw_stripped);
         let norm = normalize_command(cleaned_original);
@@ -170,14 +199,14 @@ pub fn route_with_context(transcript: &str, ctx: &DesktopContext) -> RouterDecis
             | "copy full page" => {
                 return action("browser_copy_page", "browser_copy_page", json!({}));
             }
-            "go back" | "back a page" | "previous page" => {
+            "go back" | "navigate back" | "back a page" => {
                 return action(
                     "browser_go_back",
                     "browser_tab_control",
                     json!({ "action": "go_back" }),
                 );
             }
-            "go forward" | "forward a page" | "next page" => {
+            "go forward" | "navigate forward" | "forward a page" => {
                 return action(
                     "browser_go_forward",
                     "browser_tab_control",
@@ -687,14 +716,34 @@ fn match_exact_actions(norm: &str) -> Option<RouterDecision> {
         "fullscreen"
         | "full screen"
         | "toggle fullscreen"
-        | "toggle full screen"
+        | "toggle full screen" => Some(action(
+            "window_toggle_fullscreen",
+            "window_toggle_fullscreen",
+            json!({ "action": "toggle" }),
+        )),
+
+        "enter fullscreen"
+        | "enter full screen"
+        | "go fullscreen"
+        | "go full screen"
         | "make fullscreen"
+        | "make full screen"
         | "make this fullscreen"
-        | "enter fullscreen"
-        | "exit fullscreen" => Some(action(
+        | "make this full screen" => Some(action(
+            "window_enter_fullscreen",
             "window_toggle_fullscreen",
+            json!({ "action": "set" }),
+        )),
+
+        "exit fullscreen"
+        | "exit full screen"
+        | "leave fullscreen"
+        | "leave full screen"
+        | "unfullscreen"
+        | "un-fullscreen" => Some(action(
+            "window_exit_fullscreen",
             "window_toggle_fullscreen",
-            json!({}),
+            json!({ "action": "unset" }),
         )),
 
         "maximize"
@@ -2374,7 +2423,11 @@ mod tests {
         );
         assert_action("close window", "window_close_active", json!({}));
         assert_action("Hey Orca, close this window.", "window_close_active", json!({}));
-        assert_action("fullscreen", "window_toggle_fullscreen", json!({}));
+        assert_action(
+            "fullscreen",
+            "window_toggle_fullscreen",
+            json!({ "action": "toggle" }),
+        );
         assert_action("toggle layout", "workspace_layout_toggle", json!({}));
         assert_action("focus Firefox", "window_focus_app", json!({ "app_name": "firefox" }));
         assert_action("Hey Orca, focus Slack!", "window_focus_app", json!({ "app_name": "slack" }));
@@ -2758,9 +2811,21 @@ mod tests {
         );
 
         // 2. Fullscreen vs Maximized (Super+F vs Super+Alt+F)
-        assert_action("fullscreen", "window_toggle_fullscreen", json!({}));
-        assert_action("toggle fullscreen", "window_toggle_fullscreen", json!({}));
-        assert_action("exit fullscreen", "window_toggle_fullscreen", json!({}));
+        assert_action(
+            "fullscreen",
+            "window_toggle_fullscreen",
+            json!({ "action": "toggle" }),
+        );
+        assert_action(
+            "toggle fullscreen",
+            "window_toggle_fullscreen",
+            json!({ "action": "toggle" }),
+        );
+        assert_action(
+            "exit fullscreen",
+            "window_toggle_fullscreen",
+            json!({ "action": "unset" }),
+        );
         assert_action(
             "maximize",
             "window_toggle_fullscreen",
@@ -3298,6 +3363,238 @@ mod tests {
                 route(escalate_only),
                 RouterDecision::EscalateToLlm,
                 "phrase '{escalate_only}' MUST escalate cleanly to Gemini Flash"
+            );
+        }
+    }
+
+    #[test]
+    fn m4_review_k18_browser_class_token_matching_and_bridged_gate() {
+        // K18: Delimiter-bounded token matching NEVER matches "arc" inside "omarchy" or "edge" inside "knowledge".
+        for non_browser in [
+            "",
+            "   ",
+            "omarchy",
+            "org.omarchy.agent",
+            "org.omarchy.nvim",
+            "org.omarchy.terminal",
+            "org.omarchy.btop",
+            "arch-update",
+            "archive-manager",
+            "knowledge-base",
+            "citizen-app",
+            "zenity",
+            "com.mitchellh.ghostty",
+            "foot",
+            "Alacritty",
+            "kitty",
+            "code",
+        ] {
+            assert!(
+                !is_browser_window_class(Some(non_browser)),
+                "'{non_browser}' MUST NOT match is_browser_window_class"
+            );
+            assert!(
+                !is_bridged_browser_window_class(non_browser),
+                "'{non_browser}' MUST NOT match is_bridged_browser_window_class"
+            );
+        }
+        assert!(!is_browser_window_class(None));
+
+        // Non-bridged web browsers: classified as browsers, NEVER as bridged Chromium-family browsers.
+        for non_bridged_browser in [
+            "firefox",
+            "firefox-esr",
+            "org.mozilla.firefox",
+            "zen",
+            "zen-browser",
+            "app.zen_browser.zen",
+            "librewolf",
+            "io.gitlab.librewolf-community",
+            "arc",
+            "arc-browser",
+            "company.thebrowser.arc",
+        ] {
+            assert!(
+                is_browser_window_class(Some(non_bridged_browser)),
+                "'{non_bridged_browser}' SHOULD match is_browser_window_class"
+            );
+            assert!(
+                !is_bridged_browser_window_class(non_bridged_browser),
+                "'{non_bridged_browser}' MUST NOT match is_bridged_browser_window_class"
+            );
+        }
+
+        // Bridged Chromium-family browsers (including Omarchy --app web apps): match BOTH predicates.
+        for bridged in [
+            "brave",
+            "brave-browser",
+            "brave-origin",
+            "Brave-browser",
+            "com.brave.Browser",
+            "brave-web.whatsapp.com__-Default",
+            "chromium",
+            "chromium-browser",
+            "org.chromium.Chromium",
+            "google-chrome",
+            "google-chrome-stable",
+            "chrome-web.whatsapp.com__-Default",
+            "vivaldi-stable",
+            "microsoft-edge",
+            "microsoft-edge-stable",
+            "com.microsoft.Edge",
+        ] {
+            assert!(
+                is_bridged_browser_window_class(bridged),
+                "'{bridged}' SHOULD match is_bridged_browser_window_class"
+            );
+            assert!(
+                is_browser_window_class(Some(bridged)),
+                "'{bridged}' SHOULD match is_browser_window_class"
+            );
+        }
+
+        // Tier-0 tab/page controls MUST escalate for org.omarchy.* and non-bridged browsers (firefox, zen, librewolf).
+        for blocked_class in [
+            "org.omarchy.agent",
+            "org.omarchy.nvim",
+            "firefox",
+            "zen-browser",
+            "librewolf",
+            "arc",
+        ] {
+            let ctx = DesktopContext {
+                active_window_class: Some(blocked_class.to_string()),
+                ..DesktopContext::default()
+            };
+            for phrase in [
+                "close tab",
+                "close this tab",
+                "reload page",
+                "refresh page",
+                "go back",
+                "go forward",
+                "scroll down",
+                "copy this page",
+            ] {
+                assert_eq!(
+                    route_with_context(phrase, &ctx),
+                    RouterDecision::EscalateToLlm,
+                    "focused '{blocked_class}' MUST escalate '{phrase}' instead of mutating Brave"
+                );
+            }
+        }
+
+        // Bridged browsers DO route close_tab / reload_tab / go_back / go_forward via Tier-0.
+        for bridged_class in ["brave-browser", "brave-origin", "chromium", "google-chrome-stable"] {
+            let ctx = DesktopContext {
+                active_window_class: Some(bridged_class.to_string()),
+                ..DesktopContext::default()
+            };
+            for (phrase, expected_action) in [
+                ("close tab", "close_tab"),
+                ("reload page", "reload_tab"),
+                ("go back", "go_back"),
+                ("go forward", "go_forward"),
+            ] {
+                match route_with_context(phrase, &ctx) {
+                    RouterDecision::Action { tool_call, .. } => {
+                        assert_eq!(tool_call.name, "browser_tab_control");
+                        assert_eq!(tool_call.args, json!({ "action": expected_action }));
+                    }
+                    other => panic!(
+                        "expected browser_tab_control({expected_action}) for '{phrase}' in '{bridged_class}', got {other:?}"
+                    ),
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn m4_review_k17_pagination_escalates_while_history_nav_routes_t0() {
+        let brave_ctx = DesktopContext {
+            active_window_class: Some("brave-browser".to_string()),
+            ..DesktopContext::default()
+        };
+
+        // K17: "next page" / "previous page" / "prev page" MUST escalate for in-page pagination!
+        for pagination_phrase in [
+            "next page",
+            "Hey Orca, next page.",
+            "previous page",
+            "Hey Orca, previous page",
+            "prev page",
+        ] {
+            assert_eq!(
+                route_with_context(pagination_phrase, &brave_ctx),
+                RouterDecision::EscalateToLlm,
+                "pagination phrase '{pagination_phrase}' MUST escalate to LLM"
+            );
+        }
+
+        // Explicit browser history navigation still routes at Tier-0.
+        for (phrase, expected_action) in [
+            ("go back", "go_back"),
+            ("navigate back", "go_back"),
+            ("back a page", "go_back"),
+            ("go forward", "go_forward"),
+            ("navigate forward", "go_forward"),
+            ("forward a page", "go_forward"),
+        ] {
+            match route_with_context(phrase, &brave_ctx) {
+                RouterDecision::Action { tool_call, .. } => {
+                    assert_eq!(tool_call.name, "browser_tab_control");
+                    assert_eq!(tool_call.args, json!({ "action": expected_action }));
+                }
+                other => {
+                    panic!("expected browser_tab_control({expected_action}) for '{phrase}', got {other:?}")
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn m4_review_k30_fullscreen_explicit_set_unset_toggle_routes() {
+        for phrase in [
+            "exit fullscreen",
+            "exit full screen",
+            "leave fullscreen",
+            "leave full screen",
+            "unfullscreen",
+            "un-fullscreen",
+            "Hey Orca, exit fullscreen.",
+        ] {
+            assert_action(
+                phrase,
+                "window_toggle_fullscreen",
+                json!({ "action": "unset" }),
+            );
+        }
+
+        for phrase in [
+            "enter fullscreen",
+            "enter full screen",
+            "go fullscreen",
+            "go full screen",
+            "make fullscreen",
+            "make this fullscreen",
+        ] {
+            assert_action(
+                phrase,
+                "window_toggle_fullscreen",
+                json!({ "action": "set" }),
+            );
+        }
+
+        for phrase in [
+            "fullscreen",
+            "full screen",
+            "toggle fullscreen",
+            "toggle full screen",
+        ] {
+            assert_action(
+                phrase,
+                "window_toggle_fullscreen",
+                json!({ "action": "toggle" }),
             );
         }
     }

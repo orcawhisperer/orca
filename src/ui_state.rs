@@ -27,6 +27,10 @@ pub const UI_STATE_VERSION: u32 = 1;
 /// Maximum Unicode scalar characters kept for transcripts in `ui_state.json`.
 pub const MAX_TRANSCRIPT_CHARS: usize = 400;
 
+/// Maximum Unicode scalar characters kept for the non-truncated Ask Again replay transcript
+/// (`UiRecentTurn::full_transcript`) when a user prompt exceeds [`MAX_TRANSCRIPT_CHARS`].
+pub const MAX_FULL_TRANSCRIPT_CHARS: usize = 4096;
+
 /// Maximum Unicode scalar characters kept for assistant replies in `ui_state.json`.
 pub const MAX_REPLY_CHARS: usize = 600;
 
@@ -154,6 +158,8 @@ pub struct UiRecentTurn {
     pub route: RouteKind,
     pub locality: Option<UiLocality>,
     pub transcript: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub full_transcript: Option<String>,
     pub reply: Option<String>,
     pub tool_names: Vec<String>,
     pub ttfa_ms: Option<i64>,
@@ -338,43 +344,35 @@ pub fn sanitize_optional(input: Option<&str>, max_chars: usize) -> Option<String
         .filter(|s| !s.is_empty())
 }
 
-/// Returns `true` if a turn executed sensitive grounding (`read_clipboard` or browser tools)
+/// Returns `true` if a turn executed privacy-sensitive grounding or tools (clipboard, screen,
+/// web search, system inspect, job details, memory, local files, Bluetooth, or browser tools)
 /// whose reply should be redacted in `ui_state.json` when `privacy_mode` is enabled.
+///
+/// Delegates to the unified single source of truth in [`crate::actions::is_privacy_sensitive_tool_name`].
 pub fn turn_uses_sensitive_grounding(turn: &TurnRecord) -> bool {
-    turn.tool_calls.iter().any(|tc| {
-        matches!(
-            tc.name.as_str(),
-            "read_clipboard"
-                | "write_clipboard"
-                | "screen_inspect"
-                | "system_inspect"
-                | "get_job_details"
-                | "web_search"
-                | "memory_list"
-                | "memory_save"
-                | "memory_forget"
-                | "browser_read_page"
-                | "browser_list_tabs"
-                | "browser_navigate"
-                | "browser_act"
-                | "browser_badges"
-                | "browser_copy_page"
-                | "browser_switch_tab"
-                | "browser_media"
-                | "browser_tab_control"
-        )
-    })
+    turn.tool_calls
+        .iter()
+        .any(|tc| crate::actions::is_privacy_sensitive_tool_name(&tc.name))
 }
 
 /// Converts a `TurnRecord` into a bounded, privacy-aware `UiRecentTurn` containing zero
 /// secrets or raw tool payloads.
 pub fn recent_turn_from_record(turn: &TurnRecord, privacy_mode: bool) -> UiRecentTurn {
     let locality = UiRoute::from_route_kind(&turn.route).map(UiRoute::locality);
-    let reply = if privacy_mode && turn_uses_sensitive_grounding(turn) {
+    let sensitive = turn_uses_sensitive_grounding(turn);
+    let reply = if privacy_mode && sensitive {
         Some(PRIVACY_REDACTED_REPLY.to_string())
     } else {
         sanitize_optional(turn.reply_text.as_deref(), MAX_REPLY_CHARS)
     };
+    let sanitized_full = sanitize_bounded(&turn.transcript_raw, MAX_FULL_TRANSCRIPT_CHARS);
+    let transcript = sanitize_bounded(&turn.transcript_raw, MAX_TRANSCRIPT_CHARS);
+    let full_transcript =
+        if privacy_mode || sanitized_full.chars().count() <= MAX_TRANSCRIPT_CHARS {
+            None
+        } else {
+            Some(sanitized_full)
+        };
     let tool_names = turn
         .tool_calls
         .iter()
@@ -391,7 +389,8 @@ pub fn recent_turn_from_record(turn: &TurnRecord, privacy_mode: bool) -> UiRecen
         trigger_mode: UiTriggerMode::from(turn.trigger_mode),
         route: turn.route.clone(),
         locality,
-        transcript: sanitize_bounded(&turn.transcript_raw, MAX_TRANSCRIPT_CHARS),
+        transcript,
+        full_transcript,
         reply,
         tool_names,
         ttfa_ms: turn.latency_ttfa_ms,
@@ -2104,5 +2103,160 @@ mod tests {
         assert_eq!(pub_arc.snapshot().seq, seq_cleared);
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn m4_k36_turn_uses_sensitive_grounding_covers_files_recall_and_bluetooth() {
+        for sensitive_tool in [
+            "read_clipboard",
+            "write_clipboard",
+            "screen_inspect",
+            "system_inspect",
+            "get_job_details",
+            "web_search",
+            "bluetooth_control",
+            "file_find",
+            "file_open",
+            "file_preview",
+            "memory_list",
+            "memory_save",
+            "memory_forget",
+            "memory_recall",
+            "browser_read_page",
+            "browser_list_tabs",
+            "browser_navigate",
+            "browser_act",
+            "browser_badges",
+            "browser_copy_page",
+            "browser_switch_tab",
+            "browser_media",
+            "browser_tab_control",
+        ] {
+            let turn = sample_turn(
+                "t-sens",
+                "2026-12-01T10:00:00Z",
+                RouteKind::GeminiFlash,
+                "check something",
+                "SECRET_REPLY",
+                vec![ToolResult {
+                    name: sensitive_tool.into(),
+                    args: json!({}),
+                    risk: RiskClass::ReadOnly,
+                    ok: true,
+                    exec_ms: 2,
+                    summary: "ok".into(),
+                    data: None,
+                }],
+            );
+            assert!(
+                turn_uses_sensitive_grounding(&turn),
+                "K36: turn_uses_sensitive_grounding MUST return true for '{sensitive_tool}'"
+            );
+            let redacted = recent_turn_from_record(&turn, true);
+            assert_eq!(redacted.reply.as_deref(), Some(PRIVACY_REDACTED_REPLY));
+        }
+
+        for benign in ["volume_adjust", "workspace_switch", "file_index_status", "timer_list"] {
+            let turn = sample_turn(
+                "t-safe",
+                "2026-12-01T10:00:00Z",
+                RouteKind::T0Fixed,
+                "raise volume",
+                "Turned volume up.",
+                vec![ToolResult {
+                    name: benign.into(),
+                    args: json!({}),
+                    risk: RiskClass::Safe,
+                    ok: true,
+                    exec_ms: 1,
+                    summary: "ok".into(),
+                    data: None,
+                }],
+            );
+            assert!(
+                !turn_uses_sensitive_grounding(&turn),
+                "'{benign}' should NOT be marked sensitive"
+            );
+        }
+    }
+
+    #[test]
+    fn m4_k26_full_transcript_ask_again_replay_and_privacy_suppression() {
+        // 1. Short transcript (<= 400 chars): `full_transcript` is None and omitted from JSON!
+        let short_turn = sample_turn(
+            "t-short",
+            "2026-12-01T10:00:00Z",
+            RouteKind::GeminiFlash,
+            "What is the weather in Tokyo?",
+            "It is 20C.",
+            vec![],
+        );
+        let short_ui = recent_turn_from_record(&short_turn, false);
+        assert!(short_ui.full_transcript.is_none());
+        let short_json = serde_json::to_string(&short_ui).unwrap();
+        assert!(!short_json.contains("full_transcript"));
+
+        // 2. Long transcript (500 chars, privacy_mode=false): `transcript` truncated to 400 chars,
+        //    `full_transcript` preserves all 500 sanitized chars!
+        let long_prompt = format!("Please inspect this long prompt: {}", "a".repeat(467));
+        assert_eq!(long_prompt.chars().count(), 500);
+        let long_turn = sample_turn(
+            "t-long",
+            "2026-12-01T10:01:00Z",
+            RouteKind::GeminiFlash,
+            &long_prompt,
+            "Done.",
+            vec![],
+        );
+        let long_ui = recent_turn_from_record(&long_turn, false);
+        assert_eq!(long_ui.transcript.chars().count(), MAX_TRANSCRIPT_CHARS);
+        assert!(long_ui.transcript.ends_with('…'));
+        assert_eq!(long_ui.full_transcript.as_deref(), Some(long_prompt.as_str()));
+        let long_json = serde_json::to_string(&long_ui).unwrap();
+        assert!(long_json.contains("\"full_transcript\""));
+
+        // 3. Very long transcript (> 4096 chars with bidi/control chars, privacy_mode=false):
+        //    `full_transcript` strips bidi/control chars and caps cleanly at 4096 Unicode scalars.
+        let huge_prompt = format!("start\u{202E}\n\t{}", "é".repeat(5000));
+        let huge_turn = sample_turn(
+            "t-huge",
+            "2026-12-01T10:02:00Z",
+            RouteKind::GeminiFlash,
+            &huge_prompt,
+            "Done.",
+            vec![],
+        );
+        let huge_ui = recent_turn_from_record(&huge_turn, false);
+        let full = huge_ui.full_transcript.as_deref().expect("full_transcript populated");
+        assert_eq!(full.chars().count(), MAX_FULL_TRANSCRIPT_CHARS);
+        assert!(full.ends_with('…'));
+        assert!(!full.contains('\u{202E}'));
+        assert!(!full.contains('\n'));
+
+        // 4. Privacy mode suppresses `full_transcript` (for BOTH normal and sensitive turns!).
+        let priv_ui = recent_turn_from_record(&long_turn, true);
+        assert!(priv_ui.full_transcript.is_none());
+        let priv_json = serde_json::to_string(&priv_ui).unwrap();
+        assert!(!priv_json.contains("full_transcript"));
+
+        let sens_long_turn = sample_turn(
+            "t-sens-long",
+            "2026-12-01T10:03:00Z",
+            RouteKind::GeminiFlash,
+            &long_prompt,
+            "SECRET_REPLY",
+            vec![ToolResult {
+                name: "file_find".into(),
+                args: json!({ "query": "tax" }),
+                risk: RiskClass::ReadOnly,
+                ok: true,
+                exec_ms: 2,
+                summary: "ok".into(),
+                data: None,
+            }],
+        );
+        let sens_priv_ui = recent_turn_from_record(&sens_long_turn, true);
+        assert!(sens_priv_ui.full_transcript.is_none());
+        assert_eq!(sens_priv_ui.reply.as_deref(), Some(PRIVACY_REDACTED_REPLY));
     }
 }

@@ -1645,4 +1645,170 @@ assert.equal(panelSrc.includes("model: Model.asList(root.jobs)"), true, "Panel.q
 assert.equal(panelSrc.includes("model: Model.asList(root.turns)"), true, "Panel.qml turns Repeater must normalize model via Model.asList()");
 assert.equal(panelSrc.includes("model: Model.asList(root.drawerSurfaces)"), true, "Panel.qml drawerSurfaces Repeater must normalize model via Model.asList()");
 
+// 13. M4 Drawer UI fixes: K22 (non-destructive Open Folder label/tooltip), K26 (untruncated Ask Again),
+//     and K39 (keyboard Copy `y` & Ask Again `r` on selected Activity turn rows).
+assert.equal(ctx.jobOpenActionLabelKey({ id: "job-000001", conversation_id: "conv-1234", status: "running" }), "job.action.open");
+assert.equal(ctx.jobOpenActionLabelKey({ id: "job-000001", conversation_id: "", status: "running" }), "job.action.openFolder");
+assert.equal(ctx.jobOpenActionLabelKey({ id: "job-000001", conversation_id: "", status: "failed" }), "job.action.openFolder");
+assert.equal(ctx.jobOpenTooltipKey({ id: "job-000001", conversation_id: "conv-1234", status: "running" }), "tooltip.jobTakeOver");
+assert.equal(ctx.jobOpenTooltipKey({ id: "job-000001", conversation_id: "conv-1234", status: "completed" }), "tooltip.jobOpen");
+assert.equal(ctx.jobOpenTooltipKey({ id: "job-000001", conversation_id: "", status: "running" }), "tooltip.jobOpenFolderStarting");
+assert.equal(ctx.jobOpenTooltipKey({ id: "job-000001", conversation_id: "", status: "queued" }), "tooltip.jobOpenFolderStarting");
+assert.equal(ctx.jobOpenTooltipKey({ id: "job-000001", conversation_id: "", status: "failed" }), "tooltip.jobOpenFolder");
+
+// K26: parseUiState preserves full_transcript up to 4096 chars; Ask Again replays untruncated prompt
+//      and refuses to silently replay legacy/privacy-truncated 400-char ellipsized prompts.
+const longPrompt900 = "Explain every step of the kernel scheduling pipeline ".repeat(18).trim();
+assert.ok(longPrompt900.length > 600 && longPrompt900.length < 4096);
+const overCapPrompt5000 = "z".repeat(5000);
+const k26State = ctx.parseUiState(JSON.stringify({
+  version: 1,
+  state: "idle",
+  updated_at_ms: 1764354700000,
+  recent_turns: [
+    {
+      id: "turn-long-001",
+      ts_utc: "2026-12-01T10:00:00Z",
+      trigger_mode: "cli",
+      route: "gemini_flash",
+      locality: "cloud",
+      transcript: longPrompt900.slice(0, 399) + "…",
+      full_transcript: longPrompt900 + "\n\x00\u202E",
+      reply: "Here is the breakdown.",
+      tool_names: [],
+      ok: true,
+    },
+    {
+      id: "turn-legacy-trunc",
+      ts_utc: "2026-12-01T09:59:00Z",
+      trigger_mode: "cli",
+      route: "gemini_flash",
+      locality: "cloud",
+      transcript: "x".repeat(399) + "…",
+      reply: "Truncated legacy turn.",
+      tool_names: [],
+      ok: true,
+    },
+    {
+      id: "turn-redacted-001",
+      ts_utc: "2026-12-01T09:58:00Z",
+      trigger_mode: "ptt",
+      route: "gemini_flash",
+      locality: "cloud",
+      transcript: "[redacted in privacy mode]",
+      reply: "[redacted in privacy mode]",
+      tool_names: ["read_clipboard"],
+      ok: true,
+    },
+    {
+      id: "turn-short-001",
+      ts_utc: "2026-12-01T09:57:00Z",
+      trigger_mode: "ptt",
+      route: "t0_fixed",
+      locality: "local",
+      transcript: "What time is it?",
+      reply: "It is 10:00.",
+      tool_names: [],
+      ok: true,
+    },
+    {
+      id: "turn-overcap-001",
+      ts_utc: "2026-12-01T09:56:00Z",
+      trigger_mode: "cli",
+      route: "gemini_flash",
+      locality: "cloud",
+      transcript: "z".repeat(399) + "…",
+      full_transcript: overCapPrompt5000,
+      reply: "",
+      tool_names: [],
+      ok: true,
+    },
+  ],
+}));
+
+assert.equal(k26State.recent_turns[0].full_transcript, longPrompt900, "full_transcript must survive parseTurn without 400-char truncation and strip control/bidi chars");
+assert.equal(ctx.replayTranscriptForTurn(k26State.recent_turns[0]), longPrompt900);
+assert.equal(ctx.canAskTurnAgain(k26State.recent_turns[0]), true);
+assert.deepEqual(
+  Array.from(ctx.buildAskAgainArgv(ctx.replayTranscriptForTurn(k26State.recent_turns[0]))),
+  ["orca-ctl", "ask", "--", longPrompt900],
+  "buildAskAgainArgv must not re-truncate >400 char full_transcript",
+);
+
+assert.equal(k26State.recent_turns[1].full_transcript, "");
+assert.equal(ctx.replayTranscriptForTurn(k26State.recent_turns[1]), "", "must refuse to replay truncated transcript when full_transcript is absent");
+assert.equal(ctx.canAskTurnAgain(k26State.recent_turns[1]), false);
+
+assert.equal(ctx.replayTranscriptForTurn(k26State.recent_turns[2]), "", "must refuse to replay privacy-redacted transcript");
+assert.equal(ctx.canAskTurnAgain(k26State.recent_turns[2]), false);
+assert.equal(ctx.buildAskAgainArgv("[redacted in privacy mode]"), null);
+
+assert.equal(ctx.replayTranscriptForTurn(k26State.recent_turns[3]), "What time is it?");
+assert.equal(ctx.canAskTurnAgain(k26State.recent_turns[3]), true);
+
+assert.equal(k26State.recent_turns[4].full_transcript.length, 4096, "full_transcript must cap cleanly at 4096 chars");
+assert.equal(ctx.copyTextForTurn(k26State.recent_turns[4]).length, 4096, "copyTextForTurn falls back to full_transcript when reply is empty");
+assert.equal(ctx.copyTextForTurn(k26State.recent_turns[0]), "Here is the breakdown.", "copyTextForTurn prefers reply when present");
+
+// Also verify camelCase fullTranscript fallback compatibility in replayTranscriptForTurn
+assert.equal(
+  ctx.replayTranscriptForTurn({ transcript: "abc…", fullTranscript: "abcdef full text" }),
+  "abcdef full text",
+);
+
+// K39: Keyboard shortcuts `y` (Copy) and `r` (Ask Again) on selected Activity turn rows
+assert.equal(ctx.selectedActivityTurnIndex("activity", true, 2, 2, 4), 0, "first turn row after 2 jobs resolves to turn index 0");
+assert.equal(ctx.selectedActivityTurnIndex("activity", true, 5, 2, 4), 3, "last turn row resolves to turn index 3");
+assert.equal(ctx.selectedActivityTurnIndex("activity", true, 1, 2, 4), -1, "job row must not resolve as a turn row");
+assert.equal(ctx.selectedActivityTurnIndex("activity", true, -1, 2, 4), -1, "header row must not resolve as a turn row");
+assert.equal(ctx.selectedActivityTurnIndex("activity", true, 6, 2, 4), -1, "out-of-bounds row must return -1");
+assert.equal(ctx.selectedActivityTurnIndex("activity", false, 2, 2, 4), -1, "inactive cursor must return -1");
+assert.equal(ctx.selectedActivityTurnIndex("now", true, 2, 2, 4), -1, "non-activity tab must return -1");
+assert.equal(ctx.selectedActivityTurnIndex("system", true, 2, 2, 4), -1, "system tab must return -1");
+
+assert.deepEqual(
+  { ...ctx.activityTurnActionForKey("y", "activity", true, 3, 2, 4) },
+  { action: "copy", index: 1 },
+  "lowercase y on selected turn row triggers copy",
+);
+assert.deepEqual(
+  { ...ctx.activityTurnActionForKey("Y", "activity", true, 3, 2, 4) },
+  { action: "copy", index: 1 },
+  "uppercase Y on selected turn row triggers copy",
+);
+assert.deepEqual(
+  { ...ctx.activityTurnActionForKey("r", "activity", true, 3, 2, 4) },
+  { action: "ask_again", index: 1 },
+  "lowercase r on selected turn row triggers ask_again",
+);
+assert.deepEqual(
+  { ...ctx.activityTurnActionForKey("R", "activity", true, 3, 2, 4) },
+  { action: "ask_again", index: 1 },
+  "uppercase R on selected turn row triggers ask_again",
+);
+assert.equal(ctx.activityTurnActionForKey("y", "activity", true, 0, 2, 4), null, "y on a job row must not trigger turn copy");
+assert.equal(ctx.activityTurnActionForKey("r", "now", true, 0, 0, 4), null, "r on Now tab must not trigger turn ask_again");
+assert.equal(ctx.activityTurnActionForKey("t", "activity", true, 3, 2, 4), null, "unrelated hotkey t must fall through");
+
+for (const key of [
+  "job.action.openFolder",
+  "tooltip.jobTakeOver",
+  "tooltip.jobOpenFolderStarting",
+  "turn.hint.keys",
+  "turn.hint.copyOnly",
+  "turn.askUnavailable",
+  "tooltip.askAgainUnavailable",
+]) {
+  assert.ok(key in enCatalog, `i18n/en.json missing M4 drawer key: ${key}`);
+}
+
+assert.equal(panelSrc.includes("Model.jobOpenActionLabelKey(jobCard.job)"), true, "Panel.qml must distinguish Open vs Open Folder via Model.jobOpenActionLabelKey");
+assert.equal(panelSrc.includes("tooltip.jobOpenFolderStarting"), true, "Panel.qml must show non-destructive starting-job tooltip when conversation_id is absent");
+assert.equal(panelSrc.includes("Model.replayTranscriptForTurn(turn)"), true, "Panel.qml askTurnAgain must replay via Model.replayTranscriptForTurn");
+assert.equal(panelSrc.includes("Model.canAskTurnAgain(turn)"), true, "Panel.qml must guard Ask Again availability via Model.canAskTurnAgain");
+assert.equal(panelSrc.includes("Model.activityTurnActionForKey("), true, "Panel.qml onTextKey must dispatch y/r turn actions on Activity tab");
+assert.equal(panelSrc.includes("root.copySelectedTurn()"), true, "Panel.qml must wire y shortcut to copySelectedTurn()");
+assert.equal(panelSrc.includes("root.askSelectedTurnAgain()"), true, "Panel.qml must wire r shortcut to askSelectedTurnAgain()");
+assert.equal(panelSrc.includes("id: expandedTurnKeyHint"), true, "Panel.qml must show subtle y/r keyboard hint in expanded turn actions");
+
 console.log(`PASS: ${qmlFiles.length} QML files + Model.js A2UI v1.1/glance/usage/file-index/3-tab-drawer/job/browser/duplex/safety/markup/stale-seq tests passed.`);

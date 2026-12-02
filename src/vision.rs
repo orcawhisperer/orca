@@ -32,7 +32,7 @@ use tracing::warn;
 use crate::brain::{
     build_provider_http_client, extract_api_error_message, is_loopback_base_url,
     read_bounded_response_text, sanitize_reqwest_error, validate_provider_base_url, BrainError,
-    BrainProvider, BrainVisionRequest, BrainWebSearchRequest, GeminiError, MAX_HTTP_RESPONSE_BYTES,
+    BrainProvider, BrainVisionRequest, BrainWebSearchRequest, MAX_HTTP_RESPONSE_BYTES,
 };
 use crate::os_tools::is_valid_monitor_connector;
 use crate::types::{current_effective_uid, GeminiConfig};
@@ -795,10 +795,10 @@ async fn send_gemini_generate_content(
         )
         .await
         .map_err(|e| match e {
-            GeminiError::Timeout(_) => {
+            BrainError::Timeout(_) => {
                 format!("Gemini response timed out after {}s", req_timeout.as_secs())
             }
-            GeminiError::Transport(msg) => format!("Gemini network error: {msg}"),
+            BrainError::Transport(msg) => format!("Gemini network error: {msg}"),
             other => other.to_string(),
         })?;
 

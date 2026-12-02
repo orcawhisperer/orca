@@ -51,13 +51,17 @@ pub struct ModelPricing {
 #[serde(default)]
 pub struct UsagePricing {
     /// USD per 1,000,000 prompt tokens for Gemini Flash-Lite models (`*lite*`).
-    pub flash_lite_prompt_per_1m: f64,
+    #[serde(alias = "flash_lite_prompt_per_1m")]
+    pub gemini_flash_lite_prompt_per_1m: f64,
     /// USD per 1,000,000 completion tokens for Gemini Flash-Lite models (`*lite*`).
-    pub flash_lite_completion_per_1m: f64,
+    #[serde(alias = "flash_lite_completion_per_1m")]
+    pub gemini_flash_lite_completion_per_1m: f64,
     /// USD per 1,000,000 prompt tokens for standard Gemini Flash models (fallback).
-    pub flash_prompt_per_1m: f64,
+    #[serde(alias = "flash_prompt_per_1m")]
+    pub gemini_flash_prompt_per_1m: f64,
     /// USD per 1,000,000 completion tokens for standard Gemini Flash models (fallback).
-    pub flash_completion_per_1m: f64,
+    #[serde(alias = "flash_completion_per_1m")]
+    pub gemini_flash_completion_per_1m: f64,
     /// USD per 1,000,000 prompt tokens for Gemini Decisions models (`*decision*`).
     pub decision_prompt_per_1m: f64,
     /// USD per 1,000,000 completion tokens for Gemini Decisions models (`*decision*`).
@@ -76,10 +80,10 @@ pub struct UsagePricing {
 impl Default for UsagePricing {
     fn default() -> Self {
         Self {
-            flash_lite_prompt_per_1m: 0.10,
-            flash_lite_completion_per_1m: 0.40,
-            flash_prompt_per_1m: 0.30,
-            flash_completion_per_1m: 2.50,
+            gemini_flash_lite_prompt_per_1m: 0.10,
+            gemini_flash_lite_completion_per_1m: 0.40,
+            gemini_flash_prompt_per_1m: 0.30,
+            gemini_flash_completion_per_1m: 2.50,
             decision_prompt_per_1m: 0.10,
             decision_completion_per_1m: 0.40,
             decision_per_call_fallback_usd: 0.00005,
@@ -228,11 +232,14 @@ impl UsagePricing {
                 (self.decision_prompt_per_1m, self.decision_completion_per_1m)
             } else if bare.contains("lite") {
                 (
-                    self.flash_lite_prompt_per_1m,
-                    self.flash_lite_completion_per_1m,
+                    self.gemini_flash_lite_prompt_per_1m,
+                    self.gemini_flash_lite_completion_per_1m,
                 )
             } else {
-                (self.flash_prompt_per_1m, self.flash_completion_per_1m)
+                (
+                    self.gemini_flash_prompt_per_1m,
+                    self.gemini_flash_completion_per_1m,
+                )
             };
             let clean_in = sanitize_rate(input_rate);
             return Some(ModelPricing {
@@ -1612,7 +1619,7 @@ mod tests {
         let gem_lite = pricing
             .try_pricing_for_model("models/gemini-3.5-flash-lite")
             .expect("models/gemini-3.5-flash-lite should match");
-        assert!((gem_lite.input_per_1m - pricing.flash_lite_prompt_per_1m).abs() < 1e-12);
+        assert!((gem_lite.input_per_1m - pricing.gemini_flash_lite_prompt_per_1m).abs() < 1e-12);
         let gem_dec = pricing
             .try_pricing_for_model("google/gemini-decision-1")
             .expect("google/gemini-decision-1 should match");
@@ -1644,5 +1651,37 @@ mod tests {
             .try_pricing_for_model("claude-sonnet-4-5")
             .expect("pricing_overrides must match claude-sonnet-4-5");
         assert!((overridden.input_per_1m - 3.00).abs() < 1e-12);
+    }
+
+    #[test]
+    fn usage_pricing_deserializes_new_gemini_flash_and_legacy_flash_keys_identically() {
+        let legacy_toml = r#"
+flash_lite_prompt_per_1m = 0.12
+flash_lite_completion_per_1m = 0.48
+flash_prompt_per_1m = 0.35
+flash_completion_per_1m = 2.75
+"#;
+        let modern_toml = r#"
+gemini_flash_lite_prompt_per_1m = 0.12
+gemini_flash_lite_completion_per_1m = 0.48
+gemini_flash_prompt_per_1m = 0.35
+gemini_flash_completion_per_1m = 2.75
+"#;
+        let from_legacy_toml: UsagePricing = toml::from_str(legacy_toml).unwrap();
+        let from_modern_toml: UsagePricing = toml::from_str(modern_toml).unwrap();
+        assert_eq!(from_legacy_toml, from_modern_toml);
+        assert!((from_modern_toml.gemini_flash_lite_prompt_per_1m - 0.12).abs() < 1e-12);
+        assert!((from_modern_toml.gemini_flash_lite_completion_per_1m - 0.48).abs() < 1e-12);
+        assert!((from_modern_toml.gemini_flash_prompt_per_1m - 0.35).abs() < 1e-12);
+        assert!((from_modern_toml.gemini_flash_completion_per_1m - 2.75).abs() < 1e-12);
+
+        let legacy_json = r#"{
+            "flash_lite_prompt_per_1m": 0.12,
+            "flash_lite_completion_per_1m": 0.48,
+            "flash_prompt_per_1m": 0.35,
+            "flash_completion_per_1m": 2.75
+        }"#;
+        let from_legacy_json: UsagePricing = serde_json::from_str(legacy_json).unwrap();
+        assert_eq!(from_legacy_json, from_modern_toml);
     }
 }

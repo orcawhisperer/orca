@@ -100,6 +100,7 @@ const MAX_EDGE_SOURCE_CHARS: usize = 64;
 pub const REFLEX_CANDIDATE_MIN_COUNT: u64 = 3;
 
 /// Valid `kind` values recorded in the `api_usage` table.
+pub const API_USAGE_KIND_BRAIN: &str = "brain";
 pub const API_USAGE_KIND_GEMINI_FLASH: &str = "gemini_flash";
 pub const API_USAGE_KIND_GEMINI_DECISION: &str = "gemini_decision";
 pub const API_USAGE_KIND_WEB_SEARCH: &str = "web_search";
@@ -107,6 +108,7 @@ pub const API_USAGE_KIND_SCREEN_INSPECT: &str = "screen_inspect";
 pub const API_USAGE_KIND_CRASH_TRIAGE: &str = "crash_triage";
 
 pub const VALID_API_USAGE_KINDS: &[&str] = &[
+    API_USAGE_KIND_BRAIN,
     API_USAGE_KIND_GEMINI_FLASH,
     API_USAGE_KIND_GEMINI_DECISION,
     API_USAGE_KIND_WEB_SEARCH,
@@ -1089,7 +1091,7 @@ impl Ledger {
             let route: String = row.get(0)?;
             match route.as_str() {
                 "t0_fixed" => stats.t0_turns += 1,
-                "gemini_flash" => stats.gemini_turns += 1,
+                "brain" | "gemini_flash" => stats.gemini_turns += 1,
                 s if s.starts_with("t0_5_decision:") => stats.gemini_turns += 1,
                 "cancelled" => stats.cancelled_turns += 1,
                 "error" => stats.error_turns += 1,
@@ -1271,7 +1273,7 @@ impl Ledger {
 
     /// Records a single cloud API usage event in the `api_usage` table using the current UTC time.
     ///
-    /// Valid `kind` values: `"gemini_flash"`, `"gemini_decision"`, `"web_search"`,
+    /// Valid `kind` values: `"brain"`, `"gemini_flash"`, `"gemini_decision"`, `"web_search"`,
     /// `"screen_inspect"`, `"crash_triage"`.
     pub fn record_api_usage(
         &self,
@@ -1707,7 +1709,7 @@ impl Ledger {
                 FROM turns_fts
                 JOIN turns t ON t.id = turns_fts.id
                 WHERE turns_fts MATCH ?1
-                  AND t.route = 'gemini_flash'
+                  AND t.route IN ('brain', 'gemini_flash')
                   AND COALESCE(t.fts_excluded, 0) = 0
                 ORDER BY rank ASC, t.ts_utc DESC
                 LIMIT ?2
@@ -1925,7 +1927,7 @@ impl Ledger {
                         SELECT f.id
                         FROM turns_fts f
                         JOIN turns t ON t.id = f.id
-                        WHERE t.route = 'gemini_flash'
+                        WHERE t.route IN ('brain', 'gemini_flash')
                           AND (t.error_text IS NULL OR TRIM(t.error_text) = '')
                           AND COALESCE(t.fts_excluded, 0) = 0
                    ))
@@ -2041,7 +2043,7 @@ impl Ledger {
                                t.error_text, t.tool_calls_json, COALESCE(t.fts_excluded, 0)
                         FROM turns_fts f
                         JOIN turns t ON t.id = f.id
-                        WHERE t.route = 'gemini_flash'
+                        WHERE t.route IN ('brain', 'gemini_flash')
                           AND (t.error_text IS NULL OR TRIM(t.error_text) = '')
                           AND COALESCE(t.fts_excluded, 0) = 0
                         ORDER BY t.ts_utc DESC, t.rowid DESC
@@ -2247,7 +2249,7 @@ impl Ledger {
                         FROM turns_fts f
                         JOIN turns t ON t.id = f.id
                         WHERE f.id = ?1
-                          AND t.route = 'gemini_flash'
+                          AND t.route IN ('brain', 'gemini_flash')
                           AND (t.error_text IS NULL OR TRIM(t.error_text) = '')
                           AND COALESCE(t.fts_excluded, 0) = 0
                     )
@@ -2463,7 +2465,7 @@ impl Ledger {
                    t.error_text, t.tool_calls_json, COALESCE(t.fts_excluded, 0)
             FROM turns t
             WHERE t.id = ?1
-              AND t.route = 'gemini_flash'
+              AND t.route IN ('brain', 'gemini_flash')
               AND (t.error_text IS NULL OR TRIM(t.error_text) = '')
               AND COALESCE(t.fts_excluded, 0) = 0
             "#,
@@ -3200,7 +3202,7 @@ impl Ledger {
                     snap.local_turns += 1;
                 } else if is_t0_5_decision {
                     snap.decision_turns += 1;
-                } else if route == "gemini_flash" {
+                } else if route == "brain" || route == "gemini_flash" {
                     snap.cloud_turns += 1;
                 } else if route == "error" {
                     snap.error_turns += 1;
@@ -3353,7 +3355,7 @@ impl Ledger {
             let pt = row.prompt_tokens.max(0) as u64;
             let ct = row.completion_tokens.max(0) as u64;
             match row.kind.as_str() {
-                API_USAGE_KIND_GEMINI_FLASH => {
+                API_USAGE_KIND_BRAIN | API_USAGE_KIND_GEMINI_FLASH => {
                     let entry = api_flash_tokens.entry(row.model_id).or_insert((0, 0));
                     entry.0 = entry.0.saturating_add(pt);
                     entry.1 = entry.1.saturating_add(ct);
@@ -5259,14 +5261,15 @@ fn should_index_turn_json(
     true
 }
 
-/// Returns `true` strictly for completed, non-empty, non-redacted `gemini_flash` turns
+/// Returns `true` strictly for completed, non-empty, non-redacted `brain` / legacy `gemini_flash` turns
 /// (excluding `t0_fixed`, `t0_5_decision:*`, `cancelled`, and `error` turns).
 fn is_substantive_indexable_turn(
     route: &str,
     transcript_raw: &str,
     reply_text: Option<&str>,
 ) -> bool {
-    if route.trim() != "gemini_flash" {
+    let route_trimmed = route.trim();
+    if route_trimmed != "brain" && route_trimmed != "gemini_flash" {
         return false;
     }
     if transcript_raw.trim().is_empty() {
@@ -5889,7 +5892,7 @@ mod tests {
             open_apps: vec!["Alacritty".to_string(), "chromium".to_string()],
             route: route.clone(),
             matched_rule: Some("workspace_switch".to_string()),
-            model_id: if route == RouteKind::GeminiFlash {
+            model_id: if route == RouteKind::Brain {
                 Some("gemini-3.8-flash".to_string())
             } else {
                 None
@@ -6044,7 +6047,7 @@ mod tests {
         let mut new_turn = sample_turn(
             "new-0002",
             "2026-11-28T10:00:00Z",
-            RouteKind::GeminiFlash,
+            RouteKind::Brain,
             800,
             Some(250),
         );
@@ -6173,7 +6176,7 @@ mod tests {
         let mut claude_turn_1 = sample_turn(
             "claude-0001",
             "2026-12-01T11:00:00Z",
-            RouteKind::GeminiFlash,
+            RouteKind::Brain,
             600,
             Some(1_000),
         );
@@ -6195,7 +6198,7 @@ mod tests {
         let mut claude_turn_2 = sample_turn(
             "claude-0002",
             "2026-12-01T11:05:00Z",
-            RouteKind::GeminiFlash,
+            RouteKind::Brain,
             450,
             Some(500),
         );
@@ -6266,7 +6269,7 @@ mod tests {
         let t2 = sample_turn(
             "22222222-aaaa-4bbb-8ccc-000000000002",
             "2026-11-28T10:01:00Z",
-            RouteKind::GeminiFlash,
+            RouteKind::Brain,
             1500,
             Some(400),
         );
@@ -6339,7 +6342,7 @@ mod tests {
         let old_10d = sample_turn(
             "bbbbbbbb-0000-4000-8000-000000000002",
             "2026-11-18T11:59:59Z", // 10 days old
-            RouteKind::GeminiFlash,
+            RouteKind::Brain,
             900,
             Some(100),
         );
@@ -6509,7 +6512,7 @@ mod tests {
         let mut t1 = sample_turn(
             "bbbb0002-2222-4222-8222-000000000002",
             "2026-11-29T01:15:30Z",
-            RouteKind::GeminiFlash,
+            RouteKind::Brain,
             480,
             Some(320),
         );
@@ -6672,7 +6675,7 @@ mod tests {
         // Outcome object checks.
         let out1 = row1["outcome"].as_object().unwrap();
         assert_eq!(out1.len(), 7);
-        assert_eq!(out1["route"], "gemini_flash");
+        assert_eq!(out1["route"], "brain");
         assert!(out1["matched_rule"].is_null());
         assert_eq!(out1["discourse_mode"], "new_topic");
         assert_eq!(out1["model_id"], "gemini-3.8-flash");
@@ -6821,7 +6824,7 @@ mod tests {
         let mut turn = sample_turn(
             "eeee0005-5555-4555-8555-000000000005",
             "2026-11-29T12:00:00Z",
-            RouteKind::GeminiFlash,
+            RouteKind::Brain,
             300,
             Some(100),
         );
@@ -7301,7 +7304,7 @@ mod tests {
             let mut t = sample_turn(
                 &format!("cld-safe-{i}"),
                 &format!("2026-11-29T10:1{i}:00Z"),
-                RouteKind::GeminiFlash,
+                RouteKind::Brain,
                 600 + i * 100,
                 Some(400),
             );
@@ -7331,7 +7334,7 @@ mod tests {
             let mut t = sample_turn(
                 &format!("cld-priv-{i}"),
                 &format!("2026-11-29T10:2{i}:00Z"),
-                RouteKind::GeminiFlash,
+                RouteKind::Brain,
                 900,
                 Some(200),
             );
@@ -7354,7 +7357,7 @@ mod tests {
             let mut t_sys = sample_turn(
                 &format!("cld-sys-{i}"),
                 &format!("2026-11-29T10:23:0{i}Z"),
-                RouteKind::GeminiFlash,
+                RouteKind::Brain,
                 500,
                 None,
             );
@@ -7374,7 +7377,7 @@ mod tests {
             let mut t_job = sample_turn(
                 &format!("cld-job-{i}"),
                 &format!("2026-11-29T10:24:0{i}Z"),
-                RouteKind::GeminiFlash,
+                RouteKind::Brain,
                 500,
                 None,
             );
@@ -7775,7 +7778,7 @@ mod tests {
         let mut t_red1 = sample_turn(
             "ep-red-0001",
             "2026-11-29T10:05:00Z",
-            RouteKind::GeminiFlash,
+            RouteKind::Brain,
             400,
             Some(100),
         );
@@ -7786,7 +7789,7 @@ mod tests {
         let mut t_red2 = sample_turn(
             "ep-red-0002",
             "2026-11-29T10:06:00Z",
-            RouteKind::GeminiFlash,
+            RouteKind::Brain,
             400,
             Some(100),
         );
@@ -7798,7 +7801,7 @@ mod tests {
         let mut t_old = sample_turn(
             "ep-old-0001",
             "2026-11-10T10:00:00Z",
-            RouteKind::GeminiFlash,
+            RouteKind::Brain,
             500,
             Some(200),
         );
@@ -7810,7 +7813,7 @@ mod tests {
         let mut t_long = sample_turn(
             "ep-long-0001",
             "2026-11-29T11:00:00Z",
-            RouteKind::GeminiFlash,
+            RouteKind::Brain,
             650,
             Some(250),
         );
@@ -7828,7 +7831,7 @@ mod tests {
         let q_hits = ledger.search_past_turns("quantum", 10).unwrap();
         assert_eq!(q_hits.len(), 1);
         assert_eq!(q_hits[0].id, t_long.id);
-        assert_eq!(q_hits[0].route, "gemini_flash");
+        assert_eq!(q_hits[0].route, "brain");
         assert!(q_hits[0].transcript.chars().count() <= MAX_EPISODIC_EXCERPT_CHARS);
         assert!(q_hits[0].reply.chars().count() <= MAX_EPISODIC_EXCERPT_CHARS);
         assert!(q_hits[0].transcript.ends_with('…'));
@@ -8278,7 +8281,7 @@ mod tests {
         let mut turn_old = sample_turn(
             "vec-turn-old-1",
             "2026-11-10T10:00:00Z",
-            RouteKind::GeminiFlash,
+            RouteKind::Brain,
             520,
             Some(180),
         );
@@ -8290,7 +8293,7 @@ mod tests {
         let mut turn_recent = sample_turn(
             "vec-turn-recent-1",
             "2026-11-29T11:00:00Z",
-            RouteKind::GeminiFlash,
+            RouteKind::Brain,
             410,
             Some(160),
         );
@@ -8348,7 +8351,7 @@ mod tests {
         let mut t_private = sample_turn(
             "vec-skip-private",
             "2026-11-29T12:04:00Z",
-            RouteKind::GeminiFlash,
+            RouteKind::Brain,
             300,
             Some(90),
         );
@@ -8359,7 +8362,7 @@ mod tests {
         let mut t_flash_with_err = sample_turn(
             "vec-skip-flash-errtext",
             "2026-11-29T12:05:00Z",
-            RouteKind::GeminiFlash,
+            RouteKind::Brain,
             310,
             Some(95),
         );
@@ -8687,7 +8690,7 @@ mod tests {
         let mut turn_clippy = sample_turn(
             "hyb-turn-clippy",
             "2026-11-29T11:00:00Z",
-            RouteKind::GeminiFlash,
+            RouteKind::Brain,
             450,
             Some(150),
         );
@@ -8698,7 +8701,7 @@ mod tests {
         let mut turn_espresso = sample_turn(
             "hyb-turn-espresso",
             "2026-11-29T11:10:00Z",
-            RouteKind::GeminiFlash,
+            RouteKind::Brain,
             390,
             Some(120),
         );
@@ -8982,7 +8985,7 @@ mod tests {
         let mut target_turn = sample_turn(
             "lift-turn-target",
             "2026-11-30T10:00:00Z",
-            RouteKind::GeminiFlash,
+            RouteKind::Brain,
             320,
             Some(120),
         );
@@ -8993,7 +8996,7 @@ mod tests {
             let mut bg = sample_turn(
                 &format!("lift-turn-bg-{i:02}"),
                 &format!("2026-11-30T10:{i:02}:00Z"),
-                RouteKind::GeminiFlash,
+                RouteKind::Brain,
                 300,
                 Some(110),
             );
@@ -9127,7 +9130,7 @@ mod tests {
         let mut old_turn = sample_turn(
             "scrub-turn-old",
             "2026-11-01T10:00:00Z",
-            RouteKind::GeminiFlash,
+            RouteKind::Brain,
             400,
             Some(100),
         );
@@ -9138,7 +9141,7 @@ mod tests {
         let mut recent_turn = sample_turn(
             "scrub-turn-recent",
             "2026-11-29T10:00:00Z",
-            RouteKind::GeminiFlash,
+            RouteKind::Brain,
             400,
             Some(100),
         );
@@ -9263,7 +9266,7 @@ mod tests {
             let mut t = sample_turn(
                 id,
                 "2026-11-29T11:00:00Z",
-                RouteKind::GeminiFlash,
+                RouteKind::Brain,
                 500,
                 Some(200),
             );
@@ -9322,7 +9325,7 @@ mod tests {
         let mut opted_out = sample_turn(
             "taint-optout",
             "2026-11-29T11:05:00Z",
-            RouteKind::GeminiFlash,
+            RouteKind::Brain,
             400,
             Some(120),
         );
@@ -9335,7 +9338,7 @@ mod tests {
         let mut clean = sample_turn(
             "clean-turn-1",
             "2026-11-29T11:10:00Z",
-            RouteKind::GeminiFlash,
+            RouteKind::Brain,
             420,
             Some(130),
         );
@@ -9348,7 +9351,7 @@ mod tests {
         let mut clean_file_find = sample_turn(
             "clean-turn-ffind-meta",
             "2026-11-29T11:12:00Z",
-            RouteKind::GeminiFlash,
+            RouteKind::Brain,
             420,
             Some(130),
         );
@@ -9632,7 +9635,7 @@ mod tests {
                 let mut t = sample_turn(
                     &format!("{prefix}-{i}"),
                     &format!("2026-11-29T12:0{i}:00Z"),
-                    RouteKind::GeminiFlash,
+                    RouteKind::Brain,
                     500,
                     Some(100),
                 );
@@ -9856,7 +9859,7 @@ mod tests {
         let mut fresh = sample_turn(
             "fresh-after-reopen",
             "2026-11-28T11:00:00Z",
-            RouteKind::GeminiFlash,
+            RouteKind::Brain,
             300,
             Some(100),
         );
@@ -10013,6 +10016,112 @@ mod tests {
         assert_eq!(mem_hits[0].id, "race-uv0-mem-1");
 
         drop(ledgers);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ledger_aggregates_legacy_gemini_flash_and_new_brain_rows_identically() {
+        let dir = std::env::temp_dir().join(format!(
+            "orca-ledger-brain-compat-{}",
+            uuid::Uuid::new_v4()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("ledger.db");
+
+        // 1. Seed a legacy SQLite turn with route = 'gemini_flash' before opening Ledger
+        //    so FTS migration/backfill, stats, usage_snapshot, tail, and search all process it.
+        {
+            let ledger = Ledger::open(&db_path).unwrap();
+            {
+                let conn = ledger.conn.lock().unwrap();
+                conn.execute(
+                    "INSERT INTO turns (
+                        id, ts_utc, session_id, trigger_mode, transcript_raw, route,
+                        model_id, prompt_tokens, completion_tokens, tool_calls_json, reply_text,
+                        latency_ttfa_ms, latency_total_ms
+                    ) VALUES (
+                        'legacy-gf-turn-1', '2026-12-01T10:00:00Z', 'sess-compat', 'cli_text',
+                        'explain legacy proton propulsion', 'gemini_flash',
+                        'gemini-3.5-flash-lite', 120, 40, '[]', 'Legacy proton explanation.',
+                        180, 420
+                    )",
+                    [],
+                )
+                .unwrap();
+                // Force FTS backfill path on next open by resetting user_version = 0.
+                conn.pragma_update(None, "user_version", 0i32).unwrap();
+            }
+        }
+
+        // 2. Reopen Ledger (runs FTS backfill) and insert a new RouteKind::Brain turn + api_usage rows.
+        let ledger = Ledger::open(&db_path).unwrap();
+        let mut modern_turn = sample_turn(
+            "modern-brain-turn-1",
+            "2026-12-01T10:05:00Z",
+            RouteKind::Brain,
+            460,
+            Some(190),
+        );
+        modern_turn.transcript_raw = "explain modern proton propulsion".to_string();
+        modern_turn.reply_text = Some("Modern proton explanation.".to_string());
+        modern_turn.model_id = Some("claude-haiku-5-5".to_string());
+        modern_turn.prompt_tokens = Some(200);
+        modern_turn.completion_tokens = Some(60);
+        ledger.insert_turn(&modern_turn).unwrap();
+
+        // Also record both legacy `"gemini_flash"` and modern `"brain"` api_usage rows.
+        ledger
+            .record_api_usage_at(
+                "2026-12-01T10:00:01Z",
+                API_USAGE_KIND_GEMINI_FLASH,
+                "gemini-3.5-flash-lite",
+                120,
+                40,
+                Some(180),
+            )
+            .unwrap();
+        ledger
+            .record_api_usage_at(
+                "2026-12-01T10:05:01Z",
+                API_USAGE_KIND_BRAIN,
+                "claude-haiku-5-5",
+                200,
+                60,
+                Some(190),
+            )
+            .unwrap();
+
+        // 3. `tail` deserializes both rows as `RouteKind::Brain`.
+        let tail = ledger.tail(10).unwrap();
+        assert_eq!(tail.len(), 2);
+        assert!(tail.iter().all(|t| t.route == RouteKind::Brain));
+
+        // 4. `stats` counts both rows in `gemini_turns` with combined token totals.
+        let stats = ledger.stats().unwrap();
+        assert_eq!(stats.total_turns, 2);
+        assert_eq!(stats.gemini_turns, 2);
+        assert_eq!(stats.total_prompt_tokens, 320);
+        assert_eq!(stats.total_completion_tokens, 100);
+
+        // 5. `usage_snapshot` counts both rows in `cloud_turns` and deduplicates api_usage cleanly.
+        let snap = ledger.query_usage_snapshot_with_privacy(None, false).unwrap();
+        assert_eq!(snap.total_turns, 2);
+        assert_eq!(snap.cloud_turns, 2);
+        assert_eq!(snap.local_turns, 0);
+        assert_eq!(snap.tokens_by_model.len(), 2);
+        let total_prompt: u64 = snap.tokens_by_model.iter().map(|m| m.prompt_tokens).sum();
+        let total_comp: u64 = snap.tokens_by_model.iter().map(|m| m.completion_tokens).sum();
+        assert_eq!(total_prompt, 320, "dual-logged brain/gemini_flash tokens must not double-count");
+        assert_eq!(total_comp, 100);
+
+        // 6. Episodic FTS search returns BOTH the legacy 'gemini_flash' row and the new 'brain' row.
+        let hits = ledger.search_past_turns("proton propulsion", 10).unwrap();
+        let hit_ids: HashSet<&str> = hits.iter().map(|h| h.id.as_str()).collect();
+        assert_eq!(hits.len(), 2);
+        assert!(hit_ids.contains("legacy-gf-turn-1"));
+        assert!(hit_ids.contains("modern-brain-turn-1"));
+
+        drop(ledger);
         let _ = fs::remove_dir_all(&dir);
     }
 }

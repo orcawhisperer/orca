@@ -20,7 +20,7 @@ use crate::brain::types::{
     BrainCapabilities, BrainError, BrainJsonOutput, BrainJsonRequest, BrainRoundMessage,
     BrainRoundOutput, BrainRoundRequest, BrainStopReason, BrainTextOutput, BrainToolCall,
     BrainToolDeclaration, BrainUsage, BrainVisionOutput, BrainVisionRequest, BrainWebSearchOutput,
-    BrainWebSearchRequest, BrainWebSource, CachingMode, GeminiError, ModelInfo,
+    BrainWebSearchRequest, BrainWebSource, CachingMode, ModelInfo,
 };
 use crate::brain::{
     build_provider_http_client, extract_api_error_message, read_bounded_response_text,
@@ -176,7 +176,7 @@ impl AnthropicProvider {
     ///
     /// Succeeds even if `config.api_key` is `None` so `orcad` can boot in Tier-0-only mode;
     /// calling network methods without a key returns `BrainError::MissingApiKey`.
-    pub fn new(mut config: AnthropicConfig) -> Result<Self, GeminiError> {
+    pub fn new(mut config: AnthropicConfig) -> Result<Self, BrainError> {
         let normalized_model = validate_anthropic_model_id(&config.model)?;
         let normalized_effort =
             validate_anthropic_effort_for_model(&normalized_model, config.effort.as_deref())
@@ -207,7 +207,7 @@ impl AnthropicProvider {
         })
     }
 
-    fn api_key_header(&self) -> Result<HeaderValue, GeminiError> {
+    fn api_key_header(&self) -> Result<HeaderValue, BrainError> {
         let key = self
             .config
             .api_key
@@ -238,7 +238,7 @@ impl AnthropicProvider {
         payload: &Value,
         deadline: tokio::time::Instant,
         cancel: &CancellationToken,
-    ) -> Result<reqwest::Response, GeminiError> {
+    ) -> Result<reqwest::Response, BrainError> {
         let url = self.messages_endpoint_url();
         let timeout = self.request_timeout();
 
@@ -330,7 +330,7 @@ impl AnthropicProvider {
         api_key: &HeaderValue,
         payload: &Value,
         cancel: &CancellationToken,
-    ) -> Result<Value, GeminiError> {
+    ) -> Result<Value, BrainError> {
         let timeout = self.request_timeout();
         let deadline = tokio::time::Instant::now() + timeout;
         let resp = self
@@ -401,7 +401,7 @@ impl BrainProvider for AnthropicProvider {
         req: &BrainRoundRequest,
         text_delta_tx: Option<mpsc::UnboundedSender<String>>,
         cancel: &CancellationToken,
-    ) -> Result<BrainRoundOutput, GeminiError> {
+    ) -> Result<BrainRoundOutput, BrainError> {
         let api_key = self.api_key_header()?;
         let messages = round_messages_to_anthropic_messages(&req.messages)?;
         let (mut body, policy) = self.build_base_payload(
@@ -500,7 +500,7 @@ impl BrainProvider for AnthropicProvider {
         system_prompt: Option<&str>,
         max_output_tokens: Option<u32>,
         cancel: &CancellationToken,
-    ) -> Result<BrainTextOutput, GeminiError> {
+    ) -> Result<BrainTextOutput, BrainError> {
         let api_key = self.api_key_header()?;
         if cancel.is_cancelled() {
             return Err(BrainError::Cancelled);
@@ -545,7 +545,7 @@ impl BrainProvider for AnthropicProvider {
         &self,
         req: &BrainJsonRequest,
         cancel: &CancellationToken,
-    ) -> Result<BrainJsonOutput, GeminiError> {
+    ) -> Result<BrainJsonOutput, BrainError> {
         let api_key = self.api_key_header()?;
         if cancel.is_cancelled() {
             return Err(BrainError::Cancelled);
@@ -585,7 +585,7 @@ impl BrainProvider for AnthropicProvider {
         &self,
         req: &BrainVisionRequest,
         cancel: &CancellationToken,
-    ) -> Result<BrainVisionOutput, GeminiError> {
+    ) -> Result<BrainVisionOutput, BrainError> {
         let api_key = self.api_key_header()?;
         if cancel.is_cancelled() {
             return Err(BrainError::Cancelled);
@@ -651,7 +651,7 @@ impl BrainProvider for AnthropicProvider {
         &self,
         req: &BrainWebSearchRequest,
         cancel: &CancellationToken,
-    ) -> Result<BrainWebSearchOutput, GeminiError> {
+    ) -> Result<BrainWebSearchOutput, BrainError> {
         let api_key = self.api_key_header()?;
         if cancel.is_cancelled() {
             return Err(BrainError::Cancelled);
@@ -706,7 +706,7 @@ impl BrainProvider for AnthropicProvider {
         })
     }
 
-    async fn validate_model(&self) -> Result<ModelInfo, GeminiError> {
+    async fn validate_model(&self) -> Result<ModelInfo, BrainError> {
         let api_key = self.api_key_header()?;
         let url = self.model_endpoint_url(&self.normalized_model);
         let timeout = self.request_timeout();
@@ -785,7 +785,7 @@ impl BrainProvider for AnthropicProvider {
 
 /// Validates any `claude-*` model identifier (ADK Claude Rule 8):
 /// starts with `"claude-"`, non-empty suffix, ASCII `[A-Za-z0-9._-]`, max 128 chars, no `..`.
-pub fn validate_anthropic_model_id(raw: &str) -> Result<String, GeminiError> {
+pub fn validate_anthropic_model_id(raw: &str) -> Result<String, BrainError> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Err(BrainError::InvalidModelName {
@@ -959,7 +959,7 @@ fn normalize_claude_json_schema(schema: &Value) -> Value {
 ///   non-empty `text`, `tool_use`) verbatim within the active tool loop.
 fn round_messages_to_anthropic_messages(
     messages: &[BrainRoundMessage],
-) -> Result<Vec<Value>, GeminiError> {
+) -> Result<Vec<Value>, BrainError> {
     let mut role_blocks: Vec<(&'static str, Vec<Value>)> = Vec::with_capacity(messages.len());
 
     let push_blocks = |acc: &mut Vec<(&'static str, Vec<Value>)>,
@@ -1210,7 +1210,7 @@ impl AnthropicStreamState {
         &mut self,
         data: &str,
         text_delta_tx: Option<&mpsc::UnboundedSender<String>>,
-    ) -> Result<(), GeminiError> {
+    ) -> Result<(), BrainError> {
         let trimmed = data.trim();
         if trimmed.is_empty() || trimmed == "[DONE]" {
             return Ok(());
@@ -1403,7 +1403,7 @@ impl AnthropicStreamState {
         self,
         thinking_label: Option<String>,
         cancelled: bool,
-    ) -> Result<BrainRoundOutput, GeminiError> {
+    ) -> Result<BrainRoundOutput, BrainError> {
         let mut raw_blocks: Vec<Value> = Vec::with_capacity(self.blocks.len());
         let mut tool_calls: Vec<BrainToolCall> = Vec::new();
         let mut malformed_tool_input = false;
@@ -1533,7 +1533,7 @@ struct ParsedAnthropicMessage {
     stop_reason: BrainStopReason,
 }
 
-fn parse_anthropic_message_response(val: &Value) -> Result<ParsedAnthropicMessage, GeminiError> {
+fn parse_anthropic_message_response(val: &Value) -> Result<ParsedAnthropicMessage, BrainError> {
     let mut usage = BrainUsage::default();
     if let Some(u) = val.get("usage") {
         merge_anthropic_usage(&mut usage, u);
@@ -1648,7 +1648,7 @@ fn status_from_anthropic_error_type(err_type: &str) -> u16 {
     }
 }
 
-fn parse_workspace_id_header(raw: &str) -> Result<HeaderValue, GeminiError> {
+fn parse_workspace_id_header(raw: &str) -> Result<HeaderValue, BrainError> {
     let trimmed = raw.trim();
     if trimmed.is_empty()
         || trimmed.len() > MAX_WORKSPACE_ID_LEN

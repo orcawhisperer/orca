@@ -1994,8 +1994,8 @@ fn format_brain_status_line(s: &DaemonStatus) -> String {
     format!(
         "brain: provider={} model={} configured={}",
         sanitize_terminal_text(provider),
-        sanitize_terminal_text(&s.gemini_model),
-        s.gemini_configured
+        sanitize_terminal_text(s.effective_brain_model()),
+        s.effective_brain_configured()
     )
 }
 
@@ -4997,7 +4997,7 @@ mod tests {
             active_window_title: None,
             active_workspace: None,
             open_apps: Vec::new(),
-            route: RouteKind::GeminiFlash,
+            route: RouteKind::Brain,
             matched_rule: None,
             model_id: Some("claude-haiku-5-5".to_string()),
             thinking_level: None,

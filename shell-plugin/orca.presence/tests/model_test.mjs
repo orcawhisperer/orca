@@ -2408,4 +2408,52 @@ assert.equal(panelSrc.includes('root.strings.t("section.glow")'), true, "Panel.q
 assert.equal(panelSrc.includes('root.strings.t("label.brainNeedsKey")'), true, "Panel.qml must use i18n label.brainNeedsKey");
 assert.equal(panelSrc.includes('root.strings.t("action.brainHint")'), true, "Panel.qml must use i18n action.brainHint");
 
+// Route compatibility: both canonical "brain" and legacy "gemini_flash" normalize identically to "brain".
+const routeCompatModern = ctx.parseUiState(JSON.stringify({
+  version: 1,
+  state: "done",
+  route: "brain",
+  locality: "cloud",
+  updated_at_ms: 1764354800000,
+  recent_turns: [
+    {
+      id: "turn-route-brain",
+      ts_utc: "2026-12-01T10:10:00Z",
+      trigger_mode: "cli",
+      route: "brain",
+      locality: "cloud",
+      transcript: "modern brain turn",
+      reply: "modern reply",
+      tool_names: [],
+      ok: true,
+    },
+    {
+      id: "turn-route-legacy",
+      ts_utc: "2026-12-01T10:09:00Z",
+      trigger_mode: "cli",
+      route: "gemini_flash",
+      locality: "cloud",
+      transcript: "legacy gemini_flash turn",
+      reply: "legacy reply",
+      tool_names: [],
+      ok: true,
+    },
+  ],
+}));
+const routeCompatLegacy = ctx.parseUiState(JSON.stringify({
+  version: 1,
+  state: "done",
+  route: "gemini_flash",
+  locality: "cloud",
+  updated_at_ms: 1764354800000,
+}));
+assert.equal(routeCompatModern.route, "brain", "canonical 'brain' top-level route must be preserved");
+assert.equal(routeCompatLegacy.route, "brain", "legacy 'gemini_flash' top-level route must normalize identically to 'brain'");
+assert.equal(routeCompatModern.recent_turns[0].route, "brain", "canonical 'brain' turn route must be preserved");
+assert.equal(routeCompatModern.recent_turns[1].route, "brain", "legacy 'gemini_flash' turn route must normalize identically to 'brain'");
+assert.equal(ctx.normalizeRoute("brain"), "brain");
+assert.equal(ctx.normalizeRoute("gemini_flash"), "brain");
+assert.equal(ctx.normalizeRoute("t0_fixed"), "t0_fixed");
+assert.equal(ctx.normalizeRoute("evil"), "");
+
 console.log(`PASS: ${qmlFiles.length} QML files + Model.js A2UI v1.1/glance/usage/file-index/3-tab-drawer/job/browser/duplex/glow/brain/safety/markup/stale-seq tests passed.`);

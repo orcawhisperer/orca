@@ -50,7 +50,7 @@ use orca::audio::{
 use orca::brain::{
     build_brain_from_config, guard_failed_browser_act_reply, guard_failed_file_open_reply,
     guard_unminted_approval_reply, join_heard_sentences, synthesize_fallback_reply,
-    BrainOrchestrator, BrainProvider, GeminiError, GeminiProvider, OrchestratorConfig,
+    BrainError, BrainOrchestrator, BrainProvider, GeminiProvider, OrchestratorConfig,
     TurnPromptContext,
 };
 use orca::browser::{
@@ -7553,6 +7553,8 @@ impl DaemonState {
             wake_status_note: wake_note,
             tts_engine,
             brain_provider: Some(brain_provider.provider_id().to_string()),
+            brain_model: Some(brain_provider.model_id().to_string()),
+            brain_configured: Some(brain_provider.is_configured()),
             gemini_model: brain_provider.model_id().to_string(),
             gemini_configured: brain_provider.is_configured(),
             turns_this_session: self.turns_this_session.load(Ordering::Relaxed),
@@ -10151,7 +10153,7 @@ impl DaemonState {
                     if has_active_thread && decisions_available && !is_active_file_followup {
                         self.ui.set_thinking(
                             turn_gen,
-                            Some(UiRoute::GeminiFlash),
+                            Some(UiRoute::Brain),
                             Some(self.turn_gate.model_id()),
                         );
                         let active_job_labels: Vec<String> = recent_hints
@@ -10277,7 +10279,7 @@ impl DaemonState {
 
                         self.ui.set_thinking(
                             turn_gen,
-                            Some(UiRoute::GeminiFlash),
+                            Some(UiRoute::Brain),
                             Some(&configured_model),
                         );
                         self.notify_status("Thinking...");
@@ -10330,7 +10332,7 @@ impl DaemonState {
                                     ui_tee.set_speaking(
                                         turn_gen,
                                         Some(&preview),
-                                        Some(UiRoute::GeminiFlash),
+                                        Some(UiRoute::Brain),
                                         Some(&model_tee),
                                         None,
                                         None,
@@ -10501,7 +10503,7 @@ impl DaemonState {
                                     ui.set_tool_running(
                                         turn_gen,
                                         &call.name,
-                                        Some(UiRoute::GeminiFlash),
+                                        Some(UiRoute::Brain),
                                         Some(&model),
                                     );
                                     let res = exec
@@ -10557,7 +10559,7 @@ impl DaemonState {
                                     );
                                     ui.set_thinking(
                                         turn_gen,
-                                        Some(UiRoute::GeminiFlash),
+                                        Some(UiRoute::Brain),
                                         Some(&model),
                                     );
                                     res
@@ -10715,7 +10717,7 @@ impl DaemonState {
                                 barge_in_capture = stream_barge;
                             }
 
-                            match gemini_res.unwrap_or(Err(GeminiError::Cancelled)) {
+                            match gemini_res.unwrap_or(Err(BrainError::Cancelled)) {
                                 Ok(mut out) => {
                                     let gemini_recorded_history =
                                         !out.cancelled && !out.reply_text.is_empty();
@@ -10764,7 +10766,7 @@ impl DaemonState {
                                     record.route = if out.cancelled {
                                         RouteKind::Cancelled
                                     } else {
-                                        RouteKind::GeminiFlash
+                                        RouteKind::Brain
                                     };
                                     record.model_id = Some(out.model_id.clone());
                                     record.thinking_level = out.thinking_level;
@@ -10840,7 +10842,7 @@ impl DaemonState {
                                             self.ui.set_speaking(
                                                 turn_gen,
                                                 Some(&fallback),
-                                                Some(UiRoute::GeminiFlash),
+                                                Some(UiRoute::Brain),
                                                 Some(&out.model_id),
                                                 last_tool.as_deref(),
                                                 record.latency_ttfa_ms,
@@ -11039,7 +11041,7 @@ impl DaemonState {
                                         self.schedule_thread_expiry();
                                     }
                                 }
-                                Err(GeminiError::Cancelled) => {
+                                Err(BrainError::Cancelled) => {
                                     record.route = RouteKind::Cancelled;
                                     record.model_id = Some(turn_brain.model_id().to_string());
                                     let direct_ws =
@@ -11119,7 +11121,7 @@ impl DaemonState {
                                         err_msg
                                     });
                                     allow_followup = false;
-                                    let spoken = spoken_gemini_error(
+                                    let spoken = spoken_brain_error(
                                         &err,
                                         turn_brain_provider.provider_id(),
                                     );
@@ -11220,7 +11222,7 @@ impl DaemonState {
             Ok(Ok(())) => {
                 if !privacy_mode
                     && index_in_fts
-                    && record.route == RouteKind::GeminiFlash
+                    && record.route == RouteKind::Brain
                     && record.error_text.is_none()
                 {
                     self.spawn_ledger_embed_sync(8, false);
@@ -11280,7 +11282,7 @@ impl DaemonState {
         self.ui.set_tool_running(
             turn_gen,
             &tool_call.name,
-            Some(UiRoute::GeminiFlash),
+            Some(UiRoute::Brain),
             Some(&verdict.model),
         );
 
@@ -11318,7 +11320,7 @@ impl DaemonState {
             self.ui.set_speaking(
                 turn_gen,
                 Some(&spoken),
-                Some(UiRoute::GeminiFlash),
+                Some(UiRoute::Brain),
                 Some(&verdict.model),
                 Some(&tool_call.name),
                 None,
@@ -11362,20 +11364,20 @@ impl DaemonState {
     }
 }
 
-fn spoken_gemini_error(err: &GeminiError, provider_id: &str) -> String {
+fn spoken_brain_error(err: &BrainError, provider_id: &str) -> String {
     let label = brain_provider_display_name(provider_id);
     match err {
-        GeminiError::MissingApiKey | GeminiError::InvalidApiKeyFormat => {
+        BrainError::MissingApiKey | BrainError::InvalidApiKeyFormat => {
             format!("{label} API key is not configured.")
         }
-        GeminiError::Timeout(_) => "Sorry, that request timed out.".to_string(),
-        GeminiError::ModelNotFound { .. } | GeminiError::InvalidModelName { .. } => {
+        BrainError::Timeout(_) => "Sorry, that request timed out.".to_string(),
+        BrainError::ModelNotFound { .. } | BrainError::InvalidModelName { .. } => {
             format!("The configured {label} model is unavailable.")
         }
-        GeminiError::UnsupportedCapability(_) => {
+        BrainError::UnsupportedCapability(_) => {
             "That feature isn't supported by the active brain provider.".to_string()
         }
-        GeminiError::ApiError { status: 429, .. } => {
+        BrainError::ApiError { status: 429, .. } => {
             format!("Sorry, {label} is rate limited right now.")
         }
         _ => "Sorry, I couldn't complete that request.".to_string(),
@@ -14702,7 +14704,7 @@ mod tests {
                 active_window_title: None,
                 active_workspace: None,
                 open_apps: vec![],
-                route: RouteKind::GeminiFlash,
+                route: RouteKind::Brain,
                 matched_rule: None,
                 model_id: None,
                 thinking_level: None,
@@ -15655,7 +15657,7 @@ args = { value = "70%" }
                 active_window_title: None,
                 active_workspace: None,
                 open_apps: vec![],
-                route: RouteKind::GeminiFlash,
+                route: RouteKind::Brain,
                 matched_rule: None,
                 model_id: Some("gemini-3.5-flash-lite".to_string()),
                 thinking_level: None,
@@ -15921,7 +15923,7 @@ args = { value = "70%" }
             active_window_title: None,
             active_workspace: None,
             open_apps: vec![],
-            route: RouteKind::GeminiFlash,
+            route: RouteKind::Brain,
             matched_rule: None,
             model_id: Some("gemini-3.5-flash-lite".to_string()),
             thinking_level: None,
@@ -16749,7 +16751,7 @@ args = { value = "70%" }
                 active_window_title: None,
                 active_workspace: None,
                 open_apps: Vec::new(),
-                route: RouteKind::GeminiFlash,
+                route: RouteKind::Brain,
                 matched_rule: None,
                 model_id: Some("gemini-3.5-flash-lite".to_string()),
                 thinking_level: None,
@@ -16969,7 +16971,7 @@ args = { value = "70%" }
             active_window_title: None,
             active_workspace: None,
             open_apps: Vec::new(),
-            route: RouteKind::GeminiFlash,
+            route: RouteKind::Brain,
             matched_rule: None,
             model_id: None,
             thinking_level: None,
@@ -17497,7 +17499,7 @@ args = { action = "status" }
             active_window_title: None,
             active_workspace: None,
             open_apps: Vec::new(),
-            route: RouteKind::GeminiFlash,
+            route: RouteKind::Brain,
             matched_rule: None,
             model_id: Some("custom-voice-model".to_string()),
             thinking_level: None,

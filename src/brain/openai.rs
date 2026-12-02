@@ -28,7 +28,7 @@ use crate::brain::types::{
     BrainCapabilities, BrainError, BrainJsonOutput, BrainJsonRequest, BrainRoundMessage,
     BrainRoundOutput, BrainRoundRequest, BrainStopReason, BrainTextOutput, BrainToolCall,
     BrainToolDeclaration, BrainToolResult, BrainUsage, BrainVisionOutput, BrainVisionRequest,
-    BrainWebSearchOutput, BrainWebSearchRequest, BrainWebSource, CachingMode, GeminiError,
+    BrainWebSearchOutput, BrainWebSearchRequest, BrainWebSource, CachingMode,
     ModelInfo,
 };
 use crate::brain::{
@@ -150,7 +150,7 @@ impl fmt::Debug for OpenAiCompatConfig {
 
 /// Validates an OpenAI model identifier: non-empty, `<= 128` chars, safe ASCII
 /// (`[A-Za-z0-9._:-]`), and no `..` path traversal sequences.
-pub fn validate_openai_model_id(raw: &str) -> Result<String, GeminiError> {
+pub fn validate_openai_model_id(raw: &str) -> Result<String, BrainError> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Err(BrainError::InvalidModelName {
@@ -186,7 +186,7 @@ pub fn validate_openai_model_id(raw: &str) -> Result<String, GeminiError> {
 /// Validates an OpenAI-compatible model identifier (supporting slash/tag conventions such as
 /// `ollama/qwen3:8b` or `meta-llama/Llama-3.3-70B-Instruct`): non-empty, `<= 128` chars, safe
 /// ASCII (`[A-Za-z0-9._:/@-]`), no `..`, no leading/trailing `/`, and no `//`.
-pub fn validate_openai_compat_model_id(raw: &str) -> Result<String, GeminiError> {
+pub fn validate_openai_compat_model_id(raw: &str) -> Result<String, BrainError> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Err(BrainError::InvalidModelName {
@@ -233,7 +233,7 @@ fn v1_endpoint_url(base_url: &str, v1_subpath: &str) -> String {
     }
 }
 
-fn build_bearer_header(raw_key: &str) -> Result<HeaderValue, GeminiError> {
+fn build_bearer_header(raw_key: &str) -> Result<HeaderValue, BrainError> {
     let key = raw_key.trim();
     if key.is_empty() {
         return Err(BrainError::MissingApiKey);
@@ -565,7 +565,7 @@ impl OpenAiResponsesProvider {
     ///
     /// Succeeds even if `config.api_key` is `None` so `orcad` can boot in Tier-0-only mode;
     /// calling network methods without a key returns `BrainError::MissingApiKey`.
-    pub fn new(config: OpenAiConfig) -> Result<Self, GeminiError> {
+    pub fn new(config: OpenAiConfig) -> Result<Self, BrainError> {
         let normalized_model = validate_openai_model_id(&config.model)?;
         let api_base_url = validate_provider_base_url(&config.api_base_url, "openai")?;
         let http = build_provider_http_client(&api_base_url, "orca/0.1")?;
@@ -578,7 +578,7 @@ impl OpenAiResponsesProvider {
         })
     }
 
-    fn auth_header(&self) -> Result<HeaderValue, GeminiError> {
+    fn auth_header(&self) -> Result<HeaderValue, BrainError> {
         let key = self
             .config
             .api_key
@@ -647,7 +647,7 @@ impl OpenAiResponsesProvider {
         auth: &HeaderValue,
         payload: &Value,
         cancel: &CancellationToken,
-    ) -> Result<Value, GeminiError> {
+    ) -> Result<Value, BrainError> {
         let url = self.responses_endpoint_url();
         let timeout = self.request_timeout();
         let deadline = tokio::time::Instant::now() + timeout;
@@ -733,7 +733,7 @@ impl BrainProvider for OpenAiResponsesProvider {
         req: &BrainRoundRequest,
         text_delta_tx: Option<mpsc::UnboundedSender<String>>,
         cancel: &CancellationToken,
-    ) -> Result<BrainRoundOutput, GeminiError> {
+    ) -> Result<BrainRoundOutput, BrainError> {
         let auth = self.auth_header()?;
         let input_items = round_messages_to_responses_input(&req.messages)?;
         let (mut body, effort) = self.build_base_responses_payload(
@@ -854,7 +854,7 @@ impl BrainProvider for OpenAiResponsesProvider {
         system_prompt: Option<&str>,
         max_output_tokens: Option<u32>,
         cancel: &CancellationToken,
-    ) -> Result<BrainTextOutput, GeminiError> {
+    ) -> Result<BrainTextOutput, BrainError> {
         let auth = self.auth_header()?;
         if cancel.is_cancelled() {
             return Err(BrainError::Cancelled);
@@ -900,7 +900,7 @@ impl BrainProvider for OpenAiResponsesProvider {
         &self,
         req: &BrainJsonRequest,
         cancel: &CancellationToken,
-    ) -> Result<BrainJsonOutput, GeminiError> {
+    ) -> Result<BrainJsonOutput, BrainError> {
         let auth = self.auth_header()?;
         if cancel.is_cancelled() {
             return Err(BrainError::Cancelled);
@@ -956,7 +956,7 @@ impl BrainProvider for OpenAiResponsesProvider {
         &self,
         req: &BrainVisionRequest,
         cancel: &CancellationToken,
-    ) -> Result<BrainVisionOutput, GeminiError> {
+    ) -> Result<BrainVisionOutput, BrainError> {
         let auth = self.auth_header()?;
         if cancel.is_cancelled() {
             return Err(BrainError::Cancelled);
@@ -1022,7 +1022,7 @@ impl BrainProvider for OpenAiResponsesProvider {
         &self,
         req: &BrainWebSearchRequest,
         cancel: &CancellationToken,
-    ) -> Result<BrainWebSearchOutput, GeminiError> {
+    ) -> Result<BrainWebSearchOutput, BrainError> {
         let auth = self.auth_header()?;
         if cancel.is_cancelled() {
             return Err(BrainError::Cancelled);
@@ -1071,7 +1071,7 @@ impl BrainProvider for OpenAiResponsesProvider {
         })
     }
 
-    async fn validate_model(&self) -> Result<ModelInfo, GeminiError> {
+    async fn validate_model(&self) -> Result<ModelInfo, BrainError> {
         let auth = self.auth_header()?;
         let url = self.model_endpoint_url(&self.normalized_model);
         let timeout = self.request_timeout();
@@ -1166,7 +1166,7 @@ fn tool_decls_to_responses_tools(decls: &[BrainToolDeclaration]) -> Option<Value
 /// `function_call`) verbatim and pairing tool outcomes as `function_call_output` items.
 fn round_messages_to_responses_input(
     messages: &[BrainRoundMessage],
-) -> Result<Vec<Value>, GeminiError> {
+) -> Result<Vec<Value>, BrainError> {
     let mut items: Vec<Value> = Vec::with_capacity(messages.len());
     let mut iter = messages.iter().peekable();
 
@@ -1425,7 +1425,7 @@ impl OpenAiResponsesStreamState {
         sse_event: Option<&str>,
         data: &str,
         text_delta_tx: Option<&mpsc::UnboundedSender<String>>,
-    ) -> Result<(), GeminiError> {
+    ) -> Result<(), BrainError> {
         let trimmed = data.trim();
         if trimmed.is_empty() {
             return Ok(());
@@ -1768,7 +1768,7 @@ impl OpenAiResponsesStreamState {
         mut self,
         thinking_label: Option<String>,
         cancelled: bool,
-    ) -> Result<BrainRoundOutput, GeminiError> {
+    ) -> Result<BrainRoundOutput, BrainError> {
         let mut raw_output_items: Vec<Value> = Vec::with_capacity(self.items.len());
         let mut tool_calls: Vec<BrainToolCall> = Vec::new();
         let mut ws_count: u32 = 0;
@@ -1970,7 +1970,7 @@ struct ParsedOpenAiResponse {
     stop_reason: BrainStopReason,
 }
 
-fn parse_openai_responses_body(val: &Value) -> Result<ParsedOpenAiResponse, GeminiError> {
+fn parse_openai_responses_body(val: &Value) -> Result<ParsedOpenAiResponse, BrainError> {
     let status = val.get("status").and_then(Value::as_str);
     if status == Some("failed") {
         return Err(error_from_failed_response(val));
@@ -2096,7 +2096,7 @@ impl OpenAiCompatProvider {
     /// Builds a persistent OpenAI-compatible Chat Completions provider with hardened HTTP
     /// transport (`redirect::Policy::none()`, non-loopback HTTPS enforcement, `no_proxy()` on
     /// loopback hosts).
-    pub fn new(config: OpenAiCompatConfig) -> Result<Self, GeminiError> {
+    pub fn new(config: OpenAiCompatConfig) -> Result<Self, BrainError> {
         let normalized_model = validate_openai_compat_model_id(&config.model)?;
         let api_base_url = validate_provider_base_url(&config.api_base_url, "openai_compatible")?;
         let http = build_provider_http_client(&api_base_url, "orca/0.1")?;
@@ -2127,7 +2127,7 @@ impl OpenAiCompatProvider {
         self.wire_model_id_for(&self.normalized_model)
     }
 
-    fn optional_auth_header(&self) -> Result<Option<HeaderValue>, GeminiError> {
+    fn optional_auth_header(&self) -> Result<Option<HeaderValue>, BrainError> {
         match self
             .config
             .api_key
@@ -2173,7 +2173,7 @@ impl OpenAiCompatProvider {
         payload: &Value,
         deadline: tokio::time::Instant,
         cancel: &CancellationToken,
-    ) -> Result<reqwest::Response, GeminiError> {
+    ) -> Result<reqwest::Response, BrainError> {
         let url = self.chat_completions_endpoint_url();
         let timeout = self.request_timeout();
 
@@ -2202,7 +2202,7 @@ impl OpenAiCompatProvider {
         auth: Option<&HeaderValue>,
         payload: &Value,
         cancel: &CancellationToken,
-    ) -> Result<Value, GeminiError> {
+    ) -> Result<Value, BrainError> {
         let timeout = self.request_timeout();
         let deadline = tokio::time::Instant::now() + timeout;
         let resp = self
@@ -2277,7 +2277,7 @@ impl BrainProvider for OpenAiCompatProvider {
         req: &BrainRoundRequest,
         text_delta_tx: Option<mpsc::UnboundedSender<String>>,
         cancel: &CancellationToken,
-    ) -> Result<BrainRoundOutput, GeminiError> {
+    ) -> Result<BrainRoundOutput, BrainError> {
         let auth = self.optional_auth_header()?;
         let messages = round_messages_to_chat_messages(Some(&req.system_prompt), &req.messages)?;
 
@@ -2429,7 +2429,7 @@ impl BrainProvider for OpenAiCompatProvider {
         system_prompt: Option<&str>,
         max_output_tokens: Option<u32>,
         cancel: &CancellationToken,
-    ) -> Result<BrainTextOutput, GeminiError> {
+    ) -> Result<BrainTextOutput, BrainError> {
         let auth = self.optional_auth_header()?;
         if cancel.is_cancelled() {
             return Err(BrainError::Cancelled);
@@ -2479,7 +2479,7 @@ impl BrainProvider for OpenAiCompatProvider {
         &self,
         req: &BrainJsonRequest,
         cancel: &CancellationToken,
-    ) -> Result<BrainJsonOutput, GeminiError> {
+    ) -> Result<BrainJsonOutput, BrainError> {
         let auth = self.optional_auth_header()?;
         if cancel.is_cancelled() {
             return Err(BrainError::Cancelled);
@@ -2541,7 +2541,7 @@ impl BrainProvider for OpenAiCompatProvider {
         &self,
         req: &BrainVisionRequest,
         cancel: &CancellationToken,
-    ) -> Result<BrainVisionOutput, GeminiError> {
+    ) -> Result<BrainVisionOutput, BrainError> {
         if !self.config.vision {
             return Err(BrainError::UnsupportedCapability(
                 "vision is disabled for this OpenAI-compatible provider".to_string(),
@@ -2619,13 +2619,13 @@ impl BrainProvider for OpenAiCompatProvider {
         &self,
         _req: &BrainWebSearchRequest,
         _cancel: &CancellationToken,
-    ) -> Result<BrainWebSearchOutput, GeminiError> {
+    ) -> Result<BrainWebSearchOutput, BrainError> {
         Err(BrainError::UnsupportedCapability(
             "web_search requires native search support".to_string(),
         ))
     }
 
-    async fn validate_model(&self) -> Result<ModelInfo, GeminiError> {
+    async fn validate_model(&self) -> Result<ModelInfo, BrainError> {
         let auth = self.optional_auth_header()?;
         let url = self.models_endpoint_url();
         let timeout = self.request_timeout();
@@ -2756,7 +2756,7 @@ fn tool_decls_to_chat_tools(decls: &[BrainToolDeclaration]) -> Option<Value> {
 fn round_messages_to_chat_messages(
     system_prompt: Option<&str>,
     messages: &[BrainRoundMessage],
-) -> Result<Vec<Value>, GeminiError> {
+) -> Result<Vec<Value>, BrainError> {
     let mut wire: Vec<Value> = Vec::with_capacity(messages.len() + 1);
 
     if let Some(sys) = system_prompt.map(str::trim).filter(|s| !s.is_empty()) {
@@ -2949,7 +2949,7 @@ impl OpenAiCompatStreamState {
         &mut self,
         data: &str,
         text_delta_tx: Option<&mpsc::UnboundedSender<String>>,
-    ) -> Result<(), GeminiError> {
+    ) -> Result<(), BrainError> {
         let trimmed = data.trim();
         if trimmed.is_empty() {
             return Ok(());
@@ -3046,7 +3046,7 @@ impl OpenAiCompatStreamState {
         Ok(())
     }
 
-    fn finalize(self, cancelled: bool) -> Result<BrainRoundOutput, GeminiError> {
+    fn finalize(self, cancelled: bool) -> Result<BrainRoundOutput, BrainError> {
         let provisional_stop =
             map_chat_finish_reason(self.raw_finish_reason.as_deref(), false, false);
 
@@ -3168,7 +3168,7 @@ struct ParsedChatCompletion {
     stop_reason: BrainStopReason,
 }
 
-fn parse_chat_completion_response(val: &Value) -> Result<ParsedChatCompletion, GeminiError> {
+fn parse_chat_completion_response(val: &Value) -> Result<ParsedChatCompletion, BrainError> {
     let mut usage = BrainUsage::default();
     if let Some(u) = val.get("usage").filter(|v| v.is_object()) {
         merge_chat_usage(&mut usage, u);

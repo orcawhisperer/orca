@@ -22,9 +22,16 @@ var VALID_TRIGGERS = {
 
 var VALID_ROUTES = {
   t0_fixed: true,
+  brain: true,
   gemini_flash: true,
   cancelled: true,
   error: true
+}
+
+function normalizeRoute(raw) {
+  if (typeof raw !== "string") return ""
+  if (raw === "gemini_flash") return "brain"
+  return VALID_ROUTES[raw] ? raw : ""
 }
 
 var VALID_LOCALITIES = {
@@ -920,7 +927,7 @@ function parseTurn(raw) {
   var id = boundedString(raw.id, 64)
   if (!isSafeTurnId(id)) id = ""
 
-  var route = typeof raw.route === "string" && VALID_ROUTES[raw.route] ? raw.route : ""
+  var route = normalizeRoute(raw.route)
   var locality = typeof raw.locality === "string" && VALID_LOCALITIES[raw.locality] ? raw.locality : ""
   var trigger = typeof raw.trigger_mode === "string" && VALID_TRIGGERS[raw.trigger_mode] ? raw.trigger_mode : ""
 
@@ -1356,7 +1363,7 @@ function parseUiState(rawText) {
 
   var state = typeof obj.state === "string" && VALID_STATES[obj.state] ? obj.state : "idle"
   var trigger = typeof obj.trigger_mode === "string" && VALID_TRIGGERS[obj.trigger_mode] ? obj.trigger_mode : ""
-  var route = typeof obj.route === "string" && VALID_ROUTES[obj.route] ? obj.route : ""
+  var route = normalizeRoute(obj.route)
   var locality = typeof obj.locality === "string" && VALID_LOCALITIES[obj.locality] ? obj.locality : ""
 
   var recent = []

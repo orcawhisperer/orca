@@ -25,7 +25,7 @@ use orca::brain::{
     tool_declarations, AnthropicConfig, AnthropicProvider, BrainCapabilities, BrainJsonOutput,
     BrainJsonRequest, BrainOrchestrator, BrainProvider, BrainRoundOutput, BrainRoundRequest,
     BrainTextOutput, BrainVisionOutput, BrainVisionRequest, BrainWebSearchOutput,
-    BrainWebSearchRequest, CachingMode, GeminiError, GeminiProvider, ModelInfo, OpenAiCompatConfig,
+    BrainWebSearchRequest, CachingMode, BrainError, GeminiProvider, ModelInfo, OpenAiCompatConfig,
     OpenAiCompatProvider, OpenAiConfig, OpenAiResponsesProvider, OrchestratorConfig,
     TurnPromptContext,
 };
@@ -121,7 +121,7 @@ impl BrainProvider for TimedBrainProvider {
         req: &BrainRoundRequest,
         text_delta_tx: Option<mpsc::UnboundedSender<String>>,
         cancel: &CancellationToken,
-    ) -> Result<BrainRoundOutput, GeminiError> {
+    ) -> Result<BrainRoundOutput, BrainError> {
         let started = Instant::now();
         let res = self.inner.stream_round(req, text_delta_tx, cancel).await;
         self.record_elapsed(started);
@@ -134,7 +134,7 @@ impl BrainProvider for TimedBrainProvider {
         system_prompt: Option<&str>,
         max_output_tokens: Option<u32>,
         cancel: &CancellationToken,
-    ) -> Result<BrainTextOutput, GeminiError> {
+    ) -> Result<BrainTextOutput, BrainError> {
         let started = Instant::now();
         let res = self
             .inner
@@ -148,7 +148,7 @@ impl BrainProvider for TimedBrainProvider {
         &self,
         req: &BrainJsonRequest,
         cancel: &CancellationToken,
-    ) -> Result<BrainJsonOutput, GeminiError> {
+    ) -> Result<BrainJsonOutput, BrainError> {
         let started = Instant::now();
         let res = self.inner.generate_json(req, cancel).await;
         self.record_elapsed(started);
@@ -159,7 +159,7 @@ impl BrainProvider for TimedBrainProvider {
         &self,
         req: &BrainVisionRequest,
         cancel: &CancellationToken,
-    ) -> Result<BrainVisionOutput, GeminiError> {
+    ) -> Result<BrainVisionOutput, BrainError> {
         let started = Instant::now();
         let res = self.inner.describe_image(req, cancel).await;
         self.record_elapsed(started);
@@ -170,14 +170,14 @@ impl BrainProvider for TimedBrainProvider {
         &self,
         req: &BrainWebSearchRequest,
         cancel: &CancellationToken,
-    ) -> Result<BrainWebSearchOutput, GeminiError> {
+    ) -> Result<BrainWebSearchOutput, BrainError> {
         let started = Instant::now();
         let res = self.inner.web_search(req, cancel).await;
         self.record_elapsed(started);
         res
     }
 
-    async fn validate_model(&self) -> Result<ModelInfo, GeminiError> {
+    async fn validate_model(&self) -> Result<ModelInfo, BrainError> {
         self.inner.validate_model().await
     }
 }

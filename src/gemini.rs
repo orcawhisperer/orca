@@ -14,4 +14,4 @@ pub use crate::brain::orchestrator::{
     synthesize_fallback_reply, watch_to_cancel_token, ConversationHistory, HistoryTurn,
     PendingInterruptionContext, SentenceSplitter, SseParser, DEFAULT_SYSTEM_PROMPT,
 };
-pub use crate::brain::types::{GeminiError, ModelInfo, TurnPromptContext};
+pub use crate::brain::types::{BrainError, GeminiError, ModelInfo, TurnPromptContext};

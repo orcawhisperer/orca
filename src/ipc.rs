@@ -366,6 +366,8 @@ mod tests {
             wake_status_note: Some("ready".to_string()),
             tts_engine: "kokoro".to_string(),
             brain_provider: brain_provider.map(ToString::to_string),
+            brain_model: Some("claude-haiku-5-5".to_string()),
+            brain_configured: Some(true),
             gemini_model: "claude-haiku-5-5".to_string(),
             gemini_configured: true,
             turns_this_session: 7,
@@ -1257,8 +1259,12 @@ mod tests {
         assert_eq!(legacy.session_id, "sess-legacy");
         assert!(legacy.speaking);
         assert_eq!(legacy.brain_provider, None);
+        assert_eq!(legacy.brain_model, None);
+        assert_eq!(legacy.brain_configured, None);
         assert_eq!(legacy.gemini_model, "gemini-3.5-flash-lite");
         assert!(legacy.gemini_configured);
+        assert_eq!(legacy.effective_brain_model(), "gemini-3.5-flash-lite");
+        assert!(legacy.effective_brain_configured());
         assert_eq!(legacy.turns_this_session, 4);
         assert_eq!(legacy.active_jobs, 0);
         assert_eq!(legacy.active_thread_turns, 0);
@@ -1309,6 +1315,13 @@ mod tests {
             modern_back.brain_provider.as_deref(),
             Some("openai_compatible")
         );
+        assert_eq!(
+            modern_back.brain_model.as_deref(),
+            Some("claude-haiku-5-5")
+        );
+        assert_eq!(modern_back.brain_configured, Some(true));
+        assert_eq!(modern_back.effective_brain_model(), "claude-haiku-5-5");
+        assert!(modern_back.effective_brain_configured());
     }
 
     #[tokio::test]

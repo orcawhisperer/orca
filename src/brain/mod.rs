@@ -72,32 +72,32 @@ pub(crate) fn is_loopback_base_url(base_url: &str) -> bool {
 pub(crate) fn validate_provider_base_url(
     base_url: &str,
     provider_name: &str,
-) -> Result<String, GeminiError> {
+) -> Result<String, BrainError> {
     let normalized = base_url.trim().trim_end_matches('/');
     if normalized.is_empty() {
-        return Err(GeminiError::ClientInit(format!(
+        return Err(BrainError::ClientInit(format!(
             "{provider_name}.api_base_url cannot be empty"
         )));
     }
 
     let parsed = url::Url::parse(normalized).map_err(|e| {
-        GeminiError::ClientInit(format!(
+        BrainError::ClientInit(format!(
             "invalid {provider_name}.api_base_url '{normalized}': {e}"
         ))
     })?;
 
     if parsed.host().is_none() {
-        return Err(GeminiError::ClientInit(format!(
+        return Err(BrainError::ClientInit(format!(
             "{provider_name}.api_base_url must include a host"
         )));
     }
     if !parsed.username().is_empty() || parsed.password().is_some() {
-        return Err(GeminiError::ClientInit(format!(
+        return Err(BrainError::ClientInit(format!(
             "{provider_name}.api_base_url must not contain embedded credentials"
         )));
     }
     if parsed.query().is_some() || parsed.fragment().is_some() {
-        return Err(GeminiError::ClientInit(format!(
+        return Err(BrainError::ClientInit(format!(
             "{provider_name}.api_base_url must not contain query parameters or fragments"
         )));
     }
@@ -105,10 +105,10 @@ pub(crate) fn validate_provider_base_url(
     match parsed.scheme() {
         "https" => Ok(normalized.to_string()),
         "http" if is_loopback_url(&parsed) => Ok(normalized.to_string()),
-        "http" => Err(GeminiError::ClientInit(format!(
+        "http" => Err(BrainError::ClientInit(format!(
             "{provider_name}.api_base_url must use https:// for non-loopback hosts"
         ))),
-        other => Err(GeminiError::ClientInit(format!(
+        other => Err(BrainError::ClientInit(format!(
             "{provider_name}.api_base_url has unsupported scheme '{other}' (expected https://)"
         ))),
     }
@@ -123,7 +123,7 @@ pub(crate) fn validate_provider_base_url(
 pub(crate) fn build_provider_http_client(
     base_url: &str,
     user_agent: &str,
-) -> Result<reqwest::Client, GeminiError> {
+) -> Result<reqwest::Client, BrainError> {
     let mut builder = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .pool_idle_timeout(Duration::from_secs(90))
@@ -141,7 +141,7 @@ pub(crate) fn build_provider_http_client(
 
     builder
         .build()
-        .map_err(|e| GeminiError::ClientInit(e.to_string()))
+        .map_err(|e| BrainError::ClientInit(e.to_string()))
 }
 
 /// Default maximum buffered HTTP response body size (4 MiB) for non-streaming provider calls.
@@ -200,13 +200,13 @@ pub(crate) async fn read_bounded_response_text(
     deadline: tokio::time::Instant,
     cancel: &CancellationToken,
     provider: &str,
-) -> Result<String, GeminiError> {
+) -> Result<String, BrainError> {
     if cancel.is_cancelled() {
-        return Err(GeminiError::Cancelled);
+        return Err(BrainError::Cancelled);
     }
     if let Some(content_len) = resp.content_length() {
         if content_len > max_bytes as u64 {
-            return Err(GeminiError::Parse(format!(
+            return Err(BrainError::Parse(format!(
                 "{provider} response body ({content_len} bytes) exceeds maximum size of {max_bytes} bytes"
             )));
         }
@@ -221,10 +221,10 @@ pub(crate) async fn read_bounded_response_text(
     loop {
         let next_chunk = tokio::select! {
             biased;
-            _ = cancel.cancelled() => return Err(GeminiError::Cancelled),
+            _ = cancel.cancelled() => return Err(BrainError::Cancelled),
             res = tokio::time::timeout_at(deadline, resp.chunk()) => {
-                res.map_err(|_| GeminiError::Timeout(0))?
-                    .map_err(|e| GeminiError::Transport(sanitize_reqwest_error(&e, provider)))?
+                res.map_err(|_| BrainError::Timeout(0))?
+                    .map_err(|e| BrainError::Transport(sanitize_reqwest_error(&e, provider)))?
             }
         };
 
@@ -233,7 +233,7 @@ pub(crate) async fn read_bounded_response_text(
         };
 
         if buf.len().saturating_add(chunk.len()) > max_bytes {
-            return Err(GeminiError::Parse(format!(
+            return Err(BrainError::Parse(format!(
                 "{provider} response body exceeds maximum size of {max_bytes} bytes"
             )));
         }
@@ -299,21 +299,21 @@ pub(crate) async fn send_with_transient_retry<F>(
     deadline: tokio::time::Instant,
     cancel: &CancellationToken,
     provider: &str,
-) -> Result<reqwest::Response, GeminiError>
+) -> Result<reqwest::Response, BrainError>
 where
     F: FnMut() -> reqwest::RequestBuilder,
 {
     for attempt in 0..=MAX_TRANSIENT_RETRIES {
         if cancel.is_cancelled() {
-            return Err(GeminiError::Cancelled);
+            return Err(BrainError::Cancelled);
         }
         if tokio::time::Instant::now() >= deadline {
-            return Err(GeminiError::Timeout(timeout.as_secs()));
+            return Err(BrainError::Timeout(timeout.as_secs()));
         }
 
         let send_res = tokio::select! {
             biased;
-            _ = cancel.cancelled() => return Err(GeminiError::Cancelled),
+            _ = cancel.cancelled() => return Err(BrainError::Cancelled),
             res = tokio::time::timeout_at(deadline, make_request().send()) => res,
         };
 
@@ -336,7 +336,7 @@ where
                     drop(resp);
                     tokio::select! {
                         biased;
-                        _ = cancel.cancelled() => return Err(GeminiError::Cancelled),
+                        _ = cancel.cancelled() => return Err(BrainError::Cancelled),
                         _ = tokio::time::sleep(delay) => {}
                     }
                     continue;
@@ -348,7 +348,7 @@ where
                     let delay = compute_retry_delay(attempt, None);
                     let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
                     if remaining.is_zero() || delay >= remaining {
-                        return Err(GeminiError::Transport(sanitize_reqwest_error(
+                        return Err(BrainError::Transport(sanitize_reqwest_error(
                             &err, provider,
                         )));
                     }
@@ -361,22 +361,22 @@ where
                     );
                     tokio::select! {
                         biased;
-                        _ = cancel.cancelled() => return Err(GeminiError::Cancelled),
+                        _ = cancel.cancelled() => return Err(BrainError::Cancelled),
                         _ = tokio::time::sleep(delay) => {}
                     }
                     continue;
                 }
-                return Err(GeminiError::Transport(sanitize_reqwest_error(
+                return Err(BrainError::Transport(sanitize_reqwest_error(
                     &err, provider,
                 )));
             }
             Err(_) => {
-                return Err(GeminiError::Timeout(timeout.as_secs()));
+                return Err(BrainError::Timeout(timeout.as_secs()));
             }
         }
     }
 
-    Err(GeminiError::Timeout(timeout.as_secs()))
+    Err(BrainError::Timeout(timeout.as_secs()))
 }
 
 /// Provider-agnostic LLM backend trait implemented by Gemini and future cloud/local providers.
@@ -408,7 +408,7 @@ pub trait BrainProvider: Send + Sync {
         req: &BrainRoundRequest,
         text_delta_tx: Option<mpsc::UnboundedSender<String>>,
         cancel: &CancellationToken,
-    ) -> Result<BrainRoundOutput, GeminiError>;
+    ) -> Result<BrainRoundOutput, BrainError>;
 
     /// Executes a single-shot non-streaming text generation call.
     async fn generate_text(
@@ -417,31 +417,31 @@ pub trait BrainProvider: Send + Sync {
         system_prompt: Option<&str>,
         max_output_tokens: Option<u32>,
         cancel: &CancellationToken,
-    ) -> Result<BrainTextOutput, GeminiError>;
+    ) -> Result<BrainTextOutput, BrainError>;
 
     /// Executes a single-shot structured JSON generation call.
     async fn generate_json(
         &self,
         req: &BrainJsonRequest,
         cancel: &CancellationToken,
-    ) -> Result<BrainJsonOutput, GeminiError>;
+    ) -> Result<BrainJsonOutput, BrainError>;
 
     /// Executes a multimodal image inspection call (e.g. `screen_inspect`).
     async fn describe_image(
         &self,
         req: &BrainVisionRequest,
         cancel: &CancellationToken,
-    ) -> Result<BrainVisionOutput, GeminiError>;
+    ) -> Result<BrainVisionOutput, BrainError>;
 
     /// Executes a native grounded web search call (e.g. `web_search`).
     async fn web_search(
         &self,
         req: &BrainWebSearchRequest,
         cancel: &CancellationToken,
-    ) -> Result<BrainWebSearchOutput, GeminiError>;
+    ) -> Result<BrainWebSearchOutput, BrainError>;
 
     /// Validates the configured model identifier against the provider API.
-    async fn validate_model(&self) -> Result<ModelInfo, GeminiError>;
+    async fn validate_model(&self) -> Result<ModelInfo, BrainError>;
 }
 
 /// Builds the active [`BrainProvider`] and [`BrainOrchestrator`] from Orca's unified [`Config`].
@@ -451,7 +451,7 @@ pub trait BrainProvider: Send + Sync {
 /// defaults so existing configs keep working with zero changes.
 pub fn build_brain_from_config(
     cfg: &Config,
-) -> Result<(Arc<dyn BrainProvider>, Arc<BrainOrchestrator>), GeminiError> {
+) -> Result<(Arc<dyn BrainProvider>, Arc<BrainOrchestrator>), BrainError> {
     let base_url_override = cfg
         .brain
         .base_url
@@ -639,7 +639,7 @@ mod tests {
         bad_cfg.brain.base_url = Some("http://remote-host.example/v1".to_string());
         assert!(matches!(
             build_brain_from_config(&bad_cfg),
-            Err(GeminiError::ClientInit(_))
+            Err(BrainError::ClientInit(_))
         ));
     }
 
@@ -710,14 +710,14 @@ mod tests {
         let err1 = read_bounded_response_text(r1, 1024, deadline, &cancel, "test")
             .await
             .unwrap_err();
-        assert!(matches!(err1, GeminiError::Parse(ref m) if m.contains("exceeds maximum size")));
+        assert!(matches!(err1, BrainError::Parse(ref m) if m.contains("exceeds maximum size")));
 
         // 2: oversized chunked stream rejected cleanly without OOM.
         let r2 = client.get(&url).send().await.unwrap();
         let err2 = read_bounded_response_text(r2, 1024, deadline, &cancel, "test")
             .await
             .unwrap_err();
-        assert!(matches!(err2, GeminiError::Parse(ref m) if m.contains("exceeds maximum size")));
+        assert!(matches!(err2, BrainError::Parse(ref m) if m.contains("exceeds maximum size")));
     }
 
     #[tokio::test]
@@ -835,7 +835,7 @@ mod tests {
         )
         .await
         .unwrap_err();
-        assert!(matches!(err3, GeminiError::Cancelled));
+        assert!(matches!(err3, BrainError::Cancelled));
         assert!(
             started.elapsed() < Duration::from_millis(500),
             "retry sleep must abort promptly on cancel"

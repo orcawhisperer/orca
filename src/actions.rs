@@ -15758,7 +15758,7 @@ mod tests {
         use crate::brain::{
             BrainCapabilities, BrainJsonOutput, BrainJsonRequest, BrainRoundOutput,
             BrainRoundRequest, BrainTextOutput, BrainUsage, BrainVisionOutput, BrainVisionRequest,
-            BrainWebSearchOutput, BrainWebSearchRequest, BrainWebSource, CachingMode, GeminiError,
+            BrainWebSearchOutput, BrainWebSearchRequest, BrainWebSource, CachingMode, BrainError,
             ModelInfo,
         };
         use tokio::sync::mpsc;
@@ -15805,7 +15805,7 @@ mod tests {
                 _req: &BrainRoundRequest,
                 _text_delta_tx: Option<mpsc::UnboundedSender<String>>,
                 _cancel: &CancellationToken,
-            ) -> Result<BrainRoundOutput, GeminiError> {
+            ) -> Result<BrainRoundOutput, BrainError> {
                 unreachable!("stream_round not called in web_search test")
             }
 
@@ -15815,7 +15815,7 @@ mod tests {
                 _system_prompt: Option<&str>,
                 _max_output_tokens: Option<u32>,
                 _cancel: &CancellationToken,
-            ) -> Result<BrainTextOutput, GeminiError> {
+            ) -> Result<BrainTextOutput, BrainError> {
                 unreachable!("generate_text not called in web_search test")
             }
 
@@ -15823,7 +15823,7 @@ mod tests {
                 &self,
                 _req: &BrainJsonRequest,
                 _cancel: &CancellationToken,
-            ) -> Result<BrainJsonOutput, GeminiError> {
+            ) -> Result<BrainJsonOutput, BrainError> {
                 unreachable!("generate_json not called in web_search test")
             }
 
@@ -15831,7 +15831,7 @@ mod tests {
                 &self,
                 _req: &BrainVisionRequest,
                 _cancel: &CancellationToken,
-            ) -> Result<BrainVisionOutput, GeminiError> {
+            ) -> Result<BrainVisionOutput, BrainError> {
                 self.vision_calls.fetch_add(1, Ordering::SeqCst);
                 Ok(BrainVisionOutput {
                     text: "Screen text".to_string(),
@@ -15844,7 +15844,7 @@ mod tests {
                 &self,
                 req: &BrainWebSearchRequest,
                 _cancel: &CancellationToken,
-            ) -> Result<BrainWebSearchOutput, GeminiError> {
+            ) -> Result<BrainWebSearchOutput, BrainError> {
                 self.web_calls.fetch_add(1, Ordering::SeqCst);
                 assert_eq!(req.query, "rust edition 2024");
                 assert!(
@@ -15865,7 +15865,7 @@ mod tests {
                 })
             }
 
-            async fn validate_model(&self) -> Result<ModelInfo, GeminiError> {
+            async fn validate_model(&self) -> Result<ModelInfo, BrainError> {
                 unreachable!("validate_model not called")
             }
         }
@@ -16056,7 +16056,7 @@ mod tests {
         use crate::brain::{
             BrainCapabilities, BrainJsonOutput, BrainJsonRequest, BrainRoundOutput,
             BrainRoundRequest, BrainTextOutput, BrainVisionOutput, BrainVisionRequest,
-            BrainWebSearchOutput, BrainWebSearchRequest, CachingMode, GeminiError, ModelInfo,
+            BrainWebSearchOutput, BrainWebSearchRequest, CachingMode, BrainError, ModelInfo,
         };
         use tokio::sync::mpsc;
 
@@ -16093,7 +16093,7 @@ mod tests {
                 _req: &BrainRoundRequest,
                 _text_delta_tx: Option<mpsc::UnboundedSender<String>>,
                 _cancel: &CancellationToken,
-            ) -> Result<BrainRoundOutput, GeminiError> {
+            ) -> Result<BrainRoundOutput, BrainError> {
                 unreachable!("stream_round not called")
             }
             async fn generate_text(
@@ -16102,23 +16102,23 @@ mod tests {
                 _system_prompt: Option<&str>,
                 _max_output_tokens: Option<u32>,
                 _cancel: &CancellationToken,
-            ) -> Result<BrainTextOutput, GeminiError> {
+            ) -> Result<BrainTextOutput, BrainError> {
                 unreachable!("generate_text not called")
             }
             async fn generate_json(
                 &self,
                 _req: &BrainJsonRequest,
                 _cancel: &CancellationToken,
-            ) -> Result<BrainJsonOutput, GeminiError> {
+            ) -> Result<BrainJsonOutput, BrainError> {
                 unreachable!("generate_json not called")
             }
             async fn describe_image(
                 &self,
                 _req: &BrainVisionRequest,
                 cancel: &CancellationToken,
-            ) -> Result<BrainVisionOutput, GeminiError> {
+            ) -> Result<BrainVisionOutput, BrainError> {
                 tokio::select! {
-                    _ = cancel.cancelled() => Err(GeminiError::Cancelled),
+                    _ = cancel.cancelled() => Err(BrainError::Cancelled),
                     _ = tokio::time::sleep(Duration::from_secs(5)) => unreachable!("should cancel"),
                 }
             }
@@ -16126,13 +16126,13 @@ mod tests {
                 &self,
                 _req: &BrainWebSearchRequest,
                 cancel: &CancellationToken,
-            ) -> Result<BrainWebSearchOutput, GeminiError> {
+            ) -> Result<BrainWebSearchOutput, BrainError> {
                 tokio::select! {
-                    _ = cancel.cancelled() => Err(GeminiError::Cancelled),
+                    _ = cancel.cancelled() => Err(BrainError::Cancelled),
                     _ = tokio::time::sleep(Duration::from_secs(5)) => unreachable!("should cancel"),
                 }
             }
-            async fn validate_model(&self) -> Result<ModelInfo, GeminiError> {
+            async fn validate_model(&self) -> Result<ModelInfo, BrainError> {
                 unreachable!("validate_model not called")
             }
         }
@@ -16181,7 +16181,7 @@ mod tests {
             BrainRoundRequest, BrainTextOutput, BrainUsage, BrainVisionOutput, BrainVisionRequest,
             BrainWebSearchOutput, BrainWebSearchRequest, CachingMode, ModelInfo,
         };
-        use crate::gemini::GeminiError;
+        use crate::brain::BrainError;
 
         struct NamedSearchBrain {
             provider: &'static str,
@@ -16220,7 +16220,7 @@ mod tests {
                 _req: &BrainRoundRequest,
                 _tx: Option<tokio::sync::mpsc::UnboundedSender<String>>,
                 _cancel: &CancellationToken,
-            ) -> Result<BrainRoundOutput, GeminiError> {
+            ) -> Result<BrainRoundOutput, BrainError> {
                 unreachable!("stream_round not called")
             }
             async fn generate_text(
@@ -16229,28 +16229,28 @@ mod tests {
                 _system_prompt: Option<&str>,
                 _max_output_tokens: Option<u32>,
                 _cancel: &CancellationToken,
-            ) -> Result<BrainTextOutput, GeminiError> {
+            ) -> Result<BrainTextOutput, BrainError> {
                 unreachable!("generate_text not called")
             }
             async fn generate_json(
                 &self,
                 _req: &BrainJsonRequest,
                 _cancel: &CancellationToken,
-            ) -> Result<BrainJsonOutput, GeminiError> {
+            ) -> Result<BrainJsonOutput, BrainError> {
                 unreachable!("generate_json not called")
             }
             async fn describe_image(
                 &self,
                 _req: &BrainVisionRequest,
                 _cancel: &CancellationToken,
-            ) -> Result<BrainVisionOutput, GeminiError> {
+            ) -> Result<BrainVisionOutput, BrainError> {
                 unreachable!("describe_image not called")
             }
             async fn web_search(
                 &self,
                 _req: &BrainWebSearchRequest,
                 _cancel: &CancellationToken,
-            ) -> Result<BrainWebSearchOutput, GeminiError> {
+            ) -> Result<BrainWebSearchOutput, BrainError> {
                 Ok(BrainWebSearchOutput {
                     text: self.answer.to_string(),
                     sources: vec![],
@@ -16258,7 +16258,7 @@ mod tests {
                     usage: BrainUsage::default(),
                 })
             }
-            async fn validate_model(&self) -> Result<ModelInfo, GeminiError> {
+            async fn validate_model(&self) -> Result<ModelInfo, BrainError> {
                 unreachable!("validate_model not called")
             }
         }

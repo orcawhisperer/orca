@@ -1554,7 +1554,7 @@ pub enum RouteKind {
     T0Fixed,
     /// Instant Tier-0.5 Gemini Decisions API safe desktop reflex (`"t0_5_decision:<action>"`).
     T05Decision(String),
-    GeminiFlash,
+    Brain,
     Cancelled,
     Error,
 }
@@ -1564,7 +1564,7 @@ impl RouteKind {
         match self {
             Self::T0Fixed => std::borrow::Cow::Borrowed("t0_fixed"),
             Self::T05Decision(action) => std::borrow::Cow::Owned(format!("t0_5_decision:{action}")),
-            Self::GeminiFlash => std::borrow::Cow::Borrowed("gemini_flash"),
+            Self::Brain => std::borrow::Cow::Borrowed("brain"),
             Self::Cancelled => std::borrow::Cow::Borrowed("cancelled"),
             Self::Error => std::borrow::Cow::Borrowed("error"),
         }
@@ -1580,7 +1580,7 @@ impl fmt::Display for RouteKind {
         match self {
             Self::T0Fixed => f.write_str("t0_fixed"),
             Self::T05Decision(action) => write!(f, "t0_5_decision:{action}"),
-            Self::GeminiFlash => f.write_str("gemini_flash"),
+            Self::Brain => f.write_str("brain"),
             Self::Cancelled => f.write_str("cancelled"),
             Self::Error => f.write_str("error"),
         }
@@ -1593,7 +1593,7 @@ impl FromStr for RouteKind {
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         match s {
             "t0_fixed" => Ok(Self::T0Fixed),
-            "gemini_flash" => Ok(Self::GeminiFlash),
+            "brain" | "gemini_flash" => Ok(Self::Brain),
             "cancelled" => Ok(Self::Cancelled),
             "error" => Ok(Self::Error),
             other => {
@@ -2589,7 +2589,13 @@ pub struct DaemonStatus {
     pub tts_engine: String,
     #[serde(default)]
     pub brain_provider: Option<String>,
+    #[serde(default)]
+    pub brain_model: Option<String>,
+    #[serde(default)]
+    pub brain_configured: Option<bool>,
+    #[serde(default)]
     pub gemini_model: String,
+    #[serde(default)]
     pub gemini_configured: bool,
     pub turns_this_session: u64,
     #[serde(default)]
@@ -2610,6 +2616,24 @@ pub struct DaemonStatus {
     pub embeddings_loaded: bool,
     #[serde(default)]
     pub embeddings_vectors_total: usize,
+}
+
+impl DaemonStatus {
+    /// Returns the active brain model identifier, preferring `brain_model` and falling back
+    /// to legacy `gemini_model` for older daemons.
+    pub fn effective_brain_model(&self) -> &str {
+        self.brain_model
+            .as_deref()
+            .map(str::trim)
+            .filter(|m| !m.is_empty())
+            .unwrap_or(&self.gemini_model)
+    }
+
+    /// Returns whether the active brain provider is configured, preferring `brain_configured`
+    /// and falling back to legacy `gemini_configured` for older daemons.
+    pub fn effective_brain_configured(&self) -> bool {
+        self.brain_configured.unwrap_or(self.gemini_configured)
+    }
 }
 
 /// Aggregated latency and routing statistics returned by `orca-ctl stats`.
@@ -3332,5 +3356,28 @@ mod tests {
             .unwrap_err()
             .to_string()
             .contains("Invalid file kind 'spreadsheet'"));
+    }
+
+    #[test]
+    fn route_kind_brain_serde_and_from_str_accept_brain_and_legacy_gemini_flash() {
+        assert_eq!(RouteKind::Brain.as_str(), "brain");
+        assert_eq!(RouteKind::Brain.to_string(), "brain");
+        assert_eq!(RouteKind::from_str("brain").unwrap(), RouteKind::Brain);
+        assert_eq!(
+            RouteKind::from_str("gemini_flash").unwrap(),
+            RouteKind::Brain
+        );
+
+        let serialized = serde_json::to_string(&RouteKind::Brain).unwrap();
+        assert_eq!(serialized, "\"brain\"");
+
+        let from_brain: RouteKind = serde_json::from_str("\"brain\"").unwrap();
+        assert_eq!(from_brain, RouteKind::Brain);
+
+        let from_legacy: RouteKind = serde_json::from_str("\"gemini_flash\"").unwrap();
+        assert_eq!(from_legacy, RouteKind::Brain);
+
+        assert!(RouteKind::from_str("unknown_route").is_err());
+        assert!(serde_json::from_str::<RouteKind>("\"unknown_route\"").is_err());
     }
 }

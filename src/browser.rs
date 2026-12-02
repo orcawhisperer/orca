@@ -35,7 +35,7 @@ use tracing::{debug, info, warn};
 use url::Url;
 
 use crate::brain::orchestrator::generate_browser_field_text_with_provider;
-use crate::brain::{BrainJsonRequest, BrainProvider, GeminiError};
+use crate::brain::{BrainError, BrainJsonRequest, BrainProvider};
 use crate::config::ensure_private_dir;
 use crate::decisions::{
     AuxiliaryDecisionGate, BrowserStepDecisionInput, BrowserStepVerdict, CrashTriageVerdict,
@@ -189,7 +189,7 @@ pub enum BrowserError {
     #[error("browser decision error: {0}")]
     Decision(#[from] DecisionError),
     #[error("browser field-text generation error: {0}")]
-    Gemini(#[from] GeminiError),
+    Gemini(#[from] BrainError),
     #[error("browser JSON protocol error: {0}")]
     Json(#[from] serde_json::Error),
     #[error("browser socket frame exceeded maximum size")]
@@ -3891,7 +3891,7 @@ impl BrowserManager {
                             }
                             parsed.verdict
                         }
-                        Err(BrowserStepFallbackError::Brain(GeminiError::Cancelled)) => {
+                        Err(BrowserStepFallbackError::Brain(BrainError::Cancelled)) => {
                             return Ok(BrowserGoalOutcome {
                                 status: "cancelled".to_string(),
                                 summary: "Cancelled browser automation.".to_string(),
@@ -4309,7 +4309,7 @@ impl BrowserManager {
                     .await
                     {
                         Ok(opt) => opt,
-                        Err(GeminiError::Cancelled) => {
+                        Err(BrainError::Cancelled) => {
                             return Ok(BrowserGoalOutcome {
                                 status: "cancelled".to_string(),
                                 summary: "Cancelled browser automation.".to_string(),
@@ -6020,7 +6020,7 @@ struct ParsedFallbackStep {
 
 #[derive(Debug)]
 enum BrowserStepFallbackError {
-    Brain(GeminiError),
+    Brain(BrainError),
     Rejected(String),
 }
 
@@ -6441,7 +6441,7 @@ async fn evaluate_browser_step_via_brain_json(
     cancel: &CancellationToken,
 ) -> Result<ParsedFallbackStep, BrowserStepFallbackError> {
     if !brain.is_configured() {
-        return Err(BrowserStepFallbackError::Brain(GeminiError::MissingApiKey));
+        return Err(BrowserStepFallbackError::Brain(BrainError::MissingApiKey));
     }
     let started = Instant::now();
     let req = build_browser_step_fallback_request(step, origin);
@@ -11675,7 +11675,7 @@ mod tests {
                 _req: &BrainRoundRequest,
                 _text_delta_tx: Option<mpsc::UnboundedSender<String>>,
                 _cancel: &CancellationToken,
-            ) -> Result<BrainRoundOutput, GeminiError> {
+            ) -> Result<BrainRoundOutput, BrainError> {
                 unreachable!("stream_round not used by browser_act")
             }
 
@@ -11685,7 +11685,7 @@ mod tests {
                 _system_prompt: Option<&str>,
                 _max_output_tokens: Option<u32>,
                 _cancel: &CancellationToken,
-            ) -> Result<BrainTextOutput, GeminiError> {
+            ) -> Result<BrainTextOutput, BrainError> {
                 unreachable!("generate_text not used for field typing")
             }
 
@@ -11693,7 +11693,7 @@ mod tests {
                 &self,
                 req: &BrainJsonRequest,
                 _cancel: &CancellationToken,
-            ) -> Result<BrainJsonOutput, GeminiError> {
+            ) -> Result<BrainJsonOutput, BrainError> {
                 self.json_calls.fetch_add(1, Ordering::SeqCst);
                 assert!(req.prompt.contains("search for decoupled traits"));
                 Ok(BrainJsonOutput {
@@ -11707,7 +11707,7 @@ mod tests {
                 &self,
                 _req: &BrainVisionRequest,
                 _cancel: &CancellationToken,
-            ) -> Result<BrainVisionOutput, GeminiError> {
+            ) -> Result<BrainVisionOutput, BrainError> {
                 unreachable!("describe_image not used by browser_act")
             }
 
@@ -11715,11 +11715,11 @@ mod tests {
                 &self,
                 _req: &BrainWebSearchRequest,
                 _cancel: &CancellationToken,
-            ) -> Result<BrainWebSearchOutput, GeminiError> {
+            ) -> Result<BrainWebSearchOutput, BrainError> {
                 unreachable!("web_search not used by browser_act")
             }
 
-            async fn validate_model(&self) -> Result<ModelInfo, GeminiError> {
+            async fn validate_model(&self) -> Result<ModelInfo, BrainError> {
                 unreachable!("validate_model not used by browser_act")
             }
         }
@@ -11856,7 +11856,7 @@ mod tests {
             _req: &crate::brain::BrainRoundRequest,
             _text_delta_tx: Option<mpsc::UnboundedSender<String>>,
             _cancel: &CancellationToken,
-        ) -> Result<crate::brain::BrainRoundOutput, GeminiError> {
+        ) -> Result<crate::brain::BrainRoundOutput, BrainError> {
             unreachable!("stream_round not used by browser_act")
         }
 
@@ -11866,7 +11866,7 @@ mod tests {
             _system_prompt: Option<&str>,
             _max_output_tokens: Option<u32>,
             _cancel: &CancellationToken,
-        ) -> Result<crate::brain::BrainTextOutput, GeminiError> {
+        ) -> Result<crate::brain::BrainTextOutput, BrainError> {
             unreachable!("generate_text not used by browser_act")
         }
 
@@ -11874,7 +11874,7 @@ mod tests {
             &self,
             req: &BrainJsonRequest,
             _cancel: &CancellationToken,
-        ) -> Result<crate::brain::BrainJsonOutput, GeminiError> {
+        ) -> Result<crate::brain::BrainJsonOutput, BrainError> {
             self.json_calls.fetch_add(1, Ordering::SeqCst);
             self.captured_requests.lock().unwrap().push(req.clone());
             let raw_json = self
@@ -11896,7 +11896,7 @@ mod tests {
             &self,
             _req: &crate::brain::BrainVisionRequest,
             _cancel: &CancellationToken,
-        ) -> Result<crate::brain::BrainVisionOutput, GeminiError> {
+        ) -> Result<crate::brain::BrainVisionOutput, BrainError> {
             unreachable!("describe_image not used by browser_act")
         }
 
@@ -11904,11 +11904,11 @@ mod tests {
             &self,
             _req: &crate::brain::BrainWebSearchRequest,
             _cancel: &CancellationToken,
-        ) -> Result<crate::brain::BrainWebSearchOutput, GeminiError> {
+        ) -> Result<crate::brain::BrainWebSearchOutput, BrainError> {
             unreachable!("web_search not used by browser_act")
         }
 
-        async fn validate_model(&self) -> Result<crate::brain::ModelInfo, GeminiError> {
+        async fn validate_model(&self) -> Result<crate::brain::ModelInfo, BrainError> {
             unreachable!("validate_model not used by browser_act")
         }
     }

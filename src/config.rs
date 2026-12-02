@@ -234,6 +234,10 @@ const KNOWN_CONFIG_SECTIONS: &[(&str, &[&str])] = &[
     (
         "usage",
         &[
+            "gemini_flash_lite_prompt_per_1m",
+            "gemini_flash_lite_completion_per_1m",
+            "gemini_flash_prompt_per_1m",
+            "gemini_flash_completion_per_1m",
             "flash_lite_prompt_per_1m",
             "flash_lite_completion_per_1m",
             "flash_prompt_per_1m",
@@ -2834,6 +2838,10 @@ isolate_worker_loopback = true
 usage_dir = "~/.local/state/omarchy/agents/usage"
 
 [usage]
+gemini_flash_lite_prompt_per_1m = 0.10
+gemini_flash_lite_completion_per_1m = 0.40
+gemini_flash_prompt_per_1m = 0.30
+gemini_flash_completion_per_1m = 2.50
 web_search_per_call_usd = 0.0035
 
 [usage.pricing_overrides."my-custom-model"]
@@ -2846,6 +2854,18 @@ input_excludes_cache = true
 "#;
         assert_eq!(
             find_unknown_config_keys(optional_valid),
+            Vec::<String>::new()
+        );
+
+        let legacy_usage_keys = r#"
+[usage]
+flash_lite_prompt_per_1m = 0.10
+flash_lite_completion_per_1m = 0.40
+flash_prompt_per_1m = 0.30
+flash_completion_per_1m = 2.50
+"#;
+        assert_eq!(
+            find_unknown_config_keys(legacy_usage_keys),
             Vec::<String>::new()
         );
 

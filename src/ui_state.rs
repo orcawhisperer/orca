@@ -125,14 +125,15 @@ impl From<TriggerMode> for UiTriggerMode {
 #[serde(rename_all = "snake_case")]
 pub enum UiRoute {
     T0Fixed,
-    GeminiFlash,
+    #[serde(rename = "brain", alias = "gemini_flash")]
+    Brain,
 }
 
 impl UiRoute {
     pub fn from_route_kind(kind: &RouteKind) -> Option<Self> {
         match kind {
             RouteKind::T0Fixed => Some(Self::T0Fixed),
-            RouteKind::T05Decision(_) | RouteKind::GeminiFlash => Some(Self::GeminiFlash),
+            RouteKind::T05Decision(_) | RouteKind::Brain => Some(Self::Brain),
             RouteKind::Cancelled | RouteKind::Error => None,
         }
     }
@@ -140,7 +141,7 @@ impl UiRoute {
     pub fn locality(self) -> UiLocality {
         match self {
             Self::T0Fixed => UiLocality::Local,
-            Self::GeminiFlash => UiLocality::Cloud,
+            Self::Brain => UiLocality::Cloud,
         }
     }
 }
@@ -1401,7 +1402,7 @@ impl UiStatePublisher {
                 let final_state = match record.route {
                     RouteKind::Cancelled => UiPresenceState::Cancelled,
                     RouteKind::Error => UiPresenceState::Error,
-                    RouteKind::T0Fixed | RouteKind::T05Decision(_) | RouteKind::GeminiFlash => {
+                    RouteKind::T0Fixed | RouteKind::T05Decision(_) | RouteKind::Brain => {
                         if record.error_text.is_some() {
                             UiPresenceState::Error
                         } else {
@@ -1916,7 +1917,7 @@ mod tests {
             open_apps: vec!["foot".to_string()],
             route: route.clone(),
             matched_rule: Some("rule".to_string()),
-            model_id: if route == RouteKind::GeminiFlash {
+            model_id: if route == RouteKind::Brain {
                 Some("gemini-3.5-flash-lite".to_string())
             } else {
                 None
@@ -2019,7 +2020,7 @@ mod tests {
         let turn = sample_turn(
             "t-priv-1",
             "2026-11-28T18:00:00Z",
-            RouteKind::GeminiFlash,
+            RouteKind::Brain,
             "summarize my clipboard",
             "Your clipboard says password123.",
             vec![clipboard_tool],
@@ -2121,7 +2122,7 @@ mod tests {
             let route = if i % 2 == 0 {
                 RouteKind::T0Fixed
             } else {
-                RouteKind::GeminiFlash
+                RouteKind::Brain
             };
             let t = sample_turn(
                 &format!("turn-{i:02}"),
@@ -2166,7 +2167,7 @@ mod tests {
         let turn_gen = pub_arc.begin_turn(UiTriggerMode::Cli, "what time is it");
         pub_arc.set_thinking(
             turn_gen,
-            Some(UiRoute::GeminiFlash),
+            Some(UiRoute::Brain),
             Some("gemini-3.5-flash-lite"),
         );
         assert_eq!(pub_arc.current_state(), UiPresenceState::Thinking);
@@ -2575,7 +2576,7 @@ mod tests {
             let turn = sample_turn(
                 "t-sens",
                 "2026-12-01T10:00:00Z",
-                RouteKind::GeminiFlash,
+                RouteKind::Brain,
                 "check something",
                 "SECRET_REPLY",
                 vec![ToolResult {
@@ -2626,7 +2627,7 @@ mod tests {
         let short_turn = sample_turn(
             "t-short",
             "2026-12-01T10:00:00Z",
-            RouteKind::GeminiFlash,
+            RouteKind::Brain,
             "What is the weather in Tokyo?",
             "It is 20C.",
             vec![],
@@ -2643,7 +2644,7 @@ mod tests {
         let long_turn = sample_turn(
             "t-long",
             "2026-12-01T10:01:00Z",
-            RouteKind::GeminiFlash,
+            RouteKind::Brain,
             &long_prompt,
             "Done.",
             vec![],
@@ -2661,7 +2662,7 @@ mod tests {
         let huge_turn = sample_turn(
             "t-huge",
             "2026-12-01T10:02:00Z",
-            RouteKind::GeminiFlash,
+            RouteKind::Brain,
             &huge_prompt,
             "Done.",
             vec![],
@@ -2682,7 +2683,7 @@ mod tests {
         let sens_long_turn = sample_turn(
             "t-sens-long",
             "2026-12-01T10:03:00Z",
-            RouteKind::GeminiFlash,
+            RouteKind::Brain,
             &long_prompt,
             "SECRET_REPLY",
             vec![ToolResult {
@@ -3100,5 +3101,23 @@ mod tests {
         assert!(parsed.brain_options.is_empty());
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn ui_route_serializes_as_brain_and_deserializes_brain_and_legacy_gemini_flash() {
+        assert_eq!(serde_json::to_string(&UiRoute::Brain).unwrap(), "\"brain\"");
+        assert_eq!(
+            serde_json::from_str::<UiRoute>("\"brain\"").unwrap(),
+            UiRoute::Brain
+        );
+        assert_eq!(
+            serde_json::from_str::<UiRoute>("\"gemini_flash\"").unwrap(),
+            UiRoute::Brain
+        );
+        assert_eq!(
+            UiRoute::from_route_kind(&RouteKind::Brain),
+            Some(UiRoute::Brain)
+        );
+        assert_eq!(UiRoute::Brain.locality(), UiLocality::Cloud);
     }
 }

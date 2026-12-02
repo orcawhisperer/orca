@@ -24,7 +24,7 @@ use crate::brain::types::{
     BrainCapabilities, BrainError, BrainJsonOutput, BrainJsonRequest, BrainRoundMessage,
     BrainRoundOutput, BrainRoundRequest, BrainStopReason, BrainTextOutput, BrainToolCall,
     BrainToolDeclaration, BrainUsage, BrainVisionOutput, BrainVisionRequest, BrainWebSearchOutput,
-    BrainWebSearchRequest, BrainWebSource, CachingMode, GeminiError, ModelInfo, TurnOutput,
+    BrainWebSearchRequest, BrainWebSource, CachingMode, ModelInfo, TurnOutput,
     TurnPromptContext,
 };
 use crate::brain::{
@@ -108,8 +108,8 @@ impl GeminiProvider {
     /// Builds a persistent Gemini provider with HTTP/2 keep-alive connection pooling.
     ///
     /// Succeeds even if `config.api_key` is `None` so `orcad` can boot in Tier-0-only mode;
-    /// calling network methods without a key returns `GeminiError::MissingApiKey`.
-    pub fn new(config: GeminiConfig) -> Result<Self, GeminiError> {
+    /// calling network methods without a key returns `BrainError::MissingApiKey`.
+    pub fn new(config: GeminiConfig) -> Result<Self, BrainError> {
         let normalized_model = normalize_model_id(&config.model)?;
         let api_base_url = validate_provider_base_url(&config.api_base_url, "gemini")?;
         let http = build_provider_http_client(&api_base_url, "orca/0.1")?;
@@ -125,16 +125,16 @@ impl GeminiProvider {
         })
     }
 
-    fn api_key_header(&self) -> Result<HeaderValue, GeminiError> {
+    fn api_key_header(&self) -> Result<HeaderValue, BrainError> {
         let key = self
             .config
             .api_key
             .as_deref()
             .map(str::trim)
             .filter(|k| !k.is_empty())
-            .ok_or(GeminiError::MissingApiKey)?;
+            .ok_or(BrainError::MissingApiKey)?;
         let mut header =
-            HeaderValue::from_str(key).map_err(|_| GeminiError::InvalidApiKeyFormat)?;
+            HeaderValue::from_str(key).map_err(|_| BrainError::InvalidApiKeyFormat)?;
         header.set_sensitive(true);
         Ok(header)
     }
@@ -164,10 +164,10 @@ impl GeminiProvider {
         )
     }
 
-    fn models_list_url(&self, page_token: Option<&str>) -> Result<String, GeminiError> {
+    fn models_list_url(&self, page_token: Option<&str>) -> Result<String, BrainError> {
         let base = format!("{}/v1beta/models", self.api_base_url);
         let mut parsed =
-            url::Url::parse(&base).map_err(|e| GeminiError::ClientInit(e.to_string()))?;
+            url::Url::parse(&base).map_err(|e| BrainError::ClientInit(e.to_string()))?;
         {
             let mut pairs = parsed.query_pairs_mut();
             pairs.append_pair("pageSize", "200");
@@ -190,7 +190,7 @@ impl GeminiProvider {
         temperature: Option<f64>,
         max_output_tokens: Option<u32>,
         cancel: &CancellationToken,
-    ) -> Result<(Value, Option<String>), GeminiError> {
+    ) -> Result<(Value, Option<String>), BrainError> {
         let url = self.generate_endpoint_url_for(model_id);
         let timeout = self.request_timeout();
         let deadline = tokio::time::Instant::now() + timeout;
@@ -263,13 +263,13 @@ impl GeminiProvider {
             )
             .await
             .map_err(|e| match e {
-                GeminiError::Timeout(_) => GeminiError::Timeout(timeout.as_secs()),
+                BrainError::Timeout(_) => BrainError::Timeout(timeout.as_secs()),
                 other => other,
             })?;
 
             if status.is_success() {
                 let parsed: Value = serde_json::from_str(&resp_body)
-                    .map_err(|e| GeminiError::Parse(format!("invalid generateContent JSON: {e}")))?;
+                    .map_err(|e| BrainError::Parse(format!("invalid generateContent JSON: {e}")))?;
                 return Ok((parsed, mode.as_telemetry_label()));
             }
 
@@ -290,7 +290,7 @@ impl GeminiProvider {
                 }
             }
 
-            return Err(GeminiError::ApiError {
+            return Err(BrainError::ApiError {
                 status: status.as_u16(),
                 message: extract_api_error_message(&resp_body),
             });
@@ -338,7 +338,7 @@ impl BrainProvider for GeminiProvider {
         req: &BrainRoundRequest,
         text_delta_tx: Option<mpsc::UnboundedSender<String>>,
         cancel: &CancellationToken,
-    ) -> Result<BrainRoundOutput, GeminiError> {
+    ) -> Result<BrainRoundOutput, BrainError> {
         let api_key = self.api_key_header()?;
         let url = self.stream_endpoint_url();
         let timeout = self.request_timeout();
@@ -366,7 +366,7 @@ impl BrainProvider for GeminiProvider {
             .await
             {
                 Ok(resp) => resp,
-                Err(GeminiError::Cancelled) => {
+                Err(BrainError::Cancelled) => {
                     return Ok(BrainRoundOutput::cancelled(mode.as_telemetry_label()));
                 }
                 Err(err) => return Err(err),
@@ -384,11 +384,11 @@ impl BrainProvider for GeminiProvider {
                 .await
                 {
                     Ok(body) => body,
-                    Err(GeminiError::Cancelled) => {
+                    Err(BrainError::Cancelled) => {
                         return Ok(BrainRoundOutput::cancelled(mode.as_telemetry_label()));
                     }
-                    Err(GeminiError::Timeout(_)) => {
-                        return Err(GeminiError::Timeout(timeout.as_secs()));
+                    Err(BrainError::Timeout(_)) => {
+                        return Err(BrainError::Timeout(timeout.as_secs()));
                     }
                     Err(err) => return Err(err),
                 };
@@ -406,7 +406,7 @@ impl BrainProvider for GeminiProvider {
                     }
                 }
 
-                return Err(GeminiError::ApiError {
+                return Err(BrainError::ApiError {
                     status: status.as_u16(),
                     message: extract_api_error_message(&body),
                 });
@@ -431,7 +431,7 @@ impl BrainProvider for GeminiProvider {
                     chunk = tokio::time::timeout_at(deadline, byte_stream.next()) => {
                         match chunk {
                             Ok(opt) => opt,
-                            Err(_) => return Err(GeminiError::Timeout(timeout.as_secs())),
+                            Err(_) => return Err(BrainError::Timeout(timeout.as_secs())),
                         }
                     }
                 };
@@ -441,7 +441,7 @@ impl BrainProvider for GeminiProvider {
                 };
 
                 let bytes = chunk_res
-                    .map_err(|e| GeminiError::Transport(sanitize_reqwest_error(&e, "gemini-api")))?;
+                    .map_err(|e| BrainError::Transport(sanitize_reqwest_error(&e, "gemini-api")))?;
                 let events = sse.try_push_bytes(&bytes)?;
                 for data in events {
                     apply_sse_event_json(
@@ -497,7 +497,7 @@ impl BrainProvider for GeminiProvider {
         system_prompt: Option<&str>,
         max_output_tokens: Option<u32>,
         cancel: &CancellationToken,
-    ) -> Result<BrainTextOutput, GeminiError> {
+    ) -> Result<BrainTextOutput, BrainError> {
         let api_key = self.api_key_header()?;
         let effective_sys = system_prompt
             .map(str::to_string)
@@ -535,10 +535,10 @@ impl BrainProvider for GeminiProvider {
         &self,
         req: &BrainJsonRequest,
         cancel: &CancellationToken,
-    ) -> Result<BrainJsonOutput, GeminiError> {
+    ) -> Result<BrainJsonOutput, BrainError> {
         let api_key = self.api_key_header()?;
         if cancel.is_cancelled() {
-            return Err(GeminiError::Cancelled);
+            return Err(BrainError::Cancelled);
         }
 
         let contents = vec![user_content(req.prompt.clone())];
@@ -568,10 +568,10 @@ impl BrainProvider for GeminiProvider {
         &self,
         req: &BrainVisionRequest,
         cancel: &CancellationToken,
-    ) -> Result<BrainVisionOutput, GeminiError> {
+    ) -> Result<BrainVisionOutput, BrainError> {
         let api_key = self.api_key_header()?;
         if cancel.is_cancelled() {
-            return Err(GeminiError::Cancelled);
+            return Err(BrainError::Cancelled);
         }
 
         let model_id = match req.model_override.as_deref() {
@@ -619,10 +619,10 @@ impl BrainProvider for GeminiProvider {
         &self,
         req: &BrainWebSearchRequest,
         cancel: &CancellationToken,
-    ) -> Result<BrainWebSearchOutput, GeminiError> {
+    ) -> Result<BrainWebSearchOutput, BrainError> {
         let api_key = self.api_key_header()?;
         if cancel.is_cancelled() {
-            return Err(GeminiError::Cancelled);
+            return Err(BrainError::Cancelled);
         }
 
         let model_id = match req.model_override.as_deref() {
@@ -677,7 +677,7 @@ impl BrainProvider for GeminiProvider {
         })
     }
 
-    async fn validate_model(&self) -> Result<ModelInfo, GeminiError> {
+    async fn validate_model(&self) -> Result<ModelInfo, BrainError> {
         let api_key = self.api_key_header()?;
         let timeout = self.request_timeout();
         let deadline = tokio::time::Instant::now() + timeout;
@@ -706,19 +706,19 @@ impl BrainProvider for GeminiProvider {
             )
             .await
             .map_err(|e| match e {
-                GeminiError::Timeout(_) => GeminiError::Timeout(timeout.as_secs()),
+                BrainError::Timeout(_) => BrainError::Timeout(timeout.as_secs()),
                 other => other,
             })?;
 
             if !status.is_success() {
-                return Err(GeminiError::ApiError {
+                return Err(BrainError::ApiError {
                     status: status.as_u16(),
                     message: extract_api_error_message(&body),
                 });
             }
 
             let parsed: ListModelsResponse = serde_json::from_str(&body)
-                .map_err(|e| GeminiError::Parse(format!("invalid /v1beta/models payload: {e}")))?;
+                .map_err(|e| BrainError::Parse(format!("invalid /v1beta/models payload: {e}")))?;
 
             for entry in parsed.models {
                 let id = entry
@@ -754,7 +754,7 @@ impl BrainProvider for GeminiProvider {
         }
 
         let suggestions = format_model_suggestions(&available_generate_models);
-        Err(GeminiError::ModelNotFound {
+        Err(BrainError::ModelNotFound {
             model: self.normalized_model.clone(),
             suggestions,
         })
@@ -782,7 +782,7 @@ impl fmt::Debug for GeminiClient {
 
 impl GeminiClient {
     /// Builds a persistent Gemini client backed by [`GeminiProvider`] and [`BrainOrchestrator`].
-    pub fn new(config: GeminiConfig) -> Result<Self, GeminiError> {
+    pub fn new(config: GeminiConfig) -> Result<Self, BrainError> {
         let orch_cfg = OrchestratorConfig::from(&config);
         let gemini_provider = Arc::new(GeminiProvider::new(config)?);
         let provider: Arc<dyn BrainProvider> = Arc::clone(&gemini_provider) as Arc<dyn BrainProvider>;
@@ -889,7 +889,7 @@ impl GeminiClient {
     }
 
     /// Validates the configured model ID against `GET /v1beta/models`.
-    pub async fn validate_model(&self) -> Result<ModelInfo, GeminiError> {
+    pub async fn validate_model(&self) -> Result<ModelInfo, BrainError> {
         self.orchestrator.validate_model().await
     }
 
@@ -899,7 +899,7 @@ impl GeminiClient {
         user_text: &str,
         desktop_context: &DesktopContext,
         cancel: CancellationToken,
-    ) -> Result<TurnOutput, GeminiError> {
+    ) -> Result<TurnOutput, BrainError> {
         self.orchestrator
             .generate_once(user_text, desktop_context, cancel)
             .await
@@ -914,7 +914,7 @@ impl GeminiClient {
         field_label: &str,
         field_role: &str,
         current_value: &str,
-    ) -> Result<Option<String>, GeminiError> {
+    ) -> Result<Option<String>, BrainError> {
         self.orchestrator
             .generate_browser_field_text(
                 goal,
@@ -938,7 +938,7 @@ impl GeminiClient {
         field_role: &str,
         current_value: &str,
         cancel: &CancellationToken,
-    ) -> Result<Option<String>, GeminiError> {
+    ) -> Result<Option<String>, BrainError> {
         self.orchestrator
             .generate_browser_field_text_cancellable(
                 goal,
@@ -961,7 +961,7 @@ impl GeminiClient {
         sentence_tx: Option<mpsc::Sender<String>>,
         cancel: CancellationToken,
         tool_executor: F,
-    ) -> Result<TurnOutput, GeminiError>
+    ) -> Result<TurnOutput, BrainError>
     where
         F: Fn(ToolCall) -> Fut + Send + Sync,
         Fut: Future<Output = ToolResult> + Send,
@@ -989,7 +989,7 @@ impl GeminiClient {
         sentence_tx: Option<mpsc::Sender<String>>,
         cancel: CancellationToken,
         tool_executor: F,
-    ) -> Result<TurnOutput, GeminiError>
+    ) -> Result<TurnOutput, BrainError>
     where
         F: Fn(ToolCall) -> Fut + Send + Sync,
         Fut: Future<Output = ToolResult> + Send,
@@ -1019,7 +1019,7 @@ impl GeminiClient {
         sentence_tx: Option<mpsc::Sender<String>>,
         cancel: CancellationToken,
         tool_executor: F,
-    ) -> Result<TurnOutput, GeminiError>
+    ) -> Result<TurnOutput, BrainError>
     where
         F: Fn(ToolCall) -> Fut + Send + Sync,
         Fut: Future<Output = ToolResult> + Send,
@@ -1271,14 +1271,14 @@ fn apply_sse_event_json(
     usage: &mut BrainUsage,
     finish_reason: &mut Option<String>,
     text_delta_tx: Option<&mpsc::UnboundedSender<String>>,
-) -> Result<(), GeminiError> {
+) -> Result<(), BrainError> {
     let trimmed = data.trim();
     if trimmed.is_empty() || trimmed == "[DONE]" {
         return Ok(());
     }
 
     let chunk_json: Value = serde_json::from_str(trimmed)
-        .map_err(|e| GeminiError::Parse(format!("invalid Gemini SSE JSON chunk: {e}")))?;
+        .map_err(|e| BrainError::Parse(format!("invalid Gemini SSE JSON chunk: {e}")))?;
 
     if let Some(err_obj) = chunk_json.get("error") {
         let code = err_obj
@@ -1290,7 +1290,7 @@ fn apply_sse_event_json(
             .and_then(Value::as_str)
             .unwrap_or("unknown Gemini stream error")
             .to_string();
-        return Err(GeminiError::ApiError {
+        return Err(BrainError::ApiError {
             status: code,
             message: msg,
         });
@@ -1374,7 +1374,7 @@ fn parse_usage_metadata(val: &Value) -> BrainUsage {
     usage
 }
 
-fn parse_generate_content_response(val: &Value) -> Result<ParsedResponseChunk, GeminiError> {
+fn parse_generate_content_response(val: &Value) -> Result<ParsedResponseChunk, BrainError> {
     let mut out = ParsedResponseChunk {
         usage: parse_usage_metadata(val),
         ..ParsedResponseChunk::default()
@@ -1421,7 +1421,7 @@ fn parse_generate_content_response(val: &Value) -> Result<ParsedResponseChunk, G
                 .get("name")
                 .and_then(Value::as_str)
                 .ok_or_else(|| {
-                    GeminiError::Parse("Gemini functionCall missing string 'name'".to_string())
+                    BrainError::Parse("Gemini functionCall missing string 'name'".to_string())
                 })?
                 .to_string();
             let args = fc.get("args").cloned().unwrap_or_else(|| json!({}));
@@ -1473,11 +1473,11 @@ fn coalesce_model_parts(parts: Vec<Value>) -> Vec<Value> {
     merged
 }
 
-fn normalize_model_id(raw: &str) -> Result<String, GeminiError> {
+fn normalize_model_id(raw: &str) -> Result<String, BrainError> {
     let trimmed = raw.trim();
     let id = trimmed.strip_prefix("models/").unwrap_or(trimmed);
     if id.is_empty() {
-        return Err(GeminiError::InvalidModelName {
+        return Err(BrainError::InvalidModelName {
             model: raw.to_string(),
             reason: "model name cannot be empty".to_string(),
         });
@@ -1486,13 +1486,13 @@ fn normalize_model_id(raw: &str) -> Result<String, GeminiError> {
         .chars()
         .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
     {
-        return Err(GeminiError::InvalidModelName {
+        return Err(BrainError::InvalidModelName {
             model: raw.to_string(),
             reason: "model name contains invalid characters".to_string(),
         });
     }
     if id.contains("..") {
-        return Err(GeminiError::InvalidModelName {
+        return Err(BrainError::InvalidModelName {
             model: raw.to_string(),
             reason: "model name cannot contain '..'".to_string(),
         });
@@ -6680,7 +6680,7 @@ mod tests {
             })
             .expect_err(&format!("expected base URL '{bad_url}' to be rejected"));
             assert!(
-                matches!(err, GeminiError::ClientInit(_)),
+                matches!(err, BrainError::ClientInit(_)),
                 "expected ClientInit for '{bad_url}', got {err:?}"
             );
         }
@@ -6745,7 +6745,7 @@ mod tests {
             .await
             .unwrap_err();
         match err {
-            GeminiError::ApiError { status, .. } => assert_eq!(status, 302),
+            BrainError::ApiError { status, .. } => assert_eq!(status, 302),
             other => panic!("expected ApiError 302 on redirect, got {other:?}"),
         }
         assert_eq!(
@@ -7070,7 +7070,7 @@ mod tests {
             .unwrap_err();
         assert_eq!(attempts_400.load(Ordering::SeqCst), 1);
         match err {
-            GeminiError::ApiError { status, message } => {
+            BrainError::ApiError { status, message } => {
                 assert_eq!(status, 400);
                 assert!(message.contains("Invalid JSON payload"));
             }

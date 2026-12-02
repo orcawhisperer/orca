@@ -268,1103 +268,1732 @@ impl MediaAction {
     }
 }
 
-/// Returns all 22 verified v0 tool declarations (20 desktop actions + 2 read-only grounding tools)
-/// for Gemini Flash (`src/gemini.rs`) and runtime risk lookup.
+/// Errors returned when validating a tool name or JSON arguments against [`TOOL_REGISTRY`].
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum ActionError {
+    #[error("unknown tool '{0}'")]
+    UnknownTool(String),
+    #[error("{0}")]
+    InvalidArgs(String),
+}
+
+/// Execution backend family for a registered tool in [`TOOL_REGISTRY`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToolBackend {
+    Desktop,
+    Job,
+    Browser,
+    AssistantMoat,
+    File,
+}
+
+/// Declarative static metadata for a single verified Orca tool.
+///
+/// [`TOOL_REGISTRY`] is the single source of truth for tool declarations/schemas,
+/// [`tool_risk`], [`is_privacy_sensitive_tool_name`], privacy-mode declaration filtering,
+/// backend routing, taint/browser classification, and argument validation.
+#[derive(Clone, Copy)]
+pub struct ToolRegistryEntry {
+    pub name: &'static str,
+    pub risk: RiskClass,
+    pub llm_eligible: bool,
+    pub omit_in_privacy_mode: bool,
+    pub privacy_sensitive: bool,
+    pub description: &'static str,
+    pub parameters_schema: fn() -> Value,
+    pub validate: fn(&Value) -> Result<(), ActionError>,
+    pub backend: ToolBackend,
+    pub tainting: bool,
+    pub browser_content: bool,
+    pub allowed_under_browser_taint: bool,
+    dry_run: fn(&Value) -> Result<String, ActionError>,
+}
+
+impl fmt::Debug for ToolRegistryEntry {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ToolRegistryEntry")
+            .field("name", &self.name)
+            .field("risk", &self.risk)
+            .field("llm_eligible", &self.llm_eligible)
+            .field("omit_in_privacy_mode", &self.omit_in_privacy_mode)
+            .field("privacy_sensitive", &self.privacy_sensitive)
+            .field("backend", &self.backend)
+            .field("tainting", &self.tainting)
+            .field("browser_content", &self.browser_content)
+            .field(
+                "allowed_under_browser_taint",
+                &self.allowed_under_browser_taint,
+            )
+            .finish_non_exhaustive()
+    }
+}
+
+impl ToolRegistryEntry {
+    /// Materializes a runtime [`ToolSpec`] from this declarative registry entry.
+    pub fn to_tool_spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: self.name.to_string(),
+            description: self.description.to_string(),
+            parameters: (self.parameters_schema)(),
+            risk: self.risk,
+        }
+    }
+
+    /// Validates `args` and returns the deterministic dry-run summary string.
+    pub fn validate_dry_run(&self, args: &Value) -> Result<String, ActionError> {
+        (self.dry_run)(args)
+    }
+}
+
+macro_rules! registry_entry {
+    (
+        name: $name:expr,
+        risk: $risk:expr,
+        llm_eligible: $llm_eligible:expr,
+        omit_in_privacy_mode: $omit_in_privacy_mode:expr,
+        privacy_sensitive: $privacy_sensitive:expr,
+        backend: $backend:expr,
+        tainting: $tainting:expr,
+        browser_content: $browser_content:expr,
+        allowed_under_browser_taint: $allowed_under_browser_taint:expr,
+        description: $description:expr,
+        schema: $schema:expr,
+        validate: $validator:path $(,)?
+    ) => {
+        ToolRegistryEntry {
+            name: $name,
+            risk: $risk,
+            llm_eligible: $llm_eligible,
+            omit_in_privacy_mode: $omit_in_privacy_mode,
+            privacy_sensitive: $privacy_sensitive,
+            description: $description,
+            parameters_schema: $schema,
+            validate: |args: &Value| {
+                ensure_args_object_or_null(args).map_err(ActionError::InvalidArgs)?;
+                $validator(args)
+                    .map(|_| ())
+                    .map_err(ActionError::InvalidArgs)
+            },
+            backend: $backend,
+            tainting: $tainting,
+            browser_content: $browser_content,
+            allowed_under_browser_taint: $allowed_under_browser_taint,
+            dry_run: |args: &Value| {
+                ensure_args_object_or_null(args).map_err(ActionError::InvalidArgs)?;
+                $validator(args).map_err(ActionError::InvalidArgs)
+            },
+        }
+    };
+    (
+        name: $name:expr,
+        risk: $risk:expr,
+        llm_eligible: $llm_eligible:expr,
+        omit_in_privacy_mode: $omit_in_privacy_mode:expr,
+        privacy_sensitive: $privacy_sensitive:expr,
+        backend: $backend:expr,
+        tainting: $tainting:expr,
+        browser_content: $browser_content:expr,
+        allowed_under_browser_taint: $allowed_under_browser_taint:expr,
+        description: $description:expr,
+        schema: $schema:expr,
+        dry_run_msg: $msg:expr $(,)?
+    ) => {
+        ToolRegistryEntry {
+            name: $name,
+            risk: $risk,
+            llm_eligible: $llm_eligible,
+            omit_in_privacy_mode: $omit_in_privacy_mode,
+            privacy_sensitive: $privacy_sensitive,
+            description: $description,
+            parameters_schema: $schema,
+            validate: |args: &Value| {
+                ensure_args_object_or_null(args).map_err(ActionError::InvalidArgs)
+            },
+            backend: $backend,
+            tainting: $tainting,
+            browser_content: $browser_content,
+            allowed_under_browser_taint: $allowed_under_browser_taint,
+            dry_run: |args: &Value| {
+                ensure_args_object_or_null(args).map_err(ActionError::InvalidArgs)?;
+                Ok(($msg).to_string())
+            },
+        }
+    };
+}
+
+/// Single declarative source of truth for all 58 verified Orca tools.
+pub const TOOL_REGISTRY: &[ToolRegistryEntry] = &[
+    registry_entry! {
+        name: "workspace_switch",
+        risk: RiskClass::Safe,
+        llm_eligible: true,
+        omit_in_privacy_mode: false,
+        privacy_sensitive: false,
+        backend: ToolBackend::Desktop,
+        tainting: false,
+        browser_content: false,
+        allowed_under_browser_taint: false,
+        description: "Switch to workspace 1-100.",
+        schema: || json!({
+            "type": "object",
+            "properties": {
+                "workspace": {
+                    "type": "integer",
+                    "description": "Workspace 1-100.",
+                    "minimum": 1,
+                    "maximum": 100
+                }
+            },
+            "required": ["workspace"]
+        }),
+        validate: validate_workspace_switch_dry_run,
+    },
+    registry_entry! {
+        name: "window_move_workspace",
+        risk: RiskClass::Safe,
+        llm_eligible: true,
+        omit_in_privacy_mode: false,
+        privacy_sensitive: false,
+        backend: ToolBackend::Desktop,
+        tainting: false,
+        browser_content: false,
+        allowed_under_browser_taint: false,
+        description: "Move active window to workspace 1-100.",
+        schema: || json!({
+            "type": "object",
+            "properties": {
+                "workspace": {
+                    "type": "integer",
+                    "description": "Target workspace 1-100.",
+                    "minimum": 1,
+                    "maximum": 100
+                }
+            },
+            "required": ["workspace"]
+        }),
+        validate: validate_window_move_workspace_dry_run,
+    },
+    registry_entry! {
+        name: "window_focus_app",
+        risk: RiskClass::Safe,
+        llm_eligible: true,
+        omit_in_privacy_mode: false,
+        privacy_sensitive: false,
+        backend: ToolBackend::Desktop,
+        tainting: false,
+        browser_content: false,
+        allowed_under_browser_taint: false,
+        description: "Focus open window by app/class or alias (terminal, browser, files, editor).",
+        schema: || json!({
+            "type": "object",
+            "properties": {
+                "app_name": {
+                    "type": "string",
+                    "description": "App name, class, or alias."
+                }
+            },
+            "required": ["app_name"]
+        }),
+        validate: validate_window_focus_app_dry_run,
+    },
+    registry_entry! {
+        name: "window_close_active",
+        risk: RiskClass::ReversibleWarn,
+        llm_eligible: false,
+        omit_in_privacy_mode: false,
+        privacy_sensitive: false,
+        backend: ToolBackend::Desktop,
+        tainting: false,
+        browser_content: false,
+        allowed_under_browser_taint: false,
+        description: "Close focused window.",
+        schema: empty_params,
+        dry_run_msg: "Dry-run: closed the active window.",
+    },
+    registry_entry! {
+        name: "window_toggle_fullscreen",
+        risk: RiskClass::Safe,
+        llm_eligible: true,
+        omit_in_privacy_mode: false,
+        privacy_sensitive: false,
+        backend: ToolBackend::Desktop,
+        tainting: false,
+        browser_content: false,
+        allowed_under_browser_taint: false,
+        description: "Toggle, enter ('set'), or exit ('unset') active window fullscreen (mode='fullscreen', Super+F), maximized/full-width (mode='maximized', Super+Alt+F), or tiled fake-fullscreen (mode='tiled', Super+Ctrl+F). Defaults to mode='fullscreen', action='toggle'.",
+        schema: || json!({
+            "type": "object",
+            "properties": {
+                "mode": {
+                    "type": "string",
+                    "enum": ["fullscreen", "maximized", "tiled"],
+                    "description": "Default 'fullscreen' (real Super+F). Use 'maximized' for full width (Super+Alt+F) or 'tiled' for tiled fullscreen (Super+Ctrl+F)."
+                },
+                "action": {
+                    "type": "string",
+                    "enum": ["toggle", "set", "unset"],
+                    "description": "Default 'toggle'. Use 'set' to enter fullscreen/maximized idempotently or 'unset' to exit fullscreen/maximized safely without toggling into fullscreen."
+                }
+            },
+            "required": []
+        }),
+        validate: validate_window_toggle_fullscreen_dry_run,
+    },
+    registry_entry! {
+        name: "workspace_layout_toggle",
+        risk: RiskClass::Safe,
+        llm_eligible: true,
+        omit_in_privacy_mode: false,
+        privacy_sensitive: false,
+        backend: ToolBackend::Desktop,
+        tainting: false,
+        browser_content: false,
+        allowed_under_browser_taint: false,
+        description: "Cycle workspace layout.",
+        schema: empty_params,
+        dry_run_msg: "Dry-run: toggled workspace layout.",
+    },
+    registry_entry! {
+        name: "volume_adjust",
+        risk: RiskClass::Safe,
+        llm_eligible: true,
+        omit_in_privacy_mode: false,
+        privacy_sensitive: false,
+        backend: ToolBackend::Desktop,
+        tainting: false,
+        browser_content: false,
+        allowed_under_browser_taint: false,
+        description: "Adjust speaker volume.",
+        schema: || json!({
+            "type": "object",
+            "properties": {
+                "delta": {
+                    "type": "string",
+                    "description": "'raise', 'lower', '+N', '-N', or 'N%' (0-100)."
+                }
+            },
+            "required": ["delta"]
+        }),
+        validate: validate_volume_adjust_dry_run,
+    },
+    registry_entry! {
+        name: "volume_mute_toggle",
+        risk: RiskClass::Safe,
+        llm_eligible: true,
+        omit_in_privacy_mode: false,
+        privacy_sensitive: false,
+        backend: ToolBackend::Desktop,
+        tainting: false,
+        browser_content: false,
+        allowed_under_browser_taint: false,
+        description: "Mute, unmute, or toggle speaker mute.",
+        schema: || json!({
+            "type": "object",
+            "properties": {
+                "action": {
+                    "type": "string",
+                    "enum": ["toggle", "mute", "unmute"],
+                    "description": "Default 'toggle'."
+                }
+            },
+            "required": []
+        }),
+        validate: validate_volume_mute_toggle_dry_run,
+    },
+    registry_entry! {
+        name: "mic_mute_toggle",
+        risk: RiskClass::Safe,
+        llm_eligible: true,
+        omit_in_privacy_mode: false,
+        privacy_sensitive: false,
+        backend: ToolBackend::Desktop,
+        tainting: false,
+        browser_content: false,
+        allowed_under_browser_taint: false,
+        description: "Toggle mic mute.",
+        schema: empty_params,
+        dry_run_msg: "Dry-run: toggled microphone mute.",
+    },
+    registry_entry! {
+        name: "brightness_adjust",
+        risk: RiskClass::Safe,
+        llm_eligible: true,
+        omit_in_privacy_mode: false,
+        privacy_sensitive: false,
+        backend: ToolBackend::Desktop,
+        tainting: false,
+        browser_content: false,
+        allowed_under_browser_taint: false,
+        description: "Adjust display brightness.",
+        schema: || json!({
+            "type": "object",
+            "properties": {
+                "value": {
+                    "type": "string",
+                    "description": "'+N%', 'N%-', or 'N%'."
+                }
+            },
+            "required": ["value"]
+        }),
+        validate: validate_brightness_adjust_dry_run,
+    },
+    registry_entry! {
+        name: "media_control",
+        risk: RiskClass::Safe,
+        llm_eligible: true,
+        omit_in_privacy_mode: false,
+        privacy_sensitive: false,
+        backend: ToolBackend::Desktop,
+        tainting: false,
+        browser_content: false,
+        allowed_under_browser_taint: false,
+        description: "Control MPRIS media playback. Pass 'player' (e.g. 'spotify') whenever the user names a specific media app.",
+        schema: || json!({
+            "type": "object",
+            "properties": {
+                "action": {
+                    "type": "string",
+                    "enum": ["play_pause", "next", "previous", "play", "pause"],
+                    "description": "Playback command."
+                },
+                "player": {
+                    "type": "string",
+                    "description": "Optional target MPRIS player name (e.g. 'spotify', 'vlc', 'mpv', 'brave'). Omit to control the active player."
+                }
+            },
+            "required": ["action"]
+        }),
+        validate: validate_media_control_dry_run,
+    },
+    registry_entry! {
+        name: "nightlight_toggle",
+        risk: RiskClass::Safe,
+        llm_eligible: true,
+        omit_in_privacy_mode: false,
+        privacy_sensitive: false,
+        backend: ToolBackend::Desktop,
+        tainting: false,
+        browser_content: false,
+        allowed_under_browser_taint: false,
+        description: "Toggle nightlight.",
+        schema: empty_params,
+        dry_run_msg: "Dry-run: toggled nightlight.",
+    },
+    registry_entry! {
+        name: "dnd_toggle",
+        risk: RiskClass::Safe,
+        llm_eligible: true,
+        omit_in_privacy_mode: false,
+        privacy_sensitive: false,
+        backend: ToolBackend::Desktop,
+        tainting: false,
+        browser_content: false,
+        allowed_under_browser_taint: false,
+        description: "Toggle Do Not Disturb.",
+        schema: empty_params,
+        dry_run_msg: "Dry-run: toggled do not disturb.",
+    },
+    registry_entry! {
+        name: "theme_set",
+        risk: RiskClass::Safe,
+        llm_eligible: true,
+        omit_in_privacy_mode: false,
+        privacy_sensitive: false,
+        backend: ToolBackend::Desktop,
+        tainting: false,
+        browser_content: false,
+        allowed_under_browser_taint: false,
+        description: "Set Omarchy desktop theme.",
+        schema: || json!({
+            "type": "object",
+            "properties": {
+                "theme_name": {
+                    "type": "string",
+                    "description": "Installed theme name."
+                }
+            },
+            "required": ["theme_name"]
+        }),
+        validate: validate_theme_set_dry_run,
+    },
+    registry_entry! {
+        name: "reminder_set",
+        risk: RiskClass::Safe,
+        llm_eligible: true,
+        omit_in_privacy_mode: false,
+        privacy_sensitive: false,
+        backend: ToolBackend::Desktop,
+        tainting: false,
+        browser_content: false,
+        allowed_under_browser_taint: false,
+        description: "Set desktop reminder in N minutes.",
+        schema: || json!({
+            "type": "object",
+            "properties": {
+                "minutes": {
+                    "type": "integer",
+                    "description": "1-1440.",
+                    "minimum": 1,
+                    "maximum": 1440
+                },
+                "message": {
+                    "type": "string",
+                    "description": "Reminder text."
+                }
+            },
+            "required": ["minutes", "message"]
+        }),
+        validate: validate_reminder_set_dry_run,
+    },
+    registry_entry! {
+        name: "reminder_list",
+        risk: RiskClass::ReadOnly,
+        llm_eligible: true,
+        omit_in_privacy_mode: false,
+        privacy_sensitive: false,
+        backend: ToolBackend::Desktop,
+        tainting: false,
+        browser_content: false,
+        allowed_under_browser_taint: true,
+        description: "List active reminders.",
+        schema: empty_params,
+        dry_run_msg: "Dry-run: listed reminders.",
+    },
+    registry_entry! {
+        name: "screenshot_take",
+        risk: RiskClass::Safe,
+        llm_eligible: true,
+        omit_in_privacy_mode: false,
+        privacy_sensitive: false,
+        backend: ToolBackend::Desktop,
+        tainting: false,
+        browser_content: false,
+        allowed_under_browser_taint: false,
+        description: "Save screenshot.",
+        schema: || json!({
+            "type": "object",
+            "properties": {
+                "mode": {
+                    "type": "string",
+                    "enum": ["fullscreen", "windows", "region"],
+                    "description": "Capture mode."
+                }
+            },
+            "required": ["mode"]
+        }),
+        validate: validate_screenshot_take_dry_run,
+    },
+    registry_entry! {
+        name: "launch_app",
+        risk: RiskClass::Safe,
+        llm_eligible: true,
+        omit_in_privacy_mode: false,
+        privacy_sensitive: false,
+        backend: ToolBackend::Desktop,
+        tainting: false,
+        browser_content: false,
+        allowed_under_browser_taint: false,
+        description: "Launch desktop app.",
+        schema: || json!({
+            "type": "object",
+            "properties": {
+                "app": {
+                    "type": "string",
+                    "enum": ["browser", "terminal", "files", "spotify", "editor"],
+                    "description": "App key."
+                }
+            },
+            "required": ["app"]
+        }),
+        validate: validate_launch_app_dry_run,
+    },
+    registry_entry! {
+        name: "open_url",
+        risk: RiskClass::Safe,
+        llm_eligible: true,
+        omit_in_privacy_mode: false,
+        privacy_sensitive: false,
+        backend: ToolBackend::Desktop,
+        tainting: false,
+        browser_content: false,
+        allowed_under_browser_taint: false,
+        description: "Open http/https URL in default browser.",
+        schema: || json!({
+            "type": "object",
+            "properties": {
+                "url": {
+                    "type": "string",
+                    "description": "http/https URL."
+                }
+            },
+            "required": ["url"]
+        }),
+        validate: validate_open_url_dry_run,
+    },
+    registry_entry! {
+        name: "system_lock",
+        risk: RiskClass::ExplicitOnly,
+        llm_eligible: false,
+        omit_in_privacy_mode: false,
+        privacy_sensitive: false,
+        backend: ToolBackend::Desktop,
+        tainting: false,
+        browser_content: false,
+        allowed_under_browser_taint: false,
+        description: "Lock screen.",
+        schema: empty_params,
+        dry_run_msg: "Dry-run: locked the screen.",
+    },
+    registry_entry! {
+        name: "get_desktop_status",
+        risk: RiskClass::ReadOnly,
+        llm_eligible: true,
+        omit_in_privacy_mode: false,
+        privacy_sensitive: false,
+        backend: ToolBackend::Desktop,
+        tainting: false,
+        browser_content: false,
+        allowed_under_browser_taint: true,
+        description: "Get window, workspace, CPU, memory, network, power, battery.",
+        schema: || json!({
+            "type": "object",
+            "properties": {
+                "section": {
+                    "type": "string",
+                    "enum": ["all", "battery"],
+                    "description": "'all' or 'battery'."
+                }
+            },
+            "required": []
+        }),
+        validate: validate_get_desktop_status_dry_run,
+    },
+    registry_entry! {
+        name: "read_clipboard",
+        risk: RiskClass::ReadOnly,
+        llm_eligible: true,
+        omit_in_privacy_mode: false,
+        privacy_sensitive: true,
+        backend: ToolBackend::Desktop,
+        tainting: true,
+        browser_content: false,
+        allowed_under_browser_taint: false,
+        description: "Read clipboard text (<=4 KB).",
+        schema: empty_params,
+        dry_run_msg: "Dry-run: read clipboard.",
+    },
+    registry_entry! {
+        name: "delegate_task",
+        risk: RiskClass::Safe,
+        llm_eligible: true,
+        omit_in_privacy_mode: false,
+        privacy_sensitive: false,
+        backend: ToolBackend::Job,
+        tainting: false,
+        browser_content: false,
+        allowed_under_browser_taint: false,
+        description: "Start async background agent job for coding, debugging, edits, Omarchy tweaks, or research.",
+        schema: || json!({
+            "type": "object",
+            "properties": {
+                "goal": {
+                    "type": "string",
+                    "description": "Clear task goal."
+                },
+                "workdir": {
+                    "type": "string",
+                    "description": "Optional project directory under ~/Work (keep leading '~/' verbatim or pass the project folder name; omit to default to ~/Work)."
+                },
+                "mode": {
+                    "type": "string",
+                    "enum": ["plan", "execute"],
+                    "description": "'plan' (read-only) or 'execute' (edits, only if asked)."
+                },
+                "effort": {
+                    "type": "string",
+                    "enum": ["low", "medium", "high"],
+                    "description": "Reasoning effort (default 'medium')."
+                },
+                "harness": {
+                    "type": "string",
+                    "enum": ["auto", "agy", "claude", "codex"],
+                    "description": "Execution harness: 'auto' (quota-aware default), 'agy', 'claude', or 'codex'."
+                }
+            },
+            "required": ["goal"]
+        }),
+        validate: validate_delegate_task_dry_run,
+    },
+    registry_entry! {
+        name: "get_job_details",
+        risk: RiskClass::ReadOnly,
+        llm_eligible: true,
+        omit_in_privacy_mode: false,
+        privacy_sensitive: true,
+        backend: ToolBackend::Job,
+        tainting: true,
+        browser_content: false,
+        allowed_under_browser_taint: false,
+        description: "Read status, summary, steps, and output of a delegated job (defaults to latest).",
+        schema: || json!({
+            "type": "object",
+            "properties": {
+                "job_id": {
+                    "type": "string",
+                    "description": "Optional job ID or prefix; omit for latest."
+                }
+            },
+            "required": []
+        }),
+        dry_run_msg: "Dry-run: fetched background job details.",
+    },
+    registry_entry! {
+        name: "control_job",
+        risk: RiskClass::Safe,
+        llm_eligible: true,
+        omit_in_privacy_mode: false,
+        privacy_sensitive: false,
+        backend: ToolBackend::Job,
+        tainting: false,
+        browser_content: false,
+        allowed_under_browser_taint: false,
+        description: "Cancel a running job, open it in a terminal, or send a follow-up.",
+        schema: || json!({
+            "type": "object",
+            "properties": {
+                "action": {
+                    "type": "string",
+                    "enum": ["cancel", "open_terminal", "send_followup"],
+                    "description": "Control action."
+                },
+                "job_id": {
+                    "type": "string",
+                    "description": "Optional job ID or prefix."
+                },
+                "message": {
+                    "type": "string",
+                    "description": "Follow-up instruction (required for send_followup)."
+                }
+            },
+            "required": ["action"]
+        }),
+        validate: validate_control_job_dry_run,
+    },
+    registry_entry! {
+        name: "browser_list_tabs",
+        risk: RiskClass::ReadOnly,
+        llm_eligible: true,
+        omit_in_privacy_mode: false,
+        privacy_sensitive: true,
+        backend: ToolBackend::Browser,
+        tainting: true,
+        browser_content: true,
+        allowed_under_browser_taint: true,
+        description: "List open tabs in the connected browser window.",
+        schema: empty_params,
+        dry_run_msg: "Dry-run: listed browser tabs.",
+    },
+    registry_entry! {
+        name: "browser_read_page",
+        risk: RiskClass::ReadOnly,
+        llm_eligible: true,
+        omit_in_privacy_mode: false,
+        privacy_sensitive: true,
+        backend: ToolBackend::Browser,
+        tainting: true,
+        browser_content: true,
+        allowed_under_browser_taint: true,
+        description: "Read visible text and title from the active browser tab (wrapped as untrusted web content).",
+        schema: || json!({
+            "type": "object",
+            "properties": {
+                "tab_id": {
+                    "type": "integer",
+                    "description": "Optional tab ID; omit for active tab."
+                }
+            },
+            "required": []
+        }),
+        dry_run_msg: "Dry-run: read active browser page.",
+    },
+    registry_entry! {
+        name: "browser_navigate",
+        risk: RiskClass::Safe,
+        llm_eligible: true,
+        omit_in_privacy_mode: false,
+        privacy_sensitive: true,
+        backend: ToolBackend::Browser,
+        tainting: true,
+        browser_content: false,
+        allowed_under_browser_taint: false,
+        description: "Navigate the active browser tab to an http/https URL.",
+        schema: || json!({
+            "type": "object",
+            "properties": {
+                "url": {
+                    "type": "string",
+                    "description": "http/https URL to navigate to."
+                },
+                "tab_id": {
+                    "type": "integer",
+                    "description": "Optional tab ID; omit for active tab."
+                }
+            },
+            "required": ["url"]
+        }),
+        validate: validate_browser_navigate_dry_run,
+    },
+    registry_entry! {
+        name: "browser_act",
+        risk: RiskClass::Safe,
+        llm_eligible: true,
+        omit_in_privacy_mode: false,
+        privacy_sensitive: true,
+        backend: ToolBackend::Browser,
+        tainting: true,
+        browser_content: true,
+        allowed_under_browser_taint: false,
+        description: "Perform multi-step interactive web actions (open/navigate start_url, click, draft/fill text, select, smooth scroll) in the browser toward a user goal.",
+        schema: || json!({
+            "type": "object",
+            "properties": {
+                "goal": {
+                    "type": "string",
+                    "description": "Clear description of the browser action to perform."
+                },
+                "start_url": {
+                    "type": "string",
+                    "description": "Optional http/https URL to open or switch to first before running multi-step browser actions (must be user-mentioned, active tab's origin, or allowlisted; omit when acting on the currently open tab)."
+                },
+                "new_tab": {
+                    "type": "boolean",
+                    "description": "Optional boolean (default false). Set true when the user explicitly asks to open or perform the action in a new tab (requires start_url; skips reusing an existing tab)."
+                },
+                "tab_id": {
+                    "type": "integer",
+                    "description": "Optional tab ID; omit for active tab."
+                }
+            },
+            "required": ["goal"]
+        }),
+        validate: validate_browser_act_dry_run,
+    },
+    registry_entry! {
+        name: "browser_badges",
+        risk: RiskClass::Safe,
+        llm_eligible: true,
+        omit_in_privacy_mode: false,
+        privacy_sensitive: true,
+        backend: ToolBackend::Browser,
+        tainting: true,
+        browser_content: true,
+        allowed_under_browser_taint: false,
+        description: "Show, hide, or click numbered voice badges overlaid on interactive elements in the active browser tab.",
+        schema: || json!({
+            "type": "object",
+            "properties": {
+                "action": {
+                    "type": "string",
+                    "enum": ["show", "hide", "click"],
+                    "description": "Badge overlay command."
+                },
+                "num": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 200,
+                    "description": "Badge number to click (required when action is 'click')."
+                },
+                "tab_id": {
+                    "type": "integer",
+                    "description": "Optional tab ID; omit for active tab."
+                }
+            },
+            "required": ["action"]
+        }),
+        validate: validate_browser_badges_dry_run,
+    },
+    registry_entry! {
+        name: "browser_copy_page",
+        risk: RiskClass::Safe,
+        llm_eligible: true,
+        omit_in_privacy_mode: false,
+        privacy_sensitive: true,
+        backend: ToolBackend::Browser,
+        tainting: true,
+        browser_content: true,
+        allowed_under_browser_taint: false,
+        description: "Extract the full readable text of the active browser page and copy it directly to the Wayland clipboard.",
+        schema: || json!({
+            "type": "object",
+            "properties": {
+                "tab_id": {
+                    "type": "integer",
+                    "description": "Optional tab ID; omit for active tab."
+                }
+            },
+            "required": []
+        }),
+        dry_run_msg: "Dry-run: copied browser page text to clipboard.",
+    },
+    registry_entry! {
+        name: "browser_switch_tab",
+        risk: RiskClass::Safe,
+        llm_eligible: true,
+        omit_in_privacy_mode: false,
+        privacy_sensitive: true,
+        backend: ToolBackend::Browser,
+        tainting: true,
+        browser_content: false,
+        allowed_under_browser_taint: false,
+        description: "Switch directly to an open browser tab by tab_id or case-insensitive title/URL query (e.g. 'spotify', 'youtube', 'github') and focus the browser window.",
+        schema: || json!({
+            "type": "object",
+            "properties": {
+                "tab_id": {
+                    "type": "integer",
+                    "description": "Optional exact tab ID to focus."
+                },
+                "query": {
+                    "type": "string",
+                    "description": "Case-insensitive substring matching an open tab's title or URL."
+                }
+            },
+            "required": []
+        }),
+        validate: validate_browser_switch_tab_dry_run,
+    },
+    registry_entry! {
+        name: "browser_media",
+        risk: RiskClass::Safe,
+        llm_eligible: true,
+        omit_in_privacy_mode: false,
+        privacy_sensitive: true,
+        backend: ToolBackend::Browser,
+        tainting: true,
+        browser_content: true,
+        allowed_under_browser_taint: false,
+        description: "Control an in-browser video or audio player (YouTube, Spotify Web, Twitch, HTML5 video/audio): set/adjust player volume, mute/unmute, play/pause, seek forward/back, set playback speed, or check status. Use this for web player volume/controls instead of system volume_adjust.",
+        schema: || json!({
+            "type": "object",
+            "properties": {
+                "action": {
+                    "type": "string",
+                    "enum": [
+                        "volume_set",
+                        "volume_adjust",
+                        "mute",
+                        "unmute",
+                        "toggle_mute",
+                        "play",
+                        "pause",
+                        "toggle_play",
+                        "seek_relative",
+                        "speed",
+                        "status"
+                    ],
+                    "description": "In-page media player control action."
+                },
+                "value": {
+                    "type": "number",
+                    "description": "Optional numeric argument: 0..100 for volume_set, signed delta % for volume_adjust, signed seconds for seek_relative, or 0.25..4.0 for speed."
+                },
+                "tab_query": {
+                    "type": "string",
+                    "description": "Optional site or tab query (e.g. 'youtube', 'spotify', 'twitch') to target a specific media tab even when unfocused."
+                },
+                "tab_id": {
+                    "type": "integer",
+                    "description": "Optional exact tab ID; omit to target the active or audible media tab."
+                }
+            },
+            "required": ["action"]
+        }),
+        validate: validate_browser_media_dry_run,
+    },
+    registry_entry! {
+        name: "browser_tab_control",
+        risk: RiskClass::Safe,
+        llm_eligible: true,
+        omit_in_privacy_mode: false,
+        privacy_sensitive: true,
+        backend: ToolBackend::Browser,
+        tainting: true,
+        browser_content: true,
+        allowed_under_browser_taint: false,
+        description: "Control browser tab lifecycle & history: close_tab, go_back, go_forward, reload_tab, duplicate_tab, pin_tab, unpin_tab, mute_tab, or unmute_tab. Pass tab_query (e.g. 'youtube', 'twitter') to target a named tab. Pinned tabs refuse close_tab unless force_pinned=true after explicit user confirmation.",
+        schema: || json!({
+            "type": "object",
+            "properties": {
+                "action": {
+                    "type": "string",
+                    "enum": [
+                        "close_tab",
+                        "go_back",
+                        "go_forward",
+                        "reload_tab",
+                        "duplicate_tab",
+                        "pin_tab",
+                        "unpin_tab",
+                        "mute_tab",
+                        "unmute_tab"
+                    ],
+                    "description": "Browser tab action."
+                },
+                "tab_id": {
+                    "type": "integer",
+                    "description": "Optional exact positive tab ID."
+                },
+                "tab_query": {
+                    "type": "string",
+                    "description": "Optional site/title query (e.g. 'youtube', 'twitter', 'github') to match an open tab."
+                },
+                "force_pinned": {
+                    "type": "boolean",
+                    "description": "Default false. Set true ONLY after the user explicitly confirms closing a pinned tab."
+                },
+                "bypass_cache": {
+                    "type": "boolean",
+                    "description": "Default false. Set true for hard reload on reload_tab."
+                }
+            },
+            "required": ["action"]
+        }),
+        validate: validate_browser_tab_control_dry_run,
+    },
+    registry_entry! {
+        name: "monitor_control",
+        risk: RiskClass::Safe,
+        llm_eligible: true,
+        omit_in_privacy_mode: false,
+        privacy_sensitive: false,
+        backend: ToolBackend::Desktop,
+        tainting: false,
+        browser_content: false,
+        allowed_under_browser_taint: false,
+        description: "Inspect and configure Hyprland monitors: list connected displays, swap monitor sides, arrange left/right/above/below, adjust HiDPI scaling, mirror displays, toggle internal laptop screen, or focus a monitor (never use monitor_control focus to move a window — use window_arrange move_to_monitor instead).",
+        schema: || json!({
+            "type": "object",
+            "properties": {
+                "action": {
+                    "type": "string",
+                    "enum": ["list", "swap_sides", "arrange", "scale", "mirror", "internal", "focus"],
+                    "description": "Monitor action."
+                },
+                "direction": {
+                    "type": "string",
+                    "description": "For arrange: 'swap', 'left_to_right', 'right_to_left', 'left', 'right', 'above', or 'below'. For focus (alternative to monitor): 'external', 'internal', 'laptop', 'primary', 'secondary', 'center', 'left', 'right', 'up', 'down', 'next', 'prev', or connector name (e.g. 'DP-3')."
+                },
+                "monitor": {
+                    "type": "string",
+                    "description": "Target display for focus/arrange/scale/internal: 'external', 'internal', 'laptop', 'primary', 'secondary', 'center', 'left', 'right', 'next', 'prev', 'focused', or connector (e.g. 'DP-3', 'eDP-1')."
+                },
+                "relative_to": {
+                    "type": "string",
+                    "description": "Optional anchor display: 'internal', 'external', 'focused', or connector."
+                },
+                "value": {
+                    "type": "string",
+                    "description": "For scale: 'up', 'down', or numeric scale factor '0.5'..'4.0' (e.g. '1.5')."
+                },
+                "state": {
+                    "type": "string",
+                    "enum": ["on", "off", "toggle"],
+                    "description": "For mirror or internal: 'on', 'off', or 'toggle'."
+                }
+            },
+            "required": ["action"]
+        }),
+        validate: validate_monitor_control_args,
+    },
+    registry_entry! {
+        name: "window_arrange",
+        risk: RiskClass::Safe,
+        llm_eligible: true,
+        omit_in_privacy_mode: false,
+        privacy_sensitive: false,
+        backend: ToolBackend::Desktop,
+        tainting: false,
+        browser_content: false,
+        allowed_under_browser_taint: false,
+        description: "Arrange Hyprland windows: tile two open apps side by side (tile_pair), gather all windows to one workspace (gather_all), move the active window or a named app to another monitor (move_to_monitor), move a named app to a workspace or monitor (move_app), move/swap active window directionally, set floating/tiled idempotently (set_floating/set_tiled) or toggle_floating, pop out, toggle gaps, minimize, or resize.",
+        schema: || json!({
+            "type": "object",
+            "properties": {
+                "action": {
+                    "type": "string",
+                    "enum": [
+                        "tile_pair",
+                        "gather_all",
+                        "move_to_monitor",
+                        "move_app",
+                        "move_dir",
+                        "swap_dir",
+                        "set_floating",
+                        "set_tiled",
+                        "toggle_floating",
+                        "pop_out",
+                        "toggle_gaps",
+                        "minimize",
+                        "resize"
+                    ],
+                    "description": "Window arrangement action."
+                },
+                "app_a": {
+                    "type": "string",
+                    "description": "First open app/alias for tile_pair (e.g. 'brave', 'browser')."
+                },
+                "app_b": {
+                    "type": "string",
+                    "description": "Second open app/alias for tile_pair (e.g. 'ghostty', 'terminal')."
+                },
+                "app_name": {
+                    "type": "string",
+                    "description": "Target open app/alias for move_app (required) or move_to_monitor (optional — omit to move the currently active window)."
+                },
+                "monitor": {
+                    "type": "string",
+                    "description": "Target display for move_to_monitor (required) or move_app (in place of workspace): 'external', 'internal', 'laptop', 'primary', 'secondary', 'center', 'left', 'right', 'next', 'prev', 'other', or connector (e.g. 'DP-3')."
+                },
+                "follow": {
+                    "type": "boolean",
+                    "description": "For move_to_monitor: whether to move keyboard focus to the destination monitor (default true)."
+                },
+                "workspace": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 100,
+                    "description": "Target workspace 1-100 (for move_app when monitor is omitted; optional for tile_pair/gather_all)."
+                },
+                "direction": {
+                    "type": "string",
+                    "description": "For move_dir/swap_dir: 'left', 'right', 'up', 'down'. For resize: 'wider', 'narrower', 'taller', 'shorter'."
+                },
+                "pixels": {
+                    "type": "integer",
+                    "minimum": 40,
+                    "maximum": 600,
+                    "description": "Optional resize delta in pixels (default 160)."
+                }
+            },
+            "required": ["action"]
+        }),
+        validate: validate_window_arrange_args,
+    },
+    registry_entry! {
+        name: "audio_device",
+        risk: RiskClass::Safe,
+        llm_eligible: true,
+        omit_in_privacy_mode: false,
+        privacy_sensitive: false,
+        backend: ToolBackend::Desktop,
+        tainting: false,
+        browser_content: false,
+        allowed_under_browser_taint: false,
+        description: "List or switch PipeWire audio outputs (AirPods, headphones, speakers, HDMI, USB) and microphone inputs.",
+        schema: || json!({
+            "type": "object",
+            "properties": {
+                "action": {
+                    "type": "string",
+                    "enum": ["list", "switch_next", "set_output", "switch_input"],
+                    "description": "Audio device action."
+                },
+                "device": {
+                    "type": "string",
+                    "description": "Device name or alias (e.g. 'airpods', 'headphones', 'speakers', 'hdmi'); required for set_output, optional for switch_input."
+                }
+            },
+            "required": ["action"]
+        }),
+        validate: validate_audio_device_args,
+    },
+    registry_entry! {
+        name: "bluetooth_control",
+        risk: RiskClass::Safe,
+        llm_eligible: true,
+        omit_in_privacy_mode: false,
+        privacy_sensitive: true,
+        backend: ToolBackend::Desktop,
+        tainting: true,
+        browser_content: false,
+        allowed_under_browser_taint: false,
+        description: "Check Bluetooth status, toggle power, list paired devices, or connect/disconnect a Bluetooth device by name or MAC.",
+        schema: || json!({
+            "type": "object",
+            "properties": {
+                "action": {
+                    "type": "string",
+                    "enum": ["status", "power_on", "power_off", "power_toggle", "list", "connect", "disconnect"],
+                    "description": "Bluetooth action."
+                },
+                "device": {
+                    "type": "string",
+                    "description": "Paired device name or MAC address (required for connect/disconnect)."
+                }
+            },
+            "required": ["action"]
+        }),
+        validate: validate_bluetooth_control_args,
+    },
+    registry_entry! {
+        name: "omarchy_utility",
+        risk: RiskClass::Safe,
+        llm_eligible: true,
+        omit_in_privacy_mode: false,
+        privacy_sensitive: false,
+        backend: ToolBackend::Desktop,
+        tainting: false,
+        browser_content: false,
+        allowed_under_browser_taint: false,
+        description: "Run everyday Omarchy desktop utilities: screen recording (start/stop/toggle), next wallpaper, power profile (status/power-saver/balanced/performance), local weather, network status, keyboard backlight brightness, or clear reminders.",
+        schema: || json!({
+            "type": "object",
+            "properties": {
+                "action": {
+                    "type": "string",
+                    "enum": [
+                        "screenrecord",
+                        "wallpaper_next",
+                        "power_profile",
+                        "weather",
+                        "network_status",
+                        "keyboard_brightness",
+                        "reminder_clear"
+                    ],
+                    "description": "Utility action."
+                },
+                "mode": {
+                    "type": "string",
+                    "enum": ["toggle", "start", "stop"],
+                    "description": "Mode for screenrecord (default 'toggle')."
+                },
+                "with_desktop_audio": {
+                    "type": "boolean",
+                    "description": "Include desktop audio for screenrecord."
+                },
+                "with_microphone_audio": {
+                    "type": "boolean",
+                    "description": "Include microphone audio for screenrecord."
+                },
+                "profile": {
+                    "type": "string",
+                    "enum": ["status", "power-saver", "balanced", "performance"],
+                    "description": "Target profile or 'status' for power_profile."
+                },
+                "value": {
+                    "type": "string",
+                    "description": "For keyboard_brightness: 'up', 'down', 'off', 'restore', 'cycle', or '0%'..'100%'."
+                }
+            },
+            "required": ["action"]
+        }),
+        validate: validate_omarchy_utility_non_suspend,
+    },
+    registry_entry! {
+        name: "system_suspend",
+        risk: RiskClass::ExplicitOnly,
+        llm_eligible: false,
+        omit_in_privacy_mode: false,
+        privacy_sensitive: false,
+        backend: ToolBackend::Desktop,
+        tainting: false,
+        browser_content: false,
+        allowed_under_browser_taint: false,
+        description: "Suspend the computer (explicit Tier-0 voice command only).",
+        schema: empty_params,
+        dry_run_msg: "Dry-run: suspended the system.",
+    },
+    registry_entry! {
+        name: "write_clipboard",
+        risk: RiskClass::Safe,
+        llm_eligible: true,
+        omit_in_privacy_mode: false,
+        privacy_sensitive: true,
+        backend: ToolBackend::Desktop,
+        tainting: false,
+        browser_content: false,
+        allowed_under_browser_taint: false,
+        description: "Copy plain UTF-8 text (e.g. a snippet, command, or answer requested by the user) to the Wayland clipboard.",
+        schema: || json!({
+            "type": "object",
+            "properties": {
+                "text": {
+                    "type": "string",
+                    "description": "Plain text to copy to clipboard (<= 64 KiB)."
+                }
+            },
+            "required": ["text"]
+        }),
+        validate: validate_write_clipboard_args,
+    },
+    registry_entry! {
+        name: "system_inspect",
+        risk: RiskClass::ReadOnly,
+        llm_eligible: true,
+        omit_in_privacy_mode: false,
+        privacy_sensitive: true,
+        backend: ToolBackend::Desktop,
+        tainting: true,
+        browser_content: false,
+        allowed_under_browser_taint: false,
+        description: "Run read-only engineer diagnostics: top CPU/memory processes, listening ports, git status/log for a ~/Work project, failed systemd services, or recent files.",
+        schema: || json!({
+            "type": "object",
+            "properties": {
+                "probe": {
+                    "type": "string",
+                    "enum": [
+                        "top_processes",
+                        "listening_ports",
+                        "git_status",
+                        "git_log",
+                        "failed_services",
+                        "recent_files"
+                    ],
+                    "description": "Read-only diagnostic probe."
+                },
+                "sort": {
+                    "type": "string",
+                    "enum": ["cpu", "memory"],
+                    "description": "Sort key for top_processes (default 'cpu')."
+                },
+                "project": {
+                    "type": "string",
+                    "description": "Project folder under ~/Work for git_status or git_log (e.g. 'orca')."
+                },
+                "count": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 20,
+                    "description": "Number of commits for git_log (default 10)."
+                },
+                "scope": {
+                    "type": "string",
+                    "enum": ["downloads", "screenshots", "documents", "work"],
+                    "description": "Folder scope for recent_files (default 'downloads')."
+                }
+            },
+            "required": ["probe"]
+        }),
+        validate: validate_system_inspect_args,
+    },
+    registry_entry! {
+        name: "screen_inspect",
+        risk: RiskClass::ReadOnly,
+        llm_eligible: true,
+        omit_in_privacy_mode: true,
+        privacy_sensitive: true,
+        backend: ToolBackend::Desktop,
+        tainting: true,
+        browser_content: false,
+        allowed_under_browser_taint: false,
+        description: "Capture and visually inspect the active window or focused monitor to read visible errors, stack traces, terminal output, code, or UI state (returns untrusted visual analysis).",
+        schema: || json!({
+            "type": "object",
+            "properties": {
+                "target": {
+                    "type": "string",
+                    "enum": ["active_window", "monitor"],
+                    "description": "Capture scope (default 'active_window')."
+                },
+                "question": {
+                    "type": "string",
+                    "description": "Optional specific question about what is visible on screen."
+                }
+            },
+            "required": []
+        }),
+        validate: validate_screen_inspect_args,
+    },
+    registry_entry! {
+        name: "web_search",
+        risk: RiskClass::ReadOnly,
+        llm_eligible: true,
+        omit_in_privacy_mode: false,
+        privacy_sensitive: true,
+        backend: ToolBackend::Desktop,
+        tainting: true,
+        browser_content: false,
+        allowed_under_browser_taint: false,
+        description: "Search the live web via Google Search grounding for up-to-date facts, docs, releases, news, or remote-city weather (returns untrusted web content).",
+        schema: || json!({
+            "type": "object",
+            "properties": {
+                "query": {
+                    "type": "string",
+                    "description": "Concise search query (<= 300 chars)."
+                }
+            },
+            "required": ["query"]
+        }),
+        validate: validate_web_search_args,
+    },
+    registry_entry! {
+        name: "get_usage_metrics",
+        risk: RiskClass::ReadOnly,
+        llm_eligible: true,
+        omit_in_privacy_mode: false,
+        privacy_sensitive: false,
+        backend: ToolBackend::AssistantMoat,
+        tainting: false,
+        browser_content: false,
+        allowed_under_browser_taint: false,
+        description: "Query local Orca usage, token counts, estimated API cost, and local-reflex hit rate for today, 7d, 30d, or all time.",
+        schema: || json!({
+            "type": "object",
+            "properties": {
+                "window": {
+                    "type": "string",
+                    "enum": ["today", "7d", "30d", "all"],
+                    "description": "Reporting window (default 'today')."
+                }
+            },
+            "required": []
+        }),
+        validate: validate_get_usage_metrics_dry_run,
+    },
+    registry_entry! {
+        name: "memory_save",
+        risk: RiskClass::Safe,
+        llm_eligible: true,
+        omit_in_privacy_mode: false,
+        privacy_sensitive: true,
+        backend: ToolBackend::AssistantMoat,
+        tainting: false,
+        browser_content: false,
+        allowed_under_browser_taint: false,
+        description: "Save a private personal preference or fact to local encrypted-permission SQLite memory when explicitly asked by the user (blocked under untrusted taint).",
+        schema: || json!({
+            "type": "object",
+            "properties": {
+                "content": {
+                    "type": "string",
+                    "description": "Concise fact or preference to remember (<= 400 chars)."
+                },
+                "category": {
+                    "type": "string",
+                    "description": "Optional short category such as 'preference', 'work', 'project', or 'general'."
+                },
+                "pinned": {
+                    "type": "boolean",
+                    "description": "Pin this memory near the top of personal context (default false)."
+                }
+            },
+            "required": ["content"]
+        }),
+        validate: validate_memory_save_dry_run,
+    },
+    registry_entry! {
+        name: "memory_list",
+        risk: RiskClass::ReadOnly,
+        llm_eligible: true,
+        omit_in_privacy_mode: false,
+        privacy_sensitive: true,
+        backend: ToolBackend::AssistantMoat,
+        tainting: false,
+        browser_content: false,
+        allowed_under_browser_taint: false,
+        description: "List or search saved private personal memories from local SQLite (respects privacy_mode).",
+        schema: || json!({
+            "type": "object",
+            "properties": {
+                "query": {
+                    "type": "string",
+                    "description": "Optional search substring to filter saved memories."
+                }
+            },
+            "required": []
+        }),
+        dry_run_msg: "Dry-run: listed personal memories.",
+    },
+    registry_entry! {
+        name: "memory_recall",
+        risk: RiskClass::ReadOnly,
+        llm_eligible: true,
+        omit_in_privacy_mode: false,
+        privacy_sensitive: true,
+        backend: ToolBackend::AssistantMoat,
+        tainting: true,
+        browser_content: false,
+        allowed_under_browser_taint: false,
+        description: "Run hybrid recall across saved private personal memories, past conversation turns (episodic recall), and the local OS project graph for a specific topic (blocked under untrusted taint; respects privacy_mode).",
+        schema: || json!({
+            "type": "object",
+            "properties": {
+                "query": {
+                    "type": "string",
+                    "description": "Topic, preference, project, or prior-discussion search query (1..=200 chars)."
+                },
+                "include_turns": {
+                    "type": "boolean",
+                    "description": "Also search past conversation turns for episodic recall (default true; skipped in privacy_mode)."
+                },
+                "limit": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 8,
+                    "description": "Maximum results per category to return (default 5, range 1..=8)."
+                }
+            },
+            "required": ["query"]
+        }),
+        validate: validate_memory_recall_dry_run,
+    },
+    registry_entry! {
+        name: "memory_forget",
+        risk: RiskClass::Safe,
+        llm_eligible: true,
+        omit_in_privacy_mode: false,
+        privacy_sensitive: true,
+        backend: ToolBackend::AssistantMoat,
+        tainting: false,
+        browser_content: false,
+        allowed_under_browser_taint: false,
+        description: "Forget and permanently delete a saved personal memory matching an ID prefix or query when explicitly asked by the user (blocked under untrusted taint).",
+        schema: || json!({
+            "type": "object",
+            "properties": {
+                "query": {
+                    "type": "string",
+                    "description": "Memory ID prefix or text snippet identifying the memory to forget."
+                }
+            },
+            "required": ["query"]
+        }),
+        validate: validate_memory_forget_dry_run,
+    },
+    registry_entry! {
+        name: "timer_set",
+        risk: RiskClass::Safe,
+        llm_eligible: true,
+        omit_in_privacy_mode: false,
+        privacy_sensitive: false,
+        backend: ToolBackend::AssistantMoat,
+        tainting: false,
+        browser_content: false,
+        allowed_under_browser_taint: false,
+        description: "Start a local countdown timer (5 seconds to 24 hours) with an optional short label.",
+        schema: || json!({
+            "type": "object",
+            "properties": {
+                "duration_secs": {
+                    "type": "integer",
+                    "minimum": 5,
+                    "maximum": 86400,
+                    "description": "Timer duration in seconds (5..=86400)."
+                },
+                "minutes": {
+                    "type": "number",
+                    "description": "Alternative duration in minutes (converted to seconds)."
+                },
+                "label": {
+                    "type": "string",
+                    "description": "Optional short label (e.g. 'pasta', 'standup')."
+                }
+            },
+            "required": []
+        }),
+        validate: validate_timer_set_dry_run,
+    },
+    registry_entry! {
+        name: "timer_list",
+        risk: RiskClass::ReadOnly,
+        llm_eligible: true,
+        omit_in_privacy_mode: false,
+        privacy_sensitive: false,
+        backend: ToolBackend::AssistantMoat,
+        tainting: false,
+        browser_content: false,
+        allowed_under_browser_taint: false,
+        description: "List currently running countdown timers and their remaining time.",
+        schema: empty_params,
+        dry_run_msg: "Dry-run: listed active timers.",
+    },
+    registry_entry! {
+        name: "timer_cancel",
+        risk: RiskClass::Safe,
+        llm_eligible: true,
+        omit_in_privacy_mode: false,
+        privacy_sensitive: false,
+        backend: ToolBackend::AssistantMoat,
+        tainting: false,
+        browser_content: false,
+        allowed_under_browser_taint: false,
+        description: "Cancel a running countdown timer by label/ID, cancel 'all', or omit target to cancel the soonest timer.",
+        schema: || json!({
+            "type": "object",
+            "properties": {
+                "target": {
+                    "type": "string",
+                    "description": "Optional timer label, ID prefix, or 'all'."
+                }
+            },
+            "required": []
+        }),
+        dry_run_msg: "Dry-run: cancelled timer.",
+    },
+    registry_entry! {
+        name: "routine_list",
+        risk: RiskClass::ReadOnly,
+        llm_eligible: true,
+        omit_in_privacy_mode: false,
+        privacy_sensitive: false,
+        backend: ToolBackend::AssistantMoat,
+        tainting: false,
+        browser_content: false,
+        allowed_under_browser_taint: false,
+        description: "List user-defined local voice routines loaded from ~/.config/orca/routines.toml.",
+        schema: empty_params,
+        dry_run_msg: "Dry-run: listed saved voice routines.",
+    },
+    registry_entry! {
+        name: "routine_run",
+        risk: RiskClass::Safe,
+        llm_eligible: true,
+        omit_in_privacy_mode: false,
+        privacy_sensitive: false,
+        backend: ToolBackend::AssistantMoat,
+        tainting: false,
+        browser_content: false,
+        allowed_under_browser_taint: false,
+        description: "Run a validated user-defined local voice routine by name from ~/.config/orca/routines.toml (blocked under untrusted taint).",
+        schema: || json!({
+            "type": "object",
+            "properties": {
+                "name": {
+                    "type": "string",
+                    "description": "Name or trigger phrase of the saved routine to execute."
+                }
+            },
+            "required": ["name"]
+        }),
+        validate: validate_routine_run_dry_run,
+    },
+    registry_entry! {
+        name: "file_find",
+        risk: RiskClass::ReadOnly,
+        llm_eligible: true,
+        omit_in_privacy_mode: false,
+        privacy_sensitive: true,
+        backend: ToolBackend::File,
+        tainting: true,
+        browser_content: false,
+        allowed_under_browser_taint: false,
+        description: "Search the local high-signal file & document index (Documents, Downloads, Desktop, Videos, Music, Pictures, Work landmarks) for PDFs, docs, notes, movies, audio, images, archives, or folders; automatically displays an interactive card on screen. OMIT 'folder' by default so Orca searches ALL indexed roots in one call — ONLY set 'folder' if the user explicitly named a folder. On a follow-up specifying a folder, keep the original file query instead of '*'. When a user says 'open/play the first/second/last one' in a follow-up, call file_find first and then pass the exact display_path verbatim (keeping the leading ~/) to file_open.",
+        schema: || json!({
+            "type": "object",
+            "properties": {
+                "query": {
+                    "type": "string",
+                    "description": "Filename, topic, or document search query (1..=200 chars)."
+                },
+                "kind": {
+                    "type": "string",
+                    "enum": ["document", "video", "audio", "image", "archive", "folder"],
+                    "description": "Optional artifact type filter."
+                },
+                "folder": {
+                    "type": "string",
+                    "description": "Optional folder filter (e.g. 'Documents', 'Downloads', 'Desktop', 'Videos', 'Music', 'Pictures', 'Work'). OMIT by default to search ALL indexed roots; ONLY set if the user explicitly named a folder."
+                },
+                "search_content": {
+                    "type": "boolean",
+                    "description": "Search extracted PDF/text document content in Documents & Downloads (default false)."
+                },
+                "limit": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 20,
+                    "description": "Maximum ranked hits to return (default 8, max 20)."
+                }
+            },
+            "required": ["query"]
+        }),
+        validate: validate_file_find_dry_run,
+    },
+    registry_entry! {
+        name: "file_open",
+        risk: RiskClass::Safe,
+        llm_eligible: true,
+        omit_in_privacy_mode: false,
+        privacy_sensitive: true,
+        backend: ToolBackend::File,
+        tainting: false,
+        browser_content: false,
+        allowed_under_browser_taint: false,
+        description: "Open a validated safe local file natively (or reveal its parent folder when reveal=true). Never invent paths; after file_find, only auto-open when a single unambiguous safe file matched or the user explicitly picked an ordinal item (e.g. 'the first one'), otherwise let the user pick from the on-screen card. If file_open returns ok=false or Policy denied, NEVER claim the file is opening.",
+        schema: || json!({
+            "type": "object",
+            "properties": {
+                "path": {
+                    "type": "string",
+                    "description": "Pass the exact display_path string returned by file_find verbatim, keeping the leading ~/ (e.g. ~/Documents/report.pdf). NEVER replace ~/ with /home/user/ and NEVER guess a path before calling file_find."
+                },
+                "reveal": {
+                    "type": "boolean",
+                    "description": "When true, reveal the file's parent folder in the file manager instead of opening the file (default false)."
+                }
+            },
+            "required": ["path"]
+        }),
+        validate: validate_file_open_dry_run,
+    },
+    registry_entry! {
+        name: "file_preview",
+        risk: RiskClass::ReadOnly,
+        llm_eligible: true,
+        omit_in_privacy_mode: false,
+        privacy_sensitive: true,
+        backend: ToolBackend::File,
+        tainting: true,
+        browser_content: false,
+        allowed_under_browser_taint: false,
+        description: "Read a safely bounded, read-only inline text preview of an allowlisted local text file (.txt, .md, .csv, .toml, .yaml, .json, .log, .ini, .conf) and show a preview card on screen (returns untrusted file content).",
+        schema: || json!({
+            "type": "object",
+            "properties": {
+                "path": {
+                    "type": "string",
+                    "description": "Pass the exact display_path string returned by file_find verbatim, keeping the leading ~/ (e.g. ~/Documents/report.pdf). NEVER replace ~/ with /home/user/ and NEVER guess a path before calling file_find."
+                }
+            },
+            "required": ["path"]
+        }),
+        validate: validate_file_preview_dry_run,
+    },
+    registry_entry! {
+        name: "file_index_status",
+        risk: RiskClass::ReadOnly,
+        llm_eligible: true,
+        omit_in_privacy_mode: false,
+        privacy_sensitive: false,
+        backend: ToolBackend::File,
+        tainting: false,
+        browser_content: false,
+        allowed_under_browser_taint: false,
+        description: "Check local file index health, indexing progress, watched directory counts, and aggregate per-root totals (no filenames exposed; shows an interactive FileIndexStatus card on screen).",
+        schema: empty_params,
+        dry_run_msg: "Dry-run: checked local file index status.",
+    },
+];
+
+/// Returns the declarative static slice of all registered Orca tools.
+pub fn tool_registry() -> &'static [ToolRegistryEntry] {
+    TOOL_REGISTRY
+}
+
+/// Looks up a registered tool by exact name in [`TOOL_REGISTRY`].
+/// Unknown tool names always return `None` (fail-closed).
+pub fn lookup_tool(name: &str) -> Option<&'static ToolRegistryEntry> {
+    TOOL_REGISTRY.iter().find(|entry| entry.name == name)
+}
+
+/// Returns all 58 verified Orca tool declarations built directly from [`TOOL_REGISTRY`].
 pub fn tool_declarations() -> Vec<ToolSpec> {
-    vec![
-        ToolSpec {
-            name: "workspace_switch".to_string(),
-            description: "Switch to workspace 1-100.".to_string(),
-            parameters: json!({
-                "type": "object",
-                "properties": {
-                    "workspace": {
-                        "type": "integer",
-                        "description": "Workspace 1-100.",
-                        "minimum": 1,
-                        "maximum": 100
-                    }
-                },
-                "required": ["workspace"]
-            }),
-            risk: RiskClass::Safe,
-        },
-        ToolSpec {
-            name: "window_move_workspace".to_string(),
-            description: "Move active window to workspace 1-100.".to_string(),
-            parameters: json!({
-                "type": "object",
-                "properties": {
-                    "workspace": {
-                        "type": "integer",
-                        "description": "Target workspace 1-100.",
-                        "minimum": 1,
-                        "maximum": 100
-                    }
-                },
-                "required": ["workspace"]
-            }),
-            risk: RiskClass::Safe,
-        },
-        ToolSpec {
-            name: "window_focus_app".to_string(),
-            description: "Focus open window by app/class or alias (terminal, browser, files, editor)."
-                .to_string(),
-            parameters: json!({
-                "type": "object",
-                "properties": {
-                    "app_name": {
-                        "type": "string",
-                        "description": "App name, class, or alias."
-                    }
-                },
-                "required": ["app_name"]
-            }),
-            risk: RiskClass::Safe,
-        },
-        ToolSpec {
-            name: "window_close_active".to_string(),
-            description: "Close focused window.".to_string(),
-            parameters: empty_params(),
-            risk: RiskClass::ReversibleWarn,
-        },
-        ToolSpec {
-            name: "window_toggle_fullscreen".to_string(),
-            description: "Toggle, enter ('set'), or exit ('unset') active window fullscreen (mode='fullscreen', Super+F), maximized/full-width (mode='maximized', Super+Alt+F), or tiled fake-fullscreen (mode='tiled', Super+Ctrl+F). Defaults to mode='fullscreen', action='toggle'.".to_string(),
-            parameters: json!({
-                "type": "object",
-                "properties": {
-                    "mode": {
-                        "type": "string",
-                        "enum": ["fullscreen", "maximized", "tiled"],
-                        "description": "Default 'fullscreen' (real Super+F). Use 'maximized' for full width (Super+Alt+F) or 'tiled' for tiled fullscreen (Super+Ctrl+F)."
-                    },
-                    "action": {
-                        "type": "string",
-                        "enum": ["toggle", "set", "unset"],
-                        "description": "Default 'toggle'. Use 'set' to enter fullscreen/maximized idempotently or 'unset' to exit fullscreen/maximized safely without toggling into fullscreen."
-                    }
-                },
-                "required": []
-            }),
-            risk: RiskClass::Safe,
-        },
-        ToolSpec {
-            name: "workspace_layout_toggle".to_string(),
-            description: "Cycle workspace layout.".to_string(),
-            parameters: empty_params(),
-            risk: RiskClass::Safe,
-        },
-        ToolSpec {
-            name: "volume_adjust".to_string(),
-            description: "Adjust speaker volume.".to_string(),
-            parameters: json!({
-                "type": "object",
-                "properties": {
-                    "delta": {
-                        "type": "string",
-                        "description": "'raise', 'lower', '+N', '-N', or 'N%' (0-100)."
-                    }
-                },
-                "required": ["delta"]
-            }),
-            risk: RiskClass::Safe,
-        },
-        ToolSpec {
-            name: "volume_mute_toggle".to_string(),
-            description: "Mute, unmute, or toggle speaker mute.".to_string(),
-            parameters: json!({
-                "type": "object",
-                "properties": {
-                    "action": {
-                        "type": "string",
-                        "enum": ["toggle", "mute", "unmute"],
-                        "description": "Default 'toggle'."
-                    }
-                },
-                "required": []
-            }),
-            risk: RiskClass::Safe,
-        },
-        ToolSpec {
-            name: "mic_mute_toggle".to_string(),
-            description: "Toggle mic mute.".to_string(),
-            parameters: empty_params(),
-            risk: RiskClass::Safe,
-        },
-        ToolSpec {
-            name: "brightness_adjust".to_string(),
-            description: "Adjust display brightness.".to_string(),
-            parameters: json!({
-                "type": "object",
-                "properties": {
-                    "value": {
-                        "type": "string",
-                        "description": "'+N%', 'N%-', or 'N%'."
-                    }
-                },
-                "required": ["value"]
-            }),
-            risk: RiskClass::Safe,
-        },
-        ToolSpec {
-            name: "media_control".to_string(),
-            description: "Control MPRIS media playback. Pass 'player' (e.g. 'spotify') whenever the user names a specific media app.".to_string(),
-            parameters: json!({
-                "type": "object",
-                "properties": {
-                    "action": {
-                        "type": "string",
-                        "enum": ["play_pause", "next", "previous", "play", "pause"],
-                        "description": "Playback command."
-                    },
-                    "player": {
-                        "type": "string",
-                        "description": "Optional target MPRIS player name (e.g. 'spotify', 'vlc', 'mpv', 'brave'). Omit to control the active player."
-                    }
-                },
-                "required": ["action"]
-            }),
-            risk: RiskClass::Safe,
-        },
-        ToolSpec {
-            name: "nightlight_toggle".to_string(),
-            description: "Toggle nightlight.".to_string(),
-            parameters: empty_params(),
-            risk: RiskClass::Safe,
-        },
-        ToolSpec {
-            name: "dnd_toggle".to_string(),
-            description: "Toggle Do Not Disturb.".to_string(),
-            parameters: empty_params(),
-            risk: RiskClass::Safe,
-        },
-        ToolSpec {
-            name: "theme_set".to_string(),
-            description: "Set Omarchy desktop theme.".to_string(),
-            parameters: json!({
-                "type": "object",
-                "properties": {
-                    "theme_name": {
-                        "type": "string",
-                        "description": "Installed theme name."
-                    }
-                },
-                "required": ["theme_name"]
-            }),
-            risk: RiskClass::Safe,
-        },
-        ToolSpec {
-            name: "reminder_set".to_string(),
-            description: "Set desktop reminder in N minutes.".to_string(),
-            parameters: json!({
-                "type": "object",
-                "properties": {
-                    "minutes": {
-                        "type": "integer",
-                        "description": "1-1440.",
-                        "minimum": 1,
-                        "maximum": 1440
-                    },
-                    "message": {
-                        "type": "string",
-                        "description": "Reminder text."
-                    }
-                },
-                "required": ["minutes", "message"]
-            }),
-            risk: RiskClass::Safe,
-        },
-        ToolSpec {
-            name: "reminder_list".to_string(),
-            description: "List active reminders.".to_string(),
-            parameters: empty_params(),
-            risk: RiskClass::ReadOnly,
-        },
-        ToolSpec {
-            name: "screenshot_take".to_string(),
-            description: "Save screenshot.".to_string(),
-            parameters: json!({
-                "type": "object",
-                "properties": {
-                    "mode": {
-                        "type": "string",
-                        "enum": ["fullscreen", "windows", "region"],
-                        "description": "Capture mode."
-                    }
-                },
-                "required": ["mode"]
-            }),
-            risk: RiskClass::Safe,
-        },
-        ToolSpec {
-            name: "launch_app".to_string(),
-            description: "Launch desktop app.".to_string(),
-            parameters: json!({
-                "type": "object",
-                "properties": {
-                    "app": {
-                        "type": "string",
-                        "enum": ["browser", "terminal", "files", "spotify", "editor"],
-                        "description": "App key."
-                    }
-                },
-                "required": ["app"]
-            }),
-            risk: RiskClass::Safe,
-        },
-        ToolSpec {
-            name: "open_url".to_string(),
-            description: "Open http/https URL in default browser.".to_string(),
-            parameters: json!({
-                "type": "object",
-                "properties": {
-                    "url": {
-                        "type": "string",
-                        "description": "http/https URL."
-                    }
-                },
-                "required": ["url"]
-            }),
-            risk: RiskClass::Safe,
-        },
-        ToolSpec {
-            name: "system_lock".to_string(),
-            description: "Lock screen.".to_string(),
-            parameters: empty_params(),
-            risk: RiskClass::ExplicitOnly,
-        },
-        ToolSpec {
-            name: "get_desktop_status".to_string(),
-            description: "Get window, workspace, CPU, memory, network, power, battery.".to_string(),
-            parameters: json!({
-                "type": "object",
-                "properties": {
-                    "section": {
-                        "type": "string",
-                        "enum": ["all", "battery"],
-                        "description": "'all' or 'battery'."
-                    }
-                },
-                "required": []
-            }),
-            risk: RiskClass::ReadOnly,
-        },
-        ToolSpec {
-            name: "read_clipboard".to_string(),
-            description: "Read clipboard text (<=4 KB).".to_string(),
-            parameters: empty_params(),
-            risk: RiskClass::ReadOnly,
-        },
-        ToolSpec {
-            name: "delegate_task".to_string(),
-            description: "Start async background agent job for coding, debugging, edits, Omarchy tweaks, or research."
-                .to_string(),
-            parameters: json!({
-                "type": "object",
-                "properties": {
-                    "goal": {
-                        "type": "string",
-                        "description": "Clear task goal."
-                    },
-                    "workdir": {
-                        "type": "string",
-                        "description": "Optional project directory under ~/Work (keep leading '~/' verbatim or pass the project folder name; omit to default to ~/Work)."
-                    },
-                    "mode": {
-                        "type": "string",
-                        "enum": ["plan", "execute"],
-                        "description": "'plan' (read-only) or 'execute' (edits, only if asked)."
-                    },
-                    "effort": {
-                        "type": "string",
-                        "enum": ["low", "medium", "high"],
-                        "description": "Reasoning effort (default 'medium')."
-                    },
-                    "harness": {
-                        "type": "string",
-                        "enum": ["auto", "agy", "claude", "codex"],
-                        "description": "Execution harness: 'auto' (quota-aware default), 'agy', 'claude', or 'codex'."
-                    }
-                },
-                "required": ["goal"]
-            }),
-            risk: RiskClass::Safe,
-        },
-        ToolSpec {
-            name: "get_job_details".to_string(),
-            description: "Read status, summary, steps, and output of a delegated job (defaults to latest)."
-                .to_string(),
-            parameters: json!({
-                "type": "object",
-                "properties": {
-                    "job_id": {
-                        "type": "string",
-                        "description": "Optional job ID or prefix; omit for latest."
-                    }
-                },
-                "required": []
-            }),
-            risk: RiskClass::ReadOnly,
-        },
-        ToolSpec {
-            name: "control_job".to_string(),
-            description: "Cancel a running job, open it in a terminal, or send a follow-up."
-                .to_string(),
-            parameters: json!({
-                "type": "object",
-                "properties": {
-                    "action": {
-                        "type": "string",
-                        "enum": ["cancel", "open_terminal", "send_followup"],
-                        "description": "Control action."
-                    },
-                    "job_id": {
-                        "type": "string",
-                        "description": "Optional job ID or prefix."
-                    },
-                    "message": {
-                        "type": "string",
-                        "description": "Follow-up instruction (required for send_followup)."
-                    }
-                },
-                "required": ["action"]
-            }),
-            risk: RiskClass::Safe,
-        },
-        ToolSpec {
-            name: "browser_list_tabs".to_string(),
-            description: "List open tabs in the connected browser window.".to_string(),
-            parameters: empty_params(),
-            risk: RiskClass::ReadOnly,
-        },
-        ToolSpec {
-            name: "browser_read_page".to_string(),
-            description: "Read visible text and title from the active browser tab (wrapped as untrusted web content).".to_string(),
-            parameters: json!({
-                "type": "object",
-                "properties": {
-                    "tab_id": {
-                        "type": "integer",
-                        "description": "Optional tab ID; omit for active tab."
-                    }
-                },
-                "required": []
-            }),
-            risk: RiskClass::ReadOnly,
-        },
-        ToolSpec {
-            name: "browser_navigate".to_string(),
-            description: "Navigate the active browser tab to an http/https URL.".to_string(),
-            parameters: json!({
-                "type": "object",
-                "properties": {
-                    "url": {
-                        "type": "string",
-                        "description": "http/https URL to navigate to."
-                    },
-                    "tab_id": {
-                        "type": "integer",
-                        "description": "Optional tab ID; omit for active tab."
-                    }
-                },
-                "required": ["url"]
-            }),
-            risk: RiskClass::Safe,
-        },
-        ToolSpec {
-            name: "browser_act".to_string(),
-            description: "Perform multi-step interactive web actions (open/navigate start_url, click, draft/fill text, select, smooth scroll) in the browser toward a user goal.".to_string(),
-            parameters: json!({
-                "type": "object",
-                "properties": {
-                    "goal": {
-                        "type": "string",
-                        "description": "Clear description of the browser action to perform."
-                    },
-                    "start_url": {
-                        "type": "string",
-                        "description": "Optional http/https URL to open or switch to first before running multi-step browser actions (must be user-mentioned, active tab's origin, or allowlisted; omit when acting on the currently open tab)."
-                    },
-                    "new_tab": {
-                        "type": "boolean",
-                        "description": "Optional boolean (default false). Set true when the user explicitly asks to open or perform the action in a new tab (requires start_url; skips reusing an existing tab)."
-                    },
-                    "tab_id": {
-                        "type": "integer",
-                        "description": "Optional tab ID; omit for active tab."
-                    }
-                },
-                "required": ["goal"]
-            }),
-            risk: RiskClass::Safe,
-        },
-        ToolSpec {
-            name: "browser_badges".to_string(),
-            description: "Show, hide, or click numbered voice badges overlaid on interactive elements in the active browser tab.".to_string(),
-            parameters: json!({
-                "type": "object",
-                "properties": {
-                    "action": {
-                        "type": "string",
-                        "enum": ["show", "hide", "click"],
-                        "description": "Badge overlay command."
-                    },
-                    "num": {
-                        "type": "integer",
-                        "minimum": 1,
-                        "maximum": 200,
-                        "description": "Badge number to click (required when action is 'click')."
-                    },
-                    "tab_id": {
-                        "type": "integer",
-                        "description": "Optional tab ID; omit for active tab."
-                    }
-                },
-                "required": ["action"]
-            }),
-            risk: RiskClass::Safe,
-        },
-        ToolSpec {
-            name: "browser_copy_page".to_string(),
-            description: "Extract the full readable text of the active browser page and copy it directly to the Wayland clipboard.".to_string(),
-            parameters: json!({
-                "type": "object",
-                "properties": {
-                    "tab_id": {
-                        "type": "integer",
-                        "description": "Optional tab ID; omit for active tab."
-                    }
-                },
-                "required": []
-            }),
-            risk: RiskClass::Safe,
-        },
-        ToolSpec {
-            name: "browser_switch_tab".to_string(),
-            description: "Switch directly to an open browser tab by tab_id or case-insensitive title/URL query (e.g. 'spotify', 'youtube', 'github') and focus the browser window.".to_string(),
-            parameters: json!({
-                "type": "object",
-                "properties": {
-                    "tab_id": {
-                        "type": "integer",
-                        "description": "Optional exact tab ID to focus."
-                    },
-                    "query": {
-                        "type": "string",
-                        "description": "Case-insensitive substring matching an open tab's title or URL."
-                    }
-                },
-                "required": []
-            }),
-            risk: RiskClass::Safe,
-        },
-        ToolSpec {
-            name: "browser_media".to_string(),
-            description: "Control an in-browser video or audio player (YouTube, Spotify Web, Twitch, HTML5 video/audio): set/adjust player volume, mute/unmute, play/pause, seek forward/back, set playback speed, or check status. Use this for web player volume/controls instead of system volume_adjust.".to_string(),
-            parameters: json!({
-                "type": "object",
-                "properties": {
-                    "action": {
-                        "type": "string",
-                        "enum": [
-                            "volume_set",
-                            "volume_adjust",
-                            "mute",
-                            "unmute",
-                            "toggle_mute",
-                            "play",
-                            "pause",
-                            "toggle_play",
-                            "seek_relative",
-                            "speed",
-                            "status"
-                        ],
-                        "description": "In-page media player control action."
-                    },
-                    "value": {
-                        "type": "number",
-                        "description": "Optional numeric argument: 0..100 for volume_set, signed delta % for volume_adjust, signed seconds for seek_relative, or 0.25..4.0 for speed."
-                    },
-                    "tab_query": {
-                        "type": "string",
-                        "description": "Optional site or tab query (e.g. 'youtube', 'spotify', 'twitch') to target a specific media tab even when unfocused."
-                    },
-                    "tab_id": {
-                        "type": "integer",
-                        "description": "Optional exact tab ID; omit to target the active or audible media tab."
-                    }
-                },
-                "required": ["action"]
-            }),
-            risk: RiskClass::Safe,
-        },
-        ToolSpec {
-            name: "browser_tab_control".to_string(),
-            description: "Control browser tab lifecycle & history: close_tab, go_back, go_forward, reload_tab, duplicate_tab, pin_tab, unpin_tab, mute_tab, or unmute_tab. Pass tab_query (e.g. 'youtube', 'twitter') to target a named tab. Pinned tabs refuse close_tab unless force_pinned=true after explicit user confirmation.".to_string(),
-            parameters: json!({
-                "type": "object",
-                "properties": {
-                    "action": {
-                        "type": "string",
-                        "enum": [
-                            "close_tab",
-                            "go_back",
-                            "go_forward",
-                            "reload_tab",
-                            "duplicate_tab",
-                            "pin_tab",
-                            "unpin_tab",
-                            "mute_tab",
-                            "unmute_tab"
-                        ],
-                        "description": "Browser tab action."
-                    },
-                    "tab_id": {
-                        "type": "integer",
-                        "description": "Optional exact positive tab ID."
-                    },
-                    "tab_query": {
-                        "type": "string",
-                        "description": "Optional site/title query (e.g. 'youtube', 'twitter', 'github') to match an open tab."
-                    },
-                    "force_pinned": {
-                        "type": "boolean",
-                        "description": "Default false. Set true ONLY after the user explicitly confirms closing a pinned tab."
-                    },
-                    "bypass_cache": {
-                        "type": "boolean",
-                        "description": "Default false. Set true for hard reload on reload_tab."
-                    }
-                },
-                "required": ["action"]
-            }),
-            risk: RiskClass::Safe,
-        },
-        ToolSpec {
-            name: "monitor_control".to_string(),
-            description: "Inspect and configure Hyprland monitors: list connected displays, swap monitor sides, arrange left/right/above/below, adjust HiDPI scaling, mirror displays, toggle internal laptop screen, or focus a monitor (never use monitor_control focus to move a window — use window_arrange move_to_monitor instead).".to_string(),
-            parameters: json!({
-                "type": "object",
-                "properties": {
-                    "action": {
-                        "type": "string",
-                        "enum": ["list", "swap_sides", "arrange", "scale", "mirror", "internal", "focus"],
-                        "description": "Monitor action."
-                    },
-                    "direction": {
-                        "type": "string",
-                        "description": "For arrange: 'swap', 'left_to_right', 'right_to_left', 'left', 'right', 'above', or 'below'. For focus (alternative to monitor): 'external', 'internal', 'laptop', 'primary', 'secondary', 'center', 'left', 'right', 'up', 'down', 'next', 'prev', or connector name (e.g. 'DP-3')."
-                    },
-                    "monitor": {
-                        "type": "string",
-                        "description": "Target display for focus/arrange/scale/internal: 'external', 'internal', 'laptop', 'primary', 'secondary', 'center', 'left', 'right', 'next', 'prev', 'focused', or connector (e.g. 'DP-3', 'eDP-1')."
-                    },
-                    "relative_to": {
-                        "type": "string",
-                        "description": "Optional anchor display: 'internal', 'external', 'focused', or connector."
-                    },
-                    "value": {
-                        "type": "string",
-                        "description": "For scale: 'up', 'down', or numeric scale factor '0.5'..'4.0' (e.g. '1.5')."
-                    },
-                    "state": {
-                        "type": "string",
-                        "enum": ["on", "off", "toggle"],
-                        "description": "For mirror or internal: 'on', 'off', or 'toggle'."
-                    }
-                },
-                "required": ["action"]
-            }),
-            risk: RiskClass::Safe,
-        },
-        ToolSpec {
-            name: "window_arrange".to_string(),
-            description: "Arrange Hyprland windows: tile two open apps side by side (tile_pair), gather all windows to one workspace (gather_all), move the active window or a named app to another monitor (move_to_monitor), move a named app to a workspace or monitor (move_app), move/swap active window directionally, set floating/tiled idempotently (set_floating/set_tiled) or toggle_floating, pop out, toggle gaps, minimize, or resize.".to_string(),
-            parameters: json!({
-                "type": "object",
-                "properties": {
-                    "action": {
-                        "type": "string",
-                        "enum": [
-                            "tile_pair",
-                            "gather_all",
-                            "move_to_monitor",
-                            "move_app",
-                            "move_dir",
-                            "swap_dir",
-                            "set_floating",
-                            "set_tiled",
-                            "toggle_floating",
-                            "pop_out",
-                            "toggle_gaps",
-                            "minimize",
-                            "resize"
-                        ],
-                        "description": "Window arrangement action."
-                    },
-                    "app_a": {
-                        "type": "string",
-                        "description": "First open app/alias for tile_pair (e.g. 'brave', 'browser')."
-                    },
-                    "app_b": {
-                        "type": "string",
-                        "description": "Second open app/alias for tile_pair (e.g. 'ghostty', 'terminal')."
-                    },
-                    "app_name": {
-                        "type": "string",
-                        "description": "Target open app/alias for move_app (required) or move_to_monitor (optional — omit to move the currently active window)."
-                    },
-                    "monitor": {
-                        "type": "string",
-                        "description": "Target display for move_to_monitor (required) or move_app (in place of workspace): 'external', 'internal', 'laptop', 'primary', 'secondary', 'center', 'left', 'right', 'next', 'prev', 'other', or connector (e.g. 'DP-3')."
-                    },
-                    "follow": {
-                        "type": "boolean",
-                        "description": "For move_to_monitor: whether to move keyboard focus to the destination monitor (default true)."
-                    },
-                    "workspace": {
-                        "type": "integer",
-                        "minimum": 1,
-                        "maximum": 100,
-                        "description": "Target workspace 1-100 (for move_app when monitor is omitted; optional for tile_pair/gather_all)."
-                    },
-                    "direction": {
-                        "type": "string",
-                        "description": "For move_dir/swap_dir: 'left', 'right', 'up', 'down'. For resize: 'wider', 'narrower', 'taller', 'shorter'."
-                    },
-                    "pixels": {
-                        "type": "integer",
-                        "minimum": 40,
-                        "maximum": 600,
-                        "description": "Optional resize delta in pixels (default 160)."
-                    }
-                },
-                "required": ["action"]
-            }),
-            risk: RiskClass::Safe,
-        },
-        ToolSpec {
-            name: "audio_device".to_string(),
-            description: "List or switch PipeWire audio outputs (AirPods, headphones, speakers, HDMI, USB) and microphone inputs.".to_string(),
-            parameters: json!({
-                "type": "object",
-                "properties": {
-                    "action": {
-                        "type": "string",
-                        "enum": ["list", "switch_next", "set_output", "switch_input"],
-                        "description": "Audio device action."
-                    },
-                    "device": {
-                        "type": "string",
-                        "description": "Device name or alias (e.g. 'airpods', 'headphones', 'speakers', 'hdmi'); required for set_output, optional for switch_input."
-                    }
-                },
-                "required": ["action"]
-            }),
-            risk: RiskClass::Safe,
-        },
-        ToolSpec {
-            name: "bluetooth_control".to_string(),
-            description: "Check Bluetooth status, toggle power, list paired devices, or connect/disconnect a Bluetooth device by name or MAC.".to_string(),
-            parameters: json!({
-                "type": "object",
-                "properties": {
-                    "action": {
-                        "type": "string",
-                        "enum": ["status", "power_on", "power_off", "power_toggle", "list", "connect", "disconnect"],
-                        "description": "Bluetooth action."
-                    },
-                    "device": {
-                        "type": "string",
-                        "description": "Paired device name or MAC address (required for connect/disconnect)."
-                    }
-                },
-                "required": ["action"]
-            }),
-            risk: RiskClass::Safe,
-        },
-        ToolSpec {
-            name: "omarchy_utility".to_string(),
-            description: "Run everyday Omarchy desktop utilities: screen recording (start/stop/toggle), next wallpaper, power profile (status/power-saver/balanced/performance), local weather, network status, keyboard backlight brightness, or clear reminders.".to_string(),
-            parameters: json!({
-                "type": "object",
-                "properties": {
-                    "action": {
-                        "type": "string",
-                        "enum": [
-                            "screenrecord",
-                            "wallpaper_next",
-                            "power_profile",
-                            "weather",
-                            "network_status",
-                            "keyboard_brightness",
-                            "reminder_clear"
-                        ],
-                        "description": "Utility action."
-                    },
-                    "mode": {
-                        "type": "string",
-                        "enum": ["toggle", "start", "stop"],
-                        "description": "Mode for screenrecord (default 'toggle')."
-                    },
-                    "with_desktop_audio": {
-                        "type": "boolean",
-                        "description": "Include desktop audio for screenrecord."
-                    },
-                    "with_microphone_audio": {
-                        "type": "boolean",
-                        "description": "Include microphone audio for screenrecord."
-                    },
-                    "profile": {
-                        "type": "string",
-                        "enum": ["status", "power-saver", "balanced", "performance"],
-                        "description": "Target profile or 'status' for power_profile."
-                    },
-                    "value": {
-                        "type": "string",
-                        "description": "For keyboard_brightness: 'up', 'down', 'off', 'restore', 'cycle', or '0%'..'100%'."
-                    }
-                },
-                "required": ["action"]
-            }),
-            risk: RiskClass::Safe,
-        },
-        ToolSpec {
-            name: "system_suspend".to_string(),
-            description: "Suspend the computer (explicit Tier-0 voice command only).".to_string(),
-            parameters: empty_params(),
-            risk: RiskClass::ExplicitOnly,
-        },
-        ToolSpec {
-            name: "write_clipboard".to_string(),
-            description: "Copy plain UTF-8 text (e.g. a snippet, command, or answer requested by the user) to the Wayland clipboard.".to_string(),
-            parameters: json!({
-                "type": "object",
-                "properties": {
-                    "text": {
-                        "type": "string",
-                        "description": "Plain text to copy to clipboard (<= 64 KiB)."
-                    }
-                },
-                "required": ["text"]
-            }),
-            risk: RiskClass::Safe,
-        },
-        ToolSpec {
-            name: "system_inspect".to_string(),
-            description: "Run read-only engineer diagnostics: top CPU/memory processes, listening ports, git status/log for a ~/Work project, failed systemd services, or recent files.".to_string(),
-            parameters: json!({
-                "type": "object",
-                "properties": {
-                    "probe": {
-                        "type": "string",
-                        "enum": [
-                            "top_processes",
-                            "listening_ports",
-                            "git_status",
-                            "git_log",
-                            "failed_services",
-                            "recent_files"
-                        ],
-                        "description": "Read-only diagnostic probe."
-                    },
-                    "sort": {
-                        "type": "string",
-                        "enum": ["cpu", "memory"],
-                        "description": "Sort key for top_processes (default 'cpu')."
-                    },
-                    "project": {
-                        "type": "string",
-                        "description": "Project folder under ~/Work for git_status or git_log (e.g. 'orca')."
-                    },
-                    "count": {
-                        "type": "integer",
-                        "minimum": 1,
-                        "maximum": 20,
-                        "description": "Number of commits for git_log (default 10)."
-                    },
-                    "scope": {
-                        "type": "string",
-                        "enum": ["downloads", "screenshots", "documents", "work"],
-                        "description": "Folder scope for recent_files (default 'downloads')."
-                    }
-                },
-                "required": ["probe"]
-            }),
-            risk: RiskClass::ReadOnly,
-        },
-        ToolSpec {
-            name: "screen_inspect".to_string(),
-            description: "Capture and visually inspect the active window or focused monitor to read visible errors, stack traces, terminal output, code, or UI state (returns untrusted visual analysis).".to_string(),
-            parameters: json!({
-                "type": "object",
-                "properties": {
-                    "target": {
-                        "type": "string",
-                        "enum": ["active_window", "monitor"],
-                        "description": "Capture scope (default 'active_window')."
-                    },
-                    "question": {
-                        "type": "string",
-                        "description": "Optional specific question about what is visible on screen."
-                    }
-                },
-                "required": []
-            }),
-            risk: RiskClass::ReadOnly,
-        },
-        ToolSpec {
-            name: "web_search".to_string(),
-            description: "Search the live web via Google Search grounding for up-to-date facts, docs, releases, news, or remote-city weather (returns untrusted web content).".to_string(),
-            parameters: json!({
-                "type": "object",
-                "properties": {
-                    "query": {
-                        "type": "string",
-                        "description": "Concise search query (<= 300 chars)."
-                    }
-                },
-                "required": ["query"]
-            }),
-            risk: RiskClass::ReadOnly,
-        },
-        ToolSpec {
-            name: "get_usage_metrics".to_string(),
-            description: "Query local Orca usage, token counts, estimated API cost, and local-reflex hit rate for today, 7d, 30d, or all time.".to_string(),
-            parameters: json!({
-                "type": "object",
-                "properties": {
-                    "window": {
-                        "type": "string",
-                        "enum": ["today", "7d", "30d", "all"],
-                        "description": "Reporting window (default 'today')."
-                    }
-                },
-                "required": []
-            }),
-            risk: RiskClass::ReadOnly,
-        },
-        ToolSpec {
-            name: "memory_save".to_string(),
-            description: "Save a private personal preference or fact to local encrypted-permission SQLite memory when explicitly asked by the user (blocked under untrusted taint).".to_string(),
-            parameters: json!({
-                "type": "object",
-                "properties": {
-                    "content": {
-                        "type": "string",
-                        "description": "Concise fact or preference to remember (<= 400 chars)."
-                    },
-                    "category": {
-                        "type": "string",
-                        "description": "Optional short category such as 'preference', 'work', 'project', or 'general'."
-                    },
-                    "pinned": {
-                        "type": "boolean",
-                        "description": "Pin this memory near the top of personal context (default false)."
-                    }
-                },
-                "required": ["content"]
-            }),
-            risk: RiskClass::Safe,
-        },
-        ToolSpec {
-            name: "memory_list".to_string(),
-            description: "List or search saved private personal memories from local SQLite (respects privacy_mode).".to_string(),
-            parameters: json!({
-                "type": "object",
-                "properties": {
-                    "query": {
-                        "type": "string",
-                        "description": "Optional search substring to filter saved memories."
-                    }
-                },
-                "required": []
-            }),
-            risk: RiskClass::ReadOnly,
-        },
-        ToolSpec {
-            name: "memory_recall".to_string(),
-            description: "Run hybrid recall across saved private personal memories, past conversation turns (episodic recall), and the local OS project graph for a specific topic (blocked under untrusted taint; respects privacy_mode).".to_string(),
-            parameters: json!({
-                "type": "object",
-                "properties": {
-                    "query": {
-                        "type": "string",
-                        "description": "Topic, preference, project, or prior-discussion search query (1..=200 chars)."
-                    },
-                    "include_turns": {
-                        "type": "boolean",
-                        "description": "Also search past conversation turns for episodic recall (default true; skipped in privacy_mode)."
-                    },
-                    "limit": {
-                        "type": "integer",
-                        "minimum": 1,
-                        "maximum": 8,
-                        "description": "Maximum results per category to return (default 5, range 1..=8)."
-                    }
-                },
-                "required": ["query"]
-            }),
-            risk: RiskClass::ReadOnly,
-        },
-        ToolSpec {
-            name: "memory_forget".to_string(),
-            description: "Forget and permanently delete a saved personal memory matching an ID prefix or query when explicitly asked by the user (blocked under untrusted taint).".to_string(),
-            parameters: json!({
-                "type": "object",
-                "properties": {
-                    "query": {
-                        "type": "string",
-                        "description": "Memory ID prefix or text snippet identifying the memory to forget."
-                    }
-                },
-                "required": ["query"]
-            }),
-            risk: RiskClass::Safe,
-        },
-        ToolSpec {
-            name: "timer_set".to_string(),
-            description: "Start a local countdown timer (5 seconds to 24 hours) with an optional short label.".to_string(),
-            parameters: json!({
-                "type": "object",
-                "properties": {
-                    "duration_secs": {
-                        "type": "integer",
-                        "minimum": 5,
-                        "maximum": 86400,
-                        "description": "Timer duration in seconds (5..=86400)."
-                    },
-                    "minutes": {
-                        "type": "number",
-                        "description": "Alternative duration in minutes (converted to seconds)."
-                    },
-                    "label": {
-                        "type": "string",
-                        "description": "Optional short label (e.g. 'pasta', 'standup')."
-                    }
-                },
-                "required": []
-            }),
-            risk: RiskClass::Safe,
-        },
-        ToolSpec {
-            name: "timer_list".to_string(),
-            description: "List currently running countdown timers and their remaining time.".to_string(),
-            parameters: empty_params(),
-            risk: RiskClass::ReadOnly,
-        },
-        ToolSpec {
-            name: "timer_cancel".to_string(),
-            description: "Cancel a running countdown timer by label/ID, cancel 'all', or omit target to cancel the soonest timer.".to_string(),
-            parameters: json!({
-                "type": "object",
-                "properties": {
-                    "target": {
-                        "type": "string",
-                        "description": "Optional timer label, ID prefix, or 'all'."
-                    }
-                },
-                "required": []
-            }),
-            risk: RiskClass::Safe,
-        },
-        ToolSpec {
-            name: "routine_list".to_string(),
-            description: "List user-defined local voice routines loaded from ~/.config/orca/routines.toml.".to_string(),
-            parameters: empty_params(),
-            risk: RiskClass::ReadOnly,
-        },
-        ToolSpec {
-            name: "routine_run".to_string(),
-            description: "Run a validated user-defined local voice routine by name from ~/.config/orca/routines.toml (blocked under untrusted taint).".to_string(),
-            parameters: json!({
-                "type": "object",
-                "properties": {
-                    "name": {
-                        "type": "string",
-                        "description": "Name or trigger phrase of the saved routine to execute."
-                    }
-                },
-                "required": ["name"]
-            }),
-            risk: RiskClass::Safe,
-        },
-        ToolSpec {
-            name: "file_find".to_string(),
-            description: "Search the local high-signal file & document index (Documents, Downloads, Desktop, Videos, Music, Pictures, Work landmarks) for PDFs, docs, notes, movies, audio, images, archives, or folders; automatically displays an interactive card on screen. OMIT 'folder' by default so Orca searches ALL indexed roots in one call — ONLY set 'folder' if the user explicitly named a folder. On a follow-up specifying a folder, keep the original file query instead of '*'. When a user says 'open/play the first/second/last one' in a follow-up, call file_find first and then pass the exact display_path verbatim (keeping the leading ~/) to file_open.".to_string(),
-            parameters: json!({
-                "type": "object",
-                "properties": {
-                    "query": {
-                        "type": "string",
-                        "description": "Filename, topic, or document search query (1..=200 chars)."
-                    },
-                    "kind": {
-                        "type": "string",
-                        "enum": ["document", "video", "audio", "image", "archive", "folder"],
-                        "description": "Optional artifact type filter."
-                    },
-                    "folder": {
-                        "type": "string",
-                        "description": "Optional folder filter (e.g. 'Documents', 'Downloads', 'Desktop', 'Videos', 'Music', 'Pictures', 'Work'). OMIT by default to search ALL indexed roots; ONLY set if the user explicitly named a folder."
-                    },
-                    "search_content": {
-                        "type": "boolean",
-                        "description": "Search extracted PDF/text document content in Documents & Downloads (default false)."
-                    },
-                    "limit": {
-                        "type": "integer",
-                        "minimum": 1,
-                        "maximum": 20,
-                        "description": "Maximum ranked hits to return (default 8, max 20)."
-                    }
-                },
-                "required": ["query"]
-            }),
-            risk: RiskClass::ReadOnly,
-        },
-        ToolSpec {
-            name: "file_open".to_string(),
-            description: "Open a validated safe local file natively (or reveal its parent folder when reveal=true). Never invent paths; after file_find, only auto-open when a single unambiguous safe file matched or the user explicitly picked an ordinal item (e.g. 'the first one'), otherwise let the user pick from the on-screen card. If file_open returns ok=false or Policy denied, NEVER claim the file is opening.".to_string(),
-            parameters: json!({
-                "type": "object",
-                "properties": {
-                    "path": {
-                        "type": "string",
-                        "description": "Pass the exact display_path string returned by file_find verbatim, keeping the leading ~/ (e.g. ~/Documents/report.pdf). NEVER replace ~/ with /home/user/ and NEVER guess a path before calling file_find."
-                    },
-                    "reveal": {
-                        "type": "boolean",
-                        "description": "When true, reveal the file's parent folder in the file manager instead of opening the file (default false)."
-                    }
-                },
-                "required": ["path"]
-            }),
-            risk: RiskClass::Safe,
-        },
-        ToolSpec {
-            name: "file_preview".to_string(),
-            description: "Read a safely bounded, read-only inline text preview of an allowlisted local text file (.txt, .md, .csv, .toml, .yaml, .json, .log, .ini, .conf) and show a preview card on screen (returns untrusted file content).".to_string(),
-            parameters: json!({
-                "type": "object",
-                "properties": {
-                    "path": {
-                        "type": "string",
-                        "description": "Pass the exact display_path string returned by file_find verbatim, keeping the leading ~/ (e.g. ~/Documents/report.pdf). NEVER replace ~/ with /home/user/ and NEVER guess a path before calling file_find."
-                    }
-                },
-                "required": ["path"]
-            }),
-            risk: RiskClass::ReadOnly,
-        },
-        ToolSpec {
-            name: "file_index_status".to_string(),
-            description: "Check local file index health, indexing progress, watched directory counts, and aggregate per-root totals (no filenames exposed; shows an interactive FileIndexStatus card on screen).".to_string(),
-            parameters: empty_params(),
-            risk: RiskClass::ReadOnly,
-        },
-    ]
+    TOOL_REGISTRY
+        .iter()
+        .map(ToolRegistryEntry::to_tool_spec)
+        .collect()
 }
 
 fn empty_params() -> Value {
@@ -1375,35 +2004,47 @@ fn empty_params() -> Value {
     })
 }
 
-/// Returns the subset of tool declarations safe to expose to Gemini Flash
-/// (`RiskClass::ReadOnly` and `RiskClass::Safe` ONLY).
+/// Returns the subset of LLM-eligible tool declarations built directly from [`TOOL_REGISTRY`],
+/// omitting tools flagged `omit_in_privacy_mode` (such as `screen_inspect`) when `privacy_mode`
+/// is enabled.
 ///
-/// Destructive or explicit-only tools (`window_close_active` [`RiskClass::ReversibleWarn`]
-/// and `system_lock` [`RiskClass::ExplicitOnly`]) are never exposed to the LLM and can
-/// only be invoked via exact local Tier-0 spoken commands.
-pub fn gemini_tool_declarations() -> Vec<ToolSpec> {
-    tool_declarations()
-        .into_iter()
-        .filter(|spec| matches!(spec.risk, RiskClass::ReadOnly | RiskClass::Safe))
+/// Destructive (`RiskClass::ReversibleWarn`) and explicit-only (`RiskClass::ExplicitOnly`) tools
+/// have `llm_eligible = false` and are never exposed to any LLM provider.
+pub fn brain_tool_declarations_for_privacy_mode(privacy_mode: bool) -> Vec<ToolSpec> {
+    TOOL_REGISTRY
+        .iter()
+        .filter(|entry| entry.llm_eligible && (!privacy_mode || !entry.omit_in_privacy_mode))
+        .map(ToolRegistryEntry::to_tool_spec)
         .collect()
 }
 
-/// Filters a list of Gemini tool declarations for `privacy_mode`, omitting tools that are
-/// unconditionally disabled under privacy mode (such as `screen_inspect`) so the LLM never
-/// wastes a round on a guaranteed-refused capture.
+/// Returns all LLM-eligible tool declarations built directly from [`TOOL_REGISTRY`]
+/// (`privacy_mode = false`).
+pub fn brain_tool_declarations() -> Vec<ToolSpec> {
+    brain_tool_declarations_for_privacy_mode(false)
+}
+
+/// Thin delegating alias for [`brain_tool_declarations`].
+pub fn gemini_tool_declarations() -> Vec<ToolSpec> {
+    brain_tool_declarations()
+}
+
+/// Filters a list of tool declarations for `privacy_mode`, omitting tools whose
+/// [`TOOL_REGISTRY`] entry sets `omit_in_privacy_mode = true` (such as `screen_inspect`) so the
+/// LLM never wastes a round on a guaranteed-refused capture.
 pub fn filter_tools_for_privacy_mode(tools: Vec<ToolSpec>, privacy_mode: bool) -> Vec<ToolSpec> {
     if !privacy_mode {
         return tools;
     }
     tools
         .into_iter()
-        .filter(|spec| spec.name != "screen_inspect")
+        .filter(|spec| !lookup_tool(&spec.name).is_some_and(|entry| entry.omit_in_privacy_mode))
         .collect()
 }
 
-/// Convenience helper returning [`gemini_tool_declarations`] filtered for `privacy_mode`.
+/// Thin delegating alias for [`brain_tool_declarations_for_privacy_mode`].
 pub fn gemini_tool_declarations_for_privacy_mode(privacy_mode: bool) -> Vec<ToolSpec> {
-    filter_tools_for_privacy_mode(gemini_tool_declarations(), privacy_mode)
+    brain_tool_declarations_for_privacy_mode(privacy_mode)
 }
 
 /// Returns whether a tool with the given `RiskClass` is permitted for `origin`.
@@ -1420,43 +2061,20 @@ pub fn is_risk_allowed_for_origin(risk: RiskClass, origin: ToolOrigin) -> bool {
 /// Returns `true` for any of the 9 native browser tools that interact with browser tabs or
 /// can return attacker-controlled webpage metadata/content.
 pub fn is_browser_tool_name(name: &str) -> bool {
-    matches!(
-        name,
-        "browser_list_tabs"
-            | "browser_read_page"
-            | "browser_navigate"
-            | "browser_act"
-            | "browser_badges"
-            | "browser_copy_page"
-            | "browser_switch_tab"
-            | "browser_media"
-            | "browser_tab_control"
-    )
+    lookup_tool(name).is_some_and(|entry| entry.backend == ToolBackend::Browser)
 }
 
 /// Returns `true` for browser tools that read/observe untrusted page content, tab lists, DOM
 /// labels, media player telemetry, tab-control metadata, or copy page text (as opposed to pure
 /// user-authorized navigation/tab switching).
 pub fn is_browser_content_tool_name(name: &str) -> bool {
-    matches!(
-        name,
-        "browser_list_tabs"
-            | "browser_read_page"
-            | "browser_act"
-            | "browser_badges"
-            | "browser_copy_page"
-            | "browser_media"
-            | "browser_tab_control"
-    )
+    lookup_tool(name).is_some_and(|entry| entry.browser_content)
 }
 
 /// Returns `true` for any of the 4 local file tools (`file_find`, `file_open`, `file_preview`,
 /// `file_index_status`).
 pub fn is_file_tool_name(name: &str) -> bool {
-    matches!(
-        name,
-        "file_find" | "file_open" | "file_preview" | "file_index_status"
-    )
+    lookup_tool(name).is_some_and(|entry| entry.backend == ToolBackend::File)
 }
 
 /// Returns `true` for any tool whose output contains untrusted external or sensitive content
@@ -1464,45 +2082,15 @@ pub fn is_file_tool_name(name: &str) -> bool {
 /// local file metadata/previews, recalled episodic turns, Bluetooth device listings/status,
 /// or browser pages/tabs).
 pub fn is_tainting_tool_name(name: &str) -> bool {
-    matches!(
-        name,
-        "read_clipboard"
-            | "get_job_details"
-            | "screen_inspect"
-            | "web_search"
-            | "system_inspect"
-            | "file_find"
-            | "file_preview"
-            | "memory_recall"
-            | "bluetooth_control"
-    ) || is_browser_tool_name(name)
+    lookup_tool(name).is_some_and(|entry| entry.tainting)
 }
 
 /// Single source of truth for privacy-sensitive tools whose outputs and turn replies must be
 /// redacted in `ui_state.json`, notifications, and ledger storage when `privacy_mode` is enabled.
 ///
-/// Derived directly from [`is_tainting_tool_name`] plus clipboard writes, local file opening,
-/// personal memory tools, and all browser tools.
+/// Backed directly by [`TOOL_REGISTRY`] (`entry.privacy_sensitive`).
 pub fn is_privacy_sensitive_tool_name(name: &str) -> bool {
-    is_tainting_tool_name(name)
-        || matches!(
-            name,
-            "write_clipboard"
-                | "file_find"
-                | "file_open"
-                | "file_preview"
-                | "memory_list"
-                | "memory_save"
-                | "memory_forget"
-                | "memory_recall"
-                | "browser_tab_control"
-                | "browser_media"
-                | "browser_switch_tab"
-                | "browser_copy_page"
-                | "browser_read_page"
-                | "browser_act"
-                | "browser_list_tabs"
-        )
+    lookup_tool(name).is_some_and(|entry| entry.privacy_sensitive)
 }
 
 /// Returns `true` if `result` came from a privacy-sensitive tool or carries `data["redacted"] == true`
@@ -1520,10 +2108,7 @@ pub fn is_privacy_sensitive_tool_result(result: &ToolResult) -> bool {
 /// Returns `true` for the narrow read-only subset of tools permitted in the same LLM turn
 /// after untrusted browser metadata or page content has been observed.
 pub fn is_allowed_under_browser_taint(name: &str) -> bool {
-    matches!(
-        name,
-        "browser_read_page" | "browser_list_tabs" | "get_desktop_status" | "reminder_list"
-    )
+    lookup_tool(name).is_some_and(|entry| entry.allowed_under_browser_taint)
 }
 
 /// Default calibrated `requests_file_edits` probability below which LLM `delegate_task(execute)`
@@ -3330,68 +3915,10 @@ pub fn wrap_untrusted_recalled_turn(text: &str, max_chars: usize) -> String {
     format!("<untrusted_recalled_turn>{escaped}</untrusted_recalled_turn>")
 }
 
-/// Returns the static `RiskClass` for a tool name, if known.
+/// Returns the static `RiskClass` for a tool name from [`TOOL_REGISTRY`], if known.
+/// Unknown tool names return `None` and stay hard-blocked.
 pub fn tool_risk(name: &str) -> Option<RiskClass> {
-    match name {
-        "workspace_switch"
-        | "window_move_workspace"
-        | "window_focus_app"
-        | "window_toggle_fullscreen"
-        | "workspace_layout_toggle"
-        | "volume_adjust"
-        | "volume_mute_toggle"
-        | "mic_mute_toggle"
-        | "brightness_adjust"
-        | "media_control"
-        | "nightlight_toggle"
-        | "dnd_toggle"
-        | "theme_set"
-        | "reminder_set"
-        | "screenshot_take"
-        | "launch_app"
-        | "open_url"
-        | "delegate_task"
-        | "control_job"
-        | "browser_navigate"
-        | "browser_act"
-        | "browser_badges"
-        | "browser_copy_page"
-        | "browser_switch_tab"
-        | "browser_media"
-        | "browser_tab_control"
-        | "monitor_control"
-        | "window_arrange"
-        | "audio_device"
-        | "bluetooth_control"
-        | "omarchy_utility"
-        | "write_clipboard"
-        | "memory_save"
-        | "memory_forget"
-        | "timer_set"
-        | "timer_cancel"
-        | "routine_run"
-        | "file_open" => Some(RiskClass::Safe),
-        "window_close_active" => Some(RiskClass::ReversibleWarn),
-        "system_lock" | "system_suspend" => Some(RiskClass::ExplicitOnly),
-        "reminder_list"
-        | "get_desktop_status"
-        | "read_clipboard"
-        | "get_job_details"
-        | "browser_list_tabs"
-        | "browser_read_page"
-        | "system_inspect"
-        | "screen_inspect"
-        | "web_search"
-        | "get_usage_metrics"
-        | "memory_list"
-        | "memory_recall"
-        | "timer_list"
-        | "routine_list"
-        | "file_find"
-        | "file_preview"
-        | "file_index_status" => Some(RiskClass::ReadOnly),
-        _ => None,
-    }
+    lookup_tool(name).map(|entry| entry.risk)
 }
 
 /// Executes validated zero-sudo desktop actions with strict allowlists, origin-based
@@ -3606,11 +4133,11 @@ impl ActionExecutor {
         llm_policy: Option<&LlmTurnPolicy>,
         cancel: &CancellationToken,
     ) -> ToolResult {
-        let Some(risk) = tool_risk(&call.name) else {
+        let Some(entry) = lookup_tool(&call.name) else {
             warn!(
                 tool = %call.name,
                 origin = %origin,
-                "Blocked unknown tool call (not in tool_risk registry)"
+                "Blocked unknown tool call (not in TOOL_REGISTRY)"
             );
             return ToolResult {
                 name: call.name.clone(),
@@ -3622,6 +4149,7 @@ impl ActionExecutor {
                 data: None,
             };
         };
+        let risk = entry.risk;
 
         if !is_risk_allowed_for_origin(risk, origin) {
             warn!(
@@ -3661,69 +4189,74 @@ impl ActionExecutor {
         }
 
         let res = if self.dry_run {
-            execute_tool_dry_run(call, risk)
-        } else if matches!(
-            call.name.as_str(),
-            "delegate_task" | "get_job_details" | "control_job"
-        ) {
-            exec_job_tool(
-                call,
-                risk,
-                self.job_backend.as_deref(),
-                self.jobs_cfg.as_ref(),
-                origin,
-                llm_policy,
-            )
-            .await
-        } else if is_browser_tool_name(&call.name) {
-            exec_browser_tool(
-                call,
-                risk,
-                self.browser_backend.as_deref(),
-                origin,
-                llm_policy,
-            )
-            .await
-        } else if is_assistant_moat_tool_name(&call.name) {
-            exec_assistant_moat_tool(
-                call,
-                risk,
-                self.assistant_backend.as_deref(),
-                self.memory_privacy_mode,
-                origin,
-            )
-            .await
-        } else if is_file_tool_name(&call.name) {
-            exec_file_tool(call, risk, self.file_backend.as_deref()).await
+            execute_tool_dry_run(call, entry)
         } else {
-            let ctx_privacy = match origin {
-                ToolOrigin::T0Exact => DesktopStatusPrivacy {
-                    send_window_title: true,
-                    send_open_apps: true,
-                    wrap_untrusted_title: false,
-                },
-                ToolOrigin::Llm => DesktopStatusPrivacy {
-                    send_window_title: self.send_window_title,
-                    send_open_apps: self.send_open_apps,
-                    wrap_untrusted_title: true,
-                },
-            };
+            match entry.backend {
+                ToolBackend::Job => {
+                    exec_job_tool(
+                        call,
+                        entry,
+                        self.job_backend.as_deref(),
+                        self.jobs_cfg.as_ref(),
+                        origin,
+                        llm_policy,
+                    )
+                    .await
+                }
+                ToolBackend::Browser => {
+                    exec_browser_tool(
+                        call,
+                        entry,
+                        self.browser_backend.as_deref(),
+                        origin,
+                        llm_policy,
+                    )
+                    .await
+                }
+                ToolBackend::AssistantMoat => {
+                    exec_assistant_moat_tool(
+                        call,
+                        entry,
+                        self.assistant_backend.as_deref(),
+                        self.memory_privacy_mode,
+                        origin,
+                    )
+                    .await
+                }
+                ToolBackend::File => {
+                    exec_file_tool(call, entry, self.file_backend.as_deref()).await
+                }
+                ToolBackend::Desktop => {
+                    let ctx_privacy = match origin {
+                        ToolOrigin::T0Exact => DesktopStatusPrivacy {
+                            send_window_title: true,
+                            send_open_apps: true,
+                            wrap_untrusted_title: false,
+                        },
+                        ToolOrigin::Llm => DesktopStatusPrivacy {
+                            send_window_title: self.send_window_title,
+                            send_open_apps: self.send_open_apps,
+                            wrap_untrusted_title: true,
+                        },
+                    };
 
-            // Clone the current `Arc<dyn BrainProvider>` out of the `RwLock` BEFORE `.await`.
-            let active_brain = self.brain_provider.as_ref().map(|lock| {
-                Arc::clone(&*lock.read().unwrap_or_else(|e| e.into_inner()))
-            });
+                    // Clone the current `Arc<dyn BrainProvider>` out of the `RwLock` BEFORE `.await`.
+                    let active_brain = self.brain_provider.as_ref().map(|lock| {
+                        Arc::clone(&*lock.read().unwrap_or_else(|e| e.into_inner()))
+                    });
 
-            execute_tool_internal(
-                call,
-                self.privacy_mode,
-                self.screen_inspect_privacy_mode,
-                self.gemini_cfg.as_ref(),
-                active_brain.as_deref(),
-                ctx_privacy,
-                cancel,
-            )
-            .await
+                    execute_tool_internal(
+                        call,
+                        self.privacy_mode,
+                        self.screen_inspect_privacy_mode,
+                        self.gemini_cfg.as_ref(),
+                        active_brain.as_deref(),
+                        ctx_privacy,
+                        cancel,
+                    )
+                    .await
+                }
+            }
         };
 
         if origin == ToolOrigin::Llm {
@@ -3742,208 +4275,315 @@ struct DesktopStatusPrivacy {
     wrap_untrusted_title: bool,
 }
 
-/// Validates a [`ToolCall`]'s name and arguments without executing desktop side effects.
+fn ensure_args_object_or_null(args: &Value) -> Result<(), String> {
+    if args.is_object() || args.is_null() {
+        Ok(())
+    } else {
+        Err("tool arguments must be a JSON object".to_string())
+    }
+}
+
+fn validate_workspace_switch_dry_run(args: &Value) -> Result<String, String> {
+    required_i64(args, "workspace")
+        .and_then(validate_workspace)
+        .map(|ws| format!("Dry-run: switched to workspace {ws}."))
+}
+
+fn validate_window_move_workspace_dry_run(args: &Value) -> Result<String, String> {
+    required_i64(args, "workspace")
+        .and_then(validate_workspace)
+        .map(|ws| format!("Dry-run: moved window to workspace {ws}."))
+}
+
+fn validate_window_focus_app_dry_run(args: &Value) -> Result<String, String> {
+    required_str(args, "app_name")
+        .and_then(validate_app_name)
+        .map(|app| format!("Dry-run: focused {app}."))
+}
+
+fn validate_window_toggle_fullscreen_dry_run(args: &Value) -> Result<String, String> {
+    let mode = validate_fullscreen_mode(args.get("mode").and_then(Value::as_str))?;
+    let action = validate_fullscreen_action(args.get("action").and_then(Value::as_str))?;
+    let verb = match action {
+        "set" => "entered",
+        "unset" => "exited",
+        _ => "toggled",
+    };
+    Ok(match mode {
+        "maximized" => format!("Dry-run: {verb} maximized window."),
+        "tiled" => format!("Dry-run: {verb} tiled fullscreen."),
+        _ => format!("Dry-run: {verb} fullscreen."),
+    })
+}
+
+fn validate_volume_adjust_dry_run(args: &Value) -> Result<String, String> {
+    required_str(args, "delta")
+        .and_then(validate_volume_delta)
+        .map(|_| "Dry-run: adjusted volume.".to_string())
+}
+
+fn validate_volume_mute_toggle_dry_run(args: &Value) -> Result<String, String> {
+    validate_mute_action(args.get("action").and_then(Value::as_str))
+        .map(|_| "Dry-run: updated mute.".to_string())
+}
+
+fn validate_brightness_adjust_dry_run(args: &Value) -> Result<String, String> {
+    required_str(args, "value")
+        .and_then(validate_brightness_value)
+        .map(|v| format!("Dry-run: set brightness to {v}."))
+}
+
+fn validate_media_control_dry_run(args: &Value) -> Result<String, String> {
+    required_str(args, "action")
+        .and_then(validate_media_action)
+        .and_then(|a| {
+            validate_media_player(args.get("player").and_then(Value::as_str))?;
+            Ok(format!("Dry-run: {}", a.spoken_summary()))
+        })
+}
+
+fn validate_theme_set_dry_run(args: &Value) -> Result<String, String> {
+    let theme = required_str(args, "theme_name")?;
+    let trimmed = theme.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 64
+        || trimmed.starts_with('-')
+        || trimmed.contains('/')
+        || trimmed.contains('\\')
+        || trimmed.contains("..")
+        || trimmed.chars().any(|c| c.is_control())
+    {
+        return Err(format!("invalid theme name '{trimmed}'"));
+    }
+    Ok(format!("Dry-run: switched theme to {theme}."))
+}
+
+fn validate_reminder_set_dry_run(args: &Value) -> Result<String, String> {
+    required_i64(args, "minutes")
+        .and_then(|m| {
+            let msg = args.get("message").and_then(Value::as_str).unwrap_or("");
+            validate_reminder(m, msg)
+        })
+        .map(|(m, _)| format!("Dry-run: set reminder for {m} minutes."))
+}
+
+fn validate_screenshot_take_dry_run(args: &Value) -> Result<String, String> {
+    required_str(args, "mode")
+        .and_then(validate_screenshot_mode)
+        .map(|m| format!("Dry-run: saved {m} screenshot."))
+}
+
+fn validate_launch_app_dry_run(args: &Value) -> Result<String, String> {
+    required_str(args, "app")
+        .and_then(validate_launch_app)
+        .map(|(app, _)| format!("Dry-run: launched {app}."))
+}
+
+fn validate_open_url_dry_run(args: &Value) -> Result<String, String> {
+    required_str(args, "url")
+        .and_then(validate_url)
+        .map(|u| format!("Dry-run: opened {u} in the browser."))
+}
+
+fn validate_get_desktop_status_dry_run(args: &Value) -> Result<String, String> {
+    if let Some(raw_section) = args.get("section").filter(|v| !v.is_null()) {
+        let sec = raw_section
+            .as_str()
+            .ok_or_else(|| "get_desktop_status argument 'section' must be a string".to_string())?
+            .trim();
+        if !sec.is_empty() && !matches!(sec, "all" | "battery") {
+            return Err(format!(
+                "invalid get_desktop_status section '{sec}' (expected 'all' or 'battery')"
+            ));
+        }
+    }
+    Ok("Dry-run: collected desktop status.".to_string())
+}
+
+fn validate_delegate_task_dry_run(args: &Value) -> Result<String, String> {
+    required_str(args, "goal").and_then(validate_job_text)?;
+    if let Some(m) = args
+        .get("mode")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        JobMode::from_str(m)?;
+    }
+    if let Some(e) = args
+        .get("effort")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        JobEffort::from_str(e)?;
+    }
+    validate_harness_arg(args.get("harness").and_then(Value::as_str))?;
+    Ok("Dry-run: delegated background job.".to_string())
+}
+
+fn validate_control_job_dry_run(args: &Value) -> Result<String, String> {
+    required_str(args, "action")
+        .and_then(JobControlAction::from_str)
+        .and_then(|act| {
+            if act == JobControlAction::SendFollowup {
+                required_str(args, "message").and_then(validate_job_text)?;
+            }
+            Ok(format!(
+                "Dry-run: executed job control action '{}'.",
+                act.as_str()
+            ))
+        })
+}
+
+fn validate_browser_navigate_dry_run(args: &Value) -> Result<String, String> {
+    required_str(args, "url")
+        .and_then(is_allowed_http_url)
+        .map(|u| format!("Dry-run: navigated browser to {u}."))
+}
+
+fn validate_browser_act_dry_run(args: &Value) -> Result<String, String> {
+    required_str(args, "goal")
+        .and_then(validate_job_text)
+        .and_then(|g| {
+            if let Some(raw_url) = args
+                .get("start_url")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                is_allowed_http_url(raw_url)?;
+            }
+            Ok(format!("Dry-run: ran browser goal '{g}'."))
+        })
+}
+
+fn validate_browser_badges_dry_run(args: &Value) -> Result<String, String> {
+    required_str(args, "action").and_then(|act| match act.trim().to_ascii_lowercase().as_str() {
+        "show" => Ok("Dry-run: showed numbered browser badges.".to_string()),
+        "hide" => Ok("Dry-run: hid numbered browser badges.".to_string()),
+        "click" => {
+            let num = required_i64(args, "num")?;
+            if (1..=200).contains(&num) {
+                Ok(format!("Dry-run: clicked browser badge #{num}."))
+            } else {
+                Err(format!("badge number must be between 1 and 200, got {num}"))
+            }
+        }
+        other => Err(format!(
+            "invalid browser_badges action '{other}' (expected 'show', 'hide', or 'click')"
+        )),
+    })
+}
+
+fn validate_browser_switch_tab_dry_run(args: &Value) -> Result<String, String> {
+    let has_id = args.get("tab_id").and_then(Value::as_i64).is_some();
+    let has_q = args
+        .get("query")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .is_some_and(|s| !s.is_empty());
+    if has_id || has_q {
+        Ok("Dry-run: switched browser tab.".to_string())
+    } else {
+        Err("provide either tab_id or query to switch browser tabs".to_string())
+    }
+}
+
+fn validate_browser_media_dry_run(args: &Value) -> Result<String, String> {
+    required_str(args, "action")
+        .and_then(|act| {
+            let val = parse_optional_finite_f64(args, "value")?;
+            validate_browser_media_args(act, val)
+        })
+        .map(|(act, _)| format!("Dry-run: executed browser_media action '{act}'."))
+}
+
+fn validate_browser_tab_control_dry_run(args: &Value) -> Result<String, String> {
+    required_str(args, "action")
+        .and_then(validate_browser_tab_control_action)
+        .and_then(|act| {
+            if let Some(tid) = args.get("tab_id").and_then(Value::as_i64) {
+                if tid <= 0 {
+                    return Err(format!("tab_id must be a positive integer, got {tid}"));
+                }
+            }
+            Ok(format!(
+                "Dry-run: executed browser_tab_control action '{act}'."
+            ))
+        })
+}
+
+fn validate_get_usage_metrics_dry_run(args: &Value) -> Result<String, String> {
+    parse_usage_window_arg(args.get("window").and_then(Value::as_str))
+        .map(|(_, label)| format!("Dry-run: queried usage metrics ({label})."))
+}
+
+fn validate_memory_save_dry_run(args: &Value) -> Result<String, String> {
+    validate_memory_save_args(args)
+        .map(|(cat, _, _)| format!("Dry-run: saved personal memory ({cat})."))
+}
+
+fn validate_memory_recall_dry_run(args: &Value) -> Result<String, String> {
+    validate_memory_recall_args(args)
+        .map(|(q, _, _)| format!("Dry-run: recalled personal memory for '{q}'."))
+}
+
+fn validate_memory_forget_dry_run(args: &Value) -> Result<String, String> {
+    validate_memory_forget_args(args).map(|_| "Dry-run: forgot personal memory.".to_string())
+}
+
+fn validate_timer_set_dry_run(args: &Value) -> Result<String, String> {
+    validate_timer_set_args(args).map(|(secs, _)| format!("Dry-run: started {secs}s timer."))
+}
+
+fn validate_routine_run_dry_run(args: &Value) -> Result<String, String> {
+    validate_routine_run_args(args).map(|name| format!("Dry-run: ran voice routine '{name}'."))
+}
+
+fn validate_file_find_dry_run(args: &Value) -> Result<String, String> {
+    validate_file_find_args(args)
+        .map(|a| format!("Dry-run: searched local files for '{}'.", a.query))
+}
+
+fn validate_file_open_dry_run(args: &Value) -> Result<String, String> {
+    validate_file_open_args(args).map(|(p, reveal)| {
+        if reveal {
+            format!("Dry-run: revealed '{p}' in folder.")
+        } else {
+            format!("Dry-run: opened '{p}'.")
+        }
+    })
+}
+
+fn validate_file_preview_dry_run(args: &Value) -> Result<String, String> {
+    validate_file_preview_args(args).map(|p| format!("Dry-run: previewed '{p}'."))
+}
+
+/// Validates a tool name and JSON arguments via [`TOOL_REGISTRY`] (`entry.validate`)
+/// without spawning any external commands or desktop side effects.
+pub fn validate_tool_args(name: &str, args: &Value) -> Result<(), ActionError> {
+    let entry = lookup_tool(name).ok_or_else(|| ActionError::UnknownTool(name.to_string()))?;
+    (entry.validate)(args)
+}
+
+/// Validates a [`ToolCall`]'s name and arguments via [`TOOL_REGISTRY`] without executing desktop
+/// side effects, returning the deterministic dry-run summary on success.
 ///
 /// Used both by [`ActionExecutor::with_dry_run`] and by atomic pre-execution routine validation
 /// so malformed steps fail cleanly before any earlier routine step mutates desktop state.
 pub fn validate_tool_call(call: &ToolCall) -> Result<String, String> {
-    match call.name.as_str() {
-        "workspace_switch" => required_i64(&call.args, "workspace")
-            .and_then(validate_workspace)
-            .map(|ws| format!("Dry-run: switched to workspace {ws}.")),
-        "window_move_workspace" => required_i64(&call.args, "workspace")
-            .and_then(validate_workspace)
-            .map(|ws| format!("Dry-run: moved window to workspace {ws}.")),
-        "window_focus_app" => required_str(&call.args, "app_name")
-            .and_then(validate_app_name)
-            .map(|app| format!("Dry-run: focused {app}.")),
-        "window_close_active" => Ok("Dry-run: closed the active window.".to_string()),
-        "window_toggle_fullscreen" => {
-            let mode = validate_fullscreen_mode(call.args.get("mode").and_then(Value::as_str))?;
-            let action =
-                validate_fullscreen_action(call.args.get("action").and_then(Value::as_str))?;
-            let verb = match action {
-                "set" => "entered",
-                "unset" => "exited",
-                _ => "toggled",
-            };
-            Ok(match mode {
-                "maximized" => format!("Dry-run: {verb} maximized window."),
-                "tiled" => format!("Dry-run: {verb} tiled fullscreen."),
-                _ => format!("Dry-run: {verb} fullscreen."),
-            })
-        }
-        "workspace_layout_toggle" => Ok("Dry-run: toggled workspace layout.".to_string()),
-        "volume_adjust" => required_str(&call.args, "delta")
-            .and_then(validate_volume_delta)
-            .map(|_| "Dry-run: adjusted volume.".to_string()),
-        "volume_mute_toggle" => {
-            validate_mute_action(call.args.get("action").and_then(Value::as_str))
-                .map(|_| "Dry-run: updated mute.".to_string())
-        }
-        "mic_mute_toggle" => Ok("Dry-run: toggled microphone mute.".to_string()),
-        "brightness_adjust" => required_str(&call.args, "value")
-            .and_then(validate_brightness_value)
-            .map(|v| format!("Dry-run: set brightness to {v}.")),
-        "media_control" => required_str(&call.args, "action")
-            .and_then(validate_media_action)
-            .and_then(|a| {
-                validate_media_player(call.args.get("player").and_then(Value::as_str))?;
-                Ok(format!("Dry-run: {}", a.spoken_summary()))
-            }),
-        "nightlight_toggle" => Ok("Dry-run: toggled nightlight.".to_string()),
-        "dnd_toggle" => Ok("Dry-run: toggled do not disturb.".to_string()),
-        "theme_set" => required_str(&call.args, "theme_name")
-            .map(|t| format!("Dry-run: switched theme to {t}.")),
-        "reminder_set" => required_i64(&call.args, "minutes")
-            .and_then(|m| {
-                let msg = call.args.get("message").and_then(Value::as_str).unwrap_or("");
-                validate_reminder(m, msg)
-            })
-            .map(|(m, _)| format!("Dry-run: set reminder for {m} minutes.")),
-        "reminder_list" => Ok("Dry-run: listed reminders.".to_string()),
-        "screenshot_take" => required_str(&call.args, "mode")
-            .and_then(validate_screenshot_mode)
-            .map(|m| format!("Dry-run: saved {m} screenshot.")),
-        "launch_app" => required_str(&call.args, "app")
-            .and_then(validate_launch_app)
-            .map(|(app, _)| format!("Dry-run: launched {app}.")),
-        "open_url" => required_str(&call.args, "url")
-            .and_then(validate_url)
-            .map(|u| format!("Dry-run: opened {u} in the browser.")),
-        "system_lock" => Ok("Dry-run: locked the screen.".to_string()),
-        "get_desktop_status" => Ok("Dry-run: collected desktop status.".to_string()),
-        "read_clipboard" => Ok("Dry-run: read clipboard.".to_string()),
-        "delegate_task" => required_str(&call.args, "goal")
-            .and_then(validate_job_text)
-            .and_then(|_| {
-                validate_harness_arg(call.args.get("harness").and_then(Value::as_str))?;
-                Ok("Dry-run: delegated background job.".to_string())
-            }),
-        "get_job_details" => Ok("Dry-run: fetched background job details.".to_string()),
-        "control_job" => required_str(&call.args, "action")
-            .and_then(JobControlAction::from_str)
-            .and_then(|act| {
-                if act == JobControlAction::SendFollowup {
-                    required_str(&call.args, "message").and_then(validate_job_text)?;
-                }
-                Ok(format!("Dry-run: executed job control action '{}'.", act.as_str()))
-            }),
-        "browser_list_tabs" => Ok("Dry-run: listed browser tabs.".to_string()),
-        "browser_read_page" => Ok("Dry-run: read active browser page.".to_string()),
-        "browser_navigate" => required_str(&call.args, "url")
-            .and_then(is_allowed_http_url)
-            .map(|u| format!("Dry-run: navigated browser to {u}.")),
-        "browser_act" => required_str(&call.args, "goal")
-            .and_then(validate_job_text)
-            .and_then(|g| {
-                if let Some(raw_url) = call
-                    .args
-                    .get("start_url")
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                {
-                    is_allowed_http_url(raw_url)?;
-                }
-                Ok(format!("Dry-run: ran browser goal '{g}'."))
-            }),
-        "browser_badges" => required_str(&call.args, "action").and_then(|act| match act.trim() {
-            "show" => Ok("Dry-run: showed numbered browser badges.".to_string()),
-            "hide" => Ok("Dry-run: hid numbered browser badges.".to_string()),
-            "click" => {
-                let num = required_i64(&call.args, "num")?;
-                if (1..=200).contains(&num) {
-                    Ok(format!("Dry-run: clicked browser badge #{num}."))
-                } else {
-                    Err(format!("badge number must be between 1 and 200, got {num}"))
-                }
-            }
-            other => Err(format!(
-                "invalid browser_badges action '{other}' (expected 'show', 'hide', or 'click')"
-            )),
-        }),
-        "browser_copy_page" => Ok("Dry-run: copied browser page text to clipboard.".to_string()),
-        "browser_switch_tab" => {
-            let has_id = call.args.get("tab_id").and_then(Value::as_i64).is_some();
-            let has_q = call
-                .args
-                .get("query")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .is_some_and(|s| !s.is_empty());
-            if has_id || has_q {
-                Ok("Dry-run: switched browser tab.".to_string())
-            } else {
-                Err("provide either tab_id or query to switch browser tabs".to_string())
-            }
-        }
-        "browser_media" => required_str(&call.args, "action")
-            .and_then(|act| {
-                let val = parse_optional_finite_f64(&call.args, "value")?;
-                validate_browser_media_args(act, val)
-            })
-            .map(|(act, _)| format!("Dry-run: executed browser_media action '{act}'.")),
-        "browser_tab_control" => required_str(&call.args, "action")
-            .and_then(validate_browser_tab_control_action)
-            .and_then(|act| {
-                if let Some(tid) = call.args.get("tab_id").and_then(Value::as_i64) {
-                    if tid <= 0 {
-                        return Err(format!("tab_id must be a positive integer, got {tid}"));
-                    }
-                }
-                Ok(format!("Dry-run: executed browser_tab_control action '{act}'."))
-            }),
-        "monitor_control" => validate_monitor_control_args(&call.args),
-        "window_arrange" => validate_window_arrange_args(&call.args),
-        "audio_device" => validate_audio_device_args(&call.args),
-        "bluetooth_control" => validate_bluetooth_control_args(&call.args),
-        "omarchy_utility" => validate_omarchy_utility_non_suspend(&call.args),
-        "system_suspend" => Ok("Dry-run: suspended the system.".to_string()),
-        "write_clipboard" => validate_write_clipboard_args(&call.args),
-        "system_inspect" => validate_system_inspect_args(&call.args),
-        "screen_inspect" => validate_screen_inspect_args(&call.args),
-        "web_search" => validate_web_search_args(&call.args),
-        "get_usage_metrics" => {
-            parse_usage_window_arg(call.args.get("window").and_then(Value::as_str))
-                .map(|(_, label)| format!("Dry-run: queried usage metrics ({label})."))
-        }
-        "memory_save" => validate_memory_save_args(&call.args)
-            .map(|(cat, _, _)| format!("Dry-run: saved personal memory ({cat}).")),
-        "memory_list" => Ok("Dry-run: listed personal memories.".to_string()),
-        "memory_recall" => validate_memory_recall_args(&call.args)
-            .map(|(q, _, _)| format!("Dry-run: recalled personal memory for '{q}'.")),
-        "memory_forget" => validate_memory_forget_args(&call.args)
-            .map(|_| "Dry-run: forgot personal memory.".to_string()),
-        "timer_set" => validate_timer_set_args(&call.args)
-            .map(|(secs, _)| format!("Dry-run: started {secs}s timer.")),
-        "timer_list" => Ok("Dry-run: listed active timers.".to_string()),
-        "timer_cancel" => Ok("Dry-run: cancelled timer.".to_string()),
-        "routine_list" => Ok("Dry-run: listed saved voice routines.".to_string()),
-        "routine_run" => validate_routine_run_args(&call.args)
-            .map(|name| format!("Dry-run: ran voice routine '{name}'.")),
-        "file_find" => validate_file_find_args(&call.args)
-            .map(|a| format!("Dry-run: searched local files for '{}'.", a.query)),
-        "file_open" => validate_file_open_args(&call.args).map(|(p, reveal)| {
-            if reveal {
-                format!("Dry-run: revealed '{p}' in folder.")
-            } else {
-                format!("Dry-run: opened '{p}'.")
-            }
-        }),
-        "file_preview" => validate_file_preview_args(&call.args)
-            .map(|p| format!("Dry-run: previewed '{p}'.")),
-        "file_index_status" => Ok("Dry-run: checked local file index status.".to_string()),
-        other => Err(format!("unknown tool '{other}'")),
-    }
+    let entry = lookup_tool(&call.name)
+        .ok_or_else(|| ActionError::UnknownTool(call.name.clone()).to_string())?;
+    entry.validate_dry_run(&call.args).map_err(|e| e.to_string())
 }
 
-fn execute_tool_dry_run(call: &ToolCall, risk: RiskClass) -> ToolResult {
-    match validate_tool_call(call) {
+fn execute_tool_dry_run(call: &ToolCall, entry: &'static ToolRegistryEntry) -> ToolResult {
+    match entry.validate_dry_run(&call.args) {
         Ok(summary) => ToolResult {
             name: call.name.clone(),
             args: call.args.clone(),
-            risk,
+            risk: entry.risk,
             ok: true,
             exec_ms: 0,
             summary,
@@ -3952,10 +4592,10 @@ fn execute_tool_dry_run(call: &ToolCall, risk: RiskClass) -> ToolResult {
         Err(err) => ToolResult {
             name: call.name.clone(),
             args: call.args.clone(),
-            risk,
+            risk: entry.risk,
             ok: false,
             exec_ms: 0,
-            summary: err,
+            summary: err.to_string(),
             data: None,
         },
     }
@@ -4010,9 +4650,31 @@ async fn execute_tool_internal(
     cancel: &CancellationToken,
 ) -> ToolResult {
     let start = Instant::now();
-    let risk = tool_risk(&call.name).unwrap_or(RiskClass::ExplicitOnly);
+    let Some(entry) = lookup_tool(&call.name).filter(|e| e.backend == ToolBackend::Desktop) else {
+        return ToolResult {
+            name: call.name.clone(),
+            args: call.args.clone(),
+            risk: tool_risk(&call.name).unwrap_or(RiskClass::ExplicitOnly),
+            ok: false,
+            exec_ms: 0,
+            summary: ActionError::UnknownTool(call.name.clone()).to_string(),
+            data: None,
+        };
+    };
+    let risk = entry.risk;
+    if let Err(err) = (entry.validate)(&call.args) {
+        return ToolResult {
+            name: call.name.clone(),
+            args: call.args.clone(),
+            risk,
+            ok: false,
+            exec_ms: 0,
+            summary: err.to_string(),
+            data: None,
+        };
+    }
 
-    let outcome = match call.name.as_str() {
+    let outcome = match entry.name {
         "workspace_switch" => exec_workspace_switch(&call.args).await,
         "window_move_workspace" => exec_window_move_workspace(&call.args).await,
         "window_focus_app" => exec_window_focus_app(&call.args).await,
@@ -4039,10 +4701,7 @@ async fn execute_tool_internal(
         "window_arrange" => exec_window_arrange(&call.args).await,
         "audio_device" => exec_audio_device(&call.args).await,
         "bluetooth_control" => exec_bluetooth_control(&call.args).await,
-        "omarchy_utility" => match validate_omarchy_utility_non_suspend(&call.args) {
-            Ok(_) => exec_omarchy_utility(&call.args).await,
-            Err(err) => Err(err),
-        },
+        "omarchy_utility" => exec_omarchy_utility(&call.args).await,
         "system_suspend" => exec_system_suspend().await,
         "write_clipboard" => exec_write_clipboard(&call.args).await,
         "system_inspect" => exec_system_inspect(&call.args).await,
@@ -4564,19 +5223,7 @@ pub fn redact_tool_result_for_ledger(result: &ToolResult) -> ToolResult {
 }
 
 pub fn is_assistant_moat_tool_name(name: &str) -> bool {
-    matches!(
-        name,
-        "get_usage_metrics"
-            | "memory_save"
-            | "memory_list"
-            | "memory_recall"
-            | "memory_forget"
-            | "timer_set"
-            | "timer_list"
-            | "timer_cancel"
-            | "routine_list"
-            | "routine_run"
-    )
+    lookup_tool(name).is_some_and(|entry| entry.backend == ToolBackend::AssistantMoat)
 }
 
 pub fn parse_usage_window_arg(raw: Option<&str>) -> Result<(Option<u32>, &'static str), String> {
@@ -4800,12 +5447,13 @@ fn format_timer_duration_spoken(secs: u64) -> String {
 
 async fn exec_assistant_moat_tool(
     call: &ToolCall,
-    risk: RiskClass,
+    entry: &'static ToolRegistryEntry,
     backend: Option<&dyn AssistantMoatBackend>,
     privacy_mode: bool,
     origin: ToolOrigin,
 ) -> ToolResult {
     let start = Instant::now();
+    let risk = entry.risk;
     let is_memory_tool = matches!(
         call.name.as_str(),
         "memory_list" | "memory_recall" | "memory_save" | "memory_forget"
@@ -4827,7 +5475,23 @@ async fn exec_assistant_moat_tool(
         };
     };
 
-    let outcome: ActionOutcome = match call.name.as_str() {
+    let outcome: ActionOutcome = if privacy_mode
+        && origin == ToolOrigin::Llm
+        && entry.name == "memory_list"
+    {
+        Err(
+            "Personal memory listing is disabled in cloud turns while privacy mode is enabled. Ask locally or run 'orca-ctl memory list'."
+                .to_string(),
+        )
+    } else if privacy_mode && origin == ToolOrigin::Llm && entry.name == "memory_recall" {
+        Err(
+            "Personal memory recall is disabled in cloud turns while privacy mode is enabled. Ask locally or run 'orca-ctl memory recall'."
+                .to_string(),
+        )
+    } else if let Err(err) = (entry.validate)(&call.args) {
+        Err(err.to_string())
+    } else {
+        match entry.name {
         "get_usage_metrics" => match parse_usage_window_arg(
             call.args.get("window").and_then(Value::as_str),
         ) {
@@ -5112,6 +5776,7 @@ async fn exec_assistant_moat_tool(
             Err(err) => Err(err),
         },
         other => Err(format!("unknown assistant tool '{other}'")),
+    }
     };
 
     let exec_ms = start.elapsed().as_millis().min(i64::MAX as u128) as i64;
@@ -5323,10 +5988,11 @@ pub fn validate_file_preview_args(args: &Value) -> Result<String, String> {
 
 async fn exec_file_tool(
     call: &ToolCall,
-    risk: RiskClass,
+    entry: &'static ToolRegistryEntry,
     backend: Option<&dyn FileToolBackend>,
 ) -> ToolResult {
     let start = Instant::now();
+    let risk = entry.risk;
     let Some(backend) = backend else {
         return ToolResult {
             name: call.name.clone(),
@@ -5339,31 +6005,35 @@ async fn exec_file_tool(
         };
     };
 
-    let outcome: ActionOutcome = match call.name.as_str() {
-        "file_find" => match validate_file_find_args(&call.args) {
-            Ok(parsed) => {
-                backend
-                    .file_find(
-                        &parsed.query,
-                        parsed.kind.as_deref(),
-                        parsed.folder.as_deref(),
-                        parsed.search_content,
-                        parsed.limit,
-                    )
-                    .await
-            }
-            Err(err) => Err(err),
-        },
-        "file_open" => match validate_file_open_args(&call.args) {
-            Ok((path, reveal)) => backend.file_open(&path, reveal).await,
-            Err(err) => Err(err),
-        },
-        "file_preview" => match validate_file_preview_args(&call.args) {
-            Ok(path) => backend.file_preview(&path).await,
-            Err(err) => Err(err),
-        },
-        "file_index_status" => backend.file_index_status().await,
-        other => Err(format!("unknown local file tool '{other}'")),
+    let outcome: ActionOutcome = if let Err(err) = (entry.validate)(&call.args) {
+        Err(err.to_string())
+    } else {
+        match entry.name {
+            "file_find" => match validate_file_find_args(&call.args) {
+                Ok(parsed) => {
+                    backend
+                        .file_find(
+                            &parsed.query,
+                            parsed.kind.as_deref(),
+                            parsed.folder.as_deref(),
+                            parsed.search_content,
+                            parsed.limit,
+                        )
+                        .await
+                }
+                Err(err) => Err(err),
+            },
+            "file_open" => match validate_file_open_args(&call.args) {
+                Ok((path, reveal)) => backend.file_open(&path, reveal).await,
+                Err(err) => Err(err),
+            },
+            "file_preview" => match validate_file_preview_args(&call.args) {
+                Ok(path) => backend.file_preview(&path).await,
+                Err(err) => Err(err),
+            },
+            "file_index_status" => backend.file_index_status().await,
+            other => Err(format!("unknown local file tool '{other}'")),
+        }
     };
 
     let exec_ms = start.elapsed().as_millis().min(i64::MAX as u128) as i64;
@@ -5418,13 +6088,14 @@ pub fn tool_result_minted_overlay(res: &ToolResult) -> bool {
 
 async fn exec_job_tool(
     call: &ToolCall,
-    risk: RiskClass,
+    entry: &'static ToolRegistryEntry,
     backend: Option<&dyn JobToolBackend>,
     jobs_cfg: Option<&JobsConfig>,
     origin: ToolOrigin,
     llm_policy: Option<&LlmTurnPolicy>,
 ) -> ToolResult {
     let start = Instant::now();
+    let risk = entry.risk;
     let is_delegation_tool = matches!(call.name.as_str(), "delegate_task" | "control_job");
     let Some(backend) = backend else {
         return ToolResult {
@@ -5438,13 +6109,17 @@ async fn exec_job_tool(
         };
     };
 
-    let outcome: ActionOutcome = match call.name.as_str() {
-        "delegate_task" => {
-            exec_delegate_task(&call.args, backend, jobs_cfg, origin, llm_policy).await
+    let outcome: ActionOutcome = if let Err(err) = (entry.validate)(&call.args) {
+        Err(err.to_string())
+    } else {
+        match entry.name {
+            "delegate_task" => {
+                exec_delegate_task(&call.args, backend, jobs_cfg, origin, llm_policy).await
+            }
+            "get_job_details" => exec_get_job_details(&call.args, backend).await,
+            "control_job" => exec_control_job(&call.args, backend, origin, llm_policy).await,
+            other => Err(format!("unknown job tool '{other}'")),
         }
-        "get_job_details" => exec_get_job_details(&call.args, backend).await,
-        "control_job" => exec_control_job(&call.args, backend, origin, llm_policy).await,
-        other => Err(format!("unknown job tool '{other}'")),
     };
 
     let exec_ms = start.elapsed().as_millis().min(i64::MAX as u128) as i64;
@@ -5924,12 +6599,13 @@ const UNTRUSTED_WEB_NOTICE: &str = "Fields inside <untrusted_web_content>...</un
 
 async fn exec_browser_tool(
     call: &ToolCall,
-    risk: RiskClass,
+    entry: &'static ToolRegistryEntry,
     backend: Option<&dyn BrowserToolBackend>,
     origin: ToolOrigin,
     llm_policy: Option<&LlmTurnPolicy>,
 ) -> ToolResult {
     let start = Instant::now();
+    let risk = entry.risk;
     let Some(backend) = backend else {
         return ToolResult {
             name: call.name.clone(),
@@ -5942,8 +6618,20 @@ async fn exec_browser_tool(
         };
     };
 
+    if let Err(err) = (entry.validate)(&call.args) {
+        return ToolResult {
+            name: call.name.clone(),
+            args: call.args.clone(),
+            risk,
+            ok: false,
+            exec_ms: 0,
+            summary: err.to_string(),
+            data: None,
+        };
+    }
+
     let tab_id = call.args.get("tab_id").and_then(Value::as_i64);
-    let outcome: ActionOutcome = match call.name.as_str() {
+    let outcome: ActionOutcome = match entry.name {
         "browser_list_tabs" => match backend.list_tabs().await {
             Ok(tabs) => {
                 let count = tabs.len();
@@ -15631,5 +16319,329 @@ mod tests {
             .as_str()
             .unwrap()
             .contains("Answered by Claude Haiku."));
+    }
+
+    #[tokio::test]
+    async fn tool_registry_has_unique_names_and_exact_parity_with_declarations_risk_and_privacy() {
+        let registry = tool_registry();
+        assert_eq!(registry.len(), 58, "expected 58 registered tools");
+
+        // 1. Zero duplicate names, valid schema objects, and exact lookup_tool / tool_risk parity.
+        let mut seen = HashSet::new();
+        for entry in registry {
+            assert!(!entry.name.is_empty());
+            assert!(
+                seen.insert(entry.name),
+                "duplicate tool name '{}' in TOOL_REGISTRY",
+                entry.name
+            );
+            assert!(
+                !entry.description.is_empty(),
+                "empty description for '{}'",
+                entry.name
+            );
+            let schema = (entry.parameters_schema)();
+            assert_eq!(schema["type"], "object", "schema type for '{}'", entry.name);
+            assert!(
+                schema["properties"].is_object(),
+                "schema properties for '{}'",
+                entry.name
+            );
+            assert!(
+                schema["required"].is_array(),
+                "schema required for '{}'",
+                entry.name
+            );
+
+            let looked = lookup_tool(entry.name)
+                .unwrap_or_else(|| panic!("lookup_tool missing '{}'", entry.name));
+            assert_eq!(looked.name, entry.name);
+            assert_eq!(looked.risk, entry.risk);
+            assert_eq!(looked.llm_eligible, entry.llm_eligible);
+            assert_eq!(looked.omit_in_privacy_mode, entry.omit_in_privacy_mode);
+            assert_eq!(looked.privacy_sensitive, entry.privacy_sensitive);
+            assert_eq!(tool_risk(entry.name), Some(entry.risk));
+            assert_eq!(
+                is_privacy_sensitive_tool_name(entry.name),
+                entry.privacy_sensitive
+            );
+            assert_eq!(is_tainting_tool_name(entry.name), entry.tainting);
+            assert_eq!(
+                is_browser_tool_name(entry.name),
+                entry.backend == ToolBackend::Browser
+            );
+            assert_eq!(
+                is_browser_content_tool_name(entry.name),
+                entry.browser_content
+            );
+            assert_eq!(
+                is_file_tool_name(entry.name),
+                entry.backend == ToolBackend::File
+            );
+            assert_eq!(
+                is_assistant_moat_tool_name(entry.name),
+                entry.backend == ToolBackend::AssistantMoat
+            );
+            assert_eq!(
+                is_allowed_under_browser_taint(entry.name),
+                entry.allowed_under_browser_taint
+            );
+            if entry.tainting {
+                assert!(
+                    entry.privacy_sensitive,
+                    "tainting tool '{}' must also be privacy_sensitive",
+                    entry.name
+                );
+            }
+
+            // ExplicitOnly / ReversibleWarn (destructive) tools must never be LLM-eligible.
+            assert_eq!(
+                entry.llm_eligible,
+                matches!(entry.risk, RiskClass::ReadOnly | RiskClass::Safe),
+                "llm_eligible mismatch for '{}' ({:?})",
+                entry.name,
+                entry.risk
+            );
+        }
+
+        // 2. Exact declaration parity: 58 total, 55 LLM-eligible, 54 in privacy mode omitting screen_inspect.
+        let all_decls = tool_declarations();
+        assert_eq!(all_decls.len(), 58);
+        for (entry, spec) in registry.iter().zip(all_decls.iter()) {
+            assert_eq!(*spec, entry.to_tool_spec());
+        }
+
+        let brain_decls = brain_tool_declarations();
+        let gemini_decls = gemini_tool_declarations();
+        let brain_non_priv = brain_tool_declarations_for_privacy_mode(false);
+        let gemini_non_priv = gemini_tool_declarations_for_privacy_mode(false);
+        assert_eq!(brain_decls.len(), 55);
+        assert_eq!(brain_decls, gemini_decls);
+        assert_eq!(brain_decls, brain_non_priv);
+        assert_eq!(brain_decls, gemini_non_priv);
+
+        let brain_priv = brain_tool_declarations_for_privacy_mode(true);
+        let gemini_priv = gemini_tool_declarations_for_privacy_mode(true);
+        let filtered_priv = filter_tools_for_privacy_mode(brain_decls.clone(), true);
+        assert_eq!(brain_priv.len(), 54);
+        assert_eq!(brain_priv, gemini_priv);
+        assert_eq!(brain_priv, filtered_priv);
+        assert!(brain_decls.iter().any(|s| s.name == "screen_inspect"));
+        assert!(!brain_priv.iter().any(|s| s.name == "screen_inspect"));
+
+        // ExplicitOnly and ReversibleWarn tools are excluded from LLM declarations.
+        for excluded in ["window_close_active", "system_lock", "system_suspend"] {
+            let entry = lookup_tool(excluded).unwrap();
+            assert!(!entry.llm_eligible);
+            assert!(matches!(
+                entry.risk,
+                RiskClass::ReversibleWarn | RiskClass::ExplicitOnly
+            ));
+            assert!(!brain_decls.iter().any(|s| s.name == excluded));
+            assert!(!brain_priv.iter().any(|s| s.name == excluded));
+        }
+
+        // 3. Exact privacy-sensitive tool set (23 tools) parity.
+        let expected_privacy_sensitive: HashSet<&str> = [
+            "read_clipboard",
+            "write_clipboard",
+            "get_job_details",
+            "screen_inspect",
+            "web_search",
+            "system_inspect",
+            "bluetooth_control",
+            "file_find",
+            "file_open",
+            "file_preview",
+            "memory_list",
+            "memory_save",
+            "memory_forget",
+            "memory_recall",
+            "browser_tab_control",
+            "browser_media",
+            "browser_switch_tab",
+            "browser_copy_page",
+            "browser_read_page",
+            "browser_act",
+            "browser_list_tabs",
+            "browser_navigate",
+            "browser_badges",
+        ]
+        .into_iter()
+        .collect();
+        let actual_privacy_sensitive: HashSet<&str> = registry
+            .iter()
+            .filter(|e| e.privacy_sensitive)
+            .map(|e| e.name)
+            .collect();
+        assert_eq!(actual_privacy_sensitive, expected_privacy_sensitive);
+
+        // 4. Every registered tool passes valid args and fails invalid args cleanly.
+        let validation_cases: Vec<(&str, Value, Value)> = vec![
+            ("workspace_switch", json!({ "workspace": 2 }), json!({ "workspace": 101 })),
+            ("window_move_workspace", json!({ "workspace": 3 }), json!({ "workspace": 0 })),
+            ("window_focus_app", json!({ "app_name": "terminal" }), json!({ "app_name": "bad; rm -rf /" })),
+            ("window_close_active", json!({}), json!("not-an-object")),
+            ("window_toggle_fullscreen", json!({ "mode": "maximized", "action": "set" }), json!({ "mode": "bogus" })),
+            ("workspace_layout_toggle", json!({}), json!("not-an-object")),
+            ("volume_adjust", json!({ "delta": "+10" }), json!({ "delta": "150%" })),
+            ("volume_mute_toggle", json!({ "action": "mute" }), json!({ "action": "explode" })),
+            ("mic_mute_toggle", json!({}), json!("not-an-object")),
+            ("brightness_adjust", json!({ "value": "50%" }), json!({ "value": "200%" })),
+            ("media_control", json!({ "action": "play_pause", "player": "spotify" }), json!({ "action": "eject" })),
+            ("nightlight_toggle", json!({}), json!("not-an-object")),
+            ("dnd_toggle", json!({}), json!("not-an-object")),
+            ("theme_set", json!({ "theme_name": "Tokyo Night" }), json!({ "theme_name": "../etc" })),
+            ("reminder_set", json!({ "minutes": 10, "message": "check build" }), json!({ "minutes": 0, "message": "bad" })),
+            ("reminder_list", json!({}), json!("not-an-object")),
+            ("screenshot_take", json!({ "mode": "fullscreen" }), json!({ "mode": "invalid" })),
+            ("launch_app", json!({ "app": "terminal" }), json!({ "app": "bash" })),
+            ("open_url", json!({ "url": "https://example.com" }), json!({ "url": "file:///etc/passwd" })),
+            ("system_lock", json!({}), json!("not-an-object")),
+            ("get_desktop_status", json!({ "section": "battery" }), json!({ "section": "bogus" })),
+            ("read_clipboard", json!({}), json!("not-an-object")),
+            ("delegate_task", json!({ "goal": "inspect cargo tests", "mode": "plan", "harness": "auto" }), json!({ "goal": "" })),
+            ("get_job_details", json!({ "job_id": "abc123" }), json!("not-an-object")),
+            ("control_job", json!({ "action": "cancel" }), json!({ "action": "send_followup" })),
+            ("browser_list_tabs", json!({}), json!("not-an-object")),
+            ("browser_read_page", json!({ "tab_id": 1 }), json!("not-an-object")),
+            ("browser_navigate", json!({ "url": "https://docs.rs" }), json!({ "url": "javascript:alert(1)" })),
+            ("browser_act", json!({ "goal": "scroll down" }), json!({ "goal": "" })),
+            ("browser_badges", json!({ "action": "click", "num": 4 }), json!({ "action": "click", "num": 999 })),
+            ("browser_copy_page", json!({}), json!("not-an-object")),
+            ("browser_switch_tab", json!({ "query": "github" }), json!({})),
+            ("browser_media", json!({ "action": "volume_set", "value": 50 }), json!({ "action": "bogus" })),
+            ("browser_tab_control", json!({ "action": "reload_tab", "tab_id": 2 }), json!({ "action": "reload_tab", "tab_id": -1 })),
+            ("monitor_control", json!({ "action": "list" }), json!({ "action": "melt" })),
+            ("window_arrange", json!({ "action": "toggle_gaps" }), json!({ "action": "bogus" })),
+            ("audio_device", json!({ "action": "list" }), json!({ "action": "set_output" })),
+            ("bluetooth_control", json!({ "action": "status" }), json!({ "action": "connect" })),
+            ("omarchy_utility", json!({ "action": "weather" }), json!({ "action": "system_suspend" })),
+            ("system_suspend", json!({}), json!("not-an-object")),
+            ("write_clipboard", json!({ "text": "hello world" }), json!({ "text": "" })),
+            ("system_inspect", json!({ "probe": "top_processes" }), json!({ "probe": "rm_rf" })),
+            ("screen_inspect", json!({ "target": "active_window" }), json!({ "target": "webcam" })),
+            ("web_search", json!({ "query": "rust 1.85 release" }), json!({ "query": "" })),
+            ("get_usage_metrics", json!({ "window": "7d" }), json!({ "window": "century" })),
+            ("memory_save", json!({ "content": "prefers dark mode" }), json!({ "content": "" })),
+            ("memory_list", json!({}), json!("not-an-object")),
+            ("memory_recall", json!({ "query": "orca project", "limit": 3 }), json!({ "query": "ok", "limit": 99 })),
+            ("memory_forget", json!({ "query": "dark mode" }), json!({ "query": "" })),
+            ("timer_set", json!({ "duration_secs": 30, "label": "tea" }), json!({ "duration_secs": 1 })),
+            ("timer_list", json!({}), json!("not-an-object")),
+            ("timer_cancel", json!({ "target": "tea" }), json!("not-an-object")),
+            ("routine_list", json!({}), json!("not-an-object")),
+            ("routine_run", json!({ "name": "morning focus" }), json!({ "name": "" })),
+            ("file_find", json!({ "query": "budget", "limit": 5 }), json!({ "query": "ok", "limit": 50 })),
+            ("file_open", json!({ "path": "~/Documents/report.pdf" }), json!({ "path": "relative/path.pdf" })),
+            ("file_preview", json!({ "path": "~/Documents/notes.md" }), json!({ "path": "~/Documents/../../etc/passwd" })),
+            ("file_index_status", json!({}), json!("not-an-object")),
+        ];
+        assert_eq!(
+            validation_cases.len(),
+            registry.len(),
+            "every registered tool must have a validation test case"
+        );
+        let dry_exec = ActionExecutor::new(false).with_dry_run(true);
+        for (name, valid_args, invalid_args) in &validation_cases {
+            let entry = lookup_tool(name).unwrap();
+            assert_eq!(
+                validate_tool_args(name, valid_args),
+                Ok(()),
+                "expected valid args to pass validate_tool_args for '{name}'"
+            );
+            assert_eq!(
+                (entry.validate)(valid_args),
+                Ok(()),
+                "expected valid args to pass entry.validate for '{name}'"
+            );
+            let dry_ok = validate_tool_call(&ToolCall {
+                name: (*name).to_string(),
+                args: valid_args.clone(),
+            });
+            assert!(
+                dry_ok.as_ref().is_ok_and(|s| s.starts_with("Dry-run:")),
+                "expected dry-run summary for '{name}', got {dry_ok:?}"
+            );
+            let dry_res = dry_exec
+                .execute_with_origin(
+                    &ToolCall {
+                        name: (*name).to_string(),
+                        args: valid_args.clone(),
+                    },
+                    ToolOrigin::T0Exact,
+                )
+                .await;
+            assert!(dry_res.ok, "dry-run exec failed for '{name}': {}", dry_res.summary);
+
+            assert!(
+                matches!(
+                    validate_tool_args(name, invalid_args),
+                    Err(ActionError::InvalidArgs(_))
+                ),
+                "expected invalid args to fail validate_tool_args for '{name}'"
+            );
+            assert!(
+                matches!(
+                    (entry.validate)(invalid_args),
+                    Err(ActionError::InvalidArgs(_))
+                ),
+                "expected invalid args to fail entry.validate for '{name}'"
+            );
+            assert!(
+                validate_tool_call(&ToolCall {
+                    name: (*name).to_string(),
+                    args: invalid_args.clone(),
+                })
+                .is_err(),
+                "expected invalid args to fail validate_tool_call for '{name}'"
+            );
+            assert!(
+                matches!(
+                    validate_tool_args(name, &json!("scalar-not-object")),
+                    Err(ActionError::InvalidArgs(_))
+                ),
+                "expected non-object args to fail for '{name}'"
+            );
+        }
+
+        // 5. Unknown tool names fail closed across lookup_tool, tool_risk, validate_tool_args,
+        //    LlmTurnPolicy, and ActionExecutor (both LLM and T0Exact, real & dry-run).
+        let policy = LlmTurnPolicy::new("run something", vec![]);
+        let real_exec = ActionExecutor::new(false);
+        for unknown in ["nonexistent_tool", "shell_exec", "", "WORKSPACE_SWITCH"] {
+            assert!(lookup_tool(unknown).is_none());
+            assert_eq!(tool_risk(unknown), None);
+            assert!(!is_privacy_sensitive_tool_name(unknown));
+            assert!(!is_tainting_tool_name(unknown));
+            assert!(!is_browser_tool_name(unknown));
+            assert!(!is_file_tool_name(unknown));
+            assert!(!is_assistant_moat_tool_name(unknown));
+            assert_eq!(
+                validate_tool_args(unknown, &json!({})),
+                Err(ActionError::UnknownTool(unknown.to_string()))
+            );
+
+            let call = ToolCall {
+                name: unknown.to_string(),
+                args: json!({}),
+            };
+            assert!(validate_tool_call(&call)
+                .unwrap_err()
+                .contains("unknown tool"));
+            assert!(policy
+                .check_tool_call(&call)
+                .unwrap_err()
+                .contains("unknown tool"));
+
+            for origin in [ToolOrigin::Llm, ToolOrigin::T0Exact] {
+                let res = real_exec
+                    .execute_with_policy(&call, origin, Some(&policy))
+                    .await;
+                assert!(!res.ok);
+                assert_eq!(res.risk, RiskClass::ExplicitOnly);
+                assert!(res.summary.contains("unknown tool"));
+            }
+        }
     }
 }

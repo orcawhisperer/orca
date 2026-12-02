@@ -15,12 +15,13 @@ use orca::config::{
     brain_model_display_label, build_brain_options, expand_tilde, find_unknown_config_keys,
     load_config, load_config_read_only, validate_brain_model_id,
 };
+use orca::files::FileKind;
 use orca::harness::resolve_allowed_harness_binaries;
 use orca::harness::sandbox::{
     bwrap_supports_tmp_overlay, probe_bwrap_binary, probe_pasta_binary, resolve_bwrap_bin,
     resolve_pasta_bin, HarnessKind, SandboxConfig,
 };
-use orca::ipc::{send_request, IpcError};
+use orca::ipc::{IpcClient, IpcError};
 use orca::jobs::JobManager;
 use orca::ledger::{validate_export_path, ExportDatasetOptions, ExportFormat, Ledger, MemoryItem};
 use orca::memory::{format_timer_mmss, ActiveTimer, RoutineStore, VoiceRoutine};
@@ -29,9 +30,9 @@ use orca::metrics::{
     window_label_for_days, window_since_utc, UsagePricing,
 };
 use orca::types::{
-    default_config_path, BrainProviderKind, Config, DaemonStatus, GlowMode, IpcRequest,
-    IpcResponse, JobDetail, JobEffort, JobMode, JobSummary, JobsConfig, LedgerStats, TurnRecord,
-    WakeAction,
+    default_config_path, BrainProviderKind, BrowserBadgesAction, Config, DaemonStatus, GlowMode,
+    IpcRequest, IpcResponse, JobDetail, JobEffort, JobMode, JobSummary, JobsConfig, LedgerStats,
+    TurnRecord, UsageTimeframe, WakeAction,
 };
 use orca::ui_state::UiBrainOption;
 
@@ -882,21 +883,21 @@ async fn main() -> ExitCode {
             BrowserCommand::Badges { action } => match action {
                 BrowserBadgesCommand::Show => (
                     IpcRequest::BrowserBadges {
-                        action: "show".to_string(),
+                        action: BrowserBadgesAction::Show,
                         num: None,
                     },
                     Duration::from_secs(15),
                 ),
                 BrowserBadgesCommand::Hide => (
                     IpcRequest::BrowserBadges {
-                        action: "hide".to_string(),
+                        action: BrowserBadgesAction::Hide,
                         num: None,
                     },
                     Duration::from_secs(15),
                 ),
                 BrowserBadgesCommand::Click { num } => (
                     IpcRequest::BrowserBadges {
-                        action: "click".to_string(),
+                        action: BrowserBadgesAction::Click,
                         num: Some(*num),
                     },
                     Duration::from_secs(120),
@@ -915,6 +916,7 @@ async fn main() -> ExitCode {
             (
                 IpcRequest::Usage {
                     window_days,
+                    timeframe: UsageTimeframe::from_window_days(window_days),
                     publish_card: *card,
                 },
                 Duration::from_secs(8),
@@ -1000,17 +1002,31 @@ async fn main() -> ExitCode {
                 content,
                 limit,
                 card,
-            } => (
-                IpcRequest::FilesFind {
-                    query: query.join(" "),
-                    kind: kind.clone(),
-                    folder: folder.clone(),
-                    search_content: *content,
-                    limit: *limit,
-                    card: *card,
-                },
-                Duration::from_secs(15),
-            ),
+            } => {
+                let parsed_kind = match kind.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                    Some(k) => match FileKind::parse_str(k) {
+                        Some(parsed) => Some(parsed),
+                        None => {
+                            eprintln!(
+                                "error: Invalid file kind '{k}': expected document, video, audio, image, archive, or folder."
+                            );
+                            return ExitCode::FAILURE;
+                        }
+                    },
+                    None => None,
+                };
+                (
+                    IpcRequest::FilesFind {
+                        query: query.join(" "),
+                        kind: parsed_kind,
+                        folder: folder.clone(),
+                        search_content: *content,
+                        limit: *limit,
+                        card: *card,
+                    },
+                    Duration::from_secs(15),
+                )
+            }
             FilesCmd::Open { path, reveal } => (
                 IpcRequest::FilesOpen {
                     path: resolve_cli_file_path(path),
@@ -1052,7 +1068,7 @@ async fn main() -> ExitCode {
                 };
                 (
                     IpcRequest::SetBrain {
-                        provider: kind.as_str().to_string(),
+                        provider: kind,
                         model: clean_model,
                     },
                     Duration::from_secs(5),
@@ -1084,7 +1100,8 @@ async fn main() -> ExitCode {
         }
     };
 
-    let resp = match send_request(&cfg.ipc.socket_path, &req, timeout).await {
+    let client = IpcClient::new(&cfg.ipc.socket_path);
+    let resp = match client.send_with_timeout(&req, timeout).await {
         Ok(r) => r,
         Err(ipc_err) => {
             // Only fall back to offline SQLite reads when orcad is genuinely unreachable
@@ -1391,7 +1408,9 @@ async fn main() -> ExitCode {
 }
 
 async fn handle_glow_cycle(socket_path: &Path, as_json: bool) -> ExitCode {
-    let current = match send_request(socket_path, &IpcRequest::GlowStatus, Duration::from_secs(3))
+    let client = IpcClient::new(socket_path);
+    let current = match client
+        .send_with_timeout(&IpcRequest::GlowStatus, Duration::from_secs(3))
         .await
     {
         Ok(IpcResponse::GlowStatus { mode }) => mode,
@@ -1410,12 +1429,12 @@ async fn handle_glow_cycle(socket_path: &Path, as_json: bool) -> ExitCode {
     };
 
     let next_mode = current.next_cycle();
-    let resp = match send_request(
-        socket_path,
-        &IpcRequest::SetGlowMode { mode: next_mode },
-        Duration::from_secs(5),
-    )
-    .await
+    let resp = match client
+        .send_with_timeout(
+            &IpcRequest::SetGlowMode { mode: next_mode },
+            Duration::from_secs(5),
+        )
+        .await
     {
         Ok(r) => r,
         Err(err) => {
@@ -1806,18 +1825,20 @@ fn offline_ledger_fallback_with_privacy(
         })()),
         IpcRequest::Usage {
             window_days,
+            timeframe,
             publish_card: false,
         } => Some((|| {
+            let resolved_days = UsageTimeframe::resolve_window_days(*window_days, *timeframe);
             let ledger = Ledger::open(db_path).map_err(|e| e.to_string())?;
-            let since = window_since_utc(*window_days, chrono::Utc::now());
+            let since = window_since_utc(resolved_days, chrono::Utc::now());
             let raw = ledger
                 .query_usage_snapshot_with_privacy(since.as_deref(), privacy_mode)
                 .map_err(|e| e.to_string())?;
-            let label = window_label_for_days(*window_days);
+            let label = window_label_for_days(resolved_days);
             let report = build_usage_report_with_privacy(
                 &raw,
                 &label,
-                *window_days,
+                resolved_days,
                 usage_pricing,
                 privacy_mode,
             );
@@ -1980,6 +2001,7 @@ fn format_brain_status_line(s: &DaemonStatus) -> String {
 
 fn print_status(s: &DaemonStatus) {
     println!("orcad running (pid {}, uptime {}s)", s.pid, s.uptime_secs);
+    println!("  protocol_version: {}", s.protocol_version);
     println!("  session: {}", s.session_id);
     println!("  ptt_active: {}  speaking: {}", s.ptt_active, s.speaking);
     println!(
@@ -4355,12 +4377,27 @@ mod tests {
             &JobsConfig::default(),
             &IpcRequest::Usage {
                 window_days: Some(1),
+                timeframe: Some(UsageTimeframe::Today),
                 publish_card: false,
             },
         )
         .unwrap()
         .unwrap();
         assert!(matches!(usage, IpcResponse::Usage(ref r) if r.window_days == Some(1)));
+
+        let usage_tf_only = offline_ledger_fallback(
+            &db_path,
+            &cfg_path,
+            &JobsConfig::default(),
+            &IpcRequest::Usage {
+                window_days: None,
+                timeframe: Some(UsageTimeframe::Week),
+                publish_card: false,
+            },
+        )
+        .unwrap()
+        .unwrap();
+        assert!(matches!(usage_tf_only, IpcResponse::Usage(ref r) if r.window_days == Some(7)));
 
         let forgot = offline_ledger_fallback(
             &db_path,
@@ -4918,6 +4955,7 @@ mod tests {
             }"#,
         )
         .expect("legacy DaemonStatus JSON must deserialize");
+        assert_eq!(legacy.protocol_version, orca::types::IPC_PROTOCOL_VERSION);
         assert!(legacy.brain_provider.is_none());
         assert_eq!(
             format_brain_status_line(&legacy),
@@ -5020,6 +5058,7 @@ mod tests {
             false,
             &IpcRequest::Usage {
                 window_days: Some(1),
+                timeframe: Some(UsageTimeframe::Today),
                 publish_card: false,
             },
         )

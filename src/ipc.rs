@@ -11,6 +11,7 @@ use tokio::time::timeout;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, warn};
 
+pub use crate::types::IPC_PROTOCOL_VERSION;
 use crate::types::{IpcRequest, IpcResponse};
 
 /// Maximum single IPC frame size (4 MiB) to defend against unbounded reads.
@@ -38,7 +39,106 @@ pub enum IpcError {
     Io(#[from] std::io::Error),
 }
 
-/// Sends a single newline-delimited JSON request to `orcad` over its Unix domain socket.
+/// Typed Unix domain socket IPC client for communicating with `orcad`.
+#[derive(Debug, Clone)]
+pub struct IpcClient {
+    socket_path: PathBuf,
+    default_timeout: Duration,
+}
+
+impl IpcClient {
+    /// Default per-request I/O timeout used by [`Self::new`].
+    pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(5);
+
+    /// Creates a new IPC client targeting `socket_path` with [`Self::DEFAULT_TIMEOUT`].
+    pub fn new(socket_path: impl Into<PathBuf>) -> Self {
+        Self {
+            socket_path: socket_path.into(),
+            default_timeout: Self::DEFAULT_TIMEOUT,
+        }
+    }
+
+    /// Overrides the default per-request I/O timeout.
+    pub fn with_timeout(mut self, timeout: Duration) -> Self {
+        self.default_timeout = timeout;
+        self
+    }
+
+    pub fn socket_path(&self) -> &Path {
+        &self.socket_path
+    }
+
+    /// Sends `req` using the client's default timeout, automatically injecting
+    /// `"protocol_version": IPC_PROTOCOL_VERSION` on the wire.
+    pub async fn send(&self, req: &IpcRequest) -> Result<IpcResponse, IpcError> {
+        send_request(&self.socket_path, req, self.default_timeout).await
+    }
+
+    /// Sends `req` with an explicit per-request timeout, automatically injecting
+    /// `"protocol_version": IPC_PROTOCOL_VERSION` on the wire.
+    pub async fn send_with_timeout(
+        &self,
+        req: &IpcRequest,
+        io_timeout: Duration,
+    ) -> Result<IpcResponse, IpcError> {
+        send_request(&self.socket_path, req, io_timeout).await
+    }
+}
+
+/// Serializes an [`IpcRequest`] into a newline-delimited wire frame with
+/// `"protocol_version": IPC_PROTOCOL_VERSION` injected into the JSON object,
+/// preserving the exact `"cmd": "..."` wire shape.
+fn encode_wire_request(req: &IpcRequest) -> Result<Vec<u8>, IpcError> {
+    let mut value = serde_json::to_value(req)?;
+    if let Some(obj) = value.as_object_mut() {
+        obj.insert(
+            "protocol_version".to_string(),
+            serde_json::Value::from(IPC_PROTOCOL_VERSION),
+        );
+    }
+    let mut payload = serde_json::to_vec(&value)?;
+    payload.push(b'\n');
+    Ok(payload)
+}
+
+/// Validates optional `"protocol_version"` on an incoming JSON request line and
+/// deserializes it into [`IpcRequest`].
+///
+/// - Omitting `"protocol_version"` defaults to version `1` for backward compatibility.
+/// - Version `0` or any version `> IPC_PROTOCOL_VERSION` is rejected before invoking
+///   the handler or deserializing command fields.
+fn decode_wire_request(line: &str) -> Result<IpcRequest, String> {
+    let mut value: serde_json::Value = match serde_json::from_str(line) {
+        Ok(v) => v,
+        Err(err) => {
+            return Err(format!("invalid IPC request: {err}"));
+        }
+    };
+
+    if let Some(obj) = value.as_object_mut() {
+        if let Some(raw_ver) = obj.remove("protocol_version") {
+            match raw_ver.as_u64() {
+                Some(v) if v == 0 || v > u64::from(IPC_PROTOCOL_VERSION) => {
+                    return Err(format!(
+                        "unsupported IPC protocol_version {v} (daemon supports <= {IPC_PROTOCOL_VERSION})"
+                    ));
+                }
+                Some(_) => {}
+                None => {
+                    return Err(format!(
+                        "invalid IPC request: protocol_version must be an integer in 1..={IPC_PROTOCOL_VERSION}"
+                    ));
+                }
+            }
+        }
+    }
+
+    serde_json::from_value::<IpcRequest>(value)
+        .map_err(|err| format!("invalid IPC request: {err}"))
+}
+
+/// Sends a single newline-delimited JSON request to `orcad` over its Unix domain socket,
+/// automatically injecting `"protocol_version": IPC_PROTOCOL_VERSION` on the wire.
 pub async fn send_request(
     socket_path: &Path,
     req: &IpcRequest,
@@ -52,8 +152,7 @@ pub async fn send_request(
             source,
         })?;
 
-    let mut payload = serde_json::to_vec(req)?;
-    payload.push(b'\n');
+    let payload = encode_wire_request(req)?;
 
     timeout(io_timeout, async {
         stream.write_all(&payload).await?;
@@ -185,11 +284,9 @@ where
         Err(err) => return Err(err),
     };
 
-    let response = match serde_json::from_str::<IpcRequest>(&line) {
+    let response = match decode_wire_request(&line) {
         Ok(req) => handler(req).await,
-        Err(err) => IpcResponse::Error {
-            message: format!("invalid IPC request: {err}"),
-        },
+        Err(message) => IpcResponse::Error { message },
     };
 
     let mut out = serde_json::to_vec(&response)?;
@@ -238,9 +335,13 @@ async fn read_bounded_line<R: AsyncBufReadExt + Unpin>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::files::FileKind;
     use crate::ledger::{HarnessUsageRow, ModelTokenUsage, ReflexCandidate};
     use crate::metrics::{StagePercentiles, UsageReport};
-    use crate::types::{DaemonStatus, JobEffort, JobMode, JobStatus, JobSummary, WakeAction};
+    use crate::types::{
+        BrainProviderKind, BrowserBadgesAction, DaemonStatus, JobEffort, JobMode, JobStatus,
+        JobSummary, UsageTimeframe, WakeAction,
+    };
     use std::io::Cursor;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Instant;
@@ -253,6 +354,7 @@ mod tests {
 
     fn sample_daemon_status(brain_provider: Option<&str>) -> DaemonStatus {
         DaemonStatus {
+            protocol_version: IPC_PROTOCOL_VERSION,
             running: true,
             pid: 4242,
             uptime_secs: 360,
@@ -459,9 +561,13 @@ mod tests {
                         },
                         IpcRequest::Usage {
                             window_days,
+                            timeframe,
                             publish_card,
                         } => IpcResponse::Ok {
-                            message: format!("usage:{window_days:?}:{publish_card}"),
+                            message: format!(
+                                "usage:{:?}:{publish_card}",
+                                UsageTimeframe::resolve_window_days(window_days, timeframe)
+                            ),
                         },
                         IpcRequest::MemoryList { query, limit } => IpcResponse::Ok {
                             message: format!("memlist:{query:?}:{limit}"),
@@ -641,6 +747,7 @@ mod tests {
             &sock,
             &IpcRequest::Usage {
                 window_days: Some(7),
+                timeframe: Some(UsageTimeframe::Week),
                 publish_card: true,
             },
             Duration::from_secs(2),
@@ -1143,6 +1250,7 @@ mod tests {
 
         let legacy: DaemonStatus =
             serde_json::from_str(legacy_json).expect("legacy DaemonStatus JSON must deserialize");
+        assert_eq!(legacy.protocol_version, IPC_PROTOCOL_VERSION);
         assert!(legacy.running);
         assert_eq!(legacy.pid, 12345);
         assert_eq!(legacy.uptime_secs, 90);
@@ -1219,10 +1327,17 @@ mod tests {
             },
             IpcRequest::Usage {
                 window_days: Some(30),
+                timeframe: Some(UsageTimeframe::Month),
                 publish_card: true,
             },
             IpcRequest::Usage {
                 window_days: None,
+                timeframe: None,
+                publish_card: false,
+            },
+            IpcRequest::Usage {
+                window_days: None,
+                timeframe: Some(UsageTimeframe::Today),
                 publish_card: false,
             },
             IpcRequest::UiAction {
@@ -1251,6 +1366,7 @@ mod tests {
             serde_json::from_str::<IpcRequest>(r#"{"cmd":"usage"}"#).unwrap(),
             IpcRequest::Usage {
                 window_days: None,
+                timeframe: None,
                 publish_card: false,
             }
         );
@@ -1307,9 +1423,13 @@ mod tests {
                             },
                             IpcRequest::Usage {
                                 window_days,
+                                timeframe,
                                 publish_card,
                             } => {
-                                assert_eq!(window_days, Some(30));
+                                assert_eq!(
+                                    UsageTimeframe::resolve_window_days(window_days, timeframe),
+                                    Some(30)
+                                );
                                 assert!(publish_card);
                                 IpcResponse::Usage(Box::new(usage_srv))
                             }
@@ -1404,6 +1524,7 @@ mod tests {
             &sock,
             &IpcRequest::Usage {
                 window_days: Some(30),
+                timeframe: Some(UsageTimeframe::Month),
                 publish_card: true,
             },
             Duration::from_secs(2),
@@ -1499,7 +1620,7 @@ mod tests {
             (IpcRequest::BrainStatus, r#"{"cmd":"brain_status"}"#),
             (
                 IpcRequest::SetBrain {
-                    provider: "anthropic".to_string(),
+                    provider: BrainProviderKind::Anthropic,
                     model: "claude-haiku-5-5".to_string(),
                 },
                 r#"{"cmd":"set_brain","provider":"anthropic","model":"claude-haiku-5-5"}"#,
@@ -1592,13 +1713,13 @@ mod tests {
                                 options: opts,
                             },
                             IpcRequest::SetBrain { provider, model } => {
-                                if provider == "openai" {
+                                if provider == BrainProviderKind::Openai {
                                     IpcResponse::Error {
                                         message: "OpenAI API key missing".to_string(),
                                     }
                                 } else {
                                     IpcResponse::BrainStatus {
-                                        provider,
+                                        provider: provider.as_str().to_string(),
                                         model,
                                         label: "Claude Haiku 5.5".to_string(),
                                         configured: true,
@@ -1637,7 +1758,7 @@ mod tests {
         let r2 = send_request(
             &sock,
             &IpcRequest::SetBrain {
-                provider: "anthropic".to_string(),
+                provider: BrainProviderKind::Anthropic,
                 model: "claude-haiku-5-5".to_string(),
             },
             Duration::from_secs(2),
@@ -1660,7 +1781,7 @@ mod tests {
         let r_err = send_request(
             &sock,
             &IpcRequest::SetBrain {
-                provider: "openai".to_string(),
+                provider: BrainProviderKind::Openai,
                 model: "gpt-6-luna".to_string(),
             },
             Duration::from_secs(2),
@@ -1697,6 +1818,388 @@ mod tests {
                 mode: GlowMode::Edge
             }
         ));
+
+        shutdown.cancel();
+        task.await.unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    async fn send_raw_line(sock: &Path, raw: &str) -> IpcResponse {
+        let mut stream = UnixStream::connect(sock).await.unwrap();
+        stream.write_all(raw.as_bytes()).await.unwrap();
+        if !raw.ends_with('\n') {
+            stream.write_all(b"\n").await.unwrap();
+        }
+        stream.flush().await.unwrap();
+
+        let mut reader = BufReader::new(stream);
+        let line = timeout(
+            Duration::from_secs(2),
+            read_bounded_line(&mut reader, MAX_LINE_BYTES),
+        )
+        .await
+        .expect("server must respond promptly")
+        .expect("server must return a JSON response line");
+        serde_json::from_str(&line).expect("response must be valid IpcResponse JSON")
+    }
+
+    #[tokio::test]
+    async fn protocol_version_negotiation_and_rejection_keeps_listener_healthy() {
+        // 1. Outgoing wire encoding injects `protocol_version: IPC_PROTOCOL_VERSION` while
+        //    preserving the exact `"cmd": "..."` shape and compatibility with raw serde decode.
+        let encoded_unit = encode_wire_request(&IpcRequest::Status).unwrap();
+        assert_eq!(encoded_unit.last(), Some(&b'\n'));
+        let unit_str = std::str::from_utf8(&encoded_unit).unwrap().trim();
+        let unit_val: serde_json::Value = serde_json::from_str(unit_str).unwrap();
+        assert_eq!(unit_val["cmd"], "status");
+        assert_eq!(unit_val["protocol_version"], IPC_PROTOCOL_VERSION);
+        assert_eq!(
+            serde_json::from_str::<IpcRequest>(unit_str)
+                .expect("raw serde_json must still accept wire payload with protocol_version"),
+            IpcRequest::Status
+        );
+
+        let encoded_struct = encode_wire_request(&IpcRequest::Usage {
+            window_days: None,
+            timeframe: Some(UsageTimeframe::Week),
+            publish_card: true,
+        })
+        .unwrap();
+        let struct_str = std::str::from_utf8(&encoded_struct).unwrap().trim();
+        let struct_val: serde_json::Value = serde_json::from_str(struct_str).unwrap();
+        assert_eq!(struct_val["cmd"], "usage");
+        assert_eq!(struct_val["timeframe"], "week");
+        assert_eq!(struct_val["protocol_version"], IPC_PROTOCOL_VERSION);
+        assert_eq!(
+            serde_json::from_str::<IpcRequest>(struct_str).unwrap(),
+            IpcRequest::Usage {
+                window_days: None,
+                timeframe: Some(UsageTimeframe::Week),
+                publish_card: true,
+            }
+        );
+
+        // 2. Live server protocol version checks over Unix domain socket.
+        let (dir, sock) = temp_socket_path("proto-version");
+        let server = IpcServer::bind(&sock).await.unwrap();
+        let handled = Arc::new(AtomicUsize::new(0));
+        let handled_srv = Arc::clone(&handled);
+
+        let shutdown = CancellationToken::new();
+        let shutdown_srv = shutdown.clone();
+        let task = tokio::spawn(async move {
+            server
+                .serve(shutdown_srv, move |req| {
+                    let handled = Arc::clone(&handled_srv);
+                    async move {
+                        handled.fetch_add(1, Ordering::SeqCst);
+                        match req {
+                            IpcRequest::Status => {
+                                IpcResponse::Status(sample_daemon_status(Some("gemini")))
+                            }
+                            IpcRequest::Cancel => IpcResponse::Ok {
+                                message: "cancelled".to_string(),
+                            },
+                            _ => IpcResponse::Ok {
+                                message: "ok".to_string(),
+                            },
+                        }
+                    }
+                })
+                .await
+                .unwrap();
+        });
+
+        // Legacy client omitting `protocol_version` succeeds (v1 default).
+        let r_legacy = send_raw_line(&sock, r#"{"cmd":"status"}"#).await;
+        assert!(matches!(
+            r_legacy,
+            IpcResponse::Status(ref st) if st.protocol_version == IPC_PROTOCOL_VERSION
+        ));
+        assert_eq!(handled.load(Ordering::SeqCst), 1);
+
+        // Explicit `protocol_version: 1` succeeds.
+        let r_v1 = send_raw_line(&sock, r#"{"cmd":"cancel","protocol_version":1}"#).await;
+        assert!(matches!(r_v1, IpcResponse::Ok { ref message } if message == "cancelled"));
+        assert_eq!(handled.load(Ordering::SeqCst), 2);
+
+        // Unsupported `protocol_version: 99`, `0`, and future `2` (even with unknown future cmd)
+        // are rejected cleanly BEFORE invoking handler.
+        let r_v99 = send_raw_line(&sock, r#"{"cmd":"status","protocol_version":99}"#).await;
+        assert!(
+            matches!(
+                r_v99,
+                IpcResponse::Error { ref message }
+                if message == "unsupported IPC protocol_version 99 (daemon supports <= 1)"
+            ),
+            "unexpected v99 response: {r_v99:?}"
+        );
+
+        let r_v0 = send_raw_line(&sock, r#"{"cmd":"status","protocol_version":0}"#).await;
+        assert!(
+            matches!(
+                r_v0,
+                IpcResponse::Error { ref message }
+                if message == "unsupported IPC protocol_version 0 (daemon supports <= 1)"
+            ),
+            "unexpected v0 response: {r_v0:?}"
+        );
+
+        let r_future_cmd =
+            send_raw_line(&sock, r#"{"cmd":"future_v2_command","protocol_version":2}"#).await;
+        assert!(
+            matches!(
+                r_future_cmd,
+                IpcResponse::Error { ref message }
+                if message == "unsupported IPC protocol_version 2 (daemon supports <= 1)"
+            ),
+            "expected version mismatch before command deserialization, got: {r_future_cmd:?}"
+        );
+
+        // Non-integer `protocol_version` values are also rejected cleanly before handler.
+        for bad_raw in [
+            r#"{"cmd":"status","protocol_version":"1"}"#,
+            r#"{"cmd":"status","protocol_version":-1}"#,
+            r#"{"cmd":"status","protocol_version":null}"#,
+            r#"{"cmd":"status","protocol_version":true}"#,
+        ] {
+            let resp = send_raw_line(&sock, bad_raw).await;
+            assert!(
+                matches!(resp, IpcResponse::Error { ref message } if message.contains("invalid IPC request")),
+                "expected invalid IPC request for {bad_raw}, got: {resp:?}"
+            );
+        }
+
+        // Handler count must remain 2 — zero rejected frames reached the handler.
+        assert_eq!(handled.load(Ordering::SeqCst), 2);
+
+        // Listener remains completely healthy for typed `IpcClient` requests.
+        let client = IpcClient::new(&sock).with_timeout(Duration::from_secs(2));
+        assert_eq!(client.socket_path(), sock.as_path());
+        let r_client = client.send(&IpcRequest::Status).await.unwrap();
+        assert!(matches!(
+            r_client,
+            IpcResponse::Status(ref st) if st.protocol_version == IPC_PROTOCOL_VERSION
+        ));
+        assert_eq!(handled.load(Ordering::SeqCst), 3);
+
+        shutdown.cancel();
+        task.await.unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn typed_ipc_enums_round_trip_over_serde_and_live_socket() {
+        // 1. Direct serde round-trips for all upgraded typed IPC enum variants.
+        let typed_requests = [
+            IpcRequest::Usage {
+                window_days: None,
+                timeframe: Some(UsageTimeframe::Today),
+                publish_card: false,
+            },
+            IpcRequest::Usage {
+                window_days: None,
+                timeframe: Some(UsageTimeframe::Week),
+                publish_card: true,
+            },
+            IpcRequest::Usage {
+                window_days: None,
+                timeframe: Some(UsageTimeframe::Month),
+                publish_card: false,
+            },
+            IpcRequest::Usage {
+                window_days: None,
+                timeframe: Some(UsageTimeframe::All),
+                publish_card: true,
+            },
+            IpcRequest::BrowserBadges {
+                action: BrowserBadgesAction::Show,
+                num: None,
+            },
+            IpcRequest::BrowserBadges {
+                action: BrowserBadgesAction::Hide,
+                num: None,
+            },
+            IpcRequest::BrowserBadges {
+                action: BrowserBadgesAction::Click,
+                num: Some(7),
+            },
+            IpcRequest::FilesFind {
+                query: "budget".to_string(),
+                kind: Some(FileKind::Document),
+                folder: Some("Documents".to_string()),
+                search_content: true,
+                limit: Some(5),
+                card: false,
+            },
+            IpcRequest::SetBrain {
+                provider: BrainProviderKind::OpenaiCompatible,
+                model: "local/qwen3:8b".to_string(),
+            },
+        ];
+
+        for req in &typed_requests {
+            let json = serde_json::to_string(req).expect("serialize typed IpcRequest");
+            let decoded: IpcRequest =
+                serde_json::from_str(&json).expect("deserialize typed IpcRequest");
+            assert_eq!(&decoded, req, "round-trip mismatch for {json}");
+        }
+
+        // 2. Live Unix socket round-trips via `IpcClient` + legacy raw wire strings.
+        let (dir, sock) = temp_socket_path("typed-enums");
+        let server = IpcServer::bind(&sock).await.unwrap();
+        let handled = Arc::new(AtomicUsize::new(0));
+        let handled_srv = Arc::clone(&handled);
+
+        let shutdown = CancellationToken::new();
+        let shutdown_srv = shutdown.clone();
+        let task = tokio::spawn(async move {
+            server
+                .serve(shutdown_srv, move |req| {
+                    let handled = Arc::clone(&handled_srv);
+                    async move {
+                        handled.fetch_add(1, Ordering::SeqCst);
+                        match req {
+                            IpcRequest::Usage {
+                                window_days,
+                                timeframe,
+                                publish_card,
+                            } => {
+                                let resolved =
+                                    UsageTimeframe::resolve_window_days(window_days, timeframe);
+                                IpcResponse::Ok {
+                                    message: format!(
+                                        "usage:tf={:?}:days={:?}:card={publish_card}",
+                                        timeframe.map(UsageTimeframe::as_str),
+                                        resolved
+                                    ),
+                                }
+                            }
+                            IpcRequest::BrowserBadges { action, num } => IpcResponse::Ok {
+                                message: format!("badges:{}:{:?}", action.as_str(), num),
+                            },
+                            IpcRequest::FilesFind { query, kind, .. } => IpcResponse::Ok {
+                                message: format!(
+                                    "files:{query}:{:?}",
+                                    kind.map(FileKind::as_str)
+                                ),
+                            },
+                            IpcRequest::SetBrain { provider, model } => IpcResponse::Ok {
+                                message: format!("brain:{}:{model}", provider.as_str()),
+                            },
+                            other => IpcResponse::Error {
+                                message: format!("unexpected: {other:?}"),
+                            },
+                        }
+                    }
+                })
+                .await
+                .unwrap();
+        });
+
+        let client = IpcClient::new(&sock);
+
+        let r_today = client
+            .send(&IpcRequest::Usage {
+                window_days: None,
+                timeframe: Some(UsageTimeframe::Today),
+                publish_card: false,
+            })
+            .await
+            .unwrap();
+        assert!(matches!(
+            r_today,
+            IpcResponse::Ok { ref message } if message == "usage:tf=Some(\"today\"):days=Some(1):card=false"
+        ));
+
+        let r_week_raw =
+            send_raw_line(&sock, r#"{"cmd":"usage","timeframe":"week","publish_card":true}"#).await;
+        assert!(matches!(
+            r_week_raw,
+            IpcResponse::Ok { ref message } if message == "usage:tf=Some(\"week\"):days=Some(7):card=true"
+        ));
+
+        let r_legacy_usage =
+            send_raw_line(&sock, r#"{"cmd":"usage","window_days":30,"publish_card":false}"#).await;
+        assert!(matches!(
+            r_legacy_usage,
+            IpcResponse::Ok { ref message } if message == "usage:tf=None:days=Some(30):card=false"
+        ));
+
+        let r_badges = client
+            .send(&IpcRequest::BrowserBadges {
+                action: BrowserBadgesAction::Click,
+                num: Some(12),
+            })
+            .await
+            .unwrap();
+        assert!(matches!(
+            r_badges,
+            IpcResponse::Ok { ref message } if message == "badges:click:Some(12)"
+        ));
+
+        let r_files = client
+            .send(&IpcRequest::FilesFind {
+                query: "notes".to_string(),
+                kind: Some(FileKind::Document),
+                folder: None,
+                search_content: false,
+                limit: None,
+                card: false,
+            })
+            .await
+            .unwrap();
+        assert!(matches!(
+            r_files,
+            IpcResponse::Ok { ref message } if message == "files:notes:Some(\"document\")"
+        ));
+
+        let r_brain = client
+            .send(&IpcRequest::SetBrain {
+                provider: BrainProviderKind::Anthropic,
+                model: "claude-haiku-5-5".to_string(),
+            })
+            .await
+            .unwrap();
+        assert!(matches!(
+            r_brain,
+            IpcResponse::Ok { ref message } if message == "brain:anthropic:claude-haiku-5-5"
+        ));
+
+        let count_before_invalid = handled.load(Ordering::SeqCst);
+        assert_eq!(count_before_invalid, 6);
+
+        // Invalid enum variants on wire are rejected cleanly before handler runs.
+        let bad_cases = [
+            (
+                r#"{"cmd":"usage","timeframe":"century"}"#,
+                "invalid IPC request",
+            ),
+            (
+                r#"{"cmd":"browser_badges","action":"hover"}"#,
+                "unknown badges action 'hover'",
+            ),
+            (
+                r#"{"cmd":"set_brain","provider":"mystery","model":"x"}"#,
+                "invalid brain provider 'mystery'",
+            ),
+            (
+                r#"{"cmd":"files_find","query":"a","kind":"spreadsheet"}"#,
+                "Invalid file kind 'spreadsheet'",
+            ),
+        ];
+        for (raw, expected_substr) in bad_cases {
+            let resp = send_raw_line(&sock, raw).await;
+            assert!(
+                matches!(resp, IpcResponse::Error { ref message } if message.contains(expected_substr)),
+                "expected '{expected_substr}' for {raw}, got: {resp:?}"
+            );
+        }
+        assert_eq!(
+            handled.load(Ordering::SeqCst),
+            count_before_invalid,
+            "invalid typed enum frames must not invoke handler"
+        );
 
         shutdown.cancel();
         task.await.unwrap();

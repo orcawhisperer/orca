@@ -1867,6 +1867,13 @@ pub struct TurnCacheUsage {
     pub web_search_requests: Option<u32>,
 }
 
+/// Current wire protocol version for Unix-socket IPC between `orca-ctl` and `orcad`.
+pub const IPC_PROTOCOL_VERSION: u32 = 1;
+
+fn default_ipc_protocol_version() -> u32 {
+    IPC_PROTOCOL_VERSION
+}
+
 /// Runtime wake-word toggle actions sent via `orca-ctl wake`.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -1874,6 +1881,190 @@ pub enum WakeAction {
     On,
     Off,
     Toggle,
+}
+
+impl WakeAction {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::On => "on",
+            Self::Off => "off",
+            Self::Toggle => "toggle",
+        }
+    }
+}
+
+impl fmt::Display for WakeAction {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for WakeAction {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "on" => Ok(Self::On),
+            "off" => Ok(Self::Off),
+            "toggle" => Ok(Self::Toggle),
+            other => Err(format!(
+                "invalid wake action '{other}' (expected 'on', 'off', or 'toggle')"
+            )),
+        }
+    }
+}
+
+/// Action for numbered voice badges in the active browser tab (`IpcRequest::BrowserBadges`).
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum BrowserBadgesAction {
+    Show,
+    Hide,
+    Click,
+}
+
+impl BrowserBadgesAction {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Show => "show",
+            Self::Hide => "hide",
+            Self::Click => "click",
+        }
+    }
+}
+
+impl fmt::Display for BrowserBadgesAction {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for BrowserBadgesAction {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "show" => Ok(Self::Show),
+            "hide" => Ok(Self::Hide),
+            "click" => Ok(Self::Click),
+            other => Err(format!(
+                "unknown badges action '{other}' (expected 'show', 'hide', or 'click')"
+            )),
+        }
+    }
+}
+
+/// Named reporting timeframe for usage & telemetry queries (`IpcRequest::Usage`).
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum UsageTimeframe {
+    #[default]
+    Today,
+    Week,
+    Month,
+    All,
+}
+
+impl UsageTimeframe {
+    /// Canonical lowercase `snake_case` wire representation.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Today => "today",
+            Self::Week => "week",
+            Self::Month => "month",
+            Self::All => "all",
+        }
+    }
+
+    /// Converts this named timeframe into the corresponding `window_days` query filter.
+    pub fn to_window_days(self) -> Option<u32> {
+        match self {
+            Self::Today => Some(1),
+            Self::Week => Some(7),
+            Self::Month => Some(30),
+            Self::All => None,
+        }
+    }
+
+    /// Maps a canonical `window_days` value to its named timeframe, or `None` for custom day counts.
+    pub fn from_window_days(days: Option<u32>) -> Option<Self> {
+        match days {
+            Some(1) => Some(Self::Today),
+            Some(7) => Some(Self::Week),
+            Some(30) => Some(Self::Month),
+            None => Some(Self::All),
+            Some(_) => None,
+        }
+    }
+
+    /// Resolves the effective `window_days` for [`IpcRequest::Usage`], preferring an explicit
+    /// `window_days` when present and falling back to a typed `timeframe` (`None` -> all-time).
+    pub fn resolve_window_days(window_days: Option<u32>, timeframe: Option<Self>) -> Option<u32> {
+        window_days.or_else(|| timeframe.and_then(Self::to_window_days))
+    }
+}
+
+impl fmt::Display for UsageTimeframe {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for UsageTimeframe {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "today" | "1" | "1d" | "day" => Ok(Self::Today),
+            "week" | "7" | "7d" => Ok(Self::Week),
+            "month" | "30" | "30d" => Ok(Self::Month),
+            "all" | "0" => Ok(Self::All),
+            other => Err(format!(
+                "invalid usage timeframe '{other}' (expected 'today', 'week', 'month', or 'all')"
+            )),
+        }
+    }
+}
+
+fn deserialize_browser_badges_action<'de, D>(
+    deserializer: D,
+) -> Result<BrowserBadgesAction, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let raw = String::deserialize(deserializer)?;
+    BrowserBadgesAction::from_str(&raw).map_err(serde::de::Error::custom)
+}
+
+fn deserialize_brain_provider_kind<'de, D>(deserializer: D) -> Result<BrainProviderKind, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let raw = String::deserialize(deserializer)?;
+    BrainProviderKind::from_str(&raw).map_err(serde::de::Error::custom)
+}
+
+fn deserialize_optional_file_kind<'de, D>(
+    deserializer: D,
+) -> Result<Option<crate::files::FileKind>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let opt = Option::<String>::deserialize(deserializer)?;
+    let Some(raw) = opt else {
+        return Ok(None);
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    crate::files::FileKind::parse_str(trimmed)
+        .map(Some)
+        .ok_or_else(|| {
+            serde::de::Error::custom(format!(
+                "Invalid file kind '{trimmed}': expected document, video, audio, image, archive, or folder."
+            ))
+        })
 }
 
 /// Execution mode for a delegated background job.
@@ -2245,7 +2436,8 @@ pub enum IpcRequest {
     },
     /// Show, hide, or click numbered voice badges in the active browser tab.
     BrowserBadges {
-        action: String,
+        #[serde(deserialize_with = "deserialize_browser_badges_action")]
+        action: BrowserBadgesAction,
         #[serde(default)]
         num: Option<u32>,
     },
@@ -2256,11 +2448,14 @@ pub enum IpcRequest {
     },
     /// Query live Full-Duplex Conversation Mode, AEC, and Silero VAD readiness without toggling.
     DuplexStatus,
-    /// Query usage & cost metrics over `window_days` (`Some(1|7|30)` or `None` for all-time),
-    /// optionally publishing a fresh interactive `UsageMetrics` A2UI card to the drawer.
+    /// Query usage & cost metrics over `window_days` (`Some(1|7|30)` or `None` for all-time)
+    /// and/or typed [`UsageTimeframe`], optionally publishing a fresh interactive
+    /// `UsageMetrics` A2UI card to the drawer.
     Usage {
         #[serde(default)]
         window_days: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        timeframe: Option<UsageTimeframe>,
         #[serde(default)]
         publish_card: bool,
     },
@@ -2314,8 +2509,8 @@ pub enum IpcRequest {
     /// Search the local allowlist-first file & document index (`orca-ctl files find`).
     FilesFind {
         query: String,
-        #[serde(default)]
-        kind: Option<String>,
+        #[serde(default, deserialize_with = "deserialize_optional_file_kind")]
+        kind: Option<crate::files::FileKind>,
         #[serde(default)]
         folder: Option<String>,
         #[serde(default)]
@@ -2349,7 +2544,8 @@ pub enum IpcRequest {
     BrainStatus,
     /// Swap the active LLM brain live without restarting `orcad` and persist to `config.toml` (`orca-ctl brain set`).
     SetBrain {
-        provider: String,
+        #[serde(deserialize_with = "deserialize_brain_provider_kind")]
+        provider: BrainProviderKind,
         model: String,
     },
     /// Query the live presence glow mode (`pill`, `edge`, or `off`) (`orca-ctl glow status`).
@@ -2379,6 +2575,8 @@ fn default_memory_limit() -> usize {
 /// Snapshot of live `orcad` state returned by `orca-ctl status`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct DaemonStatus {
+    #[serde(default = "default_ipc_protocol_version")]
+    pub protocol_version: u32,
     pub running: bool,
     pub pid: u32,
     pub uptime_secs: u64,
@@ -2659,7 +2857,7 @@ mod tests {
         let cases = [
             IpcRequest::FilesFind {
                 query: "tax return 2025".to_string(),
-                kind: Some("pdf".to_string()),
+                kind: Some(crate::files::FileKind::Document),
                 folder: Some("Documents".to_string()),
                 search_content: true,
                 limit: Some(15),
@@ -2982,5 +3180,157 @@ mod tests {
             let err = toml::from_str::<Config>(&format!("[brain]\napi_key_env = \"{bad}\"\n"));
             assert!(err.is_err(), "expected invalid brain.api_key_env '{bad}' to fail");
         }
+    }
+
+    #[test]
+    fn typed_ipc_enums_serde_from_str_and_wire_compat() {
+        assert_eq!(IPC_PROTOCOL_VERSION, 1);
+
+        // UsageTimeframe canonical serde, Display, FromStr, and window_days mapping.
+        assert_eq!(UsageTimeframe::default(), UsageTimeframe::Today);
+        let tf_cases = [
+            (UsageTimeframe::Today, "today", Some(1)),
+            (UsageTimeframe::Week, "week", Some(7)),
+            (UsageTimeframe::Month, "month", Some(30)),
+            (UsageTimeframe::All, "all", None),
+        ];
+        for (tf, wire, days) in tf_cases {
+            assert_eq!(tf.as_str(), wire);
+            assert_eq!(tf.to_string(), wire);
+            assert_eq!(tf.to_window_days(), days);
+            assert_eq!(UsageTimeframe::from_window_days(days), Some(tf));
+            assert_eq!(UsageTimeframe::from_str(wire).unwrap(), tf);
+            let encoded = serde_json::to_string(&tf).unwrap();
+            assert_eq!(encoded, format!("\"{wire}\""));
+            let decoded: UsageTimeframe = serde_json::from_str(&encoded).unwrap();
+            assert_eq!(decoded, tf);
+        }
+        assert_eq!(UsageTimeframe::from_window_days(Some(14)), None);
+        assert_eq!(UsageTimeframe::from_str("1d").unwrap(), UsageTimeframe::Today);
+        assert_eq!(UsageTimeframe::from_str("7").unwrap(), UsageTimeframe::Week);
+        assert_eq!(UsageTimeframe::from_str("30d").unwrap(), UsageTimeframe::Month);
+        assert_eq!(UsageTimeframe::from_str("0").unwrap(), UsageTimeframe::All);
+        assert!(UsageTimeframe::from_str("decade").is_err());
+
+        // UsageTimeframe::resolve_window_days handles legacy, typed, and custom forms.
+        assert_eq!(UsageTimeframe::resolve_window_days(None, None), None);
+        assert_eq!(
+            UsageTimeframe::resolve_window_days(None, Some(UsageTimeframe::Today)),
+            Some(1)
+        );
+        assert_eq!(
+            UsageTimeframe::resolve_window_days(None, Some(UsageTimeframe::Week)),
+            Some(7)
+        );
+        assert_eq!(
+            UsageTimeframe::resolve_window_days(None, Some(UsageTimeframe::Month)),
+            Some(30)
+        );
+        assert_eq!(
+            UsageTimeframe::resolve_window_days(None, Some(UsageTimeframe::All)),
+            None
+        );
+        assert_eq!(UsageTimeframe::resolve_window_days(Some(14), None), Some(14));
+
+        // BrowserBadgesAction canonical serde, Display, FromStr, and case-insensitive IPC decode.
+        for (act, wire) in [
+            (BrowserBadgesAction::Show, "show"),
+            (BrowserBadgesAction::Hide, "hide"),
+            (BrowserBadgesAction::Click, "click"),
+        ] {
+            assert_eq!(act.as_str(), wire);
+            assert_eq!(act.to_string(), wire);
+            assert_eq!(BrowserBadgesAction::from_str(wire).unwrap(), act);
+            assert_eq!(serde_json::to_string(&act).unwrap(), format!("\"{wire}\""));
+            let req = IpcRequest::BrowserBadges {
+                action: act,
+                num: (act == BrowserBadgesAction::Click).then_some(4),
+            };
+            let json = serde_json::to_string(&req).unwrap();
+            let decoded: IpcRequest = serde_json::from_str(&json).unwrap();
+            assert_eq!(decoded, req);
+        }
+        let upper_badges: IpcRequest =
+            serde_json::from_str(r#"{"cmd":"browser_badges","action":" SHOW "}"#).unwrap();
+        assert_eq!(
+            upper_badges,
+            IpcRequest::BrowserBadges {
+                action: BrowserBadgesAction::Show,
+                num: None,
+            }
+        );
+        let bad_badges =
+            serde_json::from_str::<IpcRequest>(r#"{"cmd":"browser_badges","action":"hover"}"#);
+        assert!(bad_badges
+            .unwrap_err()
+            .to_string()
+            .contains("unknown badges action 'hover'"));
+
+        // WakeAction Display and FromStr.
+        for (act, wire) in [
+            (WakeAction::On, "on"),
+            (WakeAction::Off, "off"),
+            (WakeAction::Toggle, "toggle"),
+        ] {
+            assert_eq!(act.as_str(), wire);
+            assert_eq!(act.to_string(), wire);
+            assert_eq!(WakeAction::from_str(wire).unwrap(), act);
+        }
+        assert!(WakeAction::from_str("invalid").is_err());
+
+        // SetBrain uses typed BrainProviderKind while preserving exact wire JSON & friendly error.
+        let set_brain: IpcRequest = serde_json::from_str(
+            r#"{"cmd":"set_brain","provider":" ANTHROPIC ","model":"claude-haiku-5-5"}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            set_brain,
+            IpcRequest::SetBrain {
+                provider: BrainProviderKind::Anthropic,
+                model: "claude-haiku-5-5".to_string(),
+            }
+        );
+        let bad_brain = serde_json::from_str::<IpcRequest>(
+            r#"{"cmd":"set_brain","provider":"bogus","model":"x"}"#,
+        );
+        assert!(bad_brain
+            .unwrap_err()
+            .to_string()
+            .contains("invalid brain provider 'bogus'"));
+
+        // FilesFind kind accepts canonical names, aliases, blank -> None, and rejects invalid values cleanly.
+        let alias_find: IpcRequest =
+            serde_json::from_str(r#"{"cmd":"files_find","query":"q","kind":"docs"}"#).unwrap();
+        assert_eq!(
+            alias_find,
+            IpcRequest::FilesFind {
+                query: "q".to_string(),
+                kind: Some(crate::files::FileKind::Document),
+                folder: None,
+                search_content: false,
+                limit: None,
+                card: false,
+            }
+        );
+        let blank_find: IpcRequest =
+            serde_json::from_str(r#"{"cmd":"files_find","query":"q","kind":"   "}"#).unwrap();
+        assert_eq!(
+            blank_find,
+            IpcRequest::FilesFind {
+                query: "q".to_string(),
+                kind: None,
+                folder: None,
+                search_content: false,
+                limit: None,
+                card: false,
+            }
+        );
+        let bad_find = serde_json::from_str::<IpcRequest>(
+            r#"{"cmd":"files_find","query":"q","kind":"spreadsheet"}"#,
+        );
+        assert!(bad_find
+            .unwrap_err()
+            .to_string()
+            .contains("Invalid file kind 'spreadsheet'"));
     }
 }

@@ -121,11 +121,12 @@ use orca::os_tools::{
 use orca::router_t0::{is_bare_wake_transcript, route_with_context, strip_wake_prefix};
 use orca::tts::{create_tts_engine, speak_stream, speak_text, SpeakOutcome};
 use orca::types::{
-    default_config_path, default_ui_state_path, AsrResult, BrainConfig, BrainProviderKind, Config,
-    DaemonStatus, EmbeddingsConfig, FilesConfig, GeminiConfig, GlowMode, IpcRequest, IpcResponse,
-    JobDetail, JobEffort, JobEvent, JobMode, JobStatus, JobSummary, JobsConfig, RiskClass,
-    RouteKind, RouterDecision, SubmitJobRequest, ToolCall, ToolOrigin, ToolResult, ToolSpec,
-    TriggerMode, TtsEngine, TurnCacheUsage, TurnRecord,
+    default_config_path, default_ui_state_path, AsrResult, BrainConfig, BrainProviderKind,
+    BrowserBadgesAction, Config, DaemonStatus, EmbeddingsConfig, FilesConfig, GeminiConfig,
+    GlowMode, IpcRequest, IpcResponse, JobDetail, JobEffort, JobEvent, JobMode, JobStatus,
+    JobSummary, JobsConfig, RiskClass, RouteKind, RouterDecision, SubmitJobRequest, ToolCall,
+    ToolOrigin, ToolResult, ToolSpec, TriggerMode, TtsEngine, TurnCacheUsage, TurnRecord,
+    UsageTimeframe, IPC_PROTOCOL_VERSION,
 };
 use orca::ui_state::{
     UiBrainOption, UiFileIndexSummary, UiRoute, UiStatePublisher, UiTriggerMode, MAX_RECENT_JOBS,
@@ -7209,7 +7210,7 @@ impl DaemonState {
         }
     }
 
-    async fn handle_set_brain(&self, provider: String, model: String) -> IpcResponse {
+    async fn handle_set_brain(&self, provider: BrainProviderKind, model: String) -> IpcResponse {
         let _swap_guard = self.config_swap_lock.lock().await;
         swap_brain_live_with_env(
             &self.brain_runtime,
@@ -7223,7 +7224,7 @@ impl DaemonState {
             &self.session,
             &self.last_file_results,
             &self.ui,
-            &provider,
+            provider.as_str(),
             &model,
             |k| std::env::var(k).ok(),
         )
@@ -7540,6 +7541,7 @@ impl DaemonState {
             .saturating_add(self.ledger.embedded_memory_count().unwrap_or(0));
         let brain_provider = self.current_brain_provider();
         DaemonStatus {
+            protocol_version: IPC_PROTOCOL_VERSION,
             running: true,
             pid: std::process::id(),
             uptime_secs: self.started_at.elapsed().as_secs(),
@@ -8067,17 +8069,19 @@ impl DaemonState {
                     };
                 };
                 let (cancel, _cancel_guard) = self.register_ipc_browser_cancel();
-                match action.trim().to_ascii_lowercase().as_str() {
-                    "show" => match browser.show_badges(None, DEFAULT_MAX_ELEMENTS, &cancel).await {
-                        Ok(res) => IpcResponse::BrowserBadges {
-                            message: format!("Showing {} numbered badges.", res.count),
-                            data: serde_json::to_value(res).unwrap_or(serde_json::Value::Null),
-                        },
-                        Err(err) => IpcResponse::Error {
-                            message: err.to_string(),
-                        },
-                    },
-                    "hide" => match browser.hide_badges(None, &cancel).await {
+                match action {
+                    BrowserBadgesAction::Show => {
+                        match browser.show_badges(None, DEFAULT_MAX_ELEMENTS, &cancel).await {
+                            Ok(res) => IpcResponse::BrowserBadges {
+                                message: format!("Showing {} numbered badges.", res.count),
+                                data: serde_json::to_value(res).unwrap_or(serde_json::Value::Null),
+                            },
+                            Err(err) => IpcResponse::Error {
+                                message: err.to_string(),
+                            },
+                        }
+                    }
+                    BrowserBadgesAction::Hide => match browser.hide_badges(None, &cancel).await {
                         Ok(res) => IpcResponse::BrowserBadges {
                             message: "Hid browser numbers.".to_string(),
                             data: serde_json::to_value(res).unwrap_or(serde_json::Value::Null),
@@ -8086,7 +8090,7 @@ impl DaemonState {
                             message: err.to_string(),
                         },
                     },
-                    "click" => match num {
+                    BrowserBadgesAction::Click => match num {
                         Some(n) => {
                             match browser
                                 .click_badge(None, n, Some(&self.browser_approver), &cancel)
@@ -8109,11 +8113,6 @@ impl DaemonState {
                         None => IpcResponse::Error {
                             message: "badge number is required for 'click'".to_string(),
                         },
-                    },
-                    other => IpcResponse::Error {
-                        message: format!(
-                            "unknown badges action '{other}' (expected 'show', 'hide', or 'click')"
-                        ),
                     },
                 }
             }
@@ -8175,13 +8174,15 @@ impl DaemonState {
             }
             IpcRequest::Usage {
                 window_days,
+                timeframe,
                 publish_card,
             } => {
+                let resolved_days = UsageTimeframe::resolve_window_days(window_days, timeframe);
                 let res = if publish_card {
-                    self.publish_usage_card(window_days, false).await
+                    self.publish_usage_card(resolved_days, false).await
                 } else {
                     self.refresh_usage_summary().await;
-                    self.query_usage_report(window_days).await
+                    self.query_usage_report(resolved_days).await
                 };
                 match res {
                     Ok(report) => IpcResponse::Usage(Box::new(report)),
@@ -8354,22 +8355,9 @@ impl DaemonState {
                         message: "File search query cannot be empty.".to_string(),
                     };
                 }
-                let parsed_kind = match kind.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-                    Some(k) => match FileKind::parse_str(k) {
-                        Some(parsed) => Some(parsed),
-                        None => {
-                            return IpcResponse::Error {
-                                message: format!(
-                                    "Invalid file kind '{k}': expected document, video, audio, image, archive, or folder."
-                                ),
-                            };
-                        }
-                    },
-                    None => None,
-                };
                 let search_query = FileSearchQuery {
                     query: trimmed_q.clone(),
-                    kind: parsed_kind,
+                    kind,
                     folder: folder
                         .as_deref()
                         .map(str::trim)

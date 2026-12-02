@@ -16,34 +16,34 @@ use crate::types::{ToolResult, ToolSpec};
 /// continue compiling unchanged.
 #[derive(Debug, Error)]
 pub enum BrainError {
-    #[error("Gemini API key is not configured. Set GEMINI_API_KEY or gemini.api_key in ~/.config/orca/config.toml.")]
+    #[error("Brain API key is not configured. Configure your provider API key via environment variable or ~/.config/orca/config.toml.")]
     MissingApiKey,
 
-    #[error("Invalid Gemini API key header format.")]
+    #[error("Invalid brain API key header format.")]
     InvalidApiKeyFormat,
 
-    #[error("Invalid Gemini model identifier '{model}': {reason}")]
+    #[error("Invalid brain model identifier '{model}': {reason}")]
     InvalidModelName { model: String, reason: String },
 
-    #[error("Configured Gemini model '{model}' was not found or does not support generateContent. Try one of: {suggestions}")]
+    #[error("Configured brain model '{model}' was not found or is unsupported. Try one of: {suggestions}")]
     ModelNotFound { model: String, suggestions: String },
 
-    #[error("Failed to initialize Gemini HTTP client: {0}")]
+    #[error("Failed to initialize brain HTTP client: {0}")]
     ClientInit(String),
 
-    #[error("Gemini API error (HTTP {status}): {message}")]
+    #[error("Brain API error (HTTP {status}): {message}")]
     ApiError { status: u16, message: String },
 
-    #[error("Gemini network/transport error: {0}")]
+    #[error("Brain network/transport error: {0}")]
     Transport(String),
 
-    #[error("Gemini request timed out after {0}s")]
+    #[error("Brain request timed out after {0}s")]
     Timeout(u64),
 
-    #[error("Failed to parse Gemini response: {0}")]
+    #[error("Failed to parse brain response: {0}")]
     Parse(String),
 
-    #[error("Gemini request cancelled")]
+    #[error("Brain request cancelled")]
     Cancelled,
 
     #[error("Capability unsupported by brain provider: {0}")]
@@ -326,4 +326,40 @@ pub struct TurnPromptContext {
     /// Optional bounded `<user_memory>...</user_memory>` block from private local memories
     /// (already formatted & omitted when `privacy_mode` is enabled).
     pub user_memory: Option<String>,
+}
+
+/// Output of a multi-round streaming + tool-calling brain turn (`src/brain/orchestrator.rs`).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct TurnOutput {
+    pub model_id: String,
+    pub thinking_level: Option<String>,
+    pub reply_text: String,
+    pub tool_results: Vec<ToolResult>,
+    pub prompt_tokens: Option<i64>,
+    pub completion_tokens: Option<i64>,
+    #[serde(default)]
+    pub cache_read_tokens: Option<i64>,
+    #[serde(default)]
+    pub cache_creation_tokens: Option<i64>,
+    #[serde(default)]
+    pub web_search_requests: u32,
+    pub latency_route_ms: i64,
+    pub latency_exec_ms: i64,
+    pub cancelled: bool,
+}
+
+impl From<TurnOutput> for crate::types::GeminiTurnOutput {
+    fn from(out: TurnOutput) -> Self {
+        Self {
+            model_id: out.model_id,
+            thinking_level: out.thinking_level,
+            reply_text: out.reply_text,
+            tool_results: out.tool_results,
+            prompt_tokens: out.prompt_tokens,
+            completion_tokens: out.completion_tokens,
+            latency_route_ms: out.latency_route_ms,
+            latency_exec_ms: out.latency_exec_ms,
+            cancelled: out.cancelled,
+        }
+    }
 }

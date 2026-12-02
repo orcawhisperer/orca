@@ -21,6 +21,7 @@ use crate::embed::{
     RRF_DEFAULT_K,
 };
 use crate::types::{LedgerStats, RiskClass, RouteKind, ToolResult, TriggerMode, TurnRecord};
+pub use crate::types::TurnCacheUsage;
 
 /// Locked training dataset JSONL schema version (`schema_version: 1`).
 pub const TRAINING_SCHEMA_VERSION: u32 = 1;
@@ -183,12 +184,18 @@ pub struct GraphFact {
     pub valid_from: String,
 }
 
-/// Aggregated token counts for a single model identifier across a usage window.
+/// Aggregated token, cache, and native web-search counts for a single model identifier across a usage window.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ModelTokenUsage {
     pub model_id: String,
     pub prompt_tokens: u64,
     pub completion_tokens: u64,
+    #[serde(default)]
+    pub cache_read_tokens: i64,
+    #[serde(default)]
+    pub cache_creation_tokens: i64,
+    #[serde(default)]
+    pub web_search_requests: u64,
 }
 
 /// Aggregated delegated background job statistics grouped by harness (`agy`/`claude`/`codex`).
@@ -352,7 +359,12 @@ CREATE TABLE IF NOT EXISTS turns (
   decision_ms            INTEGER,
 
   -- Explicit FTS5/episodic opt-out flag (e.g. untrusted/tainted turns)
-  fts_excluded           INTEGER NOT NULL DEFAULT 0
+  fts_excluded           INTEGER NOT NULL DEFAULT 0,
+
+  -- Multi-provider prompt caching & native web search billing telemetry
+  cache_read_tokens      INTEGER,
+  cache_creation_tokens  INTEGER,
+  web_search_requests    INTEGER
 );
 
 CREATE INDEX IF NOT EXISTS idx_turns_ts_utc ON turns(ts_utc);
@@ -461,6 +473,18 @@ const MIGRATION_COLUMNS: &[(&str, &str)] = &[
     (
         "fts_excluded",
         "ALTER TABLE turns ADD COLUMN fts_excluded INTEGER NOT NULL DEFAULT 0",
+    ),
+    (
+        "cache_read_tokens",
+        "ALTER TABLE turns ADD COLUMN cache_read_tokens INTEGER",
+    ),
+    (
+        "cache_creation_tokens",
+        "ALTER TABLE turns ADD COLUMN cache_creation_tokens INTEGER",
+    ),
+    (
+        "web_search_requests",
+        "ALTER TABLE turns ADD COLUMN web_search_requests INTEGER",
     ),
 ];
 
@@ -593,6 +617,17 @@ impl Ledger {
         rec: &TurnRecord,
         index_in_fts: bool,
     ) -> Result<(), LedgerError> {
+        self.insert_turn_with_cache(rec, index_in_fts, TurnCacheUsage::default())
+    }
+
+    /// Inserts a completed `TurnRecord` along with optional multi-provider prompt-caching and
+    /// native web-search billing telemetry into the `turns` table in a single transaction.
+    pub fn insert_turn_with_cache(
+        &self,
+        rec: &TurnRecord,
+        index_in_fts: bool,
+        cache: TurnCacheUsage,
+    ) -> Result<(), LedgerError> {
         let open_apps_json = serde_json::to_string(&rec.open_apps)?;
         let tool_calls_json = serde_json::to_string(&rec.tool_calls)?;
         let route_str = rec.route.as_str();
@@ -605,6 +640,9 @@ impl Ledger {
                 &rec.tool_calls,
             );
         let fts_excluded = i32::from(!index_in_fts);
+        let cache_read_tokens = cache.cache_read_tokens.map(|v| v.max(0));
+        let cache_creation_tokens = cache.cache_creation_tokens.map(|v| v.max(0));
+        let web_search_requests = cache.web_search_requests.map(i64::from);
 
         let conn = self.conn.lock().map_err(|_| LedgerError::LockPoisoned)?;
         let tx = conn.unchecked_transaction()?;
@@ -618,7 +656,8 @@ impl Ledger {
                 tool_calls_json, reply_text, error_text,
                 latency_asr_ms, latency_route_ms, latency_exec_ms, latency_ttfa_ms, latency_total_ms,
                 barge_in_interrupted, user_feedback, correction_note,
-                thread_id, discourse_mode, decision_json, decision_ms, fts_excluded
+                thread_id, discourse_mode, decision_json, decision_ms, fts_excluded,
+                cache_read_tokens, cache_creation_tokens, web_search_requests
             ) VALUES (
                 ?1, ?2, ?3,
                 ?4, ?5, ?6, ?7,
@@ -627,7 +666,8 @@ impl Ledger {
                 ?18, ?19, ?20,
                 ?21, ?22, ?23, ?24, ?25,
                 ?26, ?27, ?28,
-                ?29, ?30, ?31, ?32, ?33
+                ?29, ?30, ?31, ?32, ?33,
+                ?34, ?35, ?36
             )
             "#,
             params![
@@ -664,6 +704,9 @@ impl Ledger {
                 rec.decision_json,
                 rec.decision_ms,
                 fts_excluded,
+                cache_read_tokens,
+                cache_creation_tokens,
+                web_search_requests,
             ],
         )?;
         if should_index {
@@ -703,6 +746,53 @@ impl Ledger {
         }
 
         Ok(())
+    }
+
+    /// Updates prompt-caching and native web-search billing counters on an already-inserted turn.
+    /// Returns `Ok(true)` if the turn row existed and was updated, or `Ok(false)` otherwise.
+    pub fn record_turn_cache_usage(
+        &self,
+        turn_id: &str,
+        cache_read_tokens: Option<i64>,
+        cache_creation_tokens: Option<i64>,
+        web_search_requests: Option<u32>,
+    ) -> Result<bool, LedgerError> {
+        let conn = self.conn.lock().map_err(|_| LedgerError::LockPoisoned)?;
+        let updated = conn.execute(
+            r#"
+            UPDATE turns
+            SET cache_read_tokens = ?1,
+                cache_creation_tokens = ?2,
+                web_search_requests = ?3
+            WHERE id = ?4
+            "#,
+            params![
+                cache_read_tokens.map(|v| v.max(0)),
+                cache_creation_tokens.map(|v| v.max(0)),
+                web_search_requests.map(i64::from),
+                turn_id,
+            ],
+        )?;
+        Ok(updated > 0)
+    }
+
+    /// Returns stored prompt-caching and native web-search counters for `turn_id`, if present.
+    pub fn get_turn_cache_usage(&self, turn_id: &str) -> Result<Option<TurnCacheUsage>, LedgerError> {
+        let conn = self.conn.lock().map_err(|_| LedgerError::LockPoisoned)?;
+        conn.query_row(
+            "SELECT cache_read_tokens, cache_creation_tokens, web_search_requests FROM turns WHERE id = ?1",
+            params![turn_id],
+            |r| {
+                let ws_raw: Option<i64> = r.get(2)?;
+                Ok(TurnCacheUsage {
+                    cache_read_tokens: r.get(0)?,
+                    cache_creation_tokens: r.get(1)?,
+                    web_search_requests: ws_raw.map(|v| v.max(0).min(i64::from(u32::MAX)) as u32),
+                })
+            },
+        )
+        .optional()
+        .map_err(LedgerError::from)
     }
 
     /// Deletes turns older than `retention_days` (`0` = keep forever, returns `Ok(0)`).
@@ -3029,11 +3119,19 @@ impl Ledger {
         let mut snap = RawUsageSnapshot::default();
 
         // 1. Aggregate `turns` table.
-        let mut turns_flash_tokens: HashMap<String, (u64, u64)> = HashMap::new();
-        let mut turns_decision_tokens: HashMap<String, (u64, u64)> = HashMap::new();
+        #[derive(Clone, Copy, Default)]
+        struct ModelUsageAccum {
+            prompt_tokens: u64,
+            completion_tokens: u64,
+            cache_read_tokens: i64,
+            cache_creation_tokens: i64,
+            web_search_requests: u64,
+        }
+        let mut turns_flash_tokens: HashMap<String, ModelUsageAccum> = HashMap::new();
+        let mut turns_decision_tokens: HashMap<String, ModelUsageAccum> = HashMap::new();
         let mut tool_map: HashMap<String, u64> = HashMap::new();
         let mut turns_with_decision: u64 = 0;
-        let mut tool_web_search_calls: u64 = 0;
+        let mut turns_effective_web_searches: u64 = 0;
         let mut tool_screen_inspect_calls: u64 = 0;
 
         #[derive(Default)]
@@ -3052,7 +3150,8 @@ impl Ledger {
                     ts_utc, route, model_id, prompt_tokens, completion_tokens,
                     tool_calls_json, transcript_raw, reply_text,
                     latency_asr_ms, latency_route_ms, latency_exec_ms, latency_ttfa_ms, latency_total_ms,
-                    barge_in_interrupted, user_feedback, decision_json, decision_ms
+                    barge_in_interrupted, user_feedback, decision_json, decision_ms,
+                    COALESCE(cache_read_tokens, 0), COALESCE(cache_creation_tokens, 0), COALESCE(web_search_requests, 0)
                 FROM turns
                 WHERE ts_utc >= ?1
                 "#
@@ -3062,7 +3161,8 @@ impl Ledger {
                     ts_utc, route, model_id, prompt_tokens, completion_tokens,
                     tool_calls_json, transcript_raw, reply_text,
                     latency_asr_ms, latency_route_ms, latency_exec_ms, latency_ttfa_ms, latency_total_ms,
-                    barge_in_interrupted, user_feedback, decision_json, decision_ms
+                    barge_in_interrupted, user_feedback, decision_json, decision_ms,
+                    COALESCE(cache_read_tokens, 0), COALESCE(cache_creation_tokens, 0), COALESCE(web_search_requests, 0)
                 FROM turns
                 "#
             };
@@ -3099,7 +3199,10 @@ impl Ledger {
                 let comp_opt: Option<i64> = row.get(4)?;
                 let pt = prompt_opt.unwrap_or(0).max(0) as u64;
                 let ct = comp_opt.unwrap_or(0).max(0) as u64;
-                if pt > 0 || ct > 0 {
+                let cr = row.get::<_, i64>(17)?.max(0);
+                let cc = row.get::<_, i64>(18)?.max(0);
+                let ws = row.get::<_, i64>(19)?.max(0) as u64;
+                if pt > 0 || ct > 0 || cr > 0 || cc > 0 || ws > 0 {
                     let default_model = if is_t0_5_decision {
                         "gemini-decision-1"
                     } else {
@@ -3115,21 +3218,27 @@ impl Ledger {
                     } else {
                         &mut turns_flash_tokens
                     };
-                    let entry = target_map.entry(model_key).or_insert((0, 0));
-                    entry.0 = entry.0.saturating_add(pt);
-                    entry.1 = entry.1.saturating_add(ct);
+                    let entry = target_map.entry(model_key).or_default();
+                    entry.prompt_tokens = entry.prompt_tokens.saturating_add(pt);
+                    entry.completion_tokens = entry.completion_tokens.saturating_add(ct);
+                    entry.cache_read_tokens = entry.cache_read_tokens.saturating_add(cr);
+                    entry.cache_creation_tokens = entry.cache_creation_tokens.saturating_add(cc);
+                    entry.web_search_requests = entry.web_search_requests.saturating_add(ws);
                 }
 
                 let tool_calls_raw: String = row.get(5)?;
                 let tool_names = parse_tool_names(&tool_calls_raw);
+                let mut turn_tool_web_searches: u64 = 0;
                 for tool_name in &tool_names {
                     *tool_map.entry(tool_name.clone()).or_insert(0) += 1;
                     if tool_name == "web_search" {
-                        tool_web_search_calls += 1;
+                        turn_tool_web_searches = turn_tool_web_searches.saturating_add(1);
                     } else if tool_name == "screen_inspect" {
                         tool_screen_inspect_calls += 1;
                     }
                 }
+                turns_effective_web_searches =
+                    turns_effective_web_searches.saturating_add(turn_tool_web_searches.max(ws));
 
                 let transcript_raw: String = row.get(6)?;
                 let reply_text: Option<String> = row.get(7)?;
@@ -3277,21 +3386,34 @@ impl Ledger {
 
         // Merge `turns` + `api_usage` gemini_flash AND gemini_decision tokens via per-model max so
         // dual-logged turns are NEVER double-counted while out-of-band `api_usage` calls are captured.
-        let mut combined_tokens: HashMap<String, (u64, u64)> = HashMap::new();
+        let mut combined_tokens: HashMap<String, ModelUsageAccum> = HashMap::new();
         let flash_models: HashSet<String> = turns_flash_tokens
             .keys()
             .chain(api_flash_tokens.keys())
             .cloned()
             .collect();
         for model in flash_models {
-            let (tp, tc) = turns_flash_tokens.get(&model).copied().unwrap_or((0, 0));
+            let t = turns_flash_tokens.get(&model).copied().unwrap_or_default();
             let (ap, ac) = api_flash_tokens.get(&model).copied().unwrap_or((0, 0));
-            let merged_p = tp.max(ap);
-            let merged_c = tc.max(ac);
-            if merged_p > 0 || merged_c > 0 {
-                let entry = combined_tokens.entry(model).or_insert((0, 0));
-                entry.0 = entry.0.saturating_add(merged_p);
-                entry.1 = entry.1.saturating_add(merged_c);
+            let merged_p = t.prompt_tokens.max(ap);
+            let merged_c = t.completion_tokens.max(ac);
+            if merged_p > 0
+                || merged_c > 0
+                || t.cache_read_tokens > 0
+                || t.cache_creation_tokens > 0
+                || t.web_search_requests > 0
+            {
+                let entry = combined_tokens.entry(model).or_default();
+                entry.prompt_tokens = entry.prompt_tokens.saturating_add(merged_p);
+                entry.completion_tokens = entry.completion_tokens.saturating_add(merged_c);
+                entry.cache_read_tokens =
+                    entry.cache_read_tokens.saturating_add(t.cache_read_tokens);
+                entry.cache_creation_tokens = entry
+                    .cache_creation_tokens
+                    .saturating_add(t.cache_creation_tokens);
+                entry.web_search_requests = entry
+                    .web_search_requests
+                    .saturating_add(t.web_search_requests);
             }
         }
 
@@ -3302,41 +3424,72 @@ impl Ledger {
             .cloned()
             .collect();
         for model in decision_models {
-            let (tp, tc) = turns_decision_tokens.get(&model).copied().unwrap_or((0, 0));
+            let t = turns_decision_tokens
+                .get(&model)
+                .copied()
+                .unwrap_or_default();
             let (ap, ac) = api_decision_tokens.get(&model).copied().unwrap_or((0, 0));
-            let merged_p = tp.max(ap);
-            let merged_c = tc.max(ac);
-            if merged_p > 0 || merged_c > 0 {
-                has_decision_tokens = true;
-                let entry = combined_tokens.entry(model).or_insert((0, 0));
-                entry.0 = entry.0.saturating_add(merged_p);
-                entry.1 = entry.1.saturating_add(merged_c);
+            let merged_p = t.prompt_tokens.max(ap);
+            let merged_c = t.completion_tokens.max(ac);
+            if merged_p > 0
+                || merged_c > 0
+                || t.cache_read_tokens > 0
+                || t.cache_creation_tokens > 0
+                || t.web_search_requests > 0
+            {
+                if merged_p > 0 || merged_c > 0 || t.cache_read_tokens > 0 || t.cache_creation_tokens > 0 {
+                    has_decision_tokens = true;
+                }
+                let entry = combined_tokens.entry(model).or_default();
+                entry.prompt_tokens = entry.prompt_tokens.saturating_add(merged_p);
+                entry.completion_tokens = entry.completion_tokens.saturating_add(merged_c);
+                entry.cache_read_tokens =
+                    entry.cache_read_tokens.saturating_add(t.cache_read_tokens);
+                entry.cache_creation_tokens = entry
+                    .cache_creation_tokens
+                    .saturating_add(t.cache_creation_tokens);
+                entry.web_search_requests = entry
+                    .web_search_requests
+                    .saturating_add(t.web_search_requests);
             }
         }
 
         for (model, (ep, ec)) in extra_api_tokens {
-            let entry = combined_tokens.entry(model).or_insert((0, 0));
-            entry.0 = entry.0.saturating_add(ep);
-            entry.1 = entry.1.saturating_add(ec);
+            let entry = combined_tokens.entry(model).or_default();
+            entry.prompt_tokens = entry.prompt_tokens.saturating_add(ep);
+            entry.completion_tokens = entry.completion_tokens.saturating_add(ec);
         }
 
         let mut tokens_by_model: Vec<ModelTokenUsage> = combined_tokens
             .into_iter()
-            .map(|(model_id, (prompt_tokens, completion_tokens))| ModelTokenUsage {
+            .map(|(model_id, acc)| ModelTokenUsage {
                 model_id,
-                prompt_tokens,
-                completion_tokens,
+                prompt_tokens: acc.prompt_tokens,
+                completion_tokens: acc.completion_tokens,
+                cache_read_tokens: acc.cache_read_tokens,
+                cache_creation_tokens: acc.cache_creation_tokens,
+                web_search_requests: acc.web_search_requests,
             })
             .collect();
         tokens_by_model.sort_by(|a, b| {
-            (b.prompt_tokens + b.completion_tokens)
-                .cmp(&(a.prompt_tokens + a.completion_tokens))
+            let a_total = a
+                .prompt_tokens
+                .saturating_add(a.completion_tokens)
+                .saturating_add(a.cache_read_tokens.max(0) as u64)
+                .saturating_add(a.cache_creation_tokens.max(0) as u64);
+            let b_total = b
+                .prompt_tokens
+                .saturating_add(b.completion_tokens)
+                .saturating_add(b.cache_read_tokens.max(0) as u64)
+                .saturating_add(b.cache_creation_tokens.max(0) as u64);
+            b_total
+                .cmp(&a_total)
                 .then_with(|| a.model_id.cmp(&b.model_id))
         });
         snap.tokens_by_model = tokens_by_model;
 
         snap.decision_calls = api_decision_calls.max(turns_with_decision);
-        snap.web_search_calls = api_web_search_calls.max(tool_web_search_calls);
+        snap.web_search_calls = api_web_search_calls.max(turns_effective_web_searches);
         snap.screen_inspect_calls = api_screen_inspect_calls.max(tool_screen_inspect_calls);
         snap.crash_triage_calls = api_crash_triage_calls;
         snap.has_decision_tokens = has_decision_tokens;
@@ -5739,6 +5892,9 @@ mod tests {
             "decision_json",
             "decision_ms",
             "fts_excluded",
+            "cache_read_tokens",
+            "cache_creation_tokens",
+            "web_search_requests",
         ];
         assert_eq!(cols, expected);
         drop(stmt);
@@ -5845,6 +6001,170 @@ mod tests {
         drop(ledger);
         let reopened = Ledger::open(&db_path).unwrap();
         assert_eq!(reopened.all_turns().unwrap().len(), 3);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn migrates_legacy_db_adding_cache_and_web_search_columns_with_zero_defaults() {
+        let dir = std::env::temp_dir().join(format!("orca-ledger-cache-mig-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("ledger.db");
+
+        // Create a legacy 33-column `turns` table (lacking cache_read_tokens,
+        // cache_creation_tokens, and web_search_requests) with existing cloud & local rows.
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                r#"
+                CREATE TABLE turns (
+                  id TEXT PRIMARY KEY,
+                  ts_utc TEXT NOT NULL,
+                  session_id TEXT NOT NULL,
+                  trigger_mode TEXT NOT NULL,
+                  wake_score REAL,
+                  transcript_raw TEXT NOT NULL,
+                  audio_duration_ms INTEGER,
+                  active_window_class TEXT,
+                  active_window_title TEXT,
+                  active_workspace INTEGER,
+                  open_apps_json TEXT,
+                  route TEXT NOT NULL,
+                  matched_rule TEXT,
+                  model_id TEXT,
+                  thinking_level TEXT,
+                  prompt_tokens INTEGER,
+                  completion_tokens INTEGER,
+                  tool_calls_json TEXT NOT NULL,
+                  reply_text TEXT,
+                  error_text TEXT,
+                  latency_asr_ms INTEGER,
+                  latency_route_ms INTEGER,
+                  latency_exec_ms INTEGER,
+                  latency_ttfa_ms INTEGER,
+                  latency_total_ms INTEGER,
+                  barge_in_interrupted INTEGER DEFAULT 0,
+                  user_feedback TEXT,
+                  correction_note TEXT,
+                  thread_id TEXT,
+                  discourse_mode TEXT,
+                  decision_json TEXT,
+                  decision_ms INTEGER,
+                  fts_excluded INTEGER NOT NULL DEFAULT 0
+                );
+                INSERT INTO turns (
+                  id, ts_utc, session_id, trigger_mode, transcript_raw,
+                  route, model_id, prompt_tokens, completion_tokens,
+                  tool_calls_json, reply_text
+                ) VALUES (
+                  'legacy-cloud-1', '2026-12-01T10:00:00Z', 'sess-legacy', 'cli_text',
+                  'summarize my notes', 'gemini_flash', 'gemini-3.5-flash-lite',
+                  2000, 400, '[]', 'Here is the summary.'
+                );
+                "#,
+            )
+            .unwrap();
+        }
+
+        // Opening via Ledger runs idempotent ALTER TABLE migration without losing legacy data.
+        let ledger = Ledger::open(&db_path).unwrap();
+        let legacy_snap = ledger.query_usage_snapshot(None).unwrap();
+        assert_eq!(legacy_snap.total_turns, 1);
+        assert_eq!(legacy_snap.cloud_turns, 1);
+        assert_eq!(legacy_snap.tokens_by_model.len(), 1);
+        let legacy_model = &legacy_snap.tokens_by_model[0];
+        assert_eq!(legacy_model.model_id, "gemini-3.5-flash-lite");
+        assert_eq!(legacy_model.prompt_tokens, 2000);
+        assert_eq!(legacy_model.completion_tokens, 400);
+        assert_eq!(legacy_model.cache_read_tokens, 0);
+        assert_eq!(legacy_model.cache_creation_tokens, 0);
+        assert_eq!(legacy_model.web_search_requests, 0);
+        assert_eq!(
+            ledger.get_turn_cache_usage("legacy-cloud-1").unwrap(),
+            Some(TurnCacheUsage::default())
+        );
+
+        // Insert a Claude turn via `insert_turn_with_cache` and a second turn updated via
+        // `record_turn_cache_usage`, verifying per-model aggregation and idempotent re-open.
+        let mut claude_turn_1 = sample_turn(
+            "claude-0001",
+            "2026-12-01T11:00:00Z",
+            RouteKind::GeminiFlash,
+            600,
+            Some(1_000),
+        );
+        claude_turn_1.model_id = Some("claude-haiku-5-5".to_string());
+        claude_turn_1.completion_tokens = Some(250);
+        claude_turn_1.tool_calls.clear();
+        ledger
+            .insert_turn_with_cache(
+                &claude_turn_1,
+                true,
+                TurnCacheUsage {
+                    cache_read_tokens: Some(4_500),
+                    cache_creation_tokens: Some(6_000),
+                    web_search_requests: Some(2),
+                },
+            )
+            .unwrap();
+
+        let mut claude_turn_2 = sample_turn(
+            "claude-0002",
+            "2026-12-01T11:05:00Z",
+            RouteKind::GeminiFlash,
+            450,
+            Some(500),
+        );
+        claude_turn_2.model_id = Some("claude-haiku-5-5".to_string());
+        claude_turn_2.completion_tokens = Some(150);
+        claude_turn_2.tool_calls.clear();
+        ledger.insert_turn(&claude_turn_2).unwrap();
+        assert!(ledger
+            .record_turn_cache_usage("claude-0002", Some(5_500), Some(0), Some(1))
+            .unwrap());
+        assert!(!ledger
+            .record_turn_cache_usage("nonexistent-id", Some(100), None, None)
+            .unwrap());
+
+        let snap = ledger.query_usage_snapshot(None).unwrap();
+        assert_eq!(snap.total_turns, 3);
+        assert_eq!(snap.web_search_calls, 3);
+
+        let claude = snap
+            .tokens_by_model
+            .iter()
+            .find(|m| m.model_id == "claude-haiku-5-5")
+            .expect("claude-haiku-5-5 usage entry");
+        assert_eq!(claude.prompt_tokens, 1_500);
+        assert_eq!(claude.completion_tokens, 400);
+        assert_eq!(claude.cache_read_tokens, 10_000);
+        assert_eq!(claude.cache_creation_tokens, 6_000);
+        assert_eq!(claude.web_search_requests, 3);
+
+        let gemini = snap
+            .tokens_by_model
+            .iter()
+            .find(|m| m.model_id == "gemini-3.5-flash-lite")
+            .expect("legacy gemini entry preserved");
+        assert_eq!(gemini.prompt_tokens, 2_000);
+        assert_eq!(gemini.completion_tokens, 400);
+        assert_eq!(gemini.cache_read_tokens, 0);
+        assert_eq!(gemini.cache_creation_tokens, 0);
+        assert_eq!(gemini.web_search_requests, 0);
+
+        // Re-opening is 100% idempotent and preserves all rows & cache metrics.
+        drop(ledger);
+        let reopened = Ledger::open(&db_path).unwrap();
+        assert_eq!(reopened.all_turns().unwrap().len(), 3);
+        let reopened_snap = reopened.query_usage_snapshot(None).unwrap();
+        let claude_after = reopened_snap
+            .tokens_by_model
+            .iter()
+            .find(|m| m.model_id == "claude-haiku-5-5")
+            .unwrap();
+        assert_eq!(claude_after.cache_read_tokens, 10_000);
+        assert_eq!(claude_after.cache_creation_tokens, 6_000);
+        assert_eq!(claude_after.web_search_requests, 3);
 
         let _ = fs::remove_dir_all(&dir);
     }

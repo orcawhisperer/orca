@@ -6,6 +6,8 @@ use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+pub use crate::metrics::{ModelPricing, UsagePricing};
+
 /// Default Hyprland submap name activated while Orca is listening or speaking.
 pub const DEFAULT_HYPRLAND_ESCAPE_SUBMAP: &str = "orca_active";
 
@@ -16,6 +18,8 @@ pub struct Config {
     /// Dynamic Hyprland submap activated only while Orca is listening or speaking so `Escape`
     /// cancels Orca without interfering with apps when idle. Set to `None` or `""` to disable.
     pub hyprland_escape_submap: Option<String>,
+    #[serde(default)]
+    pub brain: BrainConfig,
     pub gemini: GeminiConfig,
     #[serde(default)]
     pub decisions: DecisionsConfig,
@@ -38,12 +42,15 @@ pub struct Config {
     pub embeddings: EmbeddingsConfig,
     #[serde(default)]
     pub ui: UiConfig,
+    #[serde(default)]
+    pub usage: crate::metrics::UsagePricing,
 }
 
 impl Default for Config {
     fn default() -> Self {
         Self {
             hyprland_escape_submap: Some(DEFAULT_HYPRLAND_ESCAPE_SUBMAP.to_string()),
+            brain: BrainConfig::default(),
             gemini: GeminiConfig::default(),
             decisions: DecisionsConfig::default(),
             audio: AudioConfig::default(),
@@ -60,6 +67,7 @@ impl Default for Config {
             files: FilesConfig::default(),
             embeddings: EmbeddingsConfig::default(),
             ui: UiConfig::default(),
+            usage: crate::metrics::UsagePricing::default(),
         }
     }
 }
@@ -71,6 +79,318 @@ impl Config {
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
+    }
+
+    /// Returns the effective brain provider kind, defaulting to [`BrainProviderKind::Gemini`]
+    /// for 100% seamless `[gemini]` backward compatibility when `[brain].provider` is omitted.
+    pub fn effective_brain_provider(&self) -> BrainProviderKind {
+        self.brain.provider.unwrap_or_default()
+    }
+
+    /// Returns `true` when `[brain].base_url` is unset/empty or points to `https://api.openai.com`
+    /// (without embedded credentials), meaning `OPENAI_API_KEY` is safe to auto-inherit for
+    /// `openai_compatible` when `[brain].api_key_env` is omitted.
+    pub fn brain_base_url_allows_default_openai_key(&self) -> bool {
+        let Some(raw) = self
+            .brain
+            .base_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            return true;
+        };
+        url::Url::parse(raw).ok().is_some_and(|u| {
+            u.scheme().eq_ignore_ascii_case("https")
+                && u.username().is_empty()
+                && u.password().is_none()
+                && matches!(
+                    u.host(),
+                    Some(url::Host::Domain(domain))
+                        if domain.eq_ignore_ascii_case("api.openai.com")
+                )
+        })
+    }
+
+    /// Returns the validated environment variable name to resolve the active brain API key from.
+    ///
+    /// Uses `[brain].api_key_env` when configured and valid; otherwise falls back to the active
+    /// provider's default environment variable (`GEMINI_API_KEY`, `ANTHROPIC_API_KEY`, or
+    /// `OPENAI_API_KEY`). For [`BrainProviderKind::OpenaiCompatible`] without an explicit
+    /// `[brain].api_key_env`, `OPENAI_API_KEY` is ONLY returned when `[brain].base_url` is
+    /// unset/empty or points to `https://api.openai.com` (never loopback or third-party hosts).
+    /// Returns `None` if an explicit non-empty `brain.api_key_env` fails strict ASCII
+    /// `[A-Z0-9_]+` validation or if `openai_compatible` targets a loopback/third-party host
+    /// without an explicit `api_key_env`.
+    pub fn effective_brain_api_key_env(&self) -> Option<String> {
+        if let Some(raw) = self.brain.api_key_env.as_deref() {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() {
+                return is_valid_env_var_name(trimmed).then(|| trimmed.to_string());
+            }
+        }
+        let provider = self.effective_brain_provider();
+        if provider == BrainProviderKind::OpenaiCompatible
+            && !self.brain_base_url_allows_default_openai_key()
+        {
+            return None;
+        }
+        Some(provider.default_api_key_env().to_string())
+    }
+
+    /// Returns the effective brain model identifier, seamlessly falling back to `[gemini].model`
+    /// when using Gemini without an explicit `[brain].model`, or the provider's default model.
+    pub fn effective_brain_model(&self) -> String {
+        if let Some(model) = self
+            .brain
+            .model
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return model.to_string();
+        }
+        let provider = self.effective_brain_provider();
+        if provider == BrainProviderKind::Gemini {
+            self.gemini.model.clone()
+        } else {
+            provider.default_model().to_string()
+        }
+    }
+
+    /// Returns the effective brain API key, falling back to `[gemini].api_key` when the active
+    /// provider is Gemini and `[brain].api_key` is unset/empty.
+    pub fn effective_brain_api_key(&self) -> Option<String> {
+        if let Some(key) = self
+            .brain
+            .api_key
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return Some(key.to_string());
+        }
+        if self.effective_brain_provider() == BrainProviderKind::Gemini {
+            return self
+                .gemini
+                .api_key
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+        }
+        None
+    }
+
+    /// Returns the effective thinking level string (`[brain].thinking_level`, falling back to
+    /// `[gemini].thinking_level` when using Gemini).
+    pub fn effective_brain_thinking_level(&self) -> Option<&str> {
+        self.brain
+            .thinking_level
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                (self.effective_brain_provider() == BrainProviderKind::Gemini)
+                    .then_some(self.gemini.thinking_level.as_str())
+            })
+    }
+
+    /// Returns the effective per-request timeout in seconds (`[brain]` -> `[gemini]` fallback).
+    pub fn effective_brain_timeout_secs(&self) -> u64 {
+        self.brain.timeout_secs.unwrap_or(self.gemini.timeout_secs)
+    }
+
+    /// Returns the effective sliding history turn window (`[brain]` -> `[gemini]` fallback).
+    pub fn effective_brain_max_history_turns(&self) -> usize {
+        self.brain
+            .max_history_turns
+            .unwrap_or(self.gemini.max_history_turns)
+    }
+
+    /// Returns the effective idle history reset window in seconds (`[brain]` -> `[gemini]` fallback).
+    pub fn effective_brain_history_idle_reset_secs(&self) -> u64 {
+        self.brain
+            .history_idle_reset_secs
+            .unwrap_or(self.gemini.history_idle_reset_secs)
+    }
+
+    /// Returns the effective optional system prompt override (`[brain]` -> `[gemini]` fallback).
+    pub fn effective_brain_system_prompt(&self) -> Option<&str> {
+        self.brain
+            .system_prompt
+            .as_deref()
+            .or(self.gemini.system_prompt.as_deref())
+    }
+
+    /// Returns whether the active window title is included in brain prompts (`[brain]` -> `[gemini]` fallback).
+    pub fn effective_brain_send_window_title(&self) -> bool {
+        self.brain
+            .send_window_title
+            .unwrap_or(self.gemini.send_window_title)
+    }
+}
+
+/// Cloud or local LLM backend provider selected under `[brain]`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BrainProviderKind {
+    #[default]
+    Gemini,
+    Anthropic,
+    Openai,
+    OpenaiCompatible,
+}
+
+impl BrainProviderKind {
+    /// Canonical lowercase `snake_case` provider name used in config and telemetry.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Gemini => "gemini",
+            Self::Anthropic => "anthropic",
+            Self::Openai => "openai",
+            Self::OpenaiCompatible => "openai_compatible",
+        }
+    }
+
+    /// Default fast voice-assistant model for each brain provider.
+    pub fn default_model(&self) -> &'static str {
+        match self {
+            Self::Gemini => "gemini-3.5-flash-lite",
+            Self::Anthropic => "claude-haiku-5-5",
+            Self::Openai => "gpt-6-luna",
+            Self::OpenaiCompatible => "gpt-6-luna",
+        }
+    }
+
+    /// Default environment variable name supplying the API key for each brain provider.
+    pub fn default_api_key_env(&self) -> &'static str {
+        match self {
+            Self::Gemini => "GEMINI_API_KEY",
+            Self::Anthropic => "ANTHROPIC_API_KEY",
+            Self::Openai => "OPENAI_API_KEY",
+            Self::OpenaiCompatible => "OPENAI_API_KEY",
+        }
+    }
+}
+
+impl fmt::Display for BrainProviderKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for BrainProviderKind {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "gemini" => Ok(Self::Gemini),
+            "anthropic" => Ok(Self::Anthropic),
+            "openai" => Ok(Self::Openai),
+            "openai_compatible" => Ok(Self::OpenaiCompatible),
+            other => Err(format!(
+                "invalid brain provider '{other}' (expected 'gemini', 'anthropic', 'openai', or 'openai_compatible')"
+            )),
+        }
+    }
+}
+
+fn deserialize_optional_brain_api_key_env<'de, D>(
+    deserializer: D,
+) -> Result<Option<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let opt = Option::<String>::deserialize(deserializer)?;
+    let Some(raw) = opt else {
+        return Ok(None);
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    if !is_valid_env_var_name(trimmed) {
+        return Err(serde::de::Error::custom(format!(
+            "invalid brain.api_key_env '{trimmed}' (expected ASCII [A-Z0-9_]+, <= 128 bytes)"
+        )));
+    }
+    Ok(Some(trimmed.to_string()))
+}
+
+/// Provider-agnostic LLM brain configuration under `[brain]`.
+///
+/// When `provider` is `None` (the default), Orca selects [`BrainProviderKind::Gemini`] and
+/// seamlessly falls back to `[gemini]` settings for 100% backward compatibility.
+#[derive(Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct BrainConfig {
+    /// Active brain provider (`"gemini"`, `"anthropic"`, `"openai"`, or `"openai_compatible"`).
+    /// When `None`, defaults to `Gemini` and falls back to `[gemini]` fields seamlessly.
+    pub provider: Option<BrainProviderKind>,
+    /// Model identifier override (defaults to provider's default model or `[gemini].model`).
+    pub model: Option<String>,
+    /// Optional explicit API key (NEVER logged; when empty, resolved from `api_key_env` or the
+    /// active provider's default env var).
+    pub api_key: Option<String>,
+    /// Optional custom environment variable name (strictly ASCII `[A-Z0-9_]+`, `<= 128` bytes)
+    /// from which to read the brain API key when `api_key` is empty.
+    #[serde(default, deserialize_with = "deserialize_optional_brain_api_key_env")]
+    pub api_key_env: Option<String>,
+    /// Optional custom API base URL (e.g. `http://127.0.0.1:11434/v1` for local Ollama or a proxy).
+    pub base_url: Option<String>,
+    /// Optional Anthropic workspace ID sent via `anthropic-workspace-id` for org-level API keys
+    /// (workspace-scoped keys do not need this; org-level keys also auto-discover `"Default"`).
+    #[serde(default)]
+    pub anthropic_workspace_id: Option<String>,
+    /// Optional provider thinking level override (e.g. `"MINIMAL"`, `"BUDGET_0"`, `"disabled"`).
+    pub thinking_level: Option<String>,
+    /// Optional reasoning effort override (e.g. `"low"`, `"medium"`, `"high"`).
+    pub effort: Option<String>,
+    /// Optional per-request HTTP timeout override in seconds.
+    pub timeout_secs: Option<u64>,
+    /// Optional maximum output token cap per model round.
+    pub max_output_tokens: Option<u32>,
+    /// Optional sliding short-term history window override (user/assistant turn pairs).
+    pub max_history_turns: Option<usize>,
+    /// Optional idle timeout in seconds before short-term history resets automatically.
+    pub history_idle_reset_secs: Option<u64>,
+    /// Optional spoken system prompt override.
+    pub system_prompt: Option<String>,
+    /// Optional override for whether the active window title is included in brain prompts.
+    pub send_window_title: Option<bool>,
+}
+
+impl BrainConfig {
+    /// Returns the validated `api_key_env` variable name if configured and strictly matching
+    /// ASCII `[A-Z0-9_]+` (`<= 128` bytes), or `None` otherwise.
+    pub fn validated_api_key_env(&self) -> Option<&str> {
+        self.api_key_env
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| is_valid_env_var_name(s))
+    }
+}
+
+/// Custom `Debug` ensures `api_key` can never be leaked to logs or panic output.
+impl fmt::Debug for BrainConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("BrainConfig")
+            .field("provider", &self.provider)
+            .field("model", &self.model)
+            .field("api_key", &self.api_key.as_ref().map(|_| "[REDACTED]"))
+            .field("api_key_env", &self.api_key_env)
+            .field("base_url", &self.base_url)
+            .field("anthropic_workspace_id", &self.anthropic_workspace_id)
+            .field("thinking_level", &self.thinking_level)
+            .field("effort", &self.effort)
+            .field("timeout_secs", &self.timeout_secs)
+            .field("max_output_tokens", &self.max_output_tokens)
+            .field("max_history_turns", &self.max_history_turns)
+            .field("history_idle_reset_secs", &self.history_idle_reset_secs)
+            .field("system_prompt", &self.system_prompt)
+            .field("send_window_title", &self.send_window_title)
+            .finish()
     }
 }
 
@@ -1435,6 +1755,15 @@ pub struct TurnRecord {
     pub decision_ms: Option<i64>,
 }
 
+/// Optional prompt-caching and native web-search billing telemetry persisted alongside a turn.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TurnCacheUsage {
+    pub cache_read_tokens: Option<i64>,
+    pub cache_creation_tokens: Option<i64>,
+    pub web_search_requests: Option<u32>,
+}
+
 /// Runtime wake-word toggle actions sent via `orca-ctl wake`.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -1944,6 +2273,8 @@ pub struct DaemonStatus {
     pub wake_available: bool,
     pub wake_status_note: Option<String>,
     pub tts_engine: String,
+    #[serde(default)]
+    pub brain_provider: Option<String>,
     pub gemini_model: String,
     pub gemini_configured: bool,
     pub turns_this_session: u64,
@@ -2404,5 +2735,125 @@ mod tests {
         assert!(!engine.is_session_loaded());
         assert!(!engine.prewarm().expect("default prewarm succeeds"));
         assert!(!engine.unload_if_idle());
+    }
+
+    #[test]
+    fn brain_provider_kind_metadata_serde_and_from_str() {
+        assert_eq!(BrainProviderKind::default(), BrainProviderKind::Gemini);
+
+        let cases = [
+            (
+                BrainProviderKind::Gemini,
+                "gemini",
+                "gemini-3.5-flash-lite",
+                "GEMINI_API_KEY",
+            ),
+            (
+                BrainProviderKind::Anthropic,
+                "anthropic",
+                "claude-haiku-5-5",
+                "ANTHROPIC_API_KEY",
+            ),
+            (
+                BrainProviderKind::Openai,
+                "openai",
+                "gpt-6-luna",
+                "OPENAI_API_KEY",
+            ),
+            (
+                BrainProviderKind::OpenaiCompatible,
+                "openai_compatible",
+                "gpt-6-luna",
+                "OPENAI_API_KEY",
+            ),
+        ];
+
+        for (kind, name, model, env_var) in cases {
+            assert_eq!(kind.as_str(), name);
+            assert_eq!(kind.to_string(), name);
+            assert_eq!(kind.default_model(), model);
+            assert_eq!(kind.default_api_key_env(), env_var);
+            assert_eq!(BrainProviderKind::from_str(name).unwrap(), kind);
+            let encoded = serde_json::to_string(&kind).unwrap();
+            assert_eq!(encoded, format!("\"{name}\""));
+            let decoded: BrainProviderKind = serde_json::from_str(&encoded).unwrap();
+            assert_eq!(decoded, kind);
+        }
+
+        assert!(BrainProviderKind::from_str("unknown_provider").is_err());
+    }
+
+    #[test]
+    fn brain_config_defaults_gemini_fallback_debug_redaction_and_env_validation() {
+        let mut cfg = Config::default();
+        assert_eq!(cfg.effective_brain_provider(), BrainProviderKind::Gemini);
+        assert_eq!(
+            cfg.effective_brain_api_key_env().as_deref(),
+            Some("GEMINI_API_KEY")
+        );
+        assert_eq!(cfg.effective_brain_model(), "gemini-3.5-flash-lite");
+        assert_eq!(cfg.effective_brain_thinking_level(), Some("MINIMAL"));
+        assert_eq!(cfg.effective_brain_timeout_secs(), 20);
+        assert_eq!(cfg.effective_brain_max_history_turns(), 6);
+        assert_eq!(cfg.effective_brain_history_idle_reset_secs(), 300);
+        assert_eq!(cfg.effective_brain_system_prompt(), None);
+        assert!(!cfg.effective_brain_send_window_title());
+
+        // Legacy `[gemini]` overrides flow through seamlessly when `[brain]` is unset.
+        cfg.gemini.model = "gemini-3.8-flash".to_string();
+        cfg.gemini.api_key = Some("legacy-gemini-key".to_string());
+        cfg.gemini.timeout_secs = 45;
+        cfg.gemini.max_history_turns = 10;
+        cfg.gemini.send_window_title = true;
+        assert_eq!(cfg.effective_brain_model(), "gemini-3.8-flash");
+        assert_eq!(
+            cfg.effective_brain_api_key().as_deref(),
+            Some("legacy-gemini-key")
+        );
+        assert_eq!(cfg.effective_brain_timeout_secs(), 45);
+        assert_eq!(cfg.effective_brain_max_history_turns(), 10);
+        assert!(cfg.effective_brain_send_window_title());
+
+        // Switching provider to Anthropic uses Anthropic defaults & does NOT leak Gemini key.
+        cfg.brain.provider = Some(BrainProviderKind::Anthropic);
+        assert_eq!(cfg.effective_brain_provider(), BrainProviderKind::Anthropic);
+        assert_eq!(
+            cfg.effective_brain_api_key_env().as_deref(),
+            Some("ANTHROPIC_API_KEY")
+        );
+        assert_eq!(cfg.effective_brain_model(), "claude-haiku-5-5");
+        assert_eq!(cfg.effective_brain_api_key(), None);
+        assert_eq!(cfg.effective_brain_thinking_level(), None);
+
+        // Custom Debug redacts api_key completely.
+        cfg.brain.api_key = Some("sk-ant-super-secret-token".to_string());
+        let dbg = format!("{:?}", cfg.brain);
+        assert!(!dbg.contains("sk-ant-super-secret-token"));
+        assert!(dbg.contains("[REDACTED]"));
+
+        // Invalid `brain.api_key_env` fails TOML deserialization cleanly; blank -> None.
+        let blank_toml: Config =
+            toml::from_str("[brain]\napi_key_env = \"   \"\n").expect("blank api_key_env");
+        assert_eq!(blank_toml.brain.api_key_env, None);
+
+        let valid_toml: Config = toml::from_str(
+            "[brain]\nprovider = \"openai_compatible\"\napi_key_env = \"OPENROUTER_API_KEY\"\neffort = \"low\"\nmax_output_tokens = 1024\n",
+        )
+        .expect("valid brain toml");
+        assert_eq!(
+            valid_toml.effective_brain_provider(),
+            BrainProviderKind::OpenaiCompatible
+        );
+        assert_eq!(
+            valid_toml.effective_brain_api_key_env().as_deref(),
+            Some("OPENROUTER_API_KEY")
+        );
+        assert_eq!(valid_toml.brain.effort.as_deref(), Some("low"));
+        assert_eq!(valid_toml.brain.max_output_tokens, Some(1024));
+
+        for bad in ["lower_case", "BAD-NAME", "FOO=BAR", "HAS SPACE"] {
+            let err = toml::from_str::<Config>(&format!("[brain]\napi_key_env = \"{bad}\"\n"));
+            assert!(err.is_err(), "expected invalid brain.api_key_env '{bad}' to fail");
+        }
     }
 }

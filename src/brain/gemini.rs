@@ -24,12 +24,13 @@ use crate::brain::types::{
     BrainCapabilities, BrainError, BrainJsonOutput, BrainJsonRequest, BrainRoundMessage,
     BrainRoundOutput, BrainRoundRequest, BrainStopReason, BrainTextOutput, BrainToolCall,
     BrainToolDeclaration, BrainUsage, BrainVisionOutput, BrainVisionRequest, BrainWebSearchOutput,
-    BrainWebSearchRequest, BrainWebSource, CachingMode, GeminiError, ModelInfo, TurnPromptContext,
+    BrainWebSearchRequest, BrainWebSource, CachingMode, GeminiError, ModelInfo, TurnOutput,
+    TurnPromptContext,
 };
-use crate::brain::BrainProvider;
-use crate::types::{
-    DesktopContext, GeminiConfig, GeminiTurnOutput, JobStatus, ToolCall, ToolResult, ToolSpec,
+use crate::brain::{
+    build_provider_http_client, sanitize_reqwest_error, validate_provider_base_url, BrainProvider,
 };
+use crate::types::{DesktopContext, GeminiConfig, JobStatus, ToolCall, ToolResult, ToolSpec};
 use crate::vision::{encode_base64, parse_gemini_grounded_response};
 
 const API_KEY_HEADER: HeaderName = HeaderName::from_static("x-goog-api-key");
@@ -109,31 +110,8 @@ impl GeminiProvider {
     /// calling network methods without a key returns `GeminiError::MissingApiKey`.
     pub fn new(config: GeminiConfig) -> Result<Self, GeminiError> {
         let normalized_model = normalize_model_id(&config.model)?;
-        let api_base_url = config.api_base_url.trim().trim_end_matches('/').to_string();
-        if api_base_url.is_empty() {
-            return Err(GeminiError::ClientInit(
-                "gemini.api_base_url cannot be empty".to_string(),
-            ));
-        }
-
-        let mut builder = reqwest::Client::builder()
-            .pool_idle_timeout(Duration::from_secs(90))
-            .pool_max_idle_per_host(4)
-            .tcp_keepalive(Duration::from_secs(30))
-            .http2_keep_alive_interval(Duration::from_secs(20))
-            .http2_keep_alive_timeout(Duration::from_secs(10))
-            .http2_keep_alive_while_idle(true)
-            .connect_timeout(Duration::from_secs(5))
-            .user_agent("orca/0.1");
-
-        // Never route loopback endpoints (e.g. local mock servers or relays) through an outbound HTTP proxy.
-        if is_loopback_base_url(&api_base_url) {
-            builder = builder.no_proxy();
-        }
-
-        let http = builder
-            .build()
-            .map_err(|e| GeminiError::ClientInit(e.to_string()))?;
+        let api_base_url = validate_provider_base_url(&config.api_base_url, "gemini")?;
+        let http = build_provider_http_client(&api_base_url, "orca/0.1")?;
 
         let thinking_mode = ThinkingMode::from_config(&config.thinking_level);
 
@@ -271,7 +249,7 @@ impl GeminiProvider {
                 _ = cancel.cancelled() => return Err(GeminiError::Cancelled),
                 res = tokio::time::timeout(timeout, send_fut) => {
                     res.map_err(|_| GeminiError::Timeout(timeout.as_secs()))?
-                        .map_err(|e| GeminiError::Transport(sanitize_reqwest_error(&e)))?
+                        .map_err(|e| GeminiError::Transport(sanitize_reqwest_error(&e, "gemini-api")))?
                 }
             };
 
@@ -281,7 +259,7 @@ impl GeminiProvider {
                 _ = cancel.cancelled() => return Err(GeminiError::Cancelled),
                 res = tokio::time::timeout(timeout, resp.text()) => {
                     res.map_err(|_| GeminiError::Timeout(timeout.as_secs()))?
-                        .map_err(|e| GeminiError::Transport(sanitize_reqwest_error(&e)))?
+                        .map_err(|e| GeminiError::Transport(sanitize_reqwest_error(&e, "gemini-api")))?
                 }
             };
 
@@ -382,7 +360,7 @@ impl BrainProvider for GeminiProvider {
                 }
                 res = tokio::time::timeout(timeout, send_fut) => {
                     res.map_err(|_| GeminiError::Timeout(timeout.as_secs()))?
-                        .map_err(|e| GeminiError::Transport(sanitize_reqwest_error(&e)))?
+                        .map_err(|e| GeminiError::Transport(sanitize_reqwest_error(&e, "gemini-api")))?
                 }
             };
 
@@ -395,7 +373,7 @@ impl BrainProvider for GeminiProvider {
                     }
                     res = tokio::time::timeout(timeout, resp.text()) => {
                         res.map_err(|_| GeminiError::Timeout(timeout.as_secs()))?
-                            .map_err(|e| GeminiError::Transport(sanitize_reqwest_error(&e)))?
+                            .map_err(|e| GeminiError::Transport(sanitize_reqwest_error(&e, "gemini-api")))?
                     }
                 };
 
@@ -424,6 +402,7 @@ impl BrainProvider for GeminiProvider {
             let mut tool_calls: Vec<BrainToolCall> = Vec::new();
             let mut raw_model_parts: Vec<Value> = Vec::new();
             let mut usage = BrainUsage::default();
+            let mut finish_reason: Option<String> = None;
             let mut cancelled = false;
 
             loop {
@@ -445,8 +424,8 @@ impl BrainProvider for GeminiProvider {
                     break;
                 };
 
-                let bytes =
-                    chunk_res.map_err(|e| GeminiError::Transport(sanitize_reqwest_error(&e)))?;
+                let bytes = chunk_res
+                    .map_err(|e| GeminiError::Transport(sanitize_reqwest_error(&e, "gemini-api")))?;
                 let events = sse.push_bytes(&bytes);
                 for data in events {
                     apply_sse_event_json(
@@ -455,6 +434,7 @@ impl BrainProvider for GeminiProvider {
                         &mut tool_calls,
                         &mut raw_model_parts,
                         &mut usage,
+                        &mut finish_reason,
                         text_delta_tx.as_ref(),
                     )?;
                 }
@@ -468,6 +448,7 @@ impl BrainProvider for GeminiProvider {
                         &mut tool_calls,
                         &mut raw_model_parts,
                         &mut usage,
+                        &mut finish_reason,
                         text_delta_tx.as_ref(),
                     )?;
                 }
@@ -479,11 +460,8 @@ impl BrainProvider for GeminiProvider {
             } else {
                 Some(Value::Array(coalesced))
             };
-            let stop_reason = if tool_calls.is_empty() {
-                BrainStopReason::EndTurn
-            } else {
-                BrainStopReason::ToolUse
-            };
+            let stop_reason =
+                map_gemini_finish_reason(finish_reason.as_deref(), !tool_calls.is_empty());
 
             return Ok(BrainRoundOutput {
                 visible_text,
@@ -525,11 +503,15 @@ impl BrainProvider for GeminiProvider {
             .await?;
 
         let parsed = parse_generate_content_response(&resp_json)?;
+        let stop_reason = map_gemini_finish_reason(
+            parsed.finish_reason.as_deref(),
+            !parsed.function_calls.is_empty(),
+        );
         Ok(BrainTextOutput {
             text: parsed.visible_text,
             usage: parsed.usage,
             thinking_label,
-            stop_reason: BrainStopReason::EndTurn,
+            stop_reason,
         })
     }
 
@@ -653,7 +635,16 @@ impl BrainProvider for GeminiProvider {
 
         let parsed = parse_gemini_grounded_response(&resp_json).map_err(BrainError::Parse)?;
         let mut usage = parse_usage_metadata(&resp_json);
-        usage.web_search_requests = 1;
+        let search_queries = resp_json
+            .get("candidates")
+            .and_then(Value::as_array)
+            .and_then(|c| c.first())
+            .and_then(|c| c.get("groundingMetadata"))
+            .and_then(|g| g.get("webSearchQueries"))
+            .and_then(Value::as_array)
+            .map(|arr| arr.len().min(u32::MAX as usize) as u32)
+            .unwrap_or(0);
+        usage.web_search_requests = search_queries.max(1);
         let sources = parsed
             .sources
             .into_iter()
@@ -684,13 +675,13 @@ impl BrainProvider for GeminiProvider {
             )
             .await
             .map_err(|_| GeminiError::Timeout(timeout.as_secs()))?
-            .map_err(|e| GeminiError::Transport(sanitize_reqwest_error(&e)))?;
+            .map_err(|e| GeminiError::Transport(sanitize_reqwest_error(&e, "gemini-api")))?;
 
             let status = resp.status();
             let body = tokio::time::timeout(timeout, resp.text())
                 .await
                 .map_err(|_| GeminiError::Timeout(timeout.as_secs()))?
-                .map_err(|e| GeminiError::Transport(sanitize_reqwest_error(&e)))?;
+                .map_err(|e| GeminiError::Transport(sanitize_reqwest_error(&e, "gemini-api")))?;
 
             if !status.is_success() {
                 return Err(GeminiError::ApiError {
@@ -881,7 +872,7 @@ impl GeminiClient {
         user_text: &str,
         desktop_context: &DesktopContext,
         cancel: CancellationToken,
-    ) -> Result<GeminiTurnOutput, GeminiError> {
+    ) -> Result<TurnOutput, GeminiError> {
         self.orchestrator
             .generate_once(user_text, desktop_context, cancel)
             .await
@@ -943,7 +934,7 @@ impl GeminiClient {
         sentence_tx: Option<mpsc::Sender<String>>,
         cancel: CancellationToken,
         tool_executor: F,
-    ) -> Result<GeminiTurnOutput, GeminiError>
+    ) -> Result<TurnOutput, GeminiError>
     where
         F: Fn(ToolCall) -> Fut + Send + Sync,
         Fut: Future<Output = ToolResult> + Send,
@@ -971,7 +962,7 @@ impl GeminiClient {
         sentence_tx: Option<mpsc::Sender<String>>,
         cancel: CancellationToken,
         tool_executor: F,
-    ) -> Result<GeminiTurnOutput, GeminiError>
+    ) -> Result<TurnOutput, GeminiError>
     where
         F: Fn(ToolCall) -> Fut + Send + Sync,
         Fut: Future<Output = ToolResult> + Send,
@@ -1001,7 +992,7 @@ impl GeminiClient {
         sentence_tx: Option<mpsc::Sender<String>>,
         cancel: CancellationToken,
         tool_executor: F,
-    ) -> Result<GeminiTurnOutput, GeminiError>
+    ) -> Result<TurnOutput, GeminiError>
     where
         F: Fn(ToolCall) -> Fut + Send + Sync,
         Fut: Future<Output = ToolResult> + Send,
@@ -1251,6 +1242,7 @@ fn apply_sse_event_json(
     tool_calls: &mut Vec<BrainToolCall>,
     raw_model_parts: &mut Vec<Value>,
     usage: &mut BrainUsage,
+    finish_reason: &mut Option<String>,
     text_delta_tx: Option<&mpsc::UnboundedSender<String>>,
 ) -> Result<(), GeminiError> {
     let trimmed = data.trim();
@@ -1286,6 +1278,12 @@ fn apply_sse_event_json(
     if parsed.usage.completion_tokens.is_some() {
         usage.completion_tokens = parsed.usage.completion_tokens;
     }
+    if parsed.usage.cache_read_tokens.is_some() {
+        usage.cache_read_tokens = parsed.usage.cache_read_tokens;
+    }
+    if parsed.finish_reason.is_some() {
+        *finish_reason = parsed.finish_reason;
+    }
 
     if !parsed.raw_model_parts.is_empty() {
         raw_model_parts.extend(parsed.raw_model_parts);
@@ -1311,13 +1309,40 @@ struct ParsedResponseChunk {
     function_calls: Vec<BrainToolCall>,
     raw_model_parts: Vec<Value>,
     usage: BrainUsage,
+    finish_reason: Option<String>,
+}
+
+fn map_gemini_finish_reason(reason: Option<&str>, has_tool_calls: bool) -> BrainStopReason {
+    match reason.map(str::trim).filter(|s| !s.is_empty()) {
+        None | Some("STOP") | Some("FINISH_REASON_UNSPECIFIED") => {
+            if has_tool_calls {
+                BrainStopReason::ToolUse
+            } else {
+                BrainStopReason::EndTurn
+            }
+        }
+        Some("MAX_TOKENS") => BrainStopReason::MaxTokens,
+        Some("SAFETY" | "RECITATION" | "PROHIBITED_CONTENT" | "SPII" | "BLOCKLIST") => {
+            BrainStopReason::Refusal
+        }
+        Some("MALFORMED_FUNCTION_CALL") => BrainStopReason::MalformedToolCall,
+        Some(other) => BrainStopReason::Other(other.to_string()),
+    }
 }
 
 fn parse_usage_metadata(val: &Value) -> BrainUsage {
     let mut usage = BrainUsage::default();
     if let Some(meta) = val.get("usageMetadata") {
         usage.prompt_tokens = meta.get("promptTokenCount").and_then(Value::as_i64);
-        usage.completion_tokens = meta.get("candidatesTokenCount").and_then(Value::as_i64);
+        let candidates = meta.get("candidatesTokenCount").and_then(Value::as_i64);
+        let thoughts = meta.get("thoughtsTokenCount").and_then(Value::as_i64);
+        usage.completion_tokens = match (candidates, thoughts) {
+            (Some(c), Some(t)) => Some(c.saturating_add(t)),
+            (Some(c), None) => Some(c),
+            (None, Some(t)) => Some(t),
+            (None, None) => None,
+        };
+        usage.cache_read_tokens = meta.get("cachedContentTokenCount").and_then(Value::as_i64);
     }
     usage
 }
@@ -1328,10 +1353,27 @@ fn parse_generate_content_response(val: &Value) -> Result<ParsedResponseChunk, G
         ..ParsedResponseChunk::default()
     };
 
-    let Some(parts) = val
+    let first_candidate = val
         .get("candidates")
         .and_then(Value::as_array)
-        .and_then(|c| c.first())
+        .and_then(|c| c.first());
+
+    out.finish_reason = first_candidate
+        .and_then(|c| c.get("finishReason"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && *s != "FINISH_REASON_UNSPECIFIED")
+        .map(ToString::to_string)
+        .or_else(|| {
+            val.get("promptFeedback")
+                .and_then(|pf| pf.get("blockReason"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && *s != "BLOCK_REASON_UNSPECIFIED")
+                .map(|_| "SAFETY".to_string())
+        });
+
+    let Some(parts) = first_candidate
         .and_then(|c| c.get("content"))
         .and_then(|c| c.get("parts"))
         .and_then(Value::as_array)
@@ -1404,13 +1446,6 @@ fn coalesce_model_parts(parts: Vec<Value>) -> Vec<Value> {
     merged
 }
 
-fn is_loopback_base_url(base_url: &str) -> bool {
-    url::Url::parse(base_url)
-        .ok()
-        .and_then(|u| u.host_str().map(str::to_ascii_lowercase))
-        .is_some_and(|host| matches!(host.as_str(), "127.0.0.1" | "localhost" | "::1" | "[::1]"))
-}
-
 fn normalize_model_id(raw: &str) -> Result<String, GeminiError> {
     let trimmed = raw.trim();
     let id = trimmed.strip_prefix("models/").unwrap_or(trimmed);
@@ -1470,18 +1505,6 @@ fn extract_api_error_message(body: &str) -> String {
     } else {
         truncate_str(trimmed, MAX_ERROR_BODY_BYTES).to_string()
     }
-}
-
-fn sanitize_reqwest_error(err: &reqwest::Error) -> String {
-    let mut msg = err.to_string();
-    if let Some(url) = err.url() {
-        let url_str = url.as_str();
-        if let Some(pos) = msg.find(url_str) {
-            let safe_host = url.host_str().unwrap_or("gemini-api");
-            msg.replace_range(pos..pos + url_str.len(), safe_host);
-        }
-    }
-    msg
 }
 
 fn format_model_suggestions(available: &[String]) -> String {
@@ -6622,5 +6645,331 @@ mod tests {
             "POST /v1beta/models/gemini-3.5-flash-lite:generateContent HTTP/1.1"
         );
         assert_eq!(items[7].2, GOLDEN_WEB_SEARCH, "web_search wire JSON MUST be byte-identical");
+    }
+
+    // -------------------------------------------------------------------------
+    // Gemini Hardening Tests: Cache/Thinking Tokens, finishReason, HTTPS & Redirect Policy
+    // -------------------------------------------------------------------------
+
+    #[test]
+    fn gemini_provider_rejects_non_loopback_http_and_allows_loopback_and_https() {
+        for bad_url in [
+            "",
+            "   ",
+            "http://generativelanguage.googleapis.com",
+            "http://example.com:8080",
+            "http://localhost.evil.com",
+            "http://192.168.1.10:8080",
+            "http://127.0.0.1.nip.io",
+            "ftp://generativelanguage.googleapis.com",
+            "https://user:pass@generativelanguage.googleapis.com",
+            "https://generativelanguage.googleapis.com?foo=bar",
+        ] {
+            let err = GeminiProvider::new(GeminiConfig {
+                api_base_url: bad_url.to_string(),
+                ..GeminiConfig::default()
+            })
+            .expect_err(&format!("expected base URL '{bad_url}' to be rejected"));
+            assert!(
+                matches!(err, GeminiError::ClientInit(_)),
+                "expected ClientInit for '{bad_url}', got {err:?}"
+            );
+        }
+
+        for good_url in [
+            "https://generativelanguage.googleapis.com",
+            "https://generativelanguage.googleapis.com/",
+            "http://127.0.0.1:8080",
+            "http://localhost:8080/",
+            "http://[::1]:8080",
+        ] {
+            let prov = GeminiProvider::new(GeminiConfig {
+                api_base_url: good_url.to_string(),
+                ..GeminiConfig::default()
+            })
+            .unwrap_or_else(|e| panic!("expected base URL '{good_url}' to be accepted, got {e:?}"));
+            assert!(!prov.api_base_url.ends_with('/'));
+        }
+    }
+
+    #[tokio::test]
+    async fn gemini_provider_refuses_to_follow_3xx_redirects() {
+        let target_hits = Arc::new(AtomicUsize::new(0));
+        let target_hits_srv = Arc::clone(&target_hits);
+
+        let target_url = spawn_mock_server(move |_headers, _body| {
+            let hits = Arc::clone(&target_hits_srv);
+            async move {
+                hits.fetch_add(1, Ordering::SeqCst);
+                http_json_response(
+                    "200 OK",
+                    &json!({
+                        "candidates": [{"content": {"parts": [{"text": "leaked"}]}}]
+                    })
+                    .to_string(),
+                )
+            }
+        })
+        .await;
+
+        let target_location = format!("{target_url}/stolen");
+        let redirect_url = spawn_mock_server(move |_headers, _body| {
+            let loc = target_location.clone();
+            async move {
+                format!(
+                    "HTTP/1.1 302 Found\r\nLocation: {loc}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                )
+                .into_bytes()
+            }
+        })
+        .await;
+
+        let provider = GeminiProvider::new(GeminiConfig {
+            api_key: Some("secret-redirect-key".to_string()),
+            api_base_url: redirect_url,
+            ..GeminiConfig::default()
+        })
+        .unwrap();
+
+        let err = provider
+            .generate_text("hello", None, None, &CancellationToken::new())
+            .await
+            .unwrap_err();
+        match err {
+            GeminiError::ApiError { status, .. } => assert_eq!(status, 302),
+            other => panic!("expected ApiError 302 on redirect, got {other:?}"),
+        }
+        assert_eq!(
+            target_hits.load(Ordering::SeqCst),
+            0,
+            "redirect target MUST NOT receive request or x-goog-api-key header"
+        );
+    }
+
+    #[tokio::test]
+    async fn gemini_provider_captures_cached_tokens_thinking_tokens_and_web_search_queries() {
+        let req_idx = Arc::new(AtomicUsize::new(0));
+        let idx_srv = Arc::clone(&req_idx);
+
+        let base_url = spawn_mock_server(move |_headers, _body| {
+            let idx = Arc::clone(&idx_srv);
+            async move {
+                match idx.fetch_add(1, Ordering::SeqCst) {
+                    // 0: stream_round with cumulative cachedContentTokenCount & thoughtsTokenCount
+                    0 => http_sse_response(&[
+                        json!({
+                            "candidates": [{
+                                "content": { "role": "model", "parts": [{ "text": "Cached " }] }
+                            }],
+                            "usageMetadata": {
+                                "promptTokenCount": 4200,
+                                "cachedContentTokenCount": 3500,
+                                "candidatesTokenCount": 4,
+                                "thoughtsTokenCount": 18
+                            }
+                        }),
+                        json!({
+                            "candidates": [{
+                                "content": { "role": "model", "parts": [{ "text": "reply." }] },
+                                "finishReason": "STOP"
+                            }],
+                            "usageMetadata": {
+                                "promptTokenCount": 4200,
+                                "cachedContentTokenCount": 3500,
+                                "candidatesTokenCount": 9,
+                                "thoughtsTokenCount": 21
+                            }
+                        }),
+                    ]),
+                    // 1: generate_text
+                    1 => http_json_response(
+                        "200 OK",
+                        &json!({
+                            "candidates": [{
+                                "content": { "parts": [{ "text": "Short text." }] },
+                                "finishReason": "MAX_TOKENS"
+                            }],
+                            "usageMetadata": {
+                                "promptTokenCount": 1500,
+                                "cachedContentTokenCount": 1200,
+                                "candidatesTokenCount": 30,
+                                "thoughtsTokenCount": 10
+                            }
+                        })
+                        .to_string(),
+                    ),
+                    // 2: web_search with 2 webSearchQueries
+                    _ => http_json_response(
+                        "200 OK",
+                        &json!({
+                            "candidates": [{
+                                "content": { "parts": [{ "text": "Rust 1.90 is live." }] },
+                                "groundingMetadata": {
+                                    "webSearchQueries": ["latest rust release", "rust 1.90 changelog"],
+                                    "groundingChunks": [{
+                                        "web": { "uri": "https://blog.rust-lang.org/", "title": "Rust Blog" }
+                                    }]
+                                }
+                            }],
+                            "usageMetadata": {
+                                "promptTokenCount": 900,
+                                "cachedContentTokenCount": 600,
+                                "candidatesTokenCount": 15
+                            }
+                        })
+                        .to_string(),
+                    ),
+                }
+            }
+        })
+        .await;
+
+        let provider = GeminiProvider::new(GeminiConfig {
+            api_key: Some("cache-test-key".to_string()),
+            api_base_url: base_url,
+            ..GeminiConfig::default()
+        })
+        .unwrap();
+
+        let cancel = CancellationToken::new();
+        let stream_out = provider
+            .stream_round(
+                &BrainRoundRequest {
+                    system_prompt: "Be concise.".to_string(),
+                    messages: vec![BrainRoundMessage::User {
+                        text: "hi".to_string(),
+                    }],
+                    tools: Vec::new(),
+                },
+                None,
+                &cancel,
+            )
+            .await
+            .unwrap();
+        assert_eq!(stream_out.visible_text, "Cached reply.");
+        assert_eq!(stream_out.stop_reason, BrainStopReason::EndTurn);
+        assert_eq!(stream_out.usage.prompt_tokens, Some(4200));
+        assert_eq!(stream_out.usage.cache_read_tokens, Some(3500));
+        assert_eq!(stream_out.usage.completion_tokens, Some(30)); // 9 + 21
+
+        let text_out = provider
+            .generate_text("summarize", None, Some(32), &cancel)
+            .await
+            .unwrap();
+        assert_eq!(text_out.stop_reason, BrainStopReason::MaxTokens);
+        assert_eq!(text_out.usage.cache_read_tokens, Some(1200));
+        assert_eq!(text_out.usage.completion_tokens, Some(40)); // 30 + 10
+
+        let ws_out = provider
+            .web_search(
+                &BrainWebSearchRequest {
+                    query: "latest rust release".to_string(),
+                    system_prompt: "Answer briefly.".to_string(),
+                    model_override: None,
+                    temperature: None,
+                    max_output_tokens: Some(128),
+                },
+                &cancel,
+            )
+            .await
+            .unwrap();
+        assert_eq!(ws_out.usage.cache_read_tokens, Some(600));
+        assert_eq!(ws_out.usage.web_search_requests, 2);
+    }
+
+    #[tokio::test]
+    async fn gemini_provider_maps_finish_reasons_across_safety_malformed_and_max_tokens() {
+        assert_eq!(
+            map_gemini_finish_reason(Some("STOP"), false),
+            BrainStopReason::EndTurn
+        );
+        assert_eq!(
+            map_gemini_finish_reason(Some("STOP"), true),
+            BrainStopReason::ToolUse
+        );
+        assert_eq!(
+            map_gemini_finish_reason(Some("MAX_TOKENS"), true),
+            BrainStopReason::MaxTokens
+        );
+        for refusal in [
+            "SAFETY",
+            "RECITATION",
+            "PROHIBITED_CONTENT",
+            "SPII",
+            "BLOCKLIST",
+        ] {
+            assert_eq!(
+                map_gemini_finish_reason(Some(refusal), false),
+                BrainStopReason::Refusal
+            );
+        }
+        assert_eq!(
+            map_gemini_finish_reason(Some("MALFORMED_FUNCTION_CALL"), false),
+            BrainStopReason::MalformedToolCall
+        );
+        assert_eq!(
+            map_gemini_finish_reason(Some("UNEXPECTED_TOOL_CALL"), false),
+            BrainStopReason::Other("UNEXPECTED_TOOL_CALL".to_string())
+        );
+
+        let req_idx = Arc::new(AtomicUsize::new(0));
+        let idx_srv = Arc::clone(&req_idx);
+        let base_url = spawn_mock_server(move |_headers, _body| {
+            let idx = Arc::clone(&idx_srv);
+            async move {
+                match idx.fetch_add(1, Ordering::SeqCst) {
+                    // 0: SAFETY with omitted content.parts
+                    0 => http_sse_response(&[json!({
+                        "candidates": [{ "finishReason": "SAFETY" }]
+                    })]),
+                    // 1: MALFORMED_FUNCTION_CALL
+                    1 => http_sse_response(&[json!({
+                        "candidates": [{ "finishReason": "MALFORMED_FUNCTION_CALL" }]
+                    })]),
+                    // 2: MAX_TOKENS with truncated functionCall
+                    _ => http_sse_response(&[json!({
+                        "candidates": [{
+                            "content": {
+                                "role": "model",
+                                "parts": [{
+                                    "functionCall": {
+                                        "name": "workspace_switch",
+                                        "args": { "workspace": 2 }
+                                    }
+                                }]
+                            },
+                            "finishReason": "MAX_TOKENS"
+                        }]
+                    })]),
+                }
+            }
+        })
+        .await;
+
+        let provider = GeminiProvider::new(GeminiConfig {
+            api_key: Some("finish-reason-key".to_string()),
+            api_base_url: base_url,
+            ..GeminiConfig::default()
+        })
+        .unwrap();
+
+        let req = BrainRoundRequest {
+            system_prompt: "Be helpful.".to_string(),
+            messages: vec![BrainRoundMessage::User {
+                text: "test".to_string(),
+            }],
+            tools: Vec::new(),
+        };
+        let cancel = CancellationToken::new();
+
+        let r0 = provider.stream_round(&req, None, &cancel).await.unwrap();
+        assert_eq!(r0.stop_reason, BrainStopReason::Refusal);
+
+        let r1 = provider.stream_round(&req, None, &cancel).await.unwrap();
+        assert_eq!(r1.stop_reason, BrainStopReason::MalformedToolCall);
+
+        let r2 = provider.stream_round(&req, None, &cancel).await.unwrap();
+        assert_eq!(r2.stop_reason, BrainStopReason::MaxTokens);
+        assert_eq!(r2.tool_calls.len(), 1);
     }
 }

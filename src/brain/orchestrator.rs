@@ -20,13 +20,13 @@ use crate::actions::{
     LlmTurnPolicy,
 };
 use crate::brain::types::{
-    BrainError, BrainJsonRequest, BrainRoundMessage, BrainRoundRequest, BrainToolDeclaration,
-    BrainToolResult, ModelInfo, TurnPromptContext,
+    BrainCapabilities, BrainError, BrainJsonRequest, BrainRoundMessage, BrainRoundRequest,
+    BrainStopReason, BrainToolDeclaration, BrainToolResult, ModelInfo, TurnOutput,
+    TurnPromptContext,
 };
 use crate::brain::BrainProvider;
 use crate::types::{
-    DesktopContext, GeminiConfig, GeminiTurnOutput, JobStatus, RiskClass, ToolCall, ToolOrigin,
-    ToolResult, ToolSpec,
+    DesktopContext, GeminiConfig, JobStatus, RiskClass, ToolCall, ToolOrigin, ToolResult, ToolSpec,
 };
 
 /// Default spoken system instruction tailored for Orca on Omarchy Linux (Hyprland).
@@ -73,6 +73,91 @@ pub fn tool_declarations() -> Vec<BrainToolDeclaration> {
         .into_iter()
         .map(BrainToolDeclaration::from)
         .collect()
+}
+
+/// Filters tool declarations against the active provider's [`BrainCapabilities`], removing
+/// `screen_inspect` when `!caps.vision` and `web_search` when `!caps.native_web_search`
+/// (and all tools when `!caps.tool_calling`) while preserving the exact deterministic order
+/// of all remaining tools so prompt-cache prefixes remain stable across rounds.
+pub fn filter_tools_for_capabilities(
+    tools: Vec<BrainToolDeclaration>,
+    caps: BrainCapabilities,
+) -> Vec<BrainToolDeclaration> {
+    if !caps.tool_calling {
+        return Vec::new();
+    }
+    tools
+        .into_iter()
+        .filter(|tool| {
+            if !caps.vision && tool.name == "screen_inspect" {
+                return false;
+            }
+            if !caps.native_web_search && tool.name == "web_search" {
+                return false;
+            }
+            true
+        })
+        .collect()
+}
+
+/// Ensures every `BrainRoundMessage::Assistant` containing non-empty `tool_calls` is
+/// immediately followed by a `BrainRoundMessage::ToolResults` covering every emitted tool call.
+///
+/// If a caller or interrupted mid-tool-loop transcript leaves an orphaned or partially-completed
+/// assistant tool batch, missing entries are synthesized as `"Cancelled by user"` (`ok: false`)
+/// so strict providers (such as Anthropic Messages) never receive unmatched `tool_use` blocks.
+pub fn ensure_matched_tool_results(messages: &mut Vec<BrainRoundMessage>) {
+    let original = std::mem::take(messages);
+    let mut repaired: Vec<BrainRoundMessage> = Vec::with_capacity(original.len());
+    let mut iter = original.into_iter().peekable();
+
+    while let Some(msg) = iter.next() {
+        let pending_calls = match &msg {
+            BrainRoundMessage::Assistant { tool_calls, .. } if !tool_calls.is_empty() => {
+                Some(tool_calls.clone())
+            }
+            _ => None,
+        };
+        repaired.push(msg);
+
+        let Some(calls) = pending_calls else {
+            continue;
+        };
+
+        let mut results = match iter.peek() {
+            Some(BrainRoundMessage::ToolResults { .. }) => match iter.next() {
+                Some(BrainRoundMessage::ToolResults { results }) => results,
+                _ => Vec::new(),
+            },
+            _ => Vec::new(),
+        };
+
+        for (idx, call) in calls.into_iter().enumerate() {
+            let already_present = match call.id.as_deref() {
+                Some(id) => results.iter().any(|r| r.call_id.as_deref() == Some(id)),
+                None => idx < results.len(),
+            };
+            if !already_present {
+                results.push(BrainToolResult {
+                    call_id: call.id,
+                    name: call.name.clone(),
+                    result: ToolResult {
+                        name: call.name,
+                        args: call.args,
+                        risk: RiskClass::Safe,
+                        ok: false,
+                        exec_ms: 0,
+                        summary: "Cancelled by user".to_string(),
+                        data: None,
+                    },
+                });
+            }
+        }
+
+        repaired.push(BrainRoundMessage::ToolResults { results });
+    }
+
+    *messages = repaired;
 }
 
 /// Joins non-empty trimmed spoken sentences into plain clean narration (zero synthetic tags).
@@ -752,7 +837,7 @@ impl BrainOrchestrator {
         user_text: &str,
         desktop_context: &DesktopContext,
         cancel: CancellationToken,
-    ) -> Result<GeminiTurnOutput, BrainError> {
+    ) -> Result<TurnOutput, BrainError> {
         if !self.provider.is_configured() {
             return Err(BrainError::MissingApiKey);
         }
@@ -760,7 +845,7 @@ impl BrainOrchestrator {
 
         if cancel.is_cancelled() {
             return Ok(self
-                .cancelled_output(Vec::new(), None, None, 0, 0, String::new())
+                .cancelled_output(Vec::new(), TurnUsageTotals::default(), 0, 0, String::new())
                 .await);
         }
 
@@ -779,13 +864,16 @@ impl BrainOrchestrator {
 
         let latency_route_ms = duration_ms(started.elapsed());
 
-        Ok(GeminiTurnOutput {
+        Ok(TurnOutput {
             model_id: self.provider.model_id().to_string(),
             thinking_level: out.thinking_label,
             reply_text: out.text.trim().to_string(),
             tool_results: Vec::new(),
             prompt_tokens: out.usage.prompt_tokens,
             completion_tokens: out.usage.completion_tokens,
+            cache_read_tokens: out.usage.cache_read_tokens,
+            cache_creation_tokens: out.usage.cache_creation_tokens,
+            web_search_requests: out.usage.web_search_requests,
             latency_route_ms,
             latency_exec_ms: 0,
             cancelled: false,
@@ -855,7 +943,7 @@ impl BrainOrchestrator {
         sentence_tx: Option<mpsc::Sender<String>>,
         cancel: CancellationToken,
         tool_executor: F,
-    ) -> Result<GeminiTurnOutput, BrainError>
+    ) -> Result<TurnOutput, BrainError>
     where
         F: Fn(ToolCall) -> Fut + Send + Sync,
         Fut: Future<Output = ToolResult> + Send,
@@ -885,7 +973,7 @@ impl BrainOrchestrator {
         sentence_tx: Option<mpsc::Sender<String>>,
         cancel: CancellationToken,
         tool_executor: F,
-    ) -> Result<GeminiTurnOutput, BrainError>
+    ) -> Result<TurnOutput, BrainError>
     where
         F: Fn(ToolCall) -> Fut + Send + Sync,
         Fut: Future<Output = ToolResult> + Send,
@@ -930,7 +1018,7 @@ impl BrainOrchestrator {
         sentence_tx: Option<mpsc::Sender<String>>,
         cancel: CancellationToken,
         tool_executor: F,
-    ) -> Result<GeminiTurnOutput, BrainError>
+    ) -> Result<TurnOutput, BrainError>
     where
         F: Fn(ToolCall) -> Fut + Send + Sync,
         Fut: Future<Output = ToolResult> + Send,
@@ -942,7 +1030,7 @@ impl BrainOrchestrator {
 
         if cancel.is_cancelled() {
             return Ok(self
-                .cancelled_output(Vec::new(), None, None, 0, 0, String::new())
+                .cancelled_output(Vec::new(), TurnUsageTotals::default(), 0, 0, String::new())
                 .await);
         }
 
@@ -987,18 +1075,21 @@ impl BrainOrchestrator {
         );
         messages.push(BrainRoundMessage::User { text: user_prompt });
 
-        // Never expose ReversibleWarn / ExplicitOnly tools to the LLM even if passed by caller.
-        let llm_safe_tools: Vec<BrainToolDeclaration> = tools
-            .iter()
-            .filter(|spec| is_risk_allowed_for_origin(spec.risk, ToolOrigin::Llm))
-            .map(BrainToolDeclaration::from)
-            .collect();
+        // Never expose ReversibleWarn / ExplicitOnly tools or capability-unsupported tools to the
+        // LLM, preserving exact deterministic tool ordering for prompt-cache stability.
+        let llm_safe_tools: Vec<BrainToolDeclaration> = filter_tools_for_capabilities(
+            tools
+                .iter()
+                .filter(|spec| is_risk_allowed_for_origin(spec.risk, ToolOrigin::Llm))
+                .map(BrainToolDeclaration::from)
+                .collect(),
+            self.provider.capabilities(),
+        );
 
         let system_prompt = self.system_prompt();
         let max_tool_rounds = self.config.max_tool_rounds;
         let mut all_tool_results: Vec<ToolResult> = Vec::new();
-        let mut total_prompt_tokens: Option<i64> = None;
-        let mut total_completion_tokens: Option<i64> = None;
+        let mut usage_totals = TurnUsageTotals::default();
         let mut total_exec_ms: i64 = 0;
         let mut first_route_ms: Option<i64> = None;
         let mut full_reply_text = String::new();
@@ -1007,6 +1098,7 @@ impl BrainOrchestrator {
         let mut already_streamed_to_tts = false;
         let mut streamed_byte_offset: usize = 0;
         let mut deferred_unsent_text = false;
+        let mut terminal_stop_fallback: Option<&'static str> = None;
 
         // Up to `max_tool_rounds` tool-calling rounds, plus one final synthesis round
         // (with tools omitted) if the cap is reached so Orca always speaks a clean answer.
@@ -1015,14 +1107,15 @@ impl BrainOrchestrator {
                 return Ok(self
                     .cancelled_output(
                         all_tool_results,
-                        total_prompt_tokens,
-                        total_completion_tokens,
+                        usage_totals,
                         first_route_ms.unwrap_or_else(|| duration_ms(turn_started.elapsed())),
                         total_exec_ms,
                         full_reply_text.trim().to_string(),
                     )
                     .await);
             }
+
+            ensure_matched_tool_results(&mut messages);
 
             let allow_tools = !llm_safe_tools.is_empty() && round < max_tool_rounds;
             let round_tools = if allow_tools {
@@ -1115,11 +1208,7 @@ impl BrainOrchestrator {
             }
 
             effective_thinking_label = stream_outcome.thinking_label;
-            add_optional_tokens(&mut total_prompt_tokens, stream_outcome.usage.prompt_tokens);
-            add_optional_tokens(
-                &mut total_completion_tokens,
-                stream_outcome.usage.completion_tokens,
-            );
+            usage_totals.add(&stream_outcome.usage);
 
             if !stream_outcome.visible_text.is_empty() {
                 if !full_reply_text.is_empty()
@@ -1141,31 +1230,59 @@ impl BrainOrchestrator {
             }
 
             if round_cancelled {
-                return Ok(GeminiTurnOutput {
-                    model_id: self.provider.model_id().to_string(),
-                    thinking_level: effective_thinking_label,
-                    reply_text: full_reply_text.trim().to_string(),
-                    tool_results: all_tool_results,
-                    prompt_tokens: total_prompt_tokens,
-                    completion_tokens: total_completion_tokens,
-                    latency_route_ms: first_route_ms
-                        .unwrap_or_else(|| duration_ms(turn_started.elapsed())),
-                    latency_exec_ms: total_exec_ms,
-                    cancelled: true,
-                });
+                return Ok(self.build_turn_output(
+                    effective_thinking_label,
+                    full_reply_text.trim().to_string(),
+                    all_tool_results,
+                    usage_totals,
+                    first_route_ms.unwrap_or_else(|| duration_ms(turn_started.elapsed())),
+                    total_exec_ms,
+                    true,
+                ));
+            }
+
+            // Hard stop: NEVER execute tool calls emitted on refusal, context-window exhaustion,
+            // malformed tool calls, max-tokens truncation, or unknown/incomplete stop reasons
+            // with pending tool calls.
+            let hard_stop_fallback = match &stream_outcome.stop_reason {
+                BrainStopReason::Refusal => Some("I can't help with that request."),
+                BrainStopReason::ContextWindowExceeded => {
+                    Some("That conversation got too long. Try again with a shorter request.")
+                }
+                BrainStopReason::MalformedToolCall => {
+                    Some("I couldn't complete that action cleanly. Please try again.")
+                }
+                BrainStopReason::MaxTokens if !stream_outcome.tool_calls.is_empty() => {
+                    Some("I couldn't complete that action cleanly. Please try again.")
+                }
+                BrainStopReason::Other(_) if !stream_outcome.tool_calls.is_empty() => {
+                    Some("I couldn't complete that action cleanly. Please try again.")
+                }
+                _ => None,
+            };
+            if let Some(fallback) = hard_stop_fallback {
+                warn!(
+                    stop_reason = ?stream_outcome.stop_reason,
+                    skipped_tool_calls = stream_outcome.tool_calls.len(),
+                    "Hard-stopping brain tool loop without executing tool calls"
+                );
+                terminal_stop_fallback = Some(fallback);
+                break;
             }
 
             if stream_outcome.tool_calls.is_empty() || !allow_tools {
                 break;
             }
 
-            // Append lossless assistant turn (preserving provider-native parts such as
-            // Gemini's `thoughtSignature` verbatim via ADR-085 `raw_assistant_turn`).
-            messages.push(BrainRoundMessage::Assistant {
+            // Stage lossless assistant turn (preserving provider-native parts such as Gemini's
+            // `thoughtSignature` or Anthropic's thinking+signature blocks via ADR-085
+            // `raw_assistant_turn`), committing it together with matching `ToolResults` ONLY
+            // once the batch completes so mid-tool cancellation never leaves an orphaned turn.
+            let pending_assistant_msg = BrainRoundMessage::Assistant {
                 text: stream_outcome.visible_text.clone(),
                 tool_calls: stream_outcome.tool_calls.clone(),
                 raw_assistant_turn: stream_outcome.raw_assistant_turn,
-            });
+            };
 
             let mut round_tool_results: Vec<BrainToolResult> =
                 Vec::with_capacity(stream_outcome.tool_calls.len());
@@ -1231,18 +1348,15 @@ impl BrainOrchestrator {
                 let mut seen_file_open_in_batch = false;
                 for pending_call in stream_outcome.tool_calls {
                     if cancel.is_cancelled() {
-                        return Ok(GeminiTurnOutput {
-                            model_id: self.provider.model_id().to_string(),
-                            thinking_level: effective_thinking_label,
-                            reply_text: full_reply_text.trim().to_string(),
-                            tool_results: all_tool_results,
-                            prompt_tokens: total_prompt_tokens,
-                            completion_tokens: total_completion_tokens,
-                            latency_route_ms: first_route_ms
-                                .unwrap_or_else(|| duration_ms(turn_started.elapsed())),
-                            latency_exec_ms: total_exec_ms,
-                            cancelled: true,
-                        });
+                        return Ok(self.build_turn_output(
+                            effective_thinking_label,
+                            full_reply_text.trim().to_string(),
+                            all_tool_results,
+                            usage_totals,
+                            first_route_ms.unwrap_or_else(|| duration_ms(turn_started.elapsed())),
+                            total_exec_ms,
+                            true,
+                        ));
                     }
 
                     let call = ToolCall {
@@ -1407,18 +1521,16 @@ impl BrainOrchestrator {
                         tokio::select! {
                             biased;
                             _ = cancel.cancelled() => {
-                                return Ok(GeminiTurnOutput {
-                                    model_id: self.provider.model_id().to_string(),
-                                    thinking_level: effective_thinking_label,
-                                    reply_text: full_reply_text.trim().to_string(),
-                                    tool_results: all_tool_results,
-                                    prompt_tokens: total_prompt_tokens,
-                                    completion_tokens: total_completion_tokens,
-                                    latency_route_ms: first_route_ms
+                                return Ok(self.build_turn_output(
+                                    effective_thinking_label,
+                                    full_reply_text.trim().to_string(),
+                                    all_tool_results,
+                                    usage_totals,
+                                    first_route_ms
                                         .unwrap_or_else(|| duration_ms(turn_started.elapsed())),
-                                    latency_exec_ms: total_exec_ms,
-                                    cancelled: true,
-                                });
+                                    total_exec_ms,
+                                    true,
+                                ));
                             }
                             res = tool_executor(call) => res,
                         }
@@ -1461,6 +1573,7 @@ impl BrainOrchestrator {
                 }
             }
 
+            messages.push(pending_assistant_msg);
             messages.push(BrainRoundMessage::ToolResults {
                 results: round_tool_results,
             });
@@ -1492,23 +1605,23 @@ impl BrainOrchestrator {
             reply_overridden_by_guard = true;
         }
 
-        // Never go silent: if the model hit max_tool_rounds or returned empty text after tool
-        // calls/errors, synthesize a concise spoken fallback and emit it to TTS immediately.
+        // Never go silent: if the model hit a hard stop, max_tool_rounds, or returned empty text
+        // after tool calls/errors, synthesize a concise spoken fallback and emit it immediately.
         if final_reply.is_empty() {
-            let fallback = synthesize_fallback_reply(&all_tool_results);
+            let fallback = terminal_stop_fallback
+                .map(str::to_string)
+                .unwrap_or_else(|| synthesize_fallback_reply(&all_tool_results));
             if let Some(ref tx) = sentence_tx {
                 if !send_sentence_cancellable(tx, fallback.clone(), &cancel).await {
-                    return Ok(GeminiTurnOutput {
-                        model_id: self.provider.model_id().to_string(),
-                        thinking_level: effective_thinking_label,
-                        reply_text: fallback,
-                        tool_results: all_tool_results,
-                        prompt_tokens: total_prompt_tokens,
-                        completion_tokens: total_completion_tokens,
+                    return Ok(self.build_turn_output(
+                        effective_thinking_label,
+                        fallback,
+                        all_tool_results,
+                        usage_totals,
                         latency_route_ms,
-                        latency_exec_ms: total_exec_ms,
-                        cancelled: true,
-                    });
+                        total_exec_ms,
+                        true,
+                    ));
                 }
             }
             final_reply = fallback;
@@ -1516,17 +1629,15 @@ impl BrainOrchestrator {
             // Emit ONLY the safe override once (never re-emitting prior live-streamed text).
             if let Some(ref tx) = sentence_tx {
                 if !send_sentence_cancellable(tx, final_reply.clone(), &cancel).await {
-                    return Ok(GeminiTurnOutput {
-                        model_id: self.provider.model_id().to_string(),
-                        thinking_level: effective_thinking_label,
-                        reply_text: final_reply,
-                        tool_results: all_tool_results,
-                        prompt_tokens: total_prompt_tokens,
-                        completion_tokens: total_completion_tokens,
+                    return Ok(self.build_turn_output(
+                        effective_thinking_label,
+                        final_reply,
+                        all_tool_results,
+                        usage_totals,
                         latency_route_ms,
-                        latency_exec_ms: total_exec_ms,
-                        cancelled: true,
-                    });
+                        total_exec_ms,
+                        true,
+                    ));
                 }
             }
         } else if deferred_unsent_text {
@@ -1543,17 +1654,15 @@ impl BrainOrchestrator {
             if !unsent.is_empty() {
                 if let Some(ref tx) = sentence_tx {
                     if !send_sentence_cancellable(tx, unsent.to_string(), &cancel).await {
-                        return Ok(GeminiTurnOutput {
-                            model_id: self.provider.model_id().to_string(),
-                            thinking_level: effective_thinking_label,
-                            reply_text: final_reply,
-                            tool_results: all_tool_results,
-                            prompt_tokens: total_prompt_tokens,
-                            completion_tokens: total_completion_tokens,
+                        return Ok(self.build_turn_output(
+                            effective_thinking_label,
+                            final_reply,
+                            all_tool_results,
+                            usage_totals,
                             latency_route_ms,
-                            latency_exec_ms: total_exec_ms,
-                            cancelled: true,
-                        });
+                            total_exec_ms,
+                            true,
+                        ));
                     }
                 }
             }
@@ -1596,39 +1705,82 @@ impl BrainOrchestrator {
         self.last_turn_refused_pinned_tab
             .store(turn_policy.saw_pinned_tab_refusal(), Ordering::SeqCst);
 
-        Ok(GeminiTurnOutput {
-            model_id: self.provider.model_id().to_string(),
-            thinking_level: effective_thinking_label,
-            reply_text: final_reply,
-            tool_results: all_tool_results,
-            prompt_tokens: total_prompt_tokens,
-            completion_tokens: total_completion_tokens,
+        Ok(self.build_turn_output(
+            effective_thinking_label,
+            final_reply,
+            all_tool_results,
+            usage_totals,
             latency_route_ms,
-            latency_exec_ms: total_exec_ms,
-            cancelled: false,
-        })
+            total_exec_ms,
+            false,
+        ))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build_turn_output(
+        &self,
+        thinking_level: Option<String>,
+        reply_text: String,
+        tool_results: Vec<ToolResult>,
+        usage: TurnUsageTotals,
+        latency_route_ms: i64,
+        latency_exec_ms: i64,
+        cancelled: bool,
+    ) -> TurnOutput {
+        TurnOutput {
+            model_id: self.provider.model_id().to_string(),
+            thinking_level,
+            reply_text,
+            tool_results,
+            prompt_tokens: usage.prompt_tokens,
+            completion_tokens: usage.completion_tokens,
+            cache_read_tokens: usage.cache_read_tokens,
+            cache_creation_tokens: usage.cache_creation_tokens,
+            web_search_requests: usage.web_search_requests,
+            latency_route_ms,
+            latency_exec_ms,
+            cancelled,
+        }
     }
 
     async fn cancelled_output(
         &self,
         tool_results: Vec<ToolResult>,
-        prompt_tokens: Option<i64>,
-        completion_tokens: Option<i64>,
+        usage: TurnUsageTotals,
         latency_route_ms: i64,
         latency_exec_ms: i64,
         reply_text: String,
-    ) -> GeminiTurnOutput {
-        GeminiTurnOutput {
-            model_id: self.provider.model_id().to_string(),
-            thinking_level: self.current_thinking_level().await,
+    ) -> TurnOutput {
+        self.build_turn_output(
+            self.current_thinking_level().await,
             reply_text,
             tool_results,
-            prompt_tokens,
-            completion_tokens,
+            usage,
             latency_route_ms,
             latency_exec_ms,
-            cancelled: true,
-        }
+            true,
+        )
+    }
+}
+
+#[derive(Debug, Default, Clone, Copy)]
+struct TurnUsageTotals {
+    prompt_tokens: Option<i64>,
+    completion_tokens: Option<i64>,
+    cache_read_tokens: Option<i64>,
+    cache_creation_tokens: Option<i64>,
+    web_search_requests: u32,
+}
+
+impl TurnUsageTotals {
+    fn add(&mut self, usage: &crate::brain::types::BrainUsage) {
+        add_optional_tokens(&mut self.prompt_tokens, usage.prompt_tokens);
+        add_optional_tokens(&mut self.completion_tokens, usage.completion_tokens);
+        add_optional_tokens(&mut self.cache_read_tokens, usage.cache_read_tokens);
+        add_optional_tokens(&mut self.cache_creation_tokens, usage.cache_creation_tokens);
+        self.web_search_requests = self
+            .web_search_requests
+            .saturating_add(usage.web_search_requests);
     }
 }
 
@@ -2082,9 +2234,13 @@ fn sanitize_untrusted_window_title(raw: &str) -> String {
 
 /// Returns `true` if `reply` claims an approval card/overlay is on screen or tells the user
 /// to press Enter to run/approve edits.
+///
+/// Generic references to a `"card on your screen"` or `"overlay on your screen"` (such as a
+/// read-only GlanceCard rendered by `file_find`) only match when paired with approval,
+/// confirmation, or edit-execution intent.
 pub fn reply_claims_approval_overlay(reply: &str) -> bool {
     let lower = reply.to_ascii_lowercase();
-    const CLAIMS: &[&str] = &[
+    const EXPLICIT_CLAIMS: &[&str] = &[
         "approval card",
         "approval overlay",
         "approval prompt",
@@ -2094,10 +2250,28 @@ pub fn reply_claims_approval_overlay(reply: &str) -> bool {
         "press enter to approve",
         "hit enter to run",
         "hit enter to approve",
-        "card on your screen",
-        "overlay on your screen",
     ];
-    CLAIMS.iter().any(|needle| lower.contains(needle))
+    if EXPLICIT_CLAIMS.iter().any(|needle| lower.contains(needle)) {
+        return true;
+    }
+
+    const GENERIC_SURFACE_CLAIMS: &[&str] = &["card on your screen", "overlay on your screen"];
+    const APPROVAL_INTENT_CUES: &[&str] = &[
+        "approve",
+        "approval",
+        "confirm",
+        "confirmation",
+        "press enter",
+        "hit enter",
+        "escape to cancel",
+        "edit task",
+        "run edits",
+        "waiting for",
+    ];
+    GENERIC_SURFACE_CLAIMS
+        .iter()
+        .any(|needle| lower.contains(needle))
+        && APPROVAL_INTENT_CUES.iter().any(|cue| lower.contains(cue))
 }
 
 /// Hard no-hallucination guard: if `reply` claims an approval card/overlay is on screen when
@@ -2744,6 +2918,665 @@ mod tests {
                 );
             }
             other => panic!("expected Assistant message with lossless turn, got {other:?}"),
+        }
+    }
+
+    struct ScriptedBrainProvider {
+        caps: BrainCapabilities,
+        rounds: std::sync::Mutex<VecDeque<BrainRoundOutput>>,
+        captured_requests: std::sync::Mutex<Vec<BrainRoundRequest>>,
+    }
+
+    impl ScriptedBrainProvider {
+        fn new(caps: BrainCapabilities, rounds: Vec<BrainRoundOutput>) -> Self {
+            Self {
+                caps,
+                rounds: std::sync::Mutex::new(VecDeque::from(rounds)),
+                captured_requests: std::sync::Mutex::new(Vec::new()),
+            }
+        }
+    }
+
+    #[async_trait]
+    impl BrainProvider for ScriptedBrainProvider {
+        fn provider_id(&self) -> &'static str {
+            "scripted"
+        }
+
+        fn model_id(&self) -> &str {
+            "scripted-model-1"
+        }
+
+        fn capabilities(&self) -> BrainCapabilities {
+            self.caps
+        }
+
+        fn caching_mode(&self) -> CachingMode {
+            CachingMode::ExplicitSystemPrefix
+        }
+
+        fn is_configured(&self) -> bool {
+            true
+        }
+
+        async fn current_thinking_level(&self) -> Option<String> {
+            None
+        }
+
+        async fn stream_round(
+            &self,
+            req: &BrainRoundRequest,
+            text_delta_tx: Option<mpsc::UnboundedSender<String>>,
+            _cancel: &CancellationToken,
+        ) -> Result<BrainRoundOutput, BrainError> {
+            self.captured_requests.lock().unwrap().push(req.clone());
+            let out = self
+                .rounds
+                .lock()
+                .unwrap()
+                .pop_front()
+                .expect("unexpected extra stream_round call");
+            if !out.visible_text.is_empty() {
+                if let Some(tx) = text_delta_tx {
+                    let _ = tx.send(out.visible_text.clone());
+                }
+            }
+            Ok(out)
+        }
+
+        async fn generate_text(
+            &self,
+            prompt: &str,
+            _system_prompt: Option<&str>,
+            _max_output_tokens: Option<u32>,
+            _cancel: &CancellationToken,
+        ) -> Result<BrainTextOutput, BrainError> {
+            Ok(BrainTextOutput {
+                text: prompt.to_string(),
+                usage: BrainUsage {
+                    prompt_tokens: Some(40),
+                    completion_tokens: Some(10),
+                    cache_read_tokens: Some(25),
+                    cache_creation_tokens: Some(15),
+                    web_search_requests: 1,
+                },
+                thinking_label: None,
+                stop_reason: BrainStopReason::EndTurn,
+            })
+        }
+
+        async fn generate_json(
+            &self,
+            _req: &BrainJsonRequest,
+            _cancel: &CancellationToken,
+        ) -> Result<BrainJsonOutput, BrainError> {
+            Ok(BrainJsonOutput {
+                raw_json: r#"{"text":"ok"}"#.to_string(),
+                usage: BrainUsage::default(),
+                thinking_label: None,
+            })
+        }
+
+        async fn describe_image(
+            &self,
+            _req: &BrainVisionRequest,
+            _cancel: &CancellationToken,
+        ) -> Result<BrainVisionOutput, BrainError> {
+            Err(BrainError::UnsupportedCapability("vision".to_string()))
+        }
+
+        async fn web_search(
+            &self,
+            _req: &BrainWebSearchRequest,
+            _cancel: &CancellationToken,
+        ) -> Result<BrainWebSearchOutput, BrainError> {
+            Err(BrainError::UnsupportedCapability("web_search".to_string()))
+        }
+
+        async fn validate_model(&self) -> Result<ModelInfo, BrainError> {
+            Ok(ModelInfo {
+                name: "models/scripted-model-1".to_string(),
+                model_id: "scripted-model-1".to_string(),
+                display_name: None,
+                supported_generation_methods: vec![],
+                input_token_limit: None,
+                output_token_limit: None,
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn filter_tools_for_capabilities_preserves_order_and_applies_to_requests() {
+        let all = tool_declarations();
+        let all_names: Vec<String> = all.iter().map(|t| t.name.clone()).collect();
+        assert!(all_names.contains(&"screen_inspect".to_string()));
+        assert!(all_names.contains(&"web_search".to_string()));
+
+        // Vision off -> only screen_inspect removed, exact order preserved.
+        let no_vision = filter_tools_for_capabilities(
+            all.clone(),
+            BrainCapabilities {
+                vision: false,
+                native_web_search: true,
+                structured_json: true,
+                tool_calling: true,
+                is_local: false,
+            },
+        );
+        let expected_no_vision: Vec<String> = all_names
+            .iter()
+            .filter(|n| n.as_str() != "screen_inspect")
+            .cloned()
+            .collect();
+        assert_eq!(
+            no_vision.iter().map(|t| t.name.clone()).collect::<Vec<_>>(),
+            expected_no_vision
+        );
+
+        // Native web search off -> only web_search removed, exact order preserved.
+        let no_search = filter_tools_for_capabilities(
+            all.clone(),
+            BrainCapabilities {
+                vision: true,
+                native_web_search: false,
+                structured_json: true,
+                tool_calling: true,
+                is_local: false,
+            },
+        );
+        let expected_no_search: Vec<String> = all_names
+            .iter()
+            .filter(|n| n.as_str() != "web_search")
+            .cloned()
+            .collect();
+        assert_eq!(
+            no_search.iter().map(|t| t.name.clone()).collect::<Vec<_>>(),
+            expected_no_search
+        );
+
+        // Orchestrator applies capability filter to outgoing BrainRoundRequest::tools.
+        let scripted = Arc::new(ScriptedBrainProvider::new(
+            BrainCapabilities {
+                vision: false,
+                native_web_search: false,
+                structured_json: true,
+                tool_calling: true,
+                is_local: true,
+            },
+            vec![BrainRoundOutput {
+                visible_text: "All set.".to_string(),
+                tool_calls: Vec::new(),
+                raw_assistant_turn: None,
+                stop_reason: BrainStopReason::EndTurn,
+                usage: BrainUsage::default(),
+                thinking_label: None,
+                cancelled: false,
+            }],
+        ));
+        let orch = BrainOrchestrator::with_provider(
+            Arc::clone(&scripted) as Arc<dyn BrainProvider>,
+            OrchestratorConfig::default(),
+        );
+        let specs = gemini_tool_declarations();
+        let _ = orch
+            .run_turn(
+                "hi",
+                &DesktopContext::default(),
+                &specs,
+                None,
+                CancellationToken::new(),
+                |_| async { unreachable!("no tools called") },
+            )
+            .await
+            .unwrap();
+        let reqs = scripted.captured_requests.lock().unwrap();
+        let sent_names: Vec<&str> = reqs[0].tools.iter().map(|t| t.name.as_str()).collect();
+        assert!(!sent_names.contains(&"screen_inspect"));
+        assert!(!sent_names.contains(&"web_search"));
+        assert!(sent_names.contains(&"workspace_switch"));
+        assert_eq!(sent_names.len(), specs.len() - 2);
+    }
+
+    #[tokio::test]
+    async fn orchestrator_hard_stops_without_executing_tools_on_refusal_context_malformed_and_truncated()
+    {
+        let full_caps = BrainCapabilities {
+            vision: true,
+            native_web_search: true,
+            structured_json: true,
+            tool_calling: true,
+            is_local: false,
+        };
+        let specs = vec![ToolSpec {
+            name: "workspace_switch".to_string(),
+            description: "Switch workspace".to_string(),
+            parameters: json!({
+                "type": "object",
+                "properties": { "workspace": { "type": "integer" } },
+                "required": ["workspace"]
+            }),
+            risk: RiskClass::Safe,
+        }];
+        let tool_call = BrainToolCall {
+            id: Some("call-blocked-1".to_string()),
+            name: "workspace_switch".to_string(),
+            args: json!({ "workspace": 4 }),
+        };
+
+        let cases = [
+            (
+                BrainStopReason::Refusal,
+                String::new(),
+                "I can't help with that request.",
+            ),
+            (
+                BrainStopReason::ContextWindowExceeded,
+                String::new(),
+                "That conversation got too long. Try again with a shorter request.",
+            ),
+            (
+                BrainStopReason::MalformedToolCall,
+                String::new(),
+                "I couldn't complete that action cleanly. Please try again.",
+            ),
+            (
+                BrainStopReason::MaxTokens,
+                String::new(),
+                "I couldn't complete that action cleanly. Please try again.",
+            ),
+        ];
+
+        for (stop_reason, visible_text, expected_reply) in cases {
+            let executed = Arc::new(AtomicUsize::new(0));
+            let exec_count = Arc::clone(&executed);
+            let scripted = Arc::new(ScriptedBrainProvider::new(
+                full_caps,
+                vec![BrainRoundOutput {
+                    visible_text,
+                    tool_calls: vec![tool_call.clone()],
+                    raw_assistant_turn: None,
+                    stop_reason: stop_reason.clone(),
+                    usage: BrainUsage::default(),
+                    thinking_label: None,
+                    cancelled: false,
+                }],
+            ));
+            let orch = BrainOrchestrator::with_provider(
+                Arc::clone(&scripted) as Arc<dyn BrainProvider>,
+                OrchestratorConfig::default(),
+            );
+            let (tx, mut rx) = mpsc::channel(4);
+            let out = orch
+                .run_turn(
+                    "switch workspace",
+                    &DesktopContext::default(),
+                    &specs,
+                    Some(tx),
+                    CancellationToken::new(),
+                    move |_| {
+                        let c = Arc::clone(&exec_count);
+                        async move {
+                            c.fetch_add(1, AtomicOrdering::SeqCst);
+                            unreachable!("tool MUST NOT execute on hard stop")
+                        }
+                    },
+                )
+                .await
+                .unwrap();
+
+            assert_eq!(
+                executed.load(AtomicOrdering::SeqCst),
+                0,
+                "tool executed despite hard stop {stop_reason:?}"
+            );
+            assert!(out.tool_results.is_empty());
+            assert_eq!(out.reply_text, expected_reply);
+            let spoken = rx.recv().await.expect("fallback sentence should be emitted");
+            assert_eq!(spoken, expected_reply);
+        }
+    }
+
+    #[tokio::test]
+    async fn orchestrator_mid_tool_cancellation_hygiene_and_orphan_repair() {
+        let full_caps = BrainCapabilities {
+            vision: true,
+            native_web_search: true,
+            structured_json: true,
+            tool_calling: true,
+            is_local: false,
+        };
+        let specs = vec![ToolSpec {
+            name: "workspace_switch".to_string(),
+            description: "Switch workspace".to_string(),
+            parameters: json!({
+                "type": "object",
+                "properties": { "workspace": { "type": "integer" } },
+                "required": ["workspace"]
+            }),
+            risk: RiskClass::Safe,
+        }];
+
+        // Turn 1 emits TWO tool calls; cancel fires right after Tool 1 completes, before Tool 2.
+        // Turn 2 must start with clean history and ZERO orphaned Assistant tool_calls!
+        let scripted = Arc::new(ScriptedBrainProvider::new(
+            full_caps,
+            vec![
+                BrainRoundOutput {
+                    visible_text: String::new(),
+                    tool_calls: vec![
+                        BrainToolCall {
+                            id: Some("call-1".to_string()),
+                            name: "workspace_switch".to_string(),
+                            args: json!({ "workspace": 2 }),
+                        },
+                        BrainToolCall {
+                            id: Some("call-2".to_string()),
+                            name: "workspace_switch".to_string(),
+                            args: json!({ "workspace": 3 }),
+                        },
+                    ],
+                    raw_assistant_turn: None,
+                    stop_reason: BrainStopReason::ToolUse,
+                    usage: BrainUsage {
+                        prompt_tokens: Some(100),
+                        completion_tokens: Some(20),
+                        cache_read_tokens: Some(80),
+                        cache_creation_tokens: Some(10),
+                        web_search_requests: 0,
+                    },
+                    thinking_label: None,
+                    cancelled: false,
+                },
+                BrainRoundOutput {
+                    visible_text: "Clean next turn.".to_string(),
+                    tool_calls: Vec::new(),
+                    raw_assistant_turn: None,
+                    stop_reason: BrainStopReason::EndTurn,
+                    usage: BrainUsage::default(),
+                    thinking_label: None,
+                    cancelled: false,
+                },
+            ],
+        ));
+        let orch = BrainOrchestrator::with_provider(
+            Arc::clone(&scripted) as Arc<dyn BrainProvider>,
+            OrchestratorConfig::default(),
+        );
+
+        let cancel = CancellationToken::new();
+        let cancel_in_tool = cancel.clone();
+        let calls_run = Arc::new(AtomicUsize::new(0));
+        let calls_run_in_tool = Arc::clone(&calls_run);
+
+        let out1 = orch
+            .run_turn(
+                "switch twice",
+                &DesktopContext::default(),
+                &specs,
+                None,
+                cancel,
+                move |call| {
+                    let cancel_tok = cancel_in_tool.clone();
+                    let counter = Arc::clone(&calls_run_in_tool);
+                    async move {
+                        let n = counter.fetch_add(1, AtomicOrdering::SeqCst);
+                        assert_eq!(n, 0, "second tool call must never execute after cancel");
+                        cancel_tok.cancel();
+                        ToolResult {
+                            name: call.name,
+                            args: call.args,
+                            risk: RiskClass::Safe,
+                            ok: true,
+                            exec_ms: 3,
+                            summary: "Switched to 2".to_string(),
+                            data: None,
+                        }
+                    }
+                },
+            )
+            .await
+            .unwrap();
+
+        assert!(out1.cancelled);
+        assert_eq!(calls_run.load(AtomicOrdering::SeqCst), 1);
+        assert_eq!(out1.tool_results.len(), 1);
+        assert_eq!(
+            orch.history_len().await,
+            0,
+            "cancelled mid-tool turn MUST NOT commit to ConversationHistory"
+        );
+
+        let out2 = orch
+            .run_turn(
+                "hello again",
+                &DesktopContext::default(),
+                &specs,
+                None,
+                CancellationToken::new(),
+                |_| async { unreachable!("no tools in turn 2") },
+            )
+            .await
+            .unwrap();
+        assert!(!out2.cancelled);
+        assert_eq!(out2.reply_text, "Clean next turn.");
+        let reqs = scripted.captured_requests.lock().unwrap();
+        assert_eq!(reqs.len(), 2);
+        assert_eq!(reqs[1].messages.len(), 1);
+        assert!(matches!(reqs[1].messages[0], BrainRoundMessage::User { .. }));
+
+        // Verify ensure_matched_tool_results synthesizes Cancelled by user (ok=false) for orphans.
+        let mut orphaned = vec![
+            BrainRoundMessage::User {
+                text: "do two things".to_string(),
+            },
+            BrainRoundMessage::Assistant {
+                text: String::new(),
+                tool_calls: vec![
+                    BrainToolCall {
+                        id: Some("toolu_a".to_string()),
+                        name: "workspace_switch".to_string(),
+                        args: json!({ "workspace": 2 }),
+                    },
+                    BrainToolCall {
+                        id: Some("toolu_b".to_string()),
+                        name: "workspace_switch".to_string(),
+                        args: json!({ "workspace": 3 }),
+                    },
+                ],
+                raw_assistant_turn: None,
+            },
+            BrainRoundMessage::ToolResults {
+                results: vec![BrainToolResult {
+                    call_id: Some("toolu_a".to_string()),
+                    name: "workspace_switch".to_string(),
+                    result: ToolResult {
+                        name: "workspace_switch".to_string(),
+                        args: json!({ "workspace": 2 }),
+                        risk: RiskClass::Safe,
+                        ok: true,
+                        exec_ms: 2,
+                        summary: "Switched".to_string(),
+                        data: None,
+                    },
+                }],
+            },
+        ];
+        ensure_matched_tool_results(&mut orphaned);
+        match &orphaned[2] {
+            BrainRoundMessage::ToolResults { results } => {
+                assert_eq!(results.len(), 2);
+                assert_eq!(results[1].call_id.as_deref(), Some("toolu_b"));
+                assert!(!results[1].result.ok);
+                assert_eq!(results[1].result.summary, "Cancelled by user");
+            }
+            other => panic!("expected ToolResults, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn orchestrator_sums_cache_and_web_search_telemetry_across_rounds() {
+        let full_caps = BrainCapabilities {
+            vision: true,
+            native_web_search: true,
+            structured_json: true,
+            tool_calling: true,
+            is_local: false,
+        };
+        let scripted = Arc::new(ScriptedBrainProvider::new(
+            full_caps,
+            vec![
+                BrainRoundOutput {
+                    visible_text: String::new(),
+                    tool_calls: vec![BrainToolCall {
+                        id: Some("call-1".to_string()),
+                        name: "workspace_switch".to_string(),
+                        args: json!({ "workspace": 2 }),
+                    }],
+                    raw_assistant_turn: None,
+                    stop_reason: BrainStopReason::ToolUse,
+                    usage: BrainUsage {
+                        prompt_tokens: Some(120),
+                        completion_tokens: Some(15),
+                        cache_read_tokens: Some(4000),
+                        cache_creation_tokens: Some(1500),
+                        web_search_requests: 1,
+                    },
+                    thinking_label: Some("between_tools".to_string()),
+                    cancelled: false,
+                },
+                BrainRoundOutput {
+                    visible_text: "Done.".to_string(),
+                    tool_calls: Vec::new(),
+                    raw_assistant_turn: None,
+                    stop_reason: BrainStopReason::EndTurn,
+                    usage: BrainUsage {
+                        prompt_tokens: Some(80),
+                        completion_tokens: Some(5),
+                        cache_read_tokens: Some(5500),
+                        cache_creation_tokens: Some(0),
+                        web_search_requests: 2,
+                    },
+                    thinking_label: Some("between_tools".to_string()),
+                    cancelled: false,
+                },
+            ],
+        ));
+        let orch = BrainOrchestrator::with_provider(
+            Arc::clone(&scripted) as Arc<dyn BrainProvider>,
+            OrchestratorConfig::default(),
+        );
+        let specs = vec![ToolSpec {
+            name: "workspace_switch".to_string(),
+            description: "Switch workspace".to_string(),
+            parameters: json!({
+                "type": "object",
+                "properties": { "workspace": { "type": "integer" } },
+                "required": ["workspace"]
+            }),
+            risk: RiskClass::Safe,
+        }];
+
+        let out = orch
+            .run_turn(
+                "switch",
+                &DesktopContext::default(),
+                &specs,
+                None,
+                CancellationToken::new(),
+                |call| async move {
+                    ToolResult {
+                        name: call.name,
+                        args: call.args,
+                        risk: RiskClass::Safe,
+                        ok: true,
+                        exec_ms: 1,
+                        summary: "Switched".to_string(),
+                        data: None,
+                    }
+                },
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(out.prompt_tokens, Some(200));
+        assert_eq!(out.completion_tokens, Some(20));
+        assert_eq!(out.cache_read_tokens, Some(9500));
+        assert_eq!(out.cache_creation_tokens, Some(1500));
+        assert_eq!(out.web_search_requests, 3);
+
+        let once = orch
+            .generate_once("hi", &DesktopContext::default(), CancellationToken::new())
+            .await
+            .unwrap();
+        assert_eq!(once.cache_read_tokens, Some(25));
+        assert_eq!(once.cache_creation_tokens, Some(15));
+        assert_eq!(once.web_search_requests, 1);
+    }
+
+    #[test]
+    fn approval_overlay_guard_allows_benign_glance_cards_and_blocks_approval_claims() {
+        // Benign file_find GlanceCard reply must NOT be flagged or overwritten.
+        let file_find_result = ToolResult {
+            name: "file_find".to_string(),
+            args: json!({ "query": "budget" }),
+            risk: RiskClass::Safe,
+            ok: true,
+            exec_ms: 12,
+            summary: "Found 2 files matching budget".to_string(),
+            data: None,
+        };
+        let benign_card = "I found two budget spreadsheets and put them in a card on your screen.";
+        assert!(!reply_claims_approval_overlay(benign_card));
+        assert_eq!(
+            guard_unminted_approval_reply(
+                benign_card,
+                std::slice::from_ref(&file_find_result),
+                false
+            ),
+            None
+        );
+        assert_eq!(guard_unminted_approval_reply(benign_card, &[], false), None);
+
+        let benign_overlay = "I listed the search results in an overlay on your screen.";
+        assert!(!reply_claims_approval_overlay(benign_overlay));
+        assert_eq!(
+            guard_unminted_approval_reply(benign_overlay, &[], false),
+            None
+        );
+
+        // Generic card/overlay paired with approval/confirmation/execution intent MUST be caught.
+        let unminted_confirm_card =
+            "I popped a card on your screen — confirm or press Enter to continue.";
+        assert!(reply_claims_approval_overlay(unminted_confirm_card));
+        let overridden = guard_unminted_approval_reply(unminted_confirm_card, &[], false)
+            .expect("must override unminted confirmation card claim");
+        assert!(!reply_claims_approval_overlay(&overridden));
+
+        let unminted_waiting_overlay =
+            "There's an overlay on your screen waiting for you to approve.";
+        assert!(reply_claims_approval_overlay(unminted_waiting_overlay));
+        assert!(guard_unminted_approval_reply(unminted_waiting_overlay, &[], false).is_some());
+
+        // Explicit approval phrases remain unconditionally matched.
+        for explicit in [
+            "I opened the approval card.",
+            "See the approval overlay.",
+            "Check the approval prompt.",
+            "Use the approval dialog.",
+            "Look at the approval window.",
+            "Press Enter to run.",
+            "Press Enter to approve.",
+            "Hit Enter to run.",
+            "Hit Enter to approve.",
+        ] {
+            assert!(
+                reply_claims_approval_overlay(explicit),
+                "expected explicit claim to match: {explicit}"
+            );
+            assert!(
+                guard_unminted_approval_reply(explicit, &[], false).is_some(),
+                "expected guard to override explicit claim: {explicit}"
+            );
         }
     }
 }

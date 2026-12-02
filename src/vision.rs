@@ -1247,6 +1247,16 @@ pub async fn exec_web_search(args: &Value, gemini_cfg: &GeminiConfig) -> ActionO
     .await?;
 
     let parsed = parse_gemini_grounded_response(&resp_json)?;
+    let search_queries = resp_json
+        .get("candidates")
+        .and_then(Value::as_array)
+        .and_then(|c| c.first())
+        .and_then(|c| c.get("groundingMetadata"))
+        .and_then(|g| g.get("webSearchQueries"))
+        .and_then(Value::as_array)
+        .map(|arr| arr.len().min(u32::MAX as usize) as u32)
+        .unwrap_or(0)
+        .max(1);
     let (wrapped_result, truncated) =
         wrap_untrusted_web_search_content(&parsed.text, MAX_GROUNDED_OUTPUT_CHARS);
 
@@ -1283,6 +1293,7 @@ pub async fn exec_web_search(args: &Value, gemini_cfg: &GeminiConfig) -> ActionO
             "truncated": truncated,
             "sources": sources_json,
             "model": model_id,
+            "web_search_requests": search_queries,
             "security_notice": UNTRUSTED_WEB_SEARCH_NOTICE
         })),
     ))
@@ -1360,6 +1371,7 @@ pub async fn exec_web_search_with_provider(
             "truncated": truncated,
             "sources": sources_json,
             "model": out.model_id,
+            "web_search_requests": out.usage.web_search_requests.max(1),
             "security_notice": UNTRUSTED_WEB_SEARCH_NOTICE
         })),
     ))
@@ -1832,10 +1844,50 @@ mod tests {
         let ws_req_prov = ws_srv_prov.await.unwrap();
         assert_eq!(legacy_ws, prov_ws);
         assert_eq!(
+            prov_ws.1.as_ref().and_then(|d| d.get("web_search_requests")),
+            Some(&json!(1))
+        );
+        assert_eq!(
             ws_req_legacy.split("\r\n\r\n").nth(1),
             ws_req_prov.split("\r\n\r\n").nth(1),
             "web_search wire JSON body via BrainProvider MUST be byte-identical"
         );
         assert!(ws_req_prov.starts_with("POST /v1beta/models/gemini-3.5-flash-lite:generateContent "));
+
+        // Multi-query search preserves exact `web_search_requests` count in ToolResult.data.
+        let multi_resp = json!({
+            "candidates": [{
+                "content": { "parts": [{ "text": "Multi-search grounded answer." }] },
+                "groundingMetadata": {
+                    "webSearchQueries": ["query one", "query two", "query three"],
+                    "groundingChunks": [
+                        { "web": { "uri": "https://example.org/a", "title": "A" } }
+                    ]
+                }
+            }]
+        })
+        .to_string();
+        let (multi_base, multi_srv) = spawn_mock_gemini_server(multi_resp).await;
+        let multi_prov = GeminiProvider::new(GeminiConfig {
+            api_key: Some("secret-ws-key".to_string()),
+            api_base_url: multi_base,
+            model: "gemini-custom-primary".to_string(),
+            ..GeminiConfig::default()
+        })
+        .unwrap();
+        let (_, multi_data) = exec_web_search_with_provider(
+            &json!({ "query": "multi query" }),
+            &multi_prov,
+            &cancel,
+        )
+        .await
+        .unwrap();
+        let _ = multi_srv.await.unwrap();
+        assert_eq!(
+            multi_data
+                .as_ref()
+                .and_then(|d| d.get("web_search_requests")),
+            Some(&json!(3))
+        );
     }
 }

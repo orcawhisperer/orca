@@ -18,6 +18,46 @@
 # Set to "" to disable Hyprland submap switching.
 hyprland_escape_submap = "orca_active"
 
+# Optional multi-provider LLM brain selector (`[brain]`).
+# When omitted, Orca defaults to `provider = "gemini"` and seamlessly uses `[gemini]`
+# below with 100% backward compatibility. `GEMINI_API_KEY` is still resolved
+# independently for `[decisions]` (Tier-0.5) even when `[brain]` uses another provider.
+#
+# Example 1 — Gemini (default; inherits `[gemini]` settings when omitted):
+# [brain]
+# provider = "gemini"               # "gemini" | "anthropic" | "openai" | "openai_compatible"
+# model = "gemini-3.5-flash-lite"   # Default for gemini
+# thinking_level = "MINIMAL"
+#
+# Example 2 — Anthropic Claude 5.5 (reads ANTHROPIC_API_KEY by default):
+# [brain]
+# provider = "anthropic"
+# model = "claude-haiku-5-5"        # Fast voice default; or "claude-sonnet-5-5" / "claude-opus-5-5"
+# # api_key = ""                    # Precedence: explicit non-empty [brain].api_key -> [brain].api_key_env -> provider default env var (GEMINI_API_KEY, ANTHROPIC_API_KEY, OPENAI_API_KEY)
+# # api_key_env = "ANTHROPIC_API_KEY"
+# # anthropic_workspace_id = ""     # Optional (or ANTHROPIC_WORKSPACE_ID env); workspace-scoped keys don't need it, org-level keys auto-discover "Default"
+# # effort = "low"                  # Optional reasoning effort override ("low" | "medium" | "high")
+# # max_output_tokens = 1024
+# # timeout_secs = 20
+# # max_history_turns = 6
+# # history_idle_reset_secs = 300
+# # system_prompt = "..."
+# # send_window_title = false
+#
+# Example 3 — OpenAI GPT-6 (reads OPENAI_API_KEY by default):
+# [brain]
+# provider = "openai"
+# model = "gpt-6-luna"              # Fast voice default; or "gpt-6.1-terra" / "gpt-6.2-sol" / "gpt-6.2-astra"
+# # effort = "low"
+#
+# Example 4 — OpenAI-compatible local server (Ollama / LM Studio) or hosted gateway (OpenRouter):
+# [brain]
+# provider = "openai_compatible"
+# model = "ollama/qwen3:8b"         # `local/*` and `ollama/*` models bill at $0.00 in usage metrics
+# base_url = "http://127.0.0.1:11434/v1"
+# # api_key = ""                    # Optional on loopback; OPENAI_API_KEY is never auto-read for loopback or third-party hosts
+# # api_key_env = "OPENROUTER_API_KEY"  # Specify a dedicated env var for hosted gateways (OpenRouter, Groq, etc.)
+
 [gemini]
 # api_key = ""                      # Optional fallback; GEMINI_API_KEY env var takes precedence
 model = "gemini-3.5-flash-lite"     # Fastest tool-capable Flash (~530-555ms TTFT vs ~2027ms on gemini-3.8-flash)
@@ -178,6 +218,23 @@ max_seq_len = 256                   # Maximum WordPiece token length per embedde
 idle_unload_secs = 300              # Auto-unload ONNX session back to 0 MiB RAM after 5 min idle (0 = stay loaded)
 max_embedded_files = 15000          # Hard cap on f16 file vectors stored in file_index.db
 max_embedded_memories = 10000       # Hard cap on f16 memory/turn vectors stored in ledger.db
+
+# Optional USD cost-estimation rates & per-model cache-aware pricing overrides (`[usage]`).
+# Built-in rates cover Gemini Flash / Flash-Lite / Decisions, Anthropic Claude 5.5
+# (Haiku/Sonnet/Opus with 0.10x/0.05x cache reads & 1.25x cache writes), OpenAI GPT-6
+# (Luna/Terra/Sol/Astra), and free local models (`local/*`, `ollama/*` = $0.00).
+# Exact (case-insensitive) entries in `[usage.pricing_overrides]` take precedence:
+#
+# [usage]
+# web_search_per_call_usd = 0.0035  # Fallback Gemini Search Grounding surcharge per call
+#
+# [usage.pricing_overrides."my-custom-model"]
+# input_per_1m = 0.50               # USD per 1M uncached input tokens
+# output_per_1m = 2.00              # USD per 1M output tokens
+# cache_read_per_1m = 0.05          # USD per 1M cache read tokens
+# cache_write_per_1m = 0.625        # USD per 1M cache creation tokens
+# web_search_per_call_usd = 0.01    # USD per native web search request
+# input_excludes_cache = true       # true for Anthropic (input excludes cache); false for Gemini/OpenAI
 
 # ----------------------------------------------------------------------------
 # Local $0 Voice Routines (separate file: ~/.config/orca/routines.toml, 0600)

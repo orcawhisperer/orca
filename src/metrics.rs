@@ -6,6 +6,8 @@
 //! - Rich structured [`UsageReport`] and compact [`UiUsageSummary`] for `ui_state.json`
 //! - Spoken TTS summaries (`format_usage_spoken_summary`) and aligned terminal tables (`format_usage_cli_table`)
 
+use std::collections::BTreeMap;
+
 use chrono::{DateTime, Duration, TimeZone, Utc};
 use serde::{Deserialize, Serialize};
 
@@ -19,10 +21,31 @@ pub const MAX_REPORT_TOP_TOOLS: usize = 8;
 /// Maximum number of reflex promotion candidates retained in [`UsageReport::reflex_candidates`].
 pub const MAX_REPORT_REFLEX_CANDIDATES: usize = 6;
 
-/// Configurable USD pricing model for Orca's cloud API usage estimation.
+/// Per-model USD pricing rates (per 1,000,000 tokens and per native web search call).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ModelPricing {
+    /// USD per 1,000,000 uncached input/prompt tokens.
+    pub input_per_1m: f64,
+    /// USD per 1,000,000 output/completion tokens.
+    pub output_per_1m: f64,
+    /// USD per 1,000,000 prompt cache read tokens.
+    pub cache_read_per_1m: f64,
+    /// USD per 1,000,000 prompt cache creation/write tokens.
+    pub cache_write_per_1m: f64,
+    /// USD surcharge per native web search request billed by this model.
+    pub web_search_per_call_usd: f64,
+    /// When `true` (Anthropic), `prompt_tokens` is strictly uncached input tokens.
+    /// When `false` (Gemini & OpenAI), `prompt_tokens` includes cached tokens so uncached input
+    /// is computed as `(prompt_tokens - cache_read_tokens - cache_creation_tokens).max(0)`.
+    pub input_excludes_cache: bool,
+}
+
+/// Configurable USD pricing model for Orca's cloud and local API usage estimation.
 ///
-/// Rates are deterministic, pure, and default to sensible Gemini Flash-Lite, Gemini Flash,
-/// Gemini Decisions, Search Grounding, and multimodal vision estimates.
+/// Rates are deterministic, pure, and default to sensible Gemini, Anthropic Claude 5.5, OpenAI
+/// GPT-6, local model ($0), Search Grounding, and multimodal vision estimates, with per-model
+/// `[usage.pricing_overrides]` support.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct UsagePricing {
@@ -44,6 +67,9 @@ pub struct UsagePricing {
     pub web_search_per_call_usd: f64,
     /// Estimated USD per-call cost for `screen_inspect` vision calls when tokens are absent.
     pub screen_inspect_per_call_usd: f64,
+    /// Optional per-model pricing overrides keyed by exact model ID (matched case-insensitively).
+    #[serde(default)]
+    pub pricing_overrides: BTreeMap<String, ModelPricing>,
 }
 
 impl Default for UsagePricing {
@@ -58,45 +84,188 @@ impl Default for UsagePricing {
             decision_per_call_fallback_usd: 0.00005,
             web_search_per_call_usd: 0.0035,
             screen_inspect_per_call_usd: 0.0004,
+            pricing_overrides: BTreeMap::new(),
         }
     }
 }
 
 impl UsagePricing {
-    /// Estimates total USD cost for a [`RawUsageSnapshot`].
+    /// Resolves cache-aware per-model pricing for `model_id`.
+    ///
+    /// Lookup precedence:
+    /// 1. Exact (case-insensitive) match in [`Self::pricing_overrides`]
+    /// 2. Free local models (`local/*`, `ollama/*`) -> `$0.00`
+    /// 3. Built-in Anthropic Claude 5.5, OpenAI GPT-6, and Gemini rate tables
+    pub fn pricing_for_model(&self, model_id: &str) -> ModelPricing {
+        let trimmed = model_id.trim();
+        if let Some((_, custom)) = self
+            .pricing_overrides
+            .iter()
+            .find(|(k, _)| k.trim().eq_ignore_ascii_case(trimmed))
+        {
+            return custom.clone();
+        }
+
+        let model_lower = trimmed.to_ascii_lowercase();
+        if model_lower.starts_with("local/") || model_lower.starts_with("ollama/") {
+            return ModelPricing::default();
+        }
+
+        let bare = model_lower
+            .strip_prefix("anthropic/")
+            .or_else(|| model_lower.strip_prefix("openai/"))
+            .or_else(|| model_lower.strip_prefix("google/"))
+            .unwrap_or(&model_lower);
+
+        if bare.starts_with("claude-haiku") {
+            return ModelPricing {
+                input_per_1m: 0.10,
+                output_per_1m: 0.50,
+                cache_read_per_1m: 0.01,
+                cache_write_per_1m: 0.125,
+                web_search_per_call_usd: 0.01,
+                input_excludes_cache: true,
+            };
+        }
+        if bare.starts_with("claude-sonnet") {
+            return ModelPricing {
+                input_per_1m: 2.00,
+                output_per_1m: 10.00,
+                cache_read_per_1m: 0.10,
+                cache_write_per_1m: 2.50,
+                web_search_per_call_usd: 0.01,
+                input_excludes_cache: true,
+            };
+        }
+        if bare.starts_with("claude-opus") {
+            return ModelPricing {
+                input_per_1m: 4.00,
+                output_per_1m: 20.00,
+                cache_read_per_1m: 0.20,
+                cache_write_per_1m: 5.00,
+                web_search_per_call_usd: 0.01,
+                input_excludes_cache: true,
+            };
+        }
+
+        if bare == "gpt-6-luna" || bare.starts_with("gpt-6-luna-") || bare.contains("luna") {
+            return ModelPricing {
+                input_per_1m: 0.10,
+                output_per_1m: 0.50,
+                cache_read_per_1m: 0.01,
+                cache_write_per_1m: 0.125,
+                web_search_per_call_usd: 0.01,
+                input_excludes_cache: false,
+            };
+        }
+        if bare.contains("terra") {
+            return ModelPricing {
+                input_per_1m: 1.00,
+                output_per_1m: 5.00,
+                cache_read_per_1m: 0.05,
+                cache_write_per_1m: 1.25,
+                web_search_per_call_usd: 0.01,
+                input_excludes_cache: false,
+            };
+        }
+        if bare.contains("astra") {
+            return ModelPricing {
+                input_per_1m: 8.00,
+                output_per_1m: 40.00,
+                cache_read_per_1m: 0.40,
+                cache_write_per_1m: 10.00,
+                web_search_per_call_usd: 0.01,
+                input_excludes_cache: false,
+            };
+        }
+        if bare.contains("sol") {
+            return ModelPricing {
+                input_per_1m: 2.00,
+                output_per_1m: 10.00,
+                cache_read_per_1m: 0.10,
+                cache_write_per_1m: 2.50,
+                web_search_per_call_usd: 0.01,
+                input_excludes_cache: false,
+            };
+        }
+
+        let (input_rate, output_rate) = if model_lower.contains("decision") {
+            (self.decision_prompt_per_1m, self.decision_completion_per_1m)
+        } else if model_lower.contains("lite") {
+            (
+                self.flash_lite_prompt_per_1m,
+                self.flash_lite_completion_per_1m,
+            )
+        } else {
+            (self.flash_prompt_per_1m, self.flash_completion_per_1m)
+        };
+        let clean_in = sanitize_rate(input_rate);
+        ModelPricing {
+            input_per_1m: clean_in,
+            output_per_1m: sanitize_rate(output_rate),
+            cache_read_per_1m: 0.10 * clean_in,
+            cache_write_per_1m: 0.0,
+            web_search_per_call_usd: sanitize_rate(self.web_search_per_call_usd),
+            input_excludes_cache: false,
+        }
+    }
+
+    /// Estimates total USD cost for a [`RawUsageSnapshot`] with cache-aware per-model pricing.
     pub fn estimate_cost_usd(&self, raw: &RawUsageSnapshot) -> f64 {
         let mut total = 0.0_f64;
         let mut saw_decision_model_tokens = false;
+        let mut total_model_web_searches = 0u64;
 
         for entry in &raw.tokens_by_model {
             let model_lower = entry.model_id.to_ascii_lowercase();
-            let (prompt_rate, completion_rate) = if model_lower.contains("decision") {
-                if entry.prompt_tokens > 0 || entry.completion_tokens > 0 {
-                    saw_decision_model_tokens = true;
-                }
-                (self.decision_prompt_per_1m, self.decision_completion_per_1m)
-            } else if model_lower.contains("lite") {
-                (
-                    self.flash_lite_prompt_per_1m,
-                    self.flash_lite_completion_per_1m,
-                )
+            if model_lower.contains("decision")
+                && (entry.prompt_tokens > 0
+                    || entry.completion_tokens > 0
+                    || entry.cache_read_tokens > 0
+                    || entry.cache_creation_tokens > 0)
+            {
+                saw_decision_model_tokens = true;
+            }
+
+            let mp = self.pricing_for_model(&entry.model_id);
+            let cache_read = entry.cache_read_tokens.max(0) as u64;
+            let cache_write = entry.cache_creation_tokens.max(0) as u64;
+            let uncached_input = if mp.input_excludes_cache {
+                entry.prompt_tokens
             } else {
-                (self.flash_prompt_per_1m, self.flash_completion_per_1m)
+                entry
+                    .prompt_tokens
+                    .saturating_sub(cache_read.saturating_add(cache_write))
             };
 
-            let prompt_cost =
-                (entry.prompt_tokens as f64 / 1_000_000.0) * sanitize_rate(prompt_rate);
-            let completion_cost =
-                (entry.completion_tokens as f64 / 1_000_000.0) * sanitize_rate(completion_rate);
-            total += prompt_cost + completion_cost;
+            let input_cost =
+                (uncached_input as f64 / 1_000_000.0) * sanitize_rate(mp.input_per_1m);
+            let cache_read_cost =
+                (cache_read as f64 / 1_000_000.0) * sanitize_rate(mp.cache_read_per_1m);
+            let cache_write_cost =
+                (cache_write as f64 / 1_000_000.0) * sanitize_rate(mp.cache_write_per_1m);
+            let output_cost =
+                (entry.completion_tokens as f64 / 1_000_000.0) * sanitize_rate(mp.output_per_1m);
+            total += input_cost + cache_read_cost + cache_write_cost + output_cost;
+
+            if entry.web_search_requests > 0 {
+                total_model_web_searches =
+                    total_model_web_searches.saturating_add(entry.web_search_requests);
+                total +=
+                    entry.web_search_requests as f64 * sanitize_rate(mp.web_search_per_call_usd);
+            }
         }
 
         if raw.decision_calls > 0 && !raw.has_decision_tokens && !saw_decision_model_tokens {
             total += raw.decision_calls as f64 * sanitize_rate(self.decision_per_call_fallback_usd);
         }
 
-        if raw.web_search_calls > 0 {
-            total += raw.web_search_calls as f64 * sanitize_rate(self.web_search_per_call_usd);
+        let unattributed_web_searches = raw
+            .web_search_calls
+            .saturating_sub(total_model_web_searches);
+        if unattributed_web_searches > 0 {
+            total +=
+                unattributed_web_searches as f64 * sanitize_rate(self.web_search_per_call_usd);
         }
 
         if raw.screen_inspect_calls > 0 && !raw.has_screen_inspect_tokens {
@@ -726,6 +895,7 @@ mod tests {
                 model_id: "gemini-3.5-flash-lite".to_string(),
                 prompt_tokens: 70_000,
                 completion_tokens: 18_000,
+                ..Default::default()
             }],
             decision_calls: 6,
             web_search_calls: 0,
@@ -798,11 +968,13 @@ mod tests {
                     model_id: "gemini-3.5-flash-lite".to_string(),
                     prompt_tokens: 1_000_000,
                     completion_tokens: 500_000,
+                    ..Default::default()
                 },
                 ModelTokenUsage {
                     model_id: "gemini-3.8-flash".to_string(),
                     prompt_tokens: 1_000_000,
                     completion_tokens: 100_000,
+                    ..Default::default()
                 },
             ],
             decision_calls: 10,
@@ -827,6 +999,7 @@ mod tests {
             model_id: "gemini-decision-1".to_string(),
             prompt_tokens: 100_000,
             completion_tokens: 10_000,
+            ..Default::default()
         });
         let est_dec = pricing.estimate_cost_usd(&raw_with_dec);
         // 0.30 + 0.55 + (0.01 + 0.004) + 0.007 + 0.0004 = 0.8714
@@ -839,6 +1012,7 @@ mod tests {
                 model_id: "custom-fast-gate-v2".to_string(),
                 prompt_tokens: 1_000_000,
                 completion_tokens: 0,
+                ..Default::default()
             }],
             decision_calls: 10,
             screen_inspect_calls: 5,
@@ -947,6 +1121,7 @@ mod tests {
                 model_id: "gemini-3.8-flash".to_string(),
                 prompt_tokens: 1_500_000,
                 completion_tokens: 400_000,
+                ..Default::default()
             }],
             ..Default::default()
         };
@@ -1069,5 +1244,255 @@ mod tests {
         );
         assert_eq!(priv_report.reflex_candidates.len(), 1);
         assert_eq!(priv_report.reflex_candidates[0].phrase, "open spotify");
+    }
+
+    #[test]
+    fn anthropic_claude_5_5_cache_aware_and_web_search_pricing() {
+        let pricing = UsagePricing::default();
+
+        // Haiku 5.5: $0.10 in, $0.50 out, $0.01 cache read (0.10x), $0.125 cache write (1.25x),
+        // $0.01/search, input_excludes_cache = true.
+        let haiku_rates = pricing.pricing_for_model("claude-haiku-5-5");
+        assert!(haiku_rates.input_excludes_cache);
+        assert!((haiku_rates.input_per_1m - 0.10).abs() < 1e-12);
+        assert!((haiku_rates.output_per_1m - 0.50).abs() < 1e-12);
+        assert!((haiku_rates.cache_read_per_1m - 0.01).abs() < 1e-12);
+        assert!((haiku_rates.cache_write_per_1m - 0.125).abs() < 1e-12);
+        assert!((haiku_rates.web_search_per_call_usd - 0.01).abs() < 1e-12);
+
+        let haiku_snap = RawUsageSnapshot {
+            tokens_by_model: vec![ModelTokenUsage {
+                model_id: "claude-haiku-5-5".to_string(),
+                prompt_tokens: 100_000,
+                completion_tokens: 50_000,
+                cache_read_tokens: 800_000,
+                cache_creation_tokens: 200_000,
+                web_search_requests: 2,
+            }],
+            web_search_calls: 2,
+            ..Default::default()
+        };
+        // Uncached input (NOT reduced by cache!): 0.1 * 0.10 = 0.010
+        // Cache read (0.10x): 0.8 * 0.01 = 0.008
+        // Cache write (1.25x): 0.2 * 0.125 = 0.025
+        // Output: 0.05 * 0.50 = 0.025
+        // Web search: 2 * 0.01 = 0.020 (NOT double-counted against raw.web_search_calls)
+        // Total = 0.088
+        let haiku_cost = pricing.estimate_cost_usd(&haiku_snap);
+        assert!((haiku_cost - 0.088).abs() < 1e-9, "got {haiku_cost}");
+
+        // Sonnet 5.5: $2.00 in, $10.00 out, $0.10 cache read (0.05x!), $2.50 cache write (1.25x).
+        let sonnet_snap = RawUsageSnapshot {
+            tokens_by_model: vec![ModelTokenUsage {
+                model_id: "claude-sonnet-5-5-20261101".to_string(),
+                prompt_tokens: 100_000,
+                completion_tokens: 100_000,
+                cache_read_tokens: 1_000_000,
+                cache_creation_tokens: 100_000,
+                web_search_requests: 1,
+            }],
+            web_search_calls: 1,
+            ..Default::default()
+        };
+        // 0.20 + 0.10 (0.05x!) + 0.25 + 1.00 + 0.01 = 1.56
+        let sonnet_cost = pricing.estimate_cost_usd(&sonnet_snap);
+        assert!((sonnet_cost - 1.56).abs() < 1e-9, "got {sonnet_cost}");
+
+        // Opus 5.5: $4.00 in, $20.00 out, $0.20 cache read (0.05x!), $5.00 cache write (1.25x).
+        let opus_snap = RawUsageSnapshot {
+            tokens_by_model: vec![ModelTokenUsage {
+                model_id: "claude-opus-5-5".to_string(),
+                prompt_tokens: 250_000,
+                completion_tokens: 50_000,
+                cache_read_tokens: 1_000_000,
+                cache_creation_tokens: 200_000,
+                web_search_requests: 0,
+            }],
+            ..Default::default()
+        };
+        // 1.00 + 0.20 (0.05x!) + 1.00 + 1.00 = 3.20
+        let opus_cost = pricing.estimate_cost_usd(&opus_snap);
+        assert!((opus_cost - 3.20).abs() < 1e-9, "got {opus_cost}");
+    }
+
+    #[test]
+    fn openai_gpt_6_family_cache_inclusive_pricing() {
+        let pricing = UsagePricing::default();
+
+        // gpt-6-luna: $0.10 in, $0.50 out, $0.01 cache read (0.10x), $0.125 cache write,
+        // input_excludes_cache = false -> uncached = (prompt - cache_read - cache_write).max(0).
+        let luna_snap = RawUsageSnapshot {
+            tokens_by_model: vec![ModelTokenUsage {
+                model_id: "gpt-6-luna".to_string(),
+                prompt_tokens: 1_000_000,
+                completion_tokens: 200_000,
+                cache_read_tokens: 700_000,
+                cache_creation_tokens: 100_000,
+                web_search_requests: 1,
+            }],
+            web_search_calls: 1,
+            ..Default::default()
+        };
+        // Uncached = 1_000_000 - 700_000 - 100_000 = 200_000 -> 0.2 * 0.10 = 0.020
+        // Cache read = 0.7 * 0.01 = 0.007
+        // Cache write = 0.1 * 0.125 = 0.0125
+        // Output = 0.2 * 0.50 = 0.100
+        // Web search = 0.010
+        // Total = 0.1495
+        let luna_cost = pricing.estimate_cost_usd(&luna_snap);
+        assert!((luna_cost - 0.1495).abs() < 1e-9, "got {luna_cost}");
+
+        // gpt-6.1-terra: $1.00 in, $5.00 out, $0.05 cache read (0.05x!), $1.25 cache write.
+        let terra_snap = RawUsageSnapshot {
+            tokens_by_model: vec![ModelTokenUsage {
+                model_id: "gpt-6.1-terra".to_string(),
+                prompt_tokens: 1_000_000,
+                completion_tokens: 100_000,
+                cache_read_tokens: 800_000,
+                cache_creation_tokens: 0,
+                web_search_requests: 0,
+            }],
+            ..Default::default()
+        };
+        // Uncached = 200_000 -> 0.20; cache read = 0.8 * 0.05 = 0.04; output = 0.50 -> 0.74
+        let terra_cost = pricing.estimate_cost_usd(&terra_snap);
+        assert!((terra_cost - 0.74).abs() < 1e-9, "got {terra_cost}");
+
+        // gpt-6.2-sol: $2.00 in, $10.00 out, $0.10 cache read (0.05x!), $2.50 cache write.
+        let sol_snap = RawUsageSnapshot {
+            tokens_by_model: vec![ModelTokenUsage {
+                model_id: "gpt-6.2-sol".to_string(),
+                prompt_tokens: 1_000_000,
+                completion_tokens: 100_000,
+                cache_read_tokens: 600_000,
+                cache_creation_tokens: 200_000,
+                web_search_requests: 2,
+            }],
+            web_search_calls: 2,
+            ..Default::default()
+        };
+        // Uncached = 200_000 -> 0.40; read = 0.6 * 0.10 = 0.06; write = 0.2 * 2.50 = 0.50;
+        // output = 1.00; web search = 0.02 -> 1.98
+        let sol_cost = pricing.estimate_cost_usd(&sol_snap);
+        assert!((sol_cost - 1.98).abs() < 1e-9, "got {sol_cost}");
+
+        // gpt-6.2-astra: $8.00 in, $40.00 out, $0.40 cache read (0.05x!), $10.00 cache write.
+        let astra_snap = RawUsageSnapshot {
+            tokens_by_model: vec![ModelTokenUsage {
+                model_id: "gpt-6.2-astra".to_string(),
+                prompt_tokens: 1_000_000,
+                completion_tokens: 100_000,
+                cache_read_tokens: 1_200_000, // defensively clamped so uncached == 0
+                cache_creation_tokens: 0,
+                web_search_requests: 0,
+            }],
+            ..Default::default()
+        };
+        // Uncached = 0; read = 1.2 * 0.40 = 0.48; output = 4.00 -> 4.48
+        let astra_cost = pricing.estimate_cost_usd(&astra_snap);
+        assert!((astra_cost - 4.48).abs() < 1e-9, "got {astra_cost}");
+    }
+
+    #[test]
+    fn gemini_implicit_cache_discount_and_mixed_provider_web_search_dedup() {
+        let pricing = UsagePricing::default();
+
+        // Gemini implicit cache hit: (prompt - cache_read).max(0) * rate_in + cache_read * 0.10 * rate_in.
+        let gemini_cached = RawUsageSnapshot {
+            tokens_by_model: vec![ModelTokenUsage {
+                model_id: "gemini-3.5-flash-lite".to_string(),
+                prompt_tokens: 1_000_000,
+                completion_tokens: 100_000,
+                cache_read_tokens: 600_000,
+                cache_creation_tokens: 0,
+                web_search_requests: 0,
+            }],
+            ..Default::default()
+        };
+        // Uncached: 0.4 * 0.10 = 0.040
+        // Cache read: 0.6 * 0.01 = 0.006
+        // Output: 0.1 * 0.40 = 0.040
+        // Total = 0.086
+        let est = pricing.estimate_cost_usd(&gemini_cached);
+        assert!((est - 0.086).abs() < 1e-9, "got {est}");
+
+        // Mixed window: 2 Anthropic native searches ($0.01 each) + 1 legacy Gemini search ($0.0035).
+        let mixed = RawUsageSnapshot {
+            tokens_by_model: vec![
+                ModelTokenUsage {
+                    model_id: "claude-haiku-5-5".to_string(),
+                    prompt_tokens: 0,
+                    completion_tokens: 0,
+                    cache_read_tokens: 0,
+                    cache_creation_tokens: 0,
+                    web_search_requests: 2,
+                },
+                ModelTokenUsage {
+                    model_id: "gemini-3.5-flash-lite".to_string(),
+                    prompt_tokens: 0,
+                    completion_tokens: 0,
+                    cache_read_tokens: 0,
+                    cache_creation_tokens: 0,
+                    web_search_requests: 0,
+                },
+            ],
+            web_search_calls: 3,
+            ..Default::default()
+        };
+        let mixed_cost = pricing.estimate_cost_usd(&mixed);
+        assert!((mixed_cost - 0.0235).abs() < 1e-9, "got {mixed_cost}");
+    }
+
+    #[test]
+    fn pricing_overrides_and_local_zero_cost_models() {
+        let mut pricing = UsagePricing::default();
+
+        // Local & Ollama models must always bill $0.00 (even if name contains "sol" or "lite"!).
+        for local_model in ["local/llama-3.3-8b", "ollama/qwen3:8b", "ollama/solar-lite"] {
+            let snap = RawUsageSnapshot {
+                tokens_by_model: vec![ModelTokenUsage {
+                    model_id: local_model.to_string(),
+                    prompt_tokens: 5_000_000,
+                    completion_tokens: 1_000_000,
+                    cache_read_tokens: 2_000_000,
+                    cache_creation_tokens: 500_000,
+                    web_search_requests: 2,
+                }],
+                web_search_calls: 2,
+                ..Default::default()
+            };
+            assert!(
+                pricing.estimate_cost_usd(&snap).abs() < 1e-12,
+                "expected $0.00 for local model {local_model}"
+            );
+        }
+
+        // Exact (case-insensitive) override in `[usage.pricing_overrides]` wins over built-in rates!
+        pricing.pricing_overrides.insert(
+            "Claude-Haiku-5-5".to_string(),
+            ModelPricing {
+                input_per_1m: 0.50,
+                output_per_1m: 2.00,
+                cache_read_per_1m: 0.05,
+                cache_write_per_1m: 0.625,
+                web_search_per_call_usd: 0.02,
+                input_excludes_cache: true,
+            },
+        );
+        let override_snap = RawUsageSnapshot {
+            tokens_by_model: vec![ModelTokenUsage {
+                model_id: "claude-haiku-5-5".to_string(),
+                prompt_tokens: 1_000_000,
+                completion_tokens: 500_000,
+                cache_read_tokens: 1_000_000,
+                cache_creation_tokens: 0,
+                web_search_requests: 1,
+            }],
+            web_search_calls: 1,
+            ..Default::default()
+        };
+        // 0.50 + 0.05 + 1.00 + 0.02 = 1.57
+        let override_cost = pricing.estimate_cost_usd(&override_snap);
+        assert!((override_cost - 1.57).abs() < 1e-9, "got {override_cost}");
     }
 }

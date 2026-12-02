@@ -138,7 +138,7 @@
 <section id="say" class="band band--light">
   <div class="wrap">
     <h2 class="h2">Say what you want done.</h2>
-    <p class="section-lede">Orca handles quick things itself, asks Gemini when a request needs understanding, and hands long coding jobs to an agent. Every example shows where it goes.</p>
+    <p class="section-lede">Orca handles quick things itself, asks your chosen brain (Gemini, Claude, OpenAI, or an OpenAI-compatible server) when a request needs understanding, and hands long coding jobs to an agent. Every example shows where it goes.</p>
     <div class="cols">
       <div class="col">
         <div class="col-head">
@@ -158,16 +158,16 @@
       <div class="col">
         <div class="col-head">
           <svg aria-hidden="true" width="16" height="16" viewBox="0 0 16 16"><circle cx="8" cy="8" r="6.25" fill="none" stroke="currentColor" stroke-width="2.5"/></svg>
-          <h3>Through Gemini</h3>
+          <h3>Through your AI brain</h3>
         </div>
-        <p class="col-intro">Requests that need understanding. Gemini reads your words, Orca does the work.</p>
+        <p class="col-intro">Requests that need understanding. Gemini, Claude, OpenAI or a local model reads your words, Orca does the work.</p>
         <ul class="says">
           <li><p class="say">“Put Brave on my other monitor.”</p><p class="does">Moves the window across your screens.</p></li>
           <li><p class="say">“Open last week’s invoice.”</p><p class="does">Picks the file from your index and opens it.</p></li>
           <li><p class="say">“Summarize this page.”</p><p class="does">Reads the tab you’re on through the Orca extension.</p></li>
           <li><p class="say">“Reply to Sam: running late.”</p><p class="does">Drafts it in Gmail, then waits for you to approve sending.</p></li>
           <li><p class="say">“Remember that I prefer Celsius.”</p><p class="does">Saves a private note Orca uses in later answers.</p></li>
-          <li><p class="say">“What’s the weather in Lisbon?”</p><p class="does">Answers with Google Search.</p></li>
+          <li><p class="say">“What’s the weather in Lisbon?”</p><p class="does">Answers with built-in web search.</p></li>
         </ul>
       </div>
       <div class="col">
@@ -267,6 +267,7 @@
         </div>
       </div>
     </div>
+    <p class="meta">Prefer a screen-edge glow or no overlay? Switch <code>[ui].glow_mode</code> between <code>pill</code> (default), <code>edge</code>, and <code>off</code>, and adjust or mute start/stop cues with <code>[audio].chime_volume</code>.</p>
   </div>
 </section>
 
@@ -287,7 +288,7 @@
         </ul>
       </div>
       <div class="col col--rule">
-        <div class="col-head"><svg aria-hidden="true" width="16" height="16" viewBox="0 0 16 16"><circle cx="8" cy="8" r="6.25" fill="none" stroke="currentColor" stroke-width="2.5"/></svg><h3>Sent to Gemini, when needed</h3></div>
+        <div class="col-head"><svg aria-hidden="true" width="16" height="16" viewBox="0 0 16 16"><circle cx="8" cy="8" r="6.25" fill="none" stroke="currentColor" stroke-width="2.5"/></svg><h3>Sent to your AI brain, when needed</h3></div>
         <ul class="plain">
           <li>Your request and the last few turns of the conversation</li>
           <li>Which workspace and app are active, and the names of open apps. Never window titles, unless you turn that on.</li>
@@ -304,9 +305,10 @@
       </div>
     </div>
     <div class="note">
-      <h3>Use a paid Gemini key.</h3>
-      <p>On Google’s free tier, your requests may be used to improve Google’s models, including by human reviewers. Paid-tier requests aren’t used for training. For even more privacy, turn on privacy mode: it keeps clipboard text out of your history and switches off screen reading.</p>
-      <p>Because wake word, speech-to-text, Kokoro’s voice, embeddings, routines and built-in commands all run locally, cloud usage is tiny: a real week of daily use (337 requests) cost $0.39, about 6 cents a day. You can check your own spend anytime with <code>orca-ctl usage</code>.</p>
+      <h3>Your choice of brain — and use a paid key on Gemini.</h3>
+      <p>Orca works with <strong>Gemini</strong> (default <code>gemini-3.5-flash-lite</code>, which also powers the 230 ms turn gate), <strong>Anthropic Claude</strong> (default <code>claude-haiku-5-5</code> with prompt caching and built-in web search), <strong>OpenAI</strong> (default <code>gpt-6-luna</code> via the stateless Responses API with <code>store: false</code> and built-in web search), or any <strong>OpenAI-compatible</strong> endpoint like Ollama or LM Studio.</p>
+      <p>If you use Gemini, pick a paid key with billing enabled: on Google’s free tier, requests may be used to improve Google’s models, including by human reviewers, whereas paid-tier requests aren’t used for training. For even more privacy, turn on privacy mode: it keeps clipboard text out of your history and switches off screen reading.</p>
+      <p>Because wake word, speech-to-text, Kokoro’s voice, embeddings, routines and built-in commands all run locally, cloud usage is tiny: a real week of daily use on Gemini (337 requests) cost $0.39, about 6 cents a day. You can check your own spend anytime with <code>orca-ctl usage</code>.</p>
     </div>
   </div>
 </section>
@@ -316,7 +318,7 @@
     <h2 class="h2">Built to be trusted with your desktop.</h2>
     <p class="section-lede">A voice assistant touches your files, your browser and your shell. These are the walls between them.</p>
     <div class="points">
-      <div class="point"><h3>Coding jobs run in a sandbox.</h3><p>Claude Code, Codex and agy work inside bubblewrap on their own git worktree, and nothing lands in your repo until you apply the diff. Orca doesn’t hand them its Gemini key unless you allow it, and with passt installed they can’t reach services running on your machine.</p></div>
+      <div class="point"><h3>Coding jobs run in a sandbox.</h3><p>Claude Code, Codex and agy work inside bubblewrap on their own git worktree, and nothing lands in your repo until you apply the diff. Orca doesn’t hand them your API keys unless you allow it, and with passt installed they can’t reach services running on your machine.</p></div>
       <div class="point"><h3>Pages and your clipboard are untrusted.</h3><p>After Orca reads a web page or your clipboard, it can’t send data out or take other actions in the same turn, and risky clicks need your approval.</p></div>
       <div class="point"><h3>Approvals use single-use codes.</h3><p>Each approval button carries a one-time code that Orca checks before acting, and it expires if you don’t answer.</p></div>
       <div class="point"><h3>No shell strings, no sudo.</h3><p>Every command runs with fixed arguments, never through a shell, and Orca never asks for root.</p></div>
@@ -335,7 +337,7 @@
         <ul class="plain">
           <li>Omarchy: Arch Linux with Hyprland, PipeWire and omarchy-shell</li>
           <li>Superwhisper for Linux, from Omarchy’s package repository — its free tier includes unlimited offline transcription with Whisper and Cohere models (no paid Pro plan required)</li>
-          <li>A paid Gemini API key (billing enabled so requests aren’t used for training — a real week of daily use, 337 requests, cost $0.39, about 6 cents a day)</li>
+          <li>An API key for your chosen brain — <strong>Gemini</strong> (<code class="inline">GEMINI_API_KEY</code>, default <code class="inline">gemini-3.5-flash-lite</code>, ~$0.06/day in real use and also powers the 230 ms turn gate; use a paid key so requests aren’t used for training), <strong>Anthropic Claude</strong> (<code class="inline">ANTHROPIC_API_KEY</code>, default <code class="inline">claude-haiku-5-5</code> with prompt caching and built-in web search), <strong>OpenAI</strong> (<code class="inline">OPENAI_API_KEY</code>, default <code class="inline">gpt-6-luna</code>, stateless <code class="inline">store: false</code> with built-in web search), or any <code class="inline">openai_compatible</code> endpoint</li>
           <li>The Rust toolchain, to build Orca</li>
           <li>bubblewrap, and passt so coding jobs can’t reach services on your machine</li>
         </ul>
@@ -371,8 +373,8 @@ hyprctl reload &amp;&amp; hyprctl configerrors</code></pre>
         <li class="step">
           <span class="step-num" aria-hidden="true">3</span>
           <div class="step-body">
-            <h3>Add your Gemini key</h3>
-            <p>Put <code class="inline">GEMINI_API_KEY=your-key</code> in <code class="inline">~/.config/orca/env</code>, then run <code class="inline nowrap">systemctl --user restart orcad</code>.</p>
+            <h3>Add your API key</h3>
+            <p>Put <code class="inline">GEMINI_API_KEY=your-key</code> in <code class="inline">~/.config/orca/env</code> (or set <code class="inline">ANTHROPIC_API_KEY</code> / <code class="inline">OPENAI_API_KEY</code> and pick <code class="inline">provider</code> under <code class="inline">[brain]</code> in <code class="inline">~/.config/orca/config.toml</code>), then run <code class="inline nowrap">systemctl --user restart orcad</code>.</p>
           </div>
         </li>
         <li class="step">
@@ -402,7 +404,7 @@ hyprctl reload &amp;&amp; hyprctl configerrors</code></pre>
     <div class="faq">
       <details>
         <summary>Does Orca work offline?</summary>
-        <p>Built-in commands, your routines, file search and Orca’s voice all work offline. Requests that need understanding go to Gemini, so those need a connection.</p>
+        <p>Built-in commands, your routines, file search and Orca’s voice all work offline. Requests that need understanding go to your configured AI brain (Gemini, Claude, OpenAI, or a local OpenAI-compatible server).</p>
       </details>
       <details>
         <summary>Why do you recommend a paid Gemini key?</summary>
@@ -417,8 +419,8 @@ hyprctl reload &amp;&amp; hyprctl configerrors</code></pre>
         <p>Yes, once you add a wake-word model trained on your voice. It’s off by default; Super + Shift + Alt + O turns it on and off. Until then, hold Super + Alt + Space.</p>
       </details>
       <details>
-        <summary>Can Claude or Codex be the brain instead of Gemini?</summary>
-        <p>Not today. Gemini understands your requests; Claude Code, Codex and agy take on the coding jobs Orca hands them.</p>
+        <summary>Can Claude, OpenAI or a local model be the brain instead of Gemini?</summary>
+        <p>Yes. Set <code>provider</code> under <code>[brain]</code> in <code>~/.config/orca/config.toml</code> to <code>gemini</code> (default <code>gemini-3.5-flash-lite</code>), <code>anthropic</code> (default <code>claude-haiku-5-5</code> with prompt caching and built-in web search), <code>openai</code> (default <code>gpt-6-luna</code> via the stateless Responses API with <code>store: false</code> and built-in web search), or <code>openai_compatible</code> for Ollama, LM Studio, or another gateway. Keeping a <code>GEMINI_API_KEY</code> also enables the optional 230 ms turn gate. Claude Code, Codex and agy still handle background coding jobs independently.</p>
       </details>
       <details>
         <summary>Which browsers work?</summary>

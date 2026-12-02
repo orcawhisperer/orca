@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::future::Future;
 use std::path::{Component, Path, PathBuf};
 use std::process::ExitCode;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -48,9 +48,10 @@ use orca::audio::{
     AudioDuckLease, AudioDucker, AudioError, AudioManager, ChimeKind, PttRecording, PttStopResult,
 };
 use orca::brain::{
-    guard_failed_browser_act_reply, guard_failed_file_open_reply, guard_unminted_approval_reply,
-    join_heard_sentences, synthesize_fallback_reply, BrainOrchestrator, BrainProvider, GeminiError,
-    GeminiProvider, OrchestratorConfig, TurnPromptContext,
+    build_brain_from_config, guard_failed_browser_act_reply, guard_failed_file_open_reply,
+    guard_unminted_approval_reply, join_heard_sentences, synthesize_fallback_reply,
+    BrainOrchestrator, BrainProvider, GeminiError, GeminiProvider, OrchestratorConfig,
+    TurnPromptContext,
 };
 use orca::browser::{
     ActivityCallback, BrowserApprovalRequest, BrowserApprovalRequester, BrowserError,
@@ -84,8 +85,13 @@ use orca::events::{
     build_crash_diagnose_goal, fetch_coredump_excerpt, parse_coredumpctl_list_json,
     sanitize_crash_event, CrashTriageBeginOutcome, CrashTriageTracker,
 };
-use orca::harness::{open_plain_terminal_with_config, SandboxConfig};
-use orca::harness::sandbox::{scrub_child_env, warmup_pasta_probe, warmup_systemd_scope_probe};
+use orca::harness::{
+    open_plain_terminal_with_config, AgyAdapter, ClaudeAdapter, CodexAdapter, HarnessAdapter,
+    SandboxConfig,
+};
+use orca::harness::sandbox::{
+    scrub_child_env_for_harness, warmup_pasta_probe, warmup_systemd_scope_probe,
+};
 use orca::ipc::IpcServer;
 use orca::jobs::{
     format_workdirs_context_hint, resolve_delegate_workdir_with_home, validate_workdir_with_home,
@@ -112,9 +118,10 @@ use orca::router_t0::{is_bare_wake_transcript, route_with_context, strip_wake_pr
 use orca::tts::{create_tts_engine, speak_stream, speak_text, SpeakOutcome};
 use orca::types::{
     default_config_path, default_ui_state_path, AsrResult, Config, DaemonStatus, EmbeddingsConfig,
-    FilesConfig, IpcRequest, IpcResponse, JobDetail, JobEffort, JobEvent, JobMode, JobStatus,
-    JobSummary, JobsConfig, RiskClass, RouteKind, RouterDecision, SubmitJobRequest, ToolCall,
-    ToolOrigin, ToolResult, ToolSpec, TriggerMode, TtsEngine, TurnRecord,
+    FilesConfig, GeminiConfig, IpcRequest, IpcResponse, JobDetail, JobEffort, JobEvent, JobMode,
+    JobStatus, JobSummary, JobsConfig, RiskClass, RouteKind, RouterDecision, SubmitJobRequest,
+    ToolCall, ToolOrigin, ToolResult, ToolSpec, TriggerMode, TtsEngine, TurnCacheUsage,
+    TurnRecord,
 };
 use orca::ui_state::{
     UiFileIndexSummary, UiRoute, UiStatePublisher, UiTriggerMode, MAX_RECENT_JOBS,
@@ -147,7 +154,7 @@ struct Cli {
     #[arg(long)]
     no_notifications: bool,
 
-    /// Validate configured Gemini model against /v1beta/models during startup
+    /// Validate configured brain model against the active provider API during startup
     #[arg(long)]
     validate_model: bool,
 }
@@ -1363,6 +1370,7 @@ fn refresh_usage_summary_for(
     ledger: &Ledger,
     timers: &TimerManager,
     ui: &UiStatePublisher,
+    pricing: &UsagePricing,
     privacy_mode: bool,
 ) {
     let since = window_since_utc(Some(1), Utc::now());
@@ -1370,8 +1378,7 @@ fn refresh_usage_summary_for(
         return;
     };
     let label = window_label_for_days(Some(1));
-    let report =
-        build_usage_report_with_privacy(&raw, &label, Some(1), &UsagePricing::default(), privacy_mode);
+    let report = build_usage_report_with_privacy(&raw, &label, Some(1), pricing, privacy_mode);
     let summary = UiUsageSummary::from_today_report(&report, timers.active_count());
     ui.set_usage_summary(summary);
 }
@@ -1623,7 +1630,11 @@ fn validate_open_workdir_path(
 
 /// Executes `omarchy audio output set default <node_id> <sink_name>` via argv-only spawning
 /// after validating both identifiers strictly (zero `sh -c`, no `rawspeakers`, scrubbed env).
-async fn set_audio_output_sink_direct(node_id: &str, sink_name: &str) -> Result<(), String> {
+async fn set_audio_output_sink_direct(
+    node_id: &str,
+    sink_name: &str,
+    sandbox_cfg: &SandboxConfig,
+) -> Result<(), String> {
     let nid = node_id.trim();
     let sname = sink_name.trim();
     if nid.is_empty() || nid.len() > 24 || !nid.bytes().all(|b| b.is_ascii_digit()) {
@@ -1637,7 +1648,7 @@ async fn set_audio_output_sink_direct(node_id: &str, sink_name: &str) -> Result<
     }
 
     let mut cmd = Command::new("omarchy");
-    scrub_child_env(&mut cmd);
+    scrub_child_env_for_harness(&mut cmd, None, sandbox_cfg);
     cmd.args(["audio", "output", "set", "default", nid, sname])
         .kill_on_drop(true)
         .stdin(std::process::Stdio::null())
@@ -2478,6 +2489,7 @@ fn spawn_background_embed_sync(
 
 struct DaemonAssistantBridge {
     ledger: Ledger,
+    usage_pricing: UsagePricing,
     privacy_mode: bool,
     timers: TimerManager,
     timer_fire_tx: mpsc::UnboundedSender<TimerCompletion>,
@@ -2511,7 +2523,7 @@ impl AssistantMoatBackend for DaemonAssistantBridge {
             &raw,
             &label,
             window_days,
-            &UsagePricing::default(),
+            &self.usage_pricing,
             self.privacy_mode,
         ))
     }
@@ -2593,7 +2605,13 @@ impl AssistantMoatBackend for DaemonAssistantBridge {
         let timer = self
             .timers
             .start_timer(duration_secs, label.unwrap_or("Timer"), self.timer_fire_tx.clone())?;
-        refresh_usage_summary_for(&self.ledger, &self.timers, &self.ui, self.privacy_mode);
+        refresh_usage_summary_for(
+            &self.ledger,
+            &self.timers,
+            &self.ui,
+            &self.usage_pricing,
+            self.privacy_mode,
+        );
         Ok(timer)
     }
 
@@ -2608,7 +2626,13 @@ impl AssistantMoatBackend for DaemonAssistantBridge {
             let t = self.timers.cancel_timer(target)?;
             vec![t]
         };
-        refresh_usage_summary_for(&self.ledger, &self.timers, &self.ui, self.privacy_mode);
+        refresh_usage_summary_for(
+            &self.ledger,
+            &self.timers,
+            &self.ui,
+            &self.usage_pricing,
+            self.privacy_mode,
+        );
         Ok(cancelled)
     }
 
@@ -4300,6 +4324,7 @@ struct DaemonBrowserBridge {
     brain_provider: Arc<dyn BrainProvider>,
     approver: DaemonBrowserApprovalRequester,
     active_turn: Arc<Mutex<Option<ActiveTurn>>>,
+    sandbox_config: SandboxConfig,
 }
 
 impl DaemonBrowserBridge {
@@ -4387,7 +4412,7 @@ impl BrowserToolBackend for DaemonBrowserBridge {
         }
 
         if has_start_url {
-            focus_browser_window_best_effort().await;
+            focus_browser_window_best_effort(&self.sandbox_config).await;
         }
 
         self.browser
@@ -4453,7 +4478,7 @@ impl BrowserToolBackend for DaemonBrowserBridge {
             .switch_tab(tab_id, query, &cancel)
             .await
             .map_err(|e| e.to_string())?;
-        focus_browser_window_best_effort().await;
+        focus_browser_window_best_effort(&self.sandbox_config).await;
         Ok(switched)
     }
 
@@ -4504,14 +4529,15 @@ fn format_browser_activity_for_ui(activity: Option<&str>, privacy_mode: bool) ->
 }
 
 /// Best-effort raises the active browser window in Hyprland so tab switches and visual browser
-/// actions are immediately visible on screen (strictly argv-only, short timeout).
-async fn focus_browser_window_best_effort() {
+/// actions are immediately visible on screen (strictly argv-only, scrubbed env, short timeout).
+async fn focus_browser_window_best_effort(sandbox_cfg: &SandboxConfig) {
     let ctx = read_desktop_context().await;
     let (resolved, _) = resolve_focus_app_alias("browser", &ctx.open_apps);
     let Ok(target) = validate_app_name(&resolved) else {
         return;
     };
     let mut cmd = Command::new("omarchy");
+    scrub_child_env_for_harness(&mut cmd, None, sandbox_cfg);
     cmd.args(["hyprland", "focus", "app", &target])
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
@@ -5311,6 +5337,55 @@ fn gate_t0_file_decision(
 /// Builds the Gemini tool declaration set for the daemon, applying `privacy_mode` filtering
 /// (which omits `screen_inspect` when `privacy_mode == true`) alongside feature gates for
 /// background jobs, local file indexing, and the native browser bridge.
+/// Builds `orcad`'s child-process [`SandboxConfig`], including any validated active
+/// `[brain].api_key_env` in `extra_scrub_env_vars` so custom brain credential environment
+/// variables are stripped from delegated `agy`/`claude`/`codex` jobs and plain child processes.
+fn build_daemon_sandbox_config(cfg: &Config) -> SandboxConfig {
+    let mut sandbox_cfg = SandboxConfig::from_jobs_config(&cfg.jobs);
+    if let Some(env_var) = cfg.effective_brain_api_key_env() {
+        if !sandbox_cfg.extra_scrub_env_vars.contains(&env_var) {
+            sandbox_cfg.extra_scrub_env_vars.push(env_var);
+        }
+    }
+    sandbox_cfg
+}
+
+/// Constructs the active [`BrainProvider`] and [`BrainOrchestrator`] via
+/// [`build_brain_from_config`], falling back cleanly to an unconfigured Tier-0-only Gemini client
+/// if `[brain]` configuration is malformed so `orcad` still boots safely for local Tier-0 commands.
+fn build_daemon_brain_with_fallback(
+    cfg: &Config,
+) -> (Arc<dyn BrainProvider>, Arc<BrainOrchestrator>, Option<String>) {
+    match build_brain_from_config(cfg) {
+        Ok((provider, orchestrator)) => (provider, orchestrator, None),
+        Err(err) => {
+            let err_msg = err.to_string();
+            let fallback_cfg = GeminiConfig {
+                api_key: None,
+                ..GeminiConfig::default()
+            };
+            let fallback_provider: Arc<dyn BrainProvider> = Arc::new(
+                GeminiProvider::new(fallback_cfg)
+                    .expect("default unconfigured GeminiProvider must initialize"),
+            );
+            let fallback_orch = Arc::new(BrainOrchestrator::with_provider(
+                Arc::clone(&fallback_provider),
+                OrchestratorConfig::default(),
+            ));
+            (fallback_provider, fallback_orch, Some(err_msg))
+        }
+    }
+}
+
+fn brain_provider_display_name(provider_id: &str) -> &'static str {
+    match provider_id {
+        "gemini" => "Gemini",
+        "anthropic" => "Anthropic",
+        "openai" => "OpenAI",
+        _ => "Brain",
+    }
+}
+
 fn build_daemon_gemini_tools(
     privacy_mode: bool,
     jobs_enabled: bool,
@@ -5475,6 +5550,7 @@ struct SingleTurnExecution {
 
 struct DaemonState {
     config: Config,
+    sandbox_config: SandboxConfig,
     active_config_path: PathBuf,
     session_id: String,
     started_at: Instant,
@@ -5702,8 +5778,11 @@ impl DaemonState {
         }
         let replace_id = self.config.notifications.replace_id.to_string();
         let body = status.to_string();
+        let sandbox_cfg = self.sandbox_config.clone();
         tokio::spawn(async move {
-            let _ = Command::new("omarchy")
+            let mut cmd = Command::new("omarchy");
+            scrub_child_env_for_harness(&mut cmd, None, &sandbox_cfg);
+            let _ = cmd
                 .args([
                     "notification",
                     "send",
@@ -5760,7 +5839,7 @@ impl DaemonState {
             &raw,
             &label,
             window_days,
-            &UsagePricing::default(),
+            &self.config.usage,
             self.config.ledger.privacy_mode,
         ))
     }
@@ -5770,6 +5849,7 @@ impl DaemonState {
             &self.ledger,
             &self.timers,
             &self.ui,
+            &self.config.usage,
             self.config.ledger.privacy_mode,
         );
     }
@@ -6519,7 +6599,9 @@ impl DaemonState {
                     SurfacePayload::parse_indexed_action(act, "switch_", sinks.len().min(6))
                 {
                     let (node_id, sink_name, label) = &sinks[idx];
-                    match set_audio_output_sink_direct(node_id, sink_name).await {
+                    match set_audio_output_sink_direct(node_id, sink_name, &self.sandbox_config)
+                        .await
+                    {
                         Ok(()) => {
                             let _ = self.refresh_builtin_speaker_status(true).await;
                             let _ = self.publish_audio_card(was_glance).await;
@@ -6609,8 +6691,10 @@ impl DaemonState {
                     &home,
                 ) {
                     Ok(validated) => {
-                        let sandbox_cfg = SandboxConfig::from_jobs_config(&self.config.jobs);
-                        match open_plain_terminal_with_config(Some(&validated), &sandbox_cfg) {
+                        match open_plain_terminal_with_config(
+                            Some(&validated),
+                            &self.sandbox_config,
+                        ) {
                             Ok(()) => IpcResponse::Ok {
                                 message: format!(
                                     "Opened terminal in {}.",
@@ -7103,8 +7187,9 @@ impl DaemonState {
             wake_available: self.wake.is_available(),
             wake_status_note: wake_note,
             tts_engine,
-            gemini_model: self.brain.model_id().to_string(),
-            gemini_configured: self.brain.is_configured(),
+            brain_provider: Some(self.brain_provider.provider_id().to_string()),
+            gemini_model: self.brain_provider.model_id().to_string(),
+            gemini_configured: self.brain_provider.is_configured(),
             turns_this_session: self.turns_this_session.load(Ordering::Relaxed),
             active_jobs: self.jobs.active_jobs().map(|v| v.len()).unwrap_or(0),
             active_thread_turns: self
@@ -9241,6 +9326,7 @@ impl DaemonState {
         };
 
         let privacy_mode = self.config.ledger.privacy_mode;
+        let mut turn_cache_usage = TurnCacheUsage::default();
         let mut barge_in_capture: Option<BargeInCapture> = None;
         let mut reply_asks_question = false;
         let mut turn_tainted = false;
@@ -9599,16 +9685,33 @@ impl DaemonState {
             }
             RouterDecision::EscalateToLlm => {
                 if !self.brain.is_configured() {
-                    let msg = "Gemini API key is not configured. Export GEMINI_API_KEY or set [gemini].api_key in ~/.config/orca/config.toml.".to_string();
+                    let provider_label =
+                        brain_provider_display_name(self.brain_provider.provider_id());
+                    let env_hint = self.config.effective_brain_api_key_env();
+                    let short_spoken = format!("{provider_label} API key is not configured.");
+                    let msg = if self.brain_provider.provider_id() == "gemini" {
+                        let env_name = env_hint.as_deref().unwrap_or("GEMINI_API_KEY");
+                        format!(
+                            "{short_spoken} Export {env_name} or set [brain].api_key / [gemini].api_key in ~/.config/orca/config.toml."
+                        )
+                    } else if let Some(env_name) = env_hint {
+                        format!(
+                            "{short_spoken} Export {env_name} or set [brain].api_key in ~/.config/orca/config.toml."
+                        )
+                    } else {
+                        format!(
+                            "{short_spoken} Set [brain].api_key or [brain].api_key_env in ~/.config/orca/config.toml."
+                        )
+                    };
                     record.route = RouteKind::Error;
                     record.error_text = Some(msg.clone());
                     record.reply_text = Some(msg);
                     allow_followup = false;
-                    self.notify_status("Gemini API key not configured");
+                    self.notify_status(&format!("{provider_label} API key not configured"));
                     if speak {
                         self.ui.set_speaking(
                             turn_gen,
-                            Some("Gemini API key is not configured."),
+                            Some(&short_spoken),
                             None,
                             None,
                             None,
@@ -9618,14 +9721,11 @@ impl DaemonState {
                         self.install_first_audio_hook(
                             turn_gen,
                             turn_start,
-                            Some("Gemini API key is not configured.".to_string()),
+                            Some(short_spoken.clone()),
                         );
                         let speaking_guard = self.submap.enter().await;
                         if let Some(outcome) = self
-                            .speak_single(
-                                "Gemini API key is not configured.",
-                                turn_cancel.clone(),
-                            )
+                            .speak_single(&short_spoken, turn_cancel.clone())
                             .await
                         {
                             record.latency_ttfa_ms = outcome.latency_ttfa_ms;
@@ -9980,6 +10080,8 @@ impl DaemonState {
                         let ui_tool = Arc::clone(&self.ui);
                         let model_tool = configured_model.clone();
                         let sensitive_tool = Arc::clone(&saw_sensitive_tool);
+                        let direct_web_search_calls = Arc::new(AtomicU32::new(0));
+                        let direct_web_search_tool = Arc::clone(&direct_web_search_calls);
                         let gate_tool = race_gate.clone();
                         let state_for_audio_refresh = Arc::clone(self);
 
@@ -9997,6 +10099,7 @@ impl DaemonState {
                                 let ui = Arc::clone(&ui_tool);
                                 let model = model_tool.clone();
                                 let sensitive = Arc::clone(&sensitive_tool);
+                                let direct_ws = Arc::clone(&direct_web_search_tool);
                                 let gate = gate_tool.clone();
                                 let audio_refresh_state = Arc::clone(&state_for_audio_refresh);
                                 async move {
@@ -10035,6 +10138,14 @@ impl DaemonState {
                                         sensitive.store(true, Ordering::Relaxed);
                                     }
                                     if res.ok && call.name == "web_search" {
+                                        let ws_requests = res
+                                            .data
+                                            .as_ref()
+                                            .and_then(|d| d.get("web_search_requests"))
+                                            .and_then(|v| v.as_u64())
+                                            .map(|n| n.clamp(1, 20) as u32)
+                                            .unwrap_or(1);
+                                        direct_ws.fetch_add(ws_requests, Ordering::Relaxed);
                                         let m = res
                                             .data
                                             .as_ref()
@@ -10281,6 +10392,16 @@ impl DaemonState {
                                     record.thinking_level = out.thinking_level;
                                     record.prompt_tokens = out.prompt_tokens;
                                     record.completion_tokens = out.completion_tokens;
+                                    let direct_ws =
+                                        direct_web_search_calls.load(Ordering::Relaxed);
+                                    let total_web_searches =
+                                        out.web_search_requests.saturating_add(direct_ws);
+                                    turn_cache_usage = TurnCacheUsage {
+                                        cache_read_tokens: out.cache_read_tokens,
+                                        cache_creation_tokens: out.cache_creation_tokens,
+                                        web_search_requests: (total_web_searches > 0)
+                                            .then_some(total_web_searches),
+                                    };
                                     record.latency_route_ms = Some(out.latency_route_ms);
                                     record.latency_exec_ms = Some(out.latency_exec_ms);
                                     if out.cancelled {
@@ -10543,6 +10664,11 @@ impl DaemonState {
                                 Err(GeminiError::Cancelled) => {
                                     record.route = RouteKind::Cancelled;
                                     record.model_id = Some(self.brain.model_id().to_string());
+                                    let direct_ws =
+                                        direct_web_search_calls.load(Ordering::Relaxed);
+                                    if direct_ws > 0 {
+                                        turn_cache_usage.web_search_requests = Some(direct_ws);
+                                    }
                                     record.barge_in_interrupted = true;
                                     turn_tainted = policy_for_race.is_any_untrusted_taint_active();
                                     let redact_sensitive_reply =
@@ -10593,7 +10719,16 @@ impl DaemonState {
                                 }
                                 Err(err) => {
                                     let err_msg = err.to_string();
-                                    warn!(error = %err_msg, "Gemini turn failed");
+                                    warn!(
+                                        provider = self.brain_provider.provider_id(),
+                                        error = %err_msg,
+                                        "Brain turn failed"
+                                    );
+                                    let direct_ws =
+                                        direct_web_search_calls.load(Ordering::Relaxed);
+                                    if direct_ws > 0 {
+                                        turn_cache_usage.web_search_requests = Some(direct_ws);
+                                    }
                                     turn_tainted = policy_for_race.is_any_untrusted_taint_active();
                                     let redact_sensitive = privacy_mode
                                         && (turn_tainted
@@ -10606,7 +10741,10 @@ impl DaemonState {
                                         err_msg
                                     });
                                     allow_followup = false;
-                                    let spoken = spoken_gemini_error(&err);
+                                    let spoken = spoken_gemini_error(
+                                        &err,
+                                        self.brain_provider.provider_id(),
+                                    );
                                     if redact_sensitive {
                                         record.reply_text =
                                             Some(PRIVACY_REDACTED_REPLY.to_string());
@@ -10670,7 +10808,10 @@ impl DaemonState {
                     .tool_calls
                     .iter()
                     .any(is_privacy_sensitive_tool_result));
-        if let Err(err) = self.ledger.insert_turn_with_fts_opt(&record, index_in_fts) {
+        if let Err(err) =
+            self.ledger
+                .insert_turn_with_cache(&record, index_in_fts, turn_cache_usage)
+        {
             error!(error = %err, turn_id = %record.id, "Failed to write turn to SQLite ledger");
         } else if !privacy_mode
             && index_in_fts
@@ -10816,17 +10957,21 @@ impl DaemonState {
     }
 }
 
-fn spoken_gemini_error(err: &GeminiError) -> String {
+fn spoken_gemini_error(err: &GeminiError, provider_id: &str) -> String {
+    let label = brain_provider_display_name(provider_id);
     match err {
         GeminiError::MissingApiKey | GeminiError::InvalidApiKeyFormat => {
-            "Gemini API key is not configured.".to_string()
+            format!("{label} API key is not configured.")
         }
         GeminiError::Timeout(_) => "Sorry, that request timed out.".to_string(),
         GeminiError::ModelNotFound { .. } | GeminiError::InvalidModelName { .. } => {
-            "The configured Gemini model is unavailable.".to_string()
+            format!("The configured {label} model is unavailable.")
+        }
+        GeminiError::UnsupportedCapability(_) => {
+            "That feature isn't supported by the active brain provider.".to_string()
         }
         GeminiError::ApiError { status: 429, .. } => {
-            "Sorry, Gemini is rate limited right now.".to_string()
+            format!("Sorry, {label} is rate limited right now.")
         }
         _ => "Sorry, I couldn't complete that request.".to_string(),
     }
@@ -11142,17 +11287,17 @@ async fn main() -> ExitCode {
         }
     };
 
-    let brain_provider: Arc<dyn BrainProvider> = match GeminiProvider::new(cfg.gemini.clone()) {
-        Ok(p) => Arc::new(p),
-        Err(err) => {
-            error!(error = %err, "Failed to initialize Gemini HTTP/2 client");
+    let (brain_provider, brain, brain_init_err) = build_daemon_brain_with_fallback(&cfg);
+    if let Some(ref err) = brain_init_err {
+        error!(
+            provider = %cfg.effective_brain_provider(),
+            error = %err,
+            "Failed to initialize configured brain provider; continuing in Tier-0-only mode"
+        );
+        if cli.validate_model {
             return ExitCode::FAILURE;
         }
-    };
-    let brain = Arc::new(BrainOrchestrator::with_provider(
-        Arc::clone(&brain_provider),
-        OrchestratorConfig::from(&cfg.gemini),
-    ));
+    }
 
     let decision_client = Arc::new(
         match DecisionClient::new(cfg.decisions.clone(), cfg.gemini.api_key.clone()) {
@@ -11172,29 +11317,64 @@ async fn main() -> ExitCode {
     if cli.validate_model {
         if brain.is_configured() {
             match brain.validate_model().await {
-                Ok(info) => info!(model = %info.model_id, "Validated Gemini model against /v1beta/models"),
+                Ok(info) => info!(
+                    provider = brain_provider.provider_id(),
+                    model = %info.model_id,
+                    "Validated active brain model"
+                ),
                 Err(err) => {
-                    error!(error = %err, "Gemini model validation failed");
+                    error!(
+                        provider = brain_provider.provider_id(),
+                        error = %err,
+                        "Brain model validation failed"
+                    );
                     return ExitCode::FAILURE;
                 }
             }
         } else {
-            warn!("--validate-model requested, but GEMINI_API_KEY is not configured");
+            warn!(
+                provider = brain_provider.provider_id(),
+                env_var = ?cfg.effective_brain_api_key_env(),
+                "--validate-model requested, but active brain provider API key is not configured"
+            );
         }
     }
 
-    let (jobs, mut job_rx) =
-        match JobManager::open(&cfg.ledger.db_path, cfg.jobs.clone(), cfg.ledger.retention_days) {
-            Ok((jm, rx)) => (jm.with_worker_sandbox(cfg.jobs.worker_sandbox), rx),
-            Err(err) => {
-                error!(
-                    path = %cfg.ledger.db_path.display(),
-                    error = %err,
-                    "Failed to initialize async JobManager"
-                );
-                return ExitCode::FAILURE;
-            }
-        };
+    let daemon_sandbox_cfg = build_daemon_sandbox_config(&cfg);
+    let harness_idle = Duration::from_secs(cfg.jobs.idle_timeout_secs);
+    let harness_adapters: Vec<Arc<dyn HarnessAdapter>> = vec![
+        Arc::new(
+            AgyAdapter::new()
+                .with_idle_timeout(harness_idle)
+                .with_sandbox_config(daemon_sandbox_cfg.clone()),
+        ),
+        Arc::new(
+            ClaudeAdapter::new()
+                .with_idle_timeout(harness_idle)
+                .with_sandbox_config(daemon_sandbox_cfg.clone()),
+        ),
+        Arc::new(
+            CodexAdapter::new()
+                .with_idle_timeout(harness_idle)
+                .with_sandbox_config(daemon_sandbox_cfg.clone()),
+        ),
+    ];
+    let (jobs, mut job_rx) = match JobManager::open_with_adapters(
+        &cfg.ledger.db_path,
+        cfg.jobs.clone(),
+        cfg.ledger.retention_days,
+        harness_adapters,
+    ) {
+        Ok((jm, rx)) => (jm.with_worker_sandbox(cfg.jobs.worker_sandbox), rx),
+        Err(err) => {
+            error!(
+                path = %cfg.ledger.db_path.display(),
+                error = %err,
+                "Failed to initialize async JobManager"
+            );
+            return ExitCode::FAILURE;
+        }
+    };
     let last_announced_job_id: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
 
     let audio = Arc::new(AudioManager::new(cfg.audio.clone()));
@@ -11347,7 +11527,10 @@ async fn main() -> ExitCode {
     // enforcing screen_inspect and personal memory privacy explicitly, and honoring
     // `send_window_title` / `send_open_apps` when returning desktop status to Gemini.
     let mut actions = ActionExecutor::new(false)
-        .with_llm_context_privacy(cfg.gemini.send_window_title, cfg.gemini.send_open_apps)
+        .with_llm_context_privacy(
+            cfg.effective_brain_send_window_title(),
+            cfg.gemini.send_open_apps,
+        )
         .with_jobs_config(cfg.jobs.clone())
         .with_brain_provider(Arc::clone(&brain_provider))
         .with_screen_inspect_privacy_mode(cfg.ledger.privacy_mode)
@@ -11355,6 +11538,7 @@ async fn main() -> ExitCode {
     let routine_actions = actions.clone();
     actions = actions.with_assistant_backend(Arc::new(DaemonAssistantBridge {
         ledger: ledger.clone(),
+        usage_pricing: cfg.usage.clone(),
         privacy_mode: cfg.ledger.privacy_mode,
         timers: timers.clone(),
         timer_fire_tx: timer_fire_tx.clone(),
@@ -11386,6 +11570,7 @@ async fn main() -> ExitCode {
             brain_provider: Arc::clone(&brain_provider),
             approver: browser_approver.clone(),
             active_turn: Arc::clone(&active_turn),
+            sandbox_config: daemon_sandbox_cfg.clone(),
         }));
     }
     if let Some(ref idx) = file_index {
@@ -11428,8 +11613,11 @@ async fn main() -> ExitCode {
         tts = tts.name(),
         wake_enabled = wake.is_enabled(),
         wake_available = wake.is_available(),
-        gemini_model = brain.model_id(),
-        gemini_configured = brain.is_configured(),
+        brain_provider = brain_provider.provider_id(),
+        brain_model = brain_provider.model_id(),
+        brain_configured = brain_provider.is_configured(),
+        gemini_model = brain_provider.model_id(),
+        gemini_configured = brain_provider.is_configured(),
         decisions_enabled = turn_gate.is_available(),
         decisions_model = %turn_gate.model_id(),
         worker_sandbox = jobs.worker_sandbox().as_str(),
@@ -11459,6 +11647,7 @@ async fn main() -> ExitCode {
 
     let state = Arc::new(DaemonState {
         config: cfg,
+        sandbox_config: daemon_sandbox_cfg,
         active_config_path,
         session_id,
         started_at: Instant::now(),
@@ -11779,10 +11968,18 @@ async fn main() -> ExitCode {
         tokio::spawn(async move {
             match bg.brain.validate_model().await {
                 Ok(info) => {
-                    info!(model = %info.model_id, "Verified Gemini model against /v1beta/models");
+                    info!(
+                        provider = bg.brain_provider.provider_id(),
+                        model = %info.model_id,
+                        "Verified active brain model"
+                    );
                 }
                 Err(err) => {
-                    warn!(error = %err, "Startup Gemini model check reported an issue");
+                    warn!(
+                        provider = bg.brain_provider.provider_id(),
+                        error = %err,
+                        "Startup brain model check reported an issue"
+                    );
                 }
             }
         });
@@ -12051,6 +12248,7 @@ async fn main() -> ExitCode {
                         let since_secs = (watermark_usec / 1_000_000).saturating_sub(1).max(0);
                         let since_arg = format!("@{since_secs}");
                         let mut cmd = Command::new("coredumpctl");
+                        scrub_child_env_for_harness(&mut cmd, None, &poll_state.sandbox_config);
                         cmd.args(["list", "--no-pager", "--json=short", "--since", &since_arg])
                             .kill_on_drop(true)
                             .stdin(std::process::Stdio::null())
@@ -14307,7 +14505,7 @@ args = { value = "70%" }
         let timers = TimerManager::new();
         let (tx, _rx) = mpsc::unbounded_channel();
         let t = timers.start_timer(60, "tea", tx).unwrap();
-        refresh_usage_summary_for(&ledger, &timers, &ui, false);
+        refresh_usage_summary_for(&ledger, &timers, &ui, &UsagePricing::default(), false);
         assert_eq!(ui.snapshot().usage_summary.unwrap().active_timers, 1);
 
         let surfaces = SurfaceRegistry::new();
@@ -14337,7 +14535,7 @@ args = { value = "70%" }
             }
             other => panic!("unexpected payload: {other:?}"),
         }
-        refresh_usage_summary_for(&ledger, &timers, &ui, false);
+        refresh_usage_summary_for(&ledger, &timers, &ui, &UsagePricing::default(), false);
         assert_eq!(ui.snapshot().usage_summary.unwrap().active_timers, 0);
 
         let _ = std::fs::remove_dir_all(&root);
@@ -16663,6 +16861,7 @@ args = { action = "status" }
         );
         let bridge = Arc::new(DaemonAssistantBridge {
             ledger,
+            usage_pricing: UsagePricing::default(),
             privacy_mode: true,
             timers: TimerManager::new(),
             timer_fire_tx,
@@ -16736,5 +16935,148 @@ args = { action = "status" }
 
         let clean = cancelled_barge_in_session_reply(false, Some(&outcome), &streamed);
         assert_eq!(clean, "Should I copy secret-key-123?");
+    }
+
+    #[test]
+    fn wave3_daemon_sandbox_config_scrubs_custom_brain_api_key_env() {
+        use orca::harness::sandbox::{collect_scrubbed_env_keys_for_harness, HarnessKind};
+        use orca::types::BrainProviderKind;
+        use std::ffi::OsStr;
+
+        let mut cfg = Config::default();
+        cfg.brain.provider = Some(BrainProviderKind::Anthropic);
+        cfg.brain.api_key_env = Some("MY_CUSTOM_BRAIN_SECRET_KEY".to_string());
+
+        let sandbox_cfg = build_daemon_sandbox_config(&cfg);
+        assert!(sandbox_cfg.validate().is_ok());
+        assert!(sandbox_cfg
+            .extra_scrub_env_vars
+            .iter()
+            .any(|v| v == "MY_CUSTOM_BRAIN_SECRET_KEY"));
+
+        for target in [
+            None,
+            Some(HarnessKind::Agy),
+            Some(HarnessKind::Claude),
+            Some(HarnessKind::Codex),
+        ] {
+            let scrubbed = collect_scrubbed_env_keys_for_harness(target, &sandbox_cfg);
+            assert!(
+                scrubbed
+                    .iter()
+                    .any(|k| k.as_os_str() == OsStr::new("MY_CUSTOM_BRAIN_SECRET_KEY")),
+                "custom brain api_key_env must be scrubbed for target={target:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn wave3_daemon_brain_with_fallback_resilient_on_malformed_config() {
+        use orca::types::BrainProviderKind;
+
+        let mut bad_cfg = Config::default();
+        bad_cfg.brain.provider = Some(BrainProviderKind::OpenaiCompatible);
+        bad_cfg.brain.base_url = Some("http://untrusted-remote.example/v1".to_string());
+
+        let (provider, brain, init_err) = build_daemon_brain_with_fallback(&bad_cfg);
+        assert!(
+            init_err.is_some(),
+            "malformed non-loopback http base_url must surface init error"
+        );
+        assert_eq!(provider.provider_id(), "gemini");
+        assert!(!provider.is_configured());
+        assert!(!brain.is_configured());
+    }
+
+    #[test]
+    fn wave3_refresh_usage_summary_uses_config_pricing_overrides_and_cache_telemetry() {
+        use orca::metrics::ModelPricing;
+
+        let root = std::env::temp_dir().join(format!("orca-w3-pricing-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        let ui = UiStatePublisher::new(
+            root.join("ui_state.json"),
+            Some("claude-haiku-5-5"),
+            "noop",
+            false,
+            false,
+            false,
+            None,
+        );
+        let ledger = Ledger::open_in_memory().unwrap();
+        let timers = TimerManager::new();
+
+        let rec = TurnRecord {
+            id: "turn-cache-pricing-1".to_string(),
+            ts_utc: Utc::now().to_rfc3339(),
+            session_id: "sess-w3".to_string(),
+            trigger_mode: TriggerMode::CliText,
+            wake_score: None,
+            transcript_raw: "what is the latest news".to_string(),
+            audio_duration_ms: None,
+            active_window_class: None,
+            active_window_title: None,
+            active_workspace: None,
+            open_apps: Vec::new(),
+            route: RouteKind::GeminiFlash,
+            matched_rule: None,
+            model_id: Some("custom-voice-model".to_string()),
+            thinking_level: None,
+            prompt_tokens: Some(1_000_000),
+            completion_tokens: Some(0),
+            tool_calls: Vec::new(),
+            reply_text: Some("Here is a summary.".to_string()),
+            error_text: None,
+            latency_asr_ms: None,
+            latency_route_ms: Some(100),
+            latency_exec_ms: Some(10),
+            latency_ttfa_ms: Some(150),
+            latency_total_ms: Some(200),
+            barge_in_interrupted: false,
+            user_feedback: None,
+            correction_note: None,
+            thread_id: None,
+            discourse_mode: None,
+            decision_json: None,
+            decision_ms: None,
+        };
+        ledger
+            .insert_turn_with_cache(
+                &rec,
+                true,
+                TurnCacheUsage {
+                    cache_read_tokens: Some(500_000),
+                    cache_creation_tokens: Some(100_000),
+                    web_search_requests: Some(2),
+                },
+            )
+            .unwrap();
+
+        let mut custom_pricing = UsagePricing::default();
+        custom_pricing.pricing_overrides.insert(
+            "custom-voice-model".to_string(),
+            ModelPricing {
+                input_per_1m: 10.0,
+                output_per_1m: 20.0,
+                cache_read_per_1m: 1.0,
+                cache_write_per_1m: 12.0,
+                input_excludes_cache: false,
+                web_search_per_call_usd: 0.05,
+            },
+        );
+        // Uncached input = 1_000_000 - 600_000 = 400_000 -> $4.00
+        // Cache read     = 500_000 @ $1.00/1M             -> $0.50
+        // Cache write    = 100_000 @ $12.00/1M            -> $1.20
+        // Web searches   = 2 @ $0.05                      -> $0.10
+        // Expected total = $5.80
+        refresh_usage_summary_for(&ledger, &timers, &ui, &custom_pricing, false);
+        let summary = ui.snapshot().usage_summary.expect("usage_summary populated");
+        assert!(
+            (summary.today_est_cost_usd - 5.80).abs() < 1e-6,
+            "expected config-overridden cost $5.80, got {}",
+            summary.today_est_cost_usd
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

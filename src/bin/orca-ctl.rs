@@ -962,6 +962,7 @@ async fn main() -> ExitCode {
                     &cfg.ledger.db_path,
                     &active_config_path,
                     &cfg.jobs,
+                    &cfg.usage,
                     cfg.ledger.privacy_mode,
                     &req,
                 ) {
@@ -1414,13 +1415,21 @@ fn offline_ledger_fallback(
     jobs_cfg: &JobsConfig,
     req: &IpcRequest,
 ) -> Option<Result<IpcResponse, String>> {
-    offline_ledger_fallback_with_privacy(db_path, active_config_path, jobs_cfg, false, req)
+    offline_ledger_fallback_with_privacy(
+        db_path,
+        active_config_path,
+        jobs_cfg,
+        &UsagePricing::default(),
+        false,
+        req,
+    )
 }
 
 fn offline_ledger_fallback_with_privacy(
     db_path: &std::path::Path,
     active_config_path: &std::path::Path,
     jobs_cfg: &JobsConfig,
+    usage_pricing: &UsagePricing,
     privacy_mode: bool,
     req: &IpcRequest,
 ) -> Option<Result<IpcResponse, String>> {
@@ -1529,7 +1538,7 @@ fn offline_ledger_fallback_with_privacy(
                 &raw,
                 &label,
                 *window_days,
-                &UsagePricing::default(),
+                usage_pricing,
                 privacy_mode,
             );
             Ok(IpcResponse::Usage(Box::new(report)))
@@ -1643,6 +1652,21 @@ fn format_embeddings_status_line(s: &DaemonStatus) -> String {
     }
 }
 
+fn format_brain_status_line(s: &DaemonStatus) -> String {
+    let provider = s
+        .brain_provider
+        .as_deref()
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+        .unwrap_or("gemini");
+    format!(
+        "brain: provider={} model={} configured={}",
+        sanitize_terminal_text(provider),
+        sanitize_terminal_text(&s.gemini_model),
+        s.gemini_configured
+    )
+}
+
 fn print_status(s: &DaemonStatus) {
     println!("orcad running (pid {}, uptime {}s)", s.pid, s.uptime_secs);
     println!("  session: {}", s.session_id);
@@ -1657,10 +1681,7 @@ fn print_status(s: &DaemonStatus) {
             .unwrap_or_default()
     );
     println!("  tts_engine: {}", s.tts_engine);
-    println!(
-        "  gemini: model={} configured={}",
-        s.gemini_model, s.gemini_configured
-    );
+    println!("  {}", format_brain_status_line(s));
     println!("  turns_this_session: {}", s.turns_this_session);
     println!("  active_jobs: {}", s.active_jobs);
     println!("  active_thread_turns: {}", s.active_thread_turns);
@@ -3741,5 +3762,151 @@ mod tests {
         let (out2, err2, _) = format_turn_lines(&err_turn);
         assert!(out2.is_none());
         assert_eq!(err2.as_deref(), Some("error: boom"));
+    }
+
+    #[test]
+    fn wave3_cli_status_displays_brain_provider_and_offline_usage_honors_pricing_overrides() {
+        use orca::metrics::ModelPricing;
+        use orca::types::{RouteKind, TriggerMode, TurnCacheUsage};
+
+        // 1. Backward-compatible deserialization when legacy daemon omits `brain_provider`.
+        let legacy: DaemonStatus = serde_json::from_str(
+            r#"{
+                "running": true,
+                "pid": 9001,
+                "uptime_secs": 15,
+                "session_id": "sess-legacy",
+                "ptt_active": false,
+                "speaking": false,
+                "wake_enabled": false,
+                "wake_available": false,
+                "wake_status_note": null,
+                "tts_engine": "noop",
+                "gemini_model": "gemini-3.5-flash-lite",
+                "gemini_configured": true,
+                "turns_this_session": 1
+            }"#,
+        )
+        .expect("legacy DaemonStatus JSON must deserialize");
+        assert!(legacy.brain_provider.is_none());
+        assert_eq!(
+            format_brain_status_line(&legacy),
+            "brain: provider=gemini model=gemini-3.5-flash-lite configured=true"
+        );
+
+        let mut ant = legacy.clone();
+        ant.brain_provider = Some("anthropic".to_string());
+        ant.gemini_model = "claude-haiku-5-5".to_string();
+        assert_eq!(
+            format_brain_status_line(&ant),
+            "brain: provider=anthropic model=claude-haiku-5-5 configured=true"
+        );
+
+        let mut compat = legacy;
+        compat.brain_provider = Some("openai_compatible".to_string());
+        compat.gemini_model = "ollama/qwen3:8b".to_string();
+        assert_eq!(
+            format_brain_status_line(&compat),
+            "brain: provider=openai_compatible model=ollama/qwen3:8b configured=true"
+        );
+
+        // 2. Offline `orca-ctl usage` respects `&cfg.usage` pricing_overrides + cache telemetry.
+        let dir = std::env::temp_dir().join(format!("orca-ctl-w3-usage-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("ledger.db");
+        let cfg_path = dir.join("config.toml");
+
+        let ledger = Ledger::open(&db).unwrap();
+        let rec = TurnRecord {
+            id: "cli-usage-cache-1".to_string(),
+            ts_utc: chrono::Utc::now().to_rfc3339(),
+            session_id: "sess-cli".to_string(),
+            trigger_mode: TriggerMode::CliText,
+            wake_score: None,
+            transcript_raw: "check status".to_string(),
+            audio_duration_ms: None,
+            active_window_class: None,
+            active_window_title: None,
+            active_workspace: None,
+            open_apps: Vec::new(),
+            route: RouteKind::GeminiFlash,
+            matched_rule: None,
+            model_id: Some("claude-haiku-5-5".to_string()),
+            thinking_level: None,
+            prompt_tokens: Some(1_000_000),
+            completion_tokens: Some(0),
+            tool_calls: Vec::new(),
+            reply_text: Some("All clear.".to_string()),
+            error_text: None,
+            latency_asr_ms: None,
+            latency_route_ms: Some(120),
+            latency_exec_ms: Some(5),
+            latency_ttfa_ms: Some(160),
+            latency_total_ms: Some(210),
+            barge_in_interrupted: false,
+            user_feedback: None,
+            correction_note: None,
+            thread_id: None,
+            discourse_mode: None,
+            decision_json: None,
+            decision_ms: None,
+        };
+        ledger
+            .insert_turn_with_cache(
+                &rec,
+                true,
+                TurnCacheUsage {
+                    cache_read_tokens: Some(500_000),
+                    cache_creation_tokens: Some(100_000),
+                    web_search_requests: Some(1),
+                },
+            )
+            .unwrap();
+        drop(ledger);
+
+        let mut pricing = UsagePricing::default();
+        pricing.pricing_overrides.insert(
+            "claude-haiku-5-5".to_string(),
+            ModelPricing {
+                input_per_1m: 2.0,
+                output_per_1m: 10.0,
+                cache_read_per_1m: 0.2,
+                cache_write_per_1m: 2.5,
+                input_excludes_cache: true,
+                web_search_per_call_usd: 0.03,
+            },
+        );
+        // Anthropic input_excludes_cache = true:
+        // Uncached input = 1_000_000 @ $2.00/1M -> $2.00
+        // Cache read     =   500_000 @ $0.20/1M -> $0.10
+        // Cache write    =   100_000 @ $2.50/1M -> $0.25
+        // Web search     =         1 @ $0.03    -> $0.03
+        // Total = $2.38
+        let resp = offline_ledger_fallback_with_privacy(
+            &db,
+            &cfg_path,
+            &JobsConfig::default(),
+            &pricing,
+            false,
+            &IpcRequest::Usage {
+                window_days: Some(1),
+                publish_card: false,
+            },
+        )
+        .expect("offline usage must be handled")
+        .expect("offline usage must succeed");
+
+        match resp {
+            IpcResponse::Usage(report) => {
+                assert!(
+                    (report.est_cost_usd - 2.38).abs() < 1e-6,
+                    "expected overridden cost $2.38, got {}",
+                    report.est_cost_usd
+                );
+            }
+            other => panic!("expected IpcResponse::Usage, got {other:?}"),
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

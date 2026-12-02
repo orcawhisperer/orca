@@ -21,7 +21,12 @@ See the live interactive showcase at **[orcawhisperer.github.io/orca](https://or
 
 1. **Omarchy Linux** — Arch Linux with Hyprland, PipeWire, and `omarchy-shell`. Built and used daily on Apple Silicon (Asahi Linux); also builds and passes tests on `x86_64`.
 2. **Superwhisper for Linux** — Installed from Omarchy's package repository. Superwhisper's **Free tier** includes unlimited offline local transcription with Whisper and Cohere models; a paid Pro plan is **not** required for Orca (only for Superwhisper's optional cloud/AI modes).
-3. **A paid Gemini API key** — Billing enabled on Google AI Studio / the Gemini API, so your desktop requests aren't used to train Google's models. Because wake word, speech-to-text, Kokoro TTS, embeddings, routines, and built-in commands all run locally, cloud usage is tiny: **a real week of daily use (337 requests) cost $0.39 — about 6 cents a day**. You can check your own spend anytime with `orca-ctl usage`.
+3. **Your choice of brain API key** (or a local OpenAI-compatible server):
+   - **Gemini (default):** `GEMINI_API_KEY` (`gemini-3.5-flash-lite` — fast and **~$0.06/day** in real use: a week of 337 daily requests cost $0.39). Use a paid key with billing enabled so your requests aren't used to train Google's models. Also powers Orca's optional 230 ms Tier-0.5 turn gate (`gemini-decision-1`).
+   - **Anthropic Claude:** `ANTHROPIC_API_KEY` (`claude-haiku-5-5` by default, with prompt caching and built-in web search; workspace-scoped keys work as-is, while org-level keys auto-discover `"Default"` or accept optional `ANTHROPIC_WORKSPACE_ID` / `anthropic_workspace_id`).
+   - **OpenAI or OpenAI-compatible:** `OPENAI_API_KEY` (`gpt-6-luna` via the stateless Responses API with `store: false` and built-in web search), or any `openai_compatible` endpoint (such as Ollama, LM Studio, or OpenRouter).
+
+   Because wake word, speech-to-text, Kokoro TTS, embeddings, routines, and built-in commands all run locally, cloud usage stays tiny. Check your own spend anytime with `orca-ctl usage`.
 
 ---
 
@@ -30,9 +35,9 @@ See the live interactive showcase at **[orcawhisperer.github.io/orca](https://or
 - **Cognitive Cascade (`<20 ms` Local First -> Cloud -> Sandboxed Agents):**
   1. **Local `$0` Voice Routines (`~/.config/orca/routines.toml`, `<20 ms`):** User-defined multi-step voice macros (up to 6 steps from 18 strictly allowlisted safe local tools, hot-reloaded on mtime, zero `sh -c`, zero cloud calls).
   2. **Tier-0 Fixed Command Router (`<2 ms`, `$0`):** Deterministic parser for instant desktop, display brightness, fullscreen/floating/tiling window modes, monitor swap, audio output, weather, screen recording, browser tab actions, usage metrics, personal memory listing, routine listing, countdown timers, local file index status, and explicit-only lock/suspend.
-  3. **Tier-0.5 Fast Reflex & Safety Gate (`gemini-decision-1`):** Calibrated zero-output-token classifier for natural phrasing reflex routing, discourse thread refinement, execution edit-veto, and scrubbed crash triage.
-  4. **Gemini Flash + 55 Typed Tools (`58` Total Tools):** Strictly typed, zero-`sudo`, zero-`sh -c` allowlist across desktop, multi-monitor Hyprland (`window_arrange` with `move_to_monitor`/`move_app`), PipeWire, Bluetooth, Omarchy utilities, read-only system/git inspection, local file discovery/preview/open/index-status (`file_find`, `file_open`, `file_preview`, `file_index_status`), hybrid memory & entity recall (`memory_recall`), live screen vision (`grim`), Google-grounded web search, clipboard, native browser automation, async delegation, usage analytics, timers, and routines. Destructive/explicit-only tools (`window_close_active`, `system_lock`, `system_suspend`) are excluded from the LLM completely.
-  5. **Async Multi-Harness Delegation (`agy`, `claude`, `codex`) in `bwrap` + `passt` + Transient Cgroups + Git Worktrees:** Quota-aware `harness: "auto"` routing, kernel-enforced `bubblewrap` worker sandboxing wrapped in `/usr/bin/pasta` (`passt`) host-loopback network isolation and transient `systemd-run --user --scope` OOM-isolated cgroups (`ManagedOOMSwap=kill`, `ManagedOOMMemoryPressure=kill`, `OOMPolicy=kill`), unconditional secret/env scrubbing (`GEMINI_API_KEY` scrubbed by default unless explicitly opted in via `[jobs].agy_pass_gemini_api_key`), read-only `plan` mode, isolated `execute` git worktrees (`~/.local/state/orca/worktrees/<job-id>`), 1-click Apply/Discard diff review, and `"Open in Terminal"` handoff.
+  3. **Tier-0.5 Fast Reflex & Safety Gate (`gemini-decision-1`, optional):** When `GEMINI_API_KEY` is configured, a calibrated ~230 ms zero-output-token classifier handles natural phrasing reflex routing, discourse thread refinement, execution edit-veto, and scrubbed crash triage. When no Gemini key is set, Orca skips this tier cleanly and falls back to strict-JSON browser step selection on your configured brain.
+  4. **Multi-Provider Brain (Gemini, Claude, OpenAI, or OpenAI-Compatible) + 55 Typed Tools (`58` Total Tools):** Strictly typed, zero-`sudo`, zero-`sh -c` allowlist across desktop, multi-monitor Hyprland (`window_arrange` with `move_to_monitor`/`move_app`), PipeWire, Bluetooth, Omarchy utilities, read-only system/git inspection, local file discovery/preview/open/index-status (`file_find`, `file_open`, `file_preview`, `file_index_status`), hybrid memory & entity recall (`memory_recall`), live screen vision (`grim`), built-in web search, clipboard, native browser automation, async delegation, usage analytics, timers, and routines. Destructive/explicit-only tools (`window_close_active`, `system_lock`, `system_suspend`) are excluded from the LLM completely.
+  5. **Async Multi-Harness Delegation (`agy`, `claude`, `codex`) in `bwrap` + `passt` + Transient Cgroups + Git Worktrees:** Quota-aware `harness: "auto"` routing, kernel-enforced `bubblewrap` worker sandboxing wrapped in `/usr/bin/pasta` (`passt`) host-loopback network isolation and transient `systemd-run --user --scope` OOM-isolated cgroups (`ManagedOOMSwap=kill`, `ManagedOOMMemoryPressure=kill`, `OOMPolicy=kill`), unconditional secret/env scrubbing (`GEMINI_API_KEY`, `ANTHROPIC_API_KEY`, and `OPENAI_API_KEY` are scrubbed by default unless explicitly opted in under `[jobs]`), read-only `plan` mode, isolated `execute` git worktrees (`~/.local/state/orca/worktrees/<job-id>`), 1-click Apply/Discard diff review, and `"Open in Terminal"` handoff.
 - **Allowlist-First Local File Index (`src/files.rs`) & Safe Native Open:**
   - Indexes high-signal user artifacts (PDFs, office/text docs, media, archives, repo landmarks) across configurable `[files].roots` (`~/Documents`, `~/Downloads`, `~/Desktop`, `~/Videos`, `~/Music`, `~/Pictures`, `~/Work`) into an owner-only `0600` SQLite WAL + FTS5 (`unicode61`, `PRAGMA secure_delete = ON`) database (`~/.local/state/orca/file_index.db`).
   - Automatically stops at SDK/repo boundaries (`node_modules`, `target`, `.git`, `google-cloud-sdk`), honors `.orcaignore` / `CACHEDIR.TAG`, skips hidden dotfiles, symlinks (`O_NOFOLLOW | O_NONBLOCK`), and FUSE/network mounts, extracts PDF text strictly inside `bwrap` `pdftotext` (`--unshare-net --unshare-pid`, `512 MiB` `RLIMIT_AS`, `2 s` timeout), and stays live via scoped `inotify` directory watches.
@@ -42,14 +47,14 @@ See the live interactive showcase at **[orcawhisperer.github.io/orca](https://or
   - Optional quantized **`bge-small-en-v1.5` INT8 ONNX** semantic embeddings (`orca-ctl download-models --embed`) using a zero-dependency pure-Rust BERT WordPiece tokenizer, IEEE-754 `f16` SQLite BLOB storage, and Reciprocal Rank Fusion (RRF). Consumes **`0 MiB` RAM when idle** (lazy-loads on first query/index pass and auto-unloads after `idle_unload_secs = 300`), falling back seamlessly to pure FTS5 when absent.
 - **Clean 3-Tab `omarchy-shell` Drawer & A2UI v1.1 Surface Engine (`shell-plugin/orca.presence/`):**
   - Strictly declarative **13-component catalog** (`card`, `column`, `row`, `text`, `badge`, `key_value`, `code_block`, `divider`, `button`, `progress_bar`, `metric_tile`, `list_row`, `copy_button`) — `"Data, Not Code"`, plain-text rendering only, authenticated with single-use 128-bit cryptographic nonces over `SO_PEERCRED`-verified `orca.sock`.
-  - Clean 3-tab Drawer organized into **`Now`** (`1` — live voice state, interactive `FileResults`/`FileIndexStatus`/`MemoryList`/`UsageMetrics`/Timer cards, active thread & job glance chips), **`Activity`** (`2` — background delegated jobs & recent turns), and **`System`** (`3` — Wake/Conversation toggles, Local File Index status card, Usage & Telemetry KPIs), paired with floating `GlanceCard` and keyboard-first Polkit-style `ApprovalOverlay` (`Enter` / `2` / `Esc`).
+  - Clean 3-tab Drawer organized into **`Now`** (`1` — live voice state, interactive `FileResults`/`FileIndexStatus`/`MemoryList`/`UsageMetrics`/Timer cards, active thread & job glance chips), **`Activity`** (`2` — background delegated jobs & recent turns), and **`System`** (`3` — Wake/Conversation toggles, Local File Index status card, Usage & Telemetry KPIs), paired with configurable presence indicators (`[ui].glow_mode`: `"pill"` default, `"edge"` screen-edge glow, or `"off"`), floating `GlanceCard`, and keyboard-first Polkit-style `ApprovalOverlay` (`Enter` / `2` / `Esc`).
 - **Full-Duplex Conversation Mode, 5-Second Post-Wake Wait & Resilient PipeWire Ducking (`[duplex]`):**
   - 5-second silent post-wake wait window drops the 1 s `"Hey Orca"` rolling pre-buffer and emits zero-ASR `WakeNotification::BareWake` for an instant local prompt and follow-up listening window when no command follows.
   - Auto-follow-up after clarifying questions and continuous Conversation Mode (`orca-ctl duplex toggle`). Headset-only speaking-time barge-in pauses voice interruption on built-in laptop speakers while keeping `Escape`/PTT and WebRTC AEC3 headset barge-in armed.
-  - Ref-counted RAII PipeWire playback ducking lowers external media streams during voice turns while preserving Asahi's `audio_effect.j316-convolver` DSP and automatically recovering volumes across restarts/drops.
+  - Ref-counted RAII PipeWire playback ducking lowers external media streams during voice turns while preserving Asahi's `audio_effect.j316-convolver` DSP and automatically recovering volumes across restarts/drops, alongside configurable synthesized start/stop cues (`[audio].chime_volume`, `0.0..=1.0`, default `0.65`).
 - **Zero-CDP SPA-Resilient MV3 Browser Bridge (`orca-browser-host` + `extension/orca-browser-bridge/`):**
   - Bridges Brave/Chromium to `orcad` over `$XDG_RUNTIME_DIR/orca/browser.sock` (`0600` + `SO_PEERCRED` UID verified) with deterministic extension ID `impkpchfibifmcehmadlbcgchiaccean` and crisp bundled PNG toolbar/extension icons.
-  - Preserves Gmail/SPA modal compose dialogs on 200+ row pages, resolves committed SPA navigations cleanly, renders closed Shadow DOM numbered voice badges, controls YouTube/HTML5 playback (`browser_media`), and runs single-RTT `gemini-decision-1` autonomous goals with `ApprovalOverlay` gating and prompt-injection hard-abort.
+  - Preserves Gmail/SPA modal compose dialogs on 200+ row pages, resolves committed SPA navigations cleanly, renders closed Shadow DOM numbered voice badges, controls YouTube/HTML5 playback (`browser_media`), and runs single-RTT `gemini-decision-1` autonomous goals (or strict-JSON fallback on your configured brain when no Gemini key is set) with `ApprovalOverlay` gating and prompt-injection hard-abort.
 
 ---
 
@@ -129,15 +134,56 @@ An Arch Linux `PKGBUILD` is included at [`packaging/PKGBUILD`](packaging/PKGBUIL
 
 ## Configuration
 
-Create private (`0700`) directories and set your Gemini API key in a `0600` environment file (never committed or passed in URLs):
+Create private (`0700`) directories and put your chosen brain API key in a `0600` environment file (never committed or passed in URLs):
 
 ```bash
 mkdir -p -m 700 ~/.config/orca ~/.local/state/orca
 mkdir -p ~/.local/share/orca/models
 cp config.example.toml ~/.config/orca/config.toml
 
+# Set the key for your chosen brain (Gemini is the default):
 printf 'GEMINI_API_KEY=your-key-here\n' > ~/.config/orca/env
+# Or for Anthropic Claude:  printf 'ANTHROPIC_API_KEY=your-key-here\n' > ~/.config/orca/env
+# Or for OpenAI:            printf 'OPENAI_API_KEY=your-key-here\n' > ~/.config/orca/env
 chmod 600 ~/.config/orca/env
+```
+
+### Choosing Your Brain Provider (`[brain]`)
+
+By default Orca uses **Gemini** (`gemini-3.5-flash-lite`) and inherits `[gemini]` settings automatically. To switch brains, add a `[brain]` section to `~/.config/orca/config.toml`:
+
+```toml
+# Anthropic Claude (reads ANTHROPIC_API_KEY; prompt caching + built-in web search):
+[brain]
+provider = "anthropic"
+model = "claude-haiku-5-5"          # or "claude-sonnet-5-5" / "claude-opus-5-5"
+# anthropic_workspace_id = ""       # optional (or ANTHROPIC_WORKSPACE_ID); workspace-scoped keys don't need it, org-level keys auto-discover "Default"
+
+# OpenAI (reads OPENAI_API_KEY; stateless Responses API with store = false + built-in web search):
+# [brain]
+# provider = "openai"
+# model = "gpt-6-luna"              # or "gpt-6.1-terra" / "gpt-6.2-sol" / "gpt-6.2-astra"
+
+# Any OpenAI-compatible server (Ollama, LM Studio, OpenRouter, etc.):
+# [brain]
+# provider = "openai_compatible"
+# model = "ollama/qwen3:8b"
+# base_url = "http://127.0.0.1:11434/v1"
+# api_key = "ollama"
+```
+
+You can also keep `GEMINI_API_KEY` set alongside Claude or OpenAI if you want Orca's optional 230 ms `gemini-decision-1` turn gate active.
+
+### Presence & Audio Preferences
+
+Two quick ergonomics knobs in `~/.config/orca/config.toml` (see [`config.example.toml`](config.example.toml) for all options):
+
+```toml
+[ui]
+glow_mode = "pill"                  # "pill" (default) | "edge" (screen-edge glow) | "off"
+
+[audio]
+chime_volume = 0.65                 # Start/stop cue gain (0.0..=1.0; <= 0.001 mutes chimes)
 ```
 
 Verify the daemon, local file index, and usage cards:
@@ -151,7 +197,7 @@ orca-ctl usage --card
 
 ### Local `$0` Voice Routines (`~/.config/orca/routines.toml`)
 
-Define instant multi-step voice macros in `~/.config/orca/routines.toml` (`chmod 600`). Orca watches the file by mtime and executes validated safe steps sequentially in `<20 ms` at `$0` before Tier-0 or Gemini:
+Define instant multi-step voice macros in `~/.config/orca/routines.toml` (`chmod 600`). Orca watches the file by mtime and executes validated safe steps sequentially in `<20 ms` at `$0` before Tier-0 or your cloud brain:
 
 ```toml
 [[routines]]
@@ -249,11 +295,12 @@ For the complete threat model, security invariants, and vulnerability disclosure
 ### Local vs. Cloud Data Boundary
 
 - **100% local (never leaves your machine):** PipeWire microphone capture, Superwhisper offline ASR, Silero VAD / openWakeWord inference, Kokoro-82M / Piper neural TTS, Local `$0` Routines, Tier-0 exact commands, SQLite WAL telemetry & file index (`ledger.db`, `file_index.db`), `bwrap` `pdftotext` extraction, temporal OS entity graph, personal memory storage, and optional `bge-small-en-v1.5` INT8 ONNX embeddings.
-- **Sent to Gemini ONLY on Tier-0 / routine misses:**
-  1. Your spoken/typed transcript and bounded active discourse thread window (`gemini.max_history_turns`, auto-expired after `thread_idle_secs = 120`).
-  2. Minimal desktop context by default: `active_workspace`, `active_window_class`, and deduplicated `open_apps` class names (never window titles unless you opt into `[gemini].send_window_title = true`, which wraps titles in `<untrusted_window_title>` delimiters).
+- **Sent to your configured brain ONLY on Tier-0 / routine misses:**
+  1. Your spoken/typed transcript and bounded active discourse thread window (`max_history_turns`, auto-expired after `thread_idle_secs = 120`).
+  2. Minimal desktop context by default: `active_workspace`, `active_window_class`, and deduplicated `open_apps` class names (never window titles unless you opt into `send_window_title = true`, which wraps titles in `<untrusted_window_title>` delimiters).
   3. Grounding tool outputs only when explicitly requested during a turn.
-- **Proactive crash triage (opt-out via `[events].crash_triage_enabled = false`):** Scrubs host/user/command-line metadata before scoring `systemd-coredump` events with `gemini-decision-1` and never launches paid diagnosis jobs automatically.
+- **Provider privacy posture:** OpenAI runs through the stateless Responses API with `store: false`; Anthropic commercial API requests are not used for model training by default; and local `openai_compatible` servers (such as Ollama or LM Studio) keep prompts on your machine. If you use **Gemini**, choose a Paid Tier key (see below).
+- **Proactive crash triage (opt-out via `[events].crash_triage_enabled = false`):** Scrubs host/user/command-line metadata before scoring `systemd-coredump` events with `gemini-decision-1` (when configured) and never launches paid diagnosis jobs automatically.
 
 ### Gemini API Free Tier vs. Paid Tier Terms
 
@@ -267,15 +314,15 @@ For a desktop voice assistant, **use a Paid Tier Gemini API key** and enable `[l
 ### Core Defense-in-Depth Controls
 
 - **Zero `sh -c`, zero `sudo`:** All OS/desktop/file/agent invocations use explicit `Command::new` argv arrays, `zbus` D-Bus, or Unix sockets (`NoNewPrivileges=true`).
-- **Kernel `bwrap`, `/usr/bin/pasta` loopback & transient cgroup isolation (workers & PDFs):** Delegated coding harnesses run inside unique transient `systemd-run --user --scope` cgroups (`ManagedOOMSwap=kill`, `ManagedOOMMemoryPressure=kill`, `OOMPolicy=kill`) so `systemd-oomd` reaps runaway workers without touching `orcad.service`, wrapped in `/usr/bin/pasta` (`[jobs].isolate_worker_loopback = true`, blocking host `127.0.0.1` loopback services while keeping outbound internet working; falls back with a warning if `pasta` is absent), inside `bwrap` with `--ro-bind / /`, private `--tmpfs /tmp`, `--unshare-pid`, masked `$XDG_RUNTIME_DIR`, `~/.config/orca`, `~/.local/state/orca`, `~/.local/bin`, sensitive credential/browser directories, read-only `~/.gemini/antigravity-cli/settings.json`, and unconditional env scrubbing (`GEMINI_API_KEY` is scrubbed by default across all harnesses including `agy` unless explicitly opted in via `[jobs].agy_pass_gemini_api_key` or `[jobs].agy_gemini_api_key_env`). PDF text extraction runs strictly inside `bwrap` (`--unshare-net --unshare-pid`, `512 MiB` `RLIMIT_AS`, `2 s` timeout).
-- **Strict `RiskClass`, `LlmTurnPolicy` taint isolation & ordinal `file_open` pinning:** Destructive/explicit-only tools are never exposed to Gemini. Reading untrusted content (`read_clipboard`, `browser_*`, `screen_inspect`, `web_search`, `system_inspect`, `get_job_details`, `file_find` snippets, `file_preview`) taints the turn, blocking memory/routine mutations and exfiltration. Metadata-only `file_find` allows at-most-once deterministic Rust ordinal pinning (`"play the first one"`) paired with a no-hallucination failed-open guard.
+- **Kernel `bwrap`, `/usr/bin/pasta` loopback & transient cgroup isolation (workers & PDFs):** Delegated coding harnesses run inside unique transient `systemd-run --user --scope` cgroups (`ManagedOOMSwap=kill`, `ManagedOOMMemoryPressure=kill`, `OOMPolicy=kill`) so `systemd-oomd` reaps runaway workers without touching `orcad.service`, wrapped in `/usr/bin/pasta` (`[jobs].isolate_worker_loopback = true`, blocking host `127.0.0.1` loopback services while keeping outbound internet working; falls back with a warning if `pasta` is absent), inside `bwrap` with `--ro-bind / /`, private `--tmpfs /tmp`, `--unshare-pid`, masked `$XDG_RUNTIME_DIR`, `~/.config/orca`, `~/.local/state/orca`, `~/.local/bin`, sensitive credential/browser directories, read-only `~/.gemini/antigravity-cli/settings.json`, and unconditional env scrubbing (`GEMINI_API_KEY`, `ANTHROPIC_API_KEY`, and `OPENAI_API_KEY` are scrubbed by default across harnesses unless explicitly opted in under `[jobs]`). PDF text extraction runs strictly inside `bwrap` (`--unshare-net --unshare-pid`, `512 MiB` `RLIMIT_AS`, `2 s` timeout).
+- **Strict `RiskClass`, `LlmTurnPolicy` taint isolation & ordinal `file_open` pinning:** Destructive/explicit-only tools are never exposed to any LLM. Reading untrusted content (`read_clipboard`, `browser_*`, `screen_inspect`, `web_search`, `system_inspect`, `get_job_details`, `file_find` snippets, `file_preview`) taints the turn, blocking memory/routine mutations and exfiltration. Metadata-only `file_find` allows at-most-once deterministic Rust ordinal pinning (`"play the first one"`) paired with a no-hallucination failed-open guard.
 - **Symlink, SQLite & IPC hardening:** `O_NOFOLLOW | O_NONBLOCK` + full-ancestor symlink validation across routines, file indexing/preview, ONNX loaders, and dataset exports; `0700`/`0600` permissions + `PRAGMA secure_delete = ON`; `SO_PEERCRED` UID verification on both `orca.sock` and `browser.sock`; single-use 128-bit cryptographic nonces on interactive A2UI surfaces.
 
 ---
 
 ## Local ONNX Models (Optional for Embeddings, Wake Word & Neural TTS)
 
-`orcad` starts cleanly and runs push-to-talk + Tier-0 + local FTS5 file search + Gemini Flash even before ONNX models are downloaded. Place models in `~/.local/share/orca/models/` or install via `orca-ctl download-models`. ONNX Runtime (`libonnxruntime.so`) is auto-discovered in priority order: `ORT_DYLIB_PATH` / explicit `ort_dylib_path` -> `/usr/lib/libonnxruntime.so` -> `~/.local/share/orca/lib/libonnxruntime.so` -> `/opt/superwhisper/lib/libonnxruntime.so`.
+`orcad` starts cleanly and runs push-to-talk + Tier-0 + local FTS5 file search + your configured brain even before ONNX models are downloaded. Place models in `~/.local/share/orca/models/` or install via `orca-ctl download-models`. ONNX Runtime (`libonnxruntime.so`) is auto-discovered in priority order: `ORT_DYLIB_PATH` / explicit `ort_dylib_path` -> `/usr/lib/libonnxruntime.so` -> `~/.local/share/orca/lib/libonnxruntime.so` -> `/opt/superwhisper/lib/libonnxruntime.so`.
 
 - **Semantic Embeddings (opt-in, `0 MiB` idle RAM):** `orca-ctl download-models --embed` downloads `bge-small-en-v1.5-int8.onnx` + `bge-small-en-v1.5-vocab.txt` for hybrid FTS5 + dense cosine Reciprocal Rank Fusion over indexed files and memories. Auto-unloads after `idle_unload_secs = 300`.
 - **Wake Word (opt-in, off by default):** `silero_vad.onnx`, `melspectrogram.onnx`, `embedding_model.onnx`, and `hey_orca.onnx` (no silent fallback unless `fallback_wake_model` is explicitly set).

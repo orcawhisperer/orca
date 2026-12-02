@@ -23,8 +23,9 @@ pub enum ConfigError {
 }
 
 /// Loads `Config` from `path_override`, `ORCA_CONFIG`, or `~/.config/orca/config.toml`,
-/// then applies environment variable overrides (`GEMINI_API_KEY`, `ORCA_GEMINI_MODEL`,
-/// `ORCA_SOCKET_PATH`, `ORCA_LEDGER_DB`, `ORCA_FILE_INDEX_DB`, `ORCA_MODELS_DIR`, `ORT_DYLIB_PATH`).
+/// then applies environment variable overrides (`GEMINI_API_KEY`, active `[brain]` API key env
+/// var, `ORCA_GEMINI_MODEL`, `ORCA_SOCKET_PATH`, `ORCA_LEDGER_DB`, `ORCA_FILE_INDEX_DB`,
+/// `ORCA_MODELS_DIR`, `ORT_DYLIB_PATH`, `ORCA_BROWSER_SOCKET`).
 ///
 /// Missing default config files fall back cleanly to `Config::default()`.
 /// Explicit `path_override` files must exist.
@@ -102,6 +103,37 @@ where
 {
     if let Some(key) = get_env("GEMINI_API_KEY").filter(|v| !v.trim().is_empty()) {
         cfg.gemini.api_key = Some(key.trim().to_string());
+    }
+    if let Some(raw_brain_key) = cfg.brain.api_key.take() {
+        let trimmed = raw_brain_key.trim();
+        if !trimmed.is_empty() {
+            cfg.brain.api_key = Some(trimmed.to_string());
+        }
+    }
+    if cfg.brain.api_key.is_none() {
+        let explicit_env = cfg.brain.validated_api_key_env();
+        let allow_default_env = cfg.effective_brain_provider()
+            != crate::types::BrainProviderKind::OpenaiCompatible
+            || explicit_env.is_some()
+            || cfg.brain_base_url_allows_default_openai_key();
+        if allow_default_env {
+            if let Some(env_name) = cfg.effective_brain_api_key_env() {
+                if let Some(key) = get_env(&env_name).filter(|v| !v.trim().is_empty()) {
+                    cfg.brain.api_key = Some(key.trim().to_string());
+                }
+            }
+        }
+    }
+    if let Some(raw_ws) = cfg.brain.anthropic_workspace_id.take() {
+        let trimmed = raw_ws.trim();
+        if !trimmed.is_empty() {
+            cfg.brain.anthropic_workspace_id = Some(trimmed.to_string());
+        }
+    }
+    if cfg.brain.anthropic_workspace_id.is_none() {
+        if let Some(ws) = get_env("ANTHROPIC_WORKSPACE_ID").filter(|v| !v.trim().is_empty()) {
+            cfg.brain.anthropic_workspace_id = Some(ws.trim().to_string());
+        }
     }
     if let Some(model) = get_env("ORCA_GEMINI_MODEL").filter(|v| !v.trim().is_empty()) {
         cfg.gemini.model = model.trim().to_string();
@@ -507,6 +539,12 @@ models_dir = "~/custom-models"
         assert_eq!(cfg.embeddings.idle_unload_secs, 300);
         assert_eq!(cfg.embeddings.max_embedded_files, 15_000);
         assert_eq!(cfg.embeddings.max_embedded_memories, 10_000);
+        assert_eq!(
+            cfg.effective_brain_provider(),
+            crate::types::BrainProviderKind::Gemini
+        );
+        assert_eq!(cfg.effective_brain_model(), "gemini-3.5-flash-lite");
+        assert!(cfg.usage.pricing_overrides.is_empty());
     }
 
     #[test]
@@ -1079,5 +1117,246 @@ max_embedded_memories = 2500
         assert!(matches!(err, ConfigError::Parse { .. }));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn brain_config_toml_env_resolution_gemini_independence_and_usage_overrides() {
+        use crate::types::BrainProviderKind;
+
+        let dir = std::env::temp_dir().join(format!("orca-cfg-brain-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // 1. Legacy `[gemini]`-only config seamlessly falls back with zero `[brain]` section.
+        let p_legacy = dir.join("legacy.toml");
+        std::fs::write(
+            &p_legacy,
+            r#"
+[gemini]
+model = "gemini-3.8-flash"
+thinking_level = "BUDGET_0"
+timeout_secs = 30
+max_history_turns = 8
+"#,
+        )
+        .unwrap();
+        let cfg_legacy = load_config_read_only(Some(&p_legacy)).unwrap();
+        assert_eq!(cfg_legacy.effective_brain_provider(), BrainProviderKind::Gemini);
+        assert_eq!(cfg_legacy.effective_brain_model(), "gemini-3.8-flash");
+        assert_eq!(cfg_legacy.effective_brain_thinking_level(), Some("BUDGET_0"));
+        assert_eq!(cfg_legacy.effective_brain_timeout_secs(), 30);
+        assert_eq!(cfg_legacy.effective_brain_max_history_turns(), 8);
+
+        // 2. `[brain] provider = "anthropic"` resolves `ANTHROPIC_API_KEY` while `GEMINI_API_KEY`
+        //    independently resolves `cfg.gemini.api_key` (keeping DecisionClient working!),
+        //    and Debug output redacts BOTH secrets.
+        let p_anthropic = dir.join("anthropic.toml");
+        std::fs::write(
+            &p_anthropic,
+            r#"
+[brain]
+provider = "anthropic"
+model = "claude-sonnet-5-5"
+effort = "low"
+max_output_tokens = 1024
+timeout_secs = 25
+
+[usage.pricing_overrides."claude-sonnet-5-5"]
+input_per_1m = 1.50
+output_per_1m = 7.50
+cache_read_per_1m = 0.075
+cache_write_per_1m = 1.875
+web_search_per_call_usd = 0.01
+input_excludes_cache = true
+"#,
+        )
+        .unwrap();
+        let mut cfg_ant: Config =
+            toml::from_str(&std::fs::read_to_string(&p_anthropic).unwrap()).unwrap();
+        let env_both = HashMap::from([
+            ("GEMINI_API_KEY", "gem-secret-for-decisions".to_string()),
+            ("ANTHROPIC_API_KEY", "ant-secret-for-brain".to_string()),
+        ]);
+        apply_env_overrides(&mut cfg_ant, |k| env_both.get(k).cloned());
+        assert_eq!(cfg_ant.effective_brain_provider(), BrainProviderKind::Anthropic);
+        assert_eq!(cfg_ant.effective_brain_model(), "claude-sonnet-5-5");
+        assert_eq!(cfg_ant.brain.api_key.as_deref(), Some("ant-secret-for-brain"));
+        assert_eq!(
+            cfg_ant.gemini.api_key.as_deref(),
+            Some("gem-secret-for-decisions")
+        );
+        assert_eq!(cfg_ant.brain.effort.as_deref(), Some("low"));
+        assert_eq!(cfg_ant.brain.max_output_tokens, Some(1024));
+        let dbg_both = format!("{cfg_ant:?}");
+        assert!(!dbg_both.contains("gem-secret-for-decisions"));
+        assert!(!dbg_both.contains("ant-secret-for-brain"));
+        assert!(dbg_both.contains("[REDACTED]"));
+
+        // Verify `[usage.pricing_overrides]` loaded from TOML overrides built-in pricing.
+        let sonnet_rates = cfg_ant.usage.pricing_for_model("claude-sonnet-5-5");
+        assert!((sonnet_rates.input_per_1m - 1.50).abs() < 1e-12);
+        assert!((sonnet_rates.cache_read_per_1m - 0.075).abs() < 1e-12);
+        assert!(sonnet_rates.input_excludes_cache);
+
+        // 3. Explicit `api_key_env` resolves custom env var; explicit non-empty `api_key` is
+        //    NOT overwritten by provider default env var; blank `api_key` falls through to env.
+        let mut cfg_custom_env: Config = toml::from_str(
+            r#"
+[brain]
+provider = "openai_compatible"
+api_key_env = "OPENROUTER_API_KEY"
+api_key = "   "
+base_url = "https://openrouter.ai/api/v1"
+"#,
+        )
+        .unwrap();
+        let env_or = HashMap::from([
+            ("OPENAI_API_KEY", "wrong-openai-key".to_string()),
+            ("OPENROUTER_API_KEY", "sk-or-correct-key".to_string()),
+        ]);
+        apply_env_overrides(&mut cfg_custom_env, |k| env_or.get(k).cloned());
+        assert_eq!(
+            cfg_custom_env.brain.api_key.as_deref(),
+            Some("sk-or-correct-key")
+        );
+
+        let mut cfg_explicit_key: Config = toml::from_str(
+            r#"
+[brain]
+provider = "openai_compatible"
+base_url = "http://127.0.0.1:11434/v1"
+api_key = "ollama"
+"#,
+        )
+        .unwrap();
+        apply_env_overrides(&mut cfg_explicit_key, |k| env_or.get(k).cloned());
+        assert_eq!(cfg_explicit_key.brain.api_key.as_deref(), Some("ollama"));
+
+        // 4. Invalid `brain.api_key_env` and `brain.provider` fail cleanly with ConfigError::Parse.
+        let p_bad_env = dir.join("bad_env.toml");
+        std::fs::write(&p_bad_env, "[brain]\napi_key_env = \"bad-name\"\n").unwrap();
+        assert!(matches!(
+            load_config_read_only(Some(&p_bad_env)).unwrap_err(),
+            ConfigError::Parse { .. }
+        ));
+
+        let p_bad_prov = dir.join("bad_prov.toml");
+        std::fs::write(&p_bad_prov, "[brain]\nprovider = \"bogus\"\n").unwrap();
+        assert!(matches!(
+            load_config_read_only(Some(&p_bad_prov)).unwrap_err(),
+            ConfigError::Parse { .. }
+        ));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn openai_compatible_does_not_leak_openai_api_key_to_loopback_or_third_party_hosts() {
+        let env = HashMap::from([
+            ("OPENAI_API_KEY", "sk-openai-do-not-leak".to_string()),
+            ("OPENROUTER_API_KEY", "sk-or-explicit-key".to_string()),
+        ]);
+
+        // Loopback hosts and third-party gateways without explicit `api_key_env` MUST NOT inherit OPENAI_API_KEY.
+        for blocked_url in [
+            "http://127.0.0.1:11434/v1",
+            "http://localhost:11434/v1",
+            "http://[::1]:11434/v1",
+            "https://openrouter.ai/api/v1",
+            "https://api.groq.com/openai/v1",
+            "http://api.openai.com/v1",
+            "https://api.openai.com.evil.example/v1",
+        ] {
+            let mut cfg: Config = toml::from_str(&format!(
+                r#"
+[brain]
+provider = "openai_compatible"
+model = "ollama/qwen3:8b"
+base_url = "{blocked_url}"
+"#
+            ))
+            .unwrap();
+            assert_eq!(
+                cfg.effective_brain_api_key_env(),
+                None,
+                "expected no default env var for '{blocked_url}'"
+            );
+            apply_env_overrides(&mut cfg, |k| env.get(k).cloned());
+            assert_eq!(
+                cfg.brain.api_key, None,
+                "OPENAI_API_KEY must NEVER be inherited for '{blocked_url}'"
+            );
+        }
+
+        // Unset/empty base_url or https://api.openai.com MAY inherit OPENAI_API_KEY.
+        for allowed_toml in [
+            "[brain]\nprovider = \"openai_compatible\"\n",
+            "[brain]\nprovider = \"openai_compatible\"\nbase_url = \"   \"\n",
+            "[brain]\nprovider = \"openai_compatible\"\nbase_url = \"https://api.openai.com/v1\"\n",
+            "[brain]\nprovider = \"openai_compatible\"\nbase_url = \"https://API.OPENAI.COM\"\n",
+        ] {
+            let mut cfg: Config = toml::from_str(allowed_toml).unwrap();
+            assert_eq!(
+                cfg.effective_brain_api_key_env().as_deref(),
+                Some("OPENAI_API_KEY"),
+                "expected OPENAI_API_KEY default for {allowed_toml}"
+            );
+            apply_env_overrides(&mut cfg, |k| env.get(k).cloned());
+            assert_eq!(
+                cfg.brain.api_key.as_deref(),
+                Some("sk-openai-do-not-leak"),
+                "expected OPENAI_API_KEY inheritance for {allowed_toml}"
+            );
+        }
+
+        // Explicit `api_key_env` still resolves cleanly for third-party hosts.
+        let mut cfg_explicit: Config = toml::from_str(
+            r#"
+[brain]
+provider = "openai_compatible"
+base_url = "https://openrouter.ai/api/v1"
+api_key_env = "OPENROUTER_API_KEY"
+"#,
+        )
+        .unwrap();
+        apply_env_overrides(&mut cfg_explicit, |k| env.get(k).cloned());
+        assert_eq!(
+            cfg_explicit.brain.api_key.as_deref(),
+            Some("sk-or-explicit-key")
+        );
+    }
+
+    #[test]
+    fn anthropic_workspace_id_resolves_from_toml_or_env_override() {
+        let env = HashMap::from([("ANTHROPIC_WORKSPACE_ID", "  wrkspc_env_default  ".to_string())]);
+
+        // 1. Omitted in TOML -> read from ANTHROPIC_WORKSPACE_ID env var.
+        let mut cfg_omitted: Config = toml::from_str("[brain]\nprovider = \"anthropic\"\n").unwrap();
+        apply_env_overrides(&mut cfg_omitted, |k| env.get(k).cloned());
+        assert_eq!(
+            cfg_omitted.brain.anthropic_workspace_id.as_deref(),
+            Some("wrkspc_env_default")
+        );
+
+        // 2. Whitespace-only in TOML -> falls through to ANTHROPIC_WORKSPACE_ID env var.
+        let mut cfg_blank: Config = toml::from_str(
+            "[brain]\nprovider = \"anthropic\"\nanthropic_workspace_id = \"   \"\n",
+        )
+        .unwrap();
+        apply_env_overrides(&mut cfg_blank, |k| env.get(k).cloned());
+        assert_eq!(
+            cfg_blank.brain.anthropic_workspace_id.as_deref(),
+            Some("wrkspc_env_default")
+        );
+
+        // 3. Explicit non-empty TOML value is trimmed and takes precedence over env.
+        let mut cfg_explicit: Config = toml::from_str(
+            "[brain]\nprovider = \"anthropic\"\nanthropic_workspace_id = \"  wrkspc_toml_01  \"\n",
+        )
+        .unwrap();
+        apply_env_overrides(&mut cfg_explicit, |k| env.get(k).cloned());
+        assert_eq!(
+            cfg_explicit.brain.anthropic_workspace_id.as_deref(),
+            Some("wrkspc_toml_01")
+        );
     }
 }

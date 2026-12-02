@@ -4,6 +4,50 @@ All notable changes to **Orca** are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.0] - 2026-12-02
+
+### Added
+
+- **Plug-in Multi-Provider Brain (`[brain]` / `src/brain/`):**
+  - Extracted the provider-agnostic `BrainProvider` trait, shared `BrainOrchestrator` (ADR-085 lossless within-turn replay, hard stops on refusal/truncation/malformed/other tool-bearing rounds, mid-tool cancellation hygiene via `ensure_matched_tool_results`, and capability-gated startup tool filtering), canonical `BrainUsage`/`BrainStopReason` types, and `build_brain_from_config` with seamless `[gemini]` fallback (`src/gemini.rs` preserved as a compatibility re-export shim).
+  - **Gemini (`src/brain/gemini.rs`):** `gemini-3.5-flash-lite` default, `cachedContentTokenCount` cache-read accounting, and `finishReason` hardening.
+  - **Anthropic Claude 5.5 (`src/brain/anthropic.rs`):** `claude-haiku-5-5` fast default (`thinking: disabled`), `claude-sonnet-5-5` with live-verified `between_tools` thinking replay, `claude-opus-5-5` adaptive low effort, `anthropic-version: 2026-10-21`, ephemeral prompt caching over the static system + 55-tool prefix, native `web_search_20250305` billing & citations, and base64 vision.
+  - **OpenAI (`src/brain/openai.rs` — `OpenAiResponsesProvider`):** `POST /v1/responses` with `gpt-6-luna` default, stateless Zero Data Retention (`store: false`) + `include: ["reasoning.encrypted_content"]` for lossless within-turn replay, automatic prompt caching, built-in `web_search` + citations, `input_image` vision, and strict `text.format` structured JSON.
+  - **OpenAI-Compatible (`src/brain/openai.rs` — `OpenAiCompatProvider`):** `POST /v1/chat/completions` for local loopback (Ollama, LM Studio, vLLM, llama.cpp) and remote gateway endpoints, with local `ollama/`/`local/` wire prefix stripping, optional loopback auth, and `stream_options` HTTP 400 fallback.
+- **Split Decision Gate Traits (`src/decisions.rs`) & Strict-JSON `browser_act` Fallback (`src/browser.rs`):**
+  - Split `TurnGate` (turn gate only, requiring zero browser/screenshot/crash stubs for future local classifiers) from `AuxiliaryDecisionGate` (browser step selection, screenshot safety, and crash triage).
+  - Added strict-JSON `browser_act` step fallback on the active `BrainProvider` when `AuxiliaryDecisionGate` is unavailable (for example, running Claude, OpenAI, or a local model without `GEMINI_API_KEY`).
+- **Presence Polish — Warm Chimes, Theme-Aware Glow & Heard-Only Barge-In History:**
+  - Upgraded synthesized audio cues with warm harmonic partials, a `25 ms` PipeWire convolver anti-clip silent lead-in, configurable `[audio].chime_volume` (default `0.65`), and subtle `Cancel` & `ApprovalPrompt` cues that never overlap TTS.
+  - Added `[ui].glow_mode = "pill" | "edge" | "off"` (`"pill"` default Omarchy-accent halo in `OverlayPill.qml`; opt-in click-through screen-perimeter aura in `AmbientGlow.qml`) with `Style.reduceMotion` static fallbacks and `0%` idle GPU/CPU when inactive.
+  - Added playback-time heard-only barge-in history truncation (`src/tts/mod.rs`, `src/brain/orchestrator.rs`) accounting for PipeWire buffering, multi-round underrun gaps, and output latency so interrupted replies retain only what actually played, preserve executed tool records, and emit zero bracket markers in assistant text.
+- **Cache-Aware Per-Model Usage Pricing, SQLite Telemetry & `pass^3` Brain Evaluation (`src/metrics.rs`, `src/ledger.rs`, `tests/brain_eval.rs`):**
+  - Added exact model-family cache-aware pricing across Gemini, Claude 5.5, GPT-6, and `$0` local models (`ollama/*`/`local/*`) with configurable `[usage.pricing_overrides]`, backed by new SQLite `cache_read_tokens`, `cache_creation_tokens`, and `web_search_requests` columns.
+  - Added `tests/brain_eval.rs` multi-run `pass^3` zero-side-effect simulated-tool evaluation and prompt-injection taint suite across all 55 LLM-eligible tools (live comparative results: Gemini 100%, Claude Haiku 5.5 100%, OpenAI GPT-6 Luna 91.7%, 0 taint leaks), plus live and offline `claude-sonnet-5-5` `between_tools` two-round thinking-replay tests.
+- **Configuration & Env Diagnostics (`orca-ctl doctor`):**
+  - Added read-only `orca-ctl doctor [--json]` to validate `config.toml` and `~/.config/orca/env` formatting and permissions cleanly before restarting `orcad`.
+
+### Changed
+
+- Refreshed `README.md`, `ARCHITECTURE.md`, `SECURITY.md`, `docs/index.html`, `config.example.toml`, and `install.sh` for v0.3.0 multi-provider brain selection, plain `KEY=value` `~/.config/orca/env` setup with non-destructive `>>` appends, and `orca-ctl doctor` verification.
+
+### Security
+
+- **Multi-Provider Sandbox API Key Scrubbing:** Unconditionally scrubbed `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `OPENROUTER_API_KEY`, `OLLAMA_API_KEY`, `GEMINI_API_KEY`, `GOOGLE_API_KEY`, `ORCA_*`, `[jobs].agy_gemini_api_key_env`, and any custom `[brain].api_key_env` across all harnesses (`agy`, `claude`, `codex`), plain child processes, and all sandbox modes; added opt-in `[jobs].claude_pass_anthropic_api_key = false` and `[jobs].codex_pass_openai_api_key = false`.
+- **Read-Only Env-File Validation (`orca-ctl doctor`):** Flags systemd-rejected `export` lines (reporting only line number and variable name) and loose permissions on `~/.config/orca/env` without ever logging or printing secret values.
+- **Least-Privilege Workspace-Scoped Anthropic Keys:** Removed silent `/v1/organizations/workspaces` auto-discovery so org-level Admin-capable keys are never silently accepted; workspace-scoped keys work out of the box with explicit `anthropic_workspace_id` opt-in only.
+- **Shared Redirect-Free Non-Loopback HTTPS Client Factory (`src/brain/mod.rs`):** Enforced `reqwest::redirect::Policy::none()` and non-loopback `https://` across all brain providers to block 3xx credential forwarding and plaintext remote API calls.
+- **`openai_compatible` Key Non-Leakage:** Guaranteed `openai_compatible` never inherits `OPENAI_API_KEY` for loopback or third-party hosts unless explicitly configured via `[brain].api_key_env` (or `api_key`).
+- **`browser_act` Strict-JSON Fallback Confinement:** Kept `recent_actions` and page snapshot fields control-char-sanitized and HTML-escaped inside `<untrusted_page>` while preserving all deterministic prompt-injection, approval-overlay, and allowlisted target-ID guards.
+
+### Fixed
+
+- Fixed a benign `GlanceCard` false positive in `reply_claims_approval_overlay`.
+- Validated `[brain].effort` (`low|medium|high|xhigh|max`) at config load and provider init, rejecting unsupported `xhigh`/`max` values against Claude Haiku (`disabled`) and Sonnet (`between_tools`) thinking modes.
+- Fixed `OpenAiCompatProvider` SSE streaming to terminate immediately on `[DONE]` over HTTP keep-alive connections instead of waiting for server EOF.
+
+---
+
 ## [0.2.1] - 2026-12-01
 
 ### Security

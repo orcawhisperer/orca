@@ -23,8 +23,8 @@ See the live interactive showcase at **[orcawhisperer.github.io/orca](https://or
 2. **Superwhisper for Linux** — Installed from Omarchy's package repository. Superwhisper's **Free tier** includes unlimited offline local transcription with Whisper and Cohere models; a paid Pro plan is **not** required for Orca (only for Superwhisper's optional cloud/AI modes).
 3. **Your choice of brain API key** (or a local OpenAI-compatible server):
    - **Gemini (default):** `GEMINI_API_KEY` (`gemini-3.5-flash-lite` — fast and **~$0.06/day** in real use: a week of 337 daily requests cost $0.39). Use a paid key with billing enabled so your requests aren't used to train Google's models. Also powers Orca's optional 230 ms Tier-0.5 turn gate (`gemini-decision-1`).
-   - **Anthropic Claude:** `ANTHROPIC_API_KEY` (`claude-haiku-5-5` is the verified default, with prompt caching and built-in web search; use a **workspace-scoped** Anthropic API key for least privilege — never an org-level key — or set optional `ANTHROPIC_WORKSPACE_ID` / `anthropic_workspace_id` explicitly if required).
-   - **OpenAI or OpenAI-compatible:** `OPENAI_API_KEY` (`gpt-6-luna` via the stateless Responses API with `store: false` and built-in web search), or any `openai_compatible` endpoint (such as Ollama, LM Studio, or OpenRouter).
+   - **Anthropic Claude 5.5:** `ANTHROPIC_API_KEY` (`claude-haiku-5-5` fast voice default, `claude-sonnet-5-5` with live-verified `between_tools` thinking replay, and `claude-opus-5-5` adaptive low effort — all with ephemeral prompt caching and built-in web search; use a **workspace-scoped** Anthropic API key for least privilege — never an org-level key — or set optional `ANTHROPIC_WORKSPACE_ID` / `anthropic_workspace_id` explicitly if required).
+   - **OpenAI or OpenAI-compatible:** `OPENAI_API_KEY` (`gpt-6-luna` via the stateless Responses API with `store: false`, automatic prompt caching, and built-in web search), or any `openai_compatible` endpoint (such as Ollama, LM Studio, or OpenRouter).
 
    Because wake word, speech-to-text, Kokoro TTS, embeddings, routines, and built-in commands all run locally, cloud usage stays tiny. Check your own spend anytime with `orca-ctl usage`.
 
@@ -50,8 +50,8 @@ See the live interactive showcase at **[orcawhisperer.github.io/orca](https://or
   - Clean 3-tab Drawer organized into **`Now`** (`1` — live voice state, interactive `FileResults`/`FileIndexStatus`/`MemoryList`/`UsageMetrics`/Timer cards, active thread & job glance chips), **`Activity`** (`2` — background delegated jobs & recent turns), and **`System`** (`3` — Wake/Conversation toggles, Local File Index status card, Usage & Telemetry KPIs), paired with configurable presence indicators (`[ui].glow_mode`: `"pill"` default, `"edge"` screen-edge glow, or `"off"`), floating `GlanceCard`, and keyboard-first Polkit-style `ApprovalOverlay` (`Enter` / `2` / `Esc`).
 - **Full-Duplex Conversation Mode, 5-Second Post-Wake Wait & Resilient PipeWire Ducking (`[duplex]`):**
   - 5-second silent post-wake wait window drops the 1 s `"Hey Orca"` rolling pre-buffer and emits zero-ASR `WakeNotification::BareWake` for an instant local prompt and follow-up listening window when no command follows.
-  - Auto-follow-up after clarifying questions and continuous Conversation Mode (`orca-ctl duplex toggle`). Headset-only speaking-time barge-in pauses voice interruption on built-in laptop speakers while keeping `Escape`/PTT and WebRTC AEC3 headset barge-in armed.
-  - Ref-counted RAII PipeWire playback ducking lowers external media streams during voice turns while preserving Asahi's `audio_effect.j316-convolver` DSP and automatically recovering volumes across restarts/drops, alongside configurable synthesized start/stop cues (`[audio].chime_volume`, `0.0..=1.0`, default `0.65`).
+  - Auto-follow-up after clarifying questions and continuous Conversation Mode (`orca-ctl duplex toggle`). Headset-only speaking-time barge-in pauses voice interruption on built-in laptop speakers while keeping `Escape`/PTT and WebRTC AEC3 headset barge-in armed; playback-time heard-only barge-in history retains only the sentences that actually played while preserving executed tool records cleanly with zero bracket markers.
+  - Ref-counted RAII PipeWire playback ducking lowers external media streams during voice turns while preserving Asahi's `audio_effect.j316-convolver` DSP and automatically recovering volumes across restarts/drops, alongside warm harmonic start/stop/`Cancel`/`ApprovalPrompt` chimes (`25 ms` convolver anti-clip lead-in, configurable via `[audio].chime_volume`, `0.0..=1.0`, default `0.65`).
 - **Zero-CDP SPA-Resilient MV3 Browser Bridge (`orca-browser-host` + `extension/orca-browser-bridge/`):**
   - Bridges Brave/Chromium to `orcad` over `$XDG_RUNTIME_DIR/orca/browser.sock` (`0600` + `SO_PEERCRED` UID verified) with deterministic extension ID `impkpchfibifmcehmadlbcgchiaccean` and crisp bundled PNG toolbar/extension icons.
   - Preserves Gmail/SPA modal compose dialogs on 200+ row pages, resolves committed SPA navigations cleanly, renders closed Shadow DOM numbered voice badges, controls YouTube/HTML5 playback (`browser_media`), and runs single-RTT `gemini-decision-1` autonomous goals (or strict-JSON fallback on your configured brain when no Gemini key is set) with `ApprovalOverlay` gating and prompt-injection hard-abort.
@@ -141,9 +141,9 @@ mkdir -p -m 700 ~/.config/orca ~/.local/state/orca
 mkdir -p ~/.local/share/orca/models
 cp config.example.toml ~/.config/orca/config.toml
 
-# Plain KEY=value only (NO `export` prefix!):
+# Plain KEY=value only (NO `export` prefix; use `>>` so existing keys are preserved):
 # Set GEMINI_API_KEY (default brain, also powers the fast Decisions turn gate):
-printf 'GEMINI_API_KEY=your-key-here\n' > ~/.config/orca/env
+printf 'GEMINI_API_KEY=your-key-here\n' >> ~/.config/orca/env
 # Append Anthropic Claude with `>>` so GEMINI_API_KEY is preserved
 # (use a workspace-scoped API key for least privilege — never an org-level key):
 # printf 'ANTHROPIC_API_KEY=your-workspace-scoped-key\n' >> ~/.config/orca/env
@@ -157,10 +157,10 @@ chmod 600 ~/.config/orca/env
 By default Orca uses **Gemini** (`gemini-3.5-flash-lite`) and inherits `[gemini]` settings automatically. To switch brains, add a `[brain]` section to `~/.config/orca/config.toml`:
 
 ```toml
-# Anthropic Claude (reads ANTHROPIC_API_KEY; use a workspace-scoped API key for least privilege):
+# Anthropic Claude 5.5 (reads ANTHROPIC_API_KEY; use a workspace-scoped API key for least privilege):
 [brain]
 provider = "anthropic"
-model = "claude-haiku-5-5"          # verified fast voice default (also supports "claude-sonnet-5-5" / "claude-opus-5-5")
+model = "claude-haiku-5-5"          # fast voice default; also "claude-sonnet-5-5" (between_tools thinking replay) / "claude-opus-5-5" (adaptive low effort)
 # anthropic_workspace_id = ""       # optional (or ANTHROPIC_WORKSPACE_ID); not needed for workspace-scoped keys
 
 # OpenAI (reads OPENAI_API_KEY; stateless Responses API with store = false + built-in web search):
@@ -339,7 +339,7 @@ For a desktop voice assistant, **use a Paid Tier Gemini API key** and enable `[l
 
 ## Documentation & Community
 
-- **[Architecture Deep-Dive](ARCHITECTURE.md)** — Cognitive Cascade, A2UI v1.1 protocol, 3-tab `omarchy-shell` Drawer, Local File Index, Hybrid Memory & Entity Graph, Optional Local ONNX Embeddings, PipeWire audio pipeline, and MV3 browser bridge.
+- **[Architecture Deep-Dive](ARCHITECTURE.md)** — Cognitive Cascade, Plug-in Multi-Provider Brain (`src/brain/`), split decision traits, A2UI v1.1 protocol, presence glow & warm chimes, 3-tab `omarchy-shell` Drawer, Local File Index, Hybrid Memory & Entity Graph, Optional Local ONNX Embeddings, PipeWire audio pipeline, and MV3 browser bridge.
 - **[Security Policy](SECURITY.md)** — Threat model, defense-in-depth controls, and responsible vulnerability disclosure.
 - **[Contributing Guide](CONTRIBUTING.md)** — Developer setup, test suites, security invariants, and PR workflow.
 - **[Changelog](CHANGELOG.md)** — Release history and milestone highlights.

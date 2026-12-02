@@ -8,7 +8,8 @@ Orca is a local-first desktop voice assistant with access to window management, 
 
 | Version | Supported |
 | --- | --- |
-| `0.1.x` | Yes |
+| `0.3.x` | Yes |
+| `< 0.3.0` | No |
 
 ---
 
@@ -89,7 +90,7 @@ Delegated coding harnesses (`agy`, `claude`, `codex`) run under kernel-enforced 
 
 ### 5. `RiskClass` Tool Separation & Execution Gates
 
-- `gemini_tool_declarations()` exposes **50** `ReadOnly`/`Safe` tools to the LLM. The 3 destructive/explicit-only tools — `window_close_active` (`ReversibleWarn`), `system_lock` (`ExplicitOnly`), and `system_suspend` (`ExplicitOnly`) — are omitted from declarations and hard-rejected at runtime if invoked by the LLM (including attempts to invoke `system_suspend` via `omarchy_utility`). They execute only from exact local Tier-0 commands (`ToolOrigin::T0Exact`).
+- `gemini_tool_declarations()` exposes **55** `ReadOnly`/`Safe` tools (out of **58** declared tools) to `BrainOrchestrator`. The 3 destructive/explicit-only tools — `window_close_active` (`ReversibleWarn`), `system_lock` (`ExplicitOnly`), and `system_suspend` (`ExplicitOnly`) — are omitted from declarations and hard-rejected at runtime if invoked by any LLM (including attempts to invoke `system_suspend` via `omarchy_utility`). They execute only from exact local Tier-0 commands (`ToolOrigin::T0Exact`).
 - LLM-initiated `delegate_task(mode="execute")` is deterministically downgraded to read-only `plan` unless **both** the raw user transcript expresses explicit edit intent **and** the `gemini-decision-1` edit-veto gate approves (`requests_file_edits >= 0.20`). Execution workdirs must pass canonicalized `[jobs].allowed_workdirs` jail checks and gate behind a Polkit-style `ApprovalOverlay` (`require_execute_approval = true`).
 - LLM-initiated `open_url` verifies that the target host was explicitly mentioned in user-only transcripts (never assistant or web output) or matches `[gemini].allowed_url_hosts`, rejecting embedded credentials and non-`http(s)` schemes.
 - **No-hallucination approval guard:** Orca guarantees it never tells the user an approval card is displayed unless a live `ApprovalOverlay` was genuinely minted during the turn.
@@ -106,14 +107,22 @@ Every LLM turn runs under an atomic taint state machine (`src/actions.rs::LlmTur
   - After `get_job_details`: wraps job output in `<untrusted_job_output>` (capped at 4 KiB) and blocks delegation, clipboard, browser, vision, web search, `open_url`, and mutating OS tools.
   - After `system_inspect`, `bluetooth_control` (device names from `list`/`status`), `file_*` content previews/snippets, or `memory_recall`: sets `local_content` taint, preventing prompt injection from repository files, git logs, radio-advertised Bluetooth device names, local document text, or recalled episodes from mutating memory, triggering routines, or exfiltrating via external or side-effecting tools.
 - **MV3 Browser Bridge isolation:** Accepts strictly `http://` and `https://` URLs (rejecting `chrome://`, `brave://`, `file://`, `javascript:`, `data:`, `chrome-extension://`); excludes password, file, hidden, and sensitive-autocomplete fields from snapshots and interaction; resolves targets solely via isolated-world handle maps verified against `origin`, `snapshot_epoch`, `page_key`, `node_guard`, and `elementFromPoint` occlusion checks; renders voice badges inside a closed Shadow DOM using `textContent` only; and hard-aborts autonomous runs if `is_prompt_injection >= 0.60`.
+- **`browser_act` strict-JSON fallback confinement:** When `AuxiliaryDecisionGate` is unavailable and `browser_act` falls back to `BrainProvider::generate_json` (`src/browser.rs`), `recent_actions` along with all snapshot fields (`url`, `title`, `text`, `elements`, and target labels) are control-char-sanitized, HTML-escaped, and confined strictly inside `<untrusted_page origin="...">...</untrusted_page>`, while preserving every deterministic prompt-injection hard-abort, high-risk approval-overlay, and explicit allowlisted target-ID guard.
 
 ### 7. `[ledger].privacy_mode` & Local-vs-Cloud Data Boundary
 
-- **100% Local:** Microphone capture (`pw-record`), Superwhisper offline ASR, Silero VAD / openWakeWord (opt-in, off by default with no silent fallback), Kokoro-82M / Piper TTS, Local `$0` Routines, Tier-0 commands, SQLite WAL ledger, and personal memories.
-- **Cloud Boundary (on Tier-0 / routine misses only):** Sends spoken/typed transcript, bounded active thread history, minimal desktop metadata (`active_workspace`, `active_window_class`, deduplicated `open_apps` class names; `send_window_title = false` by default), and requested grounding tool outputs. Crash triage (`[events].crash_triage_enabled = true`) scrubs hostnames, machine/boot IDs, home paths, command lines, and credentials before scoring; set `crash_triage_enabled = false` to disable completely.
+- **100% Local:** Microphone capture (`pw-record`), Superwhisper offline ASR, Silero VAD / openWakeWord (opt-in, off by default with no silent fallback), Kokoro-82M / Piper TTS, Local `$0` Routines, Tier-0 commands, SQLite WAL ledger, local file index, optional local ONNX embeddings, and personal memories.
+- **Cloud Boundary (on Tier-0 / routine misses only):** Sends spoken/typed transcript, bounded active thread history, minimal desktop metadata (`active_workspace`, `active_window_class`, deduplicated `open_apps` class names; `send_window_title = false` by default), and requested grounding tool outputs to your configured brain (`gemini`, `anthropic`, `openai` with stateless `store: false`, or a local/remote `openai_compatible` server). Crash triage (`[events].crash_triage_enabled = true`) scrubs hostnames, machine/boot IDs, home paths, command lines, and credentials before scoring; set `crash_triage_enabled = false` to disable completely.
 - **`[ledger].privacy_mode = true`:**
   - Redacts sensitive tool payloads and summaries before writing to SQLite — including clipboard reads/writes, `get_job_details`, `bluetooth_control`, `browser_tab_control` (and other `browser_*` tools), `file_*` (`file_find`, `file_open`, `file_preview`), `system_inspect`, `web_search`, and `memory_*`.
   - Refuses `screen_inspect` outright.
   - Suppresses `<user_memory>` prompt injection and sensitive Glance/Drawer cards (via the unified `is_privacy_sensitive_tool_name` predicate covering `memory_*`, `screen_inspect`, `web_search`, `browser_*`, `write_clipboard`, `read_clipboard`, `get_job_details`, `bluetooth_control`, `file_*`, and all `system_inspect` probes).
   - Strips sensitive tools (including `system_inspect`, `get_job_details`, `bluetooth_control`, `file_*`, and `memory_recall`) from `reflex_candidates` aggregation.
-- **API Tier Guidance:** Prefer a **Paid Tier** Gemini API key (under Paid Services terms, prompts and responses are not used to train models) rather than an unbilled Free Tier AI Studio key. Use `[ledger].retention_days` (default `30`) and `orca-ctl purge --older-than N | --all` to control local retention.
+- **API Tier Guidance:** When using Gemini, prefer a **Paid Tier** API key (under Paid Services terms, prompts and responses are not used to train models) rather than an unbilled Free Tier AI Studio key. Use `[ledger].retention_days` (default `30`) and `orca-ctl purge --older-than N | --all` to control local retention.
+
+### 8. Multi-Provider Brain Transport, Key Hygiene & Diagnostics
+
+- **Shared redirect-free non-loopback HTTPS enforcement (`src/brain/mod.rs`):** Every brain provider (`GeminiProvider`, `AnthropicProvider`, `OpenAiResponsesProvider`, `OpenAiCompatProvider`) uses a single hardened HTTP/2 client factory configured with `reqwest::redirect::Policy::none()` (preventing 3xx redirects from forwarding `x-api-key`, `x-goog-api-key`, or `Authorization` headers to another host) and rejects non-loopback `http://`, embedded URL credentials, and query/fragment components (`http://` is permitted strictly for `127.0.0.1`, `::1`, and `localhost`, with outbound proxies disabled via `no_proxy()`).
+- **Least-privilege workspace-scoped Anthropic API keys:** Orca refuses silent `/v1/organizations/workspaces` auto-discovery so org-level Admin-capable keys are never silently accepted. Use a workspace-scoped `ANTHROPIC_API_KEY` directly; `anthropic_workspace_id` / `ANTHROPIC_WORKSPACE_ID` is supported strictly as an explicit opt-in.
+- **`openai_compatible` key non-leakage:** `provider = "openai_compatible"` never inherits `OPENAI_API_KEY` for loopback or third-party hosts unless explicitly configured via `[brain].api_key_env` (or `api_key`), preventing accidental OpenAI credential exfiltration to local or external endpoints.
+- **Read-only `~/.config/orca/env` diagnostics (`orca-ctl doctor`):** `orca-ctl doctor [--json]` performs a read-only check of `config.toml` and `~/.config/orca/env`, catching systemd-rejected `export` lines (reporting only line numbers and variable names) and loose file permissions (`!= 0600`) without ever logging or printing secret values.

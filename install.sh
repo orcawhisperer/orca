@@ -276,9 +276,12 @@ cat <<EOF
 Orca installation complete!
 
 Next steps:
-  1. Configure your Gemini API key (owner-only 0600 permissions):
-       printf 'GEMINI_API_KEY=your-key-here\n' > "$ORCA_CONFIG_DIR/env"
+  1. Configure your brain API key(s) in "$ORCA_CONFIG_DIR/env" (plain KEY=value lines,
+     no 'export' prefix, owner-only 0600 permissions; use '>>' to preserve existing keys):
+       printf 'GEMINI_API_KEY=your-key-here\n' >> "$ORCA_CONFIG_DIR/env"
+       # Optional: append a workspace-scoped ANTHROPIC_API_KEY or OPENAI_API_KEY with '>>'
        chmod 600 "$ORCA_CONFIG_DIR/env"
+       orca-ctl doctor
        systemctl --user restart orcad.service
 
   2. Add Hyprland voice keybindings manually (install.sh never edits bindings.lua):
@@ -287,6 +290,7 @@ Next steps:
          hyprctl reload && hyprctl configerrors
 
   3. Verify the daemon and explore optional add-ons:
+       orca-ctl doctor
        orca-ctl status
        orca-ctl usage --card
        orca-ctl download-models --list

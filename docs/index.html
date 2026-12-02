@@ -38,7 +38,7 @@
     <a class="brand" href="#top">
       <img src="logo.svg" alt="" width="34" height="34">
       <span class="brand-name">orca</span>
-      <span class="brand-version">v0.2</span>
+      <span class="brand-version">v0.3</span>
     </a>
     <div class="nav-links">
       <a href="#say">What it does</a>
@@ -71,14 +71,14 @@
           <div class="tiles" id="tiles-laptop">
             <div class="win win--term win--focused">
               <span><b>~/Work/orca</b> $ git log --oneline -3</span>
-              <span><b>3cb0460</b> ci(pages): split upload and deploy into separate jobs</span>
-              <span><b>b972372</b> docs: redesign the site around the talking-orca logo</span>
-              <span><b>2e93480</b> hardening: sandbox loopback/key isolation, git probe confinement</span>
+              <span><b>0b2b3cc</b> fix(brain,security): harden env-file guidance, doctor check, pricing</span>
+              <span><b>156b481</b> feat(brain): add Claude 5.5, OpenAI Responses/Compat, pass^3 eval</span>
+              <span><b>c790f4e</b> feat(presence): warm chimes, theme-aware glow, heard-only barge-in</span>
               <span><b>~/Work/orca</b> $ orca-ctl status</span>
               <span>orcad running (pid 2817, uptime 15120s)</span>
               <span>  wake: enabled=true available=true</span>
               <span>  tts_engine: kokoro</span>
-              <span>  gemini: model=gemini-3.5-flash-lite configured=true</span>
+              <span>  brain: provider=gemini model=gemini-3.5-flash-lite configured=true</span>
               <span>  browser_connected: true</span>
               <span>  active_jobs: 0</span>
               <span><b>~/Work/orca</b> $ <span class="cursor"></span></span>
@@ -306,9 +306,9 @@
     </div>
     <div class="note">
       <h3>Your choice of brain — and use a paid key on Gemini.</h3>
-      <p>Orca works with <strong>Gemini</strong> (default <code>gemini-3.5-flash-lite</code>, which also powers the 230 ms turn gate), <strong>Anthropic Claude</strong> (verified default <code>claude-haiku-5-5</code> with prompt caching and built-in web search — use a workspace-scoped API key for least privilege, never an org-level key), <strong>OpenAI</strong> (default <code>gpt-6-luna</code> via the stateless Responses API with <code>store: false</code> and built-in web search), or any <strong>OpenAI-compatible</strong> endpoint like Ollama or LM Studio.</p>
+      <p>Orca works with <strong>Gemini</strong> (default <code>gemini-3.5-flash-lite</code>, which also powers the 230 ms turn gate), <strong>Anthropic Claude 5.5</strong> (<code>claude-haiku-5-5</code> fast default, <code>claude-sonnet-5-5</code> with <code>between_tools</code> thinking replay, or <code>claude-opus-5-5</code>, all with ephemeral prompt caching and built-in web search — use a workspace-scoped API key for least privilege, never an org-level key), <strong>OpenAI</strong> (default <code>gpt-6-luna</code> via the stateless Responses API with <code>store: false</code>, automatic caching, and built-in web search), or any <strong>OpenAI-compatible</strong> endpoint like Ollama or LM Studio.</p>
       <p>If you use Gemini, pick a paid key with billing enabled: on Google’s free tier, requests may be used to improve Google’s models, including by human reviewers, whereas paid-tier requests aren’t used for training. For even more privacy, turn on privacy mode: it keeps clipboard text out of your history and switches off screen reading.</p>
-      <p>Because wake word, speech-to-text, Kokoro’s voice, embeddings, routines and built-in commands all run locally, cloud usage is tiny: a real week of daily use on Gemini (337 requests) cost $0.39, about 6 cents a day. You can check your own spend anytime with <code>orca-ctl usage</code>.</p>
+      <p>Because wake word, speech-to-text, Kokoro’s voice, embeddings, routines and built-in commands all run locally, cloud usage is tiny: a real week of daily use on Gemini (337 requests) cost $0.39, about 6 cents a day, and prompt caching keeps Claude and OpenAI turns lean too. You can check your cache-aware spend anytime with <code>orca-ctl usage</code>.</p>
     </div>
   </div>
 </section>
@@ -337,7 +337,7 @@
         <ul class="plain">
           <li>Omarchy: Arch Linux with Hyprland, PipeWire and omarchy-shell</li>
           <li>Superwhisper for Linux, from Omarchy’s package repository — its free tier includes unlimited offline transcription with Whisper and Cohere models (no paid Pro plan required)</li>
-          <li>An API key for your chosen brain — <strong>Gemini</strong> (<code class="inline">GEMINI_API_KEY</code>, default <code class="inline">gemini-3.5-flash-lite</code>, ~$0.06/day in real use and also powers the 230 ms turn gate; use a paid key so requests aren’t used for training), <strong>Anthropic Claude</strong> (<code class="inline">ANTHROPIC_API_KEY</code>, verified default <code class="inline">claude-haiku-5-5</code> with prompt caching and built-in web search — use a workspace-scoped API key, never an org-level key), <strong>OpenAI</strong> (<code class="inline">OPENAI_API_KEY</code>, default <code class="inline">gpt-6-luna</code>, stateless <code class="inline">store: false</code> with built-in web search), or any <code class="inline">openai_compatible</code> endpoint</li>
+          <li>An API key for your chosen brain — <strong>Gemini</strong> (<code class="inline">GEMINI_API_KEY</code>, default <code class="inline">gemini-3.5-flash-lite</code>, ~$0.06/day in real use and also powers the 230 ms turn gate; use a paid key so requests aren’t used for training), <strong>Anthropic Claude 5.5</strong> (<code class="inline">ANTHROPIC_API_KEY</code>, <code class="inline">claude-haiku-5-5</code> fast default, <code class="inline">claude-sonnet-5-5</code>, or <code class="inline">claude-opus-5-5</code> with prompt caching and built-in web search — use a workspace-scoped API key, never an org-level key), <strong>OpenAI</strong> (<code class="inline">OPENAI_API_KEY</code>, default <code class="inline">gpt-6-luna</code>, stateless <code class="inline">store: false</code> with built-in web search), or any <code class="inline">openai_compatible</code> endpoint</li>
           <li>The Rust toolchain, to build Orca</li>
           <li>bubblewrap, and passt so coding jobs can’t reach services on your machine</li>
         </ul>
@@ -377,8 +377,8 @@ hyprctl reload &amp;&amp; hyprctl configerrors</code></pre>
             <p>Write one plain <code class="inline">KEY=value</code> per line in <code class="inline">~/.config/orca/env</code> (<strong>no <code class="inline">export</code> prefix</strong> — systemd <code class="inline">EnvironmentFile</code> rejects <code class="inline">export</code> lines and logs the rejected line to the system journal). Use <code class="inline">&gt;&gt;</code> when adding <code class="inline">ANTHROPIC_API_KEY</code> (create a workspace-scoped key, never an org-level key) or <code class="inline">OPENAI_API_KEY</code> so <code class="inline">GEMINI_API_KEY</code> stays intact for the fast Decisions turn gate, then run <code class="inline nowrap">chmod 600 ~/.config/orca/env</code>, <code class="inline nowrap">orca-ctl doctor</code>, and <code class="inline nowrap">systemctl --user restart orcad</code>.</p>
             <div class="code">
               <div class="code-head"><span>Terminal</span><button type="button" class="copy" data-copy="code-env">Copy</button></div>
-              <pre><code id="code-env">printf 'GEMINI_API_KEY=your-key-here\n' &gt; ~/.config/orca/env
-# Optional — append Claude (workspace-scoped key) or OpenAI without wiping GEMINI_API_KEY:
+              <pre><code id="code-env">printf 'GEMINI_API_KEY=your-key-here\n' &gt;&gt; ~/.config/orca/env
+# Optional — append Claude (workspace-scoped key) or OpenAI without wiping existing keys:
 # printf 'ANTHROPIC_API_KEY=your-workspace-scoped-key\n' &gt;&gt; ~/.config/orca/env
 # printf 'OPENAI_API_KEY=your-key-here\n' &gt;&gt; ~/.config/orca/env
 chmod 600 ~/.config/orca/env
@@ -417,8 +417,8 @@ systemctl --user restart orcad</code></pre>
         <p>Built-in commands, your routines, file search and Orca’s voice all work offline. Requests that need understanding go to your configured AI brain (Gemini, Claude, OpenAI, or a local OpenAI-compatible server).</p>
       </details>
       <details>
-        <summary>Why do you recommend a paid Gemini key?</summary>
-        <p>On Google’s free tier, prompts may be used to improve Google’s models, including by human reviewers. Under the paid-tier terms they aren’t used for training. For an assistant that hears your desktop, that difference matters. Because wake word, speech-to-text, Kokoro’s voice, embeddings, routines and built-in commands all run locally, cloud usage stays tiny: a real week of daily use (337 requests) cost $0.39, about 6 cents a day, and you can check yours anytime with <code>orca-ctl usage</code>.</p>
+        <summary>Which AI brain should I choose, and what does it cost?</summary>
+        <p>Pick whichever provider fits your workflow: <strong>Gemini</strong> (<code>gemini-3.5-flash-lite</code> default, also powering the optional 230 ms turn gate), <strong>Anthropic Claude 5.5</strong> (<code>claude-haiku-5-5</code> fast default, <code>claude-sonnet-5-5</code> with <code>between_tools</code> thinking replay, or <code>claude-opus-5-5</code> adaptive low effort — all with ephemeral prompt caching over the 55-tool prefix), <strong>OpenAI</strong> (<code>gpt-6-luna</code> via the stateless Responses API with <code>store: false</code> and automatic prompt caching), or a local <code>openai_compatible</code> model at $0. If you choose Gemini, use a paid key with billing enabled: on Google’s free tier, prompts may be used to improve Google’s models (including human review), whereas paid-tier requests aren’t used for training. Because wake word, speech-to-text, Kokoro’s voice, embeddings, routines and built-in commands all run locally, cloud usage stays tiny: a real week of daily use on Gemini (337 requests) cost $0.39 — about 6 cents a day — and cache-aware pricing lets you check your exact spend anytime with <code>orca-ctl usage</code>.</p>
       </details>
       <details>
         <summary>Do I need Superwhisper Pro?</summary>
@@ -430,7 +430,7 @@ systemctl --user restart orcad</code></pre>
       </details>
       <details>
         <summary>Can Claude, OpenAI or a local model be the brain instead of Gemini?</summary>
-        <p>Yes. Set <code>provider</code> under <code>[brain]</code> in <code>~/.config/orca/config.toml</code> to <code>gemini</code> (default <code>gemini-3.5-flash-lite</code>), <code>anthropic</code> (verified default <code>claude-haiku-5-5</code> with prompt caching and built-in web search — use a workspace-scoped API key for least privilege, never an org-level key), <code>openai</code> (default <code>gpt-6-luna</code> via the stateless Responses API with <code>store: false</code> and built-in web search), or <code>openai_compatible</code> for Ollama, LM Studio, or another gateway. Keeping a <code>GEMINI_API_KEY</code> (append extra keys with <code>&gt;&gt;</code> in <code>~/.config/orca/env</code>, plain <code>KEY=value</code> with no <code>export</code> prefix) also enables the optional 230 ms turn gate. Claude Code, Codex and agy still handle background coding jobs independently.</p>
+        <p>Yes. Set <code>provider</code> under <code>[brain]</code> in <code>~/.config/orca/config.toml</code> to <code>gemini</code> (default <code>gemini-3.5-flash-lite</code>), <code>anthropic</code> (Claude 5.5: <code>claude-haiku-5-5</code> fast default, <code>claude-sonnet-5-5</code>, or <code>claude-opus-5-5</code> with prompt caching and built-in web search — use a workspace-scoped API key for least privilege, never an org-level key), <code>openai</code> (default <code>gpt-6-luna</code> via the stateless Responses API with <code>store: false</code> and built-in web search), or <code>openai_compatible</code> for Ollama, LM Studio, or another gateway. Keeping a <code>GEMINI_API_KEY</code> (append extra keys with <code>&gt;&gt;</code> in <code>~/.config/orca/env</code>, plain <code>KEY=value</code> with no <code>export</code> prefix) also enables the optional 230 ms turn gate. Claude Code, Codex and agy still handle background coding jobs independently.</p>
       </details>
       <details>
         <summary>Which browsers work?</summary>

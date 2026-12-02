@@ -1,4 +1,4 @@
-// Orca site: the hero demo, the Omarchy theme picker, the drawer tabs and the copy buttons.
+// Orca site: the hero demo, the architecture explorer, the Omarchy theme picker, the drawer tabs and the copy buttons.
 // No dependencies and no network requests.
 (function () {
   'use strict';
@@ -47,7 +47,7 @@
   });
 
   /* Drawer tabs, with arrow-key navigation. */
-  var tabs = all('[role="tab"]');
+  var tabs = all('#shell [role="tab"]');
   function selectTab(tab, focus) {
     tabs.forEach(function (t) {
       var on = t === tab;
@@ -73,6 +73,172 @@
     });
   });
   if (tabs.length) selectTab(tabs[0], false);
+
+  /* Interactive architecture & use-case explorer (#how). */
+  var USE_CASES = {
+    local: {
+      summary: 'Offline · 0 network calls',
+      summaryTone: 'local',
+      boundaryState: 'idle',
+      boundaryText: 'No network boundary crossed · 100% offline',
+      cloudState: 'idle',
+      cloudBadge: 'Not called · Offline',
+      announce: 'Showing walkthrough: Instant local command, offline, zero cloud calls.',
+      nodes: {
+        voice: { state: 'active', step: '1', tag: 'Offline STT' },
+        router: { state: 'active', step: '2', tag: 'T0 < 5 ms' },
+        desktop: { state: 'active', step: '3', tag: 'Direct argv' },
+        presence: { state: 'active', step: '4', tag: 'Kokoro TTS' }
+      }
+    },
+    brain: {
+      summary: 'Plug-in brain · ~1.2 s',
+      summaryTone: 'active',
+      boundaryState: 'active',
+      boundaryText: 'HTTPS · Prompt + cached 55-tool prefix + web search',
+      cloudState: 'active',
+      cloudBadge: 'Called · Cached prefix',
+      announce: 'Showing walkthrough: Multi-step brain and tools, using plug-in brain.',
+      nodes: {
+        voice: { state: 'active', step: '1', tag: 'Offline STT' },
+        router: { state: 'active', step: '2', tag: 'Orchestrator' },
+        brain: { state: 'active', step: '3', tag: 'Tool + Search' },
+        policy: { state: 'active', step: '4', tag: 'Safe · Clean' },
+        desktop: { state: 'active', step: '4', tag: 'Hyprland' },
+        presence: { state: 'active', step: '5', tag: 'Streamed TTS' }
+      }
+    },
+    browser: {
+      summary: 'Zero-CDP MV3 · Human approval gate',
+      summaryTone: 'active',
+      boundaryState: 'active',
+      boundaryText: 'HTTPS · Goal + sanitized <untrusted_page> snapshot',
+      cloudState: 'active',
+      cloudBadge: 'Called · Sandboxed prompt',
+      announce: 'Showing walkthrough: Browser action with human approval.',
+      nodes: {
+        voice: { state: 'active', step: '1', tag: 'Offline STT' },
+        router: { state: 'active', step: '2', tag: 'browser_act' },
+        browser: { state: 'active', step: '3', tag: 'MV3 Socket' },
+        brain: { state: 'active', step: '3', tag: 'Step Planner' },
+        policy: { state: 'active', step: '4', tag: '128-bit Nonce' },
+        presence: { state: 'active', step: '5', tag: 'ApprovalOverlay' }
+      }
+    },
+    sandbox: {
+      summary: 'Isolated bwrap + pasta · Git worktree',
+      summaryTone: 'active',
+      boundaryState: 'active',
+      boundaryText: 'HTTPS · Task routed → Agent API (host keys scrubbed)',
+      cloudState: 'active',
+      cloudBadge: 'Called · Routes job',
+      announce: 'Showing walkthrough: Sandboxed coding job in bubblewrap and pasta.',
+      nodes: {
+        voice: { state: 'active', step: '1', tag: 'Offline STT' },
+        router: { state: 'active', step: '2', tag: 'delegate_task' },
+        brain: { state: 'active', step: '2', tag: 'Job Intent' },
+        policy: { state: 'active', step: '3', tag: 'Keys Scrubbed' },
+        sandbox: { state: 'active', step: '4', tag: 'bwrap + pasta' },
+        presence: { state: 'active', step: '5', tag: 'Diff Review' }
+      }
+    },
+    taint: {
+      summary: 'Taint lock active · 0 leaks',
+      summaryTone: 'warn',
+      boundaryState: 'warn',
+      boundaryText: 'HTTPS · <untrusted_page> summary only · Side effects locked',
+      cloudState: 'warn',
+      cloudBadge: 'Read-only · Tools locked',
+      announce: 'Showing walkthrough: Prompt-injection shield, taint lock active, zero leaks.',
+      nodes: {
+        voice: { state: 'active', step: '1', tag: 'Offline STT' },
+        router: { state: 'active', step: '2', tag: 'browser_read' },
+        browser: { state: 'active', step: '2', tag: 'Untrusted Data' },
+        brain: { state: 'active', step: '3', tag: 'Sees Attack' },
+        policy: { state: 'active', alert: 'warn', step: '4', tag: 'Taint Lock Active' },
+        desktop: { state: 'blocked', step: '✕', tag: 'Blocked' },
+        sandbox: { state: 'blocked', step: '✕', tag: 'Blocked' },
+        presence: { state: 'active', step: '5', tag: 'Safe Summary' }
+      }
+    }
+  };
+
+  var archTabs = all('#how [role="tab"]');
+  var archNodes = all('#how .arch-node');
+  var archSummary = byId('arch-summary-pill');
+  var archBoundary = byId('arch-boundary');
+  var archBoundaryText = byId('arch-boundary-text');
+  var archCloudZone = byId('arch-cloud-zone');
+  var archCloudBadge = byId('arch-cloud-badge');
+
+  function selectUseCase(tab, focus, announce) {
+    var key = tab.getAttribute('data-case');
+    var cfg = USE_CASES[key];
+    if (!cfg) return;
+    archTabs.forEach(function (t) {
+      var on = t === tab;
+      t.setAttribute('aria-selected', on ? 'true' : 'false');
+      t.tabIndex = on ? 0 : -1;
+      var panel = byId(t.getAttribute('aria-controls'));
+      if (panel) panel.hidden = !on;
+    });
+    archNodes.forEach(function (node) {
+      var id = node.getAttribute('data-node');
+      var spec = cfg.nodes[id];
+      var stepEl = node.querySelector('.arch-step');
+      var tagEl = node.querySelector('.arch-tag');
+      if (spec) {
+        node.setAttribute('data-state', spec.state || 'active');
+        if (spec.alert) node.setAttribute('data-alert', spec.alert);
+        else node.removeAttribute('data-alert');
+        if (stepEl) {
+          stepEl.textContent = spec.step || '';
+          stepEl.hidden = !spec.step;
+        }
+        if (tagEl) {
+          tagEl.textContent = spec.tag || '';
+          tagEl.hidden = !spec.tag;
+        }
+      } else {
+        node.setAttribute('data-state', 'idle');
+        node.removeAttribute('data-alert');
+        if (stepEl) {
+          stepEl.textContent = '';
+          stepEl.hidden = true;
+        }
+        if (tagEl) {
+          tagEl.textContent = '';
+          tagEl.hidden = true;
+        }
+      }
+    });
+    if (archSummary) {
+      archSummary.textContent = cfg.summary;
+      archSummary.setAttribute('data-tone', cfg.summaryTone);
+    }
+    if (archBoundary) archBoundary.setAttribute('data-boundary-state', cfg.boundaryState);
+    if (archBoundaryText) archBoundaryText.textContent = cfg.boundaryText;
+    if (archCloudZone) archCloudZone.setAttribute('data-cloud-state', cfg.cloudState);
+    if (archCloudBadge) archCloudBadge.textContent = cfg.cloudBadge;
+    if (announce && cfg.announce) live.textContent = cfg.announce;
+    if (focus) tab.focus();
+  }
+
+  archTabs.forEach(function (tab, i) {
+    tab.addEventListener('click', function () { selectUseCase(tab, false, true); });
+    tab.addEventListener('keydown', function (e) {
+      var next = null;
+      if (e.key === 'ArrowRight') next = archTabs[(i + 1) % archTabs.length];
+      else if (e.key === 'ArrowLeft') next = archTabs[(i - 1 + archTabs.length) % archTabs.length];
+      else if (e.key === 'Home') next = archTabs[0];
+      else if (e.key === 'End') next = archTabs[archTabs.length - 1];
+      if (next) {
+        e.preventDefault();
+        selectUseCase(next, true, true);
+      }
+    });
+  });
+  if (archTabs.length) selectUseCase(archTabs[0], false, false);
 
   /* Copy buttons. */
   function fallbackCopy(text) {

@@ -57,6 +57,29 @@ Ui.KeyboardPanel {
   readonly property bool conversationMode: store ? store.conversationMode : false
   readonly property bool duplexBargeInArmed: store ? store.duplexBargeInArmed : false
   readonly property bool awaitingFollowup: store ? store.awaitingFollowup : false
+  readonly property string brainProvider: store ? store.brainProvider : ""
+  readonly property string brainModel: store ? store.brainModel : ""
+  readonly property string brainLabel: store ? store.brainLabel : ""
+  readonly property var brainOptions: store ? Model.asList(store.brainOptions) : []
+  readonly property bool hasBrainOptions: brainOptions.length > 0
+  readonly property bool hasAvailableBrainOption: {
+    for (var i = 0; i < brainOptions.length; i++) {
+      if (brainOptions[i] && brainOptions[i].available === true) return true
+    }
+    return false
+  }
+  readonly property bool hasUnavailableBrainOption: {
+    for (var i = 0; i < brainOptions.length; i++) {
+      if (brainOptions[i] && brainOptions[i].available !== true) return true
+    }
+    return false
+  }
+  readonly property bool hasBrainSwitcher: hasBrainOptions || brainModel !== ""
+  readonly property string activeBrainDisplayLabel: Model.brainDisplayLabel({
+    brain_label: brainLabel,
+    brain_model: brainModel
+  })
+  readonly property string glowMode: store ? store.glowMode : "pill"
   readonly property string discourseModeLabel: {
     var key = Model.discourseModeLabelKey(discourseMode)
     return key !== "" ? strings.t(key) : ""
@@ -106,9 +129,13 @@ Ui.KeyboardPanel {
   readonly property int nowThreadRow: hasActiveThread ? 0 : -2
   readonly property int nowJobsGlanceRow: hasActiveJobs ? (hasActiveThread ? 1 : 0) : -2
   readonly property int nowMaxRow: nowJobsGlanceRow >= 0 ? nowJobsGlanceRow : (nowThreadRow >= 0 ? nowThreadRow : headerCursorRow)
-  readonly property int systemFileIndexRow: hasFileIndexSummary ? 1 : -2
-  readonly property int systemUsageRow: hasUsageSummary ? (hasFileIndexSummary ? 2 : 1) : -2
-  readonly property int systemMaxRow: systemUsageRow >= 0 ? systemUsageRow : (systemFileIndexRow >= 0 ? systemFileIndexRow : 0)
+  readonly property int systemBrainRow: hasAvailableBrainOption ? 1 : -2
+  readonly property int systemGlowRow: hasAvailableBrainOption ? 2 : 1
+  readonly property int systemFileIndexRow: hasFileIndexSummary ? (systemGlowRow + 1) : -2
+  readonly property int systemUsageRow: hasUsageSummary ? (systemFileIndexRow >= 0 ? systemFileIndexRow + 1 : systemGlowRow + 1) : -2
+  readonly property int systemMaxRow: systemUsageRow >= 0
+    ? systemUsageRow
+    : (systemFileIndexRow >= 0 ? systemFileIndexRow : systemGlowRow)
 
   function clearFocusNowPending() {
     _focusNowOnCardArrival = false
@@ -173,7 +200,7 @@ Ui.KeyboardPanel {
   // - All tabs: row -1 (headerCursorRow) = pinned header Listen (col 0) / Cancel (col 1)
   // - Now:      row 0.. = optional Thread New Topic, optional Active Jobs chip
   // - Activity: row 0..jobs.length-1 = job cards, row jobs.length..end = recent turn cards
-  // - System:   row 0 = Wake / Conversation toggles, optional File Index Details, optional Usage Card
+  // - System:   row 0 = Wake / Conversation toggles, optional Brain chips, Presence Glow 3-way, optional File Index Details, optional Usage Card
   property bool cursorActive: false
   property int cursorRow: -1
   property int cursorCol: 0
@@ -297,6 +324,27 @@ Ui.KeyboardPanel {
   onIsBusyChanged: {
     if (!isBusy && cursorRow === headerCursorRow && cursorCol > 0) {
       cursorCol = 0
+    }
+  }
+
+  onSystemMaxRowChanged: {
+    if (activeTab === "system" && cursorActive) {
+      if (cursorRow > systemMaxRow) cursorRow = systemMaxRow
+      if (systemBrainRow >= 0 && cursorRow === systemBrainRow) {
+        if (cursorCol < 0 || cursorCol >= brainOptions.length || !brainOptions[cursorCol] || brainOptions[cursorCol].available !== true) {
+          cursorCol = Model.findInitialBrainCursorCol(brainOptions, brainProvider, brainModel)
+        }
+      } else {
+        cursorCol = Math.max(0, Math.min(systemRowMaxCol(cursorRow), cursorCol))
+      }
+    }
+  }
+
+  onBrainOptionsChanged: {
+    if (activeTab === "system" && cursorActive && systemBrainRow >= 0 && cursorRow === systemBrainRow) {
+      if (cursorCol < 0 || cursorCol >= brainOptions.length || !brainOptions[cursorCol] || brainOptions[cursorCol].available !== true) {
+        cursorCol = Model.findInitialBrainCursorCol(brainOptions, brainProvider, brainModel)
+      }
     }
   }
 
@@ -703,6 +751,31 @@ Ui.KeyboardPanel {
     Util.execArgv(["orca-ctl", "duplex", "toggle"])
   }
 
+  function triggerBrainSet(opt) {
+    if (!opt || opt.available !== true) return
+    if (!Model.isSafeBrainProvider(opt.provider) || !Model.isSafeBrainModel(opt.model)) return
+    if (Model.isBrainOptionActive(opt, brainProvider, brainModel)) return
+    Util.execArgv(["orca-ctl", "brain", "set", opt.provider, opt.model])
+  }
+
+  function triggerGlowSet(mode) {
+    if (!Model.isSafeGlowMode(mode)) return
+    if (mode === glowMode) return
+    Util.execArgv(["orca-ctl", "glow", "set", mode])
+  }
+
+  function cycleGlowMode() {
+    triggerGlowSet(Model.nextGlowMode(glowMode))
+  }
+
+  function systemRowMaxCol(row) {
+    if (row === headerCursorRow) return isBusy ? 1 : 0
+    if (row === 0) return 1
+    if (systemBrainRow >= 0 && row === systemBrainRow) return Math.max(0, brainOptions.length - 1)
+    if (row === systemGlowRow) return 2
+    return 0
+  }
+
   function triggerNewTopic() {
     if (!hasActiveThread || resettingTopic || newTopicProcess.running) return
     resettingTopic = true
@@ -932,13 +1005,24 @@ Ui.KeyboardPanel {
       }
       if (dy !== 0) {
         cursorRow = Math.max(headerCursorRow, Math.min(maxSysRow, cursorRow + dy))
-        if (cursorRow === headerCursorRow) cursorCol = Math.min(cursorCol, maxHeaderCol)
-        else if (cursorRow > 0) cursorCol = 0
+        if (cursorRow === headerCursorRow) {
+          cursorCol = Math.min(cursorCol, maxHeaderCol)
+        } else if (systemBrainRow >= 0 && cursorRow === systemBrainRow) {
+          cursorCol = Model.findInitialBrainCursorCol(brainOptions, brainProvider, brainModel)
+        } else if (cursorRow === systemGlowRow) {
+          cursorCol = Model.glowModeIndex(glowMode)
+        } else {
+          cursorCol = Math.min(cursorCol, systemRowMaxCol(cursorRow))
+        }
       } else if (dx !== 0) {
         if (cursorRow === headerCursorRow) {
           cursorCol = Math.max(0, Math.min(maxHeaderCol, cursorCol + dx))
         } else if (cursorRow === 0) {
           cursorCol = Math.max(0, Math.min(1, cursorCol + dx))
+        } else if (systemBrainRow >= 0 && cursorRow === systemBrainRow) {
+          cursorCol = Model.stepAvailableBrainOption(brainOptions, cursorCol, dx)
+        } else if (cursorRow === systemGlowRow) {
+          cursorCol = Math.max(0, Math.min(2, cursorCol + dx))
         }
       }
       return
@@ -987,6 +1071,17 @@ Ui.KeyboardPanel {
       if (cursorRow === 0) {
         if (cursorCol === 0) triggerWakeToggle()
         else if (cursorCol === 1) triggerDuplexToggle()
+        return
+      }
+      if (systemBrainRow >= 0 && cursorRow === systemBrainRow) {
+        if (cursorCol >= 0 && cursorCol < brainOptions.length) {
+          triggerBrainSet(brainOptions[cursorCol])
+        }
+        return
+      }
+      if (cursorRow === systemGlowRow) {
+        var mode = Model.glowModeAt(cursorCol)
+        if (mode !== "") triggerGlowSet(mode)
         return
       }
       if (systemFileIndexRow >= 0 && cursorRow === systemFileIndexRow) {
@@ -1056,6 +1151,7 @@ Ui.KeyboardPanel {
       else if (t === "n" || t === "N") root.triggerNewTopic()
       else if (t === "u" || t === "U") root.triggerUsageCard()
       else if (t === "f" || t === "F") root.triggerFileIndexCard()
+      else if (root.activeTab === "system" && (t === "g" || t === "G")) root.cycleGlowMode()
     }
 
     // ---------- Pinned Compact Top Chrome (never scrolls out of sight) ----------
@@ -3084,7 +3180,7 @@ Ui.KeyboardPanel {
         }
 
         // =====================================================================
-        // TAB 3: SYSTEM (Voice & Presence, Local File Index, Usage & Telemetry)
+        // TAB 3: SYSTEM (Voice & Presence, Brain, Presence Glow, Local File Index, Usage & Telemetry)
         // =====================================================================
         Column {
           id: systemTabColumn
@@ -3273,6 +3369,292 @@ Ui.KeyboardPanel {
                     font.family: root.fontFamily
                     font.pixelSize: Style.font.caption
                     font.bold: true
+                  }
+                }
+              }
+            }
+          }
+
+          // Row 1: Live Brain Switcher
+          Ui.BorderSurface {
+            id: brainSwitcherCard
+            visible: root.hasBrainSwitcher
+            width: parent.width
+            implicitHeight: brainSwitcherCol.implicitHeight + Style.space(16) + borderTop + borderBottom
+            radius: Style.cornerRadius
+            color: Style.normalFillFor(root.foregroundColor, Commons.Color.accent)
+            borderSpec: Border.controlSpec("normal", root.foregroundColor, Commons.Color.accent)
+
+            Column {
+              id: brainSwitcherCol
+              anchors.left: parent.left
+              anchors.right: parent.right
+              anchors.verticalCenter: parent.verticalCenter
+              anchors.leftMargin: brainSwitcherCard.borderLeft + Style.space(10)
+              anchors.rightMargin: brainSwitcherCard.borderRight + Style.space(10)
+              spacing: Style.space(8)
+
+              Item {
+                id: brainHeaderRow
+                width: parent.width
+                implicitHeight: Math.max(brainSectionHeader.implicitHeight, activeBrainLabelText.implicitHeight)
+
+                Ui.PanelSectionHeader {
+                  id: brainSectionHeader
+                  text: root.strings.t("section.brain")
+                  foreground: root.foregroundColor
+                  fontFamily: root.fontFamily
+                  anchors.left: parent.left
+                  anchors.verticalCenter: parent.verticalCenter
+                }
+
+                PlainText {
+                  id: activeBrainLabelText
+                  anchors.right: parent.right
+                  anchors.left: brainSectionHeader.right
+                  anchors.leftMargin: Style.space(8)
+                  anchors.verticalCenter: parent.verticalCenter
+                  horizontalAlignment: Text.AlignRight
+                  text: root.activeBrainDisplayLabel
+                  color: Commons.Color.accent
+                  font.family: root.fontFamily
+                  font.pixelSize: Style.font.caption
+                  font.bold: true
+                  elide: Text.ElideRight
+                  maximumLineCount: 1
+                }
+              }
+
+              Flow {
+                id: brainChipsFlow
+                visible: root.hasBrainOptions
+                width: parent.width
+                spacing: Style.space(6)
+
+                Repeater {
+                  id: brainOptionsRepeater
+                  model: Model.asList(root.brainOptions)
+
+                  Ui.BorderSurface {
+                    id: brainChip
+                    required property var modelData
+                    required property int index
+                    readonly property var opt: modelData
+                    readonly property bool isAvailable: !!opt && opt.available === true
+                    readonly property bool isSelected: Model.isBrainOptionActive(opt, root.brainProvider, root.brainModel)
+                    readonly property bool hasCursor: isAvailable
+                      && root.activeTab === "system"
+                      && root.cursorActive
+                      && root.systemBrainRow >= 0
+                      && root.cursorRow === root.systemBrainRow
+                      && root.cursorCol === index
+                    readonly property bool isHovered: isAvailable && brainChipMouse.containsMouse
+                    readonly property string chipLabel: !opt ? "" : (opt.short_label !== "" ? opt.short_label : opt.label)
+
+                    opacity: isAvailable ? 1.0 : 0.45
+                    radius: Style.cornerRadius > 0 ? Math.max(0, Style.cornerRadius - Style.space(2)) : 0
+                    implicitWidth: Math.min(brainChipsFlow.width, brainChipContent.implicitWidth + Style.space(16))
+                    implicitHeight: brainChipContent.implicitHeight + Style.space(10)
+                    color: (isAvailable && brainChipMouse.pressed)
+                      ? Style.pressedFillFor(root.foregroundColor, Commons.Color.accent)
+                      : (isSelected
+                        ? Util.alpha(Commons.Color.accent, hasCursor ? 0.24 : 0.16)
+                        : ((isHovered || hasCursor)
+                          ? Style.hoverFillFor(root.foregroundColor, Commons.Color.accent)
+                          : Style.normalFillFor(root.foregroundColor, Commons.Color.accent)))
+                    borderSpec: hasCursor
+                      ? Border.controlSpec("hover-cursor", root.foregroundColor, Commons.Color.accent)
+                      : (isSelected
+                        ? Border.flat(Util.alpha(Commons.Color.accent, 0.55), 1)
+                        : (isHovered
+                          ? Border.controlSpec("hover-cursor", root.foregroundColor, Commons.Color.accent)
+                          : Border.controlSpec("normal", root.foregroundColor, Commons.Color.accent)))
+
+                    Behavior on color {
+                      ColorAnimation { duration: Style.duration(120) }
+                    }
+
+                    Row {
+                      id: brainChipContent
+                      anchors.centerIn: parent
+                      spacing: Style.space(5)
+
+                      Rectangle {
+                        id: brainActiveDot
+                        visible: brainChip.isSelected
+                        width: Style.space(5)
+                        height: Style.space(5)
+                        radius: width / 2
+                        color: Commons.Color.accent
+                        anchors.verticalCenter: parent.verticalCenter
+                      }
+
+                      PlainText {
+                        id: brainChipText
+                        readonly property real maxLabelW: Math.max(
+                          Style.space(24),
+                          brainChipsFlow.width - Style.space(22) - (brainActiveDot.visible ? (brainActiveDot.width + brainChipContent.spacing) : 0)
+                        )
+                        width: Math.min(implicitWidth, maxLabelW)
+                        text: brainChip.chipLabel
+                        color: brainChip.isSelected
+                          ? Commons.Color.accent
+                          : ((brainChip.isHovered || brainChip.hasCursor) ? root.foregroundColor : root.dimColor)
+                        font.family: root.fontFamily
+                        font.pixelSize: Style.font.caption
+                        font.bold: brainChip.isSelected
+                        elide: Text.ElideRight
+                        maximumLineCount: 1
+                        anchors.verticalCenter: parent.verticalCenter
+                      }
+                    }
+
+                    MouseArea {
+                      id: brainChipMouse
+                      anchors.fill: parent
+                      hoverEnabled: true
+                      enabled: brainChip.isAvailable
+                      cursorShape: brainChip.isAvailable ? Qt.PointingHandCursor : Qt.ArrowCursor
+                      onEntered: {
+                        if (brainChip.isAvailable && root.activeTab === "system" && root.systemBrainRow >= 0) {
+                          root.cursorActive = true
+                          root.cursorRow = root.systemBrainRow
+                          root.cursorCol = brainChip.index
+                        }
+                      }
+                      onClicked: root.triggerBrainSet(brainChip.opt)
+                    }
+                  }
+                }
+              }
+
+              PlainText {
+                id: brainFooterHintText
+                visible: root.hasUnavailableBrainOption || root.brainOptions.length > 1
+                width: parent.width
+                text: root.hasUnavailableBrainOption
+                  ? root.strings.t("label.brainNeedsKey")
+                  : root.strings.t("action.brainHint")
+                color: root.dimColor
+                font.family: root.fontFamily
+                font.pixelSize: Style.font.caption
+                wrapMode: Text.WordWrap
+                maximumLineCount: 2
+                elide: Text.ElideRight
+              }
+            }
+          }
+
+          // Row 2: Presence Glow selector (compact single-row bar)
+          Ui.BorderSurface {
+            id: glowSelectorBar
+            width: parent.width
+            implicitHeight: Math.max(glowSectionLabel.implicitHeight, glowSegmentedContainer.implicitHeight) + Style.space(12) + borderTop + borderBottom
+            radius: Style.cornerRadius
+            color: Style.normalFillFor(root.foregroundColor, Commons.Color.accent)
+            borderSpec: Border.controlSpec("normal", root.foregroundColor, Commons.Color.accent)
+
+            Item {
+              anchors.fill: parent
+              anchors.leftMargin: glowSelectorBar.borderLeft + Style.space(10)
+              anchors.rightMargin: glowSelectorBar.borderRight + Style.space(8)
+              anchors.topMargin: glowSelectorBar.borderTop + Style.space(6)
+              anchors.bottomMargin: glowSelectorBar.borderBottom + Style.space(6)
+
+              PlainText {
+                id: glowSectionLabel
+                anchors.left: parent.left
+                anchors.right: glowSegmentedContainer.left
+                anchors.rightMargin: Style.space(8)
+                anchors.verticalCenter: parent.verticalCenter
+                text: root.strings.t("section.glow")
+                color: root.foregroundColor
+                font.family: root.fontFamily
+                font.pixelSize: Style.font.bodySmall
+                font.bold: true
+                elide: Text.ElideRight
+                maximumLineCount: 1
+              }
+
+              Ui.BorderSurface {
+                id: glowSegmentedContainer
+                anchors.right: parent.right
+                anchors.verticalCenter: parent.verticalCenter
+                implicitWidth: glowSegmentedRow.implicitWidth + Style.space(4) + borderLeft + borderRight
+                implicitHeight: glowSegmentedRow.implicitHeight + Style.space(4) + borderTop + borderBottom
+                radius: Style.cornerRadius > 0 ? Math.max(0, Style.cornerRadius - Style.space(1)) : 0
+                color: Util.alpha(root.foregroundColor, 0.04)
+                borderSpec: Border.controlSpec("normal", root.foregroundColor, Commons.Color.accent)
+
+                Row {
+                  id: glowSegmentedRow
+                  anchors.centerIn: parent
+                  spacing: Style.space(2)
+
+                  Repeater {
+                    id: glowModeRepeater
+                    model: Model.asList(Model.GLOW_MODES)
+
+                    Ui.BorderSurface {
+                      id: glowSegment
+                      required property string modelData
+                      required property int index
+                      readonly property bool isSelected: root.glowMode === modelData
+                      readonly property bool hasCursor: root.activeTab === "system"
+                        && root.cursorActive
+                        && root.cursorRow === root.systemGlowRow
+                        && root.cursorCol === index
+                      readonly property bool isHovered: glowSegmentMouse.containsMouse
+
+                      radius: Style.cornerRadius > 0 ? Math.max(0, Style.cornerRadius - Style.space(2)) : 0
+                      implicitWidth: Math.max(Style.space(42), glowSegmentText.implicitWidth + Style.space(14))
+                      implicitHeight: glowSegmentText.implicitHeight + Style.space(8)
+                      color: glowSegmentMouse.pressed
+                        ? Style.pressedFillFor(root.foregroundColor, Commons.Color.accent)
+                        : (isSelected
+                          ? Util.alpha(Commons.Color.accent, hasCursor ? 0.24 : 0.18)
+                          : ((isHovered || hasCursor)
+                            ? Style.hoverFillFor(root.foregroundColor, Commons.Color.accent)
+                            : "transparent"))
+                      borderSpec: hasCursor
+                        ? Border.controlSpec("hover-cursor", root.foregroundColor, Commons.Color.accent)
+                        : (isSelected
+                          ? Border.flat(Util.alpha(Commons.Color.accent, 0.55), 1)
+                          : (isHovered
+                            ? Border.controlSpec("hover-cursor", root.foregroundColor, Commons.Color.accent)
+                            : Border.none()))
+
+                      Behavior on color {
+                        ColorAnimation { duration: Style.duration(120) }
+                      }
+
+                      PlainText {
+                        id: glowSegmentText
+                        anchors.centerIn: parent
+                        text: root.strings.t(Model.glowModeLabelKey(glowSegment.modelData))
+                        color: glowSegment.isSelected
+                          ? Commons.Color.accent
+                          : ((glowSegment.isHovered || glowSegment.hasCursor) ? root.foregroundColor : root.dimColor)
+                        font.family: root.fontFamily
+                        font.pixelSize: Style.font.caption
+                        font.bold: glowSegment.isSelected
+                      }
+
+                      MouseArea {
+                        id: glowSegmentMouse
+                        anchors.fill: parent
+                        hoverEnabled: true
+                        cursorShape: Qt.PointingHandCursor
+                        onEntered: {
+                          if (root.activeTab === "system") {
+                            root.cursorActive = true
+                            root.cursorRow = root.systemGlowRow
+                            root.cursorCol = glowSegment.index
+                          }
+                        }
+                        onClicked: root.triggerGlowSet(glowSegment.modelData)
+                      }
+                    }
                   }
                 }
               }

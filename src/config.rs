@@ -1,11 +1,17 @@
+use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::str::FromStr;
+use std::sync::Mutex;
 
 use thiserror::Error;
 
+use crate::brain::build_brain_from_config;
 use crate::types::{
     default_config_path, default_ptt_wav_path, default_shell_plugin_manifest_path,
-    normalize_brain_effort, validate_anthropic_effort_for_model, BrainProviderKind, Config,
+    normalize_brain_effort, validate_anthropic_effort_for_model, BrainConfig, BrainProviderKind,
+    Config, GlowMode,
 };
+use crate::ui_state::{sanitize_bounded, UiBrainOption, MAX_BRAIN_OPTIONS};
 
 #[derive(Debug, Error)]
 pub enum ConfigError {
@@ -360,8 +366,7 @@ fn load_config_inner(
 
     apply_env_overrides(&mut cfg, |k| std::env::var(k).ok());
     expand_config_paths(&mut cfg);
-    normalize_config_values(&mut cfg);
-    validate_brain_config(&mut cfg).map_err(|reason| ConfigError::Validation {
+    validate_config(&mut cfg).map_err(|reason| ConfigError::Validation {
         path: config_path.clone(),
         reason,
     })?;
@@ -370,6 +375,12 @@ fn load_config_inner(
 
 fn normalize_config_values(cfg: &mut Config) {
     cfg.audio.chime_volume = cfg.audio.effective_chime_volume();
+}
+
+/// Normalizes and validates a parsed [`Config`] (including `[brain]` provider/effort rules).
+pub fn validate_config(cfg: &mut Config) -> Result<(), String> {
+    normalize_config_values(cfg);
+    validate_brain_config(cfg)
 }
 
 /// Validates and normalizes `[brain]` fields (including `[brain].effort` against allowed values
@@ -385,9 +396,10 @@ pub fn validate_brain_config(cfg: &mut Config) -> Result<(), String> {
     Ok(())
 }
 
-/// Pure helper used by `load_config` and unit tests so env overrides can be tested
-/// without mutating global process environment state.
-pub fn apply_env_overrides<F>(cfg: &mut Config, get_env: F)
+/// Pure helper applying only `[brain]` / `[gemini]` credential and workspace environment
+/// overrides without touching unrelated sections (`ipc`, `ledger`, `files`, `wake`, `tts`,
+/// `embeddings`, `browser`).
+fn apply_brain_env_overrides<F>(cfg: &mut Config, get_env: F)
 where
     F: Fn(&str) -> Option<String>,
 {
@@ -425,6 +437,15 @@ where
             cfg.brain.anthropic_workspace_id = Some(ws.trim().to_string());
         }
     }
+}
+
+/// Pure helper used by `load_config` and unit tests so env overrides can be tested
+/// without mutating global process environment state.
+pub fn apply_env_overrides<F>(cfg: &mut Config, get_env: F)
+where
+    F: Fn(&str) -> Option<String>,
+{
+    apply_brain_env_overrides(cfg, &get_env);
     if let Some(model) = get_env("ORCA_GEMINI_MODEL").filter(|v| !v.trim().is_empty()) {
         cfg.gemini.model = model.trim().to_string();
     }
@@ -577,6 +598,1003 @@ fn expand_config_paths(cfg: &mut Config) {
             cfg.browser.socket_path = Some(expand_tilde(Path::new(trimmed)).to_string_lossy().into_owned());
         }
     }
+}
+
+/// Built-in curated brain presets exposed to the Orca Drawer and CLI in stable order:
+/// `(provider, model, label, short_label)`.
+pub const CURATED_BRAIN_PRESETS: &[(&str, &str, &str, &str)] = &[
+    (
+        "gemini",
+        "gemini-3.5-flash-lite",
+        "Gemini 3.5 Flash-Lite",
+        "Gemini",
+    ),
+    (
+        "anthropic",
+        "claude-haiku-5-5",
+        "Claude Haiku 5.5",
+        "Haiku 5.5",
+    ),
+    (
+        "anthropic",
+        "claude-sonnet-5-5",
+        "Claude Sonnet 5.5",
+        "Sonnet 5.5",
+    ),
+    ("openai", "gpt-6-luna", "GPT-6 Luna", "GPT-6 Luna"),
+];
+
+/// Validates a brain model identifier (`1..=128` bytes, ASCII printable, no whitespace,
+/// control characters, quotes, or backslashes).
+pub fn validate_brain_model_id(raw: &str) -> Result<String, String> {
+    if raw.is_empty() {
+        return Err("brain model cannot be empty".to_string());
+    }
+    if raw.len() > 128 {
+        return Err(format!(
+            "brain model '{}' exceeds maximum length of 128 bytes",
+            raw.chars().take(32).collect::<String>()
+        ));
+    }
+    if !raw
+        .bytes()
+        .all(|b| b.is_ascii_graphic() && b != b'"' && b != b'\\')
+    {
+        return Err(
+            "invalid brain model (must be ASCII printable with no whitespace, control characters, quotes, or backslashes)"
+                .to_string(),
+        );
+    }
+    Ok(raw.to_string())
+}
+
+/// Returns `(label, short_label)` for any `(provider, model)` pair without exposing URLs or secrets.
+pub fn brain_model_display_label(provider: &str, model: &str) -> (String, String) {
+    let prov = provider.trim().to_ascii_lowercase();
+    let trimmed_model = model.trim();
+    for &(p, m, label, short_label) in CURATED_BRAIN_PRESETS {
+        if prov == p && trimmed_model == m {
+            return (label.to_string(), short_label.to_string());
+        }
+    }
+    match (prov.as_str(), trimmed_model) {
+        ("anthropic", "claude-opus-5-5") => {
+            ("Claude Opus 5.5".to_string(), "Opus 5.5".to_string())
+        }
+        ("gemini", "gemini-3.8-flash") => {
+            ("Gemini 3.8 Flash".to_string(), "Gemini 3.8".to_string())
+        }
+        _ => {
+            let label = sanitize_bounded(trimmed_model, 64);
+            let label = if label.is_empty() {
+                match prov.as_str() {
+                    "gemini" => "Gemini".to_string(),
+                    "anthropic" => "Anthropic".to_string(),
+                    "openai" => "OpenAI".to_string(),
+                    "openai_compatible" => "Local Brain".to_string(),
+                    _ => "Default".to_string(),
+                }
+            } else {
+                label
+            };
+            let tail = trimmed_model
+                .rsplit('/')
+                .next()
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&label);
+            let short_label = sanitize_bounded(tail, 24);
+            let short_label = if short_label.is_empty() {
+                label.clone()
+            } else {
+                short_label
+            };
+            (label, short_label)
+        }
+    }
+}
+
+/// Builds a validated candidate [`Config`] targeting `(provider, model)` without cross-leaking
+/// API keys, custom `api_key_env`, custom `base_url`, or reasoning `effort` from a different
+/// provider, while leaving unrelated non-brain config sections untouched.
+///
+/// - When `startup_brain_cfg` is provided (from disk before env overrides), custom `api_key`,
+///   `api_key_env`, and `base_url` are restored ONLY when `provider` matches the startup provider.
+/// - When `startup_brain_cfg` is `None`, existing `[brain]` overrides on `base_cfg` are kept ONLY
+///   when `provider` matches `base_cfg.effective_brain_provider()`.
+/// - Clears `[brain].effort` whenever changing across `BrainProviderKind` boundaries, and when
+///   switching Anthropic models if the existing effort is incompatible with the target model
+///   (e.g. `xhigh`/`max` when switching to Haiku or Sonnet).
+pub fn build_candidate_brain_config<F>(
+    base_cfg: &Config,
+    startup_brain_cfg: Option<&BrainConfig>,
+    startup_gemini_api_key: Option<&str>,
+    provider: BrainProviderKind,
+    model: &str,
+    get_env: F,
+) -> Result<Config, String>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    let clean_model = validate_brain_model_id(model)?;
+    let mut candidate = base_cfg.clone();
+    let base_provider = base_cfg.effective_brain_provider();
+
+    if let Some(sb) = startup_brain_cfg {
+        let startup_provider = sb.provider.unwrap_or_default();
+        candidate.gemini.api_key = startup_gemini_api_key
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        candidate.brain.anthropic_workspace_id = sb.anthropic_workspace_id.clone();
+        if provider == startup_provider {
+            candidate.brain.api_key = sb.api_key.clone();
+            candidate.brain.api_key_env = sb.api_key_env.clone();
+            candidate.brain.base_url = sb.base_url.clone();
+            candidate.brain.thinking_level = sb.thinking_level.clone();
+        } else {
+            candidate.brain.api_key = None;
+            candidate.brain.api_key_env = None;
+            candidate.brain.base_url = None;
+            if provider != BrainProviderKind::Gemini {
+                candidate.brain.thinking_level = None;
+            }
+        }
+    } else if provider != base_provider {
+        candidate.brain.api_key = None;
+        candidate.brain.api_key_env = None;
+        candidate.brain.base_url = None;
+        if provider != BrainProviderKind::Gemini {
+            candidate.brain.thinking_level = None;
+        }
+    }
+
+    if provider != base_provider {
+        candidate.brain.effort = None;
+    }
+
+    candidate.brain.provider = Some(provider);
+    candidate.brain.model = Some(clean_model.clone());
+
+    if provider == BrainProviderKind::Anthropic
+        && validate_anthropic_effort_for_model(&clean_model, candidate.brain.effort.as_deref())
+            .is_err()
+    {
+        candidate.brain.effort = None;
+    }
+
+    apply_brain_env_overrides(&mut candidate, get_env);
+    validate_config(&mut candidate)?;
+    Ok(candidate)
+}
+
+/// Builds the secret-free list of selectable [`UiBrainOption`] entries from `cfg` using the
+/// current process environment, checking availability strictly via [`build_brain_from_config`]
+/// and `BrainProvider::is_configured()`.
+pub fn build_brain_options(cfg: &Config) -> Vec<UiBrainOption> {
+    let active_provider = cfg.effective_brain_provider().as_str().to_string();
+    let active_model = cfg.effective_brain_model();
+    build_brain_options_with_env(
+        cfg,
+        None,
+        None,
+        None,
+        (&active_provider, &active_model),
+        |k| std::env::var(k).ok(),
+    )
+}
+
+/// Deterministic, testable builder for `brain_options` supporting custom env lookup and
+/// preserving a custom startup/active model option so users can always switch back to it.
+pub fn build_brain_options_with_env<F>(
+    cfg: &Config,
+    startup_brain_cfg: Option<&BrainConfig>,
+    startup_gemini_api_key: Option<&str>,
+    custom_startup_brain: Option<&(BrainProviderKind, String)>,
+    active: (&str, &str),
+    get_env: F,
+) -> Vec<UiBrainOption>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    let mut options: Vec<UiBrainOption> = Vec::with_capacity(CURATED_BRAIN_PRESETS.len() + 2);
+
+    let mut push_option =
+        |provider_kind: BrainProviderKind, model: &str, label: String, short_label: String| {
+            let provider_str = provider_kind.as_str();
+            if options
+                .iter()
+                .any(|o| o.provider == provider_str && o.model == model)
+            {
+                return;
+            }
+            if options.len() >= MAX_BRAIN_OPTIONS {
+                return;
+            }
+            let available = build_candidate_brain_config(
+                cfg,
+                startup_brain_cfg,
+                startup_gemini_api_key,
+                provider_kind,
+                model,
+                &get_env,
+            )
+            .ok()
+            .and_then(|cand| build_brain_from_config(&cand).ok())
+            .is_some_and(|(provider, _)| provider.is_configured());
+
+            options.push(UiBrainOption {
+                provider: provider_str.to_string(),
+                model: model.to_string(),
+                label,
+                short_label,
+                available,
+            });
+        };
+
+    for &(prov_str, model, label, short_label) in CURATED_BRAIN_PRESETS {
+        if let Ok(kind) = BrainProviderKind::from_str(prov_str) {
+            push_option(kind, model, label.to_string(), short_label.to_string());
+        }
+    }
+
+    // Include custom/local startup model if not already in the curated presets.
+    if let Some((custom_kind, custom_model)) = custom_startup_brain {
+        if validate_brain_model_id(custom_model).is_ok() {
+            let (label, short_label) =
+                brain_model_display_label(custom_kind.as_str(), custom_model);
+            push_option(*custom_kind, custom_model, label, short_label);
+        }
+    }
+
+    // Include the currently active model if it is a custom model not already listed.
+    if let Ok(active_kind) = BrainProviderKind::from_str(active.0) {
+        if validate_brain_model_id(active.1).is_ok() {
+            let (label, short_label) = brain_model_display_label(active_kind.as_str(), active.1);
+            push_option(active_kind, active.1, label, short_label);
+        }
+    }
+
+    options
+}
+
+static CONFIG_PERSIST_LOCK: Mutex<()> = Mutex::new(());
+
+/// Provider-specific `[brain]` keys that MUST be cleared on disk whenever `persist_brain_selection`
+/// changes `[brain].provider` across [`BrainProviderKind`] boundaries, preventing stale endpoints,
+/// inline credentials, custom env var overrides, or Anthropic-only effort modes from leaking onto
+/// the newly selected provider after daemon restart.
+const CROSS_PROVIDER_STRIP_KEYS: &[&str] = &["base_url", "api_key", "api_key_env", "effort"];
+
+/// Surgically persists `[brain].provider` and `[brain].model` to `config_path` (`0o600`),
+/// preserving all existing comments, formatting, and unrelated sections.
+///
+/// - When switching within the same [`BrainProviderKind`], sibling `[brain]` keys (`base_url`,
+///   `api_key`, `api_key_env`, `anthropic_workspace_id`, etc.) are preserved intact and `effort`
+///   is cleared only if incompatible with the target model.
+/// - When switching across [`BrainProviderKind`] boundaries (with an absent persisted `provider`
+///   defaulting to `gemini`), provider-specific keys (`base_url`, `api_key`, `api_key_env`,
+///   `effort`) are surgically removed before atomic rename so restarting `orcad` never leaks the
+///   new provider's API key to an old `base_url`, reuses an old inline `api_key`, or sends
+///   incompatible effort levels to another provider.
+///
+/// Refuses symlinks on every existing ancestor directory and target file, creates missing parent
+/// directories (`0o700`) and file (`0o600`) when absent, validates the updated TOML parses cleanly
+/// and passes [`validate_config`] BEFORE atomic rename, and never writes partial files.
+pub fn persist_brain_selection(
+    config_path: &Path,
+    provider: &str,
+    model: &str,
+) -> Result<(), ConfigError> {
+    let expanded = expand_tilde(config_path);
+    let provider_kind =
+        BrainProviderKind::from_str(provider).map_err(|reason| ConfigError::Validation {
+            path: expanded.clone(),
+            reason,
+        })?;
+    let clean_model =
+        validate_brain_model_id(model).map_err(|reason| ConfigError::Validation {
+            path: expanded.clone(),
+            reason,
+        })?;
+
+    let _guard = CONFIG_PERSIST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let existing = read_existing_config_no_symlink(&expanded)?;
+
+    let persisted_provider = if existing.trim().is_empty() {
+        BrainProviderKind::default()
+    } else {
+        toml::from_str::<Config>(&existing)
+            .map_err(|source| ConfigError::Parse {
+                path: expanded.clone(),
+                source,
+            })?
+            .effective_brain_provider()
+    };
+    let cross_provider = provider_kind != persisted_provider;
+    let strip_keys: &[&str] = if cross_provider {
+        CROSS_PROVIDER_STRIP_KEYS
+    } else {
+        &[]
+    };
+
+    let provider_toml = toml::Value::String(provider_kind.as_str().to_string()).to_string();
+    let model_toml = toml::Value::String(clean_model.clone()).to_string();
+    let updates = [
+        ("provider", provider_toml),
+        ("model", model_toml),
+    ];
+
+    let mut updated = surgical_upsert_toml_section_keys(&existing, "brain", &updates);
+    for &key in strip_keys {
+        updated = surgical_remove_toml_section_key(&updated, "brain", key);
+    }
+
+    let matches_expected_brain = |cfg: &Config| -> bool {
+        cfg.brain.provider == Some(provider_kind)
+            && cfg.brain.model.as_deref() == Some(clean_model.as_str())
+            && (!cross_provider
+                || (cfg.brain.base_url.is_none()
+                    && cfg.brain.api_key.is_none()
+                    && cfg.brain.api_key_env.is_none()
+                    && cfg.brain.effort.is_none()))
+    };
+
+    let mut parsed = match toml::from_str::<Config>(&updated) {
+        Ok(cfg) if matches_expected_brain(&cfg) => cfg,
+        _ => {
+            updated = fallback_table_upsert_string_keys(
+                &existing,
+                &expanded,
+                "brain",
+                &[
+                    ("provider", provider_kind.as_str()),
+                    ("model", clean_model.as_str()),
+                ],
+                strip_keys,
+            )?;
+            let cfg = toml::from_str::<Config>(&updated).map_err(|source| ConfigError::Parse {
+                path: expanded.clone(),
+                source,
+            })?;
+            if !matches_expected_brain(&cfg) {
+                return Err(ConfigError::Validation {
+                    path: expanded,
+                    reason: "persisted [brain] state did not match expected provider/model"
+                        .to_string(),
+                });
+            }
+            cfg
+        }
+    };
+
+    if let Err(reason) = validate_config(&mut parsed) {
+        // When switching within Anthropic to Claude Haiku or Sonnet with an existing Opus-only
+        // effort (`xhigh`/`max`), clear ONLY the incompatible `effort` key so the persisted
+        // config remains bootable while keeping `base_url`/`api_key_env`/`anthropic_workspace_id`.
+        if provider_kind == BrainProviderKind::Anthropic
+            && validate_anthropic_effort_for_model(&clean_model, parsed.brain.effort.as_deref())
+                .is_err()
+        {
+            let stripped = surgical_remove_toml_section_key(&updated, "brain", "effort");
+            let mut reparsed = match toml::from_str::<Config>(&stripped) {
+                Ok(cfg)
+                    if matches_expected_brain(&cfg) && cfg.brain.effort.is_none() =>
+                {
+                    updated = stripped;
+                    cfg
+                }
+                _ => {
+                    let removals: Vec<&str> = if cross_provider {
+                        CROSS_PROVIDER_STRIP_KEYS.to_vec()
+                    } else {
+                        vec!["effort"]
+                    };
+                    updated = fallback_table_upsert_string_keys(
+                        &existing,
+                        &expanded,
+                        "brain",
+                        &[
+                            ("provider", provider_kind.as_str()),
+                            ("model", clean_model.as_str()),
+                        ],
+                        &removals,
+                    )?;
+                    toml::from_str::<Config>(&updated).map_err(|source| ConfigError::Parse {
+                        path: expanded.clone(),
+                        source,
+                    })?
+                }
+            };
+            validate_config(&mut reparsed).map_err(|r| ConfigError::Validation {
+                path: expanded.clone(),
+                reason: r,
+            })?;
+        } else {
+            return Err(ConfigError::Validation {
+                path: expanded,
+                reason,
+            });
+        }
+    }
+
+    write_atomic_0600_no_symlink(&expanded, updated.as_bytes())
+}
+
+/// Surgically persists `[ui].glow_mode` (`"pill" | "edge" | "off"`) to `config_path` (`0o600`),
+/// preserving all existing comments, formatting, and unrelated sections.
+///
+/// Refuses symlinks on every existing ancestor directory and target file, validates the updated
+/// TOML parses cleanly and passes [`validate_config`] BEFORE atomic rename.
+pub fn persist_glow_mode(config_path: &Path, mode: GlowMode) -> Result<(), ConfigError> {
+    let expanded = expand_tilde(config_path);
+    let _guard = CONFIG_PERSIST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let existing = read_existing_config_no_symlink(&expanded)?;
+
+    let mode_toml = toml::Value::String(mode.as_str().to_string()).to_string();
+    let updates = [("glow_mode", mode_toml)];
+
+    let mut updated = surgical_upsert_toml_section_keys(&existing, "ui", &updates);
+    let mut parsed = match toml::from_str::<Config>(&updated) {
+        Ok(cfg) if cfg.ui.glow_mode == mode => cfg,
+        _ => {
+            updated = fallback_table_upsert_string_keys(
+                &existing,
+                &expanded,
+                "ui",
+                &[("glow_mode", mode.as_str())],
+                &[],
+            )?;
+            toml::from_str::<Config>(&updated).map_err(|source| ConfigError::Parse {
+                path: expanded.clone(),
+                source,
+            })?
+        }
+    };
+
+    validate_config(&mut parsed).map_err(|reason| ConfigError::Validation {
+        path: expanded.clone(),
+        reason,
+    })?;
+    if parsed.ui.glow_mode != mode {
+        return Err(ConfigError::Validation {
+            path: expanded,
+            reason: format!("persisted glow_mode did not match expected '{}'", mode.as_str()),
+        });
+    }
+
+    write_atomic_0600_no_symlink(&expanded, updated.as_bytes())
+}
+
+fn reject_symlink_components(path: &Path) -> Result<(), ConfigError> {
+    let mut prefix = PathBuf::new();
+    for comp in path.components() {
+        prefix.push(comp.as_os_str());
+        match std::fs::symlink_metadata(&prefix) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Err(ConfigError::Io {
+                        path: path.to_path_buf(),
+                        source: std::io::Error::new(
+                            std::io::ErrorKind::InvalidInput,
+                            format!("refusing symlink path component '{}'", prefix.display()),
+                        ),
+                    });
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(source) => {
+                return Err(ConfigError::Io {
+                    path: path.to_path_buf(),
+                    source,
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
+fn read_existing_config_no_symlink(path: &Path) -> Result<String, ConfigError> {
+    reject_symlink_components(path)?;
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(ConfigError::Io {
+                    path: path.to_path_buf(),
+                    source: std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        format!("refusing symlink config file '{}'", path.display()),
+                    ),
+                });
+            }
+            if !meta.file_type().is_file() {
+                return Err(ConfigError::Io {
+                    path: path.to_path_buf(),
+                    source: std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        format!("refusing non-regular config target '{}'", path.display()),
+                    ),
+                });
+            }
+            let raw = std::fs::read_to_string(path).map_err(|source| ConfigError::Io {
+                path: path.to_path_buf(),
+                source,
+            })?;
+            if !raw.trim().is_empty() {
+                toml::from_str::<Config>(&raw).map_err(|source| ConfigError::Parse {
+                    path: path.to_path_buf(),
+                    source,
+                })?;
+            }
+            Ok(raw)
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
+        Err(source) => Err(ConfigError::Io {
+            path: path.to_path_buf(),
+            source,
+        }),
+    }
+}
+
+fn write_atomic_0600_no_symlink(path: &Path, bytes: &[u8]) -> Result<(), ConfigError> {
+    reject_symlink_components(path)?;
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        let existed = parent.exists();
+        std::fs::create_dir_all(parent).map_err(|source| ConfigError::Io {
+            path: path.to_path_buf(),
+            source,
+        })?;
+        #[cfg(unix)]
+        if !existed || parent.file_name().and_then(|n| n.to_str()) == Some("orca") {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700)).map_err(
+                |source| ConfigError::Io {
+                    path: path.to_path_buf(),
+                    source,
+                },
+            )?;
+        }
+    }
+    reject_symlink_components(path)?;
+
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("config.toml");
+    let tmp_name = format!(
+        ".{file_name}.tmp.{}.{}",
+        std::process::id(),
+        uuid::Uuid::new_v4().simple()
+    );
+    let tmp_path = match path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        Some(dir) => dir.join(tmp_name),
+        None => PathBuf::from(tmp_name),
+    };
+
+    let write_res = (|| -> Result<(), ConfigError> {
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut file = opts.open(&tmp_path).map_err(|source| ConfigError::Io {
+            path: path.to_path_buf(),
+            source,
+        })?;
+        file.write_all(bytes).map_err(|source| ConfigError::Io {
+            path: path.to_path_buf(),
+            source,
+        })?;
+        file.flush().map_err(|source| ConfigError::Io {
+            path: path.to_path_buf(),
+            source,
+        })?;
+        let _ = file.sync_all();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            file.set_permissions(std::fs::Permissions::from_mode(0o600))
+                .map_err(|source| ConfigError::Io {
+                    path: path.to_path_buf(),
+                    source,
+                })?;
+        }
+        drop(file);
+        reject_symlink_components(path)?;
+        std::fs::rename(&tmp_path, path).map_err(|source| ConfigError::Io {
+            path: path.to_path_buf(),
+            source,
+        })?;
+        Ok(())
+    })();
+
+    if write_res.is_err() {
+        let _ = std::fs::remove_file(&tmp_path);
+    }
+    write_res
+}
+
+fn fallback_table_upsert_string_keys(
+    existing: &str,
+    path: &Path,
+    section: &str,
+    updates: &[(&str, &str)],
+    removals: &[&str],
+) -> Result<String, ConfigError> {
+    let mut doc: toml::Table = if existing.trim().is_empty() {
+        toml::Table::new()
+    } else {
+        toml::from_str(existing).map_err(|source| ConfigError::Parse {
+            path: path.to_path_buf(),
+            source,
+        })?
+    };
+
+    let entry = doc
+        .entry(section.to_string())
+        .or_insert_with(|| toml::Value::Table(toml::Table::new()));
+    let tbl = entry.as_table_mut().ok_or_else(|| ConfigError::Validation {
+        path: path.to_path_buf(),
+        reason: format!("[{section}] in config.toml is not a TOML table"),
+    })?;
+    for &(k, v) in updates {
+        tbl.insert(k.to_string(), toml::Value::String(v.to_string()));
+    }
+    for &k in removals {
+        tbl.remove(k);
+    }
+    toml::to_string_pretty(&doc).map_err(|err| ConfigError::Validation {
+        path: path.to_path_buf(),
+        reason: format!("failed to serialize updated config.toml: {err}"),
+    })
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MultilineQuote {
+    None,
+    Basic,
+    Literal,
+}
+
+fn advance_toml_multiline_state(line: &str, state: &mut MultilineQuote) {
+    let bytes = line.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        match *state {
+            MultilineQuote::None => {
+                let b = bytes[i];
+                if b == b'#' {
+                    break;
+                }
+                if i + 2 < bytes.len() && &bytes[i..i + 3] == b"\"\"\"" {
+                    *state = MultilineQuote::Basic;
+                    i += 3;
+                    continue;
+                }
+                if i + 2 < bytes.len() && &bytes[i..i + 3] == b"'''" {
+                    *state = MultilineQuote::Literal;
+                    i += 3;
+                    continue;
+                }
+                if b == b'"' {
+                    i += 1;
+                    while i < bytes.len() {
+                        if bytes[i] == b'\\' {
+                            i += 2;
+                            continue;
+                        }
+                        if bytes[i] == b'"' {
+                            i += 1;
+                            break;
+                        }
+                        i += 1;
+                    }
+                    continue;
+                }
+                if b == b'\'' {
+                    i += 1;
+                    while i < bytes.len() {
+                        if bytes[i] == b'\'' {
+                            i += 1;
+                            break;
+                        }
+                        i += 1;
+                    }
+                    continue;
+                }
+                i += 1;
+            }
+            MultilineQuote::Basic => {
+                if bytes[i] == b'\\' {
+                    i += 2;
+                    continue;
+                }
+                if i + 2 < bytes.len() && &bytes[i..i + 3] == b"\"\"\"" {
+                    let mut run = 3;
+                    while i + run < bytes.len() && bytes[i + run] == b'"' {
+                        run += 1;
+                    }
+                    *state = MultilineQuote::None;
+                    i += run;
+                    continue;
+                }
+                i += 1;
+            }
+            MultilineQuote::Literal => {
+                if i + 2 < bytes.len() && &bytes[i..i + 3] == b"'''" {
+                    let mut run = 3;
+                    while i + run < bytes.len() && bytes[i + run] == b'\'' {
+                        run += 1;
+                    }
+                    *state = MultilineQuote::None;
+                    i += run;
+                    continue;
+                }
+                i += 1;
+            }
+        }
+    }
+}
+
+fn parse_toml_section_header(line: &str) -> Option<&str> {
+    let trimmed = line.trim();
+    if trimmed.starts_with('[') && !trimmed.starts_with("[[") {
+        let end = trimmed.find(']')?;
+        let after = trimmed[end + 1..].trim();
+        if after.is_empty() || after.starts_with('#') {
+            return Some(trimmed[1..end].trim());
+        }
+    }
+    None
+}
+
+fn is_active_toml_key_line(line: &str, key: &str) -> bool {
+    let trimmed = line.trim_start();
+    if trimmed.starts_with('#') {
+        return false;
+    }
+    let Some(rest) = trimmed.strip_prefix(key) else {
+        return false;
+    };
+    rest.trim_start().starts_with('=')
+}
+
+fn split_inline_comment_suffix(line: &str) -> (&str, &str) {
+    let bytes = line.as_bytes();
+    let mut i = 0usize;
+    let mut in_basic = false;
+    let mut in_literal = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_basic {
+            if b == b'\\' {
+                i += 2;
+                continue;
+            }
+            if b == b'"' {
+                in_basic = false;
+            }
+            i += 1;
+            continue;
+        }
+        if in_literal {
+            if b == b'\'' {
+                in_literal = false;
+            }
+            i += 1;
+            continue;
+        }
+        match b {
+            b'"' => in_basic = true,
+            b'\'' => in_literal = true,
+            b'#' => {
+                let mut start = i;
+                while start > 0 && matches!(bytes[start - 1], b' ' | b'\t') {
+                    start -= 1;
+                }
+                return (&line[..start], &line[start..]);
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    (line, "")
+}
+
+fn format_updated_toml_key_line(orig_line: &str, key: &str, value_literal: &str) -> String {
+    let indent_len = orig_line.len() - orig_line.trim_start_matches([' ', '\t']).len();
+    let indent = &orig_line[..indent_len];
+    let (_, comment_suffix) = split_inline_comment_suffix(orig_line);
+    format!("{indent}{key} = {value_literal}{comment_suffix}")
+}
+
+fn surgical_upsert_toml_section_keys(
+    existing: &str,
+    section: &str,
+    updates: &[(&str, String)],
+) -> String {
+    let line_ending = if existing.contains("\r\n") {
+        "\r\n"
+    } else {
+        "\n"
+    };
+    let had_trailing_newline = existing.ends_with('\n') || existing.is_empty();
+    let orig_lines: Vec<&str> = existing.lines().collect();
+
+    let mut out_lines: Vec<String> = Vec::with_capacity(orig_lines.len() + updates.len() + 2);
+    let mut in_section = false;
+    let mut found_section = false;
+    let mut inserted_missing = false;
+    let mut updated_flags = vec![false; updates.len()];
+    let mut ml_state = MultilineQuote::None;
+    let mut skip_multiline_continuation = false;
+
+    for line in orig_lines {
+        if skip_multiline_continuation {
+            advance_toml_multiline_state(line, &mut ml_state);
+            if ml_state == MultilineQuote::None {
+                skip_multiline_continuation = false;
+            }
+            continue;
+        }
+
+        let inside_multiline = ml_state != MultilineQuote::None;
+        if !inside_multiline {
+            if let Some(sec) = parse_toml_section_header(line) {
+                if in_section && !inserted_missing {
+                    insert_missing_section_keys(&mut out_lines, updates, &updated_flags);
+                    inserted_missing = true;
+                }
+                in_section = sec == section;
+                if in_section {
+                    found_section = true;
+                }
+                out_lines.push(line.to_string());
+                advance_toml_multiline_state(line, &mut ml_state);
+                continue;
+            }
+            if line.trim_start().starts_with("[[") && in_section {
+                if !inserted_missing {
+                    insert_missing_section_keys(&mut out_lines, updates, &updated_flags);
+                    inserted_missing = true;
+                }
+                in_section = false;
+                out_lines.push(line.to_string());
+                advance_toml_multiline_state(line, &mut ml_state);
+                continue;
+            }
+            if in_section {
+                let mut matched = None;
+                for (i, (key, _)) in updates.iter().enumerate() {
+                    if !updated_flags[i] && is_active_toml_key_line(line, key) {
+                        matched = Some(i);
+                        break;
+                    }
+                }
+                if let Some(i) = matched {
+                    updated_flags[i] = true;
+                    let (key, ref value_literal) = updates[i];
+                    let mut probe_state = MultilineQuote::None;
+                    advance_toml_multiline_state(line, &mut probe_state);
+                    if probe_state != MultilineQuote::None {
+                        ml_state = probe_state;
+                        skip_multiline_continuation = true;
+                        let indent_len = line.len() - line.trim_start_matches([' ', '\t']).len();
+                        let indent = &line[..indent_len];
+                        out_lines.push(format!("{indent}{key} = {value_literal}"));
+                    } else {
+                        out_lines.push(format_updated_toml_key_line(line, key, value_literal));
+                    }
+                    continue;
+                }
+            }
+        }
+
+        out_lines.push(line.to_string());
+        advance_toml_multiline_state(line, &mut ml_state);
+    }
+
+    if found_section {
+        if !inserted_missing {
+            insert_missing_section_keys(&mut out_lines, updates, &updated_flags);
+        }
+    } else {
+        if !out_lines.is_empty() && !out_lines.last().is_some_and(|l| l.trim().is_empty()) {
+            out_lines.push(String::new());
+        }
+        out_lines.push(format!("[{section}]"));
+        for (key, value_literal) in updates {
+            out_lines.push(format!("{key} = {value_literal}"));
+        }
+    }
+
+    let mut out = out_lines.join(line_ending);
+    if had_trailing_newline && !out.is_empty() && !out.ends_with('\n') {
+        out.push_str(line_ending);
+    }
+    out
+}
+
+fn insert_missing_section_keys(
+    out_lines: &mut Vec<String>,
+    updates: &[(&str, String)],
+    updated_flags: &[bool],
+) {
+    let missing: Vec<String> = updates
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| !updated_flags[*i])
+        .map(|(_, (key, val))| format!("{key} = {val}"))
+        .collect();
+    if missing.is_empty() {
+        return;
+    }
+    // Insert right before trailing blank lines preceding the next section header.
+    let mut pos = out_lines.len();
+    while pos > 0 && out_lines[pos - 1].trim().is_empty() {
+        pos -= 1;
+    }
+    for (offset, line) in missing.into_iter().enumerate() {
+        out_lines.insert(pos + offset, line);
+    }
+}
+
+fn surgical_remove_toml_section_key(existing: &str, section: &str, key: &str) -> String {
+    let line_ending = if existing.contains("\r\n") {
+        "\r\n"
+    } else {
+        "\n"
+    };
+    let had_trailing_newline = existing.ends_with('\n') || existing.is_empty();
+    let mut out_lines: Vec<String> = Vec::new();
+    let mut in_section = false;
+    let mut ml_state = MultilineQuote::None;
+    let mut skip_multiline_continuation = false;
+
+    for line in existing.lines() {
+        if skip_multiline_continuation {
+            advance_toml_multiline_state(line, &mut ml_state);
+            if ml_state == MultilineQuote::None {
+                skip_multiline_continuation = false;
+            }
+            continue;
+        }
+        let inside_multiline = ml_state != MultilineQuote::None;
+        if !inside_multiline {
+            if let Some(sec) = parse_toml_section_header(line) {
+                in_section = sec == section;
+                out_lines.push(line.to_string());
+                advance_toml_multiline_state(line, &mut ml_state);
+                continue;
+            }
+            if line.trim_start().starts_with("[[") && in_section {
+                in_section = false;
+                out_lines.push(line.to_string());
+                advance_toml_multiline_state(line, &mut ml_state);
+                continue;
+            }
+            if in_section && is_active_toml_key_line(line, key) {
+                advance_toml_multiline_state(line, &mut ml_state);
+                if ml_state != MultilineQuote::None {
+                    skip_multiline_continuation = true;
+                }
+                continue;
+            }
+        }
+        out_lines.push(line.to_string());
+        advance_toml_multiline_state(line, &mut ml_state);
+    }
+
+    let mut out = out_lines.join(line_ending);
+    if had_trailing_newline && !out.is_empty() && !out.ends_with('\n') {
+        out.push_str(line_ending);
+    }
+    out
 }
 
 #[cfg(test)]
@@ -1873,5 +2891,550 @@ inpt_per_1m = 9.9
         assert!(find_unknown_config_keys("[broken = ").is_empty());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn persist_brain_selection_preserves_comments_sibling_keys_and_round_trips() {
+        let dir = std::env::temp_dir().join(format!("orca-cfg-persist-brain-{}", uuid::Uuid::new_v4()));
+        let orca_dir = dir.join("orca");
+        std::fs::create_dir_all(&orca_dir).unwrap();
+        let path = orca_dir.join("config.toml");
+
+        let original = r#"# Top-level user comment must stay intact
+hyprland_escape_submap = "orca_active"
+
+[gemini]
+# Multiline prompt containing a decoy [brain] block must never be altered
+system_prompt = """
+Keep answers short.
+[brain]
+provider = "decoy"
+model = "decoy-model"
+"""
+model = "gemini-3.5-flash-lite"
+
+[brain]
+# User comment inside [brain]
+provider = "anthropic"   # inline provider comment
+model = "claude-haiku-5-5"
+effort = "low"
+base_url = "https://proxy.example.invalid/v1"
+api_key_env = "CUSTOM_BRAIN_KEY"
+anthropic_workspace_id = "ws_demo_123"
+
+[ui]
+glow_mode = "edge" # keep ui section intact
+"#;
+        std::fs::write(&path, original).unwrap();
+
+        // Same-provider switch (Haiku -> Sonnet) preserves base_url, api_key_env,
+        // anthropic_workspace_id, compatible effort, comments, and sibling sections.
+        persist_brain_selection(&path, "anthropic", "claude-sonnet-5-5").unwrap();
+
+        let saved = std::fs::read_to_string(&path).unwrap();
+        assert!(saved.contains("# Top-level user comment must stay intact"));
+        assert!(saved.contains("# User comment inside [brain]"));
+        assert!(saved.contains("provider = \"anthropic\"   # inline provider comment"));
+        assert!(saved.contains("model = \"claude-sonnet-5-5\""));
+        assert!(saved.contains("effort = \"low\""));
+        assert!(saved.contains("base_url = \"https://proxy.example.invalid/v1\""));
+        assert!(saved.contains("api_key_env = \"CUSTOM_BRAIN_KEY\""));
+        assert!(saved.contains("anthropic_workspace_id = \"ws_demo_123\""));
+        assert!(saved.contains("provider = \"decoy\"\nmodel = \"decoy-model\""));
+        assert!(saved.contains("glow_mode = \"edge\" # keep ui section intact"));
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let file_mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(file_mode, 0o600);
+        }
+
+        // No leftover temp files in directory.
+        let entries: Vec<String> = std::fs::read_dir(&orca_dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(entries, vec!["config.toml"]);
+
+        let reloaded = load_config_read_only(Some(&path)).unwrap();
+        assert_eq!(reloaded.effective_brain_provider(), BrainProviderKind::Anthropic);
+        assert_eq!(reloaded.effective_brain_model(), "claude-sonnet-5-5");
+        assert_eq!(reloaded.brain.effort.as_deref(), Some("low"));
+        assert_eq!(
+            reloaded.brain.base_url.as_deref(),
+            Some("https://proxy.example.invalid/v1")
+        );
+        assert_eq!(
+            reloaded.brain.api_key_env.as_deref(),
+            Some("CUSTOM_BRAIN_KEY")
+        );
+        assert_eq!(
+            reloaded.brain.anthropic_workspace_id.as_deref(),
+            Some("ws_demo_123")
+        );
+        assert_eq!(reloaded.ui.glow_mode, GlowMode::Edge);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn persist_brain_selection_strips_provider_specific_keys_on_cross_provider_switch() {
+        let dir = std::env::temp_dir().join(format!("orca-cfg-cross-prov-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // 1. Cross-provider switch `openai_compatible` -> `anthropic` MUST strip old `base_url`,
+        //    inline `api_key`, `api_key_env`, and `effort`, while preserving unrelated comments,
+        //    decoy multiline strings, `anthropic_workspace_id`, and sibling sections.
+        let compat_path = dir.join("compat.toml");
+        std::fs::write(
+            &compat_path,
+            r#"# Keep top-level comment
+[gemini]
+system_prompt = """
+[brain]
+base_url = "https://decoy.example.invalid/v1"
+"""
+model = "gemini-3.5-flash-lite"
+
+[brain]
+# Keep brain comment
+provider = "openai_compatible"   # provider inline comment
+model = "ollama/qwen3:8b"
+base_url = "http://127.0.0.1:11434/v1"
+api_key = "sk-old-inline-secret"
+api_key_env = "OPENROUTER_API_KEY"
+effort = "high"
+anthropic_workspace_id = "ws_keep_me"
+
+[ui]
+glow_mode = "edge"
+"#,
+        )
+        .unwrap();
+
+        persist_brain_selection(&compat_path, "anthropic", "claude-haiku-5-5").unwrap();
+        let saved = std::fs::read_to_string(&compat_path).unwrap();
+        assert!(saved.contains("# Keep top-level comment"));
+        assert!(saved.contains("# Keep brain comment"));
+        assert!(saved.contains("provider = \"anthropic\"   # provider inline comment"));
+        assert!(saved.contains("model = \"claude-haiku-5-5\""));
+        assert!(saved.contains("base_url = \"https://decoy.example.invalid/v1\""));
+        assert!(saved.contains("anthropic_workspace_id = \"ws_keep_me\""));
+        assert!(saved.contains("glow_mode = \"edge\""));
+        assert!(!saved.contains("127.0.0.1:11434"));
+        assert!(!saved.contains("sk-old-inline-secret"));
+        assert!(!saved.contains("OPENROUTER_API_KEY"));
+        assert!(!saved.contains("effort = \"high\""));
+
+        let reloaded = load_config_read_only(Some(&compat_path)).unwrap();
+        assert_eq!(reloaded.effective_brain_provider(), BrainProviderKind::Anthropic);
+        assert_eq!(reloaded.effective_brain_model(), "claude-haiku-5-5");
+        assert_eq!(reloaded.brain.base_url, None);
+        assert_eq!(reloaded.brain.api_key_env, None);
+        assert_eq!(reloaded.brain.effort, None);
+        assert_eq!(
+            reloaded.brain.anthropic_workspace_id.as_deref(),
+            Some("ws_keep_me")
+        );
+        // Verify raw TOML has no persisted inline api_key (independent of host env vars).
+        let raw_cfg: Config = toml::from_str(&saved).unwrap();
+        assert_eq!(raw_cfg.brain.api_key, None);
+        assert_eq!(raw_cfg.brain.base_url, None);
+        assert_eq!(raw_cfg.brain.api_key_env, None);
+        assert_eq!(raw_cfg.brain.effort, None);
+
+        // 2. Cross-provider switch Anthropic Opus (`effort = "max"`) -> OpenAI MUST strip
+        //    `effort = "max"` as well as old `base_url`/`api_key`/`api_key_env` so restart never
+        //    sends `reasoning.effort = "max"` (HTTP 400) to OpenAI.
+        let opus_path = dir.join("opus-to-openai.toml");
+        std::fs::write(
+            &opus_path,
+            "# keep comment\n[brain]\nprovider = \"anthropic\"\nmodel = \"claude-opus-5-5\"\neffort = \"max\"\nbase_url = \"https://anthropic-proxy.example.invalid\"\napi_key = \"sk-ant-inline\"\napi_key_env = \"CUSTOM_ANT_KEY\"\nanthropic_workspace_id = \"ws_opus\"\n\n[ui]\nglow_mode = \"pill\"\n",
+        )
+        .unwrap();
+        persist_brain_selection(&opus_path, "openai", "gpt-6-luna").unwrap();
+        let saved_openai = std::fs::read_to_string(&opus_path).unwrap();
+        assert!(saved_openai.contains("# keep comment"));
+        assert!(saved_openai.contains("anthropic_workspace_id = \"ws_opus\""));
+        assert!(saved_openai.contains("glow_mode = \"pill\""));
+        let raw_openai: Config = toml::from_str(&saved_openai).unwrap();
+        assert_eq!(raw_openai.effective_brain_provider(), BrainProviderKind::Openai);
+        assert_eq!(raw_openai.effective_brain_model(), "gpt-6-luna");
+        assert_eq!(raw_openai.brain.base_url, None);
+        assert_eq!(raw_openai.brain.api_key, None);
+        assert_eq!(raw_openai.brain.api_key_env, None);
+        assert_eq!(raw_openai.brain.effort, None);
+
+        // 3. Persisted `[brain]` with absent `provider` defaults to `gemini`; switching to
+        //    `anthropic` detects the cross-provider boundary and strips provider-specific keys.
+        let implicit_gem_path = dir.join("implicit-gemini.toml");
+        std::fs::write(
+            &implicit_gem_path,
+            "[brain]\nmodel = \"gemini-3.5-flash-lite\"\nbase_url = \"https://gem-proxy.example.invalid\"\napi_key = \"gem-inline\"\napi_key_env = \"CUSTOM_GEM\"\neffort = \"low\"\n",
+        )
+        .unwrap();
+        persist_brain_selection(&implicit_gem_path, "anthropic", "claude-sonnet-5-5").unwrap();
+        let raw_after_gem: Config =
+            toml::from_str(&std::fs::read_to_string(&implicit_gem_path).unwrap()).unwrap();
+        assert_eq!(
+            raw_after_gem.effective_brain_provider(),
+            BrainProviderKind::Anthropic
+        );
+        assert_eq!(raw_after_gem.brain.base_url, None);
+        assert_eq!(raw_after_gem.brain.api_key, None);
+        assert_eq!(raw_after_gem.brain.api_key_env, None);
+        assert_eq!(raw_after_gem.brain.effort, None);
+
+        // 4. Inline table `brain = { ... }` cross-provider switch triggers fallback table rewrite
+        //    and still strips all provider-specific keys cleanly.
+        let inline_path = dir.join("inline-table.toml");
+        std::fs::write(
+            &inline_path,
+            "brain = { provider = \"openai_compatible\", model = \"qwen3\", base_url = \"http://127.0.0.1:11434/v1\", api_key = \"sk-local\", api_key_env = \"LOCAL_KEY\", effort = \"max\" }\n",
+        )
+        .unwrap();
+        persist_brain_selection(&inline_path, "openai", "gpt-6-luna").unwrap();
+        let raw_inline: Config =
+            toml::from_str(&std::fs::read_to_string(&inline_path).unwrap()).unwrap();
+        assert_eq!(raw_inline.effective_brain_provider(), BrainProviderKind::Openai);
+        assert_eq!(raw_inline.effective_brain_model(), "gpt-6-luna");
+        assert_eq!(raw_inline.brain.base_url, None);
+        assert_eq!(raw_inline.brain.api_key, None);
+        assert_eq!(raw_inline.brain.api_key_env, None);
+        assert_eq!(raw_inline.brain.effort, None);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn build_candidate_brain_config_clears_cross_provider_effort_and_preserves_non_brain_overrides()
+    {
+        let mut base = Config::default();
+        base.brain.provider = Some(BrainProviderKind::Anthropic);
+        base.brain.model = Some("claude-opus-5-5".to_string());
+        base.brain.effort = Some("max".to_string());
+        base.brain.base_url = Some("https://anthropic-proxy.example.invalid".to_string());
+        base.brain.api_key = Some("sk-ant-inline".to_string());
+        base.brain.api_key_env = Some("CUSTOM_ANT_KEY".to_string());
+        base.brain.anthropic_workspace_id = Some("ws_custom".to_string());
+        // Simulate CLI overrides & expanded paths that MUST NOT be clobbered by env vars.
+        base.ipc.socket_path = PathBuf::from("/run/custom-cli/orca.sock");
+        base.ledger.db_path = PathBuf::from("/var/tmp/custom-cli/ledger.db");
+        base.files.db_path = PathBuf::from("/var/tmp/custom-cli/files.db");
+        base.wake.models_dir = PathBuf::from("/opt/custom/models");
+        base.tts.models_dir = PathBuf::from("/opt/custom/models");
+        base.embeddings.models_dir = PathBuf::from("/opt/custom/models");
+        base.wake.ort_dylib_path = PathBuf::from("/opt/custom/libonnxruntime.so");
+        base.browser.socket_path = Some("/run/custom-cli/browser.sock".to_string());
+
+        let startup_brain = base.brain.clone();
+        let env = HashMap::from([
+            ("OPENAI_API_KEY", "sk-openai-test".to_string()),
+            ("ANTHROPIC_API_KEY", "sk-ant-env-test".to_string()),
+            ("CUSTOM_ANT_KEY", "sk-ant-custom-env".to_string()),
+            ("ORCA_SOCKET_PATH", "~/unexpanded-env.sock".to_string()),
+            ("ORCA_LEDGER_DB", "~/unexpanded-ledger.db".to_string()),
+            ("ORCA_FILE_INDEX_DB", "~/unexpanded-files.db".to_string()),
+            ("ORCA_MODELS_DIR", "~/unexpanded-models".to_string()),
+            ("ORT_DYLIB_PATH", "~/unexpanded-ort.so".to_string()),
+            ("ORCA_BROWSER_SOCKET", "~/unexpanded-browser.sock".to_string()),
+            ("ORCA_GEMINI_MODEL", "gemini-override-ignored".to_string()),
+        ]);
+
+        // 1. Cross-provider Anthropic Opus (`effort = "max"`) -> OpenAI clears `effort`,
+        //    `base_url`, `api_key_env`, and old inline `api_key`, resolves `OPENAI_API_KEY`,
+        //    and leaves ALL non-brain CLI overrides completely intact!
+        let to_openai = build_candidate_brain_config(
+            &base,
+            Some(&startup_brain),
+            None,
+            BrainProviderKind::Openai,
+            "gpt-6-luna",
+            |k| env.get(k).cloned(),
+        )
+        .unwrap();
+        assert_eq!(to_openai.effective_brain_provider(), BrainProviderKind::Openai);
+        assert_eq!(to_openai.effective_brain_model(), "gpt-6-luna");
+        assert_eq!(to_openai.brain.effort, None);
+        assert_eq!(to_openai.brain.base_url, None);
+        assert_eq!(to_openai.brain.api_key_env, None);
+        assert_eq!(to_openai.brain.api_key.as_deref(), Some("sk-openai-test"));
+        assert_eq!(to_openai.ipc.socket_path, PathBuf::from("/run/custom-cli/orca.sock"));
+        assert_eq!(to_openai.ledger.db_path, PathBuf::from("/var/tmp/custom-cli/ledger.db"));
+        assert_eq!(to_openai.files.db_path, PathBuf::from("/var/tmp/custom-cli/files.db"));
+        assert_eq!(to_openai.wake.models_dir, PathBuf::from("/opt/custom/models"));
+        assert_eq!(to_openai.tts.models_dir, PathBuf::from("/opt/custom/models"));
+        assert_eq!(to_openai.embeddings.models_dir, PathBuf::from("/opt/custom/models"));
+        assert_eq!(
+            to_openai.wake.ort_dylib_path,
+            PathBuf::from("/opt/custom/libonnxruntime.so")
+        );
+        assert_eq!(
+            to_openai.browser.socket_path.as_deref(),
+            Some("/run/custom-cli/browser.sock")
+        );
+
+        // Also verified when `startup_brain_cfg` is None.
+        let to_openai_no_startup = build_candidate_brain_config(
+            &base,
+            None,
+            None,
+            BrainProviderKind::Openai,
+            "gpt-6-luna",
+            |k| env.get(k).cloned(),
+        )
+        .unwrap();
+        assert_eq!(to_openai_no_startup.brain.effort, None);
+        assert_eq!(to_openai_no_startup.brain.base_url, None);
+        assert_eq!(
+            to_openai_no_startup.ipc.socket_path,
+            PathBuf::from("/run/custom-cli/orca.sock")
+        );
+
+        // 2. Same-provider Anthropic Opus (`effort = "max"`) -> Haiku/Sonnet clears incompatible
+        //    effort while preserving `base_url`, `api_key_env`, and `anthropic_workspace_id`.
+        for model in ["claude-haiku-5-5", "claude-sonnet-5-5"] {
+            let cand = build_candidate_brain_config(
+                &base,
+                Some(&startup_brain),
+                None,
+                BrainProviderKind::Anthropic,
+                model,
+                |k| env.get(k).cloned(),
+            )
+            .unwrap();
+            assert_eq!(cand.brain.effort, None);
+            assert_eq!(
+                cand.brain.base_url.as_deref(),
+                Some("https://anthropic-proxy.example.invalid")
+            );
+            assert_eq!(cand.brain.api_key_env.as_deref(), Some("CUSTOM_ANT_KEY"));
+            assert_eq!(cand.brain.anthropic_workspace_id.as_deref(), Some("ws_custom"));
+        }
+
+        // 3. Same-provider Anthropic with compatible effort (`"low"`) keeps effort + sibling keys.
+        let mut base_low = base.clone();
+        base_low.brain.effort = Some("low".to_string());
+        let startup_low = base_low.brain.clone();
+        let to_sonnet = build_candidate_brain_config(
+            &base_low,
+            Some(&startup_low),
+            None,
+            BrainProviderKind::Anthropic,
+            "claude-sonnet-5-5",
+            |k| env.get(k).cloned(),
+        )
+        .unwrap();
+        assert_eq!(to_sonnet.brain.effort.as_deref(), Some("low"));
+        assert_eq!(
+            to_sonnet.brain.base_url.as_deref(),
+            Some("https://anthropic-proxy.example.invalid")
+        );
+        assert_eq!(to_sonnet.brain.anthropic_workspace_id.as_deref(), Some("ws_custom"));
+    }
+
+    #[test]
+    fn persist_brain_selection_creates_missing_file_and_appends_section_when_absent() {
+        let dir = std::env::temp_dir().join(format!("orca-cfg-persist-create-{}", uuid::Uuid::new_v4()));
+        let missing_path = dir.join("orca").join("config.toml");
+
+        // 1. Creates missing directory (0700) and file (0600) cleanly.
+        persist_brain_selection(&missing_path, "openai", "gpt-6-luna").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let dir_mode = std::fs::metadata(missing_path.parent().unwrap())
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            let file_mode = std::fs::metadata(&missing_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(dir_mode, 0o700);
+            assert_eq!(file_mode, 0o600);
+        }
+        let cfg = load_config_read_only(Some(&missing_path)).unwrap();
+        assert_eq!(cfg.effective_brain_provider(), BrainProviderKind::Openai);
+        assert_eq!(cfg.effective_brain_model(), "gpt-6-luna");
+
+        // 2. Appends [brain] without clobbering commented `# [brain]` examples.
+        let commented_path = dir.join("commented.toml");
+        let commented = "# Example:\n# [brain]\n# provider = \"gemini\"\n\n[ui]\nglow_mode = \"pill\"\n";
+        std::fs::write(&commented_path, commented).unwrap();
+        persist_brain_selection(&commented_path, "anthropic", "claude-haiku-5-5").unwrap();
+        let saved = std::fs::read_to_string(&commented_path).unwrap();
+        assert!(saved.contains("# [brain]\n# provider = \"gemini\""));
+        let reloaded = load_config_read_only(Some(&commented_path)).unwrap();
+        assert_eq!(reloaded.effective_brain_provider(), BrainProviderKind::Anthropic);
+        assert_eq!(reloaded.effective_brain_model(), "claude-haiku-5-5");
+        assert_eq!(reloaded.ui.glow_mode, GlowMode::Pill);
+
+        // 3. Switching from Opus (`effort = "max"`) to Haiku clears incompatible effort cleanly.
+        let opus_path = dir.join("opus.toml");
+        std::fs::write(
+            &opus_path,
+            "[brain]\nprovider = \"anthropic\"\nmodel = \"claude-opus-5-5\"\neffort = \"max\"\n",
+        )
+        .unwrap();
+        persist_brain_selection(&opus_path, "anthropic", "claude-haiku-5-5").unwrap();
+        let haiku_cfg = load_config_read_only(Some(&opus_path)).unwrap();
+        assert_eq!(haiku_cfg.effective_brain_model(), "claude-haiku-5-5");
+        assert_eq!(haiku_cfg.brain.effort, None);
+
+        // 4. Rejects invalid provider or unsafe model without mutating file.
+        let before = std::fs::read_to_string(&opus_path).unwrap();
+        assert!(matches!(
+            persist_brain_selection(&opus_path, "bogus", "claude-haiku-5-5"),
+            Err(ConfigError::Validation { .. })
+        ));
+        assert!(matches!(
+            persist_brain_selection(&opus_path, "gemini", ""),
+            Err(ConfigError::Validation { .. })
+        ));
+        assert!(matches!(
+            persist_brain_selection(&opus_path, "gemini", "bad model"),
+            Err(ConfigError::Validation { .. })
+        ));
+        assert!(matches!(
+            persist_brain_selection(&opus_path, "gemini", "bad\n[ui]\nglow_mode=\"off\""),
+            Err(ConfigError::Validation { .. })
+        ));
+        assert!(matches!(
+            persist_brain_selection(&opus_path, "gemini", &"a".repeat(129)),
+            Err(ConfigError::Validation { .. })
+        ));
+        assert_eq!(std::fs::read_to_string(&opus_path).unwrap(), before);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn persist_glow_mode_updates_creates_preserves_comments_and_round_trips() {
+        let dir = std::env::temp_dir().join(format!("orca-cfg-persist-glow-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // 1. Existing [ui] section preserves inline comments and unrelated sections.
+        let path = dir.join("config.toml");
+        std::fs::write(
+            &path,
+            "# keep header\n[brain]\nprovider = \"gemini\"\n\n[ui]\n# glow comment\nglow_mode = \"pill\"   # inline glow comment\n",
+        )
+        .unwrap();
+
+        for mode in [GlowMode::Edge, GlowMode::Off, GlowMode::Pill] {
+            persist_glow_mode(&path, mode).unwrap();
+            let raw = std::fs::read_to_string(&path).unwrap();
+            assert!(raw.contains("# keep header"));
+            assert!(raw.contains("# glow comment"));
+            assert!(raw.contains("# inline glow comment"));
+            let reloaded = load_config_read_only(Some(&path)).unwrap();
+            assert_eq!(reloaded.ui.glow_mode, mode);
+            assert_eq!(reloaded.effective_brain_provider(), BrainProviderKind::Gemini);
+        }
+
+        // 2. Creates file + [ui] section cleanly when absent.
+        let fresh = dir.join("nested").join("orca").join("config.toml");
+        persist_glow_mode(&fresh, GlowMode::Edge).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let file_mode = std::fs::metadata(&fresh).unwrap().permissions().mode() & 0o777;
+            assert_eq!(file_mode, 0o600);
+        }
+        let reloaded = load_config_read_only(Some(&fresh)).unwrap();
+        assert_eq!(reloaded.ui.glow_mode, GlowMode::Edge);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn persist_helpers_refuse_symlink_target_and_symlink_parent_directories() {
+        use std::os::unix::fs::symlink;
+
+        let dir = std::env::temp_dir().join(format!("orca-cfg-symlink-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // 1. Symlink target file MUST be rejected without mutating target.
+        let real_file = dir.join("real.toml");
+        std::fs::write(&real_file, "[ui]\nglow_mode = \"pill\"\n").unwrap();
+        let link_file = dir.join("link.toml");
+        symlink(&real_file, &link_file).unwrap();
+
+        assert!(persist_brain_selection(&link_file, "anthropic", "claude-haiku-5-5").is_err());
+        assert!(persist_glow_mode(&link_file, GlowMode::Off).is_err());
+        assert_eq!(
+            std::fs::read_to_string(&real_file).unwrap(),
+            "[ui]\nglow_mode = \"pill\"\n"
+        );
+
+        // 2. Symlink parent directory MUST be rejected without creating or modifying files inside.
+        let real_parent = dir.join("real-dir");
+        std::fs::create_dir_all(&real_parent).unwrap();
+        let link_parent = dir.join("link-dir");
+        symlink(&real_parent, &link_parent).unwrap();
+        let nested_under_symlink = link_parent.join("config.toml");
+
+        assert!(persist_brain_selection(&nested_under_symlink, "openai", "gpt-6-luna").is_err());
+        assert!(persist_glow_mode(&nested_under_symlink, GlowMode::Edge).is_err());
+        assert!(!real_parent.join("config.toml").exists());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn build_brain_options_checks_keys_without_cross_leaking_and_includes_custom_model() {
+        let mut cfg = Config::default();
+        cfg.brain.provider = Some(BrainProviderKind::OpenaiCompatible);
+        cfg.brain.model = Some("ollama/qwen3:8b".to_string());
+        cfg.brain.base_url = Some("http://127.0.0.1:11434/v1".to_string());
+        let startup_brain = cfg.brain.clone();
+
+        let env = HashMap::from([
+            ("GEMINI_API_KEY", "test-gem-secret-value".to_string()),
+            ("ANTHROPIC_API_KEY", "test-ant-secret-value".to_string()),
+        ]);
+
+        let custom_startup = (BrainProviderKind::OpenaiCompatible, "ollama/qwen3:8b".to_string());
+        let opts = build_brain_options_with_env(
+            &cfg,
+            Some(&startup_brain),
+            None,
+            Some(&custom_startup),
+            ("gemini", "gemini-3.5-flash-lite"),
+            |k| env.get(k).cloned(),
+        );
+
+        assert_eq!(opts.len(), 5);
+        assert_eq!(opts[0].provider, "gemini");
+        assert_eq!(opts[0].model, "gemini-3.5-flash-lite");
+        assert_eq!(opts[0].label, "Gemini 3.5 Flash-Lite");
+        assert_eq!(opts[0].short_label, "Gemini");
+        assert!(opts[0].available);
+
+        assert_eq!(opts[1].provider, "anthropic");
+        assert_eq!(opts[1].model, "claude-haiku-5-5");
+        assert_eq!(opts[1].short_label, "Haiku 5.5");
+        assert!(opts[1].available);
+
+        assert_eq!(opts[2].provider, "anthropic");
+        assert_eq!(opts[2].model, "claude-sonnet-5-5");
+        assert_eq!(opts[2].short_label, "Sonnet 5.5");
+        assert!(opts[2].available);
+
+        assert_eq!(opts[3].provider, "openai");
+        assert_eq!(opts[3].model, "gpt-6-luna");
+        assert!(!opts[3].available, "OpenAI key is unset so must be unavailable");
+
+        assert_eq!(opts[4].provider, "openai_compatible");
+        assert_eq!(opts[4].model, "ollama/qwen3:8b");
+        assert_eq!(opts[4].short_label, "qwen3:8b");
+        assert!(opts[4].available, "local loopback Ollama should be available");
+
+        // Zero secrets or URLs in serialized options.
+        let json = serde_json::to_string(&opts).unwrap();
+        assert!(!json.contains("test-gem-secret-value"));
+        assert!(!json.contains("test-ant-secret-value"));
+        assert!(!json.contains("127.0.0.1"));
     }
 }

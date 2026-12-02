@@ -370,7 +370,7 @@ impl HarnessAdapter for CodexAdapter {
         })?;
         let argv = build_codex_argv(&req)?;
 
-        let prepared_staging = if req.worker_sandbox != crate::harness::WorkerSandboxMode::Off {
+        let mut session_staging = if req.worker_sandbox != crate::harness::WorkerSandboxMode::Off {
             Some(crate::harness::sandbox::SessionStaging::prepare(
                 crate::harness::sandbox::HarnessKind::Codex,
                 &req.job_id,
@@ -390,46 +390,35 @@ impl HarnessAdapter for CodexAdapter {
             bwrap_bin: None,
             pasta_bin: None,
             config: self.sandbox_config.clone(),
-            session_staging_dir: prepared_staging
+            session_staging_dir: session_staging
                 .as_ref()
                 .map(|s| s.session_dir().to_path_buf()),
-            empty_history_file: prepared_staging
+            empty_history_file: session_staging
                 .as_ref()
                 .map(|s| s.empty_history_file().to_path_buf()),
+            agy_conversations_staging_dir: None,
+            agy_ephemeral_masks_dir: None,
         };
-        let built = crate::harness::sandbox::build_sandboxed_command_with_meta(
+
+        let started = Instant::now();
+        let mut spawned = crate::harness::sandbox::spawn_sandboxed_child(
             &bin,
             &argv,
             &sandbox_spec,
-        )?;
-        let mut cmd = built.command;
-        let session_staging = if built.staging_mounted {
-            prepared_staging
-        } else {
-            drop(prepared_staging);
-            None
-        };
-        cmd.stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true);
-
-        #[cfg(unix)]
-        {
-            use std::os::unix::process::CommandExt;
-            cmd.as_std_mut().process_group(0);
+            Stdio::null(),
+            Stdio::piped(),
+            Stdio::piped(),
+        )
+        .await?;
+        if !spawned.staging_mounted {
+            session_staging = None;
         }
+        let pid = spawned.child.id();
 
-        let started = Instant::now();
-        let mut child = cmd
-            .spawn()
-            .map_err(|e| HarnessError::SpawnFailed(format!("failed to spawn codex: {e}")))?;
-        let pid = child.id();
-
-        let stdout = child.stdout.take().ok_or_else(|| {
+        let stdout = spawned.child.stdout.take().ok_or_else(|| {
             HarnessError::SpawnFailed("failed to capture codex stdout".to_string())
         })?;
-        let stderr = child.stderr.take().ok_or_else(|| {
+        let stderr = spawned.child.stderr.take().ok_or_else(|| {
             HarnessError::SpawnFailed("failed to capture codex stderr".to_string())
         })?;
 
@@ -466,7 +455,7 @@ impl HarnessAdapter for CodexAdapter {
                 biased;
 
                 _ = cancel.cancelled() => {
-                    terminate_process_group(&mut child, pid, self.term_grace).await;
+                    terminate_process_group(&mut spawned.child, pid, self.term_grace).await;
                     stderr_task.abort();
                     if let Some(ref staging) = session_staging {
                         staging.commit_or_warn(parser.conversation_id(), &req.job_id);
@@ -475,7 +464,7 @@ impl HarnessAdapter for CodexAdapter {
                 }
 
                 _ = &mut total_sleep => {
-                    terminate_process_group(&mut child, pid, self.term_grace).await;
+                    terminate_process_group(&mut spawned.child, pid, self.term_grace).await;
                     stderr_task.abort();
                     if let Some(ref staging) = session_staging {
                         staging.commit_or_warn(parser.conversation_id(), &req.job_id);
@@ -488,11 +477,11 @@ impl HarnessAdapter for CodexAdapter {
                 _ = &mut idle_sleep => {
                     if parser.has_result() {
                         post_result_grace_elapsed = true;
-                        terminate_process_group(&mut child, pid, self.term_grace).await;
+                        terminate_process_group(&mut spawned.child, pid, self.term_grace).await;
                         stderr_task.abort();
                         break;
                     }
-                    terminate_process_group(&mut child, pid, self.term_grace).await;
+                    terminate_process_group(&mut spawned.child, pid, self.term_grace).await;
                     stderr_task.abort();
                     if let Some(ref staging) = session_staging {
                         staging.commit_or_warn(parser.conversation_id(), &req.job_id);
@@ -542,7 +531,7 @@ impl HarnessAdapter for CodexAdapter {
                         }
                         Ok(BoundedLine::Eof) => break,
                         Err(e) => {
-                            terminate_process_group(&mut child, pid, self.term_grace).await;
+                            terminate_process_group(&mut spawned.child, pid, self.term_grace).await;
                             stderr_task.abort();
                             if let Some(ref staging) = session_staging {
                                 staging.commit_or_warn(parser.conversation_id(), &req.job_id);
@@ -560,7 +549,7 @@ impl HarnessAdapter for CodexAdapter {
             let status_opt = tokio::select! {
                 biased;
                 _ = cancel.cancelled() => {
-                    terminate_process_group(&mut child, pid, self.term_grace).await;
+                    terminate_process_group(&mut spawned.child, pid, self.term_grace).await;
                     stderr_task.abort();
                     if let Some(ref staging) = session_staging {
                         staging.commit_or_warn(parser.conversation_id(), &req.job_id);
@@ -568,7 +557,7 @@ impl HarnessAdapter for CodexAdapter {
                     return Err(HarnessError::Cancelled);
                 }
                 _ = &mut total_sleep => {
-                    terminate_process_group(&mut child, pid, self.term_grace).await;
+                    terminate_process_group(&mut spawned.child, pid, self.term_grace).await;
                     stderr_task.abort();
                     if let Some(ref staging) = session_staging {
                         staging.commit_or_warn(parser.conversation_id(), &req.job_id);
@@ -578,10 +567,10 @@ impl HarnessAdapter for CodexAdapter {
                     });
                 }
                 _ = tokio::time::sleep(post_result_grace), if parser.has_result() => {
-                    terminate_process_group(&mut child, pid, self.term_grace).await;
+                    terminate_process_group(&mut spawned.child, pid, self.term_grace).await;
                     None
                 }
-                status_res = child.wait() => {
+                status_res = spawned.child.wait() => {
                     Some(status_res.map_err(HarnessError::Io)?)
                 }
             };

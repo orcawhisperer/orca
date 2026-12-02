@@ -2,8 +2,9 @@ use std::collections::HashMap;
 use std::future::Future;
 use std::path::{Component, Path, PathBuf};
 use std::process::ExitCode;
+use std::str::FromStr;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant, SystemTime};
 
 use async_trait::async_trait;
@@ -60,8 +61,10 @@ use orca::browser::{
     DEFAULT_MAX_TEXT_CHARS, DEFAULT_NAVIGATE_WAIT_MS,
 };
 use orca::config::{
+    brain_model_display_label, build_brain_options_with_env, build_candidate_brain_config,
     expand_tilde, find_unknown_config_keys, is_shell_presence_plugin_present, load_config,
-    should_send_desktop_toast,
+    persist_brain_selection, persist_glow_mode, should_send_desktop_toast,
+    validate_brain_model_id, CURATED_BRAIN_PRESETS,
 };
 use orca::proc::{register_extra_scrubbed_env_var, std_command, tokio_command};
 use orca::context::{hyprland_reset_submap, hyprland_set_submap, read_desktop_context};
@@ -118,14 +121,14 @@ use orca::os_tools::{
 use orca::router_t0::{is_bare_wake_transcript, route_with_context, strip_wake_prefix};
 use orca::tts::{create_tts_engine, speak_stream, speak_text, SpeakOutcome};
 use orca::types::{
-    default_config_path, default_ui_state_path, AsrResult, Config, DaemonStatus, EmbeddingsConfig,
-    FilesConfig, GeminiConfig, IpcRequest, IpcResponse, JobDetail, JobEffort, JobEvent, JobMode,
-    JobStatus, JobSummary, JobsConfig, RiskClass, RouteKind, RouterDecision, SubmitJobRequest,
-    ToolCall, ToolOrigin, ToolResult, ToolSpec, TriggerMode, TtsEngine, TurnCacheUsage,
-    TurnRecord,
+    default_config_path, default_ui_state_path, AsrResult, BrainConfig, BrainProviderKind, Config,
+    DaemonStatus, EmbeddingsConfig, FilesConfig, GeminiConfig, GlowMode, IpcRequest, IpcResponse,
+    JobDetail, JobEffort, JobEvent, JobMode, JobStatus, JobSummary, JobsConfig, RiskClass,
+    RouteKind, RouterDecision, SubmitJobRequest, ToolCall, ToolOrigin, ToolResult, ToolSpec,
+    TriggerMode, TtsEngine, TurnCacheUsage, TurnRecord,
 };
 use orca::ui_state::{
-    UiFileIndexSummary, UiRoute, UiStatePublisher, UiTriggerMode, MAX_RECENT_JOBS,
+    UiBrainOption, UiFileIndexSummary, UiRoute, UiStatePublisher, UiTriggerMode, MAX_RECENT_JOBS,
     PRIVACY_REDACTED_REPLY,
 };
 use orca::wake::{
@@ -4332,7 +4335,7 @@ impl BrowserApprovalRequester for DaemonBrowserApprovalRequester {
 struct DaemonBrowserBridge {
     browser: BrowserManager,
     aux_decisions: Arc<dyn AuxiliaryDecisionGate>,
-    brain_provider: Arc<dyn BrainProvider>,
+    brain_provider: Arc<RwLock<Arc<dyn BrainProvider>>>,
     approver: DaemonBrowserApprovalRequester,
     active_turn: Arc<Mutex<Option<ActiveTurn>>>,
     sandbox_config: SandboxConfig,
@@ -4426,6 +4429,12 @@ impl BrowserToolBackend for DaemonBrowserBridge {
             focus_browser_window_best_effort(&self.sandbox_config).await;
         }
 
+        let active_brain = Arc::clone(
+            &*self
+                .brain_provider
+                .read()
+                .unwrap_or_else(|e| e.into_inner()),
+        );
         self.browser
             .run_goal_with_options(
                 goal,
@@ -4438,7 +4447,7 @@ impl BrowserToolBackend for DaemonBrowserBridge {
                     new_tab: Some(new_tab),
                 },
                 self.aux_decisions.as_ref(),
-                self.brain_provider.as_ref(),
+                active_brain.as_ref(),
                 &self.approver,
                 &cancel,
             )
@@ -5410,6 +5419,222 @@ fn brain_provider_display_name(provider_id: &str) -> &'static str {
     }
 }
 
+/// Active provider + orchestrator pair swapped atomically behind `Arc<RwLock<BrainRuntime>>`.
+#[derive(Clone)]
+struct BrainRuntime {
+    provider: Arc<dyn BrainProvider>,
+    orchestrator: Arc<BrainOrchestrator>,
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+fn build_brain_options(cfg: &Config) -> Vec<UiBrainOption> {
+    orca::config::build_brain_options(cfg)
+}
+
+fn is_curated_brain_preset(provider: &str, model: &str) -> bool {
+    CURATED_BRAIN_PRESETS
+        .iter()
+        .any(|&(p, m, _, _)| p == provider && m == model)
+}
+
+fn reset_in_memory_thread_state(
+    thread_expiry_cancel: &Mutex<Option<CancellationToken>>,
+    session: &Mutex<SessionService>,
+    last_file_results: &Mutex<Option<RecentFileSearchContext>>,
+    ui: &UiStatePublisher,
+) {
+    if let Some(prev) = thread_expiry_cancel
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take()
+    {
+        prev.cancel();
+    }
+    session
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .reset_thread();
+    *last_file_results
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = None;
+    ui.update_thread_state(0, None);
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn swap_brain_live_with_env<F>(
+    brain_runtime: &Arc<RwLock<BrainRuntime>>,
+    shared_brain_provider: &Arc<RwLock<Arc<dyn BrainProvider>>>,
+    live_config: &Arc<RwLock<Config>>,
+    startup_brain_cfg: &BrainConfig,
+    startup_gemini_api_key: Option<&str>,
+    custom_startup_brain: Option<&(BrainProviderKind, String)>,
+    config_path: &Path,
+    thread_expiry_cancel: &Arc<Mutex<Option<CancellationToken>>>,
+    session: &Arc<Mutex<SessionService>>,
+    last_file_results: &Arc<Mutex<Option<RecentFileSearchContext>>>,
+    ui: &Arc<UiStatePublisher>,
+    provider_raw: &str,
+    model_raw: &str,
+    get_env: F,
+) -> IpcResponse
+where
+    F: Fn(&str) -> Option<String>,
+{
+    let provider_kind = match BrainProviderKind::from_str(provider_raw) {
+        Ok(kind) => kind,
+        Err(err) => return IpcResponse::Error { message: err },
+    };
+    let model = match validate_brain_model_id(model_raw) {
+        Ok(m) => m,
+        Err(err) => return IpcResponse::Error { message: err },
+    };
+
+    let base_cfg = live_config
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    let candidate = match build_candidate_brain_config(
+        &base_cfg,
+        Some(startup_brain_cfg),
+        startup_gemini_api_key,
+        provider_kind,
+        &model,
+        &get_env,
+    ) {
+        Ok(c) => c,
+        Err(reason) => return IpcResponse::Error { message: reason },
+    };
+
+    let (new_provider, new_orchestrator) = match build_brain_from_config(&candidate) {
+        Ok(pair) => pair,
+        Err(err) => {
+            return IpcResponse::Error {
+                message: format!(
+                    "failed to initialize {} brain: {err}",
+                    brain_provider_display_name(provider_kind.as_str())
+                ),
+            };
+        }
+    };
+
+    if !new_provider.is_configured() {
+        let env_hint = candidate
+            .effective_brain_api_key_env()
+            .unwrap_or_else(|| provider_kind.default_api_key_env().to_string());
+        return IpcResponse::Error {
+            message: format!(
+                "{} API key is not configured — add {env_hint}=... to ~/.config/orca/env and restart orcad.",
+                brain_provider_display_name(provider_kind.as_str())
+            ),
+        };
+    }
+
+    if let Some(env_name) = candidate.effective_brain_api_key_env() {
+        register_extra_scrubbed_env_var(&env_name);
+    }
+
+    // Persist atomically to config.toml BEFORE mutating in-memory handles so disk and memory
+    // stay strictly synchronized if config.toml is unwritable or symlinked.
+    let persist_path = config_path.to_path_buf();
+    let persist_provider = provider_kind.as_str().to_string();
+    let persist_model = model.clone();
+    match tokio::task::spawn_blocking(move || {
+        persist_brain_selection(&persist_path, &persist_provider, &persist_model)
+    })
+    .await
+    {
+        Ok(Ok(())) => {}
+        Ok(Err(err)) => {
+            return IpcResponse::Error {
+                message: format!("failed to persist brain selection to config.toml: {err}"),
+            };
+        }
+        Err(err) => {
+            return IpcResponse::Error {
+                message: format!("brain persistence task failed: {err}"),
+            };
+        }
+    }
+
+    {
+        let mut rt = brain_runtime.write().unwrap_or_else(|e| e.into_inner());
+        rt.provider = Arc::clone(&new_provider);
+        rt.orchestrator = Arc::clone(&new_orchestrator);
+    }
+    {
+        let mut shared = shared_brain_provider
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        *shared = Arc::clone(&new_provider);
+    }
+    {
+        let mut cfg_guard = live_config.write().unwrap_or_else(|e| e.into_inner());
+        *cfg_guard = candidate.clone();
+    }
+
+    // The newly built BrainOrchestrator starts with an empty LLM conversation history;
+    // reset SessionService, cached thread file-search results, expiry timer, and UI thread
+    // counters in lockstep so discourse classification and drawer state stay 100% in sync.
+    reset_in_memory_thread_state(thread_expiry_cancel, session, last_file_results, ui);
+
+    let active_provider_id = new_provider.provider_id().to_string();
+    let active_model_id = new_provider.model_id().to_string();
+    let (label, _) = brain_model_display_label(&active_provider_id, &active_model_id);
+    let options = build_brain_options_with_env(
+        &candidate,
+        Some(startup_brain_cfg),
+        startup_gemini_api_key,
+        custom_startup_brain,
+        (&active_provider_id, &active_model_id),
+        &get_env,
+    );
+
+    ui.set_brain_state(&active_provider_id, &active_model_id, &label, options.clone());
+    info!(
+        provider = %active_provider_id,
+        model = %active_model_id,
+        "Switched active brain live"
+    );
+
+    IpcResponse::BrainStatus {
+        provider: active_provider_id,
+        model: active_model_id,
+        label,
+        configured: new_provider.is_configured(),
+        options,
+    }
+}
+
+async fn swap_glow_mode_live(
+    live_config: &Arc<RwLock<Config>>,
+    config_path: &Path,
+    ui: &Arc<UiStatePublisher>,
+    mode: GlowMode,
+) -> IpcResponse {
+    let persist_path = config_path.to_path_buf();
+    match tokio::task::spawn_blocking(move || persist_glow_mode(&persist_path, mode)).await {
+        Ok(Ok(())) => {}
+        Ok(Err(err)) => {
+            return IpcResponse::Error {
+                message: format!("failed to persist glow_mode to config.toml: {err}"),
+            };
+        }
+        Err(err) => {
+            return IpcResponse::Error {
+                message: format!("glow_mode persistence task failed: {err}"),
+            };
+        }
+    }
+
+    {
+        let mut cfg_guard = live_config.write().unwrap_or_else(|e| e.into_inner());
+        cfg_guard.ui.glow_mode = mode;
+    }
+    ui.set_glow_mode(mode);
+    info!(glow_mode = mode.as_str(), "Updated presence glow mode live");
+    IpcResponse::GlowStatus { mode }
+}
+
 fn build_daemon_gemini_tools(
     privacy_mode: bool,
     jobs_enabled: bool,
@@ -5574,6 +5799,11 @@ struct SingleTurnExecution {
 
 struct DaemonState {
     config: Config,
+    live_config: Arc<RwLock<Config>>,
+    startup_brain_cfg: BrainConfig,
+    startup_gemini_api_key: Option<String>,
+    custom_startup_brain: Option<(BrainProviderKind, String)>,
+    config_swap_lock: AsyncMutex<()>,
     sandbox_config: SandboxConfig,
     active_config_path: PathBuf,
     session_id: String,
@@ -5586,8 +5816,8 @@ struct DaemonState {
     wake: WakeController,
     tts: Arc<dyn TtsEngine>,
     tts_status_note: Option<String>,
-    brain: Arc<BrainOrchestrator>,
-    brain_provider: Arc<dyn BrainProvider>,
+    brain_runtime: Arc<RwLock<BrainRuntime>>,
+    shared_brain_provider: Arc<RwLock<Arc<dyn BrainProvider>>>,
     turn_gate: Arc<dyn TurnGate>,
     aux_decisions: Arc<dyn AuxiliaryDecisionGate>,
     actions: ActionExecutor,
@@ -6879,7 +7109,7 @@ impl DaemonState {
             return;
         };
         let session = Arc::clone(&self.session);
-        let brain = Arc::clone(&self.brain);
+        let brain_runtime = Arc::clone(&self.brain_runtime);
         let ui = Arc::clone(&self.ui);
         handle.spawn(async move {
             tokio::select! {
@@ -6892,6 +7122,12 @@ impl DaemonState {
                             .unwrap_or_else(|e| e.into_inner())
                             .active_thread_turns();
                         if active == 0 {
+                            let brain = Arc::clone(
+                                &brain_runtime
+                                    .read()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .orchestrator,
+                            );
                             brain.set_prior_turn_refused_pinned_tab(false);
                             ui.update_thread_state(0, None);
                         }
@@ -6911,8 +7147,102 @@ impl DaemonState {
             .last_file_results
             .lock()
             .unwrap_or_else(|e| e.into_inner()) = None;
-        self.brain.clear_history().await;
+        let brain = self.current_brain_orchestrator();
+        brain.clear_history().await;
         self.ui.update_thread_state(0, None);
+    }
+
+    fn current_brain_runtime(&self) -> BrainRuntime {
+        self.brain_runtime
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    fn current_brain_provider(&self) -> Arc<dyn BrainProvider> {
+        Arc::clone(
+            &self
+                .brain_runtime
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .provider,
+        )
+    }
+
+    fn current_brain_orchestrator(&self) -> Arc<BrainOrchestrator> {
+        Arc::clone(
+            &self
+                .brain_runtime
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .orchestrator,
+        )
+    }
+
+    fn current_config_snapshot(&self) -> Config {
+        self.live_config
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    fn handle_brain_status(&self) -> IpcResponse {
+        let provider = self.current_brain_provider();
+        let cfg = self.current_config_snapshot();
+        let provider_id = provider.provider_id().to_string();
+        let model_id = provider.model_id().to_string();
+        let (label, _) = brain_model_display_label(&provider_id, &model_id);
+        let options = build_brain_options_with_env(
+            &cfg,
+            Some(&self.startup_brain_cfg),
+            self.startup_gemini_api_key.as_deref(),
+            self.custom_startup_brain.as_ref(),
+            (&provider_id, &model_id),
+            |k| std::env::var(k).ok(),
+        );
+        IpcResponse::BrainStatus {
+            provider: provider_id,
+            model: model_id,
+            label,
+            configured: provider.is_configured(),
+            options,
+        }
+    }
+
+    async fn handle_set_brain(&self, provider: String, model: String) -> IpcResponse {
+        let _swap_guard = self.config_swap_lock.lock().await;
+        swap_brain_live_with_env(
+            &self.brain_runtime,
+            &self.shared_brain_provider,
+            &self.live_config,
+            &self.startup_brain_cfg,
+            self.startup_gemini_api_key.as_deref(),
+            self.custom_startup_brain.as_ref(),
+            &self.active_config_path,
+            &self.thread_expiry_cancel,
+            &self.session,
+            &self.last_file_results,
+            &self.ui,
+            &provider,
+            &model,
+            |k| std::env::var(k).ok(),
+        )
+        .await
+    }
+
+    fn handle_glow_status(&self) -> IpcResponse {
+        let mode = self
+            .live_config
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .ui
+            .glow_mode;
+        IpcResponse::GlowStatus { mode }
+    }
+
+    async fn handle_set_glow_mode(&self, mode: GlowMode) -> IpcResponse {
+        let _swap_guard = self.config_swap_lock.lock().await;
+        swap_glow_mode_live(&self.live_config, &self.active_config_path, &self.ui, mode).await
     }
 
     async fn deliver_job_announcement(self: &Arc<Self>, ann: CoalescedAnnouncement) {
@@ -7208,6 +7538,7 @@ impl DaemonState {
             .map(|idx| idx.embedded_count())
             .unwrap_or(0)
             .saturating_add(self.ledger.embedded_memory_count().unwrap_or(0));
+        let brain_provider = self.current_brain_provider();
         DaemonStatus {
             running: true,
             pid: std::process::id(),
@@ -7219,9 +7550,9 @@ impl DaemonState {
             wake_available: self.wake.is_available(),
             wake_status_note: wake_note,
             tts_engine,
-            brain_provider: Some(self.brain_provider.provider_id().to_string()),
-            gemini_model: self.brain_provider.model_id().to_string(),
-            gemini_configured: self.brain_provider.is_configured(),
+            brain_provider: Some(brain_provider.provider_id().to_string()),
+            gemini_model: brain_provider.model_id().to_string(),
+            gemini_configured: brain_provider.is_configured(),
             turns_this_session: self.turns_this_session.load(Ordering::Relaxed),
             active_jobs: self.jobs.active_jobs().map(|v| v.len()).unwrap_or(0),
             active_thread_turns: self
@@ -7704,12 +8035,13 @@ impl DaemonState {
                     };
                 };
                 let (cancel, _cancel_guard) = self.register_ipc_browser_cancel();
+                let brain_provider = self.current_brain_provider();
                 match browser
                     .run_goal(
                         &goal,
                         None,
                         self.aux_decisions.as_ref(),
-                        self.brain_provider.as_ref(),
+                        brain_provider.as_ref(),
                         &self.browser_approver,
                         &cancel,
                     )
@@ -8200,6 +8532,12 @@ impl DaemonState {
                 )
                 .await
             }
+            IpcRequest::BrainStatus => self.handle_brain_status(),
+            IpcRequest::SetBrain { provider, model } => {
+                self.handle_set_brain(provider, model).await
+            }
+            IpcRequest::GlowStatus => self.handle_glow_status(),
+            IpcRequest::SetGlowMode { mode } => self.handle_set_glow_mode(mode).await,
         }
     }
 
@@ -9669,7 +10007,7 @@ impl DaemonState {
                         )
                     };
                     if let Some(turns) = recorded_turns {
-                        self.brain.clear_history().await;
+                        self.current_brain_orchestrator().clear_history().await;
                         self.ui.update_thread_state(
                             turns,
                             Some(DiscourseMode::EphemeralT0.as_str()),
@@ -9729,12 +10067,16 @@ impl DaemonState {
                 }
             }
             RouterDecision::EscalateToLlm => {
-                if !self.brain.is_configured() {
+                let BrainRuntime {
+                    provider: turn_brain_provider,
+                    orchestrator: turn_brain,
+                } = self.current_brain_runtime();
+                if !turn_brain.is_configured() {
                     let provider_label =
-                        brain_provider_display_name(self.brain_provider.provider_id());
-                    let env_hint = self.config.effective_brain_api_key_env();
+                        brain_provider_display_name(turn_brain_provider.provider_id());
+                    let env_hint = self.current_config_snapshot().effective_brain_api_key_env();
                     let short_spoken = format!("{provider_label} API key is not configured.");
-                    let msg = if self.brain_provider.provider_id() == "gemini" {
+                    let msg = if turn_brain_provider.provider_id() == "gemini" {
                         let env_name = env_hint.as_deref().unwrap_or("GEMINI_API_KEY");
                         format!(
                             "{short_spoken} Export {env_name} or set [brain].api_key / [gemini].api_key in ~/.config/orca/config.toml."
@@ -9780,7 +10122,7 @@ impl DaemonState {
                         speaking_guard.release().await;
                     }
                 } else {
-                    let configured_model = self.brain.model_id().to_string();
+                    let configured_model = turn_brain.model_id().to_string();
                     let recent_hints = self.recent_prior_job_hints();
                     let active_thread_snapshot = self
                         .session
@@ -9918,7 +10260,7 @@ impl DaemonState {
                                 discourse_override,
                             );
                         if prepared.clear_history {
-                            self.brain.clear_history().await;
+                            turn_brain.clear_history().await;
                             *self
                                 .last_file_results
                                 .lock()
@@ -10080,7 +10422,7 @@ impl DaemonState {
                         let prior_turn_refused_pinned_tab = should_carry_prior_pinned_tab_refusal(
                             prepared.clear_history,
                             prepared.mode,
-                            self.brain.last_turn_refused_pinned_tab(),
+                            turn_brain.last_turn_refused_pinned_tab(),
                         );
                         let turn_policy = Arc::new(
                             LlmTurnPolicy::new(
@@ -10131,7 +10473,7 @@ impl DaemonState {
                         let state_for_audio_refresh = Arc::clone(self);
                         let cancel_for_tools = flash_cancel.clone();
 
-                        let flash_fut = self.brain.run_turn_with_policy(
+                        let flash_fut = turn_brain.run_turn_with_policy(
                             &transcript_raw,
                             &desktop_ctx,
                             &prompt_extras,
@@ -10334,7 +10676,7 @@ impl DaemonState {
                                 guard.release().await;
                             }
                             // Active thread was empty before Path B; clear any partial Flash history.
-                            self.brain.clear_history().await;
+                            turn_brain.clear_history().await;
                             record.thread_id = None;
                             barge_in_capture = self
                                 .execute_decision_reflex(
@@ -10403,7 +10745,7 @@ impl DaemonState {
                                             warn!("Post-turn authoritative overlay guard overrode unminted approval claim");
                                             out.reply_text = safe_reply.clone();
                                             overrode_by_safety_guard = true;
-                                            self.brain
+                                            turn_brain
                                                 .replace_last_assistant_reply(&safe_reply)
                                                 .await;
                                         }
@@ -10414,7 +10756,7 @@ impl DaemonState {
                                             warn!("Post-turn browser no-hallucination guard overrode fabricated success claim");
                                             out.reply_text = safe_reply.clone();
                                             overrode_by_safety_guard = true;
-                                            self.brain
+                                            turn_brain
                                                 .replace_last_assistant_reply(&safe_reply)
                                                 .await;
                                         }
@@ -10425,7 +10767,7 @@ impl DaemonState {
                                             warn!("Post-turn file_open no-hallucination guard overrode fabricated success claim");
                                             out.reply_text = safe_reply.clone();
                                             overrode_by_safety_guard = true;
-                                            self.brain
+                                            turn_brain
                                                 .replace_last_assistant_reply(&safe_reply)
                                                 .await;
                                         }
@@ -10583,7 +10925,7 @@ impl DaemonState {
                                         if let Some(interrupted) = interrupted_outcome {
                                             let heard =
                                                 join_heard_sentences(&interrupted.spoken_sentences);
-                                            self.brain
+                                            turn_brain
                                                 .record_tts_interruption_with_context(
                                                     gemini_recorded_history,
                                                     Some(&transcript_raw),
@@ -10611,7 +10953,7 @@ impl DaemonState {
                                                 !executed_tools.is_empty(),
                                                 &heard,
                                             ) {
-                                                self.brain
+                                                turn_brain
                                                     .record_tts_interruption_with_context(
                                                         false,
                                                         Some(&transcript_raw),
@@ -10630,7 +10972,7 @@ impl DaemonState {
                                                 };
                                             }
                                         } else if !executed_tools.is_empty() {
-                                            self.brain
+                                            turn_brain
                                                 .record_tts_interruption_with_context(
                                                     false,
                                                     Some(&transcript_raw),
@@ -10711,7 +11053,7 @@ impl DaemonState {
                                 }
                                 Err(GeminiError::Cancelled) => {
                                     record.route = RouteKind::Cancelled;
-                                    record.model_id = Some(self.brain.model_id().to_string());
+                                    record.model_id = Some(turn_brain.model_id().to_string());
                                     let direct_ws =
                                         direct_web_search_calls.load(Ordering::Relaxed);
                                     if direct_ws > 0 {
@@ -10729,7 +11071,7 @@ impl DaemonState {
                                             false,
                                             &heard,
                                         ) {
-                                            self.brain
+                                            turn_brain
                                                 .record_tts_interruption_with_context(
                                                     false,
                                                     Some(&transcript_raw),
@@ -10768,7 +11110,7 @@ impl DaemonState {
                                 Err(err) => {
                                     let err_msg = err.to_string();
                                     warn!(
-                                        provider = self.brain_provider.provider_id(),
+                                        provider = turn_brain_provider.provider_id(),
                                         error = %err_msg,
                                         "Brain turn failed"
                                     );
@@ -10782,7 +11124,7 @@ impl DaemonState {
                                         && (turn_tainted
                                             || saw_sensitive_tool.load(Ordering::Relaxed));
                                     record.route = RouteKind::Error;
-                                    record.model_id = Some(self.brain.model_id().to_string());
+                                    record.model_id = Some(turn_brain.model_id().to_string());
                                     record.error_text = Some(if redact_sensitive {
                                         PRIVACY_REDACTED_REPLY.to_string()
                                     } else {
@@ -10791,7 +11133,7 @@ impl DaemonState {
                                     allow_followup = false;
                                     let spoken = spoken_gemini_error(
                                         &err,
-                                        self.brain_provider.provider_id(),
+                                        turn_brain_provider.provider_id(),
                                     );
                                     if redact_sensitive {
                                         record.reply_text =
@@ -10806,7 +11148,7 @@ impl DaemonState {
                                             turn_gen,
                                             Some(&spoken),
                                             None,
-                                            Some(self.brain.model_id()),
+                                            Some(turn_brain.model_id()),
                                             None,
                                             None,
                                             redact_sensitive,
@@ -11338,7 +11680,19 @@ async fn main() -> ExitCode {
         }
     };
     register_daemon_scrubbed_env_vars(&cfg);
+    let mut startup_brain_cfg = BrainConfig::default();
+    let mut startup_gemini_api_key: Option<String> = None;
     if let Ok(raw_cfg) = std::fs::read_to_string(&active_config_path) {
+        if let Ok(file_cfg) = toml::from_str::<Config>(&raw_cfg) {
+            startup_brain_cfg = file_cfg.brain;
+            startup_gemini_api_key = file_cfg
+                .gemini
+                .api_key
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+        }
         let unknown_keys = find_unknown_config_keys(&raw_cfg);
         if !unknown_keys.is_empty() {
             warn!(
@@ -11374,6 +11728,22 @@ async fn main() -> ExitCode {
     };
 
     let (brain_provider, brain, brain_init_err) = build_daemon_brain_with_fallback(&cfg);
+    let custom_startup_brain = if !is_curated_brain_preset(
+        brain_provider.provider_id(),
+        brain_provider.model_id(),
+    ) {
+        BrainProviderKind::from_str(brain_provider.provider_id())
+            .ok()
+            .map(|kind| (kind, brain_provider.model_id().to_string()))
+    } else {
+        None
+    };
+    let shared_brain_provider: Arc<RwLock<Arc<dyn BrainProvider>>> =
+        Arc::new(RwLock::new(Arc::clone(&brain_provider)));
+    let brain_runtime: Arc<RwLock<BrainRuntime>> = Arc::new(RwLock::new(BrainRuntime {
+        provider: Arc::clone(&brain_provider),
+        orchestrator: Arc::clone(&brain),
+    }));
     if let Some(ref err) = brain_init_err {
         error!(
             provider = %cfg.effective_brain_provider(),
@@ -11506,6 +11876,26 @@ async fn main() -> ExitCode {
         Some(&ledger),
         cfg.ui.glow_mode,
     );
+    {
+        let initial_provider_id = brain_provider.provider_id();
+        let initial_model_id = brain_provider.model_id();
+        let (initial_brain_label, _) =
+            brain_model_display_label(initial_provider_id, initial_model_id);
+        let initial_brain_options = build_brain_options_with_env(
+            &cfg,
+            Some(&startup_brain_cfg),
+            startup_gemini_api_key.as_deref(),
+            custom_startup_brain.as_ref(),
+            (initial_provider_id, initial_model_id),
+            |k| std::env::var(k).ok(),
+        );
+        ui.set_brain_state(
+            initial_provider_id,
+            initial_model_id,
+            &initial_brain_label,
+            initial_brain_options,
+        );
+    }
     let surfaces = Arc::new(SurfaceRegistry::new());
     let overlay_expiry_cancel: Arc<Mutex<Option<CancellationToken>>> = Arc::new(Mutex::new(None));
     let glance_expiry_cancel: Arc<Mutex<Option<CancellationToken>>> = Arc::new(Mutex::new(None));
@@ -11618,7 +12008,7 @@ async fn main() -> ExitCode {
             cfg.gemini.send_open_apps,
         )
         .with_jobs_config(cfg.jobs.clone())
-        .with_brain_provider(Arc::clone(&brain_provider))
+        .with_shared_brain_provider(Arc::clone(&shared_brain_provider))
         .with_screen_inspect_privacy_mode(cfg.ledger.privacy_mode)
         .with_memory_privacy_mode(cfg.ledger.privacy_mode);
     let routine_actions = actions.clone();
@@ -11653,7 +12043,7 @@ async fn main() -> ExitCode {
         actions = actions.with_browser_backend(Arc::new(DaemonBrowserBridge {
             browser: browser_mgr.clone(),
             aux_decisions: Arc::clone(&aux_decisions),
-            brain_provider: Arc::clone(&brain_provider),
+            brain_provider: Arc::clone(&shared_brain_provider),
             approver: browser_approver.clone(),
             active_turn: Arc::clone(&active_turn),
             sandbox_config: daemon_sandbox_cfg.clone(),
@@ -11736,8 +12126,14 @@ async fn main() -> ExitCode {
     let session = Arc::new(Mutex::new(SessionService::new(cfg.gemini.thread_idle_secs)));
     let thread_expiry_cancel: Arc<Mutex<Option<CancellationToken>>> = Arc::new(Mutex::new(None));
 
+    let live_config = Arc::new(RwLock::new(cfg.clone()));
     let state = Arc::new(DaemonState {
         config: cfg,
+        live_config,
+        startup_brain_cfg,
+        startup_gemini_api_key,
+        custom_startup_brain,
+        config_swap_lock: AsyncMutex::new(()),
         sandbox_config: daemon_sandbox_cfg,
         active_config_path,
         session_id,
@@ -11750,8 +12146,8 @@ async fn main() -> ExitCode {
         wake,
         tts,
         tts_status_note,
-        brain,
-        brain_provider,
+        brain_runtime,
+        shared_brain_provider,
         turn_gate,
         aux_decisions,
         actions,
@@ -12054,26 +12450,28 @@ async fn main() -> ExitCode {
     });
 
     // Non-blocking background model validation when API key is configured.
-    if state.brain.is_configured() && !cli.validate_model {
-        let bg = Arc::clone(&state);
-        tokio::spawn(async move {
-            match bg.brain.validate_model().await {
-                Ok(info) => {
-                    info!(
-                        provider = bg.brain_provider.provider_id(),
-                        model = %info.model_id,
-                        "Verified active brain model"
-                    );
+    {
+        let startup_rt = state.current_brain_runtime();
+        if startup_rt.orchestrator.is_configured() && !cli.validate_model {
+            tokio::spawn(async move {
+                match startup_rt.orchestrator.validate_model().await {
+                    Ok(info) => {
+                        info!(
+                            provider = startup_rt.provider.provider_id(),
+                            model = %info.model_id,
+                            "Verified active brain model"
+                        );
+                    }
+                    Err(err) => {
+                        warn!(
+                            provider = startup_rt.provider.provider_id(),
+                            error = %err,
+                            "Startup brain model check reported an issue"
+                        );
+                    }
                 }
-                Err(err) => {
-                    warn!(
-                        provider = bg.brain_provider.provider_id(),
-                        error = %err,
-                        "Startup brain model check reported an issue"
-                    );
-                }
-            }
-        });
+            });
+        }
     }
 
     // Periodic background ledger retention pruning while orcad stays resident.
@@ -12228,7 +12626,7 @@ async fn main() -> ExitCode {
                 // right as the announcement is delivered (NEVER untrusted summary/full_response).
                 for item in &items {
                     ann_state
-                        .brain
+                        .current_brain_orchestrator()
                         .record_background_job_note(&item.job_id, &item.title, item.status)
                         .await;
                 }
@@ -17208,5 +17606,285 @@ args = { action = "status" }
                 .any(|k| k.as_os_str() == OsStr::new("CUSTOM_MAIN_AGY_KEY_TEST")),
             "custom [jobs].agy_gemini_api_key_env must be registered globally with orca::proc"
         );
+    }
+
+    #[tokio::test]
+    async fn live_brain_and_glow_swap_updates_runtime_shared_provider_ui_state_and_config_atomically()
+    {
+        use orca::config::load_config_read_only;
+
+        let dir = std::env::temp_dir().join(format!("orca-main-live-swap-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let config_path = dir.join("config.toml");
+        let ui_path = dir.join("ui_state.json");
+
+        std::fs::write(
+            &config_path,
+            "# keep user comment\n[brain]\nprovider = \"gemini\"\nmodel = \"gemini-3.5-flash-lite\"\neffort = \"low\"\n\n[ui]\nglow_mode = \"pill\"\n",
+        )
+        .unwrap();
+
+        let env = HashMap::from([
+            ("GEMINI_API_KEY", "test-gem-key-do-not-leak".to_string()),
+            ("ANTHROPIC_API_KEY", "test-ant-key-do-not-leak".to_string()),
+        ]);
+        let mut init_cfg = toml::from_str::<Config>(&std::fs::read_to_string(&config_path).unwrap())
+            .unwrap();
+        let startup_brain_cfg = init_cfg.brain.clone();
+        orca::config::apply_env_overrides(&mut init_cfg, |k| env.get(k).cloned());
+
+        let (init_provider, init_orch) = build_brain_from_config(&init_cfg).unwrap();
+        let brain_runtime = Arc::new(RwLock::new(BrainRuntime {
+            provider: Arc::clone(&init_provider),
+            orchestrator: Arc::clone(&init_orch),
+        }));
+        let shared_brain_provider = Arc::new(RwLock::new(Arc::clone(&init_provider)));
+        let live_config = Arc::new(RwLock::new(init_cfg));
+        let ui = UiStatePublisher::new_with_glow_mode(
+            ui_path.clone(),
+            Some("gemini-3.5-flash-lite"),
+            "noop",
+            false,
+            false,
+            false,
+            None,
+            GlowMode::Pill,
+        );
+        let expiry_token = CancellationToken::new();
+        let thread_expiry_cancel = Arc::new(Mutex::new(Some(expiry_token.clone())));
+        let session = Arc::new(Mutex::new(SessionService::new(120)));
+        session
+            .lock()
+            .unwrap()
+            .commit_llm_turn("thread-before-swap", "hello", "hi there");
+        assert_eq!(session.lock().unwrap().active_thread_turns(), 1);
+        let last_file_results = Arc::new(Mutex::new(Some(RecentFileSearchContext {
+            thread_id: "thread-before-swap".to_string(),
+            query: "notes".to_string(),
+            kind: None,
+            total_count: 1,
+            shown_count: 1,
+            entries: Vec::new(),
+            tool_call: ToolCall {
+                name: "search_files".to_string(),
+                args: serde_json::json!({ "query": "notes" }),
+            },
+            tool_result: ToolResult {
+                name: "search_files".to_string(),
+                args: serde_json::json!({ "query": "notes" }),
+                risk: RiskClass::ReadOnly,
+                ok: true,
+                exec_ms: 5,
+                summary: "found 1 file".to_string(),
+                data: None,
+            },
+            recorded_at: Instant::now(),
+        })));
+        ui.update_thread_state(1, Some("continue_thread"));
+
+        // 0. Failed swap MUST leave existing session thread, file results, and UI thread state untouched.
+        let pre_err = swap_brain_live_with_env(
+            &brain_runtime,
+            &shared_brain_provider,
+            &live_config,
+            &startup_brain_cfg,
+            None,
+            None,
+            &config_path,
+            &thread_expiry_cancel,
+            &session,
+            &last_file_results,
+            &ui,
+            "openai",
+            "gpt-6-luna",
+            |k| env.get(k).cloned(),
+        )
+        .await;
+        assert!(matches!(pre_err, IpcResponse::Error { .. }));
+        assert_eq!(session.lock().unwrap().active_thread_turns(), 1);
+        assert!(last_file_results.lock().unwrap().is_some());
+        assert!(!expiry_token.is_cancelled());
+        assert_eq!(ui.snapshot().active_thread_turns, 1);
+
+        // 1. Live swap from Gemini -> Anthropic Haiku succeeds, persists, updates UI + shared
+        //    handle, clears cross-provider effort, and resets in-memory thread/session state.
+        let resp = swap_brain_live_with_env(
+            &brain_runtime,
+            &shared_brain_provider,
+            &live_config,
+            &startup_brain_cfg,
+            None,
+            None,
+            &config_path,
+            &thread_expiry_cancel,
+            &session,
+            &last_file_results,
+            &ui,
+            "anthropic",
+            "claude-haiku-5-5",
+            |k| env.get(k).cloned(),
+        )
+        .await;
+        match resp {
+            IpcResponse::BrainStatus {
+                provider,
+                model,
+                label,
+                configured,
+                options,
+            } => {
+                assert_eq!(provider, "anthropic");
+                assert_eq!(model, "claude-haiku-5-5");
+                assert_eq!(label, "Claude Haiku 5.5");
+                assert!(configured);
+                assert_eq!(options.len(), 4);
+                assert!(options[0].available); // Gemini
+                assert!(options[1].available); // Haiku
+                assert!(options[2].available); // Sonnet
+                assert!(!options[3].available); // OpenAI key missing
+            }
+            other => panic!("expected BrainStatus, got {other:?}"),
+        }
+
+        // Runtime, shared provider (used by ActionExecutor & DaemonBrowserBridge), UI, and config all updated.
+        assert_eq!(brain_runtime.read().unwrap().provider.provider_id(), "anthropic");
+        assert_eq!(brain_runtime.read().unwrap().provider.model_id(), "claude-haiku-5-5");
+        assert_eq!(shared_brain_provider.read().unwrap().provider_id(), "anthropic");
+        assert_eq!(shared_brain_provider.read().unwrap().model_id(), "claude-haiku-5-5");
+        assert_eq!(live_config.read().unwrap().brain.effort, None);
+
+        // In-memory SessionService thread, expiry timer, cached file search context, and UI thread
+        // state are all reset to stay in sync with the fresh BrainOrchestrator history.
+        assert_eq!(session.lock().unwrap().active_thread_turns(), 0);
+        assert!(last_file_results.lock().unwrap().is_none());
+        assert!(expiry_token.is_cancelled());
+        assert!(thread_expiry_cancel.lock().unwrap().is_none());
+
+        let snap = ui.snapshot();
+        assert_eq!(snap.brain_provider.as_deref(), Some("anthropic"));
+        assert_eq!(snap.brain_model.as_deref(), Some("claude-haiku-5-5"));
+        assert_eq!(snap.brain_label.as_deref(), Some("Claude Haiku 5.5"));
+        assert_eq!(snap.model_id.as_deref(), Some("claude-haiku-5-5"));
+        assert_eq!(snap.brain_options.len(), 4);
+        assert_eq!(snap.active_thread_turns, 0);
+        assert_eq!(snap.discourse_mode, None);
+
+        let disk_cfg = load_config_read_only(Some(&config_path)).unwrap();
+        assert_eq!(disk_cfg.effective_brain_provider(), BrainProviderKind::Anthropic);
+        assert_eq!(disk_cfg.effective_brain_model(), "claude-haiku-5-5");
+        assert_eq!(disk_cfg.brain.effort, None);
+
+        // Zero API keys ever written to ui_state.json or config.toml!
+        ui.flush();
+        let ui_disk = std::fs::read_to_string(&ui_path).unwrap();
+        let cfg_disk = std::fs::read_to_string(&config_path).unwrap();
+        assert!(!ui_disk.contains("test-gem-key-do-not-leak"));
+        assert!(!ui_disk.contains("test-ant-key-do-not-leak"));
+        assert!(!cfg_disk.contains("test-gem-key-do-not-leak"));
+        assert!(!cfg_disk.contains("test-ant-key-do-not-leak"));
+        assert!(cfg_disk.contains("# keep user comment"));
+
+        // 2. Switching to OpenAI (missing OPENAI_API_KEY) returns clean Error WITHOUT mutating active brain!
+        let err_resp = swap_brain_live_with_env(
+            &brain_runtime,
+            &shared_brain_provider,
+            &live_config,
+            &startup_brain_cfg,
+            None,
+            None,
+            &config_path,
+            &thread_expiry_cancel,
+            &session,
+            &last_file_results,
+            &ui,
+            "openai",
+            "gpt-6-luna",
+            |k| env.get(k).cloned(),
+        )
+        .await;
+        assert!(matches!(
+            err_resp,
+            IpcResponse::Error { ref message } if message.contains("OPENAI_API_KEY")
+        ));
+        assert_eq!(brain_runtime.read().unwrap().provider.provider_id(), "anthropic");
+        assert_eq!(shared_brain_provider.read().unwrap().provider_id(), "anthropic");
+        assert_eq!(
+            load_config_read_only(Some(&config_path))
+                .unwrap()
+                .effective_brain_provider(),
+            BrainProviderKind::Anthropic
+        );
+
+        // 3. Invalid provider / unsafe model fail closed.
+        let bad_prov = swap_brain_live_with_env(
+            &brain_runtime,
+            &shared_brain_provider,
+            &live_config,
+            &startup_brain_cfg,
+            None,
+            None,
+            &config_path,
+            &thread_expiry_cancel,
+            &session,
+            &last_file_results,
+            &ui,
+            "bad_provider",
+            "claude-haiku-5-5",
+            |k| env.get(k).cloned(),
+        )
+        .await;
+        assert!(matches!(bad_prov, IpcResponse::Error { .. }));
+
+        let bad_model = swap_brain_live_with_env(
+            &brain_runtime,
+            &shared_brain_provider,
+            &live_config,
+            &startup_brain_cfg,
+            None,
+            None,
+            &config_path,
+            &thread_expiry_cancel,
+            &session,
+            &last_file_results,
+            &ui,
+            "anthropic",
+            "bad model\nname",
+            |k| env.get(k).cloned(),
+        )
+        .await;
+        assert!(matches!(bad_model, IpcResponse::Error { .. }));
+
+        // 4. Live glow mode swap updates UI, live_config, and config.toml cleanly.
+        let glow_resp = swap_glow_mode_live(&live_config, &config_path, &ui, GlowMode::Edge).await;
+        assert!(matches!(
+            glow_resp,
+            IpcResponse::GlowStatus {
+                mode: GlowMode::Edge
+            }
+        ));
+        assert_eq!(ui.snapshot().glow_mode, GlowMode::Edge);
+        assert_eq!(live_config.read().unwrap().ui.glow_mode, GlowMode::Edge);
+        assert_eq!(
+            load_config_read_only(Some(&config_path)).unwrap().ui.glow_mode,
+            GlowMode::Edge
+        );
+
+        // 5. `build_brain_options` exposes all 4 curated presets in stable order.
+        let default_opts = build_brain_options(&Config::default());
+        assert_eq!(default_opts.len(), 4);
+        assert_eq!(
+            default_opts
+                .iter()
+                .map(|o| (o.provider.as_str(), o.model.as_str()))
+                .collect::<Vec<_>>(),
+            vec![
+                ("gemini", "gemini-3.5-flash-lite"),
+                ("anthropic", "claude-haiku-5-5"),
+                ("anthropic", "claude-sonnet-5-5"),
+                ("openai", "gpt-6-luna"),
+            ]
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

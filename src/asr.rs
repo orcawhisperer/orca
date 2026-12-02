@@ -984,11 +984,19 @@ mod tests {
     }
 
     fn write_mock_script(dir: &Path, body: &str) -> PathBuf {
+        use std::io::Write;
+
         let script_path = dir.join("mock-superwhisper");
-        std::fs::write(&script_path, body).unwrap();
-        let mut perms = std::fs::metadata(&script_path).unwrap().permissions();
+        let tmp_path = dir.join(format!(".mock-superwhisper-{}.tmp", uuid::Uuid::new_v4()));
+        {
+            let mut file = std::fs::File::create(&tmp_path).unwrap();
+            file.write_all(body.as_bytes()).unwrap();
+            file.sync_all().unwrap();
+        }
+        let mut perms = std::fs::metadata(&tmp_path).unwrap().permissions();
         perms.set_mode(0o755);
-        std::fs::set_permissions(&script_path, perms).unwrap();
+        std::fs::set_permissions(&tmp_path, perms).unwrap();
+        std::fs::rename(&tmp_path, &script_path).unwrap();
         script_path
     }
 
@@ -1172,7 +1180,7 @@ mod tests {
                 timeout_secs: 5,
             },
             Duration::from_millis(10),
-            Duration::from_millis(40),
+            Duration::from_millis(400),
         );
 
         let res = engine.transcribe(&wav).await.unwrap();
@@ -1231,7 +1239,7 @@ esac
                 timeout_secs: 5,
             },
             Duration::from_millis(10),
-            Duration::from_millis(40),
+            Duration::from_millis(400),
         );
 
         let res = engine.transcribe(&wav).await.unwrap();
@@ -1284,7 +1292,7 @@ esac
                 timeout_secs: 5,
             },
             Duration::from_millis(10),
-            Duration::from_millis(40),
+            Duration::from_millis(400),
         );
 
         let started = Instant::now();
@@ -1339,7 +1347,7 @@ esac
                 timeout_secs: 5,
             },
             Duration::from_millis(10),
-            Duration::from_millis(40),
+            Duration::from_millis(400),
         );
 
         let res = engine.transcribe(&wav).await.unwrap();
@@ -1365,7 +1373,7 @@ esac
                 timeout_secs: 5,
             },
             Duration::from_millis(10),
-            Duration::from_millis(40),
+            Duration::from_millis(400),
         );
 
         let err = engine.transcribe(&wav).await.unwrap_err();

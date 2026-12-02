@@ -45,6 +45,8 @@ var VALID_GLOW_MODES = {
   off: true
 }
 
+var GLOW_MODES = ["pill", "edge", "off"]
+
 var VALID_JOB_MODES = {
   plan: true,
   execute: true
@@ -157,6 +159,11 @@ var PRIVACY_REDACTED_SENTINEL = "[redacted in privacy mode]"
 var MAX_REPLY = 600
 var MAX_ERROR = 240
 var MAX_MODEL_ID = 80
+var MAX_BRAIN_PROVIDER = 32
+var MAX_BRAIN_MODEL = 128
+var MAX_BRAIN_LABEL = 64
+var MAX_BRAIN_SHORT_LABEL = 32
+var MAX_BRAIN_OPTIONS = 8
 var MAX_TOOL_NAME = 64
 var MAX_TTS_ENGINE = 40
 var MAX_FEEDBACK = 32
@@ -250,6 +257,168 @@ function boundedString(value, maxLen) {
     return clean.slice(0, maxLen)
   }
   return clean
+}
+
+// Sanitize untrusted display text: strips control/bidi characters, neutralizes
+// HTML/Qt-RichText angle brackets, trims, and enforces a character cap.
+function cleanText(value, maxLen) {
+  if (typeof value !== "string") return ""
+  var clean = stripControlChars(value)
+    .replace(/</g, "\u2039")
+    .replace(/>/g, "\u203A")
+  if (maxLen > 0 && clean.length > maxLen) {
+    return clean.slice(0, maxLen)
+  }
+  return clean
+}
+
+function isSafeBrainProvider(provider) {
+  return typeof provider === "string"
+    && provider.length <= MAX_BRAIN_PROVIDER
+    && /^[A-Za-z0-9][A-Za-z0-9._-]{0,31}$/.test(provider)
+    && provider.indexOf("..") === -1
+}
+
+function isSafeBrainModel(model) {
+  return typeof model === "string"
+    && model.length <= MAX_BRAIN_MODEL
+    && /^[A-Za-z0-9][A-Za-z0-9._:/@+-]{0,127}$/.test(model)
+    && model.indexOf("..") === -1
+}
+
+function parseBrainProviderField(raw) {
+  if (typeof raw !== "string") return ""
+  var trimmed = raw.trim()
+  if (trimmed.length === 0 || trimmed.length > MAX_BRAIN_PROVIDER) return ""
+  var cleaned = cleanText(trimmed, 0)
+  return isSafeBrainProvider(cleaned) ? cleaned : ""
+}
+
+function parseBrainModelField(raw) {
+  if (typeof raw !== "string") return ""
+  var trimmed = raw.trim()
+  if (trimmed.length === 0 || trimmed.length > MAX_BRAIN_MODEL) return ""
+  var cleaned = cleanText(trimmed, 0)
+  return isSafeBrainModel(cleaned) ? cleaned : ""
+}
+
+function isSafeGlowMode(mode) {
+  return typeof mode === "string" && VALID_GLOW_MODES[mode] === true
+}
+
+function glowModeIndex(mode) {
+  if (mode === "edge") return 1
+  if (mode === "off") return 2
+  return 0
+}
+
+function glowModeAt(index) {
+  var idx = Math.floor(Number(index))
+  if (!isFinite(idx) || idx < 0 || idx >= GLOW_MODES.length) return ""
+  return GLOW_MODES[idx]
+}
+
+function nextGlowMode(mode) {
+  if (mode === "pill") return "edge"
+  if (mode === "edge") return "off"
+  return "pill"
+}
+
+function glowModeLabelKey(mode) {
+  if (mode === "edge") return "label.glowEdge"
+  if (mode === "off") return "label.glowOff"
+  return "label.glowPill"
+}
+
+function parseBrainOption(raw) {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null
+  if (typeof raw.provider !== "string" || typeof raw.model !== "string") return null
+  var provider = raw.provider.trim()
+  var model = raw.model.trim()
+  if (provider.length === 0 || provider.length > MAX_BRAIN_PROVIDER) return null
+  if (model.length === 0 || model.length > MAX_BRAIN_MODEL) return null
+  if (!isSafeBrainProvider(provider) || !isSafeBrainModel(model)) return null
+
+  var label = cleanText(raw.label, MAX_BRAIN_LABEL)
+  var shortLabel = cleanText(raw.short_label, MAX_BRAIN_SHORT_LABEL)
+  if (label === "") label = shortLabel !== "" ? shortLabel : cleanText(model, MAX_BRAIN_LABEL)
+  if (shortLabel === "") shortLabel = cleanText(label, MAX_BRAIN_SHORT_LABEL)
+
+  return {
+    provider: provider,
+    model: model,
+    label: label,
+    short_label: shortLabel,
+    available: raw.available === true
+  }
+}
+
+function isSameBrainOption(a, b) {
+  if (a === b) return true
+  if (!a || !b || typeof a !== "object" || typeof b !== "object") return false
+  return a.provider === b.provider
+    && a.model === b.model
+    && a.label === b.label
+    && a.short_label === b.short_label
+    && (a.available === true) === (b.available === true)
+}
+
+function isSameBrainOptions(listA, listB) {
+  var a = asList(listA)
+  var b = asList(listB)
+  if (a.length !== b.length) return false
+  for (var i = 0; i < a.length; i++) {
+    if (!isSameBrainOption(a[i], b[i])) return false
+  }
+  return true
+}
+
+function brainDisplayLabel(snapshot) {
+  if (!snapshot || typeof snapshot !== "object") return "Default"
+  var label = cleanText(snapshot.brain_label, MAX_BRAIN_LABEL)
+  if (label !== "") return label
+  var model = cleanText(snapshot.brain_model, MAX_BRAIN_MODEL)
+  if (model !== "") return model
+  return "Default"
+}
+
+function isBrainOptionActive(opt, activeProvider, activeModel) {
+  if (!opt || typeof opt !== "object") return false
+  var p = typeof activeProvider === "string" ? activeProvider.trim() : ""
+  var m = typeof activeModel === "string" ? activeModel.trim() : ""
+  if (m === "") return false
+  if (p !== "") {
+    return opt.provider === p && opt.model === m
+  }
+  return opt.model === m
+}
+
+function findInitialBrainCursorCol(options, activeProvider, activeModel) {
+  var list = asList(options)
+  var firstAvail = -1
+  for (var i = 0; i < list.length; i++) {
+    var opt = list[i]
+    if (!opt || opt.available !== true) continue
+    if (firstAvail < 0) firstAvail = i
+    if (isBrainOptionActive(opt, activeProvider, activeModel)) return i
+  }
+  return firstAvail >= 0 ? firstAvail : 0
+}
+
+function stepAvailableBrainOption(options, currentCol, dx) {
+  var list = asList(options)
+  if (list.length === 0) return 0
+  var dir = dx < 0 ? -1 : (dx > 0 ? 1 : 0)
+  if (dir === 0) return Math.max(0, Math.min(list.length - 1, currentCol))
+  var idx = currentCol + dir
+  while (idx >= 0 && idx < list.length) {
+    if (list[idx] && list[idx].available === true) return idx
+    idx += dir
+  }
+  if (currentCol >= 0 && currentCol < list.length && list[currentCol] && list[currentCol].available === true) {
+    return currentCol
+  }
+  return findInitialBrainCursorCol(list, "", "")
 }
 
 // Sanitize multi-line code / diff text for CodeBlock components:
@@ -706,6 +875,10 @@ function defaultState() {
     conversation_mode: false,
     duplex_barge_in_armed: false,
     awaiting_followup: false,
+    brain_provider: "",
+    brain_model: "",
+    brain_label: "",
+    brain_options: [],
     glow_mode: "pill"
   }
 }
@@ -1242,6 +1415,22 @@ function parseUiState(rawText) {
     ? obj.glow_mode
     : "pill"
 
+  var brainOptions = []
+  var seenBrainKeys = {}
+  if (Array.isArray(obj.brain_options)) {
+    for (var b = 0; b < obj.brain_options.length; b++) {
+      if (brainOptions.length >= MAX_BRAIN_OPTIONS) break
+      var parsedBrain = parseBrainOption(obj.brain_options[b])
+      if (parsedBrain) {
+        var brainKey = parsedBrain.provider + "\0" + parsedBrain.model
+        if (!seenBrainKeys[brainKey]) {
+          seenBrainKeys[brainKey] = true
+          brainOptions.push(parsedBrain)
+        }
+      }
+    }
+  }
+
   return {
     version: 1,
     state: state,
@@ -1279,6 +1468,10 @@ function parseUiState(rawText) {
     conversation_mode: obj.conversation_mode === true,
     duplex_barge_in_armed: obj.duplex_barge_in_armed === true,
     awaiting_followup: obj.awaiting_followup === true,
+    brain_provider: parseBrainProviderField(obj.brain_provider),
+    brain_model: parseBrainModelField(obj.brain_model),
+    brain_label: cleanText(obj.brain_label, MAX_BRAIN_LABEL),
+    brain_options: brainOptions,
     glow_mode: glowMode
   }
 }

@@ -4,6 +4,25 @@ All notable changes to **Orca** are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.3] - 2026-12-02
+
+### Added
+
+- **Live Brain Switcher & Presence Glow Toggle (`omarchy-shell` Drawer + CLI + IPC):** Added a compact, keyboard-navigable Brain Switcher and 3-way Presence Glow (`Pill | Edge | Off`) selector to the Drawer's **System** tab (`shell-plugin/orca.presence/`), backed by new IPC commands (`brain_status`, `set_brain`, `glow_status`, `set_glow_mode`) and CLI subcommands (`orca-ctl brain status|list|set <provider> <model>`, `orca-ctl glow status|set <mode>|cycle`). Swaps the live `BrainProvider`, `BrainOrchestrator`, `ActionExecutor`, and browser fallback without restarting `orcad`, surgically persists `[brain]` and `[ui].glow_mode` atomically (`0600`, preserving comments and stripping stale cross-provider `base_url`/`api_key`/`api_key_env`/`effort`), and exposes zero API keys to QML.
+
+### Fixed
+
+- **`NoNewPrivileges=true` + `pasta` + `bwrap --tmp-overlay` Kernel Compatibility:** Inverted loopback-isolation attachment using `bwrap --unshare-user --uid 0 --gid 0 --unshare-net --info-fd --block-fd` + PID-attach `pasta -P <pidfile> <child-pid>` with a `PastaNetGuard` verifying `/proc/<pid>/comm` and `/proc/<pid>/cmdline`, resolving `Permission denied` on `mount("overlay")` under `orcad.service`'s `NoNewPrivileges=true` while preserving full `pasta` loopback isolation, `--tmp-overlay`, `CapEff=0`, and `systemd-run --user --scope` OOM cgroups.
+- **Focus Reflex Word Fence:** Added `"hide"`, `"shut"`, `"kill"`, `"quit"`, and `"exit"` to the focus-reflex block list in `utterance_blocks_os_reflex()` (`src/decisions.rs`) so utterances like `"hide the terminal"` or `"shut down the browser"` route to normal turns instead of focusing the window.
+- **Deterministic ASR Mock Test:** Raised the mock poll grace window and switched `src/asr.rs` test scripts to atomic rename to eliminate intermittent CI timing and `ETXTBSY` flakes.
+
+### Security
+
+- **Claude Workdir Project-Slug Pin:** Brand-new and unseeded Claude jobs now enforce `encode_claude_project_slug` derived from the job's working directory, rejecting attempts to plant sessions into another project's `claude --resume` folder (such as `-home-orca`).
+- **Agy `conversations/` Staging & Expanded Host Quarantine:** Extended `SessionStaging` to stage and safely copy back both `~/.gemini/antigravity-cli/brain/<id>/` and `~/.gemini/antigravity-cli/conversations/<id>.{db,db-wal,db-shm,pb}` (preserving live `agy --resume` / `--conversation` across sandboxed runs and cleaning stale host WAL/SHM on checkpointed resume) while quarantining `annotations`, `implicit`, `cache`, `log`, `crashes`, `presence`, `history.jsonl`, `conversation_summaries.db*`, `jetbox_summaries_proto.pb`, and `jetski_state.pbtxt`.
+
+---
+
 ## [0.3.2] - 2026-12-02
 
 ### Security

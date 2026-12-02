@@ -46,6 +46,7 @@
   "action.conversationOff": "Conversation: Off",
   "action.newTopic": "New Topic",
   "action.usage": "Usage",
+  "action.brainHint": "Switches live without restarting",
   "tab.now": "Now",
   "tab.activity": "Activity",
   "tab.system": "System",
@@ -71,6 +72,8 @@
   "section.jobs": "JOBS",
   "section.recentTurns": "RECENT TURNS",
   "section.voiceAndPresence": "VOICE & PRESENCE",
+  "section.brain": "Brain",
+  "section.glow": "Presence Glow",
   "section.fileIndex": "LOCAL FILE INDEX",
   "section.usageAndTelemetry": "USAGE & TELEMETRY",
   "label.actionCount": {
@@ -93,6 +96,10 @@
     "one": "%1 turn",
     "other": "%1 turns"
   },
+  "label.brainNeedsKey": "Add API key to ~/.config/orca/env",
+  "label.glowPill": "Pill",
+  "label.glowEdge": "Edge",
+  "label.glowOff": "Off",
   "job.status.queued": "Queued",
   "job.status.running": "Running",
   "job.status.done": "Done",

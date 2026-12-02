@@ -575,6 +575,11 @@ pub fn utterance_blocks_os_reflex(utterance: &str, action: OsReflexAction) -> bo
                         "move"
                             | "workspace"
                             | "close"
+                            | "hide"
+                            | "shut"
+                            | "kill"
+                            | "quit"
+                            | "exit"
                             | "tab"
                             | "tabs"
                             | "minimize"
@@ -2949,6 +2954,45 @@ mod tests {
                 .matched_safe_reflex_for_utterance("take me to my terminal", &cfg),
             Some(OsReflexAction::FocusTerminal)
         );
+    }
+
+    #[test]
+    fn focus_reflex_blocks_dismiss_and_termination_verbs_on_word_boundaries() {
+        for phrase in [
+            "hide the terminal",
+            "shut down the terminal",
+            "kill the browser",
+            "quit the terminal",
+            "exit the browser",
+            "exit browser",
+            "Hide the terminal!",
+        ] {
+            assert!(
+                utterance_blocks_os_reflex(phrase, OsReflexAction::FocusTerminal),
+                "FocusTerminal must be blocked for '{phrase}'"
+            );
+            assert!(
+                utterance_blocks_os_reflex(phrase, OsReflexAction::FocusBrowser),
+                "FocusBrowser must be blocked for '{phrase}'"
+            );
+        }
+
+        for phrase in [
+            "focus the terminal",
+            "switch to the browser",
+            "bring up the terminal",
+            "show the skill terminal",
+            "focus the browser, it's quite small",
+        ] {
+            assert!(
+                !utterance_blocks_os_reflex(phrase, OsReflexAction::FocusTerminal),
+                "FocusTerminal must NOT be blocked for '{phrase}'"
+            );
+            assert!(
+                !utterance_blocks_os_reflex(phrase, OsReflexAction::FocusBrowser),
+                "FocusBrowser must NOT be blocked for '{phrase}'"
+            );
+        }
     }
 
     #[tokio::test]

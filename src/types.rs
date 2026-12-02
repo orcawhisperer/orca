@@ -1267,6 +1267,47 @@ pub enum GlowMode {
     Off,
 }
 
+impl GlowMode {
+    /// Canonical lowercase wire/config string (`"pill"`, `"edge"`, or `"off"`).
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Pill => "pill",
+            Self::Edge => "edge",
+            Self::Off => "off",
+        }
+    }
+
+    /// Cycles presence feedback mode deterministically (`pill -> edge -> off -> pill`).
+    pub fn next_cycle(self) -> Self {
+        match self {
+            Self::Pill => Self::Edge,
+            Self::Edge => Self::Off,
+            Self::Off => Self::Pill,
+        }
+    }
+}
+
+impl fmt::Display for GlowMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for GlowMode {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "pill" => Ok(Self::Pill),
+            "edge" => Ok(Self::Edge),
+            "off" => Ok(Self::Off),
+            other => Err(format!(
+                "invalid glow mode '{other}' (expected 'pill', 'edge', or 'off')"
+            )),
+        }
+    }
+}
+
 /// Visual UI configuration for Orca's native `omarchy-shell` presence plugin.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(default)]
@@ -2304,6 +2345,19 @@ pub enum IpcRequest {
         #[serde(default)]
         card: bool,
     },
+    /// Query active LLM brain provider, model, label, configured state, and selectable presets (`orca-ctl brain status|list`).
+    BrainStatus,
+    /// Swap the active LLM brain live without restarting `orcad` and persist to `config.toml` (`orca-ctl brain set`).
+    SetBrain {
+        provider: String,
+        model: String,
+    },
+    /// Query the live presence glow mode (`pill`, `edge`, or `off`) (`orca-ctl glow status`).
+    GlowStatus,
+    /// Update the live presence glow mode without restarting `orcad` and persist to `config.toml` (`orca-ctl glow set|cycle`).
+    SetGlowMode {
+        mode: GlowMode,
+    },
 }
 
 fn default_true() -> bool {
@@ -2477,6 +2531,17 @@ pub enum IpcResponse {
     },
     Timers {
         timers: Vec<crate::memory::ActiveTimer>,
+    },
+    BrainStatus {
+        provider: String,
+        model: String,
+        label: String,
+        configured: bool,
+        #[serde(default)]
+        options: Vec<crate::ui_state::UiBrainOption>,
+    },
+    GlowStatus {
+        mode: GlowMode,
     },
 }
 

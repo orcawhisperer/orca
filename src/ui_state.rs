@@ -50,6 +50,9 @@ pub const MAX_ACTIVE_JOBS: usize = 10;
 /// Maximum number of recent finished background jobs included in `ui_state.json` (newest first).
 pub const MAX_RECENT_JOBS: usize = 6;
 
+/// Maximum number of selectable brain preset options included in `ui_state.json` (`brain_options`).
+pub const MAX_BRAIN_OPTIONS: usize = 8;
+
 /// Maximum Unicode scalar characters kept for job titles in `ui_state.json`.
 pub const MAX_JOB_TITLE_CHARS: usize = 96;
 
@@ -216,6 +219,17 @@ pub struct UiFileIndexSummary {
     pub last_scan_label: String,
 }
 
+/// Safe, secret-free brain preset option advertised in `ui_state.json` (`brain_options`)
+/// for the Orca Drawer's live Brain Switcher.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UiBrainOption {
+    pub provider: String,
+    pub model: String,
+    pub label: String,
+    pub short_label: String,
+    pub available: bool,
+}
+
 /// Full JSON snapshot written atomically to `~/.local/state/orca/ui_state.json` (`0o600`).
 ///
 /// Every field is always serialized (using `null` when absent) so QML consumers can bind
@@ -276,6 +290,14 @@ pub struct UiStateSnapshot {
     pub awaiting_followup: bool,
     #[serde(default)]
     pub glow_mode: GlowMode,
+    #[serde(default)]
+    pub brain_provider: Option<String>,
+    #[serde(default)]
+    pub brain_model: Option<String>,
+    #[serde(default)]
+    pub brain_label: Option<String>,
+    #[serde(default)]
+    pub brain_options: Vec<UiBrainOption>,
 }
 
 /// Strips control & bidi override characters, normalizes whitespace to single spaces,
@@ -679,6 +701,7 @@ impl AudioLevelWriter {
 
 struct UiStateInner {
     generation: u64,
+    default_model_id: Option<String>,
     snapshot: UiStateSnapshot,
     idle_timer_cancel: Option<CancellationToken>,
 }
@@ -869,7 +892,6 @@ fn write_snapshot_if_newer(
 /// coalesce onto a dedicated `orca-ui-state` writer thread so Tokio worker threads never block.
 pub struct UiStatePublisher {
     path: PathBuf,
-    default_model_id: Option<String>,
     privacy_mode: bool,
     inner: Mutex<UiStateInner>,
     /// Dedicated write serializer holding `last_written_seq` so concurrent or delayed flushes can
@@ -966,6 +988,10 @@ impl UiStatePublisher {
             duplex_barge_in_armed: false,
             awaiting_followup: false,
             glow_mode,
+            brain_provider: None,
+            brain_model: None,
+            brain_label: None,
+            brain_options: Vec::new(),
         };
 
         let io_lock = Arc::new(Mutex::new(0u64));
@@ -976,10 +1002,10 @@ impl UiStatePublisher {
 
         let publisher = Arc::new(Self {
             path,
-            default_model_id: clean_model,
             privacy_mode,
             inner: Mutex::new(UiStateInner {
                 generation: 1,
+                default_model_id: clean_model,
                 snapshot,
                 idle_timer_cancel: None,
             }),
@@ -1054,6 +1080,76 @@ impl UiStatePublisher {
         self.dispatch_persist(snapshot);
     }
 
+    /// Updates the active brain metadata (`brain_provider`, `brain_model`, `brain_label`) and
+    /// secret-free selectable preset list (`brain_options`, capped to [`MAX_BRAIN_OPTIONS`]) in
+    /// `ui_state.json` without disturbing the live presence state, skipping redundant disk writes
+    /// when unchanged.
+    pub fn set_brain_state(
+        &self,
+        provider: &str,
+        model: &str,
+        label: &str,
+        options: Vec<UiBrainOption>,
+    ) {
+        let clean_provider = sanitize_optional(Some(provider), MAX_LABEL_CHARS);
+        let clean_model = sanitize_optional(Some(model), MAX_LABEL_CHARS);
+        let clean_label = sanitize_optional(Some(label), MAX_LABEL_CHARS)
+            .or_else(|| clean_model.clone());
+        let clean_options: Vec<UiBrainOption> = options
+            .into_iter()
+            .filter_map(|opt| {
+                let p = sanitize_bounded(&opt.provider, MAX_LABEL_CHARS);
+                let m = sanitize_bounded(&opt.model, MAX_LABEL_CHARS);
+                if p.is_empty() || m.is_empty() {
+                    return None;
+                }
+                let lbl = {
+                    let s = sanitize_bounded(&opt.label, MAX_LABEL_CHARS);
+                    if s.is_empty() { m.clone() } else { s }
+                };
+                let short = {
+                    let s = sanitize_bounded(&opt.short_label, 48);
+                    if s.is_empty() { lbl.clone() } else { s }
+                };
+                Some(UiBrainOption {
+                    provider: p,
+                    model: m,
+                    label: lbl,
+                    short_label: short,
+                    available: opt.available,
+                })
+            })
+            .take(MAX_BRAIN_OPTIONS)
+            .collect();
+
+        let snapshot = {
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let next_default_model = clean_model.clone().or_else(|| inner.default_model_id.clone());
+            let idle_model_update = inner.snapshot.state == UiPresenceState::Idle
+                && clean_model.is_some()
+                && inner.snapshot.model_id != clean_model;
+            if inner.snapshot.brain_provider == clean_provider
+                && inner.snapshot.brain_model == clean_model
+                && inner.snapshot.brain_label == clean_label
+                && inner.snapshot.brain_options == clean_options
+                && inner.default_model_id == next_default_model
+                && !idle_model_update
+            {
+                return;
+            }
+            inner.default_model_id = next_default_model;
+            inner.snapshot.brain_provider = clean_provider;
+            inner.snapshot.brain_model = clean_model.clone();
+            inner.snapshot.brain_label = clean_label;
+            inner.snapshot.brain_options = clean_options;
+            if inner.snapshot.state == UiPresenceState::Idle && clean_model.is_some() {
+                inner.snapshot.model_id = clean_model;
+            }
+            commit_snapshot(&mut inner)
+        };
+        self.dispatch_persist(snapshot);
+    }
+
     /// Builder-style helper applying `glow_mode` onto an existing publisher handle.
     pub fn with_glow_mode(self: Arc<Self>, glow_mode: GlowMode) -> Arc<Self> {
         self.set_glow_mode(glow_mode);
@@ -1093,7 +1189,7 @@ impl UiStatePublisher {
             let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             cancel_idle_timer(&mut inner);
             inner.generation += 1;
-            clear_transient_fields(&mut inner.snapshot, self.default_model_id.as_deref());
+            clear_transient_fields(&mut inner);
             inner.snapshot.state = UiPresenceState::Listening;
             inner.snapshot.trigger_mode = Some(trigger_mode);
             let gen = inner.generation;
@@ -1110,7 +1206,7 @@ impl UiStatePublisher {
             let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             cancel_idle_timer(&mut inner);
             inner.generation += 1;
-            clear_transient_fields(&mut inner.snapshot, self.default_model_id.as_deref());
+            clear_transient_fields(&mut inner);
             inner.snapshot.state = UiPresenceState::Listening;
             inner.snapshot.trigger_mode = Some(trigger_mode);
             inner.snapshot.awaiting_followup = true;
@@ -1127,7 +1223,7 @@ impl UiStatePublisher {
             let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             cancel_idle_timer(&mut inner);
             inner.generation += 1;
-            clear_transient_fields(&mut inner.snapshot, self.default_model_id.as_deref());
+            clear_transient_fields(&mut inner);
             inner.snapshot.state = UiPresenceState::Transcribing;
             inner.snapshot.trigger_mode = Some(trigger_mode);
             let gen = inner.generation;
@@ -1143,7 +1239,7 @@ impl UiStatePublisher {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         cancel_idle_timer(&mut inner);
         inner.generation += 1;
-        clear_transient_fields(&mut inner.snapshot, self.default_model_id.as_deref());
+        clear_transient_fields(&mut inner);
         inner.snapshot.trigger_mode = Some(trigger_mode);
         inner.snapshot.transcript = sanitize_optional(Some(transcript), MAX_TRANSCRIPT_CHARS);
         inner.snapshot.updated_at_ms = Utc::now().timestamp_millis();
@@ -1326,7 +1422,7 @@ impl UiStatePublisher {
                 inner.snapshot.route = ui_route;
                 inner.snapshot.locality = ui_route.map(UiRoute::locality);
                 inner.snapshot.model_id = sanitize_optional(
-                    record.model_id.as_deref().or(self.default_model_id.as_deref()),
+                    record.model_id.as_deref().or(inner.default_model_id.as_deref()),
                     MAX_LABEL_CHARS,
                 );
                 inner.snapshot.tool_name = record
@@ -1367,7 +1463,7 @@ impl UiStatePublisher {
             let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             cancel_idle_timer(&mut inner);
             inner.generation += 1;
-            clear_transient_fields(&mut inner.snapshot, self.default_model_id.as_deref());
+            clear_transient_fields(&mut inner);
             inner.snapshot.state = UiPresenceState::Cancelled;
             inner.snapshot.reply = sanitize_optional(message, MAX_REPLY_CHARS);
             let token = CancellationToken::new();
@@ -1386,7 +1482,7 @@ impl UiStatePublisher {
             let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             cancel_idle_timer(&mut inner);
             inner.generation += 1;
-            clear_transient_fields(&mut inner.snapshot, self.default_model_id.as_deref());
+            clear_transient_fields(&mut inner);
             inner.snapshot.state = UiPresenceState::Error;
             inner.snapshot.error_message = sanitize_optional(Some(message), MAX_ERROR_CHARS);
             let token = CancellationToken::new();
@@ -1405,7 +1501,7 @@ impl UiStatePublisher {
             let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             cancel_idle_timer(&mut inner);
             inner.generation += 1;
-            clear_transient_fields(&mut inner.snapshot, self.default_model_id.as_deref());
+            clear_transient_fields(&mut inner);
             inner.snapshot.state = UiPresenceState::Idle;
             let gen = inner.generation;
             (gen, commit_snapshot(&mut inner))
@@ -1424,7 +1520,7 @@ impl UiStatePublisher {
             }
             cancel_idle_timer(&mut inner);
             inner.generation += 1;
-            clear_transient_fields(&mut inner.snapshot, self.default_model_id.as_deref());
+            clear_transient_fields(&mut inner);
             inner.snapshot.state = UiPresenceState::Idle;
             commit_snapshot(&mut inner)
         };
@@ -1629,7 +1725,7 @@ impl UiStatePublisher {
             let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             cancel_idle_timer(&mut inner);
             inner.generation += 1;
-            clear_transient_fields(&mut inner.snapshot, self.default_model_id.as_deref());
+            clear_transient_fields(&mut inner);
             inner.snapshot.state = UiPresenceState::JobDone;
             let clean_msg = sanitize_bounded(message, MAX_REPLY_CHARS);
             let clean_title = sanitize_bounded(title, MAX_JOB_TITLE_CHARS);
@@ -1691,7 +1787,7 @@ impl UiStatePublisher {
                 return false;
             }
             inner.idle_timer_cancel = None;
-            clear_transient_fields(&mut inner.snapshot, self.default_model_id.as_deref());
+            clear_transient_fields(&mut inner);
             inner.snapshot.state = UiPresenceState::Idle;
             commit_snapshot(&mut inner)
         };
@@ -1751,13 +1847,15 @@ fn cancel_idle_timer(inner: &mut UiStateInner) {
     }
 }
 
-fn clear_transient_fields(snapshot: &mut UiStateSnapshot, default_model_id: Option<&str>) {
+fn clear_transient_fields(inner: &mut UiStateInner) {
+    let default_model = inner.default_model_id.clone();
+    let snapshot = &mut inner.snapshot;
     snapshot.trigger_mode = None;
     snapshot.transcript = None;
     snapshot.reply = None;
     snapshot.route = None;
     snapshot.locality = None;
-    snapshot.model_id = default_model_id.map(ToOwned::to_owned);
+    snapshot.model_id = default_model;
     snapshot.tool_name = None;
     snapshot.error_message = None;
     snapshot.ttfa_ms = None;
@@ -2881,5 +2979,126 @@ mod tests {
 
         // Subsequent `wait_until_completed` calls also return immediately without blocking.
         writer.wait_until_completed(99);
+    }
+
+    #[test]
+    fn brain_state_publishes_sanitized_options_updates_idle_model_and_stays_backward_compatible() {
+        let root = std::env::temp_dir().join(format!("orca-ui-brain-{}", uuid::Uuid::new_v4()));
+        let path = root.join("orca").join("ui_state.json");
+
+        let publisher = UiStatePublisher::new_with_glow_mode(
+            path.clone(),
+            Some("gemini-3.5-flash-lite"),
+            "kokoro",
+            false,
+            false,
+            false,
+            None,
+            GlowMode::Pill,
+        );
+        let init = publisher.snapshot();
+        assert_eq!(init.brain_provider, None);
+        assert_eq!(init.brain_model, None);
+        assert_eq!(init.brain_label, None);
+        assert!(init.brain_options.is_empty());
+
+        // Build > MAX_BRAIN_OPTIONS (8) including control chars and an empty-provider entry.
+        let mut raw_opts = vec![
+            UiBrainOption {
+                provider: "gemini".to_string(),
+                model: "gemini-3.5-flash-lite".to_string(),
+                label: "Gemini 3.5 Flash-Lite".to_string(),
+                short_label: "Gemini".to_string(),
+                available: true,
+            },
+            UiBrainOption {
+                provider: "anthropic\n".to_string(),
+                model: "claude-haiku-5-5\t".to_string(),
+                label: "Claude Haiku 5.5\u{202E}".to_string(),
+                short_label: "Haiku 5.5".to_string(),
+                available: true,
+            },
+            UiBrainOption {
+                provider: "   ".to_string(),
+                model: "ignored-model".to_string(),
+                label: "Ignored".to_string(),
+                short_label: "Ignored".to_string(),
+                available: false,
+            },
+        ];
+        for i in 0..9 {
+            raw_opts.push(UiBrainOption {
+                provider: "openai".to_string(),
+                model: format!("gpt-6-extra-{i}"),
+                label: format!("GPT-6 Extra {i}"),
+                short_label: format!("Extra {i}"),
+                available: i % 2 == 0,
+            });
+        }
+
+        let seq_before = publisher.snapshot().seq;
+        publisher.set_brain_state(
+            "anthropic",
+            "claude-haiku-5-5",
+            "Claude Haiku 5.5",
+            raw_opts.clone(),
+        );
+        let snap = publisher.snapshot();
+        assert_eq!(snap.seq, seq_before + 1);
+        assert_eq!(snap.brain_provider.as_deref(), Some("anthropic"));
+        assert_eq!(snap.brain_model.as_deref(), Some("claude-haiku-5-5"));
+        assert_eq!(snap.brain_label.as_deref(), Some("Claude Haiku 5.5"));
+        assert_eq!(snap.model_id.as_deref(), Some("claude-haiku-5-5"));
+        assert_eq!(snap.brain_options.len(), MAX_BRAIN_OPTIONS);
+        assert_eq!(snap.brain_options[1].provider, "anthropic");
+        assert_eq!(snap.brain_options[1].model, "claude-haiku-5-5");
+        assert_eq!(snap.brain_options[1].label, "Claude Haiku 5.5");
+
+        // Identical update skips redundant disk write (seq unchanged).
+        publisher.set_brain_state(
+            "anthropic",
+            "claude-haiku-5-5",
+            "Claude Haiku 5.5",
+            raw_opts,
+        );
+        assert_eq!(publisher.snapshot().seq, snap.seq);
+
+        // Returning to idle after a turn keeps the newly switched default model_id.
+        publisher.set_listening(UiTriggerMode::Ptt);
+        assert_eq!(
+            publisher.snapshot().model_id.as_deref(),
+            Some("claude-haiku-5-5")
+        );
+        publisher.set_idle();
+        assert_eq!(
+            publisher.snapshot().model_id.as_deref(),
+            Some("claude-haiku-5-5")
+        );
+
+        // Disk JSON contains all brain fields and zero secret keys.
+        let disk_raw = fs::read_to_string(&path).unwrap();
+        let disk_val: serde_json::Value = serde_json::from_str(&disk_raw).unwrap();
+        assert_eq!(disk_val["brain_provider"], "anthropic");
+        assert_eq!(disk_val["brain_model"], "claude-haiku-5-5");
+        assert_eq!(disk_val["brain_label"], "Claude Haiku 5.5");
+        assert_eq!(
+            disk_val["brain_options"].as_array().unwrap().len(),
+            MAX_BRAIN_OPTIONS
+        );
+
+        // Backward compatibility: older JSON lacking brain_* fields deserializes cleanly.
+        let mut legacy = disk_val;
+        let obj = legacy.as_object_mut().unwrap();
+        obj.remove("brain_provider");
+        obj.remove("brain_model");
+        obj.remove("brain_label");
+        obj.remove("brain_options");
+        let parsed: UiStateSnapshot = serde_json::from_value(legacy).unwrap();
+        assert_eq!(parsed.brain_provider, None);
+        assert_eq!(parsed.brain_model, None);
+        assert_eq!(parsed.brain_label, None);
+        assert!(parsed.brain_options.is_empty());
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

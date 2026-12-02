@@ -3405,7 +3405,7 @@ pub struct ActionExecutor {
     send_open_apps: bool,
     dry_run: bool,
     gemini_cfg: Option<GeminiConfig>,
-    brain_provider: Option<Arc<dyn BrainProvider>>,
+    brain_provider: Option<Arc<std::sync::RwLock<Arc<dyn BrainProvider>>>>,
     job_backend: Option<Arc<dyn JobToolBackend>>,
     jobs_cfg: Option<JobsConfig>,
     browser_backend: Option<Arc<dyn BrowserToolBackend>>,
@@ -3488,6 +3488,16 @@ impl ActionExecutor {
     /// Attaches a provider-agnostic [`BrainProvider`] for `screen_inspect` and `web_search`.
     /// When set, takes precedence over [`Self::with_gemini_config`].
     pub fn with_brain_provider(mut self, provider: Arc<dyn BrainProvider>) -> Self {
+        self.brain_provider = Some(Arc::new(std::sync::RwLock::new(provider)));
+        self
+    }
+
+    /// Attaches a live-swappable shared [`BrainProvider`] handle for `screen_inspect` and
+    /// `web_search`. The current `Arc<dyn BrainProvider>` is always cloned out before `.await`.
+    pub fn with_shared_brain_provider(
+        mut self,
+        provider: Arc<std::sync::RwLock<Arc<dyn BrainProvider>>>,
+    ) -> Self {
         self.brain_provider = Some(provider);
         self
     }
@@ -3699,12 +3709,17 @@ impl ActionExecutor {
                 },
             };
 
+            // Clone the current `Arc<dyn BrainProvider>` out of the `RwLock` BEFORE `.await`.
+            let active_brain = self.brain_provider.as_ref().map(|lock| {
+                Arc::clone(&*lock.read().unwrap_or_else(|e| e.into_inner()))
+            });
+
             execute_tool_internal(
                 call,
                 self.privacy_mode,
                 self.screen_inspect_privacy_mode,
                 self.gemini_cfg.as_ref(),
-                self.brain_provider.as_deref(),
+                active_brain.as_deref(),
                 ctx_privacy,
                 cancel,
             )
@@ -15469,5 +15484,152 @@ mod tests {
             elapsed < Duration::from_millis(300),
             "expected prompt cancellation in <300ms, took {elapsed:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn action_executor_shared_brain_provider_swaps_live_without_rebuilding_executor() {
+        use crate::brain::{
+            BrainCapabilities, BrainJsonOutput, BrainJsonRequest, BrainRoundOutput,
+            BrainRoundRequest, BrainTextOutput, BrainUsage, BrainVisionOutput, BrainVisionRequest,
+            BrainWebSearchOutput, BrainWebSearchRequest, CachingMode, ModelInfo,
+        };
+        use crate::gemini::GeminiError;
+
+        struct NamedSearchBrain {
+            provider: &'static str,
+            model: &'static str,
+            answer: &'static str,
+        }
+
+        #[async_trait]
+        impl BrainProvider for NamedSearchBrain {
+            fn provider_id(&self) -> &'static str {
+                self.provider
+            }
+            fn model_id(&self) -> &str {
+                self.model
+            }
+            fn capabilities(&self) -> BrainCapabilities {
+                BrainCapabilities {
+                    vision: true,
+                    native_web_search: true,
+                    structured_json: true,
+                    tool_calling: true,
+                    is_local: false,
+                }
+            }
+            fn caching_mode(&self) -> CachingMode {
+                CachingMode::None
+            }
+            fn is_configured(&self) -> bool {
+                true
+            }
+            async fn current_thinking_level(&self) -> Option<String> {
+                None
+            }
+            async fn stream_round(
+                &self,
+                _req: &BrainRoundRequest,
+                _tx: Option<tokio::sync::mpsc::UnboundedSender<String>>,
+                _cancel: &CancellationToken,
+            ) -> Result<BrainRoundOutput, GeminiError> {
+                unreachable!("stream_round not called")
+            }
+            async fn generate_text(
+                &self,
+                _prompt: &str,
+                _system_prompt: Option<&str>,
+                _max_output_tokens: Option<u32>,
+                _cancel: &CancellationToken,
+            ) -> Result<BrainTextOutput, GeminiError> {
+                unreachable!("generate_text not called")
+            }
+            async fn generate_json(
+                &self,
+                _req: &BrainJsonRequest,
+                _cancel: &CancellationToken,
+            ) -> Result<BrainJsonOutput, GeminiError> {
+                unreachable!("generate_json not called")
+            }
+            async fn describe_image(
+                &self,
+                _req: &BrainVisionRequest,
+                _cancel: &CancellationToken,
+            ) -> Result<BrainVisionOutput, GeminiError> {
+                unreachable!("describe_image not called")
+            }
+            async fn web_search(
+                &self,
+                _req: &BrainWebSearchRequest,
+                _cancel: &CancellationToken,
+            ) -> Result<BrainWebSearchOutput, GeminiError> {
+                Ok(BrainWebSearchOutput {
+                    text: self.answer.to_string(),
+                    sources: vec![],
+                    model_id: self.model.to_string(),
+                    usage: BrainUsage::default(),
+                })
+            }
+            async fn validate_model(&self) -> Result<ModelInfo, GeminiError> {
+                unreachable!("validate_model not called")
+            }
+        }
+
+        let shared: Arc<std::sync::RwLock<Arc<dyn BrainProvider>>> = Arc::new(
+            std::sync::RwLock::new(Arc::new(NamedSearchBrain {
+                provider: "gemini",
+                model: "gemini-3.5-flash-lite",
+                answer: "Answered by Gemini.",
+            }) as Arc<dyn BrainProvider>),
+        );
+        let exec = ActionExecutor::new(false).with_shared_brain_provider(Arc::clone(&shared));
+        let policy = LlmTurnPolicy::new("search rust", vec![]);
+        let cancel = CancellationToken::new();
+
+        let res1 = exec
+            .execute_with_policy_cancellable(
+                &ToolCall {
+                    name: "web_search".to_string(),
+                    args: json!({ "query": "rust" }),
+                },
+                ToolOrigin::Llm,
+                Some(&policy),
+                &cancel,
+            )
+            .await;
+        assert!(res1.ok);
+        let data1 = res1.data.expect("web_search data");
+        assert_eq!(data1["model"], "gemini-3.5-flash-lite");
+        assert!(data1["result"]
+            .as_str()
+            .unwrap()
+            .contains("Answered by Gemini."));
+
+        // Live-swap the underlying provider through the shared RwLock.
+        *shared.write().unwrap() = Arc::new(NamedSearchBrain {
+            provider: "anthropic",
+            model: "claude-haiku-5-5",
+            answer: "Answered by Claude Haiku.",
+        }) as Arc<dyn BrainProvider>;
+
+        let policy2 = LlmTurnPolicy::new("search rust", vec![]);
+        let res2 = exec
+            .execute_with_policy_cancellable(
+                &ToolCall {
+                    name: "web_search".to_string(),
+                    args: json!({ "query": "rust" }),
+                },
+                ToolOrigin::Llm,
+                Some(&policy2),
+                &cancel,
+            )
+            .await;
+        assert!(res2.ok);
+        let data2 = res2.data.expect("web_search data after swap");
+        assert_eq!(data2["model"], "claude-haiku-5-5");
+        assert!(data2["result"]
+            .as_str()
+            .unwrap()
+            .contains("Answered by Claude Haiku."));
     }
 }

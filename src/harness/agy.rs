@@ -303,7 +303,7 @@ impl HarnessAdapter for AgyAdapter {
         })?;
         let argv = build_agy_argv(&req)?;
 
-        let prepared_staging = if req.worker_sandbox != crate::harness::WorkerSandboxMode::Off {
+        let mut session_staging = if req.worker_sandbox != crate::harness::WorkerSandboxMode::Off {
             Some(crate::harness::sandbox::SessionStaging::prepare(
                 crate::harness::sandbox::HarnessKind::Agy,
                 &req.job_id,
@@ -323,47 +323,42 @@ impl HarnessAdapter for AgyAdapter {
             bwrap_bin: None,
             pasta_bin: None,
             config: self.sandbox_config.clone(),
-            session_staging_dir: prepared_staging
+            session_staging_dir: session_staging
                 .as_ref()
                 .map(|s| s.session_dir().to_path_buf()),
-            empty_history_file: prepared_staging
+            empty_history_file: session_staging
                 .as_ref()
                 .map(|s| s.empty_history_file().to_path_buf()),
+            agy_conversations_staging_dir: session_staging
+                .as_ref()
+                .and_then(|s| s.agy_conversations_dir().map(Path::to_path_buf)),
+            agy_ephemeral_masks_dir: session_staging
+                .as_ref()
+                .and_then(|s| s.agy_ephemeral_masks_dir().map(Path::to_path_buf)),
         };
-        let built = crate::harness::sandbox::build_sandboxed_command_with_meta(
+
+        let started = Instant::now();
+        let mut spawned = crate::harness::sandbox::spawn_sandboxed_child(
             &bin,
             &argv,
             &sandbox_spec,
-        )?;
-        let mut cmd = built.command;
-        let session_staging = if built.staging_mounted {
-            prepared_staging
-        } else {
-            drop(prepared_staging);
-            None
-        };
-        cmd.stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true);
-
-        #[cfg(unix)]
-        {
-            use std::os::unix::process::CommandExt;
-            cmd.as_std_mut().process_group(0);
+            Stdio::null(),
+            Stdio::piped(),
+            Stdio::piped(),
+        )
+        .await?;
+        if !spawned.staging_mounted {
+            session_staging = None;
         }
+        let pid = spawned.child.id();
 
-        let started = Instant::now();
-        let mut child = cmd
-            .spawn()
-            .map_err(|e| HarnessError::SpawnFailed(format!("failed to spawn agy: {e}")))?;
-        let pid = child.id();
-
-        let stdout = child
+        let stdout = spawned
+            .child
             .stdout
             .take()
             .ok_or_else(|| HarnessError::SpawnFailed("failed to capture agy stdout".to_string()))?;
-        let stderr = child
+        let stderr = spawned
+            .child
             .stderr
             .take()
             .ok_or_else(|| HarnessError::SpawnFailed("failed to capture agy stderr".to_string()))?;
@@ -402,7 +397,7 @@ impl HarnessAdapter for AgyAdapter {
                 biased;
 
                 _ = cancel.cancelled() => {
-                    terminate_process_group(&mut child, pid, self.term_grace).await;
+                    terminate_process_group(&mut spawned.child, pid, self.term_grace).await;
                     stderr_task.abort();
                     if let Some(ref staging) = session_staging {
                         staging.commit_or_warn(parser.conversation_id(), &req.job_id);
@@ -411,7 +406,7 @@ impl HarnessAdapter for AgyAdapter {
                 }
 
                 _ = &mut total_sleep => {
-                    terminate_process_group(&mut child, pid, self.term_grace).await;
+                    terminate_process_group(&mut spawned.child, pid, self.term_grace).await;
                     stderr_task.abort();
                     if let Some(ref staging) = session_staging {
                         staging.commit_or_warn(parser.conversation_id(), &req.job_id);
@@ -426,11 +421,11 @@ impl HarnessAdapter for AgyAdapter {
                         // A final `result` event already arrived, but a straggling child is still
                         // holding stdout open; reap cleanly without discarding the finished result.
                         post_result_grace_elapsed = true;
-                        terminate_process_group(&mut child, pid, self.term_grace).await;
+                        terminate_process_group(&mut spawned.child, pid, self.term_grace).await;
                         stderr_task.abort();
                         break;
                     }
-                    terminate_process_group(&mut child, pid, self.term_grace).await;
+                    terminate_process_group(&mut spawned.child, pid, self.term_grace).await;
                     stderr_task.abort();
                     if let Some(ref staging) = session_staging {
                         staging.commit_or_warn(parser.conversation_id(), &req.job_id);
@@ -455,7 +450,7 @@ impl HarnessAdapter for AgyAdapter {
                                 let _ = progress_tx.send(progress).await;
                             }
                             if let Some(fatal) = parser.fatal_security_error().map(ToOwned::to_owned) {
-                                terminate_process_group(&mut child, pid, self.term_grace).await;
+                                terminate_process_group(&mut spawned.child, pid, self.term_grace).await;
                                 stderr_task.abort();
                                 return Err(HarnessError::ProcessFailed {
                                     exit_code: None,
@@ -488,7 +483,7 @@ impl HarnessAdapter for AgyAdapter {
                         }
                         Ok(BoundedLine::Eof) => break,
                         Err(e) => {
-                            terminate_process_group(&mut child, pid, self.term_grace).await;
+                            terminate_process_group(&mut spawned.child, pid, self.term_grace).await;
                             stderr_task.abort();
                             if let Some(ref staging) = session_staging {
                                 staging.commit_or_warn(parser.conversation_id(), &req.job_id);
@@ -507,7 +502,7 @@ impl HarnessAdapter for AgyAdapter {
             let status_opt = tokio::select! {
                 biased;
                 _ = cancel.cancelled() => {
-                    terminate_process_group(&mut child, pid, self.term_grace).await;
+                    terminate_process_group(&mut spawned.child, pid, self.term_grace).await;
                     stderr_task.abort();
                     if let Some(ref staging) = session_staging {
                         staging.commit_or_warn(parser.conversation_id(), &req.job_id);
@@ -515,7 +510,7 @@ impl HarnessAdapter for AgyAdapter {
                     return Err(HarnessError::Cancelled);
                 }
                 _ = &mut total_sleep => {
-                    terminate_process_group(&mut child, pid, self.term_grace).await;
+                    terminate_process_group(&mut spawned.child, pid, self.term_grace).await;
                     stderr_task.abort();
                     if let Some(ref staging) = session_staging {
                         staging.commit_or_warn(parser.conversation_id(), &req.job_id);
@@ -525,10 +520,10 @@ impl HarnessAdapter for AgyAdapter {
                     });
                 }
                 _ = tokio::time::sleep(post_result_grace), if parser.has_result() => {
-                    terminate_process_group(&mut child, pid, self.term_grace).await;
+                    terminate_process_group(&mut spawned.child, pid, self.term_grace).await;
                     None
                 }
-                status_res = child.wait() => {
+                status_res = spawned.child.wait() => {
                     Some(status_res.map_err(HarnessError::Io)?)
                 }
             };

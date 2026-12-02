@@ -1488,4 +1488,218 @@ mod tests {
         assert!(!sock.exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[tokio::test]
+    async fn brain_and_glow_ipc_serde_and_socket_round_trip() {
+        use crate::types::GlowMode;
+        use crate::ui_state::UiBrainOption;
+
+        // 1. Exact wire JSON format and serde round-trip for requests & responses.
+        let reqs = [
+            (IpcRequest::BrainStatus, r#"{"cmd":"brain_status"}"#),
+            (
+                IpcRequest::SetBrain {
+                    provider: "anthropic".to_string(),
+                    model: "claude-haiku-5-5".to_string(),
+                },
+                r#"{"cmd":"set_brain","provider":"anthropic","model":"claude-haiku-5-5"}"#,
+            ),
+            (IpcRequest::GlowStatus, r#"{"cmd":"glow_status"}"#),
+            (
+                IpcRequest::SetGlowMode {
+                    mode: GlowMode::Edge,
+                },
+                r#"{"cmd":"set_glow_mode","mode":"edge"}"#,
+            ),
+        ];
+        for (req, expected_json) in reqs {
+            let encoded = serde_json::to_string(&req).unwrap();
+            assert_eq!(encoded, expected_json);
+            let decoded: IpcRequest = serde_json::from_str(&encoded).unwrap();
+            assert_eq!(decoded, req);
+        }
+
+        let sample_opts = vec![
+            UiBrainOption {
+                provider: "gemini".to_string(),
+                model: "gemini-3.5-flash-lite".to_string(),
+                label: "Gemini 3.5 Flash-Lite".to_string(),
+                short_label: "Gemini".to_string(),
+                available: true,
+            },
+            UiBrainOption {
+                provider: "anthropic".to_string(),
+                model: "claude-haiku-5-5".to_string(),
+                label: "Claude Haiku 5.5".to_string(),
+                short_label: "Haiku 5.5".to_string(),
+                available: true,
+            },
+        ];
+
+        let brain_resp = IpcResponse::BrainStatus {
+            provider: "anthropic".to_string(),
+            model: "claude-haiku-5-5".to_string(),
+            label: "Claude Haiku 5.5".to_string(),
+            configured: true,
+            options: sample_opts.clone(),
+        };
+        let brain_json = serde_json::to_string(&brain_resp).unwrap();
+        let brain_decoded: IpcResponse = serde_json::from_str(&brain_json).unwrap();
+        assert!(matches!(
+            brain_decoded,
+            IpcResponse::BrainStatus {
+                ref provider,
+                ref model,
+                ref label,
+                configured: true,
+                ref options,
+            } if provider == "anthropic"
+                && model == "claude-haiku-5-5"
+                && label == "Claude Haiku 5.5"
+                && options == &sample_opts
+        ));
+
+        let glow_resp = IpcResponse::GlowStatus {
+            mode: GlowMode::Off,
+        };
+        let glow_json = serde_json::to_string(&glow_resp).unwrap();
+        assert_eq!(glow_json, r#"{"kind":"glow_status","mode":"off"}"#);
+        let glow_decoded: IpcResponse = serde_json::from_str(&glow_json).unwrap();
+        assert!(matches!(
+            glow_decoded,
+            IpcResponse::GlowStatus {
+                mode: GlowMode::Off
+            }
+        ));
+
+        // 2. Live Unix domain socket round-trip for BrainStatus, SetBrain, GlowStatus, SetGlowMode.
+        let (dir, sock) = temp_socket_path("brain-glow");
+        let server = IpcServer::bind(&sock).await.unwrap();
+        let shutdown = CancellationToken::new();
+        let shutdown_srv = shutdown.clone();
+        let opts_srv = sample_opts.clone();
+        let task = tokio::spawn(async move {
+            server
+                .serve(shutdown_srv, move |req| {
+                    let opts = opts_srv.clone();
+                    async move {
+                        match req {
+                            IpcRequest::BrainStatus => IpcResponse::BrainStatus {
+                                provider: "gemini".to_string(),
+                                model: "gemini-3.5-flash-lite".to_string(),
+                                label: "Gemini 3.5 Flash-Lite".to_string(),
+                                configured: true,
+                                options: opts,
+                            },
+                            IpcRequest::SetBrain { provider, model } => {
+                                if provider == "openai" {
+                                    IpcResponse::Error {
+                                        message: "OpenAI API key missing".to_string(),
+                                    }
+                                } else {
+                                    IpcResponse::BrainStatus {
+                                        provider,
+                                        model,
+                                        label: "Claude Haiku 5.5".to_string(),
+                                        configured: true,
+                                        options: opts,
+                                    }
+                                }
+                            }
+                            IpcRequest::GlowStatus => IpcResponse::GlowStatus {
+                                mode: GlowMode::Pill,
+                            },
+                            IpcRequest::SetGlowMode { mode } => IpcResponse::GlowStatus { mode },
+                            _ => IpcResponse::Error {
+                                message: "unexpected".to_string(),
+                            },
+                        }
+                    }
+                })
+                .await
+                .unwrap();
+        });
+
+        let r1 = send_request(&sock, &IpcRequest::BrainStatus, Duration::from_secs(2))
+            .await
+            .unwrap();
+        assert!(matches!(
+            r1,
+            IpcResponse::BrainStatus {
+                ref provider,
+                ref model,
+                configured: true,
+                ref options,
+                ..
+            } if provider == "gemini" && model == "gemini-3.5-flash-lite" && options.len() == 2
+        ));
+
+        let r2 = send_request(
+            &sock,
+            &IpcRequest::SetBrain {
+                provider: "anthropic".to_string(),
+                model: "claude-haiku-5-5".to_string(),
+            },
+            Duration::from_secs(2),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            r2,
+            IpcResponse::BrainStatus {
+                ref provider,
+                ref model,
+                ref label,
+                configured: true,
+                ..
+            } if provider == "anthropic"
+                && model == "claude-haiku-5-5"
+                && label == "Claude Haiku 5.5"
+        ));
+
+        let r_err = send_request(
+            &sock,
+            &IpcRequest::SetBrain {
+                provider: "openai".to_string(),
+                model: "gpt-6-luna".to_string(),
+            },
+            Duration::from_secs(2),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            r_err,
+            IpcResponse::Error { ref message } if message.contains("API key")
+        ));
+
+        let r3 = send_request(&sock, &IpcRequest::GlowStatus, Duration::from_secs(2))
+            .await
+            .unwrap();
+        assert!(matches!(
+            r3,
+            IpcResponse::GlowStatus {
+                mode: GlowMode::Pill
+            }
+        ));
+
+        let r4 = send_request(
+            &sock,
+            &IpcRequest::SetGlowMode {
+                mode: GlowMode::Edge,
+            },
+            Duration::from_secs(2),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            r4,
+            IpcResponse::GlowStatus {
+                mode: GlowMode::Edge
+            }
+        ));
+
+        shutdown.cancel();
+        task.await.unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

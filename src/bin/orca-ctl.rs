@@ -1,5 +1,6 @@
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::str::FromStr;
 use std::time::Duration;
 
 use clap::{Parser, Subcommand, ValueEnum};
@@ -9,7 +10,11 @@ use orca::audio::{
     inspect_aec_readiness, parse_pactl_info, parse_pactl_short_sources, run_pactl_stdout,
     AecReadinessReport, ORCA_AEC_SOURCE_NODE, PIPEWIRE_AEC_SNIPPET,
 };
-use orca::config::{expand_tilde, find_unknown_config_keys, load_config, load_config_read_only};
+use orca::brain::build_brain_from_config;
+use orca::config::{
+    brain_model_display_label, build_brain_options, expand_tilde, find_unknown_config_keys,
+    load_config, load_config_read_only, validate_brain_model_id,
+};
 use orca::harness::resolve_allowed_harness_binaries;
 use orca::harness::sandbox::{
     bwrap_supports_tmp_overlay, probe_bwrap_binary, probe_pasta_binary, resolve_bwrap_bin,
@@ -24,9 +29,11 @@ use orca::metrics::{
     window_label_for_days, window_since_utc, UsagePricing,
 };
 use orca::types::{
-    default_config_path, Config, DaemonStatus, IpcRequest, IpcResponse, JobDetail, JobEffort,
-    JobMode, JobSummary, JobsConfig, LedgerStats, TurnRecord, WakeAction,
+    default_config_path, BrainProviderKind, Config, DaemonStatus, GlowMode, IpcRequest,
+    IpcResponse, JobDetail, JobEffort, JobMode, JobSummary, JobsConfig, LedgerStats, TurnRecord,
+    WakeAction,
 };
+use orca::ui_state::UiBrainOption;
 
 #[derive(Debug, Parser)]
 #[command(name = "orca-ctl", version, about = "Fast CLI controller for orcad")]
@@ -345,6 +352,16 @@ enum Command {
         #[command(subcommand)]
         cmd: FilesCmd,
     },
+    /// Inspect or live-switch the active LLM brain without restarting `orcad` (`status`, `list`, `set`)
+    Brain {
+        #[command(subcommand)]
+        action: BrainAction,
+    },
+    /// Inspect or live-update the visual presence glow mode (`status`, `set`, `cycle`)
+    Glow {
+        #[command(subcommand)]
+        action: GlowAction,
+    },
     /// Internal terminal session wrapper for interactive harness resume (`agy` / `claude` / `codex`)
     #[command(hide = true, name = "exec-session")]
     ExecSession {
@@ -353,6 +370,34 @@ enum Command {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true, required = true)]
         command: Vec<String>,
     },
+}
+
+#[derive(Debug, Subcommand)]
+enum BrainAction {
+    /// Show the active LLM brain provider, model, and readiness
+    Status,
+    /// List selectable brain presets and API key readiness
+    List,
+    /// Switch the active LLM brain live without restarting `orcad`
+    Set {
+        /// Provider (`gemini`, `anthropic`, `openai`, or `openai_compatible`)
+        provider: String,
+        /// Model identifier (e.g. `gemini-3.5-flash-lite`, `claude-haiku-5-5`, `gpt-6-luna`)
+        model: String,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum GlowAction {
+    /// Show the active presence glow mode (`pill`, `edge`, or `off`)
+    Status,
+    /// Set the presence glow mode live (`pill`, `edge`, or `off`)
+    Set {
+        /// Glow mode (`pill`, `edge`, or `off`)
+        mode: String,
+    },
+    /// Cycle presence glow mode (`pill -> edge -> off -> pill`)
+    Cycle,
 }
 
 #[derive(Debug, Subcommand)]
@@ -646,6 +691,15 @@ async fn main() -> ExitCode {
                 ExitCode::FAILURE
             }
         };
+    }
+
+    if matches!(
+        &cli.command,
+        Command::Glow {
+            action: GlowAction::Cycle
+        }
+    ) {
+        return handle_glow_cycle(&cfg.ipc.socket_path, cli.json).await;
     }
 
     let (req, timeout) = match &cli.command {
@@ -977,6 +1031,51 @@ async fn main() -> ExitCode {
                 Duration::from_secs(10),
             ),
         },
+        Command::Brain { action } => match action {
+            BrainAction::Status | BrainAction::List => {
+                (IpcRequest::BrainStatus, Duration::from_secs(5))
+            }
+            BrainAction::Set { provider, model } => {
+                let kind = match BrainProviderKind::from_str(provider) {
+                    Ok(k) => k,
+                    Err(err) => {
+                        eprintln!("error: {err}");
+                        return ExitCode::FAILURE;
+                    }
+                };
+                let clean_model = match validate_brain_model_id(model) {
+                    Ok(m) => m,
+                    Err(err) => {
+                        eprintln!("error: {err}");
+                        return ExitCode::FAILURE;
+                    }
+                };
+                (
+                    IpcRequest::SetBrain {
+                        provider: kind.as_str().to_string(),
+                        model: clean_model,
+                    },
+                    Duration::from_secs(5),
+                )
+            }
+        },
+        Command::Glow { action } => match action {
+            GlowAction::Status => (IpcRequest::GlowStatus, Duration::from_secs(3)),
+            GlowAction::Set { mode } => {
+                let parsed = match GlowMode::from_str(mode) {
+                    Ok(m) => m,
+                    Err(err) => {
+                        eprintln!("error: {err}");
+                        return ExitCode::FAILURE;
+                    }
+                };
+                (
+                    IpcRequest::SetGlowMode { mode: parsed },
+                    Duration::from_secs(5),
+                )
+            }
+            GlowAction::Cycle => unreachable!("handled above"),
+        },
         Command::DownloadModels { .. }
         | Command::Audio { .. }
         | Command::Doctor
@@ -1249,7 +1348,155 @@ async fn main() -> ExitCode {
             print_timers(&timers);
             ExitCode::SUCCESS
         }
+        IpcResponse::BrainStatus {
+            provider,
+            model,
+            label,
+            configured,
+            options,
+        } => {
+            match &cli.command {
+                Command::Brain {
+                    action: BrainAction::List,
+                } => {
+                    println!(
+                        "{}",
+                        format_brain_options_table(&provider, &model, &options)
+                    );
+                }
+                Command::Brain {
+                    action: BrainAction::Set { .. },
+                } => {
+                    println!(
+                        "Switched brain to {} ({}/{}).",
+                        sanitize_terminal_text(&label),
+                        sanitize_terminal_text(&provider),
+                        sanitize_terminal_text(&model),
+                    );
+                }
+                _ => {
+                    println!(
+                        "{}",
+                        format_brain_status_report(&provider, &model, &label, configured, &options)
+                    );
+                }
+            }
+            ExitCode::SUCCESS
+        }
+        IpcResponse::GlowStatus { mode } => {
+            println!("glow_mode: {}", mode.as_str());
+            ExitCode::SUCCESS
+        }
     }
+}
+
+async fn handle_glow_cycle(socket_path: &Path, as_json: bool) -> ExitCode {
+    let current = match send_request(socket_path, &IpcRequest::GlowStatus, Duration::from_secs(3))
+        .await
+    {
+        Ok(IpcResponse::GlowStatus { mode }) => mode,
+        Ok(IpcResponse::Error { message }) => {
+            eprintln!("error: {message}");
+            return ExitCode::FAILURE;
+        }
+        Ok(other) => {
+            eprintln!("error: unexpected response to glow_status: {other:?}");
+            return ExitCode::FAILURE;
+        }
+        Err(err) => {
+            eprintln!("error: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let next_mode = current.next_cycle();
+    let resp = match send_request(
+        socket_path,
+        &IpcRequest::SetGlowMode { mode: next_mode },
+        Duration::from_secs(5),
+    )
+    .await
+    {
+        Ok(r) => r,
+        Err(err) => {
+            eprintln!("error: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    if as_json {
+        match serde_json::to_string_pretty(&resp) {
+            Ok(s) => println!("{s}"),
+            Err(err) => {
+                eprintln!("error: failed to format JSON: {err}");
+                return ExitCode::FAILURE;
+            }
+        }
+        return match resp {
+            IpcResponse::Error { .. } => ExitCode::FAILURE,
+            _ => ExitCode::SUCCESS,
+        };
+    }
+
+    match resp {
+        IpcResponse::GlowStatus { mode } => {
+            println!("glow_mode: {}", mode.as_str());
+            ExitCode::SUCCESS
+        }
+        IpcResponse::Error { message } => {
+            eprintln!("error: {message}");
+            ExitCode::FAILURE
+        }
+        other => {
+            eprintln!("error: unexpected response to set_glow_mode: {other:?}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn format_brain_options_table(
+    active_provider: &str,
+    active_model: &str,
+    options: &[UiBrainOption],
+) -> String {
+    if options.is_empty() {
+        return "(no brain options available)".to_string();
+    }
+    let mut lines = Vec::with_capacity(options.len());
+    for opt in options {
+        let marker = if opt.provider == active_provider && opt.model == active_model {
+            "*"
+        } else {
+            " "
+        };
+        let state = if opt.available { "ready" } else { "needs key" };
+        lines.push(format!(
+            "  {marker} {:<18} {:<24} {:<24} [{state}]",
+            sanitize_terminal_text(&opt.provider),
+            sanitize_terminal_text(&opt.model),
+            sanitize_terminal_text(&opt.label),
+        ));
+    }
+    lines.join("\n")
+}
+
+fn format_brain_status_report(
+    provider: &str,
+    model: &str,
+    label: &str,
+    configured: bool,
+    options: &[UiBrainOption],
+) -> String {
+    let mut lines = vec![format!(
+        "brain: {} ({}/{}, configured={configured})",
+        sanitize_terminal_text(label),
+        sanitize_terminal_text(provider),
+        sanitize_terminal_text(model),
+    )];
+    if !options.is_empty() {
+        lines.push(format_brain_options_table(provider, model, options));
+    }
+    lines.join("\n")
 }
 
 fn resolve_cli_file_path(raw: &str) -> String {
@@ -1658,6 +1905,37 @@ fn offline_ledger_fallback_with_privacy(
             let store = RoutineStore::load_default().map_err(|e| e.to_string())?;
             Ok(IpcResponse::Routines {
                 routines: store.routines().to_vec(),
+            })
+        })()),
+        IpcRequest::BrainStatus => Some((|| {
+            let cfg = if active_config_path.exists() {
+                load_config_read_only(Some(active_config_path)).map_err(|e| e.to_string())?
+            } else {
+                Config::load_or_default()
+            };
+            let provider = cfg.effective_brain_provider().as_str().to_string();
+            let model = cfg.effective_brain_model();
+            let (label, _) = brain_model_display_label(&provider, &model);
+            let configured = build_brain_from_config(&cfg)
+                .map(|(p, _)| p.is_configured())
+                .unwrap_or(false);
+            let options = build_brain_options(&cfg);
+            Ok(IpcResponse::BrainStatus {
+                provider,
+                model,
+                label,
+                configured,
+                options,
+            })
+        })()),
+        IpcRequest::GlowStatus => Some((|| {
+            let cfg = if active_config_path.exists() {
+                load_config_read_only(Some(active_config_path)).map_err(|e| e.to_string())?
+            } else {
+                Config::load_or_default()
+            };
+            Ok(IpcResponse::GlowStatus {
+                mode: cfg.ui.glow_mode,
             })
         })()),
         _ => None,
@@ -5496,6 +5774,187 @@ mod tests {
             Some("/tmp/test-interactive-ssh.sock")
         );
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn brain_and_glow_cli_subcommands_parse_and_offline_fallback_work() {
+        // 1. `orca-ctl brain status|list|set` parsing
+        let cli_status = Cli::try_parse_from(["orca-ctl", "brain", "status"]).unwrap();
+        assert!(matches!(
+            cli_status.command,
+            Command::Brain {
+                action: BrainAction::Status
+            }
+        ));
+
+        let cli_list = Cli::try_parse_from(["orca-ctl", "--json", "brain", "list"]).unwrap();
+        assert!(cli_list.json);
+        assert!(matches!(
+            cli_list.command,
+            Command::Brain {
+                action: BrainAction::List
+            }
+        ));
+
+        let cli_set = Cli::try_parse_from([
+            "orca-ctl",
+            "brain",
+            "set",
+            "anthropic",
+            "claude-haiku-5-5",
+        ])
+        .unwrap();
+        assert!(matches!(
+            cli_set.command,
+            Command::Brain {
+                action: BrainAction::Set {
+                    ref provider,
+                    ref model,
+                }
+            } if provider == "anthropic" && model == "claude-haiku-5-5"
+        ));
+
+        // 2. `orca-ctl glow status|set|cycle` parsing
+        let cli_glow_status = Cli::try_parse_from(["orca-ctl", "glow", "status"]).unwrap();
+        assert!(matches!(
+            cli_glow_status.command,
+            Command::Glow {
+                action: GlowAction::Status
+            }
+        ));
+
+        let cli_glow_set = Cli::try_parse_from(["orca-ctl", "glow", "set", "edge"]).unwrap();
+        assert!(matches!(
+            cli_glow_set.command,
+            Command::Glow {
+                action: GlowAction::Set { ref mode }
+            } if mode == "edge"
+        ));
+
+        let cli_glow_cycle = Cli::try_parse_from(["orca-ctl", "glow", "cycle"]).unwrap();
+        assert!(matches!(
+            cli_glow_cycle.command,
+            Command::Glow {
+                action: GlowAction::Cycle
+            }
+        ));
+
+        // 3. GlowMode validation & cycle sequence (`pill -> edge -> off -> pill`).
+        assert_eq!(GlowMode::from_str("pill").unwrap(), GlowMode::Pill);
+        assert_eq!(GlowMode::from_str("EDGE").unwrap(), GlowMode::Edge);
+        assert_eq!(GlowMode::from_str("off").unwrap(), GlowMode::Off);
+        assert!(GlowMode::from_str("sparkle").is_err());
+        assert_eq!(GlowMode::Pill.next_cycle(), GlowMode::Edge);
+        assert_eq!(GlowMode::Edge.next_cycle(), GlowMode::Off);
+        assert_eq!(GlowMode::Off.next_cycle(), GlowMode::Pill);
+
+        // 4. Offline fallback for BrainStatus & GlowStatus reads config.toml cleanly.
+        let dir = std::env::temp_dir().join(format!("orca-ctl-brain-glow-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg_path = dir.join("config.toml");
+        let db_path = dir.join("ledger.db");
+        std::fs::write(
+            &cfg_path,
+            "[brain]\nprovider = \"anthropic\"\nmodel = \"claude-sonnet-5-5\"\n\n[ui]\nglow_mode = \"edge\"\n",
+        )
+        .unwrap();
+
+        let brain_offline = offline_ledger_fallback(
+            &db_path,
+            &cfg_path,
+            &JobsConfig::default(),
+            &IpcRequest::BrainStatus,
+        )
+        .expect("BrainStatus must support offline fallback")
+        .unwrap();
+        match brain_offline {
+            IpcResponse::BrainStatus {
+                provider,
+                model,
+                label,
+                options,
+                ..
+            } => {
+                assert_eq!(provider, "anthropic");
+                assert_eq!(model, "claude-sonnet-5-5");
+                assert_eq!(label, "Claude Sonnet 5.5");
+                assert_eq!(options.len(), 4);
+                let rendered = format_brain_status_report(&provider, &model, &label, true, &options);
+                assert!(rendered.contains("Claude Sonnet 5.5"));
+                assert!(rendered.contains("* anthropic"));
+            }
+            other => panic!("expected BrainStatus, got {other:?}"),
+        }
+
+        let glow_offline = offline_ledger_fallback(
+            &db_path,
+            &cfg_path,
+            &JobsConfig::default(),
+            &IpcRequest::GlowStatus,
+        )
+        .expect("GlowStatus must support offline fallback")
+        .unwrap();
+        assert!(matches!(
+            glow_offline,
+            IpcResponse::GlowStatus {
+                mode: GlowMode::Edge
+            }
+        ));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn glow_cycle_round_trips_pill_edge_off_pill_over_live_ipc() {
+        use orca::ipc::IpcServer;
+        use std::sync::{Arc, Mutex};
+        use tokio_util::sync::CancellationToken;
+
+        let dir = std::env::temp_dir().join(format!("orca-ctl-glow-cycle-{}", uuid::Uuid::new_v4()));
+        let sock = dir.join("orca.sock");
+        let server = IpcServer::bind(&sock).await.unwrap();
+        let current_mode = Arc::new(Mutex::new(GlowMode::Pill));
+        let srv_mode = Arc::clone(&current_mode);
+        let shutdown = CancellationToken::new();
+        let srv_shutdown = shutdown.clone();
+        let task = tokio::spawn(async move {
+            server
+                .serve(srv_shutdown, move |req| {
+                    let mode_lock = Arc::clone(&srv_mode);
+                    async move {
+                        match req {
+                            IpcRequest::GlowStatus => IpcResponse::GlowStatus {
+                                mode: *mode_lock.lock().unwrap(),
+                            },
+                            IpcRequest::SetGlowMode { mode } => {
+                                *mode_lock.lock().unwrap() = mode;
+                                IpcResponse::GlowStatus { mode }
+                            }
+                            _ => IpcResponse::Error {
+                                message: "unexpected".to_string(),
+                            },
+                        }
+                    }
+                })
+                .await
+                .unwrap();
+        });
+
+        // Cycle 1: pill -> edge
+        assert_eq!(handle_glow_cycle(&sock, false).await, ExitCode::SUCCESS);
+        assert_eq!(*current_mode.lock().unwrap(), GlowMode::Edge);
+
+        // Cycle 2: edge -> off
+        assert_eq!(handle_glow_cycle(&sock, true).await, ExitCode::SUCCESS);
+        assert_eq!(*current_mode.lock().unwrap(), GlowMode::Off);
+
+        // Cycle 3: off -> pill
+        assert_eq!(handle_glow_cycle(&sock, false).await, ExitCode::SUCCESS);
+        assert_eq!(*current_mode.lock().unwrap(), GlowMode::Pill);
+
+        shutdown.cancel();
+        task.await.unwrap();
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

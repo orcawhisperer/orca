@@ -47,7 +47,7 @@ See the live interactive showcase at **[orcawhisperer.github.io/orca](https://or
   - Optional quantized **`bge-small-en-v1.5` INT8 ONNX** semantic embeddings (`orca-ctl download-models --embed`) using a zero-dependency pure-Rust BERT WordPiece tokenizer, IEEE-754 `f16` SQLite BLOB storage, and Reciprocal Rank Fusion (RRF). Consumes **`0 MiB` RAM when idle** (lazy-loads on first query/index pass and auto-unloads after `idle_unload_secs = 300`), falling back seamlessly to pure FTS5 when absent.
 - **Clean 3-Tab `omarchy-shell` Drawer & A2UI v1.1 Surface Engine (`shell-plugin/orca.presence/`):**
   - Strictly declarative **13-component catalog** (`card`, `column`, `row`, `text`, `badge`, `key_value`, `code_block`, `divider`, `button`, `progress_bar`, `metric_tile`, `list_row`, `copy_button`) — `"Data, Not Code"`, plain-text rendering only, authenticated with single-use 128-bit cryptographic nonces over `SO_PEERCRED`-verified `orca.sock`.
-  - Clean 3-tab Drawer organized into **`Now`** (`1` — live voice state, interactive `FileResults`/`FileIndexStatus`/`MemoryList`/`UsageMetrics`/Timer cards, active thread & job glance chips), **`Activity`** (`2` — background delegated jobs & recent turns), and **`System`** (`3` — Wake/Conversation toggles, Local File Index status card, Usage & Telemetry KPIs), paired with configurable presence indicators (`[ui].glow_mode`: `"pill"` default, `"edge"` screen-edge glow, or `"off"`), floating `GlanceCard`, and keyboard-first Polkit-style `ApprovalOverlay` (`Enter` / `2` / `Esc`).
+  - Clean 3-tab Drawer organized into **`Now`** (`1` — live voice state, interactive `FileResults`/`FileIndexStatus`/`MemoryList`/`UsageMetrics`/Timer cards, active thread & job glance chips), **`Activity`** (`2` — background delegated jobs & recent turns), and **`System`** (`3` — Wake/Conversation toggles, live secret-free **Brain Switcher** & 3-way **Presence Glow** `Pill | Edge | Off` controls, Local File Index status card, Usage & Telemetry KPIs), paired with configurable presence indicators (`[ui].glow_mode`: `"pill"` default, `"edge"` screen-edge glow, or `"off"`), floating `GlanceCard`, and keyboard-first Polkit-style `ApprovalOverlay` (`Enter` / `2` / `Esc`).
 - **Full-Duplex Conversation Mode, 5-Second Post-Wake Wait & Resilient PipeWire Ducking (`[duplex]`):**
   - 5-second silent post-wake wait window drops the 1 s `"Hey Orca"` rolling pre-buffer and emits zero-ASR `WakeNotification::BareWake` for an instant local prompt and follow-up listening window when no command follows.
   - Auto-follow-up after clarifying questions and continuous Conversation Mode (`orca-ctl duplex toggle`). Headset-only speaking-time barge-in pauses voice interruption on built-in laptop speakers while keeping `Escape`/PTT and WebRTC AEC3 headset barge-in armed; playback-time heard-only barge-in history retains only the sentences that actually played while preserving executed tool records cleanly with zero bracket markers.
@@ -176,7 +176,7 @@ model = "claude-haiku-5-5"          # fast voice default; also "claude-sonnet-5-
 # api_key = "ollama"
 ```
 
-Keep `GEMINI_API_KEY` in `~/.config/orca/env` alongside Claude or OpenAI (append additional keys with `>>` rather than `>`) so Orca's optional 230 ms `gemini-decision-1` turn gate stays active. Run `orca-ctl doctor` anytime to validate your config and `~/.config/orca/env` formatting/permissions safely without printing secrets.
+Keep `GEMINI_API_KEY` in `~/.config/orca/env` alongside Claude or OpenAI (append additional keys with `>>` rather than `>`) so Orca's optional 230 ms `gemini-decision-1` turn gate stays active. You can also switch brains live without restarting `orcad` from the Drawer's **System** tab or with `orca-ctl brain status|list|set <provider> <model>` (zero API keys are exposed to QML, and `[brain]` is persisted atomically). Run `orca-ctl doctor` anytime to validate your config and `~/.config/orca/env` formatting/permissions safely without printing secrets.
 
 ### Presence & Audio Preferences
 
@@ -189,6 +189,8 @@ glow_mode = "pill"                  # "pill" (default) | "edge" (screen-edge glo
 [audio]
 chime_volume = 0.65                 # Start/stop cue gain (0.0..=1.0; <= 0.001 mutes chimes)
 ```
+
+Switch presence glow modes live anytime from the Drawer's **System** tab (`Pill | Edge | Off`) or via `orca-ctl glow set <pill|edge|off>` / `orca-ctl glow cycle`.
 
 Verify the daemon, local file index, and usage cards:
 
@@ -250,6 +252,8 @@ orca-ctl ask [--no-tts] "<utterance>"
 orca-ctl ptt-start | ptt-stop | ptt-toggle
 orca-ctl wake on | off | toggle
 orca-ctl duplex status | on | off | toggle [--json]
+orca-ctl brain status | list | set <provider> <model>
+orca-ctl glow status | set <pill|edge|off> | cycle
 orca-ctl cancel
 orca-ctl new-topic
 orca-ctl audio aec-status [--print-config] [--json]

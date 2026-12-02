@@ -65,6 +65,10 @@ Item {
   readonly property bool conversationMode: snapshot.conversation_mode === true
   readonly property bool duplexBargeInArmed: snapshot.duplex_barge_in_armed === true
   readonly property bool awaitingFollowup: snapshot.awaiting_followup === true
+  readonly property string brainProvider: snapshot.brain_provider || ""
+  readonly property string brainModel: snapshot.brain_model || ""
+  readonly property string brainLabel: snapshot.brain_label || ""
+  property var brainOptions: []
   readonly property string glowMode: snapshot.glow_mode || "pill"
   readonly property bool pillVisible: Model.pillVisible(snapshot)
   readonly property bool pillGlowActive: Model.pillGlowActive(snapshot)
@@ -99,6 +103,9 @@ Item {
     if (!Model.isSameFileIndexSummary(fileIndexSummary, next.file_index_summary)) {
       fileIndexSummary = next.file_index_summary
     }
+    if (!Model.isSameBrainOptions(brainOptions, next.brain_options)) {
+      brainOptions = next.brain_options
+    }
     stateLoaded = true
     if (!watchLevel && audioLevel !== 0.0) {
       audioLevel = 0.0
@@ -112,6 +119,7 @@ Item {
     if (drawerSurfaces.length > 0) drawerSurfaces = []
     usageSummary = Model.defaultUsageSummary()
     if (fileIndexSummary !== null) fileIndexSummary = null
+    if (brainOptions.length > 0) brainOptions = []
     stateLoaded = false
     audioLevel = 0.0
   }

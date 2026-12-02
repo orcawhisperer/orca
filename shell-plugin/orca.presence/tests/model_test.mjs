@@ -2006,4 +2006,406 @@ assert.equal(/\bTimer\s*\{/.test(glowSrc), false, "AmbientGlow must have zero Ti
 assert.equal(/\bCanvas\s*\{/.test(glowSrc), false, "AmbientGlow must have zero Canvas items");
 assert.equal(/#[0-9A-Fa-f]{3,8}\b/.test(glowSrc), false, "AmbientGlow.qml must contain zero hardcoded hex colors");
 
-console.log(`PASS: ${qmlFiles.length} QML files + Model.js A2UI v1.1/glance/usage/file-index/3-tab-drawer/job/browser/duplex/glow/safety/markup/stale-seq tests passed.`);
+// 15. Live Brain Switcher & Presence Glow Toggle (Model.js, StateStore.qml, Panel.qml, i18n/en.json)
+const brainDefault = ctx.defaultState();
+assert.equal(brainDefault.brain_provider, "", "defaultState brain_provider must default to empty string");
+assert.equal(brainDefault.brain_model, "", "defaultState brain_model must default to empty string");
+assert.equal(brainDefault.brain_label, "", "defaultState brain_label must default to empty string");
+assert.equal(Array.isArray(brainDefault.brain_options), true, "defaultState brain_options must be an array");
+assert.equal(brainDefault.brain_options.length, 0, "defaultState brain_options must default to empty");
+
+// Backward compatibility when omitted or invalid types
+assert.equal(invalid.brain_provider, "");
+assert.equal(invalid.brain_model, "");
+assert.equal(invalid.brain_label, "");
+assert.equal(invalid.brain_options.length, 0);
+
+const brainOmitted = ctx.parseUiState(JSON.stringify({ version: 1, state: "idle" }));
+assert.equal(brainOmitted.brain_provider, "", "omitted brain_provider defaults to empty string");
+assert.equal(brainOmitted.brain_model, "", "omitted brain_model defaults to empty string");
+assert.equal(brainOmitted.brain_label, "", "omitted brain_label defaults to empty string");
+assert.equal(brainOmitted.brain_options.length, 0, "omitted brain_options defaults to empty array");
+
+const brainNullAndWrongTypes = ctx.parseUiState(JSON.stringify({
+  version: 1,
+  state: "idle",
+  brain_provider: null,
+  brain_model: 42,
+  brain_label: { nested: true },
+  brain_options: "not-an-array",
+}));
+assert.equal(brainNullAndWrongTypes.brain_provider, "");
+assert.equal(brainNullAndWrongTypes.brain_model, "");
+assert.equal(brainNullAndWrongTypes.brain_label, "");
+assert.equal(brainNullAndWrongTypes.brain_options.length, 0);
+
+// Parsing valid options, XSS/markup/bidi sanitization, <= 8 cap, dedup, and unsafe provider/model rejection
+const brainRichPayload = ctx.parseUiState(JSON.stringify({
+  version: 1,
+  state: "idle",
+  brain_provider: "  gemini\n\u202E  ",
+  brain_model: "gemini-2.5-flash\x00",
+  brain_label: `Gemini <b>2.5</b> Flash\u202E\u009b31m`,
+  brain_options: [
+    // Unsafe / malformed entries must be dropped safely
+    null,
+    "bad",
+    { provider: "--evil-flag", model: "gemini-2.5-flash", label: "Evil Flag", short_label: "Evil", available: true },
+    { provider: "gemini", model: "$(rm -rf /)", label: "Shell Inject", short_label: "Shell", available: true },
+    { provider: "gemini", model: "../etc/passwd", label: "Traversal", short_label: "Trav", available: true },
+    { provider: "<script>", model: "x", label: "XSS Provider", short_label: "XSS", available: true },
+    { provider: "", model: "gemini-2.5-flash", label: "Empty Provider", short_label: "Empty", available: true },
+    // Valid options (more than 8 valid entries + 1 duplicate to test dedup & cap <= 8)
+    {
+      provider: "gemini",
+      model: "gemini-2.5-flash",
+      label: `Gemini <img src="x">2.5 Flash\n\u202E`,
+      short_label: `<b>Flash</b>\x00\u202E`,
+      available: true,
+    },
+    {
+      // Duplicate (provider, model) must be deduplicated
+      provider: "gemini",
+      model: "gemini-2.5-flash",
+      label: "Duplicate Flash",
+      short_label: "Dup",
+      available: true,
+    },
+    {
+      provider: "anthropic",
+      model: "claude-sonnet-4-5",
+      label: "Claude Sonnet 4.5",
+      short_label: "Sonnet",
+      available: false,
+    },
+    {
+      provider: "openai",
+      model: "gpt-4.1-mini",
+      label: "GPT-4.1 Mini",
+      short_label: "",
+      available: "yes", // non-boolean must clamp to false
+    },
+    {
+      provider: "ollama",
+      model: "qwen3:8b",
+      label: "",
+      short_label: "",
+      available: true,
+    },
+    {
+      provider: "openrouter",
+      model: "anthropic/claude-3.5-sonnet",
+      label: "OR Sonnet",
+      short_label: "OR Sonnet",
+      available: 1, // non-boolean must clamp to false
+    },
+    { provider: "gemini", model: "gemini-2.5-pro", label: "Gemini 2.5 Pro", short_label: "Pro", available: true },
+    { provider: "openai", model: "gpt-4o", label: "GPT-4o", short_label: "4o", available: true },
+    { provider: "xai", model: "grok-3-mini", label: "Grok 3 Mini", short_label: "Grok", available: false },
+    { provider: "deepseek", model: "deepseek-chat", label: "DeepSeek Chat", short_label: "DeepSeek", available: true },
+    { provider: "mistral", model: "mistral-small", label: "Mistral Small", short_label: "Mistral", available: true },
+  ],
+}));
+
+assert.equal(brainRichPayload.brain_provider, "gemini", "brain_provider must trim and strip control/bidi chars");
+assert.equal(brainRichPayload.brain_model, "gemini-2.5-flash", "brain_model must strip NUL");
+assert.equal(brainRichPayload.brain_label.includes("<"), false, "brain_label must neutralize '<'");
+assert.equal(brainRichPayload.brain_label.includes(">"), false, "brain_label must neutralize '>'");
+assert.equal(brainRichPayload.brain_label.includes("\u202E"), false, "brain_label must strip bidi chars");
+assert.equal(brainRichPayload.brain_label.includes("\u009b"), false, "brain_label must strip C1 CSI chars");
+assert.equal(brainRichPayload.brain_options.length, 8, "brain_options must strictly cap at 8 valid deduplicated entries");
+
+assert.equal(brainRichPayload.brain_options[0].provider, "gemini");
+assert.equal(brainRichPayload.brain_options[0].model, "gemini-2.5-flash");
+assert.equal(brainRichPayload.brain_options[0].label.includes("<"), false, "option label must neutralize '<'");
+assert.equal(brainRichPayload.brain_options[0].label.includes(">"), false, "option label must neutralize '>'");
+assert.equal(brainRichPayload.brain_options[0].label.includes("\n"), false, "option label must strip newlines");
+assert.equal(brainRichPayload.brain_options[0].label.includes("\u202E"), false, "option label must strip bidi");
+assert.equal(brainRichPayload.brain_options[0].short_label, "\u2039b\u203AFlash\u2039/b\u203A", "option short_label must neutralize markup and strip NUL/bidi");
+assert.equal(brainRichPayload.brain_options[0].available, true);
+
+assert.equal(brainRichPayload.brain_options[1].provider, "anthropic");
+assert.equal(brainRichPayload.brain_options[1].available, false);
+assert.equal(brainRichPayload.brain_options[2].provider, "openai");
+assert.equal(brainRichPayload.brain_options[2].short_label, "GPT-4.1 Mini", "empty short_label falls back to label");
+assert.equal(brainRichPayload.brain_options[2].available, false, "non-boolean available string must normalize to false");
+assert.equal(brainRichPayload.brain_options[3].provider, "ollama");
+assert.equal(brainRichPayload.brain_options[3].model, "qwen3:8b", "colon in ollama model tag must be allowed");
+assert.equal(brainRichPayload.brain_options[3].label, "qwen3:8b", "empty label falls back to model");
+assert.equal(brainRichPayload.brain_options[3].short_label, "qwen3:8b", "empty short_label falls back to model");
+assert.equal(brainRichPayload.brain_options[3].available, true);
+assert.equal(brainRichPayload.brain_options[4].model, "anthropic/claude-3.5-sonnet", "slash in openrouter model must be allowed");
+assert.equal(brainRichPayload.brain_options[4].available, false, "numeric available=1 must normalize to false");
+
+// Brain model ID length (1..128) & character alignment with Rust validate_brain_model_id:
+// (a) 100-char model ID preserved verbatim (never truncated to 80)
+// (b) 129-char model ID rejected (never silently truncated)
+// (c) '+'-containing model ID accepted cleanly
+assert.equal(ctx.MAX_BRAIN_MODEL, 128, "MAX_BRAIN_MODEL must match Rust 128-byte limit");
+const model100 = "accounts/acme/models/" + "a".repeat(79);
+assert.equal(model100.length, 100);
+const model128 = "m" + "b".repeat(127);
+assert.equal(model128.length, 128);
+const model129 = "m" + "c".repeat(128);
+assert.equal(model129.length, 129);
+const modelWithPlus = "openrouter/qwen2.5-coder+32b:instruct@2026";
+
+assert.equal(ctx.isSafeBrainModel(model100), true, "100-char model ID must pass isSafeBrainModel");
+assert.equal(ctx.isSafeBrainModel(model128), true, "128-char model ID must pass isSafeBrainModel");
+assert.equal(ctx.isSafeBrainModel(model129), false, "129-char model ID must fail isSafeBrainModel");
+assert.equal(ctx.isSafeBrainModel(modelWithPlus), true, "model ID containing '+' must pass isSafeBrainModel");
+assert.equal(ctx.isSafeBrainModel("+leading-plus"), false, "model ID starting with '+' must be rejected");
+assert.equal(ctx.isSafeBrainModel("vendor/model..bad"), false, "model ID containing '..' must be rejected");
+assert.equal(ctx.isSafeBrainModel('vendor/model"quote'), false, "model ID containing quote must be rejected");
+assert.equal(ctx.isSafeBrainModel("vendor/model\\slash"), false, "model ID containing backslash must be rejected");
+assert.equal(ctx.isSafeBrainModel("vendor/model space"), false, "model ID containing whitespace must be rejected");
+
+const opt100 = ctx.parseBrainOption({
+  provider: "openai_compatible",
+  model: `  ${model100}  `,
+  label: "",
+  short_label: "",
+  available: true,
+});
+assert.notEqual(opt100, null, "100-char brain option must be accepted");
+assert.equal(opt100.model, model100, "100-char brain option model must be preserved verbatim");
+assert.equal(opt100.model.length, 100);
+assert.equal(opt100.label.length, 64, "fallback label for 100-char model still caps at MAX_BRAIN_LABEL");
+assert.equal(opt100.short_label.length, 32, "fallback short_label caps at MAX_BRAIN_SHORT_LABEL");
+
+const opt128 = ctx.parseBrainOption({
+  provider: "openai_compatible",
+  model: model128,
+  label: "Exact 128",
+  short_label: "128",
+  available: true,
+});
+assert.notEqual(opt128, null, "128-char brain option must be accepted");
+assert.equal(opt128.model, model128, "128-char brain option model must be preserved verbatim");
+
+assert.equal(
+  ctx.parseBrainOption({
+    provider: "openai_compatible",
+    model: model129,
+    label: "Too Long",
+    short_label: "Long",
+    available: true,
+  }),
+  null,
+  "129-char brain option must be rejected rather than truncated",
+);
+assert.equal(
+  ctx.parseBrainOption({
+    provider: "openai_compatible",
+    model: `${model128}\x00`,
+    label: "Trailing NUL Over Cap",
+    short_label: "NUL",
+    available: true,
+  }),
+  null,
+  "brain option with trailing NUL pushing length to 129 must be rejected",
+);
+assert.equal(
+  ctx.parseBrainOption({
+    provider: "openai_compatible",
+    model: "gemini-2.5\x00flash",
+    label: "Embedded NUL",
+    short_label: "NUL",
+    available: true,
+  }),
+  null,
+  "brain option with embedded control char must be rejected rather than silently mutated",
+);
+assert.equal(
+  ctx.parseBrainOption({
+    provider: "p".repeat(33),
+    model: "gpt-4o",
+    label: "Overlong Provider",
+    short_label: "Prov",
+    available: true,
+  }),
+  null,
+  "33-char provider in brain option must be rejected rather than truncated",
+);
+
+const optPlus = ctx.parseBrainOption({
+  provider: "openai_compatible",
+  model: modelWithPlus,
+  label: "Qwen Coder+",
+  short_label: "Qwen+",
+  available: true,
+});
+assert.notEqual(optPlus, null, "brain option with '+' in model ID must be accepted");
+assert.equal(optPlus.model, modelWithPlus, "brain option with '+' must preserve exact model ID");
+
+const brainLongState = ctx.parseUiState(JSON.stringify({
+  version: 1,
+  state: "idle",
+  brain_provider: "openai_compatible",
+  brain_model: model100,
+  brain_label: "Custom 100",
+  brain_options: [
+    { provider: "openai_compatible", model: model100, label: "Custom 100", short_label: "C100", available: true },
+    { provider: "openai_compatible", model: model129, label: "Overlong 129", short_label: "C129", available: true },
+    { provider: "openai_compatible", model: modelWithPlus, label: "Qwen Coder+", short_label: "Qwen+", available: true },
+  ],
+}));
+assert.equal(brainLongState.brain_model, model100, "parseUiState must preserve 100-char brain_model verbatim");
+assert.equal(brainLongState.brain_options.length, 2, "parseUiState must accept 100-char & '+' options and drop 129-char option");
+assert.equal(brainLongState.brain_options[0].model, model100);
+assert.equal(brainLongState.brain_options[1].model, modelWithPlus);
+assert.equal(
+  ctx.isBrainOptionActive(brainLongState.brain_options[0], brainLongState.brain_provider, brainLongState.brain_model),
+  true,
+  "100-char brain option must match active brain_model",
+);
+
+const brainOverlongState = ctx.parseUiState(JSON.stringify({
+  version: 1,
+  state: "idle",
+  brain_provider: "openai_compatible",
+  brain_model: model129,
+  brain_label: "Overlong",
+  brain_options: [
+    { provider: "openai_compatible", model: model129, label: "Overlong", short_label: "Long", available: true },
+  ],
+}));
+assert.equal(brainOverlongState.brain_model, "", "parseUiState must reject 129-char brain_model instead of truncating");
+assert.equal(brainOverlongState.brain_options.length, 0, "parseUiState must drop 129-char brain_options entry");
+
+const brainPlusState = ctx.parseUiState(JSON.stringify({
+  version: 1,
+  state: "idle",
+  brain_provider: "openai_compatible",
+  brain_model: modelWithPlus,
+  brain_label: "Qwen Coder+",
+  brain_options: [
+    { provider: "openai_compatible", model: modelWithPlus, label: "Qwen Coder+", short_label: "Qwen+", available: true },
+  ],
+}));
+assert.equal(brainPlusState.brain_model, modelWithPlus, "parseUiState must accept '+'-containing brain_model verbatim");
+assert.equal(brainPlusState.brain_options.length, 1);
+assert.equal(brainPlusState.brain_options[0].model, modelWithPlus);
+
+// cleanText bounds & markup checks
+assert.equal(ctx.cleanText("<script>alert(1)</script>\n\x00\u202E", 100), "\u2039script\u203Aalert(1)\u2039/script\u203A");
+assert.equal(ctx.cleanText("a".repeat(100), 32).length, 32, "cleanText must enforce maxLen");
+assert.equal(ctx.cleanText(null, 32), "");
+assert.equal(ctx.cleanText(123, 32), "");
+
+// isSameBrainOptions equality (including Qt V4Sequence / QVariantList compatibility)
+const bOpt1 = { provider: "gemini", model: "gemini-2.5-flash", label: "Gemini Flash", short_label: "Flash", available: true };
+const bOpt2 = { provider: "anthropic", model: "claude-sonnet-4-5", label: "Claude Sonnet", short_label: "Sonnet", available: false };
+assert.equal(ctx.isSameBrainOptions([], []), true, "empty brain_options lists are equal");
+assert.equal(ctx.isSameBrainOptions([bOpt1, bOpt2], [{ ...bOpt1 }, { ...bOpt2 }]), true, "identical cloned brain_options are equal");
+assert.equal(ctx.isSameBrainOptions({ 0: bOpt1, 1: bOpt2, length: 2 }, [{ ...bOpt1 }, { ...bOpt2 }]), true, "isSameBrainOptions must support Qt V4Sequence-like objects");
+assert.equal(ctx.isSameBrainOptions([bOpt1, bOpt2], [bOpt1, { ...bOpt2, available: true }]), false, "availability flip must break equality");
+assert.equal(ctx.isSameBrainOptions([bOpt1], [bOpt1, bOpt2]), false, "different length must break equality");
+assert.equal(ctx.isSameBrainOptions([bOpt1], [{ ...bOpt1, short_label: "Fast" }]), false, "label change must break equality");
+
+// brainDisplayLabel fallbacks & sanitization
+assert.equal(ctx.brainDisplayLabel({ brain_label: "Gemini 2.5 Flash", brain_model: "gemini-2.5-flash" }), "Gemini 2.5 Flash");
+assert.equal(ctx.brainDisplayLabel({ brain_label: "", brain_model: "gemini-2.5-flash" }), "gemini-2.5-flash");
+assert.equal(ctx.brainDisplayLabel({ brain_label: "  \n ", brain_model: "gpt-4o" }), "gpt-4o");
+assert.equal(ctx.brainDisplayLabel({ brain_label: "", brain_model: "" }), "Default");
+assert.equal(ctx.brainDisplayLabel(null), "Default");
+assert.equal(ctx.brainDisplayLabel(undefined), "Default");
+assert.equal(ctx.brainDisplayLabel({ brain_label: "<b>Pro</b>\u202E" }), "\u2039b\u203APro\u2039/b\u203A");
+
+// Brain active matching, cursor helpers, and glow cycling helpers
+assert.equal(ctx.isBrainOptionActive(bOpt1, "gemini", "gemini-2.5-flash"), true);
+assert.equal(ctx.isBrainOptionActive(bOpt1, "openai", "gemini-2.5-flash"), false);
+assert.equal(ctx.isBrainOptionActive(bOpt1, "", "gemini-2.5-flash"), true, "model-only fallback matches when provider is omitted");
+assert.equal(ctx.isBrainOptionActive(bOpt1, "", ""), false);
+assert.equal(ctx.isBrainOptionActive(null, "gemini", "gemini-2.5-flash"), false);
+
+const mixedBrainOpts = [
+  { provider: "anthropic", model: "claude-sonnet-4-5", label: "Sonnet", short_label: "Sonnet", available: false },
+  { provider: "gemini", model: "gemini-2.5-flash", label: "Flash", short_label: "Flash", available: true },
+  { provider: "openai", model: "gpt-4o", label: "GPT-4o", short_label: "4o", available: false },
+  { provider: "ollama", model: "qwen3:8b", label: "Qwen3", short_label: "Qwen3", available: true },
+];
+assert.equal(ctx.findInitialBrainCursorCol(mixedBrainOpts, "ollama", "qwen3:8b"), 3, "initial cursor lands on active available chip");
+assert.equal(ctx.findInitialBrainCursorCol(mixedBrainOpts, "anthropic", "claude-sonnet-4-5"), 1, "initial cursor skips unavailable active chip to first available");
+assert.equal(ctx.stepAvailableBrainOption(mixedBrainOpts, 1, 1), 3, "stepping right skips unavailable chip at index 2");
+assert.equal(ctx.stepAvailableBrainOption(mixedBrainOpts, 3, -1), 1, "stepping left skips unavailable chip at index 2");
+assert.equal(ctx.stepAvailableBrainOption(mixedBrainOpts, 1, -1), 1, "stepping left with no earlier available chip stays put");
+assert.equal(ctx.stepAvailableBrainOption(mixedBrainOpts, 3, 1), 3, "stepping right with no later available chip stays put");
+
+assert.equal(ctx.isSafeGlowMode("pill"), true);
+assert.equal(ctx.isSafeGlowMode("edge"), true);
+assert.equal(ctx.isSafeGlowMode("off"), true);
+assert.equal(ctx.isSafeGlowMode("--evil"), false);
+assert.equal(ctx.glowModeIndex("pill"), 0);
+assert.equal(ctx.glowModeIndex("edge"), 1);
+assert.equal(ctx.glowModeIndex("off"), 2);
+assert.equal(ctx.glowModeAt(0), "pill");
+assert.equal(ctx.glowModeAt(1), "edge");
+assert.equal(ctx.glowModeAt(2), "off");
+assert.equal(ctx.glowModeAt(3), "");
+assert.equal(ctx.nextGlowMode("pill"), "edge");
+assert.equal(ctx.nextGlowMode("edge"), "off");
+assert.equal(ctx.nextGlowMode("off"), "pill");
+assert.equal(ctx.glowModeLabelKey("pill"), "label.glowPill");
+assert.equal(ctx.glowModeLabelKey("edge"), "label.glowEdge");
+assert.equal(ctx.glowModeLabelKey("off"), "label.glowOff");
+
+// i18n/en.json required Brain Switcher & Presence Glow keys
+assert.equal(enCatalog["section.brain"], "Brain");
+assert.equal(enCatalog["section.glow"], "Presence Glow");
+assert.equal(enCatalog["label.brainNeedsKey"], "Add API key to ~/.config/orca/env");
+assert.equal(enCatalog["label.glowPill"], "Pill");
+assert.equal(enCatalog["label.glowEdge"], "Edge");
+assert.equal(enCatalog["label.glowOff"], "Off");
+assert.equal(enCatalog["action.brainHint"], "Switches live without restarting");
+
+// StateStore.qml brain switcher properties & reference stability
+assert.equal(storeSrc.includes("readonly property string brainProvider:"), true, "StateStore must expose brainProvider");
+assert.equal(storeSrc.includes("readonly property string brainModel:"), true, "StateStore must expose brainModel");
+assert.equal(storeSrc.includes("readonly property string brainLabel:"), true, "StateStore must expose brainLabel");
+assert.equal(storeSrc.includes("property var brainOptions: []"), true, "StateStore must expose stable brainOptions");
+assert.equal(storeSrc.includes("Model.isSameBrainOptions"), true, "StateStore must diff brainOptions via Model.isSameBrainOptions");
+
+// Panel.qml static assertions for Brain Switcher, Presence Glow toggle, keyboard nav, and security invariants
+assert.equal(
+  panelSrc.includes('Util.execArgv(["orca-ctl", "brain", "set", opt.provider, opt.model])'),
+  true,
+  "Panel.qml must invoke argv-only orca-ctl brain set",
+);
+assert.equal(
+  panelSrc.includes('Util.execArgv(["orca-ctl", "glow", "set", mode])'),
+  true,
+  "Panel.qml must invoke argv-only orca-ctl glow set",
+);
+assert.equal(panelSrc.includes("Model.isSafeBrainProvider(opt.provider)"), true, "Panel.qml must validate brain provider before execArgv");
+assert.equal(panelSrc.includes("Model.isSafeBrainModel(opt.model)"), true, "Panel.qml must validate brain model before execArgv");
+assert.equal(panelSrc.includes("Model.isSafeGlowMode(mode)"), true, "Panel.qml must validate glow mode before execArgv");
+assert.equal(panelSrc.includes("sh -c"), false, "Panel.qml must NEVER invoke sh -c");
+assert.equal(panelSrc.includes("bash -c"), false, "Panel.qml must NEVER invoke bash -c");
+assert.equal(/\b(TextInput|TextField|TextEdit|TextArea)\b/.test(panelSrc), false, "Panel.qml must contain ZERO free-text input controls");
+assert.equal(/\b(api_key|apiKey|API_KEY|GEMINI_API_KEY|OPENAI_API_KEY|ANTHROPIC_API_KEY)\b/.test(panelSrc), false, "Panel.qml must contain ZERO API key fields");
+assert.equal(/https?:\/\//.test(panelSrc), false, "Panel.qml must contain ZERO hardcoded URLs");
+assert.equal(panelSrc.includes("Text.RichText"), false, "Panel.qml must NEVER use Text.RichText");
+assert.equal(panelSrc.includes("Text.StyledText"), false, "Panel.qml must NEVER use Text.StyledText");
+assert.equal(panelSrc.includes("Array.isArray("), false, "Panel.qml must use Model.asList() instead of Array.isArray()");
+
+assert.equal(panelSrc.includes("id: brainSwitcherCard"), true, "Panel.qml must render Brain Switcher card");
+assert.equal(panelSrc.includes("id: brainChipsFlow"), true, "Panel.qml must render brain chips inside Flow");
+assert.equal(panelSrc.includes("id: glowSelectorBar"), true, "Panel.qml must render compact Presence Glow bar");
+assert.equal(panelSrc.includes("id: glowSegmentedContainer"), true, "Panel.qml must render 3-way segmented Glow selector");
+assert.equal(panelSrc.includes("readonly property int systemBrainRow:"), true, "Panel.qml must expose systemBrainRow");
+assert.equal(panelSrc.includes("readonly property int systemGlowRow:"), true, "Panel.qml must expose systemGlowRow");
+assert.equal(panelSrc.includes("readonly property int systemFileIndexRow:"), true, "Panel.qml must expose systemFileIndexRow");
+assert.equal(panelSrc.includes("readonly property int systemUsageRow:"), true, "Panel.qml must expose systemUsageRow");
+assert.equal(panelSrc.includes("readonly property int systemMaxRow:"), true, "Panel.qml must expose systemMaxRow");
+assert.equal(panelSrc.includes("opacity: isAvailable ? 1.0 : 0.45"), true, "Unavailable brain chips must dim to opacity 0.45");
+assert.equal(panelSrc.includes("enabled: brainChip.isAvailable"), true, "Unavailable brain chips must be non-clickable");
+assert.equal(panelSrc.includes('root.activeTab === "system" && (t === "g" || t === "G")'), true, "Panel.qml must bind g/G shortcut in System tab to cycle Glow mode");
+assert.equal(panelSrc.includes("model: Model.asList(root.brainOptions)"), true, "Panel.qml brainOptions Repeater must use Model.asList()");
+assert.equal(panelSrc.includes("model: Model.asList(Model.GLOW_MODES)"), true, "Panel.qml glowMode Repeater must use Model.asList()");
+assert.equal(panelSrc.includes('root.strings.t("section.brain")'), true, "Panel.qml must use i18n section.brain");
+assert.equal(panelSrc.includes('root.strings.t("section.glow")'), true, "Panel.qml must use i18n section.glow");
+assert.equal(panelSrc.includes('root.strings.t("label.brainNeedsKey")'), true, "Panel.qml must use i18n label.brainNeedsKey");
+assert.equal(panelSrc.includes('root.strings.t("action.brainHint")'), true, "Panel.qml must use i18n action.brainHint");
+
+console.log(`PASS: ${qmlFiles.length} QML files + Model.js A2UI v1.1/glance/usage/file-index/3-tab-drawer/job/browser/duplex/glow/brain/safety/markup/stale-seq tests passed.`);

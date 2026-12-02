@@ -1,0 +1,1042 @@
+//! Core daemon runtime state grouped into cohesive sub-structs, plus live Brain/Glow swap and status helpers.
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::str::FromStr;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::{Duration, Instant, SystemTime};
+
+use chrono::Utc;
+use tokio::sync::Mutex as AsyncMutex;
+use tokio_util::sync::CancellationToken;
+use tracing::{debug, info, warn};
+
+use orca::a2ui::SurfaceRegistry;
+use orca::actions::{
+    gemini_tool_declarations_for_privacy_mode, is_browser_tool_name, is_file_tool_name,
+    ActionExecutor,
+};
+use orca::asr::AsrEngine;
+use orca::audio::{AudioDucker, AudioManager};
+use orca::brain::{
+    build_brain_from_config, BrainOrchestrator, BrainProvider, GeminiProvider, OrchestratorConfig,
+};
+use orca::browser::BrowserManager;
+use orca::config::{
+    brain_model_display_label, build_brain_options_with_env, build_candidate_brain_config,
+    is_shell_presence_plugin_present, persist_brain_selection, persist_glow_mode,
+    should_send_desktop_toast, validate_brain_model_id, CURATED_BRAIN_PRESETS,
+};
+use orca::decisions::{AuxiliaryDecisionGate, TurnGate};
+use orca::discourse::{PriorJobHint, SessionService, MAX_PRIOR_CONTEXT_JOBS};
+use orca::embed::{EmbeddingBackend, OnnxEmbedder};
+use orca::events::CrashTriageTracker;
+use orca::files::FileIndex;
+use orca::harness::sandbox::scrub_child_env_for_harness;
+use orca::harness::SandboxConfig;
+use orca::jobs::JobManager;
+use orca::ledger::Ledger;
+use orca::memory::{RoutineStore, TimerManager};
+use orca::metrics::{
+    build_usage_report_with_privacy, window_label_for_days, window_since_utc, UsageReport,
+};
+use orca::proc::{register_extra_scrubbed_env_var, tokio_command};
+use orca::types::{
+    BrainConfig, BrainProviderKind, Config, DaemonStatus, GeminiConfig, GlowMode, IpcResponse,
+    JobSummary, ToolSpec, TtsEngine, IPC_PROTOCOL_VERSION,
+};
+use orca::ui_state::{UiBrainOption, UiStatePublisher, MAX_RECENT_JOBS};
+use orca::wake::{SileroVadSession, WakeController};
+
+use super::bridges::{
+    spawn_background_embed_sync, DaemonBrowserApprovalRequester, PendingBrowserApprovals,
+};
+use super::file_surfaces::RecentFileSearchContext;
+use super::input::{ActiveTurn, PttSessionManager, SubmapController, WakeHoldState};
+use super::surfaces::{load_routines_from_disk, refresh_usage_summary_for, sync_surfaces_to_ui};
+
+pub(crate) struct IpcBrowserCancelGuard {
+    pub(crate) map: Arc<Mutex<HashMap<u64, CancellationToken>>>,
+    pub(crate) id: u64,
+}
+
+impl Drop for IpcBrowserCancelGuard {
+    fn drop(&mut self) {
+        self.map
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.id);
+    }
+}
+
+pub(crate) struct ActiveTurnGuard {
+    pub(crate) state: Arc<DaemonState>,
+    pub(crate) id: u64,
+}
+
+impl Drop for ActiveTurnGuard {
+    fn drop(&mut self) {
+        self.state.clear_turn_cancel(self.id);
+    }
+}
+
+/// Builds `orcad`'s child-process [`SandboxConfig`], including any validated active
+/// `[brain].api_key_env` in `extra_scrub_env_vars` so custom brain credential environment
+/// variables are stripped from delegated `agy`/`claude`/`codex` jobs and plain child processes.
+pub(crate) fn build_daemon_sandbox_config(cfg: &Config) -> SandboxConfig {
+    let mut sandbox_cfg = SandboxConfig::from_jobs_config(&cfg.jobs);
+    if let Some(env_var) = cfg.effective_brain_api_key_env() {
+        if !sandbox_cfg.extra_scrub_env_vars.contains(&env_var) {
+            sandbox_cfg.extra_scrub_env_vars.push(env_var);
+        }
+    }
+    sandbox_cfg
+}
+
+/// Registers configured custom credential environment variable names (`[brain].api_key_env` and
+/// `[jobs].agy_gemini_api_key_env`) with `orca::proc` so every child process spawned across
+/// `orcad` and its subsystems scrubs them globally.
+pub(crate) fn register_daemon_scrubbed_env_vars(cfg: &Config) {
+    if let Some(env_var) = cfg.effective_brain_api_key_env() {
+        register_extra_scrubbed_env_var(env_var);
+    }
+    if let Some(ref agy_env_var) = cfg.jobs.agy_gemini_api_key_env {
+        register_extra_scrubbed_env_var(agy_env_var);
+    }
+}
+
+/// Constructs the active [`BrainProvider`] and [`BrainOrchestrator`] via
+/// [`build_brain_from_config`], falling back cleanly to an unconfigured Tier-0-only Gemini client
+/// if `[brain]` configuration is malformed so `orcad` still boots safely for local Tier-0 commands.
+pub(crate) fn build_daemon_brain_with_fallback(
+    cfg: &Config,
+) -> (Arc<dyn BrainProvider>, Arc<BrainOrchestrator>, Option<String>) {
+    match build_brain_from_config(cfg) {
+        Ok((provider, orchestrator)) => (provider, orchestrator, None),
+        Err(err) => {
+            let err_msg = err.to_string();
+            let fallback_cfg = GeminiConfig {
+                api_key: None,
+                ..GeminiConfig::default()
+            };
+            let fallback_provider: Arc<dyn BrainProvider> = Arc::new(
+                GeminiProvider::new(fallback_cfg)
+                    .expect("default unconfigured GeminiProvider must initialize"),
+            );
+            let fallback_orch = Arc::new(BrainOrchestrator::with_provider(
+                Arc::clone(&fallback_provider),
+                OrchestratorConfig::default(),
+            ));
+            (fallback_provider, fallback_orch, Some(err_msg))
+        }
+    }
+}
+
+pub(crate) fn brain_provider_display_name(provider_id: &str) -> &'static str {
+    match provider_id {
+        "gemini" => "Gemini",
+        "anthropic" => "Anthropic",
+        "openai" => "OpenAI",
+        "openai_compatible" => "OpenAI-compatible",
+        _ => "Brain",
+    }
+}
+
+/// Active provider + orchestrator pair swapped atomically behind `Arc<RwLock<BrainRuntime>>`.
+#[derive(Clone)]
+pub(crate) struct BrainRuntime {
+    pub(crate) provider: Arc<dyn BrainProvider>,
+    pub(crate) orchestrator: Arc<BrainOrchestrator>,
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn build_brain_options(cfg: &Config) -> Vec<UiBrainOption> {
+    orca::config::build_brain_options(cfg)
+}
+
+pub(crate) fn is_curated_brain_preset(provider: &str, model: &str) -> bool {
+    CURATED_BRAIN_PRESETS
+        .iter()
+        .any(|&(p, m, _, _)| p == provider && m == model)
+}
+
+pub(crate) fn reset_in_memory_thread_state(
+    thread_expiry_cancel: &Mutex<Option<CancellationToken>>,
+    session: &Mutex<SessionService>,
+    last_file_results: &Mutex<Option<RecentFileSearchContext>>,
+    ui: &UiStatePublisher,
+) {
+    if let Some(prev) = thread_expiry_cancel
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take()
+    {
+        prev.cancel();
+    }
+    session
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .reset_thread();
+    *last_file_results
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = None;
+    ui.update_thread_state(0, None);
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn swap_brain_live_with_env<F>(
+    brain_runtime: &Arc<RwLock<BrainRuntime>>,
+    shared_brain_provider: &Arc<RwLock<Arc<dyn BrainProvider>>>,
+    live_config: &Arc<RwLock<Config>>,
+    startup_brain_cfg: &BrainConfig,
+    startup_gemini_api_key: Option<&str>,
+    custom_startup_brain: Option<&(BrainProviderKind, String)>,
+    config_path: &Path,
+    thread_expiry_cancel: &Arc<Mutex<Option<CancellationToken>>>,
+    session: &Arc<Mutex<SessionService>>,
+    last_file_results: &Arc<Mutex<Option<RecentFileSearchContext>>>,
+    ui: &Arc<UiStatePublisher>,
+    provider_raw: &str,
+    model_raw: &str,
+    get_env: F,
+) -> IpcResponse
+where
+    F: Fn(&str) -> Option<String>,
+{
+    let provider_kind = match BrainProviderKind::from_str(provider_raw) {
+        Ok(kind) => kind,
+        Err(err) => return IpcResponse::Error { message: err },
+    };
+    let model = match validate_brain_model_id(model_raw) {
+        Ok(m) => m,
+        Err(err) => return IpcResponse::Error { message: err },
+    };
+
+    let base_cfg = live_config
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    let candidate = match build_candidate_brain_config(
+        &base_cfg,
+        Some(startup_brain_cfg),
+        startup_gemini_api_key,
+        provider_kind,
+        &model,
+        &get_env,
+    ) {
+        Ok(c) => c,
+        Err(reason) => return IpcResponse::Error { message: reason },
+    };
+
+    let (new_provider, new_orchestrator) = match build_brain_from_config(&candidate) {
+        Ok(pair) => pair,
+        Err(err) => {
+            return IpcResponse::Error {
+                message: format!(
+                    "failed to initialize {} brain: {err}",
+                    brain_provider_display_name(provider_kind.as_str())
+                ),
+            };
+        }
+    };
+
+    if !new_provider.is_configured() {
+        let env_hint = candidate
+            .effective_brain_api_key_env()
+            .unwrap_or_else(|| provider_kind.default_api_key_env().to_string());
+        return IpcResponse::Error {
+            message: format!(
+                "{} API key is not configured — add {env_hint}=... to ~/.config/orca/env and restart orcad.",
+                brain_provider_display_name(provider_kind.as_str())
+            ),
+        };
+    }
+
+    if let Some(env_name) = candidate.effective_brain_api_key_env() {
+        register_extra_scrubbed_env_var(&env_name);
+    }
+
+    // Persist atomically to config.toml BEFORE mutating in-memory handles so disk and memory
+    // stay strictly synchronized if config.toml is unwritable or symlinked.
+    let persist_path = config_path.to_path_buf();
+    let persist_provider = provider_kind.as_str().to_string();
+    let persist_model = model.clone();
+    match tokio::task::spawn_blocking(move || {
+        persist_brain_selection(&persist_path, &persist_provider, &persist_model)
+    })
+    .await
+    {
+        Ok(Ok(())) => {}
+        Ok(Err(err)) => {
+            return IpcResponse::Error {
+                message: format!("failed to persist brain selection to config.toml: {err}"),
+            };
+        }
+        Err(err) => {
+            return IpcResponse::Error {
+                message: format!("brain persistence task failed: {err}"),
+            };
+        }
+    }
+
+    {
+        let mut rt = brain_runtime.write().unwrap_or_else(|e| e.into_inner());
+        rt.provider = Arc::clone(&new_provider);
+        rt.orchestrator = Arc::clone(&new_orchestrator);
+    }
+    {
+        let mut shared = shared_brain_provider
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        *shared = Arc::clone(&new_provider);
+    }
+    {
+        let mut cfg_guard = live_config.write().unwrap_or_else(|e| e.into_inner());
+        *cfg_guard = candidate.clone();
+    }
+
+    // The newly built BrainOrchestrator starts with an empty LLM conversation history;
+    // reset SessionService, cached thread file-search results, expiry timer, and UI thread
+    // counters in lockstep so discourse classification and drawer state stay 100% in sync.
+    reset_in_memory_thread_state(thread_expiry_cancel, session, last_file_results, ui);
+
+    let active_provider_id = new_provider.provider_id().to_string();
+    let active_model_id = new_provider.model_id().to_string();
+    let (label, _) = brain_model_display_label(&active_provider_id, &active_model_id);
+    let options = build_brain_options_with_env(
+        &candidate,
+        Some(startup_brain_cfg),
+        startup_gemini_api_key,
+        custom_startup_brain,
+        (&active_provider_id, &active_model_id),
+        &get_env,
+    );
+
+    ui.set_brain_state(&active_provider_id, &active_model_id, &label, options.clone());
+    info!(
+        provider = %active_provider_id,
+        model = %active_model_id,
+        "Switched active brain live"
+    );
+
+    IpcResponse::BrainStatus {
+        provider: active_provider_id,
+        model: active_model_id,
+        label,
+        configured: new_provider.is_configured(),
+        options,
+    }
+}
+
+pub(crate) async fn swap_glow_mode_live(
+    live_config: &Arc<RwLock<Config>>,
+    config_path: &Path,
+    ui: &Arc<UiStatePublisher>,
+    mode: GlowMode,
+) -> IpcResponse {
+    let persist_path = config_path.to_path_buf();
+    match tokio::task::spawn_blocking(move || persist_glow_mode(&persist_path, mode)).await {
+        Ok(Ok(())) => {}
+        Ok(Err(err)) => {
+            return IpcResponse::Error {
+                message: format!("failed to persist glow_mode to config.toml: {err}"),
+            };
+        }
+        Err(err) => {
+            return IpcResponse::Error {
+                message: format!("glow_mode persistence task failed: {err}"),
+            };
+        }
+    }
+
+    {
+        let mut cfg_guard = live_config.write().unwrap_or_else(|e| e.into_inner());
+        cfg_guard.ui.glow_mode = mode;
+    }
+    ui.set_glow_mode(mode);
+    info!(glow_mode = mode.as_str(), "Updated presence glow mode live");
+    IpcResponse::GlowStatus { mode }
+}
+
+/// Builds the Gemini tool declaration set for the daemon, applying `privacy_mode` filtering
+/// (which omits `screen_inspect` when `privacy_mode == true`) alongside feature gates for
+/// background jobs, local file indexing, and the native browser bridge.
+pub(crate) fn build_daemon_gemini_tools(
+    privacy_mode: bool,
+    jobs_enabled: bool,
+    file_index_ready: bool,
+    browser_ready: bool,
+) -> Vec<ToolSpec> {
+    gemini_tool_declarations_for_privacy_mode(privacy_mode)
+        .into_iter()
+        .filter(|t| {
+            if !jobs_enabled
+                && matches!(
+                    t.name.as_str(),
+                    "delegate_task" | "get_job_details" | "control_job"
+                )
+            {
+                return false;
+            }
+            if !file_index_ready && is_file_tool_name(&t.name) {
+                return false;
+            }
+            browser_ready || !is_browser_tool_name(&t.name)
+        })
+        .collect()
+}
+
+/// Voice capture, wake-word, TTS, Hyprland submap, and duplex/barge-in runtime state.
+pub(crate) struct VoiceState {
+    pub(crate) audio: Arc<AudioManager>,
+    pub(crate) asr: AsrEngine,
+    pub(crate) wake: WakeController,
+    pub(crate) tts: Arc<dyn TtsEngine>,
+    pub(crate) tts_status_note: Option<String>,
+    pub(crate) submap: Arc<SubmapController>,
+    pub(crate) ducker: Arc<AudioDucker>,
+    pub(crate) ptt: PttSessionManager,
+    pub(crate) wake_hold: Arc<WakeHoldState>,
+    pub(crate) conversation_mode: AtomicBool,
+    pub(crate) awaiting_followup: Arc<AtomicBool>,
+    pub(crate) aec_active: AtomicBool,
+    pub(crate) builtin_speaker_active: Arc<AtomicBool>,
+    pub(crate) builtin_speaker_checked_at: Mutex<Option<Instant>>,
+    pub(crate) bluetooth_speaker_reprobe_cancel: Mutex<Option<CancellationToken>>,
+    pub(crate) vad_session: Option<Arc<Mutex<SileroVadSession>>>,
+    pub(crate) barge_in_missing_vad_logged: AtomicBool,
+}
+
+/// Active LLM brain provider/orchestrator, Decisions gates, tool executor, and discourse thread state.
+pub(crate) struct BrainState {
+    pub(crate) startup_brain_cfg: BrainConfig,
+    pub(crate) startup_gemini_api_key: Option<String>,
+    pub(crate) custom_startup_brain: Option<(BrainProviderKind, String)>,
+    pub(crate) brain_runtime: Arc<RwLock<BrainRuntime>>,
+    pub(crate) shared_brain_provider: Arc<RwLock<Arc<dyn BrainProvider>>>,
+    pub(crate) turn_gate: Arc<dyn TurnGate>,
+    pub(crate) aux_decisions: Arc<dyn AuxiliaryDecisionGate>,
+    pub(crate) actions: ActionExecutor,
+    pub(crate) tools: Vec<ToolSpec>,
+    pub(crate) session: Arc<Mutex<SessionService>>,
+    pub(crate) thread_expiry_cancel: Arc<Mutex<Option<CancellationToken>>>,
+    pub(crate) last_file_results: Arc<Mutex<Option<RecentFileSearchContext>>>,
+    pub(crate) turns_this_session: AtomicU64,
+    pub(crate) next_turn_seq: AtomicU64,
+    pub(crate) active_turn: Arc<Mutex<Option<ActiveTurn>>>,
+    pub(crate) turn_mutex: AsyncMutex<()>,
+}
+
+/// Presence UI publisher, A2UI surface registry, timers, routines, and crash triage state.
+pub(crate) struct UiSurfaceState {
+    pub(crate) publisher: Arc<UiStatePublisher>,
+    pub(crate) registry: Arc<SurfaceRegistry>,
+    pub(crate) overlay_expiry_cancel: Arc<Mutex<Option<CancellationToken>>>,
+    pub(crate) glance_expiry_cancel: Arc<Mutex<Option<CancellationToken>>>,
+    pub(crate) timers: TimerManager,
+    pub(crate) routines_path: PathBuf,
+    pub(crate) routines_cache: Arc<Mutex<(Option<SystemTime>, RoutineStore)>>,
+    pub(crate) crash_triage: CrashTriageTracker,
+}
+
+/// SQLite ledger, local file index, and lazy ONNX embedding backend state.
+pub(crate) struct StorageState {
+    pub(crate) ledger: Ledger,
+    pub(crate) file_index: Option<Arc<FileIndex>>,
+    pub(crate) reindex_in_flight: Arc<AtomicBool>,
+    pub(crate) embedder_onnx: Arc<OnnxEmbedder>,
+    pub(crate) embedder: Arc<dyn EmbeddingBackend>,
+    pub(crate) embed_sync_busy: Arc<AtomicBool>,
+}
+
+/// Background job delegation and native browser bridge control state.
+pub(crate) struct DelegationState {
+    pub(crate) jobs: JobManager,
+    pub(crate) last_announced_job_id: Arc<Mutex<Option<String>>>,
+    pub(crate) browser: Option<BrowserManager>,
+    pub(crate) browser_approver: DaemonBrowserApprovalRequester,
+    pub(crate) pending_browser_approvals: PendingBrowserApprovals,
+    pub(crate) next_browser_op_id: AtomicU64,
+    pub(crate) active_browser_cancels: Arc<Mutex<HashMap<u64, CancellationToken>>>,
+}
+
+/// Shared runtime state owned by `orcad`, decomposed into logical domain sub-structs.
+pub(crate) struct DaemonState {
+    pub(crate) config: Config,
+    pub(crate) live_config: Arc<RwLock<Config>>,
+    pub(crate) active_config_path: PathBuf,
+    pub(crate) sandbox_config: SandboxConfig,
+    pub(crate) session_id: String,
+    pub(crate) started_at: Instant,
+    pub(crate) shutdown: CancellationToken,
+    pub(crate) shutdown_cancel: Arc<AtomicBool>,
+    pub(crate) config_swap_lock: AsyncMutex<()>,
+    pub(crate) voice: VoiceState,
+    pub(crate) brain: BrainState,
+    pub(crate) ui: UiSurfaceState,
+    pub(crate) storage: StorageState,
+    pub(crate) delegation: DelegationState,
+}
+
+impl DaemonState {
+    pub(crate) fn active_embedder(&self) -> Option<&Arc<dyn EmbeddingBackend>> {
+        self.storage.embedder.is_available().then_some(&self.storage.embedder)
+    }
+
+    /// Asynchronously pre-loads any lazy TTS model session (e.g. Kokoro-82M FP32) on a detached
+    /// blocking thread so the `~405 ms` reload overlaps with speech capture, ASR, and LLM TTFT.
+    ///
+    /// Lock-free fast path when the session is already resident in RAM (or for the `noop` engine).
+    pub(crate) fn spawn_tts_prewarm(&self) {
+        if self.voice.tts.name() == "noop" || self.voice.tts.is_session_loaded() {
+            return;
+        }
+        let tts = Arc::clone(&self.voice.tts);
+        tokio::task::spawn_blocking(move || match tts.prewarm() {
+            Ok(true) => debug!(
+                engine = tts.name(),
+                "Pre-warmed lazy TTS session in background"
+            ),
+            Ok(false) => {}
+            Err(err) => warn!(
+                engine = tts.name(),
+                error = %err,
+                "Background TTS prewarm failed"
+            ),
+        });
+    }
+
+    /// Reaps idle heavy ONNX sessions (`tts`, `embedder_onnx`, and duplex `vad_session`), each
+    /// trimming freed glibc heap pages back to the OS outside any session mutex upon unload.
+    ///
+    /// Intended to be invoked inside `tokio::task::spawn_blocking` so ONNX session teardown and
+    /// `malloc_trim(0)` never stall a Tokio async worker thread.
+    pub(crate) fn run_idle_reap_cycle(&self) {
+        let _ = self.voice.tts.unload_if_idle();
+        let _ = self.storage.embedder_onnx.unload_if_idle();
+        if let Some(ref vad) = self.voice.vad_session {
+            let vad_unloaded = if let Ok(mut guard) = vad.try_lock() {
+                let unloaded = guard.unload_if_idle(Duration::from_secs(300));
+                drop(guard);
+                unloaded
+            } else {
+                false
+            };
+            if vad_unloaded {
+                orca::embed::trim_glibc_heap();
+            }
+        }
+    }
+
+    pub(crate) fn spawn_file_embed_sync(&self, batch_limit: usize, log_unchanged_as_info: bool) {
+        let Some(ref file_index) = self.storage.file_index else {
+            return;
+        };
+        if !self.storage.embedder.is_available() {
+            return;
+        }
+        let _ = spawn_background_embed_sync(
+            Arc::clone(&self.storage.embedder),
+            Arc::clone(&self.storage.embed_sync_busy),
+            self.shutdown.clone(),
+            Arc::clone(&self.shutdown_cancel),
+            Some(Arc::clone(file_index)),
+            self.config.embeddings.max_embedded_files,
+            batch_limit,
+            None,
+            0,
+            0,
+            log_unchanged_as_info,
+        );
+    }
+
+    pub(crate) fn spawn_ledger_embed_sync(&self, batch_limit: usize, log_unchanged_as_info: bool) {
+        if !self.storage.embedder.is_available() {
+            return;
+        }
+        let _ = spawn_background_embed_sync(
+            Arc::clone(&self.storage.embedder),
+            Arc::clone(&self.storage.embed_sync_busy),
+            self.shutdown.clone(),
+            Arc::clone(&self.shutdown_cancel),
+            None,
+            0,
+            0,
+            Some(self.storage.ledger.clone()),
+            self.config.embeddings.max_embedded_memories,
+            batch_limit,
+            log_unchanged_as_info,
+        );
+    }
+
+    pub(crate) fn register_ipc_browser_cancel(&self) -> (CancellationToken, IpcBrowserCancelGuard) {
+        let id = self.delegation.next_browser_op_id.fetch_add(1, Ordering::Relaxed) + 1;
+        let token = self.shutdown.child_token();
+        self.delegation.active_browser_cancels
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(id, token.clone());
+        (
+            token,
+            IpcBrowserCancelGuard {
+                map: Arc::clone(&self.delegation.active_browser_cancels),
+                id,
+            },
+        )
+    }
+
+    pub(crate) fn cancel_active_browser_ops(&self) -> bool {
+        let tokens: Vec<CancellationToken> = self
+            .delegation.active_browser_cancels
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+            .cloned()
+            .collect();
+        let mut cancelled = false;
+        for tok in tokens {
+            if !tok.is_cancelled() {
+                tok.cancel();
+                cancelled = true;
+            }
+        }
+        cancelled
+    }
+    /// Instantly cancels any active TTS playback and any in-flight LLM/synthesis turn (<2ms).
+    pub(crate) fn cancel_active_turn(&self) -> bool {
+        let mut interrupted = self.voice.audio.cancel_playback();
+        if let Ok(mut guard) = self.brain.active_turn.lock() {
+            if let Some(active) = guard.take() {
+                if !active.cancel.is_cancelled() {
+                    active.cancel.cancel();
+                    interrupted = true;
+                }
+            }
+        }
+        interrupted
+    }
+
+    pub(crate) fn install_turn_cancel(&self) -> (u64, CancellationToken) {
+        let id = self.brain.next_turn_seq.fetch_add(1, Ordering::Relaxed) + 1;
+        let cancel = CancellationToken::new();
+        if let Ok(mut guard) = self.brain.active_turn.lock() {
+            if let Some(prev) = guard.replace(ActiveTurn {
+                id,
+                cancel: cancel.clone(),
+            }) {
+                prev.cancel.cancel();
+            }
+        }
+        (id, cancel)
+    }
+
+    pub(crate) fn clear_turn_cancel(&self, id: u64) {
+        if let Ok(mut guard) = self.brain.active_turn.lock() {
+            if guard.as_ref().map(|a| a.id) == Some(id) {
+                *guard = None;
+            }
+        }
+    }
+
+    pub(crate) fn notify_status(&self, status: &str) {
+        if !should_send_desktop_toast(
+            &self.config.notifications,
+            is_shell_presence_plugin_present(),
+        ) {
+            return;
+        }
+        let replace_id = self.config.notifications.replace_id.to_string();
+        let body = status.to_string();
+        let sandbox_cfg = self.sandbox_config.clone();
+        tokio::spawn(async move {
+            let mut cmd = tokio_command("omarchy");
+            scrub_child_env_for_harness(&mut cmd, None, &sandbox_cfg);
+            let _ = cmd
+                .args([
+                    "notification",
+                    "send",
+                    "--app-name",
+                    "Orca",
+                    "-r",
+                    &replace_id,
+                    "-t",
+                    "2500",
+                    "--transient",
+                    "Orca",
+                    &body,
+                ])
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()
+                .await;
+        });
+    }
+
+    pub(crate) fn refresh_ui_metadata(&self) {
+        self.ui.publisher.refresh_from_ledger(
+            &self.storage.ledger,
+            self.voice.wake.is_enabled(),
+            self.voice.wake.is_available(),
+        );
+    }
+
+    pub(crate) fn refresh_ui_jobs(&self) {
+        let active = self.delegation.jobs.active_jobs().unwrap_or_default();
+        let recent = self
+            .delegation.jobs
+            .recent_terminal_jobs(MAX_RECENT_JOBS)
+            .unwrap_or_default();
+        self.ui.publisher.update_jobs(&active, &recent);
+    }
+
+    pub(crate) fn sync_ui_surfaces(&self) {
+        sync_surfaces_to_ui(&self.ui.registry, &self.ui.publisher);
+    }
+
+    pub(crate) fn load_routines_cached(&self) -> RoutineStore {
+        load_routines_from_disk(&self.ui.routines_path, &self.ui.routines_cache)
+    }
+
+    pub(crate) async fn query_usage_report(&self, window_days: Option<u32>) -> Result<UsageReport, String> {
+        let ledger = self.storage.ledger.clone();
+        let pricing = self.config.usage.clone();
+        let privacy_mode = self.config.ledger.privacy_mode;
+        tokio::task::spawn_blocking(move || {
+            let since = window_since_utc(window_days, Utc::now());
+            let raw = ledger
+                .query_usage_snapshot_with_privacy(since.as_deref(), privacy_mode)
+                .map_err(|e| e.to_string())?;
+            let label = window_label_for_days(window_days);
+            Ok(build_usage_report_with_privacy(
+                &raw,
+                &label,
+                window_days,
+                &pricing,
+                privacy_mode,
+            ))
+        })
+        .await
+        .map_err(|e| format!("usage report task failed: {e}"))?
+    }
+
+    pub(crate) async fn refresh_usage_summary(&self) {
+        let ledger = self.storage.ledger.clone();
+        let timers = self.ui.timers.clone();
+        let ui = Arc::clone(&self.ui.publisher);
+        let pricing = self.config.usage.clone();
+        let privacy_mode = self.config.ledger.privacy_mode;
+        let _ = tokio::task::spawn_blocking(move || {
+            refresh_usage_summary_for(&ledger, &timers, &ui, &pricing, privacy_mode);
+        })
+        .await;
+    }
+
+    pub(crate) fn record_api_usage_best_effort(
+        &self,
+        kind: &str,
+        model_id: &str,
+        prompt_tokens: i64,
+        completion_tokens: i64,
+        latency_ms: Option<i64>,
+    ) {
+        if let Err(err) =
+            self.storage.ledger
+                .record_api_usage(kind, model_id, prompt_tokens, completion_tokens, latency_ms)
+        {
+            debug!(kind, error = %err, "Failed to record api_usage row");
+        }
+    }
+
+
+    pub(crate) async fn apply_worktree_job(&self, job_id: Option<&str>) -> Result<JobSummary, String> {
+        let jobs = self.delegation.jobs.clone();
+        let owned_id = job_id.map(ToOwned::to_owned);
+        tokio::task::spawn_blocking(move || jobs.apply_job_changes(owned_id.as_deref()))
+            .await
+            .map_err(|e| format!("worktree apply task failed: {e}"))?
+            .map_err(|e| e.to_string())
+    }
+
+    pub(crate) async fn discard_worktree_job(&self, job_id: Option<&str>) -> Result<JobSummary, String> {
+        let jobs = self.delegation.jobs.clone();
+        let owned_id = job_id.map(ToOwned::to_owned);
+        tokio::task::spawn_blocking(move || jobs.discard_job_changes(owned_id.as_deref()))
+            .await
+            .map_err(|e| format!("worktree discard task failed: {e}"))?
+            .map_err(|e| e.to_string())
+    }
+
+
+    pub(crate) fn set_last_announced_job(&self, job_id: &str) {
+        let mut guard = self
+            .delegation.last_announced_job_id
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        *guard = Some(job_id.to_string());
+        drop(guard);
+        self.brain.session
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .note_job_announced(job_id);
+    }
+
+    pub(crate) fn recent_prior_job_hints(&self) -> Vec<PriorJobHint> {
+        let mut out: Vec<PriorJobHint> = Vec::with_capacity(MAX_PRIOR_CONTEXT_JOBS);
+        if let Ok(active) = self.delegation.jobs.active_jobs() {
+            for j in active {
+                if out.len() >= MAX_PRIOR_CONTEXT_JOBS {
+                    return out;
+                }
+                out.push(PriorJobHint {
+                    id: j.id,
+                    title: j.title,
+                    status: j.status,
+                });
+            }
+        }
+        if out.len() < MAX_PRIOR_CONTEXT_JOBS {
+            if let Ok(recent) = self
+                .delegation.jobs
+                .recent_terminal_jobs(MAX_PRIOR_CONTEXT_JOBS - out.len())
+            {
+                for j in recent {
+                    if out.len() >= MAX_PRIOR_CONTEXT_JOBS {
+                        break;
+                    }
+                    out.push(PriorJobHint {
+                        id: j.id,
+                        title: j.title,
+                        status: j.status,
+                    });
+                }
+            }
+        }
+        out
+    }
+
+    pub(crate) fn cancel_thread_expiry_timer(&self) {
+        if let Some(prev) = self
+            .brain.thread_expiry_cancel
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
+            prev.cancel();
+        }
+    }
+
+    pub(crate) fn schedule_thread_expiry(&self) {
+        let idle_secs = self.config.gemini.thread_idle_secs;
+        let cancel = CancellationToken::new();
+        {
+            let mut guard = self
+                .brain.thread_expiry_cancel
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some(prev) = guard.replace(cancel.clone()) {
+                prev.cancel();
+            }
+        }
+        if idle_secs == 0 {
+            return;
+        }
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let session = Arc::clone(&self.brain.session);
+        let brain_runtime = Arc::clone(&self.brain.brain_runtime);
+        let ui = Arc::clone(&self.ui.publisher);
+        handle.spawn(async move {
+            tokio::select! {
+                biased;
+                _ = cancel.cancelled() => {}
+                _ = tokio::time::sleep(Duration::from_secs(idle_secs.saturating_add(1))) => {
+                    if !cancel.is_cancelled() {
+                        let active = session
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .active_thread_turns();
+                        if active == 0 {
+                            let brain = Arc::clone(
+                                &brain_runtime
+                                    .read()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .orchestrator,
+                            );
+                            brain.set_prior_turn_refused_pinned_tab(false);
+                            ui.update_thread_state(0, None);
+                        }
+                    }
+                }
+            }
+        });
+    }
+
+    pub(crate) async fn reset_conversation_thread(&self) {
+        self.cancel_thread_expiry_timer();
+        self.brain.session
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .reset_thread();
+        *self
+            .brain.last_file_results
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = None;
+        let brain = self.current_brain_orchestrator();
+        brain.clear_history().await;
+        self.ui.publisher.update_thread_state(0, None);
+    }
+
+    pub(crate) fn current_brain_runtime(&self) -> BrainRuntime {
+        self.brain.brain_runtime
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    pub(crate) fn current_brain_provider(&self) -> Arc<dyn BrainProvider> {
+        Arc::clone(
+            &self
+                .brain.brain_runtime
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .provider,
+        )
+    }
+
+    pub(crate) fn current_brain_orchestrator(&self) -> Arc<BrainOrchestrator> {
+        Arc::clone(
+            &self
+                .brain.brain_runtime
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .orchestrator,
+        )
+    }
+
+    pub(crate) fn current_config_snapshot(&self) -> Config {
+        self.live_config
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    pub(crate) fn handle_brain_status(&self) -> IpcResponse {
+        let provider = self.current_brain_provider();
+        let cfg = self.current_config_snapshot();
+        let provider_id = provider.provider_id().to_string();
+        let model_id = provider.model_id().to_string();
+        let (label, _) = brain_model_display_label(&provider_id, &model_id);
+        let options = build_brain_options_with_env(
+            &cfg,
+            Some(&self.brain.startup_brain_cfg),
+            self.brain.startup_gemini_api_key.as_deref(),
+            self.brain.custom_startup_brain.as_ref(),
+            (&provider_id, &model_id),
+            |k| std::env::var(k).ok(),
+        );
+        IpcResponse::BrainStatus {
+            provider: provider_id,
+            model: model_id,
+            label,
+            configured: provider.is_configured(),
+            options,
+        }
+    }
+
+    pub(crate) async fn handle_set_brain(&self, provider: BrainProviderKind, model: String) -> IpcResponse {
+        let _swap_guard = self.config_swap_lock.lock().await;
+        swap_brain_live_with_env(
+            &self.brain.brain_runtime,
+            &self.brain.shared_brain_provider,
+            &self.live_config,
+            &self.brain.startup_brain_cfg,
+            self.brain.startup_gemini_api_key.as_deref(),
+            self.brain.custom_startup_brain.as_ref(),
+            &self.active_config_path,
+            &self.brain.thread_expiry_cancel,
+            &self.brain.session,
+            &self.brain.last_file_results,
+            &self.ui.publisher,
+            provider.as_str(),
+            &model,
+            |k| std::env::var(k).ok(),
+        )
+        .await
+    }
+
+    pub(crate) fn handle_glow_status(&self) -> IpcResponse {
+        let mode = self
+            .live_config
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .ui
+            .glow_mode;
+        IpcResponse::GlowStatus { mode }
+    }
+
+    pub(crate) async fn handle_set_glow_mode(&self, mode: GlowMode) -> IpcResponse {
+        let _swap_guard = self.config_swap_lock.lock().await;
+        swap_glow_mode_live(&self.live_config, &self.active_config_path, &self.ui.publisher, mode).await
+    }
+
+
+    pub(crate) fn status(&self) -> DaemonStatus {
+        let mut wake_note = self.voice.wake.status_note();
+        if wake_note.is_none() {
+            if let Some(model) = self.voice.wake.active_model_name() {
+                wake_note = Some(format!("model={model}"));
+            }
+        }
+        let tts_engine = match &self.voice.tts_status_note {
+            Some(note) => format!("{} ({note})", self.voice.tts.name()),
+            None => self.voice.tts.name().to_string(),
+        };
+        let embeddings_available = self.storage.embedder_onnx.is_available();
+        let embeddings_loaded = self.storage.embedder_onnx.is_loaded();
+        let embeddings_vectors_total = self
+            .storage.file_index
+            .as_ref()
+            .map(|idx| idx.embedded_count())
+            .unwrap_or(0)
+            .saturating_add(self.storage.ledger.embedded_memory_count().unwrap_or(0));
+        let brain_provider = self.current_brain_provider();
+        DaemonStatus {
+            protocol_version: IPC_PROTOCOL_VERSION,
+            running: true,
+            pid: std::process::id(),
+            uptime_secs: self.started_at.elapsed().as_secs(),
+            session_id: self.session_id.clone(),
+            ptt_active: self.voice.audio.is_ptt_active(),
+            speaking: self.voice.audio.is_speaking(),
+            wake_enabled: self.voice.wake.is_enabled(),
+            wake_available: self.voice.wake.is_available(),
+            wake_status_note: wake_note,
+            tts_engine,
+            brain_provider: Some(brain_provider.provider_id().to_string()),
+            brain_model: Some(brain_provider.model_id().to_string()),
+            brain_configured: Some(brain_provider.is_configured()),
+            gemini_model: brain_provider.model_id().to_string(),
+            gemini_configured: brain_provider.is_configured(),
+            turns_this_session: self.brain.turns_this_session.load(Ordering::Relaxed),
+            active_jobs: self.delegation.jobs.active_jobs().map(|v| v.len()).unwrap_or(0),
+            active_thread_turns: self
+                .brain.session
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .active_thread_turns(),
+            browser_connected: self
+                .delegation.browser
+                .as_ref()
+                .is_some_and(BrowserManager::is_connected),
+            conversation_mode: self.is_conversation_mode(),
+            duplex_barge_in_armed: self.is_duplex_barge_in_armed(),
+            awaiting_followup: self.is_awaiting_followup(),
+            embeddings_available,
+            embeddings_loaded,
+            embeddings_vectors_total,
+        }
+    }
+
+}

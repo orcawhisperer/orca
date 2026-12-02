@@ -1,0 +1,2000 @@
+//! Single-turn execution pipeline (routine check, T0 fast path, T0.5 TurnGate reflex,
+//! BrainOrchestrator tool loop, TTS/barge-in completion, and async SQLite ledger persistence).
+
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use chrono::Utc;
+use tokio::sync::mpsc;
+use tokio::task::JoinHandle;
+use tokio_util::sync::CancellationToken;
+use tracing::{error, warn};
+use uuid::Uuid;
+
+use orca::actions::{
+    filter_tools_for_privacy_mode, is_privacy_sensitive_tool_name,
+    is_privacy_sensitive_tool_result, redact_tool_result_for_ledger, tool_risk, LlmTurnPolicy,
+};
+use orca::audio::ChimeKind;
+use orca::brain::{
+    guard_failed_browser_act_reply, guard_failed_file_open_reply, guard_unminted_approval_reply,
+    join_heard_sentences, synthesize_fallback_reply, BrainError, BrainOrchestrator, BrainProvider,
+    TurnOutput, TurnPromptContext,
+};
+use orca::context::read_desktop_context;
+use orca::decisions::{
+    DecisionError, OsReflexAction, SpeculativeRaceGate, TurnGateInput, TurnGateVerdict,
+};
+use orca::discourse::{
+    extract_assistant_question, reply_ends_with_question, DiscourseMode, PriorJobHint, ThreadState,
+};
+use orca::jobs::format_workdirs_context_hint;
+use orca::ledger::{
+    API_USAGE_KIND_GEMINI_DECISION, API_USAGE_KIND_SCREEN_INSPECT, API_USAGE_KIND_WEB_SEARCH,
+};
+use orca::memory::{normalize_routine_phrase, VoiceRoutine};
+use orca::router_t0::{route_with_context, strip_wake_prefix};
+use orca::tts::{speak_stream, SpeakOutcome};
+use orca::types::{
+    DesktopContext, RiskClass, RouteKind, RouterDecision, ToolOrigin, ToolResult, TriggerMode,
+    TurnCacheUsage, TurnRecord,
+};
+use orca::ui_state::{UiRoute, UiTriggerMode, PRIVACY_REDACTED_REPLY};
+
+use super::bridges::build_hybrid_user_memory_prompt;
+use super::file_surfaces::{
+    apply_recent_file_search_context_for_llm_turn, build_recent_file_search_context_at,
+    gate_t0_file_decision, record_t0_file_find_context_at,
+    transcript_looks_like_file_results_followup,
+};
+use super::input::{BargeInCapture, SubmapGuard};
+use super::state::{brain_provider_display_name, BrainRuntime, DaemonState};
+use super::surfaces::{
+    execute_validated_routine, refresh_usage_summary_for, tool_result_is_tainting,
+};
+use super::voice::ActiveBargeIn;
+
+/// Returns `true` when the previous non-cancelled turn's `pinned_tab` refusal should unlock
+/// short follow-up confirmations (`"sure"`, `"ok"`, `"close it"`) on the current LLM turn.
+///
+/// Strictly requires continuing the active thread without a history reset so `NewTopic`,
+/// `new-topic`, idle expiry, and unrelated `JobFollowup` turns never inherit pinned-tab approval.
+pub(crate) fn should_carry_prior_pinned_tab_refusal(
+    clear_history: bool,
+    mode: DiscourseMode,
+    last_turn_refused_pinned_tab: bool,
+) -> bool {
+    !clear_history && mode == DiscourseMode::ContinueThread && last_turn_refused_pinned_tab
+}
+
+/// Returns `true` when a cancelled mid-stream turn should record TTS interruption context in
+/// short-term history (voice barge-in capture, executed tools, or at least one heard sentence
+/// from PTT/Escape cancellation).
+pub(crate) fn should_record_cancelled_interruption(
+    has_barge_in_capture: bool,
+    has_executed_tools: bool,
+    heard: &str,
+) -> bool {
+    has_barge_in_capture || has_executed_tools || !heard.is_empty()
+}
+
+/// Selects the assistant reply string committed to `SessionService` on a cancelled voice barge-in,
+/// redacting sensitive replies consistently with normal `privacy_mode` turns.
+pub(crate) fn cancelled_barge_in_session_reply(
+    redact_sensitive_reply: bool,
+    tts_outcome: Option<&SpeakOutcome>,
+    streamed_reply: &Mutex<String>,
+) -> String {
+    if redact_sensitive_reply {
+        return PRIVACY_REDACTED_REPLY.to_string();
+    }
+    match tts_outcome {
+        Some(o) => join_heard_sentences(&o.spoken_sentences),
+        None => streamed_reply
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone(),
+    }
+}
+
+pub(crate) struct SingleTurnExecution {
+    pub(crate) record: TurnRecord,
+    pub(crate) barge_in_capture: Option<BargeInCapture>,
+    pub(crate) reply_asks_question: bool,
+    pub(crate) turn_tainted: bool,
+    pub(crate) allow_followup: bool,
+    pub(crate) force_followup: bool,
+}
+
+pub(crate) fn spoken_brain_error(err: &BrainError, provider_id: &str) -> String {
+    let label = brain_provider_display_name(provider_id);
+    match err {
+        BrainError::MissingApiKey | BrainError::InvalidApiKeyFormat => {
+            format!("{label} API key is not configured.")
+        }
+        BrainError::Timeout(_) => "Sorry, that request timed out.".to_string(),
+        BrainError::ModelNotFound { .. } | BrainError::InvalidModelName { .. } => {
+            format!("The configured {label} model is unavailable.")
+        }
+        BrainError::UnsupportedCapability(_) => {
+            "That feature isn't supported by the active brain provider.".to_string()
+        }
+        BrainError::ApiError { status: 429, .. } => {
+            format!("Sorry, {label} is rate limited right now.")
+        }
+        _ => "Sorry, I couldn't complete that request.".to_string(),
+    }
+}
+
+struct TurnRunContext<'a> {
+    turn_gen: u64,
+    turn_start: Instant,
+    ui_trigger: UiTriggerMode,
+    transcript_raw: &'a str,
+    speak: bool,
+    duplex_enabled: bool,
+    privacy_mode: bool,
+    turn_cancel: &'a CancellationToken,
+    prev_interrupted: bool,
+}
+
+struct TurnMutableState {
+    record: TurnRecord,
+    turn_cache_usage: TurnCacheUsage,
+    barge_in_capture: Option<BargeInCapture>,
+    reply_asks_question: bool,
+    turn_tainted: bool,
+    allow_followup: bool,
+    force_followup: bool,
+}
+
+enum PathAOutcome {
+    Handled,
+    Proceed(Option<TurnGateVerdict>),
+}
+
+struct StreamingTtsSetup {
+    speaking_guard: Option<SubmapGuard>,
+    barge_in_handle: Option<ActiveBargeIn>,
+    saw_sensitive_tool: Arc<AtomicBool>,
+    streamed_reply: Arc<Mutex<String>>,
+    sentence_tx: Option<mpsc::Sender<String>>,
+    tts_handle: Option<JoinHandle<Result<SpeakOutcome, orca::tts::TtsError>>>,
+}
+
+struct BrainRaceOutcome {
+    gemini_res: Option<Result<TurnOutput, BrainError>>,
+    winning_reflex: Option<(TurnGateVerdict, OsReflexAction)>,
+    path_b_verdict: Option<TurnGateVerdict>,
+    direct_web_search_calls: Arc<AtomicU32>,
+}
+
+impl DaemonState {
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn process_single_turn_locked(
+        self: &Arc<Self>,
+        trigger_mode: TriggerMode,
+        ui_trigger: UiTriggerMode,
+        wake_score: Option<f64>,
+        transcript_raw: String,
+        latency_asr_ms: Option<i64>,
+        audio_duration_ms: Option<i64>,
+        speak: bool,
+        duplex_enabled: bool,
+        turn_cancel: &CancellationToken,
+        prev_interrupted: bool,
+    ) -> SingleTurnExecution {
+        let turn_start = Instant::now();
+        let turn_gen = self.ui.publisher.begin_turn(ui_trigger, &transcript_raw);
+        let desktop_ctx = read_desktop_context().await;
+
+        let t0_start = Instant::now();
+        // Local <20 ms, $0 voice routine fast-path (checked BEFORE Tier-0 & Gemini).
+        let matched_routine = self.match_local_routine(&transcript_raw);
+        let decision = if matched_routine.is_some() {
+            RouterDecision::EscalateToLlm
+        } else {
+            gate_t0_file_decision(
+                route_with_context(&transcript_raw, &desktop_ctx),
+                self.config.files.enabled,
+                self.storage.file_index.is_some(),
+            )
+        };
+        let t0_route_ms = t0_start.elapsed().as_millis() as i64;
+
+        let mut turn_state = TurnMutableState {
+            record: TurnRecord {
+                id: Uuid::new_v4().to_string(),
+                ts_utc: Utc::now().to_rfc3339(),
+                session_id: self.session_id.clone(),
+                trigger_mode,
+                wake_score,
+                transcript_raw: transcript_raw.clone(),
+                audio_duration_ms,
+                active_window_class: desktop_ctx.active_window_class.clone(),
+                active_window_title: desktop_ctx.active_window_title.clone(),
+                active_workspace: desktop_ctx.active_workspace,
+                open_apps: desktop_ctx.open_apps.clone(),
+                route: RouteKind::Error,
+                matched_rule: None,
+                model_id: None,
+                thinking_level: None,
+                prompt_tokens: None,
+                completion_tokens: None,
+                tool_calls: Vec::new(),
+                reply_text: None,
+                error_text: None,
+                latency_asr_ms,
+                latency_route_ms: Some(t0_route_ms),
+                latency_exec_ms: None,
+                latency_ttfa_ms: None,
+                latency_total_ms: None,
+                barge_in_interrupted: false,
+                user_feedback: None,
+                correction_note: None,
+                thread_id: None,
+                discourse_mode: None,
+                decision_json: None,
+                decision_ms: None,
+            },
+            turn_cache_usage: TurnCacheUsage::default(),
+            barge_in_capture: None,
+            reply_asks_question: false,
+            turn_tainted: false,
+            allow_followup: true,
+            force_followup: false,
+        };
+
+        let ctx = TurnRunContext {
+            turn_gen,
+            turn_start,
+            ui_trigger,
+            transcript_raw: &transcript_raw,
+            speak,
+            duplex_enabled,
+            privacy_mode: self.config.ledger.privacy_mode,
+            turn_cancel,
+            prev_interrupted,
+        };
+
+        if let Some(routine) = matched_routine {
+            self.run_routine_turn(&ctx, &routine, &mut turn_state).await;
+        } else {
+            match decision {
+                RouterDecision::EscalateToLlm => {
+                    self.run_llm_turn(&ctx, &desktop_ctx, &mut turn_state).await;
+                }
+                other => {
+                    self.run_t0_decision_turn(&ctx, other, &mut turn_state)
+                        .await;
+                }
+            }
+        }
+
+        self.persist_completed_turn(&ctx, latency_asr_ms, &mut turn_state)
+            .await;
+
+        SingleTurnExecution {
+            record: turn_state.record,
+            barge_in_capture: turn_state.barge_in_capture,
+            reply_asks_question: turn_state.reply_asks_question,
+            turn_tainted: turn_state.turn_tainted,
+            allow_followup: turn_state.allow_followup,
+            force_followup: turn_state.force_followup,
+        }
+    }
+
+    fn match_local_routine(&self, transcript_raw: &str) -> Option<VoiceRoutine> {
+        let norm_routine_phrase = normalize_routine_phrase(strip_wake_prefix(transcript_raw));
+        if norm_routine_phrase.is_empty() {
+            return None;
+        }
+        self.load_routines_cached()
+            .match_trigger(&norm_routine_phrase)
+            .cloned()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn speak_turn_reply_with_barge_in(
+        self: &Arc<Self>,
+        ctx: &TurnRunContext<'_>,
+        spoken: &str,
+        route: UiRoute,
+        model_id: Option<&str>,
+        tool_name: Option<&str>,
+        redact_reply: bool,
+        record: &mut TurnRecord,
+    ) -> Option<BargeInCapture> {
+        self.ui.publisher.set_speaking(
+            ctx.turn_gen,
+            Some(spoken),
+            Some(route),
+            model_id,
+            tool_name,
+            None,
+            redact_reply,
+        );
+        self.install_first_audio_hook(
+            ctx.turn_gen,
+            ctx.turn_start,
+            if redact_reply {
+                None
+            } else {
+                Some(spoken.to_string())
+            },
+        );
+        let speaking_guard = self.voice.submap.enter().await;
+        let (outcome, cap) = self
+            .speak_with_barge_in(spoken, ctx.duplex_enabled, ctx.ui_trigger, ctx.turn_cancel)
+            .await;
+        if let Some(outcome) = outcome {
+            record.latency_ttfa_ms = outcome.latency_ttfa_ms;
+            record.barge_in_interrupted = outcome.interrupted;
+        }
+        let barge_in_capture = if cap.is_some() {
+            record.barge_in_interrupted = true;
+            cap
+        } else {
+            None
+        };
+        self.voice.audio.set_playback_start_hook(None);
+        speaking_guard.release().await;
+        barge_in_capture
+    }
+
+    async fn run_routine_turn(
+        self: &Arc<Self>,
+        ctx: &TurnRunContext<'_>,
+        routine: &VoiceRoutine,
+        state: &mut TurnMutableState,
+    ) {
+        state.record.route = RouteKind::T0Fixed;
+        state.record.matched_rule = Some(format!("routine:{}", routine.name));
+        state.record.discourse_mode = Some(DiscourseMode::EphemeralT0.as_str().to_string());
+        let active_turns = self
+            .brain
+            .session
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .active_thread_turns();
+        self.ui
+            .publisher
+            .update_thread_state(active_turns, Some(DiscourseMode::EphemeralT0.as_str()));
+        let routine_tool_label = format!("routine:{}", routine.name);
+        self.ui.publisher.set_tool_running(
+            ctx.turn_gen,
+            &routine_tool_label,
+            Some(UiRoute::T0Fixed),
+            None,
+        );
+        let exec_started = Instant::now();
+        match execute_validated_routine(routine, &self.brain.actions).await {
+            Ok((spoken, results)) => {
+                state.record.latency_exec_ms = Some(exec_started.elapsed().as_millis() as i64);
+                self.handle_speaker_cache_refresh_for_results(&results);
+                let redact_reply =
+                    ctx.privacy_mode && results.iter().any(is_privacy_sensitive_tool_result);
+                if results.iter().any(|r| r.ok && tool_result_is_tainting(r)) {
+                    state.turn_tainted = true;
+                }
+                if let Some(failed) = results.iter().find(|r| !r.ok) {
+                    state.record.error_text = Some(if redact_reply {
+                        PRIVACY_REDACTED_REPLY.to_string()
+                    } else {
+                        failed.summary.clone()
+                    });
+                }
+                self.publish_cards_for_turn_tools(&results, &spoken).await;
+                state.record.tool_calls = if ctx.privacy_mode {
+                    results.iter().map(redact_tool_result_for_ledger).collect()
+                } else {
+                    results
+                };
+                if redact_reply {
+                    state.record.reply_text = Some(PRIVACY_REDACTED_REPLY.to_string());
+                    self.notify_status(PRIVACY_REDACTED_REPLY);
+                } else {
+                    state.record.reply_text = Some(spoken.clone());
+                    self.notify_status(&spoken);
+                }
+                if ctx.speak && !spoken.is_empty() {
+                    state.barge_in_capture = self
+                        .speak_turn_reply_with_barge_in(
+                            ctx,
+                            &spoken,
+                            UiRoute::T0Fixed,
+                            None,
+                            Some(&routine_tool_label),
+                            redact_reply,
+                            &mut state.record,
+                        )
+                        .await;
+                }
+            }
+            Err(err) => {
+                state.record.route = RouteKind::Error;
+                state.record.error_text = Some(err.clone());
+                state.record.reply_text = Some(err.clone());
+                self.notify_status(&err);
+            }
+        }
+    }
+
+    async fn run_t0_decision_turn(
+        self: &Arc<Self>,
+        ctx: &TurnRunContext<'_>,
+        decision: RouterDecision,
+        state: &mut TurnMutableState,
+    ) {
+        match decision {
+            RouterDecision::Cancel { rule_id } => {
+                state.record.route = RouteKind::Cancelled;
+                state.record.matched_rule = Some(rule_id);
+                state.record.discourse_mode = Some(DiscourseMode::EphemeralT0.as_str().to_string());
+                state.record.reply_text = Some("Cancelled.".to_string());
+                state.record.barge_in_interrupted = ctx.prev_interrupted;
+                state.allow_followup = false;
+                if ctx.speak {
+                    self.voice.audio.spawn_chime(ChimeKind::Cancel);
+                }
+                self.notify_status("Cancelled");
+            }
+            RouterDecision::ResetThread { rule_id } => {
+                self.reset_conversation_thread().await;
+                let reply = "Started a new conversation topic.".to_string();
+                state.record.route = RouteKind::T0Fixed;
+                state.record.matched_rule = Some(rule_id);
+                state.record.discourse_mode = Some(DiscourseMode::NewTopic.as_str().to_string());
+                state.record.latency_exec_ms = Some(0);
+                state.record.reply_text = Some(reply.clone());
+                self.notify_status(&reply);
+                if ctx.speak && !reply.is_empty() {
+                    state.barge_in_capture = self
+                        .speak_turn_reply_with_barge_in(
+                            ctx,
+                            &reply,
+                            UiRoute::T0Fixed,
+                            None,
+                            None,
+                            false,
+                            &mut state.record,
+                        )
+                        .await;
+                }
+            }
+            RouterDecision::SetConversationMode { rule_id, enabled } => {
+                self.voice.conversation_mode.store(enabled, Ordering::SeqCst);
+                let _ = self.refresh_duplex_status().await;
+                let reply = if enabled {
+                    "Conversation mode on."
+                } else {
+                    "Conversation mode off."
+                }
+                .to_string();
+                state.record.route = RouteKind::T0Fixed;
+                state.record.matched_rule = Some(rule_id);
+                state.record.discourse_mode = Some(DiscourseMode::EphemeralT0.as_str().to_string());
+                state.record.latency_exec_ms = Some(0);
+                state.record.reply_text = Some(reply.clone());
+                state.allow_followup = enabled;
+                state.force_followup = enabled;
+                self.notify_status(&reply);
+                if ctx.speak && !reply.is_empty() {
+                    state.barge_in_capture = self
+                        .speak_turn_reply_with_barge_in(
+                            ctx,
+                            &reply,
+                            UiRoute::T0Fixed,
+                            None,
+                            None,
+                            false,
+                            &mut state.record,
+                        )
+                        .await;
+                }
+            }
+            RouterDecision::DirectReply { rule_id, reply } => {
+                state.record.route = RouteKind::T0Fixed;
+                state.record.matched_rule = Some(rule_id);
+                state.record.discourse_mode = Some(DiscourseMode::EphemeralT0.as_str().to_string());
+                state.record.latency_exec_ms = Some(0);
+                state.record.reply_text = Some(reply.clone());
+                let active_turns = self
+                    .brain
+                    .session
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .active_thread_turns();
+                self.ui
+                    .publisher
+                    .update_thread_state(active_turns, Some(DiscourseMode::EphemeralT0.as_str()));
+                self.notify_status(&reply);
+                if ctx.speak && !reply.is_empty() {
+                    state.barge_in_capture = self
+                        .speak_turn_reply_with_barge_in(
+                            ctx,
+                            &reply,
+                            UiRoute::T0Fixed,
+                            None,
+                            None,
+                            false,
+                            &mut state.record,
+                        )
+                        .await;
+                }
+            }
+            RouterDecision::Action {
+                rule_id,
+                tool_call,
+                reply_override,
+            } => {
+                state.record.route = RouteKind::T0Fixed;
+                state.record.matched_rule = Some(rule_id);
+                state.record.discourse_mode = Some(DiscourseMode::EphemeralT0.as_str().to_string());
+                let active_turns = self
+                    .brain
+                    .session
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .active_thread_turns();
+                self.ui
+                    .publisher
+                    .update_thread_state(active_turns, Some(DiscourseMode::EphemeralT0.as_str()));
+                self.ui.publisher.set_tool_running(
+                    ctx.turn_gen,
+                    &tool_call.name,
+                    Some(UiRoute::T0Fixed),
+                    None,
+                );
+                let result = self
+                    .brain
+                    .actions
+                    .execute_with_origin(&tool_call, ToolOrigin::T0Exact)
+                    .await;
+                self.handle_speaker_cache_refresh_for_results(std::slice::from_ref(&result));
+                state.record.latency_exec_ms = Some(result.exec_ms);
+
+                let spoken = if result.ok {
+                    reply_override.unwrap_or_else(|| result.summary.clone())
+                } else {
+                    result.summary.clone()
+                };
+                let redact_reply = ctx.privacy_mode && is_privacy_sensitive_tool_result(&result);
+                if !result.ok {
+                    state.record.error_text = Some(if redact_reply {
+                        PRIVACY_REDACTED_REPLY.to_string()
+                    } else {
+                        result.summary.clone()
+                    });
+                }
+                if result.ok && tool_result_is_tainting(&result) {
+                    state.turn_tainted = true;
+                }
+                if tool_call.name == "file_find" && result.ok {
+                    let recorded_turns = {
+                        let mut session_guard = self
+                            .brain
+                            .session
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
+                        let mut cache_guard = self
+                            .brain
+                            .last_file_results
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
+                        record_t0_file_find_context_at(
+                            &mut session_guard,
+                            &mut cache_guard,
+                            ctx.transcript_raw,
+                            &tool_call,
+                            &result,
+                            Instant::now(),
+                        )
+                    };
+                    if let Some(turns) = recorded_turns {
+                        self.current_brain_orchestrator().clear_history().await;
+                        self.ui.publisher.update_thread_state(
+                            turns,
+                            Some(DiscourseMode::EphemeralT0.as_str()),
+                        );
+                        self.schedule_thread_expiry();
+                    }
+                }
+                self.publish_cards_for_turn_tools(std::slice::from_ref(&result), &spoken)
+                    .await;
+                let ledger_res = if ctx.privacy_mode {
+                    redact_tool_result_for_ledger(&result)
+                } else {
+                    result
+                };
+                state.record.tool_calls.push(ledger_res);
+                if redact_reply {
+                    state.record.reply_text = Some(PRIVACY_REDACTED_REPLY.to_string());
+                    self.notify_status(PRIVACY_REDACTED_REPLY);
+                } else {
+                    state.record.reply_text = Some(spoken.clone());
+                    self.notify_status(&spoken);
+                }
+
+                if ctx.speak && !spoken.is_empty() {
+                    state.barge_in_capture = self
+                        .speak_turn_reply_with_barge_in(
+                            ctx,
+                            &spoken,
+                            UiRoute::T0Fixed,
+                            None,
+                            Some(&tool_call.name),
+                            redact_reply,
+                            &mut state.record,
+                        )
+                        .await;
+                }
+            }
+            RouterDecision::EscalateToLlm => {}
+        }
+    }
+
+    async fn run_llm_turn(
+        self: &Arc<Self>,
+        ctx: &TurnRunContext<'_>,
+        desktop_ctx: &DesktopContext,
+        state: &mut TurnMutableState,
+    ) {
+        let BrainRuntime {
+            provider: turn_brain_provider,
+            orchestrator: turn_brain,
+        } = self.current_brain_runtime();
+        if !turn_brain.is_configured() {
+            self.handle_unconfigured_brain_turn(ctx, &turn_brain_provider, state)
+                .await;
+            return;
+        }
+
+        let configured_model = turn_brain.model_id().to_string();
+        let recent_hints = self.recent_prior_job_hints();
+        let active_thread_snapshot = self
+            .brain
+            .session
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .active_thread()
+            .cloned();
+        let has_active_thread = active_thread_snapshot.is_some();
+        let decisions_available = self.brain.turn_gate.is_available();
+        let recent_file_snapshot = self
+            .brain
+            .last_file_results
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let now_turn = Instant::now();
+        let is_active_file_followup = match (&active_thread_snapshot, &recent_file_snapshot) {
+            (Some(ref thread), Some(ref recent)) => {
+                thread.thread_id == recent.thread_id
+                    && now_turn
+                        .saturating_duration_since(recent.recorded_at)
+                        .as_secs()
+                        <= self.config.gemini.thread_idle_secs
+                    && transcript_looks_like_file_results_followup(ctx.transcript_raw)
+            }
+            _ => false,
+        };
+
+        // Path A — Active thread exists: single Decisions API call (include_discourse = true)
+        // before Flash-Lite so safe reflexes bypass Flash-Lite without polluting the thread
+        // and discourse boundaries can be refined cleanly. Skip Path A on deterministic
+        // recent-file-results follow-ups (e.g. "play the first one") so OS reflexes like
+        // `media_play_pause` or a false `NewTopic` never hijack ordinal file selection.
+        let path_a_verdict = if has_active_thread && decisions_available && !is_active_file_followup
+        {
+            match self
+                .evaluate_path_a_turn_gate(
+                    ctx,
+                    active_thread_snapshot.as_ref(),
+                    &recent_hints,
+                    state,
+                )
+                .await
+            {
+                PathAOutcome::Handled => return,
+                PathAOutcome::Proceed(verdict) => verdict,
+            }
+        } else {
+            None
+        };
+
+        let discourse_override = if is_active_file_followup {
+            Some(DiscourseMode::ContinueThread)
+        } else {
+            path_a_verdict
+                .as_ref()
+                .and_then(|v| v.refined_discourse(&self.config.decisions))
+        };
+        let prepared = self
+            .brain
+            .session
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .prepare_llm_turn_with_override(ctx.transcript_raw, &recent_hints, discourse_override);
+        if prepared.clear_history {
+            turn_brain.clear_history().await;
+            *self
+                .brain
+                .last_file_results
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = None;
+        }
+        state.record.thread_id = Some(prepared.thread_id.clone());
+        state.record.discourse_mode = Some(prepared.mode.as_str().to_string());
+
+        // Child token cancelled on voice barge-in WITHOUT cancelling `turn_cancel`
+        // so the barge-in monitor can finish capturing the interrupting sentence!
+        let tts_turn_cancel = ctx.turn_cancel.child_token();
+
+        // Path B — No active thread: run Decisions API (include_discourse = false)
+        // speculatively in parallel with Flash-Lite behind an atomic pre-side-effect
+        // race gate (zero added latency on non-reflexes, zero double-exec/double-speak).
+        let use_parallel_race = !has_active_thread && decisions_available;
+        let race_gate = if use_parallel_race {
+            Some(Arc::new(SpeculativeRaceGate::new(&tts_turn_cancel)))
+        } else {
+            None
+        };
+        let flash_cancel = race_gate
+            .as_ref()
+            .map(|g| g.flash_cancel())
+            .unwrap_or_else(|| tts_turn_cancel.clone());
+
+        let tts_setup = self
+            .setup_streaming_tts_pipeline(
+                ctx,
+                &configured_model,
+                &tts_turn_cancel,
+                &flash_cancel,
+                race_gate.clone(),
+            )
+            .await;
+
+        let active_browser_origin = if let Some(ref browser) = self.delegation.browser {
+            browser
+                .active_tab_origin_fast(Duration::from_millis(120), &flash_cancel)
+                .await
+        } else {
+            None
+        };
+
+        let user_memory = if ctx.privacy_mode {
+            None
+        } else {
+            let mem_ledger = self.storage.ledger.clone();
+            let mem_query = ctx.transcript_raw.to_string();
+            let include_graph = self.config.jobs.enabled;
+            let embedder = self.active_embedder().cloned();
+            tokio::task::spawn_blocking(move || {
+                build_hybrid_user_memory_prompt(
+                    &mem_ledger,
+                    &mem_query,
+                    false,
+                    include_graph,
+                    embedder.as_ref(),
+                )
+            })
+            .await
+            .ok()
+            .flatten()
+        };
+
+        let mut prior_context_hint = prepared.prior_context_hint.clone();
+        let overlay_before = self.ui.registry.snapshot().0.map(|s| s.surface_id);
+
+        let prior_turn_refused_pinned_tab = should_carry_prior_pinned_tab_refusal(
+            prepared.clear_history,
+            prepared.mode,
+            turn_brain.last_turn_refused_pinned_tab(),
+        );
+        let turn_policy = Arc::new(
+            LlmTurnPolicy::new(
+                ctx.transcript_raw.to_string(),
+                self.config.gemini.allowed_url_hosts.clone(),
+            )
+            .with_user_thread_transcripts(prepared.prior_user_transcripts.clone())
+            .with_active_browser_origin(active_browser_origin.clone())
+            .with_prior_turn_refused_pinned_tab(prior_turn_refused_pinned_tab)
+            .with_edit_veto_threshold(self.config.decisions.edit_veto_threshold),
+        );
+        if let Some(ref v) = path_a_verdict {
+            turn_policy.set_decision_requests_file_edits(v.requests_file_edits);
+        }
+        if apply_recent_file_search_context_for_llm_turn(
+            recent_file_snapshot.as_ref(),
+            &prepared.thread_id,
+            prepared.mode,
+            ctx.transcript_raw,
+            self.config.gemini.thread_idle_secs,
+            now_turn,
+            &mut prior_context_hint,
+            &turn_policy,
+        ) {
+            tts_setup.saw_sensitive_tool.store(true, Ordering::Relaxed);
+        }
+        let prompt_extras = TurnPromptContext {
+            workdirs_hint: if self.config.jobs.enabled {
+                format_workdirs_context_hint(&self.config.jobs)
+            } else {
+                None
+            },
+            prior_context_hint,
+            user_thread_transcripts: prepared.prior_user_transcripts.clone(),
+            active_browser_origin,
+            user_memory,
+        };
+        let turn_tools = filter_tools_for_privacy_mode(self.brain.tools.clone(), ctx.privacy_mode);
+
+        let race_outcome = self
+            .execute_brain_or_parallel_race(
+                ctx,
+                &turn_brain,
+                &configured_model,
+                desktop_ctx,
+                &prompt_extras,
+                &turn_tools,
+                &turn_policy,
+                tts_setup.sentence_tx,
+                &flash_cancel,
+                race_gate.as_ref(),
+                &tts_setup.saw_sensitive_tool,
+            )
+            .await;
+
+        if let Some((verdict, action)) = race_outcome.winning_reflex {
+            // Wait for cancelled Flash-Lite TTS stream task & barge-in monitor to exit
+            // (0 audio played) and release the Flash-Lite submap guard before running reflex.
+            if let Some(handle) = tts_setup.tts_handle {
+                let _ = handle.await;
+            }
+            if let Some(stale) =
+                Self::finish_barge_in(tts_setup.barge_in_handle, &self.ui.publisher).await
+            {
+                let _ = std::fs::remove_file(&stale.wav_path);
+            }
+            self.voice.audio.set_playback_start_hook(None);
+            if let Some(guard) = tts_setup.speaking_guard {
+                guard.release().await;
+            }
+            // Active thread was empty before Path B; clear any partial Flash history.
+            turn_brain.clear_history().await;
+            state.record.thread_id = None;
+            state.barge_in_capture = self
+                .execute_decision_reflex(ctx, verdict, action, &mut state.record)
+                .await;
+            return;
+        }
+
+        if let Some(verdict) = race_outcome.path_b_verdict {
+            state.record.decision_ms = Some(verdict.ms);
+            state.record.decision_json = Some(verdict.to_ledger_json(false));
+        }
+
+        let tts_outcome = match tts_setup.tts_handle {
+            Some(handle) => match handle.await {
+                Ok(Ok(outcome)) => Some(outcome),
+                Ok(Err(err)) => {
+                    warn!(error = %err, "TTS streaming failed");
+                    None
+                }
+                Err(err) => {
+                    warn!(error = %err, "TTS task join failed");
+                    None
+                }
+            },
+            None => None,
+        };
+        let stream_barge =
+            Self::finish_barge_in(tts_setup.barge_in_handle, &self.ui.publisher).await;
+        self.voice.audio.set_playback_start_hook(None);
+
+        if let Some(ref outcome) = tts_outcome {
+            state.record.latency_ttfa_ms = outcome.latency_ttfa_ms;
+            if outcome.interrupted {
+                state.record.barge_in_interrupted = true;
+            }
+        }
+        if stream_barge.is_some() {
+            state.record.barge_in_interrupted = true;
+            state.barge_in_capture = stream_barge;
+        }
+
+        match race_outcome.gemini_res.unwrap_or(Err(BrainError::Cancelled)) {
+            Ok(out) => {
+                self.finalize_brain_turn_ok(
+                    ctx,
+                    &turn_brain,
+                    &prepared,
+                    &turn_policy,
+                    &tts_setup.saw_sensitive_tool,
+                    &tts_setup.streamed_reply,
+                    &race_outcome.direct_web_search_calls,
+                    overlay_before.as_deref(),
+                    tts_outcome.as_ref(),
+                    out,
+                    state,
+                )
+                .await;
+            }
+            Err(BrainError::Cancelled) => {
+                self.finalize_brain_turn_cancelled(
+                    ctx,
+                    &turn_brain,
+                    &prepared,
+                    &turn_policy,
+                    &tts_setup.saw_sensitive_tool,
+                    &tts_setup.streamed_reply,
+                    &race_outcome.direct_web_search_calls,
+                    tts_outcome.as_ref(),
+                    state,
+                )
+                .await;
+            }
+            Err(err) => {
+                self.finalize_brain_turn_error(
+                    ctx,
+                    &turn_brain_provider,
+                    &turn_brain,
+                    &turn_policy,
+                    &tts_setup.saw_sensitive_tool,
+                    &race_outcome.direct_web_search_calls,
+                    err,
+                    state,
+                )
+                .await;
+            }
+        }
+
+        if let Some(guard) = tts_setup.speaking_guard {
+            guard.release().await;
+        }
+    }
+
+    async fn handle_unconfigured_brain_turn(
+        self: &Arc<Self>,
+        ctx: &TurnRunContext<'_>,
+        turn_brain_provider: &Arc<dyn BrainProvider>,
+        state: &mut TurnMutableState,
+    ) {
+        let provider_label = brain_provider_display_name(turn_brain_provider.provider_id());
+        let env_hint = self.current_config_snapshot().effective_brain_api_key_env();
+        let short_spoken = format!("{provider_label} API key is not configured.");
+        let msg = if turn_brain_provider.provider_id() == "gemini" {
+            let env_name = env_hint.as_deref().unwrap_or("GEMINI_API_KEY");
+            format!(
+                "{short_spoken} Export {env_name} or set [brain].api_key / [gemini].api_key in ~/.config/orca/config.toml."
+            )
+        } else if let Some(env_name) = env_hint {
+            format!(
+                "{short_spoken} Export {env_name} or set [brain].api_key in ~/.config/orca/config.toml."
+            )
+        } else {
+            format!(
+                "{short_spoken} Set [brain].api_key or [brain].api_key_env in ~/.config/orca/config.toml."
+            )
+        };
+        state.record.route = RouteKind::Error;
+        state.record.error_text = Some(msg.clone());
+        state.record.reply_text = Some(msg);
+        state.allow_followup = false;
+        self.notify_status(&format!("{provider_label} API key not configured"));
+        if ctx.speak {
+            self.ui.publisher.set_speaking(
+                ctx.turn_gen,
+                Some(&short_spoken),
+                None,
+                None,
+                None,
+                None,
+                false,
+            );
+            self.install_first_audio_hook(ctx.turn_gen, ctx.turn_start, Some(short_spoken.clone()));
+            let speaking_guard = self.voice.submap.enter().await;
+            if let Some(outcome) = self
+                .speak_single(&short_spoken, ctx.turn_cancel.clone())
+                .await
+            {
+                state.record.latency_ttfa_ms = outcome.latency_ttfa_ms;
+                state.record.barge_in_interrupted = outcome.interrupted;
+            }
+            self.voice.audio.set_playback_start_hook(None);
+            speaking_guard.release().await;
+        }
+    }
+
+    async fn evaluate_path_a_turn_gate(
+        self: &Arc<Self>,
+        ctx: &TurnRunContext<'_>,
+        active_thread_snapshot: Option<&ThreadState>,
+        recent_hints: &[PriorJobHint],
+        state: &mut TurnMutableState,
+    ) -> PathAOutcome {
+        self.ui.publisher.set_thinking(
+            ctx.turn_gen,
+            Some(UiRoute::Brain),
+            Some(self.brain.turn_gate.model_id()),
+        );
+        let active_job_labels: Vec<String> = recent_hints
+            .iter()
+            .map(|h| format!("{} ({})", h.title, h.status.as_str()))
+            .collect();
+        let gate_input = TurnGateInput {
+            utterance: ctx.transcript_raw.to_string(),
+            include_discourse: true,
+            prior_topic: active_thread_snapshot.and_then(|t| t.last_topic.clone()),
+            prior_assistant_question: active_thread_snapshot
+                .and_then(|t| t.last_assistant_question.clone()),
+            active_jobs: active_job_labels,
+        };
+        match self
+            .brain
+            .turn_gate
+            .evaluate_turn_cancellable(&gate_input, ctx.turn_cancel)
+            .await
+        {
+            Ok(verdict) => {
+                self.record_api_usage_best_effort(
+                    API_USAGE_KIND_GEMINI_DECISION,
+                    &verdict.model,
+                    verdict
+                        .usage
+                        .as_ref()
+                        .map(|u| u.total_input_tokens as i64)
+                        .unwrap_or(0),
+                    verdict
+                        .usage
+                        .as_ref()
+                        .map(|u| u.total_output_tokens as i64)
+                        .unwrap_or(0),
+                    Some(verdict.ms),
+                );
+                if let Some(action) = verdict
+                    .matched_safe_reflex_for_utterance(ctx.transcript_raw, &self.config.decisions)
+                {
+                    state.barge_in_capture = self
+                        .execute_decision_reflex(ctx, verdict, action, &mut state.record)
+                        .await;
+                    PathAOutcome::Handled
+                } else {
+                    state.record.decision_ms = Some(verdict.ms);
+                    state.record.decision_json = Some(verdict.to_ledger_json(false));
+                    PathAOutcome::Proceed(Some(verdict))
+                }
+            }
+            Err(DecisionError::Cancelled) => {
+                state.record.route = RouteKind::Cancelled;
+                state.record.barge_in_interrupted = true;
+                state.allow_followup = false;
+                PathAOutcome::Handled
+            }
+            Err(err) => {
+                warn!(
+                    error = %err,
+                    "Decisions API failed open on active-thread turn"
+                );
+                PathAOutcome::Proceed(None)
+            }
+        }
+    }
+
+    async fn setup_streaming_tts_pipeline(
+        self: &Arc<Self>,
+        ctx: &TurnRunContext<'_>,
+        configured_model: &str,
+        tts_turn_cancel: &CancellationToken,
+        flash_cancel: &CancellationToken,
+        race_gate: Option<Arc<SpeculativeRaceGate>>,
+    ) -> StreamingTtsSetup {
+        self.ui
+            .publisher
+            .set_thinking(ctx.turn_gen, Some(UiRoute::Brain), Some(configured_model));
+        self.notify_status("Thinking...");
+        let speaking_guard = if ctx.speak {
+            Some(self.voice.submap.enter().await)
+        } else {
+            None
+        };
+        let barge_in_handle = if ctx.speak {
+            self.maybe_arm_barge_in(
+                ctx.duplex_enabled,
+                ctx.ui_trigger,
+                tts_turn_cancel.clone(),
+                ctx.turn_cancel.clone(),
+            )
+        } else {
+            None
+        };
+        let saw_sensitive_tool = Arc::new(AtomicBool::new(false));
+        let streamed_reply = Arc::new(Mutex::new(String::new()));
+
+        let (sentence_tx, tts_handle) = if ctx.speak {
+            let (gemini_tx, mut tee_rx) = mpsc::channel::<String>(32);
+            let (tts_tx, tts_rx) = mpsc::channel::<String>(32);
+
+            let ui_tee = Arc::clone(&self.ui.publisher);
+            let model_tee = configured_model.to_string();
+            let reply_buf_tee = Arc::clone(&streamed_reply);
+            let sensitive_tee = Arc::clone(&saw_sensitive_tool);
+            let gate_tee = race_gate;
+            let turn_gen = ctx.turn_gen;
+            let privacy_mode = ctx.privacy_mode;
+            tokio::spawn(async move {
+                while let Some(sentence) = tee_rx.recv().await {
+                    if let Some(ref gate) = gate_tee {
+                        if !gate.try_claim_flash() {
+                            break;
+                        }
+                    }
+                    let preview = {
+                        let mut buf = reply_buf_tee.lock().unwrap_or_else(|e| e.into_inner());
+                        if !buf.is_empty() {
+                            buf.push(' ');
+                        }
+                        buf.push_str(sentence.trim());
+                        buf.clone()
+                    };
+                    let redact = privacy_mode && sensitive_tee.load(Ordering::Relaxed);
+                    ui_tee.set_speaking(
+                        turn_gen,
+                        Some(&preview),
+                        Some(UiRoute::Brain),
+                        Some(&model_tee),
+                        None,
+                        None,
+                        redact,
+                    );
+                    if tts_tx.send(sentence).await.is_err() {
+                        break;
+                    }
+                }
+            });
+
+            let ui_hook = Arc::clone(&self.ui.publisher);
+            let reply_buf_hook = Arc::clone(&streamed_reply);
+            let sensitive_hook = Arc::clone(&saw_sensitive_tool);
+            let turn_start = ctx.turn_start;
+            self.voice
+                .audio
+                .set_playback_start_hook(Some(Arc::new(move || {
+                    let ttfa_ms = turn_start.elapsed().as_millis() as i64;
+                    let redact = privacy_mode && sensitive_hook.load(Ordering::Relaxed);
+                    let preview = if redact {
+                        None
+                    } else {
+                        let guard = reply_buf_hook.lock().unwrap_or_else(|e| e.into_inner());
+                        if guard.is_empty() {
+                            None
+                        } else {
+                            Some(guard.clone())
+                        }
+                    };
+                    ui_hook.record_first_audio(turn_gen, ttfa_ms, preview.as_deref());
+                })));
+
+            let engine = Arc::clone(&self.voice.tts);
+            let audio = Arc::clone(&self.voice.audio);
+            let cancel = flash_cancel.clone();
+            let handle =
+                tokio::spawn(async move { speak_stream(engine, audio, tts_rx, cancel).await });
+            (Some(gemini_tx), Some(handle))
+        } else {
+            (None, None)
+        };
+
+        StreamingTtsSetup {
+            speaking_guard,
+            barge_in_handle,
+            saw_sensitive_tool,
+            streamed_reply,
+            sentence_tx,
+            tts_handle,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn execute_brain_or_parallel_race(
+        self: &Arc<Self>,
+        ctx: &TurnRunContext<'_>,
+        turn_brain: &Arc<BrainOrchestrator>,
+        configured_model: &str,
+        desktop_ctx: &DesktopContext,
+        prompt_extras: &TurnPromptContext,
+        turn_tools: &[orca::types::ToolSpec],
+        turn_policy: &Arc<LlmTurnPolicy>,
+        sentence_tx: Option<mpsc::Sender<String>>,
+        flash_cancel: &CancellationToken,
+        race_gate: Option<&Arc<SpeculativeRaceGate>>,
+        saw_sensitive_tool: &Arc<AtomicBool>,
+    ) -> BrainRaceOutcome {
+        let executor = self.brain.actions.clone();
+        let policy_for_exec = Arc::clone(turn_policy);
+        let ui_tool = Arc::clone(&self.ui.publisher);
+        let model_tool = configured_model.to_string();
+        let sensitive_tool = Arc::clone(saw_sensitive_tool);
+        let direct_web_search_calls = Arc::new(AtomicU32::new(0));
+        let direct_web_search_tool = Arc::clone(&direct_web_search_calls);
+        let gate_tool = race_gate.cloned();
+        let state_for_audio_refresh = Arc::clone(self);
+        let cancel_for_tools = flash_cancel.clone();
+        let turn_gen = ctx.turn_gen;
+
+        let flash_fut = turn_brain.run_turn_with_policy(
+            ctx.transcript_raw,
+            desktop_ctx,
+            prompt_extras,
+            turn_tools,
+            turn_policy,
+            sentence_tx,
+            flash_cancel.clone(),
+            move |call| {
+                let exec = executor.clone();
+                let policy = Arc::clone(&policy_for_exec);
+                let ui = Arc::clone(&ui_tool);
+                let model = model_tool.clone();
+                let sensitive = Arc::clone(&sensitive_tool);
+                let direct_ws = Arc::clone(&direct_web_search_tool);
+                let gate = gate_tool.clone();
+                let audio_refresh_state = Arc::clone(&state_for_audio_refresh);
+                let tool_cancel = cancel_for_tools.clone();
+                async move {
+                    if let Some(ref g) = gate {
+                        if !g.try_claim_flash() {
+                            return ToolResult {
+                                name: call.name.clone(),
+                                args: call.args.clone(),
+                                risk: tool_risk(&call.name).unwrap_or(RiskClass::Safe),
+                                ok: false,
+                                exec_ms: 0,
+                                summary: "Cancelled: superseded by instant desktop reflex."
+                                    .to_string(),
+                                data: None,
+                            };
+                        }
+                    }
+                    if is_privacy_sensitive_tool_name(&call.name) {
+                        sensitive.store(true, Ordering::Relaxed);
+                    }
+                    ui.set_tool_running(
+                        turn_gen,
+                        &call.name,
+                        Some(UiRoute::Brain),
+                        Some(&model),
+                    );
+                    let res = exec
+                        .execute_with_policy_cancellable(
+                            &call,
+                            ToolOrigin::Llm,
+                            Some(&policy),
+                            &tool_cancel,
+                        )
+                        .await;
+                    if is_privacy_sensitive_tool_result(&res) {
+                        sensitive.store(true, Ordering::Relaxed);
+                    }
+                    if res.ok && call.name == "web_search" {
+                        let ws_requests = res
+                            .data
+                            .as_ref()
+                            .and_then(|d| d.get("web_search_requests"))
+                            .and_then(|v| v.as_u64())
+                            .map(|n| n.clamp(1, 20) as u32)
+                            .unwrap_or(1);
+                        direct_ws.fetch_add(ws_requests, Ordering::Relaxed);
+                        let m = res
+                            .data
+                            .as_ref()
+                            .and_then(|d| d.get("model"))
+                            .and_then(serde_json::Value::as_str)
+                            .unwrap_or(&model);
+                        audio_refresh_state.record_api_usage_best_effort(
+                            API_USAGE_KIND_WEB_SEARCH,
+                            m,
+                            0,
+                            0,
+                            Some(res.exec_ms),
+                        );
+                    } else if res.ok && call.name == "screen_inspect" {
+                        let m = res
+                            .data
+                            .as_ref()
+                            .and_then(|d| d.get("model"))
+                            .and_then(serde_json::Value::as_str)
+                            .unwrap_or(&model);
+                        audio_refresh_state.record_api_usage_best_effort(
+                            API_USAGE_KIND_SCREEN_INSPECT,
+                            m,
+                            0,
+                            0,
+                            Some(res.exec_ms),
+                        );
+                    }
+                    audio_refresh_state
+                        .handle_speaker_cache_refresh_for_results(std::slice::from_ref(&res));
+                    ui.set_thinking(turn_gen, Some(UiRoute::Brain), Some(&model));
+                    res
+                }
+            },
+        );
+
+        let mut winning_reflex: Option<(TurnGateVerdict, OsReflexAction)> = None;
+        let mut path_b_verdict: Option<TurnGateVerdict> = None;
+
+        let gemini_res = if let Some(gate) = race_gate {
+            let decision_cancel = gate.decision_cancel();
+            let gate_input = TurnGateInput {
+                utterance: ctx.transcript_raw.to_string(),
+                include_discourse: false,
+                prior_topic: None,
+                prior_assistant_question: None,
+                active_jobs: Vec::new(),
+            };
+            let mut decision_fut = Box::pin(
+                self.brain
+                    .turn_gate
+                    .evaluate_turn_cancellable(&gate_input, &decision_cancel),
+            );
+            let mut decision_done = false;
+            let mut flash_fut = Box::pin(flash_fut);
+            let mut flash_out = None;
+
+            loop {
+                tokio::select! {
+                    biased;
+                    res = &mut decision_fut, if !decision_done => {
+                        decision_done = true;
+                        match res {
+                            Ok(verdict) => {
+                                self.record_api_usage_best_effort(
+                                    API_USAGE_KIND_GEMINI_DECISION,
+                                    &verdict.model,
+                                    verdict
+                                        .usage
+                                        .as_ref()
+                                        .map(|u| u.total_input_tokens as i64)
+                                        .unwrap_or(0),
+                                    verdict
+                                        .usage
+                                        .as_ref()
+                                        .map(|u| u.total_output_tokens as i64)
+                                        .unwrap_or(0),
+                                    Some(verdict.ms),
+                                );
+                                turn_policy.set_decision_requests_file_edits(
+                                    verdict.requests_file_edits,
+                                );
+                                if let Some(action) = verdict.matched_safe_reflex_for_utterance(
+                                    ctx.transcript_raw,
+                                    &self.config.decisions,
+                                ) {
+                                    if gate.try_claim_reflex() {
+                                        winning_reflex = Some((verdict, action));
+                                        break;
+                                    }
+                                }
+                                gate.release_to_flash();
+                                path_b_verdict = Some(verdict);
+                            }
+                            Err(err) => {
+                                warn!(
+                                    error = %err,
+                                    "Decisions API failed open during parallel race"
+                                );
+                                gate.release_to_flash();
+                            }
+                        }
+                    }
+                    res = &mut flash_fut => {
+                        if gate.try_claim_flash() {
+                            decision_cancel.cancel();
+                            flash_out = Some(res);
+                        }
+                        break;
+                    }
+                }
+            }
+            drop(flash_fut);
+            flash_out
+        } else {
+            Some(flash_fut.await)
+        };
+
+        BrainRaceOutcome {
+            gemini_res,
+            winning_reflex,
+            path_b_verdict,
+            direct_web_search_calls,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn finalize_brain_turn_ok(
+        self: &Arc<Self>,
+        ctx: &TurnRunContext<'_>,
+        turn_brain: &Arc<BrainOrchestrator>,
+        prepared: &orca::discourse::PreparedTurn,
+        turn_policy: &LlmTurnPolicy,
+        saw_sensitive_tool: &AtomicBool,
+        streamed_reply: &Mutex<String>,
+        direct_web_search_calls: &AtomicU32,
+        overlay_before: Option<&str>,
+        tts_outcome: Option<&SpeakOutcome>,
+        mut out: TurnOutput,
+        state: &mut TurnMutableState,
+    ) {
+        let gemini_recorded_history = !out.cancelled && !out.reply_text.is_empty();
+        let mut overrode_by_safety_guard = false;
+        let overlay_after = self.ui.registry.snapshot().0.map(|s| s.surface_id);
+        let overlay_minted_this_turn =
+            overlay_after.is_some() && overlay_after.as_deref() != overlay_before;
+        if !out.cancelled {
+            if let Some(safe_reply) = guard_unminted_approval_reply(
+                &out.reply_text,
+                &out.tool_results,
+                overlay_minted_this_turn,
+            ) {
+                warn!("Post-turn authoritative overlay guard overrode unminted approval claim");
+                out.reply_text = safe_reply.clone();
+                overrode_by_safety_guard = true;
+                turn_brain.replace_last_assistant_reply(&safe_reply).await;
+            }
+            if let Some(safe_reply) =
+                guard_failed_browser_act_reply(&out.reply_text, &out.tool_results)
+            {
+                warn!("Post-turn browser no-hallucination guard overrode fabricated success claim");
+                out.reply_text = safe_reply.clone();
+                overrode_by_safety_guard = true;
+                turn_brain.replace_last_assistant_reply(&safe_reply).await;
+            }
+            if let Some(safe_reply) =
+                guard_failed_file_open_reply(&out.reply_text, &out.tool_results)
+            {
+                warn!("Post-turn file_open no-hallucination guard overrode fabricated success claim");
+                out.reply_text = safe_reply.clone();
+                overrode_by_safety_guard = true;
+                turn_brain.replace_last_assistant_reply(&safe_reply).await;
+            }
+        }
+
+        state.record.route = if out.cancelled {
+            RouteKind::Cancelled
+        } else {
+            RouteKind::Brain
+        };
+        state.record.model_id = Some(out.model_id.clone());
+        state.record.thinking_level = out.thinking_level;
+        state.record.prompt_tokens = out.prompt_tokens;
+        state.record.completion_tokens = out.completion_tokens;
+        let direct_ws = direct_web_search_calls.load(Ordering::Relaxed);
+        let total_web_searches = out.web_search_requests.saturating_add(direct_ws);
+        state.turn_cache_usage = TurnCacheUsage {
+            cache_read_tokens: out.cache_read_tokens,
+            cache_creation_tokens: out.cache_creation_tokens,
+            web_search_requests: (total_web_searches > 0).then_some(total_web_searches),
+        };
+        state.record.latency_route_ms = Some(out.latency_route_ms);
+        state.record.latency_exec_ms = Some(out.latency_exec_ms);
+        if out.cancelled {
+            state.record.barge_in_interrupted = true;
+            if state.barge_in_capture.is_none() {
+                state.allow_followup = false;
+            }
+        }
+        let last_tool = out.tool_results.last().map(|t| t.name.clone());
+        let redact_sensitive_reply = ctx.privacy_mode
+            && (saw_sensitive_tool.load(Ordering::Relaxed)
+                || out
+                    .tool_results
+                    .iter()
+                    .any(is_privacy_sensitive_tool_result));
+        state.record.tool_calls = if ctx.privacy_mode {
+            out.tool_results
+                .iter()
+                .map(redact_tool_result_for_ledger)
+                .collect()
+        } else {
+            out.tool_results.clone()
+        };
+        // Synthesize fallback reply from already-redacted tool results when
+        // `privacy_mode` is enabled so ledger/UI persistence never leaks raw
+        // tool summaries or error payloads.
+        let fallback_reply = if !out.cancelled && out.reply_text.trim().is_empty() {
+            Some(synthesize_fallback_reply(&state.record.tool_calls))
+        } else {
+            None
+        };
+        if !out.cancelled {
+            let card_reply = fallback_reply
+                .as_deref()
+                .unwrap_or(out.reply_text.as_str());
+            self.publish_cards_for_turn_tools(&out.tool_results, card_reply)
+                .await;
+        }
+        let mut fallback_tts_outcome: Option<SpeakOutcome> = None;
+        if let Some(fallback) = fallback_reply {
+            if redact_sensitive_reply {
+                self.notify_status(PRIVACY_REDACTED_REPLY);
+                state.record.reply_text = Some(PRIVACY_REDACTED_REPLY.to_string());
+            } else {
+                self.notify_status(&fallback);
+                state.record.reply_text = Some(fallback.clone());
+            }
+            if ctx.speak && !ctx.turn_cancel.is_cancelled() && state.barge_in_capture.is_none() {
+                self.ui.publisher.set_speaking(
+                    ctx.turn_gen,
+                    Some(&fallback),
+                    Some(UiRoute::Brain),
+                    Some(&out.model_id),
+                    last_tool.as_deref(),
+                    state.record.latency_ttfa_ms,
+                    redact_sensitive_reply,
+                );
+                self.install_first_audio_hook(
+                    ctx.turn_gen,
+                    ctx.turn_start,
+                    if redact_sensitive_reply {
+                        None
+                    } else {
+                        Some(fallback.clone())
+                    },
+                );
+                let (outcome, cap) = self
+                    .speak_with_barge_in(
+                        &fallback,
+                        ctx.duplex_enabled,
+                        ctx.ui_trigger,
+                        ctx.turn_cancel,
+                    )
+                    .await;
+                if let Some(ref outcome) = outcome {
+                    if state.record.latency_ttfa_ms.is_none() {
+                        state.record.latency_ttfa_ms = outcome.latency_ttfa_ms;
+                    }
+                    if outcome.interrupted {
+                        state.record.barge_in_interrupted = true;
+                    }
+                }
+                fallback_tts_outcome = outcome;
+                if cap.is_some() {
+                    state.record.barge_in_interrupted = true;
+                    state.barge_in_capture = cap;
+                }
+                self.voice.audio.set_playback_start_hook(None);
+            }
+        } else if !out.reply_text.is_empty() {
+            if redact_sensitive_reply {
+                self.notify_status(PRIVACY_REDACTED_REPLY);
+                state.record.reply_text = Some(PRIVACY_REDACTED_REPLY.to_string());
+            } else {
+                self.notify_status(&out.reply_text);
+                state.record.reply_text = Some(out.reply_text);
+            }
+        }
+
+        // Authoritative post-execution untrusted-content taint from
+        // the unified LlmTurnPolicy (never false-tainted by refused
+        // `pinned_tab` closes or failed `screen_inspect` calls).
+        state.turn_tainted = turn_policy.is_any_untrusted_taint_active();
+        let omit_sensitive = state.turn_tainted || redact_sensitive_reply;
+
+        // Keep only what was actually heard when TTS was interrupted
+        // by barge-in or cancel: preserve plain clean spoken narration
+        // (zero `[interrupted]` tags), record executed tools, and queue
+        // a one-shot `[CONTEXT]` interruption note for the next turn.
+        let executed_tools: Vec<(String, bool)> = out
+            .tool_results
+            .iter()
+            .map(|t| (t.name.clone(), t.ok))
+            .collect();
+        if !out.cancelled && !overrode_by_safety_guard {
+            let interrupted_outcome = fallback_tts_outcome
+                .as_ref()
+                .filter(|o| o.interrupted)
+                .or_else(|| tts_outcome.filter(|o| o.interrupted));
+            if let Some(interrupted) = interrupted_outcome {
+                let heard = join_heard_sentences(&interrupted.spoken_sentences);
+                turn_brain
+                    .record_tts_interruption_with_context(
+                        gemini_recorded_history,
+                        Some(ctx.transcript_raw),
+                        &interrupted.spoken_sentences,
+                        executed_tools,
+                        omit_sensitive,
+                    )
+                    .await;
+                if !redact_sensitive_reply {
+                    state.record.reply_text = if heard.is_empty() { None } else { Some(heard) };
+                }
+            }
+        } else if out.cancelled {
+            if let Some(interrupted) = tts_outcome.filter(|o| o.interrupted) {
+                let heard = join_heard_sentences(&interrupted.spoken_sentences);
+                if should_record_cancelled_interruption(
+                    state.barge_in_capture.is_some(),
+                    !executed_tools.is_empty(),
+                    &heard,
+                ) {
+                    turn_brain
+                        .record_tts_interruption_with_context(
+                            false,
+                            Some(ctx.transcript_raw),
+                            &interrupted.spoken_sentences,
+                            executed_tools,
+                            omit_sensitive,
+                        )
+                        .await;
+                }
+                if !redact_sensitive_reply && state.record.reply_text.is_some() {
+                    state.record.reply_text = if heard.is_empty() { None } else { Some(heard) };
+                }
+            } else if !executed_tools.is_empty() {
+                turn_brain
+                    .record_tts_interruption_with_context(
+                        false,
+                        Some(ctx.transcript_raw),
+                        &[],
+                        executed_tools,
+                        omit_sensitive,
+                    )
+                    .await;
+            }
+        }
+
+        if !out.cancelled {
+            if let Some(recent_ctx) = out.tool_results.iter().rev().find_map(|tr| {
+                build_recent_file_search_context_at(
+                    prepared.thread_id.clone(),
+                    &tr.args,
+                    tr,
+                    Instant::now(),
+                )
+            }) {
+                *self
+                    .brain
+                    .last_file_results
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()) = Some(recent_ctx);
+            }
+            let committed_reply = state.record.reply_text.as_deref().unwrap_or("");
+            state.reply_asks_question = !omit_sensitive
+                && (extract_assistant_question(committed_reply).is_some()
+                    || reply_ends_with_question(committed_reply));
+            let active_turns = self
+                .brain
+                .session
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .commit_llm_turn_with_taint(
+                    &prepared.thread_id,
+                    ctx.transcript_raw,
+                    committed_reply,
+                    omit_sensitive,
+                );
+            self.ui
+                .publisher
+                .update_thread_state(active_turns, Some(prepared.mode.as_str()));
+            self.schedule_thread_expiry();
+        } else if state.barge_in_capture.is_some() {
+            // Preserve thread continuity on mid-stream voice barge-in
+            // using only clean spoken words (no `[interrupted]` tags),
+            // while redacting sensitive replies consistently in privacy_mode.
+            let partial =
+                cancelled_barge_in_session_reply(redact_sensitive_reply, tts_outcome, streamed_reply);
+            let active_turns = self
+                .brain
+                .session
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .commit_llm_turn_with_taint(
+                    &prepared.thread_id,
+                    ctx.transcript_raw,
+                    &partial,
+                    omit_sensitive,
+                );
+            self.ui
+                .publisher
+                .update_thread_state(active_turns, Some(prepared.mode.as_str()));
+            self.schedule_thread_expiry();
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn finalize_brain_turn_cancelled(
+        &self,
+        ctx: &TurnRunContext<'_>,
+        turn_brain: &Arc<BrainOrchestrator>,
+        prepared: &orca::discourse::PreparedTurn,
+        turn_policy: &LlmTurnPolicy,
+        saw_sensitive_tool: &AtomicBool,
+        streamed_reply: &Mutex<String>,
+        direct_web_search_calls: &AtomicU32,
+        tts_outcome: Option<&SpeakOutcome>,
+        state: &mut TurnMutableState,
+    ) {
+        state.record.route = RouteKind::Cancelled;
+        state.record.model_id = Some(turn_brain.model_id().to_string());
+        let direct_ws = direct_web_search_calls.load(Ordering::Relaxed);
+        if direct_ws > 0 {
+            state.turn_cache_usage.web_search_requests = Some(direct_ws);
+        }
+        state.record.barge_in_interrupted = true;
+        state.turn_tainted = turn_policy.is_any_untrusted_taint_active();
+        let redact_sensitive_reply =
+            ctx.privacy_mode && saw_sensitive_tool.load(Ordering::Relaxed);
+        let omit_sensitive = state.turn_tainted || redact_sensitive_reply;
+        if let Some(o) = tts_outcome {
+            let heard = join_heard_sentences(&o.spoken_sentences);
+            if should_record_cancelled_interruption(state.barge_in_capture.is_some(), false, &heard)
+            {
+                turn_brain
+                    .record_tts_interruption_with_context(
+                        false,
+                        Some(ctx.transcript_raw),
+                        &o.spoken_sentences,
+                        Vec::new(),
+                        omit_sensitive,
+                    )
+                    .await;
+            }
+        }
+        if state.barge_in_capture.is_some() {
+            let partial =
+                cancelled_barge_in_session_reply(redact_sensitive_reply, tts_outcome, streamed_reply);
+            let active_turns = self
+                .brain
+                .session
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .commit_llm_turn_with_taint(
+                    &prepared.thread_id,
+                    ctx.transcript_raw,
+                    &partial,
+                    omit_sensitive,
+                );
+            self.ui
+                .publisher
+                .update_thread_state(active_turns, Some(prepared.mode.as_str()));
+            self.schedule_thread_expiry();
+        } else {
+            state.allow_followup = false;
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn finalize_brain_turn_error(
+        &self,
+        ctx: &TurnRunContext<'_>,
+        turn_brain_provider: &Arc<dyn BrainProvider>,
+        turn_brain: &Arc<BrainOrchestrator>,
+        turn_policy: &LlmTurnPolicy,
+        saw_sensitive_tool: &AtomicBool,
+        direct_web_search_calls: &AtomicU32,
+        err: BrainError,
+        state: &mut TurnMutableState,
+    ) {
+        let err_msg = err.to_string();
+        warn!(
+            provider = turn_brain_provider.provider_id(),
+            error = %err_msg,
+            "Brain turn failed"
+        );
+        let direct_ws = direct_web_search_calls.load(Ordering::Relaxed);
+        if direct_ws > 0 {
+            state.turn_cache_usage.web_search_requests = Some(direct_ws);
+        }
+        state.turn_tainted = turn_policy.is_any_untrusted_taint_active();
+        let redact_sensitive =
+            ctx.privacy_mode && (state.turn_tainted || saw_sensitive_tool.load(Ordering::Relaxed));
+        state.record.route = RouteKind::Error;
+        state.record.model_id = Some(turn_brain.model_id().to_string());
+        state.record.error_text = Some(if redact_sensitive {
+            PRIVACY_REDACTED_REPLY.to_string()
+        } else {
+            err_msg
+        });
+        state.allow_followup = false;
+        let spoken = spoken_brain_error(&err, turn_brain_provider.provider_id());
+        if redact_sensitive {
+            state.record.reply_text = Some(PRIVACY_REDACTED_REPLY.to_string());
+            self.notify_status(PRIVACY_REDACTED_REPLY);
+        } else {
+            state.record.reply_text = Some(spoken.clone());
+            self.notify_status(&spoken);
+        }
+        if ctx.speak && !ctx.turn_cancel.is_cancelled() {
+            self.ui.publisher.set_speaking(
+                ctx.turn_gen,
+                Some(&spoken),
+                None,
+                Some(turn_brain.model_id()),
+                None,
+                None,
+                redact_sensitive,
+            );
+            self.install_first_audio_hook(
+                ctx.turn_gen,
+                ctx.turn_start,
+                if redact_sensitive {
+                    None
+                } else {
+                    Some(spoken.clone())
+                },
+            );
+            if let Some(outcome) = self.speak_single(&spoken, ctx.turn_cancel.clone()).await {
+                if state.record.latency_ttfa_ms.is_none() {
+                    state.record.latency_ttfa_ms = outcome.latency_ttfa_ms;
+                }
+                if outcome.interrupted {
+                    state.record.barge_in_interrupted = true;
+                }
+            }
+            self.voice.audio.set_playback_start_hook(None);
+        }
+    }
+
+    async fn execute_decision_reflex(
+        self: &Arc<Self>,
+        ctx: &TurnRunContext<'_>,
+        verdict: TurnGateVerdict,
+        action: OsReflexAction,
+        record: &mut TurnRecord,
+    ) -> Option<BargeInCapture> {
+        let action_str = action.as_str().to_string();
+        let tool_call = action.to_tool_call();
+        record.route = RouteKind::T05Decision(action_str.clone());
+        record.matched_rule = Some(action_str);
+        record.model_id = Some(verdict.model.clone());
+        record.prompt_tokens = verdict.usage.as_ref().map(|u| u.total_input_tokens as i64);
+        record.completion_tokens = Some(0);
+        record.discourse_mode = Some(DiscourseMode::EphemeralT0.as_str().to_string());
+        record.latency_route_ms = Some(verdict.ms);
+        record.decision_ms = Some(verdict.ms);
+        record.decision_json = Some(verdict.to_ledger_json(true));
+
+        let active_turns = self
+            .brain
+            .session
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .active_thread_turns();
+        self.ui
+            .publisher
+            .update_thread_state(active_turns, Some(DiscourseMode::EphemeralT0.as_str()));
+        self.ui.publisher.set_tool_running(
+            ctx.turn_gen,
+            &tool_call.name,
+            Some(UiRoute::Brain),
+            Some(&verdict.model),
+        );
+
+        let result = self
+            .brain
+            .actions
+            .execute_with_origin(&tool_call, ToolOrigin::Llm)
+            .await;
+        record.latency_exec_ms = Some(result.exec_ms);
+
+        let spoken = action.spoken_confirmation(&result);
+        let redact_reply = ctx.privacy_mode && is_privacy_sensitive_tool_result(&result);
+        if !result.ok {
+            record.error_text = Some(if redact_reply {
+                PRIVACY_REDACTED_REPLY.to_string()
+            } else {
+                result.summary.clone()
+            });
+        }
+        let ledger_res = if ctx.privacy_mode {
+            redact_tool_result_for_ledger(&result)
+        } else {
+            result
+        };
+        record.tool_calls.push(ledger_res);
+        if redact_reply {
+            record.reply_text = Some(PRIVACY_REDACTED_REPLY.to_string());
+            self.notify_status(PRIVACY_REDACTED_REPLY);
+        } else {
+            record.reply_text = Some(spoken.clone());
+            self.notify_status(&spoken);
+        }
+
+        if ctx.speak && !spoken.is_empty() && !ctx.turn_cancel.is_cancelled() {
+            self.speak_turn_reply_with_barge_in(
+                ctx,
+                &spoken,
+                UiRoute::Brain,
+                Some(&verdict.model),
+                Some(&tool_call.name),
+                redact_reply,
+                record,
+            )
+            .await
+        } else {
+            None
+        }
+    }
+
+    async fn persist_completed_turn(
+        &self,
+        ctx: &TurnRunContext<'_>,
+        latency_asr_ms: Option<i64>,
+        state: &mut TurnMutableState,
+    ) {
+        let pipeline_ms = ctx.turn_start.elapsed().as_millis() as i64;
+        state.record.latency_total_ms = Some(pipeline_ms + latency_asr_ms.unwrap_or(0));
+
+        self.brain
+            .turns_this_session
+            .fetch_add(1, Ordering::Relaxed);
+
+        let index_in_fts = !state.turn_tainted
+            && !(ctx.privacy_mode
+                && state
+                    .record
+                    .tool_calls
+                    .iter()
+                    .any(is_privacy_sensitive_tool_result));
+        let ledger_for_db = self.storage.ledger.clone();
+        let record_for_db = state.record.clone();
+        let ui_for_db = Arc::clone(&self.ui.publisher);
+        let timers_for_db = self.ui.timers.clone();
+        let pricing_for_db = self.config.usage.clone();
+        let wake_enabled = self.voice.wake.is_enabled();
+        let wake_available = self.voice.wake.is_available();
+        let privacy_mode = ctx.privacy_mode;
+        let turn_gen = ctx.turn_gen;
+        let turn_cache_usage = state.turn_cache_usage;
+        let persist_res = tokio::task::spawn_blocking(move || {
+            let insert_res = ledger_for_db.insert_turn_with_cache(
+                &record_for_db,
+                index_in_fts,
+                turn_cache_usage,
+            );
+            ui_for_db.finish_turn(
+                turn_gen,
+                &record_for_db,
+                &ledger_for_db,
+                wake_enabled,
+                wake_available,
+            );
+            refresh_usage_summary_for(
+                &ledger_for_db,
+                &timers_for_db,
+                &ui_for_db,
+                &pricing_for_db,
+                privacy_mode,
+            );
+            insert_res
+        })
+        .await;
+        match persist_res {
+            Ok(Ok(())) => {
+                if !privacy_mode
+                    && index_in_fts
+                    && state.record.route == RouteKind::Brain
+                    && state.record.error_text.is_none()
+                {
+                    self.spawn_ledger_embed_sync(8, false);
+                }
+            }
+            Ok(Err(err)) => {
+                error!(
+                    error = %err,
+                    turn_id = %state.record.id,
+                    "Failed to write turn to SQLite ledger"
+                );
+            }
+            Err(err) => {
+                error!(
+                    error = %err,
+                    turn_id = %state.record.id,
+                    "End-of-turn SQLite persistence task failed"
+                );
+            }
+        }
+    }
+}

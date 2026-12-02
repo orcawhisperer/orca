@@ -12,8 +12,8 @@ use orca::audio::{
 use orca::config::{expand_tilde, find_unknown_config_keys, load_config, load_config_read_only};
 use orca::harness::resolve_allowed_harness_binaries;
 use orca::harness::sandbox::{
-    probe_bwrap_binary, probe_pasta_binary, resolve_bwrap_bin, resolve_pasta_bin, HarnessKind,
-    SandboxConfig,
+    bwrap_supports_tmp_overlay, probe_bwrap_binary, probe_pasta_binary, resolve_bwrap_bin,
+    resolve_pasta_bin, HarnessKind, SandboxConfig,
 };
 use orca::ipc::{send_request, IpcError};
 use orca::jobs::JobManager;
@@ -2863,7 +2863,14 @@ fn run_exec_session(
     ExitCode::SUCCESS
 }
 
-fn check_bwrap_sandbox(explicit: Option<&Path>) -> DoctorCheckResult {
+fn check_bwrap_sandbox() -> DoctorCheckResult {
+    check_bwrap_sandbox_with_overlay_probe(None, bwrap_supports_tmp_overlay)
+}
+
+fn check_bwrap_sandbox_with_overlay_probe(
+    explicit: Option<&Path>,
+    supports_tmp_overlay: impl FnOnce() -> bool,
+) -> DoctorCheckResult {
     let Some(bin) = resolve_bwrap_bin(explicit) else {
         return DoctorCheckResult {
             name: "bwrap".to_string(),
@@ -2875,22 +2882,32 @@ fn check_bwrap_sandbox(explicit: Option<&Path>) -> DoctorCheckResult {
         };
     };
     let display_bin = sanitize_terminal_text(&bin.display().to_string());
-    if probe_bwrap_binary(&bin) {
+    if !probe_bwrap_binary(&bin) {
+        return DoctorCheckResult {
+            name: "bwrap".to_string(),
+            status: DoctorStatus::Warn,
+            summary: format!("{display_bin} found, but unprivileged namespace probe failed"),
+            issues: vec![
+                "unprivileged user/pid/ipc/uts namespaces are unavailable; execute-mode delegated jobs will fail closed under worker_sandbox = \"auto\" unless `[jobs] worker_sandbox = \"off\"` is set".to_string(),
+            ],
+        };
+    }
+    if supports_tmp_overlay() {
         DoctorCheckResult {
             name: "bwrap".to_string(),
             status: DoctorStatus::Pass,
-            summary: format!("{display_bin} available (unprivileged namespaces ok)"),
+            summary: format!(
+                "{display_bin} available (unprivileged namespaces & --tmp-overlay ok)"
+            ),
             issues: Vec::new(),
         }
     } else {
         DoctorCheckResult {
             name: "bwrap".to_string(),
             status: DoctorStatus::Warn,
-            summary: format!(
-                "{display_bin} found, but unprivileged namespace probe failed"
-            ),
+            summary: format!("{display_bin} found, but lacks --tmp-overlay (bubblewrap < 0.9)"),
             issues: vec![
-                "unprivileged user/pid/ipc/uts namespaces are unavailable; execute-mode delegated jobs will fail closed under worker_sandbox = \"auto\" unless `[jobs] worker_sandbox = \"off\"` is set".to_string(),
+                "Execute-mode delegated jobs fail closed unless bubblewrap >= 0.9 is installed (while Plan mode continues with read-only config overlays); upgrade bubblewrap or explicitly set `[jobs] worker_sandbox = \"off\"`".to_string(),
             ],
         }
     }
@@ -2932,15 +2949,19 @@ fn check_pasta_loopback(explicit: Option<&Path>) -> DoctorCheckResult {
     }
 }
 
+fn build_doctor_report(checks: Vec<DoctorCheckResult>) -> DoctorReport {
+    let ok = checks.iter().all(|c| c.status != DoctorStatus::Fail);
+    DoctorReport { ok, checks }
+}
+
 fn run_doctor(config_path: &Path, explicit_config: bool, env_path: &Path) -> DoctorReport {
     let checks = vec![
         check_config_file(config_path, explicit_config),
         check_orca_env_file(env_path),
-        check_bwrap_sandbox(None),
+        check_bwrap_sandbox(),
         check_pasta_loopback(None),
     ];
-    let ok = checks.iter().all(|c| c.status != DoctorStatus::Fail);
-    DoctorReport { ok, checks }
+    build_doctor_report(checks)
 }
 
 fn format_doctor_report(report: &DoctorReport) -> String {
@@ -4926,16 +4947,43 @@ mod tests {
         std::fs::set_permissions(&mock_ok, std::fs::Permissions::from_mode(0o755)).unwrap();
         std::fs::set_permissions(&mock_fail, std::fs::Permissions::from_mode(0o755)).unwrap();
 
-        let bwrap_pass = check_bwrap_sandbox(Some(&mock_ok));
+        let bwrap_pass = check_bwrap_sandbox_with_overlay_probe(Some(&mock_ok), || true);
         assert_eq!(bwrap_pass.name, "bwrap");
         assert_eq!(bwrap_pass.status, DoctorStatus::Pass);
+        assert_eq!(
+            bwrap_pass.summary,
+            format!(
+                "{} available (unprivileged namespaces & --tmp-overlay ok)",
+                mock_ok.display()
+            )
+        );
         assert!(bwrap_pass.issues.is_empty());
 
-        let bwrap_probe_warn = check_bwrap_sandbox(Some(&mock_fail));
+        let bwrap_no_overlay_warn =
+            check_bwrap_sandbox_with_overlay_probe(Some(&mock_ok), || false);
+        assert_eq!(bwrap_no_overlay_warn.name, "bwrap");
+        assert_eq!(bwrap_no_overlay_warn.status, DoctorStatus::Warn);
+        assert_eq!(
+            bwrap_no_overlay_warn.summary,
+            format!(
+                "{} found, but lacks --tmp-overlay (bubblewrap < 0.9)",
+                mock_ok.display()
+            )
+        );
+        assert_eq!(bwrap_no_overlay_warn.issues.len(), 1);
+        assert!(bwrap_no_overlay_warn.issues[0].contains("Execute-mode"));
+        assert!(bwrap_no_overlay_warn.issues[0].contains("bubblewrap >= 0.9"));
+        assert!(bwrap_no_overlay_warn.issues[0].contains("Plan mode"));
+
+        let bwrap_probe_warn = check_bwrap_sandbox_with_overlay_probe(Some(&mock_fail), || {
+            panic!("--tmp-overlay probe must not run when namespace probe fails")
+        });
         assert_eq!(bwrap_probe_warn.status, DoctorStatus::Warn);
         assert!(!bwrap_probe_warn.issues.is_empty());
 
-        let bwrap_missing_warn = check_bwrap_sandbox(Some(&missing));
+        let bwrap_missing_warn = check_bwrap_sandbox_with_overlay_probe(Some(&missing), || {
+            panic!("--tmp-overlay probe must not run when bwrap is missing")
+        });
         assert_eq!(bwrap_missing_warn.status, DoctorStatus::Warn);
         assert!(!bwrap_missing_warn.issues.is_empty());
 
@@ -4952,13 +5000,26 @@ mod tests {
         assert_eq!(pasta_missing_warn.status, DoctorStatus::Warn);
         assert!(!pasta_missing_warn.issues.is_empty());
 
-        let report = DoctorReport {
-            ok: true,
-            checks: vec![bwrap_pass, pasta_missing_warn],
-        };
+        let report = build_doctor_report(vec![bwrap_pass, pasta_missing_warn]);
+        assert!(report.ok);
         let rendered = format_doctor_report(&report);
-        assert!(rendered.contains("[PASS] bwrap:"));
+        assert!(rendered.contains(&format!(
+            "[PASS] bwrap: {} available (unprivileged namespaces & --tmp-overlay ok)",
+            mock_ok.display()
+        )));
         assert!(rendered.contains("[WARN] pasta:"));
+
+        let warn_report = build_doctor_report(vec![bwrap_no_overlay_warn]);
+        assert!(
+            warn_report.ok,
+            "bwrap < 0.9 warning must keep report.ok == true"
+        );
+        let warn_rendered = format_doctor_report(&warn_report);
+        assert!(warn_rendered.contains(&format!(
+            "[WARN] bwrap: {} found, but lacks --tmp-overlay (bubblewrap < 0.9)",
+            mock_ok.display()
+        )));
+        assert!(warn_rendered.contains("bubblewrap >= 0.9"));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

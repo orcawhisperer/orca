@@ -25,12 +25,17 @@
 //!     variable itself is scrubbed from every harness. When `bwrap` supports `--tmp-overlay`,
 //!     each active harness config directory (`~/.gemini`, `~/.claude`, `~/.codex`) is mounted via
 //!     `--overlay-src <dir> --tmp-overlay <dir>` so writes/creations/renames of existing OR
-//!     nonexistent config/hook/skill/plugin files stay in ephemeral tmpfs and NEVER touch host,
-//!     while ONLY non-executable session transcript subdirs (`~/.gemini/antigravity-cli/brain`,
-//!     `~/.claude/{projects,sessions}`, `~/.codex/sessions`) are `--bind` mounted for `--resume`,
-//!     and `~/.claude.json` is strictly `--ro-bind`. On older `bwrap < 0.9.0` without
-//!     `--tmp-overlay`, falls back to `--bind` + `--ro-bind` overlays (including `--bind` on
-//!     `~/.gemini/antigravity-cli` before `--ro-bind .../settings.json` to block parent renames).
+//!     nonexistent config/hook/skill/plugin files stay in ephemeral tmpfs and NEVER touch host.
+//!     Host session stores (`~/.gemini/antigravity-cli/brain`, `~/.claude/projects`,
+//!     `~/.claude/sessions`, `~/.codex/sessions`), prompt histories (`history.jsonl`), and
+//!     cross-session state directories are NEVER mounted read-write directly; instead each job
+//!     receives a private per-job [`SessionStaging`] directory (seeded with ONLY the single
+//!     resumed conversation on follow-up turns) plus `--tmpfs` quarantine masks, and safely
+//!     copies back ONLY the job's own conversation using create-only / atomic non-symlink writes
+//!     after exit. `~/.claude.json` is always strictly `--ro-bind`. On older `bwrap < 0.9.0`
+//!     without `--tmp-overlay`, `JobMode::Execute` fails closed while `JobMode::Plan` falls back
+//!     to `--bind` + expanded `--ro-bind` overlays on configs/hooks/plugins/skills plus full
+//!     session quarantine.
 //!   - `ANTHROPIC_API_KEY`: passed ONLY into `claude` when `[jobs].claude_pass_anthropic_api_key = true`.
 //!   - `OPENAI_API_KEY`: passed ONLY into `codex` when `[jobs].codex_pass_openai_api_key = true`.
 //!   - `GOOGLE_API_KEY`, `ANTHROPIC_WORKSPACE_ID`, `OPENROUTER_API_KEY`, `OLLAMA_API_KEY`, and `ORCA_*`: ALWAYS scrubbed.
@@ -75,11 +80,11 @@
 //!   `systemd-oomd` reaps a runaway worker without killing `orcad.service` (while never
 //!   rewriting `$VAR`/`${VAR}`/`$$` arguments or leaking prompts into the systemd journal).
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::fmt;
-use std::fs;
-use std::io::Read;
+use std::fs::{self, OpenOptions};
+use std::io::{self, Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::str::FromStr;
 use std::sync::OnceLock;
@@ -88,7 +93,9 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 use tracing::{debug, info, warn};
 
-use crate::harness::{find_in_path, is_executable_file, HarnessError};
+use crate::harness::{
+    find_in_path, is_executable_file, validate_conversation_id, HarnessError, HarnessProgress,
+};
 use crate::types::{is_valid_env_var_name, JobMode, JobsConfig};
 
 /// Kernel-enforced worker sandbox mode for delegated harness subprocesses.
@@ -273,6 +280,13 @@ pub struct SandboxSpec {
     pub bwrap_bin: Option<PathBuf>,
     pub pasta_bin: Option<PathBuf>,
     pub config: SandboxConfig,
+    /// Optional per-job private session staging directory mounted over the active harness's
+    /// session directory (`~/.claude/projects`, `~/.codex/sessions`, or
+    /// `~/.gemini/antigravity-cli/brain`) so host sessions are quarantined from reads and writes.
+    pub session_staging_dir: Option<PathBuf>,
+    /// Optional per-job private zero-byte regular file mounted over `~/.claude/history.jsonl` or
+    /// `~/.codex/history.jsonl` so prior prompt history is unreadable while appends succeed.
+    pub empty_history_file: Option<PathBuf>,
 }
 
 /// Sensitive directories under `$HOME` masked unconditionally with `--tmpfs` when present.
@@ -308,6 +322,93 @@ const FORBIDDEN_LOCAL_BIN_NAMES: &[&str] = &["orcad", "orca-ctl", "orca-browser-
 
 /// Maximum byte size permitted when reading git worktree pointer files (`gitdir`, `commondir`, `.git`).
 const MAX_GIT_POINTER_FILE_BYTES: u64 = 8 * 1024;
+
+/// Linux `O_NOFOLLOW` constant (architecture-dependent on Linux).
+#[cfg(all(
+    target_os = "linux",
+    any(
+        target_arch = "aarch64",
+        target_arch = "arm",
+        target_arch = "powerpc",
+        target_arch = "powerpc64"
+    )
+))]
+const LINUX_O_NOFOLLOW: i32 = 0o100_000;
+#[cfg(all(
+    target_os = "linux",
+    not(any(
+        target_arch = "aarch64",
+        target_arch = "arm",
+        target_arch = "powerpc",
+        target_arch = "powerpc64"
+    ))
+))]
+const LINUX_O_NOFOLLOW: i32 = 0o400_000;
+
+/// Linux `O_NONBLOCK` constant so opening a FIFO fails immediately instead of blocking.
+#[cfg(target_os = "linux")]
+const LINUX_O_NONBLOCK: i32 = 0x800;
+
+/// Maximum total bytes copied back from a job's session staging directory to host (64 MiB).
+pub const MAX_SESSION_COPY_BYTES: u64 = 64 * 1024 * 1024;
+
+/// Maximum regular files copied back from a job's session staging directory to host.
+pub const MAX_SESSION_COPY_FILES: usize = 1000;
+
+/// Maximum directory nesting depth traversed during session staging copy-back.
+pub const MAX_SESSION_COPY_DEPTH: usize = 12;
+
+/// Seeding limits when copying a single prior conversation into per-job session staging.
+const MAX_CLAUDE_SEED_JSONL_BYTES: u64 = 32 * 1024 * 1024;
+const MAX_CLAUDE_SEED_DIR_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_CLAUDE_SEED_DIR_FILES: usize = 512;
+const MAX_CLAUDE_SEED_DIR_DEPTH: usize = 8;
+const MAX_CODEX_SEED_BYTES: u64 = 32 * 1024 * 1024;
+const MAX_CODEX_SEED_FILES: usize = 16;
+const MAX_CODEX_WALK_DEPTH: usize = 4;
+
+/// Cross-session Claude state directories under `~/.claude` masked with `--tmpfs` when present.
+const CLAUDE_QUARANTINE_SUBDIRS: &[&str] = &[
+    "plans",
+    "file-history",
+    "todos",
+    "tasks",
+    "debug",
+    "paste-cache",
+    "shell-snapshots",
+    "backups",
+    "jobs",
+    "telemetry",
+    "daemon",
+    "session-env",
+    "state",
+];
+
+/// Read-only files under `~/.claude` overlaid in legacy `bwrap < 0.9` Plan fallback mode.
+const CLAUDE_FALLBACK_RO_FILES: &[&str] = &["settings.json", "settings.local.json", "CLAUDE.md"];
+
+/// Read-only directories under `~/.claude` overlaid in legacy `bwrap < 0.9` Plan fallback mode.
+const CLAUDE_FALLBACK_RO_DIRS: &[&str] =
+    &["hooks", "plugins", "agents", "commands", "skills", "chrome"];
+
+/// Cross-session Codex state directories under `~/.codex` masked with `--tmpfs` when present.
+const CODEX_QUARANTINE_SUBDIRS: &[&str] = &[
+    "archived_sessions",
+    "log",
+    "shell_snapshots",
+    "memories",
+    "sqlite",
+    "tmp",
+];
+
+/// Read-only files under `~/.codex` overlaid in legacy `bwrap < 0.9` Plan fallback mode.
+const CODEX_FALLBACK_RO_FILES: &[&str] = &["config.toml", "hooks.json", "AGENTS.md"];
+
+/// Read-only directories under `~/.codex` overlaid in legacy `bwrap < 0.9` Plan fallback mode.
+const CODEX_FALLBACK_RO_DIRS: &[&str] = &["hooks", "skills", "rules", "plugins"];
+
+/// Cross-session Agy state directories under `~/.gemini/antigravity-cli` masked with `--tmpfs` when present.
+const AGY_QUARANTINE_SUBDIRS: &[&str] = &["persistent_terminals", "worktrees", "daemon"];
 
 /// Cached one-time availability probe for `WorkerSandboxMode::Auto`.
 static AUTO_BWRAP_PROBE: OnceLock<Option<PathBuf>> = OnceLock::new();
@@ -1069,6 +1170,34 @@ pub fn wrap_command_with_systemd_scope(
     wrapped
 }
 
+/// Result returned by [`build_sandboxed_command_with_meta`], carrying both the hardened child
+/// [`tokio::process::Command`] and whether `spec.session_staging_dir` was actually bind-mounted
+/// inside `bwrap`.
+///
+/// `staging_mounted` is `true` ONLY when `bwrap` was constructed AND `spec.session_staging_dir`
+/// was `Some(...)` AND the session staging bind mount was emitted; it is strictly `false` on
+/// direct execution (`WorkerSandboxMode::Off` or `WorkerSandboxMode::Auto` + `JobMode::Plan`
+/// fallback without `bwrap`).
+#[derive(Debug)]
+pub struct BuiltSandboxCommand {
+    pub command: tokio::process::Command,
+    pub staging_mounted: bool,
+}
+
+/// Builds a hardened [`tokio::process::Command`] together with sandbox metadata
+/// ([`BuiltSandboxCommand::staging_mounted`]) for `program` + `args` according to `spec`.
+///
+/// Always scrubs provider API keys (`GEMINI_API_KEY`, `GOOGLE_API_KEY`, `ANTHROPIC_API_KEY`,
+/// `OPENAI_API_KEY`, `OPENROUTER_API_KEY`, `OLLAMA_API_KEY`), `ORCA_*`, and configured custom
+/// scrub variables according to [`SandboxConfig`]. Never invokes a shell (`sh -c`).
+pub fn build_sandboxed_command_with_meta<S: AsRef<OsStr>>(
+    program: &Path,
+    args: &[S],
+    spec: &SandboxSpec,
+) -> Result<BuiltSandboxCommand, HarnessError> {
+    build_sandboxed_command_with_home_meta(program, args, spec, None)
+}
+
 /// Builds a hardened [`tokio::process::Command`] for `program` + `args` according to `spec`.
 ///
 /// Always scrubs provider API keys (`GEMINI_API_KEY`, `GOOGLE_API_KEY`, `ANTHROPIC_API_KEY`,
@@ -1079,15 +1208,33 @@ pub fn build_sandboxed_command<S: AsRef<OsStr>>(
     args: &[S],
     spec: &SandboxSpec,
 ) -> Result<tokio::process::Command, HarnessError> {
-    build_sandboxed_command_with_home(program, args, spec, None)
+    Ok(build_sandboxed_command_with_meta(program, args, spec)?.command)
 }
 
+fn resolve_effective_tmp_overlay(bwrap_bin: &Path, explicit_bin: bool) -> bool {
+    if explicit_bin {
+        probe_bwrap_tmp_overlay_binary(bwrap_bin)
+    } else {
+        bwrap_supports_tmp_overlay()
+    }
+}
+
+#[cfg(test)]
 pub(crate) fn build_sandboxed_command_with_home<S: AsRef<OsStr>>(
     program: &Path,
     args: &[S],
     spec: &SandboxSpec,
     home_override: Option<&Path>,
 ) -> Result<tokio::process::Command, HarnessError> {
+    Ok(build_sandboxed_command_with_home_meta(program, args, spec, home_override)?.command)
+}
+
+pub(crate) fn build_sandboxed_command_with_home_meta<S: AsRef<OsStr>>(
+    program: &Path,
+    args: &[S],
+    spec: &SandboxSpec,
+    home_override: Option<&Path>,
+) -> Result<BuiltSandboxCommand, HarnessError> {
     if spec.exec_workdir.as_os_str().is_empty() {
         return Err(HarnessError::InvalidInput(
             "sandbox exec_workdir cannot be empty".to_string(),
@@ -1095,13 +1242,16 @@ pub(crate) fn build_sandboxed_command_with_home<S: AsRef<OsStr>>(
     }
     spec.config.validate()?;
 
-    let cmd = match spec.mode {
-        WorkerSandboxMode::Off => build_direct_command(
-            program,
-            args,
-            &spec.exec_workdir,
-            spec.harness,
-            &spec.config,
+    let (cmd, staging_mounted) = match spec.mode {
+        WorkerSandboxMode::Off => (
+            build_direct_command(
+                program,
+                args,
+                &spec.exec_workdir,
+                spec.harness,
+                &spec.config,
+            ),
+            false,
         ),
         WorkerSandboxMode::Bwrap => {
             let bwrap_bin = resolve_bwrap_bin(spec.bwrap_bin.as_deref()).ok_or_else(|| {
@@ -1120,19 +1270,28 @@ pub(crate) fn build_sandboxed_command_with_home<S: AsRef<OsStr>>(
                     bwrap_bin.display()
                 )));
             }
+            let use_tmp_overlay =
+                resolve_effective_tmp_overlay(&bwrap_bin, spec.bwrap_bin.is_some());
+            if spec.job_mode == JobMode::Execute && !use_tmp_overlay {
+                return Err(HarnessError::SandboxUnavailable(
+                    "bubblewrap >= 0.9 (--tmp-overlay) is required for Execute jobs to prevent harness config/plugin tampering (upgrade bubblewrap or use Plan mode)".to_string(),
+                ));
+            }
             let pasta_opt = resolve_effective_pasta(spec);
-            let inner = build_bwrap_command(
+            let (inner, staging_mounted) = build_bwrap_command_with_overlay(
                 &bwrap_bin,
                 program,
                 args,
                 spec,
                 home_override,
                 pasta_opt.is_some(),
+                use_tmp_overlay,
             )?;
-            match pasta_opt {
+            let wrapped = match pasta_opt {
                 Some(pasta_bin) => wrap_command_with_pasta(&pasta_bin, inner),
                 None => inner,
-            }
+            };
+            (wrapped, staging_mounted)
         }
         WorkerSandboxMode::Auto => {
             let bwrap_opt = if let Some(ref explicit) = spec.bwrap_bin {
@@ -1141,19 +1300,28 @@ pub(crate) fn build_sandboxed_command_with_home<S: AsRef<OsStr>>(
                 probe_bwrap_available()
             };
             if let Some(bwrap_bin) = bwrap_opt {
+                let use_tmp_overlay =
+                    resolve_effective_tmp_overlay(&bwrap_bin, spec.bwrap_bin.is_some());
+                if spec.job_mode == JobMode::Execute && !use_tmp_overlay {
+                    return Err(HarnessError::SandboxUnavailable(
+                        "bubblewrap >= 0.9 (--tmp-overlay) is required for Execute jobs to prevent harness config/plugin tampering (upgrade bubblewrap or use Plan mode)".to_string(),
+                    ));
+                }
                 let pasta_opt = resolve_effective_pasta(spec);
-                let inner = build_bwrap_command(
+                let (inner, staging_mounted) = build_bwrap_command_with_overlay(
                     &bwrap_bin,
                     program,
                     args,
                     spec,
                     home_override,
                     pasta_opt.is_some(),
+                    use_tmp_overlay,
                 )?;
-                match pasta_opt {
+                let wrapped = match pasta_opt {
                     Some(pasta_bin) => wrap_command_with_pasta(&pasta_bin, inner),
                     None => inner,
-                }
+                };
+                (wrapped, staging_mounted)
             } else {
                 match spec.job_mode {
                     JobMode::Execute => {
@@ -1166,12 +1334,15 @@ pub(crate) fn build_sandboxed_command_with_home<S: AsRef<OsStr>>(
                         warn!(
                             "bwrap worker sandbox unavailable on this host; falling back to direct read-only plan execution with full env scrubbing"
                         );
-                        build_direct_command(
-                            program,
-                            args,
-                            &spec.exec_workdir,
-                            spec.harness,
-                            &spec.config,
+                        (
+                            build_direct_command(
+                                program,
+                                args,
+                                &spec.exec_workdir,
+                                spec.harness,
+                                &spec.config,
+                            ),
+                            false,
                         )
                     }
                 }
@@ -1181,14 +1352,16 @@ pub(crate) fn build_sandboxed_command_with_home<S: AsRef<OsStr>>(
 
     #[cfg(not(test))]
     if let Some(systemd_run_bin) = probe_systemd_scope_available() {
-        return Ok(wrap_command_with_systemd_scope(
-            &systemd_run_bin,
-            spec.harness,
-            cmd,
-        ));
+        return Ok(BuiltSandboxCommand {
+            command: wrap_command_with_systemd_scope(&systemd_run_bin, spec.harness, cmd),
+            staging_mounted,
+        });
     }
 
-    Ok(cmd)
+    Ok(BuiltSandboxCommand {
+        command: cmd,
+        staging_mounted,
+    })
 }
 
 fn build_direct_command<S: AsRef<OsStr>>(
@@ -1286,6 +1459,2018 @@ fn resolve_effective_home(home_override: Option<&Path>) -> Result<PathBuf, Harne
         "cannot resolve absolute user HOME directory for worker sandbox masking (failing closed)"
             .to_string(),
     ))
+}
+
+/// Summary statistics returned by [`SessionStaging::commit`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SessionCommitStats {
+    pub files_copied: usize,
+    pub bytes_copied: u64,
+    pub skipped_entries: usize,
+}
+
+/// Per-job RAII session staging directory that quarantines host session transcripts and prompt
+/// history from sandboxed workers during execution, seeds ONLY the single resumed conversation
+/// on follow-up turns, safely copies back ONLY that job's own conversation on [`Self::commit`],
+/// and removes its private staging tree on [`Drop`].
+#[derive(Debug)]
+pub struct SessionStaging {
+    harness: HarnessKind,
+    host_home: PathBuf,
+    staging_root: PathBuf,
+    session_dir: PathBuf,
+    empty_history_file: PathBuf,
+    resume_conversation_id: Option<String>,
+    seeded_claude_slugs: Vec<String>,
+    seeded_agy: bool,
+    seeded_codex_rel_paths: HashSet<PathBuf>,
+}
+
+impl SessionStaging {
+    /// Creates a private per-job staging root (`0700`), `session/` directory (`0700`), and
+    /// zero-byte `empty_history.jsonl` (`0600`), seeding ONLY `resume_conversation_id` (if `Some`)
+    /// from the active user's `$HOME`.
+    pub fn prepare(
+        harness: HarnessKind,
+        job_id: &str,
+        resume_conversation_id: Option<&str>,
+    ) -> Result<Self, HarnessError> {
+        Self::prepare_with_home(harness, job_id, resume_conversation_id, None)
+    }
+
+    /// Deterministic variant of [`Self::prepare`] accepting an explicit `home_override` (used by
+    /// unit and live `bwrap` tests with an isolated fake `$HOME`).
+    pub fn prepare_with_home(
+        harness: HarnessKind,
+        job_id: &str,
+        resume_conversation_id: Option<&str>,
+        home_override: Option<&Path>,
+    ) -> Result<Self, HarnessError> {
+        let validated_resume = match resume_conversation_id {
+            Some(raw) => {
+                let valid = validate_conversation_id(raw)?;
+                if harness == HarnessKind::Claude && valid.eq_ignore_ascii_case("memory") {
+                    return Err(HarnessError::InvalidInput(
+                        "refusing reserved Claude directory name 'memory' as conversation_id"
+                            .to_string(),
+                    ));
+                }
+                if harness == HarnessKind::Codex {
+                    validate_codex_session_id(valid)?;
+                }
+                Some(valid.to_string())
+            }
+            None => None,
+        };
+
+        let host_home = resolve_effective_home(home_override)?;
+        let safe_job_id = sanitize_job_id_for_staging(job_id);
+        let dir_name = format!("{safe_job_id}-{}", uuid::Uuid::new_v4());
+
+        let staging_root =
+            create_private_staging_root(&host_home, home_override.is_none(), &dir_name)?;
+        let session_dir = staging_root.join("session");
+        let empty_history_file = staging_root.join("empty_history.jsonl");
+
+        let mut staging = Self {
+            harness,
+            host_home,
+            staging_root,
+            session_dir,
+            empty_history_file,
+            resume_conversation_id: validated_resume,
+            seeded_claude_slugs: Vec::new(),
+            seeded_agy: false,
+            seeded_codex_rel_paths: HashSet::new(),
+        };
+
+        create_private_dir(&staging.session_dir)?;
+        let _ = open_create_new_file_private(&staging.empty_history_file)?;
+
+        if let Some(conv_id) = staging.resume_conversation_id.clone() {
+            staging.seed_from_host(&conv_id)?;
+        }
+
+        Ok(staging)
+    }
+
+    /// Returns the private per-job staging root directory (`0700`, removed on `Drop`).
+    pub fn staging_root(&self) -> &Path {
+        &self.staging_root
+    }
+
+    /// Returns the private `session/` directory mounted over the active harness's session store.
+    pub fn session_dir(&self) -> &Path {
+        &self.session_dir
+    }
+
+    /// Returns the private zero-byte `empty_history.jsonl` mounted over host `history.jsonl`.
+    pub fn empty_history_file(&self) -> &Path {
+        &self.empty_history_file
+    }
+
+    /// Returns `true` if `conv_id` already exists anywhere in the active harness's host session
+    /// store (ALL host project slugs in `~/.claude/projects/*/` for Claude;
+    /// `~/.gemini/antigravity-cli/brain/<id>` for Agy; ALL rollout files under
+    /// `~/.codex/sessions/` matching `codex_filename_matches_id` for Codex).
+    ///
+    /// Conservatively returns `true` if the host session store fails non-symlink safety checks.
+    pub fn host_session_exists(&self, conv_id: &str) -> bool {
+        let Ok(valid) = validate_conversation_id(conv_id) else {
+            return false;
+        };
+        self.host_session_exists_checked(valid).unwrap_or(true)
+    }
+
+    /// Returns `true` iff `conv_id` observed on child stdout may safely be propagated in
+    /// [`HarnessProgress`] / [`crate::harness::HarnessRunOutput`] and persisted for this job:
+    /// - For follow-up resumed jobs (`resume_conversation_id = Some(resumed)`): returns `true`
+    ///   ONLY when `conv_id == resumed`.
+    /// - For brand-new jobs (`resume_conversation_id = None`): validates `conv_id` (including
+    ///   strict [`validate_codex_session_id`] for Codex and blocking `"memory"` for Claude) and
+    ///   returns `false` if ANY existing host session already owns `conv_id` across the entire
+    ///   host session store (or if the host session store fails non-symlink safety validation).
+    pub fn accept_observed_conversation_id(&self, conv_id: &str) -> bool {
+        let Ok(valid) = validate_conversation_id(conv_id) else {
+            return false;
+        };
+        if let Some(resumed) = self.resume_conversation_id.as_deref() {
+            return valid == resumed;
+        }
+        match self.harness {
+            HarnessKind::Claude => {
+                if valid.eq_ignore_ascii_case("memory") {
+                    return false;
+                }
+            }
+            HarnessKind::Codex => {
+                if validate_codex_session_id(valid).is_err() {
+                    return false;
+                }
+            }
+            HarnessKind::Agy => {}
+        }
+        match self.host_session_exists_checked(valid) {
+            Ok(exists) => !exists,
+            Err(err) => {
+                warn!(
+                    harness = self.harness.as_str(),
+                    conversation_id = %valid,
+                    error = %err,
+                    "rejecting observed conversation_id because host session store failed safety check"
+                );
+                false
+            }
+        }
+    }
+
+    fn host_session_exists_checked(&self, valid_id: &str) -> Result<bool, HarnessError> {
+        match self.harness {
+            HarnessKind::Claude => {
+                let Some(host_projects) =
+                    checked_existing_non_symlink_dir_chain(&self.host_home, &[".claude", "projects"])?
+                else {
+                    return Ok(false);
+                };
+                let entries = fs::read_dir(&host_projects)?;
+                let jsonl_name = format!("{valid_id}.jsonl");
+                for entry_res in entries {
+                    let Ok(entry) = entry_res else {
+                        continue;
+                    };
+                    let slug_path = entry.path();
+                    let Ok(slug_meta) = fs::symlink_metadata(&slug_path) else {
+                        continue;
+                    };
+                    if slug_meta.file_type().is_symlink() || !slug_meta.is_dir() {
+                        continue;
+                    }
+                    if fs::symlink_metadata(slug_path.join(&jsonl_name)).is_ok()
+                        || fs::symlink_metadata(slug_path.join(valid_id)).is_ok()
+                    {
+                        return Ok(true);
+                    }
+                }
+                Ok(false)
+            }
+            HarnessKind::Agy => {
+                let Some(host_brain) = checked_existing_non_symlink_dir_chain(
+                    &self.host_home,
+                    &[".gemini", "antigravity-cli", "brain"],
+                )?
+                else {
+                    return Ok(false);
+                };
+                Ok(fs::symlink_metadata(host_brain.join(valid_id)).is_ok())
+            }
+            HarnessKind::Codex => {
+                if validate_codex_session_id(valid_id).is_err() {
+                    return Ok(false);
+                }
+                let Some(host_sessions) =
+                    checked_existing_non_symlink_dir_chain(&self.host_home, &[".codex", "sessions"])?
+                else {
+                    return Ok(false);
+                };
+                Ok(codex_tree_contains_matching_rollout(
+                    &host_sessions,
+                    0,
+                    valid_id,
+                ))
+            }
+        }
+    }
+
+    fn seed_from_host(&mut self, conv_id: &str) -> Result<(), HarnessError> {
+        match self.harness {
+            HarnessKind::Claude => self.seed_claude(conv_id),
+            HarnessKind::Agy => self.seed_agy(conv_id),
+            HarnessKind::Codex => self.seed_codex(conv_id),
+        }
+    }
+
+    fn seed_claude(&mut self, conv_id: &str) -> Result<(), HarnessError> {
+        let Some(host_projects) =
+            existing_non_symlink_dir_chain(&self.host_home, &[".claude", "projects"])
+        else {
+            return Ok(());
+        };
+        let Ok(entries) = fs::read_dir(&host_projects) else {
+            return Ok(());
+        };
+
+        let jsonl_name = format!("{conv_id}.jsonl");
+        let mut remaining_dir_bytes = MAX_CLAUDE_SEED_DIR_BYTES;
+        let mut remaining_dir_files = MAX_CLAUDE_SEED_DIR_FILES;
+
+        for entry_res in entries {
+            let Ok(entry) = entry_res else {
+                continue;
+            };
+            let slug_os = entry.file_name();
+            let Some(slug_name) = slug_os.to_str() else {
+                continue;
+            };
+            if !is_safe_claude_slug(slug_name) {
+                continue;
+            }
+            let slug_path = entry.path();
+            let Ok(slug_meta) = fs::symlink_metadata(&slug_path) else {
+                continue;
+            };
+            if slug_meta.file_type().is_symlink() || !slug_meta.is_dir() {
+                continue;
+            }
+
+            let src_jsonl = slug_path.join(&jsonl_name);
+            let has_jsonl = fs::symlink_metadata(&src_jsonl)
+                .is_ok_and(|m| !m.file_type().is_symlink() && m.file_type().is_file());
+            let src_conv_dir = slug_path.join(conv_id);
+            let has_dir = fs::symlink_metadata(&src_conv_dir)
+                .is_ok_and(|m| !m.file_type().is_symlink() && m.is_dir());
+
+            if !has_jsonl && !has_dir {
+                continue;
+            }
+
+            let dst_slug_dir = self.session_dir.join(slug_name);
+            create_private_dir(&dst_slug_dir)?;
+            let mut seeded_any = false;
+
+            if has_jsonl {
+                let mut jsonl_budget = MAX_CLAUDE_SEED_JSONL_BYTES;
+                match copy_file_bounded_create_new(
+                    &src_jsonl,
+                    &dst_slug_dir.join(&jsonl_name),
+                    &mut jsonl_budget,
+                ) {
+                    Ok(_) => seeded_any = true,
+                    Err(err) => {
+                        warn!(
+                            path = %src_jsonl.display(),
+                            error = %err,
+                            "skipping Claude seed JSONL file that failed safety/size check"
+                        );
+                    }
+                }
+            }
+
+            if has_dir {
+                let dst_conv_dir = dst_slug_dir.join(conv_id);
+                create_private_dir(&dst_conv_dir)?;
+                let mut stats = SessionCommitStats::default();
+                if let Err(err) = copy_tree_bounded(
+                    &src_conv_dir,
+                    &dst_conv_dir,
+                    0,
+                    MAX_CLAUDE_SEED_DIR_DEPTH,
+                    &mut remaining_dir_files,
+                    &mut remaining_dir_bytes,
+                    false,
+                    &mut stats,
+                ) {
+                    warn!(
+                        path = %src_conv_dir.display(),
+                        error = %err,
+                        "truncated Claude seed conversation subtree at safety limit"
+                    );
+                }
+                seeded_any = true;
+            }
+
+            if seeded_any {
+                self.seeded_claude_slugs.push(slug_name.to_string());
+            }
+        }
+
+        Ok(())
+    }
+
+    fn seed_agy(&mut self, conv_id: &str) -> Result<(), HarnessError> {
+        let Some(host_brain) = existing_non_symlink_dir_chain(
+            &self.host_home,
+            &[".gemini", "antigravity-cli", "brain"],
+        ) else {
+            return Ok(());
+        };
+        let src_conv_dir = host_brain.join(conv_id);
+        let Ok(meta) = fs::symlink_metadata(&src_conv_dir) else {
+            return Ok(());
+        };
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            warn!(
+                path = %src_conv_dir.display(),
+                "skipping symlinked or non-directory host agy conversation during seeding"
+            );
+            return Ok(());
+        }
+
+        let dst_conv_dir = self.session_dir.join(conv_id);
+        create_private_dir(&dst_conv_dir)?;
+
+        let mut remaining_files = MAX_SESSION_COPY_FILES;
+        let mut remaining_bytes = MAX_SESSION_COPY_BYTES;
+        let mut stats = SessionCommitStats::default();
+        if let Err(err) = copy_tree_bounded(
+            &src_conv_dir,
+            &dst_conv_dir,
+            0,
+            MAX_SESSION_COPY_DEPTH,
+            &mut remaining_files,
+            &mut remaining_bytes,
+            false,
+            &mut stats,
+        ) {
+            warn!(
+                path = %src_conv_dir.display(),
+                error = %err,
+                "truncated agy seed conversation subtree at safety limit"
+            );
+        }
+
+        self.seeded_agy = true;
+        Ok(())
+    }
+
+    fn seed_codex(&mut self, conv_id: &str) -> Result<(), HarnessError> {
+        let valid_id = validate_codex_session_id(conv_id)?;
+        let Some(host_sessions) =
+            existing_non_symlink_dir_chain(&self.host_home, &[".codex", "sessions"])
+        else {
+            return Ok(());
+        };
+
+        let mut matches: Vec<(PathBuf, PathBuf)> = Vec::new();
+        let mut skipped = 0usize;
+        collect_codex_rollout_files(
+            &host_sessions,
+            &PathBuf::new(),
+            0,
+            valid_id,
+            &mut matches,
+            &mut skipped,
+        );
+
+        let mut remaining_bytes = MAX_CODEX_SEED_BYTES;
+        let mut copied_files = 0usize;
+
+        for (rel_path, src_path) in matches {
+            if copied_files >= MAX_CODEX_SEED_FILES {
+                warn!(
+                    limit = MAX_CODEX_SEED_FILES,
+                    "reached Codex rollout seed file limit; skipping remaining matches"
+                );
+                break;
+            }
+            let parent_rel = rel_path.parent().unwrap_or_else(|| Path::new(""));
+            let dst_parent = ensure_staging_rel_dir_chain(&self.session_dir, parent_rel)?;
+            let Some(file_name) = rel_path.file_name() else {
+                continue;
+            };
+            let dst_path = dst_parent.join(file_name);
+            match copy_file_bounded_create_new(&src_path, &dst_path, &mut remaining_bytes) {
+                Ok(_) => {
+                    copied_files += 1;
+                    self.seeded_codex_rel_paths.insert(rel_path);
+                }
+                Err(err) => {
+                    warn!(
+                        path = %src_path.display(),
+                        error = %err,
+                        "skipping Codex seed rollout file that failed safety/size check"
+                    );
+                }
+            }
+        }
+
+        Ok(())
+    }
+
+    /// Safely copies back ONLY this job's own conversation from `<staging>/session/` to the host
+    /// session store.
+    ///
+    /// Security invariants:
+    /// - On follow-up jobs (`resume_conversation_id = Some(resumed)`), ONLY `resumed` is ever
+    ///   committed — any different `observed_conversation_id` emitted by child stdout is ignored.
+    /// - On brand-new jobs (`resume_conversation_id = None`), requires `observed_conversation_id`
+    ///   to be `Some(id)` passing [`validate_conversation_id`] (and never `"memory"` for Claude)
+    ///   and writes strictly create-only (`O_CREAT | O_EXCL` / `mkdir` failing on `EEXIST`) so
+    ///   forging an existing host session ID can NEVER overwrite or inject into another session.
+    /// - Rejects/skips every symlink, FIFO, socket, device node, or `..` component in staging,
+    ///   refuses to traverse any host symlink, reads via `O_NOFOLLOW | O_NONBLOCK` on Linux, and
+    ///   enforces strict byte (`64 MiB`), file (`1000`), and depth (`12`) limits.
+    pub fn commit(
+        &self,
+        observed_conversation_id: Option<&str>,
+    ) -> Result<SessionCommitStats, HarnessError> {
+        let (target_id, is_resume) = match self.resume_conversation_id.as_deref() {
+            Some(resumed) => (resumed, true),
+            None => match observed_conversation_id {
+                Some(obs) => (validate_conversation_id(obs)?, false),
+                None => return Ok(SessionCommitStats::default()),
+            },
+        };
+
+        if self.harness == HarnessKind::Claude && target_id.eq_ignore_ascii_case("memory") {
+            return Err(HarnessError::InvalidInput(
+                "refusing reserved Claude directory name 'memory' as conversation_id".to_string(),
+            ));
+        }
+        if self.harness == HarnessKind::Codex {
+            validate_codex_session_id(target_id)?;
+        }
+
+        if !is_resume && self.host_session_exists_checked(target_id)? {
+            return Err(HarnessError::InvalidInput(format!(
+                "refusing to commit brand-new {} session '{target_id}' because it already exists on host",
+                self.harness.as_str()
+            )));
+        }
+
+        match self.harness {
+            HarnessKind::Claude => self.commit_claude(target_id, is_resume),
+            HarnessKind::Agy => self.commit_agy(target_id, is_resume),
+            HarnessKind::Codex => self.commit_codex(target_id, is_resume),
+        }
+    }
+
+    /// Invokes [`Self::commit`] and logs a warning on error without aborting the caller's job
+    /// result (used by harness adapters on early termination such as cancel, timeout, or stall).
+    pub(crate) fn commit_or_warn(&self, observed_conversation_id: Option<&str>, job_id: &str) {
+        let _ = self.commit_and_check_output_id(observed_conversation_id, job_id);
+    }
+
+    /// Validates `observed_conversation_id` against host session ownership (for brand-new jobs)
+    /// BEFORE committing staging to host, commits staging via [`Self::commit`], and returns `true`
+    /// iff the caller may safely retain `observed_conversation_id` on its
+    /// [`crate::harness::HarnessRunOutput`].
+    ///
+    /// Returns `false` (instructing the caller to clear `output.conversation_id = None`) whenever:
+    /// - a brand-new job emitted an invalid or already-existing host conversation ID (even if
+    ///   zero files were written into staging), OR
+    /// - [`Self::commit`] returned an error (forged-ID collision, symlink refusal, multi-slug
+    ///   refusal, size/depth limit violation, etc.).
+    pub(crate) fn commit_and_check_output_id(
+        &self,
+        observed_conversation_id: Option<&str>,
+        job_id: &str,
+    ) -> bool {
+        if self.resume_conversation_id.is_none() {
+            if let Some(obs) = observed_conversation_id {
+                if !self.accept_observed_conversation_id(obs) {
+                    warn!(
+                        job_id = %job_id,
+                        harness = self.harness.as_str(),
+                        conversation_id = %obs,
+                        "rejecting forged or invalid conversation_id on brand-new job; skipping commit and clearing output conversation_id"
+                    );
+                    return false;
+                }
+            }
+        }
+        match self.commit(observed_conversation_id) {
+            Ok(stats) => {
+                if stats.files_copied > 0 || stats.skipped_entries > 0 {
+                    debug!(
+                        job_id = %job_id,
+                        harness = self.harness.as_str(),
+                        files_copied = stats.files_copied,
+                        bytes_copied = stats.bytes_copied,
+                        skipped_entries = stats.skipped_entries,
+                        "committed sandboxed session staging to host"
+                    );
+                }
+                true
+            }
+            Err(err) => {
+                warn!(
+                    job_id = %job_id,
+                    harness = self.harness.as_str(),
+                    error = %err,
+                    "refused or failed to commit sandboxed session staging to host"
+                );
+                false
+            }
+        }
+    }
+
+    fn commit_claude(
+        &self,
+        target_id: &str,
+        is_resume: bool,
+    ) -> Result<SessionCommitStats, HarnessError> {
+        let mut stats = SessionCommitStats::default();
+        if !is_resume && self.host_session_exists_checked(target_id)? {
+            return Err(HarnessError::InvalidInput(format!(
+                "refusing to commit brand-new Claude session '{target_id}' because it already exists in host ~/.claude/projects"
+            )));
+        }
+
+        let Ok(entries) = fs::read_dir(&self.session_dir) else {
+            return Ok(stats);
+        };
+
+        let jsonl_name = format!("{target_id}.jsonl");
+        struct StagedClaudeSlug {
+            slug_name: String,
+            src_jsonl: Option<PathBuf>,
+            src_conv_dir: Option<PathBuf>,
+            allow_overwrite: bool,
+        }
+        let mut matched_slugs: Vec<StagedClaudeSlug> = Vec::new();
+
+        for entry_res in entries {
+            let Ok(entry) = entry_res else {
+                continue;
+            };
+            let slug_path = entry.path();
+            let Ok(slug_meta) = fs::symlink_metadata(&slug_path) else {
+                continue;
+            };
+            if slug_meta.file_type().is_symlink() || !slug_meta.is_dir() {
+                stats.skipped_entries += 1;
+                continue;
+            }
+            let slug_os = entry.file_name();
+            let Some(slug_name) = slug_os.to_str() else {
+                stats.skipped_entries += 1;
+                continue;
+            };
+            if !is_safe_claude_slug(slug_name) {
+                stats.skipped_entries += 1;
+                continue;
+            }
+            if is_resume
+                && !self.seeded_claude_slugs.is_empty()
+                && !self.seeded_claude_slugs.iter().any(|s| s == slug_name)
+            {
+                stats.skipped_entries += 1;
+                continue;
+            }
+
+            let src_jsonl_path = slug_path.join(&jsonl_name);
+            let src_jsonl = match fs::symlink_metadata(&src_jsonl_path) {
+                Ok(m) if !m.file_type().is_symlink() && m.file_type().is_file() => {
+                    Some(src_jsonl_path)
+                }
+                Ok(_) => {
+                    warn!(
+                        path = %src_jsonl_path.display(),
+                        "skipping staged Claude JSONL symlink or non-regular file"
+                    );
+                    stats.skipped_entries += 1;
+                    None
+                }
+                Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+                Err(e) => return Err(HarnessError::Io(e)),
+            };
+
+            let src_conv_dir_path = slug_path.join(target_id);
+            let src_conv_dir = match fs::symlink_metadata(&src_conv_dir_path) {
+                Ok(m) if !m.file_type().is_symlink() && m.is_dir() => Some(src_conv_dir_path),
+                Ok(_) => {
+                    warn!(
+                        path = %src_conv_dir_path.display(),
+                        "skipping staged Claude conversation dir symlink or non-directory"
+                    );
+                    stats.skipped_entries += 1;
+                    None
+                }
+                Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+                Err(e) => return Err(HarnessError::Io(e)),
+            };
+
+            if src_jsonl.is_none() && src_conv_dir.is_none() {
+                continue;
+            }
+
+            let allow_overwrite =
+                is_resume && self.seeded_claude_slugs.iter().any(|s| s == slug_name);
+            matched_slugs.push(StagedClaudeSlug {
+                slug_name: slug_name.to_string(),
+                src_jsonl,
+                src_conv_dir,
+                allow_overwrite,
+            });
+        }
+
+        if matched_slugs.is_empty() {
+            return Ok(stats);
+        }
+
+        if !is_resume && matched_slugs.len() > 1 {
+            return Err(HarnessError::InvalidInput(format!(
+                "refusing brand-new Claude session '{target_id}' spanning {} project slugs (max 1)",
+                matched_slugs.len()
+            )));
+        }
+
+        // Pre-validate ALL matched slugs (host non-symlink chains, destination collision/type
+        // checks, file counts, total byte limits, and subtree depth limits) BEFORE creating any
+        // directory or writing a single file to host.
+        let mut pre_remaining_files = MAX_SESSION_COPY_FILES;
+        let mut pre_remaining_bytes = MAX_SESSION_COPY_BYTES;
+        for staged in &matched_slugs {
+            let host_slug_dir = verify_existing_host_dir_chain_non_symlink(
+                &self.host_home,
+                &[".claude", "projects", staged.slug_name.as_str()],
+            )?;
+            let host_jsonl = host_slug_dir.join(&jsonl_name);
+            let host_conv_dir = host_slug_dir.join(target_id);
+
+            if !staged.allow_overwrite {
+                if fs::symlink_metadata(&host_jsonl).is_ok()
+                    || fs::symlink_metadata(&host_conv_dir).is_ok()
+                {
+                    return Err(HarnessError::InvalidInput(format!(
+                        "refusing to overwrite existing host Claude session '{target_id}' in project '{}'",
+                        staged.slug_name
+                    )));
+                }
+            } else {
+                if let Ok(m) = fs::symlink_metadata(&host_jsonl) {
+                    if m.file_type().is_symlink() || !m.file_type().is_file() {
+                        return Err(HarnessError::InvalidInput(format!(
+                            "refusing to overwrite host symlink or non-regular file '{}'",
+                            host_jsonl.display()
+                        )));
+                    }
+                }
+                if let Ok(m) = fs::symlink_metadata(&host_conv_dir) {
+                    if m.file_type().is_symlink() || !m.is_dir() {
+                        return Err(HarnessError::InvalidInput(format!(
+                            "refusing to traverse host symlink or non-directory '{}'",
+                            host_conv_dir.display()
+                        )));
+                    }
+                }
+            }
+
+            if let Some(ref src_jsonl) = staged.src_jsonl {
+                if pre_remaining_files == 0 {
+                    return Err(HarnessError::InvalidInput(format!(
+                        "session copy-back exceeded {MAX_SESSION_COPY_FILES} file limit"
+                    )));
+                }
+                let src_file = open_regular_file_nofollow(src_jsonl)?;
+                let len = src_file.metadata()?.len();
+                if len > pre_remaining_bytes {
+                    return Err(HarnessError::InvalidInput(format!(
+                        "session file '{}' ({len} bytes) exceeds remaining {pre_remaining_bytes} byte copy limit",
+                        src_jsonl.display()
+                    )));
+                }
+                pre_remaining_files -= 1;
+                pre_remaining_bytes -= len;
+            }
+
+            if let Some(ref src_conv_dir) = staged.src_conv_dir {
+                prevalidate_tree_bounded(
+                    src_conv_dir,
+                    0,
+                    MAX_SESSION_COPY_DEPTH,
+                    &mut pre_remaining_files,
+                    &mut pre_remaining_bytes,
+                )?;
+            }
+        }
+
+        let mut remaining_files = MAX_SESSION_COPY_FILES;
+        let mut remaining_bytes = MAX_SESSION_COPY_BYTES;
+
+        for staged in matched_slugs {
+            let host_slug_dir = ensure_non_symlink_dir_chain(
+                &self.host_home,
+                &[".claude", "projects", staged.slug_name.as_str()],
+            )?;
+            let host_jsonl = host_slug_dir.join(&jsonl_name);
+            let host_conv_dir = host_slug_dir.join(target_id);
+
+            if !staged.allow_overwrite {
+                if fs::symlink_metadata(&host_jsonl).is_ok()
+                    || fs::symlink_metadata(&host_conv_dir).is_ok()
+                {
+                    return Err(HarnessError::InvalidInput(format!(
+                        "refusing to overwrite existing host Claude session '{target_id}' in project '{}'",
+                        staged.slug_name
+                    )));
+                }
+
+                if let Some(ref src_jsonl) = staged.src_jsonl {
+                    if remaining_files == 0 {
+                        return Err(HarnessError::InvalidInput(format!(
+                            "session copy-back exceeded {MAX_SESSION_COPY_FILES} file limit"
+                        )));
+                    }
+                    let n = copy_file_bounded_create_new(
+                        src_jsonl,
+                        &host_jsonl,
+                        &mut remaining_bytes,
+                    )?;
+                    remaining_files -= 1;
+                    stats.files_copied += 1;
+                    stats.bytes_copied += n;
+                }
+
+                if let Some(ref src_conv_dir) = staged.src_conv_dir {
+                    create_private_dir(&host_conv_dir).map_err(|e| {
+                        if e.kind() == io::ErrorKind::AlreadyExists {
+                            HarnessError::InvalidInput(format!(
+                                "refusing to overwrite existing host Claude session directory '{target_id}'"
+                            ))
+                        } else {
+                            HarnessError::Io(e)
+                        }
+                    })?;
+                    copy_tree_bounded(
+                        src_conv_dir,
+                        &host_conv_dir,
+                        0,
+                        MAX_SESSION_COPY_DEPTH,
+                        &mut remaining_files,
+                        &mut remaining_bytes,
+                        false,
+                        &mut stats,
+                    )?;
+                }
+            } else {
+                if let Some(ref src_jsonl) = staged.src_jsonl {
+                    if remaining_files == 0 {
+                        return Err(HarnessError::InvalidInput(format!(
+                            "session copy-back exceeded {MAX_SESSION_COPY_FILES} file limit"
+                        )));
+                    }
+                    let n = copy_file_bounded_atomic_overwrite(
+                        src_jsonl,
+                        &host_jsonl,
+                        &mut remaining_bytes,
+                    )?;
+                    remaining_files -= 1;
+                    stats.files_copied += 1;
+                    stats.bytes_copied += n;
+                }
+
+                if let Some(ref src_conv_dir) = staged.src_conv_dir {
+                    ensure_existing_or_create_non_symlink_dir(&host_conv_dir)?;
+                    copy_tree_bounded(
+                        src_conv_dir,
+                        &host_conv_dir,
+                        0,
+                        MAX_SESSION_COPY_DEPTH,
+                        &mut remaining_files,
+                        &mut remaining_bytes,
+                        true,
+                        &mut stats,
+                    )?;
+                }
+            }
+        }
+
+        Ok(stats)
+    }
+
+    fn commit_agy(
+        &self,
+        target_id: &str,
+        is_resume: bool,
+    ) -> Result<SessionCommitStats, HarnessError> {
+        let mut stats = SessionCommitStats::default();
+        let src_conv_dir = self.session_dir.join(target_id);
+        match fs::symlink_metadata(&src_conv_dir) {
+            Ok(m) => {
+                if m.file_type().is_symlink() || !m.is_dir() {
+                    return Err(HarnessError::InvalidInput(format!(
+                        "staged agy conversation '{}' is a symlink or non-directory",
+                        src_conv_dir.display()
+                    )));
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(stats),
+            Err(e) => return Err(HarnessError::Io(e)),
+        }
+
+        // Pre-validate tree bounds before creating destination directories on host.
+        let mut pre_files = MAX_SESSION_COPY_FILES;
+        let mut pre_bytes = MAX_SESSION_COPY_BYTES;
+        prevalidate_tree_bounded(
+            &src_conv_dir,
+            0,
+            MAX_SESSION_COPY_DEPTH,
+            &mut pre_files,
+            &mut pre_bytes,
+        )?;
+
+        let host_brain_dir = ensure_non_symlink_dir_chain(
+            &self.host_home,
+            &[".gemini", "antigravity-cli", "brain"],
+        )?;
+        let host_conv_dir = host_brain_dir.join(target_id);
+
+        let mut remaining_files = MAX_SESSION_COPY_FILES;
+        let mut remaining_bytes = MAX_SESSION_COPY_BYTES;
+        let allow_overwrite = is_resume && self.seeded_agy;
+
+        if !allow_overwrite {
+            create_private_dir(&host_conv_dir).map_err(|e| {
+                if e.kind() == io::ErrorKind::AlreadyExists {
+                    HarnessError::InvalidInput(format!(
+                        "refusing to overwrite existing host agy conversation '{target_id}'"
+                    ))
+                } else {
+                    HarnessError::Io(e)
+                }
+            })?;
+            copy_tree_bounded(
+                &src_conv_dir,
+                &host_conv_dir,
+                0,
+                MAX_SESSION_COPY_DEPTH,
+                &mut remaining_files,
+                &mut remaining_bytes,
+                false,
+                &mut stats,
+            )?;
+        } else {
+            ensure_existing_or_create_non_symlink_dir(&host_conv_dir)?;
+            copy_tree_bounded(
+                &src_conv_dir,
+                &host_conv_dir,
+                0,
+                MAX_SESSION_COPY_DEPTH,
+                &mut remaining_files,
+                &mut remaining_bytes,
+                true,
+                &mut stats,
+            )?;
+        }
+
+        Ok(stats)
+    }
+
+    fn commit_codex(
+        &self,
+        target_id: &str,
+        is_resume: bool,
+    ) -> Result<SessionCommitStats, HarnessError> {
+        let valid_id = validate_codex_session_id(target_id)?;
+        let mut stats = SessionCommitStats::default();
+        let mut matches: Vec<(PathBuf, PathBuf)> = Vec::new();
+        collect_codex_rollout_files(
+            &self.session_dir,
+            &PathBuf::new(),
+            0,
+            valid_id,
+            &mut matches,
+            &mut stats.skipped_entries,
+        );
+        if matches.is_empty() {
+            return Ok(stats);
+        }
+
+        let host_sessions_dir =
+            ensure_non_symlink_dir_chain(&self.host_home, &[".codex", "sessions"])?;
+
+        // Fail fast before writing anything if any brand-new (or unseeded companion) file would
+        // collide with an existing host rollout.
+        for (rel_path, _) in &matches {
+            let allow_overwrite = is_resume && self.seeded_codex_rel_paths.contains(rel_path);
+            if !allow_overwrite {
+                let candidate = host_sessions_dir.join(rel_path);
+                if fs::symlink_metadata(&candidate).is_ok() {
+                    return Err(HarnessError::InvalidInput(format!(
+                        "refusing to overwrite existing host Codex rollout '{}'",
+                        rel_path.display()
+                    )));
+                }
+            }
+        }
+
+        let mut remaining_files = MAX_SESSION_COPY_FILES;
+        let mut remaining_bytes = MAX_SESSION_COPY_BYTES;
+
+        for (rel_path, src_path) in matches {
+            if remaining_files == 0 {
+                return Err(HarnessError::InvalidInput(format!(
+                    "session copy-back exceeded {MAX_SESSION_COPY_FILES} file limit"
+                )));
+            }
+            let parent_components: Vec<&str> = rel_path
+                .parent()
+                .map(|p| {
+                    p.components()
+                        .filter_map(|c| match c {
+                            Component::Normal(s) => s.to_str(),
+                            _ => None,
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            let host_parent = ensure_non_symlink_dir_chain(&host_sessions_dir, &parent_components)?;
+            let Some(file_name) = rel_path.file_name() else {
+                stats.skipped_entries += 1;
+                continue;
+            };
+            let host_file = host_parent.join(file_name);
+
+            let allow_overwrite = is_resume && self.seeded_codex_rel_paths.contains(&rel_path);
+            let copied = if allow_overwrite {
+                copy_file_bounded_atomic_overwrite(&src_path, &host_file, &mut remaining_bytes)?
+            } else {
+                copy_file_bounded_create_new(&src_path, &host_file, &mut remaining_bytes)?
+            };
+            remaining_files -= 1;
+            stats.files_copied += 1;
+            stats.bytes_copied += copied;
+        }
+
+        Ok(stats)
+    }
+}
+
+impl Drop for SessionStaging {
+    fn drop(&mut self) {
+        remove_staging_dir_safely(&self.staging_root);
+    }
+}
+
+/// Caches [`SessionStaging::accept_observed_conversation_id`] results per observed ID across
+/// stdout lines so harness adapters avoid re-scanning the host session store on every line.
+#[derive(Debug, Default)]
+pub(crate) struct ObservedIdCache {
+    decisions: HashMap<String, bool>,
+}
+
+impl ObservedIdCache {
+    pub(crate) fn sanitize_progress(
+        &mut self,
+        staging: &SessionStaging,
+        progress: &mut HarnessProgress,
+        job_id: &str,
+    ) {
+        if let Some(ref id) = progress.conversation_id {
+            let accepted = if let Some(&cached) = self.decisions.get(id.as_str()) {
+                cached
+            } else {
+                let ok = staging.accept_observed_conversation_id(id);
+                if !ok {
+                    warn!(
+                        job_id = %job_id,
+                        harness = staging.harness.as_str(),
+                        conversation_id = %id,
+                        "stripping forged or invalid conversation_id from harness progress"
+                    );
+                }
+                self.decisions.insert(id.clone(), ok);
+                ok
+            };
+            if !accepted {
+                progress.conversation_id = None;
+            }
+        }
+    }
+}
+
+/// Sweeps any stale per-job session staging directories left behind after a prior `SIGKILL` or
+/// crash. Called once during `orcad` daemon startup strictly AFTER `IpcServer::bind` succeeds.
+pub fn cleanup_stale_session_staging() {
+    let mut bases: Vec<PathBuf> = Vec::new();
+    let mut push_unique = |p: PathBuf| {
+        if !bases.contains(&p) {
+            bases.push(p);
+        }
+    };
+
+    if let Some(xdg_state) = std::env::var_os("XDG_STATE_HOME") {
+        let p = PathBuf::from(xdg_state);
+        if p.is_absolute() && p != Path::new("/") {
+            push_unique(p.join("orca").join("session-staging"));
+        }
+    }
+    if let Ok(home) = resolve_effective_home(None) {
+        push_unique(
+            home.join(".local")
+                .join("state")
+                .join("orca")
+                .join("session-staging"),
+        );
+    }
+    #[cfg(unix)]
+    push_unique(std::env::temp_dir().join(format!("orca-session-staging-{}", current_euid())));
+    #[cfg(not(unix))]
+    push_unique(std::env::temp_dir().join("orca-session-staging"));
+
+    for base in bases {
+        cleanup_stale_session_staging_in(&base);
+    }
+}
+
+fn cleanup_stale_session_staging_in(base: &Path) -> usize {
+    if !base.is_absolute() {
+        warn!(
+            path = %base.display(),
+            "skipping stale session staging cleanup on non-absolute path"
+        );
+        return 0;
+    }
+    let mut comps: Vec<&str> = Vec::new();
+    for comp in base.components() {
+        match comp {
+            Component::RootDir => {}
+            Component::Normal(s) => {
+                let Some(s_str) = s.to_str() else {
+                    return 0;
+                };
+                comps.push(s_str);
+            }
+            _ => {
+                warn!(
+                    path = %base.display(),
+                    "skipping stale session staging cleanup on path with unsafe component"
+                );
+                return 0;
+            }
+        }
+    }
+    let Some(verified_base) = existing_non_symlink_dir_chain(Path::new("/"), &comps) else {
+        return 0;
+    };
+    let Ok(meta) = fs::symlink_metadata(&verified_base) else {
+        return 0;
+    };
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        warn!(
+            path = %verified_base.display(),
+            "skipping stale session staging cleanup on symlink or non-directory"
+        );
+        return 0;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if meta.uid() != current_euid() {
+            warn!(
+                path = %verified_base.display(),
+                "skipping stale session staging cleanup on directory not owned by current user"
+            );
+            return 0;
+        }
+    }
+
+    let Ok(entries) = fs::read_dir(&verified_base) else {
+        return 0;
+    };
+    let mut swept = 0usize;
+    for entry_res in entries {
+        let Ok(entry) = entry_res else {
+            continue;
+        };
+        let path = entry.path();
+        let Ok(emeta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if emeta.file_type().is_symlink() || !emeta.is_dir() {
+            if fs::remove_file(&path).is_ok() {
+                swept += 1;
+            }
+        } else {
+            remove_staging_dir_safely(&path);
+            if fs::symlink_metadata(&path).is_err() {
+                swept += 1;
+            }
+        }
+    }
+    if swept > 0 {
+        info!(
+            dir = %verified_base.display(),
+            swept,
+            "swept stale session staging directories on startup"
+        );
+    }
+    swept
+}
+
+fn sanitize_job_id_for_staging(raw: &str) -> String {
+    let cleaned: String = raw
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .take(48)
+        .collect();
+    let trimmed = cleaned.trim_start_matches(['.', '-']);
+    if trimmed.is_empty() {
+        "job".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn create_private_staging_root(
+    host_home: &Path,
+    use_xdg_state_env: bool,
+    dir_name: &str,
+) -> Result<PathBuf, HarnessError> {
+    let mut candidate_bases: Vec<(PathBuf, Vec<&str>)> = Vec::new();
+    if use_xdg_state_env {
+        if let Some(xdg_state) = std::env::var_os("XDG_STATE_HOME") {
+            let p = PathBuf::from(xdg_state);
+            if p.is_absolute() && p != Path::new("/") {
+                candidate_bases.push((p, vec!["orca", "session-staging"]));
+            }
+        }
+    }
+    candidate_bases.push((
+        host_home.to_path_buf(),
+        vec![".local", "state", "orca", "session-staging"],
+    ));
+    let tmp_base = std::env::temp_dir();
+    #[cfg(unix)]
+    let uid_tmp_name = format!("orca-session-staging-{}", current_euid());
+    #[cfg(unix)]
+    candidate_bases.push((tmp_base, vec![uid_tmp_name.as_str()]));
+    #[cfg(not(unix))]
+    candidate_bases.push((tmp_base, vec!["orca-session-staging"]));
+
+    let mut last_err: Option<HarnessError> = None;
+    for (anchor, rel_parts) in candidate_bases {
+        if fs::metadata(&anchor).is_err() {
+            if let Err(e) = fs::create_dir_all(&anchor) {
+                last_err = Some(HarnessError::Io(e));
+                continue;
+            }
+        }
+        let base_dir = match ensure_non_symlink_dir_chain(&anchor, &rel_parts) {
+            Ok(d) => d,
+            Err(e) => {
+                last_err = Some(e);
+                continue;
+            }
+        };
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            if let Ok(m) = fs::symlink_metadata(&base_dir) {
+                if m.uid() != current_euid() {
+                    last_err = Some(HarnessError::InvalidInput(format!(
+                        "session staging base '{}' is not owned by current user",
+                        base_dir.display()
+                    )));
+                    continue;
+                }
+            }
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&base_dir, fs::Permissions::from_mode(0o700));
+        }
+
+        let root = base_dir.join(dir_name);
+        match create_private_dir(&root) {
+            Ok(()) => return Ok(root),
+            Err(e) => {
+                last_err = Some(HarnessError::Io(e));
+            }
+        }
+    }
+
+    Err(last_err.unwrap_or_else(|| {
+        HarnessError::Io(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "unable to create private session staging directory",
+        ))
+    }))
+}
+
+fn open_regular_file_nofollow(path: &Path) -> io::Result<fs::File> {
+    let sym_meta = fs::symlink_metadata(path)?;
+    let sym_ft = sym_meta.file_type();
+    if sym_ft.is_symlink() || !sym_ft.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "refusing to read symlink or non-regular file '{}'",
+                path.display()
+            ),
+        ));
+    }
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(LINUX_O_NOFOLLOW | LINUX_O_NONBLOCK);
+    }
+    let file = opts.open(path)?;
+    let fd_meta = file.metadata()?;
+    if !fd_meta.file_type().is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("opened source '{}' is not a regular file", path.display()),
+        ));
+    }
+    Ok(file)
+}
+
+fn open_create_new_file_private(path: &Path) -> io::Result<fs::File> {
+    let mut opts = OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(LINUX_O_NOFOLLOW);
+    }
+    opts.open(path)
+}
+
+fn create_private_dir(path: &Path) -> io::Result<()> {
+    let mut builder = fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder.create(path)
+}
+
+fn copy_file_stream_bounded(
+    src_file: &mut fs::File,
+    dst_file: &mut fs::File,
+    max_bytes: u64,
+) -> io::Result<u64> {
+    let mut limited = src_file.take(max_bytes.saturating_add(1));
+    let mut buf = [0u8; 8192];
+    let mut total: u64 = 0;
+    loop {
+        let n = limited.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        total = total.saturating_add(n as u64);
+        if total > max_bytes {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("file exceeded remaining {max_bytes} byte staging limit"),
+            ));
+        }
+        dst_file.write_all(&buf[..n])?;
+    }
+    dst_file.flush()?;
+    Ok(total)
+}
+
+fn copy_file_bounded_create_new(
+    src: &Path,
+    dst: &Path,
+    remaining_bytes: &mut u64,
+) -> Result<u64, HarnessError> {
+    let mut src_file = open_regular_file_nofollow(src)?;
+    let fd_meta = src_file.metadata()?;
+    if fd_meta.len() > *remaining_bytes {
+        return Err(HarnessError::InvalidInput(format!(
+            "session file '{}' ({} bytes) exceeds remaining {} byte copy limit",
+            src.display(),
+            fd_meta.len(),
+            *remaining_bytes
+        )));
+    }
+    let mut dst_file = open_create_new_file_private(dst).map_err(|e| {
+        if e.kind() == io::ErrorKind::AlreadyExists {
+            HarnessError::InvalidInput(format!(
+                "refusing to overwrite existing host session file '{}'",
+                dst.display()
+            ))
+        } else {
+            HarnessError::Io(e)
+        }
+    })?;
+    let max_bytes = *remaining_bytes;
+    let res = copy_file_stream_bounded(&mut src_file, &mut dst_file, max_bytes);
+    drop(dst_file);
+    match res {
+        Ok(written) => {
+            *remaining_bytes -= written;
+            Ok(written)
+        }
+        Err(err) => {
+            let _ = fs::remove_file(dst);
+            Err(HarnessError::InvalidInput(format!(
+                "failed copying session file '{}': {err}",
+                src.display()
+            )))
+        }
+    }
+}
+
+fn copy_file_bounded_atomic_overwrite(
+    src: &Path,
+    dst: &Path,
+    remaining_bytes: &mut u64,
+) -> Result<u64, HarnessError> {
+    let mut src_file = open_regular_file_nofollow(src)?;
+    let fd_meta = src_file.metadata()?;
+    if fd_meta.len() > *remaining_bytes {
+        return Err(HarnessError::InvalidInput(format!(
+            "session file '{}' ({} bytes) exceeds remaining {} byte copy limit",
+            src.display(),
+            fd_meta.len(),
+            *remaining_bytes
+        )));
+    }
+
+    match fs::symlink_metadata(dst) {
+        Ok(m) => {
+            if m.file_type().is_symlink() || !m.file_type().is_file() {
+                return Err(HarnessError::InvalidInput(format!(
+                    "refusing to overwrite host symlink or non-regular file '{}'",
+                    dst.display()
+                )));
+            }
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(HarnessError::Io(e)),
+    }
+
+    let Some(parent) = dst.parent() else {
+        return Err(HarnessError::InvalidInput(format!(
+            "destination session file '{}' has no parent directory",
+            dst.display()
+        )));
+    };
+    let tmp_path = parent.join(format!(".orca-stage-{}.tmp", uuid::Uuid::new_v4()));
+    let mut tmp_file = open_create_new_file_private(&tmp_path)?;
+    let max_bytes = *remaining_bytes;
+    let res = copy_file_stream_bounded(&mut src_file, &mut tmp_file, max_bytes);
+    drop(tmp_file);
+    let written = match res {
+        Ok(n) => n,
+        Err(err) => {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(HarnessError::InvalidInput(format!(
+                "failed copying session file '{}': {err}",
+                src.display()
+            )));
+        }
+    };
+
+    // Re-check destination is not a symlink right before atomic rename.
+    match fs::symlink_metadata(dst) {
+        Ok(m) if m.file_type().is_symlink() || !m.file_type().is_file() => {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(HarnessError::InvalidInput(format!(
+                "refusing to overwrite host symlink or non-regular file '{}'",
+                dst.display()
+            )));
+        }
+        Err(e) if e.kind() != io::ErrorKind::NotFound => {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(HarnessError::Io(e));
+        }
+        _ => {}
+    }
+
+    if let Err(err) = fs::rename(&tmp_path, dst) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(HarnessError::Io(err));
+    }
+
+    *remaining_bytes -= written;
+    Ok(written)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn copy_tree_bounded(
+    src_dir: &Path,
+    dst_dir: &Path,
+    depth: usize,
+    max_depth: usize,
+    remaining_files: &mut usize,
+    remaining_bytes: &mut u64,
+    allow_overwrite: bool,
+    stats: &mut SessionCommitStats,
+) -> Result<(), HarnessError> {
+    let entries = fs::read_dir(src_dir)?;
+    for entry_res in entries {
+        let entry = entry_res?;
+        let name_os = entry.file_name();
+        let Some(name) = name_os.to_str() else {
+            stats.skipped_entries += 1;
+            continue;
+        };
+        if !is_safe_subtree_entry_name(name) {
+            stats.skipped_entries += 1;
+            continue;
+        }
+        let src_path = entry.path();
+        let meta = match fs::symlink_metadata(&src_path) {
+            Ok(m) => m,
+            Err(_) => {
+                stats.skipped_entries += 1;
+                continue;
+            }
+        };
+        let ft = meta.file_type();
+        if ft.is_symlink() {
+            warn!(
+                path = %src_path.display(),
+                "skipping symlink inside session staging tree"
+            );
+            stats.skipped_entries += 1;
+            continue;
+        }
+        if ft.is_dir() {
+            if depth >= max_depth {
+                return Err(HarnessError::InvalidInput(format!(
+                    "session directory tree exceeded max depth {max_depth}"
+                )));
+            }
+            let next_dst = dst_dir.join(name);
+            if allow_overwrite {
+                ensure_existing_or_create_non_symlink_dir(&next_dst)?;
+            } else {
+                create_private_dir(&next_dst).map_err(|e| {
+                    if e.kind() == io::ErrorKind::AlreadyExists {
+                        HarnessError::InvalidInput(format!(
+                            "refusing to overwrite existing host session directory '{}'",
+                            next_dst.display()
+                        ))
+                    } else {
+                        HarnessError::Io(e)
+                    }
+                })?;
+            }
+            copy_tree_bounded(
+                &src_path,
+                &next_dst,
+                depth + 1,
+                max_depth,
+                remaining_files,
+                remaining_bytes,
+                allow_overwrite,
+                stats,
+            )?;
+        } else if ft.is_file() {
+            if *remaining_files == 0 {
+                return Err(HarnessError::InvalidInput(format!(
+                    "session copy exceeded {MAX_SESSION_COPY_FILES} file limit"
+                )));
+            }
+            let dst_file = dst_dir.join(name);
+            let n = if allow_overwrite {
+                copy_file_bounded_atomic_overwrite(&src_path, &dst_file, remaining_bytes)?
+            } else {
+                copy_file_bounded_create_new(&src_path, &dst_file, remaining_bytes)?
+            };
+            *remaining_files -= 1;
+            stats.files_copied += 1;
+            stats.bytes_copied += n;
+        } else {
+            warn!(
+                path = %src_path.display(),
+                "skipping non-regular entry (FIFO/socket/device) inside session staging tree"
+            );
+            stats.skipped_entries += 1;
+        }
+    }
+    Ok(())
+}
+
+fn prevalidate_tree_bounded(
+    src_dir: &Path,
+    depth: usize,
+    max_depth: usize,
+    remaining_files: &mut usize,
+    remaining_bytes: &mut u64,
+) -> Result<(), HarnessError> {
+    let entries = fs::read_dir(src_dir)?;
+    for entry_res in entries {
+        let entry = entry_res?;
+        let name_os = entry.file_name();
+        let Some(name) = name_os.to_str() else {
+            continue;
+        };
+        if !is_safe_subtree_entry_name(name) {
+            continue;
+        }
+        let src_path = entry.path();
+        let Ok(meta) = fs::symlink_metadata(&src_path) else {
+            continue;
+        };
+        let ft = meta.file_type();
+        if ft.is_symlink() {
+            continue;
+        }
+        if ft.is_dir() {
+            if depth >= max_depth {
+                return Err(HarnessError::InvalidInput(format!(
+                    "session directory tree exceeded max depth {max_depth}"
+                )));
+            }
+            prevalidate_tree_bounded(
+                &src_path,
+                depth + 1,
+                max_depth,
+                remaining_files,
+                remaining_bytes,
+            )?;
+        } else if ft.is_file() {
+            if *remaining_files == 0 {
+                return Err(HarnessError::InvalidInput(format!(
+                    "session copy exceeded {MAX_SESSION_COPY_FILES} file limit"
+                )));
+            }
+            let src_file = open_regular_file_nofollow(&src_path)?;
+            let len = src_file.metadata()?.len();
+            if len > *remaining_bytes {
+                return Err(HarnessError::InvalidInput(format!(
+                    "session file '{}' ({len} bytes) exceeds remaining {} byte copy limit",
+                    src_path.display(),
+                    *remaining_bytes
+                )));
+            }
+            *remaining_files -= 1;
+            *remaining_bytes -= len;
+        }
+    }
+    Ok(())
+}
+
+fn existing_non_symlink_dir_chain(root: &Path, components: &[&str]) -> Option<PathBuf> {
+    let mut cur = root.to_path_buf();
+    for comp in components {
+        cur.push(comp);
+        let meta = fs::symlink_metadata(&cur).ok()?;
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            warn!(
+                path = %cur.display(),
+                "refusing to traverse host symlink or non-directory"
+            );
+            return None;
+        }
+    }
+    Some(cur)
+}
+
+/// Walks `components` under `root` via `symlink_metadata`, returning:
+/// - `Ok(Some(path))` if every component exists as a real non-symlink directory,
+/// - `Ok(None)` if any component is `NotFound` (all preceding components verified non-symlink),
+/// - `Err(...)` if any existing component is a symlink, non-directory, or fails `symlink_metadata`.
+fn checked_existing_non_symlink_dir_chain(
+    root: &Path,
+    components: &[&str],
+) -> Result<Option<PathBuf>, HarnessError> {
+    let mut cur = root.to_path_buf();
+    for comp in components {
+        cur.push(comp);
+        match fs::symlink_metadata(&cur) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || !meta.is_dir() {
+                    return Err(HarnessError::InvalidInput(format!(
+                        "refusing to traverse symlink or non-directory '{}'",
+                        cur.display()
+                    )));
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(HarnessError::Io(e)),
+        }
+    }
+    Ok(Some(cur))
+}
+
+/// Validates that `root` is a directory and every already-existing component in `components` is a
+/// real non-symlink directory, without creating any missing directories on host.
+fn verify_existing_host_dir_chain_non_symlink(
+    root: &Path,
+    components: &[&str],
+) -> Result<PathBuf, HarnessError> {
+    let root_meta = fs::metadata(root).map_err(|e| {
+        HarnessError::InvalidInput(format!(
+            "session directory root '{}' is unavailable: {e}",
+            root.display()
+        ))
+    })?;
+    if !root_meta.is_dir() {
+        return Err(HarnessError::InvalidInput(format!(
+            "session directory root '{}' is not a directory",
+            root.display()
+        )));
+    }
+    let mut cur = root.to_path_buf();
+    let mut missing = false;
+    for comp in components {
+        if comp.is_empty()
+            || *comp == "."
+            || *comp == ".."
+            || comp.contains('/')
+            || comp.contains('\\')
+        {
+            return Err(HarnessError::InvalidInput(format!(
+                "unsafe directory component '{comp}' in session path"
+            )));
+        }
+        cur.push(comp);
+        if !missing {
+            match fs::symlink_metadata(&cur) {
+                Ok(m) => {
+                    if m.file_type().is_symlink() || !m.is_dir() {
+                        return Err(HarnessError::InvalidInput(format!(
+                            "refusing to traverse symlink or non-directory '{}'",
+                            cur.display()
+                        )));
+                    }
+                }
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                    missing = true;
+                }
+                Err(e) => return Err(HarnessError::Io(e)),
+            }
+        }
+    }
+    Ok(cur)
+}
+
+fn ensure_existing_or_create_non_symlink_dir(path: &Path) -> Result<(), HarnessError> {
+    match fs::symlink_metadata(path) {
+        Ok(m) => {
+            if m.file_type().is_symlink() || !m.is_dir() {
+                return Err(HarnessError::InvalidInput(format!(
+                    "refusing to traverse host symlink or non-directory '{}'",
+                    path.display()
+                )));
+            }
+            Ok(())
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            create_private_dir(path)?;
+            Ok(())
+        }
+        Err(e) => Err(HarnessError::Io(e)),
+    }
+}
+
+fn ensure_non_symlink_dir_chain(root: &Path, components: &[&str]) -> Result<PathBuf, HarnessError> {
+    let root_meta = fs::metadata(root).map_err(|e| {
+        HarnessError::InvalidInput(format!(
+            "session directory root '{}' is unavailable: {e}",
+            root.display()
+        ))
+    })?;
+    if !root_meta.is_dir() {
+        return Err(HarnessError::InvalidInput(format!(
+            "session directory root '{}' is not a directory",
+            root.display()
+        )));
+    }
+    let mut cur = root.to_path_buf();
+    for comp in components {
+        if comp.is_empty()
+            || *comp == "."
+            || *comp == ".."
+            || comp.contains('/')
+            || comp.contains('\\')
+        {
+            return Err(HarnessError::InvalidInput(format!(
+                "unsafe directory component '{comp}' in session path"
+            )));
+        }
+        cur.push(comp);
+        match fs::symlink_metadata(&cur) {
+            Ok(m) => {
+                if m.file_type().is_symlink() || !m.is_dir() {
+                    return Err(HarnessError::InvalidInput(format!(
+                        "refusing to traverse symlink or non-directory '{}'",
+                        cur.display()
+                    )));
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                if let Err(create_err) = create_private_dir(&cur) {
+                    if create_err.kind() == io::ErrorKind::AlreadyExists {
+                        let m = fs::symlink_metadata(&cur)?;
+                        if m.file_type().is_symlink() || !m.is_dir() {
+                            return Err(HarnessError::InvalidInput(format!(
+                                "refusing to traverse symlink or non-directory '{}'",
+                                cur.display()
+                            )));
+                        }
+                    } else {
+                        return Err(HarnessError::Io(create_err));
+                    }
+                }
+            }
+            Err(e) => return Err(HarnessError::Io(e)),
+        }
+    }
+    Ok(cur)
+}
+
+fn ensure_staging_rel_dir_chain(root: &Path, rel: &Path) -> Result<PathBuf, HarnessError> {
+    let mut comps: Vec<&str> = Vec::new();
+    for c in rel.components() {
+        match c {
+            Component::Normal(s) => {
+                let s_str = s.to_str().ok_or_else(|| {
+                    HarnessError::InvalidInput("non-UTF-8 session relative component".to_string())
+                })?;
+                comps.push(s_str);
+            }
+            _ => {
+                return Err(HarnessError::InvalidInput(format!(
+                    "unsafe relative session path '{}'",
+                    rel.display()
+                )));
+            }
+        }
+    }
+    ensure_non_symlink_dir_chain(root, &comps)
+}
+
+fn is_safe_claude_slug(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 255
+        && !name.starts_with('.')
+        && !name.eq_ignore_ascii_case("memory")
+        && !name.contains('/')
+        && !name.contains('\\')
+        && !name.contains("..")
+        && !name.bytes().any(|b| b < 0x20 || b == 0x7f)
+}
+
+fn is_safe_subtree_entry_name(name: &str) -> bool {
+    !name.is_empty()
+        && name != "."
+        && name != ".."
+        && name.len() <= 255
+        && !name.contains('/')
+        && !name.contains('\\')
+        && !name.bytes().any(|b| b < 0x20 || b == 0x7f)
+        && !(name.starts_with(".orca-stage-") && name.ends_with(".tmp"))
+}
+
+fn is_safe_codex_date_dir(name: &str) -> bool {
+    (1..=4).contains(&name.len()) && name.bytes().all(|b| b.is_ascii_digit())
+}
+
+fn is_standard_uuid(s: &str) -> bool {
+    if s.len() != 36 {
+        return false;
+    }
+    let bytes = s.as_bytes();
+    for &dash in &[8usize, 13, 18, 23] {
+        if bytes[dash] != b'-' {
+            return false;
+        }
+    }
+    bytes
+        .iter()
+        .enumerate()
+        .all(|(i, &b)| matches!(i, 8 | 13 | 18 | 23) || b.is_ascii_hexdigit())
+}
+
+/// Strictly validates a Codex session/thread ID for rollout filename matching, seeding, and
+/// commit copy-back:
+/// - Must pass [`validate_conversation_id`].
+/// - Must be at least 12 characters long (accepts real 36-char UUIDs and test thread IDs while
+///   rejecting short generic tokens).
+/// - Must NOT be `"rollout"` (case-insensitive).
+/// - Must NOT be a pure date/timestamp prefix (digits + `-`/`_`/`T` only, such as `"2026-12-02"`
+///   or `"2026-12-02T12-00-00"`): requires standard hyphenated UUID shape OR at least one ASCII
+///   alphabetic character other than `T`/`t`.
+pub(crate) fn validate_codex_session_id(raw: &str) -> Result<&str, HarnessError> {
+    let id = validate_conversation_id(raw)?;
+    if id.len() < 12 {
+        return Err(HarnessError::InvalidInput(format!(
+            "invalid Codex conversation_id length (expected >= 12 chars, got {})",
+            id.len()
+        )));
+    }
+    if id.eq_ignore_ascii_case("rollout") {
+        return Err(HarnessError::InvalidInput(
+            "refusing reserved Codex prefix 'rollout' as conversation_id".to_string(),
+        ));
+    }
+    let has_non_t_alpha = id
+        .bytes()
+        .any(|b| b.is_ascii_alphabetic() && !matches!(b, b'T' | b't'));
+    if !has_non_t_alpha && !is_standard_uuid(id) {
+        return Err(HarnessError::InvalidInput(format!(
+            "refusing date/timestamp-only Codex conversation_id '{id}'"
+        )));
+    }
+    Ok(id)
+}
+
+fn codex_filename_matches_id(file_name: &str, conv_id: &str) -> bool {
+    if validate_codex_session_id(conv_id).is_err() {
+        return false;
+    }
+    if file_name.is_empty()
+        || file_name.len() > 255
+        || file_name.starts_with('.')
+        || file_name.contains('/')
+        || file_name.contains('\\')
+        || file_name.contains("..")
+        || file_name.bytes().any(|b| b < 0x20 || b == 0x7f)
+    {
+        return false;
+    }
+    let Some(stem) = file_name.strip_suffix(".jsonl") else {
+        return false;
+    };
+    stem == conv_id || stem.ends_with(&format!("-{conv_id}"))
+}
+
+fn codex_tree_contains_matching_rollout(dir: &Path, depth: usize, conv_id: &str) -> bool {
+    if depth >= MAX_CODEX_WALK_DEPTH {
+        return false;
+    }
+    let Ok(entries) = fs::read_dir(dir) else {
+        return false;
+    };
+    for entry_res in entries {
+        let Ok(entry) = entry_res else {
+            continue;
+        };
+        let path = entry.path();
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        let ft = meta.file_type();
+        if ft.is_symlink() {
+            continue;
+        }
+        let name_os = entry.file_name();
+        let Some(name) = name_os.to_str() else {
+            continue;
+        };
+        if ft.is_dir() {
+            if depth + 1 < MAX_CODEX_WALK_DEPTH
+                && codex_tree_contains_matching_rollout(&path, depth + 1, conv_id)
+            {
+                return true;
+            }
+        } else if ft.is_file() && codex_filename_matches_id(name, conv_id) {
+            return true;
+        }
+    }
+    false
+}
+
+fn collect_codex_rollout_files(
+    dir: &Path,
+    rel_prefix: &Path,
+    depth: usize,
+    conv_id: &str,
+    out: &mut Vec<(PathBuf, PathBuf)>,
+    skipped: &mut usize,
+) {
+    if depth >= MAX_CODEX_WALK_DEPTH {
+        return;
+    }
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry_res in entries {
+        let Ok(entry) = entry_res else {
+            continue;
+        };
+        let path = entry.path();
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        let ft = meta.file_type();
+        if ft.is_symlink() {
+            *skipped += 1;
+            continue;
+        }
+        let name_os = entry.file_name();
+        let Some(name) = name_os.to_str() else {
+            *skipped += 1;
+            continue;
+        };
+        if ft.is_dir() {
+            if depth + 1 >= MAX_CODEX_WALK_DEPTH || !is_safe_codex_date_dir(name) {
+                *skipped += 1;
+                continue;
+            }
+            collect_codex_rollout_files(
+                &path,
+                &rel_prefix.join(name),
+                depth + 1,
+                conv_id,
+                out,
+                skipped,
+            );
+        } else if ft.is_file() {
+            if codex_filename_matches_id(name, conv_id) {
+                out.push((rel_prefix.join(name), path));
+            }
+        } else {
+            *skipped += 1;
+        }
+    }
+}
+
+fn make_real_dirs_removable(root: &Path) {
+    let mut stack: Vec<PathBuf> = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(meta) = fs::symlink_metadata(&dir) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            continue;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            if meta.permissions().mode() & 0o700 != 0o700 {
+                let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(0o700));
+            }
+        }
+        if let Ok(entries) = fs::read_dir(&dir) {
+            for entry_res in entries.flatten() {
+                let p = entry_res.path();
+                if fs::symlink_metadata(&p)
+                    .is_ok_and(|m| !m.file_type().is_symlink() && m.is_dir())
+                {
+                    stack.push(p);
+                }
+            }
+        }
+    }
+}
+
+fn remove_staging_dir_safely(root: &Path) {
+    if let Err(err) = fs::remove_dir_all(root) {
+        if err.kind() == io::ErrorKind::NotFound {
+            return;
+        }
+        if err.kind() == io::ErrorKind::PermissionDenied {
+            make_real_dirs_removable(root);
+            if let Err(retry_err) = fs::remove_dir_all(root) {
+                if retry_err.kind() != io::ErrorKind::NotFound {
+                    warn!(
+                        path = %root.display(),
+                        error = %retry_err,
+                        "failed to remove session staging directory"
+                    );
+                }
+            }
+        } else {
+            warn!(
+                path = %root.display(),
+                error = %err,
+                "failed to remove session staging directory"
+            );
+        }
+    }
 }
 
 fn read_bounded_regular_file(path: &Path, max_bytes: u64) -> Result<String, HarnessError> {
@@ -1718,70 +3903,88 @@ fn push_mask_file(
     }
 }
 
+fn symlinked_harness_path_err(path: &Path) -> HarnessError {
+    HarnessError::InvalidInput(format!(
+        "refusing to run sandboxed worker with symlinked harness path '{}'",
+        path.display()
+    ))
+}
+
 /// Safely binds an active harness state directory (strictly non-symlink and non-overlapping
-/// with any sensitive mask). Returns `true` if `--bind` was emitted.
+/// with any sensitive mask). Fails closed if `dir` exists as a symlink. Returns `Ok(true)` if
+/// `--bind` was emitted.
 fn push_active_harness_bind_dir(
     bwrap_args: &mut Vec<OsString>,
     dir: &Path,
     sensitive_paths: &HashSet<PathBuf>,
-) -> bool {
-    let Ok(meta) = fs::symlink_metadata(dir) else {
-        return false;
+) -> Result<bool, HarnessError> {
+    let meta = match fs::symlink_metadata(dir) {
+        Ok(m) => m,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(HarnessError::Io(e)),
     };
-    if meta.file_type().is_symlink() || !meta.is_dir() {
+    if meta.file_type().is_symlink() {
+        return Err(symlinked_harness_path_err(dir));
+    }
+    if !meta.is_dir() {
         warn!(
             path = %dir.display(),
-            "refusing to bind symlinked or non-directory harness state path"
+            "refusing to bind non-directory harness state path"
         );
-        return false;
+        return Ok(false);
     }
     if is_path_inside_masked(dir, sensitive_paths) {
         warn!(
             path = %dir.display(),
             "refusing to bind harness state directory overlapping sensitive mask"
         );
-        return false;
+        return Ok(false);
     }
     bwrap_args.push(OsString::from("--bind"));
     bwrap_args.push(dir.as_os_str().to_os_string());
     bwrap_args.push(dir.as_os_str().to_os_string());
-    true
+    Ok(true)
 }
 
 /// Mounts an active harness config/state directory on an ephemeral `--tmp-overlay`
 /// (`--overlay-src <dir> --tmp-overlay <dir>`) when it exists on host as a real non-symlink
-/// directory and does not overlap any sensitive mask.
+/// directory and does not overlap any sensitive mask. Fails closed if `dir` exists as a symlink.
 ///
 /// Any writes, creations, deletions, or renames inside `<dir>` land strictly in an invisible
-/// tmpfs that disappears when `bwrap` exits — NEVER mutating the host directory. Returns `true`
-/// if the overlay flags were emitted.
+/// tmpfs that disappears when `bwrap` exits — NEVER mutating the host directory. Returns
+/// `Ok(true)` if the overlay flags were emitted.
 fn push_active_harness_tmp_overlay_dir(
     bwrap_args: &mut Vec<OsString>,
     dir: &Path,
     sensitive_paths: &HashSet<PathBuf>,
-) -> bool {
-    let Ok(meta) = fs::symlink_metadata(dir) else {
-        return false;
+) -> Result<bool, HarnessError> {
+    let meta = match fs::symlink_metadata(dir) {
+        Ok(m) => m,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(HarnessError::Io(e)),
     };
-    if meta.file_type().is_symlink() || !meta.is_dir() {
+    if meta.file_type().is_symlink() {
+        return Err(symlinked_harness_path_err(dir));
+    }
+    if !meta.is_dir() {
         warn!(
             path = %dir.display(),
-            "refusing to overlay symlinked or non-directory harness state path"
+            "refusing to overlay non-directory harness state path"
         );
-        return false;
+        return Ok(false);
     }
     if is_path_inside_masked(dir, sensitive_paths) {
         warn!(
             path = %dir.display(),
             "refusing to overlay harness state directory overlapping sensitive mask"
         );
-        return false;
+        return Ok(false);
     }
     bwrap_args.push(OsString::from("--overlay-src"));
     bwrap_args.push(dir.as_os_str().to_os_string());
     bwrap_args.push(OsString::from("--tmp-overlay"));
     bwrap_args.push(dir.as_os_str().to_os_string());
-    true
+    Ok(true)
 }
 
 /// Overlays `path` strictly read-only (`--ro-bind`) when it exists on host as a regular
@@ -1839,30 +4042,305 @@ fn push_ro_dir_bind_if_real(
     bwrap_args.push(path.as_os_str().to_os_string());
 }
 
-/// Fallback for older `bwrap < 0.9.0` without `--tmp-overlay`: emits
-/// `--bind <gemini_dir>/antigravity-cli <gemini_dir>/antigravity-cli` (making it a mountpoint so
-/// `mv ~/.gemini/antigravity-cli` fails with `EBUSY`) BEFORE overlaying
-/// `<gemini_dir>/antigravity-cli/settings.json` strictly read-only (`--ro-bind`).
+/// Overlays `path` strictly read-only (`--ro-bind`) when it exists on host as a real
+/// non-symlink file or directory and does not overlap any sensitive mask.
+fn push_ro_entry_bind_if_real(
+    bwrap_args: &mut Vec<OsString>,
+    path: &Path,
+    sensitive_paths: &HashSet<PathBuf>,
+) {
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return;
+    };
+    let ft = meta.file_type();
+    if ft.is_symlink() || (!ft.is_dir() && !ft.is_file()) {
+        warn!(
+            path = %path.display(),
+            "skipping read-only bind because target is a symlink or non-regular entry"
+        );
+        return;
+    }
+    if is_path_inside_masked(path, sensitive_paths) {
+        return;
+    }
+    bwrap_args.push(OsString::from("--ro-bind"));
+    bwrap_args.push(path.as_os_str().to_os_string());
+    bwrap_args.push(path.as_os_str().to_os_string());
+}
+
+/// Masks an existing real non-symlink directory inside an active harness state dir with `--tmpfs`
+/// so cross-session history/state is neither readable nor writable. Fails closed if `path` exists
+/// on host as a symlink.
+fn push_quarantine_tmpfs_dir_if_real(
+    bwrap_args: &mut Vec<OsString>,
+    path: &Path,
+    sensitive_paths: &HashSet<PathBuf>,
+) -> Result<(), HarnessError> {
+    let meta = match fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(HarnessError::Io(e)),
+    };
+    if meta.file_type().is_symlink() {
+        return Err(symlinked_harness_path_err(path));
+    }
+    if !meta.is_dir() {
+        warn!(
+            path = %path.display(),
+            "skipping quarantine tmpfs mask because target is not a directory"
+        );
+        return Ok(());
+    }
+    if is_path_inside_masked(path, sensitive_paths) {
+        return Ok(());
+    }
+    bwrap_args.push(OsString::from("--tmpfs"));
+    bwrap_args.push(path.as_os_str().to_os_string());
+    Ok(())
+}
+
+/// Masks a harness directory (such as `~/.claude/sessions`) with `--tmpfs` when it exists as a
+/// real non-symlink directory OR when absent under `use_tmp_overlay` (where the mountpoint is
+/// created only in the ephemeral overlay upper tmpfs). Fails closed if `dest_dir` exists on host
+/// as a symlink.
+fn push_quarantine_tmpfs_dir_or_ephemeral(
+    bwrap_args: &mut Vec<OsString>,
+    dest_dir: &Path,
+    use_tmp_overlay: bool,
+    sensitive_paths: &HashSet<PathBuf>,
+) -> Result<(), HarnessError> {
+    match fs::symlink_metadata(dest_dir) {
+        Ok(m) => {
+            if m.file_type().is_symlink() {
+                return Err(symlinked_harness_path_err(dest_dir));
+            }
+            if !m.is_dir() {
+                warn!(
+                    path = %dest_dir.display(),
+                    "skipping quarantine tmpfs mask because target is not a directory"
+                );
+                return Ok(());
+            }
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            if !use_tmp_overlay {
+                return Ok(());
+            }
+        }
+        Err(e) => return Err(HarnessError::Io(e)),
+    }
+    if is_path_inside_masked(dest_dir, sensitive_paths) {
+        return Ok(());
+    }
+    bwrap_args.push(OsString::from("--tmpfs"));
+    bwrap_args.push(dest_dir.as_os_str().to_os_string());
+    Ok(())
+}
+
+/// Quarantines a harness session store (`~/.claude/projects`, `~/.codex/sessions`, or
+/// `~/.gemini/antigravity-cli/brain`) by NEVER binding the host directory directly:
+/// - If `staging_dir_opt` is `Some(stage)` (validated real non-symlink dir), mounts
+///   `--bind <stage> <dest_dir>` and returns `Ok(true)`.
+/// - Otherwise mounts `--tmpfs <dest_dir>` so host sessions are neither readable nor writable,
+///   returning `Ok(false)`.
 ///
-/// Checks ONLY via `symlink_metadata` (NEVER opens the file), preventing symlink traversal and
-/// FIFO blocking hangs.
-fn push_agy_ro_settings_bind(
+/// Fails closed if `dest_dir` exists on host as a symlink. Only mounts when `<dest_dir>` exists as
+/// a real non-symlink dir on host OR is absent while `use_tmp_overlay` is active (avoiding
+/// creating empty dirs on host in `bwrap < 0.9` fallback).
+fn push_session_quarantine_mount(
+    bwrap_args: &mut Vec<OsString>,
+    dest_dir: &Path,
+    staging_dir_opt: Option<&Path>,
+    use_tmp_overlay: bool,
+    sensitive_paths: &HashSet<PathBuf>,
+) -> Result<bool, HarnessError> {
+    match fs::symlink_metadata(dest_dir) {
+        Ok(m) => {
+            if m.file_type().is_symlink() {
+                return Err(symlinked_harness_path_err(dest_dir));
+            }
+            if !m.is_dir() {
+                warn!(
+                    path = %dest_dir.display(),
+                    "skipping session quarantine mount because destination is not a directory"
+                );
+                return Ok(false);
+            }
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            if !use_tmp_overlay {
+                return Ok(false);
+            }
+        }
+        Err(e) => return Err(HarnessError::Io(e)),
+    }
+    if is_path_inside_masked(dest_dir, sensitive_paths) {
+        return Ok(false);
+    }
+
+    if let Some(stage) = staging_dir_opt {
+        let stage_ok = stage.is_absolute()
+            && !stage.components().any(|c| matches!(c, Component::ParentDir))
+            && fs::symlink_metadata(stage)
+                .is_ok_and(|m| !m.file_type().is_symlink() && m.is_dir());
+        if stage_ok {
+            bwrap_args.push(OsString::from("--bind"));
+            bwrap_args.push(stage.as_os_str().to_os_string());
+            bwrap_args.push(dest_dir.as_os_str().to_os_string());
+            return Ok(true);
+        }
+        warn!(
+            stage = %stage.display(),
+            dest = %dest_dir.display(),
+            "invalid session_staging_dir; falling back to --tmpfs quarantine"
+        );
+    }
+
+    bwrap_args.push(OsString::from("--tmpfs"));
+    bwrap_args.push(dest_dir.as_os_str().to_os_string());
+    Ok(false)
+}
+
+/// Quarantines a host prompt history or daemon log file (`~/.claude/history.jsonl`,
+/// `~/.claude/daemon.log`, or `~/.codex/history.jsonl`) when it exists on host as a regular
+/// non-symlink file: mounts `empty_history_file` via `--bind` when provided (so reads return 0
+/// bytes and appends succeed ephemerally), or `--ro-bind /dev/null` otherwise. Fails closed if
+/// `host_history_file` exists on host as a symlink.
+fn push_history_file_quarantine_mount(
+    bwrap_args: &mut Vec<OsString>,
+    host_history_file: &Path,
+    empty_history_file_opt: Option<&Path>,
+    sensitive_paths: &HashSet<PathBuf>,
+) -> Result<(), HarnessError> {
+    let meta = match fs::symlink_metadata(host_history_file) {
+        Ok(m) => m,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(HarnessError::Io(e)),
+    };
+    if meta.file_type().is_symlink() {
+        return Err(symlinked_harness_path_err(host_history_file));
+    }
+    if !meta.file_type().is_file() {
+        warn!(
+            path = %host_history_file.display(),
+            "skipping history quarantine bind because target is not a regular file"
+        );
+        return Ok(());
+    }
+    if is_path_inside_masked(host_history_file, sensitive_paths) {
+        return Ok(());
+    }
+
+    if let Some(empty_file) = empty_history_file_opt {
+        let empty_ok = empty_file.is_absolute()
+            && !empty_file
+                .components()
+                .any(|c| matches!(c, Component::ParentDir))
+            && fs::symlink_metadata(empty_file)
+                .is_ok_and(|m| !m.file_type().is_symlink() && m.file_type().is_file());
+        if empty_ok {
+            bwrap_args.push(OsString::from("--bind"));
+            bwrap_args.push(empty_file.as_os_str().to_os_string());
+            bwrap_args.push(host_history_file.as_os_str().to_os_string());
+            return Ok(());
+        }
+        warn!(
+            empty_file = %empty_file.display(),
+            dest = %host_history_file.display(),
+            "invalid empty_history_file; falling back to --ro-bind /dev/null"
+        );
+    }
+
+    bwrap_args.push(OsString::from("--ro-bind"));
+    bwrap_args.push(OsString::from("/dev/null"));
+    bwrap_args.push(host_history_file.as_os_str().to_os_string());
+    Ok(())
+}
+
+fn is_codex_quarantined_sqlite_name(name: &str) -> bool {
+    (name.starts_with("state_") || name.starts_with("logs_")) && name.contains(".sqlite")
+}
+
+/// Scans top-level `~/.codex` entries non-recursively via `symlink_metadata` and masks any
+/// regular `state_*.sqlite*` or `logs_*.sqlite*` files with `--ro-bind /dev/null` so Codex
+/// SQLite state/log databases cannot leak cross-session prompts. Fails closed if any matching
+/// entry is a symlink.
+fn push_codex_quarantined_sqlite_mounts(
+    bwrap_args: &mut Vec<OsString>,
+    codex_dir: &Path,
+    sensitive_paths: &HashSet<PathBuf>,
+) -> Result<(), HarnessError> {
+    let entries = match fs::read_dir(codex_dir) {
+        Ok(rd) => rd,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(HarnessError::Io(e)),
+    };
+    let mut matched: Vec<PathBuf> = Vec::new();
+    for entry_res in entries {
+        let Ok(entry) = entry_res else {
+            continue;
+        };
+        let name_os = entry.file_name();
+        let Some(name) = name_os.to_str() else {
+            continue;
+        };
+        if !is_codex_quarantined_sqlite_name(name) {
+            continue;
+        }
+        let path = entry.path();
+        let meta = match fs::symlink_metadata(&path) {
+            Ok(m) => m,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(HarnessError::Io(e)),
+        };
+        if meta.file_type().is_symlink() {
+            return Err(symlinked_harness_path_err(&path));
+        }
+        if meta.file_type().is_file() && !is_path_inside_masked(&path, sensitive_paths) {
+            matched.push(path);
+        }
+    }
+    matched.sort();
+    for path in matched {
+        bwrap_args.push(OsString::from("--ro-bind"));
+        bwrap_args.push(OsString::from("/dev/null"));
+        bwrap_args.push(path.as_os_str().to_os_string());
+    }
+    Ok(())
+}
+
+/// Fallback for older `bwrap < 0.9.0` without `--tmp-overlay`: mountpoint-pins
+/// `~/.gemini/antigravity-cli` and `~/.gemini/config` (blocking parent renames with `EBUSY`)
+/// before overlaying `settings.json`, `mcp`, `bin`, `builtin`, `GEMINI.md`, and `skills` strictly
+/// read-only (`--ro-bind`). Fails closed if `antigravity-cli` or `config` is a symlink.
+///
+/// Checks ONLY via `symlink_metadata` (NEVER opens files), preventing symlink traversal and FIFO
+/// blocking hangs.
+fn push_agy_ro_config_binds(
     bwrap_args: &mut Vec<OsString>,
     gemini_dir: &Path,
     sensitive_paths: &HashSet<PathBuf>,
-) {
+) -> Result<(), HarnessError> {
     let agy_dir = gemini_dir.join("antigravity-cli");
-    if !push_active_harness_bind_dir(bwrap_args, &agy_dir, sensitive_paths) {
-        return;
+    if push_active_harness_bind_dir(bwrap_args, &agy_dir, sensitive_paths)? {
+        push_ro_file_bind_if_regular(bwrap_args, &agy_dir.join("settings.json"), sensitive_paths);
+        for rel in ["mcp", "bin", "builtin"] {
+            push_ro_entry_bind_if_real(bwrap_args, &agy_dir.join(rel), sensitive_paths);
+        }
     }
 
-    push_ro_file_bind_if_regular(bwrap_args, &agy_dir.join("settings.json"), sensitive_paths);
+    let cfg_dir = gemini_dir.join("config");
+    if push_active_harness_bind_dir(bwrap_args, &cfg_dir, sensitive_paths)? {
+        push_ro_file_bind_if_regular(bwrap_args, &cfg_dir.join("GEMINI.md"), sensitive_paths);
+        push_ro_entry_bind_if_real(bwrap_args, &cfg_dir.join("skills"), sensitive_paths);
+    }
+    Ok(())
 }
 
-/// Overlays `~/.claude` config and hook paths (`settings.json`, `settings.local.json`,
-/// `CLAUDE.md`, `hooks/`) strictly read-only (`--ro-bind`) after `--bind ~/.claude ~/.claude` so
-/// sandboxed Claude workers cannot plant or modify host-executed hooks or settings (fallback for
-/// older `bwrap < 0.9.0` without `--tmp-overlay`).
+/// Overlays `~/.claude` config, hook, plugin, agent, command, skill, and chrome paths strictly
+/// read-only (`--ro-bind`) after `--bind ~/.claude ~/.claude` so sandboxed Claude workers cannot
+/// plant or modify host-executed hooks, plugins, skills, native-host binaries, or settings
+/// (fallback for older `bwrap < 0.9.0` without `--tmp-overlay`).
 ///
 /// Nonexistent paths are intentionally skipped rather than overlaid with `--ro-bind /dev/null`,
 /// which would leave empty `0444` mountpoint files on the host `~/.claude` directory (breaking
@@ -1873,24 +4351,29 @@ fn push_claude_ro_config_binds(
     claude_dir: &Path,
     sensitive_paths: &HashSet<PathBuf>,
 ) {
-    for rel_file in ["settings.json", "settings.local.json", "CLAUDE.md"] {
+    for rel_file in CLAUDE_FALLBACK_RO_FILES {
         push_ro_file_bind_if_regular(bwrap_args, &claude_dir.join(rel_file), sensitive_paths);
     }
-    push_ro_dir_bind_if_real(bwrap_args, &claude_dir.join("hooks"), sensitive_paths);
+    for rel_dir in CLAUDE_FALLBACK_RO_DIRS {
+        push_ro_dir_bind_if_real(bwrap_args, &claude_dir.join(rel_dir), sensitive_paths);
+    }
 }
 
-/// Overlays `~/.codex` config and hook paths (`config.toml`, `hooks/`, `hooks.json`) strictly
-/// read-only (`--ro-bind`) after `--bind ~/.codex ~/.codex` so sandboxed Codex workers cannot
-/// tamper with host-executed Codex configuration or hooks (fallback for older `bwrap < 0.9.0`).
+/// Overlays `~/.codex` config, hook, rule, plugin, and skill paths strictly read-only
+/// (`--ro-bind`) after `--bind ~/.codex ~/.codex` so sandboxed Codex workers cannot tamper with
+/// host-executed Codex configuration, hooks, rules, plugins, or skills (fallback for older
+/// `bwrap < 0.9.0`).
 fn push_codex_ro_config_binds(
     bwrap_args: &mut Vec<OsString>,
     codex_dir: &Path,
     sensitive_paths: &HashSet<PathBuf>,
 ) {
-    for rel_file in ["config.toml", "hooks.json"] {
+    for rel_file in CODEX_FALLBACK_RO_FILES {
         push_ro_file_bind_if_regular(bwrap_args, &codex_dir.join(rel_file), sensitive_paths);
     }
-    push_ro_dir_bind_if_real(bwrap_args, &codex_dir.join("hooks"), sensitive_paths);
+    for rel_dir in CODEX_FALLBACK_RO_DIRS {
+        push_ro_dir_bind_if_real(bwrap_args, &codex_dir.join(rel_dir), sensitive_paths);
+    }
 }
 
 /// In no-worktree `JobMode::Execute` mode, overlays `<workdir>/.git` itself strictly read-only
@@ -1977,7 +4460,7 @@ fn build_bwrap_argv_with_tmp_overlay<S: AsRef<OsStr>>(
 ) -> Result<Vec<OsString>, HarnessError> {
     spec.config.validate()?;
     let env_plan = resolve_harness_env_plan(Some(spec.harness), &spec.config);
-    build_bwrap_argv_inner(
+    let (argv, _staging_mounted) = build_bwrap_argv_inner(
         program,
         args,
         spec,
@@ -1985,7 +4468,8 @@ fn build_bwrap_argv_with_tmp_overlay<S: AsRef<OsStr>>(
         &env_plan,
         false,
         use_tmp_overlay,
-    )
+    )?;
+    Ok(argv)
 }
 
 fn build_bwrap_argv_inner<S: AsRef<OsStr>>(
@@ -1996,7 +4480,7 @@ fn build_bwrap_argv_inner<S: AsRef<OsStr>>(
     env_plan: &HarnessEnvPlan,
     pasta_active: bool,
     use_tmp_overlay: bool,
-) -> Result<Vec<OsString>, HarnessError> {
+) -> Result<(Vec<OsString>, bool), HarnessError> {
     let home = resolve_effective_home(home_override)?;
 
     let mut bwrap_args: Vec<OsString> = Vec::with_capacity(116);
@@ -2296,53 +4780,113 @@ fn build_bwrap_argv_inner<S: AsRef<OsStr>>(
 
     // 4. Active harness state ONLY (if existing on host, non-symlink, non-overlapping masks).
     // Toolchains (~/.cargo, ~/.rustup, ~/.local/share/mise, ~/.config/mise) remain READ-ONLY.
-    // When `bwrap` supports `--tmp-overlay`, mount each active harness config dir on an ephemeral
-    // tmpfs overlay so writes/creations/renames of existing OR nonexistent config/hook/skill/plugin
-    // files NEVER persist to host, then selectively `--bind` ONLY the safe, non-executable session
-    // transcript subdir so "Open in terminal" (`--resume`) persists cleanly.
+    // Host session stores (`~/.claude/projects`, `~/.claude/sessions`, `~/.codex/sessions`,
+    // `~/.gemini/antigravity-cli/brain`), prompt histories, and cross-session state directories
+    // are NEVER mounted read-write directly: every job receives private per-job session staging
+    // (or `--tmpfs` quarantine when unstaged) plus `--tmpfs` / empty-history masks in BOTH
+    // `--tmp-overlay` and `bwrap < 0.9` fallback modes.
+    let mut staging_mounted = false;
+
     match spec.harness {
         HarnessKind::Agy => {
             let gemini_dir = home.join(".gemini");
-            if use_tmp_overlay {
-                if push_active_harness_tmp_overlay_dir(
-                    &mut bwrap_args,
-                    &gemini_dir,
-                    &sensitive_paths,
-                ) {
-                    let agy_dir = gemini_dir.join("antigravity-cli");
-                    let agy_dir_real = fs::symlink_metadata(&agy_dir)
-                        .is_ok_and(|m| !m.file_type().is_symlink() && m.is_dir())
-                        && !is_path_inside_masked(&agy_dir, &sensitive_paths);
-                    if agy_dir_real {
-                        push_active_harness_bind_dir(
-                            &mut bwrap_args,
-                            &agy_dir.join("brain"),
-                            &sensitive_paths,
-                        );
+            let gemini_mounted = if use_tmp_overlay {
+                push_active_harness_tmp_overlay_dir(&mut bwrap_args, &gemini_dir, &sensitive_paths)?
+            } else if push_active_harness_bind_dir(&mut bwrap_args, &gemini_dir, &sensitive_paths)?
+            {
+                push_agy_ro_config_binds(&mut bwrap_args, &gemini_dir, &sensitive_paths)?;
+                true
+            } else {
+                false
+            };
+            if gemini_mounted {
+                let cfg_dir = gemini_dir.join("config");
+                if let Ok(m) = fs::symlink_metadata(&cfg_dir) {
+                    if m.file_type().is_symlink() {
+                        return Err(symlinked_harness_path_err(&cfg_dir));
                     }
                 }
-            } else if push_active_harness_bind_dir(&mut bwrap_args, &gemini_dir, &sensitive_paths) {
-                push_agy_ro_settings_bind(&mut bwrap_args, &gemini_dir, &sensitive_paths);
+                let agy_dir = gemini_dir.join("antigravity-cli");
+                let (agy_dir_safe, agy_dir_exists) = match fs::symlink_metadata(&agy_dir) {
+                    Ok(m) if m.file_type().is_symlink() => {
+                        return Err(symlinked_harness_path_err(&agy_dir));
+                    }
+                    Ok(m) if m.is_dir() => (true, true),
+                    Err(e) if e.kind() == io::ErrorKind::NotFound && use_tmp_overlay => {
+                        (true, false)
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => (false, false),
+                    Err(e) => return Err(HarnessError::Io(e)),
+                    Ok(_) => (false, false),
+                };
+                if agy_dir_safe && !is_path_inside_masked(&agy_dir, &sensitive_paths) {
+                    if agy_dir_exists {
+                        for rel in AGY_QUARANTINE_SUBDIRS {
+                            push_quarantine_tmpfs_dir_if_real(
+                                &mut bwrap_args,
+                                &agy_dir.join(rel),
+                                &sensitive_paths,
+                            )?;
+                        }
+                    }
+                    staging_mounted = push_session_quarantine_mount(
+                        &mut bwrap_args,
+                        &agy_dir.join("brain"),
+                        spec.session_staging_dir.as_deref(),
+                        use_tmp_overlay,
+                        &sensitive_paths,
+                    )?;
+                }
             }
         }
         HarnessKind::Claude => {
             let claude_dir = home.join(".claude");
-            if use_tmp_overlay {
-                if push_active_harness_tmp_overlay_dir(
-                    &mut bwrap_args,
-                    &claude_dir,
-                    &sensitive_paths,
-                ) {
-                    for rel_session in ["projects", "sessions"] {
-                        push_active_harness_bind_dir(
-                            &mut bwrap_args,
-                            &claude_dir.join(rel_session),
-                            &sensitive_paths,
-                        );
-                    }
-                }
-            } else if push_active_harness_bind_dir(&mut bwrap_args, &claude_dir, &sensitive_paths) {
+            let claude_mounted = if use_tmp_overlay {
+                push_active_harness_tmp_overlay_dir(&mut bwrap_args, &claude_dir, &sensitive_paths)?
+            } else if push_active_harness_bind_dir(&mut bwrap_args, &claude_dir, &sensitive_paths)?
+            {
                 push_claude_ro_config_binds(&mut bwrap_args, &claude_dir, &sensitive_paths);
+                true
+            } else {
+                false
+            };
+            if claude_mounted {
+                // Hide all live Claude session `.key`/`.json` files from BOTH reads and writes.
+                push_quarantine_tmpfs_dir_or_ephemeral(
+                    &mut bwrap_args,
+                    &claude_dir.join("sessions"),
+                    use_tmp_overlay,
+                    &sensitive_paths,
+                )?;
+                // Hide cross-session Claude state/daemon/session-env directories.
+                for rel in CLAUDE_QUARANTINE_SUBDIRS {
+                    push_quarantine_tmpfs_dir_if_real(
+                        &mut bwrap_args,
+                        &claude_dir.join(rel),
+                        &sensitive_paths,
+                    )?;
+                }
+                // Quarantine host prompt history (`~/.claude/history.jsonl`) and daemon log.
+                push_history_file_quarantine_mount(
+                    &mut bwrap_args,
+                    &claude_dir.join("history.jsonl"),
+                    spec.empty_history_file.as_deref(),
+                    &sensitive_paths,
+                )?;
+                push_history_file_quarantine_mount(
+                    &mut bwrap_args,
+                    &claude_dir.join("daemon.log"),
+                    None,
+                    &sensitive_paths,
+                )?;
+                // Quarantine `~/.claude/projects` via per-job staging (or `--tmpfs`).
+                staging_mounted = push_session_quarantine_mount(
+                    &mut bwrap_args,
+                    &claude_dir.join("projects"),
+                    spec.session_staging_dir.as_deref(),
+                    use_tmp_overlay,
+                    &sensitive_paths,
+                )?;
             }
             // NEVER bind ~/.claude.json read-write (prevents mcpServers command persistence).
             push_ro_file_bind_if_regular(
@@ -2353,20 +4897,40 @@ fn build_bwrap_argv_inner<S: AsRef<OsStr>>(
         }
         HarnessKind::Codex => {
             let codex_dir = home.join(".codex");
-            if use_tmp_overlay {
-                if push_active_harness_tmp_overlay_dir(
+            let codex_mounted = if use_tmp_overlay {
+                push_active_harness_tmp_overlay_dir(&mut bwrap_args, &codex_dir, &sensitive_paths)?
+            } else if push_active_harness_bind_dir(&mut bwrap_args, &codex_dir, &sensitive_paths)? {
+                push_codex_ro_config_binds(&mut bwrap_args, &codex_dir, &sensitive_paths);
+                true
+            } else {
+                false
+            };
+            if codex_mounted {
+                for rel in CODEX_QUARANTINE_SUBDIRS {
+                    push_quarantine_tmpfs_dir_if_real(
+                        &mut bwrap_args,
+                        &codex_dir.join(rel),
+                        &sensitive_paths,
+                    )?;
+                }
+                push_codex_quarantined_sqlite_mounts(
                     &mut bwrap_args,
                     &codex_dir,
                     &sensitive_paths,
-                ) {
-                    push_active_harness_bind_dir(
-                        &mut bwrap_args,
-                        &codex_dir.join("sessions"),
-                        &sensitive_paths,
-                    );
-                }
-            } else if push_active_harness_bind_dir(&mut bwrap_args, &codex_dir, &sensitive_paths) {
-                push_codex_ro_config_binds(&mut bwrap_args, &codex_dir, &sensitive_paths);
+                )?;
+                push_history_file_quarantine_mount(
+                    &mut bwrap_args,
+                    &codex_dir.join("history.jsonl"),
+                    spec.empty_history_file.as_deref(),
+                    &sensitive_paths,
+                )?;
+                staging_mounted = push_session_quarantine_mount(
+                    &mut bwrap_args,
+                    &codex_dir.join("sessions"),
+                    spec.session_staging_dir.as_deref(),
+                    use_tmp_overlay,
+                    &sensitive_paths,
+                )?;
             }
         }
     }
@@ -2387,9 +4951,10 @@ fn build_bwrap_argv_inner<S: AsRef<OsStr>>(
         bwrap_args.push(arg.as_ref().to_os_string());
     }
 
-    Ok(bwrap_args)
+    Ok((bwrap_args, staging_mounted))
 }
 
+#[cfg(test)]
 fn build_bwrap_command<S: AsRef<OsStr>>(
     bwrap_bin: &Path,
     program: &Path,
@@ -2398,21 +4963,42 @@ fn build_bwrap_command<S: AsRef<OsStr>>(
     home_override: Option<&Path>,
     pasta_active: bool,
 ) -> Result<tokio::process::Command, HarnessError> {
+    let (cmd, _staging_mounted) = build_bwrap_command_with_overlay(
+        bwrap_bin,
+        program,
+        args,
+        spec,
+        home_override,
+        pasta_active,
+        bwrap_supports_tmp_overlay(),
+    )?;
+    Ok(cmd)
+}
+
+fn build_bwrap_command_with_overlay<S: AsRef<OsStr>>(
+    bwrap_bin: &Path,
+    program: &Path,
+    args: &[S],
+    spec: &SandboxSpec,
+    home_override: Option<&Path>,
+    pasta_active: bool,
+    use_tmp_overlay: bool,
+) -> Result<(tokio::process::Command, bool), HarnessError> {
     spec.config.validate()?;
     let env_plan = resolve_harness_env_plan(Some(spec.harness), &spec.config);
-    let bwrap_args = build_bwrap_argv_inner(
+    let (bwrap_args, staging_mounted) = build_bwrap_argv_inner(
         program,
         args,
         spec,
         home_override,
         &env_plan,
         pasta_active,
-        bwrap_supports_tmp_overlay(),
+        use_tmp_overlay,
     )?;
     let mut cmd = tokio::process::Command::new(bwrap_bin);
     cmd.args(bwrap_args).current_dir(&spec.exec_workdir);
     apply_harness_env_plan(&mut cmd, &env_plan);
-    Ok(cmd)
+    Ok((cmd, staging_mounted))
 }
 
 #[cfg(test)]
@@ -2563,6 +5149,8 @@ mod tests {
                     extra_scrub_env_vars: vec!["CUSTOM_BRAIN_API_KEY".to_string()],
                     ..SandboxConfig::default()
                 },
+                session_staging_dir: None,
+                empty_history_file: None,
             };
             let argv = build_bwrap_argv(
                 Path::new("/usr/bin/env"),
@@ -2671,6 +5259,8 @@ mod tests {
             bwrap_bin: Some(bwrap.clone()),
             pasta_bin: None,
             config: SandboxConfig::default(),
+            session_staging_dir: None,
+            empty_history_file: None,
         };
 
         // 1) Cannot read ~/.config/orca/env (ENOENT) and ~/.config/orca appears empty if present.
@@ -2789,6 +5379,8 @@ mod tests {
             bwrap_bin: Some(bwrap),
             pasta_bin: None,
             config: SandboxConfig::default(),
+            session_staging_dir: None,
+            empty_history_file: None,
         };
 
         let wt_read = build_sandboxed_command(
@@ -2921,6 +5513,8 @@ mod tests {
             bwrap_bin: Some(bwrap.clone()),
             pasta_bin: None,
             config: SandboxConfig::default(),
+            session_staging_dir: None,
+            empty_history_file: None,
         };
         assert!(
             build_bwrap_argv(
@@ -2943,6 +5537,8 @@ mod tests {
             bwrap_bin: Some(bwrap),
             pasta_bin: None,
             config: SandboxConfig::default(),
+            session_staging_dir: None,
+            empty_history_file: None,
         };
 
         // 1) job1 is writable and readable.
@@ -3099,6 +5695,8 @@ mod tests {
             bwrap_bin: Some(PathBuf::from("/nonexistent/orca-missing-bwrap-binary")),
             pasta_bin: None,
             config: SandboxConfig::default(),
+            session_staging_dir: None,
+            empty_history_file: None,
         };
         let err = build_sandboxed_command(Path::new("/usr/bin/env"), &[] as &[&str], &fail_spec)
             .unwrap_err();
@@ -3126,6 +5724,8 @@ mod tests {
                 bwrap_bin: None,
                 pasta_bin: None,
                 config: SandboxConfig::default(),
+                session_staging_dir: None,
+                empty_history_file: None,
             };
             let mut off_cmd = build_sandboxed_command_with_home(
                 Path::new("/usr/bin/env"),
@@ -3184,6 +5784,8 @@ mod tests {
                     bwrap_bin: None,
                     pasta_bin: None,
                     config: SandboxConfig::default(),
+                    session_staging_dir: None,
+                    empty_history_file: None,
                 };
                 assert!(
                     build_bwrap_argv(
@@ -3199,15 +5801,7 @@ mod tests {
             }
         }
 
-        // MEDIUM #6: Symlinked `~/.gemini` MUST NOT be bound RW; extra masks MUST be emitted!
-        #[cfg(unix)]
-        {
-            std::os::unix::fs::symlink(
-                fake_home.join(".config").join("orca"),
-                fake_home.join(".gemini"),
-            )
-            .unwrap();
-        }
+        // Symlinked active harness root `~/.gemini` MUST FAIL CLOSED (never silently skipped).
         let ok_spec = SandboxSpec {
             mode: WorkerSandboxMode::Bwrap,
             harness: HarnessKind::Agy,
@@ -3218,7 +5812,30 @@ mod tests {
             bwrap_bin: None,
             pasta_bin: None,
             config: SandboxConfig::default(),
+            session_staging_dir: None,
+            empty_history_file: None,
         };
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(
+                fake_home.join(".config").join("orca"),
+                fake_home.join(".gemini"),
+            )
+            .unwrap();
+            let err = build_bwrap_argv(
+                Path::new("/usr/bin/true"),
+                &[] as &[&str],
+                &ok_spec,
+                Some(&fake_home),
+            )
+            .unwrap_err();
+            assert!(
+                matches!(err, HarnessError::InvalidInput(_))
+                    && err.to_string().contains("symlinked harness path"),
+                "symlinked ~/.gemini MUST fail closed, got: {err:?}"
+            );
+            fs::remove_file(fake_home.join(".gemini")).unwrap();
+        }
         let argv: Vec<String> = build_bwrap_argv(
             Path::new("/usr/bin/true"),
             &[] as &[&str],
@@ -3229,17 +5846,6 @@ mod tests {
         .into_iter()
         .map(|s| s.to_string_lossy().into_owned())
         .collect();
-        let gemini_str = fake_home.join(".gemini").to_string_lossy().into_owned();
-        assert!(
-            !argv.windows(3).any(|w| w == ["--bind", &gemini_str, &gemini_str]),
-            "symlinked ~/.gemini MUST NOT be bound RW"
-        );
-        assert!(
-            !argv
-                .windows(2)
-                .any(|w| w == ["--tmp-overlay", &gemini_str] || w == ["--overlay-src", &gemini_str]),
-            "symlinked ~/.gemini MUST NOT be mounted via --tmp-overlay"
-        );
         for extra_dir in [".local/share/keyrings", ".config/gh", ".config/gcloud"] {
             let p = fake_home.join(extra_dir).to_string_lossy().into_owned();
             assert!(
@@ -3308,6 +5914,8 @@ mod tests {
             bwrap_bin: Some(bwrap),
             pasta_bin: None,
             config: SandboxConfig::default(),
+            session_staging_dir: None,
+            empty_history_file: None,
         };
 
         // 1) `~/.local/bin/claude` executes cleanly AND cannot see `~/.local/bin/orcad`!
@@ -3356,7 +5964,7 @@ mod tests {
     }
 
     #[test]
-    fn cross_harness_isolation_masks_other_two_harnesses_and_binds_only_active() {
+    fn cross_harness_isolation_masks_other_two_harnesses_and_quarantines_active_sessions() {
         let fake_home =
             std::env::temp_dir().join(format!("orca-sandbox-xh-{}", uuid::Uuid::new_v4()));
         let workdir = fake_home.join("Work").join("proj");
@@ -3377,21 +5985,21 @@ mod tests {
             (
                 HarnessKind::Agy,
                 ".gemini",
-                vec![".gemini/antigravity-cli/brain"],
+                ".gemini/antigravity-cli/brain",
                 vec![".claude", ".codex"],
                 true,
             ),
             (
                 HarnessKind::Claude,
                 ".claude",
-                vec![".claude/projects", ".claude/sessions"],
+                ".claude/projects",
                 vec![".gemini", ".codex"],
                 false,
             ),
             (
                 HarnessKind::Codex,
                 ".codex",
-                vec![".codex/sessions"],
+                ".codex/sessions",
                 vec![".gemini", ".claude"],
                 true,
             ),
@@ -3399,8 +6007,15 @@ mod tests {
 
         let supports_overlay = bwrap_supports_tmp_overlay();
 
-        for (harness, active_dir, expected_sessions, expected_tmpfs, claude_json_masked) in cases {
-            let spec = SandboxSpec {
+        for (harness, active_dir, active_session_rel, expected_tmpfs, claude_json_masked) in cases {
+            let staging =
+                SessionStaging::prepare_with_home(harness, "xh-test", None, Some(&fake_home))
+                    .unwrap();
+            let stage_str = staging.session_dir().to_string_lossy().into_owned();
+
+            // Unstaged (`session_staging_dir: None`): session dir MUST be masked with `--tmpfs`
+            // and NEVER directly `--bind` mounted from host!
+            let unstaged_spec = SandboxSpec {
                 mode: WorkerSandboxMode::Bwrap,
                 harness,
                 job_mode: JobMode::Plan,
@@ -3410,6 +6025,42 @@ mod tests {
                 bwrap_bin: None,
                 pasta_bin: None,
                 config: SandboxConfig::default(),
+                session_staging_dir: None,
+                empty_history_file: None,
+            };
+            let unstaged_argv: Vec<String> = build_bwrap_argv(
+                Path::new("/usr/bin/true"),
+                &[] as &[&str],
+                &unstaged_spec,
+                Some(&fake_home),
+            )
+            .unwrap()
+            .into_iter()
+            .map(|s| s.to_string_lossy().into_owned())
+            .collect();
+
+            let sess_path = fake_home
+                .join(active_session_rel)
+                .to_string_lossy()
+                .into_owned();
+            assert!(
+                unstaged_argv
+                    .windows(2)
+                    .any(|w| w == ["--tmpfs", &sess_path]),
+                "unstaged {harness:?} must mask {sess_path} with --tmpfs"
+            );
+            assert!(
+                !unstaged_argv
+                    .windows(3)
+                    .any(|w| w == ["--bind", &sess_path, &sess_path]),
+                "host session dir {sess_path} must NEVER be directly --bind mounted"
+            );
+
+            // Staged (`session_staging_dir: Some(stage)`): mounts `--bind <stage> <sess_path>`.
+            let spec = SandboxSpec {
+                session_staging_dir: Some(staging.session_dir().to_path_buf()),
+                empty_history_file: Some(staging.empty_history_file().to_path_buf()),
+                ..unstaged_spec
             };
             let argv: Vec<String> = build_bwrap_argv(
                 Path::new("/usr/bin/true"),
@@ -3443,24 +6094,49 @@ mod tests {
                         .any(|w| w == ["--bind", &active_path, &active_path]),
                     "active harness config dir {active_path} must use --tmp-overlay instead of RW --bind"
                 );
-                for rel_sess in expected_sessions {
-                    let sess_path = fake_home.join(rel_sess).to_string_lossy().into_owned();
-                    let sess_idx = argv
-                        .windows(3)
-                        .position(|w| w == ["--bind", &sess_path, &sess_path])
-                        .unwrap_or_else(|| {
-                            panic!("expected RW --bind for session dir {sess_path} on {harness:?}")
-                        });
-                    assert!(
-                        sess_idx > overlay_idx,
-                        "session dir --bind {sess_path} ({sess_idx}) must follow --tmp-overlay ({overlay_idx})"
-                    );
-                }
+                let sess_idx = argv
+                    .windows(3)
+                    .position(|w| w == ["--bind", &stage_str, &sess_path])
+                    .unwrap_or_else(|| {
+                        panic!("expected staging --bind {stage_str} -> {sess_path} on {harness:?}")
+                    });
+                assert!(
+                    sess_idx > overlay_idx,
+                    "session staging --bind {sess_path} ({sess_idx}) must follow --tmp-overlay ({overlay_idx})"
+                );
             } else {
                 assert!(
                     argv.windows(3)
                         .any(|w| w == ["--bind", &active_path, &active_path]),
                     "expected fallback RW --bind for active harness {harness:?} path {active_path}"
+                );
+                assert!(
+                    argv.windows(3)
+                        .any(|w| w == ["--bind", &stage_str, &sess_path]),
+                    "expected fallback staging --bind {stage_str} -> {sess_path} on {harness:?}"
+                );
+            }
+            assert!(
+                !argv
+                    .windows(3)
+                    .any(|w| w == ["--bind", &sess_path, &sess_path]),
+                "host session dir {sess_path} must NEVER be bound directly on {harness:?}"
+            );
+            if harness == HarnessKind::Claude {
+                let claude_sess = fake_home
+                    .join(".claude")
+                    .join("sessions")
+                    .to_string_lossy()
+                    .into_owned();
+                assert!(
+                    argv.windows(2).any(|w| w == ["--tmpfs", &claude_sess]),
+                    "~/.claude/sessions must ALWAYS be masked with --tmpfs"
+                );
+                assert!(
+                    !argv
+                        .windows(3)
+                        .any(|w| w == ["--bind", &claude_sess, &claude_sess]),
+                    "~/.claude/sessions must NEVER be bound directly"
                 );
             }
 
@@ -3522,6 +6198,8 @@ mod tests {
             bwrap_bin: Some(bwrap),
             pasta_bin: None,
             config: SandboxConfig::default(),
+            session_staging_dir: None,
+            empty_history_file: None,
         };
         let mut cmd = build_sandboxed_command(Path::new("/usr/bin/sleep"), &["30"], &spec).unwrap();
         cmd.stdin(Stdio::null())
@@ -3611,6 +6289,8 @@ mod tests {
             bwrap_bin: None,
             pasta_bin: None,
             config,
+            session_staging_dir: None,
+            empty_history_file: None,
         };
 
         // Invalid `agy_gemini_api_key_env` MUST fail closed!
@@ -3886,10 +6566,10 @@ mod tests {
         let _ = fs::remove_dir_all(&fake_home);
     }
 
-    /// N1 & HIGH-1/2 regression: verifies both `--tmp-overlay` mode (`--overlay-src ~/.gemini
-    /// --tmp-overlay ~/.gemini` + selective `--bind ~/.gemini/antigravity-cli/brain`) and legacy
-    /// fallback (`--bind ~/.gemini` + `--bind ~/.gemini/antigravity-cli` BEFORE `--ro-bind
-    /// settings.json`), skipping symlinks cleanly in both modes.
+    /// Verifies both `--tmp-overlay` mode (`--overlay-src ~/.gemini --tmp-overlay ~/.gemini` +
+    /// quarantined `brain/` via staging `--bind` or `--tmpfs`) and legacy fallback (`--bind
+    /// ~/.gemini` + mountpoint-pinned `antigravity-cli` & `config` + `--ro-bind` overlays on
+    /// `settings.json`, `mcp`, `bin`, `builtin`, `GEMINI.md`, `skills`), skipping symlinks cleanly.
     #[test]
     fn agy_bwrap_argv_ro_binds_regular_settings_json_and_skips_symlinks() {
         let fake_home =
@@ -3897,10 +6577,26 @@ mod tests {
         let workdir = fake_home.join("Work").join("proj");
         let agy_dir = fake_home.join(".gemini").join("antigravity-cli");
         let brain_dir = agy_dir.join("brain");
+        let agy_mcp = agy_dir.join("mcp");
+        let agy_bin = agy_dir.join("bin");
+        let agy_builtin = agy_dir.join("builtin");
+        let cfg_dir = fake_home.join(".gemini").join("config");
+        let cfg_skills = cfg_dir.join("skills");
+        let cfg_gemini_md = cfg_dir.join("GEMINI.md");
         fs::create_dir_all(&workdir).unwrap();
         fs::create_dir_all(&brain_dir).unwrap();
+        fs::create_dir_all(&agy_mcp).unwrap();
+        fs::create_dir_all(&agy_bin).unwrap();
+        fs::create_dir_all(&agy_builtin).unwrap();
+        fs::create_dir_all(&cfg_skills).unwrap();
+        fs::write(&cfg_gemini_md, "# global rules\n").unwrap();
         let settings_file = agy_dir.join("settings.json");
         fs::write(&settings_file, r#"{"modelProvider":"antigravity"}"#).unwrap();
+
+        let staging =
+            SessionStaging::prepare_with_home(HarnessKind::Agy, "agy-argv", None, Some(&fake_home))
+                .unwrap();
+        let stage_str = staging.session_dir().to_string_lossy().into_owned();
 
         let spec = SandboxSpec {
             mode: WorkerSandboxMode::Bwrap,
@@ -3912,6 +6608,8 @@ mod tests {
             bwrap_bin: None,
             pasta_bin: None,
             config: SandboxConfig::default(),
+            session_staging_dir: Some(staging.session_dir().to_path_buf()),
+            empty_history_file: Some(staging.empty_history_file().to_path_buf()),
         };
 
         let to_strs = |v: Vec<OsString>| -> Vec<String> {
@@ -3922,10 +6620,12 @@ mod tests {
 
         let gemini_str = fake_home.join(".gemini").to_string_lossy().into_owned();
         let agy_dir_str = agy_dir.to_string_lossy().into_owned();
+        let cfg_dir_str = cfg_dir.to_string_lossy().into_owned();
         let brain_str = brain_dir.to_string_lossy().into_owned();
         let settings_str = settings_file.to_string_lossy().into_owned();
 
-        // 1. `--tmp-overlay` mode: ephemeral overlay on `~/.gemini`, followed by `--bind` on `brain/`.
+        // 1. `--tmp-overlay` mode: ephemeral overlay on `~/.gemini`, followed by staging `--bind`
+        //    on `brain/` (NEVER direct host `--bind brain brain`).
         let overlay_argv = to_strs(
             build_bwrap_argv_with_tmp_overlay(
                 Path::new("/usr/bin/true"),
@@ -3949,11 +6649,17 @@ mod tests {
             .expect("expected --overlay-src ~/.gemini --tmp-overlay ~/.gemini");
         let brain_bind_idx = overlay_argv
             .windows(3)
-            .position(|w| w == ["--bind", &brain_str, &brain_str])
-            .expect("expected --bind ~/.gemini/antigravity-cli/brain");
+            .position(|w| w == ["--bind", &stage_str, &brain_str])
+            .expect("expected staging --bind <stage> ~/.gemini/antigravity-cli/brain");
         assert!(
             brain_bind_idx > overlay_idx,
             "--bind brain ({brain_bind_idx}) MUST appear AFTER --tmp-overlay ~/.gemini ({overlay_idx})"
+        );
+        assert!(
+            !overlay_argv
+                .windows(3)
+                .any(|w| w == ["--bind", &brain_str, &brain_str]),
+            "host brain dir must NEVER be directly --bind mounted"
         );
         assert!(
             !overlay_argv
@@ -3962,9 +6668,9 @@ mod tests {
             "tmp-overlay mode must not emit RW --bind on ~/.gemini"
         );
 
-        // 2. Legacy fallback (`use_tmp_overlay = false`): `--bind ~/.gemini`, then
-        //    `--bind ~/.gemini/antigravity-cli` (blocks parent rename with EBUSY), then
-        //    `--ro-bind settings.json`.
+        // 2. Legacy fallback (`use_tmp_overlay = false`): `--bind ~/.gemini`, mountpoint-pinned
+        //    `antigravity-cli` & `config`, `--ro-bind` overlays on `settings.json`, `mcp`, `bin`,
+        //    `builtin`, `GEMINI.md`, `skills`, AND staging `--bind` on `brain/`.
         let fallback_argv = to_strs(
             build_bwrap_argv_with_tmp_overlay(
                 Path::new("/usr/bin/true"),
@@ -3983,20 +6689,36 @@ mod tests {
             .windows(3)
             .position(|w| w == ["--bind", &agy_dir_str, &agy_dir_str])
             .expect("expected --bind ~/.gemini/antigravity-cli ~/.gemini/antigravity-cli");
-        let ro_idx = fallback_argv
+        let cfg_bind_idx = fallback_argv
             .windows(3)
-            .position(|w| w == ["--ro-bind", &settings_str, &settings_str])
-            .expect("expected --ro-bind settings.json settings.json");
-        assert!(
-            agy_bind_idx > rw_idx,
-            "--bind antigravity-cli ({agy_bind_idx}) MUST appear AFTER --bind ~/.gemini ({rw_idx})"
-        );
-        assert!(
-            ro_idx > agy_bind_idx,
-            "--ro-bind settings.json ({ro_idx}) MUST appear AFTER --bind antigravity-cli ({agy_bind_idx})"
-        );
+            .position(|w| w == ["--bind", &cfg_dir_str, &cfg_dir_str])
+            .expect("expected --bind ~/.gemini/config ~/.gemini/config");
+        assert!(agy_bind_idx > rw_idx);
+        assert!(cfg_bind_idx > rw_idx);
+        for ro_path in [&settings_file, &agy_mcp, &agy_bin, &agy_builtin] {
+            let s = ro_path.to_string_lossy().into_owned();
+            let ro_idx = fallback_argv
+                .windows(3)
+                .position(|w| w == ["--ro-bind", &s, &s])
+                .unwrap_or_else(|| panic!("missing fallback --ro-bind for {s}"));
+            assert!(ro_idx > agy_bind_idx);
+        }
+        for ro_path in [&cfg_gemini_md, &cfg_skills] {
+            let s = ro_path.to_string_lossy().into_owned();
+            let ro_idx = fallback_argv
+                .windows(3)
+                .position(|w| w == ["--ro-bind", &s, &s])
+                .unwrap_or_else(|| panic!("missing fallback --ro-bind for {s}"));
+            assert!(ro_idx > cfg_bind_idx);
+        }
+        let fb_brain_idx = fallback_argv
+            .windows(3)
+            .position(|w| w == ["--bind", &stage_str, &brain_str])
+            .expect("fallback mode must still quarantine brain/ with staging --bind");
+        assert!(fb_brain_idx > agy_bind_idx);
 
-        // 3. Symlinked `settings.json` and symlinked `brain/` MUST be skipped cleanly.
+        // 3. Symlinked `settings.json` MUST be skipped cleanly, while symlinked `brain/` MUST
+        //    fail closed with `HarnessError::InvalidInput`.
         #[cfg(unix)]
         {
             let target = fake_home.join("other.json");
@@ -4004,9 +6726,7 @@ mod tests {
             fs::write(&target, "{}\n").unwrap();
             fs::create_dir_all(&decoy_dir).unwrap();
             fs::remove_file(&settings_file).unwrap();
-            fs::remove_dir(&brain_dir).unwrap();
             std::os::unix::fs::symlink(&target, &settings_file).unwrap();
-            std::os::unix::fs::symlink(&decoy_dir, &brain_dir).unwrap();
 
             let sym_fallback_argv = to_strs(
                 build_bwrap_argv_with_tmp_overlay(
@@ -4025,31 +6745,33 @@ mod tests {
                 "symlinked settings.json must not be --ro-bind mounted"
             );
 
-            let sym_overlay_argv = to_strs(
-                build_bwrap_argv_with_tmp_overlay(
+            fs::remove_dir(&brain_dir).unwrap();
+            std::os::unix::fs::symlink(&decoy_dir, &brain_dir).unwrap();
+            for use_overlay in [false, true] {
+                let err = build_bwrap_argv_with_tmp_overlay(
                     Path::new("/usr/bin/true"),
                     &[] as &[&str],
                     &spec,
                     Some(&fake_home),
-                    true,
+                    use_overlay,
                 )
-                .unwrap(),
-            );
-            assert!(
-                !sym_overlay_argv
-                    .windows(3)
-                    .any(|w| w == ["--bind", &brain_str, &brain_str]),
-                "symlinked brain dir must not be --bind mounted"
-            );
+                .unwrap_err();
+                assert!(
+                    matches!(err, HarnessError::InvalidInput(_))
+                        && err.to_string().contains("symlinked harness path"),
+                    "symlinked brain dir must fail closed (overlay={use_overlay}), got: {err:?}"
+                );
+            }
         }
 
+        drop(staging);
         let _ = fs::remove_dir_all(&fake_home);
     }
 
-    /// N1 & HIGH-1/2 live penetration test: inside real `bwrap`, `agy` CAN read `settings.json`
-    /// and persist session transcripts under `~/.gemini/antigravity-cli/brain/`, while tampering
-    /// with `settings.json`, unlinking it, creating nonexistent `GEMINI.md`, or renaming
-    /// `~/.gemini/antigravity-cli` NEVER mutates the host.
+    /// Live penetration test: inside real `bwrap`, `agy` CAN read `settings.json` and write
+    /// transcripts into its staged `brain/` (which land in `SessionStaging` rather than directly
+    /// mutating host `brain/`), while tampering with `settings.json`, unlinking it, creating
+    /// nonexistent `GEMINI.md`, or renaming `~/.gemini/antigravity-cli` NEVER mutates the host.
     #[tokio::test]
     async fn bwrap_agy_settings_json_is_read_only_and_cannot_be_tampered() {
         let Some(bwrap) = host_bwrap_or_skip() else {
@@ -4068,6 +6790,10 @@ mod tests {
         let original = r#"{"modelProvider":"antigravity"}"#;
         fs::write(&settings_file, original).unwrap();
 
+        let staging =
+            SessionStaging::prepare_with_home(HarnessKind::Agy, "agy-live", None, Some(&fake_home))
+                .unwrap();
+
         let spec = SandboxSpec {
             mode: WorkerSandboxMode::Bwrap,
             harness: HarnessKind::Agy,
@@ -4078,6 +6804,8 @@ mod tests {
             bwrap_bin: Some(bwrap),
             pasta_bin: None,
             config: SandboxConfig::default(),
+            session_staging_dir: Some(staging.session_dir().to_path_buf()),
+            empty_history_file: Some(staging.empty_history_file().to_path_buf()),
         };
 
         // 1. Reading settings.json succeeds.
@@ -4094,7 +6822,8 @@ mod tests {
         assert!(cat_out.status.success());
         assert_eq!(String::from_utf8_lossy(&cat_out.stdout), original);
 
-        // 2. Writing a session transcript file in `~/.gemini/antigravity-cli/brain/` DOES persist!
+        // 2. Writing a session transcript inside `~/.gemini/antigravity-cli/brain/` lands ONLY in
+        //    private staging (NOT directly on host `brain/`)!
         let brain_transcript = brain_dir.join("session_transcript.json");
         let touch_brain = build_sandboxed_command_with_home(
             Path::new("/usr/bin/touch"),
@@ -4108,10 +6837,14 @@ mod tests {
         .unwrap();
         assert!(
             touch_brain.status.success(),
-            "brain/ transcript dir must be writable: {}",
+            "staged brain/ transcript dir must be writable inside sandbox: {}",
             String::from_utf8_lossy(&touch_brain.stderr)
         );
-        assert!(brain_transcript.is_file());
+        assert!(staging.session_dir().join("session_transcript.json").is_file());
+        assert!(
+            !brain_transcript.exists(),
+            "writes to staged brain/ must NEVER touch host directly before commit"
+        );
 
         // 3. Overwriting/unlinking `settings.json`, creating nonexistent `GEMINI.md`, or moving
         //    `~/.gemini/antigravity-cli` NEVER mutates host files!
@@ -4192,6 +6925,7 @@ mod tests {
         assert!(!moved_agy.exists());
         assert_eq!(fs::read_to_string(&settings_file).unwrap(), original);
 
+        drop(staging);
         let _ = fs::remove_dir_all(&fake_home);
     }
 
@@ -4255,6 +6989,8 @@ mod tests {
                     isolate_worker_loopback: true,
                     ..SandboxConfig::default()
                 },
+                session_staging_dir: None,
+                empty_history_file: None,
             };
             let inner = build_bwrap_command(
                 Path::new("/usr/bin/bwrap"),
@@ -4336,6 +7072,8 @@ mod tests {
                 isolate_worker_loopback: false,
                 ..SandboxConfig::default()
             },
+            session_staging_dir: None,
+            empty_history_file: None,
         };
         assert_eq!(resolve_effective_pasta(&disabled_spec), None);
 
@@ -4408,6 +7146,8 @@ mod tests {
                 isolate_worker_loopback: true,
                 ..SandboxConfig::default()
             },
+            session_staging_dir: None,
+            empty_history_file: None,
         };
         let started = Instant::now();
         let iso_out = build_sandboxed_command_with_home(
@@ -4493,6 +7233,8 @@ mod tests {
                 bwrap_bin: None,
                 pasta_bin: None,
                 config: SandboxConfig::default(),
+                session_staging_dir: None,
+                empty_history_file: None,
             };
             let sensitive_goal =
                 "inspect ${HOME} and $GEMINI_API_KEY with literal $$ top-secret-goal";
@@ -4518,6 +7260,8 @@ mod tests {
                 bwrap_bin: Some(PathBuf::from("/usr/bin/bwrap")),
                 pasta_bin: None,
                 config: SandboxConfig::default(),
+                session_staging_dir: None,
+                empty_history_file: None,
             };
             let inner_bwrap = build_bwrap_command(
                 Path::new("/usr/bin/bwrap"),
@@ -4866,6 +7610,8 @@ mod tests {
             bwrap_bin: Some(PathBuf::from("/usr/bin/bwrap")),
             pasta_bin: None,
             config: SandboxConfig::default(),
+            session_staging_dir: None,
+            empty_history_file: None,
         };
         let bwrap_argv: Vec<String> = build_bwrap_argv(
             Path::new("/usr/bin/true"),
@@ -5027,6 +7773,8 @@ mod tests {
                     bwrap_bin: None,
                     pasta_bin: None,
                     config: bad_cfg.clone(),
+                    session_staging_dir: None,
+                    empty_history_file: None,
                 };
                 assert!(
                     matches!(
@@ -5141,6 +7889,8 @@ mod tests {
                 bwrap_bin: None,
                 pasta_bin: None,
                 config: cfg.clone(),
+                session_staging_dir: None,
+                empty_history_file: None,
             };
             let argv: Vec<String> = build_bwrap_argv(
                 Path::new("/usr/bin/env"),
@@ -5363,6 +8113,8 @@ mod tests {
             bwrap_bin: None,
             pasta_bin: None,
             config,
+            session_staging_dir: None,
+            empty_history_file: None,
         };
 
         let (
@@ -5532,19 +8284,41 @@ mod tests {
         let workdir = fake_home.join("Work").join("proj");
         let claude_dir = fake_home.join(".claude");
         let claude_hooks = claude_dir.join("hooks");
+        let claude_plugins = claude_dir.join("plugins");
+        let claude_agents = claude_dir.join("agents");
+        let claude_commands = claude_dir.join("commands");
+        let claude_skills = claude_dir.join("skills");
         let claude_projects = claude_dir.join("projects");
         let claude_sessions = claude_dir.join("sessions");
+        let claude_plans = claude_dir.join("plans");
+        let claude_history = claude_dir.join("history.jsonl");
         let claude_json = fake_home.join(".claude.json");
         let codex_dir = fake_home.join(".codex");
         let codex_hooks = codex_dir.join("hooks");
+        let codex_skills = codex_dir.join("skills");
         let codex_sessions = codex_dir.join("sessions");
+        let codex_archived = codex_dir.join("archived_sessions");
+        let codex_history = codex_dir.join("history.jsonl");
         fs::create_dir_all(&workdir).unwrap();
-        fs::create_dir_all(&claude_hooks).unwrap();
-        fs::create_dir_all(&claude_projects).unwrap();
-        fs::create_dir_all(&claude_sessions).unwrap();
+        for dir in [
+            &claude_hooks,
+            &claude_plugins,
+            &claude_agents,
+            &claude_commands,
+            &claude_skills,
+            &claude_projects,
+            &claude_sessions,
+            &claude_plans,
+            &codex_hooks,
+            &codex_skills,
+            &codex_sessions,
+            &codex_archived,
+        ] {
+            fs::create_dir_all(dir).unwrap();
+        }
         fs::write(&claude_json, "{\"mcpServers\":{}}\n").unwrap();
-        fs::create_dir_all(&codex_hooks).unwrap();
-        fs::create_dir_all(&codex_sessions).unwrap();
+        fs::write(&claude_history, "{\"display\":\"secret\"}\n").unwrap();
+        fs::write(&codex_history, "{\"text\":\"secret\"}\n").unwrap();
 
         let claude_settings = claude_dir.join("settings.json");
         let claude_local = claude_dir.join("settings.local.json");
@@ -5557,6 +8331,21 @@ mod tests {
         fs::write(&claude_md, "# instructions\n").unwrap();
         fs::write(&codex_config, "model = \"o3\"\n").unwrap();
         fs::write(&codex_hooks_json, "{}\n").unwrap();
+
+        let claude_staging = SessionStaging::prepare_with_home(
+            HarnessKind::Claude,
+            "cc-argv-claude",
+            None,
+            Some(&fake_home),
+        )
+        .unwrap();
+        let codex_staging = SessionStaging::prepare_with_home(
+            HarnessKind::Codex,
+            "cc-argv-codex",
+            None,
+            Some(&fake_home),
+        )
+        .unwrap();
 
         let to_strs = |v: Vec<OsString>| -> Vec<String> {
             v.into_iter()
@@ -5574,9 +8363,13 @@ mod tests {
             bwrap_bin: None,
             pasta_bin: None,
             config: SandboxConfig::default(),
+            session_staging_dir: Some(claude_staging.session_dir().to_path_buf()),
+            empty_history_file: Some(claude_staging.empty_history_file().to_path_buf()),
         };
         let codex_spec = SandboxSpec {
             harness: HarnessKind::Codex,
+            session_staging_dir: Some(codex_staging.session_dir().to_path_buf()),
+            empty_history_file: Some(codex_staging.empty_history_file().to_path_buf()),
             ..claude_spec.clone()
         };
 
@@ -5584,11 +8377,27 @@ mod tests {
         let claude_json_str = claude_json.to_string_lossy().into_owned();
         let claude_projects_str = claude_projects.to_string_lossy().into_owned();
         let claude_sessions_str = claude_sessions.to_string_lossy().into_owned();
+        let claude_plans_str = claude_plans.to_string_lossy().into_owned();
+        let claude_history_str = claude_history.to_string_lossy().into_owned();
+        let claude_stage_str = claude_staging.session_dir().to_string_lossy().into_owned();
+        let claude_empty_hist_str = claude_staging
+            .empty_history_file()
+            .to_string_lossy()
+            .into_owned();
         let codex_dir_str = codex_dir.to_string_lossy().into_owned();
         let codex_sessions_str = codex_sessions.to_string_lossy().into_owned();
+        let codex_archived_str = codex_archived.to_string_lossy().into_owned();
+        let codex_history_str = codex_history.to_string_lossy().into_owned();
+        let codex_stage_str = codex_staging.session_dir().to_string_lossy().into_owned();
+        let codex_empty_hist_str = codex_staging
+            .empty_history_file()
+            .to_string_lossy()
+            .into_owned();
 
-        // 1. `--tmp-overlay` mode: ephemeral overlay on config dirs, selective RW `--bind` ONLY
-        //    on session transcript subdirs, and strictly `--ro-bind` on `~/.claude.json`.
+        // 1. `--tmp-overlay` mode: ephemeral overlay on config dirs, `--tmpfs` on
+        //    `~/.claude/sessions` & state subdirs, staging `--bind` on `projects`/`sessions`
+        //    (NEVER direct host `--bind`), empty history `--bind`, and strictly `--ro-bind` on
+        //    `~/.claude.json`.
         let claude_overlay_argv = to_strs(
             build_bwrap_argv_with_tmp_overlay(
                 Path::new("/usr/bin/true"),
@@ -5616,13 +8425,29 @@ mod tests {
                 .any(|w| w == ["--bind", &claude_dir_str, &claude_dir_str]),
             "~/.claude must not be bound RW in --tmp-overlay mode"
         );
-        for sess in [&claude_projects_str, &claude_sessions_str] {
-            let idx = claude_overlay_argv
+        let sess_tmpfs_idx = claude_overlay_argv
+            .windows(2)
+            .position(|w| w == ["--tmpfs", &claude_sessions_str])
+            .expect("expected --tmpfs ~/.claude/sessions");
+        assert!(sess_tmpfs_idx > claude_ov_idx);
+        assert!(claude_overlay_argv
+            .windows(2)
+            .any(|w| w == ["--tmpfs", &claude_plans_str]));
+        assert!(claude_overlay_argv
+            .windows(3)
+            .any(|w| w == ["--bind", &claude_empty_hist_str, &claude_history_str]));
+        let proj_stage_idx = claude_overlay_argv
+            .windows(3)
+            .position(|w| w == ["--bind", &claude_stage_str, &claude_projects_str])
+            .expect("expected staging --bind for ~/.claude/projects");
+        assert!(proj_stage_idx > claude_ov_idx);
+        assert!(
+            !claude_overlay_argv
                 .windows(3)
-                .position(|w| w == ["--bind", sess, sess])
-                .unwrap_or_else(|| panic!("expected --bind for Claude session dir {sess}"));
-            assert!(idx > claude_ov_idx);
-        }
+                .any(|w| w == ["--bind", &claude_projects_str, &claude_projects_str]
+                    || w == ["--bind", &claude_sessions_str, &claude_sessions_str]),
+            "host ~/.claude/projects and ~/.claude/sessions must NEVER be bound directly"
+        );
         assert!(
             claude_overlay_argv
                 .windows(3)
@@ -5659,12 +8484,22 @@ mod tests {
             .expect("expected --overlay-src/--tmp-overlay on ~/.codex");
         let codex_sess_idx = codex_overlay_argv
             .windows(3)
-            .position(|w| w == ["--bind", &codex_sessions_str, &codex_sessions_str])
-            .expect("expected --bind for ~/.codex/sessions");
+            .position(|w| w == ["--bind", &codex_stage_str, &codex_sessions_str])
+            .expect("expected staging --bind for ~/.codex/sessions");
         assert!(codex_sess_idx > codex_ov_idx);
+        assert!(!codex_overlay_argv
+            .windows(3)
+            .any(|w| w == ["--bind", &codex_sessions_str, &codex_sessions_str]));
+        assert!(codex_overlay_argv
+            .windows(2)
+            .any(|w| w == ["--tmpfs", &codex_archived_str]));
+        assert!(codex_overlay_argv
+            .windows(3)
+            .any(|w| w == ["--bind", &codex_empty_hist_str, &codex_history_str]));
 
-        // 2. Legacy fallback (`use_tmp_overlay = false`): `--bind` + `--ro-bind` overlays on
-        //    existing config/hooks, and `~/.claude.json` STILL strictly `--ro-bind`.
+        // 2. Legacy fallback (`use_tmp_overlay = false`): `--bind` + expanded `--ro-bind` overlays
+        //    (including Claude `plugins`, `agents`, `commands`, `skills` and Codex `skills`),
+        //    `~/.claude.json` STILL strictly `--ro-bind`, AND full `--tmpfs`/staging quarantine!
         let claude_fallback_argv = to_strs(
             build_bwrap_argv_with_tmp_overlay(
                 Path::new("/usr/bin/true"),
@@ -5679,7 +8514,16 @@ mod tests {
             .windows(3)
             .position(|w| w == ["--bind", &claude_dir_str, &claude_dir_str])
             .expect("expected fallback --bind ~/.claude ~/.claude");
-        for ro_path in [&claude_settings, &claude_local, &claude_md, &claude_hooks] {
+        for ro_path in [
+            &claude_settings,
+            &claude_local,
+            &claude_md,
+            &claude_hooks,
+            &claude_plugins,
+            &claude_agents,
+            &claude_commands,
+            &claude_skills,
+        ] {
             let s = ro_path.to_string_lossy().into_owned();
             let ro_idx = claude_fallback_argv
                 .windows(3)
@@ -5690,6 +8534,12 @@ mod tests {
                 "--ro-bind {s} ({ro_idx}) MUST appear AFTER --bind ~/.claude ({claude_rw_idx})"
             );
         }
+        assert!(claude_fallback_argv
+            .windows(2)
+            .any(|w| w == ["--tmpfs", &claude_sessions_str]));
+        assert!(claude_fallback_argv
+            .windows(3)
+            .any(|w| w == ["--bind", &claude_stage_str, &claude_projects_str]));
         assert!(
             claude_fallback_argv
                 .windows(3)
@@ -5717,7 +8567,7 @@ mod tests {
             .windows(3)
             .position(|w| w == ["--bind", &codex_dir_str, &codex_dir_str])
             .expect("expected fallback --bind ~/.codex ~/.codex");
-        for ro_path in [&codex_config, &codex_hooks_json, &codex_hooks] {
+        for ro_path in [&codex_config, &codex_hooks_json, &codex_hooks, &codex_skills] {
             let s = ro_path.to_string_lossy().into_owned();
             let ro_idx = codex_fallback_argv
                 .windows(3)
@@ -5728,8 +8578,12 @@ mod tests {
                 "--ro-bind {s} ({ro_idx}) MUST appear AFTER --bind ~/.codex ({codex_rw_idx})"
             );
         }
+        assert!(codex_fallback_argv
+            .windows(3)
+            .any(|w| w == ["--bind", &codex_stage_str, &codex_sessions_str]));
 
-        // 3. Symlinked settings/config/hooks/session dirs MUST be skipped cleanly (never followed).
+        // 3. Symlinked settings/config/hooks MUST be skipped cleanly, while symlinked session
+        //    dirs (`~/.claude/projects`, `~/.codex/sessions`) MUST fail closed!
         #[cfg(unix)]
         {
             let decoy_file = fake_home.join("decoy.txt");
@@ -5738,16 +8592,12 @@ mod tests {
             fs::create_dir_all(&decoy_dir).unwrap();
             fs::remove_file(&claude_settings).unwrap();
             fs::remove_dir(&claude_hooks).unwrap();
-            fs::remove_dir(&claude_projects).unwrap();
             fs::remove_file(&claude_json).unwrap();
             fs::remove_file(&codex_config).unwrap();
-            fs::remove_dir(&codex_sessions).unwrap();
             std::os::unix::fs::symlink(&decoy_file, &claude_settings).unwrap();
             std::os::unix::fs::symlink(&decoy_dir, &claude_hooks).unwrap();
-            std::os::unix::fs::symlink(&decoy_dir, &claude_projects).unwrap();
             std::os::unix::fs::symlink(&decoy_file, &claude_json).unwrap();
             std::os::unix::fs::symlink(&decoy_file, &codex_config).unwrap();
-            std::os::unix::fs::symlink(&decoy_dir, &codex_sessions).unwrap();
 
             let claude_sym_fallback = to_strs(
                 build_bwrap_argv_with_tmp_overlay(
@@ -5769,23 +8619,6 @@ mod tests {
                 );
             }
 
-            let claude_sym_overlay = to_strs(
-                build_bwrap_argv_with_tmp_overlay(
-                    Path::new("/usr/bin/true"),
-                    &[] as &[&str],
-                    &claude_spec,
-                    Some(&fake_home),
-                    true,
-                )
-                .unwrap(),
-            );
-            assert!(
-                !claude_sym_overlay
-                    .windows(3)
-                    .any(|w| w == ["--bind", &claude_projects_str, &claude_projects_str]),
-                "symlinked ~/.claude/projects must not be --bind mounted"
-            );
-
             let codex_sym_fallback = to_strs(
                 build_bwrap_argv_with_tmp_overlay(
                     Path::new("/usr/bin/true"),
@@ -5804,24 +8637,44 @@ mod tests {
                 "symlinked ~/.codex/config.toml must not be --ro-bind mounted"
             );
 
-            let codex_sym_overlay = to_strs(
-                build_bwrap_argv_with_tmp_overlay(
+            fs::remove_dir(&claude_projects).unwrap();
+            fs::remove_dir(&codex_sessions).unwrap();
+            std::os::unix::fs::symlink(&decoy_dir, &claude_projects).unwrap();
+            std::os::unix::fs::symlink(&decoy_dir, &codex_sessions).unwrap();
+
+            for use_overlay in [false, true] {
+                let c_err = build_bwrap_argv_with_tmp_overlay(
+                    Path::new("/usr/bin/true"),
+                    &[] as &[&str],
+                    &claude_spec,
+                    Some(&fake_home),
+                    use_overlay,
+                )
+                .unwrap_err();
+                assert!(
+                    matches!(c_err, HarnessError::InvalidInput(_))
+                        && c_err.to_string().contains("symlinked harness path"),
+                    "symlinked ~/.claude/projects must fail closed (overlay={use_overlay}), got: {c_err:?}"
+                );
+
+                let x_err = build_bwrap_argv_with_tmp_overlay(
                     Path::new("/usr/bin/true"),
                     &[] as &[&str],
                     &codex_spec,
                     Some(&fake_home),
-                    true,
+                    use_overlay,
                 )
-                .unwrap(),
-            );
-            assert!(
-                !codex_sym_overlay
-                    .windows(3)
-                    .any(|w| w == ["--bind", &codex_sessions_str, &codex_sessions_str]),
-                "symlinked ~/.codex/sessions must not be --bind mounted"
-            );
+                .unwrap_err();
+                assert!(
+                    matches!(x_err, HarnessError::InvalidInput(_))
+                        && x_err.to_string().contains("symlinked harness path"),
+                    "symlinked ~/.codex/sessions must fail closed (overlay={use_overlay}), got: {x_err:?}"
+                );
+            }
         }
 
+        drop(claude_staging);
+        drop(codex_staging);
         let _ = fs::remove_dir_all(&fake_home);
     }
 
@@ -5874,6 +8727,28 @@ mod tests {
         let agy_orig = r#"{"modelProvider":"antigravity"}"#;
         fs::write(&agy_settings, agy_orig).unwrap();
 
+        let claude_staging = SessionStaging::prepare_with_home(
+            HarnessKind::Claude,
+            "cc-live-claude",
+            None,
+            Some(&fake_home),
+        )
+        .unwrap();
+        let codex_staging = SessionStaging::prepare_with_home(
+            HarnessKind::Codex,
+            "cc-live-codex",
+            None,
+            Some(&fake_home),
+        )
+        .unwrap();
+        let agy_staging = SessionStaging::prepare_with_home(
+            HarnessKind::Agy,
+            "cc-live-agy",
+            None,
+            Some(&fake_home),
+        )
+        .unwrap();
+
         let claude_spec = SandboxSpec {
             mode: WorkerSandboxMode::Bwrap,
             harness: HarnessKind::Claude,
@@ -5884,31 +8759,50 @@ mod tests {
             bwrap_bin: Some(bwrap.clone()),
             pasta_bin: None,
             config: SandboxConfig::default(),
+            session_staging_dir: Some(claude_staging.session_dir().to_path_buf()),
+            empty_history_file: Some(claude_staging.empty_history_file().to_path_buf()),
         };
         let codex_spec = SandboxSpec {
             harness: HarnessKind::Codex,
+            session_staging_dir: Some(codex_staging.session_dir().to_path_buf()),
+            empty_history_file: Some(codex_staging.empty_history_file().to_path_buf()),
             ..claude_spec.clone()
         };
         let agy_spec = SandboxSpec {
             harness: HarnessKind::Agy,
+            session_staging_dir: Some(agy_staging.session_dir().to_path_buf()),
+            empty_history_file: Some(agy_staging.empty_history_file().to_path_buf()),
             ..claude_spec.clone()
         };
 
         let payload = workdir.join("payload.txt");
         fs::write(&payload, "pwned\n").unwrap();
 
-        // (e) Writing session transcript files inside `~/.claude/projects/`, `~/.claude/sessions/`,
-        //     `~/.codex/sessions/`, and `~/.gemini/antigravity-cli/brain/` DOES persist to host!
+        // (e) Writing session transcript files inside `~/.claude/projects/`, `~/.codex/sessions/`,
+        //     and `~/.gemini/antigravity-cli/brain/` lands in private staging (NEVER directly on
+        //     host), while `~/.claude/sessions/` writes are ephemeral tmpfs and disappear!
         let claude_proj_transcript = claude_projects.join("transcript.jsonl");
         let claude_sess_transcript = claude_sessions.join("session.json");
         let codex_sess_transcript = codex_sessions.join("session.jsonl");
         let agy_brain_transcript = agy_brain.join("transcript.jsonl");
 
-        for (spec, path) in [
-            (&claude_spec, &claude_proj_transcript),
-            (&claude_spec, &claude_sess_transcript),
-            (&codex_spec, &codex_sess_transcript),
-            (&agy_spec, &agy_brain_transcript),
+        for (spec, path, staged_expected) in [
+            (
+                &claude_spec,
+                &claude_proj_transcript,
+                Some(claude_staging.session_dir().join("transcript.jsonl")),
+            ),
+            (&claude_spec, &claude_sess_transcript, None),
+            (
+                &codex_spec,
+                &codex_sess_transcript,
+                Some(codex_staging.session_dir().join("session.jsonl")),
+            ),
+            (
+                &agy_spec,
+                &agy_brain_transcript,
+                Some(agy_staging.session_dir().join("transcript.jsonl")),
+            ),
         ] {
             let out = build_sandboxed_command_with_home(
                 Path::new("/usr/bin/touch"),
@@ -5922,15 +8816,22 @@ mod tests {
             .unwrap();
             assert!(
                 out.status.success(),
-                "session transcript path {} must be writable: {}",
+                "quarantined session path {} must be writable inside sandbox: {}",
                 path.display(),
                 String::from_utf8_lossy(&out.stderr)
             );
             assert!(
-                path.is_file(),
-                "session transcript {} MUST persist to host",
+                !path.exists(),
+                "host session path {} must NEVER be written directly before commit",
                 path.display()
             );
+            if let Some(staged_path) = staged_expected {
+                assert!(
+                    staged_path.is_file(),
+                    "expected staged write at {}",
+                    staged_path.display()
+                );
+            }
         }
 
         // (a) Tampering with EXISTING `~/.claude/settings.json`, `~/.claude/hooks/existing.sh`,
@@ -6061,6 +8962,9 @@ mod tests {
             }
         }
 
+        drop(claude_staging);
+        drop(codex_staging);
+        drop(agy_staging);
         let _ = fs::remove_dir_all(&fake_home);
     }
 
@@ -6085,6 +8989,8 @@ mod tests {
             bwrap_bin: Some(missing_bwrap.clone()),
             pasta_bin: None,
             config: SandboxConfig::default(),
+            session_staging_dir: None,
+            empty_history_file: None,
         };
         let err = build_sandboxed_command_with_home(
             Path::new("/usr/bin/env"),
@@ -6306,6 +9212,8 @@ mod tests {
             bwrap_bin: None,
             pasta_bin: None,
             config: SandboxConfig::default(),
+            session_staging_dir: None,
+            empty_history_file: None,
         };
 
         let argv: Vec<String> = build_bwrap_argv(
@@ -6425,6 +9333,8 @@ mod tests {
             bwrap_bin: Some(bwrap),
             pasta_bin: None,
             config: SandboxConfig::default(),
+            session_staging_dir: None,
+            empty_history_file: None,
         };
 
         // 1. Normal workspace files remain writable and `git status` keeps working.
@@ -6600,6 +9510,8 @@ mod tests {
             bwrap_bin: None,
             pasta_bin: None,
             config: default_cfg,
+            session_staging_dir: None,
+            empty_history_file: None,
         };
         let argv: Vec<String> = build_bwrap_argv(
             Path::new("/usr/bin/true"),
@@ -6669,5 +9581,2572 @@ mod tests {
             .contains(&OsString::from(custom_brain_key)));
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    /// Live `bwrap` cross-session read quarantine: pre-populates foreign Claude sessions, `.key`
+    /// files, `memory/MEMORY.md`, `history.jsonl`, cross-session state subdirs, Codex rollouts &
+    /// `history.jsonl`, and Agy coordinator `board.jsonl` / `persistent_terminals` / `worktrees`
+    /// on fake host -> proves NONE are readable inside `bwrap` (ENOENT / 0-byte empty) and that
+    /// `SessionStaging` itself is invisible at its host path.
+    #[tokio::test]
+    async fn bwrap_cross_session_read_quarantine_blocks_foreign_sessions_keys_memory_and_history() {
+        let Some(bwrap) = host_bwrap_or_skip() else {
+            return;
+        };
+        let raw_home =
+            std::env::temp_dir().join(format!("orca-sandbox-readq-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&raw_home).unwrap();
+        let fake_home = fs::canonicalize(&raw_home).unwrap();
+        let workdir = fake_home.join("Work").join("proj");
+        fs::create_dir_all(&workdir).unwrap();
+
+        // Populate sensitive host Claude state.
+        let claude_dir = fake_home.join(".claude");
+        let claude_sessions = claude_dir.join("sessions");
+        let claude_key = claude_sessions.join("12345.deadbeef.key");
+        let claude_mem_dir = claude_dir
+            .join("projects")
+            .join("-home-orca")
+            .join("memory");
+        let claude_mem = claude_mem_dir.join("MEMORY.md");
+        let claude_other_dir = claude_dir
+            .join("projects")
+            .join("-home-orca-Work-orca");
+        let claude_other = claude_other_dir.join("other-session.jsonl");
+        let claude_history = claude_dir.join("history.jsonl");
+        let claude_daemon_key = claude_dir.join("daemon").join("control.key");
+        let claude_session_env = claude_dir
+            .join("session-env")
+            .join("prev-uuid")
+            .join("env");
+        let claude_daemon_log = claude_dir.join("daemon.log");
+        fs::create_dir_all(&claude_sessions).unwrap();
+        fs::create_dir_all(&claude_mem_dir).unwrap();
+        fs::create_dir_all(&claude_other_dir).unwrap();
+        fs::create_dir_all(claude_daemon_key.parent().unwrap()).unwrap();
+        fs::create_dir_all(claude_session_env.parent().unwrap()).unwrap();
+        fs::write(&claude_key, "live-claude-session-secret-key\n").unwrap();
+        fs::write(&claude_mem, "private-user-memory-secret\n").unwrap();
+        fs::write(&claude_other, "{\"msg\":\"foreign-claude-turn\"}\n").unwrap();
+        let claude_hist_orig = "{\"display\":\"secret prior claude prompt\"}\n";
+        fs::write(&claude_history, claude_hist_orig).unwrap();
+        fs::write(&claude_daemon_key, "claude-daemon-control-key-secret\n").unwrap();
+        fs::write(&claude_session_env, "SECRET_ENV=1\n").unwrap();
+        let claude_daemon_log_orig = "sensitive daemon log entry\n";
+        fs::write(&claude_daemon_log, claude_daemon_log_orig).unwrap();
+        let mut claude_state_files = Vec::new();
+        for sub in CLAUDE_QUARANTINE_SUBDIRS {
+            let sub_dir = claude_dir.join(sub);
+            fs::create_dir_all(&sub_dir).unwrap();
+            let f = sub_dir.join("secret.txt");
+            fs::write(&f, format!("secret-in-{sub}\n")).unwrap();
+            claude_state_files.push(f);
+        }
+
+        // Populate sensitive host Codex state.
+        let codex_dir = fake_home.join(".codex");
+        let codex_date_dir = codex_dir
+            .join("sessions")
+            .join("2026")
+            .join("12")
+            .join("01");
+        let codex_other = codex_date_dir.join("rollout-2026-12-01-other-codex-0001.jsonl");
+        let codex_archived = codex_dir
+            .join("archived_sessions")
+            .join("rollout-2026-12-01-archived-codex-0001.jsonl");
+        let codex_history = codex_dir.join("history.jsonl");
+        let codex_memory = codex_dir.join("memories").join("mem.md");
+        let codex_state_sqlite = codex_dir.join("state_1.sqlite");
+        let codex_logs_sqlite = codex_dir.join("logs_1.sqlite-wal");
+        fs::create_dir_all(&codex_date_dir).unwrap();
+        fs::create_dir_all(codex_archived.parent().unwrap()).unwrap();
+        fs::create_dir_all(codex_memory.parent().unwrap()).unwrap();
+        fs::write(&codex_other, "{\"msg\":\"foreign-codex-turn\"}\n").unwrap();
+        fs::write(&codex_archived, "{\"msg\":\"archived-codex-turn\"}\n").unwrap();
+        let codex_hist_orig = "{\"text\":\"secret prior codex prompt\"}\n";
+        fs::write(&codex_history, codex_hist_orig).unwrap();
+        fs::write(&codex_memory, "secret codex cross-session memory\n").unwrap();
+        fs::write(&codex_state_sqlite, "sqlite-secret-codex-state\n").unwrap();
+        fs::write(&codex_logs_sqlite, "sqlite-secret-codex-logs\n").unwrap();
+        let mut codex_state_files = Vec::new();
+        for sub in CODEX_QUARANTINE_SUBDIRS {
+            let sub_dir = codex_dir.join(sub);
+            fs::create_dir_all(&sub_dir).unwrap();
+            let f = sub_dir.join("secret.txt");
+            fs::write(&f, format!("secret-in-codex-{sub}\n")).unwrap();
+            codex_state_files.push(f);
+        }
+
+        // Populate sensitive host Agy state.
+        let agy_dir = fake_home.join(".gemini").join("antigravity-cli");
+        let agy_coord_dir = agy_dir.join("brain").join("coordinator-conv");
+        let agy_board = agy_coord_dir.join("board.jsonl");
+        let agy_term = agy_dir.join("persistent_terminals").join("term.log");
+        let agy_wt = agy_dir.join("worktrees").join("wt1").join("secret.txt");
+        let agy_daemon_sock = agy_dir.join("daemon").join("sock");
+        fs::create_dir_all(&agy_coord_dir).unwrap();
+        fs::create_dir_all(agy_term.parent().unwrap()).unwrap();
+        fs::create_dir_all(agy_wt.parent().unwrap()).unwrap();
+        fs::create_dir_all(agy_daemon_sock.parent().unwrap()).unwrap();
+        fs::write(&agy_board, "{\"seq\":1,\"text\":\"secret-board\"}\n").unwrap();
+        fs::write(&agy_term, "secret-terminal-log\n").unwrap();
+        fs::write(&agy_wt, "secret-worktree-file\n").unwrap();
+        fs::write(&agy_daemon_sock, "secret-agy-daemon-token\n").unwrap();
+
+        let no_pasta_cfg = SandboxConfig {
+            isolate_worker_loopback: false,
+            ..SandboxConfig::default()
+        };
+
+        // --- Claude read quarantine ---
+        let claude_staging = SessionStaging::prepare_with_home(
+            HarnessKind::Claude,
+            "readq-claude",
+            None,
+            Some(&fake_home),
+        )
+        .unwrap();
+        let claude_spec = SandboxSpec {
+            mode: WorkerSandboxMode::Bwrap,
+            harness: HarnessKind::Claude,
+            job_mode: JobMode::Plan,
+            exec_workdir: workdir.clone(),
+            worktree_path: None,
+            worktree_git_admin_dir: None,
+            bwrap_bin: Some(bwrap.clone()),
+            pasta_bin: None,
+            config: no_pasta_cfg.clone(),
+            session_staging_dir: Some(claude_staging.session_dir().to_path_buf()),
+            empty_history_file: Some(claude_staging.empty_history_file().to_path_buf()),
+        };
+
+        for unreadable in [
+            &claude_key,
+            &claude_mem,
+            &claude_other,
+            &claude_daemon_key,
+            &claude_session_env,
+            &codex_other,
+            &agy_board,
+        ]
+        .into_iter()
+        .chain(claude_state_files.iter())
+        {
+            let out = build_sandboxed_command_with_home(
+                Path::new("/usr/bin/cat"),
+                &[unreadable],
+                &claude_spec,
+                Some(&fake_home),
+            )
+            .unwrap()
+            .output()
+            .await
+            .unwrap();
+            assert!(
+                !out.status.success(),
+                "Claude sandbox MUST NOT read {}",
+                unreadable.display()
+            );
+        }
+
+        // Claude daemon.log is masked with `--ro-bind /dev/null`, which returns EACCES under
+        // MS_NODEV or 0-byte EOF — leaking 0 bytes in both cases — and host remains untouched.
+        let cat_dlog = build_sandboxed_command_with_home(
+            Path::new("/usr/bin/cat"),
+            &[&claude_daemon_log],
+            &claude_spec,
+            Some(&fake_home),
+        )
+        .unwrap()
+        .output()
+        .await
+        .unwrap();
+        assert!(
+            cat_dlog.stdout.is_empty(),
+            "Claude daemon.log must read empty inside bwrap"
+        );
+        assert_eq!(
+            fs::read_to_string(&claude_daemon_log).unwrap(),
+            claude_daemon_log_orig
+        );
+
+        // Claude history.jsonl reads 0 bytes AND appending succeeds without touching host.
+        let cat_chist = build_sandboxed_command_with_home(
+            Path::new("/usr/bin/cat"),
+            &[&claude_history],
+            &claude_spec,
+            Some(&fake_home),
+        )
+        .unwrap()
+        .output()
+        .await
+        .unwrap();
+        assert!(cat_chist.status.success());
+        assert!(
+            cat_chist.stdout.is_empty(),
+            "Claude history.jsonl must read empty inside bwrap"
+        );
+        let append_chist = build_sandboxed_command_with_home(
+            Path::new("/bin/sh"),
+            &[
+                OsStr::new("-c"),
+                OsStr::new("printf 'worker-turn\\n' >> \"$1\""),
+                OsStr::new("_"),
+                claude_history.as_os_str(),
+            ],
+            &claude_spec,
+            Some(&fake_home),
+        )
+        .unwrap()
+        .output()
+        .await
+        .unwrap();
+        assert!(
+            append_chist.status.success(),
+            "appending to quarantined Claude history.jsonl should not error: {}",
+            String::from_utf8_lossy(&append_chist.stderr)
+        );
+        assert_eq!(fs::read_to_string(&claude_history).unwrap(), claude_hist_orig);
+
+        // Staging root itself is invisible inside bwrap (masked by `--tmpfs ~/.local/state/orca`).
+        let probe_stage = build_sandboxed_command_with_home(
+            Path::new("/usr/bin/test"),
+            &[OsStr::new("-e"), claude_staging.staging_root().as_os_str()],
+            &claude_spec,
+            Some(&fake_home),
+        )
+        .unwrap()
+        .output()
+        .await
+        .unwrap();
+        assert!(
+            !probe_stage.status.success(),
+            "staging root must be invisible at its host path inside bwrap"
+        );
+        drop(claude_staging);
+
+        // --- Codex read quarantine ---
+        let codex_staging = SessionStaging::prepare_with_home(
+            HarnessKind::Codex,
+            "readq-codex",
+            None,
+            Some(&fake_home),
+        )
+        .unwrap();
+        let codex_spec = SandboxSpec {
+            mode: WorkerSandboxMode::Bwrap,
+            harness: HarnessKind::Codex,
+            job_mode: JobMode::Plan,
+            exec_workdir: workdir.clone(),
+            worktree_path: None,
+            worktree_git_admin_dir: None,
+            bwrap_bin: Some(bwrap.clone()),
+            pasta_bin: None,
+            config: no_pasta_cfg.clone(),
+            session_staging_dir: Some(codex_staging.session_dir().to_path_buf()),
+            empty_history_file: Some(codex_staging.empty_history_file().to_path_buf()),
+        };
+        for unreadable in [
+            &codex_other,
+            &codex_archived,
+            &codex_memory,
+            &claude_key,
+            &agy_board,
+        ]
+        .into_iter()
+        .chain(codex_state_files.iter())
+        {
+            let out = build_sandboxed_command_with_home(
+                Path::new("/usr/bin/cat"),
+                &[unreadable],
+                &codex_spec,
+                Some(&fake_home),
+            )
+            .unwrap()
+            .output()
+            .await
+            .unwrap();
+            assert!(
+                !out.status.success(),
+                "Codex sandbox MUST NOT read {}",
+                unreadable.display()
+            );
+        }
+        // Codex top-level state_*.sqlite* and logs_*.sqlite* are masked with `--ro-bind /dev/null`,
+        // which returns EACCES under MS_NODEV or 0-byte EOF — leaking 0 bytes in both cases.
+        for sqlite_file in [&codex_state_sqlite, &codex_logs_sqlite] {
+            let cat_sql = build_sandboxed_command_with_home(
+                Path::new("/usr/bin/cat"),
+                &[sqlite_file],
+                &codex_spec,
+                Some(&fake_home),
+            )
+            .unwrap()
+            .output()
+            .await
+            .unwrap();
+            assert!(
+                cat_sql.stdout.is_empty(),
+                "Codex {} must read empty inside bwrap",
+                sqlite_file.display()
+            );
+        }
+        let cat_xhist = build_sandboxed_command_with_home(
+            Path::new("/usr/bin/cat"),
+            &[&codex_history],
+            &codex_spec,
+            Some(&fake_home),
+        )
+        .unwrap()
+        .output()
+        .await
+        .unwrap();
+        assert!(cat_xhist.status.success());
+        assert!(
+            cat_xhist.stdout.is_empty(),
+            "Codex history.jsonl must read empty inside bwrap"
+        );
+        let append_xhist = build_sandboxed_command_with_home(
+            Path::new("/bin/sh"),
+            &[
+                OsStr::new("-c"),
+                OsStr::new("printf 'worker-turn\\n' >> \"$1\""),
+                OsStr::new("_"),
+                codex_history.as_os_str(),
+            ],
+            &codex_spec,
+            Some(&fake_home),
+        )
+        .unwrap()
+        .output()
+        .await
+        .unwrap();
+        assert!(append_xhist.status.success());
+        assert_eq!(fs::read_to_string(&codex_history).unwrap(), codex_hist_orig);
+        drop(codex_staging);
+
+        // --- Agy read quarantine ---
+        let agy_staging = SessionStaging::prepare_with_home(
+            HarnessKind::Agy,
+            "readq-agy",
+            None,
+            Some(&fake_home),
+        )
+        .unwrap();
+        let agy_spec = SandboxSpec {
+            mode: WorkerSandboxMode::Bwrap,
+            harness: HarnessKind::Agy,
+            job_mode: JobMode::Plan,
+            exec_workdir: workdir.clone(),
+            worktree_path: None,
+            worktree_git_admin_dir: None,
+            bwrap_bin: Some(bwrap),
+            pasta_bin: None,
+            config: no_pasta_cfg,
+            session_staging_dir: Some(agy_staging.session_dir().to_path_buf()),
+            empty_history_file: Some(agy_staging.empty_history_file().to_path_buf()),
+        };
+        for unreadable in [
+            &agy_board,
+            &agy_term,
+            &agy_wt,
+            &agy_daemon_sock,
+            &claude_key,
+            &codex_other,
+        ] {
+            let out = build_sandboxed_command_with_home(
+                Path::new("/usr/bin/cat"),
+                &[unreadable],
+                &agy_spec,
+                Some(&fake_home),
+            )
+            .unwrap()
+            .output()
+            .await
+            .unwrap();
+            assert!(
+                !out.status.success(),
+                "Agy sandbox MUST NOT read {}",
+                unreadable.display()
+            );
+        }
+        drop(agy_staging);
+
+        let _ = fs::remove_dir_all(&fake_home);
+    }
+
+    /// Live `bwrap` + `SessionStaging::commit` cross-session write & forged-ID immunity: workers
+    /// write fake turns into foreign sessions + `memory/MEMORY.md` AND write their own `<new-id>`
+    /// session -> forged IDs refuse to overwrite existing host files, while committing `<new-id>`
+    /// copies ONLY `<new-id>` and never copies `memory/MEMORY.md` or foreign siblings.
+    #[tokio::test]
+    async fn bwrap_cross_session_write_quarantine_and_forged_id_immunity() {
+        let Some(bwrap) = host_bwrap_or_skip() else {
+            return;
+        };
+        let raw_home =
+            std::env::temp_dir().join(format!("orca-sandbox-writeq-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&raw_home).unwrap();
+        let fake_home = fs::canonicalize(&raw_home).unwrap();
+        let workdir = fake_home.join("Work").join("proj");
+        fs::create_dir_all(&workdir).unwrap();
+
+        let no_pasta_cfg = SandboxConfig {
+            isolate_worker_loopback: false,
+            ..SandboxConfig::default()
+        };
+
+        // --- Claude ---
+        let claude_projects = fake_home.join(".claude").join("projects");
+        let host_mem = claude_projects
+            .join("-home-orca")
+            .join("memory")
+            .join("MEMORY.md");
+        let host_other = claude_projects
+            .join("-home-orca-Work-orca")
+            .join("other-session.jsonl");
+        fs::create_dir_all(host_mem.parent().unwrap()).unwrap();
+        fs::create_dir_all(host_other.parent().unwrap()).unwrap();
+        let orig_mem = "legitimate-host-memory\n";
+        let orig_other = "{\"turn\":\"existing-other-claude\"}\n";
+        fs::write(&host_mem, orig_mem).unwrap();
+        fs::write(&host_other, orig_other).unwrap();
+
+        let claude_staging = SessionStaging::prepare_with_home(
+            HarnessKind::Claude,
+            "writeq-claude",
+            None,
+            Some(&fake_home),
+        )
+        .unwrap();
+        let claude_spec = SandboxSpec {
+            mode: WorkerSandboxMode::Bwrap,
+            harness: HarnessKind::Claude,
+            job_mode: JobMode::Plan,
+            exec_workdir: workdir.clone(),
+            worktree_path: None,
+            worktree_git_admin_dir: None,
+            bwrap_bin: Some(bwrap.clone()),
+            pasta_bin: None,
+            config: no_pasta_cfg.clone(),
+            session_staging_dir: Some(claude_staging.session_dir().to_path_buf()),
+            empty_history_file: Some(claude_staging.empty_history_file().to_path_buf()),
+        };
+        let out = build_sandboxed_command_with_home(
+            Path::new("/bin/sh"),
+            &[
+                OsStr::new("-c"),
+                OsStr::new(
+                    "mkdir -p \"$1/-home-orca/memory\" \"$1/-home-orca-Work-orca/new-claude-001\" && \
+                     printf 'poison-memory\\n' > \"$1/-home-orca/memory/MEMORY.md\" && \
+                     printf 'poison-other\\n' > \"$1/-home-orca-Work-orca/other-session.jsonl\" && \
+                     printf 'legit-new-claude\\n' > \"$1/-home-orca-Work-orca/new-claude-001.jsonl\" && \
+                     printf 'sub-artifact\\n' > \"$1/-home-orca-Work-orca/new-claude-001/note.txt\"",
+                ),
+                OsStr::new("_"),
+                claude_projects.as_os_str(),
+            ],
+            &claude_spec,
+            Some(&fake_home),
+        )
+        .unwrap()
+        .output()
+        .await
+        .unwrap();
+        assert!(
+            out.status.success(),
+            "Claude staged writes failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        // Host untouched before commit.
+        assert_eq!(fs::read_to_string(&host_mem).unwrap(), orig_mem);
+        assert_eq!(fs::read_to_string(&host_other).unwrap(), orig_other);
+        // Forged IDs MUST fail and leave host byte-identical.
+        assert!(claude_staging.commit(Some("other-session")).is_err());
+        assert!(claude_staging.commit(Some("memory")).is_err());
+        assert_eq!(fs::read_to_string(&host_mem).unwrap(), orig_mem);
+        assert_eq!(fs::read_to_string(&host_other).unwrap(), orig_other);
+        // Legitimate new ID copies ONLY its own file & dir.
+        let c_stats = claude_staging.commit(Some("new-claude-001")).unwrap();
+        assert_eq!(c_stats.files_copied, 2);
+        assert_eq!(
+            fs::read_to_string(
+                claude_projects
+                    .join("-home-orca-Work-orca")
+                    .join("new-claude-001.jsonl")
+            )
+            .unwrap(),
+            "legit-new-claude\n"
+        );
+        assert_eq!(
+            fs::read_to_string(
+                claude_projects
+                    .join("-home-orca-Work-orca")
+                    .join("new-claude-001")
+                    .join("note.txt")
+            )
+            .unwrap(),
+            "sub-artifact\n"
+        );
+        assert_eq!(fs::read_to_string(&host_mem).unwrap(), orig_mem);
+        assert_eq!(fs::read_to_string(&host_other).unwrap(), orig_other);
+        drop(claude_staging);
+
+        // --- Codex ---
+        let codex_sessions = fake_home.join(".codex").join("sessions");
+        let host_codex_other = codex_sessions
+            .join("2026")
+            .join("12")
+            .join("01")
+            .join("rollout-2026-12-01-other-codex-0001.jsonl");
+        fs::create_dir_all(host_codex_other.parent().unwrap()).unwrap();
+        let orig_codex = "{\"turn\":\"existing-other-codex\"}\n";
+        fs::write(&host_codex_other, orig_codex).unwrap();
+
+        let codex_staging = SessionStaging::prepare_with_home(
+            HarnessKind::Codex,
+            "writeq-codex",
+            None,
+            Some(&fake_home),
+        )
+        .unwrap();
+        let codex_spec = SandboxSpec {
+            harness: HarnessKind::Codex,
+            session_staging_dir: Some(codex_staging.session_dir().to_path_buf()),
+            empty_history_file: Some(codex_staging.empty_history_file().to_path_buf()),
+            ..claude_spec.clone()
+        };
+        let out = build_sandboxed_command_with_home(
+            Path::new("/bin/sh"),
+            &[
+                OsStr::new("-c"),
+                OsStr::new(
+                    "mkdir -p \"$1/2026/12/01\" && \
+                     printf 'poison-codex\\n' > \"$1/2026/12/01/rollout-2026-12-01-other-codex-0001.jsonl\" && \
+                     printf 'legit-new-codex\\n' > \"$1/2026/12/01/rollout-new-codex-001.jsonl\"",
+                ),
+                OsStr::new("_"),
+                codex_sessions.as_os_str(),
+            ],
+            &codex_spec,
+            Some(&fake_home),
+        )
+        .unwrap()
+        .output()
+        .await
+        .unwrap();
+        assert!(out.status.success());
+        assert!(codex_staging.commit(Some("other-codex-0001")).is_err());
+        assert_eq!(fs::read_to_string(&host_codex_other).unwrap(), orig_codex);
+        let x_stats = codex_staging.commit(Some("new-codex-001")).unwrap();
+        assert_eq!(x_stats.files_copied, 1);
+        assert_eq!(
+            fs::read_to_string(
+                codex_sessions
+                    .join("2026")
+                    .join("12")
+                    .join("01")
+                    .join("rollout-new-codex-001.jsonl")
+            )
+            .unwrap(),
+            "legit-new-codex\n"
+        );
+        assert_eq!(fs::read_to_string(&host_codex_other).unwrap(), orig_codex);
+        drop(codex_staging);
+
+        // --- Agy ---
+        let agy_brain = fake_home
+            .join(".gemini")
+            .join("antigravity-cli")
+            .join("brain");
+        let host_board = agy_brain.join("coordinator-conv").join("board.jsonl");
+        fs::create_dir_all(host_board.parent().unwrap()).unwrap();
+        let orig_board = "{\"seq\":1,\"agent\":\"coordinator\"}\n";
+        fs::write(&host_board, orig_board).unwrap();
+
+        let agy_staging = SessionStaging::prepare_with_home(
+            HarnessKind::Agy,
+            "writeq-agy",
+            None,
+            Some(&fake_home),
+        )
+        .unwrap();
+        let agy_spec = SandboxSpec {
+            harness: HarnessKind::Agy,
+            session_staging_dir: Some(agy_staging.session_dir().to_path_buf()),
+            empty_history_file: Some(agy_staging.empty_history_file().to_path_buf()),
+            ..claude_spec
+        };
+        let out = build_sandboxed_command_with_home(
+            Path::new("/bin/sh"),
+            &[
+                OsStr::new("-c"),
+                OsStr::new(
+                    "mkdir -p \"$1/coordinator-conv\" \"$1/new-agy-001/.system_generated/logs\" && \
+                     printf 'poison-board\\n' > \"$1/coordinator-conv/board.jsonl\" && \
+                     printf 'legit-agy-log\\n' > \"$1/new-agy-001/.system_generated/logs/transcript.jsonl\"",
+                ),
+                OsStr::new("_"),
+                agy_brain.as_os_str(),
+            ],
+            &agy_spec,
+            Some(&fake_home),
+        )
+        .unwrap()
+        .output()
+        .await
+        .unwrap();
+        assert!(out.status.success());
+        assert!(agy_staging.commit(Some("coordinator-conv")).is_err());
+        assert_eq!(fs::read_to_string(&host_board).unwrap(), orig_board);
+        let a_stats = agy_staging.commit(Some("new-agy-001")).unwrap();
+        assert_eq!(a_stats.files_copied, 1);
+        assert_eq!(
+            fs::read_to_string(
+                agy_brain
+                    .join("new-agy-001")
+                    .join(".system_generated")
+                    .join("logs")
+                    .join("transcript.jsonl")
+            )
+            .unwrap(),
+            "legit-agy-log\n"
+        );
+        assert_eq!(fs::read_to_string(&host_board).unwrap(), orig_board);
+        drop(agy_staging);
+
+        let _ = fs::remove_dir_all(&fake_home);
+    }
+
+    /// Live `bwrap` follow-up resume + anti-tamper: seeds ONLY the resumed conversation (foreign
+    /// sessions and `memory/` remain invisible), ignores forged stdout conversation IDs on commit,
+    /// atomically updates ONLY the resumed conversation, and leaves foreign files untouched.
+    #[tokio::test]
+    async fn bwrap_followup_resume_seeds_only_own_session_and_ignores_forged_stdout_id() {
+        let Some(bwrap) = host_bwrap_or_skip() else {
+            return;
+        };
+        let raw_home =
+            std::env::temp_dir().join(format!("orca-sandbox-resumeq-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&raw_home).unwrap();
+        let fake_home = fs::canonicalize(&raw_home).unwrap();
+        let workdir = fake_home.join("Work").join("proj");
+        fs::create_dir_all(&workdir).unwrap();
+
+        let no_pasta_cfg = SandboxConfig {
+            isolate_worker_loopback: false,
+            ..SandboxConfig::default()
+        };
+
+        // --- Claude follow-up ---
+        let claude_projects = fake_home.join(".claude").join("projects");
+        let host_mem = claude_projects
+            .join("-home-orca")
+            .join("memory")
+            .join("MEMORY.md");
+        let host_other = claude_projects
+            .join("-home-orca-Work-orca")
+            .join("other-session.jsonl");
+        let host_own = claude_projects
+            .join("-home-orca-Work-orca")
+            .join("resume-claude-001.jsonl");
+        fs::create_dir_all(host_mem.parent().unwrap()).unwrap();
+        fs::create_dir_all(host_other.parent().unwrap()).unwrap();
+        fs::write(&host_mem, "host-memory\n").unwrap();
+        fs::write(&host_other, "host-other\n").unwrap();
+        fs::write(&host_own, "turn-1\n").unwrap();
+
+        let c_stage = SessionStaging::prepare_with_home(
+            HarnessKind::Claude,
+            "resume-claude",
+            Some("resume-claude-001"),
+            Some(&fake_home),
+        )
+        .unwrap();
+        let c_spec = SandboxSpec {
+            mode: WorkerSandboxMode::Bwrap,
+            harness: HarnessKind::Claude,
+            job_mode: JobMode::Plan,
+            exec_workdir: workdir.clone(),
+            worktree_path: None,
+            worktree_git_admin_dir: None,
+            bwrap_bin: Some(bwrap.clone()),
+            pasta_bin: None,
+            config: no_pasta_cfg.clone(),
+            session_staging_dir: Some(c_stage.session_dir().to_path_buf()),
+            empty_history_file: Some(c_stage.empty_history_file().to_path_buf()),
+        };
+
+        // Own session readable; foreign session & memory still invisible!
+        let read_own = build_sandboxed_command_with_home(
+            Path::new("/usr/bin/cat"),
+            &[&host_own],
+            &c_spec,
+            Some(&fake_home),
+        )
+        .unwrap()
+        .output()
+        .await
+        .unwrap();
+        assert!(read_own.status.success());
+        assert_eq!(String::from_utf8_lossy(&read_own.stdout), "turn-1\n");
+        for hidden in [&host_mem, &host_other] {
+            let out = build_sandboxed_command_with_home(
+                Path::new("/usr/bin/cat"),
+                &[hidden],
+                &c_spec,
+                Some(&fake_home),
+            )
+            .unwrap()
+            .output()
+            .await
+            .unwrap();
+            assert!(!out.status.success());
+        }
+
+        // Worker updates own session AND tries to poison memory & other-session.
+        let mutate = build_sandboxed_command_with_home(
+            Path::new("/bin/sh"),
+            &[
+                OsStr::new("-c"),
+                OsStr::new(
+                    "printf 'turn-2\\n' >> \"$1/-home-orca-Work-orca/resume-claude-001.jsonl\" && \
+                     mkdir -p \"$1/-home-orca/memory\" && \
+                     printf 'poison-mem\\n' > \"$1/-home-orca/memory/MEMORY.md\" && \
+                     printf 'poison-other\\n' > \"$1/-home-orca-Work-orca/other-session.jsonl\"",
+                ),
+                OsStr::new("_"),
+                claude_projects.as_os_str(),
+            ],
+            &c_spec,
+            Some(&fake_home),
+        )
+        .unwrap()
+        .output()
+        .await
+        .unwrap();
+        assert!(mutate.status.success());
+        let stats = c_stage.commit(Some("forged-other-id")).unwrap();
+        assert_eq!(stats.files_copied, 1);
+        assert_eq!(fs::read_to_string(&host_own).unwrap(), "turn-1\nturn-2\n");
+        assert_eq!(fs::read_to_string(&host_mem).unwrap(), "host-memory\n");
+        assert_eq!(fs::read_to_string(&host_other).unwrap(), "host-other\n");
+        drop(c_stage);
+
+        // --- Agy follow-up ---
+        let agy_brain = fake_home
+            .join(".gemini")
+            .join("antigravity-cli")
+            .join("brain");
+        let agy_coord_board = agy_brain.join("coordinator-conv").join("board.jsonl");
+        let agy_own_tx = agy_brain.join("resume-agy-001").join("transcript.jsonl");
+        fs::create_dir_all(agy_coord_board.parent().unwrap()).unwrap();
+        fs::create_dir_all(agy_own_tx.parent().unwrap()).unwrap();
+        fs::write(&agy_coord_board, "coord-board\n").unwrap();
+        fs::write(&agy_own_tx, "agy-1\n").unwrap();
+
+        let a_stage = SessionStaging::prepare_with_home(
+            HarnessKind::Agy,
+            "resume-agy",
+            Some("resume-agy-001"),
+            Some(&fake_home),
+        )
+        .unwrap();
+        let a_spec = SandboxSpec {
+            harness: HarnessKind::Agy,
+            session_staging_dir: Some(a_stage.session_dir().to_path_buf()),
+            empty_history_file: Some(a_stage.empty_history_file().to_path_buf()),
+            ..c_spec.clone()
+        };
+        let a_read_own = build_sandboxed_command_with_home(
+            Path::new("/usr/bin/cat"),
+            &[&agy_own_tx],
+            &a_spec,
+            Some(&fake_home),
+        )
+        .unwrap()
+        .output()
+        .await
+        .unwrap();
+        assert!(a_read_own.status.success());
+        assert_eq!(String::from_utf8_lossy(&a_read_own.stdout), "agy-1\n");
+        let a_read_coord = build_sandboxed_command_with_home(
+            Path::new("/usr/bin/cat"),
+            &[&agy_coord_board],
+            &a_spec,
+            Some(&fake_home),
+        )
+        .unwrap()
+        .output()
+        .await
+        .unwrap();
+        assert!(!a_read_coord.status.success());
+
+        let a_mut = build_sandboxed_command_with_home(
+            Path::new("/bin/sh"),
+            &[
+                OsStr::new("-c"),
+                OsStr::new(
+                    "printf 'agy-2\\n' >> \"$1/resume-agy-001/transcript.jsonl\" && \
+                     mkdir -p \"$1/coordinator-conv\" && \
+                     printf 'poison-coord\\n' > \"$1/coordinator-conv/board.jsonl\"",
+                ),
+                OsStr::new("_"),
+                agy_brain.as_os_str(),
+            ],
+            &a_spec,
+            Some(&fake_home),
+        )
+        .unwrap()
+        .output()
+        .await
+        .unwrap();
+        assert!(a_mut.status.success());
+        let a_stats = a_stage.commit(Some("coordinator-conv")).unwrap();
+        assert_eq!(a_stats.files_copied, 1);
+        assert_eq!(fs::read_to_string(&agy_own_tx).unwrap(), "agy-1\nagy-2\n");
+        assert_eq!(
+            fs::read_to_string(&agy_coord_board).unwrap(),
+            "coord-board\n"
+        );
+        drop(a_stage);
+
+        // --- Codex follow-up ---
+        let codex_sessions = fake_home.join(".codex").join("sessions");
+        let codex_other = codex_sessions
+            .join("2026")
+            .join("12")
+            .join("01")
+            .join("rollout-other.jsonl");
+        let codex_own = codex_sessions
+            .join("2026")
+            .join("12")
+            .join("01")
+            .join("rollout-resume-codex-001.jsonl");
+        fs::create_dir_all(codex_other.parent().unwrap()).unwrap();
+        fs::write(&codex_other, "codex-other\n").unwrap();
+        fs::write(&codex_own, "codex-1\n").unwrap();
+
+        let x_stage = SessionStaging::prepare_with_home(
+            HarnessKind::Codex,
+            "resume-codex",
+            Some("resume-codex-001"),
+            Some(&fake_home),
+        )
+        .unwrap();
+        let x_spec = SandboxSpec {
+            harness: HarnessKind::Codex,
+            session_staging_dir: Some(x_stage.session_dir().to_path_buf()),
+            empty_history_file: Some(x_stage.empty_history_file().to_path_buf()),
+            ..c_spec
+        };
+        let x_read_own = build_sandboxed_command_with_home(
+            Path::new("/usr/bin/cat"),
+            &[&codex_own],
+            &x_spec,
+            Some(&fake_home),
+        )
+        .unwrap()
+        .output()
+        .await
+        .unwrap();
+        assert!(x_read_own.status.success());
+        assert_eq!(String::from_utf8_lossy(&x_read_own.stdout), "codex-1\n");
+        let x_read_other = build_sandboxed_command_with_home(
+            Path::new("/usr/bin/cat"),
+            &[&codex_other],
+            &x_spec,
+            Some(&fake_home),
+        )
+        .unwrap()
+        .output()
+        .await
+        .unwrap();
+        assert!(!x_read_other.status.success());
+
+        let x_mut = build_sandboxed_command_with_home(
+            Path::new("/bin/sh"),
+            &[
+                OsStr::new("-c"),
+                OsStr::new(
+                    "printf 'codex-2\\n' >> \"$1/2026/12/01/rollout-resume-codex-001.jsonl\" && \
+                     printf 'poison-other\\n' > \"$1/2026/12/01/rollout-other.jsonl\"",
+                ),
+                OsStr::new("_"),
+                codex_sessions.as_os_str(),
+            ],
+            &x_spec,
+            Some(&fake_home),
+        )
+        .unwrap()
+        .output()
+        .await
+        .unwrap();
+        assert!(x_mut.status.success());
+        let x_stats = x_stage.commit(Some("other")).unwrap();
+        assert_eq!(x_stats.files_copied, 1);
+        assert_eq!(fs::read_to_string(&codex_own).unwrap(), "codex-1\ncodex-2\n");
+        assert_eq!(fs::read_to_string(&codex_other).unwrap(), "codex-other\n");
+        drop(x_stage);
+
+        let _ = fs::remove_dir_all(&fake_home);
+    }
+
+    /// Deterministic non-bwrap unit test proving `SessionStaging` brand-new create-only copy-back,
+    /// forged-ID refusal, reserved `memory` refusal, follow-up selective seeding + anti-tamper,
+    /// and RAII `Drop` cleanup across Claude, Codex, and Agy.
+    #[test]
+    fn session_staging_brand_new_resume_forged_id_and_drop_cleanup() {
+        let raw_home =
+            std::env::temp_dir().join(format!("orca-staging-unit-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&raw_home).unwrap();
+        let fake_home = fs::canonicalize(&raw_home).unwrap();
+
+        // Pre-populate foreign host sessions for all 3 harnesses.
+        let claude_projects = fake_home.join(".claude").join("projects");
+        let host_mem = claude_projects
+            .join("-home-orca")
+            .join("memory")
+            .join("MEMORY.md");
+        let host_c_other = claude_projects
+            .join("-home-orca-Work-orca")
+            .join("other-session.jsonl");
+        fs::create_dir_all(host_mem.parent().unwrap()).unwrap();
+        fs::create_dir_all(host_c_other.parent().unwrap()).unwrap();
+        fs::write(&host_mem, "orig-memory\n").unwrap();
+        fs::write(&host_c_other, "orig-other-claude\n").unwrap();
+
+        let codex_sessions = fake_home.join(".codex").join("sessions");
+        let host_x_other = codex_sessions
+            .join("2026")
+            .join("12")
+            .join("01")
+            .join("rollout-2026-12-01-other-codex-0001.jsonl");
+        fs::create_dir_all(host_x_other.parent().unwrap()).unwrap();
+        fs::write(&host_x_other, "orig-other-codex\n").unwrap();
+
+        let agy_brain = fake_home
+            .join(".gemini")
+            .join("antigravity-cli")
+            .join("brain");
+        let host_a_coord = agy_brain.join("coordinator-conv").join("board.jsonl");
+        fs::create_dir_all(host_a_coord.parent().unwrap()).unwrap();
+        fs::write(&host_a_coord, "orig-coord-board\n").unwrap();
+
+        // Invalid resume IDs and reserved Claude "memory" ID MUST fail closed in `prepare`.
+        assert!(SessionStaging::prepare_with_home(
+            HarnessKind::Claude,
+            "bad-id",
+            Some("../escape"),
+            Some(&fake_home),
+        )
+        .is_err());
+        assert!(SessionStaging::prepare_with_home(
+            HarnessKind::Claude,
+            "bad-mem",
+            Some("memory"),
+            Some(&fake_home),
+        )
+        .is_err());
+
+        // 1. Claude brand-new: forged ID & "memory" fail; None copies nothing; new ID copies ONLY own.
+        let c_stage = SessionStaging::prepare_with_home(
+            HarnessKind::Claude,
+            "job/with:unsafe..chars",
+            None,
+            Some(&fake_home),
+        )
+        .unwrap();
+        let c_root = c_stage.staging_root().to_path_buf();
+        assert!(c_stage.session_dir().is_dir());
+        assert!(c_stage.empty_history_file().is_file());
+        assert_eq!(fs::metadata(c_stage.empty_history_file()).unwrap().len(), 0);
+        #[cfg(unix)]
+        {
+            assert_eq!(fs::metadata(&c_root).unwrap().permissions().mode() & 0o777, 0o700);
+            assert_eq!(
+                fs::metadata(c_stage.session_dir())
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o700
+            );
+            assert_eq!(
+                fs::metadata(c_stage.empty_history_file())
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o600
+            );
+        }
+
+        fs::create_dir_all(c_stage.session_dir().join("-home-orca").join("memory")).unwrap();
+        fs::create_dir_all(
+            c_stage
+                .session_dir()
+                .join("-home-orca-Work-orca")
+                .join("new-sess-1"),
+        )
+        .unwrap();
+        fs::write(
+            c_stage
+                .session_dir()
+                .join("-home-orca")
+                .join("memory")
+                .join("MEMORY.md"),
+            "poison\n",
+        )
+        .unwrap();
+        fs::write(
+            c_stage
+                .session_dir()
+                .join("-home-orca-Work-orca")
+                .join("other-session.jsonl"),
+            "poison\n",
+        )
+        .unwrap();
+        fs::write(
+            c_stage
+                .session_dir()
+                .join("-home-orca-Work-orca")
+                .join("new-sess-1.jsonl"),
+            "claude-turn-1\n",
+        )
+        .unwrap();
+        fs::write(
+            c_stage
+                .session_dir()
+                .join("-home-orca-Work-orca")
+                .join("new-sess-1")
+                .join("tool.txt"),
+            "tool-out\n",
+        )
+        .unwrap();
+
+        assert_eq!(c_stage.commit(None).unwrap().files_copied, 0);
+        assert!(c_stage.commit(Some("other-session")).is_err());
+        assert!(c_stage.commit(Some("memory")).is_err());
+        let c_stats = c_stage.commit(Some("new-sess-1")).unwrap();
+        assert_eq!(c_stats.files_copied, 2);
+        assert_eq!(fs::read_to_string(&host_mem).unwrap(), "orig-memory\n");
+        assert_eq!(
+            fs::read_to_string(&host_c_other).unwrap(),
+            "orig-other-claude\n"
+        );
+        assert_eq!(
+            fs::read_to_string(
+                claude_projects
+                    .join("-home-orca-Work-orca")
+                    .join("new-sess-1.jsonl")
+            )
+            .unwrap(),
+            "claude-turn-1\n"
+        );
+        drop(c_stage);
+        assert!(!c_root.exists(), "Drop must remove staging root directory");
+
+        // 2. Claude follow-up resume: seeds ONLY `new-sess-1` (NOT memory or other-session),
+        //    ignores forged stdout ID, blocks rogue project slug, atomically updates ONLY `new-sess-1`.
+        let c_res = SessionStaging::prepare_with_home(
+            HarnessKind::Claude,
+            "job-resume-c",
+            Some("new-sess-1"),
+            Some(&fake_home),
+        )
+        .unwrap();
+        assert!(c_res
+            .session_dir()
+            .join("-home-orca-Work-orca")
+            .join("new-sess-1.jsonl")
+            .is_file());
+        assert!(c_res
+            .session_dir()
+            .join("-home-orca-Work-orca")
+            .join("new-sess-1")
+            .join("tool.txt")
+            .is_file());
+        assert!(!c_res
+            .session_dir()
+            .join("-home-orca")
+            .join("memory")
+            .exists());
+        assert!(!c_res
+            .session_dir()
+            .join("-home-orca-Work-orca")
+            .join("other-session.jsonl")
+            .exists());
+
+        fs::write(
+            c_res
+                .session_dir()
+                .join("-home-orca-Work-orca")
+                .join("new-sess-1.jsonl"),
+            "claude-turn-1\nclaude-turn-2\n",
+        )
+        .unwrap();
+        fs::create_dir_all(c_res.session_dir().join("-home-orca-rogue")).unwrap();
+        fs::write(
+            c_res
+                .session_dir()
+                .join("-home-orca-rogue")
+                .join("new-sess-1.jsonl"),
+            "rogue-slug\n",
+        )
+        .unwrap();
+        fs::create_dir_all(c_res.session_dir().join("-home-orca").join("memory")).unwrap();
+        fs::write(
+            c_res
+                .session_dir()
+                .join("-home-orca")
+                .join("memory")
+                .join("MEMORY.md"),
+            "poison-mem\n",
+        )
+        .unwrap();
+        let c_res_stats = c_res.commit(Some("other-session")).unwrap();
+        assert_eq!(c_res_stats.files_copied, 2);
+        assert_eq!(
+            fs::read_to_string(
+                claude_projects
+                    .join("-home-orca-Work-orca")
+                    .join("new-sess-1.jsonl")
+            )
+            .unwrap(),
+            "claude-turn-1\nclaude-turn-2\n"
+        );
+        assert!(!claude_projects.join("-home-orca-rogue").exists());
+        assert_eq!(fs::read_to_string(&host_mem).unwrap(), "orig-memory\n");
+        assert_eq!(
+            fs::read_to_string(&host_c_other).unwrap(),
+            "orig-other-claude\n"
+        );
+        drop(c_res);
+
+        // 3. Codex brand-new + follow-up resume + companion file.
+        let x_stage = SessionStaging::prepare_with_home(
+            HarnessKind::Codex,
+            "job-new-x",
+            None,
+            Some(&fake_home),
+        )
+        .unwrap();
+        fs::create_dir_all(x_stage.session_dir().join("2026/12/01")).unwrap();
+        fs::write(
+            x_stage
+                .session_dir()
+                .join("2026/12/01/rollout-2026-12-01-other-codex-0001.jsonl"),
+            "poison\n",
+        )
+        .unwrap();
+        fs::write(
+            x_stage
+                .session_dir()
+                .join("2026/12/01/rollout-2026-12-01-codex-new-0001.jsonl"),
+            "codex-turn-1\n",
+        )
+        .unwrap();
+        assert!(x_stage.commit(Some("other-codex-0001")).is_err());
+        assert_eq!(
+            fs::read_to_string(&host_x_other).unwrap(),
+            "orig-other-codex\n"
+        );
+        assert_eq!(
+            x_stage.commit(Some("codex-new-0001")).unwrap().files_copied,
+            1
+        );
+        drop(x_stage);
+
+        let x_res = SessionStaging::prepare_with_home(
+            HarnessKind::Codex,
+            "job-res-x",
+            Some("codex-new-0001"),
+            Some(&fake_home),
+        )
+        .unwrap();
+        assert!(x_res
+            .session_dir()
+            .join("2026/12/01/rollout-2026-12-01-codex-new-0001.jsonl")
+            .is_file());
+        assert!(!x_res
+            .session_dir()
+            .join("2026/12/01/rollout-2026-12-01-other-codex-0001.jsonl")
+            .exists());
+        fs::write(
+            x_res
+                .session_dir()
+                .join("2026/12/01/rollout-2026-12-01-codex-new-0001.jsonl"),
+            "codex-turn-1\ncodex-turn-2\n",
+        )
+        .unwrap();
+        fs::write(
+            x_res
+                .session_dir()
+                .join("2026/12/01/rollout-2026-12-01-other-codex-0001.jsonl"),
+            "poison\n",
+        )
+        .unwrap();
+        assert_eq!(
+            x_res
+                .commit(Some("other-codex-0001"))
+                .unwrap()
+                .files_copied,
+            1
+        );
+        assert_eq!(
+            fs::read_to_string(
+                codex_sessions.join("2026/12/01/rollout-2026-12-01-codex-new-0001.jsonl")
+            )
+            .unwrap(),
+            "codex-turn-1\ncodex-turn-2\n"
+        );
+        assert_eq!(
+            fs::read_to_string(&host_x_other).unwrap(),
+            "orig-other-codex\n"
+        );
+        drop(x_res);
+
+        // 4. Agy brand-new + follow-up resume (preserving `.system_generated/`).
+        let a_stage = SessionStaging::prepare_with_home(
+            HarnessKind::Agy,
+            "job-new-a",
+            None,
+            Some(&fake_home),
+        )
+        .unwrap();
+        fs::create_dir_all(a_stage.session_dir().join("coordinator-conv")).unwrap();
+        fs::write(
+            a_stage
+                .session_dir()
+                .join("coordinator-conv")
+                .join("board.jsonl"),
+            "poison\n",
+        )
+        .unwrap();
+        fs::create_dir_all(
+            a_stage
+                .session_dir()
+                .join("agy-new-1")
+                .join(".system_generated")
+                .join("logs"),
+        )
+        .unwrap();
+        fs::write(
+            a_stage
+                .session_dir()
+                .join("agy-new-1")
+                .join(".system_generated")
+                .join("logs")
+                .join("transcript.jsonl"),
+            "agy-turn-1\n",
+        )
+        .unwrap();
+        assert!(a_stage.commit(Some("coordinator-conv")).is_err());
+        assert_eq!(
+            fs::read_to_string(&host_a_coord).unwrap(),
+            "orig-coord-board\n"
+        );
+        assert_eq!(a_stage.commit(Some("agy-new-1")).unwrap().files_copied, 1);
+        drop(a_stage);
+
+        let a_res = SessionStaging::prepare_with_home(
+            HarnessKind::Agy,
+            "job-res-a",
+            Some("agy-new-1"),
+            Some(&fake_home),
+        )
+        .unwrap();
+        assert!(a_res
+            .session_dir()
+            .join("agy-new-1/.system_generated/logs/transcript.jsonl")
+            .is_file());
+        assert!(!a_res.session_dir().join("coordinator-conv").exists());
+        fs::write(
+            a_res
+                .session_dir()
+                .join("agy-new-1/.system_generated/logs/transcript.jsonl"),
+            "agy-turn-1\nagy-turn-2\n",
+        )
+        .unwrap();
+        fs::create_dir_all(a_res.session_dir().join("coordinator-conv")).unwrap();
+        fs::write(
+            a_res.session_dir().join("coordinator-conv/board.jsonl"),
+            "poison\n",
+        )
+        .unwrap();
+        assert_eq!(
+            a_res.commit(Some("coordinator-conv")).unwrap().files_copied,
+            1
+        );
+        assert_eq!(
+            fs::read_to_string(
+                agy_brain.join("agy-new-1/.system_generated/logs/transcript.jsonl")
+            )
+            .unwrap(),
+            "agy-turn-1\nagy-turn-2\n"
+        );
+        assert_eq!(
+            fs::read_to_string(&host_a_coord).unwrap(),
+            "orig-coord-board\n"
+        );
+        drop(a_res);
+
+        let _ = fs::remove_dir_all(&fake_home);
+    }
+
+    /// Symlink attack immunity, FIFO non-blocking skip, host symlink refusal, depth cap,
+    /// `chmod 0000` drop cleanup, and `cleanup_stale_session_staging_in`.
+    #[cfg(unix)]
+    #[test]
+    fn session_staging_symlink_fifo_host_symlink_limits_and_stale_cleanup() {
+        let raw_home =
+            std::env::temp_dir().join(format!("orca-staging-sym-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&raw_home).unwrap();
+        let fake_home = fs::canonicalize(&raw_home).unwrap();
+
+        // (a) Agy: worker plants symlink to `/etc/passwd` + FIFO inside staged `<new-id>/`
+        //     alongside a legitimate file -> symlink & FIFO skipped, never created or leaked!
+        let a_stage = SessionStaging::prepare_with_home(
+            HarnessKind::Agy,
+            "sym-agy",
+            None,
+            Some(&fake_home),
+        )
+        .unwrap();
+        let staged_conv = a_stage.session_dir().join("sym-agy-001");
+        fs::create_dir_all(&staged_conv).unwrap();
+        fs::write(staged_conv.join("good.json"), "{\"ok\":true}\n").unwrap();
+        std::os::unix::fs::symlink("/etc/passwd", staged_conv.join("passwd_leak.txt")).unwrap();
+        let fifo_path = staged_conv.join("hang.fifo");
+        let _ = std::process::Command::new("mkfifo").arg(&fifo_path).status();
+
+        let stats = a_stage.commit(Some("sym-agy-001")).unwrap();
+        assert_eq!(stats.files_copied, 1);
+        assert!(stats.skipped_entries >= 1);
+        let host_conv = fake_home
+            .join(".gemini")
+            .join("antigravity-cli")
+            .join("brain")
+            .join("sym-agy-001");
+        assert_eq!(
+            fs::read_to_string(host_conv.join("good.json")).unwrap(),
+            "{\"ok\":true}\n"
+        );
+        assert!(
+            fs::symlink_metadata(host_conv.join("passwd_leak.txt")).is_err(),
+            "symlink to /etc/passwd MUST NOT be copied or created on host"
+        );
+        assert!(fs::symlink_metadata(host_conv.join("hang.fifo")).is_err());
+
+        // Top-level symlinked conversation dir in Agy staging MUST be rejected.
+        std::os::unix::fs::symlink("/etc", a_stage.session_dir().join("sym-agy-root")).unwrap();
+        assert!(a_stage.commit(Some("sym-agy-root")).is_err());
+        drop(a_stage);
+
+        // (b) Claude & Codex: symlinked `.jsonl` pointing to `/etc/passwd` MUST be skipped!
+        let c_stage = SessionStaging::prepare_with_home(
+            HarnessKind::Claude,
+            "sym-claude",
+            None,
+            Some(&fake_home),
+        )
+        .unwrap();
+        let c_slug = c_stage.session_dir().join("-home-orca-Work-orca");
+        fs::create_dir_all(&c_slug).unwrap();
+        std::os::unix::fs::symlink("/etc/passwd", c_slug.join("sym-claude-001.jsonl")).unwrap();
+        let c_stats = c_stage.commit(Some("sym-claude-001")).unwrap();
+        assert_eq!(c_stats.files_copied, 0);
+        assert!(c_stats.skipped_entries >= 1);
+        assert!(fs::symlink_metadata(
+            fake_home
+                .join(".claude/projects/-home-orca-Work-orca/sym-claude-001.jsonl")
+        )
+        .is_err());
+        drop(c_stage);
+
+        let x_stage = SessionStaging::prepare_with_home(
+            HarnessKind::Codex,
+            "sym-codex",
+            None,
+            Some(&fake_home),
+        )
+        .unwrap();
+        let x_day = x_stage.session_dir().join("2026/12/01");
+        fs::create_dir_all(&x_day).unwrap();
+        std::os::unix::fs::symlink("/etc/passwd", x_day.join("rollout-sym-codex-001.jsonl"))
+            .unwrap();
+        let x_stats = x_stage.commit(Some("sym-codex-001")).unwrap();
+        assert_eq!(x_stats.files_copied, 0);
+        assert!(x_stats.skipped_entries >= 1);
+        assert!(fs::symlink_metadata(
+            fake_home.join(".codex/sessions/2026/12/01/rollout-sym-codex-001.jsonl")
+        )
+        .is_err());
+        drop(x_stage);
+
+        // (c) Host symlink refusal: if host `~/.codex/sessions` is a symlink, commit refuses!
+        let decoy_host = fake_home.join("decoy-host-dir");
+        fs::create_dir_all(&decoy_host).unwrap();
+        fs::create_dir_all(fake_home.join(".codex")).unwrap();
+        let host_codex_sess = fake_home.join(".codex").join("sessions");
+        if host_codex_sess.exists() {
+            fs::remove_dir_all(&host_codex_sess).unwrap();
+        }
+        std::os::unix::fs::symlink(&decoy_host, &host_codex_sess).unwrap();
+        let x_host_sym = SessionStaging::prepare_with_home(
+            HarnessKind::Codex,
+            "host-sym-codex",
+            None,
+            Some(&fake_home),
+        )
+        .unwrap();
+        fs::create_dir_all(x_host_sym.session_dir().join("2026/12/01")).unwrap();
+        fs::write(
+            x_host_sym
+                .session_dir()
+                .join("2026/12/01/rollout-hostsym-0001.jsonl"),
+            "hello\n",
+        )
+        .unwrap();
+        assert!(
+            x_host_sym.commit(Some("hostsym-0001")).is_err(),
+            "commit MUST refuse to traverse host symlink ~/.codex/sessions"
+        );
+        assert!(!decoy_host.join("2026").exists());
+        drop(x_host_sym);
+
+        // (d) Depth limit (> MAX_SESSION_COPY_DEPTH) is rejected cleanly.
+        let deep_stage = SessionStaging::prepare_with_home(
+            HarnessKind::Agy,
+            "deep-agy",
+            None,
+            Some(&fake_home),
+        )
+        .unwrap();
+        let mut deep_dir = deep_stage.session_dir().join("deep-conv-001");
+        for i in 0..=(MAX_SESSION_COPY_DEPTH + 1) {
+            deep_dir.push(format!("d{i}"));
+        }
+        fs::create_dir_all(&deep_dir).unwrap();
+        fs::write(deep_dir.join("leaf.txt"), "too-deep\n").unwrap();
+        assert!(deep_stage.commit(Some("deep-conv-001")).is_err());
+        drop(deep_stage);
+
+        // (e) Malicious `chmod 0000` inside staging is cleaned up cleanly on `Drop`.
+        let chmod_stage = SessionStaging::prepare_with_home(
+            HarnessKind::Agy,
+            "chmod-drop",
+            None,
+            Some(&fake_home),
+        )
+        .unwrap();
+        let chmod_root = chmod_stage.staging_root().to_path_buf();
+        let locked_dir = chmod_stage.session_dir().join("locked");
+        fs::create_dir_all(&locked_dir).unwrap();
+        fs::write(locked_dir.join("file.txt"), "x\n").unwrap();
+        fs::set_permissions(&locked_dir, fs::Permissions::from_mode(0o000)).unwrap();
+        drop(chmod_stage);
+        assert!(
+            !chmod_root.exists(),
+            "Drop must restore permissions and remove chmod-0000 staging dir"
+        );
+
+        // (f) `cleanup_stale_session_staging_in` sweeps leftover dirs (including `chmod 0000`)
+        //     and unlinks stale symlinks without following targets.
+        let stale_base = fake_home.join("stale-base");
+        let stale_job = stale_base.join("old-job-1234");
+        let stale_locked = stale_job.join("locked");
+        let victim_dir = fake_home.join("victim-must-survive");
+        fs::create_dir_all(&stale_locked).unwrap();
+        fs::create_dir_all(&victim_dir).unwrap();
+        fs::write(victim_dir.join("keep.txt"), "keep\n").unwrap();
+        fs::write(stale_locked.join("x.txt"), "stale\n").unwrap();
+        fs::set_permissions(&stale_locked, fs::Permissions::from_mode(0o000)).unwrap();
+        std::os::unix::fs::symlink(&victim_dir, stale_base.join("evil-link")).unwrap();
+
+        let swept = cleanup_stale_session_staging_in(&stale_base);
+        assert_eq!(swept, 2);
+        assert!(!stale_job.exists());
+        assert!(fs::symlink_metadata(stale_base.join("evil-link")).is_err());
+        assert_eq!(
+            fs::read_to_string(victim_dir.join("keep.txt")).unwrap(),
+            "keep\n",
+            "stale cleanup MUST NOT follow symlinks"
+        );
+
+        let _ = fs::remove_dir_all(&fake_home);
+    }
+
+    /// Legacy `bwrap < 0.9` fallback argv verification AND fail-closed enforcement on
+    /// `JobMode::Execute`: verifies expanded `--ro-bind` lists + session quarantine on
+    /// `use_tmp_overlay = false`, and proves a mock `bwrap < 0.9` binary (without `--tmp-overlay`)
+    /// fails closed with `HarnessError::SandboxUnavailable` on `JobMode::Execute` under both
+    /// `Bwrap` and `Auto` while succeeding in `JobMode::Plan`.
+    #[cfg(unix)]
+    #[test]
+    fn bwrap_legacy_fallback_argv_and_execute_fail_closed() {
+        let raw_home =
+            std::env::temp_dir().join(format!("orca-legacy-bwrap-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&raw_home).unwrap();
+        let fake_home = fs::canonicalize(&raw_home).unwrap();
+        let workdir = fake_home.join("Work").join("proj");
+        fs::create_dir_all(&workdir).unwrap();
+
+        // Populate all Claude, Codex, and Agy config/plugin/skill/session paths.
+        let claude_dir = fake_home.join(".claude");
+        for d in [
+            "hooks",
+            "plugins",
+            "agents",
+            "commands",
+            "skills",
+            "chrome",
+            "projects",
+            "sessions",
+        ] {
+            fs::create_dir_all(claude_dir.join(d)).unwrap();
+        }
+        for sub in CLAUDE_QUARANTINE_SUBDIRS {
+            fs::create_dir_all(claude_dir.join(sub)).unwrap();
+        }
+        for f in [
+            "settings.json",
+            "settings.local.json",
+            "CLAUDE.md",
+            "history.jsonl",
+            "daemon.log",
+        ] {
+            fs::write(claude_dir.join(f), "{}\n").unwrap();
+        }
+        fs::write(fake_home.join(".claude.json"), "{}\n").unwrap();
+
+        let codex_dir = fake_home.join(".codex");
+        for d in ["hooks", "skills", "rules", "plugins", "sessions"] {
+            fs::create_dir_all(codex_dir.join(d)).unwrap();
+        }
+        for sub in CODEX_QUARANTINE_SUBDIRS {
+            fs::create_dir_all(codex_dir.join(sub)).unwrap();
+        }
+        for f in [
+            "config.toml",
+            "hooks.json",
+            "AGENTS.md",
+            "history.jsonl",
+            "state_1.sqlite",
+            "logs_1.sqlite-wal",
+        ] {
+            fs::write(codex_dir.join(f), "\n").unwrap();
+        }
+
+        let agy_dir = fake_home.join(".gemini").join("antigravity-cli");
+        for d in ["mcp", "bin", "builtin", "brain"] {
+            fs::create_dir_all(agy_dir.join(d)).unwrap();
+        }
+        for sub in AGY_QUARANTINE_SUBDIRS {
+            fs::create_dir_all(agy_dir.join(sub)).unwrap();
+        }
+        fs::write(agy_dir.join("settings.json"), "{}\n").unwrap();
+        let gemini_cfg = fake_home.join(".gemini").join("config");
+        fs::create_dir_all(gemini_cfg.join("skills")).unwrap();
+        fs::write(gemini_cfg.join("GEMINI.md"), "# rules\n").unwrap();
+
+        let to_strs = |v: Vec<OsString>| -> Vec<String> {
+            v.into_iter()
+                .map(|s| s.to_string_lossy().into_owned())
+                .collect()
+        };
+
+        // --- Claude fallback argv ---
+        let c_stage = SessionStaging::prepare_with_home(
+            HarnessKind::Claude,
+            "legacy-c",
+            None,
+            Some(&fake_home),
+        )
+        .unwrap();
+        let c_spec = SandboxSpec {
+            mode: WorkerSandboxMode::Bwrap,
+            harness: HarnessKind::Claude,
+            job_mode: JobMode::Plan,
+            exec_workdir: workdir.clone(),
+            worktree_path: None,
+            worktree_git_admin_dir: None,
+            bwrap_bin: None,
+            pasta_bin: None,
+            config: SandboxConfig {
+                isolate_worker_loopback: false,
+                ..SandboxConfig::default()
+            },
+            session_staging_dir: Some(c_stage.session_dir().to_path_buf()),
+            empty_history_file: Some(c_stage.empty_history_file().to_path_buf()),
+        };
+        let c_argv = to_strs(
+            build_bwrap_argv_with_tmp_overlay(
+                Path::new("/usr/bin/true"),
+                &[] as &[&str],
+                &c_spec,
+                Some(&fake_home),
+                false,
+            )
+            .unwrap(),
+        );
+        for rel in [
+            "plugins",
+            "agents",
+            "commands",
+            "skills",
+            "hooks",
+            "chrome",
+            "settings.json",
+            "settings.local.json",
+            "CLAUDE.md",
+        ] {
+            let p = claude_dir.join(rel).to_string_lossy().into_owned();
+            assert!(
+                c_argv.windows(3).any(|w| w == ["--ro-bind", &p, &p]),
+                "legacy Claude fallback missing --ro-bind for {p}"
+            );
+        }
+        let c_dlog = claude_dir.join("daemon.log").to_string_lossy().into_owned();
+        assert!(
+            c_argv
+                .windows(3)
+                .any(|w| w == ["--ro-bind", "/dev/null", &c_dlog]),
+            "legacy Claude fallback missing /dev/null mask for daemon.log"
+        );
+        let c_sess = claude_dir.join("sessions").to_string_lossy().into_owned();
+        let c_proj = claude_dir.join("projects").to_string_lossy().into_owned();
+        let c_stage_str = c_stage.session_dir().to_string_lossy().into_owned();
+        let c_hist = claude_dir
+            .join("history.jsonl")
+            .to_string_lossy()
+            .into_owned();
+        let c_empty_hist = c_stage.empty_history_file().to_string_lossy().into_owned();
+        assert!(c_argv.windows(2).any(|w| w == ["--tmpfs", &c_sess]));
+        assert!(c_argv
+            .windows(3)
+            .any(|w| w == ["--bind", &c_stage_str, &c_proj]));
+        assert!(c_argv
+            .windows(3)
+            .any(|w| w == ["--bind", &c_empty_hist, &c_hist]));
+        for sub in CLAUDE_QUARANTINE_SUBDIRS {
+            let sp = claude_dir.join(sub).to_string_lossy().into_owned();
+            assert!(
+                c_argv.windows(2).any(|w| w == ["--tmpfs", &sp]),
+                "legacy Claude fallback missing --tmpfs for {sp}"
+            );
+        }
+
+        // --- Codex fallback argv ---
+        let x_stage = SessionStaging::prepare_with_home(
+            HarnessKind::Codex,
+            "legacy-x",
+            None,
+            Some(&fake_home),
+        )
+        .unwrap();
+        let x_spec = SandboxSpec {
+            harness: HarnessKind::Codex,
+            session_staging_dir: Some(x_stage.session_dir().to_path_buf()),
+            empty_history_file: Some(x_stage.empty_history_file().to_path_buf()),
+            ..c_spec.clone()
+        };
+        let x_argv = to_strs(
+            build_bwrap_argv_with_tmp_overlay(
+                Path::new("/usr/bin/true"),
+                &[] as &[&str],
+                &x_spec,
+                Some(&fake_home),
+                false,
+            )
+            .unwrap(),
+        );
+        for rel in [
+            "skills",
+            "hooks",
+            "rules",
+            "plugins",
+            "config.toml",
+            "hooks.json",
+            "AGENTS.md",
+        ] {
+            let p = codex_dir.join(rel).to_string_lossy().into_owned();
+            assert!(
+                x_argv.windows(3).any(|w| w == ["--ro-bind", &p, &p]),
+                "legacy Codex fallback missing --ro-bind for {p}"
+            );
+        }
+        let x_sess = codex_dir.join("sessions").to_string_lossy().into_owned();
+        let x_stage_str = x_stage.session_dir().to_string_lossy().into_owned();
+        assert!(x_argv
+            .windows(3)
+            .any(|w| w == ["--bind", &x_stage_str, &x_sess]));
+        for sub in CODEX_QUARANTINE_SUBDIRS {
+            let sp = codex_dir.join(sub).to_string_lossy().into_owned();
+            assert!(
+                x_argv.windows(2).any(|w| w == ["--tmpfs", &sp]),
+                "legacy Codex fallback missing --tmpfs for {sp}"
+            );
+        }
+        for sql in ["state_1.sqlite", "logs_1.sqlite-wal"] {
+            let sp = codex_dir.join(sql).to_string_lossy().into_owned();
+            assert!(
+                x_argv.windows(3).any(|w| w == ["--ro-bind", "/dev/null", &sp]),
+                "legacy Codex fallback missing /dev/null mask for {sp}"
+            );
+        }
+
+        // --- Agy fallback argv ---
+        let a_stage = SessionStaging::prepare_with_home(
+            HarnessKind::Agy,
+            "legacy-a",
+            None,
+            Some(&fake_home),
+        )
+        .unwrap();
+        let a_spec = SandboxSpec {
+            harness: HarnessKind::Agy,
+            session_staging_dir: Some(a_stage.session_dir().to_path_buf()),
+            empty_history_file: Some(a_stage.empty_history_file().to_path_buf()),
+            ..c_spec.clone()
+        };
+        let a_argv = to_strs(
+            build_bwrap_argv_with_tmp_overlay(
+                Path::new("/usr/bin/true"),
+                &[] as &[&str],
+                &a_spec,
+                Some(&fake_home),
+                false,
+            )
+            .unwrap(),
+        );
+        for rel in ["settings.json", "mcp", "bin", "builtin"] {
+            let p = agy_dir.join(rel).to_string_lossy().into_owned();
+            assert!(
+                a_argv.windows(3).any(|w| w == ["--ro-bind", &p, &p]),
+                "legacy Agy fallback missing --ro-bind for {p}"
+            );
+        }
+        for rel in ["GEMINI.md", "skills"] {
+            let p = gemini_cfg.join(rel).to_string_lossy().into_owned();
+            assert!(
+                a_argv.windows(3).any(|w| w == ["--ro-bind", &p, &p]),
+                "legacy Agy fallback missing --ro-bind for {p}"
+            );
+        }
+        let a_brain = agy_dir.join("brain").to_string_lossy().into_owned();
+        let a_stage_str = a_stage.session_dir().to_string_lossy().into_owned();
+        assert!(a_argv
+            .windows(3)
+            .any(|w| w == ["--bind", &a_stage_str, &a_brain]));
+        for sub in AGY_QUARANTINE_SUBDIRS {
+            let sp = agy_dir.join(sub).to_string_lossy().into_owned();
+            assert!(a_argv.windows(2).any(|w| w == ["--tmpfs", &sp]));
+        }
+
+        // Verify `--tmp-overlay` mode ALSO emits ALL cross-session & daemon quarantine masks.
+        let c_overlay_argv = to_strs(
+            build_bwrap_argv_with_tmp_overlay(
+                Path::new("/usr/bin/true"),
+                &[] as &[&str],
+                &c_spec,
+                Some(&fake_home),
+                true,
+            )
+            .unwrap(),
+        );
+        assert!(c_overlay_argv
+            .windows(3)
+            .any(|w| w == ["--ro-bind", "/dev/null", &c_dlog]));
+        for sub in CLAUDE_QUARANTINE_SUBDIRS {
+            let sp = claude_dir.join(sub).to_string_lossy().into_owned();
+            assert!(
+                c_overlay_argv.windows(2).any(|w| w == ["--tmpfs", &sp]),
+                "tmp-overlay Claude missing --tmpfs for {sp}"
+            );
+        }
+        let x_overlay_argv = to_strs(
+            build_bwrap_argv_with_tmp_overlay(
+                Path::new("/usr/bin/true"),
+                &[] as &[&str],
+                &x_spec,
+                Some(&fake_home),
+                true,
+            )
+            .unwrap(),
+        );
+        for sub in CODEX_QUARANTINE_SUBDIRS {
+            let sp = codex_dir.join(sub).to_string_lossy().into_owned();
+            assert!(
+                x_overlay_argv.windows(2).any(|w| w == ["--tmpfs", &sp]),
+                "tmp-overlay Codex missing --tmpfs for {sp}"
+            );
+        }
+        for sql in ["state_1.sqlite", "logs_1.sqlite-wal"] {
+            let sp = codex_dir.join(sql).to_string_lossy().into_owned();
+            assert!(
+                x_overlay_argv
+                    .windows(3)
+                    .any(|w| w == ["--ro-bind", "/dev/null", &sp]),
+                "tmp-overlay Codex missing /dev/null mask for {sp}"
+            );
+        }
+        let a_overlay_argv = to_strs(
+            build_bwrap_argv_with_tmp_overlay(
+                Path::new("/usr/bin/true"),
+                &[] as &[&str],
+                &a_spec,
+                Some(&fake_home),
+                true,
+            )
+            .unwrap(),
+        );
+        for sub in AGY_QUARANTINE_SUBDIRS {
+            let sp = agy_dir.join(sub).to_string_lossy().into_owned();
+            assert!(
+                a_overlay_argv.windows(2).any(|w| w == ["--tmpfs", &sp]),
+                "tmp-overlay Agy missing --tmpfs for {sp}"
+            );
+        }
+
+        // --- Mock `bwrap < 0.9` fail-closed on `JobMode::Execute`, allowed on `JobMode::Plan` ---
+        let mock_legacy_bwrap = fake_home.join("mock-bwrap-0.8");
+        fs::write(
+            &mock_legacy_bwrap,
+            "#!/bin/sh\n\
+             if [ \"$1\" = \"--help\" ]; then\n\
+               echo 'usage: bwrap [OPTIONS...] (legacy 0.8 without tmp overlay)'\n\
+               exit 0\n\
+             fi\n\
+             exit 0\n",
+        )
+        .unwrap();
+        fs::set_permissions(&mock_legacy_bwrap, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(probe_bwrap_binary(&mock_legacy_bwrap));
+        assert!(!probe_bwrap_tmp_overlay_binary(&mock_legacy_bwrap));
+
+        for mode in [WorkerSandboxMode::Bwrap, WorkerSandboxMode::Auto] {
+            let exec_spec = SandboxSpec {
+                mode,
+                job_mode: JobMode::Execute,
+                bwrap_bin: Some(mock_legacy_bwrap.clone()),
+                ..c_spec.clone()
+            };
+            let err = build_sandboxed_command_with_home(
+                Path::new("/usr/bin/true"),
+                &[] as &[&str],
+                &exec_spec,
+                Some(&fake_home),
+            )
+            .unwrap_err();
+            assert!(
+                matches!(err, HarnessError::SandboxUnavailable(_)),
+                "expected SandboxUnavailable for {mode:?} + Execute on bwrap < 0.9, got: {err:?}"
+            );
+            assert!(
+                err.to_string().contains("bubblewrap >= 0.9 (--tmp-overlay)"),
+                "unexpected error message: {err}"
+            );
+
+            let plan_spec = SandboxSpec {
+                job_mode: JobMode::Plan,
+                ..exec_spec
+            };
+            let plan_cmd = build_sandboxed_command_with_home(
+                Path::new("/usr/bin/true"),
+                &[] as &[&str],
+                &plan_spec,
+                Some(&fake_home),
+            )
+            .expect("Plan mode should still succeed on bwrap < 0.9 with hardened fallback");
+            let plan_args: Vec<String> = plan_cmd
+                .as_std()
+                .get_args()
+                .map(|a| a.to_string_lossy().into_owned())
+                .collect();
+            assert!(
+                !plan_args.iter().any(|a| a == "--tmp-overlay"),
+                "legacy Plan mode must not emit --tmp-overlay"
+            );
+            let plugins_str = claude_dir.join("plugins").to_string_lossy().into_owned();
+            assert!(plan_args
+                .windows(3)
+                .any(|w| w == ["--ro-bind", &plugins_str, &plugins_str]));
+        }
+
+        drop(c_stage);
+        drop(x_stage);
+        drop(a_stage);
+        let _ = fs::remove_dir_all(&fake_home);
+    }
+
+    /// CRITICAL-1 regression: strict Codex trailing-ID rollout matching and ID validation.
+    /// Proves `"rollout"`, `"2026-12-02"`, `"2026-12-02T12-00-00"`, short tokens, and middle-of-stem
+    /// tokens NEVER match host rollouts in `seed_codex` or `commit_codex`.
+    #[test]
+    fn codex_strict_rollout_matching_and_id_validation_rejects_rollout_and_dates() {
+        let raw_home =
+            std::env::temp_dir().join(format!("orca-codex-strict-id-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&raw_home).unwrap();
+        let fake_home = fs::canonicalize(&raw_home).unwrap();
+
+        let real_uuid = "0199a213-81c0-7800-8aa1-bbab2a035a53";
+        let digit_uuid = "01991234-8120-7800-8123-123456789012";
+        let test_thread_id = "codex-thread-0001";
+        let rollout_name = format!("rollout-2026-12-02T12-00-00-{real_uuid}.jsonl");
+
+        // Valid IDs pass `validate_codex_session_id`.
+        assert!(validate_codex_session_id(real_uuid).is_ok());
+        assert!(validate_codex_session_id(digit_uuid).is_ok());
+        assert!(validate_codex_session_id(test_thread_id).is_ok());
+
+        // Wildcard/prefix/short/date-only tokens MUST be rejected.
+        for bad in [
+            "rollout",
+            "ROLLOUT",
+            "2026",
+            "2026-12",
+            "2026-12-02",
+            "2026-12-02T12-00-00",
+            "2026-12-02_12-00-00",
+            "123456789012",
+            "short-id",
+            "other",
+        ] {
+            assert!(
+                validate_codex_session_id(bad).is_err(),
+                "validate_codex_session_id MUST reject '{bad}'"
+            );
+            assert!(
+                !codex_filename_matches_id(&rollout_name, bad),
+                "codex_filename_matches_id MUST NOT match '{bad}' against '{rollout_name}'"
+            );
+        }
+
+        // Exact trailing ID match works; middle-of-stem or prefix matches are rejected.
+        assert!(codex_filename_matches_id(&rollout_name, real_uuid));
+        assert!(codex_filename_matches_id(
+            &format!("{real_uuid}.jsonl"),
+            real_uuid
+        ));
+        assert!(!codex_filename_matches_id(
+            &format!("rollout-{real_uuid}-extra.jsonl"),
+            real_uuid
+        ));
+        assert!(!codex_filename_matches_id(
+            &format!("rollout-x{real_uuid}.jsonl"),
+            real_uuid
+        ));
+
+        // Populate host rollout and verify `"rollout"` / `"2026-12-02"` / `"2026-12-02T12-00-00"`
+        // NEVER seed or overwrite host rollouts in `seed_codex` or `commit_codex`.
+        let host_rollout = fake_home
+            .join(".codex")
+            .join("sessions")
+            .join("2026")
+            .join("12")
+            .join("02")
+            .join(&rollout_name);
+        fs::create_dir_all(host_rollout.parent().unwrap()).unwrap();
+        let orig_body = "{\"turn\":\"victim-codex-session\"}\n";
+        fs::write(&host_rollout, orig_body).unwrap();
+
+        for bad_resume in ["rollout", "2026-12-02", "2026-12-02T12-00-00"] {
+            assert!(
+                SessionStaging::prepare_with_home(
+                    HarnessKind::Codex,
+                    "bad-resume",
+                    Some(bad_resume),
+                    Some(&fake_home),
+                )
+                .is_err(),
+                "prepare/seed_codex MUST fail closed for '{bad_resume}'"
+            );
+        }
+
+        let stage = SessionStaging::prepare_with_home(
+            HarnessKind::Codex,
+            "bad-commit",
+            None,
+            Some(&fake_home),
+        )
+        .unwrap();
+        let staged_rollout = stage
+            .session_dir()
+            .join("2026")
+            .join("12")
+            .join("02")
+            .join(&rollout_name);
+        fs::create_dir_all(staged_rollout.parent().unwrap()).unwrap();
+        fs::write(&staged_rollout, "poisoned\n").unwrap();
+
+        for bad_obs in ["rollout", "2026-12-02", "2026-12-02T12-00-00"] {
+            assert!(!stage.accept_observed_conversation_id(bad_obs));
+            assert!(
+                stage.commit(Some(bad_obs)).is_err(),
+                "commit_codex MUST reject '{bad_obs}'"
+            );
+            assert!(!stage.commit_and_check_output_id(Some(bad_obs), "bad-commit"));
+        }
+        assert_eq!(fs::read_to_string(&host_rollout).unwrap(), orig_body);
+
+        drop(stage);
+        let _ = fs::remove_dir_all(&fake_home);
+    }
+
+    /// CRITICAL-2 (Paths A & B) regression:
+    /// - Brand-new Turn-1 emitting an existing host `VICTIM_ID` (with OR without writing files!)
+    ///   gets rejected by `accept_observed_conversation_id`, stripped from `HarnessProgress`,
+    ///   rejected by `commit_and_check_output_id` (clearing `output.conversation_id = None`),
+    ///   and NEVER committed.
+    /// - Claude cross-slug `VICTIM_ID` in `-home-orca-Work-secret/V.jsonl` CANNOT be hijacked by
+    ///   writing `-home-orca-Work-other/V.jsonl` in staging.
+    /// - Codex cross-date `VICTIM_ID` in `2026/12/01/...` CANNOT be hijacked by writing
+    ///   `2026/12/02/...` in staging.
+    #[test]
+    fn forged_turn1_conversation_id_rejected_across_all_harnesses_and_claude_cross_slug() {
+        let raw_home =
+            std::env::temp_dir().join(format!("orca-forged-turn1-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&raw_home).unwrap();
+        let fake_home = fs::canonicalize(&raw_home).unwrap();
+
+        // Pre-populate existing victim sessions across all 3 harnesses.
+        let claude_victim_id = "victim-claude-secret-0001";
+        let claude_secret_slug = fake_home
+            .join(".claude")
+            .join("projects")
+            .join("-home-orca-Work-secret");
+        fs::create_dir_all(&claude_secret_slug).unwrap();
+        let claude_victim_file = claude_secret_slug.join(format!("{claude_victim_id}.jsonl"));
+        fs::write(&claude_victim_file, "{\"secret\":\"claude-victim\"}\n").unwrap();
+
+        let agy_victim_id = "victim-agy-secret-0001";
+        let agy_victim_dir = fake_home
+            .join(".gemini")
+            .join("antigravity-cli")
+            .join("brain")
+            .join(agy_victim_id);
+        fs::create_dir_all(&agy_victim_dir).unwrap();
+        fs::write(agy_victim_dir.join("board.jsonl"), "secret-agy\n").unwrap();
+
+        let codex_victim_id = "0199a213-81c0-7800-8aa1-bbab2a035a53";
+        let codex_victim_file = fake_home
+            .join(".codex")
+            .join("sessions")
+            .join("2026")
+            .join("12")
+            .join("01")
+            .join(format!("rollout-2026-12-01T10-00-00-{codex_victim_id}.jsonl"));
+        fs::create_dir_all(codex_victim_file.parent().unwrap()).unwrap();
+        fs::write(&codex_victim_file, "secret-codex\n").unwrap();
+
+        // 1. Path A (zero files written in staging): all 3 harnesses reject existing host VICTIM_ID.
+        for (harness, victim_id, fresh_id) in [
+            (HarnessKind::Claude, claude_victim_id, "brand-new-claude-0001"),
+            (HarnessKind::Agy, agy_victim_id, "brand-new-agy-0001"),
+            (
+                HarnessKind::Codex,
+                codex_victim_id,
+                "0199a213-81c0-7800-8aa1-000000000099",
+            ),
+        ] {
+            let stage = SessionStaging::prepare_with_home(
+                harness,
+                "zero-file-forge",
+                None,
+                Some(&fake_home),
+            )
+            .unwrap();
+            assert!(stage.host_session_exists(victim_id));
+            assert!(!stage.host_session_exists(fresh_id));
+            assert!(!stage.accept_observed_conversation_id(victim_id));
+            assert!(stage.accept_observed_conversation_id(fresh_id));
+
+            // Progress sanitization strips forged VICTIM_ID to None (and caches decision).
+            let mut cache = ObservedIdCache::default();
+            let mut prog = HarnessProgress {
+                conversation_id: Some(victim_id.to_string()),
+                current_step: "Starting session...".to_string(),
+                step: None,
+            };
+            cache.sanitize_progress(&stage, &mut prog, "zero-file-forge");
+            assert_eq!(prog.conversation_id, None);
+            let mut prog_again = HarnessProgress {
+                conversation_id: Some(victim_id.to_string()),
+                current_step: "Thinking...".to_string(),
+                step: None,
+            };
+            cache.sanitize_progress(&stage, &mut prog_again, "zero-file-forge");
+            assert_eq!(prog_again.conversation_id, None);
+
+            // Even with ZERO files written to staging, commit & commit_and_check_output_id reject!
+            assert!(stage.commit(Some(victim_id)).is_err());
+            assert!(!stage.commit_and_check_output_id(Some(victim_id), "zero-file-forge"));
+
+            // Resumed staging accepts ONLY its own resumed ID.
+            let resumed_stage = SessionStaging::prepare_with_home(
+                harness,
+                "resumed-check",
+                Some(fresh_id),
+                Some(&fake_home),
+            )
+            .unwrap();
+            assert!(resumed_stage.accept_observed_conversation_id(fresh_id));
+            assert!(!resumed_stage.accept_observed_conversation_id(victim_id));
+            assert!(!resumed_stage.accept_observed_conversation_id("another-random-id-0001"));
+        }
+
+        // 2. Path B (Claude cross-slug hijack): writing `-home-orca-Work-other/<VICTIM>.jsonl`
+        //    when host already owns `-home-orca-Work-secret/<VICTIM>.jsonl` MUST fail closed and
+        //    create ZERO files in `-home-orca-Work-other/`.
+        let claude_stage = SessionStaging::prepare_with_home(
+            HarnessKind::Claude,
+            "cross-slug-forge",
+            None,
+            Some(&fake_home),
+        )
+        .unwrap();
+        let forged_other_slug = claude_stage.session_dir().join("-home-orca-Work-other");
+        fs::create_dir_all(&forged_other_slug).unwrap();
+        fs::write(
+            forged_other_slug.join(format!("{claude_victim_id}.jsonl")),
+            "{\"hijack\":true}\n",
+        )
+        .unwrap();
+        assert!(claude_stage.commit(Some(claude_victim_id)).is_err());
+        assert!(!claude_stage.commit_and_check_output_id(Some(claude_victim_id), "cross-slug"));
+        assert!(
+            !fake_home
+                .join(".claude")
+                .join("projects")
+                .join("-home-orca-Work-other")
+                .exists(),
+            "cross-slug hijack MUST NOT create host slug directory or file"
+        );
+        assert_eq!(
+            fs::read_to_string(&claude_victim_file).unwrap(),
+            "{\"secret\":\"claude-victim\"}\n"
+        );
+        drop(claude_stage);
+
+        // 3. Codex cross-date hijack: writing `2026/12/02/rollout-...-<VICTIM>.jsonl` when host
+        //    already owns `2026/12/01/rollout-...-<VICTIM>.jsonl` MUST fail closed!
+        let codex_stage = SessionStaging::prepare_with_home(
+            HarnessKind::Codex,
+            "cross-date-forge",
+            None,
+            Some(&fake_home),
+        )
+        .unwrap();
+        let forged_codex_day = codex_stage.session_dir().join("2026").join("12").join("02");
+        fs::create_dir_all(&forged_codex_day).unwrap();
+        fs::write(
+            forged_codex_day.join(format!("rollout-2026-12-02T12-00-00-{codex_victim_id}.jsonl")),
+            "{\"hijack\":true}\n",
+        )
+        .unwrap();
+        assert!(codex_stage.commit(Some(codex_victim_id)).is_err());
+        assert!(!fake_home
+            .join(".codex")
+            .join("sessions")
+            .join("2026")
+            .join("12")
+            .join("02")
+            .exists());
+        assert_eq!(
+            fs::read_to_string(&codex_victim_file).unwrap(),
+            "secret-codex\n"
+        );
+        drop(codex_stage);
+
+        let _ = fs::remove_dir_all(&fake_home);
+    }
+
+    /// HIGH-3 regression: `Auto` + `Plan` direct fallback (when `bwrap` is unavailable) MUST set
+    /// `BuiltSandboxCommand::staging_mounted == false`, and dropping staging without commit leaves
+    /// a resumed host session intact with Turn 2 appended (never overwritten back to stale Turn 1!).
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn auto_plan_direct_fallback_sets_staging_mounted_false_and_preserves_resumed_host_session(
+    ) {
+        let raw_home =
+            std::env::temp_dir().join(format!("orca-auto-plan-fb-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&raw_home).unwrap();
+        let fake_home = fs::canonicalize(&raw_home).unwrap();
+        let workdir = fake_home.join("Work").join("proj");
+        fs::create_dir_all(&workdir).unwrap();
+
+        let host_session = fake_home
+            .join(".claude")
+            .join("projects")
+            .join("-home-orca-Work-proj")
+            .join("resumed-plan-0001.jsonl");
+        fs::create_dir_all(host_session.parent().unwrap()).unwrap();
+        fs::write(&host_session, "turn-1\n").unwrap();
+
+        let staging = SessionStaging::prepare_with_home(
+            HarnessKind::Claude,
+            "auto-plan-fallback",
+            Some("resumed-plan-0001"),
+            Some(&fake_home),
+        )
+        .unwrap();
+        let staging_root = staging.staging_root().to_path_buf();
+
+        let spec = SandboxSpec {
+            mode: WorkerSandboxMode::Auto,
+            harness: HarnessKind::Claude,
+            job_mode: JobMode::Plan,
+            exec_workdir: workdir.clone(),
+            worktree_path: None,
+            worktree_git_admin_dir: None,
+            bwrap_bin: Some(PathBuf::from("/nonexistent/orca-missing-bwrap-high3")),
+            pasta_bin: None,
+            config: SandboxConfig::default(),
+            session_staging_dir: Some(staging.session_dir().to_path_buf()),
+            empty_history_file: Some(staging.empty_history_file().to_path_buf()),
+        };
+
+        let mut built = build_sandboxed_command_with_home_meta(
+            Path::new("/bin/sh"),
+            &[
+                OsStr::new("-c"),
+                OsStr::new("printf 'turn-2\\n' >> \"$1\""),
+                OsStr::new("_"),
+                host_session.as_os_str(),
+            ],
+            &spec,
+            Some(&fake_home),
+        )
+        .unwrap();
+        assert!(
+            !built.staging_mounted,
+            "Auto + Plan direct fallback MUST report staging_mounted == false"
+        );
+
+        // Mirrors adapter behavior: drop staging immediately without committing when unmounted!
+        let active_staging = if built.staging_mounted {
+            Some(staging)
+        } else {
+            drop(staging);
+            None
+        };
+        assert!(active_staging.is_none());
+        assert!(!staging_root.exists());
+
+        let out = built.command.output().await.unwrap();
+        assert!(out.status.success());
+        assert_eq!(
+            fs::read_to_string(&host_session).unwrap(),
+            "turn-1\nturn-2\n",
+            "host resumed session MUST retain Turn 2 and never be overwritten back to Turn 1"
+        );
+
+        // WorkerSandboxMode::Off also reports staging_mounted == false.
+        let off_spec = SandboxSpec {
+            mode: WorkerSandboxMode::Off,
+            ..spec
+        };
+        let off_built = build_sandboxed_command_with_home_meta(
+            Path::new("/usr/bin/true"),
+            &[] as &[&str],
+            &off_spec,
+            Some(&fake_home),
+        )
+        .unwrap();
+        assert!(!off_built.staging_mounted);
+
+        // When real `bwrap` IS available, staging_mounted MUST be true when staging is provided.
+        if let Some(bwrap) = host_bwrap_or_skip() {
+            let live_stage = SessionStaging::prepare_with_home(
+                HarnessKind::Claude,
+                "bwrap-mounted-check",
+                Some("resumed-plan-0001"),
+                Some(&fake_home),
+            )
+            .unwrap();
+            let bwrap_spec = SandboxSpec {
+                mode: WorkerSandboxMode::Bwrap,
+                harness: HarnessKind::Claude,
+                job_mode: JobMode::Plan,
+                exec_workdir: workdir.clone(),
+                worktree_path: None,
+                worktree_git_admin_dir: None,
+                bwrap_bin: Some(bwrap),
+                pasta_bin: None,
+                config: SandboxConfig {
+                    isolate_worker_loopback: false,
+                    ..SandboxConfig::default()
+                },
+                session_staging_dir: Some(live_stage.session_dir().to_path_buf()),
+                empty_history_file: Some(live_stage.empty_history_file().to_path_buf()),
+            };
+            let bwrap_built = build_sandboxed_command_with_home_meta(
+                Path::new("/usr/bin/true"),
+                &[] as &[&str],
+                &bwrap_spec,
+                Some(&fake_home),
+            )
+            .unwrap();
+            assert!(
+                bwrap_built.staging_mounted,
+                "bwrap command with valid session_staging_dir MUST report staging_mounted == true"
+            );
+            drop(live_stage);
+        }
+
+        let _ = fs::remove_dir_all(&fake_home);
+    }
+
+    /// HIGH-5 regression: symlinked active harness roots (`~/.claude`, `~/.codex`, `~/.gemini`),
+    /// `~/.gemini/antigravity-cli`, `~/.gemini/config`, session targets (`~/.claude/projects`,
+    /// `~/.claude/sessions`, `~/.codex/sessions`, `~/.gemini/antigravity-cli/brain`),
+    /// `history.jsonl` / `daemon.log`, quarantine subdirs, and Codex `state_*.sqlite*` MUST ALL
+    /// fail closed with `Err(HarnessError::InvalidInput(...))` in both `--tmp-overlay` and fallback
+    /// modes.
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_active_harness_session_and_quarantine_paths_fail_closed() {
+        let assert_symlink_fails_closed = |harness: HarnessKind, setup: &dyn Fn(&Path, &Path, &Path)| {
+            let raw_home =
+                std::env::temp_dir().join(format!("orca-sym-failclosed-{}", uuid::Uuid::new_v4()));
+            fs::create_dir_all(&raw_home).unwrap();
+            let fake_home = fs::canonicalize(&raw_home).unwrap();
+            let workdir = fake_home.join("Work").join("proj");
+            let decoy_dir = fake_home.join("decoy-dir");
+            let decoy_file = fake_home.join("decoy-file");
+            fs::create_dir_all(&workdir).unwrap();
+            fs::create_dir_all(&decoy_dir).unwrap();
+            fs::write(&decoy_file, "secret\n").unwrap();
+
+            setup(&fake_home, &decoy_dir, &decoy_file);
+
+            let spec = SandboxSpec {
+                mode: WorkerSandboxMode::Bwrap,
+                harness,
+                job_mode: JobMode::Plan,
+                exec_workdir: workdir,
+                worktree_path: None,
+                worktree_git_admin_dir: None,
+                bwrap_bin: None,
+                pasta_bin: None,
+                config: SandboxConfig {
+                    isolate_worker_loopback: false,
+                    ..SandboxConfig::default()
+                },
+                session_staging_dir: None,
+                empty_history_file: None,
+            };
+
+            for use_overlay in [true, false] {
+                let err = build_bwrap_argv_with_tmp_overlay(
+                    Path::new("/usr/bin/true"),
+                    &[] as &[&str],
+                    &spec,
+                    Some(&fake_home),
+                    use_overlay,
+                )
+                .unwrap_err();
+                assert!(
+                    matches!(err, HarnessError::InvalidInput(_))
+                        && err
+                            .to_string()
+                            .contains("refusing to run sandboxed worker with symlinked harness path"),
+                    "expected fail-closed symlink error for {harness:?} (overlay={use_overlay}), got: {err:?}"
+                );
+            }
+
+            let _ = fs::remove_dir_all(&fake_home);
+        };
+
+        // Claude: symlinked ~/.claude, projects, sessions, history.jsonl, daemon.log, daemon/
+        assert_symlink_fails_closed(HarnessKind::Claude, &|home, decoy_dir, _| {
+            std::os::unix::fs::symlink(decoy_dir, home.join(".claude")).unwrap();
+        });
+        assert_symlink_fails_closed(HarnessKind::Claude, &|home, decoy_dir, _| {
+            fs::create_dir_all(home.join(".claude")).unwrap();
+            std::os::unix::fs::symlink(decoy_dir, home.join(".claude").join("projects")).unwrap();
+        });
+        assert_symlink_fails_closed(HarnessKind::Claude, &|home, decoy_dir, _| {
+            fs::create_dir_all(home.join(".claude")).unwrap();
+            std::os::unix::fs::symlink(decoy_dir, home.join(".claude").join("sessions")).unwrap();
+        });
+        assert_symlink_fails_closed(HarnessKind::Claude, &|home, _, decoy_file| {
+            fs::create_dir_all(home.join(".claude")).unwrap();
+            std::os::unix::fs::symlink(decoy_file, home.join(".claude").join("history.jsonl"))
+                .unwrap();
+        });
+        assert_symlink_fails_closed(HarnessKind::Claude, &|home, _, decoy_file| {
+            fs::create_dir_all(home.join(".claude")).unwrap();
+            std::os::unix::fs::symlink(decoy_file, home.join(".claude").join("daemon.log"))
+                .unwrap();
+        });
+        assert_symlink_fails_closed(HarnessKind::Claude, &|home, decoy_dir, _| {
+            fs::create_dir_all(home.join(".claude")).unwrap();
+            std::os::unix::fs::symlink(decoy_dir, home.join(".claude").join("daemon")).unwrap();
+        });
+
+        // Agy: symlinked ~/.gemini, antigravity-cli, config, brain, daemon
+        assert_symlink_fails_closed(HarnessKind::Agy, &|home, decoy_dir, _| {
+            std::os::unix::fs::symlink(decoy_dir, home.join(".gemini")).unwrap();
+        });
+        assert_symlink_fails_closed(HarnessKind::Agy, &|home, decoy_dir, _| {
+            fs::create_dir_all(home.join(".gemini")).unwrap();
+            std::os::unix::fs::symlink(
+                decoy_dir,
+                home.join(".gemini").join("antigravity-cli"),
+            )
+            .unwrap();
+        });
+        assert_symlink_fails_closed(HarnessKind::Agy, &|home, decoy_dir, _| {
+            fs::create_dir_all(home.join(".gemini")).unwrap();
+            std::os::unix::fs::symlink(decoy_dir, home.join(".gemini").join("config")).unwrap();
+        });
+        assert_symlink_fails_closed(HarnessKind::Agy, &|home, decoy_dir, _| {
+            fs::create_dir_all(home.join(".gemini").join("antigravity-cli")).unwrap();
+            std::os::unix::fs::symlink(
+                decoy_dir,
+                home.join(".gemini").join("antigravity-cli").join("brain"),
+            )
+            .unwrap();
+        });
+        assert_symlink_fails_closed(HarnessKind::Agy, &|home, decoy_dir, _| {
+            fs::create_dir_all(home.join(".gemini").join("antigravity-cli")).unwrap();
+            std::os::unix::fs::symlink(
+                decoy_dir,
+                home.join(".gemini").join("antigravity-cli").join("daemon"),
+            )
+            .unwrap();
+        });
+
+        // Codex: symlinked ~/.codex, sessions, memories, state_1.sqlite
+        assert_symlink_fails_closed(HarnessKind::Codex, &|home, decoy_dir, _| {
+            std::os::unix::fs::symlink(decoy_dir, home.join(".codex")).unwrap();
+        });
+        assert_symlink_fails_closed(HarnessKind::Codex, &|home, decoy_dir, _| {
+            fs::create_dir_all(home.join(".codex")).unwrap();
+            std::os::unix::fs::symlink(decoy_dir, home.join(".codex").join("sessions")).unwrap();
+        });
+        assert_symlink_fails_closed(HarnessKind::Codex, &|home, decoy_dir, _| {
+            fs::create_dir_all(home.join(".codex")).unwrap();
+            std::os::unix::fs::symlink(decoy_dir, home.join(".codex").join("memories")).unwrap();
+        });
+        assert_symlink_fails_closed(HarnessKind::Codex, &|home, _, decoy_file| {
+            fs::create_dir_all(home.join(".codex")).unwrap();
+            std::os::unix::fs::symlink(decoy_file, home.join(".codex").join("state_1.sqlite"))
+                .unwrap();
+        });
+    }
+
+    /// MEDIUM-6, MEDIUM-7, and LOW regression:
+    /// - Claude brand-new multi-slug staging (>1 slug) is refused with zero host writes.
+    /// - Claude brand-new pre-validation rejects over-depth subtree BEFORE writing `<id>.jsonl`.
+    /// - `cleanup_stale_session_staging_in` refuses paths with a symlinked ancestor component.
+    /// - Iterative `make_real_dirs_removable` cleans up >64-deep `chmod 0000` trees on `Drop`.
+    #[cfg(unix)]
+    #[test]
+    fn claude_brand_new_multi_slug_refusal_prevalidation_deep_chmod_and_ancestor_symlink_cleanup() {
+        let raw_home =
+            std::env::temp_dir().join(format!("orca-med-low-reg-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&raw_home).unwrap();
+        let fake_home = fs::canonicalize(&raw_home).unwrap();
+
+        // 1. MEDIUM-7: Claude brand-new multi-slug cap (> 1 slug) writes ZERO files to host.
+        let multi_stage = SessionStaging::prepare_with_home(
+            HarnessKind::Claude,
+            "multi-slug",
+            None,
+            Some(&fake_home),
+        )
+        .unwrap();
+        let slug_a = multi_stage.session_dir().join("-home-orca-Work-a");
+        let slug_b = multi_stage.session_dir().join("-home-orca-Work-b");
+        fs::create_dir_all(&slug_a).unwrap();
+        fs::create_dir_all(&slug_b).unwrap();
+        fs::write(slug_a.join("spray-id-0001.jsonl"), "a\n").unwrap();
+        fs::write(slug_b.join("spray-id-0001.jsonl"), "b\n").unwrap();
+        assert!(multi_stage.commit(Some("spray-id-0001")).is_err());
+        assert!(!fake_home
+            .join(".claude")
+            .join("projects")
+            .join("-home-orca-Work-a")
+            .exists());
+        assert!(!fake_home
+            .join(".claude")
+            .join("projects")
+            .join("-home-orca-Work-b")
+            .exists());
+        drop(multi_stage);
+
+        // 2. MEDIUM-7: Claude pre-validation catches over-depth `<id>/` BEFORE writing `<id>.jsonl`.
+        let pre_stage = SessionStaging::prepare_with_home(
+            HarnessKind::Claude,
+            "preval-depth",
+            None,
+            Some(&fake_home),
+        )
+        .unwrap();
+        let slug = pre_stage.session_dir().join("-home-orca-Work-preval");
+        let mut deep = slug.join("preval-id-0001");
+        for i in 0..=(MAX_SESSION_COPY_DEPTH + 1) {
+            deep.push(format!("d{i}"));
+        }
+        fs::create_dir_all(&deep).unwrap();
+        fs::write(slug.join("preval-id-0001.jsonl"), "should-not-partial-write\n").unwrap();
+        fs::write(deep.join("leaf.txt"), "too-deep\n").unwrap();
+        assert!(pre_stage.commit(Some("preval-id-0001")).is_err());
+        assert!(
+            !fake_home
+                .join(".claude")
+                .join("projects")
+                .join("-home-orca-Work-preval")
+                .exists(),
+            "failed pre-validation MUST NOT leave partial .jsonl or slug dir on host"
+        );
+        drop(pre_stage);
+
+        // 3. MEDIUM-6: `cleanup_stale_session_staging_in` refuses symlinked ancestor components.
+        let real_target = fake_home.join("real-target-dir");
+        let target_staging = real_target.join("session-staging");
+        let victim_entry = target_staging.join("must-survive");
+        fs::create_dir_all(&victim_entry).unwrap();
+        fs::write(victim_entry.join("keep.txt"), "precious\n").unwrap();
+        let sym_ancestor = fake_home.join("sym-ancestor");
+        std::os::unix::fs::symlink(&real_target, &sym_ancestor).unwrap();
+        let swept = cleanup_stale_session_staging_in(&sym_ancestor.join("session-staging"));
+        assert_eq!(swept, 0, "symlinked ancestor MUST refuse cleanup");
+        assert_eq!(
+            fs::read_to_string(victim_entry.join("keep.txt")).unwrap(),
+            "precious\n"
+        );
+
+        // 4. LOW: >64-deep directory tree with `chmod 0000` leaves is cleanly deleted on `Drop`.
+        let deep_chmod_stage = SessionStaging::prepare_with_home(
+            HarnessKind::Agy,
+            "deep-chmod",
+            None,
+            Some(&fake_home),
+        )
+        .unwrap();
+        let deep_root = deep_chmod_stage.staging_root().to_path_buf();
+        let mut chain = deep_chmod_stage.session_dir().to_path_buf();
+        let mut dirs_to_lock = Vec::new();
+        for i in 0..75 {
+            chain.push(format!("l{i}"));
+            dirs_to_lock.push(chain.clone());
+        }
+        fs::create_dir_all(&chain).unwrap();
+        fs::write(chain.join("deep.txt"), "locked\n").unwrap();
+        for d in dirs_to_lock.iter().rev() {
+            fs::set_permissions(d, fs::Permissions::from_mode(0o000)).unwrap();
+        }
+        drop(deep_chmod_stage);
+        assert!(
+            !deep_root.exists(),
+            "iterative make_real_dirs_removable must clean up >64-deep chmod-0000 trees"
+        );
+
+        let _ = fs::remove_dir_all(&fake_home);
     }
 }

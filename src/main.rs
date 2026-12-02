@@ -11691,6 +11691,11 @@ async fn main() -> ExitCode {
         }
     };
 
+    // Sweep any stale per-job session staging directories left behind after a prior SIGKILL,
+    // strictly after `IpcServer::bind` succeeds so an accidental second `orcad` launch never
+    // deletes an active daemon's live session staging directories.
+    orca::harness::sandbox::cleanup_stale_session_staging();
+
     let session_id = Uuid::new_v4().to_string();
     info!(
         session = %session_id,

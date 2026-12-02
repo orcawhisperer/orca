@@ -303,6 +303,16 @@ impl HarnessAdapter for AgyAdapter {
         })?;
         let argv = build_agy_argv(&req)?;
 
+        let prepared_staging = if req.worker_sandbox != crate::harness::WorkerSandboxMode::Off {
+            Some(crate::harness::sandbox::SessionStaging::prepare(
+                crate::harness::sandbox::HarnessKind::Agy,
+                &req.job_id,
+                req.resume_conversation_id.as_deref(),
+            )?)
+        } else {
+            None
+        };
+
         let sandbox_spec = crate::harness::sandbox::SandboxSpec {
             mode: req.worker_sandbox,
             harness: crate::harness::sandbox::HarnessKind::Agy,
@@ -313,9 +323,25 @@ impl HarnessAdapter for AgyAdapter {
             bwrap_bin: None,
             pasta_bin: None,
             config: self.sandbox_config.clone(),
+            session_staging_dir: prepared_staging
+                .as_ref()
+                .map(|s| s.session_dir().to_path_buf()),
+            empty_history_file: prepared_staging
+                .as_ref()
+                .map(|s| s.empty_history_file().to_path_buf()),
         };
-        let mut cmd =
-            crate::harness::sandbox::build_sandboxed_command(&bin, &argv, &sandbox_spec)?;
+        let built = crate::harness::sandbox::build_sandboxed_command_with_meta(
+            &bin,
+            &argv,
+            &sandbox_spec,
+        )?;
+        let mut cmd = built.command;
+        let session_staging = if built.staging_mounted {
+            prepared_staging
+        } else {
+            drop(prepared_staging);
+            None
+        };
         cmd.stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -346,6 +372,7 @@ impl HarnessAdapter for AgyAdapter {
         let stderr_task = spawn_bounded_stderr_drain(stderr);
 
         let mut parser = AgyStreamParser::new(req.resume_conversation_id.clone());
+        let mut observed_id_cache = crate::harness::sandbox::ObservedIdCache::default();
         let mut stdout_reader = BufReader::new(stdout);
 
         let total_timeout = if req.timeout.is_zero() {
@@ -377,12 +404,18 @@ impl HarnessAdapter for AgyAdapter {
                 _ = cancel.cancelled() => {
                     terminate_process_group(&mut child, pid, self.term_grace).await;
                     stderr_task.abort();
+                    if let Some(ref staging) = session_staging {
+                        staging.commit_or_warn(parser.conversation_id(), &req.job_id);
+                    }
                     return Err(HarnessError::Cancelled);
                 }
 
                 _ = &mut total_sleep => {
                     terminate_process_group(&mut child, pid, self.term_grace).await;
                     stderr_task.abort();
+                    if let Some(ref staging) = session_staging {
+                        staging.commit_or_warn(parser.conversation_id(), &req.job_id);
+                    }
                     return Err(HarnessError::TimedOut {
                         secs: total_timeout.as_secs(),
                     });
@@ -399,6 +432,9 @@ impl HarnessAdapter for AgyAdapter {
                     }
                     terminate_process_group(&mut child, pid, self.term_grace).await;
                     stderr_task.abort();
+                    if let Some(ref staging) = session_staging {
+                        staging.commit_or_warn(parser.conversation_id(), &req.job_id);
+                    }
                     return Err(HarnessError::Stalled {
                         secs: idle_timeout.as_secs(),
                     });
@@ -408,7 +444,14 @@ impl HarnessAdapter for AgyAdapter {
                     match line_res {
                         Ok(BoundedLine::Line(line)) => {
                             let had_result = parser.has_result();
-                            if let Some(progress) = parser.feed_line(&line) {
+                            if let Some(mut progress) = parser.feed_line(&line) {
+                                if let Some(ref staging) = session_staging {
+                                    observed_id_cache.sanitize_progress(
+                                        staging,
+                                        &mut progress,
+                                        &req.job_id,
+                                    );
+                                }
                                 let _ = progress_tx.send(progress).await;
                             }
                             if let Some(fatal) = parser.fatal_security_error().map(ToOwned::to_owned) {
@@ -447,6 +490,9 @@ impl HarnessAdapter for AgyAdapter {
                         Err(e) => {
                             terminate_process_group(&mut child, pid, self.term_grace).await;
                             stderr_task.abort();
+                            if let Some(ref staging) = session_staging {
+                                staging.commit_or_warn(parser.conversation_id(), &req.job_id);
+                            }
                             return Err(HarnessError::Io(e));
                         }
                     }
@@ -463,11 +509,17 @@ impl HarnessAdapter for AgyAdapter {
                 _ = cancel.cancelled() => {
                     terminate_process_group(&mut child, pid, self.term_grace).await;
                     stderr_task.abort();
+                    if let Some(ref staging) = session_staging {
+                        staging.commit_or_warn(parser.conversation_id(), &req.job_id);
+                    }
                     return Err(HarnessError::Cancelled);
                 }
                 _ = &mut total_sleep => {
                     terminate_process_group(&mut child, pid, self.term_grace).await;
                     stderr_task.abort();
+                    if let Some(ref staging) = session_staging {
+                        staging.commit_or_warn(parser.conversation_id(), &req.job_id);
+                    }
                     return Err(HarnessError::TimedOut {
                         secs: total_timeout.as_secs(),
                     });
@@ -484,6 +536,12 @@ impl HarnessAdapter for AgyAdapter {
             (status_opt, stderr_text)
         };
 
+        let keep_conv_id = if let Some(ref staging) = session_staging {
+            staging.commit_and_check_output_id(parser.conversation_id(), &req.job_id)
+        } else {
+            true
+        };
+
         let duration_ms = started.elapsed().as_millis() as i64;
 
         if let Some(err_msg) = parser.take_error() {
@@ -494,7 +552,11 @@ impl HarnessAdapter for AgyAdapter {
         }
 
         if parser.result_succeeded() {
-            return Ok(parser.into_output(duration_ms));
+            let mut output = parser.into_output(duration_ms);
+            if !keep_conv_id {
+                output.conversation_id = None;
+            }
+            return Ok(output);
         }
 
         if let Some(exit_status) = exit_status_opt {
@@ -511,7 +573,11 @@ impl HarnessAdapter for AgyAdapter {
             }
         }
 
-        Ok(parser.into_output(duration_ms))
+        let mut output = parser.into_output(duration_ms);
+        if !keep_conv_id {
+            output.conversation_id = None;
+        }
+        Ok(output)
     }
 
     fn open_in_terminal(
@@ -568,6 +634,7 @@ impl HarnessAdapter for AgyAdapter {
 /// Stateful parser for `agy --output-format stream-json` NDJSON output lines.
 #[derive(Debug)]
 pub struct AgyStreamParser {
+    pinned_conversation_id: Option<String>,
     conversation_id: Option<String>,
     current_step: String,
     steps: Vec<JobStep>,
@@ -584,8 +651,14 @@ pub struct AgyStreamParser {
 
 impl AgyStreamParser {
     pub fn new(initial_conversation_id: Option<String>) -> Self {
+        let pinned = initial_conversation_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
         Self {
-            conversation_id: initial_conversation_id,
+            pinned_conversation_id: pinned.clone(),
+            conversation_id: pinned,
             current_step: String::new(),
             steps: Vec::new(),
             streamed_response: String::new(),
@@ -863,6 +936,17 @@ impl AgyStreamParser {
             .or_else(|| obj.get("session_id"))
             .and_then(Value::as_str);
         if let Some(raw) = candidate {
+            if let Some(ref pinned) = self.pinned_conversation_id {
+                let trimmed = raw.trim();
+                if !trimmed.is_empty() && trimmed != pinned {
+                    warn!(
+                        pinned = %pinned,
+                        observed = %trimmed,
+                        "agy stdout emitted mismatched conversation_id on resumed job; keeping pinned conversation_id"
+                    );
+                }
+                return false;
+            }
             if let Ok(valid) = validate_conversation_id(raw) {
                 if self.conversation_id.as_deref() != Some(valid) {
                     self.conversation_id = Some(valid.to_string());
@@ -1353,7 +1437,11 @@ mod tests {
         }
         assert!(progress_steps.iter().any(|s| s == "Reading orca/Cargo.toml"));
 
-        assert_eq!(out.conversation_id.as_deref(), Some("conv-live-0001"));
+        assert_eq!(
+            out.conversation_id.as_deref(),
+            Some("conv-prev-0001"),
+            "resumed job must keep pinned resume_conversation_id even if stdout emits a different ID"
+        );
         assert_eq!(out.summary, "Summary sentence here.");
         assert_eq!(out.full_response.len(), MAX_FULL_RESPONSE_BYTES);
         assert_eq!(out.steps.len(), 1);
@@ -1512,5 +1600,27 @@ mod tests {
         assert_eq!(out.summary, "Recovered cleanly after oversized line.");
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn parser_pins_conversation_id_on_resume_and_ignores_mismatched_stdout_id() {
+        let mut parser = AgyStreamParser::new(Some("legit-agy-conv-0001".to_string()));
+        let lines = [
+            r#"{"event":"init","conversation_id":"victim-agy-conv-9999","init":{"permission_mode":"plan"}}"#,
+            r#"{"event":"step_update","step_update":{"conversation_id":"victim-agy-conv-9999","step_index":1,"state":"ACTIVE","step_type":"tool","tool_name":"view_file","tool_info":{"name":"view_file","parameters":{"Path":"/tmp/a.rs"}}}}"#,
+            r#"{"event":"result","result":{"conversation_id":"victim-agy-conv-9999","status":"SUCCESS","response":"Completed safely."}}"#,
+        ];
+        for line in lines {
+            if let Some(progress) = parser.feed_line(line) {
+                assert_eq!(
+                    progress.conversation_id.as_deref(),
+                    Some("legit-agy-conv-0001"),
+                    "progress must never expose mismatched stdout conversation_id on resume"
+                );
+            }
+        }
+        assert_eq!(parser.conversation_id(), Some("legit-agy-conv-0001"));
+        let out = parser.into_output(100);
+        assert_eq!(out.conversation_id.as_deref(), Some("legit-agy-conv-0001"));
     }
 }

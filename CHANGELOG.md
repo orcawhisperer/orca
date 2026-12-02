@@ -4,6 +4,16 @@ All notable changes to **Orca** are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.2] - 2026-12-02
+
+### Security
+
+- **Per-Job Session Read/Write Quarantine & Safe Create-Only Copy-Back (`SessionStaging`):** Removed all direct host `--bind` mounts on `~/.claude/projects`, `~/.claude/sessions`, `~/.codex/sessions`, and `~/.gemini/antigravity-cli/brain`. Every sandboxed job now runs with an isolated `0700` per-job staging directory (hidden inside `bwrap` under `--tmpfs ~/.local/state/orca`) and `--tmpfs` / `/dev/null` quarantine over all cross-session history, memories, running Claude session `.key`/`.json` files, daemon sockets/keys (`~/.claude/daemon`, `~/.gemini/antigravity-cli/daemon`, `~/.claude/session-env`, `~/.claude/state`, `~/.claude/daemon.log`), and Codex SQLite/memory/history stores.
+- **Forged Conversation-ID & Symlink Defense:** Brand-new jobs validate observed session IDs against the entire host store before persisting or committing, enforce strict create-only (`O_CREAT | O_EXCL` / `mkdir` `EEXIST`) copy-back (single-slug cap on Claude, strict trailing-ID boundary on Codex rollouts, `O_NOFOLLOW | O_NONBLOCK`, `64 MiB` / `1000` files / depth `12` caps), and clear rejected forged IDs from progress and final output so a hostile Turn-1 worker can never hijack a foreign session on Turn 2. Follow-up jobs pin `conversation_id` across all three stream parsers, seed strictly their own single session, and ignore mismatched stdout IDs. Active harness roots, session dirs, and quarantine targets fail closed if symlinked on host.
+- **Older `bubblewrap < 0.9` Protection & Diagnostics:** Expanded fallback `--ro-bind` overlays to cover Claude `plugins`, `agents`, `commands`, `skills`, `chrome`, Codex `skills`, `rules`, `plugins`, `AGENTS.md`, and mountpoint-pinned Agy `antigravity-cli/{settings.json,mcp,bin,builtin}` + `config/{GEMINI.md,skills}`; failed closed on `JobMode::Execute` when `bwrap` lacks `--tmp-overlay` (`< 0.9`); added `--tmp-overlay` verification to `orca-ctl doctor`; prevented unsandboxed `Auto` + `Plan` fallback from overwriting host sessions with stale staging snapshots; and moved stale staging cleanup strictly after `IpcServer::bind`.
+
+---
+
 ## [0.3.1] - 2026-12-02
 
 ### Security

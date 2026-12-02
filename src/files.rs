@@ -39,7 +39,7 @@ use tokio_util::sync::CancellationToken;
 use crate::embed::{
     content_hash_hex, dot_f32_f16_le, encode_f16_le, rrf_fuse, EmbeddingBackend, RRF_DEFAULT_K,
 };
-use crate::harness::sandbox::{probe_bwrap_available, scrub_std_child_env};
+use crate::harness::sandbox::probe_bwrap_available;
 
 /// Default maximum `inotify` directory watches held simultaneously.
 pub const DEFAULT_MAX_WATCHES: usize = 4096;
@@ -6503,8 +6503,7 @@ pub fn find_and_parse_desktop_entry(desktop_id: &str) -> Option<DesktopEntryInfo
 }
 
 fn run_argv_short(program: &str, args: &[&OsStr], max_wait: Duration) -> Option<String> {
-    let mut cmd = StdCommand::new(program);
-    scrub_std_child_env(&mut cmd);
+    let mut cmd = crate::proc::std_command(program);
     cmd.args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -6711,8 +6710,7 @@ fn plan_reveal_launch(
 }
 
 fn spawn_detached(program: &Path, args: &[&OsStr]) -> Result<(), FileError> {
-    let mut cmd = StdCommand::new(program);
-    scrub_std_child_env(&mut cmd);
+    let mut cmd = crate::proc::std_command(program);
     cmd.args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::null())

@@ -19,6 +19,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use chrono::Utc;
 use thiserror::Error;
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, warn};
@@ -47,11 +48,16 @@ pub const DEFAULT_SIGTERM_GRACE_MS: u64 = 2_000;
 /// reaping straggling children holding stdout open.
 pub const DEFAULT_POST_RESULT_GRACE_MS: u64 = 2_000;
 
+/// Maximum byte length buffered for a single stdout line from a harness subprocess (1 MiB).
+pub const MAX_HARNESS_LINE_BYTES: usize = 1024 * 1024;
+
 /// Error type returned by pluggable [`HarnessAdapter`] implementations.
 #[derive(Debug, Error)]
 pub enum HarnessError {
     #[error("harness unavailable: {0}")]
     Unavailable(String),
+    #[error("worker sandbox unavailable: {0}")]
+    SandboxUnavailable(String),
     #[error("invalid harness input: {0}")]
     InvalidInput(String),
     #[error("failed to spawn harness: {0}")]
@@ -410,6 +416,164 @@ pub(crate) fn resolve_xdg_terminal_exec_bin(explicit: Option<&Path>) -> Option<P
     None
 }
 
+/// Resolves all executable candidate binary paths for `harness` across absolute `$PATH` entries
+/// and standard mise/local/system install locations (matching the adapter `resolve_bin` lookup
+/// rules, deduplicated in lookup order).
+pub fn resolve_allowed_harness_binaries(harness: sandbox::HarnessKind) -> Vec<PathBuf> {
+    let path_var = std::env::var_os("PATH");
+    let home_dir = std::env::var_os("HOME").map(PathBuf::from);
+    resolve_allowed_harness_binaries_with_env(harness, path_var.as_deref(), home_dir.as_deref())
+}
+
+/// Deterministic helper for [`resolve_allowed_harness_binaries`] taking explicit `PATH` and `HOME`
+/// values (used by unit tests without mutating global environment state).
+pub fn resolve_allowed_harness_binaries_with_env(
+    harness: sandbox::HarnessKind,
+    path_var: Option<&std::ffi::OsStr>,
+    home_dir: Option<&Path>,
+) -> Vec<PathBuf> {
+    let bin_name = harness.as_str();
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    let mut push_if_exec_unique = |candidate: PathBuf| {
+        if candidate.is_absolute()
+            && is_executable_file(&candidate)
+            && !candidates.contains(&candidate)
+        {
+            candidates.push(candidate);
+        }
+    };
+
+    if let Some(raw_path) = path_var {
+        for dir in std::env::split_paths(raw_path) {
+            if dir.is_absolute() {
+                push_if_exec_unique(dir.join(bin_name));
+            }
+        }
+    }
+
+    if let Some(h) = home_dir.filter(|p| p.is_absolute()) {
+        match harness {
+            sandbox::HarnessKind::Agy => {
+                push_if_exec_unique(
+                    h.join(".local")
+                        .join("share")
+                        .join("mise")
+                        .join("installs")
+                        .join("antigravity-cli")
+                        .join("latest")
+                        .join("agy"),
+                );
+                push_if_exec_unique(
+                    h.join(".local")
+                        .join("share")
+                        .join("mise")
+                        .join("shims")
+                        .join("agy"),
+                );
+                push_if_exec_unique(h.join(".local").join("bin").join("agy"));
+            }
+            sandbox::HarnessKind::Claude => {
+                push_if_exec_unique(
+                    h.join(".local")
+                        .join("share")
+                        .join("mise")
+                        .join("installs")
+                        .join("claude")
+                        .join("latest")
+                        .join("claude"),
+                );
+                push_if_exec_unique(
+                    h.join(".local")
+                        .join("share")
+                        .join("mise")
+                        .join("shims")
+                        .join("claude"),
+                );
+                push_if_exec_unique(
+                    h.join(".local")
+                        .join("share")
+                        .join("mise")
+                        .join("command-wrappers")
+                        .join("bin")
+                        .join("claude"),
+                );
+                push_if_exec_unique(h.join(".local").join("bin").join("claude"));
+            }
+            sandbox::HarnessKind::Codex => {
+                push_if_exec_unique(
+                    h.join(".local")
+                        .join("share")
+                        .join("mise")
+                        .join("installs")
+                        .join("codex")
+                        .join("latest")
+                        .join("bin")
+                        .join("codex"),
+                );
+                push_if_exec_unique(
+                    h.join(".local")
+                        .join("share")
+                        .join("mise")
+                        .join("installs")
+                        .join("codex")
+                        .join("latest")
+                        .join("codex"),
+                );
+                push_if_exec_unique(
+                    h.join(".local")
+                        .join("share")
+                        .join("mise")
+                        .join("shims")
+                        .join("codex"),
+                );
+                push_if_exec_unique(
+                    h.join(".local")
+                        .join("share")
+                        .join("mise")
+                        .join("command-wrappers")
+                        .join("bin")
+                        .join("codex"),
+                );
+                push_if_exec_unique(h.join(".local").join("bin").join("codex"));
+            }
+        }
+    }
+
+    push_if_exec_unique(PathBuf::from("/usr/local/bin").join(bin_name));
+    push_if_exec_unique(PathBuf::from("/usr/bin").join(bin_name));
+
+    candidates
+}
+
+/// Resolves the `orca-ctl` binary used to wrap interactive harness terminal launches via
+/// `orca-ctl exec-session --harness <kind> -- <harness_bin> <args...>`.
+///
+/// Lookup order:
+/// 1. Explicit override (when provided)
+/// 2. Sibling binary next to the current executable (`current_exe().parent()/orca-ctl`)
+/// 3. `~/.local/bin/orca-ctl`
+/// 4. `orca-ctl` on `$PATH`
+pub fn resolve_orca_ctl_bin(explicit: Option<&Path>) -> Option<PathBuf> {
+    if let Some(p) = explicit {
+        return is_executable_file(p).then(|| p.to_path_buf());
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(parent) = exe.parent() {
+            let sibling = parent.join("orca-ctl");
+            if is_executable_file(&sibling) {
+                return Some(sibling);
+            }
+        }
+    }
+    if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
+        let local_bin = home.join(".local").join("bin").join("orca-ctl");
+        if is_executable_file(&local_bin) {
+            return Some(local_bin);
+        }
+    }
+    find_in_path("orca-ctl")
+}
+
 /// Formats `--dir=<path>/` for `xdg-terminal-exec`.
 ///
 /// `xdg-terminal-exec` parses `--dir=*` via POSIX `sh` `IFS='=' read -r _opt XTE__DIRVAL`,
@@ -524,8 +688,54 @@ fn build_terminal_command(
 /// Wraps a harness executable + validated args inside `uwsm-app -t service -- xdg-terminal-exec`
 /// (preferred), direct `xdg-terminal-exec` when `uwsm-app` is unavailable, or `$TERMINAL -e`.
 ///
+/// When both `orca_ctl_bin` and `harness_kind` are `Some(...)`, wraps the harness invocation via
+/// `<orca_ctl_bin> exec-session --harness <kind> -- <harness_bin> <harness_args...>` so transient
+/// `systemd --user` terminal services can load opted-in harness credentials strictly in memory
+/// (never on argv) and keep the terminal open on non-zero exit so errors remain readable.
+///
 /// Strictly argv-only (never `sh -c`) and never invokes `omarchy-launch-terminal`.
-pub(crate) fn build_terminal_wrapper_command(
+#[allow(clippy::too_many_arguments)]
+pub fn build_terminal_wrapper_command_with_ctl(
+    uwsm_app_bin: Option<&Path>,
+    xdg_terminal_exec_bin: Option<&Path>,
+    terminal_env: Option<&str>,
+    harness_bin: &Path,
+    harness_args: &[String],
+    workdir: Option<&Path>,
+    orca_ctl_bin: Option<&Path>,
+    harness_kind: Option<sandbox::HarnessKind>,
+) -> Result<(PathBuf, Vec<String>), HarnessError> {
+    if let (Some(ctl_bin), Some(kind)) = (orca_ctl_bin, harness_kind) {
+        let mut wrapped_args = Vec::with_capacity(5 + harness_args.len());
+        wrapped_args.push("exec-session".to_string());
+        wrapped_args.push("--harness".to_string());
+        wrapped_args.push(kind.as_str().to_string());
+        wrapped_args.push("--".to_string());
+        wrapped_args.push(harness_bin.to_string_lossy().to_string());
+        wrapped_args.extend(harness_args.iter().cloned());
+        return build_terminal_command(
+            uwsm_app_bin,
+            xdg_terminal_exec_bin,
+            terminal_env,
+            Some((ctl_bin, &wrapped_args)),
+            workdir,
+        );
+    }
+
+    build_terminal_command(
+        uwsm_app_bin,
+        xdg_terminal_exec_bin,
+        terminal_env,
+        Some((harness_bin, harness_args)),
+        workdir,
+    )
+}
+
+/// Wraps a harness executable + validated args inside `uwsm-app -t service -- xdg-terminal-exec`
+/// (preferred), direct `xdg-terminal-exec` when `uwsm-app` is unavailable, or `$TERMINAL -e`.
+///
+/// Strictly argv-only (never `sh -c`) and never invokes `omarchy-launch-terminal`.
+pub fn build_terminal_wrapper_command(
     uwsm_app_bin: Option<&Path>,
     xdg_terminal_exec_bin: Option<&Path>,
     terminal_env: Option<&str>,
@@ -533,12 +743,15 @@ pub(crate) fn build_terminal_wrapper_command(
     harness_args: &[String],
     workdir: Option<&Path>,
 ) -> Result<(PathBuf, Vec<String>), HarnessError> {
-    build_terminal_command(
+    build_terminal_wrapper_command_with_ctl(
         uwsm_app_bin,
         xdg_terminal_exec_bin,
         terminal_env,
-        Some((harness_bin, harness_args)),
+        harness_bin,
+        harness_args,
         workdir,
+        None,
+        None,
     )
 }
 
@@ -584,11 +797,44 @@ pub fn open_plain_terminal_with_config(
     spawn_detached_for_harness(&program, &args, workdir, None, sandbox_config)
 }
 
-/// Spawns a detached terminal process in its own process group with null stdio and
-/// `kill_on_drop(false)` so the terminal outlives `orcad`, enforcing the exact `orcad`-owned
-/// [`SandboxConfig`] credential policy while unconditionally scrubbing `GOOGLE_API_KEY`,
-/// `OPENROUTER_API_KEY`, `OLLAMA_API_KEY`, `ORCA_*`, any dedicated `agy_gemini_api_key_env`
-/// variable, and any configured `extra_scrub_env_vars`.
+fn non_empty_ambient_env(name: &str) -> Option<std::ffi::OsString> {
+    std::env::var_os(name)
+        .filter(|v| !v.is_empty() && v.to_str().is_none_or(|s| !s.trim().is_empty()))
+}
+
+fn opted_in_interactive_harness_env(
+    harness: Option<sandbox::HarnessKind>,
+    sandbox_config: &SandboxConfig,
+) -> Option<(&'static str, std::ffi::OsString)> {
+    match harness? {
+        sandbox::HarnessKind::Agy => {
+            if let Some(dedicated) = sandbox_config.validated_agy_gemini_api_key_env() {
+                non_empty_ambient_env(dedicated).map(|v| ("GEMINI_API_KEY", v))
+            } else if sandbox_config.agy_pass_gemini_api_key {
+                non_empty_ambient_env("GEMINI_API_KEY").map(|v| ("GEMINI_API_KEY", v))
+            } else {
+                None
+            }
+        }
+        sandbox::HarnessKind::Claude if sandbox_config.claude_pass_anthropic_api_key => {
+            non_empty_ambient_env("ANTHROPIC_API_KEY").map(|v| ("ANTHROPIC_API_KEY", v))
+        }
+        sandbox::HarnessKind::Codex if sandbox_config.codex_pass_openai_api_key => {
+            non_empty_ambient_env("OPENAI_API_KEY").map(|v| ("OPENAI_API_KEY", v))
+        }
+        _ => None,
+    }
+}
+
+/// Spawns a detached interactive terminal process in its own process group with null stdio and
+/// `kill_on_drop(false)` so the terminal outlives `orcad`.
+///
+/// Always constructs the child via [`crate::proc::tokio_command`] / [`crate::proc::std_command`]
+/// and scrubs Orca provider API keys, `ORCA_*`, any dedicated `agy_gemini_api_key_env` variable,
+/// any configured `extra_scrub_env_vars`, and daemon-registered extra scrubbed env vars while
+/// preserving interactive user session variables (`SSH_AUTH_SOCK`, `GH_TOKEN`, `GITHUB_TOKEN`,
+/// `WAYLAND_DISPLAY`, `XDG_*`). When `harness` is `Some(...)`, re-injects ONLY that harness's
+/// explicitly opted-in API key from the ambient process environment.
 pub(crate) fn spawn_detached_for_harness(
     program: &Path,
     args: &[String],
@@ -607,14 +853,19 @@ pub(crate) fn spawn_detached_for_harness(
         "spawning detached interactive terminal"
     );
 
+    let opted_in_passthrough = opted_in_interactive_harness_env(harness, sandbox_config);
+
     if tokio::runtime::Handle::try_current().is_ok() {
-        let mut cmd = tokio::process::Command::new(program);
+        let mut cmd = crate::proc::tokio_command(program);
         cmd.args(args)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .kill_on_drop(false);
-        sandbox::scrub_child_env_for_harness(&mut cmd, harness, sandbox_config);
+        sandbox::scrub_child_env_for_harness(&mut cmd, None, sandbox_config);
+        if let Some((key, val)) = opted_in_passthrough {
+            cmd.env(key, val);
+        }
         if let Some(dir) = workdir {
             cmd.current_dir(dir);
         }
@@ -637,12 +888,15 @@ pub(crate) fn spawn_detached_for_harness(
         })?;
         Ok(())
     } else {
-        let mut cmd = std::process::Command::new(program);
+        let mut cmd = crate::proc::std_command(program);
         cmd.args(args)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
-        sandbox::scrub_std_child_env_for_harness(&mut cmd, harness, sandbox_config);
+        sandbox::scrub_std_child_env_for_harness(&mut cmd, None, sandbox_config);
+        if let Some((key, val)) = opted_in_passthrough {
+            cmd.env(key, val);
+        }
         if let Some(dir) = workdir {
             cmd.current_dir(dir);
         }
@@ -665,6 +919,140 @@ pub(crate) fn spawn_detached_for_harness(
         })?;
         Ok(())
     }
+}
+
+/// Outcome of reading a single newline-delimited stdout line with a strict memory cap.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum BoundedLine {
+    /// Complete line (trailing `\n` and optional `\r` stripped) within `max_bytes`.
+    Line(String),
+    /// Line exceeded `max_bytes` and was drained to the next `\n` (or EOF) without OOM.
+    Truncated { bytes_discarded: usize },
+    /// Reached EOF with no remaining bytes.
+    Eof,
+}
+
+/// Reads a single newline-delimited line from `reader` capped strictly at `max_bytes`.
+///
+/// Strips trailing `\n` and optional preceding `\r`. When a line exceeds `max_bytes`, drops the
+/// partial buffer immediately and drains the rest of the line through the next `\n` (or EOF)
+/// without allocating, returning [`BoundedLine::Truncated`] so callers avoid both OOM and stdout
+/// pipe deadlocks while continuing cleanly to subsequent lines.
+pub(crate) async fn read_bounded_line<R: AsyncBufRead + Unpin>(
+    reader: &mut R,
+    max_bytes: usize,
+) -> std::io::Result<BoundedLine> {
+    let mut buf: Vec<u8> = Vec::new();
+    let mut discarding = false;
+    let mut discarded_bytes: usize = 0;
+
+    loop {
+        let available = reader.fill_buf().await?;
+        if available.is_empty() {
+            if discarding {
+                return Ok(BoundedLine::Truncated {
+                    bytes_discarded: discarded_bytes,
+                });
+            }
+            if buf.is_empty() {
+                return Ok(BoundedLine::Eof);
+            }
+            if buf.last() == Some(&b'\r') {
+                buf.pop();
+            }
+            let line = match String::from_utf8(buf) {
+                Ok(s) => s,
+                Err(e) => String::from_utf8_lossy(e.as_bytes()).into_owned(),
+            };
+            return Ok(BoundedLine::Line(line));
+        }
+
+        if let Some(nl_pos) = available.iter().position(|&b| b == b'\n') {
+            if discarding {
+                discarded_bytes = discarded_bytes.saturating_add(nl_pos + 1);
+                reader.consume(nl_pos + 1);
+                return Ok(BoundedLine::Truncated {
+                    bytes_discarded: discarded_bytes,
+                });
+            }
+
+            let content = &available[..nl_pos];
+            let content_len = if content.last() == Some(&b'\r') {
+                content.len() - 1
+            } else {
+                content.len()
+            };
+            let strip_buf_cr = content.is_empty() && buf.last() == Some(&b'\r');
+            let effective_total = if strip_buf_cr {
+                buf.len() - 1
+            } else {
+                buf.len().saturating_add(content_len)
+            };
+
+            if effective_total > max_bytes {
+                let total = buf.len().saturating_add(nl_pos + 1);
+                reader.consume(nl_pos + 1);
+                return Ok(BoundedLine::Truncated {
+                    bytes_discarded: total,
+                });
+            }
+
+            if strip_buf_cr {
+                buf.pop();
+            } else {
+                buf.extend_from_slice(&content[..content_len]);
+            }
+            reader.consume(nl_pos + 1);
+
+            let line = match String::from_utf8(buf) {
+                Ok(s) => s,
+                Err(e) => String::from_utf8_lossy(e.as_bytes()).into_owned(),
+            };
+            return Ok(BoundedLine::Line(line));
+        }
+
+        let chunk_len = available.len();
+        if discarding {
+            discarded_bytes = discarded_bytes.saturating_add(chunk_len);
+            reader.consume(chunk_len);
+            continue;
+        }
+
+        if buf.len().saturating_add(chunk_len) > max_bytes {
+            discarding = true;
+            discarded_bytes = buf.len().saturating_add(chunk_len);
+            buf = Vec::new();
+            reader.consume(chunk_len);
+        } else {
+            buf.extend_from_slice(available);
+            reader.consume(chunk_len);
+        }
+    }
+}
+
+/// Drains a harness subprocess's stderr pipe concurrently (retaining at most `MAX_STDERR_BYTES`)
+/// so the child can never deadlock on a full stderr pipe buffer.
+pub(crate) fn spawn_bounded_stderr_drain(
+    stderr: tokio::process::ChildStderr,
+) -> tokio::task::JoinHandle<String> {
+    tokio::spawn(async move {
+        let mut reader = stderr;
+        let mut buf = Vec::with_capacity(1024);
+        let mut chunk = [0u8; 1024];
+        loop {
+            match reader.read(&mut chunk).await {
+                Ok(0) => break,
+                Ok(n) => {
+                    if buf.len() < MAX_STDERR_BYTES {
+                        let take = (MAX_STDERR_BYTES - buf.len()).min(n);
+                        buf.extend_from_slice(&chunk[..take]);
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+        String::from_utf8_lossy(&buf).trim().to_string()
+    })
 }
 
 /// Awaits `stderr_task` up to `wait`, aborting it if a detached grandchild keeps stderr open.
@@ -1103,6 +1491,7 @@ mod tests {
 
         let spawn_res = {
             let _env_lock = sandbox::ENV_TEST_LOCK.lock().unwrap();
+            crate::proc::register_extra_scrubbed_env_var("CUSTOM_PLAIN_TERM_PROC_REG_KEY");
             let _orca = ScopedEnv::set("ORCA_PLAIN_TERM_SECRET", "plain-term-orca-secret");
             let _custom = ScopedEnv::set("CUSTOM_PLAIN_TERM_AGY_KEY", "plain-term-custom-secret");
             let _anthropic = ScopedEnv::set("ANTHROPIC_API_KEY", "plain-term-anthropic-secret");
@@ -1110,6 +1499,12 @@ mod tests {
             let _openrouter = ScopedEnv::set("OPENROUTER_API_KEY", "plain-term-openrouter-secret");
             let _ollama = ScopedEnv::set("OLLAMA_API_KEY", "plain-term-ollama-secret");
             let _extra = ScopedEnv::set("CUSTOM_PLAIN_TERM_BRAIN_KEY", "plain-term-brain-secret");
+            let _proc_reg = ScopedEnv::set(
+                "CUSTOM_PLAIN_TERM_PROC_REG_KEY",
+                "plain-term-proc-registered-secret",
+            );
+            let _ssh = ScopedEnv::set("SSH_AUTH_SOCK", "/tmp/plain-term-ssh.sock");
+            let _gh = ScopedEnv::set("GH_TOKEN", "plain-term-interactive-gh-token");
             spawn_detached_for_harness(&script, &[], Some(&tmp), None, &cfg)
         };
 
@@ -1129,13 +1524,294 @@ mod tests {
         assert!(!dumped.contains("ORCA_PLAIN_TERM_SECRET="));
         assert!(!dumped.contains("CUSTOM_PLAIN_TERM_AGY_KEY="));
         assert!(!dumped.contains("CUSTOM_PLAIN_TERM_BRAIN_KEY="));
+        assert!(!dumped.contains("CUSTOM_PLAIN_TERM_PROC_REG_KEY="));
         assert!(!dumped.contains("plain-term-custom-secret"));
         assert!(!dumped.contains("plain-term-anthropic-secret"));
         assert!(!dumped.contains("plain-term-openai-secret"));
         assert!(!dumped.contains("plain-term-openrouter-secret"));
         assert!(!dumped.contains("plain-term-ollama-secret"));
         assert!(!dumped.contains("plain-term-brain-secret"));
+        assert!(!dumped.contains("plain-term-proc-registered-secret"));
+        assert!(dumped.contains("SSH_AUTH_SOCK=/tmp/plain-term-ssh.sock"));
+        assert!(dumped.contains("GH_TOKEN=plain-term-interactive-gh-token"));
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resolve_allowed_harness_binaries_ignores_relative_path_entries_and_finds_standard_bins() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = std::env::temp_dir().join(format!(
+            "orca-allowed-harness-bins-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let path_bin_dir = tmp.join("path-bin");
+        let fake_home = tmp.join("home");
+        let mise_agy_dir = fake_home
+            .join(".local")
+            .join("share")
+            .join("mise")
+            .join("installs")
+            .join("antigravity-cli")
+            .join("latest");
+        let local_bin_dir = fake_home.join(".local").join("bin");
+        std::fs::create_dir_all(&path_bin_dir).unwrap();
+        std::fs::create_dir_all(&mise_agy_dir).unwrap();
+        std::fs::create_dir_all(&local_bin_dir).unwrap();
+
+        let path_agy = path_bin_dir.join("agy");
+        let mise_agy = mise_agy_dir.join("agy");
+        let local_claude = local_bin_dir.join("claude");
+        for bin in [&path_agy, &mise_agy, &local_claude] {
+            std::fs::write(bin, "#!/bin/sh\nexit 0\n").unwrap();
+            std::fs::set_permissions(bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        let joined_path =
+            std::env::join_paths([Path::new("."), path_bin_dir.as_path()]).unwrap();
+        let agy_bins = resolve_allowed_harness_binaries_with_env(
+            sandbox::HarnessKind::Agy,
+            Some(joined_path.as_os_str()),
+            Some(&fake_home),
+        );
+        assert!(agy_bins.contains(&path_agy));
+        assert!(agy_bins.contains(&mise_agy));
+        assert!(agy_bins.iter().all(|p| p.is_absolute()));
+
+        let claude_bins = resolve_allowed_harness_binaries_with_env(
+            sandbox::HarnessKind::Claude,
+            Some(joined_path.as_os_str()),
+            Some(&fake_home),
+        );
+        assert!(claude_bins.contains(&local_claude));
+        assert!(!claude_bins.contains(&path_agy));
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn read_bounded_line_caps_memory_drains_oversized_and_reads_next_line() {
+        // Use a small BufReader capacity (16 bytes) to exercise multi-chunk buffering, split CRLF,
+        // exact boundary reads, oversized line draining, lossy UTF-8, and EOF handling.
+        let mut data = Vec::new();
+        data.extend_from_slice(b"first line\n");
+        data.extend_from_slice(b"second crlf line\r\n");
+        data.extend_from_slice(b"1234567890123456\n"); // exact 16-byte limit
+        data.extend_from_slice(&[b'x'; 200]); // oversized (200 bytes > 16)
+        data.extend_from_slice(b"\n");
+        data.extend_from_slice(b"after oversized\n");
+        data.extend_from_slice(b"bad\xffutf8\n");
+        data.extend_from_slice(b"tail without nl");
+
+        let mut reader = tokio::io::BufReader::with_capacity(16, std::io::Cursor::new(data));
+        assert_eq!(
+            read_bounded_line(&mut reader, 16).await.unwrap(),
+            BoundedLine::Line("first line".to_string())
+        );
+        assert_eq!(
+            read_bounded_line(&mut reader, 16).await.unwrap(),
+            BoundedLine::Line("second crlf line".to_string())
+        );
+        assert_eq!(
+            read_bounded_line(&mut reader, 16).await.unwrap(),
+            BoundedLine::Line("1234567890123456".to_string())
+        );
+        assert_eq!(
+            read_bounded_line(&mut reader, 16).await.unwrap(),
+            BoundedLine::Truncated {
+                bytes_discarded: 201
+            }
+        );
+        assert_eq!(
+            read_bounded_line(&mut reader, 16).await.unwrap(),
+            BoundedLine::Line("after oversized".to_string())
+        );
+        assert_eq!(
+            read_bounded_line(&mut reader, 16).await.unwrap(),
+            BoundedLine::Line("bad\u{fffd}utf8".to_string())
+        );
+        assert_eq!(
+            read_bounded_line(&mut reader, 16).await.unwrap(),
+            BoundedLine::Line("tail without nl".to_string())
+        );
+        assert_eq!(
+            read_bounded_line(&mut reader, 16).await.unwrap(),
+            BoundedLine::Eof
+        );
+
+        // Oversized line exceeding MAX_HARNESS_LINE_BYTES (1 MiB) followed by valid JSON line.
+        let mut huge = vec![b'a'; MAX_HARNESS_LINE_BYTES + 4096];
+        huge.push(b'\n');
+        huge.extend_from_slice(b"{\"type\":\"result\"}\n");
+        let mut huge_reader = tokio::io::BufReader::with_capacity(8192, std::io::Cursor::new(huge));
+        assert_eq!(
+            read_bounded_line(&mut huge_reader, MAX_HARNESS_LINE_BYTES)
+                .await
+                .unwrap(),
+            BoundedLine::Truncated {
+                bytes_discarded: MAX_HARNESS_LINE_BYTES + 4097
+            }
+        );
+        assert_eq!(
+            read_bounded_line(&mut huge_reader, MAX_HARNESS_LINE_BYTES)
+                .await
+                .unwrap(),
+            BoundedLine::Line("{\"type\":\"result\"}".to_string())
+        );
+        assert_eq!(
+            read_bounded_line(&mut huge_reader, MAX_HARNESS_LINE_BYTES)
+                .await
+                .unwrap(),
+            BoundedLine::Eof
+        );
+
+        // Oversized line at EOF without a trailing newline.
+        let eof_huge = vec![b'z'; 64];
+        let mut eof_reader = tokio::io::BufReader::with_capacity(8, std::io::Cursor::new(eof_huge));
+        assert_eq!(
+            read_bounded_line(&mut eof_reader, 16).await.unwrap(),
+            BoundedLine::Truncated {
+                bytes_discarded: 64
+            }
+        );
+        assert_eq!(
+            read_bounded_line(&mut eof_reader, 16).await.unwrap(),
+            BoundedLine::Eof
+        );
+    }
+
+    #[test]
+    fn terminal_wrapper_with_orca_ctl_uses_exec_session_without_secrets_on_argv() {
+        let flags = vec![
+            "--sandbox".to_string(),
+            "--mode".to_string(),
+            "plan".to_string(),
+            "--resume".to_string(),
+            "conv-1234".to_string(),
+        ];
+
+        // 1. uwsm-app -t service + xdg-terminal-exec + orca-ctl exec-session for agy.
+        let (prog, args) = build_terminal_wrapper_command_with_ctl(
+            Some(Path::new("/usr/bin/uwsm-app")),
+            Some(Path::new("/usr/bin/xdg-terminal-exec")),
+            Some("foot"),
+            Path::new("/usr/local/bin/agy"),
+            &flags,
+            Some(Path::new("/home/orca/Work/orca")),
+            Some(Path::new("/home/orca/.local/bin/orca-ctl")),
+            Some(sandbox::HarnessKind::Agy),
+        )
+        .unwrap();
+        assert_eq!(prog, PathBuf::from("/usr/bin/uwsm-app"));
+        assert_eq!(
+            args,
+            vec![
+                "-t",
+                "service",
+                "--",
+                "/usr/bin/xdg-terminal-exec",
+                "--dir=/home/orca/Work/orca/",
+                "--",
+                "/home/orca/.local/bin/orca-ctl",
+                "exec-session",
+                "--harness",
+                "agy",
+                "--",
+                "/usr/local/bin/agy",
+                "--sandbox",
+                "--mode",
+                "plan",
+                "--resume",
+                "conv-1234",
+            ]
+        );
+        // Zero `sh -c` and zero secret names or values on argv!
+        assert!(!args.iter().any(|a| a == "sh" || a == "-c" || a.contains("API_KEY")));
+
+        // 2. Direct xdg-terminal-exec + orca-ctl exec-session for claude.
+        let (prog_c, args_c) = build_terminal_wrapper_command_with_ctl(
+            None,
+            Some(Path::new("/usr/bin/xdg-terminal-exec")),
+            None,
+            Path::new("/usr/local/bin/claude"),
+            &["--resume".to_string(), "sess-5678".to_string()],
+            Some(Path::new("/tmp/ws")),
+            Some(Path::new("/home/orca/.local/bin/orca-ctl")),
+            Some(sandbox::HarnessKind::Claude),
+        )
+        .unwrap();
+        assert_eq!(prog_c, PathBuf::from("/usr/bin/xdg-terminal-exec"));
+        assert_eq!(
+            args_c,
+            vec![
+                "--dir=/tmp/ws/",
+                "--",
+                "/home/orca/.local/bin/orca-ctl",
+                "exec-session",
+                "--harness",
+                "claude",
+                "--",
+                "/usr/local/bin/claude",
+                "--resume",
+                "sess-5678",
+            ]
+        );
+
+        // 3. $TERMINAL fallback + orca-ctl exec-session for codex.
+        let (prog_x, args_x) = build_terminal_wrapper_command_with_ctl(
+            None,
+            None,
+            Some("/usr/bin/true"),
+            Path::new("/usr/local/bin/codex"),
+            &["resume".to_string(), "--".to_string(), "thread-9999".to_string()],
+            None,
+            Some(Path::new("/home/orca/.local/bin/orca-ctl")),
+            Some(sandbox::HarnessKind::Codex),
+        )
+        .unwrap();
+        assert_eq!(prog_x, PathBuf::from("/usr/bin/true"));
+        assert_eq!(
+            args_x,
+            vec![
+                "-e",
+                "/home/orca/.local/bin/orca-ctl",
+                "exec-session",
+                "--harness",
+                "codex",
+                "--",
+                "/usr/local/bin/codex",
+                "resume",
+                "--",
+                "thread-9999",
+            ]
+        );
+
+        // 4. When orca_ctl_bin is None, gracefully invokes the harness binary directly.
+        let (prog_direct, args_direct) = build_terminal_wrapper_command_with_ctl(
+            Some(Path::new("/usr/bin/uwsm-app")),
+            Some(Path::new("/usr/bin/xdg-terminal-exec")),
+            None,
+            Path::new("/usr/local/bin/agy"),
+            &flags,
+            Some(Path::new("/home/orca/Work/orca")),
+            None,
+            Some(sandbox::HarnessKind::Agy),
+        )
+        .unwrap();
+        assert_eq!(prog_direct, PathBuf::from("/usr/bin/uwsm-app"));
+        assert!(!args_direct.iter().any(|a| a == "exec-session"));
+        assert!(args_direct.iter().any(|a| a == "/usr/local/bin/agy"));
+
+        // 5. Explicit `resolve_orca_ctl_bin` validates executability.
+        assert_eq!(
+            resolve_orca_ctl_bin(Some(Path::new("/usr/bin/true"))),
+            Some(PathBuf::from("/usr/bin/true"))
+        );
+        assert_eq!(
+            resolve_orca_ctl_bin(Some(Path::new("/nonexistent/orca-ctl"))),
+            None
+        );
     }
 }

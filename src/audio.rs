@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::process::{Child, ChildStdin, Command};
+use tokio::process::{Child, ChildStdin};
 use tokio::sync::Mutex as AsyncMutex;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
@@ -560,7 +560,7 @@ impl CaptureStream {
         let frame_samples = frame_samples.max(1);
         let args = build_pw_record_args(sample_rate_hz, capture_target);
         debug!(?args, "spawning pw-record capture stream");
-        let mut child = Command::new("pw-record")
+        let mut child = crate::proc::tokio_command("pw-record")
             .args(&args)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -707,7 +707,7 @@ impl StreamingPlayer {
         if cancel.is_cancelled() {
             return Err(AudioError::ProcessFailed("cancelled before playback".into()));
         }
-        let mut child = Command::new(program)
+        let mut child = crate::proc::tokio_command(program)
             .args(args)
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
@@ -1318,7 +1318,7 @@ async fn play_chime_with_token(
         return;
     };
     let args = build_pw_play_chime_args(CHIME_SAMPLE_RATE_HZ, playback_target.as_deref());
-    let mut child = match Command::new("pw-play")
+    let mut child = match crate::proc::tokio_command("pw-play")
         .args(&args)
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
@@ -2335,7 +2335,7 @@ fn run_pactl_with_timeout(args: &[&str], timeout: Duration) -> Option<String> {
 }
 
 fn run_pactl_with_timeout_cap(args: &[&str], timeout: Duration, max_bytes: u64) -> Option<String> {
-    let raw_child = std::process::Command::new("pactl")
+    let raw_child = crate::proc::std_command("pactl")
         .env("LC_ALL", "C")
         .args(args)
         .stdin(Stdio::null())
@@ -2382,7 +2382,7 @@ fn run_pactl_with_timeout_cap(args: &[&str], timeout: Duration, max_bytes: u64) 
 }
 
 fn run_pactl_status_with_timeout(args: &[&str], timeout: Duration) -> bool {
-    let Ok(raw_child) = std::process::Command::new("pactl")
+    let Ok(raw_child) = crate::proc::std_command("pactl")
         .env("LC_ALL", "C")
         .args(args)
         .stdin(Stdio::null())
@@ -2734,7 +2734,7 @@ struct PactlSubscribeHandle {
 
 impl PactlSubscribeHandle {
     fn spawn(on_sink_input_event: Arc<dyn Fn() + Send + Sync>) -> Option<Self> {
-        let mut raw_child = std::process::Command::new("pactl")
+        let mut raw_child = crate::proc::std_command("pactl")
             .env("LC_ALL", "C")
             .arg("subscribe")
             .stdin(Stdio::null())

@@ -15,7 +15,7 @@ use ort::session::builder::GraphOptimizationLevel;
 use ort::session::Session;
 use ort::value::Tensor;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::process::{Child, ChildStdin, ChildStdout, Command};
+use tokio::process::{Child, ChildStdin, ChildStdout};
 use tokio::sync::Mutex as AsyncMutex;
 use tracing::{debug, info, warn};
 
@@ -255,7 +255,7 @@ with zipfile.ZipFile(path, 'r') as zf:
     target = voice + '.npy' if (voice + '.npy') in names else (voice if voice in names else names[0])
     sys.stdout.buffer.write(zf.read(target))
 "#;
-    let out = std::process::Command::new("python3")
+    let out = crate::proc::std_command("python3")
         .args(["-c", script])
         .arg(voices_path)
         .arg(voice_name)
@@ -427,7 +427,7 @@ pub struct PersistentEspeak {
 
 impl PersistentEspeak {
     async fn spawn(bin: &Path) -> Result<Self, std::io::Error> {
-        let mut child = Command::new(bin)
+        let mut child = crate::proc::tokio_command(bin)
             .args(["--ipa", "-q", "-v", "en-us"])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -624,7 +624,7 @@ async fn phonemize_espeak_fast(
 }
 
 async fn run_espeak_clause(bin: &Path, clause: &str) -> Result<String, TtsError> {
-    let out = Command::new(bin)
+    let out = crate::proc::tokio_command(bin)
         .args(["--ipa", "-q", "-v", "en-us", "--", clause])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())

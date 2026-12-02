@@ -23,7 +23,9 @@ use crate::brain::types::{
     BrainWebSearchRequest, BrainWebSource, CachingMode, GeminiError, ModelInfo,
 };
 use crate::brain::{
-    build_provider_http_client, sanitize_reqwest_error, validate_provider_base_url, BrainProvider,
+    build_provider_http_client, extract_api_error_message, read_bounded_response_text,
+    sanitize_reqwest_error, send_with_transient_retry, validate_provider_base_url, BrainProvider,
+    MAX_HTTP_RESPONSE_BYTES,
 };
 use crate::types::validate_anthropic_effort_for_model;
 use crate::vision::encode_base64;
@@ -234,30 +236,31 @@ impl AnthropicProvider {
         &self,
         api_key: &HeaderValue,
         payload: &Value,
+        deadline: tokio::time::Instant,
         cancel: &CancellationToken,
     ) -> Result<reqwest::Response, GeminiError> {
         let url = self.messages_endpoint_url();
         let timeout = self.request_timeout();
 
-        let mut req_builder = self
-            .http
-            .post(&url)
-            .header(API_KEY_HEADER, api_key.clone())
-            .header(ANTHROPIC_VERSION_HEADER, ANTHROPIC_VERSION)
-            .header(CONTENT_TYPE, "application/json");
-        if let Some(ref ws) = self.workspace_id_header {
-            req_builder = req_builder.header(ANTHROPIC_WORKSPACE_ID_HEADER, ws.clone());
-        }
-        let send_fut = req_builder.json(payload).send();
-
-        tokio::select! {
-            biased;
-            _ = cancel.cancelled() => Err(BrainError::Cancelled),
-            res = tokio::time::timeout(timeout, send_fut) => {
-                res.map_err(|_| BrainError::Timeout(timeout.as_secs()))?
-                    .map_err(|e| BrainError::Transport(sanitize_reqwest_error(&e, "anthropic-api")))
-            }
-        }
+        send_with_transient_retry(
+            || {
+                let mut req_builder = self
+                    .http
+                    .post(&url)
+                    .header(API_KEY_HEADER, api_key.clone())
+                    .header(ANTHROPIC_VERSION_HEADER, ANTHROPIC_VERSION)
+                    .header(CONTENT_TYPE, "application/json");
+                if let Some(ref ws) = self.workspace_id_header {
+                    req_builder = req_builder.header(ANTHROPIC_WORKSPACE_ID_HEADER, ws.clone());
+                }
+                req_builder.json(payload)
+            },
+            timeout,
+            deadline,
+            cancel,
+            "anthropic-api",
+        )
+        .await
     }
 
     fn effective_max_tokens(&self, override_tokens: Option<u32>) -> u32 {
@@ -329,16 +332,23 @@ impl AnthropicProvider {
         cancel: &CancellationToken,
     ) -> Result<Value, GeminiError> {
         let timeout = self.request_timeout();
-        let resp = self.post_messages(api_key, payload, cancel).await?;
+        let deadline = tokio::time::Instant::now() + timeout;
+        let resp = self
+            .post_messages(api_key, payload, deadline, cancel)
+            .await?;
         let status = resp.status();
-        let resp_body = tokio::select! {
-            biased;
-            _ = cancel.cancelled() => return Err(BrainError::Cancelled),
-            res = tokio::time::timeout(timeout, resp.text()) => {
-                res.map_err(|_| BrainError::Timeout(timeout.as_secs()))?
-                    .map_err(|e| BrainError::Transport(sanitize_reqwest_error(&e, "anthropic-api")))?
-            }
-        };
+        let resp_body = read_bounded_response_text(
+            resp,
+            MAX_HTTP_RESPONSE_BYTES,
+            deadline,
+            cancel,
+            "anthropic-api",
+        )
+        .await
+        .map_err(|e| match e {
+            BrainError::Timeout(_) => BrainError::Timeout(timeout.as_secs()),
+            other => other,
+        })?;
 
         if status.is_success() {
             return serde_json::from_str(&resp_body).map_err(|e| {
@@ -409,7 +419,11 @@ impl BrainProvider for AnthropicProvider {
 
         let payload = Value::Object(body);
         let timeout = self.request_timeout();
-        let resp = match self.post_messages(&api_key, &payload, cancel).await {
+        let deadline = tokio::time::Instant::now() + timeout;
+        let resp = match self
+            .post_messages(&api_key, &payload, deadline, cancel)
+            .await
+        {
             Ok(r) => r,
             Err(BrainError::Cancelled) => {
                 return Ok(BrainRoundOutput::cancelled(policy.telemetry_label));
@@ -419,15 +433,23 @@ impl BrainProvider for AnthropicProvider {
 
         let status = resp.status();
         if !status.is_success() {
-            let err_body = tokio::select! {
-                biased;
-                _ = cancel.cancelled() => {
+            let err_body = match read_bounded_response_text(
+                resp,
+                MAX_HTTP_RESPONSE_BYTES,
+                deadline,
+                cancel,
+                "anthropic-api",
+            )
+            .await
+            {
+                Ok(b) => b,
+                Err(BrainError::Cancelled) => {
                     return Ok(BrainRoundOutput::cancelled(policy.telemetry_label));
                 }
-                res = tokio::time::timeout(timeout, resp.text()) => {
-                    res.map_err(|_| BrainError::Timeout(timeout.as_secs()))?
-                        .map_err(|e| BrainError::Transport(sanitize_reqwest_error(&e, "anthropic-api")))?
+                Err(BrainError::Timeout(_)) => {
+                    return Err(BrainError::Timeout(timeout.as_secs()));
                 }
+                Err(e) => return Err(e),
             };
             return Err(handle_anthropic_api_error(status.as_u16(), &err_body));
         }
@@ -444,7 +466,7 @@ impl BrainProvider for AnthropicProvider {
                     cancelled = true;
                     break;
                 }
-                chunk = tokio::time::timeout(timeout, byte_stream.next()) => {
+                chunk = tokio::time::timeout_at(deadline, byte_stream.next()) => {
                     match chunk {
                         Ok(opt) => opt,
                         Err(_) => return Err(BrainError::Timeout(timeout.as_secs())),
@@ -458,7 +480,7 @@ impl BrainProvider for AnthropicProvider {
 
             let bytes = chunk_res
                 .map_err(|e| BrainError::Transport(sanitize_reqwest_error(&e, "anthropic-api")))?;
-            for data in sse.push_bytes(&bytes) {
+            for data in sse.try_push_bytes(&bytes)? {
                 state.apply_event(&data, text_delta_tx.as_ref())?;
             }
         }
@@ -688,26 +710,41 @@ impl BrainProvider for AnthropicProvider {
         let api_key = self.api_key_header()?;
         let url = self.model_endpoint_url(&self.normalized_model);
         let timeout = self.request_timeout();
+        let deadline = tokio::time::Instant::now() + timeout;
+        let cancel = CancellationToken::new();
 
-        let mut req_builder = self
-            .http
-            .get(&url)
-            .header(API_KEY_HEADER, api_key)
-            .header(ANTHROPIC_VERSION_HEADER, ANTHROPIC_VERSION);
-        if let Some(ref ws) = self.workspace_id_header {
-            req_builder = req_builder.header(ANTHROPIC_WORKSPACE_ID_HEADER, ws.clone());
-        }
-
-        let resp = tokio::time::timeout(timeout, req_builder.send())
-            .await
-            .map_err(|_| BrainError::Timeout(timeout.as_secs()))?
-            .map_err(|e| BrainError::Transport(sanitize_reqwest_error(&e, "anthropic-api")))?;
+        let resp = send_with_transient_retry(
+            || {
+                let mut req_builder = self
+                    .http
+                    .get(&url)
+                    .header(API_KEY_HEADER, api_key.clone())
+                    .header(ANTHROPIC_VERSION_HEADER, ANTHROPIC_VERSION);
+                if let Some(ref ws) = self.workspace_id_header {
+                    req_builder = req_builder.header(ANTHROPIC_WORKSPACE_ID_HEADER, ws.clone());
+                }
+                req_builder
+            },
+            timeout,
+            deadline,
+            &cancel,
+            "anthropic-api",
+        )
+        .await?;
 
         let status = resp.status();
-        let body = tokio::time::timeout(timeout, resp.text())
-            .await
-            .map_err(|_| BrainError::Timeout(timeout.as_secs()))?
-            .map_err(|e| BrainError::Transport(sanitize_reqwest_error(&e, "anthropic-api")))?;
+        let body = read_bounded_response_text(
+            resp,
+            MAX_HTTP_RESPONSE_BYTES,
+            deadline,
+            &cancel,
+            "anthropic-api",
+        )
+        .await
+        .map_err(|e| match e {
+            BrainError::Timeout(_) => BrainError::Timeout(timeout.as_secs()),
+            other => other,
+        })?;
 
         if status.as_u16() == 404 {
             return Err(BrainError::ModelNotFound {
@@ -1611,24 +1648,6 @@ fn status_from_anthropic_error_type(err_type: &str) -> u16 {
     }
 }
 
-fn extract_anthropic_error_message(body: &str) -> String {
-    if let Ok(val) = serde_json::from_str::<Value>(body) {
-        if let Some(msg) = val
-            .get("error")
-            .and_then(|e| e.get("message"))
-            .and_then(Value::as_str)
-        {
-            return truncate_str(msg, MAX_ERROR_BODY_BYTES).to_string();
-        }
-    }
-    let trimmed = body.trim();
-    if trimmed.is_empty() {
-        "empty error body".to_string()
-    } else {
-        truncate_str(trimmed, MAX_ERROR_BODY_BYTES).to_string()
-    }
-}
-
 fn parse_workspace_id_header(raw: &str) -> Result<HeaderValue, GeminiError> {
     let trimmed = raw.trim();
     if trimmed.is_empty()
@@ -1651,7 +1670,7 @@ fn is_missing_workspace_id_error(message: &str) -> bool {
 }
 
 fn handle_anthropic_api_error(status: u16, raw_body: &str) -> BrainError {
-    let err_msg = extract_anthropic_error_message(raw_body);
+    let err_msg = extract_api_error_message(raw_body);
     if status == 400 && is_missing_workspace_id_error(&err_msg) {
         warn!(
             "Anthropic API rejected request because the API key is not scoped to a workspace; \

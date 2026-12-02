@@ -6,7 +6,7 @@ use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use chrono::Utc;
@@ -683,15 +683,201 @@ struct UiStateInner {
     idle_timer_cancel: Option<CancellationToken>,
 }
 
+struct WriterQueue {
+    /// Latest snapshot waiting to be written (newer snapshots coalesce older pending ones).
+    pending: Option<UiStateSnapshot>,
+    /// Highest `seq` accepted into the coalescing queue.
+    enqueued_seq: u64,
+    /// Highest `seq` whose write attempt (or superseded skip) has completed on the writer thread.
+    completed_seq: u64,
+    /// Signals the writer thread to drain any remaining snapshot and exit cleanly.
+    shutdown: bool,
+}
+
+struct AsyncWriterShared {
+    queue: Mutex<WriterQueue>,
+    wake_writer: Condvar,
+    wake_flushers: Condvar,
+}
+
+/// Panic-safe RAII guard held by the `orca-ui-state` writer thread so even an unexpected unwind
+/// marks the queue shut down, clears any orphaned pending snapshot, and wakes all waiters in
+/// `flush()` rather than leaving them deadlocked.
+struct WriterExitGuard {
+    shared: Arc<AsyncWriterShared>,
+}
+
+impl Drop for WriterExitGuard {
+    fn drop(&mut self) {
+        let mut q = self.shared.queue.lock().unwrap_or_else(|e| e.into_inner());
+        q.shutdown = true;
+        q.pending = None;
+        self.shared.wake_flushers.notify_all();
+    }
+}
+
+/// Single dedicated OS thread (`orca-ui-state`) coalescing bursts of `ui_state.json` mutations
+/// to the newest `seq` without blocking Tokio worker threads.
+struct AsyncWriter {
+    shared: Arc<AsyncWriterShared>,
+    join_handle: Mutex<Option<std::thread::JoinHandle<()>>>,
+}
+
+impl AsyncWriter {
+    fn try_spawn(path: PathBuf, io_lock: Arc<Mutex<u64>>) -> std::io::Result<Self> {
+        let shared = Arc::new(AsyncWriterShared {
+            queue: Mutex::new(WriterQueue {
+                pending: None,
+                enqueued_seq: 0,
+                completed_seq: 0,
+                shutdown: false,
+            }),
+            wake_writer: Condvar::new(),
+            wake_flushers: Condvar::new(),
+        });
+        let thread_shared = Arc::clone(&shared);
+        let handle = std::thread::Builder::new()
+            .name("orca-ui-state".to_string())
+            .spawn(move || {
+                let _exit_guard = WriterExitGuard {
+                    shared: Arc::clone(&thread_shared),
+                };
+                loop {
+                    let next = {
+                        let mut q = thread_shared
+                            .queue
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
+                        while q.pending.is_none() && !q.shutdown {
+                            q = thread_shared
+                                .wake_writer
+                                .wait(q)
+                                .unwrap_or_else(|e| e.into_inner());
+                        }
+                        q.pending.take()
+                    };
+                    let Some(snapshot) = next else {
+                        break;
+                    };
+                    let seq = snapshot.seq;
+                    write_snapshot_if_newer(&path, &io_lock, &snapshot);
+                    {
+                        let mut q = thread_shared
+                            .queue
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
+                        if seq > q.completed_seq {
+                            q.completed_seq = seq;
+                        }
+                        thread_shared.wake_flushers.notify_all();
+                    }
+                }
+            })?;
+        Ok(Self {
+            shared,
+            join_handle: Mutex::new(Some(handle)),
+        })
+    }
+
+    fn enqueue(&self, snapshot: UiStateSnapshot) {
+        let mut q = self.shared.queue.lock().unwrap_or_else(|e| e.into_inner());
+        if q.shutdown {
+            return;
+        }
+        if snapshot.seq > q.enqueued_seq {
+            q.enqueued_seq = snapshot.seq;
+            q.pending = Some(snapshot);
+            self.shared.wake_writer.notify_one();
+        }
+    }
+
+    fn wait_until_completed(&self, target_seq: u64) {
+        let mut q = self.shared.queue.lock().unwrap_or_else(|e| e.into_inner());
+        while q.completed_seq < target_seq {
+            if q.shutdown && q.pending.is_none() {
+                break;
+            }
+            q = self
+                .shared
+                .wake_flushers
+                .wait(q)
+                .unwrap_or_else(|e| e.into_inner());
+        }
+    }
+}
+
+impl Drop for AsyncWriter {
+    fn drop(&mut self) {
+        {
+            let mut q = self.shared.queue.lock().unwrap_or_else(|e| e.into_inner());
+            q.shutdown = true;
+            self.shared.wake_writer.notify_all();
+            self.shared.wake_flushers.notify_all();
+        }
+        if let Some(handle) = self
+            .join_handle
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
+            let _ = handle.join();
+        }
+    }
+}
+
+fn should_auto_enable_async_writer() -> bool {
+    tokio::runtime::Handle::try_current()
+        .is_ok_and(|h| h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread)
+}
+
+/// Serializes atomic writes to `path` under `io_lock` while enforcing strictly monotonic `seq`
+/// ordering so an older snapshot can never overwrite a newer `seq` on disk.
+fn write_snapshot_if_newer(
+    path: &Path,
+    io_lock: &Mutex<u64>,
+    snapshot: &UiStateSnapshot,
+) -> bool {
+    let mut last_written_seq = io_lock.lock().unwrap_or_else(|e| e.into_inner());
+    if snapshot.seq <= *last_written_seq {
+        return false;
+    }
+    match serde_json::to_vec(snapshot) {
+        Ok(bytes) => {
+            if let Err(err) = write_atomic_0600(path, &bytes) {
+                debug!(path = %path.display(), error = %err, "failed to write ui_state.json");
+                false
+            } else {
+                *last_written_seq = snapshot.seq;
+                true
+            }
+        }
+        Err(err) => {
+            debug!(error = %err, "failed to serialize ui_state.json");
+            false
+        }
+    }
+}
+
 /// Thread-safe publisher owning `~/.local/state/orca/ui_state.json`.
 ///
 /// Uses a monotonic generation counter so stale callbacks (e.g. a barge-in interrupted turn
 /// unwinding or an expired `Done -> Idle` timer) can never overwrite a newer live session.
+///
+/// State mutations always drop the in-memory state mutex BEFORE JSON serialization or disk I/O.
+/// Disk writes are serialized by a dedicated `io_lock` with monotonic `seq` checking; inside a
+/// multi-threaded Tokio runtime (or when opted in via [`Self::with_async_writer`]), bursts
+/// coalesce onto a dedicated `orca-ui-state` writer thread so Tokio worker threads never block.
 pub struct UiStatePublisher {
     path: PathBuf,
     default_model_id: Option<String>,
     privacy_mode: bool,
     inner: Mutex<UiStateInner>,
+    /// Dedicated write serializer holding `last_written_seq` so concurrent or delayed flushes can
+    /// never overwrite a newer `seq` with an older snapshot.
+    io_lock: Arc<Mutex<u64>>,
+    /// Coalescing background writer thread, auto-enabled on `RuntimeFlavor::MultiThread` or
+    /// opted into via [`Self::with_async_writer`].
+    async_writer: OnceLock<AsyncWriter>,
 }
 
 impl UiStatePublisher {
@@ -782,6 +968,12 @@ impl UiStatePublisher {
             glow_mode,
         };
 
+        let io_lock = Arc::new(Mutex::new(0u64));
+        let async_writer = OnceLock::new();
+        if should_auto_enable_async_writer() {
+            Self::try_init_async_writer(&async_writer, &path, &io_lock);
+        }
+
         let publisher = Arc::new(Self {
             path,
             default_model_id: clean_model,
@@ -791,21 +983,75 @@ impl UiStatePublisher {
                 snapshot,
                 idle_timer_cancel: None,
             }),
+            io_lock,
+            async_writer,
         });
         publisher.flush_current();
         publisher
     }
 
+    fn try_init_async_writer(
+        slot: &OnceLock<AsyncWriter>,
+        path: &Path,
+        io_lock: &Arc<Mutex<u64>>,
+    ) {
+        if slot.get().is_none() {
+            match AsyncWriter::try_spawn(path.to_path_buf(), Arc::clone(io_lock)) {
+                Ok(writer) => {
+                    let _ = slot.set(writer);
+                }
+                Err(err) => {
+                    debug!(
+                        path = %path.display(),
+                        error = %err,
+                        "failed to spawn orca-ui-state writer thread; staying on off-lock sync writes"
+                    );
+                }
+            }
+        }
+    }
+
+    /// Enables the dedicated coalescing background writer thread (`orca-ui-state`) on this
+    /// publisher handle if not already active (auto-enabled on multi-threaded Tokio runtimes).
+    pub fn with_async_writer(self: Arc<Self>) -> Arc<Self> {
+        Self::try_init_async_writer(&self.async_writer, &self.path, &self.io_lock);
+        self
+    }
+
+    /// Returns `true` when disk writes are offloaded to the dedicated coalescing writer thread.
+    pub fn uses_async_writer(&self) -> bool {
+        self.async_writer.get().is_some()
+    }
+
+    /// Blocks until the latest committed `UiStateSnapshot` has been flushed to disk.
+    ///
+    /// Intended for clean daemon shutdown or tests synchronizing with the coalescing writer
+    /// thread; safe to call in both synchronous and background-writer modes.
+    pub fn flush(&self) {
+        let snapshot = self.snapshot();
+        if snapshot.seq == 0 {
+            return;
+        }
+        if let Some(writer) = self.async_writer.get() {
+            writer.enqueue(snapshot.clone());
+            writer.wait_until_completed(snapshot.seq);
+        } else {
+            write_snapshot_if_newer(&self.path, &self.io_lock, &snapshot);
+        }
+    }
+
     /// Updates `glow_mode` in `ui_state.json` without disturbing the live presence state,
     /// skipping redundant disk writes when unchanged.
     pub fn set_glow_mode(&self, glow_mode: GlowMode) {
-        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if inner.snapshot.glow_mode == glow_mode {
-            return;
-        }
-        inner.snapshot.glow_mode = glow_mode;
-        inner.snapshot.updated_at_ms = Utc::now().timestamp_millis();
-        self.persist_locked(&mut inner.snapshot);
+        let snapshot = {
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if inner.snapshot.glow_mode == glow_mode {
+                return;
+            }
+            inner.snapshot.glow_mode = glow_mode;
+            commit_snapshot(&mut inner)
+        };
+        self.dispatch_persist(snapshot);
     }
 
     /// Builder-style helper applying `glow_mode` onto an existing publisher handle.
@@ -843,45 +1089,51 @@ impl UiStatePublisher {
 
     /// Transitions to `Listening` and claims a new generation.
     pub fn set_listening(&self, trigger_mode: UiTriggerMode) -> u64 {
-        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        cancel_idle_timer(&mut inner);
-        inner.generation += 1;
-        clear_transient_fields(&mut inner.snapshot, self.default_model_id.as_deref());
-        inner.snapshot.state = UiPresenceState::Listening;
-        inner.snapshot.trigger_mode = Some(trigger_mode);
-        inner.snapshot.updated_at_ms = Utc::now().timestamp_millis();
-        let gen = inner.generation;
-        self.persist_locked(&mut inner.snapshot);
+        let (gen, snapshot) = {
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            cancel_idle_timer(&mut inner);
+            inner.generation += 1;
+            clear_transient_fields(&mut inner.snapshot, self.default_model_id.as_deref());
+            inner.snapshot.state = UiPresenceState::Listening;
+            inner.snapshot.trigger_mode = Some(trigger_mode);
+            let gen = inner.generation;
+            (gen, commit_snapshot(&mut inner))
+        };
+        self.dispatch_persist(snapshot);
         gen
     }
 
     /// Transitions atomically to `Listening` with `awaiting_followup = true` for hands-free
     /// follow-up listening and claims a new generation.
     pub fn set_followup_listening(&self, trigger_mode: UiTriggerMode) -> u64 {
-        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        cancel_idle_timer(&mut inner);
-        inner.generation += 1;
-        clear_transient_fields(&mut inner.snapshot, self.default_model_id.as_deref());
-        inner.snapshot.state = UiPresenceState::Listening;
-        inner.snapshot.trigger_mode = Some(trigger_mode);
-        inner.snapshot.awaiting_followup = true;
-        inner.snapshot.updated_at_ms = Utc::now().timestamp_millis();
-        let gen = inner.generation;
-        self.persist_locked(&mut inner.snapshot);
+        let (gen, snapshot) = {
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            cancel_idle_timer(&mut inner);
+            inner.generation += 1;
+            clear_transient_fields(&mut inner.snapshot, self.default_model_id.as_deref());
+            inner.snapshot.state = UiPresenceState::Listening;
+            inner.snapshot.trigger_mode = Some(trigger_mode);
+            inner.snapshot.awaiting_followup = true;
+            let gen = inner.generation;
+            (gen, commit_snapshot(&mut inner))
+        };
+        self.dispatch_persist(snapshot);
         gen
     }
 
     /// Transitions to `Transcribing` and claims a new generation.
     pub fn set_transcribing(&self, trigger_mode: UiTriggerMode) -> u64 {
-        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        cancel_idle_timer(&mut inner);
-        inner.generation += 1;
-        clear_transient_fields(&mut inner.snapshot, self.default_model_id.as_deref());
-        inner.snapshot.state = UiPresenceState::Transcribing;
-        inner.snapshot.trigger_mode = Some(trigger_mode);
-        inner.snapshot.updated_at_ms = Utc::now().timestamp_millis();
-        let gen = inner.generation;
-        self.persist_locked(&mut inner.snapshot);
+        let (gen, snapshot) = {
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            cancel_idle_timer(&mut inner);
+            inner.generation += 1;
+            clear_transient_fields(&mut inner.snapshot, self.default_model_id.as_deref());
+            inner.snapshot.state = UiPresenceState::Transcribing;
+            inner.snapshot.trigger_mode = Some(trigger_mode);
+            let gen = inner.generation;
+            (gen, commit_snapshot(&mut inner))
+        };
+        self.dispatch_persist(snapshot);
         gen
     }
 
@@ -905,21 +1157,23 @@ impl UiStatePublisher {
         route: Option<UiRoute>,
         model_id: Option<&str>,
     ) {
-        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if inner.generation != turn_gen {
-            return;
-        }
-        cancel_idle_timer(&mut inner);
-        inner.snapshot.state = UiPresenceState::Thinking;
-        inner.snapshot.route = route;
-        inner.snapshot.locality = route.map(UiRoute::locality);
-        inner.snapshot.tool_name = None;
-        inner.snapshot.error_message = None;
-        if let Some(m) = sanitize_optional(model_id, MAX_LABEL_CHARS) {
-            inner.snapshot.model_id = Some(m);
-        }
-        inner.snapshot.updated_at_ms = Utc::now().timestamp_millis();
-        self.persist_locked(&mut inner.snapshot);
+        let snapshot = {
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if inner.generation != turn_gen {
+                return;
+            }
+            cancel_idle_timer(&mut inner);
+            inner.snapshot.state = UiPresenceState::Thinking;
+            inner.snapshot.route = route;
+            inner.snapshot.locality = route.map(UiRoute::locality);
+            inner.snapshot.tool_name = None;
+            inner.snapshot.error_message = None;
+            if let Some(m) = sanitize_optional(model_id, MAX_LABEL_CHARS) {
+                inner.snapshot.model_id = Some(m);
+            }
+            commit_snapshot(&mut inner)
+        };
+        self.dispatch_persist(snapshot);
     }
 
     /// Transitions to `ToolRunning` with `tool_name` if `turn_gen` still owns the live UI state.
@@ -930,22 +1184,24 @@ impl UiStatePublisher {
         route: Option<UiRoute>,
         model_id: Option<&str>,
     ) {
-        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if inner.generation != turn_gen {
-            return;
-        }
-        cancel_idle_timer(&mut inner);
-        inner.snapshot.state = UiPresenceState::ToolRunning;
-        inner.snapshot.tool_name = sanitize_optional(Some(tool_name), MAX_LABEL_CHARS);
-        if route.is_some() {
-            inner.snapshot.route = route;
-            inner.snapshot.locality = route.map(UiRoute::locality);
-        }
-        if let Some(m) = sanitize_optional(model_id, MAX_LABEL_CHARS) {
-            inner.snapshot.model_id = Some(m);
-        }
-        inner.snapshot.updated_at_ms = Utc::now().timestamp_millis();
-        self.persist_locked(&mut inner.snapshot);
+        let snapshot = {
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if inner.generation != turn_gen {
+                return;
+            }
+            cancel_idle_timer(&mut inner);
+            inner.snapshot.state = UiPresenceState::ToolRunning;
+            inner.snapshot.tool_name = sanitize_optional(Some(tool_name), MAX_LABEL_CHARS);
+            if route.is_some() {
+                inner.snapshot.route = route;
+                inner.snapshot.locality = route.map(UiRoute::locality);
+            }
+            if let Some(m) = sanitize_optional(model_id, MAX_LABEL_CHARS) {
+                inner.snapshot.model_id = Some(m);
+            }
+            commit_snapshot(&mut inner)
+        };
+        self.dispatch_persist(snapshot);
     }
 
     /// Transitions to (or updates) `Speaking` if `turn_gen` still owns the live UI state.
@@ -960,51 +1216,55 @@ impl UiStatePublisher {
         ttfa_ms: Option<i64>,
         redact_reply: bool,
     ) {
-        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if inner.generation != turn_gen {
-            return;
-        }
-        cancel_idle_timer(&mut inner);
-        inner.snapshot.state = UiPresenceState::Speaking;
-        if redact_reply && self.privacy_mode {
-            inner.snapshot.reply = Some(PRIVACY_REDACTED_REPLY.to_string());
-        } else if let Some(clean) = sanitize_optional(reply, MAX_REPLY_CHARS) {
-            inner.snapshot.reply = Some(clean);
-        }
-        if route.is_some() {
-            inner.snapshot.route = route;
-            inner.snapshot.locality = route.map(UiRoute::locality);
-        }
-        if let Some(m) = sanitize_optional(model_id, MAX_LABEL_CHARS) {
-            inner.snapshot.model_id = Some(m);
-        }
-        if let Some(t) = sanitize_optional(tool_name, MAX_LABEL_CHARS) {
-            inner.snapshot.tool_name = Some(t);
-        }
-        if ttfa_ms.is_some() {
-            inner.snapshot.ttfa_ms = ttfa_ms;
-        }
-        inner.snapshot.updated_at_ms = Utc::now().timestamp_millis();
-        self.persist_locked(&mut inner.snapshot);
+        let snapshot = {
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if inner.generation != turn_gen {
+                return;
+            }
+            cancel_idle_timer(&mut inner);
+            inner.snapshot.state = UiPresenceState::Speaking;
+            if redact_reply && self.privacy_mode {
+                inner.snapshot.reply = Some(PRIVACY_REDACTED_REPLY.to_string());
+            } else if let Some(clean) = sanitize_optional(reply, MAX_REPLY_CHARS) {
+                inner.snapshot.reply = Some(clean);
+            }
+            if route.is_some() {
+                inner.snapshot.route = route;
+                inner.snapshot.locality = route.map(UiRoute::locality);
+            }
+            if let Some(m) = sanitize_optional(model_id, MAX_LABEL_CHARS) {
+                inner.snapshot.model_id = Some(m);
+            }
+            if let Some(t) = sanitize_optional(tool_name, MAX_LABEL_CHARS) {
+                inner.snapshot.tool_name = Some(t);
+            }
+            if ttfa_ms.is_some() {
+                inner.snapshot.ttfa_ms = ttfa_ms;
+            }
+            commit_snapshot(&mut inner)
+        };
+        self.dispatch_persist(snapshot);
     }
 
     /// Updates `ttfa_ms` while `turn_gen` is actively speaking (called on first audio playback).
     pub fn record_first_audio(&self, turn_gen: u64, ttfa_ms: i64, fallback_reply: Option<&str>) {
-        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if inner.generation != turn_gen {
-            return;
-        }
-        if inner.snapshot.ttfa_ms.is_none() {
-            inner.snapshot.ttfa_ms = Some(ttfa_ms.max(0));
-        }
-        inner.snapshot.state = UiPresenceState::Speaking;
-        if inner.snapshot.reply.is_none() {
-            if let Some(r) = sanitize_optional(fallback_reply, MAX_REPLY_CHARS) {
-                inner.snapshot.reply = Some(r);
+        let snapshot = {
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if inner.generation != turn_gen {
+                return;
             }
-        }
-        inner.snapshot.updated_at_ms = Utc::now().timestamp_millis();
-        self.persist_locked(&mut inner.snapshot);
+            if inner.snapshot.ttfa_ms.is_none() {
+                inner.snapshot.ttfa_ms = Some(ttfa_ms.max(0));
+            }
+            inner.snapshot.state = UiPresenceState::Speaking;
+            if inner.snapshot.reply.is_none() {
+                if let Some(r) = sanitize_optional(fallback_reply, MAX_REPLY_CHARS) {
+                    inner.snapshot.reply = Some(r);
+                }
+            }
+            commit_snapshot(&mut inner)
+        };
+        self.dispatch_persist(snapshot);
     }
 
     /// Completes a turn (`Done`, `Cancelled`, or `Error`) after persisting to `Ledger`,
@@ -1024,7 +1284,10 @@ impl UiStatePublisher {
         let (stats, recent_turns) = read_ledger_summary(ledger, self.privacy_mode);
         let redact = self.privacy_mode && turn_uses_sensitive_grounding(record);
 
-        let schedule_idle: Option<(u64, Duration, CancellationToken)> = {
+        let (snapshot, schedule_idle): (
+            UiStateSnapshot,
+            Option<(u64, Duration, CancellationToken)>,
+        ) = {
             let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             apply_metadata_locked(
                 &mut inner.snapshot,
@@ -1036,9 +1299,7 @@ impl UiStatePublisher {
 
             if inner.generation != turn_gen {
                 // Another session already owns the pill; refresh ledger stats/feed only.
-                inner.snapshot.updated_at_ms = Utc::now().timestamp_millis();
-                self.persist_locked(&mut inner.snapshot);
-                None
+                (commit_snapshot(&mut inner), None)
             } else {
                 cancel_idle_timer(&mut inner);
                 let final_state = match record.route {
@@ -1079,8 +1340,7 @@ impl UiStatePublisher {
                 };
                 inner.snapshot.ttfa_ms = record.latency_ttfa_ms;
                 inner.snapshot.total_ms = record.latency_total_ms;
-                inner.snapshot.updated_at_ms = Utc::now().timestamp_millis();
-                self.persist_locked(&mut inner.snapshot);
+                let snap = commit_snapshot(&mut inner);
 
                 let hold = match final_state {
                     UiPresenceState::Done => DONE_HOLD_DURATION,
@@ -1090,10 +1350,11 @@ impl UiStatePublisher {
                 };
                 let token = CancellationToken::new();
                 inner.idle_timer_cancel = Some(token.clone());
-                Some((inner.generation, hold, token))
+                (snap, Some((inner.generation, hold, token)))
             }
         };
 
+        self.dispatch_persist(snapshot);
         if let Some((expected_gen, delay, token)) = schedule_idle {
             self.spawn_idle_timer(expected_gen, delay, token);
         }
@@ -1102,83 +1363,89 @@ impl UiStatePublisher {
     /// Publishes a standalone `Cancelled` confirmation (e.g. Escape / `orca-ctl cancel`)
     /// and schedules return to `Idle`.
     pub fn set_cancelled(self: &Arc<Self>, message: Option<&str>) -> u64 {
-        let (gen, token) = {
+        let (gen, token, snapshot) = {
             let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             cancel_idle_timer(&mut inner);
             inner.generation += 1;
             clear_transient_fields(&mut inner.snapshot, self.default_model_id.as_deref());
             inner.snapshot.state = UiPresenceState::Cancelled;
             inner.snapshot.reply = sanitize_optional(message, MAX_REPLY_CHARS);
-            inner.snapshot.updated_at_ms = Utc::now().timestamp_millis();
             let token = CancellationToken::new();
             inner.idle_timer_cancel = Some(token.clone());
-            self.persist_locked(&mut inner.snapshot);
-            (inner.generation, token)
+            let gen = inner.generation;
+            (gen, token, commit_snapshot(&mut inner))
         };
+        self.dispatch_persist(snapshot);
         self.spawn_idle_timer(gen, CANCELLED_HOLD_DURATION, token);
         gen
     }
 
     /// Publishes a standalone `Error` notification (e.g. ASR failure) and schedules return to `Idle`.
     pub fn set_error(self: &Arc<Self>, message: &str) -> u64 {
-        let (gen, token) = {
+        let (gen, token, snapshot) = {
             let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             cancel_idle_timer(&mut inner);
             inner.generation += 1;
             clear_transient_fields(&mut inner.snapshot, self.default_model_id.as_deref());
             inner.snapshot.state = UiPresenceState::Error;
             inner.snapshot.error_message = sanitize_optional(Some(message), MAX_ERROR_CHARS);
-            inner.snapshot.updated_at_ms = Utc::now().timestamp_millis();
             let token = CancellationToken::new();
             inner.idle_timer_cancel = Some(token.clone());
-            self.persist_locked(&mut inner.snapshot);
-            (inner.generation, token)
+            let gen = inner.generation;
+            (gen, token, commit_snapshot(&mut inner))
         };
+        self.dispatch_persist(snapshot);
         self.spawn_idle_timer(gen, ERROR_HOLD_DURATION, token);
         gen
     }
 
     /// Immediately resets live presence state to `Idle`, cancelling any pending idle timer.
     pub fn set_idle(&self) -> u64 {
-        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        cancel_idle_timer(&mut inner);
-        inner.generation += 1;
-        clear_transient_fields(&mut inner.snapshot, self.default_model_id.as_deref());
-        inner.snapshot.state = UiPresenceState::Idle;
-        inner.snapshot.updated_at_ms = Utc::now().timestamp_millis();
-        let gen = inner.generation;
-        self.persist_locked(&mut inner.snapshot);
+        let (gen, snapshot) = {
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            cancel_idle_timer(&mut inner);
+            inner.generation += 1;
+            clear_transient_fields(&mut inner.snapshot, self.default_model_id.as_deref());
+            inner.snapshot.state = UiPresenceState::Idle;
+            let gen = inner.generation;
+            (gen, commit_snapshot(&mut inner))
+        };
+        self.dispatch_persist(snapshot);
         gen
     }
 
     /// Resets to `Idle` ONLY if currently in `Listening` or `Transcribing` (used for short taps
     /// or empty ASR results so an already-idle pill avoids unnecessary disk writes).
     pub fn set_idle_if_active(&self) {
-        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if inner.snapshot.state == UiPresenceState::Idle {
-            return;
-        }
-        cancel_idle_timer(&mut inner);
-        inner.generation += 1;
-        clear_transient_fields(&mut inner.snapshot, self.default_model_id.as_deref());
-        inner.snapshot.state = UiPresenceState::Idle;
-        inner.snapshot.updated_at_ms = Utc::now().timestamp_millis();
-        self.persist_locked(&mut inner.snapshot);
+        let snapshot = {
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if inner.snapshot.state == UiPresenceState::Idle {
+                return;
+            }
+            cancel_idle_timer(&mut inner);
+            inner.generation += 1;
+            clear_transient_fields(&mut inner.snapshot, self.default_model_id.as_deref());
+            inner.snapshot.state = UiPresenceState::Idle;
+            commit_snapshot(&mut inner)
+        };
+        self.dispatch_persist(snapshot);
     }
 
     /// Refreshes `stats_*`, `recent_turns`, and wake flags without disturbing the live pill state.
     pub fn refresh_from_ledger(&self, ledger: &Ledger, wake_enabled: bool, wake_available: bool) {
         let (stats, recent_turns) = read_ledger_summary(ledger, self.privacy_mode);
-        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        apply_metadata_locked(
-            &mut inner.snapshot,
-            &stats,
-            recent_turns,
-            wake_enabled,
-            wake_available,
-        );
-        inner.snapshot.updated_at_ms = Utc::now().timestamp_millis();
-        self.persist_locked(&mut inner.snapshot);
+        let snapshot = {
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            apply_metadata_locked(
+                &mut inner.snapshot,
+                &stats,
+                recent_turns,
+                wake_enabled,
+                wake_available,
+            );
+            commit_snapshot(&mut inner)
+        };
+        self.dispatch_persist(snapshot);
     }
 
     /// Updates `active_jobs` and `recent_jobs` in `ui_state.json` without disturbing the live pill state.
@@ -1195,11 +1462,13 @@ impl UiStatePublisher {
             .take(MAX_RECENT_JOBS)
             .map(ui_job_item_from_summary)
             .collect();
-        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        inner.snapshot.active_jobs = active_items;
-        inner.snapshot.recent_jobs = recent_items;
-        inner.snapshot.updated_at_ms = Utc::now().timestamp_millis();
-        self.persist_locked(&mut inner.snapshot);
+        let snapshot = {
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            inner.snapshot.active_jobs = active_items;
+            inner.snapshot.recent_jobs = recent_items;
+            commit_snapshot(&mut inner)
+        };
+        self.dispatch_persist(snapshot);
     }
 
     /// Atomically updates `active_overlay` and `drawer_surfaces` (capped to 6, newest-first)
@@ -1210,11 +1479,13 @@ impl UiStatePublisher {
         mut drawer_surfaces: Vec<A2UiSurface>,
     ) {
         drawer_surfaces.truncate(A2UI_MAX_DRAWER_SURFACES);
-        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        inner.snapshot.active_overlay = active_overlay;
-        inner.snapshot.drawer_surfaces = drawer_surfaces;
-        inner.snapshot.updated_at_ms = Utc::now().timestamp_millis();
-        self.persist_locked(&mut inner.snapshot);
+        let snapshot = {
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            inner.snapshot.active_overlay = active_overlay;
+            inner.snapshot.drawer_surfaces = drawer_surfaces;
+            commit_snapshot(&mut inner)
+        };
+        self.dispatch_persist(snapshot);
     }
 
     /// Atomically updates `active_overlay`, `drawer_surfaces` (capped to 6, newest-first),
@@ -1226,20 +1497,24 @@ impl UiStatePublisher {
         active_glance: Option<A2UiSurface>,
     ) {
         drawer_surfaces.truncate(A2UI_MAX_DRAWER_SURFACES);
-        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        inner.snapshot.active_overlay = active_overlay;
-        inner.snapshot.drawer_surfaces = drawer_surfaces;
-        inner.snapshot.active_glance = active_glance;
-        inner.snapshot.updated_at_ms = Utc::now().timestamp_millis();
-        self.persist_locked(&mut inner.snapshot);
+        let snapshot = {
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            inner.snapshot.active_overlay = active_overlay;
+            inner.snapshot.drawer_surfaces = drawer_surfaces;
+            inner.snapshot.active_glance = active_glance;
+            commit_snapshot(&mut inner)
+        };
+        self.dispatch_persist(snapshot);
     }
 
     /// Atomically updates `usage_summary` in `ui_state.json` without disturbing the live pill.
     pub fn set_usage_summary(&self, summary: UiUsageSummary) {
-        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        inner.snapshot.usage_summary = Some(summary);
-        inner.snapshot.updated_at_ms = Utc::now().timestamp_millis();
-        self.persist_locked(&mut inner.snapshot);
+        let snapshot = {
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            inner.snapshot.usage_summary = Some(summary);
+            commit_snapshot(&mut inner)
+        };
+        self.dispatch_persist(snapshot);
     }
 
     /// Atomically updates `file_index_summary` in `ui_state.json` without disturbing the live
@@ -1254,77 +1529,89 @@ impl UiStatePublisher {
             s.last_scan_label = sanitize_bounded(&s.last_scan_label, 48);
             s
         });
-        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if inner.snapshot.file_index_summary == clean {
-            return;
-        }
-        inner.snapshot.file_index_summary = clean;
-        inner.snapshot.updated_at_ms = Utc::now().timestamp_millis();
-        self.persist_locked(&mut inner.snapshot);
+        let snapshot = {
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if inner.snapshot.file_index_summary == clean {
+                return;
+            }
+            inner.snapshot.file_index_summary = clean;
+            commit_snapshot(&mut inner)
+        };
+        self.dispatch_persist(snapshot);
     }
 
     /// Atomically updates `active_thread_turns` and `discourse_mode` in `ui_state.json`
     /// without disturbing the live pill presence state.
     pub fn update_thread_state(&self, active_thread_turns: usize, discourse_mode: Option<&str>) {
-        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        inner.snapshot.active_thread_turns = active_thread_turns;
-        inner.snapshot.discourse_mode = sanitize_optional(discourse_mode, 32);
-        inner.snapshot.updated_at_ms = Utc::now().timestamp_millis();
-        self.persist_locked(&mut inner.snapshot);
+        let snapshot = {
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            inner.snapshot.active_thread_turns = active_thread_turns;
+            inner.snapshot.discourse_mode = sanitize_optional(discourse_mode, 32);
+            commit_snapshot(&mut inner)
+        };
+        self.dispatch_persist(snapshot);
     }
 
     /// Atomically updates `browser_connected` in `ui_state.json` without disturbing the live pill.
     pub fn update_browser_connected(&self, connected: bool) {
-        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let cleared_activity = !connected && inner.snapshot.browser_activity.is_some();
-        if inner.snapshot.browser_connected == connected && !cleared_activity {
-            return;
-        }
-        inner.snapshot.browser_connected = connected;
-        if !connected {
-            inner.snapshot.browser_activity = None;
-        }
-        inner.snapshot.updated_at_ms = Utc::now().timestamp_millis();
-        self.persist_locked(&mut inner.snapshot);
+        let snapshot = {
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let cleared_activity = !connected && inner.snapshot.browser_activity.is_some();
+            if inner.snapshot.browser_connected == connected && !cleared_activity {
+                return;
+            }
+            inner.snapshot.browser_connected = connected;
+            if !connected {
+                inner.snapshot.browser_activity = None;
+            }
+            commit_snapshot(&mut inner)
+        };
+        self.dispatch_persist(snapshot);
     }
 
     /// Atomically updates `browser_activity` (e.g. `Some("Clicking 'Copy'…")` or `None`) in
     /// `ui_state.json` without disturbing the live pill presence state.
     pub fn update_browser_activity(&self, activity: Option<&str>) {
         let clean = sanitize_optional(activity, MAX_LABEL_CHARS);
-        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if inner.snapshot.browser_activity == clean {
-            return;
-        }
-        inner.snapshot.browser_activity = clean;
-        inner.snapshot.updated_at_ms = Utc::now().timestamp_millis();
-        self.persist_locked(&mut inner.snapshot);
+        let snapshot = {
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if inner.snapshot.browser_activity == clean {
+                return;
+            }
+            inner.snapshot.browser_activity = clean;
+            commit_snapshot(&mut inner)
+        };
+        self.dispatch_persist(snapshot);
     }
 
     /// Atomically updates persistent full-duplex flags (`conversation_mode` and
     /// `duplex_barge_in_armed`) in `ui_state.json` without disturbing the live pill state.
     pub fn update_duplex_state(&self, conversation_mode: bool, duplex_barge_in_armed: bool) {
-        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if inner.snapshot.conversation_mode == conversation_mode
-            && inner.snapshot.duplex_barge_in_armed == duplex_barge_in_armed
-        {
-            return;
-        }
-        inner.snapshot.conversation_mode = conversation_mode;
-        inner.snapshot.duplex_barge_in_armed = duplex_barge_in_armed;
-        inner.snapshot.updated_at_ms = Utc::now().timestamp_millis();
-        self.persist_locked(&mut inner.snapshot);
+        let snapshot = {
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if inner.snapshot.conversation_mode == conversation_mode
+                && inner.snapshot.duplex_barge_in_armed == duplex_barge_in_armed
+            {
+                return;
+            }
+            inner.snapshot.conversation_mode = conversation_mode;
+            inner.snapshot.duplex_barge_in_armed = duplex_barge_in_armed;
+            commit_snapshot(&mut inner)
+        };
+        self.dispatch_persist(snapshot);
     }
 
     /// Clears `awaiting_followup` in `ui_state.json` if set, without clobbering a newer live state.
     pub fn clear_awaiting_followup_if_set(&self) {
-        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if !inner.snapshot.awaiting_followup {
-            return;
-        }
-        inner.snapshot.awaiting_followup = false;
-        inner.snapshot.updated_at_ms = Utc::now().timestamp_millis();
-        self.persist_locked(&mut inner.snapshot);
+        let snapshot = {
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if !inner.snapshot.awaiting_followup {
+                return;
+            }
+            inner.snapshot.awaiting_followup = false;
+            commit_snapshot(&mut inner)
+        };
+        self.dispatch_persist(snapshot);
     }
 
     /// Transitions the floating pill to `JobDone` for a completed/failed background job announcement.
@@ -1338,27 +1625,29 @@ impl UiStatePublisher {
         status: JobStatus,
         message: &str,
     ) -> u64 {
-        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        cancel_idle_timer(&mut inner);
-        inner.generation += 1;
-        clear_transient_fields(&mut inner.snapshot, self.default_model_id.as_deref());
-        inner.snapshot.state = UiPresenceState::JobDone;
-        let clean_msg = sanitize_bounded(message, MAX_REPLY_CHARS);
-        let clean_title = sanitize_bounded(title, MAX_JOB_TITLE_CHARS);
-        inner.snapshot.reply = (!clean_msg.is_empty()).then(|| clean_msg.clone());
-        inner.snapshot.job_announcement = Some(UiJobAnnouncement {
-            job_id: sanitize_bounded(job_id, 64),
-            title: if clean_title.is_empty() {
-                "Background task".to_string()
-            } else {
-                clean_title
-            },
-            status,
-            message: clean_msg,
-        });
-        inner.snapshot.updated_at_ms = Utc::now().timestamp_millis();
-        let gen = inner.generation;
-        self.persist_locked(&mut inner.snapshot);
+        let (gen, snapshot) = {
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            cancel_idle_timer(&mut inner);
+            inner.generation += 1;
+            clear_transient_fields(&mut inner.snapshot, self.default_model_id.as_deref());
+            inner.snapshot.state = UiPresenceState::JobDone;
+            let clean_msg = sanitize_bounded(message, MAX_REPLY_CHARS);
+            let clean_title = sanitize_bounded(title, MAX_JOB_TITLE_CHARS);
+            inner.snapshot.reply = (!clean_msg.is_empty()).then(|| clean_msg.clone());
+            inner.snapshot.job_announcement = Some(UiJobAnnouncement {
+                job_id: sanitize_bounded(job_id, 64),
+                title: if clean_title.is_empty() {
+                    "Background task".to_string()
+                } else {
+                    clean_title
+                },
+                status,
+                message: clean_msg,
+            });
+            let gen = inner.generation;
+            (gen, commit_snapshot(&mut inner))
+        };
+        self.dispatch_persist(snapshot);
         gen
     }
 
@@ -1396,15 +1685,17 @@ impl UiStatePublisher {
 
     /// Transitions to `Idle` only if `generation` still equals `expected_gen`.
     pub fn transition_to_idle_if_gen(&self, expected_gen: u64) -> bool {
-        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if inner.generation != expected_gen {
-            return false;
-        }
-        inner.idle_timer_cancel = None;
-        clear_transient_fields(&mut inner.snapshot, self.default_model_id.as_deref());
-        inner.snapshot.state = UiPresenceState::Idle;
-        inner.snapshot.updated_at_ms = Utc::now().timestamp_millis();
-        self.persist_locked(&mut inner.snapshot);
+        let snapshot = {
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if inner.generation != expected_gen {
+                return false;
+            }
+            inner.idle_timer_cancel = None;
+            clear_transient_fields(&mut inner.snapshot, self.default_model_id.as_deref());
+            inner.snapshot.state = UiPresenceState::Idle;
+            commit_snapshot(&mut inner)
+        };
+        self.dispatch_persist(snapshot);
         true
     }
 
@@ -1432,23 +1723,26 @@ impl UiStatePublisher {
     }
 
     fn flush_current(&self) {
-        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        self.persist_locked(&mut inner.snapshot);
+        let snapshot = {
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            commit_snapshot(&mut inner)
+        };
+        self.dispatch_persist(snapshot);
     }
 
-    fn persist_locked(&self, snapshot: &mut UiStateSnapshot) {
-        snapshot.seq = snapshot.seq.saturating_add(1);
-        match serde_json::to_vec(snapshot) {
-            Ok(bytes) => {
-                if let Err(err) = write_atomic_0600(&self.path, &bytes) {
-                    debug!(path = %self.path.display(), error = %err, "failed to write ui_state.json");
-                }
-            }
-            Err(err) => {
-                debug!(error = %err, "failed to serialize ui_state.json");
-            }
+    fn dispatch_persist(&self, snapshot: UiStateSnapshot) {
+        if let Some(writer) = self.async_writer.get() {
+            writer.enqueue(snapshot);
+        } else {
+            write_snapshot_if_newer(&self.path, &self.io_lock, &snapshot);
         }
     }
+}
+
+fn commit_snapshot(inner: &mut UiStateInner) -> UiStateSnapshot {
+    inner.snapshot.updated_at_ms = Utc::now().timestamp_millis();
+    inner.snapshot.seq = inner.snapshot.seq.saturating_add(1);
+    inner.snapshot.clone()
 }
 
 fn cancel_idle_timer(inner: &mut UiStateInner) {
@@ -2361,5 +2655,231 @@ mod tests {
         assert_eq!(parsed.glow_mode, GlowMode::Pill);
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn off_lock_writes_enforce_monotonic_seq_and_coalescing_async_writer_flushes_cleanly() {
+        let root = std::env::temp_dir().join(format!("orca-ui-offlock-{}", uuid::Uuid::new_v4()));
+        let path = root.join("orca").join("ui_state.json");
+
+        // 1. Default sync publisher (outside MultiThread runtime) uses off-lock sync writes.
+        let publisher = UiStatePublisher::new(
+            path.clone(),
+            Some("gemini-3.5-flash-lite"),
+            "noop",
+            false,
+            false,
+            false,
+            None,
+        );
+        assert!(!publisher.uses_async_writer());
+
+        // Monotonic seq guard: stale or duplicate seq MUST NEVER overwrite a newer seq on disk.
+        let mut snap5 = publisher.snapshot();
+        snap5.seq = 5;
+        snap5.state = UiPresenceState::Thinking;
+        assert!(write_snapshot_if_newer(&path, &publisher.io_lock, &snap5));
+
+        let mut snap4 = snap5.clone();
+        snap4.seq = 4;
+        snap4.state = UiPresenceState::Error;
+        assert!(
+            !write_snapshot_if_newer(&path, &publisher.io_lock, &snap4),
+            "stale seq 4 must not overwrite seq 5"
+        );
+        assert!(
+            !write_snapshot_if_newer(&path, &publisher.io_lock, &snap5),
+            "duplicate seq 5 must not rewrite"
+        );
+        let on_disk_5: UiStateSnapshot =
+            serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(on_disk_5.seq, 5);
+        assert_eq!(on_disk_5.state, UiPresenceState::Thinking);
+
+        let mut snap6 = snap5.clone();
+        snap6.seq = 6;
+        snap6.state = UiPresenceState::Speaking;
+        assert!(write_snapshot_if_newer(&path, &publisher.io_lock, &snap6));
+        let on_disk_6: UiStateSnapshot =
+            serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(on_disk_6.seq, 6);
+        assert_eq!(on_disk_6.state, UiPresenceState::Speaking);
+
+        // 2. Prove state mutex is DROPPED before disk I/O (off-lock write safety).
+        let path_sync = root.join("orca").join("ui_state_sync.json");
+        let sync_pub = UiStatePublisher::new(
+            path_sync.clone(),
+            Some("gemini-3.5-flash-lite"),
+            "noop",
+            false,
+            false,
+            false,
+            None,
+        );
+        let worker = {
+            // Hold `io_lock` on this thread to simulate slow disk I/O.
+            let io_guard = sync_pub.io_lock.lock().unwrap();
+            let pub_clone = Arc::clone(&sync_pub);
+            let handle = std::thread::spawn(move || {
+                pub_clone.set_listening(UiTriggerMode::Ptt);
+            });
+            // While `io_lock` is STILL held, `current_state()` MUST observe `Listening` without
+            // deadlocking (proving `inner` mutex was released BEFORE acquiring `io_lock`).
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while sync_pub.current_state() != UiPresenceState::Listening {
+                assert!(
+                    Instant::now() < deadline,
+                    "timed out waiting for off-lock state mutation while io_lock was held"
+                );
+                std::thread::yield_now();
+            }
+            drop(io_guard);
+            handle
+        };
+        worker.join().unwrap();
+        let sync_disk: UiStateSnapshot =
+            serde_json::from_str(&fs::read_to_string(&path_sync).unwrap()).unwrap();
+        assert_eq!(sync_disk.state, UiPresenceState::Listening);
+        assert_eq!(sync_disk.seq, sync_pub.snapshot().seq);
+
+        // 3. Opt-in coalescing background writer (`with_async_writer`) never blocks callers even
+        //    while `io_lock` is held, coalesces bursts, and `flush()` lands the exact latest seq.
+        let path_async = root.join("orca").join("ui_state_async.json");
+        let async_pub = UiStatePublisher::new(
+            path_async.clone(),
+            Some("gemini-3.5-flash-lite"),
+            "noop",
+            false,
+            false,
+            false,
+            None,
+        )
+        .with_async_writer();
+        assert!(async_pub.uses_async_writer());
+
+        {
+            let _io_guard = async_pub.io_lock.lock().unwrap();
+            // Rapid burst of mutations returns immediately even while disk writer is stalled!
+            for i in 0..25u32 {
+                async_pub.update_browser_activity(Some(&format!("Step {i}")));
+            }
+            async_pub.set_listening(UiTriggerMode::Toggle);
+            async_pub.update_browser_activity(Some("Final step"));
+            assert_eq!(async_pub.current_state(), UiPresenceState::Listening);
+        }
+
+        async_pub.flush();
+        let expected_snap = async_pub.snapshot();
+        let disk_snap: UiStateSnapshot =
+            serde_json::from_str(&fs::read_to_string(&path_async).unwrap()).unwrap();
+        assert_eq!(disk_snap.seq, expected_snap.seq);
+        assert_eq!(disk_snap.state, UiPresenceState::Listening);
+        assert_eq!(disk_snap.browser_activity.as_deref(), Some("Final step"));
+
+        // Drop cleanly joins the `orca-ui-state` thread without leaking or hanging.
+        drop(async_pub);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn multi_thread_runtime_auto_enables_async_writer_and_preserves_latest_seq() {
+        let root = std::env::temp_dir().join(format!("orca-ui-mt-{}", uuid::Uuid::new_v4()));
+        let path = root.join("orca").join("ui_state.json");
+
+        let publisher = UiStatePublisher::new(
+            path.clone(),
+            Some("gemini-3.5-flash-lite"),
+            "kokoro",
+            true,
+            true,
+            false,
+            None,
+        );
+        assert!(
+            publisher.uses_async_writer(),
+            "MultiThread Tokio runtime must auto-enable coalescing async writer"
+        );
+
+        let mut tasks = Vec::new();
+        for worker_id in 0..4usize {
+            let p = Arc::clone(&publisher);
+            tasks.push(tokio::spawn(async move {
+                for step in 0..15usize {
+                    p.update_browser_activity(Some(&format!("w{worker_id}-s{step}")));
+                    if step % 3 == 0 {
+                        p.set_listening(UiTriggerMode::Wake);
+                    } else {
+                        p.set_idle();
+                    }
+                }
+            }));
+        }
+        for t in tasks {
+            t.await.unwrap();
+        }
+        publisher.set_glow_mode(GlowMode::Edge);
+        publisher.flush();
+
+        let expected = publisher.snapshot();
+        let on_disk: UiStateSnapshot =
+            serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(on_disk.seq, expected.seq);
+        assert_eq!(on_disk.glow_mode, GlowMode::Edge);
+        assert_eq!(on_disk.state, expected.state);
+
+        drop(publisher);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn writer_exit_guard_wakes_flush_waiters_on_writer_thread_panic() {
+        let shared = Arc::new(AsyncWriterShared {
+            queue: Mutex::new(WriterQueue {
+                pending: None,
+                enqueued_seq: 5,
+                completed_seq: 0,
+                shutdown: false,
+            }),
+            wake_writer: Condvar::new(),
+            wake_flushers: Condvar::new(),
+        });
+        let writer = AsyncWriter {
+            shared: Arc::clone(&shared),
+            join_handle: Mutex::new(None),
+        };
+
+        let waiter_shared = Arc::clone(&shared);
+        let waiter = std::thread::spawn(move || {
+            let mut q = waiter_shared.queue.lock().unwrap_or_else(|e| e.into_inner());
+            while q.completed_seq < 5 {
+                if q.shutdown && q.pending.is_none() {
+                    break;
+                }
+                q = waiter_shared
+                    .wake_flushers
+                    .wait(q)
+                    .unwrap_or_else(|e| e.into_inner());
+            }
+            q.shutdown
+        });
+
+        // Give waiter a moment to park on `wake_flushers`, then panic inside a thread holding
+        // `WriterExitGuard` (and poisoning or releasing the queue mutex).
+        std::thread::sleep(Duration::from_millis(20));
+        let panic_shared = Arc::clone(&shared);
+        let panicker = std::thread::spawn(move || {
+            let _guard = WriterExitGuard {
+                shared: Arc::clone(&panic_shared),
+            };
+            panic!("simulated unexpected panic inside orca-ui-state writer thread");
+        });
+        assert!(panicker.join().is_err(), "simulated writer thread should panic");
+
+        let observed_shutdown = waiter.join().expect("waiter must wake without deadlocking");
+        assert!(observed_shutdown);
+
+        // Subsequent `wait_until_completed` calls also return immediately without blocking.
+        writer.wait_until_completed(99);
     }
 }

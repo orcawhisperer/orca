@@ -5,8 +5,9 @@
 //!   or `--permission-mode bypassPermissions` (or any mode other than `plan` / `acceptEdits`).
 //! - Strictly maps `JobMode::Plan` -> `--permission-mode plan --restricted` and
 //!   `JobMode::Execute` -> `--permission-mode acceptEdits`.
-//! - Always passes `--setting-sources user --strict-mcp-config` so untrusted repo
-//!   `.claude/settings.json` hooks/permissions and `.mcp.json` servers are NEVER auto-loaded.
+//! - Always passes `--setting-sources= --strict-mcp-config` so neither host user settings hooks
+//!   nor untrusted repo `.claude/settings.json` hooks/permissions and `.mcp.json` servers are
+//!   auto-loaded (while keeping Claude subscription OAuth auth working).
 //! - Passes `--permission-prompts none` in headless `-p` mode so unapproved prompts fail closed
 //!   instead of stalling on `Stdio::null()`.
 //! - Verifies `init.permissionMode` strictly matches the requested [`JobMode`] (aborting the
@@ -22,19 +23,20 @@ use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use serde_json::Value;
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
+use tokio::io::BufReader;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, warn};
 
 use crate::harness::{
-    build_plain_terminal_command, build_terminal_wrapper_command, collect_stderr_bounded,
+    build_plain_terminal_command, build_terminal_wrapper_command_with_ctl, collect_stderr_bounded,
     find_in_path, format_generic_tool_step, is_executable_file, push_bounded_step,
-    resolve_uwsm_app_bin, resolve_xdg_terminal_exec_bin, spawn_detached_for_harness,
-    summarize_response, terminate_process_group, truncate_chars, truncate_utf8_bytes,
-    validate_conversation_id, HarnessAdapter, HarnessError, HarnessProgress, HarnessRunOutput,
+    read_bounded_line, resolve_orca_ctl_bin, resolve_uwsm_app_bin, resolve_xdg_terminal_exec_bin,
+    spawn_bounded_stderr_drain, spawn_detached_for_harness, summarize_response,
+    terminate_process_group, truncate_chars, truncate_utf8_bytes, validate_conversation_id,
+    BoundedLine, HarnessAdapter, HarnessError, HarnessProgress, HarnessRunOutput,
     HarnessRunRequest, SandboxConfig, DEFAULT_POST_RESULT_GRACE_MS, DEFAULT_SIGTERM_GRACE_MS,
-    DEFAULT_STDOUT_IDLE_TIMEOUT_SECS, MAX_FULL_RESPONSE_BYTES, MAX_STDERR_BYTES, MAX_STEPS,
+    DEFAULT_STDOUT_IDLE_TIMEOUT_SECS, MAX_FULL_RESPONSE_BYTES, MAX_HARNESS_LINE_BYTES, MAX_STEPS,
     MAX_STEP_LABEL_CHARS, MAX_STREAMED_BUFFER_BYTES, MAX_SUMMARY_CHARS, STDERR_DRAIN_TIMEOUT,
 };
 use crate::types::{JobEffort, JobMode, JobStep};
@@ -164,8 +166,8 @@ impl ClaudeAdapter {
 /// Enforces all hard security invariants:
 /// - `--permission-mode plan --restricted` (Plan) or `--permission-mode acceptEdits` (Execute)
 /// - `--permission-prompts none`
-/// - `--setting-sources user --strict-mcp-config` (blocks untrusted repo `.claude/settings.json`
-///   and `.mcp.json` hooks/servers)
+/// - `--setting-sources= --strict-mcp-config` (blocks host user/project/local settings hooks
+///   and `.mcp.json` servers while keeping subscription OAuth auth working)
 /// - NEVER `--dangerously-skip-permissions` or `bypassPermissions`
 /// - `--` option terminator before the user prompt
 pub fn build_claude_argv(req: &HarnessRunRequest) -> Result<Vec<String>, HarnessError> {
@@ -195,8 +197,7 @@ pub fn build_claude_argv(req: &HarnessRunRequest) -> Result<Vec<String>, Harness
         perm_mode.to_string(),
         "--permission-prompts".to_string(),
         "none".to_string(),
-        "--setting-sources".to_string(),
-        "user".to_string(),
+        "--setting-sources=".to_string(),
         "--strict-mcp-config".to_string(),
     ];
 
@@ -226,7 +227,8 @@ pub fn build_claude_argv(req: &HarnessRunRequest) -> Result<Vec<String>, Harness
 /// - Rejects `--dangerously-skip-permissions` and `--allow-dangerously-skip-permissions`
 /// - Rejects `--permission-mode` with any value other than `"plan"` or `"acceptEdits"`
 /// - Requires exactly one `--permission-mode` flag
-/// - Requires `--setting-sources user` (never `"project"` or `"local"`) and `--strict-mcp-config`
+/// - Requires `--setting-sources=` (empty source list — never `"user"`, `"project"`, or `"local"`)
+///   and `--strict-mcp-config`
 /// - Requires `--restricted` whenever `--permission-mode plan` is set
 pub fn verify_safe_claude_argv(argv: &[String]) -> Result<(), HarnessError> {
     let flags_end = argv.iter().position(|a| a == "--").unwrap_or(argv.len());
@@ -234,7 +236,7 @@ pub fn verify_safe_claude_argv(argv: &[String]) -> Result<(), HarnessError> {
 
     let mut perm_mode_val: Option<&str> = None;
     let mut perm_mode_count = 0usize;
-    let mut setting_sources_user_count = 0usize;
+    let mut setting_sources_empty_count = 0usize;
     let mut has_strict_mcp = false;
     let mut has_restricted = false;
 
@@ -249,7 +251,6 @@ pub fn verify_safe_claude_argv(argv: &[String]) -> Result<(), HarnessError> {
             || lower.starts_with("--allow-dangerously-skip-permissions=")
             || lower.contains("bypasspermissions")
         {
-            debug_assert!(false, "forbidden claude flag detected: {arg}");
             return Err(HarnessError::InvalidInput(format!(
                 "security invariant violated: forbidden claude flag '{arg}'"
             )));
@@ -257,13 +258,11 @@ pub fn verify_safe_claude_argv(argv: &[String]) -> Result<(), HarnessError> {
 
         if arg == "--permission-mode" {
             let Some(val) = flags.get(i + 1).map(String::as_str) else {
-                debug_assert!(false, "claude --permission-mode missing value");
                 return Err(HarnessError::InvalidInput(
                     "security invariant violated: --permission-mode missing value".to_string(),
                 ));
             };
             if val != "plan" && val != "acceptEdits" {
-                debug_assert!(false, "forbidden claude --permission-mode value: {val}");
                 return Err(HarnessError::InvalidInput(format!(
                     "security invariant violated: disallowed claude --permission-mode '{val}'"
                 )));
@@ -276,7 +275,6 @@ pub fn verify_safe_claude_argv(argv: &[String]) -> Result<(), HarnessError> {
 
         if let Some(val) = arg.strip_prefix("--permission-mode=") {
             if val != "plan" && val != "acceptEdits" {
-                debug_assert!(false, "forbidden claude --permission-mode value: {val}");
                 return Err(HarnessError::InvalidInput(format!(
                     "security invariant violated: disallowed claude --permission-mode '{val}'"
                 )));
@@ -289,30 +287,27 @@ pub fn verify_safe_claude_argv(argv: &[String]) -> Result<(), HarnessError> {
 
         if arg == "--setting-sources" {
             let Some(val) = flags.get(i + 1).map(String::as_str) else {
-                debug_assert!(false, "claude --setting-sources missing value");
                 return Err(HarnessError::InvalidInput(
                     "security invariant violated: --setting-sources missing value".to_string(),
                 ));
             };
-            if val != "user" {
-                debug_assert!(false, "disallowed claude --setting-sources value: {val}");
+            if !val.is_empty() {
                 return Err(HarnessError::InvalidInput(format!(
-                    "security invariant violated: --setting-sources must be 'user', got '{val}'"
+                    "security invariant violated: --setting-sources must be empty, got '{val}'"
                 )));
             }
-            setting_sources_user_count += 1;
+            setting_sources_empty_count += 1;
             i += 2;
             continue;
         }
 
         if let Some(val) = arg.strip_prefix("--setting-sources=") {
-            if val != "user" {
-                debug_assert!(false, "disallowed claude --setting-sources value: {val}");
+            if !val.is_empty() {
                 return Err(HarnessError::InvalidInput(format!(
-                    "security invariant violated: --setting-sources must be 'user', got '{val}'"
+                    "security invariant violated: --setting-sources must be empty, got '{val}'"
                 )));
             }
-            setting_sources_user_count += 1;
+            setting_sources_empty_count += 1;
             i += 1;
             continue;
         }
@@ -327,34 +322,24 @@ pub fn verify_safe_claude_argv(argv: &[String]) -> Result<(), HarnessError> {
     }
 
     if perm_mode_count != 1 {
-        debug_assert!(
-            false,
-            "claude argv MUST contain exactly one --permission-mode flag"
-        );
         return Err(HarnessError::InvalidInput(format!(
             "security invariant violated: expected exactly one --permission-mode flag, found {perm_mode_count}"
         )));
     }
 
-    if setting_sources_user_count != 1 {
-        debug_assert!(
-            false,
-            "claude argv MUST contain --setting-sources user"
-        );
+    if setting_sources_empty_count != 1 {
         return Err(HarnessError::InvalidInput(
-            "security invariant violated: missing --setting-sources user".to_string(),
+            "security invariant violated: missing --setting-sources=".to_string(),
         ));
     }
 
     if !has_strict_mcp {
-        debug_assert!(false, "claude argv MUST contain --strict-mcp-config");
         return Err(HarnessError::InvalidInput(
             "security invariant violated: missing --strict-mcp-config".to_string(),
         ));
     }
 
     if perm_mode_val == Some("plan") && !has_restricted {
-        debug_assert!(false, "claude plan mode MUST include --restricted");
         return Err(HarnessError::InvalidInput(
             "security invariant violated: claude plan mode requires --restricted".to_string(),
         ));
@@ -364,8 +349,10 @@ pub fn verify_safe_claude_argv(argv: &[String]) -> Result<(), HarnessError> {
 }
 
 /// Builds the detached terminal launch command (`(program, args)`) to run
-/// `claude --permission-mode <plan|acceptEdits> --setting-sources user --strict-mcp-config [--restricted] --resume <id>`.
-pub fn build_claude_terminal_launch_command(
+/// `claude --permission-mode <plan|acceptEdits> --setting-sources= --strict-mcp-config [--restricted] --resume <id>`,
+/// optionally wrapping via `orca-ctl exec-session --harness claude --`.
+#[allow(clippy::too_many_arguments)]
+pub fn build_claude_terminal_launch_command_with_ctl(
     uwsm_app_bin: Option<&Path>,
     xdg_terminal_exec_bin: Option<&Path>,
     terminal_env: Option<&str>,
@@ -373,6 +360,7 @@ pub fn build_claude_terminal_launch_command(
     conversation_id: &str,
     workdir: Option<&Path>,
     mode: JobMode,
+    orca_ctl_bin: Option<&Path>,
 ) -> Result<(PathBuf, Vec<String>), HarnessError> {
     let valid_id = validate_conversation_id(conversation_id)?;
     let perm_mode = match mode {
@@ -382,8 +370,7 @@ pub fn build_claude_terminal_launch_command(
     let mut claude_flags = vec![
         "--permission-mode".to_string(),
         perm_mode.to_string(),
-        "--setting-sources".to_string(),
-        "user".to_string(),
+        "--setting-sources=".to_string(),
         "--strict-mcp-config".to_string(),
     ];
     if mode == JobMode::Plan {
@@ -394,13 +381,38 @@ pub fn build_claude_terminal_launch_command(
 
     verify_safe_claude_argv(&claude_flags)?;
 
-    build_terminal_wrapper_command(
+    build_terminal_wrapper_command_with_ctl(
         uwsm_app_bin,
         xdg_terminal_exec_bin,
         terminal_env,
         claude_bin,
         &claude_flags,
         workdir,
+        orca_ctl_bin,
+        Some(crate::harness::sandbox::HarnessKind::Claude),
+    )
+}
+
+/// Builds the detached terminal launch command (`(program, args)`) to run
+/// `claude --permission-mode <plan|acceptEdits> --setting-sources= --strict-mcp-config [--restricted] --resume <id>`.
+pub fn build_claude_terminal_launch_command(
+    uwsm_app_bin: Option<&Path>,
+    xdg_terminal_exec_bin: Option<&Path>,
+    terminal_env: Option<&str>,
+    claude_bin: &Path,
+    conversation_id: &str,
+    workdir: Option<&Path>,
+    mode: JobMode,
+) -> Result<(PathBuf, Vec<String>), HarnessError> {
+    build_claude_terminal_launch_command_with_ctl(
+        uwsm_app_bin,
+        xdg_terminal_exec_bin,
+        terminal_env,
+        claude_bin,
+        conversation_id,
+        workdir,
+        mode,
+        None,
     )
 }
 
@@ -464,27 +476,10 @@ impl HarnessAdapter for ClaudeAdapter {
             HarnessError::SpawnFailed("failed to capture claude stderr".to_string())
         })?;
 
-        let stderr_task = tokio::spawn(async move {
-            let mut reader = stderr;
-            let mut buf = Vec::with_capacity(1024);
-            let mut chunk = [0u8; 1024];
-            loop {
-                match reader.read(&mut chunk).await {
-                    Ok(0) => break,
-                    Ok(n) => {
-                        if buf.len() < MAX_STDERR_BYTES {
-                            let take = (MAX_STDERR_BYTES - buf.len()).min(n);
-                            buf.extend_from_slice(&chunk[..take]);
-                        }
-                    }
-                    Err(_) => break,
-                }
-            }
-            String::from_utf8_lossy(&buf).trim().to_string()
-        });
+        let stderr_task = spawn_bounded_stderr_drain(stderr);
 
         let mut parser = ClaudeStreamParser::new(req.resume_conversation_id.clone(), req.mode);
-        let mut lines = BufReader::new(stdout).lines();
+        let mut stdout_reader = BufReader::new(stdout);
 
         let total_timeout = if req.timeout.is_zero() {
             Duration::from_secs(900)
@@ -540,9 +535,9 @@ impl HarnessAdapter for ClaudeAdapter {
                     });
                 }
 
-                line_res = lines.next_line() => {
+                line_res = read_bounded_line(&mut stdout_reader, MAX_HARNESS_LINE_BYTES) => {
                     match line_res {
-                        Ok(Some(line)) => {
+                        Ok(BoundedLine::Line(line)) => {
                             let had_result = parser.has_result();
                             for progress in parser.feed_line(&line) {
                                 let _ = progress_tx.send(progress).await;
@@ -567,7 +562,19 @@ impl HarnessAdapter for ClaudeAdapter {
                                     .reset(tokio::time::Instant::now() + idle_timeout);
                             }
                         }
-                        Ok(None) => break,
+                        Ok(BoundedLine::Truncated { bytes_discarded }) => {
+                            warn!(
+                                bytes = bytes_discarded,
+                                limit = MAX_HARNESS_LINE_BYTES,
+                                "discarded oversized claude stdout line"
+                            );
+                            if !parser.has_result() {
+                                idle_sleep
+                                    .as_mut()
+                                    .reset(tokio::time::Instant::now() + idle_timeout);
+                            }
+                        }
+                        Ok(BoundedLine::Eof) => break,
                         Err(e) => {
                             terminate_process_group(&mut child, pid, self.term_grace).await;
                             stderr_task.abort();
@@ -651,9 +658,10 @@ impl HarnessAdapter for ClaudeAdapter {
         })?;
         let uwsm_bin = resolve_uwsm_app_bin(self.uwsm_app_bin_override.as_deref());
         let xte_bin = resolve_xdg_terminal_exec_bin(self.xdg_terminal_exec_bin_override.as_deref());
+        let orca_ctl_bin = resolve_orca_ctl_bin(None);
         let terminal_env = std::env::var("TERMINAL").ok();
 
-        let (program, args) = build_claude_terminal_launch_command(
+        let (program, args) = build_claude_terminal_launch_command_with_ctl(
             uwsm_bin.as_deref(),
             xte_bin.as_deref(),
             terminal_env.as_deref(),
@@ -661,6 +669,7 @@ impl HarnessAdapter for ClaudeAdapter {
             valid_id,
             workdir,
             mode,
+            orca_ctl_bin.as_deref(),
         )?;
 
         spawn_detached_for_harness(
@@ -1094,7 +1103,8 @@ mod tests {
                 assert!(argv
                     .windows(2)
                     .any(|w| w == ["--permission-prompts", "none"]));
-                assert!(argv
+                assert!(argv.iter().any(|a| a == "--setting-sources="));
+                assert!(!argv
                     .windows(2)
                     .any(|w| w == ["--setting-sources", "user"]));
                 assert!(argv.iter().any(|a| a == "--strict-mcp-config"));
@@ -1133,8 +1143,7 @@ mod tests {
                 "--dangerously-skip-permissions",
                 "--permission-mode",
                 "plan",
-                "--setting-sources",
-                "user",
+                "--setting-sources=",
                 "--strict-mcp-config",
                 "--restricted",
             ],
@@ -1143,8 +1152,7 @@ mod tests {
                 "--allow-dangerously-skip-permissions",
                 "--permission-mode",
                 "plan",
-                "--setting-sources",
-                "user",
+                "--setting-sources=",
                 "--strict-mcp-config",
                 "--restricted",
             ],
@@ -1152,21 +1160,35 @@ mod tests {
                 "-p",
                 "--permission-mode",
                 "bypassPermissions",
-                "--setting-sources",
-                "user",
+                "--setting-sources=",
                 "--strict-mcp-config",
             ],
             vec![
                 "-p",
                 "--permission-mode=bypassPermissions",
-                "--setting-sources",
-                "user",
+                "--setting-sources=",
                 "--strict-mcp-config",
             ],
             vec![
                 "-p",
                 "--permission-mode",
                 "dontAsk",
+                "--setting-sources=",
+                "--strict-mcp-config",
+            ],
+            vec![
+                "-p",
+                "--permission-mode",
+                "auto",
+                "--setting-sources=",
+                "--strict-mcp-config",
+            ],
+            // Missing --setting-sources= or loading user/project/local settings
+            vec!["-p", "--permission-mode", "acceptEdits", "--strict-mcp-config"],
+            vec![
+                "-p",
+                "--permission-mode",
+                "acceptEdits",
                 "--setting-sources",
                 "user",
                 "--strict-mcp-config",
@@ -1174,13 +1196,10 @@ mod tests {
             vec![
                 "-p",
                 "--permission-mode",
-                "auto",
-                "--setting-sources",
-                "user",
+                "acceptEdits",
+                "--setting-sources=user",
                 "--strict-mcp-config",
             ],
-            // Missing --setting-sources user or loading project settings
-            vec!["-p", "--permission-mode", "acceptEdits", "--strict-mcp-config"],
             vec![
                 "-p",
                 "--permission-mode",
@@ -1194,16 +1213,14 @@ mod tests {
                 "-p",
                 "--permission-mode",
                 "acceptEdits",
-                "--setting-sources",
-                "user",
+                "--setting-sources=",
             ],
             // Missing --restricted in plan mode
             vec![
                 "-p",
                 "--permission-mode",
                 "plan",
-                "--setting-sources",
-                "user",
+                "--setting-sources=",
                 "--strict-mcp-config",
             ],
             // Missing --permission-mode
@@ -1215,8 +1232,7 @@ mod tests {
                 "plan",
                 "--permission-mode",
                 "acceptEdits",
-                "--setting-sources",
-                "user",
+                "--setting-sources=",
                 "--strict-mcp-config",
                 "--restricted",
             ],
@@ -1224,14 +1240,27 @@ mod tests {
 
         for raw in forbidden_cases {
             let argv: Vec<String> = raw.into_iter().map(ToOwned::to_owned).collect();
-            let res = std::panic::catch_unwind(|| verify_safe_claude_argv(&argv));
-            let rejected = match res {
-                Err(_) => true,
-                Ok(Err(_)) => true,
-                Ok(Ok(())) => false,
-            };
-            assert!(rejected, "expected rejection for argv: {argv:?}");
+            let err = verify_safe_claude_argv(&argv)
+                .expect_err(&format!("expected rejection for argv: {argv:?}"));
+            assert!(
+                matches!(err, HarnessError::InvalidInput(_)),
+                "expected InvalidInput for argv {argv:?}, got: {err:?}"
+            );
         }
+
+        // Both `--setting-sources=` and `--setting-sources ""` forms are accepted cleanly.
+        let split_empty: Vec<String> = [
+            "-p",
+            "--permission-mode",
+            "acceptEdits",
+            "--setting-sources",
+            "",
+            "--strict-mcp-config",
+        ]
+        .into_iter()
+        .map(ToOwned::to_owned)
+        .collect();
+        verify_safe_claude_argv(&split_empty).unwrap();
 
         // Prompt containing forbidden flag text AFTER `--` is safe (strictly positional).
         let mut req = sample_req(JobMode::Plan, JobEffort::Low, None);
@@ -1285,8 +1314,7 @@ mod tests {
                 "/home/orca/.local/share/mise/shims/claude",
                 "--permission-mode",
                 "plan",
-                "--setting-sources",
-                "user",
+                "--setting-sources=",
                 "--strict-mcp-config",
                 "--restricted",
                 "--resume",
@@ -1308,9 +1336,7 @@ mod tests {
         assert!(args_exec
             .windows(2)
             .any(|w| w == ["--permission-mode", "acceptEdits"]));
-        assert!(args_exec
-            .windows(2)
-            .any(|w| w == ["--setting-sources", "user"]));
+        assert!(args_exec.iter().any(|a| a == "--setting-sources="));
         assert!(args_exec.iter().any(|a| a == "--strict-mcp-config"));
         assert!(args_exec
             .windows(2)
@@ -1418,6 +1444,8 @@ mod tests {
             .with_post_result_grace(Duration::from_millis(150))
             .with_term_grace(Duration::from_millis(100));
         let (tx, mut rx) = mpsc::channel(16);
+        // Uses WorkerSandboxMode::Off so this fake-script adapter test runs identically inside
+        // nested sandboxes/CI where Auto+Execute fails closed without bubblewrap.
         let req = HarnessRunRequest {
             job_id: "job-claude-live".to_string(),
             goal: "Update quota selector".to_string(),
@@ -1426,7 +1454,7 @@ mod tests {
             effort: JobEffort::High,
             resume_conversation_id: None,
             timeout: Duration::from_secs(10),
-            worker_sandbox: crate::harness::WorkerSandboxMode::Auto,
+            worker_sandbox: crate::harness::WorkerSandboxMode::Off,
             worktree_path: None,
             worktree_git_admin_dir: None,
         };
@@ -1457,7 +1485,8 @@ mod tests {
         assert!(recorded
             .windows(2)
             .any(|w| w == ["--permission-mode", "acceptEdits"]));
-        assert!(recorded
+        assert!(recorded.iter().any(|a| a == "--setting-sources="));
+        assert!(!recorded
             .windows(2)
             .any(|w| w == ["--setting-sources", "user"]));
         assert!(recorded.iter().any(|a| a == "--strict-mcp-config"));

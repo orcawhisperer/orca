@@ -23,7 +23,7 @@ use serde_json::{json, Map, Value};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
-use crate::brain::orchestrator::truncate_str;
+use crate::brain::orchestrator::{truncate_str, SseFrame, SseParser};
 use crate::brain::types::{
     BrainCapabilities, BrainError, BrainJsonOutput, BrainJsonRequest, BrainRoundMessage,
     BrainRoundOutput, BrainRoundRequest, BrainStopReason, BrainTextOutput, BrainToolCall,
@@ -32,8 +32,9 @@ use crate::brain::types::{
     ModelInfo,
 };
 use crate::brain::{
-    build_provider_http_client, is_loopback_base_url, sanitize_reqwest_error,
-    validate_provider_base_url, BrainProvider,
+    build_provider_http_client, extract_api_error_message, is_loopback_base_url,
+    read_bounded_response_text, sanitize_reqwest_error, send_with_transient_retry,
+    validate_provider_base_url, BrainProvider, MAX_HTTP_RESPONSE_BYTES,
 };
 use crate::vision::encode_base64;
 
@@ -468,27 +469,6 @@ fn serialize_tool_result_output(res: &BrainToolResult) -> String {
     Value::Object(payload).to_string()
 }
 
-fn extract_openai_error_message(body: &str) -> String {
-    if let Ok(val) = serde_json::from_str::<Value>(body) {
-        if let Some(msg) = val
-            .get("error")
-            .and_then(|e| e.get("message"))
-            .and_then(Value::as_str)
-        {
-            return truncate_str(msg, MAX_ERROR_BODY_BYTES).to_string();
-        }
-        if let Some(msg) = val.get("message").and_then(Value::as_str) {
-            return truncate_str(msg, MAX_ERROR_BODY_BYTES).to_string();
-        }
-    }
-    let trimmed = body.trim();
-    if trimmed.is_empty() {
-        "empty error body".to_string()
-    } else {
-        truncate_str(trimmed, MAX_ERROR_BODY_BYTES).to_string()
-    }
-}
-
 fn status_from_openai_error_code(code: Option<&str>) -> u16 {
     match code.map(str::trim).unwrap_or("") {
         "invalid_request_error" | "context_length_exceeded" | "bad_request" => 400,
@@ -670,38 +650,41 @@ impl OpenAiResponsesProvider {
     ) -> Result<Value, GeminiError> {
         let url = self.responses_endpoint_url();
         let timeout = self.request_timeout();
+        let deadline = tokio::time::Instant::now() + timeout;
 
-        let send_fut = self
-            .http
-            .post(&url)
-            .header(AUTHORIZATION, auth.clone())
-            .header(CONTENT_TYPE, "application/json")
-            .json(payload)
-            .send();
-
-        let resp = tokio::select! {
-            biased;
-            _ = cancel.cancelled() => return Err(BrainError::Cancelled),
-            res = tokio::time::timeout(timeout, send_fut) => {
-                res.map_err(|_| BrainError::Timeout(timeout.as_secs()))?
-                    .map_err(|e| BrainError::Transport(sanitize_reqwest_error(&e, "openai-api")))?
-            }
-        };
+        let resp = send_with_transient_retry(
+            || {
+                self.http
+                    .post(&url)
+                    .header(AUTHORIZATION, auth.clone())
+                    .header(CONTENT_TYPE, "application/json")
+                    .json(payload)
+            },
+            timeout,
+            deadline,
+            cancel,
+            "openai-api",
+        )
+        .await?;
 
         let status = resp.status();
-        let resp_body = tokio::select! {
-            biased;
-            _ = cancel.cancelled() => return Err(BrainError::Cancelled),
-            res = tokio::time::timeout(timeout, resp.text()) => {
-                res.map_err(|_| BrainError::Timeout(timeout.as_secs()))?
-                    .map_err(|e| BrainError::Transport(sanitize_reqwest_error(&e, "openai-api")))?
-            }
-        };
+        let resp_body = read_bounded_response_text(
+            resp,
+            MAX_HTTP_RESPONSE_BYTES,
+            deadline,
+            cancel,
+            "openai-api",
+        )
+        .await
+        .map_err(|e| match e {
+            BrainError::Timeout(_) => BrainError::Timeout(timeout.as_secs()),
+            other => other,
+        })?;
 
         if !status.is_success() {
             return Err(BrainError::ApiError {
                 status: status.as_u16(),
-                message: extract_openai_error_message(&resp_body),
+                message: extract_api_error_message(&resp_body),
             });
         }
 
@@ -769,46 +752,54 @@ impl BrainProvider for OpenAiResponsesProvider {
         let payload = Value::Object(body);
         let url = self.responses_endpoint_url();
         let timeout = self.request_timeout();
+        let deadline = tokio::time::Instant::now() + timeout;
 
-        let send_fut = self
-            .http
-            .post(&url)
-            .header(AUTHORIZATION, auth)
-            .header(CONTENT_TYPE, "application/json")
-            .json(&payload)
-            .send();
-
-        let resp = tokio::select! {
-            biased;
-            _ = cancel.cancelled() => {
-                return Ok(BrainRoundOutput::cancelled(effort));
-            }
-            res = tokio::time::timeout(timeout, send_fut) => {
-                res.map_err(|_| BrainError::Timeout(timeout.as_secs()))?
-                    .map_err(|e| BrainError::Transport(sanitize_reqwest_error(&e, "openai-api")))?
-            }
+        let resp = match send_with_transient_retry(
+            || {
+                self.http
+                    .post(&url)
+                    .header(AUTHORIZATION, auth.clone())
+                    .header(CONTENT_TYPE, "application/json")
+                    .json(&payload)
+            },
+            timeout,
+            deadline,
+            cancel,
+            "openai-api",
+        )
+        .await
+        {
+            Ok(resp) => resp,
+            Err(BrainError::Cancelled) => return Ok(BrainRoundOutput::cancelled(effort)),
+            Err(err) => return Err(err),
         };
 
         let status = resp.status();
         if !status.is_success() {
-            let err_body = tokio::select! {
-                biased;
-                _ = cancel.cancelled() => {
-                    return Ok(BrainRoundOutput::cancelled(effort));
+            let err_body = match read_bounded_response_text(
+                resp,
+                MAX_HTTP_RESPONSE_BYTES,
+                deadline,
+                cancel,
+                "openai-api",
+            )
+            .await
+            {
+                Ok(b) => b,
+                Err(BrainError::Cancelled) => return Ok(BrainRoundOutput::cancelled(effort)),
+                Err(BrainError::Timeout(_)) => {
+                    return Err(BrainError::Timeout(timeout.as_secs()));
                 }
-                res = tokio::time::timeout(timeout, resp.text()) => {
-                    res.map_err(|_| BrainError::Timeout(timeout.as_secs()))?
-                        .map_err(|e| BrainError::Transport(sanitize_reqwest_error(&e, "openai-api")))?
-                }
+                Err(err) => return Err(err),
             };
             return Err(BrainError::ApiError {
                 status: status.as_u16(),
-                message: extract_openai_error_message(&err_body),
+                message: extract_api_error_message(&err_body),
             });
         }
 
         let mut byte_stream = resp.bytes_stream();
-        let mut sse = ResponsesSseParser::new();
+        let mut sse = SseParser::new();
         let mut state = OpenAiResponsesStreamState::default();
         let mut cancelled = false;
 
@@ -819,7 +810,7 @@ impl BrainProvider for OpenAiResponsesProvider {
                     cancelled = true;
                     break;
                 }
-                chunk = tokio::time::timeout(timeout, byte_stream.next()) => {
+                chunk = tokio::time::timeout_at(deadline, byte_stream.next()) => {
                     match chunk {
                         Ok(opt) => opt,
                         Err(_) => return Err(BrainError::Timeout(timeout.as_secs())),
@@ -833,10 +824,10 @@ impl BrainProvider for OpenAiResponsesProvider {
 
             let bytes = chunk_res
                 .map_err(|e| BrainError::Transport(sanitize_reqwest_error(&e, "openai-api")))?;
-            for frame in sse.push_bytes(&bytes) {
+            for frame in sse.push_frames(&bytes)? {
                 match frame {
-                    ResponsesSseFrame::Done => break 'stream,
-                    ResponsesSseFrame::Event { event, data } => {
+                    SseFrame::Done => break 'stream,
+                    SseFrame::Event { event, data } => {
                         state.apply_event(event.as_deref(), &data, text_delta_tx.as_ref())?;
                     }
                 }
@@ -844,10 +835,10 @@ impl BrainProvider for OpenAiResponsesProvider {
         }
 
         if !cancelled {
-            for frame in sse.finish() {
+            for frame in sse.finish_frames() {
                 match frame {
-                    ResponsesSseFrame::Done => break,
-                    ResponsesSseFrame::Event { event, data } => {
+                    SseFrame::Done => break,
+                    SseFrame::Event { event, data } => {
                         state.apply_event(event.as_deref(), &data, text_delta_tx.as_ref())?;
                     }
                 }
@@ -1084,17 +1075,31 @@ impl BrainProvider for OpenAiResponsesProvider {
         let auth = self.auth_header()?;
         let url = self.model_endpoint_url(&self.normalized_model);
         let timeout = self.request_timeout();
+        let deadline = tokio::time::Instant::now() + timeout;
+        let cancel = CancellationToken::new();
 
-        let resp = tokio::time::timeout(timeout, self.http.get(&url).header(AUTHORIZATION, auth).send())
-            .await
-            .map_err(|_| BrainError::Timeout(timeout.as_secs()))?
-            .map_err(|e| BrainError::Transport(sanitize_reqwest_error(&e, "openai-api")))?;
+        let resp = send_with_transient_retry(
+            || self.http.get(&url).header(AUTHORIZATION, auth.clone()),
+            timeout,
+            deadline,
+            &cancel,
+            "openai-api",
+        )
+        .await?;
 
         let status = resp.status();
-        let body = tokio::time::timeout(timeout, resp.text())
-            .await
-            .map_err(|_| BrainError::Timeout(timeout.as_secs()))?
-            .map_err(|e| BrainError::Transport(sanitize_reqwest_error(&e, "openai-api")))?;
+        let body = read_bounded_response_text(
+            resp,
+            MAX_HTTP_RESPONSE_BYTES,
+            deadline,
+            &cancel,
+            "openai-api",
+        )
+        .await
+        .map_err(|e| match e {
+            BrainError::Timeout(_) => BrainError::Timeout(timeout.as_secs()),
+            other => other,
+        })?;
 
         if status.as_u16() == 404 {
             return Err(BrainError::ModelNotFound {
@@ -1105,7 +1110,7 @@ impl BrainProvider for OpenAiResponsesProvider {
         if !status.is_success() {
             return Err(BrainError::ApiError {
                 status: status.as_u16(),
-                message: extract_openai_error_message(&body),
+                message: extract_api_error_message(&body),
             });
         }
 
@@ -1358,103 +1363,6 @@ fn error_from_failed_response(resp_obj: &Value) -> BrainError {
         }
     }
     BrainError::Parse("OpenAI response failed without error details".to_string())
-}
-
-// ---------------------------------------------------------------------------
-// Responses SSE frame parser (supports both `event:` header and JSON `type`)
-// ---------------------------------------------------------------------------
-
-#[derive(Debug, PartialEq, Eq)]
-enum ResponsesSseFrame {
-    Event { event: Option<String>, data: String },
-    Done,
-}
-
-#[derive(Debug, Default)]
-struct ResponsesSseParser {
-    byte_buf: Vec<u8>,
-    event_name: Option<String>,
-    data_lines: Vec<String>,
-}
-
-impl ResponsesSseParser {
-    fn new() -> Self {
-        Self::default()
-    }
-
-    fn push_bytes(&mut self, bytes: &[u8]) -> Vec<ResponsesSseFrame> {
-        self.byte_buf.extend_from_slice(bytes);
-        let mut frames = Vec::new();
-
-        while let Some(newline_pos) = self.byte_buf.iter().position(|&b| b == b'\n') {
-            let mut line_bytes: Vec<u8> = self.byte_buf.drain(..=newline_pos).collect();
-            line_bytes.pop();
-            if line_bytes.last() == Some(&b'\r') {
-                line_bytes.pop();
-            }
-
-            let line = String::from_utf8_lossy(&line_bytes);
-            if line.is_empty() {
-                if let Some(frame) = self.flush_frame() {
-                    frames.push(frame);
-                }
-            } else if let Some(rest) = line.strip_prefix("event:") {
-                let ev = rest.strip_prefix(' ').unwrap_or(rest).trim();
-                if !ev.is_empty() {
-                    self.event_name = Some(ev.to_string());
-                }
-            } else if let Some(rest) = line.strip_prefix("data:") {
-                let data = rest.strip_prefix(' ').unwrap_or(rest);
-                self.data_lines.push(data.to_string());
-            }
-        }
-
-        frames
-    }
-
-    fn finish(&mut self) -> Vec<ResponsesSseFrame> {
-        let mut frames = Vec::new();
-        if !self.byte_buf.is_empty() {
-            if self.byte_buf.last() == Some(&b'\r') {
-                self.byte_buf.pop();
-            }
-            let tail_bytes = std::mem::take(&mut self.byte_buf);
-            let line = String::from_utf8_lossy(&tail_bytes);
-            if let Some(rest) = line.strip_prefix("event:") {
-                let ev = rest.strip_prefix(' ').unwrap_or(rest).trim();
-                if !ev.is_empty() {
-                    self.event_name = Some(ev.to_string());
-                }
-            } else if let Some(rest) = line.strip_prefix("data:") {
-                let data = rest.strip_prefix(' ').unwrap_or(rest);
-                self.data_lines.push(data.to_string());
-            }
-        }
-        if let Some(frame) = self.flush_frame() {
-            frames.push(frame);
-        }
-        frames
-    }
-
-    fn flush_frame(&mut self) -> Option<ResponsesSseFrame> {
-        let event = self.event_name.take();
-        if self.data_lines.is_empty() {
-            return None;
-        }
-        let joined = self.data_lines.join("\n");
-        self.data_lines.clear();
-        let trimmed = joined.trim();
-        if trimmed.is_empty() {
-            return None;
-        }
-        if trimmed == "[DONE]" {
-            return Some(ResponsesSseFrame::Done);
-        }
-        Some(ResponsesSseFrame::Event {
-            event,
-            data: joined,
-        })
-    }
 }
 
 #[derive(Debug, Clone)]
@@ -2263,28 +2171,30 @@ impl OpenAiCompatProvider {
         &self,
         auth: Option<&HeaderValue>,
         payload: &Value,
+        deadline: tokio::time::Instant,
         cancel: &CancellationToken,
     ) -> Result<reqwest::Response, GeminiError> {
         let url = self.chat_completions_endpoint_url();
         let timeout = self.request_timeout();
 
-        let mut req_builder = self
-            .http
-            .post(&url)
-            .header(CONTENT_TYPE, "application/json")
-            .json(payload);
-        if let Some(auth_val) = auth {
-            req_builder = req_builder.header(AUTHORIZATION, auth_val.clone());
-        }
-
-        tokio::select! {
-            biased;
-            _ = cancel.cancelled() => Err(BrainError::Cancelled),
-            res = tokio::time::timeout(timeout, req_builder.send()) => {
-                res.map_err(|_| BrainError::Timeout(timeout.as_secs()))?
-                    .map_err(|e| BrainError::Transport(sanitize_reqwest_error(&e, "openai-compat-api")))
-            }
-        }
+        send_with_transient_retry(
+            || {
+                let mut req_builder = self
+                    .http
+                    .post(&url)
+                    .header(CONTENT_TYPE, "application/json")
+                    .json(payload);
+                if let Some(auth_val) = auth {
+                    req_builder = req_builder.header(AUTHORIZATION, auth_val.clone());
+                }
+                req_builder
+            },
+            timeout,
+            deadline,
+            cancel,
+            "openai-compat-api",
+        )
+        .await
     }
 
     async fn send_non_streaming_chat(
@@ -2294,21 +2204,28 @@ impl OpenAiCompatProvider {
         cancel: &CancellationToken,
     ) -> Result<Value, GeminiError> {
         let timeout = self.request_timeout();
-        let resp = self.send_chat_request(auth, payload, cancel).await?;
+        let deadline = tokio::time::Instant::now() + timeout;
+        let resp = self
+            .send_chat_request(auth, payload, deadline, cancel)
+            .await?;
         let status = resp.status();
-        let resp_body = tokio::select! {
-            biased;
-            _ = cancel.cancelled() => return Err(BrainError::Cancelled),
-            res = tokio::time::timeout(timeout, resp.text()) => {
-                res.map_err(|_| BrainError::Timeout(timeout.as_secs()))?
-                    .map_err(|e| BrainError::Transport(sanitize_reqwest_error(&e, "openai-compat-api")))?
-            }
-        };
+        let resp_body = read_bounded_response_text(
+            resp,
+            MAX_HTTP_RESPONSE_BYTES,
+            deadline,
+            cancel,
+            "openai-compat-api",
+        )
+        .await
+        .map_err(|e| match e {
+            BrainError::Timeout(_) => BrainError::Timeout(timeout.as_secs()),
+            other => other,
+        })?;
 
         if !status.is_success() {
             return Err(BrainError::ApiError {
                 status: status.as_u16(),
-                message: extract_openai_error_message(&resp_body),
+                message: extract_api_error_message(&resp_body),
             });
         }
 
@@ -2379,8 +2296,9 @@ impl BrainProvider for OpenAiCompatProvider {
         );
 
         let timeout = self.request_timeout();
+        let deadline = tokio::time::Instant::now() + timeout;
         let mut resp = match self
-            .send_chat_request(auth.as_ref(), &Value::Object(body.clone()), cancel)
+            .send_chat_request(auth.as_ref(), &Value::Object(body.clone()), deadline, cancel)
             .await
         {
             Ok(r) => r,
@@ -2390,13 +2308,21 @@ impl BrainProvider for OpenAiCompatProvider {
 
         let mut status = resp.status();
         if !status.is_success() {
-            let err_body = tokio::select! {
-                biased;
-                _ = cancel.cancelled() => return Ok(BrainRoundOutput::cancelled(None)),
-                res = tokio::time::timeout(timeout, resp.text()) => {
-                    res.map_err(|_| BrainError::Timeout(timeout.as_secs()))?
-                        .map_err(|e| BrainError::Transport(sanitize_reqwest_error(&e, "openai-compat-api")))?
+            let err_body = match read_bounded_response_text(
+                resp,
+                MAX_HTTP_RESPONSE_BYTES,
+                deadline,
+                cancel,
+                "openai-compat-api",
+            )
+            .await
+            {
+                Ok(b) => b,
+                Err(BrainError::Cancelled) => return Ok(BrainRoundOutput::cancelled(None)),
+                Err(BrainError::Timeout(_)) => {
+                    return Err(BrainError::Timeout(timeout.as_secs()));
                 }
+                Err(e) => return Err(e),
             };
 
             // Automatic 1-shot retry WITHOUT `stream_options` when an OpenAI-compatible server
@@ -2404,7 +2330,7 @@ impl BrainProvider for OpenAiCompatProvider {
             if status.as_u16() == 400 && err_body.to_ascii_lowercase().contains("stream_options") {
                 body.remove("stream_options");
                 resp = match self
-                    .send_chat_request(auth.as_ref(), &Value::Object(body), cancel)
+                    .send_chat_request(auth.as_ref(), &Value::Object(body), deadline, cancel)
                     .await
                 {
                     Ok(r) => r,
@@ -2413,29 +2339,37 @@ impl BrainProvider for OpenAiCompatProvider {
                 };
                 status = resp.status();
                 if !status.is_success() {
-                    let retry_err_body = tokio::select! {
-                        biased;
-                        _ = cancel.cancelled() => return Ok(BrainRoundOutput::cancelled(None)),
-                        res = tokio::time::timeout(timeout, resp.text()) => {
-                            res.map_err(|_| BrainError::Timeout(timeout.as_secs()))?
-                                .map_err(|e| BrainError::Transport(sanitize_reqwest_error(&e, "openai-compat-api")))?
+                    let retry_err_body = match read_bounded_response_text(
+                        resp,
+                        MAX_HTTP_RESPONSE_BYTES,
+                        deadline,
+                        cancel,
+                        "openai-compat-api",
+                    )
+                    .await
+                    {
+                        Ok(b) => b,
+                        Err(BrainError::Cancelled) => return Ok(BrainRoundOutput::cancelled(None)),
+                        Err(BrainError::Timeout(_)) => {
+                            return Err(BrainError::Timeout(timeout.as_secs()));
                         }
+                        Err(e) => return Err(e),
                     };
                     return Err(BrainError::ApiError {
                         status: status.as_u16(),
-                        message: extract_openai_error_message(&retry_err_body),
+                        message: extract_api_error_message(&retry_err_body),
                     });
                 }
             } else {
                 return Err(BrainError::ApiError {
                     status: status.as_u16(),
-                    message: extract_openai_error_message(&err_body),
+                    message: extract_api_error_message(&err_body),
                 });
             }
         }
 
         let mut byte_stream = resp.bytes_stream();
-        let mut sse = ResponsesSseParser::new();
+        let mut sse = SseParser::new();
         let mut state = OpenAiCompatStreamState::default();
         let mut cancelled = false;
         let mut saw_done = false;
@@ -2447,7 +2381,7 @@ impl BrainProvider for OpenAiCompatProvider {
                     cancelled = true;
                     break;
                 }
-                chunk = tokio::time::timeout(timeout, byte_stream.next()) => {
+                chunk = tokio::time::timeout_at(deadline, byte_stream.next()) => {
                     match chunk {
                         Ok(opt) => opt,
                         Err(_) => return Err(BrainError::Timeout(timeout.as_secs())),
@@ -2462,13 +2396,13 @@ impl BrainProvider for OpenAiCompatProvider {
             let bytes = chunk_res.map_err(|e| {
                 BrainError::Transport(sanitize_reqwest_error(&e, "openai-compat-api"))
             })?;
-            for frame in sse.push_bytes(&bytes) {
+            for frame in sse.push_frames(&bytes)? {
                 match frame {
-                    ResponsesSseFrame::Done => {
+                    SseFrame::Done => {
                         saw_done = true;
                         break 'stream;
                     }
-                    ResponsesSseFrame::Event { data, .. } => {
+                    SseFrame::Event { data, .. } => {
                         state.apply_chunk(&data, text_delta_tx.as_ref())?;
                     }
                 }
@@ -2476,10 +2410,10 @@ impl BrainProvider for OpenAiCompatProvider {
         }
 
         if !cancelled && !saw_done {
-            for frame in sse.finish() {
+            for frame in sse.finish_frames() {
                 match frame {
-                    ResponsesSseFrame::Done => break,
-                    ResponsesSseFrame::Event { data, .. } => {
+                    SseFrame::Done => break,
+                    SseFrame::Event { data, .. } => {
                         state.apply_chunk(&data, text_delta_tx.as_ref())?;
                     }
                 }
@@ -2695,27 +2629,42 @@ impl BrainProvider for OpenAiCompatProvider {
         let auth = self.optional_auth_header()?;
         let url = self.models_endpoint_url();
         let timeout = self.request_timeout();
+        let deadline = tokio::time::Instant::now() + timeout;
+        let cancel = CancellationToken::new();
 
-        let mut req_builder = self.http.get(&url);
-        if let Some(auth_val) = auth {
-            req_builder = req_builder.header(AUTHORIZATION, auth_val);
-        }
-
-        let resp = tokio::time::timeout(timeout, req_builder.send())
-            .await
-            .map_err(|_| BrainError::Timeout(timeout.as_secs()))?
-            .map_err(|e| BrainError::Transport(sanitize_reqwest_error(&e, "openai-compat-api")))?;
+        let resp = send_with_transient_retry(
+            || {
+                let mut req_builder = self.http.get(&url);
+                if let Some(ref auth_val) = auth {
+                    req_builder = req_builder.header(AUTHORIZATION, auth_val.clone());
+                }
+                req_builder
+            },
+            timeout,
+            deadline,
+            &cancel,
+            "openai-compat-api",
+        )
+        .await?;
 
         let status = resp.status();
-        let body = tokio::time::timeout(timeout, resp.text())
-            .await
-            .map_err(|_| BrainError::Timeout(timeout.as_secs()))?
-            .map_err(|e| BrainError::Transport(sanitize_reqwest_error(&e, "openai-compat-api")))?;
+        let body = read_bounded_response_text(
+            resp,
+            MAX_HTTP_RESPONSE_BYTES,
+            deadline,
+            &cancel,
+            "openai-compat-api",
+        )
+        .await
+        .map_err(|e| match e {
+            BrainError::Timeout(_) => BrainError::Timeout(timeout.as_secs()),
+            other => other,
+        })?;
 
         if !status.is_success() {
             return Err(BrainError::ApiError {
                 status: status.as_u16(),
-                message: extract_openai_error_message(&body),
+                message: extract_api_error_message(&body),
             });
         }
 

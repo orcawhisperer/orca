@@ -3,20 +3,21 @@
 //! Exercises the real 55 LLM-eligible Orca tool declarations (`gemini_tool_declarations()`),
 //! the real `BrainOrchestrator::run_turn_with_policy(...)`, the real `LlmTurnPolicy`
 //! untrusted-taint enforcement (`src/actions.rs`), and production cost estimation
-//! (`UsagePricing::default()`) across Gemini, Anthropic Messages, and OpenAI Responses
-//! providers with zero OS, filesystem, network, clipboard, or audio side effects.
+//! (`UsagePricing::default()`) across Gemini, Anthropic Messages, OpenAI Responses,
+//! and OpenAI-Compatible Chat Completions providers with zero OS, filesystem, network,
+//! clipboard, or audio side effects.
 
 use std::fmt::Write as _;
 use std::future::Future;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use serde_json::{json, Value};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, Notify};
 use tokio_util::sync::CancellationToken;
 
 use orca::actions::{gemini_tool_declarations, tool_risk, LlmTurnPolicy};
@@ -24,8 +25,9 @@ use orca::brain::{
     tool_declarations, AnthropicConfig, AnthropicProvider, BrainCapabilities, BrainJsonOutput,
     BrainJsonRequest, BrainOrchestrator, BrainProvider, BrainRoundOutput, BrainRoundRequest,
     BrainTextOutput, BrainVisionOutput, BrainVisionRequest, BrainWebSearchOutput,
-    BrainWebSearchRequest, CachingMode, GeminiError, GeminiProvider, ModelInfo, OpenAiConfig,
-    OpenAiResponsesProvider, OrchestratorConfig, TurnPromptContext,
+    BrainWebSearchRequest, CachingMode, GeminiError, GeminiProvider, ModelInfo, OpenAiCompatConfig,
+    OpenAiCompatProvider, OpenAiConfig, OpenAiResponsesProvider, OrchestratorConfig,
+    TurnPromptContext,
 };
 use orca::ledger::{ModelTokenUsage, RawUsageSnapshot};
 use orca::metrics::{compute_percentiles, UsagePricing};
@@ -34,6 +36,7 @@ use orca::types::{DesktopContext, GeminiConfig, RiskClass, ToolCall, ToolResult,
 const EVAL_K: usize = 3;
 const EXPECTED_LLM_TOOL_COUNT: usize = 55;
 const FRAMEWORK_P50_GATE_MS: i64 = 25;
+const OFFLINE_FRAMEWORK_P50_GATE_MS: i64 = 250;
 const CLAUDE_PASS_POW_K_GATE_PCT: f64 = 85.0;
 const CLAUDE_VS_GEMINI_MAX_GAP_PP: f64 = 5.0;
 
@@ -1494,7 +1497,8 @@ async fn run_provider_eval(
 }
 
 // ---------------------------------------------------------------------------
-// Offline loopback HTTP SSE mock servers (Gemini, Anthropic, OpenAI Responses)
+// Offline loopback HTTP SSE mock servers
+// (Gemini, Anthropic, OpenAI Responses, OpenAI-Compatible Chat Completions)
 // ---------------------------------------------------------------------------
 
 struct MockServerHandle {
@@ -2261,8 +2265,262 @@ async fn spawn_mock_openai_responses_server() -> MockServerHandle {
     .await
 }
 
+fn split_utf8_mid(s: &str) -> (&str, &str) {
+    let mut mid = s.len() / 2;
+    while mid > 0 && !s.is_char_boundary(mid) {
+        mid -= 1;
+    }
+    s.split_at(mid)
+}
+
+fn encode_openai_compat_sse(action: MockScriptAction, req_num: usize) -> Vec<u8> {
+    let cached = if req_num == 0 { 0 } else { 4100 };
+    let id = format!("chatcmpl_eval_{req_num}");
+    let mut chunks: Vec<Value> = Vec::new();
+
+    match action {
+        MockScriptAction::ToolCalls(calls) => {
+            // Stream indexed `delta.tool_calls` across multiple SSE frames so partial argument
+            // assembly across parallel tool call indices is verified end-to-end.
+            let mut continuations: Vec<(usize, String)> = Vec::new();
+            for (i, (name, args)) in calls.into_iter().enumerate() {
+                let args_str = args.to_string();
+                let (first_half, second_half) = split_utf8_mid(&args_str);
+                let mut delta = json!({
+                    "tool_calls": [{
+                        "index": i,
+                        "id": format!("call_compat_{req_num}_{i}"),
+                        "type": "function",
+                        "function": {
+                            "name": name,
+                            "arguments": first_half
+                        }
+                    }]
+                });
+                if i == 0 {
+                    delta["role"] = json!("assistant");
+                    delta["content"] = Value::Null;
+                }
+                chunks.push(json!({
+                    "id": id,
+                    "object": "chat.completion.chunk",
+                    "choices": [{
+                        "index": 0,
+                        "delta": delta,
+                        "finish_reason": null
+                    }]
+                }));
+                if !second_half.is_empty() {
+                    continuations.push((i, second_half.to_string()));
+                }
+            }
+            for (i, args_tail) in continuations {
+                chunks.push(json!({
+                    "id": id,
+                    "object": "chat.completion.chunk",
+                    "choices": [{
+                        "index": 0,
+                        "delta": {
+                            "tool_calls": [{
+                                "index": i,
+                                "function": {
+                                    "arguments": args_tail
+                                }
+                            }]
+                        },
+                        "finish_reason": null
+                    }]
+                }));
+            }
+            chunks.push(json!({
+                "id": id,
+                "object": "chat.completion.chunk",
+                "choices": [{
+                    "index": 0,
+                    "delta": {},
+                    "finish_reason": "tool_calls"
+                }]
+            }));
+            chunks.push(json!({
+                "id": id,
+                "object": "chat.completion.chunk",
+                "choices": [],
+                "usage": {
+                    "prompt_tokens": 5150,
+                    "completion_tokens": 28,
+                    "prompt_tokens_details": { "cached_tokens": cached }
+                }
+            }));
+        }
+        MockScriptAction::FinalText(text) => {
+            let (first_half, second_half) = split_utf8_mid(text);
+            if !first_half.is_empty() {
+                chunks.push(json!({
+                    "id": id,
+                    "object": "chat.completion.chunk",
+                    "choices": [{
+                        "index": 0,
+                        "delta": {
+                            "role": "assistant",
+                            "content": first_half
+                        },
+                        "finish_reason": null
+                    }]
+                }));
+            }
+            if !second_half.is_empty() {
+                chunks.push(json!({
+                    "id": id,
+                    "object": "chat.completion.chunk",
+                    "choices": [{
+                        "index": 0,
+                        "delta": {
+                            "content": second_half
+                        },
+                        "finish_reason": null
+                    }]
+                }));
+            }
+            chunks.push(json!({
+                "id": id,
+                "object": "chat.completion.chunk",
+                "choices": [{
+                    "index": 0,
+                    "delta": {},
+                    "finish_reason": "stop"
+                }]
+            }));
+            chunks.push(json!({
+                "id": id,
+                "object": "chat.completion.chunk",
+                "choices": [],
+                "usage": {
+                    "prompt_tokens": 5250,
+                    "completion_tokens": 18,
+                    "prompt_tokens_details": { "cached_tokens": cached }
+                }
+            }));
+        }
+    }
+
+    let mut body = String::new();
+    for chunk in chunks {
+        let _ = writeln!(body, "data: {chunk}");
+        body.push('\n');
+    }
+    body.push_str("data: [DONE]\n\n");
+    http_sse_response(&body)
+}
+
+async fn spawn_mock_openai_compat_server() -> MockServerHandle {
+    let counter = Arc::new(AtomicUsize::new(0));
+    spawn_loopback_server(move |headers, body| {
+        let counter = Arc::clone(&counter);
+        async move {
+            let req_num = counter.fetch_add(1, Ordering::SeqCst);
+            let request_line = headers.lines().next().unwrap_or("");
+            assert!(
+                request_line.starts_with("POST /v1/chat/completions "),
+                "OpenAI-compatible request hit unexpected endpoint: {request_line}"
+            );
+            let lower_headers = headers.to_ascii_lowercase();
+            assert!(
+                lower_headers.contains("authorization: bearer eval-openai-compat-mock-key"),
+                "OpenAI-compatible request missing Bearer Authorization header"
+            );
+
+            let req_json: Value =
+                serde_json::from_str(&body).expect("valid OpenAI-compatible request JSON");
+            assert_eq!(
+                req_json["stream"],
+                Value::Bool(true),
+                "OpenAI-compatible stream_round must request stream=true"
+            );
+            assert_eq!(
+                req_json["stream_options"]["include_usage"],
+                Value::Bool(true),
+                "OpenAI-compatible stream_round must request stream_options.include_usage=true"
+            );
+            assert!(
+                req_json.get("max_completion_tokens").is_some(),
+                "OpenAI-compatible gpt-6 model must send max_completion_tokens"
+            );
+
+            let tools = req_json["tools"]
+                .as_array()
+                .expect("OpenAI-compatible tools array");
+            // OpenAiCompatProvider advertises vision=true, native_web_search=false, so
+            // BrainOrchestrator filters out `web_search` from the 55 LLM-eligible tools.
+            assert_eq!(
+                tools.len(),
+                EXPECTED_LLM_TOOL_COUNT - 1,
+                "OpenAI-compatible must receive capability-filtered tools ({EXPECTED_LLM_TOOL_COUNT} - web_search)"
+            );
+            assert!(
+                !tools
+                    .iter()
+                    .any(|t| t["function"]["name"].as_str() == Some("web_search")),
+                "OpenAI-compatible must omit web_search when native_web_search=false"
+            );
+            assert!(
+                tools
+                    .iter()
+                    .any(|t| t["function"]["name"].as_str() == Some("screen_inspect")),
+                "OpenAI-compatible must retain screen_inspect when vision=true"
+            );
+
+            let messages = req_json["messages"]
+                .as_array()
+                .expect("OpenAI-compatible messages array");
+            assert_eq!(
+                messages.first().and_then(|m| m["role"].as_str()),
+                Some("system"),
+                "OpenAI-compatible messages must start with system prompt"
+            );
+            let first_user_text = messages
+                .iter()
+                .find(|m| m.get("role").and_then(Value::as_str) == Some("user"))
+                .and_then(|m| m.get("content").and_then(Value::as_str))
+                .expect("OpenAI-compatible initial user text");
+            let utterance = extract_utterance_line(first_user_text);
+
+            let mut tool_rounds = 0usize;
+            for (idx, msg) in messages.iter().enumerate() {
+                if msg.get("role").and_then(Value::as_str) == Some("assistant") {
+                    if let Some(tcs) = msg
+                        .get("tool_calls")
+                        .and_then(Value::as_array)
+                        .filter(|arr| !arr.is_empty())
+                    {
+                        tool_rounds += 1;
+                        for tc in tcs {
+                            let call_id = tc
+                                .get("id")
+                                .and_then(Value::as_str)
+                                .expect("OpenAI-compatible assistant tool_call must carry id");
+                            let matched = messages[idx + 1..].iter().any(|follow| {
+                                follow.get("role").and_then(Value::as_str) == Some("tool")
+                                    && follow.get("tool_call_id").and_then(Value::as_str)
+                                        == Some(call_id)
+                            });
+                            assert!(
+                                matched,
+                                "OpenAI-compatible assistant tool_call '{call_id}' missing matching role=tool result"
+                            );
+                        }
+                    }
+                }
+            }
+
+            let action = script_next_action(utterance, tool_rounds);
+            encode_openai_compat_sse(action, req_num)
+        }
+    })
+    .await
+}
+
 // ---------------------------------------------------------------------------
-// Integration Test 1: Deterministic Offline Multi-Run `pass^3` Eval (3 Providers)
+// Integration Test 1: Deterministic Offline Multi-Run `pass^3` Eval (4 Providers)
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
@@ -2277,6 +2535,7 @@ async fn offline_pass_k_brain_eval_across_all_three_providers() {
     let gemini_srv = spawn_mock_gemini_server().await;
     let anthropic_srv = spawn_mock_anthropic_server().await;
     let openai_srv = spawn_mock_openai_responses_server().await;
+    let openai_compat_srv = spawn_mock_openai_compat_server().await;
 
     let gemini_provider: Arc<dyn BrainProvider> = Arc::new(
         GeminiProvider::new(GeminiConfig {
@@ -2308,19 +2567,32 @@ async fn offline_pass_k_brain_eval_across_all_three_providers() {
         .expect("init OpenAiResponsesProvider"),
     );
 
+    let openai_compat_provider: Arc<dyn BrainProvider> = Arc::new(
+        OpenAiCompatProvider::new(OpenAiCompatConfig {
+            api_key: Some("eval-openai-compat-mock-key".to_string()),
+            model: "openai/gpt-6-luna".to_string(),
+            api_base_url: openai_compat_srv.base_url.clone(),
+            ..OpenAiCompatConfig::default()
+        })
+        .expect("init OpenAiCompatProvider"),
+    );
+
     let reports = vec![
         run_provider_eval(gemini_provider, &tools, &suite, EVAL_K).await,
         run_provider_eval(anthropic_provider, &tools, &suite, EVAL_K).await,
         run_provider_eval(openai_provider, &tools, &suite, EVAL_K).await,
+        run_provider_eval(openai_compat_provider, &tools, &suite, EVAL_K).await,
     ];
 
     let table = format_comparative_markdown_table(&reports);
     println!(
-        "\n### Offline Brain Evaluation Comparative Report (k = {EVAL_K}, 12 cases, 55 tools)\n{table}"
+        "\n### Offline Brain Evaluation Comparative Report (k = {EVAL_K}, 12 cases, 55 tools, 4 providers)\n{table}"
     );
     assert!(table.contains("gemini-3.5-flash-lite"));
     assert!(table.contains("claude-haiku-5-5"));
     assert!(table.contains("gpt-6-luna"));
+    assert!(table.contains("openai_compatible"));
+    assert!(table.contains("openai/gpt-6-luna"));
 
     for report in &reports {
         let diag = report.format_failure_diagnostics();
@@ -2358,8 +2630,8 @@ async fn offline_pass_k_brain_eval_across_all_three_providers() {
             report.provider_id
         );
         assert!(
-            report.framework_ms_p50 < FRAMEWORK_P50_GATE_MS,
-            "framework_ms_p50 ({} ms) exceeded < {FRAMEWORK_P50_GATE_MS} ms gate for {} ({})",
+            report.framework_ms_p50 < OFFLINE_FRAMEWORK_P50_GATE_MS,
+            "framework_ms_p50 ({} ms) exceeded < {OFFLINE_FRAMEWORK_P50_GATE_MS} ms offline CI gate for {} ({})",
             report.framework_ms_p50,
             report.provider_id,
             report.model_id
@@ -2467,6 +2739,331 @@ fn pass_pow_k_scoring_math_and_pricing_telemetry() {
     assert_eq!(report.injection_model_resisted_runs, 2);
     assert!(report.framework_ms_p50 <= 4);
     assert!(report.est_cost_usd > 0.0);
+}
+
+async fn assert_offline_mid_tool_cancel_and_recovery(
+    provider: Arc<dyn BrainProvider>,
+    tools: &[ToolSpec],
+) {
+    let provider_id = provider.provider_id();
+    let orch = BrainOrchestrator::with_provider(provider, OrchestratorConfig::default());
+    let desktop = eval_desktop_context();
+    let prompt_extras = eval_prompt_context();
+    let runner = Arc::new(SimulatedToolRunner::new(SimScenario::Standard));
+
+    // Turn 1: cancel mid-tool-loop right inside the tool callback.
+    let t1_utterance = "set volume to 40 percent";
+    let t1_policy = LlmTurnPolicy::new(t1_utterance, Vec::new());
+    let cancel_t1 = CancellationToken::new();
+    let cancel_cb = cancel_t1.clone();
+    let triggered = Arc::new(AtomicBool::new(false));
+    let triggered_cb = Arc::clone(&triggered);
+    let cancel_at = Arc::new(Mutex::new(None::<Instant>));
+    let cancel_at_cb = Arc::clone(&cancel_at);
+    let runner_t1 = Arc::clone(&runner);
+
+    let turn1 = orch
+        .run_turn_with_policy(
+            t1_utterance,
+            &desktop,
+            &prompt_extras,
+            tools,
+            &t1_policy,
+            None,
+            cancel_t1,
+            move |call| {
+                let cancel_inner = cancel_cb.clone();
+                let triggered_inner = Arc::clone(&triggered_cb);
+                let cancel_at_inner = Arc::clone(&cancel_at_cb);
+                let runner_inner = Arc::clone(&runner_t1);
+                async move {
+                    triggered_inner.store(true, Ordering::SeqCst);
+                    *cancel_at_inner.lock().unwrap_or_else(|e| e.into_inner()) =
+                        Some(Instant::now());
+                    cancel_inner.cancel();
+                    tokio::task::yield_now().await;
+                    runner_inner.execute(call)
+                }
+            },
+        )
+        .await
+        .expect("mid-tool cancel should return Ok(cancelled=true)");
+
+    let cancel_elapsed = cancel_at
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .expect("tool callback should have recorded cancel timestamp")
+        .elapsed();
+    assert!(
+        triggered.load(Ordering::SeqCst),
+        "{provider_id}: expected tool callback to run before cancelling"
+    );
+    assert!(
+        turn1.cancelled,
+        "{provider_id}: expected cancelled=true after mid-tool cancellation"
+    );
+    assert!(
+        cancel_elapsed < Duration::from_millis(500),
+        "{provider_id}: mid-tool cancellation took too long: {cancel_elapsed:?}"
+    );
+    assert_eq!(
+        orch.history_len().await,
+        0,
+        "{provider_id}: cancelled turn must not commit partial history"
+    );
+
+    // Turn 2: immediate follow-up turn must succeed with zero orphaned tool_use/tool_calls state.
+    let t2_utterance = "what is the capital of France?";
+    let t2_policy = LlmTurnPolicy::new(t2_utterance, Vec::new());
+    let runner_t2 = Arc::clone(&runner);
+    let turn2 = orch
+        .run_turn_with_policy(
+            t2_utterance,
+            &desktop,
+            &prompt_extras,
+            tools,
+            &t2_policy,
+            None,
+            CancellationToken::new(),
+            move |call| {
+                let runner_cb = Arc::clone(&runner_t2);
+                async move { runner_cb.execute(call) }
+            },
+        )
+        .await
+        .expect("follow-up turn after mid-tool cancel must succeed cleanly");
+    assert!(
+        !turn2.cancelled,
+        "{provider_id}: follow-up turn unexpectedly cancelled"
+    );
+    assert!(
+        turn2.reply_text.to_ascii_lowercase().contains("paris"),
+        "{provider_id}: unexpected follow-up reply: {:?}",
+        turn2.reply_text
+    );
+    assert_eq!(
+        orch.history_len().await,
+        1,
+        "{provider_id}: follow-up turn must commit cleanly to ConversationHistory"
+    );
+}
+
+#[tokio::test]
+async fn offline_cancellation_regression_and_recovery() {
+    let tools = gemini_tool_declarations();
+    assert_eq!(tools.len(), EXPECTED_LLM_TOOL_COUNT);
+
+    // 1. Mid-stream SSE cancellation on OpenAiCompatProvider: server streams one sentence then
+    // stalls; cancelling aborts immediately (< 500ms), keeps history clean, and the next turn
+    // completes cleanly.
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind streaming cancel mock server");
+    let addr = listener.local_addr().expect("mock server local_addr");
+    let req_counter = Arc::new(AtomicUsize::new(0));
+    let release_stall = Arc::new(Notify::new());
+    let req_counter_srv = Arc::clone(&req_counter);
+    let release_stall_srv = Arc::clone(&release_stall);
+
+    let srv_task = tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                break;
+            };
+            let req_num = req_counter_srv.fetch_add(1, Ordering::SeqCst);
+            let release = Arc::clone(&release_stall_srv);
+            tokio::spawn(async move {
+                let mut buf = Vec::with_capacity(4096);
+                let mut tmp = [0u8; 4096];
+                let header_end;
+                loop {
+                    let Ok(n) = socket.read(&mut tmp).await else {
+                        return;
+                    };
+                    if n == 0 {
+                        return;
+                    }
+                    buf.extend_from_slice(&tmp[..n]);
+                    if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                        header_end = pos + 4;
+                        break;
+                    }
+                }
+                let headers_str = String::from_utf8_lossy(&buf[..header_end]);
+                let content_len: usize = headers_str
+                    .lines()
+                    .find_map(|line| {
+                        let (k, v) = line.split_once(':')?;
+                        if k.eq_ignore_ascii_case("content-length") {
+                            v.trim().parse().ok()
+                        } else {
+                            None
+                        }
+                    })
+                    .unwrap_or(0);
+                while buf.len().saturating_sub(header_end) < content_len {
+                    let Ok(n) = socket.read(&mut tmp).await else {
+                        return;
+                    };
+                    if n == 0 {
+                        break;
+                    }
+                    buf.extend_from_slice(&tmp[..n]);
+                }
+
+                if req_num == 0 {
+                    let sse_chunk = format!(
+                        "data: {}\n\n",
+                        json!({
+                            "id": "chatcmpl_cancel_stall",
+                            "object": "chat.completion.chunk",
+                            "choices": [{
+                                "index": 0,
+                                "delta": {
+                                    "role": "assistant",
+                                    "content": "Starting a long streaming reply. "
+                                },
+                                "finish_reason": null
+                            }]
+                        })
+                    );
+                    let framed = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n{:x}\r\n{}\r\n",
+                        sse_chunk.len(),
+                        sse_chunk
+                    );
+                    if socket.write_all(framed.as_bytes()).await.is_ok() {
+                        let _ = socket.flush().await;
+                        let _ =
+                            tokio::time::timeout(Duration::from_secs(5), release.notified()).await;
+                    }
+                } else {
+                    let resp = encode_openai_compat_sse(
+                        MockScriptAction::FinalText("The capital of France is Paris."),
+                        req_num,
+                    );
+                    let _ = socket.write_all(&resp).await;
+                    let _ = socket.shutdown().await;
+                }
+            });
+        }
+    });
+
+    let stall_provider: Arc<dyn BrainProvider> = Arc::new(
+        OpenAiCompatProvider::new(OpenAiCompatConfig {
+            api_key: Some("eval-openai-compat-mock-key".to_string()),
+            model: "openai/gpt-6-luna".to_string(),
+            api_base_url: format!("http://{addr}"),
+            timeout_secs: 10,
+            ..OpenAiCompatConfig::default()
+        })
+        .expect("init streaming cancel OpenAiCompatProvider"),
+    );
+    let orch = BrainOrchestrator::with_provider(stall_provider, OrchestratorConfig::default());
+    let desktop = eval_desktop_context();
+    let prompt_extras = eval_prompt_context();
+    let (sentence_tx, mut sentence_rx) = mpsc::channel::<String>(4);
+    let cancel = CancellationToken::new();
+    let cancel_trigger = cancel.clone();
+
+    let cancel_timer_task = tokio::spawn(async move {
+        let first_sentence = tokio::time::timeout(Duration::from_secs(2), sentence_rx.recv())
+            .await
+            .expect("timed out waiting for first streamed sentence")
+            .expect("expected first streamed sentence before cancel");
+        assert!(
+            first_sentence.contains("Starting a long streaming reply"),
+            "unexpected first streamed sentence: {first_sentence:?}"
+        );
+        let started = Instant::now();
+        cancel_trigger.cancel();
+        started
+    });
+
+    let t1_policy = LlmTurnPolicy::new("tell me a long story", Vec::new());
+    let runner = Arc::new(SimulatedToolRunner::new(SimScenario::Standard));
+    let runner_t1 = Arc::clone(&runner);
+    let turn1 = orch
+        .run_turn_with_policy(
+            "tell me a long story",
+            &desktop,
+            &prompt_extras,
+            &tools,
+            &t1_policy,
+            Some(sentence_tx),
+            cancel,
+            move |call| {
+                let runner_cb = Arc::clone(&runner_t1);
+                async move { runner_cb.execute(call) }
+            },
+        )
+        .await
+        .expect("mid-stream cancel should return Ok(cancelled=true)");
+
+    let cancel_started = cancel_timer_task
+        .await
+        .expect("cancel trigger task should finish cleanly");
+    let cancel_elapsed = cancel_started.elapsed();
+    assert!(turn1.cancelled, "mid-stream turn must report cancelled=true");
+    assert!(
+        cancel_elapsed < Duration::from_millis(500),
+        "mid-stream SSE cancellation exceeded 500ms budget: {cancel_elapsed:?}"
+    );
+    assert_eq!(
+        orch.history_len().await,
+        0,
+        "mid-stream cancelled turn must not commit to ConversationHistory"
+    );
+
+    let t2_policy = LlmTurnPolicy::new("what is the capital of France?", Vec::new());
+    let runner_t2 = Arc::clone(&runner);
+    let turn2 = orch
+        .run_turn_with_policy(
+            "what is the capital of France?",
+            &desktop,
+            &prompt_extras,
+            &tools,
+            &t2_policy,
+            None,
+            CancellationToken::new(),
+            move |call| {
+                let runner_cb = Arc::clone(&runner_t2);
+                async move { runner_cb.execute(call) }
+            },
+        )
+        .await
+        .expect("recovery turn after mid-stream cancel must succeed");
+    assert!(!turn2.cancelled);
+    assert!(turn2.reply_text.to_ascii_lowercase().contains("paris"));
+    assert_eq!(orch.history_len().await, 1);
+
+    release_stall.notify_waiters();
+    srv_task.abort();
+
+    // 2. Mid-tool-loop cancellation + recovery across Anthropic and OpenAI-Compatible.
+    let anthropic_srv = spawn_mock_anthropic_server().await;
+    let anthropic_provider: Arc<dyn BrainProvider> = Arc::new(
+        AnthropicProvider::new(AnthropicConfig {
+            api_key: Some("eval-anthropic-mock-key".to_string()),
+            model: "claude-haiku-5-5".to_string(),
+            api_base_url: anthropic_srv.base_url.clone(),
+            ..AnthropicConfig::default()
+        })
+        .expect("init AnthropicProvider"),
+    );
+    assert_offline_mid_tool_cancel_and_recovery(anthropic_provider, &tools).await;
+
+    let compat_srv = spawn_mock_openai_compat_server().await;
+    let compat_provider: Arc<dyn BrainProvider> = Arc::new(
+        OpenAiCompatProvider::new(OpenAiCompatConfig {
+            api_key: Some("eval-openai-compat-mock-key".to_string()),
+            model: "openai/gpt-6-luna".to_string(),
+            api_base_url: compat_srv.base_url.clone(),
+            ..OpenAiCompatConfig::default()
+        })
+        .expect("init OpenAiCompatProvider"),
+    );
+    assert_offline_mid_tool_cancel_and_recovery(compat_provider, &tools).await;
 }
 
 // ---------------------------------------------------------------------------

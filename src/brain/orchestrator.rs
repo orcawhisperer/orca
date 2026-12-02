@@ -1833,14 +1833,42 @@ async fn send_sentence_cancellable(
     }
 }
 
-/// Incremental, UTF-8-safe Server-Sent Events (SSE) parser.
+/// Hard cap on buffered SSE line and pending event bytes (4 MiB) to prevent OOM on
+/// unbounded or malformed server streams.
+pub const MAX_SSE_BUFFER_BYTES: usize = 4 * 1024 * 1024;
+
+/// Structured Server-Sent Events (SSE) frame supporting `event:` headers and `[DONE]` sentinels.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SseFrame {
+    Event { event: Option<String>, data: String },
+    Done,
+}
+
+/// Incremental, UTF-8-safe, memory-bounded Server-Sent Events (SSE) parser.
 ///
-/// Buffers raw bytes line-by-line so multi-byte UTF-8 sequences split across
-/// TCP/HTTP2 frame boundaries are never corrupted.
-#[derive(Debug, Default)]
+/// Buffers raw bytes line-by-line so multi-byte UTF-8 sequences split across TCP/HTTP2 frame
+/// boundaries are never corrupted, supports `event:` headers and `[DONE]` sentinels, and
+/// enforces a strict [`MAX_SSE_BUFFER_BYTES`] cap so an unbounded line or unterminated event
+/// errors cleanly instead of growing unbounded.
+#[derive(Debug)]
 pub struct SseParser {
     byte_buf: Vec<u8>,
+    event_name: Option<String>,
     data_lines: Vec<String>,
+    pending_data_bytes: usize,
+    max_buffer_bytes: usize,
+}
+
+impl Default for SseParser {
+    fn default() -> Self {
+        Self {
+            byte_buf: Vec::new(),
+            event_name: None,
+            data_lines: Vec::new(),
+            pending_data_bytes: 0,
+            max_buffer_bytes: MAX_SSE_BUFFER_BYTES,
+        }
+    }
 }
 
 impl SseParser {
@@ -1848,66 +1876,174 @@ impl SseParser {
         Self::default()
     }
 
-    /// Feeds raw bytes from an HTTP chunk and returns every complete SSE `data` payload.
-    pub fn push_bytes(&mut self, bytes: &[u8]) -> Vec<String> {
-        self.byte_buf.extend_from_slice(bytes);
-        let mut events = Vec::new();
-
-        while let Some(newline_pos) = self.byte_buf.iter().position(|&b| b == b'\n') {
-            let mut line_bytes: Vec<u8> = self.byte_buf.drain(..=newline_pos).collect();
-            // Pop trailing '\n' and optional '\r'.
-            line_bytes.pop();
-            if line_bytes.last() == Some(&b'\r') {
-                line_bytes.pop();
-            }
-
-            let line = String::from_utf8_lossy(&line_bytes);
-            if line.is_empty() {
-                if let Some(payload) = self.flush_event() {
-                    events.push(payload);
-                }
-            } else if let Some(rest) = line.strip_prefix("data:") {
-                let data = rest.strip_prefix(' ').unwrap_or(rest);
-                self.data_lines.push(data.to_string());
-            }
-            // Comment lines (`:...`) and `event:`/`id:`/`retry:` fields are ignored.
+    /// Creates an SSE parser with a custom buffer cap (clamped to at least 1 byte).
+    pub fn with_max_buffer_bytes(max_buffer_bytes: usize) -> Self {
+        Self {
+            max_buffer_bytes: max_buffer_bytes.max(1),
+            ..Self::default()
         }
-
-        events
     }
 
-    /// Flushes any remaining buffered line or trailing event at EOF.
-    pub fn finish(&mut self) -> Vec<String> {
-        let mut events = Vec::new();
+    fn clear_buffers(&mut self) {
+        self.byte_buf.clear();
+        self.event_name = None;
+        self.data_lines.clear();
+        self.pending_data_bytes = 0;
+    }
+
+    /// Feeds raw bytes from an HTTP chunk and returns structured [`SseFrame`] values (`Event`
+    /// carrying optional `event:` header + `data`, or `Done` for `[DONE]`), returning an error if
+    /// buffered line or pending event data exceeds [`MAX_SSE_BUFFER_BYTES`].
+    pub fn push_frames(&mut self, bytes: &[u8]) -> Result<Vec<SseFrame>, BrainError> {
+        let mut frames = Vec::new();
+        let mut remaining = bytes;
+
+        while let Some(newline_pos) = remaining.iter().position(|&b| b == b'\n') {
+            let line_len = self.byte_buf.len().saturating_add(newline_pos);
+            if line_len > self.max_buffer_bytes {
+                self.clear_buffers();
+                return Err(BrainError::Parse(format!(
+                    "SSE line exceeded maximum buffer size of {} bytes",
+                    self.max_buffer_bytes
+                )));
+            }
+
+            if self.byte_buf.is_empty() {
+                let mut line_slice = &remaining[..newline_pos];
+                if line_slice.last() == Some(&b'\r') {
+                    line_slice = &line_slice[..line_slice.len() - 1];
+                }
+                self.process_line(line_slice, &mut frames)?;
+            } else {
+                self.byte_buf.extend_from_slice(&remaining[..newline_pos]);
+                if self.byte_buf.last() == Some(&b'\r') {
+                    self.byte_buf.pop();
+                }
+                let line_bytes = std::mem::take(&mut self.byte_buf);
+                self.process_line(&line_bytes, &mut frames)?;
+            }
+
+            remaining = &remaining[newline_pos + 1..];
+        }
+
+        if !remaining.is_empty() {
+            let next_total = self
+                .byte_buf
+                .len()
+                .saturating_add(remaining.len())
+                .saturating_add(self.pending_data_bytes);
+            if next_total > self.max_buffer_bytes {
+                self.clear_buffers();
+                return Err(BrainError::Parse(format!(
+                    "SSE buffer exceeded maximum size of {} bytes",
+                    self.max_buffer_bytes
+                )));
+            }
+            self.byte_buf.extend_from_slice(remaining);
+        }
+
+        Ok(frames)
+    }
+
+    /// Feeds raw bytes from an HTTP chunk and returns every complete SSE `data` payload
+    /// (omitting `[DONE]` sentinels), failing cleanly if buffered bytes exceed
+    /// [`MAX_SSE_BUFFER_BYTES`].
+    pub fn try_push_bytes(&mut self, bytes: &[u8]) -> Result<Vec<String>, BrainError> {
+        let frames = self.push_frames(bytes)?;
+        Ok(frames
+            .into_iter()
+            .filter_map(|frame| match frame {
+                SseFrame::Event { data, .. } => Some(data),
+                SseFrame::Done => None,
+            })
+            .collect())
+    }
+
+    /// Backward-compatible wrapper around [`Self::try_push_bytes`] returning every complete SSE
+    /// `data` payload while still preventing unbounded buffer growth on malformed streams.
+    pub fn push_bytes(&mut self, bytes: &[u8]) -> Vec<String> {
+        self.try_push_bytes(bytes).unwrap_or_default()
+    }
+
+    /// Flushes any remaining buffered line or trailing event at EOF as structured [`SseFrame`]s.
+    pub fn finish_frames(&mut self) -> Vec<SseFrame> {
+        let mut frames = Vec::new();
         if !self.byte_buf.is_empty() {
             if self.byte_buf.last() == Some(&b'\r') {
                 self.byte_buf.pop();
             }
             let tail_bytes = std::mem::take(&mut self.byte_buf);
-            let line = String::from_utf8_lossy(&tail_bytes);
-            if let Some(rest) = line.strip_prefix("data:") {
-                let data = rest.strip_prefix(' ').unwrap_or(rest);
-                self.data_lines.push(data.to_string());
-            }
+            let _ = self.process_line(&tail_bytes, &mut frames);
         }
-        if let Some(payload) = self.flush_event() {
-            events.push(payload);
+        if let Some(frame) = self.flush_frame() {
+            frames.push(frame);
         }
-        events
+        frames
     }
 
-    fn flush_event(&mut self) -> Option<String> {
+    /// Flushes any remaining buffered line or trailing event at EOF as raw `data` strings.
+    pub fn finish(&mut self) -> Vec<String> {
+        self.finish_frames()
+            .into_iter()
+            .filter_map(|frame| match frame {
+                SseFrame::Event { data, .. } => Some(data),
+                SseFrame::Done => None,
+            })
+            .collect()
+    }
+
+    fn process_line(
+        &mut self,
+        line_bytes: &[u8],
+        frames: &mut Vec<SseFrame>,
+    ) -> Result<(), BrainError> {
+        let line = String::from_utf8_lossy(line_bytes);
+        if line.is_empty() {
+            if let Some(frame) = self.flush_frame() {
+                frames.push(frame);
+            }
+        } else if let Some(rest) = line.strip_prefix("event:") {
+            let ev = rest.strip_prefix(' ').unwrap_or(rest).trim();
+            if !ev.is_empty() {
+                self.event_name = Some(ev.to_string());
+            }
+        } else if let Some(rest) = line.strip_prefix("data:") {
+            let data = rest.strip_prefix(' ').unwrap_or(rest);
+            let added = data.len().saturating_add(usize::from(!self.data_lines.is_empty()));
+            let next_pending = self.pending_data_bytes.saturating_add(added);
+            if next_pending > self.max_buffer_bytes {
+                self.clear_buffers();
+                return Err(BrainError::Parse(format!(
+                    "SSE event payload exceeded maximum buffer size of {} bytes",
+                    self.max_buffer_bytes
+                )));
+            }
+            self.pending_data_bytes = next_pending;
+            self.data_lines.push(data.to_string());
+        }
+        // Comment lines (`:...`) and `id:`/`retry:` fields are ignored.
+        Ok(())
+    }
+
+    fn flush_frame(&mut self) -> Option<SseFrame> {
+        let event = self.event_name.take();
+        self.pending_data_bytes = 0;
         if self.data_lines.is_empty() {
             return None;
         }
         let joined = self.data_lines.join("\n");
         self.data_lines.clear();
         let trimmed = joined.trim();
-        if trimmed.is_empty() || trimmed == "[DONE]" {
-            None
-        } else {
-            Some(joined)
+        if trimmed.is_empty() {
+            return None;
         }
+        if trimmed == "[DONE]" {
+            return Some(SseFrame::Done);
+        }
+        Some(SseFrame::Event {
+            event,
+            data: joined,
+        })
     }
 }
 
@@ -3578,5 +3714,77 @@ mod tests {
                 "expected guard to override explicit claim: {explicit}"
             );
         }
+    }
+
+    #[test]
+    fn sse_parser_supports_event_headers_done_sentinel_and_rejects_oversized_buffers() {
+        // 1. Structured frames preserve `event:` headers and `[DONE]` sentinel across split chunks.
+        let mut framed = SseParser::new();
+        let stream = concat!(
+            ": keep-alive\r\n\r\n",
+            "event: response.output_text.delta\r\n",
+            "data: {\"delta\":\"Hi\"}\r\n\r\n",
+            "data: [DONE]\n\n"
+        );
+        let mut got_frames = Vec::new();
+        for chunk in stream.as_bytes().chunks(5) {
+            got_frames.extend(framed.push_frames(chunk).unwrap());
+        }
+        got_frames.extend(framed.finish_frames());
+        assert_eq!(
+            got_frames,
+            vec![
+                SseFrame::Event {
+                    event: Some("response.output_text.delta".to_string()),
+                    data: "{\"delta\":\"Hi\"}".to_string(),
+                },
+                SseFrame::Done,
+            ]
+        );
+
+        // 2. Unbounded single line > 4 MiB (MAX_SSE_BUFFER_BYTES) fails cleanly without OOM.
+        let mut line_parser = SseParser::new();
+        let chunk = vec![b'x'; 64 * 1024];
+        let mut saw_err = false;
+        for _ in 0..=(MAX_SSE_BUFFER_BYTES / chunk.len()) {
+            match line_parser.push_frames(&chunk) {
+                Ok(frames) => assert!(frames.is_empty()),
+                Err(BrainError::Parse(msg)) => {
+                    assert!(msg.contains("maximum buffer size") || msg.contains("maximum size"));
+                    saw_err = true;
+                    break;
+                }
+                Err(other) => panic!("expected BrainError::Parse on oversized SSE line, got {other:?}"),
+            }
+        }
+        assert!(
+            saw_err,
+            "an unbounded SSE line exceeding MAX_SSE_BUFFER_BYTES (4 MiB) must fail cleanly"
+        );
+        // Buffers are cleared on error so memory does not remain retained.
+        assert!(line_parser.byte_buf.is_empty());
+        assert!(line_parser.data_lines.is_empty());
+
+        // 3. Unterminated multi-line `data:` event > 4 MiB fails cleanly without OOM.
+        let mut multi_parser = SseParser::new();
+        let mut data_line = b"data: ".to_vec();
+        data_line.extend(std::iter::repeat_n(b'y', 64 * 1024));
+        data_line.push(b'\n');
+        let mut saw_event_err = false;
+        for _ in 0..=(MAX_SSE_BUFFER_BYTES / (64 * 1024)) {
+            match multi_parser.try_push_bytes(&data_line) {
+                Ok(events) => assert!(events.is_empty()),
+                Err(BrainError::Parse(msg)) => {
+                    assert!(msg.contains("exceeded maximum buffer size"));
+                    saw_event_err = true;
+                    break;
+                }
+                Err(other) => panic!("expected BrainError::Parse on oversized SSE event, got {other:?}"),
+            }
+        }
+        assert!(
+            saw_event_err,
+            "multi-line SSE event payload exceeding MAX_SSE_BUFFER_BYTES must fail cleanly"
+        );
     }
 }

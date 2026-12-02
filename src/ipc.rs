@@ -238,8 +238,152 @@ async fn read_bounded_line<R: AsyncBufReadExt + Unpin>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::types::{JobEffort, JobMode, WakeAction};
+    use crate::ledger::{HarnessUsageRow, ModelTokenUsage, ReflexCandidate};
+    use crate::metrics::{StagePercentiles, UsageReport};
+    use crate::types::{DaemonStatus, JobEffort, JobMode, JobStatus, JobSummary, WakeAction};
+    use std::io::Cursor;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Instant;
+
+    fn temp_socket_path(label: &str) -> (PathBuf, PathBuf) {
+        let dir = std::env::temp_dir().join(format!("orca-ipc-{label}-{}", uuid::Uuid::new_v4()));
+        let sock = dir.join("orca.sock");
+        (dir, sock)
+    }
+
+    fn sample_daemon_status(brain_provider: Option<&str>) -> DaemonStatus {
+        DaemonStatus {
+            running: true,
+            pid: 4242,
+            uptime_secs: 360,
+            session_id: "sess-test-01".to_string(),
+            ptt_active: false,
+            speaking: false,
+            wake_enabled: true,
+            wake_available: true,
+            wake_status_note: Some("ready".to_string()),
+            tts_engine: "kokoro".to_string(),
+            brain_provider: brain_provider.map(ToString::to_string),
+            gemini_model: "claude-haiku-5-5".to_string(),
+            gemini_configured: true,
+            turns_this_session: 7,
+            active_jobs: 1,
+            active_thread_turns: 3,
+            browser_connected: true,
+            conversation_mode: false,
+            duplex_barge_in_armed: false,
+            awaiting_followup: false,
+            embeddings_available: true,
+            embeddings_loaded: false,
+            embeddings_vectors_total: 128,
+        }
+    }
+
+    fn sample_job_summary(id: &str, status: JobStatus) -> JobSummary {
+        JobSummary {
+            id: id.to_string(),
+            harness: "claude".to_string(),
+            conversation_id: Some("conv-01".to_string()),
+            title: "Audit IPC tests".to_string(),
+            goal: "Expand IPC test coverage".to_string(),
+            workdir: "~/Work/orca".to_string(),
+            mode: JobMode::Plan,
+            effort: JobEffort::Medium,
+            status,
+            current_step: Some("Running unit tests".to_string()),
+            summary: Some("All checks passed".to_string()),
+            error_text: None,
+            created_at_utc: "2026-12-01T10:00:00Z".to_string(),
+            started_at_utc: Some("2026-12-01T10:00:01Z".to_string()),
+            finished_at_utc: (status == JobStatus::Completed)
+                .then(|| "2026-12-01T10:00:12Z".to_string()),
+            duration_ms: (status == JobStatus::Completed).then_some(11_000),
+            worktree_state: Some("none".to_string()),
+            diff_stat: None,
+        }
+    }
+
+    fn sample_usage_report(window_days: Option<u32>) -> UsageReport {
+        UsageReport {
+            window_label: match window_days {
+                Some(7) => "Last 7 days".to_string(),
+                Some(30) => "Last 30 days".to_string(),
+                Some(d) => format!("Last {d} days"),
+                None => "All time".to_string(),
+            },
+            window_days,
+            total_turns: 20,
+            local_turns: 12,
+            decision_turns: 3,
+            cloud_turns: 5,
+            error_turns: 0,
+            cancelled_turns: 1,
+            bad_feedback_turns: 0,
+            barge_in_interrupted_turns: 1,
+            local_pct: 60,
+            prompt_tokens: 12_500,
+            completion_tokens: 940,
+            decision_calls: 3,
+            web_search_calls: 1,
+            screen_inspect_calls: 0,
+            crash_triage_calls: 0,
+            est_cost_usd: 0.0042,
+            stage_asr: StagePercentiles {
+                count: 20,
+                p50_ms: Some(180),
+                p95_ms: Some(310),
+            },
+            stage_route: StagePercentiles {
+                count: 20,
+                p50_ms: Some(12),
+                p95_ms: Some(420),
+            },
+            stage_exec: StagePercentiles {
+                count: 18,
+                p50_ms: Some(15),
+                p95_ms: Some(55),
+            },
+            stage_ttfa: StagePercentiles {
+                count: 20,
+                p50_ms: Some(260),
+                p95_ms: Some(680),
+            },
+            stage_total: StagePercentiles {
+                count: 20,
+                p50_ms: Some(410),
+                p95_ms: Some(920),
+            },
+            stage_decision: StagePercentiles {
+                count: 3,
+                p50_ms: Some(95),
+                p95_ms: Some(140),
+            },
+            top_tools: vec![("volume_adjust".to_string(), 6), ("file_find".to_string(), 4)],
+            tokens_by_model: vec![ModelTokenUsage {
+                model_id: "claude-haiku-5-5".to_string(),
+                prompt_tokens: 12_500,
+                completion_tokens: 940,
+                cache_read_tokens: 8_000,
+                cache_creation_tokens: 1_200,
+                web_search_requests: 1,
+            }],
+            jobs_by_harness: vec![HarnessUsageRow {
+                harness: "claude".to_string(),
+                total_jobs: 2,
+                completed_jobs: 2,
+                failed_jobs: 0,
+                cancelled_jobs: 0,
+                active_jobs: 0,
+                total_duration_ms: 14_500,
+            }],
+            reflex_candidates: vec![ReflexCandidate {
+                phrase: "dim the display".to_string(),
+                count: 4,
+                avg_latency_ms: 510,
+                top_tool: Some("brightness_adjust".to_string()),
+            }],
+        }
+    }
 
     #[tokio::test]
     async fn round_trip_ipc_and_permissions() {
@@ -592,6 +736,752 @@ mod tests {
 
         let dup = IpcServer::bind(&sock).await;
         assert!(matches!(dup, Err(IpcError::AlreadyRunning(_))));
+
+        shutdown.cancel();
+        task.await.unwrap();
+        assert!(!sock.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn malformed_json_returns_clean_error_and_keeps_listener_healthy() {
+        let (dir, sock) = temp_socket_path("malformed");
+        let server = IpcServer::bind(&sock).await.unwrap();
+        let handled = Arc::new(AtomicUsize::new(0));
+        let handled_srv = Arc::clone(&handled);
+
+        let shutdown = CancellationToken::new();
+        let shutdown_srv = shutdown.clone();
+        let task = tokio::spawn(async move {
+            server
+                .serve(shutdown_srv, move |req| {
+                    let handled = Arc::clone(&handled_srv);
+                    async move {
+                        handled.fetch_add(1, Ordering::SeqCst);
+                        match req {
+                            IpcRequest::Status => {
+                                IpcResponse::Status(sample_daemon_status(Some("anthropic")))
+                            }
+                            _ => IpcResponse::Ok {
+                                message: "ok".to_string(),
+                            },
+                        }
+                    }
+                })
+                .await
+                .unwrap();
+        });
+
+        // 1. Syntactically invalid JSON, unknown command tag, and wrong top-level type
+        //    must each receive a clean `IpcResponse::Error` without invoking the handler.
+        let malformed_payloads: [&[u8]; 3] = [
+            b"{not valid json\n",
+            br#"{"cmd":"nonexistent_command"}"#,
+            b"[]\n",
+        ];
+        for raw in malformed_payloads {
+            let mut stream = UnixStream::connect(&sock).await.unwrap();
+            stream.write_all(raw).await.unwrap();
+            if !raw.ends_with(b"\n") {
+                stream.write_all(b"\n").await.unwrap();
+            }
+            stream.flush().await.unwrap();
+
+            let mut reader = BufReader::new(stream);
+            let line = timeout(
+                Duration::from_secs(2),
+                read_bounded_line(&mut reader, MAX_LINE_BYTES),
+            )
+            .await
+            .expect("server must respond promptly to malformed JSON")
+            .expect("server must return an error JSON line");
+            let resp: IpcResponse =
+                serde_json::from_str(&line).expect("error response must be valid JSON");
+            assert!(
+                matches!(resp, IpcResponse::Error { ref message } if message.contains("invalid IPC request")),
+                "expected clean invalid IPC request error, got: {resp:?}"
+            );
+        }
+
+        // 2. Client connecting and closing immediately with 0 bytes must not crash or hang server.
+        {
+            let stream = UnixStream::connect(&sock).await.unwrap();
+            drop(stream);
+        }
+        assert_eq!(
+            handled.load(Ordering::SeqCst),
+            0,
+            "handler must never run for malformed or empty requests"
+        );
+
+        // 3. Listener remains completely healthy for subsequent valid requests.
+        let status_resp = send_request(&sock, &IpcRequest::Status, Duration::from_secs(2))
+            .await
+            .expect("listener must still serve valid requests after malformed inputs");
+        assert!(matches!(
+            status_resp,
+            IpcResponse::Status(ref st) if st.brain_provider.as_deref() == Some("anthropic")
+        ));
+        assert_eq!(handled.load(Ordering::SeqCst), 1);
+
+        shutdown.cancel();
+        task.await.unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn read_bounded_line_enforces_frame_limit_and_edge_cases() {
+        // Exact boundary (with LF and with CRLF) succeeds.
+        let exact = format!("{}\n", "a".repeat(64));
+        let mut r_exact = BufReader::with_capacity(16, Cursor::new(exact.into_bytes()));
+        let got = read_bounded_line(&mut r_exact, 64).await.unwrap();
+        assert_eq!(got.len(), 64);
+
+        let crlf = format!("{}\r\n", "b".repeat(31));
+        let mut r_crlf = BufReader::with_capacity(8, Cursor::new(crlf.into_bytes()));
+        let got_crlf = read_bounded_line(&mut r_crlf, 32).await.unwrap();
+        assert_eq!(got_crlf, "b".repeat(31));
+
+        // 1 byte over limit with trailing newline -> FrameTooLarge.
+        let over_lf = format!("{}\n", "c".repeat(65));
+        let mut r_over_lf = BufReader::with_capacity(16, Cursor::new(over_lf.into_bytes()));
+        assert!(matches!(
+            read_bounded_line(&mut r_over_lf, 64).await,
+            Err(IpcError::FrameTooLarge)
+        ));
+
+        // Over limit without newline across multiple buffer fills -> FrameTooLarge.
+        let over_no_lf = "d".repeat(128).into_bytes();
+        let mut r_over_no_lf = BufReader::with_capacity(16, Cursor::new(over_no_lf));
+        assert!(matches!(
+            read_bounded_line(&mut r_over_no_lf, 64).await,
+            Err(IpcError::FrameTooLarge)
+        ));
+
+        // Empty EOF -> Closed.
+        let mut r_empty = BufReader::new(Cursor::new(Vec::<u8>::new()));
+        assert!(matches!(
+            read_bounded_line(&mut r_empty, 64).await,
+            Err(IpcError::Closed)
+        ));
+
+        // Invalid UTF-8 -> Io(InvalidData).
+        let mut r_utf8 = BufReader::new(Cursor::new(vec![0xff, 0xfe, b'\n']));
+        assert!(matches!(
+            read_bounded_line(&mut r_utf8, 64).await,
+            Err(IpcError::Io(ref err)) if err.kind() == std::io::ErrorKind::InvalidData
+        ));
+    }
+
+    #[tokio::test]
+    async fn oversized_frames_rejected_cleanly_in_both_directions() {
+        let (dir, sock) = temp_socket_path("oversized");
+        let server = IpcServer::bind(&sock).await.unwrap();
+        let handled = Arc::new(AtomicUsize::new(0));
+        let handled_srv = Arc::clone(&handled);
+
+        let shutdown = CancellationToken::new();
+        let shutdown_srv = shutdown.clone();
+        let task = tokio::spawn(async move {
+            server
+                .serve(shutdown_srv, move |req| {
+                    let handled = Arc::clone(&handled_srv);
+                    async move {
+                        handled.fetch_add(1, Ordering::SeqCst);
+                        match req {
+                            IpcRequest::Ask { text, .. } if text == "send_oversized" => {
+                                IpcResponse::Ok {
+                                    message: "x".repeat(MAX_LINE_BYTES + 1024),
+                                }
+                            }
+                            IpcRequest::Cancel => IpcResponse::Ok {
+                                message: "cancelled".to_string(),
+                            },
+                            _ => IpcResponse::Ok {
+                                message: "ok".to_string(),
+                            },
+                        }
+                    }
+                })
+                .await
+                .unwrap();
+        });
+
+        // 1. Oversized client request (> MAX_LINE_BYTES) is rejected before invoking handler.
+        let sock_writer = sock.clone();
+        let oversized_res = timeout(Duration::from_secs(3), async move {
+            let mut stream = UnixStream::connect(&sock_writer).await.unwrap();
+            let (read_half, mut write_half) = stream.split();
+            let mut payload = vec![b'a'; MAX_LINE_BYTES + 1024];
+            payload.push(b'\n');
+
+            // Server drops the connection immediately once MAX_LINE_BYTES is exceeded, so
+            // writing the remaining bytes may observe BrokenPipe/ConnectionReset; reading
+            // must observe clean EOF with zero response bytes.
+            let write_fut = async {
+                let _ = write_half.write_all(&payload).await;
+                let _ = write_half.shutdown().await;
+            };
+            let read_fut = async {
+                let mut reader = BufReader::new(read_half);
+                read_bounded_line(&mut reader, MAX_LINE_BYTES).await
+            };
+            let (_, read_res) = tokio::join!(write_fut, read_fut);
+            read_res
+        })
+        .await
+        .expect("oversized client frame test must not hang");
+        assert!(
+            matches!(oversized_res, Err(IpcError::Closed | IpcError::Io(_))),
+            "expected server to close connection cleanly on oversized request, got: {oversized_res:?}"
+        );
+        assert_eq!(
+            handled.load(Ordering::SeqCst),
+            0,
+            "handler must not be invoked for oversized request frames"
+        );
+
+        // Listener remains healthy immediately after rejecting the oversized client request.
+        let healthy = send_request(&sock, &IpcRequest::Cancel, Duration::from_secs(2))
+            .await
+            .expect("server must accept requests after rejecting an oversized frame");
+        assert!(matches!(healthy, IpcResponse::Ok { ref message } if message == "cancelled"));
+        assert_eq!(handled.load(Ordering::SeqCst), 1);
+
+        // 2. Oversized server response (> MAX_LINE_BYTES) is rejected by client with FrameTooLarge.
+        let resp_err = send_request(
+            &sock,
+            &IpcRequest::Ask {
+                text: "send_oversized".to_string(),
+                speak: false,
+            },
+            Duration::from_secs(3),
+        )
+        .await
+        .expect_err("oversized response frame must be rejected by send_request");
+        assert!(
+            matches!(resp_err, IpcError::FrameTooLarge),
+            "expected IpcError::FrameTooLarge, got: {resp_err:?}"
+        );
+
+        // Listener still serves subsequent normal requests cleanly.
+        let healthy2 = send_request(&sock, &IpcRequest::Cancel, Duration::from_secs(2))
+            .await
+            .unwrap();
+        assert!(matches!(healthy2, IpcResponse::Ok { ref message } if message == "cancelled"));
+
+        shutdown.cancel();
+        task.await.unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn concurrent_client_requests_complete_without_interleaving() {
+        let (dir, sock) = temp_socket_path("concurrent");
+        let server = IpcServer::bind(&sock).await.unwrap();
+
+        let shutdown = CancellationToken::new();
+        let shutdown_srv = shutdown.clone();
+        let task = tokio::spawn(async move {
+            server
+                .serve(shutdown_srv, |req| async move {
+                    match req {
+                        IpcRequest::Ask { text, speak } => {
+                            let delay_ms = (text.len() % 5) as u64 * 3;
+                            if delay_ms > 0 {
+                                tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                            }
+                            IpcResponse::Ok {
+                                message: format!("echo:{speak}:{text}"),
+                            }
+                        }
+                        IpcRequest::JobOpen { job_id } => {
+                            tokio::time::sleep(Duration::from_millis(4)).await;
+                            IpcResponse::Ok {
+                                message: format!("open:{}", job_id.unwrap_or_default()),
+                            }
+                        }
+                        IpcRequest::BrowserRun { goal } => {
+                            tokio::time::sleep(Duration::from_millis(2)).await;
+                            IpcResponse::BrowserRun {
+                                status: "ok".to_string(),
+                                summary: format!("ran:{goal}"),
+                                steps: 2,
+                                final_url: Some("https://example.com".to_string()),
+                                approval_requested: false,
+                                aborted_injection: false,
+                            }
+                        }
+                        IpcRequest::UiAction {
+                            surface_id,
+                            action_id,
+                            nonce,
+                        } => IpcResponse::Ok {
+                            message: format!("ui:{surface_id}:{action_id}:{nonce}"),
+                        },
+                        _ => IpcResponse::Error {
+                            message: "unexpected".to_string(),
+                        },
+                    }
+                })
+                .await
+                .unwrap();
+        });
+
+        const CLIENT_COUNT: usize = 32;
+        let mut handles = Vec::with_capacity(CLIENT_COUNT);
+        for idx in 0..CLIENT_COUNT {
+            let sock_c = sock.clone();
+            handles.push(tokio::spawn(async move {
+                match idx % 4 {
+                    0 => {
+                        let text = format!("client-{idx}-{}", "z".repeat(16 + idx * 7));
+                        let speak = idx % 8 == 0;
+                        let resp = send_request(
+                            &sock_c,
+                            &IpcRequest::Ask {
+                                text: text.clone(),
+                                speak,
+                            },
+                            Duration::from_secs(3),
+                        )
+                        .await
+                        .expect("concurrent Ask should succeed");
+                        let expected = format!("echo:{speak}:{text}");
+                        assert!(
+                            matches!(resp, IpcResponse::Ok { ref message } if message == &expected),
+                            "client {idx} saw interleaved/wrong Ask response: {resp:?}"
+                        );
+                    }
+                    1 => {
+                        let job_id = format!("job-conc-{idx}");
+                        let resp = send_request(
+                            &sock_c,
+                            &IpcRequest::JobOpen {
+                                job_id: Some(job_id.clone()),
+                            },
+                            Duration::from_secs(3),
+                        )
+                        .await
+                        .expect("concurrent JobOpen should succeed");
+                        let expected = format!("open:{job_id}");
+                        assert!(
+                            matches!(resp, IpcResponse::Ok { ref message } if message == &expected),
+                            "client {idx} saw interleaved/wrong JobOpen response: {resp:?}"
+                        );
+                    }
+                    2 => {
+                        let goal = format!("inspect-tab-{idx}");
+                        let resp = send_request(
+                            &sock_c,
+                            &IpcRequest::BrowserRun { goal: goal.clone() },
+                            Duration::from_secs(3),
+                        )
+                        .await
+                        .expect("concurrent BrowserRun should succeed");
+                        let expected = format!("ran:{goal}");
+                        assert!(
+                            matches!(
+                                resp,
+                                IpcResponse::BrowserRun { ref status, ref summary, steps: 2, .. }
+                                if status == "ok" && summary == &expected
+                            ),
+                            "client {idx} saw interleaved/wrong BrowserRun response: {resp:?}"
+                        );
+                    }
+                    _ => {
+                        let surface_id = format!("surf_{idx:02}");
+                        let nonce = format!("nonce_{idx:02}_abcdef0123456789");
+                        let resp = send_request(
+                            &sock_c,
+                            &IpcRequest::UiAction {
+                                surface_id: surface_id.clone(),
+                                action_id: "approve".to_string(),
+                                nonce: nonce.clone(),
+                            },
+                            Duration::from_secs(3),
+                        )
+                        .await
+                        .expect("concurrent UiAction should succeed");
+                        let expected = format!("ui:{surface_id}:approve:{nonce}");
+                        assert!(
+                            matches!(resp, IpcResponse::Ok { ref message } if message == &expected),
+                            "client {idx} saw interleaved/wrong UiAction response: {resp:?}"
+                        );
+                    }
+                }
+            }));
+        }
+
+        for handle in handles {
+            handle.await.unwrap();
+        }
+
+        shutdown.cancel();
+        task.await.unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn daemon_status_deserialization_backward_compatibility() {
+        // Legacy DaemonStatus JSON emitted before `brain_provider` and newer optional fields existed.
+        let legacy_json = r#"{
+            "running": true,
+            "pid": 12345,
+            "uptime_secs": 90,
+            "session_id": "sess-legacy",
+            "ptt_active": false,
+            "speaking": true,
+            "wake_enabled": false,
+            "wake_available": false,
+            "wake_status_note": null,
+            "tts_engine": "kokoro",
+            "gemini_model": "gemini-3.5-flash-lite",
+            "gemini_configured": true,
+            "turns_this_session": 4
+        }"#;
+
+        let legacy: DaemonStatus =
+            serde_json::from_str(legacy_json).expect("legacy DaemonStatus JSON must deserialize");
+        assert!(legacy.running);
+        assert_eq!(legacy.pid, 12345);
+        assert_eq!(legacy.uptime_secs, 90);
+        assert_eq!(legacy.session_id, "sess-legacy");
+        assert!(legacy.speaking);
+        assert_eq!(legacy.brain_provider, None);
+        assert_eq!(legacy.gemini_model, "gemini-3.5-flash-lite");
+        assert!(legacy.gemini_configured);
+        assert_eq!(legacy.turns_this_session, 4);
+        assert_eq!(legacy.active_jobs, 0);
+        assert_eq!(legacy.active_thread_turns, 0);
+        assert!(!legacy.browser_connected);
+        assert!(!legacy.conversation_mode);
+        assert!(!legacy.duplex_barge_in_armed);
+        assert!(!legacy.awaiting_followup);
+        assert!(!legacy.embeddings_available);
+        assert!(!legacy.embeddings_loaded);
+        assert_eq!(legacy.embeddings_vectors_total, 0);
+
+        // Legacy IPC Status envelope without `brain_provider` also deserializes cleanly.
+        let legacy_envelope = r#"{
+            "kind": "status",
+            "running": true,
+            "pid": 12345,
+            "uptime_secs": 90,
+            "session_id": "sess-legacy",
+            "ptt_active": false,
+            "speaking": false,
+            "wake_enabled": false,
+            "wake_available": false,
+            "wake_status_note": null,
+            "tts_engine": "kokoro",
+            "gemini_model": "gemini-3.5-flash-lite",
+            "gemini_configured": true,
+            "turns_this_session": 4
+        }"#;
+        let parsed_resp: IpcResponse = serde_json::from_str(legacy_envelope)
+            .expect("legacy IpcResponse::Status without brain_provider must deserialize");
+        assert!(matches!(
+            parsed_resp,
+            IpcResponse::Status(ref st) if st.brain_provider.is_none() && st.pid == 12345
+        ));
+
+        // Explicit null `brain_provider` maps to `None`; populated value round-trips cleanly.
+        let explicit_null = sample_daemon_status(None);
+        let null_json = serde_json::to_string(&explicit_null).unwrap();
+        let null_back: DaemonStatus = serde_json::from_str(&null_json).unwrap();
+        assert_eq!(null_back, explicit_null);
+        assert_eq!(null_back.brain_provider, None);
+
+        let modern = sample_daemon_status(Some("openai_compatible"));
+        let modern_json = serde_json::to_string(&modern).unwrap();
+        let modern_back: DaemonStatus = serde_json::from_str(&modern_json).unwrap();
+        assert_eq!(modern_back, modern);
+        assert_eq!(
+            modern_back.brain_provider.as_deref(),
+            Some("openai_compatible")
+        );
+    }
+
+    #[tokio::test]
+    async fn ipc_request_and_response_variants_round_trip_serde_and_socket() {
+        // 1. Direct JSON serde round-trips & wire defaults for key IpcRequest variants.
+        let requests = [
+            IpcRequest::Status,
+            IpcRequest::Cancel,
+            IpcRequest::JobOpen {
+                job_id: Some("job-42".to_string()),
+            },
+            IpcRequest::JobOpen { job_id: None },
+            IpcRequest::JobList { limit: 15 },
+            IpcRequest::BrowserRun {
+                goal: "open docs and read section one".to_string(),
+            },
+            IpcRequest::Usage {
+                window_days: Some(30),
+                publish_card: true,
+            },
+            IpcRequest::Usage {
+                window_days: None,
+                publish_card: false,
+            },
+            IpcRequest::UiAction {
+                surface_id: "approval_a1b2c3d4e5f6".to_string(),
+                action_id: "approve".to_string(),
+                nonce: "0123456789abcdef0123456789abcdef".to_string(),
+            },
+        ];
+        for req in &requests {
+            let encoded = serde_json::to_string(req).expect("serialize IpcRequest");
+            let decoded: IpcRequest =
+                serde_json::from_str(&encoded).expect("deserialize IpcRequest");
+            assert_eq!(&decoded, req, "IpcRequest serde mismatch for {encoded}");
+        }
+
+        // Verify omitted optional/default fields in minimal JSON frames.
+        assert_eq!(
+            serde_json::from_str::<IpcRequest>(r#"{"cmd":"job_open"}"#).unwrap(),
+            IpcRequest::JobOpen { job_id: None }
+        );
+        assert_eq!(
+            serde_json::from_str::<IpcRequest>(r#"{"cmd":"job_list"}"#).unwrap(),
+            IpcRequest::JobList { limit: 20 }
+        );
+        assert_eq!(
+            serde_json::from_str::<IpcRequest>(r#"{"cmd":"usage"}"#).unwrap(),
+            IpcRequest::Usage {
+                window_days: None,
+                publish_card: false,
+            }
+        );
+
+        // 2. End-to-end Unix socket round-trips covering all 7 key request/response variants.
+        let (dir, sock) = temp_socket_path("variants");
+        let server = IpcServer::bind(&sock).await.unwrap();
+
+        let expected_status = sample_daemon_status(Some("openai"));
+        let expected_active_job = sample_job_summary("job-active-1", JobStatus::Running);
+        let expected_recent_job = sample_job_summary("job-done-2", JobStatus::Completed);
+        let expected_usage = sample_usage_report(Some(30));
+
+        let status_srv = expected_status.clone();
+        let active_srv = expected_active_job.clone();
+        let recent_srv = expected_recent_job.clone();
+        let usage_srv = expected_usage.clone();
+
+        let shutdown = CancellationToken::new();
+        let shutdown_srv = shutdown.clone();
+        let task = tokio::spawn(async move {
+            server
+                .serve(shutdown_srv, move |req| {
+                    let status_srv = status_srv.clone();
+                    let active_srv = active_srv.clone();
+                    let recent_srv = recent_srv.clone();
+                    let usage_srv = usage_srv.clone();
+                    async move {
+                        match req {
+                            IpcRequest::Status => IpcResponse::Status(status_srv),
+                            IpcRequest::Cancel => IpcResponse::Ok {
+                                message: "turn cancelled".to_string(),
+                            },
+                            IpcRequest::JobOpen { job_id } => IpcResponse::Ok {
+                                message: format!(
+                                    "opened:{}",
+                                    job_id.as_deref().unwrap_or("latest")
+                                ),
+                            },
+                            IpcRequest::JobList { limit } => {
+                                assert_eq!(limit, 15);
+                                IpcResponse::Jobs {
+                                    active: vec![active_srv],
+                                    recent: vec![recent_srv],
+                                }
+                            }
+                            IpcRequest::BrowserRun { goal } => IpcResponse::BrowserRun {
+                                status: "completed".to_string(),
+                                summary: format!("finished: {goal}"),
+                                steps: 3,
+                                final_url: Some("https://docs.rs/tokio".to_string()),
+                                approval_requested: false,
+                                aborted_injection: false,
+                            },
+                            IpcRequest::Usage {
+                                window_days,
+                                publish_card,
+                            } => {
+                                assert_eq!(window_days, Some(30));
+                                assert!(publish_card);
+                                IpcResponse::Usage(Box::new(usage_srv))
+                            }
+                            IpcRequest::UiAction {
+                                surface_id,
+                                action_id,
+                                nonce,
+                            } => IpcResponse::Ok {
+                                message: format!("action:{surface_id}:{action_id}:{nonce}"),
+                            },
+                            other => IpcResponse::Error {
+                                message: format!("unexpected request: {other:?}"),
+                            },
+                        }
+                    }
+                })
+                .await
+                .unwrap();
+        });
+
+        let r_status = send_request(&sock, &IpcRequest::Status, Duration::from_secs(2))
+            .await
+            .unwrap();
+        assert!(matches!(r_status, IpcResponse::Status(ref st) if st == &expected_status));
+
+        let r_cancel = send_request(&sock, &IpcRequest::Cancel, Duration::from_secs(2))
+            .await
+            .unwrap();
+        assert!(matches!(r_cancel, IpcResponse::Ok { ref message } if message == "turn cancelled"));
+
+        let r_job_open = send_request(
+            &sock,
+            &IpcRequest::JobOpen {
+                job_id: Some("job-42".to_string()),
+            },
+            Duration::from_secs(2),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(r_job_open, IpcResponse::Ok { ref message } if message == "opened:job-42"));
+
+        let r_job_open_latest = send_request(
+            &sock,
+            &IpcRequest::JobOpen { job_id: None },
+            Duration::from_secs(2),
+        )
+        .await
+        .unwrap();
+        assert!(
+            matches!(r_job_open_latest, IpcResponse::Ok { ref message } if message == "opened:latest")
+        );
+
+        let r_job_list = send_request(
+            &sock,
+            &IpcRequest::JobList { limit: 15 },
+            Duration::from_secs(2),
+        )
+        .await
+        .unwrap();
+        match r_job_list {
+            IpcResponse::Jobs { active, recent } => {
+                assert_eq!(active, vec![expected_active_job]);
+                assert_eq!(recent, vec![expected_recent_job]);
+            }
+            other => panic!("expected IpcResponse::Jobs, got {other:?}"),
+        }
+
+        let r_browser = send_request(
+            &sock,
+            &IpcRequest::BrowserRun {
+                goal: "read tokio docs".to_string(),
+            },
+            Duration::from_secs(2),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            r_browser,
+            IpcResponse::BrowserRun {
+                ref status,
+                ref summary,
+                steps: 3,
+                ref final_url,
+                approval_requested: false,
+                aborted_injection: false,
+            } if status == "completed"
+                && summary == "finished: read tokio docs"
+                && final_url.as_deref() == Some("https://docs.rs/tokio")
+        ));
+
+        let r_usage = send_request(
+            &sock,
+            &IpcRequest::Usage {
+                window_days: Some(30),
+                publish_card: true,
+            },
+            Duration::from_secs(2),
+        )
+        .await
+        .unwrap();
+        match r_usage {
+            IpcResponse::Usage(report) => assert_eq!(*report, expected_usage),
+            other => panic!("expected IpcResponse::Usage, got {other:?}"),
+        }
+
+        let r_ui = send_request(
+            &sock,
+            &IpcRequest::UiAction {
+                surface_id: "approval_a1b2c3d4e5f6".to_string(),
+                action_id: "approve".to_string(),
+                nonce: "0123456789abcdef0123456789abcdef".to_string(),
+            },
+            Duration::from_secs(2),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            r_ui,
+            IpcResponse::Ok { ref message }
+            if message == "action:approval_a1b2c3d4e5f6:approve:0123456789abcdef0123456789abcdef"
+        ));
+
+        shutdown.cancel();
+        task.await.unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn stale_socket_recovered_and_missing_socket_returns_connect_error() {
+        let (dir, sock) = temp_socket_path("stale");
+
+        // Connecting to a missing socket returns IpcError::Connect cleanly.
+        let missing_err = send_request(&sock, &IpcRequest::Status, Duration::from_secs(1))
+            .await
+            .expect_err("missing socket must return connect error");
+        assert!(
+            matches!(missing_err, IpcError::Connect { ref path, .. } if path == &sock),
+            "expected IpcError::Connect for missing socket, got: {missing_err:?}"
+        );
+
+        // Leave a stale unbound Unix socket file on disk and confirm IpcServer::bind recovers it.
+        std::fs::create_dir_all(&dir).unwrap();
+        {
+            let stale_listener = UnixListener::bind(&sock).unwrap();
+            drop(stale_listener);
+        }
+        assert!(sock.exists(), "stale socket file should exist before bind");
+
+        let server = IpcServer::bind(&sock)
+            .await
+            .expect("IpcServer::bind must cleanly replace a stale socket");
+        assert_eq!(server.socket_path(), sock.as_path());
+        let mode = std::fs::metadata(&sock).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+
+        let shutdown = CancellationToken::new();
+        let shutdown_srv = shutdown.clone();
+        let task = tokio::spawn(async move {
+            server
+                .serve(shutdown_srv, |_| async {
+                    IpcResponse::Ok {
+                        message: "recovered".to_string(),
+                    }
+                })
+                .await
+                .unwrap();
+        });
+
+        let resp = send_request(&sock, &IpcRequest::Cancel, Duration::from_secs(2))
+            .await
+            .unwrap();
+        assert!(matches!(resp, IpcResponse::Ok { ref message } if message == "recovered"));
 
         shutdown.cancel();
         task.await.unwrap();

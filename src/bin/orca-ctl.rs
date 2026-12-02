@@ -9,7 +9,12 @@ use orca::audio::{
     inspect_aec_readiness, parse_pactl_info, parse_pactl_short_sources, run_pactl_stdout,
     AecReadinessReport, ORCA_AEC_SOURCE_NODE, PIPEWIRE_AEC_SNIPPET,
 };
-use orca::config::{expand_tilde, load_config, load_config_read_only};
+use orca::config::{expand_tilde, find_unknown_config_keys, load_config, load_config_read_only};
+use orca::harness::resolve_allowed_harness_binaries;
+use orca::harness::sandbox::{
+    probe_bwrap_binary, probe_pasta_binary, resolve_bwrap_bin, resolve_pasta_bin, HarnessKind,
+    SandboxConfig,
+};
 use orca::ipc::{send_request, IpcError};
 use orca::jobs::JobManager;
 use orca::ledger::{validate_export_path, ExportDatasetOptions, ExportFormat, Ledger, MemoryItem};
@@ -340,6 +345,14 @@ enum Command {
         #[command(subcommand)]
         cmd: FilesCmd,
     },
+    /// Internal terminal session wrapper for interactive harness resume (`agy` / `claude` / `codex`)
+    #[command(hide = true, name = "exec-session")]
+    ExecSession {
+        #[arg(long)]
+        harness: String,
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true, required = true)]
+        command: Vec<String>,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -542,6 +555,13 @@ async fn main() -> ExitCode {
     // never connects to `orcad`, never creates `~/.config/orca`, and never prints secret values.
     if matches!(&cli.command, Command::Doctor) {
         return handle_doctor(cli.config.as_deref(), cli.json);
+    }
+
+    // Internal interactive terminal wrapper launched via `uwsm-app -t service -- xdg-terminal-exec`:
+    // runs the validated harness binary with scrubbed env, strictly in-memory opted-in key loading
+    // from `~/.config/orca/env` when unset, and pauses on non-zero exit so errors remain readable.
+    if let Command::ExecSession { harness, command } = &cli.command {
+        return run_exec_session(harness, command, cli.config.as_deref());
     }
 
     let active_config_path = cli
@@ -957,7 +977,10 @@ async fn main() -> ExitCode {
                 Duration::from_secs(10),
             ),
         },
-        Command::DownloadModels { .. } | Command::Audio { .. } | Command::Doctor => {
+        Command::DownloadModels { .. }
+        | Command::Audio { .. }
+        | Command::Doctor
+        | Command::ExecSession { .. } => {
             unreachable!("handled above")
         }
     };
@@ -2204,6 +2227,12 @@ struct DoctorReport {
 }
 
 fn default_orca_env_path() -> PathBuf {
+    if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME") {
+        let trimmed = xdg.trim();
+        if !trimmed.is_empty() {
+            return expand_tilde(Path::new(trimmed)).join("orca").join("env");
+        }
+    }
     expand_tilde(Path::new("~/.config/orca/env"))
 }
 
@@ -2393,16 +2422,43 @@ fn check_config_file(config_path: &Path, explicit_path: bool) -> DoctorCheckResu
     }
 
     match load_config_read_only(Some(config_path)) {
-        Ok(cfg) => DoctorCheckResult {
-            name: "config".to_string(),
-            status: DoctorStatus::Pass,
-            summary: format!(
-                "{display_path} valid (brain={} model={})",
-                cfg.effective_brain_provider(),
-                sanitize_terminal_text(&cfg.effective_brain_model())
-            ),
-            issues: Vec::new(),
-        },
+        Ok(cfg) => {
+            let unknown_keys = std::fs::read_to_string(config_path)
+                .map(|raw| find_unknown_config_keys(&raw))
+                .unwrap_or_default();
+            if !unknown_keys.is_empty() {
+                let issues = unknown_keys
+                    .iter()
+                    .map(|k| {
+                        format!(
+                            "unknown config key '{}' (ignored; check for typos)",
+                            sanitize_terminal_text(k)
+                        )
+                    })
+                    .collect();
+                return DoctorCheckResult {
+                    name: "config".to_string(),
+                    status: DoctorStatus::Warn,
+                    summary: format!(
+                        "{display_path} valid with {} unknown key(s) (brain={} model={})",
+                        unknown_keys.len(),
+                        cfg.effective_brain_provider(),
+                        sanitize_terminal_text(&cfg.effective_brain_model())
+                    ),
+                    issues,
+                };
+            }
+            DoctorCheckResult {
+                name: "config".to_string(),
+                status: DoctorStatus::Pass,
+                summary: format!(
+                    "{display_path} valid (brain={} model={})",
+                    cfg.effective_brain_provider(),
+                    sanitize_terminal_text(&cfg.effective_brain_model())
+                ),
+                issues: Vec::new(),
+            }
+        }
         Err(err) => DoctorCheckResult {
             name: "config".to_string(),
             status: DoctorStatus::Fail,
@@ -2412,10 +2468,476 @@ fn check_config_file(config_path: &Path, explicit_path: bool) -> DoctorCheckResu
     }
 }
 
+fn parse_exec_session_harness(raw: &str) -> Result<HarnessKind, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "agy" => Ok(HarnessKind::Agy),
+        "claude" => Ok(HarnessKind::Claude),
+        "codex" => Ok(HarnessKind::Codex),
+        other => Err(format!(
+            "unknown harness '{}' (expected 'agy', 'claude', or 'codex')",
+            sanitize_terminal_text(other)
+        )),
+    }
+}
+
+fn is_executable_file_path(path: &Path) -> bool {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        meta.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+const DISALLOWED_EXEC_SESSION_TARGETS: &[&str] = &[
+    "sh", "bash", "dash", "zsh", "fish", "ksh", "csh", "tcsh", "ash", "mksh", "busybox", "env",
+    "python", "python2", "python3", "pypy", "pypy3", "perl", "ruby", "lua", "awk", "gawk", "mawk",
+    "nawk", "sed", "php", "node", "nodejs", "deno", "bun", "tclsh", "wish", "expect", "xargs",
+    "find", "nohup", "timeout", "stdbuf", "nice", "ionice", "sudo", "su", "doas", "pkexec",
+    "strace", "ltrace", "gdb",
+];
+
+fn is_disallowed_exec_session_target(canon_name: &str) -> bool {
+    let lower = canon_name.to_ascii_lowercase();
+    if DISALLOWED_EXEC_SESSION_TARGETS.contains(&lower.as_str()) {
+        return true;
+    }
+    for prefix in [
+        "python", "pypy", "perl", "ruby", "lua", "php", "node", "tclsh",
+    ] {
+        if let Some(rest) = lower.strip_prefix(prefix) {
+            if rest
+                .as_bytes()
+                .first()
+                .is_some_and(|b| b.is_ascii_digit() || *b == b'.')
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn canonical_parent_dir(path: &Path) -> Option<PathBuf> {
+    path.parent().and_then(|p| std::fs::canonicalize(p).ok())
+}
+
+fn validate_exec_session_binary_against(
+    harness: HarnessKind,
+    raw_bin: &str,
+    allowed_bins: &[PathBuf],
+) -> Result<PathBuf, String> {
+    let trimmed = raw_bin.trim();
+    if trimmed.is_empty() {
+        return Err("missing harness executable path".to_string());
+    }
+    let path = Path::new(trimmed);
+    if !path.is_absolute() {
+        return Err(format!(
+            "harness executable '{}' must be an absolute path",
+            sanitize_terminal_text(trimmed)
+        ));
+    }
+    if path
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return Err(format!(
+            "harness executable '{}' cannot contain '..' segments",
+            sanitize_terminal_text(trimmed)
+        ));
+    }
+    let expected = harness.as_str();
+    let Some(file_name) = path.file_name().and_then(|n| n.to_str()) else {
+        return Err(format!(
+            "invalid harness executable path '{}'",
+            sanitize_terminal_text(trimmed)
+        ));
+    };
+    if file_name != expected {
+        return Err(format!(
+            "executable '{}' does not match expected harness binary '{}'",
+            sanitize_terminal_text(file_name),
+            expected
+        ));
+    }
+    if !is_executable_file_path(path) {
+        return Err(format!(
+            "harness executable '{}' does not exist or is not executable",
+            sanitize_terminal_text(trimmed)
+        ));
+    }
+    let canon_path = std::fs::canonicalize(path).map_err(|_| {
+        format!(
+            "failed to resolve canonical path for harness executable '{}'",
+            sanitize_terminal_text(trimmed)
+        )
+    })?;
+    if let Some(canon_name) = canon_path.file_name().and_then(|n| n.to_str()) {
+        if is_disallowed_exec_session_target(canon_name) {
+            return Err(format!(
+                "refusing to execute shell or interpreter '{}' for harness '{}'",
+                sanitize_terminal_text(canon_name),
+                expected
+            ));
+        }
+    }
+
+    let path_is_symlink =
+        std::fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_symlink());
+    let path_canon_parent = canonical_parent_dir(path);
+
+    let matches_resolved = allowed_bins.iter().any(|candidate| {
+        if !candidate.is_absolute() || !is_executable_file_path(candidate) {
+            return false;
+        }
+        if path == candidate.as_path() {
+            return true;
+        }
+        let Ok(canon_candidate) = std::fs::canonicalize(candidate) else {
+            return false;
+        };
+        if canon_path != canon_candidate {
+            return false;
+        }
+        // Allow canonicalized matches only when residing in the same canonical directory
+        // (e.g. `/bin/agy` vs `/usr/bin/agy` under usrmerge) or when `path` is the real
+        // target executable rather than a symlink planted in an untrusted directory.
+        !path_is_symlink
+            || (path_canon_parent.is_some()
+                && path_canon_parent == canonical_parent_dir(candidate))
+    });
+    if !matches_resolved {
+        return Err(format!(
+            "harness executable '{}' does not match a resolved '{}' installation",
+            sanitize_terminal_text(trimmed),
+            expected
+        ));
+    }
+
+    Ok(path.to_path_buf())
+}
+
+fn validate_exec_session_binary(
+    harness: HarnessKind,
+    raw_bin: &str,
+    _jobs: &JobsConfig,
+) -> Result<PathBuf, String> {
+    let allowed = resolve_allowed_harness_binaries(harness);
+    validate_exec_session_binary_against(harness, raw_bin, &allowed)
+}
+
+/// Reads ONLY `target_key` from a plain `KEY=value` env file (`~/.config/orca/env`).
+///
+/// Strips optional matching surrounding single/double quotes, safely skips `export` lines and
+/// comments, and NEVER logs or prints any value.
+fn read_single_env_file_key(env_path: &Path, target_key: &str) -> Option<String> {
+    if !orca::types::is_valid_env_var_name(target_key) {
+        return None;
+    }
+    let file = std::fs::File::open(env_path).ok()?;
+    if !file.metadata().ok()?.is_file() {
+        return None;
+    }
+    let reader = std::io::BufReader::new(file);
+    let mut found: Option<String> = None;
+    for (idx, line_res) in std::io::BufRead::lines(reader).enumerate() {
+        let Ok(line) = line_res else {
+            continue;
+        };
+        let trimmed = if idx == 0 {
+            line.trim_start_matches('\u{feff}').trim()
+        } else {
+            line.trim()
+        };
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        if trimmed.starts_with("export ") || trimmed.starts_with("export\t") {
+            continue;
+        }
+        let Some((raw_key, raw_val)) = trimmed.split_once('=') else {
+            continue;
+        };
+        if raw_key.trim() != target_key {
+            continue;
+        }
+        let val_trimmed = raw_val.trim();
+        let unquoted = if val_trimmed.len() >= 2
+            && ((val_trimmed.starts_with('"') && val_trimmed.ends_with('"'))
+                || (val_trimmed.starts_with('\'') && val_trimmed.ends_with('\'')))
+        {
+            &val_trimmed[1..val_trimmed.len() - 1]
+        } else {
+            val_trimmed
+        };
+        if !unquoted.trim().is_empty() {
+            found = Some(unquoted.to_string());
+        }
+    }
+    found
+}
+
+fn build_exec_session_sandbox_config(cfg: &Config) -> SandboxConfig {
+    let mut sandbox_cfg = SandboxConfig::from_jobs_config(&cfg.jobs);
+    if let Some(env_var) = cfg.effective_brain_api_key_env() {
+        if !sandbox_cfg.extra_scrub_env_vars.contains(&env_var) {
+            sandbox_cfg.extra_scrub_env_vars.push(env_var);
+        }
+    }
+    sandbox_cfg
+}
+
+fn non_empty_env_var(name: &str) -> Option<std::ffi::OsString> {
+    std::env::var_os(name)
+        .filter(|v| !v.is_empty() && v.to_str().is_none_or(|s| !s.trim().is_empty()))
+}
+
+/// Scrubs ONLY Orca provider credentials, `ORCA_*`, dedicated `agy_gemini_api_key_env`, and
+/// configured extra scrubbed variables (including custom `[brain].api_key_env`) while preserving
+/// interactive user terminal environment (`SSH_AUTH_SOCK`, `GH_TOKEN`, `GITHUB_TOKEN`, `AWS_*`,
+/// `WAYLAND_DISPLAY`, `XDG_*`, etc.).
+///
+/// Strictly when the user's `[jobs]` config explicitly opts into passing a key to `harness`,
+/// passes ONLY that single key (preserving an already-present ambient value, else loading it
+/// strictly in memory from `env_file_path` via `Command::env` without ever logging secrets).
+fn configure_exec_session_command_env(
+    cmd: &mut std::process::Command,
+    harness: HarnessKind,
+    sandbox_cfg: &SandboxConfig,
+    env_file_path: &Path,
+) {
+    let opted_in_key: Option<(&str, &str)> = match harness {
+        HarnessKind::Agy => {
+            if let Some(dedicated) = sandbox_cfg.validated_agy_gemini_api_key_env() {
+                Some(("GEMINI_API_KEY", dedicated))
+            } else if sandbox_cfg.agy_pass_gemini_api_key {
+                Some(("GEMINI_API_KEY", "GEMINI_API_KEY"))
+            } else {
+                None
+            }
+        }
+        HarnessKind::Claude => sandbox_cfg
+            .claude_pass_anthropic_api_key
+            .then_some(("ANTHROPIC_API_KEY", "ANTHROPIC_API_KEY")),
+        HarnessKind::Codex => sandbox_cfg
+            .codex_pass_openai_api_key
+            .then_some(("OPENAI_API_KEY", "OPENAI_API_KEY")),
+    };
+
+    // Capture any already-set ambient value for the opted-in key BEFORE scrubbing.
+    let ambient_opted_in_val =
+        opted_in_key.and_then(|(_, source_key)| non_empty_env_var(source_key));
+
+    orca::proc::scrub_orca_env_std(cmd);
+    if let Some(dedicated) = sandbox_cfg.validated_agy_gemini_api_key_env() {
+        cmd.env_remove(dedicated);
+    }
+    for var_name in &sandbox_cfg.extra_scrub_env_vars {
+        if orca::types::is_valid_env_var_name(var_name) {
+            cmd.env_remove(var_name);
+        }
+    }
+
+    if let Some((child_key, source_key)) = opted_in_key {
+        if let Some(val) = ambient_opted_in_val {
+            cmd.env(child_key, val);
+        } else if let Some(val) = read_single_env_file_key(env_file_path, source_key) {
+            cmd.env(child_key, val);
+        }
+    }
+}
+
+fn pause_before_close(harness_label: &str, detail: &str) {
+    let _ = std::io::Write::flush(&mut std::io::stdout());
+    let clean_harness = sanitize_terminal_text(harness_label.trim());
+    let label = if clean_harness.is_empty() {
+        "harness"
+    } else {
+        clean_harness.as_str()
+    };
+    let clean_detail = sanitize_terminal_text(detail);
+    eprint!("\n[orca] {label} session failed ({clean_detail}). Press Enter to close...");
+    let _ = std::io::Write::flush(&mut std::io::stderr());
+    let mut line = String::new();
+    let stdin = std::io::stdin();
+    let _ = std::io::BufRead::read_line(&mut stdin.lock(), &mut line);
+}
+
+fn run_exec_session(
+    harness_raw: &str,
+    command: &[String],
+    config_override: Option<&Path>,
+) -> ExitCode {
+    let harness_kind = match parse_exec_session_harness(harness_raw) {
+        Ok(k) => k,
+        Err(err) => {
+            eprintln!("error: {err}");
+            pause_before_close(harness_raw, &err);
+            return ExitCode::FAILURE;
+        }
+    };
+    let harness_name = harness_kind.as_str();
+    let Some(raw_bin) = command.first() else {
+        let err = "missing harness command";
+        eprintln!("error: {err}");
+        pause_before_close(harness_name, err);
+        return ExitCode::FAILURE;
+    };
+
+    let cfg = match config_override {
+        Some(path) => match load_config_read_only(Some(path)) {
+            Ok(c) => c,
+            Err(err) => {
+                let msg = format!("failed to load config: {err}");
+                eprintln!("error: {msg}");
+                pause_before_close(harness_name, &msg);
+                return ExitCode::FAILURE;
+            }
+        },
+        None => load_config_read_only(None).unwrap_or_default(),
+    };
+    let sandbox_cfg = build_exec_session_sandbox_config(&cfg);
+    if let Err(err) = sandbox_cfg.validate() {
+        let msg = format!("invalid sandbox config: {err}");
+        eprintln!("error: {msg}");
+        pause_before_close(harness_name, &msg);
+        return ExitCode::FAILURE;
+    }
+
+    let bin_path = match validate_exec_session_binary(harness_kind, raw_bin, &cfg.jobs) {
+        Ok(p) => p,
+        Err(err) => {
+            eprintln!("error: {err}");
+            pause_before_close(harness_name, &err);
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let mut cmd = orca::proc::std_command(&bin_path);
+    cmd.args(&command[1..])
+        .stdin(std::process::Stdio::inherit())
+        .stdout(std::process::Stdio::inherit())
+        .stderr(std::process::Stdio::inherit());
+    configure_exec_session_command_env(
+        &mut cmd,
+        harness_kind,
+        &sandbox_cfg,
+        &default_orca_env_path(),
+    );
+
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(err) => {
+            pause_before_close(harness_name, &format!("failed to start: {err}"));
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let status = match child.wait() {
+        Ok(s) => s,
+        Err(err) => {
+            pause_before_close(harness_name, &format!("failed waiting for process: {err}"));
+            return ExitCode::FAILURE;
+        }
+    };
+
+    if !status.success() {
+        pause_before_close(harness_name, &format!("exited with {status}"));
+        return status
+            .code()
+            .and_then(|c| u8::try_from(c).ok())
+            .map(ExitCode::from)
+            .unwrap_or(ExitCode::FAILURE);
+    }
+
+    ExitCode::SUCCESS
+}
+
+fn check_bwrap_sandbox(explicit: Option<&Path>) -> DoctorCheckResult {
+    let Some(bin) = resolve_bwrap_bin(explicit) else {
+        return DoctorCheckResult {
+            name: "bwrap".to_string(),
+            status: DoctorStatus::Warn,
+            summary: "bubblewrap (bwrap) not found — execute-mode delegated jobs will fail closed under worker_sandbox = \"auto\"".to_string(),
+            issues: vec![
+                "install bubblewrap (`bwrap`) for kernel worker isolation, or explicitly opt into `[jobs] worker_sandbox = \"off\"`".to_string(),
+            ],
+        };
+    };
+    let display_bin = sanitize_terminal_text(&bin.display().to_string());
+    if probe_bwrap_binary(&bin) {
+        DoctorCheckResult {
+            name: "bwrap".to_string(),
+            status: DoctorStatus::Pass,
+            summary: format!("{display_bin} available (unprivileged namespaces ok)"),
+            issues: Vec::new(),
+        }
+    } else {
+        DoctorCheckResult {
+            name: "bwrap".to_string(),
+            status: DoctorStatus::Warn,
+            summary: format!(
+                "{display_bin} found, but unprivileged namespace probe failed"
+            ),
+            issues: vec![
+                "unprivileged user/pid/ipc/uts namespaces are unavailable; execute-mode delegated jobs will fail closed under worker_sandbox = \"auto\" unless `[jobs] worker_sandbox = \"off\"` is set".to_string(),
+            ],
+        }
+    }
+}
+
+fn check_pasta_loopback(explicit: Option<&Path>) -> DoctorCheckResult {
+    let Some(bin) = resolve_pasta_bin(explicit) else {
+        return DoctorCheckResult {
+            name: "pasta".to_string(),
+            status: DoctorStatus::Warn,
+            summary: "pasta not found — bwrap workers will share host loopback (127.0.0.1 / ::1)"
+                .to_string(),
+            issues: vec![
+                "install `passt` (`/usr/bin/pasta`) to isolate host loopback ports from delegated workers"
+                    .to_string(),
+            ],
+        };
+    };
+    let display_bin = sanitize_terminal_text(&bin.display().to_string());
+    if probe_pasta_binary(&bin) {
+        DoctorCheckResult {
+            name: "pasta".to_string(),
+            status: DoctorStatus::Pass,
+            summary: format!("{display_bin} available (loopback network isolation ok)"),
+            issues: Vec::new(),
+        }
+    } else {
+        DoctorCheckResult {
+            name: "pasta".to_string(),
+            status: DoctorStatus::Warn,
+            summary: format!(
+                "{display_bin} found, but unprivileged network namespace probe failed"
+            ),
+            issues: vec![
+                "bwrap workers will fall back to the shared host network namespace (host loopback remains reachable)"
+                    .to_string(),
+            ],
+        }
+    }
+}
+
 fn run_doctor(config_path: &Path, explicit_config: bool, env_path: &Path) -> DoctorReport {
     let checks = vec![
         check_config_file(config_path, explicit_config),
         check_orca_env_file(env_path),
+        check_bwrap_sandbox(None),
+        check_pasta_loopback(None),
     ];
     let ok = checks.iter().all(|c| c.status != DoctorStatus::Fail);
     DoctorReport { ok, checks }
@@ -4350,7 +4872,7 @@ mod tests {
             );
         }
 
-        // 6. Full `run_doctor` integrates config validation + env check cleanly.
+        // 6. Full `run_doctor` integrates config validation + env check + bwrap/pasta checks cleanly.
         let valid_cfg = dir.join("config.toml");
         std::fs::write(
             &valid_cfg,
@@ -4359,9 +4881,19 @@ mod tests {
         .unwrap();
         let full_ok = run_doctor(&valid_cfg, true, &valid_env);
         assert!(full_ok.ok);
-        assert_eq!(full_ok.checks.len(), 2);
+        assert_eq!(full_ok.checks.len(), 4);
         assert_eq!(full_ok.checks[0].status, DoctorStatus::Pass);
         assert_eq!(full_ok.checks[1].status, DoctorStatus::Pass);
+        assert_eq!(full_ok.checks[2].name, "bwrap");
+        assert!(matches!(
+            full_ok.checks[2].status,
+            DoctorStatus::Pass | DoctorStatus::Warn
+        ));
+        assert_eq!(full_ok.checks[3].name, "pasta");
+        assert!(matches!(
+            full_ok.checks[3].status,
+            DoctorStatus::Pass | DoctorStatus::Warn
+        ));
 
         let bad_cfg = dir.join("bad_config.toml");
         std::fs::write(
@@ -4373,6 +4905,535 @@ mod tests {
         assert!(!full_bad.ok);
         assert_eq!(full_bad.checks[0].status, DoctorStatus::Fail);
         assert_eq!(full_bad.checks[1].status, DoctorStatus::Fail);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn doctor_checks_bwrap_and_pasta_pass_and_warn() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir =
+            std::env::temp_dir().join(format!("orca-ctl-doctor-sb-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let mock_ok = dir.join("mock-ok");
+        let mock_fail = dir.join("mock-fail");
+        let missing = dir.join("nonexistent-bin");
+        std::fs::write(&mock_ok, "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::write(&mock_fail, "#!/bin/sh\nexit 1\n").unwrap();
+        std::fs::set_permissions(&mock_ok, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::set_permissions(&mock_fail, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let bwrap_pass = check_bwrap_sandbox(Some(&mock_ok));
+        assert_eq!(bwrap_pass.name, "bwrap");
+        assert_eq!(bwrap_pass.status, DoctorStatus::Pass);
+        assert!(bwrap_pass.issues.is_empty());
+
+        let bwrap_probe_warn = check_bwrap_sandbox(Some(&mock_fail));
+        assert_eq!(bwrap_probe_warn.status, DoctorStatus::Warn);
+        assert!(!bwrap_probe_warn.issues.is_empty());
+
+        let bwrap_missing_warn = check_bwrap_sandbox(Some(&missing));
+        assert_eq!(bwrap_missing_warn.status, DoctorStatus::Warn);
+        assert!(!bwrap_missing_warn.issues.is_empty());
+
+        let pasta_pass = check_pasta_loopback(Some(&mock_ok));
+        assert_eq!(pasta_pass.name, "pasta");
+        assert_eq!(pasta_pass.status, DoctorStatus::Pass);
+        assert!(pasta_pass.issues.is_empty());
+
+        let pasta_probe_warn = check_pasta_loopback(Some(&mock_fail));
+        assert_eq!(pasta_probe_warn.status, DoctorStatus::Warn);
+        assert!(!pasta_probe_warn.issues.is_empty());
+
+        let pasta_missing_warn = check_pasta_loopback(Some(&missing));
+        assert_eq!(pasta_missing_warn.status, DoctorStatus::Warn);
+        assert!(!pasta_missing_warn.issues.is_empty());
+
+        let report = DoctorReport {
+            ok: true,
+            checks: vec![bwrap_pass, pasta_missing_warn],
+        };
+        let rendered = format_doctor_report(&report);
+        assert!(rendered.contains("[PASS] bwrap:"));
+        assert!(rendered.contains("[WARN] pasta:"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn doctor_warns_on_unknown_config_keys_without_failing() {
+        let dir =
+            std::env::temp_dir().join(format!("orca-ctl-doctor-unk-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg_path = dir.join("config.toml");
+        let missing_env = dir.join("missing.env");
+        std::fs::write(
+            &cfg_path,
+            "[ui]\nglow_mod = \"pill\"\n[brain]\nprovider = \"gemini\"\nefort = \"low\"\n",
+        )
+        .unwrap();
+
+        let report = run_doctor(&cfg_path, true, &missing_env);
+        assert!(
+            report.ok,
+            "unknown config keys must warn without failing doctor"
+        );
+        assert_eq!(report.checks[0].name, "config");
+        assert_eq!(report.checks[0].status, DoctorStatus::Warn);
+        assert_eq!(report.checks[0].issues.len(), 2);
+        let rendered = format_doctor_report(&report);
+        assert!(rendered.contains("[WARN] config:"));
+        assert!(rendered.contains("ui.glow_mod"));
+        assert!(rendered.contains("brain.efort"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn exec_session_env_helper_loads_only_opted_in_key_from_env_file_and_scrubs_others() {
+        use clap::CommandFactory;
+        use std::collections::HashMap;
+        use std::ffi::OsString;
+        use std::os::unix::fs::PermissionsExt;
+        use std::sync::Mutex;
+
+        static ENV_LOCK: Mutex<()> = Mutex::new(());
+
+        struct EnvRestoreGuard {
+            saved: Vec<(String, Option<OsString>)>,
+        }
+        impl EnvRestoreGuard {
+            fn apply(changes: &[(&str, Option<&str>)]) -> Self {
+                let mut saved = Vec::with_capacity(changes.len());
+                for &(k, v) in changes {
+                    saved.push((k.to_string(), std::env::var_os(k)));
+                    match v {
+                        Some(val) => std::env::set_var(k, val),
+                        None => std::env::remove_var(k),
+                    }
+                }
+                Self { saved }
+            }
+        }
+        impl Drop for EnvRestoreGuard {
+            fn drop(&mut self) {
+                for (k, prev) in self.saved.drain(..).rev() {
+                    match prev {
+                        Some(v) => std::env::set_var(&k, v),
+                        None => std::env::remove_var(&k),
+                    }
+                }
+            }
+        }
+
+        fn run_env_with_helper(
+            harness: HarnessKind,
+            sandbox_cfg: &SandboxConfig,
+            env_file: &Path,
+        ) -> HashMap<String, String> {
+            let mut cmd = std::process::Command::new("/usr/bin/env");
+            configure_exec_session_command_env(&mut cmd, harness, sandbox_cfg, env_file);
+            let out = cmd.output().expect("/usr/bin/env must succeed");
+            assert!(out.status.success());
+            String::from_utf8_lossy(&out.stdout)
+                .lines()
+                .filter_map(|line| {
+                    let (k, v) = line.split_once('=')?;
+                    Some((k.to_string(), v.to_string()))
+                })
+                .collect()
+        }
+
+        // 0. Verify CLI parses `exec-session --harness ... -- <bin> <args...>` cleanly and hides it from `--help`.
+        let parsed = Cli::try_parse_from([
+            "orca-ctl",
+            "exec-session",
+            "--harness",
+            "agy",
+            "--",
+            "/usr/local/bin/agy",
+            "--sandbox",
+            "--mode",
+            "plan",
+            "--resume",
+            "conv-1234",
+        ])
+        .expect("parse exec-session");
+        assert!(matches!(
+            parsed.command,
+            Command::ExecSession {
+                ref harness,
+                ref command,
+            } if harness == "agy"
+                && command
+                    == &[
+                        "/usr/local/bin/agy",
+                        "--sandbox",
+                        "--mode",
+                        "plan",
+                        "--resume",
+                        "conv-1234",
+                    ]
+        ));
+        let mut help_buf = Vec::new();
+        Cli::command().write_help(&mut help_buf).unwrap();
+        let help_text = String::from_utf8_lossy(&help_buf);
+        assert!(
+            !help_text.contains("exec-session"),
+            "exec-session must stay hidden from top-level --help"
+        );
+
+        let dir =
+            std::env::temp_dir().join(format!("orca-ctl-exec-sess-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // 1. Validate binary checks: allow resolved matching harness bin, reject relative paths,
+        //    shells/interpreters, mismatches, and arbitrary scripts outside resolved installs.
+        assert_eq!(parse_exec_session_harness("agy").unwrap(), HarnessKind::Agy);
+        assert_eq!(
+            parse_exec_session_harness("claude").unwrap(),
+            HarnessKind::Claude
+        );
+        assert_eq!(
+            parse_exec_session_harness("codex").unwrap(),
+            HarnessKind::Codex
+        );
+        assert!(parse_exec_session_harness("sh").is_err());
+
+        let trusted_bin_dir = dir.join("trusted-bin");
+        let untrusted_dir = dir.join("untrusted");
+        std::fs::create_dir_all(&trusted_bin_dir).unwrap();
+        std::fs::create_dir_all(&untrusted_dir).unwrap();
+
+        let fake_agy = trusted_bin_dir.join("agy");
+        std::fs::write(&fake_agy, "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(&fake_agy, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let untrusted_agy = untrusted_dir.join("agy");
+        std::fs::write(&untrusted_agy, "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(&untrusted_agy, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let allowed_agy = vec![fake_agy.clone()];
+        assert_eq!(
+            validate_exec_session_binary_against(
+                HarnessKind::Agy,
+                fake_agy.to_str().unwrap(),
+                &allowed_agy
+            )
+            .unwrap(),
+            fake_agy
+        );
+        // Relative paths MUST be rejected.
+        assert!(validate_exec_session_binary_against(HarnessKind::Agy, "./agy", &allowed_agy).is_err());
+        assert!(validate_exec_session_binary_against(HarnessKind::Agy, "agy", &allowed_agy).is_err());
+        // Parent traversal MUST be rejected.
+        let traversal = format!("{}/../trusted-bin/agy", trusted_bin_dir.display());
+        assert!(
+            validate_exec_session_binary_against(HarnessKind::Agy, &traversal, &allowed_agy)
+                .is_err()
+        );
+        // Arbitrary `/tmp/.../agy` script NOT in resolved allowed binaries MUST be rejected.
+        assert!(
+            validate_exec_session_binary_against(
+                HarnessKind::Agy,
+                untrusted_agy.to_str().unwrap(),
+                &allowed_agy
+            )
+            .is_err(),
+            "arbitrary /tmp/.../agy script outside resolved installs must be rejected"
+        );
+        // Mismatched harness & raw shell paths MUST be rejected.
+        assert!(
+            validate_exec_session_binary_against(
+                HarnessKind::Claude,
+                fake_agy.to_str().unwrap(),
+                &allowed_agy
+            )
+            .is_err()
+        );
+        assert!(validate_exec_session_binary_against(HarnessKind::Agy, "/bin/sh", &allowed_agy).is_err());
+        assert!(
+            validate_exec_session_binary_against(HarnessKind::Agy, "/usr/bin/bash", &allowed_agy)
+                .is_err()
+        );
+        assert!(
+            validate_exec_session_binary_against(
+                HarnessKind::Agy,
+                dir.join("missing/agy").to_str().unwrap(),
+                &allowed_agy
+            )
+            .is_err()
+        );
+        // Symlinks to shells or interpreters MUST be rejected even if present in `allowed_bins`.
+        let shell_symlink = trusted_bin_dir.join("codex");
+        if Path::new("/bin/sh").exists() {
+            let _ = std::os::unix::fs::symlink("/bin/sh", &shell_symlink);
+            assert!(
+                validate_exec_session_binary_against(
+                    HarnessKind::Codex,
+                    shell_symlink.to_str().unwrap(),
+                    std::slice::from_ref(&shell_symlink),
+                )
+                .is_err(),
+                "symlink named codex pointing to /bin/sh must be rejected"
+            );
+        }
+        let python_symlink = untrusted_dir.join("agy-py-link").with_file_name("claude");
+        if Path::new("/usr/bin/python3").exists() {
+            let _ = std::os::unix::fs::symlink("/usr/bin/python3", &python_symlink);
+            assert!(
+                validate_exec_session_binary_against(
+                    HarnessKind::Claude,
+                    python_symlink.to_str().unwrap(),
+                    std::slice::from_ref(&python_symlink),
+                )
+                .is_err(),
+                "symlink pointing to /usr/bin/python3 must be rejected"
+            );
+        }
+        // Symlink planted in untrusted dir pointing to a shared multi-call binary (like `mise`)
+        // MUST be rejected even when an allowed shim points to the same target.
+        let fake_mise = dir.join("fake-mise");
+        std::fs::write(&fake_mise, "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(&fake_mise, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let allowed_shim = trusted_bin_dir.join("claude");
+        let untrusted_shim = untrusted_dir.join("agy-mise-dir");
+        std::fs::create_dir_all(&untrusted_shim).unwrap();
+        let planted_shim = untrusted_shim.join("claude");
+        std::os::unix::fs::symlink(&fake_mise, &allowed_shim).unwrap();
+        std::os::unix::fs::symlink(&fake_mise, &planted_shim).unwrap();
+        assert_eq!(
+            validate_exec_session_binary_against(
+                HarnessKind::Claude,
+                allowed_shim.to_str().unwrap(),
+                std::slice::from_ref(&allowed_shim),
+            )
+            .unwrap(),
+            allowed_shim
+        );
+        assert!(
+            validate_exec_session_binary_against(
+                HarnessKind::Claude,
+                planted_shim.to_str().unwrap(),
+                std::slice::from_ref(&allowed_shim),
+            )
+            .is_err(),
+            "symlink planted outside trusted dir pointing to shared shim target must be rejected"
+        );
+
+        // 2. Temp env file containing fake provider keys + quoted values + skipped `export` lines.
+        let env_file = dir.join("test.env");
+        std::fs::write(
+            &env_file,
+            "# Synthetic test env file (never real keys)\n\
+             GEMINI_API_KEY=\"fake-gem-key-from-env-file\"\n\
+             ANTHROPIC_API_KEY='fake-ant-key-from-env-file'\n\
+             OPENAI_API_KEY=fake-oai-key-from-env-file\n\
+             ORCA_AGY_DEDICATED_KEY=fake-dedicated-agy-key\n\
+             export GEMINI_API_KEY=must-be-ignored-export-line\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&env_file, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+        let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let custom_xdg = dir.join("xdg-config");
+        let test_path = trusted_bin_dir.to_str().unwrap();
+        let _guard = EnvRestoreGuard::apply(&[
+            ("PATH", Some(test_path)),
+            ("XDG_CONFIG_HOME", Some(custom_xdg.to_str().unwrap())),
+            ("GEMINI_API_KEY", None),
+            ("ANTHROPIC_API_KEY", None),
+            ("OPENAI_API_KEY", None),
+            ("ORCA_AGY_DEDICATED_KEY", None),
+            ("GOOGLE_API_KEY", Some("ambient-google-must-be-scrubbed")),
+            ("ORCA_INTERNAL_SECRET", Some("ambient-orca-must-be-scrubbed")),
+            (
+                "CUSTOM_BRAIN_SECRET_ENV",
+                Some("ambient-custom-brain-must-be-scrubbed"),
+            ),
+            ("SSH_AUTH_SOCK", Some("/tmp/test-interactive-ssh.sock")),
+            ("GH_TOKEN", Some("interactive-gh-token-must-be-preserved")),
+            (
+                "GITHUB_TOKEN",
+                Some("interactive-github-token-must-be-preserved"),
+            ),
+            ("AWS_PROFILE", Some("interactive-aws-profile")),
+        ]);
+
+        // 2x. `default_orca_env_path` honors `XDG_CONFIG_HOME` and falls back to `~/.config/orca/env`.
+        assert_eq!(default_orca_env_path(), custom_xdg.join("orca").join("env"));
+        {
+            let _empty_xdg = EnvRestoreGuard::apply(&[("XDG_CONFIG_HOME", Some(""))]);
+            assert_eq!(
+                default_orca_env_path(),
+                expand_tilde(Path::new("~/.config/orca/env"))
+            );
+        }
+        {
+            let _unset_xdg = EnvRestoreGuard::apply(&[("XDG_CONFIG_HOME", None)]);
+            assert_eq!(
+                default_orca_env_path(),
+                expand_tilde(Path::new("~/.config/orca/env"))
+            );
+        }
+
+        // End-to-end `validate_exec_session_binary` with `&JobsConfig` resolves `trusted_bin_dir/agy`
+        // via `$PATH` while rejecting `./agy` and `untrusted_dir/agy`.
+        let jobs_cfg = JobsConfig::default();
+        assert_eq!(
+            validate_exec_session_binary(HarnessKind::Agy, fake_agy.to_str().unwrap(), &jobs_cfg)
+                .unwrap(),
+            fake_agy
+        );
+        assert!(validate_exec_session_binary(HarnessKind::Agy, "./agy", &jobs_cfg).is_err());
+        assert!(
+            validate_exec_session_binary(
+                HarnessKind::Agy,
+                untrusted_agy.to_str().unwrap(),
+                &jobs_cfg
+            )
+            .is_err()
+        );
+
+        // 2a. `agy` with `agy_pass_gemini_api_key = true` gets ONLY `GEMINI_API_KEY` from env file,
+        //     scrubs non-opted-in provider keys / `ORCA_*` / custom brain env, AND preserves
+        //     interactive user terminal vars (`SSH_AUTH_SOCK`, `GH_TOKEN`, `GITHUB_TOKEN`, `AWS_PROFILE`).
+        let agy_opt_in = SandboxConfig {
+            agy_pass_gemini_api_key: true,
+            extra_scrub_env_vars: vec!["CUSTOM_BRAIN_SECRET_ENV".to_string()],
+            ..SandboxConfig::default()
+        };
+        let env_agy_in = run_env_with_helper(HarnessKind::Agy, &agy_opt_in, &env_file);
+        assert_eq!(
+            env_agy_in.get("GEMINI_API_KEY").map(String::as_str),
+            Some("fake-gem-key-from-env-file")
+        );
+        assert!(!env_agy_in.contains_key("ANTHROPIC_API_KEY"));
+        assert!(!env_agy_in.contains_key("OPENAI_API_KEY"));
+        assert!(!env_agy_in.contains_key("GOOGLE_API_KEY"));
+        assert!(!env_agy_in.contains_key("ORCA_INTERNAL_SECRET"));
+        assert!(!env_agy_in.contains_key("CUSTOM_BRAIN_SECRET_ENV"));
+        assert_eq!(
+            env_agy_in.get("SSH_AUTH_SOCK").map(String::as_str),
+            Some("/tmp/test-interactive-ssh.sock")
+        );
+        assert_eq!(
+            env_agy_in.get("GH_TOKEN").map(String::as_str),
+            Some("interactive-gh-token-must-be-preserved")
+        );
+        assert_eq!(
+            env_agy_in.get("GITHUB_TOKEN").map(String::as_str),
+            Some("interactive-github-token-must-be-preserved")
+        );
+        assert_eq!(
+            env_agy_in.get("AWS_PROFILE").map(String::as_str),
+            Some("interactive-aws-profile")
+        );
+
+        // 2a-bis. When the opted-in key IS already set in ambient process env, preserve it
+        //         (never erase it and prefer it over `env_file`).
+        {
+            let _ambient_gem =
+                EnvRestoreGuard::apply(&[("GEMINI_API_KEY", Some("ambient-already-set-gem-key"))]);
+            let env_agy_ambient = run_env_with_helper(HarnessKind::Agy, &agy_opt_in, &env_file);
+            assert_eq!(
+                env_agy_ambient.get("GEMINI_API_KEY").map(String::as_str),
+                Some("ambient-already-set-gem-key")
+            );
+            assert!(!env_agy_ambient.contains_key("ORCA_INTERNAL_SECRET"));
+            assert_eq!(
+                env_agy_ambient.get("SSH_AUTH_SOCK").map(String::as_str),
+                Some("/tmp/test-interactive-ssh.sock")
+            );
+        }
+
+        // 2b. `agy` with `agy_pass_gemini_api_key = false` gets NONE (even if ambient `GEMINI_API_KEY` is set),
+        //     while still preserving `SSH_AUTH_SOCK` and `GH_TOKEN`.
+        let agy_default = SandboxConfig::default();
+        {
+            let _ambient_gem =
+                EnvRestoreGuard::apply(&[("GEMINI_API_KEY", Some("ambient-gem-must-be-scrubbed"))]);
+            let env_agy_off = run_env_with_helper(HarnessKind::Agy, &agy_default, &env_file);
+            assert!(!env_agy_off.contains_key("GEMINI_API_KEY"));
+            assert!(!env_agy_off.contains_key("ANTHROPIC_API_KEY"));
+            assert!(!env_agy_off.contains_key("OPENAI_API_KEY"));
+            assert!(!env_agy_off.contains_key("ORCA_INTERNAL_SECRET"));
+            assert_eq!(
+                env_agy_off.get("SSH_AUTH_SOCK").map(String::as_str),
+                Some("/tmp/test-interactive-ssh.sock")
+            );
+            assert_eq!(
+                env_agy_off.get("GH_TOKEN").map(String::as_str),
+                Some("interactive-gh-token-must-be-preserved")
+            );
+        }
+
+        // 2c. `agy` with dedicated `agy_gemini_api_key_env` gets ONLY dedicated key as `GEMINI_API_KEY`
+        //     and scrubs the dedicated env var name itself.
+        let agy_dedicated = SandboxConfig {
+            agy_gemini_api_key_env: Some("ORCA_AGY_DEDICATED_KEY".to_string()),
+            ..SandboxConfig::default()
+        };
+        let env_agy_ded = run_env_with_helper(HarnessKind::Agy, &agy_dedicated, &env_file);
+        assert_eq!(
+            env_agy_ded.get("GEMINI_API_KEY").map(String::as_str),
+            Some("fake-dedicated-agy-key")
+        );
+        assert!(!env_agy_ded.contains_key("ORCA_AGY_DEDICATED_KEY"));
+        assert!(!env_agy_ded.contains_key("ANTHROPIC_API_KEY"));
+        assert!(!env_agy_ded.contains_key("OPENAI_API_KEY"));
+
+        // 2d. `claude` gets NONE by default, and ONLY `ANTHROPIC_API_KEY` when opted in.
+        let env_claude_off = run_env_with_helper(HarnessKind::Claude, &agy_opt_in, &env_file);
+        assert!(!env_claude_off.contains_key("GEMINI_API_KEY"));
+        assert!(!env_claude_off.contains_key("ANTHROPIC_API_KEY"));
+        assert!(!env_claude_off.contains_key("OPENAI_API_KEY"));
+        assert_eq!(
+            env_claude_off.get("SSH_AUTH_SOCK").map(String::as_str),
+            Some("/tmp/test-interactive-ssh.sock")
+        );
+
+        let claude_opt_in = SandboxConfig {
+            claude_pass_anthropic_api_key: true,
+            ..SandboxConfig::default()
+        };
+        let env_claude_on = run_env_with_helper(HarnessKind::Claude, &claude_opt_in, &env_file);
+        assert_eq!(
+            env_claude_on.get("ANTHROPIC_API_KEY").map(String::as_str),
+            Some("fake-ant-key-from-env-file")
+        );
+        assert!(!env_claude_on.contains_key("GEMINI_API_KEY"));
+        assert!(!env_claude_on.contains_key("OPENAI_API_KEY"));
+        assert_eq!(
+            env_claude_on.get("GH_TOKEN").map(String::as_str),
+            Some("interactive-gh-token-must-be-preserved")
+        );
+
+        // 2e. `codex` gets NONE by default, and ONLY `OPENAI_API_KEY` when opted in.
+        let env_codex_off = run_env_with_helper(HarnessKind::Codex, &claude_opt_in, &env_file);
+        assert!(!env_codex_off.contains_key("GEMINI_API_KEY"));
+        assert!(!env_codex_off.contains_key("ANTHROPIC_API_KEY"));
+        assert!(!env_codex_off.contains_key("OPENAI_API_KEY"));
+
+        let codex_opt_in = SandboxConfig {
+            codex_pass_openai_api_key: true,
+            ..SandboxConfig::default()
+        };
+        let env_codex_on = run_env_with_helper(HarnessKind::Codex, &codex_opt_in, &env_file);
+        assert_eq!(
+            env_codex_on.get("OPENAI_API_KEY").map(String::as_str),
+            Some("fake-oai-key-from-env-file")
+        );
+        assert!(!env_codex_on.contains_key("GEMINI_API_KEY"));
+        assert!(!env_codex_on.contains_key("ANTHROPIC_API_KEY"));
+        assert_eq!(
+            env_codex_on.get("SSH_AUTH_SOCK").map(String::as_str),
+            Some("/tmp/test-interactive-ssh.sock")
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

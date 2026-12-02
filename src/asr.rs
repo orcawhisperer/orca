@@ -16,7 +16,6 @@ use std::process::Stdio;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use thiserror::Error;
-use tokio::process::Command;
 use tracing::{debug, warn};
 
 use crate::audio::read_wav_duration_ms;
@@ -265,7 +264,7 @@ impl AsrEngine {
             return Err(AsrError::Timeout(timeout_secs));
         };
 
-        let mut cmd = Command::new(&self.config.superwhisper_bin);
+        let mut cmd = crate::proc::tokio_command(&self.config.superwhisper_bin);
         cmd.args(args)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -296,7 +295,7 @@ impl AsrEngine {
             return None;
         }
         let args = build_status_args();
-        let mut cmd = Command::new(&self.config.superwhisper_bin);
+        let mut cmd = crate::proc::tokio_command(&self.config.superwhisper_bin);
         cmd.args(&args)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -321,7 +320,7 @@ impl AsrEngine {
             return None;
         }
         let args = build_read_args();
-        let mut cmd = Command::new(&self.config.superwhisper_bin);
+        let mut cmd = crate::proc::tokio_command(&self.config.superwhisper_bin);
         cmd.args(&args)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())

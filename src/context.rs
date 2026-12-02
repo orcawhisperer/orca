@@ -5,7 +5,6 @@ use std::time::Duration;
 use serde::Deserialize;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::UnixStream;
-use tokio::process::Command;
 use tokio::time::timeout;
 use tracing::debug;
 
@@ -198,8 +197,8 @@ pub async fn hyprland_dispatch(dispatcher: &str, arg: Option<&str>) -> Result<St
 }
 
 async fn run_hyprctl_dispatch_argv(args: &[&str]) -> Result<String, String> {
-    let mut cmd = Command::new("hyprctl");
-    cmd.arg("dispatch").args(args).kill_on_drop(true);
+    let mut cmd = crate::proc::tokio_command("hyprctl");
+    cmd.arg("--").arg("dispatch").args(args).kill_on_drop(true);
 
     let output = timeout(DEFAULT_DISPATCH_TIMEOUT, cmd.output())
         .await
@@ -322,7 +321,7 @@ async fn read_desktop_context_via_hyprctl(total_timeout: Duration) -> DesktopCon
 }
 
 async fn run_hyprctl_json(subcmd: &str, cmd_timeout: Duration) -> Option<String> {
-    let mut cmd = Command::new("hyprctl");
+    let mut cmd = crate::proc::tokio_command("hyprctl");
     cmd.args(["-j", subcmd]).kill_on_drop(true);
 
     let output = timeout(cmd_timeout, cmd.output()).await.ok()?.ok()?;

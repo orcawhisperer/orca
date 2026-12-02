@@ -15,30 +15,23 @@ use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use serde_json::Value;
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
+use tokio::io::BufReader;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, warn};
 
 use crate::harness::{
-    build_plain_terminal_command, build_terminal_wrapper_command, push_bounded_step,
-    resolve_uwsm_app_bin, resolve_xdg_terminal_exec_bin, spawn_detached_for_harness,
-    summarize_response, truncate_chars, truncate_utf8_bytes, validate_conversation_id,
-    HarnessAdapter, HarnessError, HarnessProgress, HarnessRunOutput, HarnessRunRequest,
-    SandboxConfig, DEFAULT_POST_RESULT_GRACE_MS, DEFAULT_SIGTERM_GRACE_MS,
-    DEFAULT_STDOUT_IDLE_TIMEOUT_SECS, MAX_FULL_RESPONSE_BYTES, MAX_STEPS, MAX_STEP_LABEL_CHARS,
-    MAX_SUMMARY_CHARS,
+    build_plain_terminal_command, build_terminal_wrapper_command_with_ctl, collect_stderr_bounded,
+    find_in_path, is_executable_file, push_bounded_step, read_bounded_line, resolve_orca_ctl_bin,
+    resolve_uwsm_app_bin, resolve_xdg_terminal_exec_bin, short_display_path,
+    spawn_bounded_stderr_drain, spawn_detached_for_harness, summarize_response,
+    terminate_process_group, truncate_chars, truncate_utf8_bytes, validate_conversation_id,
+    BoundedLine, HarnessAdapter, HarnessError, HarnessProgress, HarnessRunOutput,
+    HarnessRunRequest, SandboxConfig, DEFAULT_POST_RESULT_GRACE_MS, DEFAULT_SIGTERM_GRACE_MS,
+    DEFAULT_STDOUT_IDLE_TIMEOUT_SECS, MAX_FULL_RESPONSE_BYTES, MAX_HARNESS_LINE_BYTES, MAX_STEPS,
+    MAX_STEP_LABEL_CHARS, MAX_STREAMED_BUFFER_BYTES, MAX_SUMMARY_CHARS, STDERR_DRAIN_TIMEOUT,
 };
 use crate::types::{JobEffort, JobMode, JobStep};
-
-/// Maximum stderr bytes retained from an `agy` subprocess for error diagnostics.
-const MAX_STDERR_BYTES: usize = 4 * 1024;
-
-/// Maximum time to wait for stderr pipe EOF after the child exits before aborting the drain task.
-const STDERR_DRAIN_TIMEOUT: Duration = Duration::from_millis(500);
-
-/// Maximum streamed response bytes buffered in memory before truncating to `MAX_FULL_RESPONSE_BYTES`.
-const MAX_STREAMED_BUFFER_BYTES: usize = MAX_FULL_RESPONSE_BYTES * 2;
 
 /// Antigravity CLI (`agy`) harness adapter.
 #[derive(Debug, Clone)]
@@ -209,12 +202,6 @@ fn verify_safe_agy_argv(argv: &[String]) -> Result<(), HarnessError> {
         .iter()
         .any(|arg| arg == "--dangerously-skip-permissions");
 
-    debug_assert!(has_sandbox, "agy argv MUST always include --sandbox");
-    debug_assert!(
-        !has_dangerous,
-        "agy argv MUST NEVER include --dangerously-skip-permissions"
-    );
-
     if !has_sandbox {
         return Err(HarnessError::InvalidInput(
             "security invariant violated: missing --sandbox flag".to_string(),
@@ -230,8 +217,10 @@ fn verify_safe_agy_argv(argv: &[String]) -> Result<(), HarnessError> {
 
 /// Builds the detached terminal launch command (`(program, args)`) to run
 /// `agy --sandbox --mode <plan|accept-edits> --resume <id>` via `uwsm-app -- xdg-terminal-exec`
-/// (or direct `xdg-terminal-exec` / `$TERMINAL`).
-pub fn build_terminal_launch_command(
+/// (or direct `xdg-terminal-exec` / `$TERMINAL`), optionally wrapping via
+/// `orca-ctl exec-session --harness agy --`.
+#[allow(clippy::too_many_arguments)]
+pub fn build_terminal_launch_command_with_ctl(
     uwsm_app_bin: Option<&Path>,
     xdg_terminal_exec_bin: Option<&Path>,
     terminal_env: Option<&str>,
@@ -239,6 +228,7 @@ pub fn build_terminal_launch_command(
     conversation_id: &str,
     workdir: Option<&Path>,
     mode: JobMode,
+    orca_ctl_bin: Option<&Path>,
 ) -> Result<(PathBuf, Vec<String>), HarnessError> {
     let valid_id = validate_conversation_id(conversation_id)?;
     let mode_arg = match mode {
@@ -254,13 +244,39 @@ pub fn build_terminal_launch_command(
     ];
     verify_safe_agy_argv(&agy_flags)?;
 
-    build_terminal_wrapper_command(
+    build_terminal_wrapper_command_with_ctl(
         uwsm_app_bin,
         xdg_terminal_exec_bin,
         terminal_env,
         agy_bin,
         &agy_flags,
         workdir,
+        orca_ctl_bin,
+        Some(crate::harness::sandbox::HarnessKind::Agy),
+    )
+}
+
+/// Builds the detached terminal launch command (`(program, args)`) to run
+/// `agy --sandbox --mode <plan|accept-edits> --resume <id>` via `uwsm-app -- xdg-terminal-exec`
+/// (or direct `xdg-terminal-exec` / `$TERMINAL`).
+pub fn build_terminal_launch_command(
+    uwsm_app_bin: Option<&Path>,
+    xdg_terminal_exec_bin: Option<&Path>,
+    terminal_env: Option<&str>,
+    agy_bin: &Path,
+    conversation_id: &str,
+    workdir: Option<&Path>,
+    mode: JobMode,
+) -> Result<(PathBuf, Vec<String>), HarnessError> {
+    build_terminal_launch_command_with_ctl(
+        uwsm_app_bin,
+        xdg_terminal_exec_bin,
+        terminal_env,
+        agy_bin,
+        conversation_id,
+        workdir,
+        mode,
+        None,
     )
 }
 
@@ -327,27 +343,10 @@ impl HarnessAdapter for AgyAdapter {
             .ok_or_else(|| HarnessError::SpawnFailed("failed to capture agy stderr".to_string()))?;
 
         // Drain stderr concurrently (bounded at MAX_STDERR_BYTES) so the child can never deadlock on stderr pipe.
-        let stderr_task = tokio::spawn(async move {
-            let mut reader = stderr;
-            let mut buf = Vec::with_capacity(1024);
-            let mut chunk = [0u8; 1024];
-            loop {
-                match reader.read(&mut chunk).await {
-                    Ok(0) => break,
-                    Ok(n) => {
-                        if buf.len() < MAX_STDERR_BYTES {
-                            let take = (MAX_STDERR_BYTES - buf.len()).min(n);
-                            buf.extend_from_slice(&chunk[..take]);
-                        }
-                    }
-                    Err(_) => break,
-                }
-            }
-            String::from_utf8_lossy(&buf).trim().to_string()
-        });
+        let stderr_task = spawn_bounded_stderr_drain(stderr);
 
         let mut parser = AgyStreamParser::new(req.resume_conversation_id.clone());
-        let mut lines = BufReader::new(stdout).lines();
+        let mut stdout_reader = BufReader::new(stdout);
 
         let total_timeout = if req.timeout.is_zero() {
             Duration::from_secs(900)
@@ -405,9 +404,9 @@ impl HarnessAdapter for AgyAdapter {
                     });
                 }
 
-                line_res = lines.next_line() => {
+                line_res = read_bounded_line(&mut stdout_reader, MAX_HARNESS_LINE_BYTES) => {
                     match line_res {
-                        Ok(Some(line)) => {
+                        Ok(BoundedLine::Line(line)) => {
                             let had_result = parser.has_result();
                             if let Some(progress) = parser.feed_line(&line) {
                                 let _ = progress_tx.send(progress).await;
@@ -432,7 +431,19 @@ impl HarnessAdapter for AgyAdapter {
                                     .reset(tokio::time::Instant::now() + idle_timeout);
                             }
                         }
-                        Ok(None) => break,
+                        Ok(BoundedLine::Truncated { bytes_discarded }) => {
+                            warn!(
+                                bytes = bytes_discarded,
+                                limit = MAX_HARNESS_LINE_BYTES,
+                                "discarded oversized agy stdout line"
+                            );
+                            if !parser.has_result() {
+                                idle_sleep
+                                    .as_mut()
+                                    .reset(tokio::time::Instant::now() + idle_timeout);
+                            }
+                        }
+                        Ok(BoundedLine::Eof) => break,
                         Err(e) => {
                             terminate_process_group(&mut child, pid, self.term_grace).await;
                             stderr_task.abort();
@@ -517,9 +528,10 @@ impl HarnessAdapter for AgyAdapter {
         })?;
         let uwsm_bin = resolve_uwsm_app_bin(self.uwsm_app_bin_override.as_deref());
         let xte_bin = resolve_xdg_terminal_exec_bin(self.xdg_terminal_exec_bin_override.as_deref());
+        let orca_ctl_bin = resolve_orca_ctl_bin(None);
         let terminal_env = std::env::var("TERMINAL").ok();
 
-        let (program, args) = build_terminal_launch_command(
+        let (program, args) = build_terminal_launch_command_with_ctl(
             uwsm_bin.as_deref(),
             xte_bin.as_deref(),
             terminal_env.as_deref(),
@@ -527,6 +539,7 @@ impl HarnessAdapter for AgyAdapter {
             valid_id,
             workdir,
             mode,
+            orca_ctl_bin.as_deref(),
         )?;
 
         spawn_detached_for_harness(
@@ -549,21 +562,6 @@ impl HarnessAdapter for AgyAdapter {
             workdir,
         )?;
         spawn_detached_for_harness(&program, &args, workdir, None, &self.sandbox_config)
-    }
-}
-
-/// Awaits `stderr_task` up to `wait`, aborting it if a detached grandchild keeps stderr open.
-async fn collect_stderr_bounded(
-    mut stderr_task: tokio::task::JoinHandle<String>,
-    wait: Duration,
-) -> String {
-    match tokio::time::timeout(wait, &mut stderr_task).await {
-        Ok(Ok(s)) => s,
-        Ok(Err(_)) => String::new(),
-        Err(_) => {
-            stderr_task.abort();
-            String::new()
-        }
     }
 }
 
@@ -992,100 +990,11 @@ pub fn format_tool_step(tool_name: &str, params: Option<&Value>) -> String {
     truncate_chars(&raw, MAX_STEP_LABEL_CHARS)
 }
 
-/// Returns the last 2 path components (e.g. `src/main.rs`) for crisp drawer progress lines.
-fn short_display_path(raw: &str) -> String {
-    let parts: Vec<&str> = raw
-        .split('/')
-        .filter(|seg| !seg.is_empty())
-        .collect();
-    match parts.len() {
-        0 => raw.to_string(),
-        1 => parts[0].to_string(),
-        n => format!("{}/{}", parts[n - 2], parts[n - 1]),
-    }
-}
-
-fn find_in_path(binary: &str) -> Option<PathBuf> {
-    let path_var = std::env::var_os("PATH")?;
-    for dir in std::env::split_paths(&path_var) {
-        let candidate = dir.join(binary);
-        if is_executable_file(&candidate) {
-            return Some(candidate);
-        }
-    }
-    None
-}
-
-fn is_executable_file(path: &Path) -> bool {
-    let Ok(meta) = std::fs::metadata(path) else {
-        return false;
-    };
-    if !meta.is_file() {
-        return false;
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        meta.permissions().mode() & 0o111 != 0
-    }
-    #[cfg(not(unix))]
-    {
-        true
-    }
-}
-
-#[cfg(unix)]
-mod sys {
-    pub const SIGTERM: i32 = 15;
-    pub const SIGKILL: i32 = 9;
-
-    extern "C" {
-        pub fn kill(pid: i32, sig: i32) -> i32;
-    }
-}
-
-/// Terminates the entire POSIX process group (`-pgid`) created by `process_group(0)`:
-/// sends `SIGTERM`, waits up to `grace` for graceful exit, then escalates to `SIGKILL` and reaps.
-async fn terminate_process_group(
-    child: &mut tokio::process::Child,
-    pid: Option<u32>,
-    grace: Duration,
-) {
-    #[cfg(unix)]
-    if let Some(raw_pid) = pid {
-        if let Ok(pgid) = i32::try_from(raw_pid) {
-            if pgid > 0 {
-                // SAFETY: `pgid` is the positive process group ID we spawned with `process_group(0)`.
-                unsafe {
-                    sys::kill(-pgid, sys::SIGTERM);
-                }
-            }
-        }
-    }
-
-    if tokio::time::timeout(grace, child.wait()).await.is_ok() {
-        return;
-    }
-
-    #[cfg(unix)]
-    if let Some(raw_pid) = pid {
-        if let Ok(pgid) = i32::try_from(raw_pid) {
-            if pgid > 0 {
-                // SAFETY: `pgid` is the positive process group ID we spawned with `process_group(0)`.
-                unsafe {
-                    sys::kill(-pgid, sys::SIGKILL);
-                }
-            }
-        }
-    }
-
-    let _ = child.start_kill();
-    let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
+    use crate::harness::sys;
     use std::fs;
     #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
@@ -1152,6 +1061,21 @@ mod tests {
             Some("--dangerously-skip-permissions"),
         ));
         assert!(bad.is_err());
+
+        // verify_safe_agy_argv returns InvalidInput cleanly without panicking in debug builds.
+        let missing_sb = vec!["--mode".to_string(), "plan".to_string()];
+        assert!(matches!(
+            verify_safe_agy_argv(&missing_sb),
+            Err(HarnessError::InvalidInput(_))
+        ));
+        let dangerous = vec![
+            "--sandbox".to_string(),
+            "--dangerously-skip-permissions".to_string(),
+        ];
+        assert!(matches!(
+            verify_safe_agy_argv(&dangerous),
+            Err(HarnessError::InvalidInput(_))
+        ));
     }
 
     #[test]
@@ -1403,6 +1327,8 @@ mod tests {
 
         let adapter = AgyAdapter::with_bin(&script);
         let (tx, mut rx) = mpsc::channel(16);
+        // Uses WorkerSandboxMode::Off so this fake-script adapter test runs identically inside
+        // nested sandboxes/CI where Auto+Execute fails closed without bubblewrap.
         let req = HarnessRunRequest {
             job_id: "job-ok".to_string(),
             goal: "Check Cargo.toml".to_string(),
@@ -1411,7 +1337,7 @@ mod tests {
             effort: JobEffort::High,
             resume_conversation_id: Some("conv-prev-0001".to_string()),
             timeout: Duration::from_secs(10),
-            worker_sandbox: crate::harness::WorkerSandboxMode::Auto,
+            worker_sandbox: crate::harness::WorkerSandboxMode::Off,
             worktree_path: None,
             worktree_git_admin_dir: None,
         };
@@ -1541,6 +1467,49 @@ mod tests {
 
         let err = adapter.run_job(req, tx, cancel).await.unwrap_err();
         assert!(matches!(err, HarnessError::Stalled { .. }));
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn run_job_drains_oversized_stdout_line_and_captures_subsequent_result() {
+        let tmp = std::env::temp_dir().join(format!("orca-agy-huge-line-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&tmp).unwrap();
+        let script = tmp.join("huge-line-agy.sh");
+        // Emits a >1 MiB stdout line (exceeding MAX_HARNESS_LINE_BYTES) followed by a valid result.
+        fs::write(
+            &script,
+            "#!/bin/sh\n\
+             printf '{\"event\":\"init\",\"conversation_id\":\"conv-huge-01\",\"init\":{\"permission_mode\":\"plan\"}}\\n'\n\
+             head -c 1100000 /dev/zero | tr '\\0' 'a'\n\
+             printf '\\n'\n\
+             printf '{\"event\":\"result\",\"result\":{\"conversation_id\":\"conv-huge-01\",\"status\":\"SUCCESS\",\"response\":\"Recovered cleanly after oversized line.\"}}\\n'\n",
+        )
+        .unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let adapter = AgyAdapter::with_bin(&script);
+        let (tx, _rx) = mpsc::channel(16);
+        let req = HarnessRunRequest {
+            job_id: "job-huge-line".to_string(),
+            goal: "handle oversized stdout line".to_string(),
+            workdir: tmp.clone(),
+            mode: JobMode::Plan,
+            effort: JobEffort::Low,
+            resume_conversation_id: None,
+            timeout: Duration::from_secs(10),
+            worker_sandbox: crate::harness::WorkerSandboxMode::Off,
+            worktree_path: None,
+            worktree_git_admin_dir: None,
+        };
+
+        let out = adapter
+            .run_job(req, tx, CancellationToken::new())
+            .await
+            .expect("adapter should drain >1 MiB line and capture following result");
+        assert_eq!(out.conversation_id.as_deref(), Some("conv-huge-01"));
+        assert_eq!(out.summary, "Recovered cleanly after oversized line.");
 
         let _ = fs::remove_dir_all(&tmp);
     }

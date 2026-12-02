@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
-use tokio::process::{Child, ChildStdin, ChildStdout, Command};
+use tokio::process::{Child, ChildStdin, ChildStdout};
 use tokio::sync::Mutex as AsyncMutex;
 use tracing::{debug, info, warn};
 
@@ -40,7 +40,7 @@ struct PiperWorker {
 
 impl PiperWorker {
     fn spawn(piper_bin: &Path, model_path: &Path) -> Result<Self, TtsError> {
-        let mut child = Command::new(piper_bin)
+        let mut child = crate::proc::tokio_command(piper_bin)
             .arg("--model")
             .arg(model_path)
             .arg("--output-raw")

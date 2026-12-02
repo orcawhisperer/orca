@@ -619,7 +619,7 @@ pub async fn fetch_coredump_excerpt(pid: u32) -> String {
         return String::new();
     }
     let pid_arg = pid.to_string();
-    let mut child = match tokio::process::Command::new("coredumpctl")
+    let mut child = match crate::proc::tokio_command("coredumpctl")
         .args(["info", "--no-pager", &pid_arg])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())

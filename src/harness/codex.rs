@@ -17,21 +17,21 @@ use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use serde_json::Value;
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
+use tokio::io::BufReader;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
-use tracing::debug;
+use tracing::{debug, warn};
 
 use crate::harness::{
-    build_plain_terminal_command, build_terminal_wrapper_command, collect_stderr_bounded,
+    build_plain_terminal_command, build_terminal_wrapper_command_with_ctl, collect_stderr_bounded,
     find_in_path, format_generic_tool_step, is_executable_file, push_bounded_step,
-    resolve_uwsm_app_bin, resolve_xdg_terminal_exec_bin, short_display_path,
-    spawn_detached_for_harness, summarize_response, terminate_process_group, truncate_chars,
-    truncate_utf8_bytes, validate_conversation_id, HarnessAdapter, HarnessError, HarnessProgress,
-    HarnessRunOutput, HarnessRunRequest, SandboxConfig, DEFAULT_POST_RESULT_GRACE_MS,
-    DEFAULT_SIGTERM_GRACE_MS, DEFAULT_STDOUT_IDLE_TIMEOUT_SECS, MAX_FULL_RESPONSE_BYTES,
-    MAX_STDERR_BYTES, MAX_STEPS, MAX_STEP_LABEL_CHARS, MAX_STREAMED_BUFFER_BYTES,
-    MAX_SUMMARY_CHARS, STDERR_DRAIN_TIMEOUT,
+    read_bounded_line, resolve_orca_ctl_bin, resolve_uwsm_app_bin, resolve_xdg_terminal_exec_bin,
+    short_display_path, spawn_bounded_stderr_drain, spawn_detached_for_harness, summarize_response,
+    terminate_process_group, truncate_chars, truncate_utf8_bytes, validate_conversation_id,
+    BoundedLine, HarnessAdapter, HarnessError, HarnessProgress, HarnessRunOutput,
+    HarnessRunRequest, SandboxConfig, DEFAULT_POST_RESULT_GRACE_MS, DEFAULT_SIGTERM_GRACE_MS,
+    DEFAULT_STDOUT_IDLE_TIMEOUT_SECS, MAX_FULL_RESPONSE_BYTES, MAX_HARNESS_LINE_BYTES, MAX_STEPS,
+    MAX_STEP_LABEL_CHARS, MAX_STREAMED_BUFFER_BYTES, MAX_SUMMARY_CHARS, STDERR_DRAIN_TIMEOUT,
 };
 use crate::types::{JobMode, JobStep};
 
@@ -239,7 +239,6 @@ pub fn verify_safe_codex_argv(argv: &[String]) -> Result<(), HarnessError> {
             || lower.contains("dangerously-bypass");
 
         if forbidden {
-            debug_assert!(false, "forbidden codex flag detected: {arg}");
             return Err(HarnessError::InvalidInput(format!(
                 "security invariant violated: forbidden codex flag '{arg}'"
             )));
@@ -247,13 +246,11 @@ pub fn verify_safe_codex_argv(argv: &[String]) -> Result<(), HarnessError> {
 
         if arg == "--sandbox" || arg == "-s" {
             let Some(val) = flags.get(i + 1).map(String::as_str) else {
-                debug_assert!(false, "codex --sandbox missing value");
                 return Err(HarnessError::InvalidInput(
                     "security invariant violated: --sandbox missing value".to_string(),
                 ));
             };
             if val != "read-only" && val != "workspace-write" {
-                debug_assert!(false, "forbidden codex --sandbox value: {val}");
                 return Err(HarnessError::InvalidInput(format!(
                     "security invariant violated: disallowed codex --sandbox '{val}'"
                 )));
@@ -268,7 +265,6 @@ pub fn verify_safe_codex_argv(argv: &[String]) -> Result<(), HarnessError> {
             .or_else(|| arg.strip_prefix("-s="))
         {
             if val != "read-only" && val != "workspace-write" {
-                debug_assert!(false, "forbidden codex --sandbox value: {val}");
                 return Err(HarnessError::InvalidInput(format!(
                     "security invariant violated: disallowed codex --sandbox '{val}'"
                 )));
@@ -280,7 +276,6 @@ pub fn verify_safe_codex_argv(argv: &[String]) -> Result<(), HarnessError> {
     }
 
     if sandbox_count != 1 {
-        debug_assert!(false, "codex argv MUST contain exactly one --sandbox flag");
         return Err(HarnessError::InvalidInput(format!(
             "security invariant violated: expected exactly one --sandbox flag, found {sandbox_count}"
         )));
@@ -290,8 +285,10 @@ pub fn verify_safe_codex_argv(argv: &[String]) -> Result<(), HarnessError> {
 }
 
 /// Builds the detached terminal launch command (`(program, args)`) to run
-/// `codex resume --sandbox <read-only|workspace-write> -- <id>`.
-pub fn build_codex_terminal_launch_command(
+/// `codex resume --sandbox <read-only|workspace-write> -- <id>`, optionally wrapping via
+/// `orca-ctl exec-session --harness codex --`.
+#[allow(clippy::too_many_arguments)]
+pub fn build_codex_terminal_launch_command_with_ctl(
     uwsm_app_bin: Option<&Path>,
     xdg_terminal_exec_bin: Option<&Path>,
     terminal_env: Option<&str>,
@@ -299,6 +296,7 @@ pub fn build_codex_terminal_launch_command(
     conversation_id: &str,
     workdir: Option<&Path>,
     mode: JobMode,
+    orca_ctl_bin: Option<&Path>,
 ) -> Result<(PathBuf, Vec<String>), HarnessError> {
     let valid_id = validate_conversation_id(conversation_id)?;
     let sandbox_arg = match mode {
@@ -314,13 +312,38 @@ pub fn build_codex_terminal_launch_command(
     ];
     verify_safe_codex_argv(&codex_flags)?;
 
-    build_terminal_wrapper_command(
+    build_terminal_wrapper_command_with_ctl(
         uwsm_app_bin,
         xdg_terminal_exec_bin,
         terminal_env,
         codex_bin,
         &codex_flags,
         workdir,
+        orca_ctl_bin,
+        Some(crate::harness::sandbox::HarnessKind::Codex),
+    )
+}
+
+/// Builds the detached terminal launch command (`(program, args)`) to run
+/// `codex resume --sandbox <read-only|workspace-write> -- <id>`.
+pub fn build_codex_terminal_launch_command(
+    uwsm_app_bin: Option<&Path>,
+    xdg_terminal_exec_bin: Option<&Path>,
+    terminal_env: Option<&str>,
+    codex_bin: &Path,
+    conversation_id: &str,
+    workdir: Option<&Path>,
+    mode: JobMode,
+) -> Result<(PathBuf, Vec<String>), HarnessError> {
+    build_codex_terminal_launch_command_with_ctl(
+        uwsm_app_bin,
+        xdg_terminal_exec_bin,
+        terminal_env,
+        codex_bin,
+        conversation_id,
+        workdir,
+        mode,
+        None,
     )
 }
 
@@ -384,27 +407,10 @@ impl HarnessAdapter for CodexAdapter {
             HarnessError::SpawnFailed("failed to capture codex stderr".to_string())
         })?;
 
-        let stderr_task = tokio::spawn(async move {
-            let mut reader = stderr;
-            let mut buf = Vec::with_capacity(1024);
-            let mut chunk = [0u8; 1024];
-            loop {
-                match reader.read(&mut chunk).await {
-                    Ok(0) => break,
-                    Ok(n) => {
-                        if buf.len() < MAX_STDERR_BYTES {
-                            let take = (MAX_STDERR_BYTES - buf.len()).min(n);
-                            buf.extend_from_slice(&chunk[..take]);
-                        }
-                    }
-                    Err(_) => break,
-                }
-            }
-            String::from_utf8_lossy(&buf).trim().to_string()
-        });
+        let stderr_task = spawn_bounded_stderr_drain(stderr);
 
         let mut parser = CodexStreamParser::new(req.resume_conversation_id.clone());
-        let mut lines = BufReader::new(stdout).lines();
+        let mut stdout_reader = BufReader::new(stdout);
 
         let total_timeout = if req.timeout.is_zero() {
             Duration::from_secs(900)
@@ -460,9 +466,9 @@ impl HarnessAdapter for CodexAdapter {
                     });
                 }
 
-                line_res = lines.next_line() => {
+                line_res = read_bounded_line(&mut stdout_reader, MAX_HARNESS_LINE_BYTES) => {
                     match line_res {
-                        Ok(Some(line)) => {
+                        Ok(BoundedLine::Line(line)) => {
                             let had_result = parser.has_result();
                             if let Some(progress) = parser.feed_line(&line) {
                                 let _ = progress_tx.send(progress).await;
@@ -479,7 +485,19 @@ impl HarnessAdapter for CodexAdapter {
                                     .reset(tokio::time::Instant::now() + idle_timeout);
                             }
                         }
-                        Ok(None) => break,
+                        Ok(BoundedLine::Truncated { bytes_discarded }) => {
+                            warn!(
+                                bytes = bytes_discarded,
+                                limit = MAX_HARNESS_LINE_BYTES,
+                                "discarded oversized codex stdout line"
+                            );
+                            if !parser.has_result() {
+                                idle_sleep
+                                    .as_mut()
+                                    .reset(tokio::time::Instant::now() + idle_timeout);
+                            }
+                        }
+                        Ok(BoundedLine::Eof) => break,
                         Err(e) => {
                             terminate_process_group(&mut child, pid, self.term_grace).await;
                             stderr_task.abort();
@@ -563,9 +581,10 @@ impl HarnessAdapter for CodexAdapter {
         })?;
         let uwsm_bin = resolve_uwsm_app_bin(self.uwsm_app_bin_override.as_deref());
         let xte_bin = resolve_xdg_terminal_exec_bin(self.xdg_terminal_exec_bin_override.as_deref());
+        let orca_ctl_bin = resolve_orca_ctl_bin(None);
         let terminal_env = std::env::var("TERMINAL").ok();
 
-        let (program, args) = build_codex_terminal_launch_command(
+        let (program, args) = build_codex_terminal_launch_command_with_ctl(
             uwsm_bin.as_deref(),
             xte_bin.as_deref(),
             terminal_env.as_deref(),
@@ -573,6 +592,7 @@ impl HarnessAdapter for CodexAdapter {
             valid_id,
             workdir,
             mode,
+            orca_ctl_bin.as_deref(),
         )?;
 
         spawn_detached_for_harness(
@@ -991,13 +1011,12 @@ mod tests {
 
         for raw in forbidden_cases {
             let argv: Vec<String> = raw.into_iter().map(ToOwned::to_owned).collect();
-            let res = std::panic::catch_unwind(|| verify_safe_codex_argv(&argv));
-            let rejected = match res {
-                Err(_) => true,
-                Ok(Err(_)) => true,
-                Ok(Ok(())) => false,
-            };
-            assert!(rejected, "expected rejection for codex argv: {argv:?}");
+            let err = verify_safe_codex_argv(&argv)
+                .expect_err(&format!("expected rejection for codex argv: {argv:?}"));
+            assert!(
+                matches!(err, HarnessError::InvalidInput(_)),
+                "expected InvalidInput for codex argv {argv:?}, got: {err:?}"
+            );
         }
 
         // Prompt containing forbidden flag words AFTER `--` is strictly positional and safe.

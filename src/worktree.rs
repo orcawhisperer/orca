@@ -23,9 +23,10 @@
 //!   (non-symlink direct child) and `branch` strictly starts with `orca/job-` BEFORE any removal.
 
 use std::fs;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
 use thiserror::Error;
 use tracing::warn;
@@ -37,6 +38,10 @@ pub const MAX_DIFF_PREVIEW_BYTES: usize = 8 * 1024;
 
 /// Mandatory branch prefix for all Orca-managed temporary worktree branches.
 pub const WORKTREE_BRANCH_PREFIX: &str = "orca/job-";
+
+/// Hard wall-clock timeout for every git subprocess spawned by worktree operations so a hung git
+/// invocation can never wedge `orcad`.
+pub const WORKTREE_GIT_TIMEOUT: Duration = Duration::from_secs(30);
 
 const TRUNCATION_SUFFIX: &str = "\n... (diff truncated at 8 KiB)";
 
@@ -1179,24 +1184,146 @@ fn ensure_dir_0700(path: &Path) -> std::io::Result<()> {
 }
 
 fn base_safe_git() -> Command {
-    let mut cmd = Command::new("git");
+    let mut cmd = crate::proc::std_command("git");
     cmd.args(SAFE_GIT_CONFIG_ARGS)
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("GIT_CONFIG_NOSYSTEM", "1");
     cmd
 }
 
+fn kill_child_process_group(child: &mut std::process::Child, pid: u32) {
+    #[cfg(unix)]
+    if let Ok(pgid) = i32::try_from(pid) {
+        if pgid > 0 {
+            // SAFETY: `pgid` is the positive process group ID created via `process_group(0)`.
+            unsafe {
+                crate::harness::sys::kill(-pgid, crate::harness::sys::SIGKILL);
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = pid;
+
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+/// Runs `cmd` with concurrent stdout/stderr draining, optional stdin piping, and a hard
+/// wall-clock `timeout` that terminates the child's entire POSIX process group on timeout.
+fn run_command_with_timeout(
+    cmd: &mut Command,
+    stdin_bytes: Option<&[u8]>,
+    timeout: Duration,
+) -> Result<std::process::Output, WorktreeError> {
+    cmd.stdin(if stdin_bytes.is_some() {
+        Stdio::piped()
+    } else {
+        Stdio::null()
+    })
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped());
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+
+    let mut child = cmd.spawn().map_err(WorktreeError::Io)?;
+    let pid = child.id();
+
+    let stdout_handle = child.stdout.take().map(|mut stdout| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = stdout.read_to_end(&mut buf);
+            buf
+        })
+    });
+    let stderr_handle = child.stderr.take().map(|mut stderr| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = stderr.read_to_end(&mut buf);
+            buf
+        })
+    });
+    let writer_handle = match (stdin_bytes, child.stdin.take()) {
+        (Some(bytes), Some(mut stdin)) => {
+            let payload = bytes.to_vec();
+            Some(std::thread::spawn(move || {
+                // Ignore BrokenPipe if `git apply --check` exits early on a conflict;
+                // the exit status and stderr are authoritative.
+                let _ = stdin.write_all(&payload);
+                drop(stdin);
+            }))
+        }
+        _ => None,
+    };
+
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    kill_child_process_group(&mut child, pid);
+                    if let Some(h) = writer_handle {
+                        let _ = h.join();
+                    }
+                    if let Some(h) = stdout_handle {
+                        let _ = h.join();
+                    }
+                    if let Some(h) = stderr_handle {
+                        let _ = h.join();
+                    }
+                    let label = if timeout.as_secs() > 0 {
+                        format!("{}s", timeout.as_secs())
+                    } else {
+                        format!("{}ms", timeout.as_millis())
+                    };
+                    return Err(WorktreeError::GitFailed(format!(
+                        "git command timed out after {label}"
+                    )));
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Err(err) => {
+                kill_child_process_group(&mut child, pid);
+                if let Some(h) = writer_handle {
+                    let _ = h.join();
+                }
+                if let Some(h) = stdout_handle {
+                    let _ = h.join();
+                }
+                if let Some(h) = stderr_handle {
+                    let _ = h.join();
+                }
+                return Err(WorktreeError::Io(err));
+            }
+        }
+    };
+
+    if let Some(h) = writer_handle {
+        let _ = h.join();
+    }
+    let stdout = stdout_handle
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
+    let stderr = stderr_handle
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
+
+    Ok(std::process::Output {
+        status,
+        stdout,
+        stderr,
+    })
+}
+
 /// Runs a hardened git command inside the trusted user repository `repo_root`.
 fn git_cmd_in_repo(repo_dir: &Path, args: &[&str]) -> Result<std::process::Output, WorktreeError> {
-    base_safe_git()
-        .arg("-C")
-        .arg(repo_dir)
-        .args(args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .output()
-        .map_err(WorktreeError::Io)
+    let mut cmd = base_safe_git();
+    cmd.arg("-C").arg(repo_dir).args(args);
+    run_command_with_timeout(&mut cmd, None, WORKTREE_GIT_TIMEOUT)
 }
 
 /// Runs a hardened git command strictly against a trusted `--git-dir` (no work-tree discovery).
@@ -1204,16 +1331,12 @@ fn git_cmd_with_git_dir(
     git_dir: &Path,
     args: &[&str],
 ) -> Result<std::process::Output, WorktreeError> {
-    base_safe_git()
-        .arg("--git-dir")
+    let mut cmd = base_safe_git();
+    cmd.arg("--git-dir")
         .arg(git_dir)
         .args(args)
-        .env("GIT_DISCOVERY_ACROSS_FILESYSTEM", "0")
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .output()
-        .map_err(WorktreeError::Io)
+        .env("GIT_DISCOVERY_ACROSS_FILESYSTEM", "0");
+    run_command_with_timeout(&mut cmd, None, WORKTREE_GIT_TIMEOUT)
 }
 
 /// Runs a hardened git command against a trusted `--git-dir` and explicit `GIT_INDEX_FILE`.
@@ -1222,17 +1345,13 @@ fn git_cmd_with_git_dir_index(
     index_file: &Path,
     args: &[&str],
 ) -> Result<std::process::Output, WorktreeError> {
-    base_safe_git()
-        .arg("--git-dir")
+    let mut cmd = base_safe_git();
+    cmd.arg("--git-dir")
         .arg(git_dir)
         .args(args)
         .env("GIT_INDEX_FILE", index_file)
-        .env("GIT_DISCOVERY_ACROSS_FILESYSTEM", "0")
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .output()
-        .map_err(WorktreeError::Io)
+        .env("GIT_DISCOVERY_ACROSS_FILESYSTEM", "0");
+    run_command_with_timeout(&mut cmd, None, WORKTREE_GIT_TIMEOUT)
 }
 
 /// Runs a hardened git command with explicit trusted `--git-dir`, `--work-tree`, and
@@ -1243,54 +1362,28 @@ fn git_cmd_with_worktree_index(
     index_file: &Path,
     args: &[&str],
 ) -> Result<std::process::Output, WorktreeError> {
-    base_safe_git()
-        .arg("--git-dir")
+    let mut cmd = base_safe_git();
+    cmd.arg("--git-dir")
         .arg(git_dir)
         .arg("--work-tree")
         .arg(work_tree)
         .args(args)
         .env("GIT_INDEX_FILE", index_file)
-        .env("GIT_DISCOVERY_ACROSS_FILESYSTEM", "0")
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .output()
-        .map_err(WorktreeError::Io)
+        .env("GIT_DISCOVERY_ACROSS_FILESYSTEM", "0");
+    run_command_with_timeout(&mut cmd, None, WORKTREE_GIT_TIMEOUT)
 }
 
-/// Pipes `stdin_bytes` to a hardened git command on a dedicated OS thread while the caller drains
-/// stdout/stderr concurrently via `wait_with_output()`, avoiding both >64 KiB pipe deadlocks and
-/// `BrokenPipe` errors masking `ApplyConflict` on early-exiting `git apply --check`.
+/// Pipes `stdin_bytes` to a hardened git command on a dedicated OS thread while draining
+/// stdout/stderr concurrently under `WORKTREE_GIT_TIMEOUT`, avoiding both >64 KiB pipe deadlocks
+/// and `BrokenPipe` errors masking `ApplyConflict` on early-exiting `git apply --check`.
 fn git_cmd_with_stdin(
     repo_dir: &Path,
     args: &[&str],
     stdin_bytes: &[u8],
 ) -> Result<std::process::Output, WorktreeError> {
-    let mut child = base_safe_git()
-        .arg("-C")
-        .arg(repo_dir)
-        .args(args)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(WorktreeError::Io)?;
-
-    let writer_handle = child.stdin.take().map(|mut stdin| {
-        let payload = stdin_bytes.to_vec();
-        std::thread::spawn(move || {
-            // Ignore BrokenPipe if `git apply --check` exits early on a conflict;
-            // the exit status and stderr captured by `wait_with_output()` are authoritative.
-            let _ = stdin.write_all(&payload);
-            drop(stdin);
-        })
-    });
-
-    let output = child.wait_with_output().map_err(WorktreeError::Io)?;
-    if let Some(handle) = writer_handle {
-        let _ = handle.join();
-    }
-    Ok(output)
+    let mut cmd = base_safe_git();
+    cmd.arg("-C").arg(repo_dir).args(args);
+    run_command_with_timeout(&mut cmd, Some(stdin_bytes), WORKTREE_GIT_TIMEOUT)
 }
 
 fn stderr_summary(stderr: &[u8]) -> String {
@@ -1815,5 +1908,93 @@ mod tests {
 
         let _ = discard_worktree_in_root(&repo, &wt1.worktree_path, &wt1.branch, &wt_root);
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn base_safe_git_scrubs_provider_keys_and_orca_vars() {
+        use std::ffi::OsString;
+
+        struct ScopedEnvs(Vec<(&'static str, Option<OsString>)>);
+        impl ScopedEnvs {
+            fn set(pairs: &[(&'static str, &str)]) -> Self {
+                let mut saved = Vec::with_capacity(pairs.len());
+                for &(k, v) in pairs {
+                    saved.push((k, std::env::var_os(k)));
+                    std::env::set_var(k, v);
+                }
+                Self(saved)
+            }
+        }
+        impl Drop for ScopedEnvs {
+            fn drop(&mut self) {
+                for (k, prev) in self.0.drain(..).rev() {
+                    match prev {
+                        Some(val) => std::env::set_var(k, val),
+                        None => std::env::remove_var(k),
+                    }
+                }
+            }
+        }
+
+        let _env_lock = crate::proc::ENV_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let custom_key = "CUSTOM_BRAIN_API_KEY_WORKTREE_TEST";
+        crate::proc::register_extra_scrubbed_env_var(custom_key);
+        let _guard = ScopedEnvs::set(&[
+            ("GEMINI_API_KEY", "wt-secret-gemini"),
+            ("GOOGLE_API_KEY", "wt-secret-google"),
+            ("ANTHROPIC_API_KEY", "wt-secret-anthropic"),
+            ("ANTHROPIC_WORKSPACE_ID", "wt-secret-workspace"),
+            ("OPENAI_API_KEY", "wt-secret-openai"),
+            ("OPENROUTER_API_KEY", "wt-secret-openrouter"),
+            ("OLLAMA_API_KEY", "wt-secret-ollama"),
+            ("ORCA_WORKTREE_SECRET", "wt-secret-orca"),
+            (custom_key, "wt-secret-custom"),
+        ]);
+
+        let cmd = base_safe_git();
+        let removed: Vec<String> = cmd
+            .get_envs()
+            .filter(|(_, v)| v.is_none())
+            .map(|(k, _)| k.to_string_lossy().into_owned())
+            .collect();
+
+        for key in [
+            "GEMINI_API_KEY",
+            "GOOGLE_API_KEY",
+            "ANTHROPIC_API_KEY",
+            "ANTHROPIC_WORKSPACE_ID",
+            "OPENAI_API_KEY",
+            "OPENROUTER_API_KEY",
+            "OLLAMA_API_KEY",
+            "ORCA_WORKTREE_SECRET",
+            custom_key,
+        ] {
+            assert!(
+                removed.iter().any(|k| k == key),
+                "base_safe_git must remove {key}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_command_with_timeout_kills_hung_subprocess_group() {
+        let mut cmd = Command::new("/bin/sh");
+        cmd.args(["-c", "sleep 30 & sleep 30"]);
+        let started = Instant::now();
+        let err = run_command_with_timeout(&mut cmd, None, Duration::from_millis(150)).unwrap_err();
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "hung subprocess exceeded timeout guard: {:?}",
+            started.elapsed()
+        );
+        match err {
+            WorktreeError::GitFailed(msg) => {
+                assert!(msg.contains("timed out"), "unexpected timeout message: {msg}");
+            }
+            other => panic!("expected WorktreeError::GitFailed timeout, got: {other:?}"),
+        }
     }
 }

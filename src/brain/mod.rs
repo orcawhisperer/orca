@@ -10,12 +10,14 @@ pub mod orchestrator;
 pub mod types;
 
 use std::net::{Ipv4Addr, Ipv6Addr};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
+use tracing::warn;
 
 use crate::types::{BrainProviderKind, Config};
 
@@ -33,8 +35,8 @@ pub use orchestrator::{
     join_heard_sentences, parse_browser_field_text_json, reply_admits_failure,
     reply_claims_approval_overlay, synthesize_fallback_reply, tool_declarations,
     watch_to_cancel_token, BrainOrchestrator, ConversationHistory, HistoryTurn,
-    OrchestratorConfig, PendingInterruptionContext, SentenceSplitter, SseParser,
-    DEFAULT_SYSTEM_PROMPT,
+    OrchestratorConfig, PendingInterruptionContext, SentenceSplitter, SseFrame, SseParser,
+    DEFAULT_SYSTEM_PROMPT, MAX_SSE_BUFFER_BYTES,
 };
 pub use types::{
     BrainCapabilities, BrainError, BrainJsonOutput, BrainJsonRequest, BrainRole,
@@ -142,6 +144,18 @@ pub(crate) fn build_provider_http_client(
         .map_err(|e| GeminiError::ClientInit(e.to_string()))
 }
 
+/// Default maximum buffered HTTP response body size (4 MiB) for non-streaming provider calls.
+pub(crate) const MAX_HTTP_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
+
+/// Maximum UTF-8 byte length kept for extracted API error messages.
+pub(crate) const MAX_API_ERROR_BODY_BYTES: usize = 512;
+
+/// Maximum automatic transient retries before any streamed response delta has been emitted.
+pub(crate) const MAX_TRANSIENT_RETRIES: usize = 2;
+
+const MAX_RETRY_AFTER: Duration = Duration::from_secs(2);
+const RETRY_BASE_BACKOFF_MS: [u64; MAX_TRANSIENT_RETRIES] = [200, 500];
+
 /// Redacts full URL paths/query strings from `reqwest::Error` messages while keeping hostnames.
 pub(crate) fn sanitize_reqwest_error(err: &reqwest::Error, fallback_host: &str) -> String {
     let mut msg = err.to_string();
@@ -153,6 +167,216 @@ pub(crate) fn sanitize_reqwest_error(err: &reqwest::Error, fallback_host: &str) 
         }
     }
     msg
+}
+
+/// Extracts a concise, UTF-8-safe human-readable error message from a provider JSON or plain-text
+/// error body (capped at [`MAX_API_ERROR_BODY_BYTES`]).
+pub(crate) fn extract_api_error_message(body: &str) -> String {
+    if let Ok(val) = serde_json::from_str::<serde_json::Value>(body) {
+        if let Some(msg) = val
+            .get("error")
+            .and_then(|e| e.get("message"))
+            .and_then(serde_json::Value::as_str)
+        {
+            return orchestrator::truncate_str(msg, MAX_API_ERROR_BODY_BYTES).to_string();
+        }
+        if let Some(msg) = val.get("message").and_then(serde_json::Value::as_str) {
+            return orchestrator::truncate_str(msg, MAX_API_ERROR_BODY_BYTES).to_string();
+        }
+    }
+    let trimmed = body.trim();
+    if trimmed.is_empty() {
+        "empty error body".to_string()
+    } else {
+        orchestrator::truncate_str(trimmed, MAX_API_ERROR_BODY_BYTES).to_string()
+    }
+}
+
+/// Streams an HTTP response body via [`reqwest::Response::chunk`] up to `max_bytes`, honoring both
+/// `cancel` and an overall `deadline` so hostile or runaway responses cannot OOM `orcad`.
+pub(crate) async fn read_bounded_response_text(
+    mut resp: reqwest::Response,
+    max_bytes: usize,
+    deadline: tokio::time::Instant,
+    cancel: &CancellationToken,
+    provider: &str,
+) -> Result<String, GeminiError> {
+    if cancel.is_cancelled() {
+        return Err(GeminiError::Cancelled);
+    }
+    if let Some(content_len) = resp.content_length() {
+        if content_len > max_bytes as u64 {
+            return Err(GeminiError::Parse(format!(
+                "{provider} response body ({content_len} bytes) exceeds maximum size of {max_bytes} bytes"
+            )));
+        }
+    }
+
+    let initial_cap = resp
+        .content_length()
+        .map(|len| (len as usize).min(64 * 1024).min(max_bytes))
+        .unwrap_or(0);
+    let mut buf: Vec<u8> = Vec::with_capacity(initial_cap);
+
+    loop {
+        let next_chunk = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return Err(GeminiError::Cancelled),
+            res = tokio::time::timeout_at(deadline, resp.chunk()) => {
+                res.map_err(|_| GeminiError::Timeout(0))?
+                    .map_err(|e| GeminiError::Transport(sanitize_reqwest_error(&e, provider)))?
+            }
+        };
+
+        let Some(chunk) = next_chunk else {
+            break;
+        };
+
+        if buf.len().saturating_add(chunk.len()) > max_bytes {
+            return Err(GeminiError::Parse(format!(
+                "{provider} response body exceeds maximum size of {max_bytes} bytes"
+            )));
+        }
+        buf.extend_from_slice(&chunk);
+    }
+
+    Ok(String::from_utf8(buf)
+        .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned()))
+}
+
+/// Returns `true` for transient HTTP status codes eligible for pre-stream retry.
+pub(crate) fn is_retryable_http_status(status: reqwest::StatusCode) -> bool {
+    matches!(status.as_u16(), 429 | 500 | 502 | 503 | 504)
+}
+
+fn is_retryable_transport_error(err: &reqwest::Error) -> bool {
+    err.is_timeout() || err.is_connect() || err.is_request()
+}
+
+fn parse_retry_after_header(headers: &reqwest::header::HeaderMap) -> Option<Duration> {
+    let raw = headers
+        .get(reqwest::header::RETRY_AFTER)?
+        .to_str()
+        .ok()?
+        .trim();
+    if raw.is_empty() {
+        return None;
+    }
+    if let Ok(secs) = raw.parse::<u64>() {
+        return Some(Duration::from_secs(secs).min(MAX_RETRY_AFTER));
+    }
+    if let Ok(dt) = chrono::DateTime::parse_from_rfc2822(raw) {
+        let delta = dt
+            .with_timezone(&chrono::Utc)
+            .signed_duration_since(chrono::Utc::now());
+        let secs = delta.num_seconds().max(0) as u64;
+        return Some(Duration::from_secs(secs).min(MAX_RETRY_AFTER));
+    }
+    None
+}
+
+fn next_retry_jitter_ms() -> u64 {
+    static JITTER_SEQ: AtomicU64 = AtomicU64::new(0);
+    (JITTER_SEQ.fetch_add(1, Ordering::Relaxed).wrapping_mul(37)) % 51
+}
+
+fn compute_retry_delay(attempt: usize, retry_after: Option<Duration>) -> Duration {
+    if let Some(ra) = retry_after {
+        return ra.min(MAX_RETRY_AFTER);
+    }
+    let base_ms = RETRY_BASE_BACKOFF_MS.get(attempt).copied().unwrap_or(500);
+    Duration::from_millis(base_ms.saturating_add(next_retry_jitter_ms())).min(MAX_RETRY_AFTER)
+}
+
+/// Sends an HTTP provider request with bounded retry on transient `429` / `5xx` responses or
+/// pre-response transport errors, strictly BEFORE any response body or streamed delta is read.
+///
+/// Honors `cancel`, `Retry-After` headers (capped at 2s), deterministic bounded backoff with small
+/// jitter (`200ms`, `500ms`), and the overall per-round `deadline`.
+pub(crate) async fn send_with_transient_retry<F>(
+    mut make_request: F,
+    timeout: Duration,
+    deadline: tokio::time::Instant,
+    cancel: &CancellationToken,
+    provider: &str,
+) -> Result<reqwest::Response, GeminiError>
+where
+    F: FnMut() -> reqwest::RequestBuilder,
+{
+    for attempt in 0..=MAX_TRANSIENT_RETRIES {
+        if cancel.is_cancelled() {
+            return Err(GeminiError::Cancelled);
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return Err(GeminiError::Timeout(timeout.as_secs()));
+        }
+
+        let send_res = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return Err(GeminiError::Cancelled),
+            res = tokio::time::timeout_at(deadline, make_request().send()) => res,
+        };
+
+        match send_res {
+            Ok(Ok(resp)) => {
+                if is_retryable_http_status(resp.status()) && attempt < MAX_TRANSIENT_RETRIES {
+                    let retry_after = parse_retry_after_header(resp.headers());
+                    let delay = compute_retry_delay(attempt, retry_after);
+                    let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+                    if remaining.is_zero() || delay >= remaining {
+                        return Ok(resp);
+                    }
+                    warn!(
+                        provider,
+                        status = resp.status().as_u16(),
+                        attempt = attempt + 1,
+                        delay_ms = delay.as_millis() as u64,
+                        "transient provider HTTP status; retrying before response body"
+                    );
+                    drop(resp);
+                    tokio::select! {
+                        biased;
+                        _ = cancel.cancelled() => return Err(GeminiError::Cancelled),
+                        _ = tokio::time::sleep(delay) => {}
+                    }
+                    continue;
+                }
+                return Ok(resp);
+            }
+            Ok(Err(err)) => {
+                if is_retryable_transport_error(&err) && attempt < MAX_TRANSIENT_RETRIES {
+                    let delay = compute_retry_delay(attempt, None);
+                    let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+                    if remaining.is_zero() || delay >= remaining {
+                        return Err(GeminiError::Transport(sanitize_reqwest_error(
+                            &err, provider,
+                        )));
+                    }
+                    warn!(
+                        provider,
+                        attempt = attempt + 1,
+                        delay_ms = delay.as_millis() as u64,
+                        error = %sanitize_reqwest_error(&err, provider),
+                        "transient provider transport failure before response; retrying"
+                    );
+                    tokio::select! {
+                        biased;
+                        _ = cancel.cancelled() => return Err(GeminiError::Cancelled),
+                        _ = tokio::time::sleep(delay) => {}
+                    }
+                    continue;
+                }
+                return Err(GeminiError::Transport(sanitize_reqwest_error(
+                    &err, provider,
+                )));
+            }
+            Err(_) => {
+                return Err(GeminiError::Timeout(timeout.as_secs()));
+            }
+        }
+    }
+
+    Err(GeminiError::Timeout(timeout.as_secs()))
 }
 
 /// Provider-agnostic LLM backend trait implemented by Gemini and future cloud/local providers.
@@ -417,5 +641,204 @@ mod tests {
             build_brain_from_config(&bad_cfg),
             Err(GeminiError::ClientInit(_))
         ));
+    }
+
+    #[test]
+    fn extract_api_error_message_handles_json_plain_empty_and_truncation() {
+        assert_eq!(
+            extract_api_error_message(r#"{"error":{"message":"Quota exceeded"}}"#),
+            "Quota exceeded"
+        );
+        assert_eq!(
+            extract_api_error_message(r#"{"message":"Top-level failure"}"#),
+            "Top-level failure"
+        );
+        assert_eq!(extract_api_error_message("   \n\t "), "empty error body");
+        let huge = "x".repeat(MAX_API_ERROR_BODY_BYTES + 200);
+        assert_eq!(extract_api_error_message(&huge).len(), MAX_API_ERROR_BODY_BYTES);
+    }
+
+    #[tokio::test]
+    async fn read_bounded_response_text_rejects_oversized_content_length_and_chunked_bodies() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        tokio::spawn(async move {
+            for mode in 0..3 {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut req_buf = [0u8; 1024];
+                let _ = sock.read(&mut req_buf).await;
+                let resp = match mode {
+                    0 => b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello"
+                        .to_vec(),
+                    1 => b"HTTP/1.1 200 OK\r\nContent-Length: 4096\r\nConnection: close\r\n\r\n"
+                        .to_vec(),
+                    _ => {
+                        let chunk_data = "a".repeat(2048);
+                        format!(
+                            "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n{:x}\r\n{}\r\n0\r\n\r\n",
+                            chunk_data.len(),
+                            chunk_data
+                        )
+                        .into_bytes()
+                    }
+                };
+                let _ = sock.write_all(&resp).await;
+                let _ = sock.shutdown().await;
+            }
+        });
+
+        let url = format!("http://{addr}/test");
+        let client = build_provider_http_client(&url, "orca/test").unwrap();
+        let cancel = CancellationToken::new();
+
+        // 0: normal small body succeeds.
+        let r0 = client.get(&url).send().await.unwrap();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        let text = read_bounded_response_text(r0, 1024, deadline, &cancel, "test")
+            .await
+            .unwrap();
+        assert_eq!(text, "hello");
+
+        // 1: oversized Content-Length rejected immediately before reading body.
+        let r1 = client.get(&url).send().await.unwrap();
+        let err1 = read_bounded_response_text(r1, 1024, deadline, &cancel, "test")
+            .await
+            .unwrap_err();
+        assert!(matches!(err1, GeminiError::Parse(ref m) if m.contains("exceeds maximum size")));
+
+        // 2: oversized chunked stream rejected cleanly without OOM.
+        let r2 = client.get(&url).send().await.unwrap();
+        let err2 = read_bounded_response_text(r2, 1024, deadline, &cancel, "test")
+            .await
+            .unwrap_err();
+        assert!(matches!(err2, GeminiError::Parse(ref m) if m.contains("exceeds maximum size")));
+    }
+
+    #[tokio::test]
+    async fn send_with_transient_retry_retries_429_and_not_400_and_honors_cancel() {
+        use std::sync::atomic::AtomicUsize;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        // 1. 429 -> 200 succeeds cleanly after 2 requests.
+        let hits_429 = Arc::new(AtomicUsize::new(0));
+        let hits_429_srv = Arc::clone(&hits_429);
+        let listener1 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr1 = listener1.local_addr().unwrap();
+        tokio::spawn(async move {
+            for _ in 0..2 {
+                let Ok((mut sock, _)) = listener1.accept().await else {
+                    break;
+                };
+                let mut req_buf = [0u8; 1024];
+                let _ = sock.read(&mut req_buf).await;
+                let n = hits_429_srv.fetch_add(1, Ordering::SeqCst);
+                let resp = if n == 0 {
+                    b"HTTP/1.1 429 Too Many Requests\r\nRetry-After: 0\r\nContent-Length: 4\r\nConnection: close\r\n\r\nbusy".to_vec()
+                } else {
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok".to_vec()
+                };
+                let _ = sock.write_all(&resp).await;
+                let _ = sock.shutdown().await;
+            }
+        });
+
+        let url1 = format!("http://{addr1}/retry");
+        let client1 = build_provider_http_client(&url1, "orca/test").unwrap();
+        let cancel = CancellationToken::new();
+        let timeout = Duration::from_secs(5);
+        let deadline = tokio::time::Instant::now() + timeout;
+        let resp = send_with_transient_retry(
+            || client1.get(&url1),
+            timeout,
+            deadline,
+            &cancel,
+            "test-provider",
+        )
+        .await
+        .unwrap();
+        assert_eq!(resp.status().as_u16(), 200);
+        assert_eq!(hits_429.load(Ordering::SeqCst), 2);
+
+        // 2. HTTP 400 fails immediately with exactly 1 request (zero retries).
+        let hits_400 = Arc::new(AtomicUsize::new(0));
+        let hits_400_srv = Arc::clone(&hits_400);
+        let listener2 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr2 = listener2.local_addr().unwrap();
+        tokio::spawn(async move {
+            let Ok((mut sock, _)) = listener2.accept().await else {
+                return;
+            };
+            let mut req_buf = [0u8; 1024];
+            let _ = sock.read(&mut req_buf).await;
+            hits_400_srv.fetch_add(1, Ordering::SeqCst);
+            let _ = sock
+                .write_all(
+                    b"HTTP/1.1 400 Bad Request\r\nContent-Length: 3\r\nConnection: close\r\n\r\nbad",
+                )
+                .await;
+            let _ = sock.shutdown().await;
+        });
+
+        let url2 = format!("http://{addr2}/bad");
+        let client2 = build_provider_http_client(&url2, "orca/test").unwrap();
+        let resp400 = send_with_transient_retry(
+            || client2.get(&url2),
+            timeout,
+            tokio::time::Instant::now() + timeout,
+            &cancel,
+            "test-provider",
+        )
+        .await
+        .unwrap();
+        assert_eq!(resp400.status().as_u16(), 400);
+        assert_eq!(hits_400.load(Ordering::SeqCst), 1);
+
+        // 3. Cancellation during Retry-After backoff aborts immediately.
+        let listener3 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr3 = listener3.local_addr().unwrap();
+        tokio::spawn(async move {
+            let Ok((mut sock, _)) = listener3.accept().await else {
+                return;
+            };
+            let mut req_buf = [0u8; 1024];
+            let _ = sock.read(&mut req_buf).await;
+            let _ = sock
+                .write_all(
+                    b"HTTP/1.1 429 Too Many Requests\r\nRetry-After: 60\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                )
+                .await;
+            let _ = sock.shutdown().await;
+        });
+
+        let url3 = format!("http://{addr3}/cancel");
+        let client3 = build_provider_http_client(&url3, "orca/test").unwrap();
+        let cancel3 = CancellationToken::new();
+        let cancel_trigger = cancel3.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(40)).await;
+            cancel_trigger.cancel();
+        });
+        let started = std::time::Instant::now();
+        let err3 = send_with_transient_retry(
+            || client3.get(&url3),
+            Duration::from_secs(10),
+            tokio::time::Instant::now() + Duration::from_secs(10),
+            &cancel3,
+            "test-provider",
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err3, GeminiError::Cancelled));
+        assert!(
+            started.elapsed() < Duration::from_millis(500),
+            "retry sleep must abort promptly on cancel"
+        );
     }
 }

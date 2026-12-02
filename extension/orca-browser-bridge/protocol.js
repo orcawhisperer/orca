@@ -73,7 +73,7 @@ export function makeHello(extId, extVersion, ua, capabilities = CAPABILITIES) {
     v: PROTOCOL_VERSION,
     type: "hello",
     extension_id: String(extId ?? EXPECTED_EXTENSION_ID),
-    extension_version: String(extVersion ?? "0.3.0"),
+    extension_version: String(extVersion ?? "0.3.1"),
     browser_user_agent: String(ua ?? ""),
     capabilities: Array.from(capabilities),
   };

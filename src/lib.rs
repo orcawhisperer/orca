@@ -20,6 +20,7 @@ pub mod ledger;
 pub mod memory;
 pub mod metrics;
 pub mod os_tools;
+pub mod proc;
 pub mod quota;
 pub mod router_t0;
 pub mod tts;

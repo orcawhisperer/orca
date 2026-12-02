@@ -9,7 +9,6 @@ use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use serde_json::{json, Value};
-use tokio::process::Command;
 use tokio::time::timeout;
 use tokio_util::sync::CancellationToken;
 use tracing::warn;
@@ -2080,6 +2079,30 @@ impl LlmTurnPolicy {
     /// Enforces bidirectional cross-taint across clipboard, job output, screen captures, web search,
     /// and untrusted browser content.
     pub fn check_tool_call(&self, call: &ToolCall) -> Result<(), String> {
+        // Fail closed on unknown tool names or non-LLM risk classes: an unrecognized
+        // tool name is NEVER treated as Safe.
+        let Some(known_risk) = tool_risk(&call.name) else {
+            warn!(
+                tool = %call.name,
+                "Blocked unknown LLM tool call (not in tool_risk registry)"
+            );
+            return Err(format!(
+                "Policy denied: unknown tool '{}' is blocked.",
+                call.name
+            ));
+        };
+        if !is_risk_allowed_for_origin(known_risk, ToolOrigin::Llm) {
+            warn!(
+                tool = %call.name,
+                risk = %known_risk,
+                "Blocked LLM tool call by RiskClass policy"
+            );
+            return Err(format!(
+                "Policy denied: tool '{}' ({}) cannot be invoked by the LLM; use an exact Tier-0 voice command.",
+                call.name, known_risk
+            ));
+        }
+
         // 0. Never allow LLM to sneak `system_suspend` through `omarchy_utility`.
         if call.name == "omarchy_utility"
             && call
@@ -3558,29 +3581,57 @@ impl ActionExecutor {
         origin: ToolOrigin,
         llm_policy: Option<&LlmTurnPolicy>,
     ) -> ToolResult {
-        let risk = tool_risk(&call.name).unwrap_or(RiskClass::Safe);
+        let cancel = CancellationToken::new();
+        self.execute_with_policy_cancellable(call, origin, llm_policy, &cancel)
+            .await
+    }
 
-        if let Some(known_risk) = tool_risk(&call.name) {
-            if !is_risk_allowed_for_origin(known_risk, origin) {
-                warn!(
-                    tool = %call.name,
-                    risk = %known_risk,
-                    origin = %origin,
-                    "Denied tool call by RiskClass safety policy"
-                );
-                return ToolResult {
-                    name: call.name.clone(),
-                    args: call.args.clone(),
-                    risk: known_risk,
-                    ok: false,
-                    exec_ms: 0,
-                    summary: format!(
-                        "Policy denied: tool '{}' ({}) cannot be invoked by the LLM; use an exact Tier-0 voice command.",
-                        call.name, known_risk
-                    ),
-                    data: None,
-                };
-            }
+    /// Executes a `ToolCall` enforcing both `RiskClass` origin policy and optional per-turn
+    /// `LlmTurnPolicy`, threading `cancel` into long-running provider-backed tools such as
+    /// `screen_inspect` and `web_search`.
+    pub async fn execute_with_policy_cancellable(
+        &self,
+        call: &ToolCall,
+        origin: ToolOrigin,
+        llm_policy: Option<&LlmTurnPolicy>,
+        cancel: &CancellationToken,
+    ) -> ToolResult {
+        let Some(risk) = tool_risk(&call.name) else {
+            warn!(
+                tool = %call.name,
+                origin = %origin,
+                "Blocked unknown tool call (not in tool_risk registry)"
+            );
+            return ToolResult {
+                name: call.name.clone(),
+                args: call.args.clone(),
+                risk: RiskClass::ExplicitOnly,
+                ok: false,
+                exec_ms: 0,
+                summary: format!("Policy denied: unknown tool '{}' is blocked.", call.name),
+                data: None,
+            };
+        };
+
+        if !is_risk_allowed_for_origin(risk, origin) {
+            warn!(
+                tool = %call.name,
+                risk = %risk,
+                origin = %origin,
+                "Denied tool call by RiskClass safety policy"
+            );
+            return ToolResult {
+                name: call.name.clone(),
+                args: call.args.clone(),
+                risk,
+                ok: false,
+                exec_ms: 0,
+                summary: format!(
+                    "Policy denied: tool '{}' ({}) cannot be invoked by the LLM; use an exact Tier-0 voice command.",
+                    call.name, risk
+                ),
+                data: None,
+            };
         }
 
         if origin == ToolOrigin::Llm {
@@ -3655,6 +3706,7 @@ impl ActionExecutor {
                 self.gemini_cfg.as_ref(),
                 self.brain_provider.as_deref(),
                 ctx_privacy,
+                cancel,
             )
             .await
         };
@@ -3901,6 +3953,7 @@ pub async fn execute_tool(call: &ToolCall) -> ToolResult {
 
 /// Executes a `ToolCall` honoring `privacy_mode` (redacts sensitive grounding payloads like clipboard reads).
 pub async fn execute_tool_with_privacy(call: &ToolCall, privacy_mode: bool) -> ToolResult {
+    let cancel = CancellationToken::new();
     execute_tool_internal(
         call,
         privacy_mode,
@@ -3912,6 +3965,7 @@ pub async fn execute_tool_with_privacy(call: &ToolCall, privacy_mode: bool) -> T
             send_open_apps: true,
             wrap_untrusted_title: false,
         },
+        &cancel,
     )
     .await
 }
@@ -3938,9 +3992,10 @@ async fn execute_tool_internal(
     gemini_cfg: Option<&GeminiConfig>,
     brain_provider: Option<&dyn BrainProvider>,
     ctx_privacy: DesktopStatusPrivacy,
+    cancel: &CancellationToken,
 ) -> ToolResult {
     let start = Instant::now();
-    let risk = tool_risk(&call.name).unwrap_or(RiskClass::Safe);
+    let risk = tool_risk(&call.name).unwrap_or(RiskClass::ExplicitOnly);
 
     let outcome = match call.name.as_str() {
         "workspace_switch" => exec_workspace_switch(&call.args).await,
@@ -3978,12 +4033,11 @@ async fn execute_tool_internal(
         "system_inspect" => exec_system_inspect(&call.args).await,
         "screen_inspect" => {
             if let Some(provider) = brain_provider {
-                let cancel = CancellationToken::new();
                 exec_screen_inspect_with_provider(
                     &call.args,
                     provider,
                     screen_inspect_privacy_mode,
-                    &cancel,
+                    cancel,
                 )
                 .await
             } else {
@@ -3999,8 +4053,7 @@ async fn execute_tool_internal(
         }
         "web_search" => {
             if let Some(provider) = brain_provider {
-                let cancel = CancellationToken::new();
-                exec_web_search_with_provider(&call.args, provider, &cancel).await
+                exec_web_search_with_provider(&call.args, provider, cancel).await
             } else {
                 match gemini_cfg {
                     Some(cfg) => exec_web_search(&call.args, cfg).await,
@@ -7244,7 +7297,7 @@ struct CmdOut {
 }
 
 async fn run_argv(program: &str, args: &[&str], cmd_timeout: Duration) -> Result<CmdOut, String> {
-    let mut cmd = Command::new(program);
+    let mut cmd = crate::proc::tokio_command(program);
     cmd.args(args).kill_on_drop(true);
 
     let output = timeout(cmd_timeout, cmd.output())
@@ -7282,7 +7335,7 @@ async fn spawn_detached(
     args: &[&str],
     startup_check_delay: Duration,
 ) -> Result<Option<u32>, String> {
-    let mut cmd = Command::new(program);
+    let mut cmd = crate::proc::tokio_command(program);
     cmd.args(args)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
@@ -7681,7 +7734,7 @@ async fn hyprland_dispatch_lua_or_legacy(
             return Ok(());
         }
     }
-    if let Ok(out) = run_argv("hyprctl", &["dispatch", lua_expr], CMD_TIMEOUT).await {
+    if let Ok(out) = run_argv("hyprctl", &["--", "dispatch", lua_expr], CMD_TIMEOUT).await {
         let trimmed = out.stdout.trim();
         if out.success && (trimmed.eq_ignore_ascii_case("ok") || trimmed.is_empty()) {
             return Ok(());
@@ -9509,10 +9562,10 @@ mod tests {
             fn drop(&mut self) {
                 let pgrp = format!("-{}", self.0);
                 let pid = self.0.to_string();
-                let _ = std::process::Command::new("kill")
+                let _ = crate::proc::std_command("kill")
                     .args(["-9", &pgrp])
                     .status();
-                let _ = std::process::Command::new("kill")
+                let _ = crate::proc::std_command("kill")
                     .args(["-9", &pid])
                     .status();
             }
@@ -9544,7 +9597,7 @@ mod tests {
                 .and_then(|(_, rest)| rest.split_whitespace().next());
             assert_ne!(state, Some("Z"), "detached child PID {pid} must not be a zombie");
         }
-        let alive = std::process::Command::new("kill")
+        let alive = crate::proc::std_command("kill")
             .args(["-0", &pid.to_string()])
             .status()
             .expect("kill -0 should execute")
@@ -15152,5 +15205,269 @@ mod tests {
         assert!(!si.ok);
         assert!(si.summary.contains("privacy mode"));
         assert_eq!(mock.vision_calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn run_argv_scrubs_api_keys_orca_vars_and_registered_custom_env_var() {
+        use std::collections::HashMap;
+        use std::ffi::OsString;
+
+        struct EnvRestoreGuard {
+            saved: Vec<(String, Option<OsString>)>,
+        }
+        impl EnvRestoreGuard {
+            fn set_vars(pairs: &[(&str, &str)]) -> Self {
+                let mut saved = Vec::with_capacity(pairs.len());
+                for &(k, v) in pairs {
+                    saved.push((k.to_string(), std::env::var_os(k)));
+                    std::env::set_var(k, v);
+                }
+                Self { saved }
+            }
+        }
+        impl Drop for EnvRestoreGuard {
+            fn drop(&mut self) {
+                for (k, prev) in self.saved.drain(..).rev() {
+                    match prev {
+                        Some(val) => std::env::set_var(&k, val),
+                        None => std::env::remove_var(&k),
+                    }
+                }
+            }
+        }
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("tokio test runtime should build");
+
+        let custom_key = "CUSTOM_BRAIN_API_KEY_ACTIONS_TEST";
+        let out = {
+            let _lock = crate::proc::ENV_TEST_LOCK
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            crate::proc::register_extra_scrubbed_env_var(custom_key);
+
+            let _guard = EnvRestoreGuard::set_vars(&[
+                ("GEMINI_API_KEY", "fake-gemini-actions-secret"),
+                ("ANTHROPIC_API_KEY", "fake-anthropic-actions-secret"),
+                ("OPENAI_API_KEY", "fake-openai-actions-secret"),
+                ("ORCA_TEST_SECRET", "fake-orca-actions-secret"),
+                (custom_key, "fake-custom-actions-secret"),
+                ("HARMLESS_ACTIONS_MARKER", "keep-actions-val"),
+            ]);
+
+            rt.block_on(run_argv("env", &[], CMD_TIMEOUT))
+                .expect("run_argv(env) should succeed")
+        };
+        assert!(out.success, "env exited non-zero: {}", out.stderr);
+
+        let env_map: HashMap<String, String> = out
+            .stdout
+            .lines()
+            .filter_map(|line| {
+                let (k, v) = line.split_once('=')?;
+                Some((k.to_string(), v.to_string()))
+            })
+            .collect();
+
+        for forbidden in [
+            "GEMINI_API_KEY",
+            "GOOGLE_API_KEY",
+            "ANTHROPIC_API_KEY",
+            "ANTHROPIC_WORKSPACE_ID",
+            "OPENAI_API_KEY",
+            "OPENROUTER_API_KEY",
+            "OLLAMA_API_KEY",
+            "ORCA_TEST_SECRET",
+            custom_key,
+        ] {
+            assert!(
+                !env_map.contains_key(forbidden),
+                "run_argv leaked scrubbed env key {forbidden}"
+            );
+        }
+        for forbidden_val in [
+            "fake-gemini-actions-secret",
+            "fake-anthropic-actions-secret",
+            "fake-openai-actions-secret",
+            "fake-orca-actions-secret",
+            "fake-custom-actions-secret",
+        ] {
+            assert!(
+                !out.stdout.contains(forbidden_val),
+                "run_argv leaked scrubbed env value {forbidden_val}"
+            );
+        }
+        assert_eq!(
+            env_map.get("HARMLESS_ACTIONS_MARKER").map(String::as_str),
+            Some("keep-actions-val")
+        );
+    }
+
+    #[tokio::test]
+    async fn unknown_tool_is_hard_blocked_by_llm_policy_and_executor() {
+        let unknown_call = ToolCall {
+            name: "totally_unknown_unregistered_tool".to_string(),
+            args: json!({}),
+        };
+        assert_eq!(tool_risk(&unknown_call.name), None);
+
+        let policy = LlmTurnPolicy::new("run unknown tool", vec![]);
+        let err = policy
+            .check_tool_call(&unknown_call)
+            .expect_err("LlmTurnPolicy must hard-block unknown tool names");
+        assert!(
+            err.contains("unknown tool") && err.contains("blocked"),
+            "unexpected denial reason: {err}"
+        );
+
+        let exec = ActionExecutor::new(true);
+        let cancel = CancellationToken::new();
+
+        let llm_res = exec
+            .execute_with_policy_cancellable(&unknown_call, ToolOrigin::Llm, Some(&policy), &cancel)
+            .await;
+        assert!(!llm_res.ok);
+        assert_eq!(
+            llm_res.risk,
+            RiskClass::ExplicitOnly,
+            "unknown tool must NEVER be stamped as RiskClass::Safe"
+        );
+        assert!(llm_res.summary.contains("unknown tool"));
+
+        let t0_res = exec
+            .execute_with_policy_cancellable(&unknown_call, ToolOrigin::T0Exact, None, &cancel)
+            .await;
+        assert!(!t0_res.ok);
+        assert_eq!(t0_res.risk, RiskClass::ExplicitOnly);
+        assert!(t0_res.summary.contains("unknown tool"));
+
+        let direct_res = execute_tool(&unknown_call).await;
+        assert!(!direct_res.ok);
+        assert_eq!(direct_res.risk, RiskClass::ExplicitOnly);
+    }
+
+    #[tokio::test]
+    async fn execute_with_policy_cancellable_cancels_slow_web_search_promptly() {
+        use crate::brain::{
+            BrainCapabilities, BrainJsonOutput, BrainJsonRequest, BrainRoundOutput,
+            BrainRoundRequest, BrainTextOutput, BrainVisionOutput, BrainVisionRequest,
+            BrainWebSearchOutput, BrainWebSearchRequest, CachingMode, GeminiError, ModelInfo,
+        };
+        use tokio::sync::mpsc;
+
+        struct SlowCancelBrain;
+
+        #[async_trait]
+        impl BrainProvider for SlowCancelBrain {
+            fn provider_id(&self) -> &'static str {
+                "slow_mock"
+            }
+            fn model_id(&self) -> &str {
+                "slow-mock-1"
+            }
+            fn capabilities(&self) -> BrainCapabilities {
+                BrainCapabilities {
+                    vision: true,
+                    native_web_search: true,
+                    structured_json: true,
+                    tool_calling: true,
+                    is_local: false,
+                }
+            }
+            fn caching_mode(&self) -> CachingMode {
+                CachingMode::None
+            }
+            fn is_configured(&self) -> bool {
+                true
+            }
+            async fn current_thinking_level(&self) -> Option<String> {
+                None
+            }
+            async fn stream_round(
+                &self,
+                _req: &BrainRoundRequest,
+                _text_delta_tx: Option<mpsc::UnboundedSender<String>>,
+                _cancel: &CancellationToken,
+            ) -> Result<BrainRoundOutput, GeminiError> {
+                unreachable!("stream_round not called")
+            }
+            async fn generate_text(
+                &self,
+                _prompt: &str,
+                _system_prompt: Option<&str>,
+                _max_output_tokens: Option<u32>,
+                _cancel: &CancellationToken,
+            ) -> Result<BrainTextOutput, GeminiError> {
+                unreachable!("generate_text not called")
+            }
+            async fn generate_json(
+                &self,
+                _req: &BrainJsonRequest,
+                _cancel: &CancellationToken,
+            ) -> Result<BrainJsonOutput, GeminiError> {
+                unreachable!("generate_json not called")
+            }
+            async fn describe_image(
+                &self,
+                _req: &BrainVisionRequest,
+                cancel: &CancellationToken,
+            ) -> Result<BrainVisionOutput, GeminiError> {
+                tokio::select! {
+                    _ = cancel.cancelled() => Err(GeminiError::Cancelled),
+                    _ = tokio::time::sleep(Duration::from_secs(5)) => unreachable!("should cancel"),
+                }
+            }
+            async fn web_search(
+                &self,
+                _req: &BrainWebSearchRequest,
+                cancel: &CancellationToken,
+            ) -> Result<BrainWebSearchOutput, GeminiError> {
+                tokio::select! {
+                    _ = cancel.cancelled() => Err(GeminiError::Cancelled),
+                    _ = tokio::time::sleep(Duration::from_secs(5)) => unreachable!("should cancel"),
+                }
+            }
+            async fn validate_model(&self) -> Result<ModelInfo, GeminiError> {
+                unreachable!("validate_model not called")
+            }
+        }
+
+        let exec = ActionExecutor::new(false)
+            .with_brain_provider(Arc::new(SlowCancelBrain) as Arc<dyn BrainProvider>);
+        let policy = LlmTurnPolicy::new("search latest rust release", vec![]);
+        let cancel = CancellationToken::new();
+        let cancel_trigger = cancel.clone();
+
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            cancel_trigger.cancel();
+        });
+
+        let started = Instant::now();
+        let res = exec
+            .execute_with_policy_cancellable(
+                &ToolCall {
+                    name: "web_search".to_string(),
+                    args: json!({ "query": "latest rust release" }),
+                },
+                ToolOrigin::Llm,
+                Some(&policy),
+                &cancel,
+            )
+            .await;
+        let elapsed = started.elapsed();
+
+        assert!(!res.ok, "cancelled web_search must fail with ok=false");
+        assert!(
+            res.summary.to_ascii_lowercase().contains("cancel"),
+            "expected cancellation message, got: {}",
+            res.summary
+        );
+        assert!(
+            elapsed < Duration::from_millis(300),
+            "expected prompt cancellation in <300ms, took {elapsed:?}"
+        );
     }
 }

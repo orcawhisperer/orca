@@ -26,6 +26,13 @@ pub use crate::types::TurnCacheUsage;
 /// Locked training dataset JSONL schema version (`schema_version: 1`).
 pub const TRAINING_SCHEMA_VERSION: u32 = 1;
 
+/// Current SQLite `PRAGMA user_version` schema revision for `ledger.db`.
+///
+/// Bump this constant whenever introducing a new column migration or one-shot FTS/index backfill
+/// so already-migrated databases skip redundant `PRAGMA table_info` / `ALTER TABLE` and full-table
+/// FTS reconciliation scans on startup.
+pub const LEDGER_SCHEMA_VERSION: u32 = 1;
+
 /// Maximum number of personal memories stored in the `memories` table.
 pub const MAX_STORED_MEMORIES: usize = 200;
 
@@ -540,8 +547,8 @@ impl Ledger {
                 }
             }
         }
-        let conn = Connection::open(path)?;
-        configure_and_migrate(&conn, true)?;
+        let mut conn = Connection::open(path)?;
+        configure_and_migrate(&mut conn, true)?;
         #[cfg(unix)]
         if !existed {
             set_db_permissions_0600(path)?;
@@ -572,8 +579,8 @@ impl Ledger {
 
     /// Opens an in-memory SQLite ledger with a configured `retention_days` policy for tests.
     pub fn open_in_memory_with_retention(retention_days: u32) -> Result<Self, LedgerError> {
-        let conn = Connection::open_in_memory()?;
-        configure_and_migrate(&conn, false)?;
+        let mut conn = Connection::open_in_memory()?;
+        configure_and_migrate(&mut conn, false)?;
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
             path: None,
@@ -600,6 +607,13 @@ impl Ledger {
 
     pub fn retention_days(&self) -> u32 {
         self.retention_days
+    }
+
+    /// Returns the database's current SQLite `PRAGMA user_version` schema revision.
+    pub fn schema_version(&self) -> Result<u32, LedgerError> {
+        let conn = self.conn.lock().map_err(|_| LedgerError::LockPoisoned)?;
+        let raw: i64 = conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
+        Ok(u32::try_from(raw).unwrap_or(0))
     }
 
     /// Inserts a completed `TurnRecord` into the `turns` table (and indexes substantive
@@ -4540,22 +4554,84 @@ fn create_private_export_temp_file(out_path: &Path) -> Result<(PathBuf, File), L
     Ok((tmp_path, file))
 }
 
-fn configure_and_migrate(conn: &Connection, enable_wal: bool) -> Result<(), LedgerError> {
+fn read_user_version(conn: &Connection) -> Result<u32, LedgerError> {
+    let raw_version: i64 = conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
+    Ok(u32::try_from(raw_version).unwrap_or(0))
+}
+
+fn enable_wal_mode_with_retry(conn: &Connection) -> Result<(), LedgerError> {
+    const MAX_ATTEMPTS: u32 = 20;
+    for attempt in 0..MAX_ATTEMPTS {
+        let mode_res: rusqlite::Result<String> =
+            conn.pragma_query_value(None, "journal_mode", |row| row.get(0));
+        match mode_res {
+            Ok(mode) if mode.eq_ignore_ascii_case("wal") => return Ok(()),
+            Ok(_) => {}
+            Err(rusqlite::Error::SqliteFailure(err, _))
+                if matches!(
+                    err.code,
+                    rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked
+                ) && attempt + 1 < MAX_ATTEMPTS =>
+            {
+                std::thread::sleep(Duration::from_millis(10 + u64::from(attempt) * 5));
+                continue;
+            }
+            Err(err) => return Err(err.into()),
+        }
+        match conn.pragma_update(None, "journal_mode", "WAL") {
+            Ok(()) => return Ok(()),
+            Err(rusqlite::Error::SqliteFailure(err, _))
+                if matches!(
+                    err.code,
+                    rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked
+                ) && attempt + 1 < MAX_ATTEMPTS =>
+            {
+                std::thread::sleep(Duration::from_millis(10 + u64::from(attempt) * 5));
+            }
+            Err(err) => return Err(err.into()),
+        }
+    }
+    Ok(())
+}
+
+fn configure_and_migrate(conn: &mut Connection, enable_wal: bool) -> Result<(), LedgerError> {
+    // Configure `busy_timeout` first so concurrent openers wait cleanly during WAL activation
+    // and transactional schema migration instead of immediately returning `SQLITE_BUSY`.
+    conn.pragma_update(None, "busy_timeout", 5000)?;
     if enable_wal {
-        conn.pragma_update(None, "journal_mode", "WAL")?;
+        enable_wal_mode_with_retry(conn)?;
         conn.pragma_update(None, "synchronous", "NORMAL")?;
     }
     conn.pragma_update(None, "secure_delete", "ON")?;
     conn.pragma_update(None, "foreign_keys", "ON")?;
-    conn.pragma_update(None, "busy_timeout", 5000)?;
-    conn.execute_batch(SCHEMA_SQL)?;
-    conn.execute_batch(
-        "INSERT INTO memories_fts(memories_fts, rank) VALUES('secure-delete', 1);\
-         INSERT INTO turns_fts(turns_fts, rank) VALUES('secure-delete', 1);",
-    )?;
-    ensure_discourse_columns(conn)?;
-    conn.execute_batch("CREATE INDEX IF NOT EXISTS idx_turns_thread_id ON turns(thread_id);")?;
-    backfill_fts_indexes(conn)?;
+
+    // Fast path: already-migrated databases run idempotent `SCHEMA_SQL` (no-op when all tables
+    // and indexes already exist) and return immediately with zero write lock.
+    if read_user_version(conn)? >= LEDGER_SCHEMA_VERSION {
+        conn.execute_batch(SCHEMA_SQL)?;
+        return Ok(());
+    }
+
+    // Legacy or freshly created database (`user_version < LEDGER_SCHEMA_VERSION`):
+    // serialize DDL, FTS5 configuration, column additions, FTS backfill, and `user_version`
+    // stamping inside a single `BEGIN IMMEDIATE ... COMMIT` write transaction (rolled back
+    // automatically on error), re-checking `user_version` inside the write lock so concurrent
+    // openers never race on `ALTER TABLE` or backfill.
+    let mut tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    if read_user_version(&tx)? < LEDGER_SCHEMA_VERSION {
+        tx.execute_batch(SCHEMA_SQL)?;
+        tx.execute_batch(
+            "INSERT INTO memories_fts(memories_fts, rank) VALUES('secure-delete', 1);\
+             INSERT INTO turns_fts(turns_fts, rank) VALUES('secure-delete', 1);",
+        )?;
+        ensure_discourse_columns(&tx)?;
+        tx.execute_batch("CREATE INDEX IF NOT EXISTS idx_turns_thread_id ON turns(thread_id);")?;
+        backfill_fts_indexes(&mut tx)?;
+        tx.pragma_update(None, "user_version", LEDGER_SCHEMA_VERSION)?;
+    } else {
+        tx.execute_batch(SCHEMA_SQL)?;
+    }
+    tx.commit()?;
     Ok(())
 }
 
@@ -4563,11 +4639,14 @@ fn configure_and_migrate(conn: &Connection, enable_wal: bool) -> Result<(), Ledg
 /// `memories` / `turns` from earlier schema versions without duplicating existing FTS entries,
 /// and prunes any stale, error, excluded, or tainted turn rows from `turns_fts` and
 /// `memory_embeddings` by indexed `rowid`.
-fn backfill_fts_indexes(conn: &Connection) -> Result<(), LedgerError> {
+///
+/// Runs inside the caller's outer `BEGIN IMMEDIATE` migration transaction using nested
+/// `SAVEPOINT`s so failures roll back cleanly without attempting a nested `BEGIN`.
+fn backfill_fts_indexes(tx: &mut rusqlite::Transaction<'_>) -> Result<(), LedgerError> {
     // 1. Reconcile `memories_fts` + `fts_rowid_map('memories')`.
     let mut mem_fts_rowids: HashMap<String, Vec<i64>> = HashMap::new();
     {
-        let mut stmt = conn.prepare("SELECT rowid, id FROM memories_fts")?;
+        let mut stmt = tx.prepare("SELECT rowid, id FROM memories_fts")?;
         let rows = stmt.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?;
         for row in rows {
             let (rid, id) = row?;
@@ -4577,7 +4656,7 @@ fn backfill_fts_indexes(conn: &Connection) -> Result<(), LedgerError> {
     let mut valid_mem_ids: HashSet<String> = HashSet::new();
     let mut missing_mems: Vec<(String, String, String)> = Vec::new();
     {
-        let mut stmt = conn.prepare("SELECT id, category, content FROM memories")?;
+        let mut stmt = tx.prepare("SELECT id, category, content FROM memories")?;
         let rows = stmt.query_map([], |r| {
             Ok((
                 r.get::<_, String>(0)?,
@@ -4609,7 +4688,7 @@ fn backfill_fts_indexes(conn: &Connection) -> Result<(), LedgerError> {
             }
         }
     }
-    let mapped_mem_count: i64 = conn.query_row(
+    let mapped_mem_count: i64 = tx.query_row(
         "SELECT COUNT(*) FROM fts_rowid_map WHERE table_name = ?1",
         params![FTS_MAP_TABLE_MEMORIES],
         |r| r.get(0),
@@ -4617,56 +4696,59 @@ fn backfill_fts_indexes(conn: &Connection) -> Result<(), LedgerError> {
     let mem_map_needs_sync = mapped_mem_count as usize != valid_mem_ids.len();
 
     if !missing_mems.is_empty() || !stale_mem_rowids.is_empty() || mem_map_needs_sync {
-        let tx = conn.unchecked_transaction()?;
+        {
+            let sp = tx.savepoint()?;
+            if !stale_mem_rowids.is_empty() {
+                let mut del = sp.prepare("DELETE FROM memories_fts WHERE rowid = ?1")?;
+                for &rid in &stale_mem_rowids {
+                    del.execute(params![rid])?;
+                }
+            }
+            if mem_map_needs_sync {
+                sp.execute(
+                    "DELETE FROM fts_rowid_map WHERE table_name = ?1",
+                    params![FTS_MAP_TABLE_MEMORIES],
+                )?;
+            } else if !stale_mem_ids.is_empty() {
+                let mut del_map = sp.prepare(
+                    "DELETE FROM fts_rowid_map WHERE table_name = ?1 AND item_id = ?2",
+                )?;
+                for id in &stale_mem_ids {
+                    del_map.execute(params![FTS_MAP_TABLE_MEMORIES, id])?;
+                }
+            }
+            if !missing_mems.is_empty() {
+                let mut ins = sp.prepare(
+                    "INSERT INTO memories_fts (id, category, content) VALUES (?1, ?2, ?3)",
+                )?;
+                let mut upsert_map = sp.prepare(
+                    "INSERT OR REPLACE INTO fts_rowid_map (table_name, item_id, fts_rowid) VALUES (?1, ?2, ?3)",
+                )?;
+                for (id, cat, content) in &missing_mems {
+                    ins.execute(params![id, cat, content])?;
+                    let rid = sp.last_insert_rowid();
+                    upsert_map.execute(params![FTS_MAP_TABLE_MEMORIES, id, rid])?;
+                }
+            }
+            if mem_map_needs_sync || !stale_mem_rowids.is_empty() {
+                let mut upsert_map = sp.prepare(
+                    "INSERT OR REPLACE INTO fts_rowid_map (table_name, item_id, fts_rowid) VALUES (?1, ?2, ?3)",
+                )?;
+                for (id, rid) in &kept_mem_mappings {
+                    upsert_map.execute(params![FTS_MAP_TABLE_MEMORIES, id, rid])?;
+                }
+            }
+            sp.commit()?;
+        }
         if !stale_mem_rowids.is_empty() {
-            let mut del = tx.prepare("DELETE FROM memories_fts WHERE rowid = ?1")?;
-            for &rid in &stale_mem_rowids {
-                del.execute(params![rid])?;
-            }
-        }
-        if mem_map_needs_sync {
-            tx.execute(
-                "DELETE FROM fts_rowid_map WHERE table_name = ?1",
-                params![FTS_MAP_TABLE_MEMORIES],
-            )?;
-        } else if !stale_mem_ids.is_empty() {
-            let mut del_map = tx.prepare(
-                "DELETE FROM fts_rowid_map WHERE table_name = ?1 AND item_id = ?2",
-            )?;
-            for id in &stale_mem_ids {
-                del_map.execute(params![FTS_MAP_TABLE_MEMORIES, id])?;
-            }
-        }
-        if !missing_mems.is_empty() {
-            let mut ins =
-                tx.prepare("INSERT INTO memories_fts (id, category, content) VALUES (?1, ?2, ?3)")?;
-            let mut upsert_map = tx.prepare(
-                "INSERT OR REPLACE INTO fts_rowid_map (table_name, item_id, fts_rowid) VALUES (?1, ?2, ?3)",
-            )?;
-            for (id, cat, content) in &missing_mems {
-                ins.execute(params![id, cat, content])?;
-                let rid = tx.last_insert_rowid();
-                upsert_map.execute(params![FTS_MAP_TABLE_MEMORIES, id, rid])?;
-            }
-        }
-        if mem_map_needs_sync || !stale_mem_rowids.is_empty() {
-            let mut upsert_map = tx.prepare(
-                "INSERT OR REPLACE INTO fts_rowid_map (table_name, item_id, fts_rowid) VALUES (?1, ?2, ?3)",
-            )?;
-            for (id, rid) in &kept_mem_mappings {
-                upsert_map.execute(params![FTS_MAP_TABLE_MEMORIES, id, rid])?;
-            }
-        }
-        tx.commit()?;
-        if !stale_mem_rowids.is_empty() {
-            let _ = conn.execute_batch("INSERT INTO memories_fts(memories_fts) VALUES('optimize');");
+            let _ = tx.execute_batch("INSERT INTO memories_fts(memories_fts) VALUES('optimize');");
         }
     }
 
     // 2. Reconcile `turns_fts`, `fts_rowid_map('turns')`, and turn `memory_embeddings`.
     let mut turn_fts_rowids: HashMap<String, Vec<i64>> = HashMap::new();
     {
-        let mut stmt = conn.prepare("SELECT rowid, id FROM turns_fts")?;
+        let mut stmt = tx.prepare("SELECT rowid, id FROM turns_fts")?;
         let rows = stmt.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?;
         for row in rows {
             let (rid, id) = row?;
@@ -4676,7 +4758,7 @@ fn backfill_fts_indexes(conn: &Connection) -> Result<(), LedgerError> {
     let mut valid_turn_ids: HashSet<String> = HashSet::new();
     let mut missing_turns: Vec<(String, String, String)> = Vec::new();
     {
-        let mut stmt = conn.prepare(
+        let mut stmt = tx.prepare(
             "SELECT id, route, transcript_raw, reply_text, error_text, tool_calls_json, COALESCE(fts_excluded, 0) FROM turns",
         )?;
         let rows = stmt.query_map([], |r| {
@@ -4725,7 +4807,7 @@ fn backfill_fts_indexes(conn: &Connection) -> Result<(), LedgerError> {
     }
     // Also catch any historical tainted/stale turn vectors even if not present in `turns_fts`.
     {
-        let mut stmt = conn.prepare("SELECT item_id FROM memory_embeddings WHERE kind = 'turn'")?;
+        let mut stmt = tx.prepare("SELECT item_id FROM memory_embeddings WHERE kind = 'turn'")?;
         let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
         for row in rows {
             let item_id = row?;
@@ -4734,7 +4816,7 @@ fn backfill_fts_indexes(conn: &Connection) -> Result<(), LedgerError> {
             }
         }
     }
-    let mapped_turn_count: i64 = conn.query_row(
+    let mapped_turn_count: i64 = tx.query_row(
         "SELECT COUNT(*) FROM fts_rowid_map WHERE table_name = ?1",
         params![FTS_MAP_TABLE_TURNS],
         |r| r.get(0),
@@ -4746,57 +4828,59 @@ fn backfill_fts_indexes(conn: &Connection) -> Result<(), LedgerError> {
         || !stale_turn_ids.is_empty()
         || turn_map_needs_sync
     {
-        let tx = conn.unchecked_transaction()?;
-        if !stale_turn_rowids.is_empty() {
-            let mut del = tx.prepare("DELETE FROM turns_fts WHERE rowid = ?1")?;
-            for &rid in &stale_turn_rowids {
-                del.execute(params![rid])?;
-            }
-        }
-        if turn_map_needs_sync {
-            tx.execute(
-                "DELETE FROM fts_rowid_map WHERE table_name = ?1",
-                params![FTS_MAP_TABLE_TURNS],
-            )?;
-        }
-        if !stale_turn_ids.is_empty() {
-            let mut del_emb = tx.prepare(
-                "DELETE FROM memory_embeddings WHERE kind = 'turn' AND item_id = ?1",
-            )?;
-            let mut del_map = tx.prepare(
-                "DELETE FROM fts_rowid_map WHERE table_name = ?1 AND item_id = ?2",
-            )?;
-            for id in &stale_turn_ids {
-                del_emb.execute(params![id])?;
-                if !turn_map_needs_sync {
-                    del_map.execute(params![FTS_MAP_TABLE_TURNS, id])?;
+        {
+            let sp = tx.savepoint()?;
+            if !stale_turn_rowids.is_empty() {
+                let mut del = sp.prepare("DELETE FROM turns_fts WHERE rowid = ?1")?;
+                for &rid in &stale_turn_rowids {
+                    del.execute(params![rid])?;
                 }
             }
-        }
-        if !missing_turns.is_empty() {
-            let mut ins = tx.prepare(
-                "INSERT INTO turns_fts (id, transcript_raw, reply_text) VALUES (?1, ?2, ?3)",
-            )?;
-            let mut upsert_map = tx.prepare(
-                "INSERT OR REPLACE INTO fts_rowid_map (table_name, item_id, fts_rowid) VALUES (?1, ?2, ?3)",
-            )?;
-            for (id, transcript, reply) in &missing_turns {
-                ins.execute(params![id, transcript, reply])?;
-                let rid = tx.last_insert_rowid();
-                upsert_map.execute(params![FTS_MAP_TABLE_TURNS, id, rid])?;
+            if turn_map_needs_sync {
+                sp.execute(
+                    "DELETE FROM fts_rowid_map WHERE table_name = ?1",
+                    params![FTS_MAP_TABLE_TURNS],
+                )?;
             }
-        }
-        if turn_map_needs_sync || !stale_turn_rowids.is_empty() {
-            let mut upsert_map = tx.prepare(
-                "INSERT OR REPLACE INTO fts_rowid_map (table_name, item_id, fts_rowid) VALUES (?1, ?2, ?3)",
-            )?;
-            for (id, rid) in &kept_turn_mappings {
-                upsert_map.execute(params![FTS_MAP_TABLE_TURNS, id, rid])?;
+            if !stale_turn_ids.is_empty() {
+                let mut del_emb = sp.prepare(
+                    "DELETE FROM memory_embeddings WHERE kind = 'turn' AND item_id = ?1",
+                )?;
+                let mut del_map = sp.prepare(
+                    "DELETE FROM fts_rowid_map WHERE table_name = ?1 AND item_id = ?2",
+                )?;
+                for id in &stale_turn_ids {
+                    del_emb.execute(params![id])?;
+                    if !turn_map_needs_sync {
+                        del_map.execute(params![FTS_MAP_TABLE_TURNS, id])?;
+                    }
+                }
             }
+            if !missing_turns.is_empty() {
+                let mut ins = sp.prepare(
+                    "INSERT INTO turns_fts (id, transcript_raw, reply_text) VALUES (?1, ?2, ?3)",
+                )?;
+                let mut upsert_map = sp.prepare(
+                    "INSERT OR REPLACE INTO fts_rowid_map (table_name, item_id, fts_rowid) VALUES (?1, ?2, ?3)",
+                )?;
+                for (id, transcript, reply) in &missing_turns {
+                    ins.execute(params![id, transcript, reply])?;
+                    let rid = sp.last_insert_rowid();
+                    upsert_map.execute(params![FTS_MAP_TABLE_TURNS, id, rid])?;
+                }
+            }
+            if turn_map_needs_sync || !stale_turn_rowids.is_empty() {
+                let mut upsert_map = sp.prepare(
+                    "INSERT OR REPLACE INTO fts_rowid_map (table_name, item_id, fts_rowid) VALUES (?1, ?2, ?3)",
+                )?;
+                for (id, rid) in &kept_turn_mappings {
+                    upsert_map.execute(params![FTS_MAP_TABLE_TURNS, id, rid])?;
+                }
+            }
+            sp.commit()?;
         }
-        tx.commit()?;
         if !stale_turn_rowids.is_empty() {
-            let _ = conn.execute_batch("INSERT INTO turns_fts(turns_fts) VALUES('optimize');");
+            let _ = tx.execute_batch("INSERT INTO turns_fts(turns_fts) VALUES('optimize');");
         }
     }
 
@@ -7832,7 +7916,8 @@ mod tests {
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].id, "leg-ok");
 
-        // Simulate stale pre-fix `error` / `t0_5_decision:*` rows in `turns_fts`; reopening prunes them.
+        // Simulate stale pre-fix `error` / `t0_5_decision:*` rows in a legacy `user_version = 0` DB;
+        // reopening migrates and prunes them.
         {
             let conn = migrated.conn.lock().unwrap();
             conn.execute(
@@ -7840,6 +7925,7 @@ mod tests {
                 [],
             )
             .unwrap();
+            conn.pragma_update(None, "user_version", 0).unwrap();
         }
         drop(migrated);
 
@@ -9315,8 +9401,9 @@ mod tests {
         assert_eq!(clean_hits.len(), 1);
         assert_eq!(clean_hits[0].id, "clean-turn-1");
 
-        // Simulate a historical pre-fix DB that ALREADY indexed `taint-web` in `turns_fts` AND
-        // `memory_embeddings`; reopening via `Ledger::open` MUST prune both and NOT resurrect `taint-optout`!
+        // Simulate a historical pre-fix (`user_version = 0`) DB that ALREADY indexed `taint-web`
+        // in `turns_fts` AND `memory_embeddings`; reopening via `Ledger::open` MUST prune both
+        // and NOT resurrect `taint-optout`!
         {
             let conn = ledger.conn.lock().unwrap();
             conn.execute(
@@ -9324,6 +9411,7 @@ mod tests {
                 [],
             )
             .unwrap();
+            conn.pragma_update(None, "user_version", 0).unwrap();
         }
         ledger
             .upsert_memory_embedding("turn", "taint-web", embedder.model_version(), &vec![0.125; 64], "stale")
@@ -9659,5 +9747,272 @@ mod tests {
             &json!({ "name": "focus" }),
             Some(&json!({ "routine": "focus" })),
         ));
+    }
+
+    #[test]
+    fn user_version_migration_upgrades_legacy_db_and_skips_backfill_on_reopen() {
+        let dir = std::env::temp_dir().join(format!("orca-ledger-uv-{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("ledger.db");
+
+        // 1. Create a legacy `user_version = 0` DB missing all 8 `MIGRATION_COLUMNS` and FTS tables.
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            let initial_uv: i64 = conn
+                .pragma_query_value(None, "user_version", |r| r.get(0))
+                .unwrap();
+            assert_eq!(initial_uv, 0);
+            conn.execute_batch(
+                r#"
+                CREATE TABLE turns (
+                  id                     TEXT PRIMARY KEY,
+                  ts_utc                 TEXT NOT NULL,
+                  session_id             TEXT NOT NULL,
+                  trigger_mode           TEXT NOT NULL,
+                  wake_score             REAL,
+                  transcript_raw         TEXT NOT NULL,
+                  audio_duration_ms      INTEGER,
+                  active_window_class    TEXT,
+                  active_window_title    TEXT,
+                  active_workspace       INTEGER,
+                  open_apps_json         TEXT,
+                  route                  TEXT NOT NULL,
+                  matched_rule           TEXT,
+                  model_id               TEXT,
+                  thinking_level         TEXT,
+                  prompt_tokens          INTEGER,
+                  completion_tokens      INTEGER,
+                  tool_calls_json        TEXT NOT NULL,
+                  reply_text             TEXT,
+                  error_text             TEXT,
+                  latency_asr_ms         INTEGER,
+                  latency_route_ms       INTEGER,
+                  latency_exec_ms        INTEGER,
+                  latency_ttfa_ms        INTEGER,
+                  latency_total_ms       INTEGER,
+                  barge_in_interrupted   INTEGER DEFAULT 0,
+                  user_feedback          TEXT,
+                  correction_note        TEXT
+                );
+                INSERT INTO turns (
+                  id, ts_utc, session_id, trigger_mode, transcript_raw, route, tool_calls_json, reply_text
+                ) VALUES (
+                  'legacy-uv0-turn', '2026-11-28T10:00:00Z', 'sess-legacy', 'cli_text',
+                  'explain rust trait coherence rules', 'gemini_flash', '[]',
+                  'The orphan rule prevents conflicting trait implementations.'
+                );
+                "#,
+            )
+            .unwrap();
+        }
+
+        // 2. Opening via `Ledger::open` migrates missing columns, backfills FTS, and stamps `user_version`.
+        let migrated = Ledger::open(&db_path).unwrap();
+        assert_eq!(migrated.schema_version().unwrap(), LEDGER_SCHEMA_VERSION);
+        {
+            let conn = migrated.conn.lock().unwrap();
+            let cols: HashSet<String> = conn
+                .prepare("PRAGMA table_info(turns)")
+                .unwrap()
+                .query_map([], |r| r.get::<_, String>(1))
+                .unwrap()
+                .collect::<Result<_, _>>()
+                .unwrap();
+            for &(col_name, _) in MIGRATION_COLUMNS {
+                assert!(
+                    cols.contains(col_name),
+                    "expected migrated column '{col_name}' to exist"
+                );
+            }
+        }
+        let legacy_hits = migrated.search_past_turns("coherence", 5).unwrap();
+        assert_eq!(legacy_hits.len(), 1);
+        assert_eq!(legacy_hits[0].id, "legacy-uv0-turn");
+
+        // 3. Insert an unindexed row directly into `turns` while `user_version == LEDGER_SCHEMA_VERSION`,
+        //    then reopen: startup MUST skip the redundant full FTS backfill scan and keep `user_version`.
+        {
+            let conn = migrated.conn.lock().unwrap();
+            conn.execute(
+                "INSERT INTO turns (id, ts_utc, session_id, trigger_mode, transcript_raw, route, tool_calls_json, reply_text) \
+                 VALUES ('raw-unindexed', '2026-11-28T10:05:00Z', 'sess-raw', 'cli_text', 'sentinelunindexedtoken', 'gemini_flash', '[]', 'skip scan')",
+                [],
+            )
+            .unwrap();
+        }
+        drop(migrated);
+
+        let reopened = Ledger::open(&db_path).unwrap();
+        assert_eq!(reopened.schema_version().unwrap(), LEDGER_SCHEMA_VERSION);
+        assert!(
+            reopened
+                .search_past_turns("sentinelunindexedtoken", 5)
+                .unwrap()
+                .is_empty(),
+            "already-migrated DB must skip full FTS backfill scan on startup"
+        );
+
+        // Normal inserts and searches continue working cleanly on the reopened DB.
+        let mut fresh = sample_turn(
+            "fresh-after-reopen",
+            "2026-11-28T11:00:00Z",
+            RouteKind::GeminiFlash,
+            300,
+            Some(100),
+        );
+        fresh.transcript_raw = "how does sqlite user_version work".to_string();
+        fresh.reply_text = Some("It stores a 32-bit schema revision in the DB header.".to_string());
+        reopened
+            .insert_turn_with_cache(
+                &fresh,
+                true,
+                TurnCacheUsage {
+                    cache_read_tokens: Some(128),
+                    cache_creation_tokens: Some(64),
+                    web_search_requests: Some(1),
+                },
+            )
+            .unwrap();
+        let fresh_hits = reopened.search_past_turns("user_version", 5).unwrap();
+        assert_eq!(fresh_hits.len(), 1);
+        assert_eq!(fresh_hits[0].id, "fresh-after-reopen");
+        assert_eq!(
+            reopened.get_turn_cache_usage("fresh-after-reopen").unwrap(),
+            Some(TurnCacheUsage {
+                cache_read_tokens: Some(128),
+                cache_creation_tokens: Some(64),
+                web_search_requests: Some(1),
+            })
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn concurrent_legacy_v0_opens_migrate_transactionally_without_races() {
+        let dir = std::env::temp_dir().join(format!("orca-ledger-uv-race-{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("ledger.db");
+
+        // Create a legacy `user_version = 0` rollback-journal DB missing all 8 `MIGRATION_COLUMNS`
+        // and all FTS tables, with legacy rows in both `turns` and `memories`.
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                r#"
+                CREATE TABLE turns (
+                  id                     TEXT PRIMARY KEY,
+                  ts_utc                 TEXT NOT NULL,
+                  session_id             TEXT NOT NULL,
+                  trigger_mode           TEXT NOT NULL,
+                  wake_score             REAL,
+                  transcript_raw         TEXT NOT NULL,
+                  audio_duration_ms      INTEGER,
+                  active_window_class    TEXT,
+                  active_window_title    TEXT,
+                  active_workspace       INTEGER,
+                  open_apps_json         TEXT,
+                  route                  TEXT NOT NULL,
+                  matched_rule           TEXT,
+                  model_id               TEXT,
+                  thinking_level         TEXT,
+                  prompt_tokens          INTEGER,
+                  completion_tokens      INTEGER,
+                  tool_calls_json        TEXT NOT NULL,
+                  reply_text             TEXT,
+                  error_text             TEXT,
+                  latency_asr_ms         INTEGER,
+                  latency_route_ms       INTEGER,
+                  latency_exec_ms        INTEGER,
+                  latency_ttfa_ms        INTEGER,
+                  latency_total_ms       INTEGER,
+                  barge_in_interrupted   INTEGER DEFAULT 0,
+                  user_feedback          TEXT,
+                  correction_note        TEXT
+                );
+                CREATE TABLE memories (
+                  id             TEXT PRIMARY KEY,
+                  ts_utc         TEXT NOT NULL,
+                  updated_ts_utc TEXT NOT NULL,
+                  category       TEXT NOT NULL,
+                  content        TEXT NOT NULL,
+                  pinned         INTEGER NOT NULL DEFAULT 0
+                );
+                INSERT INTO turns (
+                  id, ts_utc, session_id, trigger_mode, transcript_raw, route, tool_calls_json, reply_text
+                ) VALUES (
+                  'race-uv0-turn-1', '2026-11-28T10:00:00Z', 'sess-race', 'cli_text',
+                  'how does transactional sqlite migration work', 'gemini_flash', '[]',
+                  'BEGIN IMMEDIATE serializes DDL and backfill cleanly.'
+                );
+                INSERT INTO memories (
+                  id, ts_utc, updated_ts_utc, category, content, pinned
+                ) VALUES (
+                  'race-uv0-mem-1', '2026-11-28T10:00:00Z', '2026-11-28T10:00:00Z',
+                  'work', 'concurrent migration sentinel memory', 1
+                );
+                "#,
+            )
+            .unwrap();
+        }
+
+        // Open the SAME legacy DB file simultaneously across 4 threads behind a barrier.
+        let barrier = Arc::new(std::sync::Barrier::new(4));
+        let mut handles = Vec::with_capacity(4);
+        for _ in 0..4 {
+            let b = Arc::clone(&barrier);
+            let p = db_path.clone();
+            handles.push(std::thread::spawn(move || {
+                b.wait();
+                Ledger::open(&p)
+            }));
+        }
+
+        let mut ledgers = Vec::with_capacity(4);
+        for (idx, h) in handles.into_iter().enumerate() {
+            let ledger = h
+                .join()
+                .expect("worker thread must not panic")
+                .unwrap_or_else(|err| {
+                    panic!("concurrent Ledger::open thread {idx} failed with race error: {err}")
+                });
+            assert_eq!(ledger.schema_version().unwrap(), LEDGER_SCHEMA_VERSION);
+            ledgers.push(ledger);
+        }
+
+        // Verify all 8 columns exist and FTS backfill ran exactly once with zero duplicates.
+        {
+            let conn = ledgers[0].conn.lock().unwrap();
+            let cols: HashSet<String> = conn
+                .prepare("PRAGMA table_info(turns)")
+                .unwrap()
+                .query_map([], |r| r.get::<_, String>(1))
+                .unwrap()
+                .collect::<Result<_, _>>()
+                .unwrap();
+            for &(col_name, _) in MIGRATION_COLUMNS {
+                assert!(
+                    cols.contains(col_name),
+                    "expected migrated column '{col_name}' to exist"
+                );
+            }
+            let turn_fts_count: i64 = conn
+                .query_row("SELECT COUNT(*) FROM turns_fts", [], |r| r.get(0))
+                .unwrap();
+            let mem_fts_count: i64 = conn
+                .query_row("SELECT COUNT(*) FROM memories_fts", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(turn_fts_count, 1, "turns_fts must have exactly 1 row");
+            assert_eq!(mem_fts_count, 1, "memories_fts must have exactly 1 row");
+        }
+        let turn_hits = ledgers[0].search_past_turns("transactional", 5).unwrap();
+        assert_eq!(turn_hits.len(), 1);
+        assert_eq!(turn_hits[0].id, "race-uv0-turn-1");
+        let mem_hits = ledgers[1].search_memories("sentinel", 5).unwrap();
+        assert_eq!(mem_hits.len(), 1);
+        assert_eq!(mem_hits[0].id, "race-uv0-mem-1");
+
+        drop(ledgers);
+        let _ = fs::remove_dir_all(&dir);
     }
 }

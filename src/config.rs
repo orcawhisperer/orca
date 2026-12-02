@@ -25,6 +25,276 @@ pub enum ConfigError {
     Validation { path: PathBuf, reason: String },
 }
 
+/// Known top-level scalar keys of [`Config`].
+const KNOWN_TOP_LEVEL_SCALARS: &[&str] = &["hyprland_escape_submap"];
+
+/// Known keys inside `[usage.pricing_overrides.<model_id>]` (`ModelPricing`).
+const KNOWN_MODEL_PRICING_KEYS: &[&str] = &[
+    "input_per_1m",
+    "output_per_1m",
+    "cache_read_per_1m",
+    "cache_write_per_1m",
+    "web_search_per_call_usd",
+    "input_excludes_cache",
+];
+
+/// Known section tables and their valid keys on [`Config`].
+const KNOWN_CONFIG_SECTIONS: &[(&str, &[&str])] = &[
+    (
+        "brain",
+        &[
+            "provider",
+            "model",
+            "api_key",
+            "api_key_env",
+            "base_url",
+            "anthropic_workspace_id",
+            "thinking_level",
+            "effort",
+            "timeout_secs",
+            "max_output_tokens",
+            "max_history_turns",
+            "history_idle_reset_secs",
+            "system_prompt",
+            "send_window_title",
+        ],
+    ),
+    (
+        "gemini",
+        &[
+            "api_key",
+            "model",
+            "thinking_level",
+            "max_history_turns",
+            "history_idle_reset_secs",
+            "thread_idle_secs",
+            "max_tool_rounds",
+            "timeout_secs",
+            "api_base_url",
+            "system_prompt",
+            "send_window_title",
+            "send_open_apps",
+            "allowed_url_hosts",
+        ],
+    ),
+    (
+        "decisions",
+        &[
+            "enabled",
+            "model",
+            "timeout_ms",
+            "reflex_noul_threshold",
+            "reflex_choice_confidence",
+            "discourse_confidence",
+            "edit_veto_threshold",
+        ],
+    ),
+    (
+        "audio",
+        &[
+            "sample_rate_hz",
+            "capture_target",
+            "playback_target",
+            "chimes_enabled",
+            "chime_volume",
+            "ptt_wav_path",
+            "min_ptt_duration_ms",
+            "duck_on_listen",
+            "duck_volume_pct",
+        ],
+    ),
+    ("asr", &["superwhisper_bin", "timeout_secs"]),
+    (
+        "wake",
+        &[
+            "enabled",
+            "models_dir",
+            "ort_dylib_path",
+            "wake_model",
+            "fallback_wake_model",
+            "threshold",
+            "vad_threshold",
+            "trailing_silence_ms",
+            "pre_buffer_ms",
+            "max_command_ms",
+        ],
+    ),
+    (
+        "tts",
+        &[
+            "engine",
+            "models_dir",
+            "ort_dylib_path",
+            "kokoro_model",
+            "kokoro_voices",
+            "voice",
+            "speed",
+            "intra_threads",
+            "idle_unload_secs",
+            "piper_bin",
+            "piper_model",
+        ],
+    ),
+    ("ipc", &["socket_path"]),
+    ("ledger", &["db_path", "privacy_mode", "retention_days"]),
+    (
+        "notifications",
+        &["enabled", "replace_id", "suppress_toasts_when_plugin_present"],
+    ),
+    (
+        "jobs",
+        &[
+            "enabled",
+            "default_harness",
+            "max_concurrent",
+            "announce_on_complete",
+            "default_workdir",
+            "allowed_workdirs",
+            "job_timeout_secs",
+            "idle_timeout_secs",
+            "require_execute_approval",
+            "isolate_git_worktree",
+            "usage_dir",
+            "worker_sandbox",
+            "agy_pass_gemini_api_key",
+            "agy_gemini_api_key_env",
+            "claude_pass_anthropic_api_key",
+            "codex_pass_openai_api_key",
+            "isolate_worker_loopback",
+        ],
+    ),
+    ("events", &["crash_triage_enabled", "crash_cooldown_secs"]),
+    (
+        "browser",
+        &[
+            "enabled",
+            "socket_path",
+            "rpc_timeout_ms",
+            "max_steps",
+            "approval_threshold",
+            "injection_threshold",
+            "screenshot_on_high_risk",
+        ],
+    ),
+    (
+        "duplex",
+        &[
+            "auto_followup_on_question",
+            "conversation_mode_default",
+            "followup_listen_timeout_ms",
+            "speech_end_silence_ms",
+            "post_tts_decay_ms",
+            "barge_in_enabled",
+            "barge_in_require_aec",
+            "barge_in_headset_only",
+            "barge_in_min_speech_ms",
+            "barge_in_pre_roll_ms",
+            "barge_in_vad_threshold",
+            "barge_in_min_rms",
+            "barge_in_aec_warmup_ms",
+            "vad_threshold",
+            "max_continuous_turns",
+        ],
+    ),
+    (
+        "files",
+        &[
+            "enabled",
+            "db_path",
+            "roots",
+            "index_document_text",
+            "watch_enabled",
+            "max_watches",
+            "max_pdf_bytes",
+            "max_text_preview_chars",
+        ],
+    ),
+    (
+        "embeddings",
+        &[
+            "enabled",
+            "models_dir",
+            "ort_dylib_path",
+            "model_filename",
+            "vocab_filename",
+            "intra_threads",
+            "max_seq_len",
+            "idle_unload_secs",
+            "max_embedded_files",
+            "max_embedded_memories",
+        ],
+    ),
+    ("ui", &["glow_mode"]),
+    (
+        "usage",
+        &[
+            "flash_lite_prompt_per_1m",
+            "flash_lite_completion_per_1m",
+            "flash_prompt_per_1m",
+            "flash_completion_per_1m",
+            "decision_prompt_per_1m",
+            "decision_completion_per_1m",
+            "decision_per_call_fallback_usd",
+            "web_search_per_call_usd",
+            "screen_inspect_per_call_usd",
+            "pricing_overrides",
+        ],
+    ),
+];
+
+/// Walks `raw_toml` as a parsed [`toml::Table`] and returns a sorted list of dotted keys that do
+/// not correspond to any known [`Config`] section or field (e.g. `"ui.glow_mod"`, `"brain.efort"`).
+///
+/// Designed to surface typos as warnings without ever failing config load, so downgrades across
+/// Orca versions never break startup. Returns an empty `Vec` if `raw_toml` is not valid TOML
+/// (syntax errors are reported separately by [`load_config`]).
+pub fn find_unknown_config_keys(raw_toml: &str) -> Vec<String> {
+    let Ok(table) = toml::from_str::<toml::Table>(raw_toml) else {
+        return Vec::new();
+    };
+
+    let mut unknown = Vec::new();
+    for (top_key, top_val) in &table {
+        if KNOWN_TOP_LEVEL_SCALARS.contains(&top_key.as_str()) {
+            continue;
+        }
+        let Some((_, known_fields)) = KNOWN_CONFIG_SECTIONS
+            .iter()
+            .find(|(section, _)| *section == top_key.as_str())
+        else {
+            unknown.push(top_key.clone());
+            continue;
+        };
+
+        if let toml::Value::Table(section_table) = top_val {
+            for (field_key, field_val) in section_table {
+                if !known_fields.contains(&field_key.as_str()) {
+                    unknown.push(format!("{top_key}.{field_key}"));
+                    continue;
+                }
+                if top_key == "usage" && field_key == "pricing_overrides" {
+                    if let toml::Value::Table(overrides_table) = field_val {
+                        for (model_key, model_val) in overrides_table {
+                            if let toml::Value::Table(model_table) = model_val {
+                                for pricing_field in model_table.keys() {
+                                    if !KNOWN_MODEL_PRICING_KEYS.contains(&pricing_field.as_str()) {
+                                        unknown.push(format!(
+                                            "usage.pricing_overrides.{model_key}.{pricing_field}"
+                                        ));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    unknown.sort();
+    unknown
+}
+
 /// Loads `Config` from `path_override`, `ORCA_CONFIG`, or `~/.config/orca/config.toml`,
 /// then applies environment variable overrides (`GEMINI_API_KEY`, active `[brain]` API key env
 /// var, `ORCA_GEMINI_MODEL`, `ORCA_SOCKET_PATH`, `ORCA_LEDGER_DB`, `ORCA_FILE_INDEX_DB`,
@@ -1494,6 +1764,113 @@ api_key_env = "OPENROUTER_API_KEY"
             .unwrap();
             assert_eq!(cfg.brain.effort.as_deref(), Some(eff));
         }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn find_unknown_config_keys_accepts_example_and_defaults_and_catches_typos() {
+        // 1. config.example.toml MUST produce 0 unknown keys.
+        let example_path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("config.example.toml");
+        let example_raw = std::fs::read_to_string(&example_path).unwrap();
+        assert_eq!(
+            find_unknown_config_keys(&example_raw),
+            Vec::<String>::new(),
+            "config.example.toml must have zero unknown config keys"
+        );
+
+        // 2. Serialized Config::default() MUST produce 0 unknown keys.
+        let default_toml = toml::to_string(&Config::default()).unwrap();
+        assert_eq!(
+            find_unknown_config_keys(&default_toml),
+            Vec::<String>::new(),
+            "Config::default() serialized TOML must have zero unknown config keys"
+        );
+
+        // 3. Optional fields and `[usage.pricing_overrides.<model>]` produce 0 unknown keys.
+        let optional_valid = r#"
+hyprland_escape_submap = "orca_active"
+
+[brain]
+provider = "anthropic"
+model = "claude-haiku-5-5"
+api_key_env = "ANTHROPIC_API_KEY"
+base_url = "https://api.anthropic.com"
+anthropic_workspace_id = "ws_test"
+thinking_level = "MINIMAL"
+effort = "low"
+timeout_secs = 20
+max_output_tokens = 1024
+max_history_turns = 6
+history_idle_reset_secs = 300
+system_prompt = "Be concise."
+send_window_title = false
+
+[jobs]
+default_workdir = "~/Work"
+agy_pass_gemini_api_key = false
+agy_gemini_api_key_env = "ORCA_AGY_GEMINI_API_KEY"
+claude_pass_anthropic_api_key = false
+codex_pass_openai_api_key = false
+isolate_worker_loopback = true
+usage_dir = "~/.local/state/omarchy/agents/usage"
+
+[usage]
+web_search_per_call_usd = 0.0035
+
+[usage.pricing_overrides."my-custom-model"]
+input_per_1m = 0.5
+output_per_1m = 2.0
+cache_read_per_1m = 0.05
+cache_write_per_1m = 0.625
+web_search_per_call_usd = 0.01
+input_excludes_cache = true
+"#;
+        assert_eq!(
+            find_unknown_config_keys(optional_valid),
+            Vec::<String>::new()
+        );
+
+        // 4. Misspelled keys and unknown sections are detected cleanly without failing config load.
+        let typos_toml = r#"
+typo_top_level = true
+
+[ui]
+glow_mod = "pill"
+
+[brain]
+provider = "gemini"
+efort = "low"
+
+[nonexistent_section]
+foo = 1
+
+[usage.pricing_overrides."my-custom-model"]
+input_per_1m = 0.5
+inpt_per_1m = 9.9
+"#;
+        let unknown = find_unknown_config_keys(typos_toml);
+        assert_eq!(
+            unknown,
+            vec![
+                "brain.efort".to_string(),
+                "nonexistent_section".to_string(),
+                "typo_top_level".to_string(),
+                "ui.glow_mod".to_string(),
+                "usage.pricing_overrides.my-custom-model.inpt_per_1m".to_string(),
+            ]
+        );
+
+        // Config load itself MUST still succeed so version downgrades never break startup.
+        let dir = std::env::temp_dir().join(format!("orca-cfg-unknown-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.toml");
+        std::fs::write(&path, typos_toml).unwrap();
+        let loaded = load_config_read_only(Some(&path)).unwrap();
+        assert_eq!(loaded.ui.glow_mode, crate::types::GlowMode::Pill);
+
+        // 5. Invalid TOML returns empty vec gracefully (parse errors handled by load_config).
+        assert!(find_unknown_config_keys("[broken = ").is_empty());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

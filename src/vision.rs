@@ -19,19 +19,21 @@ use std::fs::{self, File, OpenOptions};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::OnceLock;
 use std::time::Duration;
 
 use reqwest::header::{HeaderName, HeaderValue, CONTENT_TYPE};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
-use tokio::process::Command;
 use tokio::time::timeout;
 use tokio_util::sync::CancellationToken;
 use tracing::warn;
 
-use crate::actions::cap_utf8_bytes;
-use crate::brain::{BrainError, BrainProvider, BrainVisionRequest, BrainWebSearchRequest};
-use crate::harness::sandbox::scrub_child_env;
+use crate::brain::{
+    build_provider_http_client, extract_api_error_message, is_loopback_base_url,
+    read_bounded_response_text, sanitize_reqwest_error, validate_provider_base_url, BrainError,
+    BrainProvider, BrainVisionRequest, BrainWebSearchRequest, GeminiError, MAX_HTTP_RESPONSE_BYTES,
+};
 use crate::os_tools::is_valid_monitor_connector;
 use crate::types::{current_effective_uid, GeminiConfig};
 
@@ -60,7 +62,6 @@ const API_KEY_HEADER: HeaderName = HeaderName::from_static("x-goog-api-key");
 const HYPR_PROBE_TIMEOUT: Duration = Duration::from_secs(3);
 const CAPTURE_CMD_TIMEOUT: Duration = Duration::from_secs(5);
 const VISION_HTTP_TIMEOUT: Duration = Duration::from_secs(15);
-const MAX_ERROR_BODY_BYTES: usize = 512;
 
 const SCREEN_INSPECT_SYSTEM_PROMPT: &str = "\
 You are a factual desktop screen inspector. Describe ONLY what is objectively visible in the screenshot \
@@ -680,23 +681,22 @@ fn normalize_vision_model(raw: &str) -> String {
     }
 }
 
-fn is_loopback_base_url(base_url: &str) -> bool {
-    url::Url::parse(base_url)
-        .ok()
-        .and_then(|u| u.host_str().map(str::to_ascii_lowercase))
-        .is_some_and(|h| matches!(h.as_str(), "127.0.0.1" | "localhost" | "::1" | "[::1]"))
-}
+fn cached_vision_http_client(api_base_url: &str) -> Result<&'static reqwest::Client, String> {
+    static DEFAULT_CLIENT: OnceLock<Result<reqwest::Client, String>> = OnceLock::new();
+    static LOOPBACK_CLIENT: OnceLock<Result<reqwest::Client, String>> = OnceLock::new();
 
-fn build_http_client(api_base_url: &str) -> Result<reqwest::Client, String> {
-    let mut builder = reqwest::Client::builder()
-        .connect_timeout(Duration::from_secs(5))
-        .user_agent("orca/0.1");
-    if is_loopback_base_url(api_base_url) {
-        builder = builder.no_proxy();
-    }
-    builder
-        .build()
-        .map_err(|e| format!("failed to initialize Gemini HTTP client: {e}"))
+    let (slot, template_url) = if is_loopback_base_url(api_base_url) {
+        (&LOOPBACK_CLIENT, "http://127.0.0.1")
+    } else {
+        (&DEFAULT_CLIENT, "https://generativelanguage.googleapis.com")
+    };
+
+    slot.get_or_init(|| {
+        build_provider_http_client(template_url, "orca/0.1")
+            .map_err(|e| format!("failed to initialize Gemini HTTP client: {e}"))
+    })
+    .as_ref()
+    .map_err(Clone::clone)
 }
 
 fn api_key_header_from_config(cfg: &GeminiConfig) -> Result<HeaderValue, String> {
@@ -712,36 +712,6 @@ fn api_key_header_from_config(cfg: &GeminiConfig) -> Result<HeaderValue, String>
         HeaderValue::from_str(key).map_err(|_| "invalid Gemini API key header format".to_string())?;
     hv.set_sensitive(true);
     Ok(hv)
-}
-
-fn sanitize_reqwest_error(err: &reqwest::Error) -> String {
-    let mut msg = err.to_string();
-    if let Some(url) = err.url() {
-        let url_str = url.as_str();
-        if let Some(pos) = msg.find(url_str) {
-            let host = url.host_str().unwrap_or("gemini-api");
-            msg.replace_range(pos..pos + url_str.len(), host);
-        }
-    }
-    msg
-}
-
-fn extract_api_error_message(body: &str) -> String {
-    if let Ok(val) = serde_json::from_str::<Value>(body) {
-        if let Some(msg) = val
-            .get("error")
-            .and_then(|e| e.get("message"))
-            .and_then(Value::as_str)
-        {
-            return cap_utf8_bytes(msg, MAX_ERROR_BODY_BYTES).0;
-        }
-    }
-    let trimmed = body.trim();
-    if trimmed.is_empty() {
-        "empty error body".to_string()
-    } else {
-        cap_utf8_bytes(trimmed, MAX_ERROR_BODY_BYTES).0
-    }
 }
 
 fn is_thinking_config_error(body: &str) -> bool {
@@ -766,12 +736,12 @@ async fn send_gemini_generate_content(
     req_timeout: Duration,
 ) -> Result<Value, String> {
     let api_key = api_key_header_from_config(cfg)?;
-    let base_url = cfg.api_base_url.trim().trim_end_matches('/');
-    if base_url.is_empty() {
-        return Err("gemini.api_base_url cannot be empty".to_string());
-    }
-    let http = build_http_client(base_url)?;
+    let base_url =
+        validate_provider_base_url(&cfg.api_base_url, "gemini").map_err(|e| e.to_string())?;
+    let http = cached_vision_http_client(&base_url)?;
     let url = format!("{base_url}/v1beta/models/{model_id}:generateContent");
+    let deadline = tokio::time::Instant::now() + req_timeout;
+    let cancel = CancellationToken::new();
 
     let thinking_modes: [Option<Value>; 3] = [
         Some(json!({ "thinkingLevel": "MINIMAL" })),
@@ -798,8 +768,8 @@ async fn send_gemini_generate_content(
         }
         body.insert("generationConfig".to_string(), Value::Object(gen_cfg));
 
-        let resp = timeout(
-            req_timeout,
+        let resp = tokio::time::timeout_at(
+            deadline,
             http.post(&url)
                 .header(API_KEY_HEADER, api_key.clone())
                 .header(CONTENT_TYPE, "application/json")
@@ -808,13 +778,29 @@ async fn send_gemini_generate_content(
         )
         .await
         .map_err(|_| format!("Gemini request timed out after {}s", req_timeout.as_secs()))?
-        .map_err(|e| format!("Gemini network error: {}", sanitize_reqwest_error(&e)))?;
+        .map_err(|e| {
+            format!(
+                "Gemini network error: {}",
+                sanitize_reqwest_error(&e, "gemini-api")
+            )
+        })?;
 
         let status = resp.status();
-        let resp_text = timeout(req_timeout, resp.text())
-            .await
-            .map_err(|_| format!("Gemini response timed out after {}s", req_timeout.as_secs()))?
-            .map_err(|e| format!("Gemini network error: {}", sanitize_reqwest_error(&e)))?;
+        let resp_text = read_bounded_response_text(
+            resp,
+            MAX_HTTP_RESPONSE_BYTES,
+            deadline,
+            &cancel,
+            "gemini-api",
+        )
+        .await
+        .map_err(|e| match e {
+            GeminiError::Timeout(_) => {
+                format!("Gemini response timed out after {}s", req_timeout.as_secs())
+            }
+            GeminiError::Transport(msg) => format!("Gemini network error: {msg}"),
+            other => other.to_string(),
+        })?;
 
         if status.is_success() {
             return serde_json::from_str::<Value>(&resp_text)
@@ -848,8 +834,7 @@ async fn send_gemini_generate_content(
 // ============================================================================
 
 async fn run_cmd(program: &str, args: &[&str], cmd_timeout: Duration) -> Result<(bool, String, String), String> {
-    let mut cmd = Command::new(program);
-    scrub_child_env(&mut cmd);
+    let mut cmd = crate::proc::tokio_command(program);
     cmd.args(args)
         .stdin(Stdio::null())
         .kill_on_drop(true);
@@ -1888,6 +1873,85 @@ mod tests {
                 .as_ref()
                 .and_then(|d| d.get("web_search_requests")),
             Some(&json!(3))
+        );
+    }
+
+    #[tokio::test]
+    async fn vision_rejects_non_loopback_http_and_refuses_302_redirects() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        // 1. Non-loopback plaintext HTTP base_url is rejected fail-closed.
+        let bad_cfg = GeminiConfig {
+            api_key: Some("secret-vision-http-key".to_string()),
+            api_base_url: "http://remote-vision.example".to_string(),
+            ..GeminiConfig::default()
+        };
+        let err_http = inspect_png_bytes_with_gemini(
+            b"\x89PNG\r\n\x1a\nfake",
+            "active_window",
+            Some("test"),
+            &bad_cfg,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            err_http.contains("https://"),
+            "expected non-loopback HTTPS error, got: {err_http}"
+        );
+
+        // 2. 302 redirect NEVER forwards x-goog-api-key to a second mock listener.
+        let target_hits = Arc::new(AtomicUsize::new(0));
+        let target_hits_srv = Arc::clone(&target_hits);
+        let target_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target_addr = target_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            if let Ok((mut sock, _)) = target_listener.accept().await {
+                target_hits_srv.fetch_add(1, Ordering::SeqCst);
+                let mut buf = [0u8; 2048];
+                let _ = sock.read(&mut buf).await;
+                let _ = sock
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+                    )
+                    .await;
+                let _ = sock.shutdown().await;
+            }
+        });
+
+        let redirect_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let redirect_addr = redirect_listener.local_addr().unwrap();
+        let target_loc = format!("http://{target_addr}/stolen");
+        tokio::spawn(async move {
+            if let Ok((mut sock, _)) = redirect_listener.accept().await {
+                let mut buf = [0u8; 2048];
+                let _ = sock.read(&mut buf).await;
+                let resp = format!(
+                    "HTTP/1.1 302 Found\r\nLocation: {target_loc}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+                let _ = sock.shutdown().await;
+            }
+        });
+
+        let redirect_cfg = GeminiConfig {
+            api_key: Some("secret-vision-redirect-key".to_string()),
+            api_base_url: format!("http://{redirect_addr}"),
+            ..GeminiConfig::default()
+        };
+        let err = exec_web_search(&json!({ "query": "rust version" }), &redirect_cfg)
+            .await
+            .unwrap_err();
+        assert!(
+            err.contains("HTTP 302"),
+            "expected HTTP 302 refusal error, got: {err}"
+        );
+        assert_eq!(
+            target_hits.load(Ordering::SeqCst),
+            0,
+            "redirect target MUST NOT receive request or x-goog-api-key header"
         );
     }
 }

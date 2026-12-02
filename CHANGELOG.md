@@ -4,6 +4,31 @@ All notable changes to **Orca** are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.1] - 2026-12-02
+
+### Security
+
+- **Ephemeral `--tmp-overlay` Harness Config Isolation & Claude Setting-Source Lock:** Mounted active delegated worker config directories (`~/.claude`, `~/.codex`, `~/.gemini`) via `bwrap --overlay-src <dir> --tmp-overlay <dir>` with selective RW `--bind` strictly for non-executable session transcript subdirectories (`~/.claude/{projects,sessions}`, `~/.codex/sessions`, `~/.gemini/antigravity-cli/brain`) so `--resume` persists while host `settings.json`, `settings.local.json`, `CLAUDE.md`, `hooks/`, `config.toml`, `skills/`, `plugins/`, `mcp/`, and `GEMINI.md` can never be modified or created — even via parent `rename()`. Overlaid `~/.claude.json` strictly read-only (`--ro-bind`) and enforced `--setting-sources=` for Claude Code workers.
+- **No-Worktree Read-Only `.git` Binding:** In no-worktree `JobMode::Execute`, overlaid `<workdir>/.git` strictly read-only (`--ro-bind`), blocking `.git/hooks`, `.git/config`, and `mv .git` tampering (`EBUSY`/`EROFS`).
+- **Fail-Closed `Auto` Execute Sandbox, IPC/UTS Namespaces & Sandbox Diagnostics:** `WorkerSandboxMode::Auto` now fails closed on `JobMode::Execute` when `bwrap` is unavailable (`JobMode::Plan` remains read-only with full environment scrubbing); added `--unshare-ipc` and `--unshare-uts` namespace isolation; extended `orca-ctl doctor` to check `bwrap` and `pasta` availability.
+- **Centralized `orca::proc` Child Env Scrubbing & Broader Worker Credential Isolation:** Routed daemon subprocess spawns (browsers, desktop apps, media/TTS/ASR/audio utilities, `git` worktrees, and custom `[brain].api_key_env`) through centralized `orca::proc` environment scrubbing (`src/proc.rs`), and expanded delegated coding-worker scrubbing to strip `GITHUB_TOKEN`, `GH_TOKEN`, `SSH_AUTH_SOCK`, `AWS_*`, `*_API_KEY`, `*_SECRET*`, and `*_TOKEN`.
+- **Transport, Streaming, Subprocess, Tool, Browser-Bridge & Model-Download Hardening:**
+  - Unified `DecisionClient` (`src/decisions.rs`) and `src/vision.rs` HTTP clients onto shared `Policy::none()` redirect refusal, non-loopback `https://` enforcement, and `set_sensitive(true)` API key headers.
+  - Added `4 MiB` SSE and HTTP response caps, `1 MiB` harness stdout line caps, `30 s` process-group timeouts on worktree `git` commands, and the `hyprctl -- dispatch` option separator.
+  - Hard-blocked unknown LLM tool names at runtime, enforced MV3 `hello` extension ID (`impkpchfibifmcehmadlbcgchiaccean`) with a single handshake deadline, and added streaming SHA-256 verification before atomic install on embedding model downloads.
+
+### Fixed
+
+- **Antigravity (`agy`) Activity-Tab Open Terminal Flicker (`orca-ctl exec-session`):** Fixed `Open` terminal handoffs exiting in ~117 ms when `uwsm-app -t service` lacked `GEMINI_API_KEY` by adding an internal argv-only `orca-ctl exec-session` wrapper that validates the configured harness binary, preserves interactive terminal environment variables (`SSH_AUTH_SOCK`, `GH_TOKEN`, etc.), loads only opted-in harness keys from `~/.config/orca/env` in memory (never on argv or journald), and pauses on error or non-zero exit instead of closing `foot` silently.
+- **Turn Cancellation, Transient Retries & Non-Blocking Persistence:** Threaded turn cancellation into `screen_inspect` and `web_search`; added pre-delta transient `429`/`5xx` retries with jitter and `Retry-After` capping across all 4 brain providers; offloaded end-of-turn SQLite ledger/usage writes to `spawn_blocking` and `UiStatePublisher` disk writes off-lock onto a coalescing background writer with shutdown flush.
+- **Orphaned Restart Worktree Preservation:** Preserved orphaned daemon-restart worktrees with non-empty diffs as `pending_review` instead of deleting partial work.
+
+### Changed
+
+- **Schema Migrations, Unknown Config Warnings & Expanded Test Coverage:** Added transactional `PRAGMA user_version` SQLite migrations; added non-fatal unknown `config.toml` key warnings at startup and in `orca-ctl doctor`; expanded offline `tests/brain_eval.rs` to cover all 4 providers (including `OpenAiCompatProvider`) and expanded IPC and graceful-skip `bwrap` test suites.
+
+---
+
 ## [0.3.0] - 2026-12-02
 
 ### Added

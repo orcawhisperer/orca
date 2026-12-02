@@ -28,8 +28,14 @@ use crate::wake::{ensure_ort_initialized, ModelDownloadSpec};
 
 /// Default quantized ONNX embedding model filename (`BAAI/bge-small-en-v1.5` INT8).
 pub const DEFAULT_EMBED_MODEL_FILENAME: &str = "bge-small-en-v1.5-int8.onnx";
+/// Pinned SHA-256 hex digest for `Xenova/bge-small-en-v1.5/onnx/model_quantized.onnx`.
+pub const DEFAULT_EMBED_MODEL_SHA256: &str =
+    "6c9c6101a956d62dfb5e7190c538226c0c5bb9cb27b651234b6df063ee7dbfe4";
 /// Default BERT WordPiece vocabulary filename paired with the embedding model.
 pub const DEFAULT_EMBED_VOCAB_FILENAME: &str = "bge-small-en-v1.5-vocab.txt";
+/// Pinned SHA-256 hex digest for `Xenova/bge-small-en-v1.5/vocab.txt`.
+pub const DEFAULT_EMBED_VOCAB_SHA256: &str =
+    "07eced375cec144d27c900241f3e339478dec958f92fddbc551f295c992038a3";
 /// Canonical model version tag persisted alongside stored vectors for cache invalidation.
 pub const DEFAULT_EMBED_MODEL_VER: &str = "bge-small-en-v1.5-int8-v1";
 /// Default embedding dimensionality for `bge-small-en-v1.5`.
@@ -104,6 +110,12 @@ pub enum EmbedError {
     Io(#[from] std::io::Error),
     #[error("HTTP download error: {0}")]
     Http(String),
+    #[error("SHA-256 checksum mismatch for '{filename}': expected {expected}, got {actual}")]
+    ChecksumMismatch {
+        filename: String,
+        expected: String,
+        actual: String,
+    },
 }
 
 // ============================================================================
@@ -737,99 +749,7 @@ pub fn dot_f32_f16_le(query_unit: &[f32], stored_f16_le: &[u8]) -> Option<f32> {
 /// Computes a deterministic 64-character lowercase SHA-256 hex content fingerprint (pure Rust,
 /// zero external dependencies) so unchanged documents and memories are never re-embedded.
 pub fn content_hash_hex(text: &str) -> String {
-    let digest = sha256(text.as_bytes());
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut out = String::with_capacity(64);
-    for &b in &digest {
-        out.push(HEX[(b >> 4) as usize] as char);
-        out.push(HEX[(b & 0x0F) as usize] as char);
-    }
-    out
-}
-
-/// Pure-Rust FIPS 180-4 SHA-256 digest.
-fn sha256(input: &[u8]) -> [u8; 32] {
-    const K: [u32; 64] = [
-        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
-        0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
-        0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f,
-        0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,
-        0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc,
-        0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
-        0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116,
-        0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
-        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
-        0xc67178f2,
-    ];
-
-    let mut h: [u32; 8] = [
-        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
-        0x5be0cd19,
-    ];
-
-    let bit_len = (input.len() as u64).wrapping_mul(8);
-    let mut padded = Vec::with_capacity(input.len() + 72);
-    padded.extend_from_slice(input);
-    padded.push(0x80);
-    while (padded.len() % 64) != 56 {
-        padded.push(0x00);
-    }
-    padded.extend_from_slice(&bit_len.to_be_bytes());
-
-    let (blocks, _) = padded.as_chunks::<64>();
-    for block in blocks {
-        let mut w = [0u32; 64];
-        let (words, _) = block.as_chunks::<4>();
-        for (dst, &src) in w[..16].iter_mut().zip(words.iter()) {
-            *dst = u32::from_be_bytes(src);
-        }
-        for i in 16..64 {
-            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
-            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
-            w[i] = w[i - 16]
-                .wrapping_add(s0)
-                .wrapping_add(w[i - 7])
-                .wrapping_add(s1);
-        }
-
-        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = h;
-        for (&wi, &ki) in w.iter().zip(K.iter()) {
-            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
-            let ch = (e & f) ^ ((!e) & g);
-            let temp1 = hh
-                .wrapping_add(s1)
-                .wrapping_add(ch)
-                .wrapping_add(ki)
-                .wrapping_add(wi);
-            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
-            let maj = (a & b) ^ (a & c) ^ (b & c);
-            let temp2 = s0.wrapping_add(maj);
-
-            hh = g;
-            g = f;
-            f = e;
-            e = d.wrapping_add(temp1);
-            d = c;
-            c = b;
-            b = a;
-            a = temp1.wrapping_add(temp2);
-        }
-
-        h[0] = h[0].wrapping_add(a);
-        h[1] = h[1].wrapping_add(b);
-        h[2] = h[2].wrapping_add(c);
-        h[3] = h[3].wrapping_add(d);
-        h[4] = h[4].wrapping_add(e);
-        h[5] = h[5].wrapping_add(f);
-        h[6] = h[6].wrapping_add(g);
-        h[7] = h[7].wrapping_add(hh);
-    }
-
-    let mut out = [0u8; 32];
-    for (dst, &word) in out.as_chunks_mut::<4>().0.iter_mut().zip(h.iter()) {
-        *dst = word.to_be_bytes();
-    }
-    out
+    sha256_hex(text.as_bytes())
 }
 
 /// Reciprocal Rank Fusion (RRF) over weighted ranked ID lists.
@@ -1490,6 +1410,186 @@ fn accumulate_feature(vec: &mut [f32], feature: &str, weight: f32) {
 }
 
 // ============================================================================
+// Pure-Rust FIPS 180-4 SHA-256 (Zero External Crates)
+// ============================================================================
+
+const SHA256_H0: [u32; 8] = [
+    0x6a09_e667,
+    0xbb67_ae85,
+    0x3c6e_f372,
+    0xa54f_f53a,
+    0x510e_527f,
+    0x9b05_688c,
+    0x1f83_d9ab,
+    0x5be0_cd19,
+];
+
+const SHA256_K: [u32; 64] = [
+    0x428a_2f98, 0x7137_4491, 0xb5c0_fbcf, 0xe9b5_dba5, 0x3956_c25b, 0x59f1_11f1, 0x923f_82a4,
+    0xab1c_5ed5, 0xd807_aa98, 0x1283_5b01, 0x2431_85be, 0x550c_7dc3, 0x72be_5d74, 0x80de_b1fe,
+    0x9bdc_06a7, 0xc19b_f174, 0xe49b_69c1, 0xefbe_4786, 0x0fc1_9dc6, 0x240c_a1cc, 0x2de9_2c6f,
+    0x4a74_84aa, 0x5cb0_a9dc, 0x76f9_88da, 0x983e_5152, 0xa831_c66d, 0xb003_27c8, 0xbf59_7fc7,
+    0xc6e0_0bf3, 0xd5a7_9147, 0x06ca_6351, 0x1429_2967, 0x27b7_0a85, 0x2e1b_2138, 0x4d2c_6dfc,
+    0x5338_0d13, 0x650a_7354, 0x766a_0abb, 0x81c2_c92e, 0x9272_2c85, 0xa2bf_e8a1, 0xa81a_664b,
+    0xc24b_8b70, 0xc76c_51a3, 0xd192_e819, 0xd699_0624, 0xf40e_3585, 0x106a_a070, 0x19a4_c116,
+    0x1e37_6c08, 0x2748_774c, 0x34b0_bcb5, 0x391c_0cb3, 0x4ed8_aa4a, 0x5b9c_ca4f, 0x682e_6ff3,
+    0x748f_82ee, 0x78a5_636f, 0x84c8_7814, 0x8cc7_0208, 0x90be_fffa, 0xa450_6ceb, 0xbef9_a3f7,
+    0xc671_78f2,
+];
+
+/// Streaming FIPS 180-4 SHA-256 hasher (zero external dependencies).
+#[derive(Debug, Clone)]
+struct Sha256 {
+    state: [u32; 8],
+    block: [u8; 64],
+    block_len: usize,
+    total_bytes: u64,
+}
+
+impl Sha256 {
+    fn new() -> Self {
+        Self {
+            state: SHA256_H0,
+            block: [0u8; 64],
+            block_len: 0,
+            total_bytes: 0,
+        }
+    }
+
+    fn update(&mut self, mut data: &[u8]) {
+        self.total_bytes = self.total_bytes.saturating_add(data.len() as u64);
+
+        if self.block_len > 0 {
+            let need = 64 - self.block_len;
+            if data.len() < need {
+                self.block[self.block_len..self.block_len + data.len()].copy_from_slice(data);
+                self.block_len += data.len();
+                return;
+            }
+            self.block[self.block_len..64].copy_from_slice(&data[..need]);
+            let full = self.block;
+            self.compress(&full);
+            self.block_len = 0;
+            data = &data[need..];
+        }
+
+        while data.len() >= 64 {
+            let chunk: [u8; 64] = data[..64].try_into().expect("64-byte SHA-256 chunk");
+            self.compress(&chunk);
+            data = &data[64..];
+        }
+
+        if !data.is_empty() {
+            self.block[..data.len()].copy_from_slice(data);
+            self.block_len = data.len();
+        }
+    }
+
+    fn compress(&mut self, chunk: &[u8; 64]) {
+        let mut w = [0u32; 64];
+        for (i, word) in w.iter_mut().take(16).enumerate() {
+            let off = i * 4;
+            *word = u32::from_be_bytes([
+                chunk[off],
+                chunk[off + 1],
+                chunk[off + 2],
+                chunk[off + 3],
+            ]);
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16]
+                .wrapping_add(s0)
+                .wrapping_add(w[i - 7])
+                .wrapping_add(s1);
+        }
+
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = self.state;
+        for i in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let temp1 = h
+                .wrapping_add(s1)
+                .wrapping_add(ch)
+                .wrapping_add(SHA256_K[i])
+                .wrapping_add(w[i]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let temp2 = s0.wrapping_add(maj);
+
+            h = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(temp1);
+            d = c;
+            c = b;
+            b = a;
+            a = temp1.wrapping_add(temp2);
+        }
+
+        self.state[0] = self.state[0].wrapping_add(a);
+        self.state[1] = self.state[1].wrapping_add(b);
+        self.state[2] = self.state[2].wrapping_add(c);
+        self.state[3] = self.state[3].wrapping_add(d);
+        self.state[4] = self.state[4].wrapping_add(e);
+        self.state[5] = self.state[5].wrapping_add(f);
+        self.state[6] = self.state[6].wrapping_add(g);
+        self.state[7] = self.state[7].wrapping_add(h);
+    }
+
+    fn finalize(mut self) -> [u8; 32] {
+        let total_bits = self.total_bytes.wrapping_mul(8);
+        self.block[self.block_len] = 0x80;
+        self.block_len += 1;
+
+        if self.block_len > 56 {
+            self.block[self.block_len..64].fill(0);
+            let full = self.block;
+            self.compress(&full);
+            self.block_len = 0;
+        }
+        self.block[self.block_len..56].fill(0);
+        self.block[56..64].copy_from_slice(&total_bits.to_be_bytes());
+        let final_block = self.block;
+        self.compress(&final_block);
+
+        let mut digest = [0u8; 32];
+        for (i, word) in self.state.iter().enumerate() {
+            digest[i * 4..i * 4 + 4].copy_from_slice(&word.to_be_bytes());
+        }
+        digest
+    }
+
+    fn finalize_hex(self) -> String {
+        const HEX: &[u8; 16] = b"0123456789abcdef";
+        let digest = self.finalize();
+        let mut out = String::with_capacity(64);
+        for b in digest {
+            out.push(HEX[(b >> 4) as usize] as char);
+            out.push(HEX[(b & 0x0f) as usize] as char);
+        }
+        out
+    }
+}
+
+/// Computes the lowercase hex-encoded SHA-256 digest of `data` (FIPS 180-4, zero external deps).
+pub fn sha256_hex(data: &[u8]) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(data);
+    hasher.finalize_hex()
+}
+
+/// Returns the pinned SHA-256 hex digest for a built-in embedding artifact filename, if pinned.
+pub fn expected_embed_sha256(filename: &str) -> Option<&'static str> {
+    match filename {
+        DEFAULT_EMBED_MODEL_FILENAME => Some(DEFAULT_EMBED_MODEL_SHA256),
+        DEFAULT_EMBED_VOCAB_FILENAME => Some(DEFAULT_EMBED_VOCAB_SHA256),
+        _ => None,
+    }
+}
+
+// ============================================================================
 // Optional Embedding Model Download Registry
 // ============================================================================
 
@@ -1543,12 +1643,105 @@ impl Drop for TempFileGuard {
     }
 }
 
+/// Downloads a single embedding artifact into `models_dir`, enforcing symlink checks, hard byte
+/// caps, streaming SHA-256 verification (when `expected_sha256` is provided), and atomic rename
+/// from an exclusive `0o600` temp file with RAII cleanup on any error or checksum mismatch.
+async fn download_verified_artifact(
+    client: &reqwest::Client,
+    models_dir: &Path,
+    filename: &str,
+    url: &str,
+    max_bytes: u64,
+    expected_sha256: Option<&str>,
+) -> Result<PathBuf, EmbedError> {
+    let dest = models_dir.join(filename);
+    reject_symlink_ancestors_and_leaf(&dest)?;
+
+    if let Ok(meta) = std::fs::symlink_metadata(&dest) {
+        if meta.file_type().is_symlink() {
+            return Err(EmbedError::SymlinkRejected(format!(
+                "refusing symlink destination '{}'",
+                dest.display()
+            )));
+        }
+        if meta.is_file() && meta.len() > 0 {
+            debug!(path = %dest.display(), "embedding artifact already present; skipping");
+            return Ok(dest);
+        }
+    }
+
+    info!(file = filename, url = url, "downloading embedding artifact");
+    let mut resp = client
+        .get(url)
+        .send()
+        .await
+        .map_err(|e| EmbedError::Http(format!("{filename}: {e}")))?
+        .error_for_status()
+        .map_err(|e| EmbedError::Http(format!("{filename}: {e}")))?;
+
+    if let Some(len) = resp.content_length() {
+        if len > max_bytes {
+            return Err(EmbedError::Http(format!(
+                "{filename}: Content-Length {len} exceeds hard cap of {max_bytes} bytes"
+            )));
+        }
+    }
+
+    let (tmp_path, mut tmp_file) = create_secure_temp_file(models_dir, filename)?;
+    let mut tmp_guard = TempFileGuard::new(tmp_path.clone());
+    let mut total_bytes: u64 = 0;
+    let mut hasher = Sha256::new();
+
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|e| EmbedError::Http(format!("{filename}: {e}")))?
+    {
+        total_bytes = total_bytes.saturating_add(chunk.len() as u64);
+        if total_bytes > max_bytes {
+            return Err(EmbedError::Http(format!(
+                "{filename}: download exceeded hard cap of {max_bytes} bytes"
+            )));
+        }
+        hasher.update(&chunk);
+        tmp_file.write_all(&chunk)?;
+    }
+
+    if total_bytes == 0 {
+        return Err(EmbedError::Http(format!(
+            "{filename}: downloaded file was empty"
+        )));
+    }
+    tmp_file.flush()?;
+    tmp_file.sync_all()?;
+    drop(tmp_file);
+
+    let actual_sha256 = hasher.finalize_hex();
+    if let Some(expected) = expected_sha256 {
+        let normalized_expected = expected.trim().to_ascii_lowercase();
+        if actual_sha256 != normalized_expected {
+            return Err(EmbedError::ChecksumMismatch {
+                filename: filename.to_string(),
+                expected: normalized_expected,
+                actual: actual_sha256,
+            });
+        }
+    }
+
+    reject_symlink_ancestors_and_leaf(&dest)?;
+    std::fs::rename(&tmp_path, &dest)?;
+    tmp_guard.disarm();
+    Ok(dest)
+}
+
 /// Downloads missing local embedding model artifacts into `models_dir` on explicit user request.
 ///
 /// Security & reliability guarantees:
 /// - Rejects symlinks across `models_dir` ancestors and destination paths.
 /// - Enforces HTTPS-only requests and redirects plus hard per-artifact size caps
 ///   (100 MiB for ONNX model weights, 4 MiB for vocabulary files).
+/// - Verifies pinned SHA-256 checksums before atomic rename so tampered downloads are rejected
+///   and removed via RAII cleanup.
 /// - Streams chunks directly into an exclusive `0o600` temp file with RAII cleanup on error,
 ///   then atomically renames into place.
 /// - Skips files that already exist as regular non-empty non-symlink files.
@@ -1565,74 +1758,22 @@ pub async fn download_embed_models(models_dir: &Path) -> Result<Vec<PathBuf>, Em
 
     let mut paths = Vec::new();
     for spec in embed_model_specs() {
-        let dest = models_dir.join(spec.filename);
-        reject_symlink_ancestors_and_leaf(&dest)?;
-
-        if let Ok(meta) = std::fs::symlink_metadata(&dest) {
-            if meta.file_type().is_symlink() {
-                return Err(EmbedError::SymlinkRejected(format!(
-                    "refusing symlink destination '{}'",
-                    dest.display()
-                )));
-            }
-            if meta.is_file() && meta.len() > 0 {
-                debug!(path = %dest.display(), "embedding artifact already present; skipping");
-                paths.push(dest);
-                continue;
-            }
-        }
-
         let max_bytes = max_download_bytes_for_spec(&spec);
-        info!(file = spec.filename, url = spec.url, "downloading embedding artifact");
-        let mut resp = client
-            .get(spec.url)
-            .send()
-            .await
-            .map_err(|e| EmbedError::Http(format!("{}: {e}", spec.filename)))?
-            .error_for_status()
-            .map_err(|e| EmbedError::Http(format!("{}: {e}", spec.filename)))?;
-
-        if let Some(len) = resp.content_length() {
-            if len > max_bytes {
-                return Err(EmbedError::Http(format!(
-                    "{}: Content-Length {len} exceeds hard cap of {max_bytes} bytes",
-                    spec.filename
-                )));
-            }
-        }
-
-        let (tmp_path, mut tmp_file) = create_secure_temp_file(models_dir, spec.filename)?;
-        let mut tmp_guard = TempFileGuard::new(tmp_path.clone());
-        let mut total_bytes: u64 = 0;
-
-        while let Some(chunk) = resp
-            .chunk()
-            .await
-            .map_err(|e| EmbedError::Http(format!("{}: {e}", spec.filename)))?
-        {
-            total_bytes = total_bytes.saturating_add(chunk.len() as u64);
-            if total_bytes > max_bytes {
-                return Err(EmbedError::Http(format!(
-                    "{}: download exceeded hard cap of {max_bytes} bytes",
-                    spec.filename
-                )));
-            }
-            tmp_file.write_all(&chunk)?;
-        }
-
-        if total_bytes == 0 {
-            return Err(EmbedError::Http(format!(
-                "{}: downloaded file was empty",
+        let expected_sha256 = expected_embed_sha256(spec.filename).ok_or_else(|| {
+            EmbedError::Http(format!(
+                "{}: missing pinned SHA-256 digest",
                 spec.filename
-            )));
-        }
-        tmp_file.flush()?;
-        tmp_file.sync_all()?;
-        drop(tmp_file);
-
-        reject_symlink_ancestors_and_leaf(&dest)?;
-        std::fs::rename(&tmp_path, &dest)?;
-        tmp_guard.disarm();
+            ))
+        })?;
+        let dest = download_verified_artifact(
+            &client,
+            models_dir,
+            spec.filename,
+            spec.url,
+            max_bytes,
+            Some(expected_sha256),
+        )
+        .await?;
         paths.push(dest);
     }
 
@@ -2534,6 +2675,132 @@ mod tests {
         });
         assert!(!keep_resident.is_loaded());
         assert!(!keep_resident.unload_if_idle());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sha256_matches_nist_fips_180_4_test_vectors() {
+        assert_eq!(
+            sha256_hex(b""),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+        assert_eq!(
+            sha256_hex(b"abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        assert_eq!(
+            sha256_hex(b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"),
+            "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
+        );
+        assert_eq!(
+            sha256_hex(
+                b"abcdefghbcdefghicdefghijdefghijkefghijklfghijklmghijklmnhijklmnoijklmnopjklmnopqklmnopqrlmnopqrsmnopqrstnopqrstu"
+            ),
+            "cf5b16a778af8380036ce59e7b0492370b249b11e8f07a51afac45037afee9d1"
+        );
+
+        // Streaming 1,000,000 'a' bytes across unaligned chunk boundaries (NIST FIPS 180-4).
+        let mut hasher = Sha256::new();
+        let chunk = [b'a'; 777];
+        let mut remaining = 1_000_000usize;
+        while remaining > 0 {
+            let take = remaining.min(chunk.len());
+            hasher.update(&chunk[..take]);
+            remaining -= take;
+        }
+        assert_eq!(
+            hasher.finalize_hex(),
+            "cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0"
+        );
+
+        // Every built-in embed_model_specs() entry has a pinned 64-hex SHA-256 digest.
+        for spec in embed_model_specs() {
+            let digest = expected_embed_sha256(spec.filename)
+                .unwrap_or_else(|| panic!("missing pinned SHA-256 for {}", spec.filename));
+            assert_eq!(digest.len(), 64);
+            assert!(digest.chars().all(|c| c.is_ascii_hexdigit()));
+        }
+    }
+
+    #[tokio::test]
+    async fn download_verified_artifact_accepts_valid_sha256_and_rejects_tampered_payload() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let payload = b"genuine-onnx-model-bytes-for-sha256-verification";
+        let expected = sha256_hex(payload);
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            for idx in 0..2 {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut req_buf = [0u8; 1024];
+                let _ = sock.read(&mut req_buf).await;
+                let body: &[u8] = if idx == 0 {
+                    payload
+                } else {
+                    b"tampered-onnx-model-bytes-attacker-payload"
+                };
+                let header = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = sock.write_all(header.as_bytes()).await;
+                let _ = sock.write_all(body).await;
+                let _ = sock.shutdown().await;
+            }
+        });
+
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let dir = unique_temp_dir("sha256-verify");
+        let url = format!("http://{addr}/model.onnx");
+
+        // 1. Matching SHA-256 installs atomically.
+        let ok_path = download_verified_artifact(
+            &client,
+            &dir,
+            "valid.onnx",
+            &url,
+            1024 * 1024,
+            Some(&expected),
+        )
+        .await
+        .expect("matching SHA-256 must succeed");
+        assert_eq!(std::fs::read(&ok_path).unwrap(), payload);
+
+        // 2. Tampered download is rejected BEFORE atomic rename and temp file is unlinked.
+        let err = download_verified_artifact(
+            &client,
+            &dir,
+            "tampered.onnx",
+            &url,
+            1024 * 1024,
+            Some(&expected),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(err, EmbedError::ChecksumMismatch { ref filename, .. } if filename == "tampered.onnx"),
+            "expected ChecksumMismatch, got {err:?}"
+        );
+        assert!(
+            !dir.join("tampered.onnx").exists(),
+            "tampered artifact must never be renamed into destination"
+        );
+        let entries: Vec<String> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            entries,
+            vec!["valid.onnx".to_string()],
+            "no leftover temp files may remain after checksum failure"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

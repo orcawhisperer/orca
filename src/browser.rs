@@ -49,6 +49,14 @@ pub const PROTOCOL_VERSION: u32 = 1;
 /// Canonical deterministic MV3 Extension ID derived from the dev SPKI key in `manifest.json`.
 pub const CANONICAL_EXTENSION_ID: &str = "impkpchfibifmcehmadlbcgchiaccean";
 
+/// Expected MV3 Extension ID validated during every browser bridge `hello` handshake.
+pub const ORCA_EXPECTED_EXTENSION_ID: &str = CANONICAL_EXTENSION_ID;
+
+/// Returns `true` iff `extension_id` matches [`ORCA_EXPECTED_EXTENSION_ID`] exactly.
+pub fn is_expected_extension_id(extension_id: &str) -> bool {
+    extension_id == ORCA_EXPECTED_EXTENSION_ID
+}
+
 /// Registered Chrome/Brave Native Messaging Host manifest identifier.
 pub const NATIVE_HOST_NAME: &str = "com.orca.browser_bridge";
 
@@ -2119,12 +2127,13 @@ impl BrowserManager {
         // M5: Require a valid initial `hello` frame BEFORE promoting this connection to
         // `active_conn`, so bare connect-and-close probes or malformed clients never evict
         // an active browser bridge or flap `browser_connected`.
+        let handshake_deadline = tokio::time::Instant::now() + HELLO_HANDSHAKE_TIMEOUT;
         let hello_msg = loop {
             let line_res = tokio::select! {
                 biased;
                 _ = shutdown.cancelled() => return,
-                res = timeout(
-                    HELLO_HANDSHAKE_TIMEOUT,
+                res = tokio::time::timeout_at(
+                    handshake_deadline,
                     read_bounded_socket_line(&mut reader, MAX_SOCKET_LINE_BYTES),
                 ) => res,
             };
@@ -2138,6 +2147,14 @@ impl BrowserManager {
                         browser_user_agent,
                         capabilities,
                     }) => {
+                        if !is_expected_extension_id(&extension_id) {
+                            warn!(
+                                extension_id = %extension_id,
+                                expected = ORCA_EXPECTED_EXTENSION_ID,
+                                "Rejected browser bridge connection with unexpected extension_id"
+                            );
+                            return;
+                        }
                         if v != PROTOCOL_VERSION {
                             warn!(
                                 v,
@@ -2312,6 +2329,15 @@ impl BrowserManager {
                 browser_user_agent,
                 capabilities,
             } => {
+                if !is_expected_extension_id(&extension_id) {
+                    warn!(
+                        conn_id,
+                        extension_id = %extension_id,
+                        expected = ORCA_EXPECTED_EXTENSION_ID,
+                        "Rejected subsequent browser bridge hello with unexpected extension_id"
+                    );
+                    return;
+                }
                 if v != PROTOCOL_VERSION {
                     warn!(v, expected = PROTOCOL_VERSION, "Browser bridge protocol version mismatch");
                 }
@@ -5093,7 +5119,7 @@ impl BrowserManager {
 /// `kill_on_drop(true)` (prevents orphaned children on cancel), a strict 2-second timeout, zero `sh -c`,
 /// and zero temporary files.
 pub async fn write_wayland_clipboard(text: String) -> Result<(), String> {
-    let mut cmd = tokio::process::Command::new("wl-copy");
+    let mut cmd = crate::proc::tokio_command("wl-copy");
     cmd.args(["--type", "text/plain;charset=utf-8"])
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::null())
@@ -12620,6 +12646,159 @@ mod tests {
 
         shutdown.cancel();
         ext.abort();
+        let _ = srv_handle.await;
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn hello_handshake_rejects_foreign_and_empty_extension_ids_without_evicting_active() {
+        assert!(is_expected_extension_id(ORCA_EXPECTED_EXTENSION_ID));
+        assert!(!is_expected_extension_id(""));
+        assert!(!is_expected_extension_id("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"));
+        assert!(!is_expected_extension_id(
+            " impkpchfibifmcehmadlbcgchiaccean "
+        ));
+
+        let dir = std::env::temp_dir().join(format!("orca-br-extid-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let sock = dir.join("browser.sock");
+        let cfg = BrowserConfig {
+            enabled: true,
+            socket_path: Some(sock.to_string_lossy().into_owned()),
+            rpc_timeout_ms: 1500,
+            ..BrowserConfig::default()
+        };
+        let shutdown = CancellationToken::new();
+        let (mgr, srv_handle) = BrowserManager::start(cfg, shutdown.clone(), None)
+            .await
+            .unwrap();
+
+        // 1. Foreign extension_id is rejected and never promotes to active_conn.
+        {
+            let stream = UnixStream::connect(&sock).await.unwrap();
+            let (r, mut w) = stream.into_split();
+            let mut br = BufReader::new(r);
+            let bad_hello = json!({
+                "v": 1,
+                "type": "hello",
+                "extension_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                "extension_version": "0.1.0",
+                "capabilities": ["tabs"]
+            });
+            w.write_all(format!("{bad_hello}\n").as_bytes())
+                .await
+                .unwrap();
+            w.flush().await.unwrap();
+            let eof = timeout(
+                Duration::from_secs(1),
+                read_bounded_socket_line(&mut br, MAX_SOCKET_LINE_BYTES),
+            )
+            .await
+            .expect("foreign client socket must close promptly")
+            .unwrap();
+            assert!(eof.is_none(), "expected EOF after foreign hello rejection");
+        }
+        assert!(!mgr.is_connected());
+        assert!(mgr.status().hello.is_none());
+
+        // 2. Empty extension_id is also rejected.
+        {
+            let stream = UnixStream::connect(&sock).await.unwrap();
+            let (r, mut w) = stream.into_split();
+            let mut br = BufReader::new(r);
+            let empty_hello = json!({
+                "v": 1,
+                "type": "hello",
+                "extension_id": "",
+                "extension_version": "0.1.0",
+                "capabilities": ["tabs"]
+            });
+            w.write_all(format!("{empty_hello}\n").as_bytes())
+                .await
+                .unwrap();
+            w.flush().await.unwrap();
+            let eof = timeout(
+                Duration::from_secs(1),
+                read_bounded_socket_line(&mut br, MAX_SOCKET_LINE_BYTES),
+            )
+            .await
+            .expect("empty extension_id client socket must close promptly")
+            .unwrap();
+            assert!(eof.is_none(), "expected EOF after empty hello rejection");
+        }
+        assert!(!mgr.is_connected());
+
+        // 3. Canonical extension connects cleanly; a subsequent foreign client MUST NOT evict it,
+        //    and a spoofed follow-up hello on the active connection MUST NOT overwrite hello state.
+        let canonical = UnixStream::connect(&sock).await.unwrap();
+        let (_cr, mut cw) = canonical.into_split();
+        let good_hello = json!({
+            "v": 1,
+            "type": "hello",
+            "extension_id": ORCA_EXPECTED_EXTENSION_ID,
+            "extension_version": "0.3.0",
+            "capabilities": ["tabs"]
+        });
+        cw.write_all(format!("{good_hello}\n").as_bytes())
+            .await
+            .unwrap();
+        cw.flush().await.unwrap();
+        wait_connected(&mgr).await;
+        assert_eq!(
+            mgr.status().hello.as_ref().map(|h| h.extension_id.as_str()),
+            Some(ORCA_EXPECTED_EXTENSION_ID)
+        );
+
+        // Foreign second connection must fail handshake without disturbing the active connection.
+        {
+            let stream = UnixStream::connect(&sock).await.unwrap();
+            let (r, mut w) = stream.into_split();
+            let mut br = BufReader::new(r);
+            let foreign = json!({
+                "v": 1,
+                "type": "hello",
+                "extension_id": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                "extension_version": "9.9.9",
+                "capabilities": ["tabs"]
+            });
+            w.write_all(format!("{foreign}\n").as_bytes())
+                .await
+                .unwrap();
+            w.flush().await.unwrap();
+            let eof = timeout(
+                Duration::from_secs(1),
+                read_bounded_socket_line(&mut br, MAX_SOCKET_LINE_BYTES),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            assert!(eof.is_none());
+        }
+        assert!(mgr.is_connected());
+        assert_eq!(
+            mgr.status().hello.as_ref().map(|h| h.extension_id.as_str()),
+            Some(ORCA_EXPECTED_EXTENSION_ID)
+        );
+
+        // Spoofed follow-up hello on active connection must be ignored.
+        let spoofed_followup = json!({
+            "v": 1,
+            "type": "hello",
+            "extension_id": "cccccccccccccccccccccccccccccccc",
+            "extension_version": "9.9.9",
+            "capabilities": []
+        });
+        cw.write_all(format!("{spoofed_followup}\n").as_bytes())
+            .await
+            .unwrap();
+        cw.flush().await.unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(
+            mgr.status().hello.as_ref().map(|h| h.extension_id.as_str()),
+            Some(ORCA_EXPECTED_EXTENSION_ID)
+        );
+
+        shutdown.cancel();
         let _ = srv_handle.await;
         let _ = fs::remove_dir_all(&dir);
     }

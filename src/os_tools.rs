@@ -1,7 +1,7 @@
 //! Hardened desktop & developer OS tools for Orca (Milestone 4).
 //!
 //! Security invariants:
-//! - Strictly argv-only process spawning (`tokio::process::Command::new(...)`) — NEVER `sh -c`.
+//! - Strictly argv-only process spawning (`crate::proc::tokio_command(...)`) — NEVER `sh -c`.
 //! - Every subprocess uses explicit `timeout(...)` and `.kill_on_drop(true)`.
 //! - Strict connector (`^[A-Za-z0-9._-]+$`), window address (`^0x[0-9a-fA-F]+$`), and MAC
 //!   (`^([0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}$`) validation before any Hyprland Lua or CLI call.
@@ -24,12 +24,10 @@ use std::time::{Duration, UNIX_EPOCH};
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{json, Value};
 use tokio::io::AsyncWriteExt;
-use tokio::process::Command;
 use tokio::time::timeout;
 
 use crate::actions::{cap_utf8_bytes, resolve_focus_app_alias, validate_app_name};
 use crate::context::hyprland_request;
-use crate::harness::sandbox::scrub_child_env;
 
 /// Linux `O_NOFOLLOW` constant (architecture-dependent on Linux).
 #[cfg(all(
@@ -117,8 +115,7 @@ async fn run_argv_with_env(
     envs: &[(&str, &str)],
     cmd_timeout: Duration,
 ) -> Result<CmdOut, String> {
-    let mut cmd = Command::new(program);
-    scrub_child_env(&mut cmd);
+    let mut cmd = crate::proc::tokio_command(program);
     cmd.args(args)
         .stdin(Stdio::null())
         .kill_on_drop(true);
@@ -151,8 +148,7 @@ async fn run_argv_status_only(
     args: &[&str],
     cmd_timeout: Duration,
 ) -> Result<bool, String> {
-    let mut cmd = Command::new(program);
-    scrub_child_env(&mut cmd);
+    let mut cmd = crate::proc::tokio_command(program);
     cmd.args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -5174,8 +5170,7 @@ pub async fn exec_write_clipboard(args: &Value) -> ActionOutcome {
     let text = validate_clipboard_write_text(raw)?;
     let byte_len = text.len();
 
-    let mut cmd = Command::new("wl-copy");
-    scrub_child_env(&mut cmd);
+    let mut cmd = crate::proc::tokio_command("wl-copy");
     cmd.args(["--type", "text/plain;charset=utf-8"])
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
@@ -6181,7 +6176,7 @@ fn probe_git_bwrap_available() -> Option<PathBuf> {
             } else {
                 "/bin/true"
             };
-            let mut cmd = std::process::Command::new(&bwrap);
+            let mut cmd = crate::proc::std_command(&bwrap);
             cmd.args([
                 "--ro-bind",
                 "/",
@@ -6202,8 +6197,6 @@ fn probe_git_bwrap_available() -> Option<PathBuf> {
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
-            cmd.env_remove("GEMINI_API_KEY")
-                .env_remove("GOOGLE_API_KEY");
             cmd.status().ok().filter(|st| st.success()).map(|_| bwrap)
         })
         .clone()
@@ -6323,16 +6316,15 @@ async fn run_hardened_git_probe(
             git_bin,
             &git_argv,
         );
-        let mut c = Command::new(bwrap_path);
+        let mut c = crate::proc::tokio_command(bwrap_path);
         c.args(&bwrap_args);
         c
     } else {
-        let mut c = Command::new(git_bin);
+        let mut c = crate::proc::tokio_command(git_bin);
         c.args(&git_argv);
         c
     };
 
-    scrub_child_env(&mut cmd);
     for &key in SCRUBBED_GIT_ENV_VARS {
         cmd.env_remove(key);
     }
@@ -8528,7 +8520,7 @@ mod tests {
         if let Ok(pid_raw) = fs::read_to_string(&pid_file) {
             let pid_str = pid_raw.trim();
             if !pid_str.is_empty() && pid_str.bytes().all(|b| b.is_ascii_digit()) {
-                let _ = std::process::Command::new("kill")
+                let _ = crate::proc::std_command("kill")
                     .args(["-TERM", pid_str])
                     .status();
             }
@@ -9001,7 +8993,7 @@ Source Output #87
         fs::create_dir_all(&clean_repo).unwrap();
 
         // Initialize a real git repo in temp Work/clean-repo.
-        let init_ok = std::process::Command::new("git")
+        let init_ok = crate::proc::std_command("git")
             .args(["init", "-q"])
             .current_dir(&clean_repo)
             .status()

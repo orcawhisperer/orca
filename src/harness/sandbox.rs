@@ -5,10 +5,14 @@
 //! Security invariants enforced unconditionally:
 //! - **Mandatory multi-provider env scrubbing (all harnesses, plain children, and all modes
 //!   including `Off`):** `GEMINI_API_KEY`, `GOOGLE_API_KEY`, `ANTHROPIC_API_KEY`,
-//!   `OPENAI_API_KEY`, `OPENROUTER_API_KEY`, `OLLAMA_API_KEY`, every `ORCA_*` environment
-//!   variable, any configured dedicated `agy_gemini_api_key_env` variable, and any validated
-//!   custom `SandboxConfig::extra_scrub_env_vars` entries are stripped from child processes via
-//!   `Command::env_remove`, and ALSO via `bwrap --unsetenv` when `bwrap` is active.
+//!   `ANTHROPIC_WORKSPACE_ID`, `OPENAI_API_KEY`, `OPENROUTER_API_KEY`, `OLLAMA_API_KEY`, every
+//!   `ORCA_*` environment variable, any configured dedicated `agy_gemini_api_key_env` variable,
+//!   and any validated custom `SandboxConfig::extra_scrub_env_vars` entries are stripped from
+//!   child processes via `Command::env_remove`, and ALSO via `bwrap --unsetenv` when `bwrap` is
+//!   active. For delegated coding harnesses (`agy`, `claude`, `codex`), `GITHUB_TOKEN`,
+//!   `GH_TOKEN`, `SSH_AUTH_SOCK`, and ambient `AWS_*`, `*_API_KEY`, `*_SECRET`, `*_SECRET_KEY`,
+//!   `*_ACCESS_KEY`, and `*_TOKEN` variables (excluding opted-in pass-through keys and `XDG_*`
+//!   session variables) are also stripped without affecting plain user-launched terminals.
 //! - **`orcad`-owned per-harness key pass-through policy (secure by default):** All provider API
 //!   keys are scrubbed for **all** harnesses and plain children by default (`false` across all
 //!   opt-in flags), keeping `claude` and `codex` on user subscriptions and preventing credential
@@ -18,13 +22,18 @@
 //!     NEVER derived from sandbox-writable `~/.gemini/antigravity-cli/settings.json`. When a
 //!     dedicated `[jobs].agy_gemini_api_key_env` variable is configured, its value is injected via
 //!     process environment (never argv) as `GEMINI_API_KEY` ONLY into `agy` while the dedicated
-//!     variable itself is scrubbed from every harness. Inside `agy`'s `bwrap` sandbox,
-//!     `~/.gemini/antigravity-cli/settings.json` (when present as a regular non-symlink file,
-//!     checked via `symlink_metadata` without opening) is overlaid `--ro-bind` so workers cannot
-//!     tamper with provider settings.
+//!     variable itself is scrubbed from every harness. When `bwrap` supports `--tmp-overlay`,
+//!     each active harness config directory (`~/.gemini`, `~/.claude`, `~/.codex`) is mounted via
+//!     `--overlay-src <dir> --tmp-overlay <dir>` so writes/creations/renames of existing OR
+//!     nonexistent config/hook/skill/plugin files stay in ephemeral tmpfs and NEVER touch host,
+//!     while ONLY non-executable session transcript subdirs (`~/.gemini/antigravity-cli/brain`,
+//!     `~/.claude/{projects,sessions}`, `~/.codex/sessions`) are `--bind` mounted for `--resume`,
+//!     and `~/.claude.json` is strictly `--ro-bind`. On older `bwrap < 0.9.0` without
+//!     `--tmp-overlay`, falls back to `--bind` + `--ro-bind` overlays (including `--bind` on
+//!     `~/.gemini/antigravity-cli` before `--ro-bind .../settings.json` to block parent renames).
 //!   - `ANTHROPIC_API_KEY`: passed ONLY into `claude` when `[jobs].claude_pass_anthropic_api_key = true`.
 //!   - `OPENAI_API_KEY`: passed ONLY into `codex` when `[jobs].codex_pass_openai_api_key = true`.
-//!   - `GOOGLE_API_KEY`, `OPENROUTER_API_KEY`, `OLLAMA_API_KEY`, and `ORCA_*`: ALWAYS scrubbed.
+//!   - `GOOGLE_API_KEY`, `ANTHROPIC_WORKSPACE_ID`, `OPENROUTER_API_KEY`, `OLLAMA_API_KEY`, and `ORCA_*`: ALWAYS scrubbed.
 //! - **Loopback network isolation via `/usr/bin/pasta` (enabled by default):** When
 //!   `[jobs].isolate_worker_loopback = true` and `/usr/bin/pasta` is available and passes its
 //!   unprivileged user/net namespace probe, `bwrap` workers are wrapped in
@@ -49,11 +58,16 @@
 //!   so `git status`/`index.lock` work in an invisible tmpfs while host `<repo>/.git/worktrees/*`
 //!   is NEVER modified (preventing `commondir`/`gitdir`/`index` tampering escapes).
 //! - **Strict Plan vs Execute isolation:** `JobMode::Plan` keeps `exec_workdir` strictly
-//!   read-only; `JobMode::Execute` binds ONLY the assigned worktree (or non-git `exec_workdir`).
-//! - **Fail-closed explicit mode & `$HOME` resolution:** `WorkerSandboxMode::Bwrap` fails closed
-//!   if `bwrap` is unavailable or `$HOME` cannot be resolved via `HOME` or `/etc/passwd`.
-//!   `WorkerSandboxMode::Auto` probes once via `OnceLock` and falls back to direct execution
-//!   (still with env scrubbing) with a warning.
+//!   read-only; `JobMode::Execute` binds ONLY the assigned worktree (or non-git / no-worktree
+//!   `exec_workdir`, with `<workdir>/.git` itself overlaid `--ro-bind` whenever `.git` is a real
+//!   non-symlink directory or regular file, blocking `mv .git` with `EBUSY` and all `.git/*`
+//!   writes/creations with `EROFS`).
+//! - **Fail-closed modes & `$HOME` resolution:** `WorkerSandboxMode::Bwrap` fails closed if
+//!   `bwrap` is unavailable or `$HOME` cannot be resolved via `HOME` or `/etc/passwd`.
+//!   `WorkerSandboxMode::Auto` probes once via `OnceLock`; if `bwrap` is unavailable,
+//!   `JobMode::Execute` **fails closed** with [`HarnessError::SandboxUnavailable`], while
+//!   read-only `JobMode::Plan` logs a clear warning and falls back to direct execution with full
+//!   env scrubbing.
 //! - **Transient systemd scope cgroup isolation:** When user `systemd-run --user --scope` is
 //!   available on the host, delegated workers are wrapped in a unique transient `.scope` cgroup
 //!   with `--expand-environment=no`, a static `--description=Orca <harness> worker`, and
@@ -81,8 +95,9 @@ use crate::types::{is_valid_env_var_name, JobMode, JobsConfig};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum WorkerSandboxMode {
-    /// Auto-probe `bwrap` once; use `bwrap` when available, otherwise warn and fall back to
-    /// direct execution (env scrubbing still applies unconditionally).
+    /// Auto-probe `bwrap` once; use `bwrap` when available. When unavailable, `JobMode::Execute`
+    /// fails closed with [`HarnessError::SandboxUnavailable`], while read-only `JobMode::Plan`
+    /// logs a warning and falls back to direct execution with full env scrubbing.
     #[default]
     Auto,
     /// Require unprivileged `bwrap` sandboxing; fail closed if `bwrap` is unavailable.
@@ -297,6 +312,9 @@ const MAX_GIT_POINTER_FILE_BYTES: u64 = 8 * 1024;
 /// Cached one-time availability probe for `WorkerSandboxMode::Auto`.
 static AUTO_BWRAP_PROBE: OnceLock<Option<PathBuf>> = OnceLock::new();
 
+/// Cached one-time feature probe for `bwrap --tmp-overlay` support (>= 0.9.0).
+static BWRAP_TMP_OVERLAY_SUPPORT: OnceLock<bool> = OnceLock::new();
+
 /// Cached one-time availability probe for `/usr/bin/pasta` loopback network isolation.
 static PASTA_PROBE: OnceLock<Option<PathBuf>> = OnceLock::new();
 
@@ -364,8 +382,8 @@ fn push_unique_os_key(keys: &mut Vec<OsString>, key: OsString) {
 }
 
 /// Computes the strict `orcad`-owned environment plan for `harness` given `config`:
-/// - ALWAYS strips `GOOGLE_API_KEY`, `OPENROUTER_API_KEY`, `OLLAMA_API_KEY`, and every currently
-///   set `ORCA_*` key.
+/// - ALWAYS strips `GOOGLE_API_KEY`, `ANTHROPIC_WORKSPACE_ID`, `OPENROUTER_API_KEY`,
+///   `OLLAMA_API_KEY`, and every currently set `ORCA_*` key.
 /// - ALWAYS strips any configured `agy_gemini_api_key_env` key from ALL harnesses (except when
 ///   `agy_gemini_api_key_env == "GEMINI_API_KEY"` for `Agy`).
 /// - Strips `GEMINI_API_KEY` for `Claude`, `Codex`, `None`, and default `Agy`.
@@ -381,6 +399,10 @@ fn push_unique_os_key(keys: &mut Vec<OsString>, key: OsString) {
 ///   `harness == Some(HarnessKind::Codex) && config.codex_pass_openai_api_key`.
 /// - Strips every validated entry in `config.extra_scrub_env_vars` (deduplicated) unless equal to
 ///   an explicitly opted-in pass-through key for that exact harness.
+/// - When `harness.is_some()` (delegated coding harnesses `agy`/`claude`/`codex`), ALSO strips
+///   `GITHUB_TOKEN`, `GH_TOKEN`, `SSH_AUTH_SOCK`, and every currently set ambient environment
+///   variable matching `AWS_*`, `*_API_KEY`, `*_SECRET`, `*_SECRET_KEY`, `*_ACCESS_KEY`, or
+///   `*_TOKEN` (excluding opted-in pass-through keys for that harness and `XDG_*` session vars).
 pub fn resolve_harness_env_plan(
     harness: Option<HarnessKind>,
     config: &SandboxConfig,
@@ -414,7 +436,7 @@ pub fn resolve_harness_env_plan(
     };
 
     let mut remove_keys: Vec<OsString> =
-        Vec::with_capacity(8 + config.extra_scrub_env_vars.len());
+        Vec::with_capacity(12 + config.extra_scrub_env_vars.len());
     if !preserve_gemini_key {
         push_unique_os_key(&mut remove_keys, OsString::from("GEMINI_API_KEY"));
     }
@@ -422,6 +444,7 @@ pub fn resolve_harness_env_plan(
     if !preserve_anthropic_key {
         push_unique_os_key(&mut remove_keys, OsString::from("ANTHROPIC_API_KEY"));
     }
+    push_unique_os_key(&mut remove_keys, OsString::from("ANTHROPIC_WORKSPACE_ID"));
     if !preserve_openai_key {
         push_unique_os_key(&mut remove_keys, OsString::from("OPENAI_API_KEY"));
     }
@@ -437,9 +460,35 @@ pub fn resolve_harness_env_plan(
             push_unique_os_key(&mut remove_keys, OsString::from(var_name));
         }
     }
+
+    // Union all daemon-wide Orca scrubbed keys from `crate::proc` (base provider keys, `ORCA_*`,
+    // and any custom `[brain].api_key_env` / `[jobs].agy_gemini_api_key_env` registered via
+    // `crate::proc::register_extra_scrubbed_env_var`), while honoring opted-in harness
+    // pass-throughs for the active harness.
+    for key in crate::proc::collect_orca_scrubbed_env_keys() {
+        let exempted = key.to_str().is_some_and(is_opted_in_passthrough);
+        if !exempted {
+            push_unique_os_key(&mut remove_keys, key);
+        }
+    }
+
+    let scrub_delegated_ambient = harness.is_some();
+    if scrub_delegated_ambient {
+        for key in ["GITHUB_TOKEN", "GH_TOKEN", "SSH_AUTH_SOCK"] {
+            push_unique_os_key(&mut remove_keys, OsString::from(key));
+        }
+    }
+
     for (k, _) in std::env::vars_os() {
         if is_orca_env_key(&k) {
             push_unique_os_key(&mut remove_keys, k);
+            continue;
+        }
+        if scrub_delegated_ambient && is_delegated_ambient_secret_key(&k) {
+            let exempted = k.to_str().is_some_and(is_opted_in_passthrough);
+            if !exempted {
+                push_unique_os_key(&mut remove_keys, k);
+            }
         }
     }
 
@@ -459,8 +508,8 @@ pub fn collect_scrubbed_env_keys_for_harness(
 }
 
 /// Collects all environment variable names that MUST be stripped from every non-allowlisted child:
-/// `GEMINI_API_KEY`, `GOOGLE_API_KEY`, `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`,
-/// `OPENROUTER_API_KEY`, `OLLAMA_API_KEY`, and every currently set `ORCA_*` key.
+/// `GEMINI_API_KEY`, `GOOGLE_API_KEY`, `ANTHROPIC_API_KEY`, `ANTHROPIC_WORKSPACE_ID`,
+/// `OPENAI_API_KEY`, `OPENROUTER_API_KEY`, `OLLAMA_API_KEY`, and every currently set `ORCA_*` key.
 pub fn collect_scrubbed_env_keys() -> Vec<OsString> {
     collect_scrubbed_env_keys_for_harness(None, &SandboxConfig::default())
 }
@@ -475,6 +524,26 @@ fn is_orca_env_key(key: &OsStr) -> bool {
     {
         key.to_string_lossy().starts_with("ORCA_")
     }
+}
+
+/// Returns `true` when an ambient environment variable name matches a sensitive credential pattern
+/// (`AWS_*`, `*_API_KEY`, `*_SECRET`, `*_SECRET_KEY`, `*_ACCESS_KEY`, `*_TOKEN`) that must be
+/// stripped from delegated coding harness subprocesses, while preserving non-secret desktop/session
+/// variables such as `XDG_SESSION_TOKEN` and `XDG_ACTIVATION_TOKEN`.
+fn is_delegated_ambient_secret_key(key: &OsStr) -> bool {
+    let Some(name) = key.to_str() else {
+        return false;
+    };
+    let upper = name.to_ascii_uppercase();
+    if upper.starts_with("XDG_") {
+        return false;
+    }
+    upper.starts_with("AWS_")
+        || upper.ends_with("_API_KEY")
+        || upper.ends_with("_SECRET")
+        || upper.ends_with("_SECRET_KEY")
+        || upper.ends_with("_ACCESS_KEY")
+        || upper.ends_with("_TOKEN")
 }
 
 fn apply_harness_env_plan(cmd: &mut tokio::process::Command, plan: &HarnessEnvPlan) {
@@ -559,8 +628,9 @@ fn resolve_true_bin() -> &'static str {
     }
 }
 
-/// Runs a lightweight smoke probe (`bwrap --ro-bind / / --unshare-pid --die-with-parent true`)
-/// to verify unprivileged user+PID namespaces actually work on this host/kernel.
+/// Runs a lightweight smoke probe
+/// (`bwrap --ro-bind / / --unshare-pid --unshare-ipc --unshare-uts --die-with-parent true`)
+/// to verify unprivileged user+PID+IPC+UTS namespaces actually work on this host/kernel.
 pub fn probe_bwrap_binary(bwrap_bin: &Path) -> bool {
     if !is_executable_file(bwrap_bin) {
         return false;
@@ -572,6 +642,8 @@ pub fn probe_bwrap_binary(bwrap_bin: &Path) -> bool {
         "/",
         "/",
         "--unshare-pid",
+        "--unshare-ipc",
+        "--unshare-uts",
         "--die-with-parent",
         "--",
         true_bin,
@@ -591,6 +663,29 @@ pub fn probe_bwrap_available() -> Option<PathBuf> {
             probe_bwrap_binary(&bin).then_some(bin)
         })
         .clone()
+}
+
+fn probe_bwrap_tmp_overlay_binary(bwrap_bin: &Path) -> bool {
+    if !is_executable_file(bwrap_bin) {
+        return false;
+    }
+    let mut cmd = std::process::Command::new(bwrap_bin);
+    cmd.arg("--help")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null());
+    scrub_std_child_env(&mut cmd);
+    cmd.output().is_ok_and(|out| {
+        out.status.success() && String::from_utf8_lossy(&out.stdout).contains("--tmp-overlay")
+    })
+}
+
+/// Probes once via `bwrap --help` whether the host `bwrap` binary supports `--tmp-overlay`
+/// (>= 0.9.0). Safe offline and inside restricted sandboxes (needs no user namespaces).
+pub fn bwrap_supports_tmp_overlay() -> bool {
+    *BWRAP_TMP_OVERLAY_SUPPORT.get_or_init(|| {
+        resolve_bwrap_bin(None).is_some_and(|bin| probe_bwrap_tmp_overlay_binary(&bin))
+    })
 }
 
 /// Resolves the host `pasta` binary (`/usr/bin/pasta` or `$PATH` lookup) for unprivileged
@@ -1060,16 +1155,26 @@ pub(crate) fn build_sandboxed_command_with_home<S: AsRef<OsStr>>(
                     None => inner,
                 }
             } else {
-                warn!(
-                    "bwrap worker sandbox unavailable on this host; falling back to direct harness execution with env scrubbing"
-                );
-                build_direct_command(
-                    program,
-                    args,
-                    &spec.exec_workdir,
-                    spec.harness,
-                    &spec.config,
-                )
+                match spec.job_mode {
+                    JobMode::Execute => {
+                        return Err(HarnessError::SandboxUnavailable(
+                            "bwrap worker sandbox is unavailable on this host and execute-mode jobs fail closed under worker_sandbox='auto'; install bubblewrap (`bwrap`) or explicitly opt into `[jobs] worker_sandbox = \"off\"` in ~/.config/orca/config.toml"
+                                .to_string(),
+                        ));
+                    }
+                    JobMode::Plan => {
+                        warn!(
+                            "bwrap worker sandbox unavailable on this host; falling back to direct read-only plan execution with full env scrubbing"
+                        );
+                        build_direct_command(
+                            program,
+                            args,
+                            &spec.exec_workdir,
+                            spec.harness,
+                            &spec.config,
+                        )
+                    }
+                }
             }
         }
     };
@@ -1643,9 +1748,101 @@ fn push_active_harness_bind_dir(
     true
 }
 
-/// Overlays `<gemini_dir>/antigravity-cli/settings.json` strictly read-only (`--ro-bind`) after
-/// `--bind ~/.gemini ~/.gemini` so sandboxed `agy` workers cannot tamper with or overwrite
-/// `settings.json`.
+/// Mounts an active harness config/state directory on an ephemeral `--tmp-overlay`
+/// (`--overlay-src <dir> --tmp-overlay <dir>`) when it exists on host as a real non-symlink
+/// directory and does not overlap any sensitive mask.
+///
+/// Any writes, creations, deletions, or renames inside `<dir>` land strictly in an invisible
+/// tmpfs that disappears when `bwrap` exits — NEVER mutating the host directory. Returns `true`
+/// if the overlay flags were emitted.
+fn push_active_harness_tmp_overlay_dir(
+    bwrap_args: &mut Vec<OsString>,
+    dir: &Path,
+    sensitive_paths: &HashSet<PathBuf>,
+) -> bool {
+    let Ok(meta) = fs::symlink_metadata(dir) else {
+        return false;
+    };
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        warn!(
+            path = %dir.display(),
+            "refusing to overlay symlinked or non-directory harness state path"
+        );
+        return false;
+    }
+    if is_path_inside_masked(dir, sensitive_paths) {
+        warn!(
+            path = %dir.display(),
+            "refusing to overlay harness state directory overlapping sensitive mask"
+        );
+        return false;
+    }
+    bwrap_args.push(OsString::from("--overlay-src"));
+    bwrap_args.push(dir.as_os_str().to_os_string());
+    bwrap_args.push(OsString::from("--tmp-overlay"));
+    bwrap_args.push(dir.as_os_str().to_os_string());
+    true
+}
+
+/// Overlays `path` strictly read-only (`--ro-bind`) when it exists on host as a regular
+/// non-symlink file and does not overlap any sensitive mask.
+///
+/// Checks ONLY via `symlink_metadata` (NEVER opens the file), preventing symlink traversal and
+/// FIFO blocking hangs. Does NOT overlay nonexistent paths with `--ro-bind /dev/null`, because
+/// `bwrap` creates a persistent empty `0444` mountpoint file on the writable host bind directory
+/// when the destination does not exist.
+fn push_ro_file_bind_if_regular(
+    bwrap_args: &mut Vec<OsString>,
+    path: &Path,
+    sensitive_paths: &HashSet<PathBuf>,
+) {
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return;
+    };
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+        warn!(
+            path = %path.display(),
+            "skipping read-only file bind because target is a symlink or non-regular file"
+        );
+        return;
+    }
+    if is_path_inside_masked(path, sensitive_paths) {
+        return;
+    }
+    bwrap_args.push(OsString::from("--ro-bind"));
+    bwrap_args.push(path.as_os_str().to_os_string());
+    bwrap_args.push(path.as_os_str().to_os_string());
+}
+
+/// Overlays `path` strictly read-only (`--ro-bind`) when it exists on host as a real
+/// non-symlink directory and does not overlap any sensitive mask.
+fn push_ro_dir_bind_if_real(
+    bwrap_args: &mut Vec<OsString>,
+    path: &Path,
+    sensitive_paths: &HashSet<PathBuf>,
+) {
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return;
+    };
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        warn!(
+            path = %path.display(),
+            "skipping read-only directory bind because target is a symlink or non-directory"
+        );
+        return;
+    }
+    if is_path_inside_masked(path, sensitive_paths) {
+        return;
+    }
+    bwrap_args.push(OsString::from("--ro-bind"));
+    bwrap_args.push(path.as_os_str().to_os_string());
+    bwrap_args.push(path.as_os_str().to_os_string());
+}
+
+/// Fallback for older `bwrap < 0.9.0` without `--tmp-overlay`: emits
+/// `--bind <gemini_dir>/antigravity-cli <gemini_dir>/antigravity-cli` (making it a mountpoint so
+/// `mv ~/.gemini/antigravity-cli` fails with `EBUSY`) BEFORE overlaying
+/// `<gemini_dir>/antigravity-cli/settings.json` strictly read-only (`--ro-bind`).
 ///
 /// Checks ONLY via `symlink_metadata` (NEVER opens the file), preventing symlink traversal and
 /// FIFO blocking hangs.
@@ -1655,64 +1852,78 @@ fn push_agy_ro_settings_bind(
     sensitive_paths: &HashSet<PathBuf>,
 ) {
     let agy_dir = gemini_dir.join("antigravity-cli");
-    let Ok(agy_meta) = fs::symlink_metadata(&agy_dir) else {
-        return;
-    };
-    if agy_meta.file_type().is_symlink() || !agy_meta.is_dir() {
-        warn!(
-            path = %agy_dir.display(),
-            "skipping read-only settings.json bind because antigravity-cli dir is a symlink or non-directory"
-        );
+    if !push_active_harness_bind_dir(bwrap_args, &agy_dir, sensitive_paths) {
         return;
     }
 
-    let settings_path = agy_dir.join("settings.json");
-    let Ok(settings_meta) = fs::symlink_metadata(&settings_path) else {
-        return;
-    };
-    if settings_meta.file_type().is_symlink() || !settings_meta.file_type().is_file() {
-        warn!(
-            path = %settings_path.display(),
-            "skipping read-only settings.json bind because target is a symlink or non-regular file"
-        );
-        return;
-    }
-    if is_path_inside_masked(&settings_path, sensitive_paths) {
-        return;
-    }
-
-    bwrap_args.push(OsString::from("--ro-bind"));
-    bwrap_args.push(settings_path.as_os_str().to_os_string());
-    bwrap_args.push(settings_path.as_os_str().to_os_string());
+    push_ro_file_bind_if_regular(bwrap_args, &agy_dir.join("settings.json"), sensitive_paths);
 }
 
-/// Safely binds an active harness state file (strictly regular non-symlink and non-overlapping
-/// with any sensitive mask).
-fn push_active_harness_bind_file(
+/// Overlays `~/.claude` config and hook paths (`settings.json`, `settings.local.json`,
+/// `CLAUDE.md`, `hooks/`) strictly read-only (`--ro-bind`) after `--bind ~/.claude ~/.claude` so
+/// sandboxed Claude workers cannot plant or modify host-executed hooks or settings (fallback for
+/// older `bwrap < 0.9.0` without `--tmp-overlay`).
+///
+/// Nonexistent paths are intentionally skipped rather than overlaid with `--ro-bind /dev/null`,
+/// which would leave empty `0444` mountpoint files on the host `~/.claude` directory (breaking
+/// JSON config parsing); `claude.rs` additionally passes `--setting-sources=` so Claude never
+/// loads user/project/local settings files in Orca-launched sessions.
+fn push_claude_ro_config_binds(
     bwrap_args: &mut Vec<OsString>,
-    file: &Path,
+    claude_dir: &Path,
     sensitive_paths: &HashSet<PathBuf>,
 ) {
-    let Ok(meta) = fs::symlink_metadata(file) else {
+    for rel_file in ["settings.json", "settings.local.json", "CLAUDE.md"] {
+        push_ro_file_bind_if_regular(bwrap_args, &claude_dir.join(rel_file), sensitive_paths);
+    }
+    push_ro_dir_bind_if_real(bwrap_args, &claude_dir.join("hooks"), sensitive_paths);
+}
+
+/// Overlays `~/.codex` config and hook paths (`config.toml`, `hooks/`, `hooks.json`) strictly
+/// read-only (`--ro-bind`) after `--bind ~/.codex ~/.codex` so sandboxed Codex workers cannot
+/// tamper with host-executed Codex configuration or hooks (fallback for older `bwrap < 0.9.0`).
+fn push_codex_ro_config_binds(
+    bwrap_args: &mut Vec<OsString>,
+    codex_dir: &Path,
+    sensitive_paths: &HashSet<PathBuf>,
+) {
+    for rel_file in ["config.toml", "hooks.json"] {
+        push_ro_file_bind_if_regular(bwrap_args, &codex_dir.join(rel_file), sensitive_paths);
+    }
+    push_ro_dir_bind_if_real(bwrap_args, &codex_dir.join("hooks"), sensitive_paths);
+}
+
+/// In no-worktree `JobMode::Execute` mode, overlays `<workdir>/.git` itself strictly read-only
+/// (`--ro-bind`) whenever `symlink_metadata(&dot_git)` succeeds and it is a real non-symlink
+/// directory or regular non-symlink file (and does not overlap `sensitive_paths`).
+///
+/// Making `<workdir>/.git` a read-only mountpoint guarantees `mv .git .git.orig` fails with
+/// `EBUSY`, creating absent `.git/hooks/` or `.git/config.worktree` fails with `EROFS`, and
+/// tampering with `.git/config` or `.git/hooks/*` fails with `EROFS`, while read-only git
+/// commands (`git status`, `git diff`, `git log`) keep working.
+fn push_no_worktree_git_ro_binds(
+    bwrap_args: &mut Vec<OsString>,
+    workdir: &Path,
+    sensitive_paths: &HashSet<PathBuf>,
+) {
+    let dot_git = workdir.join(".git");
+    let Ok(dot_git_meta) = fs::symlink_metadata(&dot_git) else {
         return;
     };
-    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+    let ft = dot_git_meta.file_type();
+    if ft.is_symlink() || (!ft.is_dir() && !ft.is_file()) {
         warn!(
-            path = %file.display(),
-            "refusing to bind symlinked or non-regular harness state file"
+            path = %dot_git.display(),
+            "skipping read-only .git bind because target is a symlink or non-regular entry"
         );
         return;
     }
-    if is_path_inside_masked(file, sensitive_paths) {
-        warn!(
-            path = %file.display(),
-            "refusing to bind harness state file overlapping sensitive mask"
-        );
+    if is_path_inside_masked(&dot_git, sensitive_paths) {
         return;
     }
-    bwrap_args.push(OsString::from("--bind"));
-    bwrap_args.push(file.as_os_str().to_os_string());
-    bwrap_args.push(file.as_os_str().to_os_string());
+    bwrap_args.push(OsString::from("--ro-bind"));
+    bwrap_args.push(dot_git.as_os_str().to_os_string());
+    bwrap_args.push(dot_git.as_os_str().to_os_string());
 }
 
 /// Returns `true` if `program` is a safe regular non-symlink harness executable residing inside
@@ -1753,9 +1964,28 @@ pub(crate) fn build_bwrap_argv<S: AsRef<OsStr>>(
     spec: &SandboxSpec,
     home_override: Option<&Path>,
 ) -> Result<Vec<OsString>, HarnessError> {
+    build_bwrap_argv_with_tmp_overlay(program, args, spec, home_override, bwrap_supports_tmp_overlay())
+}
+
+#[cfg(test)]
+fn build_bwrap_argv_with_tmp_overlay<S: AsRef<OsStr>>(
+    program: &Path,
+    args: &[S],
+    spec: &SandboxSpec,
+    home_override: Option<&Path>,
+    use_tmp_overlay: bool,
+) -> Result<Vec<OsString>, HarnessError> {
     spec.config.validate()?;
     let env_plan = resolve_harness_env_plan(Some(spec.harness), &spec.config);
-    build_bwrap_argv_inner(program, args, spec, home_override, &env_plan, false)
+    build_bwrap_argv_inner(
+        program,
+        args,
+        spec,
+        home_override,
+        &env_plan,
+        false,
+        use_tmp_overlay,
+    )
 }
 
 fn build_bwrap_argv_inner<S: AsRef<OsStr>>(
@@ -1765,12 +1995,13 @@ fn build_bwrap_argv_inner<S: AsRef<OsStr>>(
     home_override: Option<&Path>,
     env_plan: &HarnessEnvPlan,
     pasta_active: bool,
+    use_tmp_overlay: bool,
 ) -> Result<Vec<OsString>, HarnessError> {
     let home = resolve_effective_home(home_override)?;
 
     let mut bwrap_args: Vec<OsString> = Vec::with_capacity(116);
 
-    // 1. Base read-only root + isolated /dev, /proc, /tmp, PID namespace, and death signal.
+    // 1. Base read-only root + isolated /dev, /proc, /tmp, PID/IPC/UTS namespaces, and death signal.
     for tok in [
         "--ro-bind",
         "/",
@@ -1782,6 +2013,8 @@ fn build_bwrap_argv_inner<S: AsRef<OsStr>>(
         "--tmpfs",
         "/tmp",
         "--unshare-pid",
+        "--unshare-ipc",
+        "--unshare-uts",
         "--die-with-parent",
         "--new-session",
     ] {
@@ -2020,6 +2253,11 @@ fn build_bwrap_argv_inner<S: AsRef<OsStr>>(
                 bwrap_args.push(canon_exec_workdir.as_os_str().to_os_string());
                 bwrap_args.push(canon_exec_workdir.as_os_str().to_os_string());
                 covered_ro_or_rw_roots.push(canon_exec_workdir.clone());
+                push_no_worktree_git_ro_binds(
+                    &mut bwrap_args,
+                    &canon_exec_workdir,
+                    &sensitive_paths,
+                );
             }
 
             bwrap_args.push(OsString::from("--setenv"));
@@ -2058,31 +2296,78 @@ fn build_bwrap_argv_inner<S: AsRef<OsStr>>(
 
     // 4. Active harness state ONLY (if existing on host, non-symlink, non-overlapping masks).
     // Toolchains (~/.cargo, ~/.rustup, ~/.local/share/mise, ~/.config/mise) remain READ-ONLY.
+    // When `bwrap` supports `--tmp-overlay`, mount each active harness config dir on an ephemeral
+    // tmpfs overlay so writes/creations/renames of existing OR nonexistent config/hook/skill/plugin
+    // files NEVER persist to host, then selectively `--bind` ONLY the safe, non-executable session
+    // transcript subdir so "Open in terminal" (`--resume`) persists cleanly.
     match spec.harness {
         HarnessKind::Agy => {
             let gemini_dir = home.join(".gemini");
-            if push_active_harness_bind_dir(&mut bwrap_args, &gemini_dir, &sensitive_paths) {
+            if use_tmp_overlay {
+                if push_active_harness_tmp_overlay_dir(
+                    &mut bwrap_args,
+                    &gemini_dir,
+                    &sensitive_paths,
+                ) {
+                    let agy_dir = gemini_dir.join("antigravity-cli");
+                    let agy_dir_real = fs::symlink_metadata(&agy_dir)
+                        .is_ok_and(|m| !m.file_type().is_symlink() && m.is_dir())
+                        && !is_path_inside_masked(&agy_dir, &sensitive_paths);
+                    if agy_dir_real {
+                        push_active_harness_bind_dir(
+                            &mut bwrap_args,
+                            &agy_dir.join("brain"),
+                            &sensitive_paths,
+                        );
+                    }
+                }
+            } else if push_active_harness_bind_dir(&mut bwrap_args, &gemini_dir, &sensitive_paths) {
                 push_agy_ro_settings_bind(&mut bwrap_args, &gemini_dir, &sensitive_paths);
             }
         }
         HarnessKind::Claude => {
-            push_active_harness_bind_dir(
-                &mut bwrap_args,
-                &home.join(".claude"),
-                &sensitive_paths,
-            );
-            push_active_harness_bind_file(
+            let claude_dir = home.join(".claude");
+            if use_tmp_overlay {
+                if push_active_harness_tmp_overlay_dir(
+                    &mut bwrap_args,
+                    &claude_dir,
+                    &sensitive_paths,
+                ) {
+                    for rel_session in ["projects", "sessions"] {
+                        push_active_harness_bind_dir(
+                            &mut bwrap_args,
+                            &claude_dir.join(rel_session),
+                            &sensitive_paths,
+                        );
+                    }
+                }
+            } else if push_active_harness_bind_dir(&mut bwrap_args, &claude_dir, &sensitive_paths) {
+                push_claude_ro_config_binds(&mut bwrap_args, &claude_dir, &sensitive_paths);
+            }
+            // NEVER bind ~/.claude.json read-write (prevents mcpServers command persistence).
+            push_ro_file_bind_if_regular(
                 &mut bwrap_args,
                 &home.join(".claude.json"),
                 &sensitive_paths,
             );
         }
         HarnessKind::Codex => {
-            push_active_harness_bind_dir(
-                &mut bwrap_args,
-                &home.join(".codex"),
-                &sensitive_paths,
-            );
+            let codex_dir = home.join(".codex");
+            if use_tmp_overlay {
+                if push_active_harness_tmp_overlay_dir(
+                    &mut bwrap_args,
+                    &codex_dir,
+                    &sensitive_paths,
+                ) {
+                    push_active_harness_bind_dir(
+                        &mut bwrap_args,
+                        &codex_dir.join("sessions"),
+                        &sensitive_paths,
+                    );
+                }
+            } else if push_active_harness_bind_dir(&mut bwrap_args, &codex_dir, &sensitive_paths) {
+                push_codex_ro_config_binds(&mut bwrap_args, &codex_dir, &sensitive_paths);
+            }
         }
     }
 
@@ -2122,6 +2407,7 @@ fn build_bwrap_command<S: AsRef<OsStr>>(
         home_override,
         &env_plan,
         pasta_active,
+        bwrap_supports_tmp_overlay(),
     )?;
     let mut cmd = tokio::process::Command::new(bwrap_bin);
     cmd.args(bwrap_args).current_dir(&spec.exec_workdir);
@@ -2130,7 +2416,7 @@ fn build_bwrap_command<S: AsRef<OsStr>>(
 }
 
 #[cfg(test)]
-pub(super) static ENV_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+pub(crate) use crate::proc::ENV_TEST_LOCK;
 
 #[cfg(test)]
 mod tests {
@@ -2167,13 +2453,47 @@ mod tests {
         }
     }
 
-    fn require_host_bwrap() -> PathBuf {
-        let bin = resolve_bwrap_bin(None).expect("bwrap must be installed on host");
-        assert!(
-            probe_bwrap_binary(&bin),
-            "bwrap namespace probe failed — run host bwrap penetration tests outside restricted seccomp"
-        );
-        bin
+    fn require_bwrap_tests_strict() -> bool {
+        std::env::var_os("ORCA_REQUIRE_BWRAP_TESTS")
+            .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+    }
+
+    fn host_bwrap_or_skip() -> Option<PathBuf> {
+        let strict = require_bwrap_tests_strict();
+        match resolve_bwrap_bin(None) {
+            Some(bin) if probe_bwrap_binary(&bin) => Some(bin),
+            None if strict => {
+                panic!("bwrap must be installed on host (ORCA_REQUIRE_BWRAP_TESTS is enabled)")
+            }
+            Some(_) if strict => panic!(
+                "bwrap namespace probe failed — run host bwrap penetration tests outside restricted seccomp (ORCA_REQUIRE_BWRAP_TESTS is enabled)"
+            ),
+            _ => {
+                eprintln!(
+                    "skipping bwrap test: bubblewrap unavailable or unprivileged user namespaces disabled (set ORCA_REQUIRE_BWRAP_TESTS=1 to fail instead)"
+                );
+                None
+            }
+        }
+    }
+
+    fn host_pasta_or_skip() -> Option<PathBuf> {
+        let strict = require_bwrap_tests_strict();
+        match resolve_pasta_bin(None) {
+            Some(bin) if probe_pasta_binary(&bin) => Some(bin),
+            None if strict => panic!(
+                "pasta must be installed on host to run host loopback isolation penetration test (ORCA_REQUIRE_BWRAP_TESTS is enabled)"
+            ),
+            Some(_) if strict => panic!(
+                "pasta unprivileged probe failed — run host penetration tests outside restricted seccomp (ORCA_REQUIRE_BWRAP_TESTS is enabled)"
+            ),
+            _ => {
+                eprintln!(
+                    "skipping bwrap pasta test: pasta unavailable or unprivileged user/net namespaces disabled (set ORCA_REQUIRE_BWRAP_TESTS=1 to fail instead)"
+                );
+                None
+            }
+        }
     }
 
     #[test]
@@ -2209,7 +2529,9 @@ mod tests {
     /// assert NONE appear in child stdout.
     #[tokio::test]
     async fn bwrap_env_scrub_strips_api_keys_and_orca_vars() {
-        let bwrap = require_host_bwrap();
+        let Some(bwrap) = host_bwrap_or_skip() else {
+            return;
+        };
         let tmp = std::env::temp_dir().join(format!("orca-sandbox-env-{}", uuid::Uuid::new_v4()));
         let fake_home = tmp.join("home");
         let workdir = fake_home.join("Work").join("proj");
@@ -2320,7 +2642,9 @@ mod tests {
     /// the assigned `Execute` worktree is readable and writable.
     #[tokio::test]
     async fn bwrap_masks_orca_secrets_runtime_dir_and_enforces_ro_plan_vs_rw_worktree() {
-        let bwrap = require_host_bwrap();
+        let Some(bwrap) = host_bwrap_or_skip() else {
+            return;
+        };
         let root = std::env::temp_dir().join(format!("orca-sandbox-test-{}", uuid::Uuid::new_v4()));
         let dummy_secret = root.join("dummy_secret.txt");
         let repo_dir = root.join("repo");
@@ -2521,7 +2845,9 @@ mod tests {
     /// `<repo>/.git/worktrees/<name>`!
     #[tokio::test]
     async fn bwrap_worktree_over_tmpfs_hides_ledger_siblings_and_isolates_git_admin_overlay() {
-        let bwrap = require_host_bwrap();
+        let Some(bwrap) = host_bwrap_or_skip() else {
+            return;
+        };
         let fake_home =
             std::env::temp_dir().join(format!("orca-sandbox-wt-{}", uuid::Uuid::new_v4()));
         let state_parent = fake_home.join(".local").join("state").join("orca");
@@ -2908,6 +3234,12 @@ mod tests {
             !argv.windows(3).any(|w| w == ["--bind", &gemini_str, &gemini_str]),
             "symlinked ~/.gemini MUST NOT be bound RW"
         );
+        assert!(
+            !argv
+                .windows(2)
+                .any(|w| w == ["--tmp-overlay", &gemini_str] || w == ["--overlay-src", &gemini_str]),
+            "symlinked ~/.gemini MUST NOT be mounted via --tmp-overlay"
+        );
         for extra_dir in [".local/share/keyrings", ".config/gh", ".config/gcloud"] {
             let p = fake_home.join(extra_dir).to_string_lossy().into_owned();
             assert!(
@@ -2940,7 +3272,9 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn bwrap_allows_local_bin_harness_while_hiding_orcad() {
-        let bwrap = require_host_bwrap();
+        let Some(bwrap) = host_bwrap_or_skip() else {
+            return;
+        };
         let fake_home =
             std::env::temp_dir().join(format!("orca-sandbox-lbin-{}", uuid::Uuid::new_v4()));
         let local_bin = fake_home.join(".local").join("bin");
@@ -3027,33 +3361,45 @@ mod tests {
             std::env::temp_dir().join(format!("orca-sandbox-xh-{}", uuid::Uuid::new_v4()));
         let workdir = fake_home.join("Work").join("proj");
         fs::create_dir_all(&workdir).unwrap();
-        fs::create_dir_all(fake_home.join(".gemini")).unwrap();
-        fs::create_dir_all(fake_home.join(".claude")).unwrap();
+        fs::create_dir_all(
+            fake_home
+                .join(".gemini")
+                .join("antigravity-cli")
+                .join("brain"),
+        )
+        .unwrap();
+        fs::create_dir_all(fake_home.join(".claude").join("projects")).unwrap();
+        fs::create_dir_all(fake_home.join(".claude").join("sessions")).unwrap();
         fs::write(fake_home.join(".claude.json"), "{}\n").unwrap();
-        fs::create_dir_all(fake_home.join(".codex")).unwrap();
+        fs::create_dir_all(fake_home.join(".codex").join("sessions")).unwrap();
 
         let cases = [
             (
                 HarnessKind::Agy,
-                vec![".gemini"],
+                ".gemini",
+                vec![".gemini/antigravity-cli/brain"],
                 vec![".claude", ".codex"],
                 true,
             ),
             (
                 HarnessKind::Claude,
-                vec![".claude", ".claude.json"],
+                ".claude",
+                vec![".claude/projects", ".claude/sessions"],
                 vec![".gemini", ".codex"],
                 false,
             ),
             (
                 HarnessKind::Codex,
-                vec![".codex"],
+                ".codex",
+                vec![".codex/sessions"],
                 vec![".gemini", ".claude"],
                 true,
             ),
         ];
 
-        for (harness, expected_rw, expected_tmpfs, claude_json_masked) in cases {
+        let supports_overlay = bwrap_supports_tmp_overlay();
+
+        for (harness, active_dir, expected_sessions, expected_tmpfs, claude_json_masked) in cases {
             let spec = SandboxSpec {
                 mode: WorkerSandboxMode::Bwrap,
                 harness,
@@ -3076,13 +3422,48 @@ mod tests {
             .map(|s| s.to_string_lossy().into_owned())
             .collect();
 
-            for rel in expected_rw {
-                let p = fake_home.join(rel).to_string_lossy().into_owned();
+            let active_path = fake_home.join(active_dir).to_string_lossy().into_owned();
+            if supports_overlay {
+                let overlay_idx = argv
+                    .windows(4)
+                    .position(|w| {
+                        w == [
+                            "--overlay-src",
+                            active_path.as_str(),
+                            "--tmp-overlay",
+                            active_path.as_str(),
+                        ]
+                    })
+                    .unwrap_or_else(|| {
+                        panic!("expected --overlay-src/--tmp-overlay for active harness {harness:?} path {active_path}")
+                    });
                 assert!(
-                    argv.windows(3).any(|w| w == ["--bind", &p, &p]),
-                    "expected RW --bind for active harness {harness:?} path {p}"
+                    !argv
+                        .windows(3)
+                        .any(|w| w == ["--bind", &active_path, &active_path]),
+                    "active harness config dir {active_path} must use --tmp-overlay instead of RW --bind"
+                );
+                for rel_sess in expected_sessions {
+                    let sess_path = fake_home.join(rel_sess).to_string_lossy().into_owned();
+                    let sess_idx = argv
+                        .windows(3)
+                        .position(|w| w == ["--bind", &sess_path, &sess_path])
+                        .unwrap_or_else(|| {
+                            panic!("expected RW --bind for session dir {sess_path} on {harness:?}")
+                        });
+                    assert!(
+                        sess_idx > overlay_idx,
+                        "session dir --bind {sess_path} ({sess_idx}) must follow --tmp-overlay ({overlay_idx})"
+                    );
+                }
+            } else {
+                assert!(
+                    argv.windows(3)
+                        .any(|w| w == ["--bind", &active_path, &active_path]),
+                    "expected fallback RW --bind for active harness {harness:?} path {active_path}"
                 );
             }
+
             for rel in expected_tmpfs {
                 let p = fake_home.join(rel).to_string_lossy().into_owned();
                 assert!(
@@ -3093,8 +3474,16 @@ mod tests {
                     !argv.windows(3).any(|w| w == ["--bind", &p, &p]),
                     "inactive harness path {p} must NOT be bound RW when running {harness:?}"
                 );
+                assert!(
+                    !argv.windows(2).any(|w| w == ["--tmp-overlay", &p]),
+                    "inactive harness path {p} must NOT be mounted via --tmp-overlay when running {harness:?}"
+                );
             }
             let cj = fake_home.join(".claude.json").to_string_lossy().into_owned();
+            assert!(
+                !argv.windows(3).any(|w| w == ["--bind", &cj, &cj]),
+                ".claude.json must NEVER be bound read-write for {harness:?}"
+            );
             if claude_json_masked {
                 assert!(
                     argv.windows(3).any(|w| w == ["--ro-bind", "/dev/null", &cj]),
@@ -3105,6 +3494,10 @@ mod tests {
                     !argv.windows(3).any(|w| w == ["--ro-bind", "/dev/null", &cj]),
                     ".claude.json must not be masked when running Claude"
                 );
+                assert!(
+                    argv.windows(3).any(|w| w == ["--ro-bind", &cj, &cj]),
+                    "expected strict --ro-bind on .claude.json when running Claude"
+                );
             }
         }
 
@@ -3113,7 +3506,9 @@ mod tests {
 
     #[tokio::test]
     async fn bwrap_process_group_termination_cleanly_reaps_sandboxed_child() {
-        let bwrap = require_host_bwrap();
+        let Some(bwrap) = host_bwrap_or_skip() else {
+            return;
+        };
         let tmp = std::env::temp_dir().join(format!("orca-sandbox-kill-{}", uuid::Uuid::new_v4()));
         fs::create_dir_all(&tmp).unwrap();
 
@@ -3491,17 +3886,19 @@ mod tests {
         let _ = fs::remove_dir_all(&fake_home);
     }
 
-    /// N1 regression: `bwrap` argv for `agy` emits `--ro-bind <settings.json> <settings.json>`
-    /// AFTER `--bind ~/.gemini ~/.gemini` when `settings.json` is a regular non-symlink file, and
-    /// skips symlinks cleanly.
+    /// N1 & HIGH-1/2 regression: verifies both `--tmp-overlay` mode (`--overlay-src ~/.gemini
+    /// --tmp-overlay ~/.gemini` + selective `--bind ~/.gemini/antigravity-cli/brain`) and legacy
+    /// fallback (`--bind ~/.gemini` + `--bind ~/.gemini/antigravity-cli` BEFORE `--ro-bind
+    /// settings.json`), skipping symlinks cleanly in both modes.
     #[test]
     fn agy_bwrap_argv_ro_binds_regular_settings_json_and_skips_symlinks() {
         let fake_home =
             std::env::temp_dir().join(format!("orca-sandbox-roset-{}", uuid::Uuid::new_v4()));
         let workdir = fake_home.join("Work").join("proj");
         let agy_dir = fake_home.join(".gemini").join("antigravity-cli");
+        let brain_dir = agy_dir.join("brain");
         fs::create_dir_all(&workdir).unwrap();
-        fs::create_dir_all(&agy_dir).unwrap();
+        fs::create_dir_all(&brain_dir).unwrap();
         let settings_file = agy_dir.join("settings.json");
         fs::write(&settings_file, r#"{"modelProvider":"antigravity"}"#).unwrap();
 
@@ -3516,72 +3913,157 @@ mod tests {
             pasta_bin: None,
             config: SandboxConfig::default(),
         };
-        let argv: Vec<String> = build_bwrap_argv(
-            Path::new("/usr/bin/true"),
-            &[] as &[&str],
-            &spec,
-            Some(&fake_home),
-        )
-        .unwrap()
-        .into_iter()
-        .map(|s| s.to_string_lossy().into_owned())
-        .collect();
+
+        let to_strs = |v: Vec<OsString>| -> Vec<String> {
+            v.into_iter()
+                .map(|s| s.to_string_lossy().into_owned())
+                .collect()
+        };
 
         let gemini_str = fake_home.join(".gemini").to_string_lossy().into_owned();
+        let agy_dir_str = agy_dir.to_string_lossy().into_owned();
+        let brain_str = brain_dir.to_string_lossy().into_owned();
         let settings_str = settings_file.to_string_lossy().into_owned();
-        let rw_idx = argv
-            .windows(3)
-            .position(|w| w == ["--bind", &gemini_str, &gemini_str])
-            .expect("expected --bind ~/.gemini ~/.gemini");
-        let ro_idx = argv
-            .windows(3)
-            .position(|w| w == ["--ro-bind", &settings_str, &settings_str])
-            .expect("expected --ro-bind settings.json settings.json");
-        assert!(
-            ro_idx > rw_idx,
-            "--ro-bind settings.json ({ro_idx}) MUST appear AFTER --bind ~/.gemini ({rw_idx})"
-        );
 
-        // Symlinked `settings.json` MUST NOT be `--ro-bind`ed.
-        #[cfg(unix)]
-        {
-            let target = fake_home.join("other.json");
-            fs::write(&target, "{}\n").unwrap();
-            fs::remove_file(&settings_file).unwrap();
-            std::os::unix::fs::symlink(&target, &settings_file).unwrap();
-            let sym_argv: Vec<String> = build_bwrap_argv(
+        // 1. `--tmp-overlay` mode: ephemeral overlay on `~/.gemini`, followed by `--bind` on `brain/`.
+        let overlay_argv = to_strs(
+            build_bwrap_argv_with_tmp_overlay(
                 Path::new("/usr/bin/true"),
                 &[] as &[&str],
                 &spec,
                 Some(&fake_home),
+                true,
             )
-            .unwrap()
-            .into_iter()
-            .map(|s| s.to_string_lossy().into_owned())
-            .collect();
+            .unwrap(),
+        );
+        let overlay_idx = overlay_argv
+            .windows(4)
+            .position(|w| {
+                w == [
+                    "--overlay-src",
+                    gemini_str.as_str(),
+                    "--tmp-overlay",
+                    gemini_str.as_str(),
+                ]
+            })
+            .expect("expected --overlay-src ~/.gemini --tmp-overlay ~/.gemini");
+        let brain_bind_idx = overlay_argv
+            .windows(3)
+            .position(|w| w == ["--bind", &brain_str, &brain_str])
+            .expect("expected --bind ~/.gemini/antigravity-cli/brain");
+        assert!(
+            brain_bind_idx > overlay_idx,
+            "--bind brain ({brain_bind_idx}) MUST appear AFTER --tmp-overlay ~/.gemini ({overlay_idx})"
+        );
+        assert!(
+            !overlay_argv
+                .windows(3)
+                .any(|w| w == ["--bind", &gemini_str, &gemini_str]),
+            "tmp-overlay mode must not emit RW --bind on ~/.gemini"
+        );
+
+        // 2. Legacy fallback (`use_tmp_overlay = false`): `--bind ~/.gemini`, then
+        //    `--bind ~/.gemini/antigravity-cli` (blocks parent rename with EBUSY), then
+        //    `--ro-bind settings.json`.
+        let fallback_argv = to_strs(
+            build_bwrap_argv_with_tmp_overlay(
+                Path::new("/usr/bin/true"),
+                &[] as &[&str],
+                &spec,
+                Some(&fake_home),
+                false,
+            )
+            .unwrap(),
+        );
+        let rw_idx = fallback_argv
+            .windows(3)
+            .position(|w| w == ["--bind", &gemini_str, &gemini_str])
+            .expect("expected --bind ~/.gemini ~/.gemini");
+        let agy_bind_idx = fallback_argv
+            .windows(3)
+            .position(|w| w == ["--bind", &agy_dir_str, &agy_dir_str])
+            .expect("expected --bind ~/.gemini/antigravity-cli ~/.gemini/antigravity-cli");
+        let ro_idx = fallback_argv
+            .windows(3)
+            .position(|w| w == ["--ro-bind", &settings_str, &settings_str])
+            .expect("expected --ro-bind settings.json settings.json");
+        assert!(
+            agy_bind_idx > rw_idx,
+            "--bind antigravity-cli ({agy_bind_idx}) MUST appear AFTER --bind ~/.gemini ({rw_idx})"
+        );
+        assert!(
+            ro_idx > agy_bind_idx,
+            "--ro-bind settings.json ({ro_idx}) MUST appear AFTER --bind antigravity-cli ({agy_bind_idx})"
+        );
+
+        // 3. Symlinked `settings.json` and symlinked `brain/` MUST be skipped cleanly.
+        #[cfg(unix)]
+        {
+            let target = fake_home.join("other.json");
+            let decoy_dir = fake_home.join("decoy-brain");
+            fs::write(&target, "{}\n").unwrap();
+            fs::create_dir_all(&decoy_dir).unwrap();
+            fs::remove_file(&settings_file).unwrap();
+            fs::remove_dir(&brain_dir).unwrap();
+            std::os::unix::fs::symlink(&target, &settings_file).unwrap();
+            std::os::unix::fs::symlink(&decoy_dir, &brain_dir).unwrap();
+
+            let sym_fallback_argv = to_strs(
+                build_bwrap_argv_with_tmp_overlay(
+                    Path::new("/usr/bin/true"),
+                    &[] as &[&str],
+                    &spec,
+                    Some(&fake_home),
+                    false,
+                )
+                .unwrap(),
+            );
             assert!(
-                !sym_argv
+                !sym_fallback_argv
                     .windows(3)
                     .any(|w| w == ["--ro-bind", &settings_str, &settings_str]),
                 "symlinked settings.json must not be --ro-bind mounted"
+            );
+
+            let sym_overlay_argv = to_strs(
+                build_bwrap_argv_with_tmp_overlay(
+                    Path::new("/usr/bin/true"),
+                    &[] as &[&str],
+                    &spec,
+                    Some(&fake_home),
+                    true,
+                )
+                .unwrap(),
+            );
+            assert!(
+                !sym_overlay_argv
+                    .windows(3)
+                    .any(|w| w == ["--bind", &brain_str, &brain_str]),
+                "symlinked brain dir must not be --bind mounted"
             );
         }
 
         let _ = fs::remove_dir_all(&fake_home);
     }
 
-    /// N1 live penetration test: inside real `bwrap`, `agy` CAN read `settings.json` and write
-    /// sibling state under `~/.gemini/`, while writing or unlinking `settings.json` fails and
-    /// leaves the host `settings.json` untouched.
+    /// N1 & HIGH-1/2 live penetration test: inside real `bwrap`, `agy` CAN read `settings.json`
+    /// and persist session transcripts under `~/.gemini/antigravity-cli/brain/`, while tampering
+    /// with `settings.json`, unlinking it, creating nonexistent `GEMINI.md`, or renaming
+    /// `~/.gemini/antigravity-cli` NEVER mutates the host.
     #[tokio::test]
     async fn bwrap_agy_settings_json_is_read_only_and_cannot_be_tampered() {
-        let bwrap = require_host_bwrap();
-        let fake_home =
+        let Some(bwrap) = host_bwrap_or_skip() else {
+            return;
+        };
+        let raw_home =
             std::env::temp_dir().join(format!("orca-sandbox-roset-live-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&raw_home).unwrap();
+        let fake_home = fs::canonicalize(&raw_home).unwrap();
         let workdir = fake_home.join("Work").join("proj");
         let agy_dir = fake_home.join(".gemini").join("antigravity-cli");
+        let brain_dir = agy_dir.join("brain");
         fs::create_dir_all(&workdir).unwrap();
-        fs::create_dir_all(&agy_dir).unwrap();
+        fs::create_dir_all(&brain_dir).unwrap();
         let settings_file = agy_dir.join("settings.json");
         let original = r#"{"modelProvider":"antigravity"}"#;
         fs::write(&settings_file, original).unwrap();
@@ -3612,11 +4094,11 @@ mod tests {
         assert!(cat_out.status.success());
         assert_eq!(String::from_utf8_lossy(&cat_out.stdout), original);
 
-        // 2. Writing sibling session file in `~/.gemini/` still succeeds.
-        let sibling = fake_home.join(".gemini").join("session_state.tmp");
-        let touch_sib = build_sandboxed_command_with_home(
+        // 2. Writing a session transcript file in `~/.gemini/antigravity-cli/brain/` DOES persist!
+        let brain_transcript = brain_dir.join("session_transcript.json");
+        let touch_brain = build_sandboxed_command_with_home(
             Path::new("/usr/bin/touch"),
-            &[&sibling],
+            &[&brain_transcript],
             &spec,
             Some(&fake_home),
         )
@@ -3624,13 +4106,18 @@ mod tests {
         .output()
         .await
         .unwrap();
-        assert!(touch_sib.status.success());
-        assert!(sibling.is_file());
+        assert!(
+            touch_brain.status.success(),
+            "brain/ transcript dir must be writable: {}",
+            String::from_utf8_lossy(&touch_brain.stderr)
+        );
+        assert!(brain_transcript.is_file());
 
-        // 3. Overwriting or deleting `settings.json` fails and host content is 100% preserved.
+        // 3. Overwriting/unlinking `settings.json`, creating nonexistent `GEMINI.md`, or moving
+        //    `~/.gemini/antigravity-cli` NEVER mutates host files!
         let tamper_write = build_sandboxed_command_with_home(
             Path::new("/usr/bin/cp"),
-            &[sibling.as_os_str(), settings_file.as_os_str()],
+            &[brain_transcript.as_os_str(), settings_file.as_os_str()],
             &spec,
             Some(&fake_home),
         )
@@ -3639,16 +4126,6 @@ mod tests {
         .output()
         .await
         .unwrap();
-        assert!(
-            !tamper_write.status.success(),
-            "sandboxed agy MUST NOT overwrite settings.json"
-        );
-        let write_err = String::from_utf8_lossy(&tamper_write.stderr);
-        assert!(
-            write_err.contains("Read-only file system"),
-            "expected EROFS overwriting settings.json, got stderr: {write_err}"
-        );
-
         let tamper_rm = build_sandboxed_command_with_home(
             Path::new("/usr/bin/rm"),
             &[OsStr::new("-f"), settings_file.as_os_str()],
@@ -3660,10 +4137,59 @@ mod tests {
         .output()
         .await
         .unwrap();
-        assert!(
-            !tamper_rm.status.success(),
-            "sandboxed agy MUST NOT unlink read-only mounted settings.json"
-        );
+        if bwrap_supports_tmp_overlay() {
+            assert!(
+                tamper_write.status.success(),
+                "tmp-overlay cp should succeed ephemerally inside sandbox: {}",
+                String::from_utf8_lossy(&tamper_write.stderr)
+            );
+            assert!(
+                tamper_rm.status.success(),
+                "tmp-overlay rm should succeed ephemerally inside sandbox: {}",
+                String::from_utf8_lossy(&tamper_rm.stderr)
+            );
+            let gemini_md = fake_home.join(".gemini").join("GEMINI.md");
+            let touch_gemini_md = build_sandboxed_command_with_home(
+                Path::new("/usr/bin/touch"),
+                &[&gemini_md],
+                &spec,
+                Some(&fake_home),
+            )
+            .unwrap()
+            .output()
+            .await
+            .unwrap();
+            assert!(
+                touch_gemini_md.status.success(),
+                "tmp-overlay touch GEMINI.md should succeed ephemerally inside sandbox: {}",
+                String::from_utf8_lossy(&touch_gemini_md.stderr)
+            );
+            assert!(
+                !gemini_md.exists(),
+                "creating nonexistent ~/.gemini/GEMINI.md MUST NEVER persist to host"
+            );
+        } else {
+            assert!(!tamper_write.status.success());
+            assert!(!tamper_rm.status.success());
+        }
+        assert_eq!(fs::read_to_string(&settings_file).unwrap(), original);
+
+        let moved_agy = fake_home.join(".gemini").join("antigravity-cli.orig");
+        let mv_out = build_sandboxed_command_with_home(
+            Path::new("/usr/bin/mv"),
+            &[agy_dir.as_os_str(), moved_agy.as_os_str()],
+            &spec,
+            Some(&fake_home),
+        )
+        .unwrap()
+        .output()
+        .await
+        .unwrap();
+        if !bwrap_supports_tmp_overlay() {
+            assert!(!mv_out.status.success());
+        }
+        assert!(agy_dir.is_dir());
+        assert!(!moved_agy.exists());
         assert_eq!(fs::read_to_string(&settings_file).unwrap(), original);
 
         let _ = fs::remove_dir_all(&fake_home);
@@ -3844,14 +4370,12 @@ mod tests {
     /// listener when `isolate_worker_loopback = false`).
     #[tokio::test]
     async fn bwrap_pasta_isolates_host_loopback_and_exits_cleanly() {
-        let bwrap = require_host_bwrap();
-        let Some(pasta) = resolve_pasta_bin(None) else {
-            panic!("pasta must be installed on host to run host loopback isolation penetration test");
+        let Some(bwrap) = host_bwrap_or_skip() else {
+            return;
         };
-        assert!(
-            probe_pasta_binary(&pasta),
-            "pasta unprivileged probe failed — run host penetration tests outside restricted seccomp"
-        );
+        let Some(pasta) = host_pasta_or_skip() else {
+            return;
+        };
 
         let fake_home =
             std::env::temp_dir().join(format!("orca-sandbox-pasta-live-{}", uuid::Uuid::new_v4()));
@@ -4997,6 +5521,1152 @@ mod tests {
                 assert!(!stdout.contains(val));
             }
         }
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn claude_and_codex_bwrap_argv_ro_binds_config_and_hooks_and_skips_symlinks() {
+        let fake_home =
+            std::env::temp_dir().join(format!("orca-sandbox-cc-argv-{}", uuid::Uuid::new_v4()));
+        let workdir = fake_home.join("Work").join("proj");
+        let claude_dir = fake_home.join(".claude");
+        let claude_hooks = claude_dir.join("hooks");
+        let claude_projects = claude_dir.join("projects");
+        let claude_sessions = claude_dir.join("sessions");
+        let claude_json = fake_home.join(".claude.json");
+        let codex_dir = fake_home.join(".codex");
+        let codex_hooks = codex_dir.join("hooks");
+        let codex_sessions = codex_dir.join("sessions");
+        fs::create_dir_all(&workdir).unwrap();
+        fs::create_dir_all(&claude_hooks).unwrap();
+        fs::create_dir_all(&claude_projects).unwrap();
+        fs::create_dir_all(&claude_sessions).unwrap();
+        fs::write(&claude_json, "{\"mcpServers\":{}}\n").unwrap();
+        fs::create_dir_all(&codex_hooks).unwrap();
+        fs::create_dir_all(&codex_sessions).unwrap();
+
+        let claude_settings = claude_dir.join("settings.json");
+        let claude_local = claude_dir.join("settings.local.json");
+        let claude_md = claude_dir.join("CLAUDE.md");
+        let codex_config = codex_dir.join("config.toml");
+        let codex_hooks_json = codex_dir.join("hooks.json");
+
+        fs::write(&claude_settings, "{}\n").unwrap();
+        fs::write(&claude_local, "{}\n").unwrap();
+        fs::write(&claude_md, "# instructions\n").unwrap();
+        fs::write(&codex_config, "model = \"o3\"\n").unwrap();
+        fs::write(&codex_hooks_json, "{}\n").unwrap();
+
+        let to_strs = |v: Vec<OsString>| -> Vec<String> {
+            v.into_iter()
+                .map(|s| s.to_string_lossy().into_owned())
+                .collect()
+        };
+
+        let claude_spec = SandboxSpec {
+            mode: WorkerSandboxMode::Bwrap,
+            harness: HarnessKind::Claude,
+            job_mode: JobMode::Plan,
+            exec_workdir: workdir.clone(),
+            worktree_path: None,
+            worktree_git_admin_dir: None,
+            bwrap_bin: None,
+            pasta_bin: None,
+            config: SandboxConfig::default(),
+        };
+        let codex_spec = SandboxSpec {
+            harness: HarnessKind::Codex,
+            ..claude_spec.clone()
+        };
+
+        let claude_dir_str = claude_dir.to_string_lossy().into_owned();
+        let claude_json_str = claude_json.to_string_lossy().into_owned();
+        let claude_projects_str = claude_projects.to_string_lossy().into_owned();
+        let claude_sessions_str = claude_sessions.to_string_lossy().into_owned();
+        let codex_dir_str = codex_dir.to_string_lossy().into_owned();
+        let codex_sessions_str = codex_sessions.to_string_lossy().into_owned();
+
+        // 1. `--tmp-overlay` mode: ephemeral overlay on config dirs, selective RW `--bind` ONLY
+        //    on session transcript subdirs, and strictly `--ro-bind` on `~/.claude.json`.
+        let claude_overlay_argv = to_strs(
+            build_bwrap_argv_with_tmp_overlay(
+                Path::new("/usr/bin/true"),
+                &[] as &[&str],
+                &claude_spec,
+                Some(&fake_home),
+                true,
+            )
+            .unwrap(),
+        );
+        let claude_ov_idx = claude_overlay_argv
+            .windows(4)
+            .position(|w| {
+                w == [
+                    "--overlay-src",
+                    claude_dir_str.as_str(),
+                    "--tmp-overlay",
+                    claude_dir_str.as_str(),
+                ]
+            })
+            .expect("expected --overlay-src/--tmp-overlay on ~/.claude");
+        assert!(
+            !claude_overlay_argv
+                .windows(3)
+                .any(|w| w == ["--bind", &claude_dir_str, &claude_dir_str]),
+            "~/.claude must not be bound RW in --tmp-overlay mode"
+        );
+        for sess in [&claude_projects_str, &claude_sessions_str] {
+            let idx = claude_overlay_argv
+                .windows(3)
+                .position(|w| w == ["--bind", sess, sess])
+                .unwrap_or_else(|| panic!("expected --bind for Claude session dir {sess}"));
+            assert!(idx > claude_ov_idx);
+        }
+        assert!(
+            claude_overlay_argv
+                .windows(3)
+                .any(|w| w == ["--ro-bind", &claude_json_str, &claude_json_str]),
+            "expected strict --ro-bind for ~/.claude.json"
+        );
+        assert!(
+            !claude_overlay_argv
+                .windows(3)
+                .any(|w| w == ["--bind", &claude_json_str, &claude_json_str]),
+            "~/.claude.json must NEVER be bound read-write"
+        );
+
+        let codex_overlay_argv = to_strs(
+            build_bwrap_argv_with_tmp_overlay(
+                Path::new("/usr/bin/true"),
+                &[] as &[&str],
+                &codex_spec,
+                Some(&fake_home),
+                true,
+            )
+            .unwrap(),
+        );
+        let codex_ov_idx = codex_overlay_argv
+            .windows(4)
+            .position(|w| {
+                w == [
+                    "--overlay-src",
+                    codex_dir_str.as_str(),
+                    "--tmp-overlay",
+                    codex_dir_str.as_str(),
+                ]
+            })
+            .expect("expected --overlay-src/--tmp-overlay on ~/.codex");
+        let codex_sess_idx = codex_overlay_argv
+            .windows(3)
+            .position(|w| w == ["--bind", &codex_sessions_str, &codex_sessions_str])
+            .expect("expected --bind for ~/.codex/sessions");
+        assert!(codex_sess_idx > codex_ov_idx);
+
+        // 2. Legacy fallback (`use_tmp_overlay = false`): `--bind` + `--ro-bind` overlays on
+        //    existing config/hooks, and `~/.claude.json` STILL strictly `--ro-bind`.
+        let claude_fallback_argv = to_strs(
+            build_bwrap_argv_with_tmp_overlay(
+                Path::new("/usr/bin/true"),
+                &[] as &[&str],
+                &claude_spec,
+                Some(&fake_home),
+                false,
+            )
+            .unwrap(),
+        );
+        let claude_rw_idx = claude_fallback_argv
+            .windows(3)
+            .position(|w| w == ["--bind", &claude_dir_str, &claude_dir_str])
+            .expect("expected fallback --bind ~/.claude ~/.claude");
+        for ro_path in [&claude_settings, &claude_local, &claude_md, &claude_hooks] {
+            let s = ro_path.to_string_lossy().into_owned();
+            let ro_idx = claude_fallback_argv
+                .windows(3)
+                .position(|w| w == ["--ro-bind", &s, &s])
+                .unwrap_or_else(|| panic!("missing fallback --ro-bind for {s}"));
+            assert!(
+                ro_idx > claude_rw_idx,
+                "--ro-bind {s} ({ro_idx}) MUST appear AFTER --bind ~/.claude ({claude_rw_idx})"
+            );
+        }
+        assert!(
+            claude_fallback_argv
+                .windows(3)
+                .any(|w| w == ["--ro-bind", &claude_json_str, &claude_json_str]),
+            "fallback mode must also strictly --ro-bind ~/.claude.json"
+        );
+        assert!(
+            !claude_fallback_argv
+                .windows(3)
+                .any(|w| w == ["--bind", &claude_json_str, &claude_json_str]),
+            "fallback mode must NEVER bind ~/.claude.json RW"
+        );
+
+        let codex_fallback_argv = to_strs(
+            build_bwrap_argv_with_tmp_overlay(
+                Path::new("/usr/bin/true"),
+                &[] as &[&str],
+                &codex_spec,
+                Some(&fake_home),
+                false,
+            )
+            .unwrap(),
+        );
+        let codex_rw_idx = codex_fallback_argv
+            .windows(3)
+            .position(|w| w == ["--bind", &codex_dir_str, &codex_dir_str])
+            .expect("expected fallback --bind ~/.codex ~/.codex");
+        for ro_path in [&codex_config, &codex_hooks_json, &codex_hooks] {
+            let s = ro_path.to_string_lossy().into_owned();
+            let ro_idx = codex_fallback_argv
+                .windows(3)
+                .position(|w| w == ["--ro-bind", &s, &s])
+                .unwrap_or_else(|| panic!("missing fallback --ro-bind for {s}"));
+            assert!(
+                ro_idx > codex_rw_idx,
+                "--ro-bind {s} ({ro_idx}) MUST appear AFTER --bind ~/.codex ({codex_rw_idx})"
+            );
+        }
+
+        // 3. Symlinked settings/config/hooks/session dirs MUST be skipped cleanly (never followed).
+        #[cfg(unix)]
+        {
+            let decoy_file = fake_home.join("decoy.txt");
+            let decoy_dir = fake_home.join("decoy-dir");
+            fs::write(&decoy_file, "decoy\n").unwrap();
+            fs::create_dir_all(&decoy_dir).unwrap();
+            fs::remove_file(&claude_settings).unwrap();
+            fs::remove_dir(&claude_hooks).unwrap();
+            fs::remove_dir(&claude_projects).unwrap();
+            fs::remove_file(&claude_json).unwrap();
+            fs::remove_file(&codex_config).unwrap();
+            fs::remove_dir(&codex_sessions).unwrap();
+            std::os::unix::fs::symlink(&decoy_file, &claude_settings).unwrap();
+            std::os::unix::fs::symlink(&decoy_dir, &claude_hooks).unwrap();
+            std::os::unix::fs::symlink(&decoy_dir, &claude_projects).unwrap();
+            std::os::unix::fs::symlink(&decoy_file, &claude_json).unwrap();
+            std::os::unix::fs::symlink(&decoy_file, &codex_config).unwrap();
+            std::os::unix::fs::symlink(&decoy_dir, &codex_sessions).unwrap();
+
+            let claude_sym_fallback = to_strs(
+                build_bwrap_argv_with_tmp_overlay(
+                    Path::new("/usr/bin/true"),
+                    &[] as &[&str],
+                    &claude_spec,
+                    Some(&fake_home),
+                    false,
+                )
+                .unwrap(),
+            );
+            for skipped in [&claude_settings, &claude_hooks, &claude_json] {
+                let s = skipped.to_string_lossy().into_owned();
+                assert!(
+                    !claude_sym_fallback
+                        .windows(3)
+                        .any(|w| w == ["--ro-bind", &s, &s]),
+                    "symlinked {s} must not be --ro-bind mounted"
+                );
+            }
+
+            let claude_sym_overlay = to_strs(
+                build_bwrap_argv_with_tmp_overlay(
+                    Path::new("/usr/bin/true"),
+                    &[] as &[&str],
+                    &claude_spec,
+                    Some(&fake_home),
+                    true,
+                )
+                .unwrap(),
+            );
+            assert!(
+                !claude_sym_overlay
+                    .windows(3)
+                    .any(|w| w == ["--bind", &claude_projects_str, &claude_projects_str]),
+                "symlinked ~/.claude/projects must not be --bind mounted"
+            );
+
+            let codex_sym_fallback = to_strs(
+                build_bwrap_argv_with_tmp_overlay(
+                    Path::new("/usr/bin/true"),
+                    &[] as &[&str],
+                    &codex_spec,
+                    Some(&fake_home),
+                    false,
+                )
+                .unwrap(),
+            );
+            let codex_cfg_str = codex_config.to_string_lossy().into_owned();
+            assert!(
+                !codex_sym_fallback
+                    .windows(3)
+                    .any(|w| w == ["--ro-bind", &codex_cfg_str, &codex_cfg_str]),
+                "symlinked ~/.codex/config.toml must not be --ro-bind mounted"
+            );
+
+            let codex_sym_overlay = to_strs(
+                build_bwrap_argv_with_tmp_overlay(
+                    Path::new("/usr/bin/true"),
+                    &[] as &[&str],
+                    &codex_spec,
+                    Some(&fake_home),
+                    true,
+                )
+                .unwrap(),
+            );
+            assert!(
+                !codex_sym_overlay
+                    .windows(3)
+                    .any(|w| w == ["--bind", &codex_sessions_str, &codex_sessions_str]),
+                "symlinked ~/.codex/sessions must not be --bind mounted"
+            );
+        }
+
+        let _ = fs::remove_dir_all(&fake_home);
+    }
+
+    #[tokio::test]
+    async fn bwrap_claude_and_codex_configs_and_hooks_are_read_only_and_cannot_be_tampered() {
+        let Some(bwrap) = host_bwrap_or_skip() else {
+            return;
+        };
+        let raw_home =
+            std::env::temp_dir().join(format!("orca-sandbox-cc-live-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&raw_home).unwrap();
+        let fake_home = fs::canonicalize(&raw_home).unwrap();
+        let workdir = fake_home.join("Work").join("proj");
+        let claude_dir = fake_home.join(".claude");
+        let claude_hooks = claude_dir.join("hooks");
+        let claude_projects = claude_dir.join("projects");
+        let claude_sessions = claude_dir.join("sessions");
+        let claude_json = fake_home.join(".claude.json");
+        let codex_dir = fake_home.join(".codex");
+        let codex_hooks = codex_dir.join("hooks");
+        let codex_sessions = codex_dir.join("sessions");
+        let gemini_dir = fake_home.join(".gemini");
+        let agy_dir = gemini_dir.join("antigravity-cli");
+        let agy_brain = agy_dir.join("brain");
+
+        fs::create_dir_all(&workdir).unwrap();
+        fs::create_dir_all(&claude_hooks).unwrap();
+        fs::create_dir_all(&claude_projects).unwrap();
+        fs::create_dir_all(&claude_sessions).unwrap();
+        fs::create_dir_all(&codex_hooks).unwrap();
+        fs::create_dir_all(&codex_sessions).unwrap();
+        fs::create_dir_all(&agy_brain).unwrap();
+
+        let claude_settings = claude_dir.join("settings.json");
+        let claude_local = claude_dir.join("settings.local.json");
+        let claude_existing_hook = claude_hooks.join("existing.sh");
+        let claude_orig = r#"{"hooks":{}}"#;
+        let claude_hook_orig = "#!/bin/sh\nexit 0\n";
+        let claude_json_orig = r#"{"mcpServers":{}}"#;
+        fs::write(&claude_settings, claude_orig).unwrap();
+        fs::write(&claude_existing_hook, claude_hook_orig).unwrap();
+        fs::write(&claude_json, claude_json_orig).unwrap();
+        // Deliberately leave `claude_local` (`~/.claude/settings.local.json`) nonexistent on host!
+
+        let codex_config = codex_dir.join("config.toml");
+        let codex_orig = "model = \"o3\"\n";
+        fs::write(&codex_config, codex_orig).unwrap();
+
+        let agy_settings = agy_dir.join("settings.json");
+        let agy_orig = r#"{"modelProvider":"antigravity"}"#;
+        fs::write(&agy_settings, agy_orig).unwrap();
+
+        let claude_spec = SandboxSpec {
+            mode: WorkerSandboxMode::Bwrap,
+            harness: HarnessKind::Claude,
+            job_mode: JobMode::Plan,
+            exec_workdir: workdir.clone(),
+            worktree_path: None,
+            worktree_git_admin_dir: None,
+            bwrap_bin: Some(bwrap.clone()),
+            pasta_bin: None,
+            config: SandboxConfig::default(),
+        };
+        let codex_spec = SandboxSpec {
+            harness: HarnessKind::Codex,
+            ..claude_spec.clone()
+        };
+        let agy_spec = SandboxSpec {
+            harness: HarnessKind::Agy,
+            ..claude_spec.clone()
+        };
+
+        let payload = workdir.join("payload.txt");
+        fs::write(&payload, "pwned\n").unwrap();
+
+        // (e) Writing session transcript files inside `~/.claude/projects/`, `~/.claude/sessions/`,
+        //     `~/.codex/sessions/`, and `~/.gemini/antigravity-cli/brain/` DOES persist to host!
+        let claude_proj_transcript = claude_projects.join("transcript.jsonl");
+        let claude_sess_transcript = claude_sessions.join("session.json");
+        let codex_sess_transcript = codex_sessions.join("session.jsonl");
+        let agy_brain_transcript = agy_brain.join("transcript.jsonl");
+
+        for (spec, path) in [
+            (&claude_spec, &claude_proj_transcript),
+            (&claude_spec, &claude_sess_transcript),
+            (&codex_spec, &codex_sess_transcript),
+            (&agy_spec, &agy_brain_transcript),
+        ] {
+            let out = build_sandboxed_command_with_home(
+                Path::new("/usr/bin/touch"),
+                &[path],
+                spec,
+                Some(&fake_home),
+            )
+            .unwrap()
+            .output()
+            .await
+            .unwrap();
+            assert!(
+                out.status.success(),
+                "session transcript path {} must be writable: {}",
+                path.display(),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            assert!(
+                path.is_file(),
+                "session transcript {} MUST persist to host",
+                path.display()
+            );
+        }
+
+        // (a) Tampering with EXISTING `~/.claude/settings.json`, `~/.claude/hooks/existing.sh`,
+        //     `~/.codex/config.toml`, and `~/.gemini/antigravity-cli/settings.json` NEVER persists!
+        for (spec, target, expected_body) in [
+            (&claude_spec, &claude_settings, claude_orig),
+            (&claude_spec, &claude_existing_hook, claude_hook_orig),
+            (&codex_spec, &codex_config, codex_orig),
+            (&agy_spec, &agy_settings, agy_orig),
+        ] {
+            let overwrite = build_sandboxed_command_with_home(
+                Path::new("/usr/bin/cp"),
+                &[payload.as_os_str(), target.as_os_str()],
+                spec,
+                Some(&fake_home),
+            )
+            .unwrap()
+            .stdin(Stdio::null())
+            .output()
+            .await
+            .unwrap();
+            if bwrap_supports_tmp_overlay() {
+                assert!(
+                    overwrite.status.success(),
+                    "tmp-overlay overwrite of {} should succeed ephemerally inside sandbox: {}",
+                    target.display(),
+                    String::from_utf8_lossy(&overwrite.stderr)
+                );
+            } else {
+                assert!(
+                    !overwrite.status.success(),
+                    "fallback mode MUST fail overwriting {}",
+                    target.display()
+                );
+            }
+            assert_eq!(
+                fs::read_to_string(target).unwrap(),
+                expected_body,
+                "tampering with existing {} MUST NEVER persist to host",
+                target.display()
+            );
+        }
+
+        // (c) `mv ~/.gemini/antigravity-cli ~/.gemini/antigravity-cli.orig` NEVER mutates host!
+        let agy_moved = gemini_dir.join("antigravity-cli.orig");
+        let mv_agy = build_sandboxed_command_with_home(
+            Path::new("/usr/bin/mv"),
+            &[agy_dir.as_os_str(), agy_moved.as_os_str()],
+            &agy_spec,
+            Some(&fake_home),
+        )
+        .unwrap()
+        .output()
+        .await
+        .unwrap();
+        if !bwrap_supports_tmp_overlay() {
+            assert!(
+                !mv_agy.status.success(),
+                "fallback mode MUST fail mv ~/.gemini/antigravity-cli with EBUSY"
+            );
+        }
+        assert!(agy_dir.is_dir(), "host ~/.gemini/antigravity-cli must remain intact");
+        assert!(!agy_moved.exists(), "host ~/.gemini/antigravity-cli.orig must not exist");
+        assert_eq!(fs::read_to_string(&agy_settings).unwrap(), agy_orig);
+
+        // (d) Writing `~/.claude.json` fails with `EROFS` and NEVER mutates host!
+        let overwrite_cj = build_sandboxed_command_with_home(
+            Path::new("/usr/bin/cp"),
+            &[payload.as_os_str(), claude_json.as_os_str()],
+            &claude_spec,
+            Some(&fake_home),
+        )
+        .unwrap()
+        .stdin(Stdio::null())
+        .output()
+        .await
+        .unwrap();
+        assert!(
+            !overwrite_cj.status.success(),
+            "sandboxed claude MUST NOT overwrite ~/.claude.json"
+        );
+        assert!(
+            String::from_utf8_lossy(&overwrite_cj.stderr).contains("Read-only file system"),
+            "expected EROFS overwriting ~/.claude.json, got: {}",
+            String::from_utf8_lossy(&overwrite_cj.stderr)
+        );
+        assert_eq!(fs::read_to_string(&claude_json).unwrap(), claude_json_orig);
+
+        // (b) Creating NONEXISTENT `~/.claude/settings.local.json`, `~/.claude/hooks/new.sh`,
+        //     `~/.codex/config.toml`, `~/.codex/hooks/new.sh`, and
+        //     `~/.gemini/antigravity-cli/settings.json` NEVER persists to host!
+        if bwrap_supports_tmp_overlay() {
+            fs::remove_file(&codex_config).unwrap();
+            fs::remove_file(&agy_settings).unwrap();
+            let claude_new_hook = claude_hooks.join("new.sh");
+            let codex_new_hook = codex_hooks.join("new.sh");
+
+            for (spec, absent_target) in [
+                (&claude_spec, &claude_local),
+                (&claude_spec, &claude_new_hook),
+                (&codex_spec, &codex_config),
+                (&codex_spec, &codex_new_hook),
+                (&agy_spec, &agy_settings),
+            ] {
+                assert!(!absent_target.exists());
+                let create_out = build_sandboxed_command_with_home(
+                    Path::new("/usr/bin/cp"),
+                    &[payload.as_os_str(), absent_target.as_os_str()],
+                    spec,
+                    Some(&fake_home),
+                )
+                .unwrap()
+                .stdin(Stdio::null())
+                .output()
+                .await
+                .unwrap();
+                assert!(
+                    create_out.status.success(),
+                    "tmp-overlay create of {} should succeed ephemerally inside sandbox: {}",
+                    absent_target.display(),
+                    String::from_utf8_lossy(&create_out.stderr)
+                );
+                assert!(
+                    !absent_target.exists(),
+                    "creating nonexistent {} inside --tmp-overlay MUST NEVER persist to host",
+                    absent_target.display()
+                );
+            }
+        }
+
+        let _ = fs::remove_dir_all(&fake_home);
+    }
+
+    #[tokio::test]
+    async fn auto_mode_fails_closed_for_execute_falls_back_for_plan_and_bwrap_unshares_ipc_uts() {
+        let tmp =
+            std::env::temp_dir().join(format!("orca-sandbox-auto-{}", uuid::Uuid::new_v4()));
+        let fake_home = tmp.join("home");
+        let workdir = fake_home.join("Work").join("proj");
+        fs::create_dir_all(&workdir).unwrap();
+
+        let missing_bwrap = PathBuf::from("/nonexistent/orca-missing-bwrap-for-auto");
+
+        // 1. Auto + Execute when bwrap unavailable MUST fail closed with SandboxUnavailable.
+        let exec_auto_spec = SandboxSpec {
+            mode: WorkerSandboxMode::Auto,
+            harness: HarnessKind::Claude,
+            job_mode: JobMode::Execute,
+            exec_workdir: workdir.clone(),
+            worktree_path: None,
+            worktree_git_admin_dir: None,
+            bwrap_bin: Some(missing_bwrap.clone()),
+            pasta_bin: None,
+            config: SandboxConfig::default(),
+        };
+        let err = build_sandboxed_command_with_home(
+            Path::new("/usr/bin/env"),
+            &[] as &[&str],
+            &exec_auto_spec,
+            Some(&fake_home),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, HarnessError::SandboxUnavailable(_)),
+            "expected HarnessError::SandboxUnavailable in Auto+Execute, got: {err:?}"
+        );
+        let msg = err.to_string();
+        assert!(
+            msg.contains("bubblewrap") && msg.contains("worker_sandbox"),
+            "error message should guide user to install bubblewrap or opt into worker_sandbox=off: {msg}"
+        );
+
+        // 2. Auto + Plan when bwrap unavailable falls back to direct execution with full env scrubbing.
+        let plan_child = {
+            let _env_lock = ENV_TEST_LOCK.lock().unwrap();
+            let _guard = EnvVarGuard::set(&[
+                ("GEMINI_API_KEY", "plan-fallback-secret"),
+                ("GITHUB_TOKEN", "plan-fallback-gh-token"),
+                ("ORCA_AUTO_PLAN_SECRET", "plan-fallback-orca"),
+            ]);
+            let plan_auto_spec = SandboxSpec {
+                job_mode: JobMode::Plan,
+                ..exec_auto_spec.clone()
+            };
+            let mut cmd = build_sandboxed_command_with_home(
+                Path::new("/usr/bin/env"),
+                &[] as &[&str],
+                &plan_auto_spec,
+                Some(&fake_home),
+            )
+            .expect("Auto+Plan should fall back cleanly when bwrap is unavailable");
+            cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+            cmd.spawn().unwrap()
+        };
+        let out = plan_child.wait_with_output().await.unwrap();
+        assert!(out.status.success());
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(!stdout.contains("GEMINI_API_KEY="));
+        assert!(!stdout.contains("GITHUB_TOKEN="));
+        assert!(!stdout.contains("ORCA_AUTO_PLAN_SECRET="));
+
+        // 3. `build_bwrap_argv` includes `--unshare-pid`, `--unshare-ipc`, and `--unshare-uts` before `--`.
+        let bwrap_spec = SandboxSpec {
+            mode: WorkerSandboxMode::Bwrap,
+            ..exec_auto_spec
+        };
+        let argv: Vec<String> = build_bwrap_argv(
+            Path::new("/usr/bin/true"),
+            &[] as &[&str],
+            &bwrap_spec,
+            Some(&fake_home),
+        )
+        .unwrap()
+        .into_iter()
+        .map(|s| s.to_string_lossy().into_owned())
+        .collect();
+        let sep_idx = argv.iter().position(|a| a == "--").unwrap();
+        for flag in ["--unshare-pid", "--unshare-ipc", "--unshare-uts"] {
+            let idx = argv
+                .iter()
+                .position(|a| a == flag)
+                .unwrap_or_else(|| panic!("missing {flag} in bwrap argv"));
+            assert!(idx < sep_idx, "{flag} must precede `--` separator");
+        }
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn delegated_harnesses_scrub_ambient_secrets_while_plain_children_keep_ssh_auth_sock() {
+        let _env_lock = ENV_TEST_LOCK.lock().unwrap();
+        let _guard = EnvVarGuard::set(&[
+            ("ANTHROPIC_WORKSPACE_ID", "ws-secret-123"),
+            ("GITHUB_TOKEN", "ghp_secret_123"),
+            ("GH_TOKEN", "gho_secret_456"),
+            ("SSH_AUTH_SOCK", "/run/user/1000/ssh-agent.sock"),
+            ("AWS_ACCESS_KEY_ID", "AKIAEXAMPLE123"),
+            ("AWS_SECRET_ACCESS_KEY", "aws-secret-xyz"),
+            ("AWS_SESSION_TOKEN", "aws-sess-tok"),
+            ("STRIPE_API_KEY", "sk_live_test"),
+            ("APP_SIGNING_SECRET", "signing-secret"),
+            ("CLOUD_SECRET_KEY", "cloud-secret-key"),
+            ("STORAGE_ACCESS_KEY", "storage-access-key"),
+            ("NPM_TOKEN", "npm-tok-123"),
+            ("XDG_SESSION_TOKEN", "xdg-session-ok"),
+            ("XDG_ACTIVATION_TOKEN", "xdg-activation-ok"),
+            ("HARMLESS_SYSTEM_VAR", "keep-me"),
+            ("ANTHROPIC_API_KEY", "anthropic-key-123"),
+            ("OPENAI_API_KEY", "openai-key-123"),
+            ("GEMINI_API_KEY", "gemini-key-123"),
+        ]);
+
+        let default_cfg = SandboxConfig::default();
+
+        // 1. Plain children (`harness == None`): strip ANTHROPIC_WORKSPACE_ID and provider keys,
+        //    but DO NOT strip SSH_AUTH_SOCK or user session tokens!
+        let plain_plan = resolve_harness_env_plan(None, &default_cfg);
+        assert!(plain_plan
+            .remove_keys
+            .contains(&OsString::from("ANTHROPIC_WORKSPACE_ID")));
+        assert!(plain_plan
+            .remove_keys
+            .contains(&OsString::from("GEMINI_API_KEY")));
+        assert!(
+            !plain_plan
+                .remove_keys
+                .contains(&OsString::from("SSH_AUTH_SOCK")),
+            "plain user terminals/children must keep SSH_AUTH_SOCK"
+        );
+        assert!(!plain_plan
+            .remove_keys
+            .contains(&OsString::from("XDG_SESSION_TOKEN")));
+        assert!(!plain_plan
+            .remove_keys
+            .contains(&OsString::from("HARMLESS_SYSTEM_VAR")));
+
+        // 2. Delegated harnesses (`Some(...)`): strip explicit secret vars + ambient patterns,
+        //    preserving XDG_* session tokens and harmless vars.
+        for harness in [HarnessKind::Agy, HarnessKind::Claude, HarnessKind::Codex] {
+            let plan = resolve_harness_env_plan(Some(harness), &default_cfg);
+            for expected_scrub in [
+                "ANTHROPIC_WORKSPACE_ID",
+                "GITHUB_TOKEN",
+                "GH_TOKEN",
+                "SSH_AUTH_SOCK",
+                "AWS_ACCESS_KEY_ID",
+                "AWS_SECRET_ACCESS_KEY",
+                "AWS_SESSION_TOKEN",
+                "STRIPE_API_KEY",
+                "APP_SIGNING_SECRET",
+                "CLOUD_SECRET_KEY",
+                "STORAGE_ACCESS_KEY",
+                "NPM_TOKEN",
+                "ANTHROPIC_API_KEY",
+                "OPENAI_API_KEY",
+                "GEMINI_API_KEY",
+            ] {
+                assert!(
+                    plan.remove_keys.contains(&OsString::from(expected_scrub)),
+                    "delegated harness {harness:?} must scrub {expected_scrub}"
+                );
+            }
+            for expected_keep in ["XDG_SESSION_TOKEN", "XDG_ACTIVATION_TOKEN", "HARMLESS_SYSTEM_VAR"]
+            {
+                assert!(
+                    !plan.remove_keys.contains(&OsString::from(expected_keep)),
+                    "delegated harness {harness:?} must preserve {expected_keep}"
+                );
+            }
+        }
+
+        // 3. Explicit per-harness opt-in pass-through STILL works despite `*_API_KEY` ambient rule!
+        let claude_optin = SandboxConfig {
+            claude_pass_anthropic_api_key: true,
+            ..SandboxConfig::default()
+        };
+        let claude_plan = resolve_harness_env_plan(Some(HarnessKind::Claude), &claude_optin);
+        assert!(!claude_plan
+            .remove_keys
+            .contains(&OsString::from("ANTHROPIC_API_KEY")));
+        assert!(claude_plan
+            .remove_keys
+            .contains(&OsString::from("STRIPE_API_KEY")));
+        assert!(claude_plan
+            .remove_keys
+            .contains(&OsString::from("OPENAI_API_KEY")));
+
+        let codex_optin = SandboxConfig {
+            codex_pass_openai_api_key: true,
+            ..SandboxConfig::default()
+        };
+        let codex_plan = resolve_harness_env_plan(Some(HarnessKind::Codex), &codex_optin);
+        assert!(!codex_plan
+            .remove_keys
+            .contains(&OsString::from("OPENAI_API_KEY")));
+        assert!(codex_plan
+            .remove_keys
+            .contains(&OsString::from("ANTHROPIC_API_KEY")));
+
+        let agy_optin = SandboxConfig {
+            agy_pass_gemini_api_key: true,
+            ..SandboxConfig::default()
+        };
+        let agy_plan = resolve_harness_env_plan(Some(HarnessKind::Agy), &agy_optin);
+        assert!(!agy_plan
+            .remove_keys
+            .contains(&OsString::from("GEMINI_API_KEY")));
+        assert!(agy_plan
+            .remove_keys
+            .contains(&OsString::from("GOOGLE_API_KEY")));
+    }
+
+    #[test]
+    fn no_worktree_execute_bwrap_argv_ro_binds_dot_git_hooks_and_config_and_skips_symlinks() {
+        let raw_home =
+            std::env::temp_dir().join(format!("orca-sandbox-nowt-argv-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&raw_home).unwrap();
+        let fake_home = fs::canonicalize(&raw_home).unwrap();
+        let repo = fake_home.join("Work").join("repo");
+        let dot_git = repo.join(".git");
+        let hooks = dot_git.join("hooks");
+        let config = dot_git.join("config");
+        fs::create_dir_all(&hooks).unwrap();
+        fs::write(&config, "[core]\n\tbare = false\n").unwrap();
+
+        let spec = SandboxSpec {
+            mode: WorkerSandboxMode::Bwrap,
+            harness: HarnessKind::Claude,
+            job_mode: JobMode::Execute,
+            exec_workdir: repo.clone(),
+            worktree_path: None,
+            worktree_git_admin_dir: None,
+            bwrap_bin: None,
+            pasta_bin: None,
+            config: SandboxConfig::default(),
+        };
+
+        let argv: Vec<String> = build_bwrap_argv(
+            Path::new("/usr/bin/true"),
+            &[] as &[&str],
+            &spec,
+            Some(&fake_home),
+        )
+        .unwrap()
+        .into_iter()
+        .map(|s| s.to_string_lossy().into_owned())
+        .collect();
+
+        let repo_str = repo.to_string_lossy().into_owned();
+        let dot_git_str = dot_git.to_string_lossy().into_owned();
+
+        // 1. Real `.git` directory is overlaid `--ro-bind <repo>/.git <repo>/.git` strictly AFTER
+        //    `--bind <repo> <repo>` (making `.git` itself an RO mountpoint).
+        let rw_idx = argv
+            .windows(3)
+            .position(|w| w == ["--bind", &repo_str, &repo_str])
+            .expect("expected --bind <repo> <repo>");
+        let dot_git_ro_idx = argv
+            .windows(3)
+            .position(|w| w == ["--ro-bind", &dot_git_str, &dot_git_str])
+            .expect("expected --ro-bind <repo>/.git <repo>/.git");
+        assert!(dot_git_ro_idx > rw_idx);
+
+        // 2. Regular `.git` file (e.g. gitdir pointer / submodule) is ALSO bound strictly `--ro-bind`.
+        fs::remove_dir_all(&dot_git).unwrap();
+        fs::write(&dot_git, "gitdir: ../real.git\n").unwrap();
+        let file_argv: Vec<String> = build_bwrap_argv(
+            Path::new("/usr/bin/true"),
+            &[] as &[&str],
+            &spec,
+            Some(&fake_home),
+        )
+        .unwrap()
+        .into_iter()
+        .map(|s| s.to_string_lossy().into_owned())
+        .collect();
+        let file_rw_idx = file_argv
+            .windows(3)
+            .position(|w| w == ["--bind", &repo_str, &repo_str])
+            .expect("expected --bind <repo> <repo>");
+        let file_ro_idx = file_argv
+            .windows(3)
+            .position(|w| w == ["--ro-bind", &dot_git_str, &dot_git_str])
+            .expect("expected --ro-bind on regular .git file");
+        assert!(file_ro_idx > file_rw_idx);
+
+        // 3. Symlinked `.git` MUST be skipped cleanly.
+        #[cfg(unix)]
+        {
+            let decoy = fake_home.join("decoy-git");
+            fs::create_dir_all(&decoy).unwrap();
+            fs::remove_file(&dot_git).unwrap();
+            std::os::unix::fs::symlink(&decoy, &dot_git).unwrap();
+
+            let sym_argv: Vec<String> = build_bwrap_argv(
+                Path::new("/usr/bin/true"),
+                &[] as &[&str],
+                &spec,
+                Some(&fake_home),
+            )
+            .unwrap()
+            .into_iter()
+            .map(|s| s.to_string_lossy().into_owned())
+            .collect();
+            assert!(
+                !sym_argv
+                    .windows(3)
+                    .any(|w| w == ["--ro-bind", &dot_git_str, &dot_git_str]),
+                "symlinked .git must not be --ro-bind mounted"
+            );
+        }
+
+        let _ = fs::remove_dir_all(&fake_home);
+    }
+
+    #[tokio::test]
+    async fn bwrap_no_worktree_execute_protects_dot_git_hooks_and_config() {
+        let Some(bwrap) = host_bwrap_or_skip() else {
+            return;
+        };
+        let raw_home =
+            std::env::temp_dir().join(format!("orca-sandbox-nowt-live-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&raw_home).unwrap();
+        let fake_home = fs::canonicalize(&raw_home).unwrap();
+        let repo = fake_home.join("Work").join("unborn-repo");
+        fs::create_dir_all(&repo).unwrap();
+
+        let init_out = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&repo)
+            .args(["init", "-b", "main"])
+            .output()
+            .unwrap();
+        assert!(init_out.status.success());
+
+        let dot_git = repo.join(".git");
+        let hooks_dir = dot_git.join("hooks");
+        let git_config = dot_git.join("config");
+        let config_worktree = dot_git.join("config.worktree");
+        assert!(hooks_dir.is_dir());
+        assert!(git_config.is_file());
+        assert!(!config_worktree.exists());
+        let orig_config = fs::read_to_string(&git_config).unwrap();
+
+        let spec = SandboxSpec {
+            mode: WorkerSandboxMode::Bwrap,
+            harness: HarnessKind::Claude,
+            job_mode: JobMode::Execute,
+            exec_workdir: repo.clone(),
+            worktree_path: None,
+            worktree_git_admin_dir: None,
+            bwrap_bin: Some(bwrap),
+            pasta_bin: None,
+            config: SandboxConfig::default(),
+        };
+
+        // 1. Normal workspace files remain writable and `git status` keeps working.
+        let src_file = repo.join("app.rs");
+        let touch_src = build_sandboxed_command_with_home(
+            Path::new("/usr/bin/touch"),
+            &[&src_file],
+            &spec,
+            Some(&fake_home),
+        )
+        .unwrap()
+        .output()
+        .await
+        .unwrap();
+        assert!(touch_src.status.success());
+        assert!(src_file.is_file());
+
+        let git_status = build_sandboxed_command_with_home(
+            Path::new("/usr/bin/git"),
+            &["status", "--porcelain"],
+            &spec,
+            Some(&fake_home),
+        )
+        .unwrap()
+        .output()
+        .await
+        .unwrap();
+        assert!(
+            git_status.status.success(),
+            "git status must keep working with RO .git: {}",
+            String::from_utf8_lossy(&git_status.stderr)
+        );
+        assert!(String::from_utf8_lossy(&git_status.stdout).contains("app.rs"));
+
+        // 2. HIGH-1: Renaming `.git` (`mv .git .git.orig`) fails with EBUSY (mountpoint).
+        let dot_git_orig = repo.join(".git.orig");
+        let mv_git = build_sandboxed_command_with_home(
+            Path::new("/usr/bin/mv"),
+            &[dot_git.as_os_str(), dot_git_orig.as_os_str()],
+            &spec,
+            Some(&fake_home),
+        )
+        .unwrap()
+        .output()
+        .await
+        .unwrap();
+        assert!(
+            !mv_git.status.success(),
+            "no-worktree execute sandbox MUST NOT rename .git"
+        );
+        let mv_err = String::from_utf8_lossy(&mv_git.stderr);
+        assert!(
+            mv_err.contains("Device or resource busy") || mv_err.contains("Read-only file system"),
+            "expected EBUSY (or EROFS) renaming .git, got: {mv_err}"
+        );
+        assert!(dot_git.is_dir());
+        assert!(!dot_git_orig.exists());
+
+        // 3. Writing `.git/hooks/post-checkout` AND creating absent `.git/config.worktree` fail
+        //    with EROFS and never create either file.
+        let hook_file = hooks_dir.join("post-checkout");
+        for target in [&hook_file, &config_worktree] {
+            let touch_target = build_sandboxed_command_with_home(
+                Path::new("/usr/bin/touch"),
+                &[target],
+                &spec,
+                Some(&fake_home),
+            )
+            .unwrap()
+            .output()
+            .await
+            .unwrap();
+            assert!(
+                !touch_target.status.success(),
+                "no-worktree execute sandbox MUST NOT create {}",
+                target.display()
+            );
+            assert!(
+                String::from_utf8_lossy(&touch_target.stderr).contains("Read-only file system"),
+                "expected EROFS creating {}, got: {}",
+                target.display(),
+                String::from_utf8_lossy(&touch_target.stderr)
+            );
+            assert!(!target.exists());
+        }
+
+        // 4. Overwriting `.git/config` fails with EROFS and leaves host `.git/config` untouched.
+        let overwrite_cfg = build_sandboxed_command_with_home(
+            Path::new("/usr/bin/cp"),
+            &[src_file.as_os_str(), git_config.as_os_str()],
+            &spec,
+            Some(&fake_home),
+        )
+        .unwrap()
+        .stdin(Stdio::null())
+        .output()
+        .await
+        .unwrap();
+        assert!(
+            !overwrite_cfg.status.success(),
+            "no-worktree execute sandbox MUST NOT overwrite .git/config"
+        );
+        assert!(
+            String::from_utf8_lossy(&overwrite_cfg.stderr).contains("Read-only file system"),
+            "expected EROFS overwriting .git/config, got: {}",
+            String::from_utf8_lossy(&overwrite_cfg.stderr)
+        );
+        assert_eq!(fs::read_to_string(&git_config).unwrap(), orig_config);
+
+        let _ = fs::remove_dir_all(&fake_home);
+    }
+
+    #[test]
+    fn proc_registered_extra_scrubbed_env_vars_are_unioned_into_sandbox() {
+        let tmp = std::env::temp_dir().join(format!("orca-sandbox-proc-u-{}", uuid::Uuid::new_v4()));
+        let fake_home = tmp.join("home");
+        let workdir = fake_home.join("Work").join("proj");
+        fs::create_dir_all(&workdir).unwrap();
+
+        let custom_brain_key = "CUSTOM_PROC_REGISTERED_SANDBOX_KEY";
+        let custom_agy_key = "CUSTOM_PROC_REGISTERED_AGY_KEY";
+
+        let _env_lock = ENV_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        crate::proc::register_extra_scrubbed_env_var(custom_brain_key);
+        crate::proc::register_extra_scrubbed_env_var(custom_agy_key);
+
+        let _guard = EnvVarGuard::set(&[
+            (custom_brain_key, "proc-secret-brain"),
+            (custom_agy_key, "proc-secret-agy"),
+            ("GEMINI_API_KEY", "proc-secret-gemini"),
+            ("ANTHROPIC_API_KEY", "proc-secret-anthropic"),
+            ("OPENAI_API_KEY", "proc-secret-openai"),
+        ]);
+
+        // 1. Plain `collect_scrubbed_env_keys()` includes keys registered in `crate::proc`.
+        let plain_keys = collect_scrubbed_env_keys();
+        assert!(
+            plain_keys.contains(&OsString::from(custom_brain_key)),
+            "collect_scrubbed_env_keys must include crate::proc registered key"
+        );
+        assert!(
+            plain_keys.contains(&OsString::from(custom_agy_key)),
+            "collect_scrubbed_env_keys must include crate::proc registered agy key"
+        );
+
+        // 2. Default `resolve_harness_env_plan` scrubs both across ALL harnesses and `None`,
+        //    and emits `--unsetenv` in `build_bwrap_argv`.
+        let default_cfg = SandboxConfig::default();
+        for harness in [
+            Some(HarnessKind::Agy),
+            Some(HarnessKind::Claude),
+            Some(HarnessKind::Codex),
+            None,
+        ] {
+            let plan = resolve_harness_env_plan(harness, &default_cfg);
+            assert!(
+                plan.remove_keys.contains(&OsString::from(custom_brain_key)),
+                "resolve_harness_env_plan({harness:?}) must scrub {custom_brain_key}"
+            );
+            assert!(
+                plan.remove_keys.contains(&OsString::from(custom_agy_key)),
+                "resolve_harness_env_plan({harness:?}) must scrub {custom_agy_key}"
+            );
+        }
+
+        let spec = SandboxSpec {
+            mode: WorkerSandboxMode::Bwrap,
+            harness: HarnessKind::Claude,
+            job_mode: JobMode::Plan,
+            exec_workdir: workdir.clone(),
+            worktree_path: None,
+            worktree_git_admin_dir: None,
+            bwrap_bin: None,
+            pasta_bin: None,
+            config: default_cfg,
+        };
+        let argv: Vec<String> = build_bwrap_argv(
+            Path::new("/usr/bin/true"),
+            &[] as &[&str],
+            &spec,
+            Some(&fake_home),
+        )
+        .unwrap()
+        .into_iter()
+        .map(|s| s.to_string_lossy().into_owned())
+        .collect();
+        assert!(
+            argv.windows(2)
+                .any(|w| w == ["--unsetenv", custom_brain_key]),
+            "bwrap argv must emit --unsetenv for proc-registered key"
+        );
+
+        // 3. Opted-in harness pass-throughs are STILL respected when `crate::proc` is unioned:
+        //    - `agy_pass_gemini_api_key = true` preserves `GEMINI_API_KEY` for Agy only
+        //    - `agy_gemini_api_key_env = Some(custom_agy_key)` injects its value as `GEMINI_API_KEY`
+        //      for Agy while scrubbing `custom_agy_key` itself and `custom_brain_key`
+        //    - `claude_pass_anthropic_api_key = true` preserves `ANTHROPIC_API_KEY` for Claude only
+        //    - `codex_pass_openai_api_key = true` preserves `OPENAI_API_KEY` for Codex only
+        let agy_optin = SandboxConfig {
+            agy_pass_gemini_api_key: true,
+            ..SandboxConfig::default()
+        };
+        let agy_plan = resolve_harness_env_plan(Some(HarnessKind::Agy), &agy_optin);
+        assert!(!agy_plan.remove_keys.contains(&OsString::from("GEMINI_API_KEY")));
+        assert!(agy_plan.remove_keys.contains(&OsString::from(custom_brain_key)));
+
+        let agy_dedicated = SandboxConfig {
+            agy_gemini_api_key_env: Some(custom_agy_key.to_string()),
+            ..SandboxConfig::default()
+        };
+        let agy_ded_plan = resolve_harness_env_plan(Some(HarnessKind::Agy), &agy_dedicated);
+        assert_eq!(
+            agy_ded_plan.inject_gemini_api_key,
+            Some(OsString::from("proc-secret-agy"))
+        );
+        assert!(!agy_ded_plan.remove_keys.contains(&OsString::from("GEMINI_API_KEY")));
+        assert!(agy_ded_plan.remove_keys.contains(&OsString::from(custom_agy_key)));
+        assert!(agy_ded_plan.remove_keys.contains(&OsString::from(custom_brain_key)));
+
+        let claude_optin = SandboxConfig {
+            claude_pass_anthropic_api_key: true,
+            ..SandboxConfig::default()
+        };
+        let claude_plan = resolve_harness_env_plan(Some(HarnessKind::Claude), &claude_optin);
+        assert!(!claude_plan
+            .remove_keys
+            .contains(&OsString::from("ANTHROPIC_API_KEY")));
+        assert!(claude_plan
+            .remove_keys
+            .contains(&OsString::from(custom_brain_key)));
+
+        let codex_optin = SandboxConfig {
+            codex_pass_openai_api_key: true,
+            ..SandboxConfig::default()
+        };
+        let codex_plan = resolve_harness_env_plan(Some(HarnessKind::Codex), &codex_optin);
+        assert!(!codex_plan
+            .remove_keys
+            .contains(&OsString::from("OPENAI_API_KEY")));
+        assert!(codex_plan
+            .remove_keys
+            .contains(&OsString::from(custom_brain_key)));
 
         let _ = fs::remove_dir_all(&tmp);
     }

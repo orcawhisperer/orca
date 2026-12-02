@@ -23,7 +23,6 @@ use ort::session::Session;
 use ort::value::TensorRef;
 use thiserror::Error;
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, BufReader, Lines};
-use tokio::process::Command;
 use tokio::sync::{mpsc, Notify};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
@@ -638,7 +637,7 @@ pub fn parse_wpctl_muted(stdout: &str) -> bool {
 pub async fn is_mic_muted() -> bool {
     let out = match tokio::time::timeout(
         Duration::from_millis(200),
-        Command::new("wpctl")
+        crate::proc::tokio_command("wpctl")
             .args(["get-volume", "@DEFAULT_AUDIO_SOURCE@"])
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -692,7 +691,7 @@ struct MicMuteWatcher<R = BufReader<tokio::process::ChildStdout>> {
 
 impl MicMuteWatcher<BufReader<tokio::process::ChildStdout>> {
     fn spawn() -> Self {
-        match Command::new("pactl")
+        match crate::proc::tokio_command("pactl")
             .env("LC_ALL", "C")
             .arg("subscribe")
             .stdin(Stdio::null())

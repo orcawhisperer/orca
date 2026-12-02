@@ -9,7 +9,6 @@ use std::time::{Duration, Instant, SystemTime};
 use async_trait::async_trait;
 use chrono::Utc;
 use clap::Parser;
-use tokio::process::Command;
 use tokio::sync::{mpsc, oneshot, Mutex as AsyncMutex, Notify};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info, warn};
@@ -61,8 +60,10 @@ use orca::browser::{
     DEFAULT_MAX_TEXT_CHARS, DEFAULT_NAVIGATE_WAIT_MS,
 };
 use orca::config::{
-    expand_tilde, is_shell_presence_plugin_present, load_config, should_send_desktop_toast,
+    expand_tilde, find_unknown_config_keys, is_shell_presence_plugin_present, load_config,
+    should_send_desktop_toast,
 };
+use orca::proc::{register_extra_scrubbed_env_var, std_command, tokio_command};
 use orca::context::{hyprland_reset_submap, hyprland_set_submap, read_desktop_context};
 use orca::decisions::{
     AuxiliaryDecisionGate, DecisionClient, DecisionError, OsReflexAction, SpeculativeRaceGate,
@@ -1075,7 +1076,7 @@ async fn inspect_approval_isolation(
         return ApprovalIsolation::DirectWorkspace;
     }
     tokio::task::spawn_blocking(move || {
-        let in_wt = std::process::Command::new("git")
+        let in_wt = std_command("git")
             .args([
                 "-c",
                 "core.fsmonitor=false",
@@ -1094,7 +1095,7 @@ async fn inspect_approval_isolation(
         if !out.status.success() || String::from_utf8_lossy(&out.stdout).trim() != "true" {
             return ApprovalIsolation::DirectWorkspace;
         }
-        let has_head = std::process::Command::new("git")
+        let has_head = std_command("git")
             .args([
                 "-c",
                 "core.fsmonitor=false",
@@ -1647,7 +1648,7 @@ async fn set_audio_output_sink_direct(
         return Err("refusing direct switch to RawSpeakers sink (speaker-protection DSP required)".to_string());
     }
 
-    let mut cmd = Command::new("omarchy");
+    let mut cmd = tokio_command("omarchy");
     scrub_child_env_for_harness(&mut cmd, None, sandbox_cfg);
     cmd.args(["audio", "output", "set", "default", nid, sname])
         .kill_on_drop(true)
@@ -2513,19 +2514,25 @@ impl DaemonAssistantBridge {
 #[async_trait]
 impl AssistantMoatBackend for DaemonAssistantBridge {
     async fn get_usage_metrics(&self, window_days: Option<u32>) -> Result<UsageReport, String> {
-        let since = window_since_utc(window_days, Utc::now());
-        let raw = self
-            .ledger
-            .query_usage_snapshot_with_privacy(since.as_deref(), self.privacy_mode)
-            .map_err(|e| e.to_string())?;
-        let label = window_label_for_days(window_days);
-        Ok(build_usage_report_with_privacy(
-            &raw,
-            &label,
-            window_days,
-            &self.usage_pricing,
-            self.privacy_mode,
-        ))
+        let ledger = self.ledger.clone();
+        let pricing = self.usage_pricing.clone();
+        let privacy_mode = self.privacy_mode;
+        tokio::task::spawn_blocking(move || {
+            let since = window_since_utc(window_days, Utc::now());
+            let raw = ledger
+                .query_usage_snapshot_with_privacy(since.as_deref(), privacy_mode)
+                .map_err(|e| e.to_string())?;
+            let label = window_label_for_days(window_days);
+            Ok(build_usage_report_with_privacy(
+                &raw,
+                &label,
+                window_days,
+                &pricing,
+                privacy_mode,
+            ))
+        })
+        .await
+        .map_err(|e| format!("usage metrics task failed: {e}"))?
     }
 
     async fn memory_save(
@@ -2605,13 +2612,15 @@ impl AssistantMoatBackend for DaemonAssistantBridge {
         let timer = self
             .timers
             .start_timer(duration_secs, label.unwrap_or("Timer"), self.timer_fire_tx.clone())?;
-        refresh_usage_summary_for(
-            &self.ledger,
-            &self.timers,
-            &self.ui,
-            &self.usage_pricing,
-            self.privacy_mode,
-        );
+        let ledger = self.ledger.clone();
+        let timers = self.timers.clone();
+        let ui = Arc::clone(&self.ui);
+        let pricing = self.usage_pricing.clone();
+        let privacy_mode = self.privacy_mode;
+        let _ = tokio::task::spawn_blocking(move || {
+            refresh_usage_summary_for(&ledger, &timers, &ui, &pricing, privacy_mode);
+        })
+        .await;
         Ok(timer)
     }
 
@@ -2626,13 +2635,15 @@ impl AssistantMoatBackend for DaemonAssistantBridge {
             let t = self.timers.cancel_timer(target)?;
             vec![t]
         };
-        refresh_usage_summary_for(
-            &self.ledger,
-            &self.timers,
-            &self.ui,
-            &self.usage_pricing,
-            self.privacy_mode,
-        );
+        let ledger = self.ledger.clone();
+        let timers = self.timers.clone();
+        let ui = Arc::clone(&self.ui);
+        let pricing = self.usage_pricing.clone();
+        let privacy_mode = self.privacy_mode;
+        let _ = tokio::task::spawn_blocking(move || {
+            refresh_usage_summary_for(&ledger, &timers, &ui, &pricing, privacy_mode);
+        })
+        .await;
         Ok(cancelled)
     }
 
@@ -4536,7 +4547,7 @@ async fn focus_browser_window_best_effort(sandbox_cfg: &SandboxConfig) {
     let Ok(target) = validate_app_name(&resolved) else {
         return;
     };
-    let mut cmd = Command::new("omarchy");
+    let mut cmd = tokio_command("omarchy");
     scrub_child_env_for_harness(&mut cmd, None, sandbox_cfg);
     cmd.args(["hyprland", "focus", "app", &target])
         .stdin(std::process::Stdio::null())
@@ -5350,6 +5361,18 @@ fn build_daemon_sandbox_config(cfg: &Config) -> SandboxConfig {
     sandbox_cfg
 }
 
+/// Registers configured custom credential environment variable names (`[brain].api_key_env` and
+/// `[jobs].agy_gemini_api_key_env`) with `orca::proc` so every child process spawned across
+/// `orcad` and its subsystems scrubs them globally.
+fn register_daemon_scrubbed_env_vars(cfg: &Config) {
+    if let Some(env_var) = cfg.effective_brain_api_key_env() {
+        register_extra_scrubbed_env_var(env_var);
+    }
+    if let Some(ref agy_env_var) = cfg.jobs.agy_gemini_api_key_env {
+        register_extra_scrubbed_env_var(agy_env_var);
+    }
+}
+
 /// Constructs the active [`BrainProvider`] and [`BrainOrchestrator`] via
 /// [`build_brain_from_config`], falling back cleanly to an unconfigured Tier-0-only Gemini client
 /// if `[brain]` configuration is malformed so `orcad` still boots safely for local Tier-0 commands.
@@ -5382,6 +5405,7 @@ fn brain_provider_display_name(provider_id: &str) -> &'static str {
         "gemini" => "Gemini",
         "anthropic" => "Anthropic",
         "openai" => "OpenAI",
+        "openai_compatible" => "OpenAI-compatible",
         _ => "Brain",
     }
 }
@@ -5780,7 +5804,7 @@ impl DaemonState {
         let body = status.to_string();
         let sandbox_cfg = self.sandbox_config.clone();
         tokio::spawn(async move {
-            let mut cmd = Command::new("omarchy");
+            let mut cmd = tokio_command("omarchy");
             scrub_child_env_for_harness(&mut cmd, None, &sandbox_cfg);
             let _ = cmd
                 .args([
@@ -5828,30 +5852,38 @@ impl DaemonState {
         load_routines_from_disk(&self.routines_path, &self.routines_cache)
     }
 
-    fn query_usage_report(&self, window_days: Option<u32>) -> Result<UsageReport, String> {
-        let since = window_since_utc(window_days, Utc::now());
-        let raw = self
-            .ledger
-            .query_usage_snapshot_with_privacy(since.as_deref(), self.config.ledger.privacy_mode)
-            .map_err(|e| e.to_string())?;
-        let label = window_label_for_days(window_days);
-        Ok(build_usage_report_with_privacy(
-            &raw,
-            &label,
-            window_days,
-            &self.config.usage,
-            self.config.ledger.privacy_mode,
-        ))
+    async fn query_usage_report(&self, window_days: Option<u32>) -> Result<UsageReport, String> {
+        let ledger = self.ledger.clone();
+        let pricing = self.config.usage.clone();
+        let privacy_mode = self.config.ledger.privacy_mode;
+        tokio::task::spawn_blocking(move || {
+            let since = window_since_utc(window_days, Utc::now());
+            let raw = ledger
+                .query_usage_snapshot_with_privacy(since.as_deref(), privacy_mode)
+                .map_err(|e| e.to_string())?;
+            let label = window_label_for_days(window_days);
+            Ok(build_usage_report_with_privacy(
+                &raw,
+                &label,
+                window_days,
+                &pricing,
+                privacy_mode,
+            ))
+        })
+        .await
+        .map_err(|e| format!("usage report task failed: {e}"))?
     }
 
-    fn refresh_usage_summary(&self) {
-        refresh_usage_summary_for(
-            &self.ledger,
-            &self.timers,
-            &self.ui,
-            &self.config.usage,
-            self.config.ledger.privacy_mode,
-        );
+    async fn refresh_usage_summary(&self) {
+        let ledger = self.ledger.clone();
+        let timers = self.timers.clone();
+        let ui = Arc::clone(&self.ui);
+        let pricing = self.config.usage.clone();
+        let privacy_mode = self.config.ledger.privacy_mode;
+        let _ = tokio::task::spawn_blocking(move || {
+            refresh_usage_summary_for(&ledger, &timers, &ui, &pricing, privacy_mode);
+        })
+        .await;
     }
 
     fn record_api_usage_best_effort(
@@ -5898,12 +5930,12 @@ impl DaemonState {
         }
     }
 
-    fn publish_usage_card(
+    async fn publish_usage_card(
         &self,
         window_days: Option<u32>,
         show_glance: bool,
     ) -> Result<UsageReport, String> {
-        let report = self.query_usage_report(window_days)?;
+        let report = self.query_usage_report(window_days).await?;
         let input = usage_report_to_surface_input(&report);
         let surface = build_usage_metrics_surface(&input).map_err(|e| e.to_string())?;
         self.publish_response_card(
@@ -5912,7 +5944,7 @@ impl DaemonState {
             Some("category:usage_metrics".to_string()),
             show_glance,
         );
-        self.refresh_usage_summary();
+        self.refresh_usage_summary().await;
         Ok(report)
     }
 
@@ -6042,11 +6074,11 @@ impl DaemonState {
             }
             "timer_set" | "timer_list" => {
                 self.publish_timers_card(true);
-                self.refresh_usage_summary();
+                self.refresh_usage_summary().await;
                 return;
             }
             "timer_cancel" => {
-                self.refresh_usage_summary();
+                self.refresh_usage_summary().await;
                 if self.timers.active_count() == 0 {
                     self.clear_timers_card();
                 } else {
@@ -6087,7 +6119,7 @@ impl DaemonState {
     async fn deliver_timer_completion(self: &Arc<Self>, done: TimerCompletion) {
         let msg = format!("Timer done: {}.", done.label);
         self.notify_status(&msg);
-        self.refresh_usage_summary();
+        self.refresh_usage_summary().await;
         let remaining_active = self.timers.active_count();
         let overlay_active = self.surfaces.snapshot().0.is_some();
         if remaining_active == 0 {
@@ -6554,7 +6586,7 @@ impl DaemonState {
                     _ => None,
                 };
                 match window_days {
-                    Some(w) => match self.publish_usage_card(w, was_glance) {
+                    Some(w) => match self.publish_usage_card(w, was_glance).await {
                         Ok(report) => IpcResponse::Ok {
                             message: format!("Updated usage card ({}).", report.window_label),
                         },
@@ -6655,7 +6687,7 @@ impl DaemonState {
                     let target_id = &timer_ids[idx];
                     match self.timers.cancel_timer(Some(target_id)) {
                         Ok(cancelled) => {
-                            self.refresh_usage_summary();
+                            self.refresh_usage_summary().await;
                             if self.timers.active_count() == 0 {
                                 self.clear_timers_card();
                             } else {
@@ -6666,7 +6698,7 @@ impl DaemonState {
                             }
                         }
                         Err(_) => {
-                            self.refresh_usage_summary();
+                            self.refresh_usage_summary().await;
                             if self.timers.active_count() == 0 {
                                 self.clear_timers_card();
                             } else {
@@ -7261,18 +7293,31 @@ impl DaemonState {
                 let _ = self.refresh_builtin_speaker_status(false).await;
                 IpcResponse::Status(self.status())
             }
-            IpcRequest::Stats => match self.ledger.stats() {
-                Ok(stats) => IpcResponse::Stats(stats),
-                Err(err) => IpcResponse::Error {
-                    message: format!("failed to compute stats: {err}"),
-                },
-            },
-            IpcRequest::Tail { limit } => match self.ledger.tail(limit.max(1)) {
-                Ok(turns) => IpcResponse::Tail { turns },
-                Err(err) => IpcResponse::Error {
-                    message: format!("failed to read ledger tail: {err}"),
-                },
-            },
+            IpcRequest::Stats => {
+                let ledger = self.ledger.clone();
+                match tokio::task::spawn_blocking(move || ledger.stats()).await {
+                    Ok(Ok(stats)) => IpcResponse::Stats(stats),
+                    Ok(Err(err)) => IpcResponse::Error {
+                        message: format!("failed to compute stats: {err}"),
+                    },
+                    Err(err) => IpcResponse::Error {
+                        message: format!("stats task failed: {err}"),
+                    },
+                }
+            }
+            IpcRequest::Tail { limit } => {
+                let ledger = self.ledger.clone();
+                let capped = limit.max(1);
+                match tokio::task::spawn_blocking(move || ledger.tail(capped)).await {
+                    Ok(Ok(turns)) => IpcResponse::Tail { turns },
+                    Ok(Err(err)) => IpcResponse::Error {
+                        message: format!("failed to read ledger tail: {err}"),
+                    },
+                    Err(err) => IpcResponse::Error {
+                        message: format!("tail task failed: {err}"),
+                    },
+                }
+            }
             IpcRequest::MarkBad { id, reason } => {
                 match self.ledger.mark_feedback(&id, "bad", Some(&reason)) {
                     Ok(true) => {
@@ -7356,7 +7401,7 @@ impl DaemonState {
                     };
                     self.refresh_ui_metadata();
                     self.refresh_ui_jobs();
-                    self.refresh_usage_summary();
+                    self.refresh_usage_summary().await;
                     // M5: Prune stale job_diff drawer cards for purged/discarded jobs.
                     self.prune_stale_job_diff_surfaces();
                     IpcResponse::Purged {
@@ -7801,10 +7846,10 @@ impl DaemonState {
                 publish_card,
             } => {
                 let res = if publish_card {
-                    self.publish_usage_card(window_days, false)
+                    self.publish_usage_card(window_days, false).await
                 } else {
-                    self.refresh_usage_summary();
-                    self.query_usage_report(window_days)
+                    self.refresh_usage_summary().await;
+                    self.query_usage_report(window_days).await
                 };
                 match res {
                     Ok(report) => IpcResponse::Usage(Box::new(report)),
@@ -7930,7 +7975,7 @@ impl DaemonState {
             IpcRequest::TimerCancel { target } => {
                 if is_cancel_all_timers_target(target.as_deref()) {
                     let cancelled = self.timers.cancel_all_timers();
-                    self.refresh_usage_summary();
+                    self.refresh_usage_summary().await;
                     if cancelled.is_empty() {
                         IpcResponse::Ok {
                             message: "No active timers to cancel.".to_string(),
@@ -7944,7 +7989,7 @@ impl DaemonState {
                 } else {
                     match self.timers.cancel_timer(target.as_deref()) {
                         Ok(t) => {
-                            self.refresh_usage_summary();
+                            self.refresh_usage_summary().await;
                             if self.timers.active_count() == 0 {
                                 self.clear_timers_card();
                             } else {
@@ -10084,6 +10129,7 @@ impl DaemonState {
                         let direct_web_search_tool = Arc::clone(&direct_web_search_calls);
                         let gate_tool = race_gate.clone();
                         let state_for_audio_refresh = Arc::clone(self);
+                        let cancel_for_tools = flash_cancel.clone();
 
                         let flash_fut = self.brain.run_turn_with_policy(
                             &transcript_raw,
@@ -10102,6 +10148,7 @@ impl DaemonState {
                                 let direct_ws = Arc::clone(&direct_web_search_tool);
                                 let gate = gate_tool.clone();
                                 let audio_refresh_state = Arc::clone(&state_for_audio_refresh);
+                                let tool_cancel = cancel_for_tools.clone();
                                 async move {
                                     if let Some(ref g) = gate {
                                         if !g.try_claim_flash() {
@@ -10128,10 +10175,11 @@ impl DaemonState {
                                         Some(&model),
                                     );
                                     let res = exec
-                                        .execute_with_policy(
+                                        .execute_with_policy_cancellable(
                                             &call,
                                             ToolOrigin::Llm,
                                             Some(&policy),
+                                            &tool_cancel,
                                         )
                                         .await;
                                     if is_privacy_sensitive_tool_result(&res) {
@@ -10808,26 +10856,53 @@ impl DaemonState {
                     .tool_calls
                     .iter()
                     .any(is_privacy_sensitive_tool_result));
-        if let Err(err) =
-            self.ledger
-                .insert_turn_with_cache(&record, index_in_fts, turn_cache_usage)
-        {
-            error!(error = %err, turn_id = %record.id, "Failed to write turn to SQLite ledger");
-        } else if !privacy_mode
-            && index_in_fts
-            && record.route == RouteKind::GeminiFlash
-            && record.error_text.is_none()
-        {
-            self.spawn_ledger_embed_sync(8, false);
+        let ledger_for_db = self.ledger.clone();
+        let record_for_db = record.clone();
+        let ui_for_db = Arc::clone(&self.ui);
+        let timers_for_db = self.timers.clone();
+        let pricing_for_db = self.config.usage.clone();
+        let wake_enabled = self.wake.is_enabled();
+        let wake_available = self.wake.is_available();
+        let persist_res = tokio::task::spawn_blocking(move || {
+            let insert_res = ledger_for_db.insert_turn_with_cache(
+                &record_for_db,
+                index_in_fts,
+                turn_cache_usage,
+            );
+            ui_for_db.finish_turn(
+                turn_gen,
+                &record_for_db,
+                &ledger_for_db,
+                wake_enabled,
+                wake_available,
+            );
+            refresh_usage_summary_for(
+                &ledger_for_db,
+                &timers_for_db,
+                &ui_for_db,
+                &pricing_for_db,
+                privacy_mode,
+            );
+            insert_res
+        })
+        .await;
+        match persist_res {
+            Ok(Ok(())) => {
+                if !privacy_mode
+                    && index_in_fts
+                    && record.route == RouteKind::GeminiFlash
+                    && record.error_text.is_none()
+                {
+                    self.spawn_ledger_embed_sync(8, false);
+                }
+            }
+            Ok(Err(err)) => {
+                error!(error = %err, turn_id = %record.id, "Failed to write turn to SQLite ledger");
+            }
+            Err(err) => {
+                error!(error = %err, turn_id = %record.id, "End-of-turn SQLite persistence task failed");
+            }
         }
-        self.ui.finish_turn(
-            turn_gen,
-            &record,
-            &self.ledger,
-            self.wake.is_enabled(),
-            self.wake.is_available(),
-        );
-        self.refresh_usage_summary();
 
         SingleTurnExecution {
             record,
@@ -11262,6 +11337,17 @@ async fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    register_daemon_scrubbed_env_vars(&cfg);
+    if let Ok(raw_cfg) = std::fs::read_to_string(&active_config_path) {
+        let unknown_keys = find_unknown_config_keys(&raw_cfg);
+        if !unknown_keys.is_empty() {
+            warn!(
+                path = %active_config_path.display(),
+                keys = ?unknown_keys,
+                "Ignoring unknown keys in config.toml (check for typos or version mismatch)"
+            );
+        }
+    }
     if let Some(sock) = cli.socket {
         cfg.ipc.socket_path = expand_tilde(&sock);
     }
@@ -11734,7 +11820,7 @@ async fn main() -> ExitCode {
         .update_duplex_state(initial_conv_mode, initial_barge_in_armed);
     state.refresh_ui_jobs();
     state.rehydrate_pending_worktree_diff_cards();
-    state.refresh_usage_summary();
+    state.refresh_usage_summary().await;
 
     // Spawn non-blocking startup file-index reconciliation (cancellable on daemon shutdown,
     // publishing live Drawer progress into `ui_state.json`, refreshing any active FileIndexStatus
@@ -12247,7 +12333,7 @@ async fn main() -> ExitCode {
                         // L2 & M6: Bound query with `--since` and ensure child is killed on timeout drop.
                         let since_secs = (watermark_usec / 1_000_000).saturating_sub(1).max(0);
                         let since_arg = format!("@{since_secs}");
-                        let mut cmd = Command::new("coredumpctl");
+                        let mut cmd = tokio_command("coredumpctl");
                         scrub_child_env_for_harness(&mut cmd, None, &poll_state.sandbox_config);
                         cmd.args(["list", "--no-pager", "--json=short", "--since", &since_arg])
                             .kill_on_drop(true)
@@ -12351,6 +12437,8 @@ async fn main() -> ExitCode {
     let _ = idle_reaper_handle.await;
     state.audio.reset_audio_level();
     state.ui.set_idle();
+    let ui = state.ui.clone();
+    let _ = tokio::task::spawn_blocking(move || ui.flush()).await;
     state.submap.force_reset().await;
     state.ducker.force_restore().await;
 
@@ -17078,5 +17166,42 @@ args = { action = "status" }
         );
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn brain_provider_display_name_maps_all_providers_including_openai_compatible() {
+        assert_eq!(brain_provider_display_name("gemini"), "Gemini");
+        assert_eq!(brain_provider_display_name("anthropic"), "Anthropic");
+        assert_eq!(brain_provider_display_name("openai"), "OpenAI");
+        assert_eq!(
+            brain_provider_display_name("openai_compatible"),
+            "OpenAI-compatible"
+        );
+        assert_eq!(brain_provider_display_name("unknown"), "Brain");
+    }
+
+    #[test]
+    fn register_daemon_scrubbed_env_vars_registers_custom_brain_and_agy_keys() {
+        use orca::types::BrainProviderKind;
+        use std::ffi::OsStr;
+
+        let mut cfg = Config::default();
+        cfg.brain.provider = Some(BrainProviderKind::OpenaiCompatible);
+        cfg.brain.api_key_env = Some("CUSTOM_MAIN_BRAIN_KEY_TEST".to_string());
+        cfg.jobs.agy_gemini_api_key_env = Some("CUSTOM_MAIN_AGY_KEY_TEST".to_string());
+
+        register_daemon_scrubbed_env_vars(&cfg);
+
+        let keys = orca::proc::collect_orca_scrubbed_env_keys();
+        assert!(
+            keys.iter()
+                .any(|k| k.as_os_str() == OsStr::new("CUSTOM_MAIN_BRAIN_KEY_TEST")),
+            "custom [brain].api_key_env must be registered globally with orca::proc"
+        );
+        assert!(
+            keys.iter()
+                .any(|k| k.as_os_str() == OsStr::new("CUSTOM_MAIN_AGY_KEY_TEST")),
+            "custom [jobs].agy_gemini_api_key_env must be registered globally with orca::proc"
+        );
     }
 }

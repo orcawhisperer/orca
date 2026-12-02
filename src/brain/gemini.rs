@@ -18,7 +18,7 @@ use tracing::warn;
 
 use crate::actions::LlmTurnPolicy;
 use crate::brain::orchestrator::{
-    resolve_system_prompt, truncate_str, BrainOrchestrator, OrchestratorConfig, SseParser,
+    resolve_system_prompt, BrainOrchestrator, OrchestratorConfig, SseParser,
 };
 use crate::brain::types::{
     BrainCapabilities, BrainError, BrainJsonOutput, BrainJsonRequest, BrainRoundMessage,
@@ -28,14 +28,15 @@ use crate::brain::types::{
     TurnPromptContext,
 };
 use crate::brain::{
-    build_provider_http_client, sanitize_reqwest_error, validate_provider_base_url, BrainProvider,
+    build_provider_http_client, extract_api_error_message, read_bounded_response_text,
+    sanitize_reqwest_error, send_with_transient_retry, validate_provider_base_url, BrainProvider,
+    MAX_HTTP_RESPONSE_BYTES,
 };
 use crate::types::{DesktopContext, GeminiConfig, JobStatus, ToolCall, ToolResult, ToolSpec};
 use crate::vision::{encode_base64, parse_gemini_grounded_response};
 
 const API_KEY_HEADER: HeaderName = HeaderName::from_static("x-goog-api-key");
 const MAX_MODEL_LIST_PAGES: usize = 5;
-const MAX_ERROR_BODY_BYTES: usize = 512;
 
 /// Effective `thinkingConfig` mode, cached per provider after any automatic fallback.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -192,6 +193,7 @@ impl GeminiProvider {
     ) -> Result<(Value, Option<String>), GeminiError> {
         let url = self.generate_endpoint_url_for(model_id);
         let timeout = self.request_timeout();
+        let deadline = tokio::time::Instant::now() + timeout;
         let persist_mode = model_id == self.normalized_model;
         let mut local_mode = if persist_mode {
             None
@@ -236,32 +238,34 @@ impl GeminiProvider {
             }
             let payload = Value::Object(body);
 
-            let send_fut = self
-                .http
-                .post(&url)
-                .header(API_KEY_HEADER, api_key.clone())
-                .header(CONTENT_TYPE, "application/json")
-                .json(&payload)
-                .send();
-
-            let resp = tokio::select! {
-                biased;
-                _ = cancel.cancelled() => return Err(GeminiError::Cancelled),
-                res = tokio::time::timeout(timeout, send_fut) => {
-                    res.map_err(|_| GeminiError::Timeout(timeout.as_secs()))?
-                        .map_err(|e| GeminiError::Transport(sanitize_reqwest_error(&e, "gemini-api")))?
-                }
-            };
+            let resp = send_with_transient_retry(
+                || {
+                    self.http
+                        .post(&url)
+                        .header(API_KEY_HEADER, api_key.clone())
+                        .header(CONTENT_TYPE, "application/json")
+                        .json(&payload)
+                },
+                timeout,
+                deadline,
+                cancel,
+                "gemini-api",
+            )
+            .await?;
 
             let status = resp.status();
-            let resp_body = tokio::select! {
-                biased;
-                _ = cancel.cancelled() => return Err(GeminiError::Cancelled),
-                res = tokio::time::timeout(timeout, resp.text()) => {
-                    res.map_err(|_| GeminiError::Timeout(timeout.as_secs()))?
-                        .map_err(|e| GeminiError::Transport(sanitize_reqwest_error(&e, "gemini-api")))?
-                }
-            };
+            let resp_body = read_bounded_response_text(
+                resp,
+                MAX_HTTP_RESPONSE_BYTES,
+                deadline,
+                cancel,
+                "gemini-api",
+            )
+            .await
+            .map_err(|e| match e {
+                GeminiError::Timeout(_) => GeminiError::Timeout(timeout.as_secs()),
+                other => other,
+            })?;
 
             if status.is_success() {
                 let parsed: Value = serde_json::from_str(&resp_body)
@@ -338,6 +342,7 @@ impl BrainProvider for GeminiProvider {
         let api_key = self.api_key_header()?;
         let url = self.stream_endpoint_url();
         let timeout = self.request_timeout();
+        let deadline = tokio::time::Instant::now() + timeout;
         let contents = round_messages_to_gemini_contents(&req.messages);
 
         loop {
@@ -345,36 +350,47 @@ impl BrainProvider for GeminiProvider {
             let payload =
                 build_generate_request_body_from_decls(&req.system_prompt, &contents, &req.tools, &mode);
 
-            let send_fut = self
-                .http
-                .post(&url)
-                .header(API_KEY_HEADER, api_key.clone())
-                .header(CONTENT_TYPE, "application/json")
-                .json(&payload)
-                .send();
-
-            let resp = tokio::select! {
-                biased;
-                _ = cancel.cancelled() => {
+            let resp = match send_with_transient_retry(
+                || {
+                    self.http
+                        .post(&url)
+                        .header(API_KEY_HEADER, api_key.clone())
+                        .header(CONTENT_TYPE, "application/json")
+                        .json(&payload)
+                },
+                timeout,
+                deadline,
+                cancel,
+                "gemini-api",
+            )
+            .await
+            {
+                Ok(resp) => resp,
+                Err(GeminiError::Cancelled) => {
                     return Ok(BrainRoundOutput::cancelled(mode.as_telemetry_label()));
                 }
-                res = tokio::time::timeout(timeout, send_fut) => {
-                    res.map_err(|_| GeminiError::Timeout(timeout.as_secs()))?
-                        .map_err(|e| GeminiError::Transport(sanitize_reqwest_error(&e, "gemini-api")))?
-                }
+                Err(err) => return Err(err),
             };
 
             let status = resp.status();
             if !status.is_success() {
-                let body = tokio::select! {
-                    biased;
-                    _ = cancel.cancelled() => {
+                let body = match read_bounded_response_text(
+                    resp,
+                    MAX_HTTP_RESPONSE_BYTES,
+                    deadline,
+                    cancel,
+                    "gemini-api",
+                )
+                .await
+                {
+                    Ok(body) => body,
+                    Err(GeminiError::Cancelled) => {
                         return Ok(BrainRoundOutput::cancelled(mode.as_telemetry_label()));
                     }
-                    res = tokio::time::timeout(timeout, resp.text()) => {
-                        res.map_err(|_| GeminiError::Timeout(timeout.as_secs()))?
-                            .map_err(|e| GeminiError::Transport(sanitize_reqwest_error(&e, "gemini-api")))?
+                    Err(GeminiError::Timeout(_)) => {
+                        return Err(GeminiError::Timeout(timeout.as_secs()));
                     }
+                    Err(err) => return Err(err),
                 };
 
                 if status.as_u16() == 400 && is_thinking_config_error(&body) {
@@ -412,7 +428,7 @@ impl BrainProvider for GeminiProvider {
                         cancelled = true;
                         break;
                     }
-                    chunk = tokio::time::timeout(timeout, byte_stream.next()) => {
+                    chunk = tokio::time::timeout_at(deadline, byte_stream.next()) => {
                         match chunk {
                             Ok(opt) => opt,
                             Err(_) => return Err(GeminiError::Timeout(timeout.as_secs())),
@@ -426,7 +442,7 @@ impl BrainProvider for GeminiProvider {
 
                 let bytes = chunk_res
                     .map_err(|e| GeminiError::Transport(sanitize_reqwest_error(&e, "gemini-api")))?;
-                let events = sse.push_bytes(&bytes);
+                let events = sse.try_push_bytes(&bytes)?;
                 for data in events {
                     apply_sse_event_json(
                         &data,
@@ -664,24 +680,35 @@ impl BrainProvider for GeminiProvider {
     async fn validate_model(&self) -> Result<ModelInfo, GeminiError> {
         let api_key = self.api_key_header()?;
         let timeout = self.request_timeout();
+        let deadline = tokio::time::Instant::now() + timeout;
+        let cancel = CancellationToken::new();
         let mut page_token: Option<String> = None;
         let mut available_generate_models: Vec<String> = Vec::new();
 
         for _ in 0..MAX_MODEL_LIST_PAGES {
             let url = self.models_list_url(page_token.as_deref())?;
-            let resp = tokio::time::timeout(
+            let resp = send_with_transient_retry(
+                || self.http.get(&url).header(API_KEY_HEADER, api_key.clone()),
                 timeout,
-                self.http.get(&url).header(API_KEY_HEADER, api_key.clone()).send(),
+                deadline,
+                &cancel,
+                "gemini-api",
             )
-            .await
-            .map_err(|_| GeminiError::Timeout(timeout.as_secs()))?
-            .map_err(|e| GeminiError::Transport(sanitize_reqwest_error(&e, "gemini-api")))?;
+            .await?;
 
             let status = resp.status();
-            let body = tokio::time::timeout(timeout, resp.text())
-                .await
-                .map_err(|_| GeminiError::Timeout(timeout.as_secs()))?
-                .map_err(|e| GeminiError::Transport(sanitize_reqwest_error(&e, "gemini-api")))?;
+            let body = read_bounded_response_text(
+                resp,
+                MAX_HTTP_RESPONSE_BYTES,
+                deadline,
+                &cancel,
+                "gemini-api",
+            )
+            .await
+            .map_err(|e| match e {
+                GeminiError::Timeout(_) => GeminiError::Timeout(timeout.as_secs()),
+                other => other,
+            })?;
 
             if !status.is_success() {
                 return Err(GeminiError::ApiError {
@@ -1487,24 +1514,6 @@ fn is_thinking_config_error(body: &str) -> bool {
             && (lower.contains("not supported")
                 || lower.contains("unknown name")
                 || lower.contains("invalid")))
-}
-
-fn extract_api_error_message(body: &str) -> String {
-    if let Ok(val) = serde_json::from_str::<Value>(body) {
-        if let Some(msg) = val
-            .get("error")
-            .and_then(|e| e.get("message"))
-            .and_then(Value::as_str)
-        {
-            return truncate_str(msg, MAX_ERROR_BODY_BYTES).to_string();
-        }
-    }
-    let trimmed = body.trim();
-    if trimmed.is_empty() {
-        "empty error body".to_string()
-    } else {
-        truncate_str(trimmed, MAX_ERROR_BODY_BYTES).to_string()
-    }
 }
 
 fn format_model_suggestions(available: &[String]) -> String {
@@ -6971,5 +6980,101 @@ mod tests {
         let r2 = provider.stream_round(&req, None, &cancel).await.unwrap();
         assert_eq!(r2.stop_reason, BrainStopReason::MaxTokens);
         assert_eq!(r2.tool_calls.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn gemini_stream_round_retries_transient_429_without_duplicating_text_and_never_retries_400()
+    {
+        // 1. HTTP 429 -> HTTP 200 succeeds transparently with zero duplicated streamed deltas.
+        let attempts_429 = Arc::new(AtomicUsize::new(0));
+        let attempts_429_srv = Arc::clone(&attempts_429);
+        let url_429 = spawn_mock_server(move |_headers, _body| {
+            let attempts = Arc::clone(&attempts_429_srv);
+            async move {
+                if attempts.fetch_add(1, Ordering::SeqCst) == 0 {
+                    b"HTTP/1.1 429 Too Many Requests\r\nRetry-After: 0\r\nContent-Type: application/json\r\nContent-Length: 43\r\nConnection: close\r\n\r\n{\"error\":{\"message\":\"rate limit exceeded\"}}".to_vec()
+                } else {
+                    http_sse_response(&[
+                        json!({
+                            "candidates": [{
+                                "content": { "role": "model", "parts": [{ "text": "Hello " }] }
+                            }]
+                        }),
+                        json!({
+                            "candidates": [{
+                                "content": { "role": "model", "parts": [{ "text": "world." }] },
+                                "finishReason": "STOP"
+                            }]
+                        }),
+                    ])
+                }
+            }
+        })
+        .await;
+
+        let provider_429 = GeminiProvider::new(GeminiConfig {
+            api_key: Some("retry-test-key".to_string()),
+            api_base_url: url_429,
+            ..GeminiConfig::default()
+        })
+        .unwrap();
+
+        let req = BrainRoundRequest {
+            system_prompt: "Be concise.".to_string(),
+            messages: vec![BrainRoundMessage::User {
+                text: "say hello".to_string(),
+            }],
+            tools: Vec::new(),
+        };
+        let (delta_tx, mut delta_rx) = mpsc::unbounded_channel();
+        let out = provider_429
+            .stream_round(&req, Some(delta_tx), &CancellationToken::new())
+            .await
+            .unwrap();
+        assert_eq!(attempts_429.load(Ordering::SeqCst), 2);
+        assert_eq!(out.visible_text, "Hello world.");
+        let mut streamed = String::new();
+        while let Ok(chunk) = delta_rx.try_recv() {
+            streamed.push_str(&chunk);
+        }
+        assert_eq!(
+            streamed, "Hello world.",
+            "streamed text deltas must not be duplicated across retry"
+        );
+
+        // 2. Non-thinking HTTP 400 fails immediately on the very first attempt (zero retries).
+        let attempts_400 = Arc::new(AtomicUsize::new(0));
+        let attempts_400_srv = Arc::clone(&attempts_400);
+        let url_400 = spawn_mock_server(move |_headers, _body| {
+            let attempts = Arc::clone(&attempts_400_srv);
+            async move {
+                attempts.fetch_add(1, Ordering::SeqCst);
+                http_json_response(
+                    "400 Bad Request",
+                    r#"{"error":{"message":"Invalid JSON payload"}}"#,
+                )
+            }
+        })
+        .await;
+
+        let provider_400 = GeminiProvider::new(GeminiConfig {
+            api_key: Some("no-retry-400-key".to_string()),
+            api_base_url: url_400,
+            ..GeminiConfig::default()
+        })
+        .unwrap();
+
+        let err = provider_400
+            .stream_round(&req, None, &CancellationToken::new())
+            .await
+            .unwrap_err();
+        assert_eq!(attempts_400.load(Ordering::SeqCst), 1);
+        match err {
+            GeminiError::ApiError { status, message } => {
+                assert_eq!(status, 400);
+                assert!(message.contains("Invalid JSON payload"));
+            }
+            other => panic!("expected ApiError 400, got {other:?}"),
+        }
     }
 }

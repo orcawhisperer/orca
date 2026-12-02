@@ -23,6 +23,10 @@ use serde_json::{json, Value};
 use thiserror::Error;
 use tokio_util::sync::CancellationToken;
 
+use crate::brain::{
+    build_provider_http_client, extract_api_error_message, read_bounded_response_text,
+    sanitize_reqwest_error, validate_provider_base_url, GeminiError, MAX_HTTP_RESPONSE_BYTES,
+};
 use crate::discourse::DiscourseMode;
 use crate::types::{DecisionsConfig, ToolCall, ToolResult};
 
@@ -44,7 +48,6 @@ pub const MIN_DECISION_CHOICE_ENTRIES: usize = 2;
 pub const MAX_DECISION_CHOICE_ENTRIES: usize = 255;
 
 const API_KEY_HEADER: HeaderName = HeaderName::from_static("x-goog-api-key");
-const MAX_ERROR_BODY_BYTES: usize = 384;
 
 /// Errors returned by [`DecisionClient`]. All callers on the Orca hot path fail open on error.
 #[derive(Debug, Error)]
@@ -715,29 +718,10 @@ impl DecisionClient {
         api_key: Option<String>,
         base_url: impl Into<String>,
     ) -> Result<Self, DecisionError> {
-        let base_url = base_url.into().trim().trim_end_matches('/').to_string();
-        if base_url.is_empty() {
-            return Err(DecisionError::ClientInit(
-                "decisions base_url cannot be empty".to_string(),
-            ));
-        }
-
-        let mut builder = reqwest::Client::builder()
-            .pool_idle_timeout(Duration::from_secs(90))
-            .pool_max_idle_per_host(4)
-            .tcp_keepalive(Duration::from_secs(30))
-            .http2_keep_alive_interval(Duration::from_secs(20))
-            .http2_keep_alive_timeout(Duration::from_secs(10))
-            .http2_keep_alive_while_idle(true)
-            .connect_timeout(Duration::from_millis(config.timeout_ms.max(200)))
-            .user_agent("orca/0.1");
-
-        if is_loopback_base_url(&base_url) {
-            builder = builder.no_proxy();
-        }
-
-        let http = builder
-            .build()
+        let raw_base_url = base_url.into();
+        let base_url = validate_provider_base_url(&raw_base_url, "decisions")
+            .map_err(|e| DecisionError::ClientInit(e.to_string()))?;
+        let http = build_provider_http_client(&base_url, "orca/0.1")
             .map_err(|e| DecisionError::ClientInit(e.to_string()))?;
 
         let cleaned_key = api_key
@@ -795,8 +779,9 @@ impl DecisionClient {
             .api_key
             .as_deref()
             .ok_or(DecisionError::MissingApiKey)?;
-        let api_key_header =
+        let mut api_key_header =
             HeaderValue::from_str(raw_key).map_err(|_| DecisionError::InvalidApiKeyFormat)?;
+        api_key_header.set_sensitive(true);
 
         if cancel.is_cancelled() {
             return Err(DecisionError::Cancelled);
@@ -819,19 +804,26 @@ impl DecisionClient {
             _ = cancel.cancelled() => return Err(DecisionError::Cancelled),
             res = tokio::time::timeout_at(deadline, send_fut) => {
                 res.map_err(|_| DecisionError::Timeout(timeout_ms))?
-                    .map_err(|e| DecisionError::Transport(sanitize_reqwest_error(&e)))?
+                    .map_err(|e| DecisionError::Transport(sanitize_reqwest_error(&e, "decisions-api")))?
             }
         };
 
         let status = resp.status();
-        let body = tokio::select! {
-            biased;
-            _ = cancel.cancelled() => return Err(DecisionError::Cancelled),
-            res = tokio::time::timeout_at(deadline, resp.text()) => {
-                res.map_err(|_| DecisionError::Timeout(timeout_ms))?
-                    .map_err(|e| DecisionError::Transport(sanitize_reqwest_error(&e)))?
-            }
-        };
+        let body = read_bounded_response_text(
+            resp,
+            MAX_HTTP_RESPONSE_BYTES,
+            deadline,
+            cancel,
+            "decisions-api",
+        )
+        .await
+        .map_err(|e| match e {
+            GeminiError::Cancelled => DecisionError::Cancelled,
+            GeminiError::Timeout(_) => DecisionError::Timeout(timeout_ms),
+            GeminiError::Transport(msg) => DecisionError::Transport(msg),
+            GeminiError::Parse(msg) => DecisionError::Parse(msg),
+            other => DecisionError::Transport(other.to_string()),
+        })?;
 
         if !status.is_success() {
             return Err(DecisionError::ApiError {
@@ -1849,49 +1841,6 @@ fn round3(v: f64) -> f64 {
         return 0.0;
     }
     (v * 1000.0).round() / 1000.0
-}
-
-fn is_loopback_base_url(base_url: &str) -> bool {
-    url::Url::parse(base_url)
-        .ok()
-        .and_then(|u| u.host_str().map(str::to_ascii_lowercase))
-        .is_some_and(|host| matches!(host.as_str(), "127.0.0.1" | "localhost" | "::1" | "[::1]"))
-}
-
-fn sanitize_reqwest_error(err: &reqwest::Error) -> String {
-    let mut msg = err.to_string();
-    if let Some(url) = err.url() {
-        let url_str = url.as_str();
-        if let Some(pos) = msg.find(url_str) {
-            let safe_host = url.host_str().unwrap_or("decisions-api");
-            msg.replace_range(pos..pos + url_str.len(), safe_host);
-        }
-    }
-    msg
-}
-
-fn extract_api_error_message(body: &str) -> String {
-    if let Ok(val) = serde_json::from_str::<Value>(body) {
-        if let Some(msg) = val
-            .get("error")
-            .and_then(|e| e.get("message"))
-            .and_then(Value::as_str)
-        {
-            return truncate_utf8(msg.trim(), MAX_ERROR_BODY_BYTES);
-        }
-    }
-    truncate_utf8(body.trim(), MAX_ERROR_BODY_BYTES)
-}
-
-fn truncate_utf8(s: &str, max_bytes: usize) -> String {
-    if s.len() <= max_bytes {
-        return s.to_string();
-    }
-    let mut end = max_bytes;
-    while end > 0 && !s.is_char_boundary(end) {
-        end -= 1;
-    }
-    format!("{}...", &s[..end])
 }
 
 /// Deserializes `probabilities` whether returned as an object (`{"a": 0.9}`), array (`[0.1, 0.9]`),
@@ -3318,5 +3267,80 @@ mod tests {
         direct_crash.decision_ms = 0;
         via_crash.decision_ms = 0;
         assert_eq!(direct_crash, via_crash);
+    }
+
+    #[tokio::test]
+    async fn decision_client_rejects_non_loopback_http_and_refuses_302_redirects() {
+        use std::sync::atomic::AtomicUsize;
+        use std::sync::Arc;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        // 1. Non-loopback plaintext HTTP is rejected fail-closed.
+        let bad_http = DecisionClient::with_base_url(
+            DecisionsConfig::default(),
+            Some("secret-decisions-key".to_string()),
+            "http://remote-decisions.example/v1beta/decisions",
+        );
+        assert!(matches!(bad_http, Err(DecisionError::ClientInit(_))));
+
+        // 2. 302 redirect NEVER forwards x-goog-api-key to a second mock listener.
+        let target_hits = Arc::new(AtomicUsize::new(0));
+        let target_hits_srv = Arc::clone(&target_hits);
+        let target_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target_addr = target_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            if let Ok((mut sock, _)) = target_listener.accept().await {
+                target_hits_srv.fetch_add(1, Ordering::SeqCst);
+                let mut buf = [0u8; 2048];
+                let _ = sock.read(&mut buf).await;
+                let _ = sock
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}")
+                    .await;
+                let _ = sock.shutdown().await;
+            }
+        });
+
+        let redirect_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let redirect_addr = redirect_listener.local_addr().unwrap();
+        let target_loc = format!("http://{target_addr}/stolen");
+        tokio::spawn(async move {
+            if let Ok((mut sock, _)) = redirect_listener.accept().await {
+                let mut buf = [0u8; 2048];
+                let _ = sock.read(&mut buf).await;
+                let resp = format!(
+                    "HTTP/1.1 302 Found\r\nLocation: {target_loc}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+                let _ = sock.shutdown().await;
+            }
+        });
+
+        let client = DecisionClient::with_base_url(
+            DecisionsConfig::default(),
+            Some("secret-decisions-redirect-key".to_string()),
+            format!("http://{redirect_addr}/v1beta/decisions"),
+        )
+        .unwrap();
+        let req = build_turn_gate_request(
+            "gemini-decision-1",
+            &TurnGateInput {
+                utterance: "turn up the volume".to_string(),
+                ..Default::default()
+            },
+        );
+        let err = client
+            .decide(&req, &CancellationToken::new())
+            .await
+            .unwrap_err();
+        match err {
+            DecisionError::ApiError { status, .. } => assert_eq!(status, 302),
+            other => panic!("expected ApiError 302 on redirect, got {other:?}"),
+        }
+        assert_eq!(
+            target_hits.load(Ordering::SeqCst),
+            0,
+            "redirect target MUST NOT receive request or x-goog-api-key header"
+        );
     }
 }

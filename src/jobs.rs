@@ -917,62 +917,13 @@ impl JobManager {
     ) -> Result<WorktreeFinalization, String> {
         let wt_root = self.effective_worktrees_root();
         tokio::task::spawn_blocking(move || {
-            match worktree::compute_worktree_diff(&wt.repo_root, &wt.worktree_path, &wt.branch) {
-                Ok(diff) if diff.has_changes => Ok(WorktreeFinalization {
-                    worktree_state: "pending_review".to_string(),
-                    diff_stat: Some(diff.stat_summary),
-                    diff_preview: Some(diff.diff_preview),
-                    diff_tree_sha: Some(diff.diff_tree_sha),
-                    clear_worktree_refs: false,
-                }),
-                Ok(_) if preserve_even_if_empty => Ok(WorktreeFinalization {
-                    worktree_state: "pending_review".to_string(),
-                    diff_stat: Some("No changes yet".to_string()),
-                    diff_preview: None,
-                    diff_tree_sha: None,
-                    clear_worktree_refs: false,
-                }),
-                Ok(_) => {
-                    let _ = worktree::discard_worktree_in_root(
-                        &wt.repo_root,
-                        &wt.worktree_path,
-                        &wt.branch,
-                        &wt_root,
-                    );
-                    Ok(WorktreeFinalization::none(true))
-                }
-                Err(WorktreeError::TamperedWorktree(reason)) => {
-                    warn!(
-                        worktree = %wt.worktree_path.display(),
-                        reason = %reason,
-                        "SECURITY: discarding tampered isolated git worktree"
-                    );
-                    let _ = worktree::discard_worktree_in_root(
-                        &wt.repo_root,
-                        &wt.worktree_path,
-                        &wt.branch,
-                        &wt_root,
-                    );
-                    Err(format!(
-                        "security check failed: isolated worktree .git tampered ({reason})"
-                    ))
-                }
-                Err(err) => {
-                    // M2: clean up worktree & branch on diff failure so neither leaks on disk.
-                    warn!(
-                        worktree = %wt.worktree_path.display(),
-                        error = %err,
-                        "failed to compute git worktree diff — cleaning up temporary worktree"
-                    );
-                    let _ = worktree::discard_worktree_in_root(
-                        &wt.repo_root,
-                        &wt.worktree_path,
-                        &wt.branch,
-                        &wt_root,
-                    );
-                    Ok(WorktreeFinalization::none(true))
-                }
-            }
+            inspect_or_discard_worktree(
+                &wt.repo_root,
+                &wt.worktree_path,
+                &wt.branch,
+                &wt_root,
+                preserve_even_if_empty,
+            )
         })
         .await
         .unwrap_or_else(|_| Ok(WorktreeFinalization::none(true)))
@@ -2887,11 +2838,84 @@ fn ensure_worktree_columns(conn: &Connection) -> Result<(), JobError> {
     Ok(())
 }
 
+/// Shared worktree diff/review inspection helper used by normal job completion, cancellation,
+/// failure, and startup orphan recovery.
+///
+/// Preserves the worktree as `pending_review` (with immutable `diff_tree_sha` + diff preview)
+/// whenever real edits exist (or `preserve_even_if_empty` is requested), and discards clean,
+/// broken, or tampered worktrees cleanly.
+fn inspect_or_discard_worktree(
+    repo_root: &Path,
+    worktree_path: &Path,
+    branch: &str,
+    worktrees_root: &Path,
+    preserve_even_if_empty: bool,
+) -> Result<WorktreeFinalization, String> {
+    match worktree::compute_worktree_diff(repo_root, worktree_path, branch) {
+        Ok(diff) if diff.has_changes => Ok(WorktreeFinalization {
+            worktree_state: "pending_review".to_string(),
+            diff_stat: Some(diff.stat_summary),
+            diff_preview: Some(diff.diff_preview),
+            diff_tree_sha: Some(diff.diff_tree_sha),
+            clear_worktree_refs: false,
+        }),
+        Ok(_) if preserve_even_if_empty => Ok(WorktreeFinalization {
+            worktree_state: "pending_review".to_string(),
+            diff_stat: Some("No changes yet".to_string()),
+            diff_preview: None,
+            diff_tree_sha: None,
+            clear_worktree_refs: false,
+        }),
+        Ok(_) => {
+            let _ = worktree::discard_worktree_in_root(
+                repo_root,
+                worktree_path,
+                branch,
+                worktrees_root,
+            );
+            Ok(WorktreeFinalization::none(true))
+        }
+        Err(WorktreeError::TamperedWorktree(reason)) => {
+            warn!(
+                worktree = %worktree_path.display(),
+                reason = %reason,
+                "SECURITY: discarding tampered isolated git worktree"
+            );
+            let _ = worktree::discard_worktree_in_root(
+                repo_root,
+                worktree_path,
+                branch,
+                worktrees_root,
+            );
+            Err(format!(
+                "security check failed: isolated worktree .git tampered ({reason})"
+            ))
+        }
+        Err(err) => {
+            warn!(
+                worktree = %worktree_path.display(),
+                error = %err,
+                "failed to compute git worktree diff — cleaning up temporary worktree"
+            );
+            let _ = worktree::discard_worktree_in_root(
+                repo_root,
+                worktree_path,
+                branch,
+                worktrees_root,
+            );
+            Ok(WorktreeFinalization::none(true))
+        }
+    }
+}
+
 fn recover_orphaned_jobs(conn: &Connection, worktrees_root: &Path) -> Result<usize, JobError> {
-    // Best-effort cleanup of any isolated worktrees owned by crashed `queued`/`running` jobs.
-    let orphaned_wts: Vec<(String, String, String)> = {
+    let now_utc = Utc::now().to_rfc3339();
+    // Inspect isolated worktrees owned by crashed `queued`/`running` jobs so partial code edits
+    // survive daemon restarts as `pending_review` instead of being discarded; clean up only
+    // empty, missing, tampered, or unconfined worktrees.
+    let orphaned_wts: Vec<(String, String, String, String)> = {
         let mut stmt = conn.prepare(
-            "SELECT repo_root, worktree_path, worktree_branch FROM jobs \
+            "SELECT id, repo_root, worktree_path, worktree_branch FROM jobs \
              WHERE status IN ('queued', 'running') \
                AND repo_root IS NOT NULL AND worktree_path IS NOT NULL AND worktree_branch IS NOT NULL",
         )?;
@@ -2900,20 +2924,78 @@ fn recover_orphaned_jobs(conn: &Connection, worktrees_root: &Path) -> Result<usi
                 r.get::<_, String>(0)?,
                 r.get::<_, String>(1)?,
                 r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
             ))
         })?;
         rows.filter_map(Result::ok).collect()
     };
-    for (repo, wt, branch) in orphaned_wts {
-        let _ = worktree::discard_worktree_in_root(
-            Path::new(&repo),
-            Path::new(&wt),
-            &branch,
-            worktrees_root,
-        );
+
+    let mut handled_updated = 0usize;
+    for (job_id, repo, wt, branch) in orphaned_wts {
+        let repo_path = Path::new(&repo);
+        let wt_path = Path::new(&wt);
+        let confined_existing = wt_path.is_dir()
+            && worktree::verify_worktree_path_confined(wt_path, worktrees_root).is_ok();
+        if confined_existing {
+            match inspect_or_discard_worktree(repo_path, wt_path, &branch, worktrees_root, false) {
+                Ok(outcome) if outcome.worktree_state == "pending_review" => {
+                    let changed = conn.execute(
+                        r#"
+                        UPDATE jobs
+                        SET status = 'failed',
+                            current_step = NULL,
+                            error_text = COALESCE(
+                                error_text,
+                                'Interrupted by daemon restart — partial changes preserved for review'
+                            ),
+                            finished_at_utc = COALESCE(finished_at_utc, ?1),
+                            diff_stat = ?2,
+                            diff_preview = ?3,
+                            worktree_state = 'pending_review',
+                            diff_tree_sha = ?4
+                        WHERE id = ?5 AND status IN ('queued', 'running')
+                        "#,
+                        params![
+                            now_utc,
+                            outcome.diff_stat,
+                            outcome.diff_preview,
+                            outcome.diff_tree_sha,
+                            job_id,
+                        ],
+                    )?;
+                    handled_updated = handled_updated.saturating_add(changed);
+                }
+                Ok(_) => {
+                    // Clean/empty worktree (or diff error) already discarded; bulk UPDATE clears refs.
+                }
+                Err(tamper_msg) => {
+                    let err_text = truncate_chars(&tamper_msg, 512);
+                    let changed = conn.execute(
+                        r#"
+                        UPDATE jobs
+                        SET status = 'failed',
+                            current_step = NULL,
+                            error_text = COALESCE(error_text, ?1),
+                            finished_at_utc = COALESCE(finished_at_utc, ?2),
+                            worktree_path = NULL,
+                            worktree_branch = NULL,
+                            repo_root = NULL,
+                            diff_stat = NULL,
+                            diff_preview = NULL,
+                            diff_tree_sha = NULL,
+                            worktree_state = 'none'
+                        WHERE id = ?3 AND status IN ('queued', 'running')
+                        "#,
+                        params![err_text, now_utc, job_id],
+                    )?;
+                    handled_updated = handled_updated.saturating_add(changed);
+                }
+            }
+        } else {
+            let _ = worktree::discard_worktree_in_root(repo_path, wt_path, &branch, worktrees_root);
+        }
     }
 
-    let now_utc = Utc::now().to_rfc3339();
     let updated = conn.execute(
         r#"
         UPDATE jobs
@@ -2924,13 +3006,15 @@ fn recover_orphaned_jobs(conn: &Connection, worktrees_root: &Path) -> Result<usi
             worktree_path = NULL,
             worktree_branch = NULL,
             repo_root = NULL,
+            diff_stat = NULL,
+            diff_preview = NULL,
             diff_tree_sha = NULL,
             worktree_state = 'none'
         WHERE status IN ('queued', 'running')
         "#,
         params![now_utc],
     )?;
-    Ok(updated)
+    Ok(handled_updated.saturating_add(updated))
 }
 
 #[cfg(unix)]
@@ -5278,5 +5362,216 @@ mod tests {
         assert_eq!(mgr.purge_at(Some(30), now).unwrap(), 0);
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn recover_orphaned_jobs_preserves_dirty_worktree_as_pending_review_and_cleans_empty() {
+        let home = make_fake_home();
+        let repo = home.join("Work").join("demo-orphan-wt");
+        let wt_root = home.join("worktrees");
+        let db_path = home.join("state").join("ledger.db");
+        fs::create_dir_all(&repo).unwrap();
+        fs::create_dir_all(&wt_root).unwrap();
+        fs::create_dir_all(db_path.parent().unwrap()).unwrap();
+
+        let git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .arg("-C")
+                .arg(&repo)
+                .args(args)
+                .env("GIT_AUTHOR_NAME", "Orca Test")
+                .env("GIT_AUTHOR_EMAIL", "orca@test.local")
+                .env("GIT_COMMITTER_NAME", "Orca Test")
+                .env("GIT_COMMITTER_EMAIL", "orca@test.local")
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        git(&["init", "-b", "main"]);
+        fs::write(repo.join("lib.rs"), "pub fn value() -> u32 { 1 }\n").unwrap();
+        git(&["add", "-A"]);
+        git(&["commit", "-m", "initial"]);
+
+        // Create three isolated worktrees simulating jobs active when the daemon died:
+        // 1. Dirty worktree with partial edits -> MUST recover as `pending_review`.
+        // 2. Clean/unedited worktree -> MUST be discarded and set to `none`.
+        // 3. Missing-on-disk worktree -> MUST prune branch and set to `none`.
+        let dirty_id = "orphan-dirty-0001";
+        let clean_id = "orphan-clean-0002";
+        let missing_id = "orphan-missing-0003";
+
+        let wt_dirty = worktree::create_worktree_in_root(&repo, dirty_id, &wt_root)
+            .unwrap()
+            .expect("dirty worktree created");
+        fs::write(
+            wt_dirty.worktree_path.join("lib.rs"),
+            "pub fn value() -> u32 { 42 }\n",
+        )
+        .unwrap();
+        fs::write(
+            wt_dirty.worktree_path.join("partial.rs"),
+            "pub fn recovered() -> bool { true }\n",
+        )
+        .unwrap();
+
+        let wt_clean = worktree::create_worktree_in_root(&repo, clean_id, &wt_root)
+            .unwrap()
+            .expect("clean worktree created");
+
+        let wt_missing = worktree::create_worktree_in_root(&repo, missing_id, &wt_root)
+            .unwrap()
+            .expect("missing worktree created");
+        fs::remove_dir_all(&wt_missing.worktree_path).unwrap();
+
+        // Persist all three as active (`running`/`queued`) rows directly in SQLite.
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            configure_and_migrate(&conn, true).unwrap();
+            let insert_row = |id: &str, status: &str, wt: &WorktreeHandle| {
+                conn.execute(
+                    r#"
+                    INSERT INTO jobs (
+                        id, harness, conversation_id, title, goal, workdir, mode, effort, status,
+                        current_step, steps_json, created_at_utc, started_at_utc,
+                        worktree_path, worktree_branch, repo_root, worktree_state
+                    ) VALUES (
+                        ?1, 'agy', NULL, ?2, 'implement change', ?3, 'execute', 'medium', ?4,
+                        'Editing files', '[]', '2026-12-01T10:00:00Z', '2026-12-01T10:00:01Z',
+                        ?5, ?6, ?7, 'active'
+                    )
+                    "#,
+                    params![
+                        id,
+                        format!("Job {id}"),
+                        repo.to_string_lossy().as_ref(),
+                        status,
+                        wt.worktree_path.to_string_lossy().as_ref(),
+                        wt.branch.as_str(),
+                        wt.repo_root.to_string_lossy().as_ref(),
+                    ],
+                )
+                .unwrap();
+            };
+            insert_row(dirty_id, "running", &wt_dirty);
+            insert_row(clean_id, "running", &wt_clean);
+            insert_row(missing_id, "queued", &wt_missing);
+        }
+
+        // Simulate daemon restart opening the SQLite DB with orphan recovery enabled.
+        let mut cfg = cfg_for_home(&home);
+        cfg.isolate_git_worktree = true;
+        let conn = Connection::open(&db_path).unwrap();
+        configure_and_migrate(&conn, true).unwrap();
+        let (mgr, _rx) = JobManager::from_connection(
+            conn,
+            Some(db_path.clone()),
+            cfg,
+            0,
+            vec![Arc::new(MockAdapter::new("conv-restart"))],
+            Some(home.clone()),
+            Some(wt_root.clone()),
+            true,
+            CANCEL_WAIT_TIMEOUT,
+        )
+        .unwrap();
+
+        assert!(mgr.active_jobs().unwrap().is_empty());
+
+        // 1. Dirty orphaned job recovered as `failed` + `pending_review` with diff & worktree intact.
+        let dirty_detail = mgr.get_job(Some(dirty_id)).unwrap();
+        assert_eq!(dirty_detail.job.status, JobStatus::Failed);
+        assert!(dirty_detail.job.current_step.is_none());
+        assert_eq!(
+            dirty_detail.job.error_text.as_deref(),
+            Some("Interrupted by daemon restart — partial changes preserved for review")
+        );
+        assert_eq!(
+            dirty_detail.job.worktree_state.as_deref(),
+            Some("pending_review")
+        );
+        assert!(dirty_detail.job.diff_stat.is_some());
+        assert!(dirty_detail
+            .diff_preview
+            .as_deref()
+            .unwrap_or("")
+            .contains("partial.rs"));
+        assert_eq!(
+            dirty_detail.worktree_path.as_deref(),
+            Some(wt_dirty.worktree_path.to_string_lossy().as_ref())
+        );
+        assert_eq!(
+            dirty_detail.worktree_branch.as_deref(),
+            Some(wt_dirty.branch.as_str())
+        );
+        assert!(wt_dirty.worktree_path.join("partial.rs").is_file());
+        // Verify immutable `diff_tree_sha` and `repo_root` were stored in SQLite.
+        {
+            let db = mgr.inner.conn.lock().unwrap();
+            let (repo_col, sha_col): (Option<String>, Option<String>) = db
+                .query_row(
+                    "SELECT repo_root, diff_tree_sha FROM jobs WHERE id = ?1",
+                    params![dirty_id],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .unwrap();
+            assert_eq!(
+                repo_col.as_deref(),
+                Some(wt_dirty.repo_root.to_string_lossy().as_ref())
+            );
+            assert!(
+                sha_col.as_deref().is_some_and(|s| s.len() >= 40),
+                "expected valid diff_tree_sha, got {sha_col:?}"
+            );
+        }
+
+        // User can apply the preserved partial edits cleanly onto the live repository!
+        let applied = mgr.apply_job_changes(Some(dirty_id)).unwrap();
+        assert_eq!(applied.worktree_state.as_deref(), Some("applied"));
+        assert_eq!(
+            fs::read_to_string(repo.join("lib.rs")).unwrap(),
+            "pub fn value() -> u32 { 42 }\n"
+        );
+        assert!(repo.join("partial.rs").is_file());
+        assert!(!wt_dirty.worktree_path.exists());
+
+        // 2. Clean orphaned job recovered as `failed` + `none` and tidied up its worktree & branch.
+        let clean_detail = mgr.get_job(Some(clean_id)).unwrap();
+        assert_eq!(clean_detail.job.status, JobStatus::Failed);
+        assert_eq!(
+            clean_detail.job.error_text.as_deref(),
+            Some("Interrupted by daemon restart")
+        );
+        assert_eq!(clean_detail.job.worktree_state.as_deref(), Some("none"));
+        assert!(clean_detail.worktree_path.is_none());
+        assert!(clean_detail.worktree_branch.is_none());
+        assert!(clean_detail.job.diff_stat.is_none());
+        assert!(!wt_clean.worktree_path.exists());
+
+        // 3. Missing-on-disk orphaned job recovered cleanly as `failed` + `none`.
+        let missing_detail = mgr.get_job(Some(missing_id)).unwrap();
+        assert_eq!(missing_detail.job.status, JobStatus::Failed);
+        assert_eq!(missing_detail.job.worktree_state.as_deref(), Some("none"));
+        assert!(missing_detail.worktree_path.is_none());
+        assert!(missing_detail.worktree_branch.is_none());
+
+        // Confirm no temporary `orca/job-*` branches remain in the repository.
+        let branches_out = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&repo)
+            .args(["branch", "--list", "orca/job-*"])
+            .output()
+            .unwrap();
+        assert!(
+            String::from_utf8_lossy(&branches_out.stdout).trim().is_empty(),
+            "expected all temporary branches cleaned up, got: {}",
+            String::from_utf8_lossy(&branches_out.stdout)
+        );
+
+        let _ = fs::remove_dir_all(&home);
     }
 }

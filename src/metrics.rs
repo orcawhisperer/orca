@@ -6,7 +6,8 @@
 //! - Rich structured [`UsageReport`] and compact [`UiUsageSummary`] for `ui_state.json`
 //! - Spoken TTS summaries (`format_usage_spoken_summary`) and aligned terminal tables (`format_usage_cli_table`)
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
+use std::sync::{Mutex, OnceLock};
 
 use chrono::{DateTime, Duration, TimeZone, Utc};
 use serde::{Deserialize, Serialize};
@@ -89,125 +90,169 @@ impl Default for UsagePricing {
     }
 }
 
+fn strip_provider_prefix(model_lower: &str) -> &str {
+    model_lower
+        .strip_prefix("anthropic/")
+        .or_else(|| model_lower.strip_prefix("openai/"))
+        .or_else(|| model_lower.strip_prefix("google/"))
+        .or_else(|| model_lower.strip_prefix("models/"))
+        .unwrap_or(model_lower)
+}
+
+/// Strict exact or snapshot-family model matcher (`exact`, `<family>-*`, or `<family>@*`),
+/// after stripping an optional known provider prefix (`anthropic/`, `openai/`, `google/`, `models/`).
+fn matches_model_family(model_lower: &str, family: &str) -> bool {
+    let bare = strip_provider_prefix(model_lower);
+    if bare == family {
+        return true;
+    }
+    bare.strip_prefix(family)
+        .is_some_and(|rest| rest.starts_with('-') || rest.starts_with('@'))
+}
+
+fn warn_unknown_model_pricing_once(model_id: &str) {
+    static WARNED_MODELS: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+    let key = model_id.to_ascii_lowercase();
+    let should_warn = WARNED_MODELS
+        .get_or_init(|| Mutex::new(HashSet::new()))
+        .lock()
+        .map(|mut seen| seen.len() < 256 && seen.insert(key))
+        .unwrap_or(false);
+    if should_warn {
+        tracing::warn!(
+            model_id = %sanitize_terminal_text(model_id),
+            "Unknown model ID has no built-in usage pricing; estimating $0.00 (add a [usage.pricing_overrides] entry to bill this model)"
+        );
+    }
+}
+
 impl UsagePricing {
-    /// Resolves cache-aware per-model pricing for `model_id`.
+    /// Resolves cache-aware per-model pricing for `model_id`, returning `None` for unrecognized
+    /// models instead of silently billing them at unrelated built-in rates.
     ///
     /// Lookup precedence:
     /// 1. Exact (case-insensitive) match in [`Self::pricing_overrides`]
-    /// 2. Free local models (`local/*`, `ollama/*`) -> `$0.00`
-    /// 3. Built-in Anthropic Claude 5.5, OpenAI GPT-6, and Gemini rate tables
-    pub fn pricing_for_model(&self, model_id: &str) -> ModelPricing {
+    /// 2. Free local models (`local/*`, `ollama/*`) -> `Some($0.00)`
+    /// 3. Strict exact/snapshot-family matches for Anthropic Claude 5.5, OpenAI GPT-6, and Gemini
+    /// 4. Unrecognized model IDs log a deduplicated warning and return `None`
+    pub fn try_pricing_for_model(&self, model_id: &str) -> Option<ModelPricing> {
         let trimmed = model_id.trim();
         if let Some((_, custom)) = self
             .pricing_overrides
             .iter()
             .find(|(k, _)| k.trim().eq_ignore_ascii_case(trimmed))
         {
-            return custom.clone();
+            return Some(custom.clone());
         }
 
         let model_lower = trimmed.to_ascii_lowercase();
         if model_lower.starts_with("local/") || model_lower.starts_with("ollama/") {
-            return ModelPricing::default();
+            return Some(ModelPricing::default());
         }
 
-        let bare = model_lower
-            .strip_prefix("anthropic/")
-            .or_else(|| model_lower.strip_prefix("openai/"))
-            .or_else(|| model_lower.strip_prefix("google/"))
-            .unwrap_or(&model_lower);
-
-        if bare.starts_with("claude-haiku") {
-            return ModelPricing {
+        if matches_model_family(&model_lower, "claude-haiku-5-5") {
+            return Some(ModelPricing {
                 input_per_1m: 0.10,
                 output_per_1m: 0.50,
                 cache_read_per_1m: 0.01,
                 cache_write_per_1m: 0.125,
                 web_search_per_call_usd: 0.01,
                 input_excludes_cache: true,
-            };
+            });
         }
-        if bare.starts_with("claude-sonnet") {
-            return ModelPricing {
+        if matches_model_family(&model_lower, "claude-sonnet-5-5") {
+            return Some(ModelPricing {
                 input_per_1m: 2.00,
                 output_per_1m: 10.00,
                 cache_read_per_1m: 0.10,
                 cache_write_per_1m: 2.50,
                 web_search_per_call_usd: 0.01,
                 input_excludes_cache: true,
-            };
+            });
         }
-        if bare.starts_with("claude-opus") {
-            return ModelPricing {
+        if matches_model_family(&model_lower, "claude-opus-5-5") {
+            return Some(ModelPricing {
                 input_per_1m: 4.00,
                 output_per_1m: 20.00,
                 cache_read_per_1m: 0.20,
                 cache_write_per_1m: 5.00,
                 web_search_per_call_usd: 0.01,
                 input_excludes_cache: true,
-            };
+            });
         }
 
-        if bare == "gpt-6-luna" || bare.starts_with("gpt-6-luna-") || bare.contains("luna") {
-            return ModelPricing {
+        if matches_model_family(&model_lower, "gpt-6-luna") {
+            return Some(ModelPricing {
                 input_per_1m: 0.10,
                 output_per_1m: 0.50,
                 cache_read_per_1m: 0.01,
                 cache_write_per_1m: 0.125,
                 web_search_per_call_usd: 0.01,
                 input_excludes_cache: false,
-            };
+            });
         }
-        if bare.contains("terra") {
-            return ModelPricing {
+        if matches_model_family(&model_lower, "gpt-6.1-terra") {
+            return Some(ModelPricing {
                 input_per_1m: 1.00,
                 output_per_1m: 5.00,
                 cache_read_per_1m: 0.05,
                 cache_write_per_1m: 1.25,
                 web_search_per_call_usd: 0.01,
                 input_excludes_cache: false,
-            };
+            });
         }
-        if bare.contains("astra") {
-            return ModelPricing {
-                input_per_1m: 8.00,
-                output_per_1m: 40.00,
-                cache_read_per_1m: 0.40,
-                cache_write_per_1m: 10.00,
-                web_search_per_call_usd: 0.01,
-                input_excludes_cache: false,
-            };
-        }
-        if bare.contains("sol") {
-            return ModelPricing {
+        if matches_model_family(&model_lower, "gpt-6.2-sol") {
+            return Some(ModelPricing {
                 input_per_1m: 2.00,
                 output_per_1m: 10.00,
                 cache_read_per_1m: 0.10,
                 cache_write_per_1m: 2.50,
                 web_search_per_call_usd: 0.01,
                 input_excludes_cache: false,
-            };
+            });
+        }
+        if matches_model_family(&model_lower, "gpt-6.2-astra") {
+            return Some(ModelPricing {
+                input_per_1m: 8.00,
+                output_per_1m: 40.00,
+                cache_read_per_1m: 0.40,
+                cache_write_per_1m: 10.00,
+                web_search_per_call_usd: 0.01,
+                input_excludes_cache: false,
+            });
         }
 
-        let (input_rate, output_rate) = if model_lower.contains("decision") {
-            (self.decision_prompt_per_1m, self.decision_completion_per_1m)
-        } else if model_lower.contains("lite") {
-            (
-                self.flash_lite_prompt_per_1m,
-                self.flash_lite_completion_per_1m,
-            )
-        } else {
-            (self.flash_prompt_per_1m, self.flash_completion_per_1m)
-        };
-        let clean_in = sanitize_rate(input_rate);
-        ModelPricing {
-            input_per_1m: clean_in,
-            output_per_1m: sanitize_rate(output_rate),
-            cache_read_per_1m: 0.10 * clean_in,
-            cache_write_per_1m: 0.0,
-            web_search_per_call_usd: sanitize_rate(self.web_search_per_call_usd),
-            input_excludes_cache: false,
+        let bare = strip_provider_prefix(&model_lower);
+        if bare.starts_with("gemini-") {
+            let (input_rate, output_rate) = if bare.contains("decision") {
+                (self.decision_prompt_per_1m, self.decision_completion_per_1m)
+            } else if bare.contains("lite") {
+                (
+                    self.flash_lite_prompt_per_1m,
+                    self.flash_lite_completion_per_1m,
+                )
+            } else {
+                (self.flash_prompt_per_1m, self.flash_completion_per_1m)
+            };
+            let clean_in = sanitize_rate(input_rate);
+            return Some(ModelPricing {
+                input_per_1m: clean_in,
+                output_per_1m: sanitize_rate(output_rate),
+                cache_read_per_1m: 0.10 * clean_in,
+                cache_write_per_1m: 0.0,
+                web_search_per_call_usd: sanitize_rate(self.web_search_per_call_usd),
+                input_excludes_cache: false,
+            });
         }
+
+        warn_unknown_model_pricing_once(trimmed);
+        None
+    }
+
+    /// Resolves cache-aware per-model pricing for `model_id`, defaulting to `$0.00` for
+    /// unrecognized models (see [`Self::try_pricing_for_model`] to detect unknown models).
+    pub fn pricing_for_model(&self, model_id: &str) -> ModelPricing {
+        self.try_pricing_for_model(model_id).unwrap_or_default()
     }
 
     /// Estimates total USD cost for a [`RawUsageSnapshot`] with cache-aware per-model pricing.
@@ -1005,11 +1050,11 @@ mod tests {
         // 0.30 + 0.55 + (0.01 + 0.004) + 0.007 + 0.0004 = 0.8714
         assert!((est_dec - 0.8714).abs() < 1e-9, "got {est_dec}");
 
-        // Custom decision model name (without "decision" substring) + recorded screen_inspect
+        // Custom Gemini decision model name (without "decision" substring) + recorded screen_inspect
         // tokens must suppress BOTH per-call fallback surcharges cleanly.
         let custom = RawUsageSnapshot {
             tokens_by_model: vec![ModelTokenUsage {
-                model_id: "custom-fast-gate-v2".to_string(),
+                model_id: "gemini-custom-fast-gate-v2".to_string(),
                 prompt_tokens: 1_000_000,
                 completion_tokens: 0,
                 ..Default::default()
@@ -1494,5 +1539,110 @@ mod tests {
         // 0.50 + 0.05 + 1.00 + 0.02 = 1.57
         let override_cost = pricing.estimate_cost_usd(&override_snap);
         assert!((override_cost - 1.57).abs() < 1e-9, "got {override_cost}");
+    }
+
+    #[test]
+    fn strict_model_family_pricing_rejects_false_positives_and_unknown_models() {
+        let mut pricing = UsagePricing::default();
+
+        // Substring false positives and older/unknown model families MUST return None / $0.00!
+        for unknown in [
+            "mistral-solar",
+            "upstage/solar-pro",
+            "terra-7b-instruct",
+            "astra-mini-v1",
+            "lunar-chat-1",
+            "claude-sonnet-4-5",
+            "claude-haiku-3-5",
+            "claude-opus-4-1",
+            "claude-sonnet-5-50",
+            "gpt-6.2-solar",
+            "gpt-4o",
+            "custom-fast-gate-v2",
+        ] {
+            assert_eq!(
+                pricing.try_pricing_for_model(unknown),
+                None,
+                "unknown/unrelated model '{unknown}' must NOT match built-in pricing"
+            );
+            let snap = RawUsageSnapshot {
+                tokens_by_model: vec![ModelTokenUsage {
+                    model_id: unknown.to_string(),
+                    prompt_tokens: 1_000_000,
+                    completion_tokens: 1_000_000,
+                    cache_read_tokens: 500_000,
+                    cache_creation_tokens: 250_000,
+                    web_search_requests: 2,
+                }],
+                web_search_calls: 2,
+                ..Default::default()
+            };
+            assert!(
+                pricing.estimate_cost_usd(&snap).abs() < 1e-12,
+                "unknown model '{unknown}' must contribute $0.00 instead of silently billing at unrelated rates"
+            );
+        }
+
+        // Exact & snapshot/provider-prefixed Claude 5.5 families match cleanly.
+        for sonnet in [
+            "claude-sonnet-5-5",
+            "claude-sonnet-5-5-20261021",
+            "claude-sonnet-5-5@20261021",
+            "anthropic/claude-sonnet-5-5",
+            "models/claude-sonnet-5-5-20261021",
+        ] {
+            let mp = pricing
+                .try_pricing_for_model(sonnet)
+                .unwrap_or_else(|| panic!("expected Sonnet 5.5 pricing for '{sonnet}'"));
+            assert!((mp.input_per_1m - 2.00).abs() < 1e-12);
+            assert!((mp.output_per_1m - 10.00).abs() < 1e-12);
+            assert!(mp.input_excludes_cache);
+        }
+
+        // Exact & snapshot/provider-prefixed GPT-6 families match cleanly.
+        assert!(pricing.try_pricing_for_model("openai/gpt-6-luna-2026-10-01").is_some());
+        assert!(pricing.try_pricing_for_model("gpt-6.1-terra@2026").is_some());
+        let sol_mp = pricing
+            .try_pricing_for_model("openai/gpt-6.2-sol-20261021")
+            .expect("gpt-6.2-sol snapshot should match");
+        assert!((sol_mp.input_per_1m - 2.00).abs() < 1e-12);
+        assert!(pricing.try_pricing_for_model("gpt-6.2-astra-preview").is_some());
+
+        // Provider-prefixed Gemini models preserve 100% existing Gemini pricing.
+        let gem_lite = pricing
+            .try_pricing_for_model("models/gemini-3.5-flash-lite")
+            .expect("models/gemini-3.5-flash-lite should match");
+        assert!((gem_lite.input_per_1m - pricing.flash_lite_prompt_per_1m).abs() < 1e-12);
+        let gem_dec = pricing
+            .try_pricing_for_model("google/gemini-decision-1")
+            .expect("google/gemini-decision-1 should match");
+        assert!((gem_dec.input_per_1m - pricing.decision_prompt_per_1m).abs() < 1e-12);
+
+        // Local models are explicitly recognized (`Some($0.00)`).
+        assert_eq!(
+            pricing.try_pricing_for_model("local/mistral-solar"),
+            Some(ModelPricing::default())
+        );
+        assert_eq!(
+            pricing.try_pricing_for_model("ollama/qwen3:8b"),
+            Some(ModelPricing::default())
+        );
+
+        // `[usage.pricing_overrides]` still overrides any previously-unknown model ID!
+        pricing.pricing_overrides.insert(
+            "claude-sonnet-4-5".to_string(),
+            ModelPricing {
+                input_per_1m: 3.00,
+                output_per_1m: 15.00,
+                cache_read_per_1m: 0.30,
+                cache_write_per_1m: 3.75,
+                web_search_per_call_usd: 0.01,
+                input_excludes_cache: true,
+            },
+        );
+        let overridden = pricing
+            .try_pricing_for_model("claude-sonnet-4-5")
+            .expect("pricing_overrides must match claude-sonnet-4-5");
+        assert!((overridden.input_per_1m - 3.00).abs() < 1e-12);
     }
 }

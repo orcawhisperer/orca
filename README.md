@@ -23,7 +23,7 @@ See the live interactive showcase at **[orcawhisperer.github.io/orca](https://or
 2. **Superwhisper for Linux** — Installed from Omarchy's package repository. Superwhisper's **Free tier** includes unlimited offline local transcription with Whisper and Cohere models; a paid Pro plan is **not** required for Orca (only for Superwhisper's optional cloud/AI modes).
 3. **Your choice of brain API key** (or a local OpenAI-compatible server):
    - **Gemini (default):** `GEMINI_API_KEY` (`gemini-3.5-flash-lite` — fast and **~$0.06/day** in real use: a week of 337 daily requests cost $0.39). Use a paid key with billing enabled so your requests aren't used to train Google's models. Also powers Orca's optional 230 ms Tier-0.5 turn gate (`gemini-decision-1`).
-   - **Anthropic Claude:** `ANTHROPIC_API_KEY` (`claude-haiku-5-5` by default, with prompt caching and built-in web search; workspace-scoped keys work as-is, while org-level keys auto-discover `"Default"` or accept optional `ANTHROPIC_WORKSPACE_ID` / `anthropic_workspace_id`).
+   - **Anthropic Claude:** `ANTHROPIC_API_KEY` (`claude-haiku-5-5` is the verified default, with prompt caching and built-in web search; use a **workspace-scoped** Anthropic API key for least privilege — never an org-level key — or set optional `ANTHROPIC_WORKSPACE_ID` / `anthropic_workspace_id` explicitly if required).
    - **OpenAI or OpenAI-compatible:** `OPENAI_API_KEY` (`gpt-6-luna` via the stateless Responses API with `store: false` and built-in web search), or any `openai_compatible` endpoint (such as Ollama, LM Studio, or OpenRouter).
 
    Because wake word, speech-to-text, Kokoro TTS, embeddings, routines, and built-in commands all run locally, cloud usage stays tiny. Check your own spend anytime with `orca-ctl usage`.
@@ -134,17 +134,21 @@ An Arch Linux `PKGBUILD` is included at [`packaging/PKGBUILD`](packaging/PKGBUIL
 
 ## Configuration
 
-Create private (`0700`) directories and put your chosen brain API key in a `0600` environment file (never committed or passed in URLs):
+Create private (`0700`) directories and put your chosen brain API key(s) in a `0600` environment file (never committed or passed in URLs). Write **one plain `KEY=value` per line with NO `export` prefix** (`systemd EnvironmentFile` rejects `export` lines and writes the rejected line, including the key, to the system journal):
 
 ```bash
 mkdir -p -m 700 ~/.config/orca ~/.local/state/orca
 mkdir -p ~/.local/share/orca/models
 cp config.example.toml ~/.config/orca/config.toml
 
-# Set the key for your chosen brain (Gemini is the default):
+# Plain KEY=value only (NO `export` prefix!):
+# Set GEMINI_API_KEY (default brain, also powers the fast Decisions turn gate):
 printf 'GEMINI_API_KEY=your-key-here\n' > ~/.config/orca/env
-# Or for Anthropic Claude:  printf 'ANTHROPIC_API_KEY=your-key-here\n' > ~/.config/orca/env
-# Or for OpenAI:            printf 'OPENAI_API_KEY=your-key-here\n' > ~/.config/orca/env
+# Append Anthropic Claude with `>>` so GEMINI_API_KEY is preserved
+# (use a workspace-scoped API key for least privilege — never an org-level key):
+# printf 'ANTHROPIC_API_KEY=your-workspace-scoped-key\n' >> ~/.config/orca/env
+# Append OpenAI with `>>` so GEMINI_API_KEY is preserved:
+# printf 'OPENAI_API_KEY=your-key-here\n' >> ~/.config/orca/env
 chmod 600 ~/.config/orca/env
 ```
 
@@ -153,11 +157,11 @@ chmod 600 ~/.config/orca/env
 By default Orca uses **Gemini** (`gemini-3.5-flash-lite`) and inherits `[gemini]` settings automatically. To switch brains, add a `[brain]` section to `~/.config/orca/config.toml`:
 
 ```toml
-# Anthropic Claude (reads ANTHROPIC_API_KEY; prompt caching + built-in web search):
+# Anthropic Claude (reads ANTHROPIC_API_KEY; use a workspace-scoped API key for least privilege):
 [brain]
 provider = "anthropic"
-model = "claude-haiku-5-5"          # or "claude-sonnet-5-5" / "claude-opus-5-5"
-# anthropic_workspace_id = ""       # optional (or ANTHROPIC_WORKSPACE_ID); workspace-scoped keys don't need it, org-level keys auto-discover "Default"
+model = "claude-haiku-5-5"          # verified fast voice default (also supports "claude-sonnet-5-5" / "claude-opus-5-5")
+# anthropic_workspace_id = ""       # optional (or ANTHROPIC_WORKSPACE_ID); not needed for workspace-scoped keys
 
 # OpenAI (reads OPENAI_API_KEY; stateless Responses API with store = false + built-in web search):
 # [brain]
@@ -172,7 +176,7 @@ model = "claude-haiku-5-5"          # or "claude-sonnet-5-5" / "claude-opus-5-5"
 # api_key = "ollama"
 ```
 
-You can also keep `GEMINI_API_KEY` set alongside Claude or OpenAI if you want Orca's optional 230 ms `gemini-decision-1` turn gate active.
+Keep `GEMINI_API_KEY` in `~/.config/orca/env` alongside Claude or OpenAI (append additional keys with `>>` rather than `>`) so Orca's optional 230 ms `gemini-decision-1` turn gate stays active. Run `orca-ctl doctor` anytime to validate your config and `~/.config/orca/env` formatting/permissions safely without printing secrets.
 
 ### Presence & Audio Preferences
 
@@ -189,6 +193,7 @@ chime_volume = 0.65                 # Start/stop cue gain (0.0..=1.0; <= 0.001 m
 Verify the daemon, local file index, and usage cards:
 
 ```bash
+orca-ctl doctor
 orca-ctl status
 orca-ctl ask --no-tts "what time is it"
 orca-ctl files stats --card
@@ -238,7 +243,8 @@ Conflict-free voice controls configured by `hypr/bindings.snippet.lua`:
 ## CLI Reference (`orca-ctl`)
 
 ```bash
-# Core voice, presence & audio
+# Core voice, presence, diagnostics & audio
+orca-ctl doctor [--json]
 orca-ctl status
 orca-ctl ask [--no-tts] "<utterance>"
 orca-ctl ptt-start | ptt-stop | ptt-toggle

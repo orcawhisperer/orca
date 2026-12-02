@@ -11,9 +11,9 @@ use futures_util::StreamExt;
 use reqwest::header::{HeaderName, HeaderValue, CONTENT_TYPE};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
-use tokio::sync::{mpsc, RwLock};
+use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
-use tracing::{info, warn};
+use tracing::warn;
 
 use crate::brain::orchestrator::{truncate_str, SseParser};
 use crate::brain::types::{
@@ -25,6 +25,7 @@ use crate::brain::types::{
 use crate::brain::{
     build_provider_http_client, sanitize_reqwest_error, validate_provider_base_url, BrainProvider,
 };
+use crate::types::validate_anthropic_effort_for_model;
 use crate::vision::encode_base64;
 
 const API_KEY_HEADER: HeaderName = HeaderName::from_static("x-api-key");
@@ -50,11 +51,13 @@ pub struct AnthropicConfig {
     pub model: String,
     /// Anthropic API base URL (default: `"https://api.anthropic.com"`).
     pub api_base_url: String,
-    /// Optional Anthropic workspace ID sent via `anthropic-workspace-id` for org-level API keys
-    /// (workspace-scoped keys do not need this; org-level keys also auto-discover `"Default"`).
+    /// Optional explicit Anthropic workspace ID sent via `anthropic-workspace-id`.
+    /// Strongly prefer a workspace-scoped Anthropic API key (least privilege; requires no
+    /// workspace header) rather than an organization-level key.
     pub workspace_id: Option<String>,
     /// Optional explicit reasoning effort placed inside `output_config.effort`
-    /// (e.g. `"low"`, `"medium"`, `"high"`). Opus models default to `"low"` when unset.
+    /// (`"low"`, `"medium"`, `"high"`, `"xhigh"`, `"max"`). Haiku/Sonnet support `"low"`,
+    /// `"medium"`, or `"high"`; Opus supports all 5 and defaults to `"low"` when unset.
     pub effort: Option<String>,
     /// Per-request HTTP timeout in seconds (default: `30`).
     pub timeout_secs: u64,
@@ -150,7 +153,8 @@ pub struct AnthropicProvider {
     config: AnthropicConfig,
     normalized_model: String,
     api_base_url: String,
-    resolved_workspace_id: RwLock<Option<String>>,
+    workspace_id: Option<String>,
+    workspace_id_header: Option<HeaderValue>,
 }
 
 impl fmt::Debug for AnthropicProvider {
@@ -159,14 +163,7 @@ impl fmt::Debug for AnthropicProvider {
             .field("config", &self.config) // AnthropicConfig::Debug redacts api_key
             .field("normalized_model", &self.normalized_model)
             .field("api_base_url", &self.api_base_url)
-            .field(
-                "resolved_workspace_id",
-                &self
-                    .resolved_workspace_id
-                    .try_read()
-                    .ok()
-                    .and_then(|g| g.clone()),
-            )
+            .field("workspace_id", &self.workspace_id)
             .finish()
     }
 }
@@ -177,20 +174,24 @@ impl AnthropicProvider {
     ///
     /// Succeeds even if `config.api_key` is `None` so `orcad` can boot in Tier-0-only mode;
     /// calling network methods without a key returns `BrainError::MissingApiKey`.
-    pub fn new(config: AnthropicConfig) -> Result<Self, GeminiError> {
+    pub fn new(mut config: AnthropicConfig) -> Result<Self, GeminiError> {
         let normalized_model = validate_anthropic_model_id(&config.model)?;
+        let normalized_effort =
+            validate_anthropic_effort_for_model(&normalized_model, config.effort.as_deref())
+                .map_err(BrainError::ClientInit)?;
+        config.effort = normalized_effort;
         let api_base_url = validate_provider_base_url(&config.api_base_url, "anthropic")?;
-        let initial_workspace_id = match config
+        let (workspace_id, workspace_id_header) = match config
             .workspace_id
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
             Some(ws) => {
-                let _ = parse_workspace_id_header(ws)?;
-                Some(ws.to_string())
+                let header = parse_workspace_id_header(ws)?;
+                (Some(ws.to_string()), Some(header))
             }
-            None => None,
+            None => (None, None),
         };
         let http = build_provider_http_client(&api_base_url, "orca/0.1")?;
 
@@ -199,7 +200,8 @@ impl AnthropicProvider {
             config,
             normalized_model,
             api_base_url,
-            resolved_workspace_id: RwLock::new(initial_workspace_id),
+            workspace_id,
+            workspace_id_header,
         })
     }
 
@@ -216,13 +218,6 @@ impl AnthropicProvider {
         Ok(header)
     }
 
-    async fn workspace_id_header(&self) -> Option<HeaderValue> {
-        let guard = self.resolved_workspace_id.read().await;
-        guard
-            .as_deref()
-            .and_then(|ws| parse_workspace_id_header(ws).ok())
-    }
-
     fn request_timeout(&self) -> Duration {
         Duration::from_secs(self.config.timeout_secs.max(1))
     }
@@ -235,121 +230,9 @@ impl AnthropicProvider {
         format!("{}/v1/models/{}", self.api_base_url, model_id)
     }
 
-    fn workspaces_endpoint_url(&self) -> String {
-        format!(
-            "{}/v1/organizations/workspaces?include_default=true",
-            self.api_base_url
-        )
-    }
-
-    async fn discover_and_cache_default_workspace(
-        &self,
-        api_key: &HeaderValue,
-        cancel: &CancellationToken,
-    ) -> Result<Option<HeaderValue>, GeminiError> {
-        if let Some(existing) = self.workspace_id_header().await {
-            return Ok(Some(existing));
-        }
-
-        let url = self.workspaces_endpoint_url();
-        let timeout = self.request_timeout();
-        let send_fut = self
-            .http
-            .get(&url)
-            .header(API_KEY_HEADER, api_key.clone())
-            .header(ANTHROPIC_VERSION_HEADER, ANTHROPIC_VERSION)
-            .send();
-
-        let resp = tokio::select! {
-            biased;
-            _ = cancel.cancelled() => return Err(BrainError::Cancelled),
-            res = tokio::time::timeout(timeout, send_fut) => {
-                match res {
-                    Ok(Ok(r)) => r,
-                    Ok(Err(e)) => {
-                        warn!(
-                            error = %sanitize_reqwest_error(&e, "anthropic-api"),
-                            "Anthropic workspace discovery transport error"
-                        );
-                        return Ok(None);
-                    }
-                    Err(_) => {
-                        warn!(
-                            timeout_secs = timeout.as_secs(),
-                            "Anthropic workspace discovery timed out"
-                        );
-                        return Ok(None);
-                    }
-                }
-            }
-        };
-
-        let status = resp.status();
-        let body = tokio::select! {
-            biased;
-            _ = cancel.cancelled() => return Err(BrainError::Cancelled),
-            res = tokio::time::timeout(timeout, resp.text()) => {
-                match res {
-                    Ok(Ok(b)) => b,
-                    Ok(Err(e)) => {
-                        warn!(
-                            error = %sanitize_reqwest_error(&e, "anthropic-api"),
-                            "Anthropic workspace discovery body read failed"
-                        );
-                        return Ok(None);
-                    }
-                    Err(_) => {
-                        warn!(
-                            timeout_secs = timeout.as_secs(),
-                            "Anthropic workspace discovery body read timed out"
-                        );
-                        return Ok(None);
-                    }
-                }
-            }
-        };
-
-        if !status.is_success() {
-            warn!(
-                status = status.as_u16(),
-                "Anthropic workspace discovery returned non-success status"
-            );
-            return Ok(None);
-        }
-
-        let parsed: Value = match serde_json::from_str(&body) {
-            Ok(v) => v,
-            Err(e) => {
-                warn!(error = %e, "Anthropic workspace discovery returned invalid JSON");
-                return Ok(None);
-            }
-        };
-
-        let Some(ws_id) = select_default_anthropic_workspace_id(&parsed) else {
-            warn!("No active Anthropic workspace found during auto-discovery");
-            return Ok(None);
-        };
-        let Ok(header) = parse_workspace_id_header(&ws_id) else {
-            return Ok(None);
-        };
-
-        {
-            let mut guard = self.resolved_workspace_id.write().await;
-            if guard.is_none() {
-                *guard = Some(ws_id.clone());
-            }
-        }
-        info!(
-            workspace_id = %ws_id,
-            "Auto-discovered default Anthropic workspace for org-level API key"
-        );
-        Ok(Some(header))
-    }
-
     async fn post_messages(
         &self,
         api_key: &HeaderValue,
-        ws_header: Option<&HeaderValue>,
         payload: &Value,
         cancel: &CancellationToken,
     ) -> Result<reqwest::Response, GeminiError> {
@@ -362,7 +245,7 @@ impl AnthropicProvider {
             .header(API_KEY_HEADER, api_key.clone())
             .header(ANTHROPIC_VERSION_HEADER, ANTHROPIC_VERSION)
             .header(CONTENT_TYPE, "application/json");
-        if let Some(ws) = ws_header {
+        if let Some(ref ws) = self.workspace_id_header {
             req_builder = req_builder.header(ANTHROPIC_WORKSPACE_ID_HEADER, ws.clone());
         }
         let send_fut = req_builder.json(payload).send();
@@ -446,50 +329,24 @@ impl AnthropicProvider {
         cancel: &CancellationToken,
     ) -> Result<Value, GeminiError> {
         let timeout = self.request_timeout();
-        let mut ws_header = self.workspace_id_header().await;
-
-        for attempt in 0..2 {
-            let resp = self
-                .post_messages(api_key, ws_header.as_ref(), payload, cancel)
-                .await?;
-            let status = resp.status();
-            let resp_body = tokio::select! {
-                biased;
-                _ = cancel.cancelled() => return Err(BrainError::Cancelled),
-                res = tokio::time::timeout(timeout, resp.text()) => {
-                    res.map_err(|_| BrainError::Timeout(timeout.as_secs()))?
-                        .map_err(|e| BrainError::Transport(sanitize_reqwest_error(&e, "anthropic-api")))?
-                }
-            };
-
-            if status.is_success() {
-                return serde_json::from_str(&resp_body).map_err(|e| {
-                    BrainError::Parse(format!("invalid Anthropic /v1/messages JSON: {e}"))
-                });
+        let resp = self.post_messages(api_key, payload, cancel).await?;
+        let status = resp.status();
+        let resp_body = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return Err(BrainError::Cancelled),
+            res = tokio::time::timeout(timeout, resp.text()) => {
+                res.map_err(|_| BrainError::Timeout(timeout.as_secs()))?
+                    .map_err(|e| BrainError::Transport(sanitize_reqwest_error(&e, "anthropic-api")))?
             }
+        };
 
-            let err_msg = extract_anthropic_error_message(&resp_body);
-            if attempt == 0
-                && status.as_u16() == 400
-                && ws_header.is_none()
-                && is_missing_workspace_id_error(&err_msg)
-            {
-                if let Some(discovered) = self
-                    .discover_and_cache_default_workspace(api_key, cancel)
-                    .await?
-                {
-                    ws_header = Some(discovered);
-                    continue;
-                }
-            }
-
-            return Err(BrainError::ApiError {
-                status: status.as_u16(),
-                message: err_msg,
+        if status.is_success() {
+            return serde_json::from_str(&resp_body).map_err(|e| {
+                BrainError::Parse(format!("invalid Anthropic /v1/messages JSON: {e}"))
             });
         }
 
-        unreachable!("non-streaming retry loop always returns within two attempts")
+        Err(handle_anthropic_api_error(status.as_u16(), &resp_body))
     }
 }
 
@@ -552,27 +409,16 @@ impl BrainProvider for AnthropicProvider {
 
         let payload = Value::Object(body);
         let timeout = self.request_timeout();
-        let mut ws_header = self.workspace_id_header().await;
-        let mut success_resp = None;
-
-        for attempt in 0..2 {
-            let resp = match self
-                .post_messages(&api_key, ws_header.as_ref(), &payload, cancel)
-                .await
-            {
-                Ok(r) => r,
-                Err(BrainError::Cancelled) => {
-                    return Ok(BrainRoundOutput::cancelled(policy.telemetry_label));
-                }
-                Err(e) => return Err(e),
-            };
-
-            let status = resp.status();
-            if status.is_success() {
-                success_resp = Some(resp);
-                break;
+        let resp = match self.post_messages(&api_key, &payload, cancel).await {
+            Ok(r) => r,
+            Err(BrainError::Cancelled) => {
+                return Ok(BrainRoundOutput::cancelled(policy.telemetry_label));
             }
+            Err(e) => return Err(e),
+        };
 
+        let status = resp.status();
+        if !status.is_success() {
             let err_body = tokio::select! {
                 biased;
                 _ = cancel.cancelled() => {
@@ -583,36 +429,8 @@ impl BrainProvider for AnthropicProvider {
                         .map_err(|e| BrainError::Transport(sanitize_reqwest_error(&e, "anthropic-api")))?
                 }
             };
-            let err_msg = extract_anthropic_error_message(&err_body);
-
-            if attempt == 0
-                && status.as_u16() == 400
-                && ws_header.is_none()
-                && is_missing_workspace_id_error(&err_msg)
-            {
-                match self
-                    .discover_and_cache_default_workspace(&api_key, cancel)
-                    .await
-                {
-                    Ok(Some(discovered)) => {
-                        ws_header = Some(discovered);
-                        continue;
-                    }
-                    Ok(None) => {}
-                    Err(BrainError::Cancelled) => {
-                        return Ok(BrainRoundOutput::cancelled(policy.telemetry_label));
-                    }
-                    Err(e) => return Err(e),
-                }
-            }
-
-            return Err(BrainError::ApiError {
-                status: status.as_u16(),
-                message: err_msg,
-            });
+            return Err(handle_anthropic_api_error(status.as_u16(), &err_body));
         }
-
-        let resp = success_resp.expect("stream retry loop breaks only on HTTP 2xx");
 
         let mut byte_stream = resp.bytes_stream();
         let mut sse = SseParser::new();
@@ -752,7 +570,12 @@ impl BrainProvider for AnthropicProvider {
         }
 
         let model_id = match req.model_override.as_deref() {
-            Some(m) => validate_anthropic_model_id(m)?,
+            Some(m) => {
+                let validated = validate_anthropic_model_id(m)?;
+                validate_anthropic_effort_for_model(&validated, self.config.effort.as_deref())
+                    .map_err(BrainError::ClientInit)?;
+                validated
+            }
             None => self.normalized_model.clone(),
         };
         let b64 = encode_base64(&req.image_bytes);
@@ -813,7 +636,12 @@ impl BrainProvider for AnthropicProvider {
         }
 
         let model_id = match req.model_override.as_deref() {
-            Some(m) => validate_anthropic_model_id(m)?,
+            Some(m) => {
+                let validated = validate_anthropic_model_id(m)?;
+                validate_anthropic_effort_for_model(&validated, self.config.effort.as_deref())
+                    .map_err(BrainError::ClientInit)?;
+                validated
+            }
             None => self.normalized_model.clone(),
         };
         let messages = round_messages_to_anthropic_messages(&[BrainRoundMessage::User {
@@ -860,63 +688,36 @@ impl BrainProvider for AnthropicProvider {
         let api_key = self.api_key_header()?;
         let url = self.model_endpoint_url(&self.normalized_model);
         let timeout = self.request_timeout();
-        let mut ws_header = self.workspace_id_header().await;
-        let mut success_body = None;
 
-        for attempt in 0..2 {
-            let mut req_builder = self
-                .http
-                .get(&url)
-                .header(API_KEY_HEADER, api_key.clone())
-                .header(ANTHROPIC_VERSION_HEADER, ANTHROPIC_VERSION);
-            if let Some(ref ws) = ws_header {
-                req_builder = req_builder.header(ANTHROPIC_WORKSPACE_ID_HEADER, ws.clone());
-            }
-
-            let resp = tokio::time::timeout(timeout, req_builder.send())
-                .await
-                .map_err(|_| BrainError::Timeout(timeout.as_secs()))?
-                .map_err(|e| BrainError::Transport(sanitize_reqwest_error(&e, "anthropic-api")))?;
-
-            let status = resp.status();
-            let body = tokio::time::timeout(timeout, resp.text())
-                .await
-                .map_err(|_| BrainError::Timeout(timeout.as_secs()))?
-                .map_err(|e| BrainError::Transport(sanitize_reqwest_error(&e, "anthropic-api")))?;
-
-            if status.as_u16() == 404 {
-                return Err(BrainError::ModelNotFound {
-                    model: self.normalized_model.clone(),
-                    suggestions: "claude-haiku-5-5, claude-sonnet-5-5, claude-opus-5-5".to_string(),
-                });
-            }
-            if status.is_success() {
-                success_body = Some(body);
-                break;
-            }
-
-            let err_msg = extract_anthropic_error_message(&body);
-            if attempt == 0
-                && status.as_u16() == 400
-                && ws_header.is_none()
-                && is_missing_workspace_id_error(&err_msg)
-            {
-                if let Some(discovered) = self
-                    .discover_and_cache_default_workspace(&api_key, &CancellationToken::new())
-                    .await?
-                {
-                    ws_header = Some(discovered);
-                    continue;
-                }
-            }
-
-            return Err(BrainError::ApiError {
-                status: status.as_u16(),
-                message: err_msg,
-            });
+        let mut req_builder = self
+            .http
+            .get(&url)
+            .header(API_KEY_HEADER, api_key)
+            .header(ANTHROPIC_VERSION_HEADER, ANTHROPIC_VERSION);
+        if let Some(ref ws) = self.workspace_id_header {
+            req_builder = req_builder.header(ANTHROPIC_WORKSPACE_ID_HEADER, ws.clone());
         }
 
-        let body = success_body.expect("validate_model retry loop breaks only on HTTP 2xx");
+        let resp = tokio::time::timeout(timeout, req_builder.send())
+            .await
+            .map_err(|_| BrainError::Timeout(timeout.as_secs()))?
+            .map_err(|e| BrainError::Transport(sanitize_reqwest_error(&e, "anthropic-api")))?;
+
+        let status = resp.status();
+        let body = tokio::time::timeout(timeout, resp.text())
+            .await
+            .map_err(|_| BrainError::Timeout(timeout.as_secs()))?
+            .map_err(|e| BrainError::Transport(sanitize_reqwest_error(&e, "anthropic-api")))?;
+
+        if status.as_u16() == 404 {
+            return Err(BrainError::ModelNotFound {
+                model: self.normalized_model.clone(),
+                suggestions: "claude-haiku-5-5, claude-sonnet-5-5, claude-opus-5-5".to_string(),
+            });
+        }
+        if !status.is_success() {
+            return Err(handle_anthropic_api_error(status.as_u16(), &body));
+        }
 
         let parsed: Value = serde_json::from_str(&body)
             .map_err(|e| BrainError::Parse(format!("invalid /v1/models payload: {e}")))?;
@@ -1849,40 +1650,26 @@ fn is_missing_workspace_id_error(message: &str) -> bool {
     lower.contains("anthropic-workspace-id") || lower.contains("not scoped to a workspace")
 }
 
-fn select_default_anthropic_workspace_id(val: &Value) -> Option<String> {
-    let items = val.get("data").and_then(Value::as_array)?;
-    let mut first_active: Option<String> = None;
-
-    for item in items {
-        let is_archived = item.get("archived_at").is_some_and(|v| !v.is_null());
-        if is_archived {
-            continue;
-        }
-        let Some(id) = item
-            .get("id")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        else {
-            continue;
+fn handle_anthropic_api_error(status: u16, raw_body: &str) -> BrainError {
+    let err_msg = extract_anthropic_error_message(raw_body);
+    if status == 400 && is_missing_workspace_id_error(&err_msg) {
+        warn!(
+            "Anthropic API rejected request because the API key is not scoped to a workspace; \
+             recommend using a workspace-scoped Anthropic API key (least privilege; no workspace header needed)"
+        );
+        return BrainError::ApiError {
+            status,
+            message: format!(
+                "{err_msg} — Recommendation: create a workspace-scoped Anthropic API key in the \
+                 Claude Console (least privilege; requires no workspace header), or explicitly \
+                 configure `[brain].anthropic_workspace_id` / `ANTHROPIC_WORKSPACE_ID`."
+            ),
         };
-        if parse_workspace_id_header(id).is_err() {
-            continue;
-        }
-        let is_default = item
-            .get("name")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .is_some_and(|n| n.eq_ignore_ascii_case("default"));
-        if is_default {
-            return Some(id.to_string());
-        }
-        if first_active.is_none() {
-            first_active = Some(id.to_string());
-        }
     }
-
-    first_active
+    BrainError::ApiError {
+        status,
+        message: err_msg,
+    }
 }
 
 #[cfg(test)]
@@ -3236,83 +3023,308 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn anthropic_org_level_400_discovers_default_workspace_once_caches_and_retries() {
+    async fn anthropic_org_level_400_never_auto_discovers_workspace_and_recommends_workspace_scoped_key()
+    {
         let ws_list_hits = Arc::new(AtomicUsize::new(0));
         let ws_hits_srv = Arc::clone(&ws_list_hits);
         let seen_requests: Arc<std::sync::Mutex<Vec<String>>> =
             Arc::new(std::sync::Mutex::new(Vec::new()));
         let seen_srv = Arc::clone(&seen_requests);
 
-        let base_url = spawn_mock_server(move |headers, body| {
+        let base_url = spawn_mock_server(move |headers, _body| {
             let ws_hits = Arc::clone(&ws_hits_srv);
             let seen = Arc::clone(&seen_srv);
             async move {
                 let first_line = headers.lines().next().unwrap_or("").to_string();
-                let lower = headers.to_ascii_lowercase();
-                seen.lock().unwrap().push(headers.clone());
+                seen.lock().unwrap().push(first_line.clone());
 
-                if first_line
-                    .starts_with("GET /v1/organizations/workspaces?include_default=true ")
-                {
+                if first_line.starts_with("GET /v1/organizations/workspaces") {
                     ws_hits.fetch_add(1, Ordering::SeqCst);
-                    assert!(lower.contains("x-api-key: sk-ant-org-key"));
-                    assert!(lower.contains("anthropic-version: 2026-10-21"));
-                    return http_json_response(
-                        "200 OK",
-                        &json!({
-                            "data": [
-                                {
-                                    "id": "wrkspc_archived_default",
-                                    "name": "Default",
-                                    "archived_at": "2026-01-15T00:00:00Z"
-                                },
-                                {
-                                    "id": "wrkspc_other_active",
-                                    "name": "Engineering",
-                                    "archived_at": null
-                                },
-                                {
-                                    "id": "wrkspc_default_active",
-                                    "name": "Default",
-                                    "archived_at": null
-                                }
-                            ]
-                        })
-                        .to_string(),
-                    );
+                    return http_json_response("200 OK", &json!({ "data": [] }).to_string());
                 }
 
-                // Require `anthropic-workspace-id: wrkspc_default_active` on all API calls.
-                if !lower.contains("anthropic-workspace-id: wrkspc_default_active") {
-                    return http_json_response(
-                        "400 Bad Request",
-                        &json!({
-                            "type": "error",
-                            "error": {
-                                "type": "invalid_request_error",
-                                "message": "This API key is not scoped to a workspace, so this request must include the anthropic-workspace-id header with the ID of the workspace to use."
-                            }
-                        })
-                        .to_string(),
+                http_json_response(
+                    "400 Bad Request",
+                    &json!({
+                        "type": "error",
+                        "error": {
+                            "type": "invalid_request_error",
+                            "message": "This API key is not scoped to a workspace, so this request must include the anthropic-workspace-id header with the ID of the workspace to use."
+                        }
+                    })
+                    .to_string(),
+                )
+            }
+        })
+        .await;
+
+        let provider = AnthropicProvider::new(AnthropicConfig {
+            api_key: Some("sk-ant-org-key".to_string()),
+            api_base_url: base_url,
+            workspace_id: None,
+            ..AnthropicConfig::default()
+        })
+        .unwrap();
+        let cancel = CancellationToken::new();
+
+        let assert_workspace_guidance = |err: BrainError, label: &str| match err {
+            BrainError::ApiError { status, message } => {
+                assert_eq!(status, 400, "{label}: expected HTTP 400");
+                let lower = message.to_ascii_lowercase();
+                assert!(
+                    lower.contains("workspace-scoped") && lower.contains("claude console"),
+                    "{label}: expected workspace-scoped key recommendation, got: {message}"
+                );
+                assert!(
+                    message.contains("anthropic_workspace_id")
+                        && message.contains("ANTHROPIC_WORKSPACE_ID"),
+                    "{label}: expected explicit workspace config fallback, got: {message}"
+                );
+            }
+            other => panic!("{label}: expected ApiError 400, got {other:?}"),
+        };
+
+        // 1. stream_round -> HTTP 400 with actionable guidance, ZERO workspace discovery calls.
+        let err1 = provider
+            .stream_round(
+                &BrainRoundRequest {
+                    system_prompt: "Brief.".to_string(),
+                    messages: vec![BrainRoundMessage::User {
+                        text: "hello".to_string(),
+                    }],
+                    tools: Vec::new(),
+                },
+                None,
+                &cancel,
+            )
+            .await
+            .unwrap_err();
+        assert_workspace_guidance(err1, "stream_round");
+
+        // 2. generate_text -> HTTP 400 with actionable guidance, ZERO workspace discovery calls.
+        let err2 = provider
+            .generate_text("follow up", None, Some(32), &cancel)
+            .await
+            .unwrap_err();
+        assert_workspace_guidance(err2, "generate_text");
+
+        // 3. validate_model -> HTTP 400 with actionable guidance, ZERO workspace discovery calls.
+        let err3 = provider.validate_model().await.unwrap_err();
+        assert_workspace_guidance(err3, "validate_model");
+
+        assert_eq!(
+            ws_list_hits.load(Ordering::SeqCst),
+            0,
+            "AnthropicProvider MUST NEVER call /v1/organizations/workspaces"
+        );
+        let reqs = seen_requests.lock().unwrap();
+        assert_eq!(reqs.len(), 3);
+        assert!(reqs
+            .iter()
+            .all(|r| !r.contains("/v1/organizations/workspaces")));
+    }
+
+    #[tokio::test]
+    async fn anthropic_effort_validation_enforces_allowed_values_and_claude_thinking_modes() {
+        // 1. Unrecognized non-empty effort values rejected fail-closed with allowed list.
+        for bad in ["turbo", "minimal", "none", "extreme"] {
+            let err = AnthropicProvider::new(AnthropicConfig {
+                api_key: Some("sk-ant-effort".to_string()),
+                model: "claude-opus-5-5".to_string(),
+                effort: Some(bad.to_string()),
+                ..AnthropicConfig::default()
+            })
+            .unwrap_err();
+            match err {
+                BrainError::ClientInit(msg) => {
+                    assert!(
+                        msg.contains("low, medium, high, xhigh, max"),
+                        "expected allowed list for '{bad}', got: {msg}"
                     );
                 }
+                other => panic!("expected ClientInit error for '{bad}', got {other:?}"),
+            }
+        }
 
-                if first_line.starts_with("GET /v1/models/") {
-                    return http_json_response(
-                        "200 OK",
-                        &json!({ "id": "claude-haiku-5-5", "display_name": "Claude Haiku 5.5" })
-                            .to_string(),
-                    );
-                }
+        // 2. Haiku (thinking disabled) rejects xhigh and max fail-closed; accepts low/medium/high.
+        for rejected in ["xhigh", "max", "XHIGH", "MAX"] {
+            let err = AnthropicProvider::new(AnthropicConfig {
+                api_key: Some("sk-ant-effort".to_string()),
+                model: "claude-haiku-5-5".to_string(),
+                effort: Some(rejected.to_string()),
+                ..AnthropicConfig::default()
+            })
+            .unwrap_err();
+            assert!(
+                matches!(err, BrainError::ClientInit(ref m) if m.contains("disabled") && m.contains("claude-opus-5-5")),
+                "expected Haiku ClientInit error for '{rejected}', got {err:?}"
+            );
+        }
+        for allowed in ["low", "medium", "high", "HIGH"] {
+            assert!(
+                AnthropicProvider::new(AnthropicConfig {
+                    api_key: Some("sk-ant-effort".to_string()),
+                    model: "claude-haiku-5-5".to_string(),
+                    effort: Some(allowed.to_string()),
+                    ..AnthropicConfig::default()
+                })
+                .is_ok(),
+                "expected Haiku to accept '{allowed}'"
+            );
+        }
 
+        // 3. Sonnet (thinking between_tools) rejects xhigh and max fail-closed; accepts low/medium/high.
+        for rejected in ["xhigh", "max"] {
+            let err = AnthropicProvider::new(AnthropicConfig {
+                api_key: Some("sk-ant-effort".to_string()),
+                model: "claude-sonnet-5-5".to_string(),
+                effort: Some(rejected.to_string()),
+                ..AnthropicConfig::default()
+            })
+            .unwrap_err();
+            assert!(
+                matches!(err, BrainError::ClientInit(ref m) if m.contains("between_tools") && m.contains("claude-opus-5-5")),
+                "expected Sonnet ClientInit error for '{rejected}', got {err:?}"
+            );
+        }
+        for allowed in ["low", "medium", "high"] {
+            let p = AnthropicProvider::new(AnthropicConfig {
+                api_key: Some("sk-ant-effort".to_string()),
+                model: "claude-sonnet-5-5".to_string(),
+                effort: Some(allowed.to_string()),
+                ..AnthropicConfig::default()
+            })
+            .unwrap();
+            assert_eq!(
+                p.current_thinking_level().await.as_deref(),
+                Some(format!("between_tools:{allowed}").as_str())
+            );
+        }
+
+        // 4. Opus (thinking adaptive) accepts all 5 effort values and normalizes case.
+        for allowed in ["low", "medium", "high", "xhigh", "max", "XHIGH", "Max"] {
+            let p = AnthropicProvider::new(AnthropicConfig {
+                api_key: Some("sk-ant-effort".to_string()),
+                model: "claude-opus-5-5".to_string(),
+                effort: Some(allowed.to_string()),
+                ..AnthropicConfig::default()
+            })
+            .unwrap();
+            let norm = allowed.to_ascii_lowercase();
+            assert_eq!(
+                p.current_thinking_level().await.as_deref(),
+                Some(format!("adaptive:{norm}").as_str())
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn anthropic_sonnet_between_tools_two_round_thinking_replay_and_barge_in_history_edit() {
+        let captured_bodies: Arc<std::sync::Mutex<Vec<Value>>> =
+            Arc::new(std::sync::Mutex::new(Vec::new()));
+        let cap_srv = Arc::clone(&captured_bodies);
+        let req_idx = Arc::new(AtomicUsize::new(0));
+        let idx_srv = Arc::clone(&req_idx);
+
+        let base_url = spawn_mock_server(move |_headers, body| {
+            let cap = Arc::clone(&cap_srv);
+            let idx = Arc::clone(&idx_srv);
+            async move {
                 let parsed: Value = serde_json::from_str(&body).unwrap();
-                if parsed.get("stream") == Some(&Value::Bool(true)) {
-                    http_anthropic_sse_response(&[
+                cap.lock().unwrap().push(parsed);
+                match idx.fetch_add(1, Ordering::SeqCst) {
+                    // Turn 1 Round 1: Sonnet `between_tools` emits signed thinking + redacted_thinking + file_find tool_use.
+                    0 => http_anthropic_sse_response(&[
                         (
                             "message_start",
                             json!({
                                 "type": "message_start",
-                                "message": { "id": "msg_retry", "role": "assistant", "content": [], "usage": { "input_tokens": 12, "output_tokens": 1 } }
+                                "message": {
+                                    "id": "msg_sonnet_r1",
+                                    "role": "assistant",
+                                    "content": [],
+                                    "usage": { "input_tokens": 180, "cache_creation_input_tokens": 4200, "output_tokens": 1 }
+                                }
+                            }),
+                        ),
+                        (
+                            "content_block_start",
+                            json!({
+                                "type": "content_block_start",
+                                "index": 0,
+                                "content_block": { "type": "thinking", "thinking": "", "signature": "" }
+                            }),
+                        ),
+                        (
+                            "content_block_delta",
+                            json!({
+                                "type": "content_block_delta",
+                                "index": 0,
+                                "delta": { "type": "thinking_delta", "thinking": "Search local files for budget spreadsheet." }
+                            }),
+                        ),
+                        (
+                            "content_block_delta",
+                            json!({
+                                "type": "content_block_delta",
+                                "index": 0,
+                                "delta": { "type": "signature_delta", "signature": "sig-sonnet-bt-001" }
+                            }),
+                        ),
+                        ("content_block_stop", json!({ "type": "content_block_stop", "index": 0 })),
+                        (
+                            "content_block_start",
+                            json!({
+                                "type": "content_block_start",
+                                "index": 1,
+                                "content_block": { "type": "redacted_thinking", "data": "redacted-sonnet-bt-002" }
+                            }),
+                        ),
+                        ("content_block_stop", json!({ "type": "content_block_stop", "index": 1 })),
+                        (
+                            "content_block_start",
+                            json!({
+                                "type": "content_block_start",
+                                "index": 2,
+                                "content_block": {
+                                    "type": "tool_use",
+                                    "id": "toolu_sonnet_find",
+                                    "name": "file_find",
+                                    "input": {}
+                                }
+                            }),
+                        ),
+                        (
+                            "content_block_delta",
+                            json!({
+                                "type": "content_block_delta",
+                                "index": 2,
+                                "delta": { "type": "input_json_delta", "partial_json": "{\"query\":\"budget\"}" }
+                            }),
+                        ),
+                        ("content_block_stop", json!({ "type": "content_block_stop", "index": 2 })),
+                        (
+                            "message_delta",
+                            json!({
+                                "type": "message_delta",
+                                "delta": { "stop_reason": "tool_use" },
+                                "usage": { "output_tokens": 44 }
+                            }),
+                        ),
+                        ("message_stop", json!({ "type": "message_stop" })),
+                    ]),
+                    // Turn 1 Round 2: final answer after replaying signed thinking + tool_result.
+                    1 => http_anthropic_sse_response(&[
+                        (
+                            "message_start",
+                            json!({
+                                "type": "message_start",
+                                "message": {
+                                    "id": "msg_sonnet_r2",
+                                    "role": "assistant",
+                                    "content": [],
+                                    "usage": { "input_tokens": 90, "cache_read_input_tokens": 4200, "output_tokens": 1 }
+                                }
                             }),
                         ),
                         (
@@ -3328,7 +3340,7 @@ mod tests {
                             json!({
                                 "type": "content_block_delta",
                                 "index": 0,
-                                "delta": { "type": "text_delta", "text": "Discovered workspace." }
+                                "delta": { "type": "text_delta", "text": "I found 2026_budget.xlsx and family_budget.csv." }
                             }),
                         ),
                         ("content_block_stop", json!({ "type": "content_block_stop", "index": 0 })),
@@ -3337,110 +3349,168 @@ mod tests {
                             json!({
                                 "type": "message_delta",
                                 "delta": { "stop_reason": "end_turn" },
-                                "usage": { "output_tokens": 3 }
+                                "usage": { "output_tokens": 14 }
                             }),
                         ),
                         ("message_stop", json!({ "type": "message_stop" })),
-                    ])
-                } else {
-                    http_json_response(
-                        "200 OK",
-                        &json!({
-                            "id": "msg_cached",
-                            "content": [{ "type": "text", "text": "Cached workspace reused." }],
-                            "stop_reason": "end_turn",
-                            "usage": { "input_tokens": 10, "output_tokens": 4 }
-                        })
-                        .to_string(),
-                    )
+                    ]),
+                    // Turn 2: after barge-in history edit, responds cleanly.
+                    _ => http_anthropic_sse_response(&[
+                        (
+                            "message_start",
+                            json!({
+                                "type": "message_start",
+                                "message": {
+                                    "id": "msg_sonnet_t2",
+                                    "role": "assistant",
+                                    "content": [],
+                                    "usage": { "input_tokens": 60, "cache_read_input_tokens": 4200, "output_tokens": 1 }
+                                }
+                            }),
+                        ),
+                        (
+                            "content_block_start",
+                            json!({
+                                "type": "content_block_start",
+                                "index": 0,
+                                "content_block": { "type": "text", "text": "" }
+                            }),
+                        ),
+                        (
+                            "content_block_delta",
+                            json!({
+                                "type": "content_block_delta",
+                                "index": 0,
+                                "delta": { "type": "text_delta", "text": "The first file was 2026_budget.xlsx." }
+                            }),
+                        ),
+                        ("content_block_stop", json!({ "type": "content_block_stop", "index": 0 })),
+                        (
+                            "message_delta",
+                            json!({
+                                "type": "message_delta",
+                                "delta": { "stop_reason": "end_turn" },
+                                "usage": { "output_tokens": 10 }
+                            }),
+                        ),
+                        ("message_stop", json!({ "type": "message_stop" })),
+                    ]),
                 }
             }
         })
         .await;
 
-        let provider = AnthropicProvider::new(AnthropicConfig {
-            api_key: Some("sk-ant-org-key".to_string()),
-            api_base_url: base_url,
-            workspace_id: None,
-            ..AnthropicConfig::default()
-        })
-        .unwrap();
-        let cancel = CancellationToken::new();
-
-        // Turn 1 (`stream_round`): 400 -> discovers Default workspace -> retries ONCE -> succeeds!
-        let out1 = provider
-            .stream_round(
-                &BrainRoundRequest {
-                    system_prompt: "Brief.".to_string(),
-                    messages: vec![BrainRoundMessage::User {
-                        text: "hello".to_string(),
-                    }],
-                    tools: Vec::new(),
-                },
-                None,
-                &cancel,
-            )
-            .await
-            .unwrap();
-        assert_eq!(out1.visible_text, "Discovered workspace.");
-        assert_eq!(ws_list_hits.load(Ordering::SeqCst), 1);
-
-        // Subsequent turns (`generate_text`, `stream_round`, `validate_model`) MUST reuse cached
-        // workspace ID immediately and NEVER re-query `/v1/organizations/workspaces`!
-        let out2 = provider
-            .generate_text("follow up", None, Some(32), &cancel)
-            .await
-            .unwrap();
-        assert_eq!(out2.text, "Cached workspace reused.");
-
-        let out3 = provider
-            .stream_round(
-                &BrainRoundRequest {
-                    system_prompt: "Brief.".to_string(),
-                    messages: vec![BrainRoundMessage::User {
-                        text: "second turn".to_string(),
-                    }],
-                    tools: Vec::new(),
-                },
-                None,
-                &cancel,
-            )
-            .await
-            .unwrap();
-        assert_eq!(out3.visible_text, "Discovered workspace.");
-
-        let info = provider.validate_model().await.unwrap();
-        assert_eq!(info.model_id, "claude-haiku-5-5");
-
+        let provider = Arc::new(
+            AnthropicProvider::new(AnthropicConfig {
+                api_key: Some("sk-ant-sonnet-bt".to_string()),
+                model: "claude-sonnet-5-5".to_string(),
+                api_base_url: base_url,
+                ..AnthropicConfig::default()
+            })
+            .unwrap(),
+        );
         assert_eq!(
-            ws_list_hits.load(Ordering::SeqCst),
-            1,
-            "workspace discovery must happen strictly once and be cached across subsequent turns"
+            provider.current_thinking_level().await.as_deref(),
+            Some("between_tools")
         );
 
-        let reqs = seen_requests.lock().unwrap();
-        // 0: initial stream_round (no ws header -> 400)
-        // 1: GET /v1/organizations/workspaces?include_default=true
-        // 2: retried stream_round (with ws header -> 200)
-        // 3: generate_text (with cached ws header -> 200)
-        // 4: stream_round turn 2 (with cached ws header -> 200)
-        // 5: validate_model (with cached ws header -> 200)
-        assert_eq!(reqs.len(), 6);
-        assert!(!reqs[0].to_ascii_lowercase().contains("anthropic-workspace-id:"));
-        for req in &reqs[2..] {
-            assert!(req
-                .to_ascii_lowercase()
-                .contains("anthropic-workspace-id: wrkspc_default_active"));
+        let orch = BrainOrchestrator::with_provider(
+            Arc::clone(&provider) as Arc<dyn BrainProvider>,
+            OrchestratorConfig::default(),
+        );
+        let tools = vec![ToolSpec {
+            name: "file_find".to_string(),
+            description: "Find local files.".to_string(),
+            parameters: json!({
+                "type": "object",
+                "properties": { "query": { "type": "string" } },
+                "required": ["query"]
+            }),
+            risk: RiskClass::ReadOnly,
+        }];
+
+        // Turn 1: two-round tool turn.
+        let out1 = orch
+            .run_turn(
+                "find my budget spreadsheet",
+                &DesktopContext::default(),
+                &tools,
+                None,
+                CancellationToken::new(),
+                |call| async move {
+                    assert_eq!(call.name, "file_find");
+                    ToolResult {
+                        name: call.name,
+                        args: call.args,
+                        risk: RiskClass::ReadOnly,
+                        ok: true,
+                        exec_ms: 3,
+                        summary: "Found 2026_budget.xlsx and family_budget.csv.".to_string(),
+                        data: None,
+                    }
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            out1.reply_text,
+            "I found 2026_budget.xlsx and family_budget.csv."
+        );
+        assert_eq!(out1.thinking_level.as_deref(), Some("between_tools"));
+
+        // Simulate heard-only barge-in history edit after Turn 1.
+        orch.record_tts_interruption_with_context(
+            true,
+            Some("find my budget spreadsheet"),
+            &["I found 2026_budget.xlsx first.".to_string()],
+            vec![("file_find".to_string(), true)],
+            false,
+        )
+        .await;
+
+        // Turn 2: follow-up after history edit.
+        let out2 = orch
+            .run_turn(
+                "which file was first?",
+                &DesktopContext::default(),
+                &tools,
+                None,
+                CancellationToken::new(),
+                |_| async { unreachable!("no tools expected in turn 2") },
+            )
+            .await
+            .unwrap();
+        assert_eq!(out2.reply_text, "The first file was 2026_budget.xlsx.");
+
+        let bodies = captured_bodies.lock().unwrap();
+        assert_eq!(bodies.len(), 3);
+        for body in bodies.iter() {
+            assert_eq!(body["model"], "claude-sonnet-5-5");
+            assert_eq!(body["thinking"], json!({ "type": "between_tools" }));
         }
 
-        // Verify fallback when no workspace is named "Default": selects first non-archived workspace.
-        let fallback_ws = select_default_anthropic_workspace_id(&json!({
-            "data": [
-                { "id": "wrkspc_old", "name": "Old", "archived_at": "2025-01-01T00:00:00Z" },
-                { "id": "wrkspc_primary", "name": "Production", "archived_at": null },
-                { "id": "wrkspc_secondary", "name": "Staging", "archived_at": null }
-            ]
-        }));
-        assert_eq!(fallback_ws.as_deref(), Some("wrkspc_primary"));
+        // Round 2 MUST replay signed thinking + redacted_thinking + tool_use verbatim!
+        let r2_msgs = bodies[1]["messages"].as_array().unwrap();
+        assert_eq!(r2_msgs.len(), 3);
+        let r2_assistant = r2_msgs[1]["content"].as_array().unwrap();
+        assert_eq!(r2_assistant.len(), 3);
+        assert_eq!(r2_assistant[0]["type"], "thinking");
+        assert_eq!(
+            r2_assistant[0]["thinking"],
+            "Search local files for budget spreadsheet."
+        );
+        assert_eq!(r2_assistant[0]["signature"], "sig-sonnet-bt-001");
+        assert_eq!(r2_assistant[1]["type"], "redacted_thinking");
+        assert_eq!(r2_assistant[1]["data"], "redacted-sonnet-bt-002");
+        assert_eq!(r2_assistant[2]["type"], "tool_use");
+        assert_eq!(r2_assistant[2]["id"], "toolu_sonnet_find");
+
+        // Turn 2 after barge-in history edit MUST strip all thinking/signature/tool_use blocks!
+        let t2_msgs_str = bodies[2]["messages"].to_string();
+        assert!(!t2_msgs_str.contains("sig-sonnet-bt-001"));
+        assert!(!t2_msgs_str.contains("redacted-sonnet-bt-002"));
+        assert!(!t2_msgs_str.contains("toolu_sonnet_find"));
+        assert!(!t2_msgs_str.contains("\"thinking\""));
+        assert!(t2_msgs_str.contains("I found 2026_budget.xlsx first."));
     }
 }

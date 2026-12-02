@@ -3,7 +3,8 @@ use std::path::{Path, PathBuf};
 use thiserror::Error;
 
 use crate::types::{
-    default_config_path, default_ptt_wav_path, default_shell_plugin_manifest_path, Config,
+    default_config_path, default_ptt_wav_path, default_shell_plugin_manifest_path,
+    normalize_brain_effort, validate_anthropic_effort_for_model, BrainProviderKind, Config,
 };
 
 #[derive(Debug, Error)]
@@ -20,6 +21,8 @@ pub enum ConfigError {
         #[source]
         source: toml::de::Error,
     },
+    #[error("invalid config {path}: {reason}")]
+    Validation { path: PathBuf, reason: String },
 }
 
 /// Loads `Config` from `path_override`, `ORCA_CONFIG`, or `~/.config/orca/config.toml`,
@@ -88,11 +91,28 @@ fn load_config_inner(
     apply_env_overrides(&mut cfg, |k| std::env::var(k).ok());
     expand_config_paths(&mut cfg);
     normalize_config_values(&mut cfg);
+    validate_brain_config(&mut cfg).map_err(|reason| ConfigError::Validation {
+        path: config_path.clone(),
+        reason,
+    })?;
     Ok(cfg)
 }
 
 fn normalize_config_values(cfg: &mut Config) {
     cfg.audio.chime_volume = cfg.audio.effective_chime_volume();
+}
+
+/// Validates and normalizes `[brain]` fields (including `[brain].effort` against allowed values
+/// and Claude thinking-mode constraints).
+pub fn validate_brain_config(cfg: &mut Config) -> Result<(), String> {
+    let normalized_effort = if cfg.effective_brain_provider() == BrainProviderKind::Anthropic {
+        let effective_model = cfg.effective_brain_model();
+        validate_anthropic_effort_for_model(&effective_model, cfg.brain.effort.as_deref())?
+    } else {
+        normalize_brain_effort(cfg.brain.effort.as_deref())?
+    };
+    cfg.brain.effort = normalized_effort;
+    Ok(())
 }
 
 /// Pure helper used by `load_config` and unit tests so env overrides can be tested
@@ -1358,5 +1378,123 @@ api_key_env = "OPENROUTER_API_KEY"
             cfg_explicit.brain.anthropic_workspace_id.as_deref(),
             Some("wrkspc_toml_01")
         );
+    }
+
+    #[test]
+    fn brain_effort_validation_enforces_allowed_values_and_claude_thinking_modes() {
+        let dir = std::env::temp_dir().join(format!("orca-cfg-effort-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let write_and_load = |name: &str, body: &str| {
+            let p = dir.join(name);
+            std::fs::write(&p, body).unwrap();
+            load_config_read_only(Some(&p))
+        };
+
+        // 1. Unrecognized non-empty effort strings fail closed with clear error listing all 5 values.
+        for bad in ["turbo", "minimal", "none", "super", "extreme"] {
+            let err = write_and_load(
+                &format!("bad-{bad}.toml"),
+                &format!("[brain]\nprovider = \"anthropic\"\nmodel = \"claude-opus-5-5\"\neffort = \"{bad}\"\n"),
+            )
+            .unwrap_err();
+            let msg = err.to_string();
+            assert!(
+                matches!(err, ConfigError::Parse { .. }),
+                "expected Parse error for invalid effort '{bad}', got {err:?}"
+            );
+            assert!(
+                msg.contains("low, medium, high, xhigh, max"),
+                "error for '{bad}' must list allowed efforts, got: {msg}"
+            );
+
+            // Also verify direct in-memory `validate_brain_config` catches invalid effort strings.
+            let mut mem_cfg = Config::default();
+            mem_cfg.brain.effort = Some(bad.to_string());
+            let mem_err = validate_brain_config(&mut mem_cfg).unwrap_err();
+            assert!(mem_err.contains("low, medium, high, xhigh, max"));
+        }
+
+        // 2. Whitespace-only effort normalizes to None; mixed-case effort normalizes to lowercase.
+        let cfg_blank = write_and_load(
+            "blank.toml",
+            "[brain]\nprovider = \"anthropic\"\nmodel = \"claude-haiku-5-5\"\neffort = \"   \"\n",
+        )
+        .unwrap();
+        assert_eq!(cfg_blank.brain.effort, None);
+
+        let cfg_upper = write_and_load(
+            "upper.toml",
+            "[brain]\nprovider = \"anthropic\"\nmodel = \"claude-sonnet-5-5\"\neffort = \"  HIGH \"\n",
+        )
+        .unwrap();
+        assert_eq!(cfg_upper.brain.effort.as_deref(), Some("high"));
+
+        // 3. Haiku (explicit and implicit default) rejects xhigh and max fail-closed.
+        for eff in ["xhigh", "max", "XHIGH", "Max"] {
+            let err_explicit = write_and_load(
+                &format!("haiku-{eff}.toml"),
+                &format!("[brain]\nprovider = \"anthropic\"\nmodel = \"claude-haiku-5-5\"\neffort = \"{eff}\"\n"),
+            )
+            .unwrap_err();
+            assert!(
+                matches!(err_explicit, ConfigError::Validation { .. }),
+                "expected Validation error for Haiku + '{eff}', got {err_explicit:?}"
+            );
+            let msg = err_explicit.to_string();
+            assert!(msg.contains("disabled") && msg.contains("claude-opus-5-5"), "got: {msg}");
+
+            let err_default_haiku = write_and_load(
+                &format!("haiku-default-{eff}.toml"),
+                &format!("[brain]\nprovider = \"anthropic\"\neffort = \"{eff}\"\n"),
+            )
+            .unwrap_err();
+            assert!(
+                matches!(err_default_haiku, ConfigError::Validation { .. }),
+                "expected Validation error for default Haiku + '{eff}', got {err_default_haiku:?}"
+            );
+        }
+
+        // 4. Sonnet rejects xhigh and max fail-closed.
+        for eff in ["xhigh", "max"] {
+            let err = write_and_load(
+                &format!("sonnet-{eff}.toml"),
+                &format!("[brain]\nprovider = \"anthropic\"\nmodel = \"claude-sonnet-5-5\"\neffort = \"{eff}\"\n"),
+            )
+            .unwrap_err();
+            assert!(
+                matches!(err, ConfigError::Validation { .. }),
+                "expected Validation error for Sonnet + '{eff}', got {err:?}"
+            );
+            let msg = err.to_string();
+            assert!(
+                msg.contains("between_tools") && msg.contains("claude-opus-5-5"),
+                "got: {msg}"
+            );
+        }
+
+        // 5. Haiku and Sonnet accept low, medium, high cleanly.
+        for model in ["claude-haiku-5-5", "claude-sonnet-5-5"] {
+            for eff in ["low", "medium", "high"] {
+                let cfg = write_and_load(
+                    &format!("{model}-{eff}.toml"),
+                    &format!("[brain]\nprovider = \"anthropic\"\nmodel = \"{model}\"\neffort = \"{eff}\"\n"),
+                )
+                .unwrap();
+                assert_eq!(cfg.brain.effort.as_deref(), Some(eff));
+            }
+        }
+
+        // 6. Opus accepts all 5 effort values (low, medium, high, xhigh, max).
+        for eff in ["low", "medium", "high", "xhigh", "max"] {
+            let cfg = write_and_load(
+                &format!("opus-{eff}.toml"),
+                &format!("[brain]\nprovider = \"anthropic\"\nmodel = \"claude-opus-5-5\"\neffort = \"{eff}\"\n"),
+            )
+            .unwrap();
+            assert_eq!(cfg.brain.effort.as_deref(), Some(eff));
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

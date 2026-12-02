@@ -2612,8 +2612,8 @@ fn reply_recalls_pasta_timer(reply: &str) -> bool {
 }
 
 async fn run_anthropic_live_smoke(api_key: String, tools: &[ToolSpec]) {
-    // Auto-discovers default workspace automatically when an org-level key is used
-    // and ANTHROPIC_WORKSPACE_ID is unset. NEVER log or print key or workspace ID.
+    // Uses a workspace-scoped API key (recommended) or explicit ANTHROPIC_WORKSPACE_ID.
+    // NEVER log or print API keys or workspace IDs.
     let provider: Arc<dyn BrainProvider> = Arc::new(
         AnthropicProvider::new(AnthropicConfig {
             api_key: Some(api_key),
@@ -3041,4 +3041,166 @@ async fn live_provider_session_and_web_search_smoke() {
     if let Some(key) = gemini_key {
         run_gemini_live_smoke(key).await;
     }
+}
+
+#[tokio::test]
+#[ignore = "requires live ANTHROPIC_API_KEY in environment"]
+async fn live_claude_sonnet_between_tools_thinking_replay_smoke() {
+    let Some(api_key) = read_non_empty_env("ANTHROPIC_API_KEY") else {
+        eprintln!(
+            "ANTHROPIC_API_KEY not found in environment; skipping live claude-sonnet-5-5 between_tools thinking-replay smoke test."
+        );
+        return;
+    };
+
+    let tools = gemini_tool_declarations();
+    assert_eq!(tools.len(), EXPECTED_LLM_TOOL_COUNT);
+
+    let raw_provider: Arc<dyn BrainProvider> = Arc::new(
+        AnthropicProvider::new(AnthropicConfig {
+            api_key: Some(api_key),
+            model: "claude-sonnet-5-5".to_string(),
+            workspace_id: read_non_empty_env("ANTHROPIC_WORKSPACE_ID"),
+            ..AnthropicConfig::default()
+        })
+        .expect("init live claude-sonnet-5-5 AnthropicProvider"),
+    );
+
+    assert_eq!(
+        raw_provider.current_thinking_level().await.as_deref(),
+        Some("between_tools"),
+        "claude-sonnet-5-5 must use thinking mode between_tools by default"
+    );
+
+    let model_info = raw_provider
+        .validate_model()
+        .await
+        .expect("Anthropic validate_model for claude-sonnet-5-5 should succeed");
+    assert!(
+        !model_info.model_id.trim().is_empty(),
+        "Anthropic validate_model returned empty model_id"
+    );
+
+    let timed = Arc::new(TimedBrainProvider::new(Arc::clone(&raw_provider)));
+    let orch = BrainOrchestrator::with_provider(
+        Arc::clone(&timed) as Arc<dyn BrainProvider>,
+        OrchestratorConfig::default(),
+    );
+    let desktop = eval_desktop_context();
+    let prompt_extras = eval_prompt_context();
+    let runner = Arc::new(SimulatedToolRunner::new(SimScenario::Standard));
+
+    // Turn 1: two-round tool turn ("find my budget spreadsheet" -> file_find -> Round 2 replays
+    // any signed thinking / redacted_thinking blocks verbatim via ADR-085 raw_assistant_turn -> final answer).
+    timed.reset_turn_timing();
+    let t1_utterance = "find my budget spreadsheet";
+    let t1_policy = LlmTurnPolicy::new(t1_utterance, Vec::new());
+    let runner_t1 = Arc::clone(&runner);
+    let turn1 = orch
+        .run_turn_with_policy(
+            t1_utterance,
+            &desktop,
+            &prompt_extras,
+            &tools,
+            &t1_policy,
+            None,
+            CancellationToken::new(),
+            move |call| {
+                let runner_cb = Arc::clone(&runner_t1);
+                async move { runner_cb.execute(call) }
+            },
+        )
+        .await
+        .expect("claude-sonnet-5-5 two-round tool turn should succeed");
+    let (_, t1_rounds) = timed.take_turn_elapsed_us();
+    assert!(!turn1.cancelled, "Sonnet Turn 1 unexpectedly cancelled");
+    assert!(
+        !turn1.reply_text.trim().is_empty(),
+        "Sonnet Turn 1 returned empty reply"
+    );
+    assert!(
+        t1_rounds >= 2,
+        "Sonnet Turn 1 must execute at least 2 model rounds (tool call + replay), got {t1_rounds}"
+    );
+    let t1_executed = runner.executed_calls();
+    assert!(
+        t1_executed.iter().any(|c| c.name == "file_find" && c.ok),
+        "Sonnet Turn 1 must execute file_find; executed={t1_executed:?}"
+    );
+    assert_eq!(
+        orch.history_len().await,
+        1,
+        "Sonnet Turn 1 must commit 1 turn to ConversationHistory"
+    );
+
+    // Simulate a heard-only TTS barge-in history edit modifying Turn 1's assistant text.
+    let heard_snippet =
+        if turn1.reply_text.trim() == "I found 2026_budget.xlsx and family_budget.csv." {
+            "I found two budget spreadsheets: 2026_budget.xlsx and family_budget.csv."
+        } else {
+            "I found 2026_budget.xlsx and family_budget.csv."
+        };
+    let t1_tool_summary: Vec<(String, bool)> = t1_executed
+        .iter()
+        .map(|c| (c.name.clone(), c.ok))
+        .collect();
+    orch.record_tts_interruption_with_context(
+        true,
+        Some(t1_utterance),
+        &[heard_snippet.to_string()],
+        t1_tool_summary,
+        false,
+    )
+    .await;
+    assert_eq!(
+        orch.history_len().await,
+        1,
+        "heard-only barge-in edit must keep 1 turn in ConversationHistory"
+    );
+
+    // Turn 2: proves finished turns strip thinking blocks cleanly and never trigger
+    // Anthropic's edited-history HTTP 400!
+    let t2_utterance = "which file was first?";
+    let t2_policy = LlmTurnPolicy::new(t2_utterance, Vec::new());
+    let runner_t2 = Arc::clone(&runner);
+    let turn2 = orch
+        .run_turn_with_policy(
+            t2_utterance,
+            &desktop,
+            &prompt_extras,
+            &tools,
+            &t2_policy,
+            None,
+            CancellationToken::new(),
+            move |call| {
+                let runner_cb = Arc::clone(&runner_t2);
+                async move { runner_cb.execute(call) }
+            },
+        )
+        .await
+        .expect("claude-sonnet-5-5 Turn 2 after barge-in history edit must succeed with zero HTTP 400");
+    assert!(!turn2.cancelled, "Sonnet Turn 2 unexpectedly cancelled");
+    assert!(
+        !turn2.reply_text.trim().is_empty(),
+        "Sonnet Turn 2 returned empty reply"
+    );
+    let t2_lower = turn2.reply_text.to_ascii_lowercase();
+    assert!(
+        t2_lower.contains("2026") && t2_lower.contains("budget"),
+        "Sonnet Turn 2 must recall 2026_budget.xlsx as the first file; reply={:?}",
+        turn2.reply_text
+    );
+    assert_eq!(
+        orch.history_len().await,
+        2,
+        "Sonnet Turn 2 must commit cleanly to ConversationHistory"
+    );
+
+    println!(
+        "[live-smoke] provider=anthropic model={} thinking={} rounds={} history_edit_ok=true cache_read_tokens={}",
+        raw_provider.model_id(),
+        turn1.thinking_level.as_deref().unwrap_or("unknown"),
+        t1_rounds,
+        turn2.cache_read_tokens.unwrap_or(0)
+    );
 }

@@ -306,7 +306,7 @@
     </div>
     <div class="note">
       <h3>Your choice of brain — and use a paid key on Gemini.</h3>
-      <p>Orca works with <strong>Gemini</strong> (default <code>gemini-3.5-flash-lite</code>, which also powers the 230 ms turn gate), <strong>Anthropic Claude</strong> (default <code>claude-haiku-5-5</code> with prompt caching and built-in web search), <strong>OpenAI</strong> (default <code>gpt-6-luna</code> via the stateless Responses API with <code>store: false</code> and built-in web search), or any <strong>OpenAI-compatible</strong> endpoint like Ollama or LM Studio.</p>
+      <p>Orca works with <strong>Gemini</strong> (default <code>gemini-3.5-flash-lite</code>, which also powers the 230 ms turn gate), <strong>Anthropic Claude</strong> (verified default <code>claude-haiku-5-5</code> with prompt caching and built-in web search — use a workspace-scoped API key for least privilege, never an org-level key), <strong>OpenAI</strong> (default <code>gpt-6-luna</code> via the stateless Responses API with <code>store: false</code> and built-in web search), or any <strong>OpenAI-compatible</strong> endpoint like Ollama or LM Studio.</p>
       <p>If you use Gemini, pick a paid key with billing enabled: on Google’s free tier, requests may be used to improve Google’s models, including by human reviewers, whereas paid-tier requests aren’t used for training. For even more privacy, turn on privacy mode: it keeps clipboard text out of your history and switches off screen reading.</p>
       <p>Because wake word, speech-to-text, Kokoro’s voice, embeddings, routines and built-in commands all run locally, cloud usage is tiny: a real week of daily use on Gemini (337 requests) cost $0.39, about 6 cents a day. You can check your own spend anytime with <code>orca-ctl usage</code>.</p>
     </div>
@@ -337,7 +337,7 @@
         <ul class="plain">
           <li>Omarchy: Arch Linux with Hyprland, PipeWire and omarchy-shell</li>
           <li>Superwhisper for Linux, from Omarchy’s package repository — its free tier includes unlimited offline transcription with Whisper and Cohere models (no paid Pro plan required)</li>
-          <li>An API key for your chosen brain — <strong>Gemini</strong> (<code class="inline">GEMINI_API_KEY</code>, default <code class="inline">gemini-3.5-flash-lite</code>, ~$0.06/day in real use and also powers the 230 ms turn gate; use a paid key so requests aren’t used for training), <strong>Anthropic Claude</strong> (<code class="inline">ANTHROPIC_API_KEY</code>, default <code class="inline">claude-haiku-5-5</code> with prompt caching and built-in web search), <strong>OpenAI</strong> (<code class="inline">OPENAI_API_KEY</code>, default <code class="inline">gpt-6-luna</code>, stateless <code class="inline">store: false</code> with built-in web search), or any <code class="inline">openai_compatible</code> endpoint</li>
+          <li>An API key for your chosen brain — <strong>Gemini</strong> (<code class="inline">GEMINI_API_KEY</code>, default <code class="inline">gemini-3.5-flash-lite</code>, ~$0.06/day in real use and also powers the 230 ms turn gate; use a paid key so requests aren’t used for training), <strong>Anthropic Claude</strong> (<code class="inline">ANTHROPIC_API_KEY</code>, verified default <code class="inline">claude-haiku-5-5</code> with prompt caching and built-in web search — use a workspace-scoped API key, never an org-level key), <strong>OpenAI</strong> (<code class="inline">OPENAI_API_KEY</code>, default <code class="inline">gpt-6-luna</code>, stateless <code class="inline">store: false</code> with built-in web search), or any <code class="inline">openai_compatible</code> endpoint</li>
           <li>The Rust toolchain, to build Orca</li>
           <li>bubblewrap, and passt so coding jobs can’t reach services on your machine</li>
         </ul>
@@ -374,7 +374,17 @@ hyprctl reload &amp;&amp; hyprctl configerrors</code></pre>
           <span class="step-num" aria-hidden="true">3</span>
           <div class="step-body">
             <h3>Add your API key</h3>
-            <p>Put <code class="inline">GEMINI_API_KEY=your-key</code> in <code class="inline">~/.config/orca/env</code> (or set <code class="inline">ANTHROPIC_API_KEY</code> / <code class="inline">OPENAI_API_KEY</code> and pick <code class="inline">provider</code> under <code class="inline">[brain]</code> in <code class="inline">~/.config/orca/config.toml</code>), then run <code class="inline nowrap">systemctl --user restart orcad</code>.</p>
+            <p>Write one plain <code class="inline">KEY=value</code> per line in <code class="inline">~/.config/orca/env</code> (<strong>no <code class="inline">export</code> prefix</strong> — systemd <code class="inline">EnvironmentFile</code> rejects <code class="inline">export</code> lines and logs the rejected line to the system journal). Use <code class="inline">&gt;&gt;</code> when adding <code class="inline">ANTHROPIC_API_KEY</code> (create a workspace-scoped key, never an org-level key) or <code class="inline">OPENAI_API_KEY</code> so <code class="inline">GEMINI_API_KEY</code> stays intact for the fast Decisions turn gate, then run <code class="inline nowrap">chmod 600 ~/.config/orca/env</code>, <code class="inline nowrap">orca-ctl doctor</code>, and <code class="inline nowrap">systemctl --user restart orcad</code>.</p>
+            <div class="code">
+              <div class="code-head"><span>Terminal</span><button type="button" class="copy" data-copy="code-env">Copy</button></div>
+              <pre><code id="code-env">printf 'GEMINI_API_KEY=your-key-here\n' &gt; ~/.config/orca/env
+# Optional — append Claude (workspace-scoped key) or OpenAI without wiping GEMINI_API_KEY:
+# printf 'ANTHROPIC_API_KEY=your-workspace-scoped-key\n' &gt;&gt; ~/.config/orca/env
+# printf 'OPENAI_API_KEY=your-key-here\n' &gt;&gt; ~/.config/orca/env
+chmod 600 ~/.config/orca/env
+orca-ctl doctor
+systemctl --user restart orcad</code></pre>
+            </div>
           </div>
         </li>
         <li class="step">
@@ -420,7 +430,7 @@ hyprctl reload &amp;&amp; hyprctl configerrors</code></pre>
       </details>
       <details>
         <summary>Can Claude, OpenAI or a local model be the brain instead of Gemini?</summary>
-        <p>Yes. Set <code>provider</code> under <code>[brain]</code> in <code>~/.config/orca/config.toml</code> to <code>gemini</code> (default <code>gemini-3.5-flash-lite</code>), <code>anthropic</code> (default <code>claude-haiku-5-5</code> with prompt caching and built-in web search), <code>openai</code> (default <code>gpt-6-luna</code> via the stateless Responses API with <code>store: false</code> and built-in web search), or <code>openai_compatible</code> for Ollama, LM Studio, or another gateway. Keeping a <code>GEMINI_API_KEY</code> also enables the optional 230 ms turn gate. Claude Code, Codex and agy still handle background coding jobs independently.</p>
+        <p>Yes. Set <code>provider</code> under <code>[brain]</code> in <code>~/.config/orca/config.toml</code> to <code>gemini</code> (default <code>gemini-3.5-flash-lite</code>), <code>anthropic</code> (verified default <code>claude-haiku-5-5</code> with prompt caching and built-in web search — use a workspace-scoped API key for least privilege, never an org-level key), <code>openai</code> (default <code>gpt-6-luna</code> via the stateless Responses API with <code>store: false</code> and built-in web search), or <code>openai_compatible</code> for Ollama, LM Studio, or another gateway. Keeping a <code>GEMINI_API_KEY</code> (append extra keys with <code>&gt;&gt;</code> in <code>~/.config/orca/env</code>, plain <code>KEY=value</code> with no <code>export</code> prefix) also enables the optional 230 ms turn gate. Claude Code, Codex and agy still handle background coding jobs independently.</p>
       </details>
       <details>
         <summary>Which browsers work?</summary>

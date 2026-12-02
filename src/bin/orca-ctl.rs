@@ -152,6 +152,8 @@ enum Command {
     NewTopic,
     /// Show live daemon status
     Status,
+    /// Run read-only configuration and `~/.config/orca/env` diagnostics without printing secrets
+    Doctor,
     /// Print p50/p95 latencies, T0 hit rate, and token totals from ledger
     Stats,
     /// Show recent turns from the telemetry ledger
@@ -534,6 +536,12 @@ async fn main() -> ExitCode {
             None => Config::load_or_default(),
         };
         return handle_audio_aec_status(&cfg, *print_config, cli.json);
+    }
+
+    // 100% client-side, strictly read-only configuration & `~/.config/orca/env` diagnostics:
+    // never connects to `orcad`, never creates `~/.config/orca`, and never prints secret values.
+    if matches!(&cli.command, Command::Doctor) {
+        return handle_doctor(cli.config.as_deref(), cli.json);
     }
 
     let active_config_path = cli
@@ -949,7 +957,9 @@ async fn main() -> ExitCode {
                 Duration::from_secs(10),
             ),
         },
-        Command::DownloadModels { .. } | Command::Audio { .. } => unreachable!("handled above"),
+        Command::DownloadModels { .. } | Command::Audio { .. } | Command::Doctor => {
+            unreachable!("handled above")
+        }
     };
 
     let resp = match send_request(&cfg.ipc.socket_path, &req, timeout).await {
@@ -2157,6 +2167,305 @@ fn resolve_cli_export_path(raw: &std::path::Path) -> Result<PathBuf, String> {
         return Err("export output path must include a file name".to_string());
     }
     Ok(cleaned)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
+enum DoctorStatus {
+    Pass,
+    Info,
+    Warn,
+    Fail,
+}
+
+impl DoctorStatus {
+    fn tag(self) -> &'static str {
+        match self {
+            Self::Pass => "PASS",
+            Self::Info => "INFO",
+            Self::Warn => "WARN",
+            Self::Fail => "FAIL",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+struct DoctorCheckResult {
+    name: String,
+    status: DoctorStatus,
+    summary: String,
+    issues: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+struct DoctorReport {
+    ok: bool,
+    checks: Vec<DoctorCheckResult>,
+}
+
+fn default_orca_env_path() -> PathBuf {
+    expand_tilde(Path::new("~/.config/orca/env"))
+}
+
+fn is_valid_env_file_identifier(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    !bytes.is_empty()
+        && bytes.len() <= 128
+        && matches!(bytes[0], b'A'..=b'Z' | b'a'..=b'z' | b'_')
+        && bytes
+            .iter()
+            .all(|b| matches!(b, b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'_'))
+}
+
+fn sanitize_env_identifier(raw: &str) -> String {
+    if is_valid_env_file_identifier(raw) {
+        raw.to_string()
+    } else {
+        "<unknown>".to_string()
+    }
+}
+
+/// Validates `~/.config/orca/env` strictly WITHOUT ever printing, logging, or returning
+/// anything after `=` (or any malformed token).
+fn check_orca_env_file(path: &Path) -> DoctorCheckResult {
+    let display_path = sanitize_terminal_text(&path.display().to_string());
+
+    if let Err(err) = std::fs::symlink_metadata(path) {
+        if err.kind() == std::io::ErrorKind::NotFound {
+            return DoctorCheckResult {
+                name: "env_file".to_string(),
+                status: DoctorStatus::Info,
+                summary: format!("{display_path} not present (optional; skipped)"),
+                issues: Vec::new(),
+            };
+        }
+        return DoctorCheckResult {
+            name: "env_file".to_string(),
+            status: DoctorStatus::Fail,
+            summary: format!("{display_path} could not be inspected"),
+            issues: vec![format!("metadata error: {}", sanitize_terminal_text(&err.to_string()))],
+        };
+    }
+
+    let meta = match std::fs::metadata(path) {
+        Ok(m) => m,
+        Err(err) => {
+            return DoctorCheckResult {
+                name: "env_file".to_string(),
+                status: DoctorStatus::Fail,
+                summary: format!("{display_path} is not accessible"),
+                issues: vec![format!("stat error: {}", sanitize_terminal_text(&err.to_string()))],
+            };
+        }
+    };
+
+    if !meta.is_file() {
+        return DoctorCheckResult {
+            name: "env_file".to_string(),
+            status: DoctorStatus::Fail,
+            summary: format!("{display_path} is not a regular file"),
+            issues: vec!["expected a regular file at ~/.config/orca/env".to_string()],
+        };
+    }
+
+    let mut failures: Vec<String> = Vec::new();
+    let mut warnings: Vec<String> = Vec::new();
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = meta.permissions().mode() & 0o777;
+        if mode & 0o077 != 0 {
+            warnings.push(format!(
+                "permissions are {mode:04o} (group/other access enabled); run `chmod 600 {display_path}`"
+            ));
+        }
+    }
+
+    let file = match std::fs::File::open(path) {
+        Ok(f) => f,
+        Err(err) => {
+            failures.push(format!(
+                "failed to open env file: {}",
+                sanitize_terminal_text(&err.to_string())
+            ));
+            let mut issues = failures;
+            issues.extend(warnings);
+            return DoctorCheckResult {
+                name: "env_file".to_string(),
+                status: DoctorStatus::Fail,
+                summary: format!("{display_path} could not be read"),
+                issues,
+            };
+        }
+    };
+
+    let reader = std::io::BufReader::new(file);
+    for (idx, line_res) in std::io::BufRead::lines(reader).enumerate() {
+        let line_num = idx + 1;
+        let line = match line_res {
+            Ok(l) => l,
+            Err(_) => {
+                failures.push(format!(
+                    "line {line_num}: unreadable non-UTF-8 entry — expected plain KEY=value."
+                ));
+                continue;
+            }
+        };
+        let trimmed = if idx == 0 {
+            line.trim_start_matches('\u{feff}').trim()
+        } else {
+            line.trim()
+        };
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+
+        if let Some(after_export) = trimmed
+            .strip_prefix("export ")
+            .or_else(|| trimmed.strip_prefix("export\t"))
+        {
+            // Extract ONLY the variable name before '='; NEVER inspect or include any value.
+            let raw_key = after_export
+                .trim_start()
+                .split_once('=')
+                .map(|(k, _)| k.trim())
+                .unwrap_or("");
+            let var_name = sanitize_env_identifier(raw_key);
+            failures.push(format!(
+                "line {line_num} ({var_name}) starts with 'export' — systemd EnvironmentFile rejects 'export' lines and writes the raw line to journald; rewrite as plain KEY=value and rotate the exposed key."
+            ));
+            continue;
+        }
+
+        match trimmed.split_once('=') {
+            None => {
+                failures.push(format!(
+                    "line {line_num}: malformed entry (missing '=') — expected plain KEY=value."
+                ));
+            }
+            Some((raw_key, _value_never_logged)) => {
+                if !is_valid_env_file_identifier(raw_key) {
+                    failures.push(format!(
+                        "line {line_num}: invalid environment variable name before '=' — expected plain KEY=value."
+                    ));
+                }
+            }
+        }
+    }
+
+    let (status, summary) = if !failures.is_empty() {
+        (
+            DoctorStatus::Fail,
+            format!("{display_path} has {} syntax issue(s)", failures.len()),
+        )
+    } else if !warnings.is_empty() {
+        (
+            DoctorStatus::Warn,
+            format!("{display_path} syntax ok, but permissions are too open"),
+        )
+    } else {
+        (
+            DoctorStatus::Pass,
+            format!("{display_path} valid (plain KEY=value, mode 0600)"),
+        )
+    };
+
+    let mut issues = failures;
+    issues.extend(warnings);
+    DoctorCheckResult {
+        name: "env_file".to_string(),
+        status,
+        summary,
+        issues,
+    }
+}
+
+fn check_config_file(config_path: &Path, explicit_path: bool) -> DoctorCheckResult {
+    let display_path = sanitize_terminal_text(&config_path.display().to_string());
+    if !explicit_path && !config_path.exists() {
+        return DoctorCheckResult {
+            name: "config".to_string(),
+            status: DoctorStatus::Info,
+            summary: format!("{display_path} not present (using built-in defaults)"),
+            issues: Vec::new(),
+        };
+    }
+
+    match load_config_read_only(Some(config_path)) {
+        Ok(cfg) => DoctorCheckResult {
+            name: "config".to_string(),
+            status: DoctorStatus::Pass,
+            summary: format!(
+                "{display_path} valid (brain={} model={})",
+                cfg.effective_brain_provider(),
+                sanitize_terminal_text(&cfg.effective_brain_model())
+            ),
+            issues: Vec::new(),
+        },
+        Err(err) => DoctorCheckResult {
+            name: "config".to_string(),
+            status: DoctorStatus::Fail,
+            summary: format!("{display_path} failed validation"),
+            issues: vec![sanitize_terminal_text(&err.to_string())],
+        },
+    }
+}
+
+fn run_doctor(config_path: &Path, explicit_config: bool, env_path: &Path) -> DoctorReport {
+    let checks = vec![
+        check_config_file(config_path, explicit_config),
+        check_orca_env_file(env_path),
+    ];
+    let ok = checks.iter().all(|c| c.status != DoctorStatus::Fail);
+    DoctorReport { ok, checks }
+}
+
+fn format_doctor_report(report: &DoctorReport) -> String {
+    let mut out = String::from("Orca Doctor\n");
+    for check in &report.checks {
+        out.push_str(&format!(
+            "[{}] {}: {}\n",
+            check.status.tag(),
+            check.name,
+            check.summary
+        ));
+        for issue in &check.issues {
+            out.push_str(&format!("  - {issue}\n"));
+        }
+    }
+    out
+}
+
+fn handle_doctor(config_arg: Option<&Path>, as_json: bool) -> ExitCode {
+    let env_config = std::env::var_os("ORCA_CONFIG")
+        .filter(|v| !v.is_empty())
+        .map(|v| expand_tilde(Path::new(&v)));
+    let explicit_config = config_arg.is_some() || env_config.is_some();
+    let active_config_path = config_arg
+        .map(expand_tilde)
+        .or(env_config)
+        .unwrap_or_else(default_config_path);
+    let env_path = default_orca_env_path();
+
+    let report = run_doctor(&active_config_path, explicit_config, &env_path);
+    if as_json {
+        match serde_json::to_string_pretty(&report) {
+            Ok(s) => println!("{s}"),
+            Err(err) => {
+                eprintln!("error: failed to format JSON: {err}");
+                return ExitCode::FAILURE;
+            }
+        }
+    } else {
+        print!("{}", format_doctor_report(&report));
+    }
+
+    if report.ok {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    }
 }
 
 fn handle_audio_aec_status(cfg: &Config, print_config: bool, as_json: bool) -> ExitCode {
@@ -3906,6 +4215,164 @@ mod tests {
             }
             other => panic!("expected IpcResponse::Usage, got {other:?}"),
         }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn doctor_checks_env_file_formatting_permissions_and_never_leaks_secrets() {
+        #[cfg(unix)]
+        use std::os::unix::fs::PermissionsExt;
+
+        // 0. CLI parsing for `orca-ctl doctor` and `orca-ctl doctor --json`.
+        let parsed = Cli::try_parse_from(["orca-ctl", "doctor"]).expect("parse doctor");
+        assert!(!parsed.json);
+        assert!(matches!(parsed.command, Command::Doctor));
+
+        let parsed_json =
+            Cli::try_parse_from(["orca-ctl", "doctor", "--json"]).expect("parse doctor --json");
+        assert!(parsed_json.json);
+        assert!(matches!(parsed_json.command, Command::Doctor));
+
+        let dir = std::env::temp_dir().join(format!("orca-ctl-doctor-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // 1. Missing env file skips cleanly with Info and 0 issues.
+        let missing_env = dir.join("missing.env");
+        let missing_res = check_orca_env_file(&missing_env);
+        assert_eq!(missing_res.status, DoctorStatus::Info);
+        assert!(missing_res.issues.is_empty());
+
+        // 2. Valid plain KEY=value + comments + blank lines (mode 0600) -> PASS (0 issues).
+        let valid_env = dir.join("valid.env");
+        std::fs::write(
+            &valid_env,
+            "# Orca keys\n\nGEMINI_API_KEY=gem-secret-do-not-print-111\nANTHROPIC_API_KEY=sk-ant-valid-secret-222\nOPENAI_API_KEY=sk-openai-valid-secret-333\n",
+        )
+        .unwrap();
+        #[cfg(unix)]
+        std::fs::set_permissions(&valid_env, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+        let valid_res = check_orca_env_file(&valid_env);
+        assert_eq!(valid_res.status, DoctorStatus::Pass);
+        assert_eq!(valid_res.issues.len(), 0);
+        let valid_report = DoctorReport {
+            ok: true,
+            checks: vec![valid_res],
+        };
+        let valid_out = format_doctor_report(&valid_report);
+        assert!(!valid_out.contains("gem-secret-do-not-print-111"));
+        assert!(!valid_out.contains("sk-ant-valid-secret-222"));
+        assert!(!valid_out.contains("sk-openai-valid-secret-333"));
+
+        // 3. Overly open Unix permissions (0644) warn `chmod 600`.
+        #[cfg(unix)]
+        {
+            let open_env = dir.join("open.env");
+            std::fs::write(&open_env, "GEMINI_API_KEY=gem-secret-open-perm\n").unwrap();
+            std::fs::set_permissions(&open_env, std::fs::Permissions::from_mode(0o644)).unwrap();
+            let open_res = check_orca_env_file(&open_env);
+            assert_eq!(open_res.status, DoctorStatus::Warn);
+            assert_eq!(open_res.issues.len(), 1);
+            assert!(open_res.issues[0].contains("chmod 600"));
+            assert!(!open_res.issues[0].contains("gem-secret-open-perm"));
+        }
+
+        // 4. `export ANTHROPIC_API_KEY=sk-ant-super-secret-value-999` -> FAIL naming line + var,
+        //    and ZERO secret value leaked anywhere in text or JSON output!
+        let export_env = dir.join("export.env");
+        std::fs::write(
+            &export_env,
+            "# bad shell-style export\nexport ANTHROPIC_API_KEY=sk-ant-super-secret-value-999\nexport\tOPENAI_API_KEY=sk-proj-tab-secret-888\nexport invalid-name=sk-bad-ident-secret-777\n",
+        )
+        .unwrap();
+        #[cfg(unix)]
+        std::fs::set_permissions(&export_env, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+        let export_res = check_orca_env_file(&export_env);
+        assert_eq!(export_res.status, DoctorStatus::Fail);
+        assert_eq!(export_res.issues.len(), 3);
+        let export_report = DoctorReport {
+            ok: false,
+            checks: vec![export_res.clone()],
+        };
+        let export_text = format_doctor_report(&export_report);
+        let export_json = serde_json::to_string_pretty(&export_report).unwrap();
+        assert!(export_text.contains("line 2 (ANTHROPIC_API_KEY)"));
+        assert!(export_text.contains("line 3 (OPENAI_API_KEY)"));
+        assert!(export_text.contains("line 4 (<unknown>)"));
+        assert!(export_text.contains("journald"));
+        assert!(!export_text.contains("sk-ant-super-secret-value-999"));
+        assert!(!export_json.contains("sk-ant-super-secret-value-999"));
+        assert!(!export_text.contains("sk-proj-tab-secret-888"));
+        assert!(!export_json.contains("sk-proj-tab-secret-888"));
+        assert!(!export_text.contains("sk-bad-ident-secret-777"));
+        assert!(!export_json.contains("sk-bad-ident-secret-777"));
+
+        // 5. Malformed line without `=` and invalid key before `=` -> FAIL naming line ONLY,
+        //    with zero value leaked!
+        let malformed_env = dir.join("malformed.env");
+        std::fs::write(
+            &malformed_env,
+            "GEMINI_API_KEY=ok-key-123\nsk-ant-raw-pasted-secret-no-equals-555\n123INVALID=secret-after-invalid-key-666\nBAD KEY=secret-space-key-777\n",
+        )
+        .unwrap();
+        #[cfg(unix)]
+        std::fs::set_permissions(&malformed_env, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+        let mal_res = check_orca_env_file(&malformed_env);
+        assert_eq!(mal_res.status, DoctorStatus::Fail);
+        assert_eq!(mal_res.issues.len(), 3);
+        let mal_report = DoctorReport {
+            ok: false,
+            checks: vec![mal_res],
+        };
+        let mal_text = format_doctor_report(&mal_report);
+        let mal_json = serde_json::to_string_pretty(&mal_report).unwrap();
+        assert!(mal_text.contains("line 2:"));
+        assert!(mal_text.contains("line 3:"));
+        assert!(mal_text.contains("line 4:"));
+        for secret in [
+            "ok-key-123",
+            "sk-ant-raw-pasted-secret-no-equals-555",
+            "secret-after-invalid-key-666",
+            "secret-space-key-777",
+            "123INVALID",
+            "BAD KEY",
+        ] {
+            assert!(
+                !mal_text.contains(secret),
+                "malformed diagnostic text leaked '{secret}': {mal_text}"
+            );
+            assert!(
+                !mal_json.contains(secret),
+                "malformed diagnostic JSON leaked '{secret}': {mal_json}"
+            );
+        }
+
+        // 6. Full `run_doctor` integrates config validation + env check cleanly.
+        let valid_cfg = dir.join("config.toml");
+        std::fs::write(
+            &valid_cfg,
+            "[brain]\nprovider = \"anthropic\"\nmodel = \"claude-haiku-5-5\"\neffort = \"low\"\n",
+        )
+        .unwrap();
+        let full_ok = run_doctor(&valid_cfg, true, &valid_env);
+        assert!(full_ok.ok);
+        assert_eq!(full_ok.checks.len(), 2);
+        assert_eq!(full_ok.checks[0].status, DoctorStatus::Pass);
+        assert_eq!(full_ok.checks[1].status, DoctorStatus::Pass);
+
+        let bad_cfg = dir.join("bad_config.toml");
+        std::fs::write(
+            &bad_cfg,
+            "[brain]\nprovider = \"anthropic\"\nmodel = \"claude-haiku-5-5\"\neffort = \"xhigh\"\n",
+        )
+        .unwrap();
+        let full_bad = run_doctor(&bad_cfg, true, &export_env);
+        assert!(!full_bad.ok);
+        assert_eq!(full_bad.checks[0].status, DoctorStatus::Fail);
+        assert_eq!(full_bad.checks[1].status, DoctorStatus::Fail);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

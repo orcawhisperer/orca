@@ -1,6 +1,8 @@
 # Orca v0 configuration — copy to ~/.config/orca/config.toml (dir chmod 700)
-# Secrets: prefer exporting GEMINI_API_KEY in ~/.config/orca/env (chmod 600)
-# or your shell environment rather than writing it into this file.
+# Secrets: store API keys in ~/.config/orca/env (chmod 600) rather than writing them
+# into this file. One KEY=value per line in ~/.config/orca/env (no 'export' prefix —
+# systemd EnvironmentFile rejects 'export' lines and writes the rejected line,
+# including the key, to the system journal).
 #
 # PRIVACY NOTE (Gemini Free Tier vs Paid Tier):
 #   - Tier-0 exact commands run 100% locally and never contact Gemini.
@@ -29,14 +31,14 @@ hyprland_escape_submap = "orca_active"
 # model = "gemini-3.5-flash-lite"   # Default for gemini
 # thinking_level = "MINIMAL"
 #
-# Example 2 — Anthropic Claude 5.5 (reads ANTHROPIC_API_KEY by default):
+# Example 2 — Anthropic Claude 5.5 (reads ANTHROPIC_API_KEY by default; use a workspace-scoped API key):
 # [brain]
 # provider = "anthropic"
-# model = "claude-haiku-5-5"        # Fast voice default; or "claude-sonnet-5-5" / "claude-opus-5-5"
+# model = "claude-haiku-5-5"        # Verified fast voice default; also supports "claude-sonnet-5-5" / "claude-opus-5-5"
 # # api_key = ""                    # Precedence: explicit non-empty [brain].api_key -> [brain].api_key_env -> provider default env var (GEMINI_API_KEY, ANTHROPIC_API_KEY, OPENAI_API_KEY)
 # # api_key_env = "ANTHROPIC_API_KEY"
-# # anthropic_workspace_id = ""     # Optional (or ANTHROPIC_WORKSPACE_ID env); workspace-scoped keys don't need it, org-level keys auto-discover "Default"
-# # effort = "low"                  # Optional reasoning effort override ("low" | "medium" | "high")
+# # anthropic_workspace_id = ""     # Optional (or ANTHROPIC_WORKSPACE_ID env); strongly prefer a workspace-scoped API key (least privilege, no header needed; never an org-level key)
+# # effort = "low"                  # Optional reasoning effort ("low" | "medium" | "high"; claude-opus-* also supports "xhigh" | "max")
 # # max_output_tokens = 1024
 # # timeout_secs = 20
 # # max_history_turns = 6

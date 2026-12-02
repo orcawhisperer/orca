@@ -296,6 +296,57 @@ impl FromStr for BrainProviderKind {
     }
 }
 
+/// Allowed canonical `[brain].effort` reasoning effort values (case-insensitive, normalized to lowercase).
+pub const ALLOWED_BRAIN_EFFORTS: &[&str] = &["low", "medium", "high", "xhigh", "max"];
+
+/// Validates and normalizes an optional `[brain].effort` string.
+///
+/// Empty/whitespace strings normalize to `Ok(None)`. Non-empty values are matched
+/// case-insensitively against `low`, `medium`, `high`, `xhigh`, and `max` and returned
+/// normalized to lowercase.
+pub fn normalize_brain_effort(raw: Option<&str>) -> Result<Option<String>, String> {
+    let Some(trimmed) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    let lower = trimmed.to_ascii_lowercase();
+    if ALLOWED_BRAIN_EFFORTS.contains(&lower.as_str()) {
+        Ok(Some(lower))
+    } else {
+        Err(format!(
+            "invalid brain.effort '{trimmed}' (expected one of: low, medium, high, xhigh, max)"
+        ))
+    }
+}
+
+/// Validates `[brain].effort` against both the allowed effort set and Anthropic Claude thinking modes.
+///
+/// - Rejects any unrecognized non-empty effort value (allowed: `low, medium, high, xhigh, max`).
+/// - Rejects `"xhigh"` and `"max"` fail-closed for `claude-haiku-*` (thinking `disabled`) and
+///   `claude-sonnet-*` (thinking `between_tools`), which only support `low`, `medium`, or `high`.
+/// - Allows all 5 values (`low`, `medium`, `high`, `xhigh`, `max`) for `claude-opus-*` (`adaptive`).
+pub fn validate_anthropic_effort_for_model(
+    model_id: &str,
+    raw_effort: Option<&str>,
+) -> Result<Option<String>, String> {
+    let Some(effort) = normalize_brain_effort(raw_effort)? else {
+        return Ok(None);
+    };
+    let lower_model = model_id.trim().to_ascii_lowercase();
+    if matches!(effort.as_str(), "xhigh" | "max") {
+        if lower_model.starts_with("claude-haiku-") {
+            return Err(format!(
+                "invalid brain.effort '{effort}' for model '{model_id}': Claude Haiku uses thinking mode 'disabled' and supports effort 'low', 'medium', or 'high' ('xhigh'/'max' require adaptive thinking such as claude-opus-5-5)"
+            ));
+        }
+        if lower_model.starts_with("claude-sonnet-") {
+            return Err(format!(
+                "invalid brain.effort '{effort}' for model '{model_id}': Claude Sonnet uses thinking mode 'between_tools' and supports effort 'low', 'medium', or 'high' ('xhigh'/'max' require adaptive thinking such as claude-opus-5-5)"
+            ));
+        }
+    }
+    Ok(Some(effort))
+}
+
 fn deserialize_optional_brain_api_key_env<'de, D>(
     deserializer: D,
 ) -> Result<Option<String>, D::Error>
@@ -316,6 +367,14 @@ where
         )));
     }
     Ok(Some(trimmed.to_string()))
+}
+
+fn deserialize_optional_brain_effort<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let opt = Option::<String>::deserialize(deserializer)?;
+    normalize_brain_effort(opt.as_deref()).map_err(serde::de::Error::custom)
 }
 
 /// Provider-agnostic LLM brain configuration under `[brain]`.
@@ -339,13 +398,16 @@ pub struct BrainConfig {
     pub api_key_env: Option<String>,
     /// Optional custom API base URL (e.g. `http://127.0.0.1:11434/v1` for local Ollama or a proxy).
     pub base_url: Option<String>,
-    /// Optional Anthropic workspace ID sent via `anthropic-workspace-id` for org-level API keys
-    /// (workspace-scoped keys do not need this; org-level keys also auto-discover `"Default"`).
+    /// Optional explicit Anthropic workspace ID sent via `anthropic-workspace-id`.
+    /// Strongly prefer a workspace-scoped Anthropic API key (least privilege; requires no
+    /// workspace header) rather than an org-level key.
     #[serde(default)]
     pub anthropic_workspace_id: Option<String>,
     /// Optional provider thinking level override (e.g. `"MINIMAL"`, `"BUDGET_0"`, `"disabled"`).
     pub thinking_level: Option<String>,
-    /// Optional reasoning effort override (e.g. `"low"`, `"medium"`, `"high"`).
+    /// Optional reasoning effort override (`"low"`, `"medium"`, `"high"`, `"xhigh"`, `"max"`;
+    /// Claude Haiku/Sonnet support `"low"`, `"medium"`, or `"high"`, while Opus supports all 5).
+    #[serde(default, deserialize_with = "deserialize_optional_brain_effort")]
     pub effort: Option<String>,
     /// Optional per-request HTTP timeout override in seconds.
     pub timeout_secs: Option<u64>,

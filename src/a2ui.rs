@@ -26,6 +26,8 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use uuid::Uuid;
 
+pub use crate::codec::sanitize_single_line;
+use crate::codec::{is_bidi_control, truncate_chars_ellipsis};
 use crate::events::CrashTriageAssessment;
 use crate::types::{JobEffort, SubmitJobRequest};
 
@@ -1356,13 +1358,6 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     diff == 0
 }
 
-fn is_bidi_control(c: char) -> bool {
-    matches!(
-        c,
-        '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
-    )
-}
-
 fn has_disallowed_single_line_chars(s: &str) -> bool {
     s.chars().any(|c| c.is_control() || is_bidi_control(c))
 }
@@ -1370,40 +1365,6 @@ fn has_disallowed_single_line_chars(s: &str) -> bool {
 fn has_disallowed_multiline_chars(s: &str) -> bool {
     s.chars()
         .any(|c| (c.is_control() && c != '\n' && c != '\t') || is_bidi_control(c))
-}
-
-/// Sanitizes single-line A2UI text fields: strips control & bidi override characters, collapses
-/// whitespace, and bounds output to `<= max_chars` Unicode scalar characters.
-/// Preserves literal `<` and `>` for `Text.PlainText` rendering.
-pub fn sanitize_single_line(input: &str, max_chars: usize) -> String {
-    if max_chars == 0 || input.is_empty() {
-        return String::new();
-    }
-    let mut out = String::with_capacity(input.len().min(max_chars.saturating_mul(4)));
-    let mut prev_space = true;
-    for ch in input.chars() {
-        let mapped = match ch {
-            '\n' | '\r' | '\t' => Some(' '),
-            c if c.is_control() || is_bidi_control(c) => None,
-            c => Some(c),
-        };
-        let Some(c) = mapped else {
-            continue;
-        };
-        if c == ' ' {
-            if !prev_space {
-                out.push(' ');
-                prev_space = true;
-            }
-        } else {
-            out.push(c);
-            prev_space = false;
-        }
-    }
-    while out.ends_with(' ') {
-        out.pop();
-    }
-    truncate_chars_ellipsis(&out, max_chars)
 }
 
 /// Sanitizes multi-line `CodeBlock` text (e.g. unified git diffs): normalizes `\r\n` -> `\n`,
@@ -1474,22 +1435,6 @@ pub fn sanitize_copy_text(input: &str, max_bytes: usize) -> String {
         out.push(ch);
     }
     out.trim_matches('\n').to_string()
-}
-
-fn truncate_chars_ellipsis(input: &str, max_chars: usize) -> String {
-    let count = input.chars().count();
-    if count <= max_chars {
-        return input.to_string();
-    }
-    if max_chars == 1 {
-        return "…".to_string();
-    }
-    let mut out: String = input.chars().take(max_chars - 1).collect();
-    while out.ends_with(' ') {
-        out.pop();
-    }
-    out.push('…');
-    out
 }
 
 /// Strictly validates an [`A2UiSurface`] against schema, bounds, ID syntax, nonce format,

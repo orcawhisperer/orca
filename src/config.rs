@@ -1,4 +1,3 @@
-use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::sync::Mutex;
@@ -6,6 +5,7 @@ use std::sync::Mutex;
 use thiserror::Error;
 
 use crate::brain::build_brain_from_config;
+use crate::fs_safe;
 use crate::types::{
     default_config_path, default_ptt_wav_path, default_shell_plugin_manifest_path,
     normalize_brain_effort, validate_anthropic_effort_for_model, BrainConfig, BrainProviderKind,
@@ -1080,31 +1080,10 @@ pub fn persist_glow_mode(config_path: &Path, mode: GlowMode) -> Result<(), Confi
 }
 
 fn reject_symlink_components(path: &Path) -> Result<(), ConfigError> {
-    let mut prefix = PathBuf::new();
-    for comp in path.components() {
-        prefix.push(comp.as_os_str());
-        match std::fs::symlink_metadata(&prefix) {
-            Ok(meta) => {
-                if meta.file_type().is_symlink() {
-                    return Err(ConfigError::Io {
-                        path: path.to_path_buf(),
-                        source: std::io::Error::new(
-                            std::io::ErrorKind::InvalidInput,
-                            format!("refusing symlink path component '{}'", prefix.display()),
-                        ),
-                    });
-                }
-            }
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-            Err(source) => {
-                return Err(ConfigError::Io {
-                    path: path.to_path_buf(),
-                    source,
-                });
-            }
-        }
-    }
-    Ok(())
+    fs_safe::reject_symlink_path(path).map_err(|source| ConfigError::Io {
+        path: path.to_path_buf(),
+        source,
+    })
 }
 
 fn read_existing_config_no_symlink(path: &Path) -> Result<String, ConfigError> {
@@ -1150,83 +1129,10 @@ fn read_existing_config_no_symlink(path: &Path) -> Result<String, ConfigError> {
 }
 
 fn write_atomic_0600_no_symlink(path: &Path, bytes: &[u8]) -> Result<(), ConfigError> {
-    reject_symlink_components(path)?;
-    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-        let existed = parent.exists();
-        std::fs::create_dir_all(parent).map_err(|source| ConfigError::Io {
-            path: path.to_path_buf(),
-            source,
-        })?;
-        #[cfg(unix)]
-        if !existed || parent.file_name().and_then(|n| n.to_str()) == Some("orca") {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700)).map_err(
-                |source| ConfigError::Io {
-                    path: path.to_path_buf(),
-                    source,
-                },
-            )?;
-        }
-    }
-    reject_symlink_components(path)?;
-
-    let file_name = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("config.toml");
-    let tmp_name = format!(
-        ".{file_name}.tmp.{}.{}",
-        std::process::id(),
-        uuid::Uuid::new_v4().simple()
-    );
-    let tmp_path = match path.parent().filter(|p| !p.as_os_str().is_empty()) {
-        Some(dir) => dir.join(tmp_name),
-        None => PathBuf::from(tmp_name),
-    };
-
-    let write_res = (|| -> Result<(), ConfigError> {
-        let mut opts = std::fs::OpenOptions::new();
-        opts.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600);
-        }
-        let mut file = opts.open(&tmp_path).map_err(|source| ConfigError::Io {
-            path: path.to_path_buf(),
-            source,
-        })?;
-        file.write_all(bytes).map_err(|source| ConfigError::Io {
-            path: path.to_path_buf(),
-            source,
-        })?;
-        file.flush().map_err(|source| ConfigError::Io {
-            path: path.to_path_buf(),
-            source,
-        })?;
-        let _ = file.sync_all();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            file.set_permissions(std::fs::Permissions::from_mode(0o600))
-                .map_err(|source| ConfigError::Io {
-                    path: path.to_path_buf(),
-                    source,
-                })?;
-        }
-        drop(file);
-        reject_symlink_components(path)?;
-        std::fs::rename(&tmp_path, path).map_err(|source| ConfigError::Io {
-            path: path.to_path_buf(),
-            source,
-        })?;
-        Ok(())
-    })();
-
-    if write_res.is_err() {
-        let _ = std::fs::remove_file(&tmp_path);
-    }
-    write_res
+    fs_safe::write_atomic_0600_synced(path, bytes).map_err(|source| ConfigError::Io {
+        path: path.to_path_buf(),
+        source,
+    })
 }
 
 fn fallback_table_upsert_string_keys(

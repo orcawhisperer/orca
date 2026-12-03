@@ -356,34 +356,7 @@ pub(crate) const STDERR_DRAIN_TIMEOUT: Duration = Duration::from_millis(500);
 /// Maximum streamed response bytes buffered in memory before truncating to `MAX_FULL_RESPONSE_BYTES`.
 pub(crate) const MAX_STREAMED_BUFFER_BYTES: usize = MAX_FULL_RESPONSE_BYTES * 2;
 
-pub(crate) fn find_in_path(binary: &str) -> Option<PathBuf> {
-    let path_var = std::env::var_os("PATH")?;
-    for dir in std::env::split_paths(&path_var) {
-        let candidate = dir.join(binary);
-        if is_executable_file(&candidate) {
-            return Some(candidate);
-        }
-    }
-    None
-}
-
-pub(crate) fn is_executable_file(path: &Path) -> bool {
-    let Ok(meta) = std::fs::metadata(path) else {
-        return false;
-    };
-    if !meta.is_file() {
-        return false;
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        meta.permissions().mode() & 0o111 != 0
-    }
-    #[cfg(not(unix))]
-    {
-        true
-    }
-}
+pub(crate) use crate::fs_safe::{find_in_path, is_executable_file};
 
 /// Resolves `uwsm-app` for launching detached Wayland terminals as transient user systemd
 /// services (`uwsm-app -t service`) so opened terminals outlive `orcad.service` restarts and do
@@ -1079,11 +1052,15 @@ pub(crate) async fn collect_stderr_bounded(
 
 #[cfg(unix)]
 pub(crate) mod sys {
-    pub const SIGTERM: i32 = 15;
-    pub const SIGKILL: i32 = 9;
+    pub const SIGKILL: i32 = crate::fs_safe::SIGKILL;
 
-    extern "C" {
-        pub fn kill(pid: i32, sig: i32) -> i32;
+    /// Raw POSIX `kill(2)` wrapper backed by [`crate::fs_safe::kill_raw`].
+    ///
+    /// # Safety
+    /// Caller must ensure `pid` / process group `-pgid` targets an owned subprocess rather than
+    /// unrelated processes or PID `0` / `-1`.
+    pub unsafe fn kill(pid: i32, sig: i32) -> i32 {
+        crate::fs_safe::kill_raw(pid, sig)
     }
 }
 
@@ -1098,10 +1075,7 @@ pub(crate) async fn terminate_process_group(
     if let Some(raw_pid) = pid {
         if let Ok(pgid) = i32::try_from(raw_pid) {
             if pgid > 0 {
-                // SAFETY: `pgid` is the positive process group ID we spawned with `process_group(0)`.
-                unsafe {
-                    sys::kill(-pgid, sys::SIGTERM);
-                }
+                let _ = crate::fs_safe::signal_process_group(pgid, crate::fs_safe::SIGTERM);
             }
         }
     }
@@ -1114,10 +1088,7 @@ pub(crate) async fn terminate_process_group(
     if let Some(raw_pid) = pid {
         if let Ok(pgid) = i32::try_from(raw_pid) {
             if pgid > 0 {
-                // SAFETY: `pgid` is the positive process group ID we spawned with `process_group(0)`.
-                unsafe {
-                    sys::kill(-pgid, sys::SIGKILL);
-                }
+                let _ = crate::fs_safe::signal_process_group(pgid, crate::fs_safe::SIGKILL);
             }
         }
     }

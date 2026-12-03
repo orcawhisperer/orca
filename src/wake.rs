@@ -15,7 +15,7 @@ use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use ort::session::builder::GraphOptimizationLevel;
@@ -31,6 +31,13 @@ use tracing::{debug, info, warn};
 use crate::audio::{
     write_wav_i16, AudioRingBuffer, CaptureStream, CAPTURE_SAMPLE_RATE_HZ, OWW_FRAME_SAMPLES,
     VAD_FRAME_SAMPLES,
+};
+use crate::fs_safe;
+#[cfg(test)]
+use crate::ort_runtime::resolve_ort_candidates_with_env;
+pub use crate::ort_runtime::{
+    ensure_ort_initialized, ort_init_error, resolve_ort_candidates, ModelDownloadSpec,
+    DEFAULT_ORT_DYLIB_PATH, SYSTEM_ORT_DYLIB_PATH,
 };
 use crate::types::{AudioConfig, WakeAction, WakeConfig};
 
@@ -98,13 +105,6 @@ const MIC_MUTE_FALLBACK_POLL: Duration = Duration::from_secs(30);
 /// disk on every 32 ms frame.
 const SILERO_LAZY_LOAD_RETRY_BACKOFF: Duration = Duration::from_secs(30);
 
-/// System ONNX Runtime shared library path (preferred over third-party app bundles).
-pub const SYSTEM_ORT_DYLIB_PATH: &str = "/usr/lib/libonnxruntime.so";
-/// Bundled Superwhisper ONNX Runtime shared library path (used only as final fallback).
-pub const DEFAULT_ORT_DYLIB_PATH: &str = "/opt/superwhisper/lib/libonnxruntime.so";
-
-static ORT_INIT_RESULT: OnceLock<Result<PathBuf, String>> = OnceLock::new();
-
 #[derive(Debug, Error)]
 pub enum WakeError {
     #[error("ONNX Runtime initialization failed: {0}")]
@@ -117,14 +117,6 @@ pub enum WakeError {
     Io(#[from] std::io::Error),
     #[error("HTTP download error: {0}")]
     Http(String),
-}
-
-/// Metadata for downloading an ONNX model file on user command.
-#[derive(Debug, Clone, Copy)]
-pub struct ModelDownloadSpec {
-    pub filename: &'static str,
-    pub url: &'static str,
-    pub description: &'static str,
 }
 
 /// Hard upper bound on downloaded `silero_vad.onnx` bytes (10 MiB; upstream model is ~2 MiB).
@@ -284,21 +276,9 @@ where
 
     {
         use std::io::Write;
-        let mut opts = std::fs::OpenOptions::new();
-        opts.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600);
-        }
-        let mut file = opts.open(&tmp_path)?;
+        let mut file = fs_safe::create_new_file_0600_nofollow(&tmp_path)?;
         file.write_all(bytes)?;
         file.flush()?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
-        }
     }
 
     // Verify ONNX Runtime loads the downloaded model cleanly BEFORE atomic rename.
@@ -358,7 +338,7 @@ pub fn try_load_silero_vad(models_dir: &Path, ort_dylib_path: &Path) -> Option<S
             return None;
         }
     }
-    if let Some(Err(err)) = ORT_INIT_RESULT.get() {
+    if let Some(err) = ort_init_error() {
         warn!(error = %err, "ONNX Runtime unavailable for Silero VAD");
         return None;
     }
@@ -380,40 +360,8 @@ pub fn try_load_silero_vad(models_dir: &Path, ort_dylib_path: &Path) -> Option<S
 }
 
 fn reject_symlink_ancestors_and_leaf(dir: &Path, leaf: &Path) -> Result<(), WakeError> {
-    let mut prefix = PathBuf::new();
-    for comp in dir.components() {
-        prefix.push(comp.as_os_str());
-        match std::fs::symlink_metadata(&prefix) {
-            Ok(meta) => {
-                if meta.file_type().is_symlink() {
-                    return Err(WakeError::Io(std::io::Error::new(
-                        std::io::ErrorKind::InvalidInput,
-                        format!(
-                            "refusing to write through symlink path component '{}'",
-                            prefix.display()
-                        ),
-                    )));
-                }
-            }
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-            Err(err) => return Err(WakeError::Io(err)),
-        }
-    }
-    match std::fs::symlink_metadata(leaf) {
-        Ok(meta) => {
-            if meta.file_type().is_symlink() {
-                return Err(WakeError::Io(std::io::Error::new(
-                    std::io::ErrorKind::InvalidInput,
-                    format!(
-                        "refusing to overwrite symlink destination '{}'",
-                        leaf.display()
-                    ),
-                )));
-            }
-        }
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-        Err(err) => return Err(WakeError::Io(err)),
-    }
+    fs_safe::reject_symlink_path(dir).map_err(WakeError::Io)?;
+    fs_safe::reject_symlink_path(leaf).map_err(WakeError::Io)?;
     Ok(())
 }
 
@@ -454,101 +402,6 @@ pub async fn download_wake_models(models_dir: &Path) -> Result<Vec<PathBuf>, Wak
         downloaded.push(dest);
     }
     Ok(downloaded)
-}
-
-/// Initializes ONNX Runtime dynamically once per process.
-///
-/// Resolution order:
-/// 1. `ORT_DYLIB_PATH` environment variable (if set and non-empty)
-/// 2. Explicit `configured_path` (if non-empty)
-/// 3. `/usr/lib/libonnxruntime.so` (system ONNX Runtime package)
-/// 4. `~/.local/share/orca/lib/libonnxruntime.so` (user-local Orca ORT copy)
-/// 5. `/opt/superwhisper/lib/libonnxruntime.so` (Superwhisper fallback)
-pub fn ensure_ort_initialized(configured_path: &Path) -> Result<PathBuf, String> {
-    ORT_INIT_RESULT
-        .get_or_init(|| {
-            let candidates = resolve_ort_candidates(configured_path);
-            let Some(chosen) = candidates.iter().find(|p| p.is_file()).cloned() else {
-                let checked = candidates
-                    .iter()
-                    .map(|p| p.display().to_string())
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                return Err(format!("libonnxruntime.so not found (checked {checked})"));
-            };
-
-            let builder = ort::init_from(&chosen).map_err(|err| {
-                format!(
-                    "failed to load ONNX Runtime from {}: {err}",
-                    chosen.display()
-                )
-            })?;
-            let _ = builder.with_name("orca").commit();
-            info!(ort_dylib = %chosen.display(), "initialized ONNX Runtime dynamically");
-            Ok(chosen)
-        })
-        .clone()
-}
-
-/// Returns the cached fatal ONNX Runtime initialization error, if [`ensure_ort_initialized`]
-/// has already failed in this process. Never triggers dynamic library loading.
-pub fn ort_init_error() -> Option<String> {
-    ORT_INIT_RESULT
-        .get()
-        .and_then(|res| res.as_ref().err().cloned())
-}
-
-/// Computes the ordered `libonnxruntime.so` candidate paths for dynamic loading.
-pub fn resolve_ort_candidates(configured_path: &Path) -> Vec<PathBuf> {
-    resolve_ort_candidates_with_env(
-        configured_path,
-        std::env::var("ORT_DYLIB_PATH").ok().as_deref(),
-        std::env::var("XDG_DATA_HOME").ok().as_deref(),
-        std::env::var("HOME").ok().as_deref(),
-    )
-}
-
-fn resolve_ort_candidates_with_env(
-    configured_path: &Path,
-    env_ort_path: Option<&str>,
-    xdg_data_home: Option<&str>,
-    home: Option<&str>,
-) -> Vec<PathBuf> {
-    let mut out = Vec::with_capacity(5);
-    let mut push_unique = |path: PathBuf| {
-        if !path.as_os_str().is_empty() && !out.contains(&path) {
-            out.push(path);
-        }
-    };
-
-    if let Some(env_path) = env_ort_path.map(str::trim).filter(|s| !s.is_empty()) {
-        push_unique(PathBuf::from(env_path));
-    }
-    if !configured_path.as_os_str().is_empty() {
-        push_unique(configured_path.to_path_buf());
-    }
-    push_unique(PathBuf::from(SYSTEM_ORT_DYLIB_PATH));
-
-    if let Some(xdg) = xdg_data_home.map(str::trim).filter(|s| !s.is_empty()) {
-        push_unique(
-            PathBuf::from(xdg)
-                .join("orca")
-                .join("lib")
-                .join("libonnxruntime.so"),
-        );
-    } else if let Some(h) = home.map(str::trim).filter(|s| !s.is_empty()) {
-        push_unique(
-            PathBuf::from(h)
-                .join(".local")
-                .join("share")
-                .join("orca")
-                .join("lib")
-                .join("libonnxruntime.so"),
-        );
-    }
-
-    push_unique(PathBuf::from(DEFAULT_ORT_DYLIB_PATH));
-    out
 }
 
 /// Resolved ONNX file paths for the wake-word pipeline.
@@ -1865,7 +1718,7 @@ impl SileroVadSession {
     /// Returns `true` if a loaded session was released.
     ///
     /// Callers that guard this session with a mutex should release the lock before calling
-    /// [`crate::embed::trim_glibc_heap`] to reclaim freed glibc heap pages back to the OS.
+    /// [`crate::ort_runtime::trim_glibc_heap`] to reclaim freed glibc heap pages back to the OS.
     pub fn unload(&mut self) -> bool {
         let was_loaded = self.loaded.take().is_some();
         self.reset();
@@ -1881,7 +1734,7 @@ impl SileroVadSession {
 
     /// Drops the resident ONNX Runtime session if it has been idle for at least `max_idle`.
     /// Returns `true` if a loaded session was released; callers should drop any surrounding
-    /// mutex guard before calling [`crate::embed::trim_glibc_heap`].
+    /// mutex guard before calling [`crate::ort_runtime::trim_glibc_heap`].
     pub fn unload_if_idle(&mut self, max_idle: Duration) -> bool {
         if !self.is_loaded() {
             return false;

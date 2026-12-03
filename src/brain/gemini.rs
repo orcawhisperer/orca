@@ -31,11 +31,145 @@ use crate::brain::{
     sanitize_reqwest_error, send_with_transient_retry, validate_provider_base_url, BrainProvider,
     MAX_HTTP_RESPONSE_BYTES,
 };
+use crate::codec::encode_base64;
 use crate::types::{DesktopContext, GeminiConfig, JobStatus, ToolCall, ToolResult, ToolSpec};
-use crate::vision::{encode_base64, parse_gemini_grounded_response};
 
 const API_KEY_HEADER: HeaderName = HeaderName::from_static("x-goog-api-key");
 const MAX_MODEL_LIST_PAGES: usize = 5;
+
+/// Grounded source citation extracted from Gemini's `groundingMetadata.groundingChunks`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct GroundedSource {
+    pub title: String,
+    pub domain: Option<String>,
+}
+
+/// Parsed text and top citations from a Gemini `generateContent` response.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedGeminiText {
+    pub text: String,
+    pub sources: Vec<GroundedSource>,
+}
+
+/// Extracts visible non-thought text and up to 3 unique web sources from a Gemini
+/// `generateContent` JSON response.
+pub fn parse_gemini_grounded_response(val: &Value) -> Result<ParsedGeminiText, String> {
+    let Some(candidate) = val
+        .get("candidates")
+        .and_then(Value::as_array)
+        .and_then(|c| c.first())
+    else {
+        return Err("Gemini returned no candidates".to_string());
+    };
+
+    let mut text = String::new();
+    if let Some(parts) = candidate
+        .get("content")
+        .and_then(|c| c.get("parts"))
+        .and_then(Value::as_array)
+    {
+        for part in parts {
+            let is_thought = part
+                .get("thought")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            if !is_thought {
+                if let Some(t) = part.get("text").and_then(Value::as_str) {
+                    text.push_str(t);
+                }
+            }
+        }
+    }
+
+    let mut sources: Vec<GroundedSource> = Vec::new();
+    if let Some(chunks) = candidate
+        .get("groundingMetadata")
+        .and_then(|g| g.get("groundingChunks"))
+        .and_then(Value::as_array)
+    {
+        for chunk in chunks {
+            if sources.len() >= 3 {
+                break;
+            }
+            let Some(web) = chunk.get("web") else {
+                continue;
+            };
+            let raw_title = web
+                .get("title")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or("");
+            let raw_uri = web
+                .get("uri")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or("");
+
+            let domain = extract_clean_domain(raw_uri, raw_title);
+            let title = sanitize_source_label(raw_title, domain.as_deref());
+            if title.is_empty() && domain.is_none() {
+                continue;
+            }
+            let entry = GroundedSource { title, domain };
+            if !sources
+                .iter()
+                .any(|s| s.title == entry.title && s.domain == entry.domain)
+            {
+                sources.push(entry);
+            }
+        }
+    }
+
+    let trimmed = text.trim().to_string();
+    if trimmed.is_empty() {
+        return Err("Gemini returned an empty response".to_string());
+    }
+
+    Ok(ParsedGeminiText {
+        text: trimmed,
+        sources,
+    })
+}
+
+fn extract_clean_domain(uri: &str, title: &str) -> Option<String> {
+    if let Ok(parsed) = url::Url::parse(uri) {
+        if let Some(host) = parsed.host_str() {
+            let lower = host.to_ascii_lowercase();
+            let bare = lower.strip_prefix("www.").unwrap_or(&lower);
+            // Vertex AI Search grounding redirects wrap real origins; prefer domain-like title if present.
+            if bare != "vertexaisearch.cloud.google.com" && !bare.is_empty() {
+                return Some(bare.to_string());
+            }
+        }
+    }
+    // If Gemini placed a clean hostname in `title` (common with Google Search grounding chunks).
+    let t = title.trim().to_ascii_lowercase();
+    if !t.is_empty()
+        && !t.contains(' ')
+        && t.contains('.')
+        && t.chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-'))
+    {
+        return Some(t.strip_prefix("www.").unwrap_or(&t).to_string());
+    }
+    None
+}
+
+fn sanitize_source_label(raw_title: &str, domain: Option<&str>) -> String {
+    let cleaned: String = raw_title
+        .chars()
+        .filter(|c| !c.is_control() && !matches!(c, '<' | '>' | '"' | '\''))
+        .take(80)
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    if !cleaned.is_empty() {
+        cleaned
+    } else {
+        domain.unwrap_or("").to_string()
+    }
+}
 
 /// Effective `thinkingConfig` mode, cached per provider after any automatic fallback.
 #[derive(Debug, Clone, PartialEq, Eq)]

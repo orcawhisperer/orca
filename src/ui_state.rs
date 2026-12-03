@@ -2,12 +2,9 @@
 //! RAM-backed audio level RMS meter (`$XDG_RUNTIME_DIR/orca/level`) for Orca's
 //! native `omarchy-shell` presence plugin (`orca.presence`).
 
-use std::fs::{self, OpenOptions};
-use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
@@ -15,6 +12,11 @@ use tokio_util::sync::CancellationToken;
 use tracing::debug;
 
 use crate::a2ui::{A2UiSurface, A2UI_MAX_DRAWER_SURFACES};
+pub use crate::audio_level::{
+    pcm_rms_level, smooth_audio_level, write_zero_audio_level, AudioLevelWriter,
+    LEVEL_THROTTLE_INTERVAL,
+};
+pub use crate::fs_safe::write_atomic_0600;
 use crate::ledger::Ledger;
 use crate::metrics::UiUsageSummary;
 use crate::types::{
@@ -77,12 +79,6 @@ pub const CANCELLED_HOLD_DURATION: Duration = Duration::from_millis(1500);
 
 /// Default hold duration before `Error` transitions back to `Idle`.
 pub const ERROR_HOLD_DURATION: Duration = Duration::from_millis(3000);
-
-/// Minimum write interval (~15 Hz) for `$XDG_RUNTIME_DIR/orca/level`.
-pub const LEVEL_THROTTLE_INTERVAL: Duration = Duration::from_millis(65);
-
-/// Monotonic counter for unique temporary file names during atomic rewrites.
-static TMP_FILE_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Live presence state rendered by `orca.presence` in `omarchy-shell`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -516,188 +512,6 @@ pub fn build_ui_jobs(jobs: &[JobSummary]) -> (Vec<UiJobItem>, Vec<UiJobItem>) {
 pub fn hit_rate_pct(stats: &LedgerStats) -> f64 {
     let pct = stats.t0_hit_rate.clamp(0.0, 1.0) * 100.0;
     (pct * 10.0).round() / 10.0
-}
-
-/// Atomically writes `bytes` to `path` with owner-only `0o600` permissions using a same-directory
-/// temp file and `rename`, ensuring watchers (`FileView { watchChanges: true }`) never observe
-/// partial reads.
-pub fn write_atomic_0600(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    let parent = path.parent().filter(|p| !p.as_os_str().is_empty());
-    if let Some(dir) = parent {
-        let existed = dir.exists();
-        fs::create_dir_all(dir)?;
-        #[cfg(unix)]
-        if !existed || dir.file_name().and_then(|n| n.to_str()) == Some("orca") {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
-        }
-    }
-
-    let file_name = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("ui_state");
-    let seq = TMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp_name = format!(".{file_name}.tmp.{}.{seq}", std::process::id());
-    let tmp_path = match parent {
-        Some(dir) => dir.join(tmp_name),
-        None => PathBuf::from(tmp_name),
-    };
-
-    let write_res = (|| -> std::io::Result<()> {
-        let mut opts = OpenOptions::new();
-        opts.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600);
-        }
-        let mut file = opts.open(&tmp_path)?;
-        file.write_all(bytes)?;
-        file.flush()?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            file.set_permissions(fs::Permissions::from_mode(0o600))?;
-        }
-        drop(file);
-        fs::rename(&tmp_path, path)?;
-        Ok(())
-    })();
-
-    if write_res.is_err() {
-        let _ = fs::remove_file(&tmp_path);
-    }
-    write_res
-}
-
-/// Computes a perceptual, noise-floor-gated normalized RMS level (`0.0..=1.0`) from mono S16_LE PCM.
-///
-/// - Silence and room noise below `-38 dBFS` (`RMS <= 0.0126`) gate cleanly to `0.0`.
-/// - Audible speech (`-38 dBFS` to `-8 dBFS`) maps smoothly across `0.0..=1.0`.
-pub fn pcm_rms_level(samples: &[i16]) -> f32 {
-    if samples.is_empty() {
-        return 0.0;
-    }
-    let sum_sq: f64 = samples
-        .iter()
-        .map(|&s| {
-            let v = f64::from(s) / 32768.0;
-            v * v
-        })
-        .sum();
-    let rms = (sum_sq / samples.len() as f64).sqrt();
-    if !rms.is_finite() || rms <= 0.0 {
-        return 0.0;
-    }
-
-    const NOISE_FLOOR_DB: f64 = -38.0;
-    const CEILING_DB: f64 = -8.0;
-    let db = 20.0 * rms.log10();
-    if db <= NOISE_FLOOR_DB {
-        return 0.0;
-    }
-    ((db - NOISE_FLOOR_DB) / (CEILING_DB - NOISE_FLOOR_DB)).clamp(0.0, 1.0) as f32
-}
-
-/// Exponentially smooths an audio level with fast attack (responsive onset) and gentler decay.
-pub fn smooth_audio_level(prev: f32, target: f32) -> f32 {
-    let target = target.clamp(0.0, 1.0);
-    let prev = prev.clamp(0.0, 1.0);
-    let alpha = if target >= prev { 0.55 } else { 0.28 };
-    let next = prev + alpha * (target - prev);
-    if next < 0.01 && target == 0.0 {
-        0.0
-    } else {
-        next.clamp(0.0, 1.0)
-    }
-}
-
-/// Immediately writes `"0.00\n"` (`0o600`, atomic rename) to `$XDG_RUNTIME_DIR/orca/level`.
-pub fn write_zero_audio_level(path: &Path) {
-    if let Err(err) = write_atomic_0600(path, b"0.00\n") {
-        debug!(path = %path.display(), error = %err, "failed to reset audio level file");
-    }
-}
-
-/// Throttled (~15 Hz) RAM-tmpfs writer for `$XDG_RUNTIME_DIR/orca/level`.
-///
-/// Writes plain ASCII `"0.00\n"`..`"1.00\n"` ONLY while active frames are pushed, and resets
-/// immediately to `"0.00\n"` via [`Self::reset`] when capture or playback ends.
-pub struct AudioLevelWriter {
-    path: PathBuf,
-    min_interval: Duration,
-    smoothed: f32,
-    last_write: Option<Instant>,
-    last_written: Option<String>,
-}
-
-impl AudioLevelWriter {
-    pub fn new(path: PathBuf) -> Self {
-        Self::with_interval(path, LEVEL_THROTTLE_INTERVAL)
-    }
-
-    pub fn with_interval(path: PathBuf, min_interval: Duration) -> Self {
-        Self {
-            path,
-            min_interval,
-            smoothed: 0.0,
-            last_write: None,
-            last_written: None,
-        }
-    }
-
-    pub fn path(&self) -> &Path {
-        &self.path
-    }
-
-    pub fn current_level(&self) -> f32 {
-        self.smoothed
-    }
-
-    /// Processes a PCM frame, updates the smoothed RMS level, and writes to tmpfs if the
-    /// ~15 Hz throttle window has elapsed (and the 2-decimal formatted level changed or is first).
-    /// Returns `(smoothed_level, wrote_file)`.
-    pub fn push_samples(&mut self, samples: &[i16]) -> (f32, bool) {
-        self.push_samples_at(samples, Instant::now())
-    }
-
-    /// Deterministic timestamp variant of [`Self::push_samples`] for unit tests.
-    pub fn push_samples_at(&mut self, samples: &[i16], now: Instant) -> (f32, bool) {
-        let target = pcm_rms_level(samples);
-        self.smoothed = smooth_audio_level(self.smoothed, target);
-
-        let due = self
-            .last_write
-            .map(|prev| now.saturating_duration_since(prev) >= self.min_interval)
-            .unwrap_or(true);
-        if !due {
-            return (self.smoothed, false);
-        }
-
-        let formatted = format!("{:.2}\n", self.smoothed.clamp(0.0, 1.0));
-        self.last_write = Some(now);
-        if self.last_written.as_deref() == Some(formatted.as_str()) {
-            return (self.smoothed, false);
-        }
-
-        if let Err(err) = write_atomic_0600(&self.path, formatted.as_bytes()) {
-            debug!(path = %self.path.display(), error = %err, "failed to write audio level");
-            return (self.smoothed, false);
-        }
-        self.last_written = Some(formatted);
-        (self.smoothed, true)
-    }
-
-    /// Resets smoothed level to `0.0` and writes `"0.00\n"` immediately.
-    pub fn reset(&mut self) {
-        self.smoothed = 0.0;
-        self.last_write = None;
-        if self.last_written.as_deref() != Some("0.00\n") {
-            write_zero_audio_level(&self.path);
-            self.last_written = Some("0.00\n".to_string());
-        }
-    }
 }
 
 struct UiStateInner {
@@ -1894,6 +1708,8 @@ mod tests {
     use super::*;
     use crate::types::{RiskClass, ToolResult};
     use serde_json::json;
+    use std::fs;
+    use std::time::Instant;
 
     fn sample_turn(
         id: &str,

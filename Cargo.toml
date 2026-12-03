@@ -67,7 +67,7 @@ unused_extern_crates = "warn"
 unused_import_braces = "warn"
 unused_lifetimes = "warn"
 unused_macro_rules = "warn"
-# unsafe_op_in_unsafe_fn = "warn" # Pending migration of manual extern "C" blocks to libc
+unsafe_op_in_unsafe_fn = "warn"
 
 [lints.clippy]
 dbg_macro = "warn"

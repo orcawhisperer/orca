@@ -89,7 +89,7 @@
 use std::collections::{HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::fmt;
-use std::fs::{self, OpenOptions};
+use std::fs;
 use std::io::{self, Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::str::FromStr;
@@ -99,6 +99,8 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 use tracing::{debug, info, warn};
 
+use crate::fs_safe::{self, resolve_true_bin};
+pub use crate::fs_safe::{probe_bwrap_available, probe_bwrap_binary, resolve_bwrap_bin};
 use crate::harness::{
     find_in_path, is_executable_file, validate_conversation_id, HarnessError, HarnessProgress,
 };
@@ -339,32 +341,6 @@ const FORBIDDEN_LOCAL_BIN_NAMES: &[&str] = &["orcad", "orca-ctl", "orca-browser-
 /// Maximum byte size permitted when reading git worktree pointer files (`gitdir`, `commondir`, `.git`).
 const MAX_GIT_POINTER_FILE_BYTES: u64 = 8 * 1024;
 
-/// Linux `O_NOFOLLOW` constant (architecture-dependent on Linux).
-#[cfg(all(
-    target_os = "linux",
-    any(
-        target_arch = "aarch64",
-        target_arch = "arm",
-        target_arch = "powerpc",
-        target_arch = "powerpc64"
-    )
-))]
-const LINUX_O_NOFOLLOW: i32 = 0o100_000;
-#[cfg(all(
-    target_os = "linux",
-    not(any(
-        target_arch = "aarch64",
-        target_arch = "arm",
-        target_arch = "powerpc",
-        target_arch = "powerpc64"
-    ))
-))]
-const LINUX_O_NOFOLLOW: i32 = 0o400_000;
-
-/// Linux `O_NONBLOCK` constant so opening a FIFO fails immediately instead of blocking.
-#[cfg(target_os = "linux")]
-const LINUX_O_NONBLOCK: i32 = 0x800;
-
 /// Maximum total bytes copied back from a job's session staging directory to host (64 MiB).
 pub const MAX_SESSION_COPY_BYTES: u64 = 64 * 1024 * 1024;
 
@@ -448,9 +424,6 @@ const AGY_EPHEMERAL_MASK_FILES: &[&str] = &[
     "jetbox_summaries_proto.pb",
     "jetski_state.pbtxt",
 ];
-
-/// Cached one-time availability probe for `WorkerSandboxMode::Auto`.
-static AUTO_BWRAP_PROBE: OnceLock<Option<PathBuf>> = OnceLock::new();
 
 /// Cached one-time feature probe for `bwrap --tmp-overlay` support (>= 0.9.0).
 static BWRAP_TMP_OVERLAY_SUPPORT: OnceLock<bool> = OnceLock::new();
@@ -754,65 +727,6 @@ pub fn scrub_std_child_env_for_harness(
     apply_std_harness_env_plan(cmd, &plan);
 }
 
-/// Resolves the default host `bwrap` binary (`/usr/bin/bwrap` or `$PATH` lookup).
-pub fn resolve_bwrap_bin(explicit: Option<&Path>) -> Option<PathBuf> {
-    if let Some(p) = explicit {
-        return is_executable_file(p).then(|| p.to_path_buf());
-    }
-    let standard = PathBuf::from("/usr/bin/bwrap");
-    if is_executable_file(&standard) {
-        return Some(standard);
-    }
-    find_in_path("bwrap")
-}
-
-fn resolve_true_bin() -> &'static str {
-    if is_executable_file(Path::new("/usr/bin/true")) {
-        "/usr/bin/true"
-    } else if is_executable_file(Path::new("/bin/true")) {
-        "/bin/true"
-    } else {
-        "true"
-    }
-}
-
-/// Runs a lightweight smoke probe
-/// (`bwrap --ro-bind / / --unshare-pid --unshare-ipc --unshare-uts --die-with-parent true`)
-/// to verify unprivileged user+PID+IPC+UTS namespaces actually work on this host/kernel.
-pub fn probe_bwrap_binary(bwrap_bin: &Path) -> bool {
-    if !is_executable_file(bwrap_bin) {
-        return false;
-    }
-    let true_bin = resolve_true_bin();
-    let mut cmd = std::process::Command::new(bwrap_bin);
-    cmd.args([
-        "--ro-bind",
-        "/",
-        "/",
-        "--unshare-pid",
-        "--unshare-ipc",
-        "--unshare-uts",
-        "--die-with-parent",
-        "--",
-        true_bin,
-    ])
-    .stdin(std::process::Stdio::null())
-    .stdout(std::process::Stdio::null())
-    .stderr(std::process::Stdio::null());
-    scrub_std_child_env(&mut cmd);
-    cmd.status().is_ok_and(|st| st.success())
-}
-
-/// Probes host `bwrap` availability once and caches the resolved binary path.
-pub fn probe_bwrap_available() -> Option<PathBuf> {
-    AUTO_BWRAP_PROBE
-        .get_or_init(|| {
-            let bin = resolve_bwrap_bin(None)?;
-            probe_bwrap_binary(&bin).then_some(bin)
-        })
-        .clone()
-}
-
 fn probe_bwrap_tmp_overlay_binary(bwrap_bin: &Path) -> bool {
     if !is_executable_file(bwrap_bin) {
         return false;
@@ -863,39 +777,14 @@ fn build_pasta_probe_command(pasta_bin: &Path) -> std::process::Command {
 
 #[cfg(target_os = "linux")]
 fn create_cloexec_pipe() -> io::Result<(std::os::fd::OwnedFd, std::os::fd::OwnedFd)> {
-    use std::ffi::c_int;
-    use std::os::fd::{FromRawFd, OwnedFd};
-
-    const O_CLOEXEC: c_int = 1 << 19;
-    extern "C" {
-        fn pipe2(fds: *mut c_int, flags: c_int) -> c_int;
-    }
-
-    let mut fds = [0 as c_int; 2];
-    // SAFETY: `fds` points to a valid 2-element `c_int` array.
-    if unsafe { pipe2(fds.as_mut_ptr(), O_CLOEXEC) } != 0 {
-        return Err(io::Error::last_os_error());
-    }
-    // SAFETY: `pipe2` succeeded and returned two newly opened, exclusively owned file descriptors.
-    let read_fd = unsafe { OwnedFd::from_raw_fd(fds[0]) };
-    let write_fd = unsafe { OwnedFd::from_raw_fd(fds[1]) };
-    Ok((read_fd, write_fd))
+    fs_safe::create_cloexec_pipe()
 }
 
 /// Async-signal-safe helper (for `pre_exec`) that clears `FD_CLOEXEC` on `raw_fd`.
 #[cfg(target_os = "linux")]
 unsafe fn clear_cloexec_raw_fd(raw_fd: std::ffi::c_int) -> io::Result<()> {
-    use std::ffi::c_int;
-
-    const F_SETFD: c_int = 2;
-    extern "C" {
-        fn fcntl(fd: c_int, cmd: c_int, ...) -> c_int;
-    }
-
-    if fcntl(raw_fd, F_SETFD, 0 as c_int) == -1 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(())
+    // SAFETY: Caller guarantees `raw_fd` is a valid open descriptor in the forked child.
+    unsafe { fs_safe::clear_cloexec_raw_fd(raw_fd) }
 }
 
 /// Reads all bytes from `fd` until EOF, bounded by `max_bytes` and `deadline` via `poll(2)`.
@@ -905,81 +794,7 @@ fn read_fd_bounded_with_deadline(
     max_bytes: usize,
     deadline: Instant,
 ) -> io::Result<Vec<u8>> {
-    use std::ffi::{c_int, c_short, c_void};
-    use std::os::fd::AsRawFd;
-
-    const POLLIN: c_short = 0x0001;
-    #[repr(C)]
-    struct PollFd {
-        fd: c_int,
-        events: c_short,
-        revents: c_short,
-    }
-    extern "C" {
-        fn poll(fds: *mut PollFd, nfds: usize, timeout: c_int) -> c_int;
-        fn read(fd: c_int, buf: *mut c_void, count: usize) -> isize;
-    }
-
-    let raw_fd = fd.as_raw_fd();
-    let mut out = Vec::with_capacity(256);
-    let mut chunk = [0u8; 1024];
-
-    loop {
-        let now = Instant::now();
-        if now >= deadline {
-            return Err(io::Error::new(
-                io::ErrorKind::TimedOut,
-                "timed out waiting for bwrap --info-fd",
-            ));
-        }
-        let rem_ms = deadline
-            .saturating_duration_since(now)
-            .as_millis()
-            .min(i32::MAX as u128) as c_int;
-        let timeout_ms = rem_ms.max(1);
-
-        let mut pfd = PollFd {
-            fd: raw_fd,
-            events: POLLIN,
-            revents: 0,
-        };
-        // SAFETY: `pfd` is a valid single-element `PollFd` referencing our owned `raw_fd`.
-        let ready = unsafe { poll(&mut pfd, 1, timeout_ms) };
-        if ready < 0 {
-            let err = io::Error::last_os_error();
-            if err.kind() == io::ErrorKind::Interrupted {
-                continue;
-            }
-            return Err(err);
-        }
-        if ready == 0 {
-            return Err(io::Error::new(
-                io::ErrorKind::TimedOut,
-                "timed out waiting for bwrap --info-fd",
-            ));
-        }
-
-        // SAFETY: `chunk` is a valid writable buffer of `chunk.len()` bytes.
-        let n = unsafe { read(raw_fd, chunk.as_mut_ptr().cast::<c_void>(), chunk.len()) };
-        if n < 0 {
-            let err = io::Error::last_os_error();
-            if err.kind() == io::ErrorKind::Interrupted {
-                continue;
-            }
-            return Err(err);
-        }
-        if n == 0 {
-            return Ok(out);
-        }
-        let n = n as usize;
-        if out.len().saturating_add(n) > max_bytes {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("bwrap --info-fd exceeded {max_bytes} byte limit"),
-            ));
-        }
-        out.extend_from_slice(&chunk[..n]);
-    }
+    fs_safe::read_fd_bounded_with_deadline(fd, max_bytes, deadline, "bwrap --info-fd")
 }
 
 /// Writes `b"1"` to `bwrap`'s `--block-fd` pipe and closes the write end on return.
@@ -1136,12 +951,7 @@ impl Drop for PastaNetGuard {
                 && proc_cmdline_contains_pidfile(pasta_pid, &self.pidfile)
             {
                 if let Ok(raw_pid) = i32::try_from(pasta_pid) {
-                    // SAFETY: Verified `/proc/<pid>/comm` starts with `"pasta"`,
-                    // `/proc/<pid>/cmdline` contains `self.pidfile` as an exact argv entry,
-                    // PID > 1, and PID != current process.
-                    unsafe {
-                        crate::harness::sys::kill(raw_pid, crate::harness::sys::SIGTERM);
-                    }
+                    let _ = fs_safe::send_signal(raw_pid, fs_safe::SIGTERM);
                 }
             }
         }
@@ -1599,37 +1409,7 @@ pub fn warmup_systemd_scope_probe() {
 /// terminated immediately by the kernel if its parent dies unexpectedly.
 #[cfg(target_os = "linux")]
 fn attach_pdeathsig(cmd: &mut tokio::process::Command) {
-    use std::ffi::{c_int, c_ulong};
-
-    const PR_SET_PDEATHSIG: c_int = 1;
-    const SIGKILL: c_int = 9;
-    const ZERO: c_ulong = 0;
-
-    extern "C" {
-        fn getpid() -> c_int;
-        fn getppid() -> c_int;
-        fn prctl(option: c_int, ...) -> c_int;
-        fn _exit(status: c_int) -> !;
-    }
-
-    // Capture the parent PID before `fork()` so we also catch a parent exit in the narrow window
-    // between `fork()` and `prctl(PR_SET_PDEATHSIG, SIGKILL)`.
-    // SAFETY: `getpid` is always safe to call and has no preconditions.
-    let parent_pid = unsafe { getpid() };
-
-    // SAFETY: Runs in the forked child before `execve` and invokes ONLY async-signal-safe
-    // syscalls (`prctl`, `getppid`, `_exit`) plus zero-allocation `io::Error::last_os_error()`.
-    unsafe {
-        cmd.pre_exec(move || {
-            if prctl(PR_SET_PDEATHSIG, SIGKILL as c_ulong, ZERO, ZERO, ZERO) != 0 {
-                return Err(std::io::Error::last_os_error());
-            }
-            if getppid() != parent_pid {
-                _exit(128 + SIGKILL);
-            }
-            Ok(())
-        });
-    }
+    fs_safe::attach_pdeathsig_sigkill(cmd);
 }
 
 /// Wraps `inner_cmd` in an isolated transient user systemd `.scope` via
@@ -2399,11 +2179,7 @@ fn build_direct_command<S: AsRef<OsStr>>(
 
 #[cfg(unix)]
 fn current_euid() -> u32 {
-    extern "C" {
-        fn geteuid() -> u32;
-    }
-    // SAFETY: `geteuid` is always safe to call and has no preconditions.
-    unsafe { geteuid() }
+    fs_safe::current_euid()
 }
 
 /// Resolves the current user's home directory from `/etc/passwd` by effective UID
@@ -4174,38 +3950,11 @@ fn open_regular_file_nofollow(path: &Path) -> io::Result<fs::File> {
             ),
         ));
     }
-    let mut opts = OpenOptions::new();
-    opts.read(true);
-    #[cfg(target_os = "linux")]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.custom_flags(LINUX_O_NOFOLLOW | LINUX_O_NONBLOCK);
-    }
-    let file = opts.open(path)?;
-    let fd_meta = file.metadata()?;
-    if !fd_meta.file_type().is_file() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!("opened source '{}' is not a regular file", path.display()),
-        ));
-    }
-    Ok(file)
+    fs_safe::open_file_nofollow(path)
 }
 
 fn open_create_new_file_private(path: &Path) -> io::Result<fs::File> {
-    let mut opts = OpenOptions::new();
-    opts.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
-    }
-    #[cfg(target_os = "linux")]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.custom_flags(LINUX_O_NOFOLLOW);
-    }
-    opts.open(path)
+    fs_safe::create_new_file_0600_nofollow(path)
 }
 
 fn create_private_dir(path: &Path) -> io::Result<()> {
@@ -15064,24 +14813,7 @@ sys.exit(1)
             // the parent cargo test runner process!).
             // SAFETY: Async-signal-safe `prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0)` before `execve`.
             unsafe {
-                use std::ffi::{c_int, c_ulong};
-                const PR_SET_NO_NEW_PRIVS: c_int = 38;
-                extern "C" {
-                    fn prctl(option: c_int, ...) -> c_int;
-                }
-                cmd.pre_exec(|| {
-                    if prctl(
-                        PR_SET_NO_NEW_PRIVS,
-                        1 as c_ulong,
-                        0 as c_ulong,
-                        0 as c_ulong,
-                        0 as c_ulong,
-                    ) != 0
-                    {
-                        return Err(io::Error::last_os_error());
-                    }
-                    Ok(())
-                });
+                cmd.pre_exec(|| fs_safe::set_no_new_privs());
             }
 
             let out = cmd

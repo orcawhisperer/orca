@@ -21,7 +21,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::io::AsyncReadExt;
 
-use crate::a2ui::sanitize_single_line;
+use crate::codec::sanitize_single_line;
 use crate::types::EventsConfig;
 
 /// Hard cap on simultaneously pending `crash_triage` A2UI cards in the Orca drawer.

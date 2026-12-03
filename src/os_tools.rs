@@ -12,10 +12,8 @@
 //!   and skip hidden/sensitive files and escaping symlinks in `recent_files`.
 
 use std::collections::{HashMap, HashSet};
-use std::fs::{self, OpenOptions};
+use std::fs;
 use std::io::Read;
-#[cfg(target_os = "linux")]
-use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
 use std::sync::OnceLock;
@@ -28,32 +26,7 @@ use tokio::time::timeout;
 
 use crate::actions::{cap_utf8_bytes, resolve_focus_app_alias, validate_app_name};
 use crate::context::hyprland_request;
-
-/// Linux `O_NOFOLLOW` constant (architecture-dependent on Linux).
-#[cfg(all(
-    target_os = "linux",
-    any(
-        target_arch = "aarch64",
-        target_arch = "arm",
-        target_arch = "powerpc",
-        target_arch = "powerpc64"
-    )
-))]
-const LINUX_O_NOFOLLOW: i32 = 0o100_000;
-#[cfg(all(
-    target_os = "linux",
-    not(any(
-        target_arch = "aarch64",
-        target_arch = "arm",
-        target_arch = "powerpc",
-        target_arch = "powerpc64"
-    ))
-))]
-const LINUX_O_NOFOLLOW: i32 = 0o400_000;
-
-/// Linux `O_NONBLOCK` constant so opening a FIFO never blocks before `is_file()` verification.
-#[cfg(target_os = "linux")]
-const LINUX_O_NONBLOCK: i32 = 0x800;
+use crate::fs_safe;
 
 /// Maximum byte size permitted when pre-scanning a local git config file (256 KiB).
 const MAX_GIT_CONFIG_BYTES: usize = 256 * 1024;
@@ -335,11 +308,7 @@ fn sanitize_spoken_label(raw: &str, max_chars: usize) -> String {
 
 #[cfg(unix)]
 fn current_euid() -> u32 {
-    extern "C" {
-        fn geteuid() -> u32;
-    }
-    // SAFETY: `geteuid` is always safe to call and has no preconditions.
-    unsafe { geteuid() }
+    fs_safe::current_euid()
 }
 
 // ============================================================================
@@ -5557,29 +5526,12 @@ fn read_bounded_bytes_nofollow(path: &Path, max_bytes: usize) -> Result<Vec<u8>,
         ));
     }
 
-    let mut opts = OpenOptions::new();
-    opts.read(true);
-    #[cfg(target_os = "linux")]
-    opts.custom_flags(LINUX_O_NOFOLLOW | LINUX_O_NONBLOCK);
-
-    let file = opts.open(path).map_err(|e| {
+    let file = fs_safe::open_file_nofollow(path).map_err(|e| {
         format!(
             "Security denied: failed to open '{}' safely: {e}",
             path.display()
         )
     })?;
-    let fd_meta = file.metadata().map_err(|e| {
-        format!(
-            "failed to inspect open descriptor '{}': {e}",
-            path.display()
-        )
-    })?;
-    if !fd_meta.file_type().is_file() {
-        return Err(format!(
-            "Security denied: '{}' is not a regular file.",
-            path.display()
-        ));
-    }
 
     let mut buf = Vec::new();
     file.take((max_bytes as u64).saturating_add(1))

@@ -27,8 +27,8 @@ use crate::brain::{
     sanitize_reqwest_error, send_with_transient_retry, validate_provider_base_url, BrainProvider,
     MAX_HTTP_RESPONSE_BYTES,
 };
+use crate::codec::encode_base64;
 use crate::types::validate_anthropic_effort_for_model;
-use crate::vision::encode_base64;
 
 const API_KEY_HEADER: HeaderName = HeaderName::from_static("x-api-key");
 const ANTHROPIC_VERSION_HEADER: HeaderName = HeaderName::from_static("anthropic-version");

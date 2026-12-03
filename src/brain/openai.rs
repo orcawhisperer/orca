@@ -35,7 +35,7 @@ use crate::brain::{
     read_bounded_response_text, sanitize_reqwest_error, send_with_transient_retry,
     validate_provider_base_url, BrainProvider, MAX_HTTP_RESPONSE_BYTES,
 };
-use crate::vision::encode_base64;
+use crate::codec::encode_base64;
 
 const MAX_ERROR_BODY_BYTES: usize = 512;
 const MAX_MODEL_ID_LEN: usize = 128;

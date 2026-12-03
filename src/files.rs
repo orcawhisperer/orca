@@ -16,7 +16,7 @@
 //!   headers, and uses argv-only spawning (zero `sh -c`).
 
 use std::collections::{HashMap, HashSet};
-use std::ffi::{CString, OsStr};
+use std::ffi::OsStr;
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
 use std::io::{ErrorKind, Read};
@@ -39,7 +39,7 @@ use tokio_util::sync::CancellationToken;
 use crate::embed::{
     content_hash_hex, dot_f32_f16_le, encode_f16_le, rrf_fuse, EmbeddingBackend, RRF_DEFAULT_K,
 };
-use crate::harness::sandbox::probe_bwrap_available;
+use crate::fs_safe::{self, find_in_path, is_executable_file, probe_bwrap_available};
 
 /// Default maximum `inotify` directory watches held simultaneously.
 pub const DEFAULT_MAX_WATCHES: usize = 4096;
@@ -112,31 +112,7 @@ const WATCHER_CIRCUIT_BREAKER_PER_SEC: usize = 200;
 /// Automatic cooldown before re-arming a burst-degraded directory watch via scoped rescan.
 const WATCHER_DEGRADED_COOLDOWN: Duration = Duration::from_secs(15);
 
-/// Linux `O_NOFOLLOW` constant (architecture-dependent on Linux).
-#[cfg(any(
-    target_arch = "aarch64",
-    target_arch = "arm",
-    target_arch = "powerpc",
-    target_arch = "powerpc64"
-))]
-const LINUX_O_NOFOLLOW: i32 = 0o100_000;
-#[cfg(not(any(
-    target_arch = "aarch64",
-    target_arch = "arm",
-    target_arch = "powerpc",
-    target_arch = "powerpc64"
-)))]
-const LINUX_O_NOFOLLOW: i32 = 0o400_000;
-
-/// Linux `O_NONBLOCK` constant (`0o4000` / `0x800` on Linux architectures) so opening a FIFO
-/// never blocks a worker thread indefinitely before `is_file()` verification.
-const LINUX_O_NONBLOCK: i32 = 0x800;
-
-/// Linux `ELOOP` errno returned when opening a symlink with `O_NOFOLLOW`.
-const LINUX_ELOOP: i32 = 40;
-
-/// Linux `RLIMIT_AS` constant (`9`) and `512 MiB` virtual memory cap for sandboxed `pdftotext`.
-const LINUX_RLIMIT_AS: std::ffi::c_int = 9;
+/// `512 MiB` virtual memory cap (`RLIMIT_AS`) for sandboxed `pdftotext`.
 const PDFTOTEXT_RLIMIT_AS_BYTES: u64 = 512 * 1024 * 1024;
 
 /// Linux `statfs` filesystem magic numbers to skip cleanly.
@@ -732,30 +708,9 @@ fn is_bidi_or_unsafe_control(ch: char) -> bool {
 /// Checks via Linux `statfs(2)` whether `path` resides on a FUSE/NFS/CIFS/SMB filesystem.
 #[cfg(target_os = "linux")]
 pub fn is_network_or_fuse_mount(path: &Path) -> bool {
-    #[repr(C)]
-    struct StatfsBuf {
-        f_type: std::ffi::c_long,
-        _rest: [std::ffi::c_long; 31],
-    }
-
-    extern "C" {
-        fn statfs(path: *const std::ffi::c_char, buf: *mut StatfsBuf) -> std::ffi::c_int;
-    }
-
-    let Ok(cpath) = CString::new(path.as_os_str().as_bytes()) else {
+    let Some(magic) = fs_safe::statfs_filesystem_type(path) else {
         return false;
     };
-    let mut buf = StatfsBuf {
-        f_type: 0,
-        _rest: [0; 31],
-    };
-    // SAFETY: `cpath` is NUL-terminated and `buf` is a valid, zeroed 256-byte aligned buffer
-    // larger than Linux `struct statfs` (120 bytes on 64-bit) with `f_type` at offset 0.
-    let rc = unsafe { statfs(cpath.as_ptr(), &mut buf) };
-    if rc != 0 {
-        return false;
-    }
-    let magic = buf.f_type as u32;
     matches!(
         magic,
         FUSE_SUPER_MAGIC
@@ -3400,27 +3355,15 @@ fn truncate_chars(s: &str, max_chars: usize) -> String {
 
 /// Opens a regular file without following symlinks and without blocking on FIFOs/named pipes.
 fn open_file_nofollow(path: &Path) -> Result<File, FileError> {
-    let mut opts = OpenOptions::new();
-    opts.read(true)
-        .custom_flags(LINUX_O_NOFOLLOW | LINUX_O_NONBLOCK);
-    let file = match opts.open(path) {
-        Ok(f) => f,
-        Err(e) if e.raw_os_error() == Some(LINUX_ELOOP) => {
-            return Err(FileError::PathRejected(format!(
-                "refusing to follow symlink '{}'",
-                path.display()
-            )));
+    fs_safe::open_file_nofollow(path).map_err(|e| {
+        if fs_safe::is_eloop(&e) {
+            FileError::PathRejected(format!("refusing to follow symlink '{}'", path.display()))
+        } else if e.kind() == ErrorKind::InvalidData {
+            FileError::PathRejected(format!("refusing non-regular file '{}'", path.display()))
+        } else {
+            FileError::Io(e)
         }
-        Err(e) => return Err(FileError::Io(e)),
-    };
-    let meta = file.metadata()?;
-    if !meta.is_file() {
-        return Err(FileError::PathRejected(format!(
-            "refusing non-regular file '{}'",
-            path.display()
-        )));
-    }
-    Ok(file)
+    })
 }
 
 fn extract_plaintext_snippet(path: &Path) -> Option<String> {
@@ -3460,7 +3403,7 @@ fn resolve_pdftotext_bin() -> Option<PathBuf> {
         .get_or_init(|| {
             for candidate in ["/usr/bin/pdftotext", "/bin/pdftotext"] {
                 let p = PathBuf::from(candidate);
-                if is_exec_file(&p) {
+                if is_executable_file(&p) {
                     return Some(p);
                 }
             }
@@ -3543,27 +3486,10 @@ fn extract_pdf_snippet_bwrap_capped(pdf_path: &Path, max_pdf_bytes: u64) -> Opti
 
     #[cfg(target_os = "linux")]
     {
-        #[repr(C)]
-        struct RLimit {
-            rlim_cur: u64,
-            rlim_max: u64,
-        }
-        extern "C" {
-            fn setrlimit(resource: std::ffi::c_int, rlim: *const RLimit) -> std::ffi::c_int;
-        }
-        // SAFETY: `pre_exec` invokes only async-signal-safe `setrlimit(2)` with a stack `RLimit`
-        // before `execve` to cap virtual memory against PDF decompression bombs.
+        // SAFETY: `pre_exec` invokes only async-signal-safe `setrlimit(2)` before `execve` to cap
+        // virtual memory against PDF decompression bombs.
         unsafe {
-            cmd.pre_exec(|| {
-                let lim = RLimit {
-                    rlim_cur: PDFTOTEXT_RLIMIT_AS_BYTES,
-                    rlim_max: PDFTOTEXT_RLIMIT_AS_BYTES,
-                };
-                if setrlimit(LINUX_RLIMIT_AS, &lim) != 0 {
-                    return Err(std::io::Error::last_os_error());
-                }
-                Ok(())
-            });
+            cmd.pre_exec(|| fs_safe::set_rlimit_as(PDFTOTEXT_RLIMIT_AS_BYTES));
         }
     }
 
@@ -3634,34 +3560,7 @@ fn extract_pdf_snippet_bwrap_capped(pdf_path: &Path, max_pdf_bytes: u64) -> Opti
 }
 
 fn kill_process_group(pgid: i32) {
-    if pgid <= 0 {
-        return;
-    }
-    extern "C" {
-        fn kill(pid: i32, sig: i32) -> i32;
-    }
-    const SIGKILL: i32 = 9;
-    // SAFETY: `pgid > 0` is the process group created by `process_group(0)` on the spawned child.
-    unsafe {
-        let _ = kill(-pgid, SIGKILL);
-    }
-}
-
-fn is_exec_file(path: &Path) -> bool {
-    fs::metadata(path)
-        .map(|m| m.is_file() && (m.permissions().mode() & 0o111 != 0))
-        .unwrap_or(false)
-}
-
-fn find_in_path(binary: &str) -> Option<PathBuf> {
-    let path_var = std::env::var_os("PATH")?;
-    for dir in std::env::split_paths(&path_var) {
-        let candidate = dir.join(binary);
-        if is_exec_file(&candidate) {
-            return Some(candidate);
-        }
-    }
-    None
+    fs_safe::kill_process_group_sigkill(pgid);
 }
 
 // ============================================================================
@@ -3669,123 +3568,15 @@ fn find_in_path(binary: &str) -> Option<PathBuf> {
 // ============================================================================
 
 #[cfg(target_os = "linux")]
-mod inotify_ffi {
-    use std::ffi::{c_char, c_int, c_short, c_void};
-
-    pub const IN_NONBLOCK: c_int = 0x800;
-    pub const IN_CLOEXEC: c_int = 0x80000;
-
-    pub const IN_CLOSE_WRITE: u32 = 0x0000_0008;
-    pub const IN_MOVED_FROM: u32 = 0x0000_0040;
-    pub const IN_MOVED_TO: u32 = 0x0000_0080;
-    pub const IN_CREATE: u32 = 0x0000_0100;
-    pub const IN_DELETE: u32 = 0x0000_0200;
-    pub const IN_DELETE_SELF: u32 = 0x0000_0400;
-    pub const IN_MOVE_SELF: u32 = 0x0000_0800;
-    pub const IN_Q_OVERFLOW: u32 = 0x0000_4000;
-    pub const IN_IGNORED: u32 = 0x0000_8000;
-    pub const IN_ONLYDIR: u32 = 0x0100_0000;
-    pub const IN_DONT_FOLLOW: u32 = 0x0200_0000;
-    pub const IN_ISDIR: u32 = 0x4000_0000;
-
-    pub const WATCH_MASK: u32 = IN_CREATE
-        | IN_DELETE
-        | IN_MOVED_FROM
-        | IN_MOVED_TO
-        | IN_CLOSE_WRITE
-        | IN_DELETE_SELF
-        | IN_MOVE_SELF
-        | IN_ONLYDIR
-        | IN_DONT_FOLLOW;
-
-    pub const POLLIN: c_short = 0x0001;
-
-    #[repr(C)]
-    pub struct PollFd {
-        pub fd: c_int,
-        pub events: c_short,
-        pub revents: c_short,
-    }
-
-    #[repr(C)]
-    #[derive(Debug, Clone, Copy)]
-    pub struct InotifyEventHeader {
-        pub wd: c_int,
-        pub mask: u32,
-        pub cookie: u32,
-        pub len: u32,
-    }
-
-    extern "C" {
-        pub fn inotify_init1(flags: c_int) -> c_int;
-        pub fn inotify_add_watch(fd: c_int, pathname: *const c_char, mask: u32) -> c_int;
-        pub fn inotify_rm_watch(fd: c_int, wd: c_int) -> c_int;
-        pub fn poll(fds: *mut PollFd, nfds: usize, timeout: c_int) -> c_int;
-        pub fn read(fd: c_int, buf: *mut c_void, count: usize) -> isize;
-        pub fn close(fd: c_int) -> c_int;
-    }
-
-    pub struct InotifyHandle {
-        fd: c_int,
-    }
-
-    impl InotifyHandle {
-        pub fn new() -> std::io::Result<Self> {
-            // SAFETY: Standard Linux syscall wrapper; returns -1 on error with errno set.
-            let fd = unsafe { inotify_init1(IN_NONBLOCK | IN_CLOEXEC) };
-            if fd < 0 {
-                return Err(std::io::Error::last_os_error());
-            }
-            Ok(Self { fd })
-        }
-
-        pub fn add_watch(&self, path: &std::path::Path) -> std::io::Result<c_int> {
-            let cpath =
-                std::ffi::CString::new(std::os::unix::ffi::OsStrExt::as_bytes(path.as_os_str()))
-                    .map_err(|_| {
-                        std::io::Error::new(std::io::ErrorKind::InvalidInput, "NUL in path")
-                    })?;
-            // SAFETY: `self.fd` is a live inotify fd and `cpath` is a valid NUL-terminated string.
-            let wd = unsafe { inotify_add_watch(self.fd, cpath.as_ptr(), WATCH_MASK) };
-            if wd < 0 {
-                return Err(std::io::Error::last_os_error());
-            }
-            Ok(wd)
-        }
-
-        pub fn rm_watch(&self, wd: c_int) {
-            // SAFETY: `self.fd` is a valid open inotify fd.
-            unsafe {
-                let _ = inotify_rm_watch(self.fd, wd);
-            }
-        }
-
-        pub fn poll_readable(&self, timeout_ms: c_int) -> bool {
-            let mut pfd = PollFd {
-                fd: self.fd,
-                events: POLLIN,
-                revents: 0,
-            };
-            // SAFETY: `pfd` points to 1 valid `PollFd` struct.
-            let rc = unsafe { poll(&mut pfd, 1, timeout_ms) };
-            rc > 0 && (pfd.revents & POLLIN) != 0
-        }
-
-        pub fn read_raw(&self, buf: &mut [u8]) -> isize {
-            // SAFETY: `buf` is valid writable memory of `buf.len()` bytes.
-            unsafe { read(self.fd, buf.as_mut_ptr().cast::<c_void>(), buf.len()) }
-        }
-    }
-
-    impl Drop for InotifyHandle {
-        fn drop(&mut self) {
-            // SAFETY: `self.fd` was returned by `inotify_init1` and is closed exactly once here.
-            unsafe {
-                let _ = close(self.fd);
-            }
-        }
-    }
-}
+const WATCH_MASK: u32 = fs_safe::inotify::IN_CREATE
+    | fs_safe::inotify::IN_DELETE
+    | fs_safe::inotify::IN_MOVED_FROM
+    | fs_safe::inotify::IN_MOVED_TO
+    | fs_safe::inotify::IN_CLOSE_WRITE
+    | fs_safe::inotify::IN_DELETE_SELF
+    | fs_safe::inotify::IN_MOVE_SELF
+    | fs_safe::inotify::IN_ONLYDIR
+    | fs_safe::inotify::IN_DONT_FOLLOW;
 
 #[derive(Debug, Clone, Copy)]
 enum PendingEvent {
@@ -3836,7 +3627,7 @@ impl FileIndex {
             }));
         }
 
-        let handle = inotify_ffi::InotifyHandle::new()
+        let handle = fs_safe::inotify::InotifyHandle::new()
             .map_err(|e| FileError::Watcher(format!("inotify_init1 failed: {e}")))?;
 
         let index = Arc::clone(self);
@@ -3864,14 +3655,14 @@ impl FileIndex {
     #[cfg(target_os = "linux")]
     fn run_watcher_loop<F>(
         &self,
-        handle: inotify_ffi::InotifyHandle,
+        handle: fs_safe::inotify::InotifyHandle,
         cancel: CancellationToken,
         degraded_cooldown: Duration,
         on_ready: F,
     ) where
         F: FnOnce(FileIndexStatus),
     {
-        use inotify_ffi::*;
+        use fs_safe::inotify::*;
 
         let max_watches = self.config.max_watches.max(1);
         let mut wd_to_path: HashMap<i32, PathBuf> = HashMap::new();
@@ -3895,7 +3686,7 @@ impl FileIndex {
                 let _ = self.mark_dir_degraded(dir);
                 return;
             }
-            if let Ok(wd) = handle.add_watch(dir) {
+            if let Ok(wd) = handle.add_watch(dir, WATCH_MASK) {
                 if let Some(old_path) = wd_to_path.insert(wd, dir.to_path_buf()) {
                     path_to_wd.remove(&old_path);
                 }
@@ -6614,7 +6405,7 @@ fn resolve_uwsm_app() -> Option<PathBuf> {
     let _ = std::env::var_os("XDG_RUNTIME_DIR").filter(|v| !v.is_empty())?;
     find_in_path("uwsm-app").or_else(|| {
         let p = PathBuf::from("/usr/bin/uwsm-app");
-        is_exec_file(&p).then_some(p)
+        is_executable_file(&p).then_some(p)
     })
 }
 
@@ -7961,18 +7752,11 @@ Type=Application
     #[cfg(target_os = "linux")]
     #[test]
     fn fifo_named_pipe_rejected_without_blocking_in_open_preview_and_snippet() {
-        extern "C" {
-            fn mkfifo(pathname: *const std::ffi::c_char, mode: u32) -> std::ffi::c_int;
-        }
-
         let tmp = TestTempDir::new("fifo-nonblock");
         let docs = tmp.path().join("Documents");
         fs::create_dir_all(&docs).unwrap();
         let fifo_path = docs.join("trap.txt");
-        let cpath = CString::new(fifo_path.as_os_str().as_bytes()).unwrap();
-        // SAFETY: `cpath` is a valid NUL-terminated path inside our private temp test dir.
-        let rc = unsafe { mkfifo(cpath.as_ptr(), 0o600) };
-        assert_eq!(rc, 0, "mkfifo should succeed in temp dir");
+        fs_safe::mkfifo_0600(&fifo_path).expect("mkfifo should succeed in temp dir");
 
         let start = Instant::now();
         assert!(open_file_nofollow(&fifo_path).is_err());

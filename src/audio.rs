@@ -17,11 +17,12 @@ use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, trace, warn};
 
+use crate::audio_level::{write_zero_audio_level, AudioLevelWriter};
+use crate::fs_safe;
 use crate::types::{
     default_audio_level_path, default_ptt_wav_path, AudioConfig, MAX_DUCK_VOLUME_PCT,
     MIN_DUCK_VOLUME_PCT,
 };
-use crate::ui_state::{write_zero_audio_level, AudioLevelWriter};
 
 /// Canonical capture sample rate for ASR, Silero VAD, and openWakeWord (16 kHz mono).
 pub const CAPTURE_SAMPLE_RATE_HZ: u32 = 16_000;
@@ -1660,77 +1661,11 @@ pub fn disable_pipewire_aec(
 }
 
 fn reject_symlink_components(path: &Path) -> Result<(), AudioError> {
-    let mut prefix = PathBuf::new();
-    for comp in path.components() {
-        prefix.push(comp.as_os_str());
-        match std::fs::symlink_metadata(&prefix) {
-            Ok(meta) => {
-                if meta.file_type().is_symlink() {
-                    return Err(AudioError::Io(std::io::Error::new(
-                        std::io::ErrorKind::InvalidInput,
-                        format!("refusing symlink path component '{}'", prefix.display()),
-                    )));
-                }
-            }
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-            Err(err) => return Err(AudioError::Io(err)),
-        }
-    }
-    Ok(())
+    fs_safe::reject_symlink_path(path).map_err(AudioError::Io)
 }
 
 fn write_atomic_0600_no_symlink(path: &Path, bytes: &[u8]) -> Result<(), AudioError> {
-    use std::io::Write;
-
-    reject_symlink_components(path)?;
-    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-        let existed = parent.exists();
-        std::fs::create_dir_all(parent)?;
-        #[cfg(unix)]
-        if !existed || parent.file_name().and_then(|n| n.to_str()) == Some("orca") {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700))?;
-        }
-    }
-    reject_symlink_components(path)?;
-
-    let file_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("file");
-    let tmp_name = format!(
-        ".{file_name}.tmp.{}.{}",
-        std::process::id(),
-        uuid::Uuid::new_v4().simple()
-    );
-    let tmp_path = match path.parent().filter(|p| !p.as_os_str().is_empty()) {
-        Some(dir) => dir.join(tmp_name),
-        None => PathBuf::from(tmp_name),
-    };
-
-    let write_res = (|| -> Result<(), AudioError> {
-        let mut opts = std::fs::OpenOptions::new();
-        opts.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600);
-        }
-        let mut file = opts.open(&tmp_path)?;
-        file.write_all(bytes)?;
-        file.flush()?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
-        }
-        drop(file);
-        reject_symlink_components(path)?;
-        std::fs::rename(&tmp_path, path)?;
-        Ok(())
-    })();
-
-    if write_res.is_err() {
-        let _ = std::fs::remove_file(&tmp_path);
-    }
-    write_res
+    fs_safe::write_atomic_0600(path, bytes).map_err(AudioError::Io)
 }
 
 /// Surgically updates `[audio] capture_target` in a TOML config string while preserving all other

@@ -719,7 +719,7 @@ fn spawn_background_workers(
     state: &Arc<DaemonState>,
     file_index: Option<&Arc<FileIndex>>,
     mut timer_fire_rx: mpsc::Receiver<TimerCompletion>,
-    mut job_rx: mpsc::UnboundedReceiver<JobEvent>,
+    mut job_rx: mpsc::Receiver<JobEvent>,
     browser_server_handle: Option<JoinHandle<()>>,
     cli_validate_model: bool,
     shutdown: &CancellationToken,

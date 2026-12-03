@@ -42,6 +42,13 @@ const MAX_TITLE_CHARS: usize = 64;
 /// Maximum time `cancel_job` / `open_job_terminal` waits for a cancelling headless worker to exit.
 const CANCEL_WAIT_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// Bounded capacity of the daemon [`JobEvent`] channel connecting [`JobManager`] to `orcad`.
+pub const JOB_EVENT_CHANNEL_CAPACITY: usize = 256;
+
+/// Bounded timeout for delivering a terminal [`JobEvent`] (`Completed`/`Failed`/`Cancelled`)
+/// when the bounded channel is temporarily full of intermediate progress updates.
+const TERMINAL_JOB_EVENT_SEND_TIMEOUT: Duration = Duration::from_secs(2);
+
 /// Sensitive directories under `$HOME` that are UNCONDITIONALLY denied as job workdirs,
 /// even in `plan` mode or if accidentally added to `allowed_workdirs`.
 const HARD_DENIED_HOME_SUBPATHS: &[&str] = &[
@@ -194,7 +201,7 @@ struct JobManagerInner {
     /// Serializes transactional `apply_job_changes` / `discard_job_changes` operations so
     /// concurrent IPC calls cannot double-apply or race on the same worktree.
     worktree_op_lock: Mutex<()>,
-    event_tx: mpsc::UnboundedSender<JobEvent>,
+    event_tx: mpsc::Sender<JobEvent>,
     last_pruned: Mutex<Option<Instant>>,
 }
 
@@ -288,7 +295,7 @@ impl JobManager {
         db_path: &Path,
         cfg: JobsConfig,
         retention_days: u32,
-    ) -> Result<(Self, mpsc::UnboundedReceiver<JobEvent>), JobError> {
+    ) -> Result<(Self, mpsc::Receiver<JobEvent>), JobError> {
         let (agy, claude, codex) = build_default_adapters(&cfg);
         let adapters: Vec<Arc<dyn HarnessAdapter>> =
             vec![Arc::new(agy), Arc::new(claude), Arc::new(codex)];
@@ -302,7 +309,7 @@ impl JobManager {
         cfg: JobsConfig,
         retention_days: u32,
         adapters: Vec<Arc<dyn HarnessAdapter>>,
-    ) -> Result<(Self, mpsc::UnboundedReceiver<JobEvent>), JobError> {
+    ) -> Result<(Self, mpsc::Receiver<JobEvent>), JobError> {
         Self::open_sqlite_file(db_path, cfg, retention_days, adapters, true)
     }
 
@@ -322,7 +329,7 @@ impl JobManager {
         retention_days: u32,
         adapters: Vec<Arc<dyn HarnessAdapter>>,
         recover_orphans: bool,
-    ) -> Result<(Self, mpsc::UnboundedReceiver<JobEvent>), JobError> {
+    ) -> Result<(Self, mpsc::Receiver<JobEvent>), JobError> {
         crate::ledger::prepare_private_sqlite_path(db_path)?;
 
         let mut conn = Connection::open(db_path)?;
@@ -347,7 +354,7 @@ impl JobManager {
     pub fn open_in_memory(
         cfg: JobsConfig,
         adapters: Vec<Arc<dyn HarnessAdapter>>,
-    ) -> Result<(Self, mpsc::UnboundedReceiver<JobEvent>), JobError> {
+    ) -> Result<(Self, mpsc::Receiver<JobEvent>), JobError> {
         let mut conn = Connection::open_in_memory()?;
         configure_and_migrate(&mut conn, false)?;
         Self::from_connection(
@@ -369,7 +376,7 @@ impl JobManager {
         cfg: JobsConfig,
         adapters: Vec<Arc<dyn HarnessAdapter>>,
         home_dir: PathBuf,
-    ) -> Result<(Self, mpsc::UnboundedReceiver<JobEvent>), JobError> {
+    ) -> Result<(Self, mpsc::Receiver<JobEvent>), JobError> {
         let mut conn = Connection::open_in_memory()?;
         configure_and_migrate(&mut conn, false)?;
         Self::from_connection(
@@ -392,7 +399,7 @@ impl JobManager {
         adapters: Vec<Arc<dyn HarnessAdapter>>,
         home_dir: PathBuf,
         worktrees_root: PathBuf,
-    ) -> Result<(Self, mpsc::UnboundedReceiver<JobEvent>), JobError> {
+    ) -> Result<(Self, mpsc::Receiver<JobEvent>), JobError> {
         let mut conn = Connection::open_in_memory()?;
         configure_and_migrate(&mut conn, false)?;
         Self::from_connection(
@@ -419,7 +426,7 @@ impl JobManager {
         worktrees_root_override: Option<PathBuf>,
         recover_orphans: bool,
         cancel_wait_timeout: Duration,
-    ) -> Result<(Self, mpsc::UnboundedReceiver<JobEvent>), JobError> {
+    ) -> Result<(Self, mpsc::Receiver<JobEvent>), JobError> {
         if recover_orphans {
             let wt_root = worktrees_root_override
                 .clone()
@@ -437,7 +444,7 @@ impl JobManager {
         }
 
         let initial_sandbox = cfg.worker_sandbox;
-        let (event_tx, event_rx) = mpsc::unbounded_channel();
+        let (event_tx, event_rx) = mpsc::channel(JOB_EVENT_CHANNEL_CAPACITY);
         let manager = Self {
             inner: Arc::new(JobManagerInner {
                 conn: Mutex::new(conn),
@@ -865,11 +872,11 @@ impl JobManager {
         };
 
         if let Some(parent_summary) = transferred_parent_summary {
-            let _ = self.inner.event_tx.send(JobEvent::Updated(parent_summary));
+            self.emit_progress_event(JobEvent::Updated(parent_summary));
         }
 
         self.maybe_opportunistic_prune_async();
-        let _ = self.inner.event_tx.send(JobEvent::Updated(summary.clone()));
+        self.emit_progress_event(JobEvent::Updated(summary.clone()));
 
         let (worktree_path, worktree_git_admin_dir) = if let Some(ref wt) = worktree_handle {
             let repo_root = wt.repo_root.clone();
@@ -961,7 +968,7 @@ impl JobManager {
         let started_instant = Instant::now();
         let started_utc = Utc::now().to_rfc3339();
         if let Ok(running_summary) = self.mark_job_running(&job_id, &started_utc, "Starting...") {
-            let _ = self.inner.event_tx.send(JobEvent::Updated(running_summary));
+            self.emit_progress_event(JobEvent::Updated(running_summary));
         }
 
         let (progress_tx, mut progress_rx) = mpsc::channel::<HarnessProgress>(32);
@@ -994,7 +1001,7 @@ impl JobManager {
                     &prog.current_step,
                     &steps,
                 ) {
-                    let _ = progress_mgr.inner.event_tx.send(JobEvent::Updated(updated));
+                    progress_mgr.emit_progress_event(JobEvent::Updated(updated));
                 }
             }
             (steps, latest_conv_id)
@@ -1047,7 +1054,7 @@ impl JobManager {
                         guard.release_now();
                         if let Ok(detail) = detail_res {
                             info!(job_id = %job_id, duration_ms, "delegated job completed");
-                            let _ = self.inner.event_tx.send(JobEvent::Completed(detail));
+                            self.emit_terminal_event(JobEvent::Completed(detail)).await;
                         }
                     }
                     Err(tamper_err) => {
@@ -1067,7 +1074,7 @@ impl JobManager {
                         guard.release_now();
                         if let Ok(detail) = detail_res {
                             warn!(job_id = %job_id, error = %err_text, "delegated job failed security check");
-                            let _ = self.inner.event_tx.send(JobEvent::Failed(detail));
+                            self.emit_terminal_event(JobEvent::Failed(detail)).await;
                         }
                     }
                 }
@@ -1101,7 +1108,8 @@ impl JobManager {
                 guard.release_now();
                 if let Ok(detail) = detail_res {
                     info!(job_id = %job_id, "delegated job cancelled");
-                    let _ = self.inner.event_tx.send(JobEvent::Cancelled(detail.job));
+                    self.emit_terminal_event(JobEvent::Cancelled(detail.job))
+                        .await;
                 }
             }
             Err(err) => {
@@ -1134,7 +1142,47 @@ impl JobManager {
                 guard.release_now();
                 if let Ok(detail) = detail_res {
                     warn!(job_id = %job_id, error = %err_text, "delegated job failed");
-                    let _ = self.inner.event_tx.send(JobEvent::Failed(detail));
+                    self.emit_terminal_event(JobEvent::Failed(detail)).await;
+                }
+            }
+        }
+    }
+
+    /// Emits a non-terminal [`JobEvent::Updated`] tick using non-blocking `try_send`.
+    /// Drops noisy intermediate progress updates with a warning if the bounded channel is full,
+    /// and never panics or blocks if the receiver is slow or closed.
+    fn emit_progress_event(&self, event: JobEvent) {
+        if let Err(mpsc::error::TrySendError::Full(_)) = self.inner.event_tx.try_send(event) {
+            warn!(
+                capacity = JOB_EVENT_CHANNEL_CAPACITY,
+                "JobEvent channel full; dropping intermediate job progress update"
+            );
+        }
+    }
+
+    /// Emits a terminal [`JobEvent`] (`Completed`, `Failed`, or `Cancelled`), preferring
+    /// zero-wait `try_send` and falling back to a bounded async send when the channel is
+    /// temporarily saturated so completion announcements are not lost under progress bursts.
+    async fn emit_terminal_event(&self, event: JobEvent) {
+        match self.inner.event_tx.try_send(event) {
+            Ok(()) | Err(mpsc::error::TrySendError::Closed(_)) => {}
+            Err(mpsc::error::TrySendError::Full(ev)) => {
+                warn!(
+                    capacity = JOB_EVENT_CHANNEL_CAPACITY,
+                    "JobEvent channel full on terminal event; waiting with bounded timeout"
+                );
+                if tokio::time::timeout(
+                    TERMINAL_JOB_EVENT_SEND_TIMEOUT,
+                    self.inner.event_tx.send(ev),
+                )
+                .await
+                .is_err()
+                {
+                    warn!(
+                        capacity = JOB_EVENT_CHANNEL_CAPACITY,
+                        timeout_secs = TERMINAL_JOB_EVENT_SEND_TIMEOUT.as_secs(),
+                        "Timed out delivering terminal JobEvent; consumer stalled"
+                    );
                 }
             }
         }
@@ -1517,7 +1565,7 @@ impl JobManager {
         )?;
 
         let updated = self.update_worktree_state(&resolved_id, "applied")?;
-        let _ = self.inner.event_tx.send(JobEvent::Updated(updated.clone()));
+        self.emit_progress_event(JobEvent::Updated(updated.clone()));
         info!(job_id = %resolved_id, "applied isolated worktree changes to repository");
         Ok(updated)
     }
@@ -1555,7 +1603,7 @@ impl JobManager {
         )?;
 
         let updated = self.update_worktree_state(&resolved_id, "discarded")?;
-        let _ = self.inner.event_tx.send(JobEvent::Updated(updated.clone()));
+        self.emit_progress_event(JobEvent::Updated(updated.clone()));
         info!(job_id = %resolved_id, "discarded isolated worktree changes");
         Ok(updated)
     }

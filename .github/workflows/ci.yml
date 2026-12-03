@@ -11,11 +11,11 @@ permissions:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   rust:
-    name: Rust (clippy & test)
+    name: Rust (fmt, clippy, doc & test)
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -29,41 +29,147 @@ jobs:
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
-          components: clippy
+          components: rustfmt, clippy
 
       - name: Cache Cargo artifacts
         uses: Swatinem/rust-cache@v2
 
+      - name: Check Rust formatting
+        run: cargo fmt --all -- --check
+
       - name: Run Clippy
         run: cargo clippy --all-targets -- -D warnings
 
+      - name: Check Rustdoc (deny warnings)
+        env:
+          RUSTDOCFLAGS: "-D warnings"
+        run: cargo doc --no-deps
+
       - name: Run Rust test suite
         run: |
-          if bwrap --ro-bind / / --unshare-pid --die-with-parent -- /usr/bin/true >/dev/null 2>&1; then
-            if command -v pasta >/dev/null 2>&1; then
-              cargo test --all-targets
+          probe_pasta_pid_attach() {
+            python3 - <<'PY'
+          import json, os, select, shutil, signal, subprocess, sys, tempfile
+
+          pasta = shutil.which("pasta")
+          if not pasta:
+              sys.exit(1)
+
+          info_r, info_w = os.pipe()
+          blk_r, blk_w = os.pipe()
+          tmpdir = tempfile.mkdtemp(prefix="orca-pasta-probe-")
+          pidfile = os.path.join(tmpdir, "pasta.pid")
+          bwrap = None
+          try:
+              bwrap = subprocess.Popen(
+                  [
+                      "bwrap",
+                      "--ro-bind", "/", "/",
+                      "--unshare-user", "--uid", "0", "--gid", "0",
+                      "--unshare-net", "--unshare-pid", "--die-with-parent",
+                      "--info-fd", str(info_w),
+                      "--block-fd", str(blk_r),
+                      "--", "/usr/bin/true",
+                  ],
+                  pass_fds=(info_w, blk_r),
+                  stdin=subprocess.DEVNULL,
+                  stdout=subprocess.DEVNULL,
+                  stderr=subprocess.DEVNULL,
+              )
+              os.close(info_w)
+              info_w = -1
+              os.close(blk_r)
+              blk_r = -1
+
+              ready, _, _ = select.select([info_r], [], [], 5.0)
+              if not ready:
+                  sys.exit(1)
+              with os.fdopen(info_r, "rb") as fh:
+                  info_r = -1
+                  raw = fh.read(4096)
+              child_pid = int(json.loads(raw.decode("utf-8"))["child-pid"])
+
+              attach = subprocess.run(
+                  [
+                      pasta,
+                      "--config-net", "--no-map-gw",
+                      "--tcp-ports", "none", "--udp-ports", "none",
+                      "--tcp-ns", "none", "--udp-ns", "none",
+                      "--dns", "none", "--quiet",
+                      "-P", pidfile,
+                      str(child_pid),
+                  ],
+                  stdin=subprocess.DEVNULL,
+                  stdout=subprocess.DEVNULL,
+                  stderr=subprocess.DEVNULL,
+                  timeout=5,
+              )
+              if attach.returncode != 0:
+                  sys.exit(1)
+
+              os.write(blk_w, b"1")
+              os.close(blk_w)
+              blk_w = -1
+              sys.exit(0 if bwrap.wait(timeout=5) == 0 else 1)
+          except Exception:
+              sys.exit(1)
+          finally:
+              for fd in (info_r, info_w, blk_r, blk_w):
+                  if fd >= 0:
+                      try:
+                          os.close(fd)
+                      except OSError:
+                          pass
+              if bwrap is not None and bwrap.poll() is None:
+                  bwrap.kill()
+                  bwrap.wait()
+              try:
+                  if os.path.exists(pidfile):
+                      with open(pidfile, "r", encoding="utf-8") as pfh:
+                          pid = int(pfh.read().strip())
+                      with open(f"/proc/{pid}/comm", "r", encoding="utf-8") as cfh:
+                          if cfh.read().strip() == "pasta":
+                              os.kill(pid, signal.SIGTERM)
+              except Exception:
+                  pass
+              shutil.rmtree(tmpdir, ignore_errors=True)
+          PY
+          }
+
+          if bwrap --ro-bind / / --unshare-pid --unshare-ipc --unshare-uts --die-with-parent -- /usr/bin/true >/dev/null 2>&1; then
+            if probe_pasta_pid_attach; then
+              echo "Host runner supports unprivileged bwrap + PID-attach pasta; running full strict suite (ORCA_REQUIRE_BWRAP_TESTS=1)."
+              ORCA_REQUIRE_BWRAP_TESTS=1 cargo test --all-targets
             else
-              echo "::notice::Host runner lacks pasta (passt); skipping host pasta loopback isolation test"
-              cargo test --all-targets -- \
-                --skip harness::sandbox::tests::bwrap_pasta_isolates_host_loopback_and_exits_cleanly
+              echo "::notice::Host runner supports bwrap but lacks working PID-attach pasta (passt) user/net namespaces; skipping host pasta loopback tests (bwrap_pasta_*) while enforcing ORCA_REQUIRE_BWRAP_TESTS=1 for the remaining live bwrap tests."
+              ORCA_REQUIRE_BWRAP_TESTS=1 cargo test --all-targets -- \
+                --skip harness::sandbox::tests::bwrap_pasta_
             fi
           else
-            echo "::notice::Host runner lacks unprivileged user namespaces for bubblewrap; skipping host-only bwrap tests"
+            echo "::notice::Host runner blocks unprivileged user namespaces for bubblewrap (e.g., Ubuntu AppArmor userns restriction); skipping live-namespace bwrap_* tests while still running all argv-construction, fail-closed, env-scrub, and non-bwrap tests."
             cargo test --all-targets -- \
               --skip harness::sandbox::tests::bwrap_
           fi
 
   frontend-and-scripts:
-    name: Browser Bridge, QML Model & Scripts
+    name: Browser Bridge, QML Model, Governance & Scripts
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
+      - name: Install lint utilities
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends shellcheck
+
       - name: Set up Node.js
         uses: actions/setup-node@v4
         with:
           node-version: '22'
+
+      - name: Verify MV3 extension ID derivation
+        run: node extension/orca-browser-bridge/scripts/derive-extension-id.mjs
 
       - name: Run MV3 browser bridge tests
         run: node --test extension/orca-browser-bridge/tests/*.test.mjs
@@ -71,5 +177,48 @@ jobs:
       - name: Run omarchy-shell plugin model tests
         run: node shell-plugin/orca.presence/tests/model_test.mjs
 
-      - name: Check installer and PKGBUILD syntax
-        run: bash -n install.sh uninstall.sh packaging/PKGBUILD
+      - name: Check version parity across manifests and docs
+        run: ./scripts/check-versions.sh
+
+      - name: Enforce Rust module DAG ratchet
+        run: python3 scripts/check-module-dag.py --report --max-scc-size 24
+
+      - name: Check shell script syntax
+        run: |
+          bash -n install.sh uninstall.sh packaging/PKGBUILD scripts/check-versions.sh
+          sh -n packaging/orca.install
+
+      - name: Run ShellCheck on shell scripts and PKGBUILD
+        run: |
+          shellcheck install.sh uninstall.sh scripts/check-versions.sh
+          shellcheck -s bash -e SC2034,SC2154,SC2164 packaging/PKGBUILD
+          shellcheck -s sh -e SC2148 packaging/orca.install
+
+      - name: Verify systemd user service unit
+        run: |
+          tmp_run="$(mktemp -d)"
+          chmod 700 "$tmp_run"
+          created_stub=0
+          cleanup() {
+            if [[ "$created_stub" -eq 1 ]]; then
+              rm -f -- "$HOME/.local/bin/orcad"
+            fi
+            rm -rf -- "$tmp_run"
+          }
+          trap cleanup EXIT
+          if [[ ! -x "$HOME/.local/bin/orcad" ]]; then
+            mkdir -p "$HOME/.local/bin"
+            install -m 755 /usr/bin/true "$HOME/.local/bin/orcad"
+            created_stub=1
+          fi
+          status=0
+          output="$(XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-$tmp_run}" systemd-analyze --user verify systemd/orcad.service 2>&1)" || status=$?
+          if [[ -n "$output" ]]; then
+            printf '%s\n' "$output"
+          fi
+          if [[ "$status" -ne 0 ]]; then
+            exit "$status"
+          fi
+          if [[ -n "$output" ]] && printf '%s\n' "$output" | grep -Eq 'Unknown key|Failed to parse|not executable|Invalid'; then
+            exit 1
+          fi

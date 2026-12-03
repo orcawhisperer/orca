@@ -1,0 +1,46 @@
+name: Feature Request
+description: Propose a new capability or enhancement for Orca
+labels: ["enhancement"]
+body:
+  - type: dropdown
+    id: area
+    attributes:
+      label: Target Area
+      options:
+        - Voice pipeline (ASR, TTS, VAD, wake word, duplex)
+        - Brain providers, tools, memory, or local routines
+        - Delegated harnesses & sandbox isolation
+        - MV3 browser bridge
+        - omarchy-shell QML presence UI
+        - CLI, packaging, systemd, or documentation
+        - Other
+    validations:
+      required: true
+
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem Statement / Motivation
+      description: What user need or workflow limitation does this address?
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed Solution
+      description: Describe how the feature should behave from a user and architecture perspective.
+    validations:
+      required: true
+
+  - type: textarea
+    id: security
+    attributes:
+      label: Security & Privacy Considerations
+      description: Does this touch untrusted inputs (`LlmTurnPolicy` taint), `RiskClass` boundaries, cloud data boundaries, or subprocess permissions?
+
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives Considered
+      description: Any alternative designs or workarounds you considered.

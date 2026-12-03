@@ -10,8 +10,10 @@ license=('Apache-2.0')
 depends=('pipewire' 'pipewire-audio' 'wireplumber' 'libpulse' 'bubblewrap' 'passt')
 makedepends=('cargo')
 optdepends=(
+  'superwhisper: local automatic speech recognition (ASR) CLI for voice transcription'
   'espeak-ng: phonemization support for Kokoro-82M neural TTS'
   'onnxruntime: local neural speech, wake-word, TTS, and semantic embedding inference'
+  'python: compressed (.npz) Kokoro voice pack extraction fallback'
   'poppler: sandboxed PDF text extraction (pdftotext) for local file search'
   'wl-clipboard: clipboard read/write tools and A2UI copy buttons'
   'grim: Wayland screenshot capture for screen_inspect vision tool'
@@ -23,7 +25,11 @@ optdepends=(
   'playerctl: MPRIS media playback control'
   'nodejs: running MV3 browser bridge and shell plugin tests'
 )
-options=('!lto')
+# Disable makepkg GCC LTO (conflicts with bundled libsqlite3-sys; Cargo release
+# profile runs LLVM ThinLTO cleanly) and skip empty -debug split packages since
+# [profile.release] strips symbols.
+options=('!lto' '!debug')
+install=orca.install
 source=("$pkgname-$pkgver.tar.gz::$url/archive/refs/tags/v$pkgver.tar.gz")
 # Run updpkgsums against the tagged release tarball when publishing to AUR
 sha256sums=('SKIP')
@@ -55,17 +61,25 @@ package() {
     > "$pkgdir/usr/lib/systemd/user/orcad.service"
   chmod 644 "$pkgdir/usr/lib/systemd/user/orcad.service"
 
-  # Native omarchy-shell presence plugin (excluding test suite)
+  # Native omarchy-shell presence plugin (runtime assets only: exclude tests)
   while IFS= read -r -d '' file; do
     rel="${file#shell-plugin/orca.presence/}"
     install -Dm644 "$file" "$pkgdir/usr/share/orca/shell-plugin/orca.presence/$rel"
-  done < <(find shell-plugin/orca.presence -path 'shell-plugin/orca.presence/tests' -prune -o -type f -print0)
+  done < <(
+    find shell-plugin/orca.presence \
+      -path 'shell-plugin/orca.presence/tests' -prune \
+      -o -type f -print0
+  )
 
-  # MV3 Brave/Chromium browser bridge extension (excluding test suite)
+  # MV3 Brave/Chromium browser bridge extension (runtime assets only: exclude tests, scripts, README)
   while IFS= read -r -d '' file; do
     rel="${file#extension/orca-browser-bridge/}"
     install -Dm644 "$file" "$pkgdir/usr/share/orca/extension/orca-browser-bridge/$rel"
-  done < <(find extension/orca-browser-bridge -path 'extension/orca-browser-bridge/tests' -prune -o -type f -print0)
+  done < <(
+    find extension/orca-browser-bridge \
+      \( -path 'extension/orca-browser-bridge/tests' -o -path 'extension/orca-browser-bridge/scripts' \) -prune \
+      -o -type f ! -path 'extension/orca-browser-bridge/README.md' -print0
+  )
 
   # Configuration and Hyprland snippet templates
   install -Dm644 config.example.toml "$pkgdir/usr/share/orca/config.example.toml"

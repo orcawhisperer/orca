@@ -1,10 +1,14 @@
 [Unit]
 Description=Orca voice assistant daemon for Omarchy
+Documentation=https://github.com/orcawhisperer/orca
 After=graphical-session.target pipewire.service pipewire-pulse.service
 PartOf=graphical-session.target
+StartLimitIntervalSec=60
+StartLimitBurst=5
 
 [Service]
 Type=simple
+Slice=app-orca.slice
 Environment=RUST_LOG=orca=info
 Environment=MALLOC_ARENA_MAX=2
 # ONNX Runtime auto-discovers /usr/lib/libonnxruntime.so and ~/.local/share/orca/lib/libonnxruntime.so
@@ -15,11 +19,42 @@ EnvironmentFile=-%h/.config/orca/env
 ExecStart=%h/.local/bin/orcad
 Restart=on-failure
 RestartSec=2
+KillMode=mixed
+TimeoutStopSec=15
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=orcad
+
+# Defense-in-depth hardening verified compatible with PipeWire, Wayland/Hyprland,
+# D-Bus session scopes, ONNX Runtime JIT, and unprivileged bwrap + pasta sandboxes.
+UMask=0077
 NoNewPrivileges=true
-# Unprivileged user units cannot lower OOMScoreAdjust without CAP_SYS_RESOURCE;
-# delegated workers instead run in isolated transient .scope cgroups configured
-# with ManagedOOMSwap=kill, ManagedOOMMemoryPressure=kill, and OOMPolicy=kill so
-# systemd-oomd reaps runaway workers without killing the voice daemon.
+KeyringMode=private
+LockPersonality=true
+RestrictRealtime=true
+PrivateUsers=true
+ProtectSystem=full
+ProtectClock=true
+ProtectKernelModules=true
+RestrictNamespaces=user pid net uts mnt ipc
+SystemCallArchitectures=native
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+SystemCallFilter=~@clock @cpu-emulation @module @obsolete @raw-io @reboot @swap syslog
+
+# Intentionally omitted directives (verified against live kernel/runtime constraints):
+# - MemoryDenyWriteExecute=true: ONNX Runtime (libonnxruntime.so) requires JIT/RWX mappings.
+# - RestrictSUIDSGID=true: systemd's seccomp filter blocks openat2(2) with ENOSYS, breaking
+#   bubblewrap >= 0.9 bind mounts.
+# - ProtectKernelTunables=true, ProtectKernelLogs=true, and ProtectHostname=true (with mount-ns):
+#   overmounting /proc/* fails kernel fs_fully_visible(procfs) inside child user namespaces,
+#   breaking `bwrap --proc /proc`; kernel log ring access (syslog(2)) is blocked via
+#   SystemCallFilter=~syslog above instead.
+# - PrivateDevices=true / PrivateTmp=true: /usr/bin/pasta requires /dev/net/tun and desktop
+#   helper integrations share /tmp.
+# - Unprivileged user units cannot lower OOMScoreAdjust without CAP_SYS_RESOURCE;
+#   delegated workers instead run in isolated transient .scope cgroups configured
+#   with ManagedOOMSwap=kill, ManagedOOMMemoryPressure=kill, and OOMPolicy=kill so
+#   systemd-oomd reaps runaway workers without killing the voice daemon.
 
 [Install]
 WantedBy=graphical-session.target

@@ -1,0 +1,45 @@
+post_install() {
+  cat <<'EOF'
+==> Orca post-install setup (per-user):
+  1. Create private config and API key env file (owner-only permissions):
+       install -dm700 ~/.config/orca ~/.local/state/orca
+       install -m600 /usr/share/orca/config.example.toml ~/.config/orca/config.toml
+       printf 'GEMINI_API_KEY=your-key-here\n' >> ~/.config/orca/env
+       chmod 600 ~/.config/orca/env
+
+  2. Link the native omarchy-shell presence plugin:
+       install -dm755 ~/.config/omarchy/plugins
+       ln -sfn /usr/share/orca/shell-plugin/orca.presence ~/.config/omarchy/plugins/orca.presence
+
+  3. Enable and start the systemd user daemon:
+       systemctl --user daemon-reload
+       systemctl --user enable --now orcad.service
+       orca-ctl doctor
+
+  4. Optional integrations:
+       - Hyprland bindings: append /usr/share/orca/hypr/bindings.snippet.lua to ~/.config/hypr/bindings.lua
+       - Browser bridge:    orca-ctl browser install-host --host-bin /usr/bin/orca-browser-host
+                            (load unpacked extension from /usr/share/orca/extension/orca-browser-bridge)
+       - Local models:      orca-ctl download-models --list
+EOF
+}
+
+post_upgrade() {
+  cat <<'EOF'
+==> Orca upgraded. Reload and restart the user daemon in your graphical session:
+      systemctl --user daemon-reload
+      systemctl --user try-restart orcad.service
+    If you copied (rather than symlinked) ~/.config/omarchy/plugins/orca.presence,
+    refresh it from /usr/share/orca/shell-plugin/orca.presence.
+EOF
+}
+
+post_remove() {
+  cat <<'EOF'
+==> Orca removed. User-level cleanup (not modified automatically):
+      systemctl --user disable --now orcad.service
+      rm -f ~/.config/omarchy/plugins/orca.presence
+    User config (~/.config/orca), state (~/.local/state/orca), models (~/.local/share/orca),
+    Hyprland bindings, and any com.orca.browser_bridge.json Native Messaging manifests remain intact.
+EOF
+}

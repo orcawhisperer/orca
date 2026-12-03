@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
+umask 022
 
 usage() {
   cat <<'EOF'
@@ -94,7 +95,7 @@ strip_trailing_slashes() {
 validate_abs_dir_path "HOME" "${HOME:-}"
 HOME_DIR="$(strip_trailing_slashes "$HOME")"
 
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 RAW_BIN_DIR="${XDG_BIN_HOME:-$HOME_DIR/.local/bin}"
 RAW_CONFIG_HOME="${XDG_CONFIG_HOME:-$HOME_DIR/.config}"
 RAW_STATE_HOME="${XDG_STATE_HOME:-$HOME_DIR/.local/state}"
@@ -119,7 +120,8 @@ fi
 
 ORCA_CONFIG_DIR="$CONFIG_HOME/orca"
 ORCA_STATE_DIR="$STATE_HOME/orca"
-ORCA_MODELS_DIR="$DATA_HOME/orca/models"
+ORCA_DATA_DIR="$DATA_HOME/orca"
+ORCA_MODELS_DIR="$ORCA_DATA_DIR/models"
 PLUGIN_SRC="$SCRIPT_DIR/shell-plugin/orca.presence"
 PLUGIN_PARENT="$CONFIG_HOME/omarchy/plugins"
 PLUGIN_DST="$PLUGIN_PARENT/orca.presence"
@@ -191,10 +193,10 @@ fi
 printf '==> Syncing omarchy-shell plugin to %s...\n' "$PLUGIN_DST"
 install -dm755 "$PLUGIN_PARENT"
 TMP_PLUGIN="$(mktemp -d "$PLUGIN_PARENT/.orca.presence.staging.XXXXXX")"
-cp -a "$PLUGIN_SRC/." "$TMP_PLUGIN/"
+cp -a -- "$PLUGIN_SRC/." "$TMP_PLUGIN/"
 rm -rf -- "$TMP_PLUGIN/tests"
 chmod 755 "$TMP_PLUGIN"
-chmod -R go-w "$TMP_PLUGIN"
+chmod -R u=rwX,go=rX "$TMP_PLUGIN"
 if [[ -e "$PLUGIN_DST" ]]; then
   OLD_PLUGIN_DIR="$(mktemp -d "$PLUGIN_PARENT/.orca.presence.previous.XXXXXX")"
   mv -- "$PLUGIN_DST" "$OLD_PLUGIN_DIR/orca.presence"
@@ -215,12 +217,16 @@ if [[ ! -f "$UNIT_SRC" ]]; then
   printf 'Error: systemd unit template missing at %s.\n' "$UNIT_SRC" >&2
   exit 1
 fi
+if [[ -L "$UNIT_DST" ]]; then
+  printf 'Error: refusing to overwrite symlinked systemd unit path %s.\n' "$UNIT_DST" >&2
+  exit 1
+fi
 
 printf '==> Installing systemd user service to %s...\n' "$UNIT_DST"
 if [[ "$BIN_DIR" == "$HOME_DIR/.local/bin" ]]; then
   install -Dm644 "$UNIT_SRC" "$UNIT_DST"
 else
-  TMP_UNIT="$(mktemp)"
+  TMP_UNIT="$(mktemp "${TMPDIR:-/tmp}/orcad.service.XXXXXX")"
   while IFS= read -r line || [[ -n "$line" ]]; do
     if [[ "$line" == ExecStart=* ]]; then
       printf 'ExecStart=%s/orcad\n' "$BIN_DIR"
@@ -234,17 +240,21 @@ else
 fi
 
 printf '==> Preparing private config, state, and model directories...\n'
-for dir in "$ORCA_CONFIG_DIR" "$ORCA_STATE_DIR" "$ORCA_MODELS_DIR"; do
+for dir in "$ORCA_CONFIG_DIR" "$ORCA_STATE_DIR" "$ORCA_DATA_DIR" "$ORCA_MODELS_DIR"; do
   if [[ -L "$dir" ]]; then
     printf 'Error: refusing to use symlinked directory %s.\n' "$dir" >&2
     exit 1
   fi
 done
 install -dm700 "$ORCA_CONFIG_DIR" "$ORCA_STATE_DIR"
-install -dm755 "$ORCA_MODELS_DIR"
+install -dm755 "$ORCA_DATA_DIR" "$ORCA_MODELS_DIR"
 
 CONFIG_FILE="$ORCA_CONFIG_DIR/config.toml"
 if [[ ! -e "$CONFIG_FILE" && ! -L "$CONFIG_FILE" ]]; then
+  if [[ ! -f "$SCRIPT_DIR/config.example.toml" ]]; then
+    printf 'Error: default config template missing at %s/config.example.toml.\n' "$SCRIPT_DIR" >&2
+    exit 1
+  fi
   install -m600 "$SCRIPT_DIR/config.example.toml" "$CONFIG_FILE"
   printf 'Created default config: %s\n' "$CONFIG_FILE"
 else
@@ -300,6 +310,6 @@ if [[ "$WITH_BROWSER_HOST" -eq 0 ]]; then
   printf '       orca-ctl browser install-host   # Optional: enable MV3 browser bridge\n'
 fi
 
-if [[ ":$PATH:" != *":$BIN_DIR:"* ]]; then
+if [[ ":${PATH:-}:" != *":$BIN_DIR:"* ]]; then
   printf '\nNote: %s is not currently in your PATH. Add it to your shell profile.\n' "$BIN_DIR"
 fi

@@ -723,6 +723,24 @@ pub fn probe_bwrap_available() -> Option<PathBuf> {
         .clone()
 }
 
+/// Expands a leading `~` or `~/...` against `$HOME` (falling back to `/tmp` when unset/empty).
+pub fn expand_tilde_path(raw: &str) -> PathBuf {
+    let trimmed = raw.trim();
+    let home = || {
+        std::env::var_os("HOME")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("/tmp"))
+    };
+    if trimmed == "~" {
+        return home();
+    }
+    if let Some(rest) = trimmed.strip_prefix("~/") {
+        return home().join(rest);
+    }
+    PathBuf::from(trimmed)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -4,7 +4,7 @@ use chrono::{DateTime, Local};
 use regex::Regex;
 use serde_json::json;
 
-use crate::actions::validate_app_name;
+use crate::tool_policy::validate_app_name;
 use crate::types::{DesktopContext, RouterDecision, ToolCall};
 
 struct CompiledPatterns {
@@ -1404,7 +1404,7 @@ fn parse_timer_duration_secs(num_token: &str, unit: &str) -> Option<u64> {
         "hour" | "hours" | "hr" | "hrs" => amount.checked_mul(3600)?,
         _ => return None,
     };
-    if (crate::memory::MIN_TIMER_DURATION_SECS..=crate::memory::MAX_TIMER_DURATION_SECS)
+    if (crate::tool_policy::MIN_TIMER_DURATION_SECS..=crate::tool_policy::MAX_TIMER_DURATION_SECS)
         .contains(&secs)
     {
         Some(secs)

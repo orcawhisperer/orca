@@ -181,7 +181,7 @@ jobs:
         run: ./scripts/check-versions.sh
 
       - name: Enforce Rust module DAG ratchet
-        run: python3 scripts/check-module-dag.py --report --max-scc-size 24
+        run: python3 scripts/check-module-dag.py --report --max-scc-size 9
 
       - name: Check shell script syntax
         run: |

@@ -30,6 +30,10 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use crate::ledger::MemoryItem;
+pub use crate::tool_policy::{
+    is_routine_tool_allowed, MAX_ROUTINE_TRIGGER_CHARS, MAX_TIMER_DURATION_SECS,
+    MIN_TIMER_DURATION_SECS, ROUTINE_ALLOWED_TOOLS,
+};
 
 /// Maximum permitted size of `~/.config/orca/routines.toml` (`128 KiB`).
 pub const MAX_ROUTINES_FILE_BYTES: u64 = 128 * 1024;
@@ -46,9 +50,6 @@ pub const MAX_ROUTINE_TRIGGERS: usize = 16;
 /// Maximum characters for a routine name.
 pub const MAX_ROUTINE_NAME_CHARS: usize = 64;
 
-/// Maximum characters for a normalized routine trigger phrase.
-pub const MAX_ROUTINE_TRIGGER_CHARS: usize = 96;
-
 /// Maximum characters for a routine's optional spoken reply.
 pub const MAX_ROUTINE_REPLY_CHARS: usize = 200;
 
@@ -62,40 +63,8 @@ pub const MAX_HYBRID_MEMORY_PROMPT_CHARS: usize = 1000;
 /// Maximum concurrent countdown timers managed by [`TimerManager`].
 pub const MAX_CONCURRENT_TIMERS: usize = 16;
 
-/// Minimum allowed countdown timer duration (`5` seconds).
-pub const MIN_TIMER_DURATION_SECS: u64 = 5;
-
-/// Maximum allowed countdown timer duration (`86400` seconds = 24 hours).
-pub const MAX_TIMER_DURATION_SECS: u64 = 86_400;
-
 /// Maximum sanitized characters for a countdown timer label.
 pub const MAX_TIMER_LABEL_CHARS: usize = 80;
-
-/// Strict allowlist of safe, non-destructive local desktop tools permitted inside voice routines.
-///
-/// Explicitly EXCLUDES: `delegate_task`, `control_job`, `system_suspend`, `system_lock`,
-/// `window_close_active`, `write_clipboard`, `read_clipboard`, `open_url`, `screen_inspect`,
-/// `web_search`, `browser_*`, and `memory_*`.
-pub const ROUTINE_ALLOWED_TOOLS: &[&str] = &[
-    "workspace_switch",
-    "window_focus_app",
-    "window_toggle_fullscreen",
-    "workspace_layout_toggle",
-    "window_arrange",
-    "monitor_control",
-    "volume_adjust",
-    "volume_mute_toggle",
-    "mic_mute_toggle",
-    "brightness_adjust",
-    "media_control",
-    "audio_device",
-    "bluetooth_control",
-    "nightlight_toggle",
-    "dnd_toggle",
-    "theme_set",
-    "omarchy_utility",
-    "launch_app",
-];
 
 static ROUTINE_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -440,11 +409,6 @@ pub fn validate_routine(routine: &VoiceRoutine) -> Result<(), RoutineError> {
     }
 
     Ok(())
-}
-
-/// Returns `true` iff `tool_name` is in the strict safe-local routine allowlist.
-pub fn is_routine_tool_allowed(tool_name: &str) -> bool {
-    ROUTINE_ALLOWED_TOOLS.contains(&tool_name)
 }
 
 /// Atomically upserts a validated [`VoiceRoutine`] into `path` with `0o600` permissions,

@@ -27,6 +27,7 @@ pub mod os_tools;
 pub mod proc;
 pub mod quota;
 pub mod router_t0;
+pub mod tool_policy;
 pub mod tts;
 pub mod types;
 pub mod ui_state;

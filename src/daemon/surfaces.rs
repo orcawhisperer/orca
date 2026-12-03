@@ -18,17 +18,13 @@ use orca::a2ui::{
     MonitorSurfaceRow, ProgressBarInput, SurfacePayload, SurfaceRegistry, TimerSurfaceRow,
     UsageSurfaceInput,
 };
-use orca::actions::{
-    is_privacy_sensitive_tool_result, is_tainting_tool_name, redact_tool_result_for_ledger,
-    validate_tool_call, ActionExecutor,
-};
+use orca::actions::{redact_tool_result_for_ledger, ActionExecutor};
 use orca::harness::sandbox::scrub_child_env_for_harness;
 use orca::harness::SandboxConfig;
 use orca::jobs::validate_workdir_with_home;
 use orca::ledger::{Ledger, MemoryItem};
 use orca::memory::{
-    is_routine_tool_allowed, validate_routine, ActiveTimer, RoutineError, RoutineStore,
-    TimerManager, VoiceRoutine,
+    validate_routine, ActiveTimer, RoutineError, RoutineStore, TimerManager, VoiceRoutine,
 };
 use orca::metrics::{
     build_usage_report_with_privacy, format_usage_cli_table, window_label_for_days,
@@ -36,6 +32,10 @@ use orca::metrics::{
 };
 use orca::os_tools::is_safe_pipewire_name;
 use orca::proc::{std_command, tokio_command};
+use orca::tool_policy::{
+    classify_tool_call_taint, is_privacy_sensitive_tool_result, is_routine_tool_allowed,
+    validate_tool_call,
+};
 use orca::types::{JobMode, JobStatus, ToolCall, ToolOrigin, ToolResult};
 use orca::ui_state::UiStatePublisher;
 
@@ -427,13 +427,7 @@ pub(crate) async fn execute_validated_routine(
 }
 
 pub(crate) fn tool_result_is_tainting(result: &ToolResult) -> bool {
-    is_tainting_tool_name(&result.name)
-        || result
-            .data
-            .as_ref()
-            .and_then(|d| d.get("taint_untrusted"))
-            .and_then(serde_json::Value::as_bool)
-            == Some(true)
+    !classify_tool_call_taint(&result.name, &result.args, result.data.as_ref(), true).is_empty()
 }
 
 pub(crate) fn propagate_routine_privacy_and_taint(

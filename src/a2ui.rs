@@ -3866,7 +3866,7 @@ pub fn build_file_results_surface_with_total(
 ) -> Result<A2UiSurface, A2UiError> {
     let now_ms = Utc::now().timestamp_millis();
     let clean_query = sanitize_single_line(query, 64);
-    let max_visible = crate::actions::MAX_VISIBLE_FILE_RESULTS_CARD_ITEMS;
+    let max_visible = crate::tool_policy::MAX_VISIBLE_FILE_RESULTS_CARD_ITEMS;
     let displayed = &items[..items.len().min(max_visible)];
     let effective_total = total_count.max(items.len());
 

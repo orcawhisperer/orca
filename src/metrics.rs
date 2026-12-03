@@ -522,8 +522,8 @@ pub fn build_usage_report_with_privacy(
             .filter(|c| {
                 c.top_tool.as_deref().is_some_and(|tool| {
                     let norm = tool.trim().to_ascii_lowercase();
-                    crate::memory::is_routine_tool_allowed(&norm)
-                        && !crate::actions::is_privacy_sensitive_tool_name(&norm)
+                    crate::tool_policy::is_routine_tool_allowed(&norm)
+                        && !crate::tool_policy::is_privacy_sensitive_tool_name(&norm)
                 })
             })
             .cloned()

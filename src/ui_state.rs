@@ -370,11 +370,11 @@ pub fn sanitize_optional(input: Option<&str>, max_chars: usize) -> Option<String
 /// web search, system inspect, job details, memory, local files, Bluetooth, or browser tools)
 /// whose reply should be redacted in `ui_state.json` when `privacy_mode` is enabled.
 ///
-/// Delegates to the unified single source of truth in [`crate::actions::is_privacy_sensitive_tool_name`].
+/// Delegates to the unified single source of truth in [`crate::tool_policy::is_privacy_sensitive_tool_name`].
 pub fn turn_uses_sensitive_grounding(turn: &TurnRecord) -> bool {
     turn.tool_calls
         .iter()
-        .any(|tc| crate::actions::is_privacy_sensitive_tool_name(&tc.name))
+        .any(|tc| crate::tool_policy::is_privacy_sensitive_tool_name(&tc.name))
 }
 
 /// Converts a `TurnRecord` into a bounded, privacy-aware `UiRecentTurn` containing zero

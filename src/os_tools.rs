@@ -24,9 +24,23 @@ use serde_json::{json, Value};
 use tokio::io::AsyncWriteExt;
 use tokio::time::timeout;
 
-use crate::actions::{cap_utf8_bytes, resolve_focus_app_alias, validate_app_name};
 use crate::context::hyprland_request;
 use crate::fs_safe;
+use crate::tool_policy::{
+    cap_utf8_bytes, extract_monitor_selector_arg, normalize_monitor_selector_keyword,
+    resolve_focus_app_alias, validate_app_name, validate_cardinal_direction,
+    validate_monitor_selector, validate_power_profile_arg, validate_screenrecord_mode,
+    validate_toggle_state,
+};
+pub use crate::tool_policy::{
+    is_valid_monitor_connector, plan_window_resize, validate_audio_device_args,
+    validate_bluetooth_control_args, validate_clipboard_write_text, validate_hypr_workspace_id,
+    validate_keyboard_brightness_value, validate_monitor_control_args,
+    validate_monitor_scale_value, validate_omarchy_utility_args, validate_system_inspect_args,
+    validate_window_arrange_args, validate_write_clipboard_args, KeyboardBrightnessArg,
+    MonitorScaleArg, DEFAULT_WINDOW_RESIZE_PX, MAX_WINDOW_RESIZE_PX, MAX_WRITE_CLIPBOARD_BYTES,
+    MIN_WINDOW_RESIZE_PX,
+};
 
 /// Maximum byte size permitted when pre-scanning a local git config file (256 KiB).
 const MAX_GIT_CONFIG_BYTES: usize = 256 * 1024;
@@ -55,18 +69,8 @@ const RECORDING_STOP_TIMEOUT: Duration = Duration::from_secs(30);
 /// Longer timeout for Bluetooth connect (`omarchy-bluetooth-device` uses a 20s connect budget).
 const BT_CONNECT_TIMEOUT: Duration = Duration::from_secs(25);
 
-/// Maximum UTF-8 bytes allowed for `write_clipboard` (64 KiB).
-pub const MAX_WRITE_CLIPBOARD_BYTES: usize = 64 * 1024;
-
 /// Maximum UTF-8 bytes returned by `system_inspect` probes (4 KiB).
 pub const MAX_INSPECT_OUTPUT_BYTES: usize = 4096;
-
-/// Default relative resize delta in pixels for `window_arrange(action="resize")`.
-pub const DEFAULT_WINDOW_RESIZE_PX: i64 = 160;
-/// Minimum clamped pixel delta for `window_arrange(action="resize")`.
-pub const MIN_WINDOW_RESIZE_PX: i64 = 40;
-/// Maximum clamped pixel delta for `window_arrange(action="resize")`.
-pub const MAX_WINDOW_RESIZE_PX: i64 = 600;
 
 // ============================================================================
 // Subprocess & Hyprland Helpers (Strictly Argv-Only — NEVER `sh -c`)
@@ -793,17 +797,6 @@ pub fn is_internal_monitor_name(name: &str) -> bool {
     name.starts_with("eDP-") || name.starts_with("LVDS-") || name.starts_with("DSI-")
 }
 
-/// Strict monitor connector name validator (`^[A-Za-z0-9._][A-Za-z0-9._-]*$`, no leading `-`,
-/// max 64 chars) preventing Lua string injection and CLI option flag injection.
-pub fn is_valid_monitor_connector(name: &str) -> bool {
-    !name.is_empty()
-        && name.len() <= 64
-        && !name.starts_with('-')
-        && name
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
-}
-
 /// Planned absolute position & mode rule for a single monitor.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct PlannedMonitorPlacement {
@@ -826,51 +819,6 @@ pub fn parse_monitors_json(raw: &str) -> Result<Vec<MonitorInfo>, String> {
 /// Alias for [`parse_monitors_json`] parsing `hyprctl monitors -j` / `hyprctl monitors all -j`.
 pub fn parse_hypr_monitors_json(raw: &str) -> Result<Vec<HyprMonitor>, String> {
     parse_monitors_json(raw)
-}
-
-fn normalize_monitor_selector_keyword(raw: &str) -> String {
-    let lower = raw.trim().to_ascii_lowercase();
-    let without_prefix = lower
-        .strip_prefix("the ")
-        .or_else(|| lower.strip_prefix("my "))
-        .unwrap_or(&lower)
-        .trim();
-    without_prefix
-        .strip_suffix(" monitor")
-        .or_else(|| without_prefix.strip_suffix(" display"))
-        .or_else(|| without_prefix.strip_suffix(" screen"))
-        .unwrap_or(without_prefix)
-        .trim()
-        .to_string()
-}
-
-fn validate_monitor_selector(raw: &str) -> Result<String, String> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed.len() > 64 || trimmed.chars().any(|c| c.is_control()) {
-        return Err(format!("invalid monitor selector '{raw}'"));
-    }
-    let norm = normalize_monitor_selector_keyword(trimmed);
-    match norm.as_str() {
-        "external" | "secondary" | "second" | "2nd" | "outer" => {
-            Ok("external monitor".to_string())
-        }
-        "internal" | "laptop" | "builtin" | "built-in" | "built_in" => {
-            Ok("internal monitor".to_string())
-        }
-        "primary" | "main" | "first" | "1st" => Ok("primary monitor".to_string()),
-        "focused" | "current" | "active" => Ok("focused monitor".to_string()),
-        "center" | "middle" => Ok("center monitor".to_string()),
-        "left" | "leftmost" | "l" => Ok("left monitor".to_string()),
-        "right" | "rightmost" | "r" => Ok("right monitor".to_string()),
-        "top" | "up" | "above" | "u" => Ok("upper monitor".to_string()),
-        "bottom" | "down" | "below" | "d" => Ok("lower monitor".to_string()),
-        "next" | "other" | "alternate" | "+1" => Ok("next monitor".to_string()),
-        "prev" | "previous" | "-1" => Ok("previous monitor".to_string()),
-        _ if is_valid_monitor_connector(trimmed) => Ok(format!("monitor {trimmed}")),
-        _ => Err(format!(
-            "invalid monitor selector '{trimmed}': expected 'external', 'secondary', 'internal', 'primary', 'focused', 'center', 'left', 'right', 'top', 'bottom', 'next', 'other', 'prev', or a valid connector name"
-        )),
-    }
 }
 
 /// Resolves a semantic or connector monitor selector over active (`!disabled`) monitors sorted
@@ -1510,67 +1458,6 @@ pub fn plan_monitor_positions(
     Ok(placements)
 }
 
-#[derive(Debug, Clone, PartialEq)]
-pub enum MonitorScaleArg {
-    Up,
-    Down,
-    Numeric(f64),
-}
-
-/// Validates monitor scale values (`"up"`, `"down"`, or finite numeric `0.5..=4.0`).
-pub fn validate_monitor_scale_value(val: &Value) -> Result<MonitorScaleArg, String> {
-    if let Some(n) = val.as_f64() {
-        if n.is_finite() && (0.5..=4.0).contains(&n) {
-            return Ok(MonitorScaleArg::Numeric(n));
-        }
-        return Err(format!(
-            "monitor scale must be between 0.5 and 4.0, got {n}"
-        ));
-    }
-    let raw = val
-        .as_str()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| {
-            "monitor scale 'value' must be 'up', 'down', or a number between 0.5 and 4.0"
-                .to_string()
-        })?;
-    let lower = raw.to_ascii_lowercase();
-    match lower.as_str() {
-        "up" | "increase" | "bigger" | "larger" => Ok(MonitorScaleArg::Up),
-        "down" | "decrease" | "smaller" => Ok(MonitorScaleArg::Down),
-        _ => {
-            let trimmed = raw.strip_suffix('x').unwrap_or(raw);
-            let parsed = trimmed
-                .parse::<f64>()
-                .map_err(|_| format!("invalid monitor scale '{raw}'"))?;
-            if parsed.is_finite() && (0.5..=4.0).contains(&parsed) {
-                Ok(MonitorScaleArg::Numeric(parsed))
-            } else {
-                Err(format!(
-                    "monitor scale must be between 0.5 and 4.0, got '{raw}'"
-                ))
-            }
-        }
-    }
-}
-
-fn validate_toggle_state(raw: Option<&str>) -> Result<&'static str, String> {
-    match raw
-        .map(str::trim)
-        .unwrap_or("toggle")
-        .to_ascii_lowercase()
-        .as_str()
-    {
-        "on" | "enable" => Ok("on"),
-        "off" | "disable" => Ok("off"),
-        "toggle" => Ok("toggle"),
-        other => Err(format!(
-            "invalid state '{other}': expected 'on', 'off', or 'toggle'"
-        )),
-    }
-}
-
 fn hypr_direct_focus_direction(raw: &str) -> Option<(&'static str, &'static str)> {
     match raw.trim().to_ascii_lowercase().as_str() {
         "left" | "l" => Some(("l", "left monitor")),
@@ -1580,64 +1467,6 @@ fn hypr_direct_focus_direction(raw: &str) -> Option<(&'static str, &'static str)
         "next" | "+1" => Some(("+1", "next monitor")),
         "previous" | "prev" | "-1" => Some(("-1", "previous monitor")),
         _ => None,
-    }
-}
-
-/// Pure dry-run argument validator for `monitor_control`.
-pub fn validate_monitor_control_args(args: &Value) -> Result<String, String> {
-    let action = required_str(args, "action")?.to_ascii_lowercase();
-    match action.as_str() {
-        "list" => Ok("Dry-run: listed connected monitors.".to_string()),
-        "swap_sides" => Ok("Dry-run: swapped monitor sides.".to_string()),
-        "arrange" => {
-            let dir = optional_str(args, "direction").unwrap_or("swap");
-            match dir.to_ascii_lowercase().as_str() {
-                "swap" | "swap_sides" | "flip" | "reverse" | "left_to_right" | "right_to_left"
-                | "left" | "left_of" | "right" | "right_of" | "above" | "top" | "below"
-                | "bottom" => {}
-                other => return Err(format!("invalid monitor arrange direction '{other}'")),
-            }
-            if let Some(sel) = optional_str(args, "monitor") {
-                validate_monitor_selector(sel)?;
-            }
-            if let Some(rel) = optional_str(args, "relative_to") {
-                validate_monitor_selector(rel)?;
-            }
-            Ok(format!("Dry-run: arranged monitors ({dir})."))
-        }
-        "scale" => {
-            let val = args
-                .get("value")
-                .ok_or_else(|| "missing required argument 'value' for monitor scale".to_string())?;
-            let parsed = validate_monitor_scale_value(val)?;
-            if let Some(sel) = optional_str(args, "monitor") {
-                let label = validate_monitor_selector(sel)?;
-                Ok(format!("Dry-run: updated {label} scale ({parsed:?})."))
-            } else {
-                Ok(format!("Dry-run: updated monitor scale ({parsed:?})."))
-            }
-        }
-        "mirror" => {
-            let state = validate_toggle_state(optional_str(args, "state"))?;
-            Ok(format!("Dry-run: set monitor mirroring to {state}."))
-        }
-        "internal" => {
-            let state = validate_toggle_state(optional_str(args, "state"))?;
-            Ok(format!("Dry-run: set internal laptop display to {state}."))
-        }
-        "focus" => {
-            let sel = optional_str(args, "monitor")
-                .or_else(|| optional_str(args, "direction"))
-                .ok_or_else(|| {
-                    "missing required argument 'monitor' or 'direction' for monitor focus"
-                        .to_string()
-                })?;
-            let label = validate_monitor_selector(sel)?;
-            Ok(format!("Dry-run: focused {label}."))
-        }
-        other => Err(format!(
-            "invalid monitor_control action '{other}': expected 'list', 'swap_sides', 'arrange', 'scale', 'mirror', 'internal', or 'focus'"
-        )),
     }
 }
 
@@ -2525,47 +2354,6 @@ pub fn select_gatherable_clients(
         .collect()
 }
 
-fn validate_cardinal_direction(raw: &str) -> Result<(&'static str, &'static str), String> {
-    match raw.trim().to_ascii_lowercase().as_str() {
-        "left" | "l" => Ok(("l", "left")),
-        "right" | "r" => Ok(("r", "right")),
-        "up" | "u" => Ok(("u", "up")),
-        "down" | "d" => Ok(("d", "down")),
-        other => Err(format!(
-            "invalid direction '{other}': expected 'left', 'right', 'up', or 'down'"
-        )),
-    }
-}
-
-/// Validates & computes `(dx, dy)` pixel deltas for `window_arrange(action="resize")`.
-pub fn plan_window_resize(
-    direction: &str,
-    pixels: Option<i64>,
-) -> Result<(i64, i64, &'static str), String> {
-    let px = pixels
-        .unwrap_or(DEFAULT_WINDOW_RESIZE_PX)
-        .clamp(MIN_WINDOW_RESIZE_PX, MAX_WINDOW_RESIZE_PX);
-    match direction.trim().to_ascii_lowercase().as_str() {
-        "wider" | "expand_horizontal" | "broader" => Ok((px, 0, "wider")),
-        "narrower" | "shrink_horizontal" | "thinner" => Ok((-px, 0, "narrower")),
-        "taller" | "expand_vertical" | "higher" => Ok((0, px, "taller")),
-        "shorter" | "shrink_vertical" => Ok((0, -px, "shorter")),
-        other => Err(format!(
-            "invalid resize direction '{other}': expected 'wider', 'narrower', 'taller', or 'shorter'"
-        )),
-    }
-}
-
-/// Validates a Hyprland / Omarchy workspace ID (`1..=100`, supporting per-monitor 10-workspace
-/// blocks `1-10`, `11-20`, `21-30`, etc. assigned by Omarchy 4.5+ `monitor-workspaces.lua`).
-pub fn validate_hypr_workspace_id(value: i64) -> Result<u8, String> {
-    if (1..=100).contains(&value) {
-        Ok(value as u8)
-    } else {
-        Err(format!("workspace must be between 1 and 100, got {value}"))
-    }
-}
-
 async fn current_active_workspace_id() -> Option<u8> {
     let raw = read_hyprctl_json(&["activeworkspace", "-j"]).await.ok()?;
     let val: Value = serde_json::from_str(&raw).ok()?;
@@ -2583,13 +2371,6 @@ async fn move_window_to_workspace_silent(addr: &str, ws: i64) -> Result<(), Stri
     );
     let legacy_arg = format!("{valid_ws},address:{addr}");
     hypr_dispatch_lua_or_legacy(&lua, &["movetoworkspacesilent", &legacy_arg]).await
-}
-
-fn extract_monitor_selector_arg(args: &Value) -> Result<&str, String> {
-    optional_str(args, "monitor")
-        .or_else(|| optional_str(args, "target"))
-        .or_else(|| optional_str(args, "direction"))
-        .ok_or_else(|| "missing required string argument 'monitor'".to_string())
 }
 
 fn infer_window_monitor_name(
@@ -2834,74 +2615,6 @@ pub fn plan_window_floating_transition(
         (true, true) => (false, "Window is already floating."),
         (true, false) => (true, "Switched the active window to tiling mode."),
         (false, false) => (false, "Window is already tiled."),
-    }
-}
-
-/// Pure dry-run argument validator for `window_arrange`.
-pub fn validate_window_arrange_args(args: &Value) -> Result<String, String> {
-    let action = required_str(args, "action")?.to_ascii_lowercase();
-    match action.as_str() {
-        "tile_pair" => {
-            let a = validate_app_name(required_str(args, "app_a")?)?;
-            let b = validate_app_name(required_str(args, "app_b")?)?;
-            if let Some(ws) = args.get("workspace").and_then(Value::as_i64) {
-                validate_hypr_workspace_id(ws)?;
-            }
-            Ok(format!("Dry-run: tiled {a} and {b} side by side."))
-        }
-        "gather_all" => {
-            if let Some(ws) = args.get("workspace").and_then(Value::as_i64) {
-                validate_hypr_workspace_id(ws)?;
-            }
-            Ok("Dry-run: gathered all windows onto target workspace.".to_string())
-        }
-        "move_to_monitor" => {
-            let mon_sel = extract_monitor_selector_arg(args)?;
-            let mon_label = validate_monitor_selector(mon_sel)?;
-            let target_label = match optional_str(args, "app_name") {
-                Some(app) => validate_app_name(app)?,
-                None => "active window".to_string(),
-            };
-            Ok(format!("Dry-run: moved {target_label} to {mon_label}."))
-        }
-        "move_app" => {
-            let app = validate_app_name(required_str(args, "app_name")?)?;
-            let explicit_ws = args.get("workspace").and_then(Value::as_i64);
-            let mon_sel =
-                optional_str(args, "monitor").or_else(|| optional_str(args, "target"));
-            if let (None, Some(sel)) = (explicit_ws, mon_sel) {
-                let mon_label = validate_monitor_selector(sel)?;
-                return Ok(format!("Dry-run: moved {app} to {mon_label}."));
-            }
-            let ws = validate_hypr_workspace_id(explicit_ws.ok_or_else(|| {
-                "missing or invalid integer argument 'workspace' (or string argument 'monitor')"
-                    .to_string()
-            })?)?;
-            Ok(format!("Dry-run: moved {app} to workspace {ws}."))
-        }
-        "move_dir" => {
-            let (_, label) = validate_cardinal_direction(required_str(args, "direction")?)?;
-            Ok(format!("Dry-run: moved active window {label}."))
-        }
-        "swap_dir" => {
-            let (_, label) = validate_cardinal_direction(required_str(args, "direction")?)?;
-            Ok(format!("Dry-run: swapped active window {label}."))
-        }
-        "set_floating" => Ok("Dry-run: set active window to floating mode.".to_string()),
-        "set_tiled" => Ok("Dry-run: set active window to tiled mode.".to_string()),
-        "toggle_floating" => Ok("Dry-run: toggled window floating state.".to_string()),
-        "pop_out" => Ok("Dry-run: toggled window pop-out.".to_string()),
-        "toggle_gaps" => Ok("Dry-run: toggled window gaps.".to_string()),
-        "minimize" => Ok("Dry-run: minimized active window.".to_string()),
-        "resize" => {
-            let dir = required_str(args, "direction")?;
-            let px = args.get("pixels").and_then(Value::as_i64);
-            let (_, _, label) = plan_window_resize(dir, px)?;
-            Ok(format!("Dry-run: resized active window {label}."))
-        }
-        other => Err(format!(
-            "invalid window_arrange action '{other}': expected 'tile_pair', 'gather_all', 'move_to_monitor', 'move_app', 'move_dir', 'swap_dir', 'set_floating', 'set_tiled', 'toggle_floating', 'pop_out', 'toggle_gaps', 'minimize', or 'resize'"
-        )),
     }
 }
 
@@ -3890,26 +3603,6 @@ async fn query_available_sinks() -> Result<Vec<AudioSinkInfo>, String> {
     )
 }
 
-/// Pure dry-run argument validator for `audio_device`.
-pub fn validate_audio_device_args(args: &Value) -> Result<String, String> {
-    let action = required_str(args, "action")?.to_ascii_lowercase();
-    match action.as_str() {
-        "list" => Ok("Dry-run: listed audio output devices.".to_string()),
-        "switch_next" => Ok("Dry-run: switched to next audio output.".to_string()),
-        "set_output" => {
-            let dev = required_str(args, "device")?;
-            if dev.len() > 120 || dev.chars().any(|c| c.is_control()) {
-                return Err(format!("invalid audio device query '{dev}'"));
-            }
-            Ok(format!("Dry-run: switched audio output to {dev}."))
-        }
-        "switch_input" => Ok("Dry-run: switched audio input device.".to_string()),
-        other => Err(format!(
-            "invalid audio_device action '{other}': expected 'list', 'switch_next', 'set_output', or 'switch_input'"
-        )),
-    }
-}
-
 /// Executes `audio_device` actions (`list`, `switch_next`, `set_output`, `switch_input`).
 pub async fn exec_audio_device(args: &Value) -> ActionOutcome {
     let action = required_str(args, "action")?.to_ascii_lowercase();
@@ -4392,35 +4085,6 @@ async fn bluetooth_is_powered() -> bool {
     .unwrap_or(false)
 }
 
-/// Pure dry-run argument validator for `bluetooth_control`.
-pub fn validate_bluetooth_control_args(args: &Value) -> Result<String, String> {
-    let action = required_str(args, "action")?.to_ascii_lowercase();
-    match action.as_str() {
-        "status" => Ok("Dry-run: checked Bluetooth status.".to_string()),
-        "power_on" => Ok("Dry-run: turned Bluetooth on.".to_string()),
-        "power_off" => Ok("Dry-run: turned Bluetooth off.".to_string()),
-        "power_toggle" => Ok("Dry-run: toggled Bluetooth power.".to_string()),
-        "list" => Ok("Dry-run: listed Bluetooth devices.".to_string()),
-        "connect" => {
-            let dev = required_str(args, "device")?;
-            if dev.len() > 120 || dev.chars().any(|c| c.is_control()) {
-                return Err(format!("invalid Bluetooth device query '{dev}'"));
-            }
-            Ok(format!("Dry-run: connected Bluetooth device {dev}."))
-        }
-        "disconnect" => {
-            let dev = required_str(args, "device")?;
-            if dev.len() > 120 || dev.chars().any(|c| c.is_control()) {
-                return Err(format!("invalid Bluetooth device query '{dev}'"));
-            }
-            Ok(format!("Dry-run: disconnected Bluetooth device {dev}."))
-        }
-        other => Err(format!(
-            "invalid bluetooth_control action '{other}': expected 'status', 'power_on', 'power_off', 'power_toggle', 'list', 'connect', or 'disconnect'"
-        )),
-    }
-}
-
 /// Executes `bluetooth_control` actions (`status`, `power_on`, `power_off`, `power_toggle`,
 /// `list`, `connect`, `disconnect`).
 pub async fn exec_bluetooth_control(args: &Value) -> ActionOutcome {
@@ -4579,86 +4243,6 @@ pub async fn exec_bluetooth_control(args: &Value) -> ActionOutcome {
 // 6. Omarchy Utility Actions (`omarchy_utility`)
 // ============================================================================
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum KeyboardBrightnessArg {
-    Up,
-    Down,
-    Cycle,
-    Off,
-    Restore,
-    Percent(u8),
-}
-
-/// Validates keyboard brightness argument (`"up"`, `"down"`, `"mute"`/`"off"`, `"restore"`,
-/// `"cycle"`, or `"0%"..="100%"`).
-pub fn validate_keyboard_brightness_value(raw: &str) -> Result<KeyboardBrightnessArg, String> {
-    let trimmed = raw.trim();
-    match trimmed.to_ascii_lowercase().as_str() {
-        "up" | "raise" | "brighter" => Ok(KeyboardBrightnessArg::Up),
-        "down" | "lower" | "dimmer" => Ok(KeyboardBrightnessArg::Down),
-        "cycle" => Ok(KeyboardBrightnessArg::Cycle),
-        "mute" | "off" | "0%" | "0" => Ok(KeyboardBrightnessArg::Off),
-        "restore" | "on" => Ok(KeyboardBrightnessArg::Restore),
-        _ => {
-            let num_str = trimmed
-                .strip_suffix('%')
-                .ok_or_else(|| {
-                    format!(
-                        "invalid keyboard brightness '{trimmed}': expected 'up', 'down', 'mute', 'off', 'restore', 'cycle', or '0%'..'100%'"
-                    )
-                })?;
-            if num_str.is_empty() || !num_str.bytes().all(|b| b.is_ascii_digit()) {
-                return Err(format!(
-                    "invalid keyboard brightness percentage '{trimmed}'"
-                ));
-            }
-            let pct = num_str
-                .parse::<u8>()
-                .ok()
-                .filter(|&n| n <= 100)
-                .ok_or_else(|| format!("keyboard brightness must be 0%-100%, got '{trimmed}'"))?;
-            if pct == 0 {
-                Ok(KeyboardBrightnessArg::Off)
-            } else {
-                Ok(KeyboardBrightnessArg::Percent(pct))
-            }
-        }
-    }
-}
-
-fn validate_power_profile_arg(raw: Option<&str>) -> Result<&'static str, String> {
-    match raw
-        .map(str::trim)
-        .unwrap_or("status")
-        .to_ascii_lowercase()
-        .as_str()
-    {
-        "status" | "get" | "current" => Ok("status"),
-        "power-saver" | "powersaver" | "power_saver" | "saver" | "battery" => Ok("power-saver"),
-        "balanced" | "normal" => Ok("balanced"),
-        "performance" | "perf" | "high" => Ok("performance"),
-        other => Err(format!(
-            "invalid power profile '{other}': expected 'status', 'power-saver', 'balanced', or 'performance'"
-        )),
-    }
-}
-
-fn validate_screenrecord_mode(raw: Option<&str>) -> Result<&'static str, String> {
-    match raw
-        .map(str::trim)
-        .unwrap_or("toggle")
-        .to_ascii_lowercase()
-        .as_str()
-    {
-        "toggle" => Ok("toggle"),
-        "start" => Ok("start"),
-        "stop" => Ok("stop"),
-        other => Err(format!(
-            "invalid screenrecord mode '{other}': expected 'toggle', 'start', or 'stop'"
-        )),
-    }
-}
-
 /// Returns the saved-brightness state file path used by `omarchy-brightness-keyboard` for `device`.
 pub fn keyboard_backlight_saved_state_path(runtime_dir: Option<&Path>, device: &str) -> PathBuf {
     let base = runtime_dir
@@ -4787,37 +4371,6 @@ pub fn parse_omarchy_network_status(stdout: &str) -> (String, Value) {
             format!("Network status: {other}."),
             json!({ "state": other, "raw": line }),
         ),
-    }
-}
-
-/// Pure dry-run argument validator for `omarchy_utility`.
-pub fn validate_omarchy_utility_args(args: &Value) -> Result<String, String> {
-    let action = required_str(args, "action")?.to_ascii_lowercase();
-    match action.as_str() {
-        "screenrecord" => {
-            let mode = validate_screenrecord_mode(optional_str(args, "mode"))?;
-            Ok(format!("Dry-run: screen recording ({mode})."))
-        }
-        "wallpaper_next" => Ok("Dry-run: switched to next wallpaper.".to_string()),
-        "power_profile" => {
-            let profile = validate_power_profile_arg(optional_str(args, "profile"))?;
-            Ok(format!("Dry-run: power profile ({profile})."))
-        }
-        "weather" => Ok("Dry-run: checked local weather.".to_string()),
-        "network_status" => Ok("Dry-run: checked network status.".to_string()),
-        "keyboard_brightness" => {
-            let val = required_str(args, "value")?;
-            validate_keyboard_brightness_value(val)?;
-            Ok(format!("Dry-run: adjusted keyboard brightness ({val})."))
-        }
-        "reminder_clear" => Ok("Dry-run: cleared active reminders.".to_string()),
-        "system_suspend" => Err(
-            "system_suspend is not allowed via omarchy_utility; use the explicit system_suspend tool."
-                .to_string(),
-        ),
-        other => Err(format!(
-            "invalid omarchy_utility action '{other}': expected 'screenrecord', 'wallpaper_next', 'power_profile', 'weather', 'network_status', 'keyboard_brightness', or 'reminder_clear'"
-        )),
     }
 }
 
@@ -5101,52 +4654,6 @@ pub async fn exec_system_suspend() -> ActionOutcome {
 // ============================================================================
 // 7. Write Clipboard (`write_clipboard`)
 // ============================================================================
-
-fn is_disallowed_clipboard_control_char(c: char) -> bool {
-    match c {
-        '\n' | '\r' | '\t' => false,
-        '\x00'..='\x1f' | '\x7f' | '\u{0080}'..='\u{009f}' => true,
-        _ => false,
-    }
-}
-
-/// Validates text for `write_clipboard` (non-empty, `<= 64 KiB`, zero NUL bytes, and no
-/// disallowed ASCII control chars `\x00..=\x1f` / `\x7f` or C1 controls `\u{80}..=\u{9f}`,
-/// while keeping `\n`, `\r`, and `\t`).
-pub fn validate_clipboard_write_text(raw: &str) -> Result<&str, String> {
-    if raw.is_empty() {
-        return Err("clipboard text cannot be empty".to_string());
-    }
-    if raw.len() > MAX_WRITE_CLIPBOARD_BYTES {
-        return Err(format!(
-            "clipboard text exceeds maximum size of {} bytes",
-            MAX_WRITE_CLIPBOARD_BYTES
-        ));
-    }
-    if raw.contains('\0') {
-        return Err("clipboard text cannot contain NUL bytes".to_string());
-    }
-    if raw.chars().any(is_disallowed_clipboard_control_char) {
-        return Err(
-            "clipboard text contains disallowed control characters (only newline, carriage return, and tab are allowed)"
-                .to_string(),
-        );
-    }
-    Ok(raw)
-}
-
-/// Pure dry-run argument validator for `write_clipboard`.
-pub fn validate_write_clipboard_args(args: &Value) -> Result<String, String> {
-    let raw = args
-        .get("text")
-        .and_then(Value::as_str)
-        .ok_or_else(|| "missing or invalid string argument 'text'".to_string())?;
-    let validated = validate_clipboard_write_text(raw)?;
-    Ok(format!(
-        "Dry-run: copied {} bytes to clipboard.",
-        validated.len()
-    ))
-}
 
 /// Pipes validated UTF-8 text to `wl-copy --type text/plain;charset=utf-8` (`kill_on_drop(true)`,
 /// 3s timeout, null stdout/stderr so Wayland clipboard daemon child never blocks pipe EOF).
@@ -6557,34 +6064,6 @@ fn resolve_recent_files_scope_dir(
         "work" => Ok(("work", home.join("Work"))),
         other => Err(format!(
             "invalid recent_files scope '{other}': expected 'downloads', 'screenshots', 'documents', or 'work'"
-        )),
-    }
-}
-
-/// Pure dry-run argument validator for `system_inspect`.
-pub fn validate_system_inspect_args(args: &Value) -> Result<String, String> {
-    let probe = required_str(args, "probe")?.to_ascii_lowercase();
-    match probe.as_str() {
-        "top_processes" => {
-            let sort = optional_str(args, "sort").unwrap_or("cpu").to_ascii_lowercase();
-            if !matches!(sort.as_str(), "cpu" | "memory" | "mem") {
-                return Err(format!(
-                    "invalid top_processes sort '{sort}': expected 'cpu' or 'memory'"
-                ));
-            }
-            Ok(format!("Dry-run: inspected top processes by {sort}."))
-        }
-        "listening_ports" => Ok("Dry-run: inspected listening network ports.".to_string()),
-        "git_status" => Ok("Dry-run: inspected git status under ~/Work.".to_string()),
-        "git_log" => Ok("Dry-run: inspected git log under ~/Work.".to_string()),
-        "failed_services" => Ok("Dry-run: inspected failed systemd services.".to_string()),
-        "recent_files" => {
-            let scope = optional_str(args, "scope").unwrap_or("downloads");
-            resolve_recent_files_scope_dir(scope, &home_dir())?;
-            Ok(format!("Dry-run: inspected recent files in {scope}."))
-        }
-        other => Err(format!(
-            "invalid system_inspect probe '{other}': expected 'top_processes', 'listening_ports', 'git_status', 'git_log', 'failed_services', or 'recent_files'"
         )),
     }
 }

@@ -284,16 +284,7 @@ pub fn default_file_index_roots() -> Vec<PathBuf> {
 }
 
 /// Expands a leading `~` or `~/...` against `$HOME`.
-pub fn expand_tilde_path(raw: &str) -> PathBuf {
-    let trimmed = raw.trim();
-    if trimmed == "~" {
-        return home_dir_fallback();
-    }
-    if let Some(rest) = trimmed.strip_prefix("~/") {
-        return home_dir_fallback().join(rest);
-    }
-    PathBuf::from(trimmed)
-}
+pub use crate::fs_safe::expand_tilde_path;
 
 fn home_dir_fallback() -> PathBuf {
     std::env::var_os("HOME")

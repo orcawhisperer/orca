@@ -36,7 +36,11 @@ use crate::brain::{
 };
 pub use crate::codec::encode_base64;
 use crate::fs_safe;
-use crate::os_tools::is_valid_monitor_connector;
+use crate::tool_policy::is_valid_monitor_connector;
+pub use crate::tool_policy::{
+    validate_screen_inspect_args, validate_screen_target, validate_web_search_args,
+    validate_web_search_query, ScreenTarget, MAX_SCREEN_QUESTION_CHARS, MAX_WEB_SEARCH_QUERY_CHARS,
+};
 use crate::types::{current_effective_uid, GeminiConfig};
 
 /// Shared return type matching `src/actions.rs` tool executors.
@@ -44,12 +48,6 @@ pub type ActionOutcome = Result<(String, Option<Value>), String>;
 
 /// Default Gemini model used for vision inspection and Google Search grounding.
 pub const DEFAULT_VISION_MODEL: &str = "gemini-3.5-flash-lite";
-
-/// Maximum question character length accepted by `screen_inspect`.
-pub const MAX_SCREEN_QUESTION_CHARS: usize = 400;
-
-/// Maximum query character length accepted by `web_search`.
-pub const MAX_WEB_SEARCH_QUERY_CHARS: usize = 300;
 
 /// Maximum characters returned inside untrusted screen/web wrappers.
 pub const MAX_GROUNDED_OUTPUT_CHARS: usize = 2000;
@@ -223,40 +221,6 @@ fn runtime_orca_dir() -> PathBuf {
 // Pure Taint Wrappers & Validators
 // ============================================================================
 
-/// Target scope for `screen_inspect`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ScreenTarget {
-    ActiveWindow,
-    Monitor,
-}
-
-impl ScreenTarget {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::ActiveWindow => "active_window",
-            Self::Monitor => "monitor",
-        }
-    }
-}
-
-/// Validates optional `target` argument for `screen_inspect` (`"active_window"` | `"monitor"`,
-/// defaulting to `ScreenTarget::ActiveWindow`).
-pub fn validate_screen_target(raw: Option<&str>) -> Result<ScreenTarget, String> {
-    match raw
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or("active_window")
-        .to_ascii_lowercase()
-        .as_str()
-    {
-        "active_window" | "window" => Ok(ScreenTarget::ActiveWindow),
-        "monitor" | "screen" | "display" | "fullscreen" => Ok(ScreenTarget::Monitor),
-        other => Err(format!(
-            "invalid screen_inspect target '{other}': expected 'active_window' or 'monitor'"
-        )),
-    }
-}
-
 /// Cleans and caps an optional `screen_inspect` user question (`<= 400` chars).
 pub fn sanitize_screen_question(raw: Option<&str>) -> Option<String> {
     let s = raw?.trim();
@@ -274,34 +238,6 @@ pub fn sanitize_screen_question(raw: Option<&str>) -> Option<String> {
         return None;
     }
     Some(cleaned.chars().take(MAX_SCREEN_QUESTION_CHARS).collect())
-}
-
-/// Validates a `web_search` query (`1..=300` chars, no control chars).
-pub fn validate_web_search_query(raw: &str) -> Result<String, String> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return Err("web_search query cannot be empty".to_string());
-    }
-    if trimmed.contains('\0') {
-        return Err("web_search query contains disallowed NUL bytes".to_string());
-    }
-    let cleaned: String = trimmed
-        .chars()
-        .map(|c| if c.is_control() { ' ' } else { c })
-        .collect::<String>()
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ");
-    if cleaned.is_empty() {
-        return Err("web_search query cannot be empty".to_string());
-    }
-    let char_len = cleaned.chars().count();
-    if char_len > MAX_WEB_SEARCH_QUERY_CHARS {
-        return Err(format!(
-            "web_search query is too long ({char_len} chars; max {MAX_WEB_SEARCH_QUERY_CHARS})"
-        ));
-    }
-    Ok(cleaned)
 }
 
 fn cap_chars_clean(raw: &str, max_chars: usize) -> (String, bool) {
@@ -759,15 +695,6 @@ async fn capture_screen_png_bytes(target: ScreenTarget) -> Result<(Vec<u8>, &'st
 // 1. `screen_inspect` (`exec_screen_inspect`)
 // ============================================================================
 
-/// Pure dry-run argument validator for `screen_inspect`.
-pub fn validate_screen_inspect_args(args: &Value) -> Result<String, String> {
-    let target = validate_screen_target(args.get("target").and_then(Value::as_str))?;
-    Ok(format!(
-        "Dry-run: inspected {} screenshot.",
-        target.as_str()
-    ))
-}
-
 /// Inspects pre-captured PNG bytes using Gemini Vision (used by [`exec_screen_inspect`] and unit
 /// tests with local mock HTTP servers).
 pub async fn inspect_png_bytes_with_gemini(
@@ -976,16 +903,6 @@ pub async fn exec_screen_inspect_with_provider(
 // ============================================================================
 // 2. `web_search` (`exec_web_search`)
 // ============================================================================
-
-/// Pure dry-run argument validator for `web_search`.
-pub fn validate_web_search_args(args: &Value) -> Result<String, String> {
-    let raw = args
-        .get("query")
-        .and_then(Value::as_str)
-        .ok_or_else(|| "missing or invalid string argument 'query'".to_string())?;
-    let query = validate_web_search_query(raw)?;
-    Ok(format!("Dry-run: searched the web for '{query}'."))
-}
 
 /// Runs a native Google Search grounded Gemini `generateContent` query (`gemini-3.5-flash-lite`,
 /// `tools: [{ "google_search": {} }]`, 15s timeout), extracting grounded text + up to 3 sources

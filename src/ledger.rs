@@ -4,11 +4,10 @@ use std::fs::{self, File};
 use std::io::{BufWriter, ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
-use regex::Regex;
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -16,10 +15,12 @@ use thiserror::Error;
 use tracing::warn;
 use uuid::Uuid;
 
+pub use crate::codec::scrub_text_for_training;
 use crate::embed::{
     content_hash_hex, dot_f32_f16_le, encode_f16_le, rrf_fuse, EmbedError, EmbeddingBackend,
     RRF_DEFAULT_K,
 };
+pub use crate::tool_policy::{MAX_MEMORY_CATEGORY_CHARS, MAX_MEMORY_CONTENT_CHARS};
 pub use crate::types::TurnCacheUsage;
 use crate::types::{LedgerStats, RiskClass, RouteKind, ToolResult, TriggerMode, TurnRecord};
 
@@ -35,12 +36,6 @@ pub const LEDGER_SCHEMA_VERSION: u32 = 1;
 
 /// Maximum number of personal memories stored in the `memories` table.
 pub const MAX_STORED_MEMORIES: usize = 200;
-
-/// Maximum Unicode scalar characters permitted in a single memory `content` field.
-pub const MAX_MEMORY_CONTENT_CHARS: usize = 400;
-
-/// Maximum Unicode scalar characters permitted in a memory `category` field.
-pub const MAX_MEMORY_CATEGORY_CHARS: usize = 32;
 
 /// Default category applied when a caller supplies an empty memory category.
 pub const DEFAULT_MEMORY_CATEGORY: &str = "general";
@@ -3745,7 +3740,7 @@ fn parse_tool_names(tool_calls_json: &str) -> Vec<String> {
 
 fn is_sensitive_reflex_tool(tool_name: &str) -> bool {
     let norm = tool_name.trim().to_ascii_lowercase();
-    crate::actions::is_privacy_sensitive_tool_name(&norm)
+    crate::tool_policy::is_privacy_sensitive_tool_name(&norm)
         || matches!(
             norm.as_str(),
             "delegate_task" | "control_job" | "bluetooth_control"
@@ -3768,7 +3763,7 @@ fn sanitize_reflex_candidate_phrase(
     if privacy_mode {
         if !tool_names.iter().all(|t| {
             let norm = t.trim().to_ascii_lowercase();
-            crate::memory::is_routine_tool_allowed(&norm) && !is_sensitive_reflex_tool(&norm)
+            crate::tool_policy::is_routine_tool_allowed(&norm) && !is_sensitive_reflex_tool(&norm)
         }) {
             return None;
         }
@@ -4086,157 +4081,6 @@ fn resolve_known_path(path: &Path) -> PathBuf {
             _ => return path.to_path_buf(),
         }
     }
-}
-
-/// Scrubs PII and credentials from arbitrary text prior to training-dataset export or cloud
-/// triage. Returns `(scrubbed_text, redactions_applied)`.
-pub fn scrub_text_for_training(input: &str) -> (String, usize) {
-    if input.is_empty() {
-        return (String::new(), 0);
-    }
-
-    static URL_USERINFO_RE: OnceLock<Regex> = OnceLock::new();
-    static URL_QUERY_RE: OnceLock<Regex> = OnceLock::new();
-    static URL_FRAGMENT_RE: OnceLock<Regex> = OnceLock::new();
-    static KEY_RE: OnceLock<Regex> = OnceLock::new();
-    static HOME_PATH_RE: OnceLock<Regex> = OnceLock::new();
-    static EMAIL_RE: OnceLock<Regex> = OnceLock::new();
-    static IPV4_RE: OnceLock<Regex> = OnceLock::new();
-    static NUM_RUN_RE: OnceLock<Regex> = OnceLock::new();
-
-    let url_userinfo_re = URL_USERINFO_RE.get_or_init(|| {
-        Regex::new(r#"(?P<scheme>https?://)[^\s/@"'<>)]+@"#).expect("valid URL userinfo regex")
-    });
-    let url_query_re = URL_QUERY_RE.get_or_init(|| {
-        Regex::new(r#"(?P<base>https?://[^\s?"'<>#)]+)\?[^\s"'<>#)]+"#)
-            .expect("valid URL query regex")
-    });
-    let url_fragment_re = URL_FRAGMENT_RE.get_or_init(|| {
-        Regex::new(r#"(?P<base>https?://[^\s#"'<>)]+)#[^\s"'<>)]+"#)
-            .expect("valid URL fragment regex")
-    });
-    let key_re = KEY_RE.get_or_init(|| {
-        Regex::new(
-            r"(?i:\bBearer\s+[A-Za-z0-9._~+/-]{12,}=*)|\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}=*|\bAKIA[0-9A-Z]{16}\b|AIza[0-9A-Za-z_-]{20,}|\bsk-[0-9A-Za-z_-]{16,}|\bgh[pousr]_[0-9A-Za-z_]{20,}|\bgithub_pat_[0-9A-Za-z_]{20,}",
-        )
-        .expect("valid key/token regex")
-    });
-    let home_path_re = HOME_PATH_RE.get_or_init(|| {
-        Regex::new(r"/home/[A-Za-z0-9._-]+(?:(?P<slash>/)|\b)").expect("valid home path regex")
-    });
-    let email_re = EMAIL_RE.get_or_init(|| {
-        Regex::new(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}").expect("valid email regex")
-    });
-    let ipv4_re = IPV4_RE.get_or_init(|| {
-        Regex::new(r"\b(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})\b").expect("valid IPv4 regex")
-    });
-    let num_run_re = NUM_RUN_RE.get_or_init(|| {
-        Regex::new(
-            r"(?:\+\d{1,3}[ .-]?)?\(\d{2,4}\)[ .-]?\d{3,4}[ .-]?\d{4}|\b(?:\+\d{1,3}[ .-])?\d{3}\.\d{3}\.\d{4}\b|(?:\+\d{1,3}[ -]?)?(?:\d[ -]?){9,}\d",
-        )
-        .expect("valid digit/phone run regex")
-    });
-
-    let mut total = 0usize;
-
-    let step1 = url_userinfo_re.replace_all(input, |caps: &regex::Captures<'_>| {
-        total += 1;
-        format!("{}[REDACTED_AUTH]@", &caps["scheme"])
-    });
-
-    let step2 = url_query_re.replace_all(step1.as_ref(), |caps: &regex::Captures<'_>| {
-        total += 1;
-        format!("{}?[REDACTED_QUERY]", &caps["base"])
-    });
-
-    let step3 = url_fragment_re.replace_all(step2.as_ref(), |caps: &regex::Captures<'_>| {
-        total += 1;
-        format!("{}#[REDACTED_FRAGMENT]", &caps["base"])
-    });
-
-    let step4 = key_re.replace_all(step3.as_ref(), |_caps: &regex::Captures<'_>| {
-        total += 1;
-        "[REDACTED_KEY]"
-    });
-
-    let step5 = home_path_re.replace_all(step4.as_ref(), |caps: &regex::Captures<'_>| {
-        total += 1;
-        if caps.name("slash").is_some() {
-            "/home/<USER>/"
-        } else {
-            "/home/<USER>"
-        }
-    });
-
-    let step6 = email_re.replace_all(step5.as_ref(), |_caps: &regex::Captures<'_>| {
-        total += 1;
-        "[REDACTED_EMAIL]"
-    });
-
-    let step7 = ipv4_re.replace_all(step6.as_ref(), |caps: &regex::Captures<'_>| {
-        let octets = (
-            caps[1].parse::<u8>().ok(),
-            caps[2].parse::<u8>().ok(),
-            caps[3].parse::<u8>().ok(),
-            caps[4].parse::<u8>().ok(),
-        );
-        match octets {
-            (Some(127), Some(_), Some(_), Some(_)) | (Some(0), Some(0), Some(0), Some(0)) => {
-                caps[0].to_string()
-            }
-            (Some(_), Some(_), Some(_), Some(_)) => {
-                total += 1;
-                "[REDACTED_IP]".to_string()
-            }
-            _ => caps[0].to_string(),
-        }
-    });
-
-    let step7_ref = step7.as_ref();
-    let step8 = num_run_re.replace_all(step7_ref, |caps: &regex::Captures<'_>| {
-        let m = caps.get(0).expect("full match");
-        let matched = m.as_str();
-        if is_iso_datetime_prefix(matched, &step7_ref[m.end()..]) || is_loopback_ipv4(matched) {
-            return matched.to_string();
-        }
-        total += 1;
-        "[REDACTED_NUM]".to_string()
-    });
-
-    (step8.into_owned(), total)
-}
-
-/// Preserves `YYYY-MM-DD HH` prefixes of `YYYY-MM-DD HH:MM:SS` timestamps from 10-digit redaction.
-fn is_iso_datetime_prefix(matched: &str, trailing: &str) -> bool {
-    if !trailing.starts_with(':') {
-        return false;
-    }
-    let b = matched.as_bytes();
-    b.len() == 13
-        && b[4] == b'-'
-        && b[7] == b'-'
-        && b[10] == b' '
-        && b[..4].iter().all(u8::is_ascii_digit)
-        && b[5..7].iter().all(u8::is_ascii_digit)
-        && b[8..10].iter().all(u8::is_ascii_digit)
-        && b[11..13].iter().all(u8::is_ascii_digit)
-}
-
-fn is_loopback_ipv4(s: &str) -> bool {
-    let mut parts = s.split('.');
-    let Some(o1) = parts.next().and_then(|p| p.parse::<u8>().ok()) else {
-        return false;
-    };
-    let Some(_o2) = parts.next().and_then(|p| p.parse::<u8>().ok()) else {
-        return false;
-    };
-    let Some(_o3) = parts.next().and_then(|p| p.parse::<u8>().ok()) else {
-        return false;
-    };
-    let Some(_o4) = parts.next().and_then(|p| p.parse::<u8>().ok()) else {
-        return false;
-    };
-    parts.next().is_none() && o1 == 127
 }
 
 #[derive(Debug, Serialize)]
@@ -5347,94 +5191,21 @@ struct ToolCallTaintInspect {
     data: Option<Value>,
 }
 
-/// Returns `true` if a tool call exposes untrusted external/local content or private recall
-/// payloads that must NEVER be indexed into `turns_fts` or `memory_embeddings`.
-fn is_tainting_tool_call(name: &str, args: &Value, data: Option<&Value>) -> bool {
-    let norm = name.trim().to_ascii_lowercase();
-    if norm.starts_with("browser_") {
-        return true;
-    }
-    if matches!(
-        norm.as_str(),
-        "web_search"
-            | "screen_inspect"
-            | "read_clipboard"
-            | "system_inspect"
-            | "get_job_details"
-            | "file_preview"
-            | "memory_recall"
-    ) {
-        return true;
-    }
-    if norm == "bluetooth_control" {
-        let action = args
-            .get("action")
-            .and_then(Value::as_str)
-            .map(|s| s.trim().to_ascii_lowercase());
-        let data_taint = data
-            .and_then(|d| d.get("taint_untrusted"))
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
-        let has_device_names = data.is_some_and(|d| {
-            d.get("devices")
-                .and_then(Value::as_array)
-                .is_some_and(|a| !a.is_empty())
-                || d.get("connected")
-                    .and_then(Value::as_array)
-                    .is_some_and(|a| !a.is_empty())
-                || d.get("name")
-                    .and_then(Value::as_str)
-                    .is_some_and(|s| !s.trim().is_empty())
-        });
-        return data_taint
-            || has_device_names
-            || matches!(action.as_deref(), Some("list" | "status"));
-    }
-    if norm == "routine_run" {
-        return data
-            .and_then(|d| d.get("taint_untrusted"))
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
-    }
-    if norm == "file_find" {
-        if args
-            .get("search_content")
-            .and_then(Value::as_bool)
-            .unwrap_or(false)
-        {
-            return true;
-        }
-        if let Some(d) = data {
-            if d.get("has_snippets")
-                .and_then(Value::as_bool)
-                .unwrap_or(false)
-            {
-                return true;
-            }
-            if let Some(hits) = d.get("hits").and_then(Value::as_array) {
-                let any_snippet = hits.iter().any(|hit| {
-                    hit.get("snippet")
-                        .and_then(Value::as_str)
-                        .is_some_and(|s| !s.trim().is_empty())
-                });
-                if any_snippet {
-                    return true;
-                }
-            }
-        }
-    }
-    false
-}
-
 fn tool_calls_json_has_taint(tool_calls_json: &str) -> bool {
     let trimmed = tool_calls_json.trim();
     if trimmed.is_empty() || trimmed == "[]" {
         return false;
     }
     match serde_json::from_str::<Vec<ToolCallTaintInspect>>(trimmed) {
-        Ok(items) => items
-            .iter()
-            .any(|tc| is_tainting_tool_call(&tc.name, &tc.args, tc.data.as_ref())),
+        Ok(items) => items.iter().any(|tc| {
+            !crate::tool_policy::classify_tool_call_taint(
+                &tc.name,
+                &tc.args,
+                tc.data.as_ref(),
+                true,
+            )
+            .is_empty()
+        }),
         // Fail closed on unparseable non-empty tool call telemetry.
         Err(_) => true,
     }
@@ -5455,10 +5226,10 @@ fn should_index_turn_in_fts(
     if error_text.is_some_and(|e| !e.trim().is_empty()) {
         return false;
     }
-    if tool_calls
-        .iter()
-        .any(|tc| is_tainting_tool_call(&tc.name, &tc.args, tc.data.as_ref()))
-    {
+    if tool_calls.iter().any(|tc| {
+        !crate::tool_policy::classify_tool_call_taint(&tc.name, &tc.args, tc.data.as_ref(), true)
+            .is_empty()
+    }) {
         return false;
     }
     true
@@ -9644,6 +9415,17 @@ mod tests {
                     json!({"count": 1, "hits": [{"path": "~/a.txt", "snippet": "leaked untrustedxyz"}]}),
                 ),
             ),
+            // Filename-only `file_find` hit (`count > 0`, no snippets) is FILE_METADATA tainted
+            // via the canonical `tool_policy::classify_tool_call_taint` lattice and MUST be
+            // excluded from `turns_fts` & `memory_embeddings`.
+            make_tainted_turn(
+                "taint-ffind-meta-hit",
+                "file_find",
+                json!({"query": "architecture", "search_content": false}),
+                Some(
+                    json!({"count": 1, "has_snippets": false, "hits": [{"path": "~/Documents/architecture.png"}]}),
+                ),
+            ),
         ];
         for t in &tainted_turns {
             ledger.insert_turn(t).unwrap();
@@ -9676,26 +9458,25 @@ mod tests {
         clean.tool_calls = Vec::new();
         ledger.insert_turn(&clean).unwrap();
 
-        // Metadata-only `file_find` (no snippets, search_content=false) is NOT snippet-tainted.
+        // Zero-hit `file_find` (`count == 0`, `hits: []`, no snippets) returned zero untrusted
+        // filenames/content and stays untainted (`TaintFlags::NONE`).
         let mut clean_file_find = sample_turn(
-            "clean-turn-ffind-meta",
+            "clean-turn-ffind-zero",
             "2026-11-29T11:12:00Z",
             RouteKind::Brain,
             420,
             Some(130),
         );
-        clean_file_find.transcript_raw = "find my architecture diagram filename".to_string();
-        clean_file_find.reply_text = Some("Found architecture.png in Documents.".to_string());
+        clean_file_find.transcript_raw = "find my missing diagram filename".to_string();
+        clean_file_find.reply_text = Some("No matching files found.".to_string());
         clean_file_find.tool_calls = vec![ToolResult {
             name: "file_find".to_string(),
-            args: json!({"query": "architecture", "search_content": false}),
+            args: json!({"query": "missing_diagram", "search_content": false}),
             risk: RiskClass::ReadOnly,
             ok: true,
             exec_ms: 15,
             summary: "ok".to_string(),
-            data: Some(
-                json!({"count": 1, "has_snippets": false, "hits": [{"path": "~/Documents/architecture.png"}]}),
-            ),
+            data: Some(json!({"count": 0, "has_snippets": false, "hits": []})),
         }];
         ledger.insert_turn(&clean_file_find).unwrap();
 
@@ -9715,7 +9496,7 @@ mod tests {
                 fts_ids,
                 vec![
                     "clean-turn-1".to_string(),
-                    "clean-turn-ffind-meta".to_string()
+                    "clean-turn-ffind-zero".to_string()
                 ]
             );
         }
@@ -9776,7 +9557,7 @@ mod tests {
                 fts_ids,
                 vec![
                     "clean-turn-1".to_string(),
-                    "clean-turn-ffind-meta".to_string()
+                    "clean-turn-ffind-zero".to_string()
                 ],
                 "backfill migration must prune historical tainted turns and respect fts_excluded"
             );
@@ -9792,7 +9573,7 @@ mod tests {
                 emb_ids,
                 vec![
                     "clean-turn-1".to_string(),
-                    "clean-turn-ffind-meta".to_string()
+                    "clean-turn-ffind-zero".to_string()
                 ],
                 "backfill migration must prune historical tainted turn embeddings"
             );
@@ -9931,33 +9712,49 @@ mod tests {
 
     #[test]
     fn m4_p3_ledger_syncs_bluetooth_taint_and_sensitive_reflex_tools() {
-        // `is_tainting_tool_call` matches `actions.rs` for `bluetooth_control`:
-        // `list`, `status`, `taint_untrusted = true`, or any non-empty device name -> true;
-        // pure power toggles with no device names -> false.
-        assert!(is_tainting_tool_call(
+        // Canonical `classify_tool_call_taint` matches `LlmTurnPolicy` for `bluetooth_control`:
+        // `list`, `status`, `taint_untrusted = true`, or any non-empty device name -> tainted;
+        // pure power toggles with no device names -> untainted.
+        let is_tainting = |name: &str, args: &Value, data: Option<&Value>| -> bool {
+            !crate::tool_policy::classify_tool_call_taint(name, args, data, true).is_empty()
+        };
+        assert!(is_tainting(
             "bluetooth_control",
             &json!({ "action": "list" }),
             None,
         ));
-        assert!(is_tainting_tool_call(
+        assert!(is_tainting(
             "bluetooth_control",
             &json!({ "action": "status" }),
             None,
         ));
-        assert!(is_tainting_tool_call(
+        assert!(is_tainting(
             "bluetooth_control",
             &json!({ "action": "connect", "device": "AirPods" }),
             Some(&json!({ "mac": "11:22:33:44:55:66", "name": "AirPods Pro", "connected": true })),
         ));
-        assert!(is_tainting_tool_call(
+        assert!(is_tainting(
             "bluetooth_control",
             &json!({ "action": "other" }),
             Some(&json!({ "taint_untrusted": true })),
         ));
-        assert!(!is_tainting_tool_call(
+        assert!(!is_tainting(
             "bluetooth_control",
             &json!({ "action": "power_on" }),
             Some(&json!({ "powered": true })),
+        ));
+        // Filename-only `file_find` hit (`count > 0`) is tainted; 0-hit `file_find` is clean.
+        assert!(is_tainting(
+            "file_find",
+            &json!({ "query": "architecture", "search_content": false }),
+            Some(
+                &json!({ "count": 1, "has_snippets": false, "hits": [{"path": "~/Documents/a.png"}] })
+            ),
+        ));
+        assert!(!is_tainting(
+            "file_find",
+            &json!({ "query": "missing", "search_content": false }),
+            Some(&json!({ "count": 0, "has_snippets": false, "hits": [] })),
         ));
 
         // `is_sensitive_reflex_tool` stays in sync with `actions::is_privacy_sensitive_tool_name`
@@ -10100,17 +9897,21 @@ mod tests {
         assert_eq!(stats.rows_exported, 1);
         let _ = fs::remove_dir_all(&out_dir);
 
-        // `is_tainting_tool_call` syncs `routine_run` `taint_untrusted` flag.
-        assert!(is_tainting_tool_call(
+        // Canonical `classify_tool_call_taint` syncs `routine_run` `taint_untrusted` flag.
+        assert!(!crate::tool_policy::classify_tool_call_taint(
             "routine_run",
             &json!({ "name": "bt_connect" }),
             Some(&json!({ "routine": "bt_connect", "taint_untrusted": true })),
-        ));
-        assert!(!is_tainting_tool_call(
+            true,
+        )
+        .is_empty());
+        assert!(crate::tool_policy::classify_tool_call_taint(
             "routine_run",
             &json!({ "name": "focus" }),
             Some(&json!({ "routine": "focus" })),
-        ));
+            true,
+        )
+        .is_empty());
     }
 
     #[test]

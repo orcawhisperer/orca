@@ -21,7 +21,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::io::AsyncReadExt;
 
-use crate::codec::sanitize_single_line;
+use crate::codec::{is_bidi_control, sanitize_single_line, scrub_text_for_training};
 use crate::types::EventsConfig;
 
 /// Hard cap on simultaneously pending `crash_triage` A2UI cards in the Orca drawer.
@@ -568,7 +568,7 @@ const SENSITIVE_COREDUMP_HEADER_PREFIXES: &[&str] = &[
 /// Strips sensitive `coredumpctl info` header lines (`Command Line:`, `Hostname:`, `Machine ID:`,
 /// `Boot ID:`, `Storage:`, `Control Group:`, `Slice:`, `Unit:`, `User Unit:`, `Owner UID:`,
 /// `Owner GID:`), strips control characters (preserving `\n` and `\t`) and Unicode bidi overrides,
-/// scrubs PII/credentials via [`crate::ledger::scrub_text_for_training`], and caps safely at
+/// scrubs PII/credentials via [`crate::codec::scrub_text_for_training`], and caps safely at
 /// `max_chars` Unicode scalar values.
 pub fn sanitize_coredump_excerpt(raw: &str, max_chars: usize) -> String {
     if max_chars == 0 || raw.is_empty() {
@@ -597,15 +597,8 @@ pub fn sanitize_coredump_excerpt(raw: &str, max_chars: usize) -> String {
         filtered_lines.push(clean_line);
     }
     let joined = filtered_lines.join("\n");
-    let (scrubbed, _) = crate::ledger::scrub_text_for_training(&joined);
+    let (scrubbed, _) = scrub_text_for_training(&joined);
     scrubbed.trim().chars().take(max_chars).collect()
-}
-
-fn is_bidi_control(c: char) -> bool {
-    matches!(
-        c,
-        '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
-    )
 }
 
 /// Fetches a bounded, sanitized excerpt from `coredumpctl info --no-pager <pid>` under a strict

@@ -213,31 +213,9 @@ impl BrowserError {
 // URL & High-Risk Action Safety Guards
 // ============================================================================
 
-/// Strictly validates that `raw` is an `http://` or `https://` URL with a non-empty host.
-/// Rejects `chrome://`, `brave://`, `edge://`, `about:`, `file://`, `chrome-extension://`,
-/// `devtools://`, `javascript:`, `data:`, `ftp://`, control chars, and whitespace.
-pub fn is_allowed_http_url(raw: &str) -> Result<String, String> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed.len() > 2048 {
-        return Err("URL must be non-empty and at most 2048 characters".to_string());
-    }
-    if trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
-        return Err("URL contains disallowed whitespace or control characters".to_string());
-    }
-    let parsed = Url::parse(trimmed).map_err(|e| format!("invalid URL '{trimmed}': {e}"))?;
-    match parsed.scheme() {
-        "http" | "https" => {}
-        other => {
-            return Err(format!(
-                "restricted URL scheme '{other}:'; only http:// and https:// are permitted"
-            ));
-        }
-    }
-    if parsed.host_str().map(str::is_empty).unwrap_or(true) {
-        return Err(format!("URL '{trimmed}' is missing a host"));
-    }
-    Ok(parsed.as_str().to_string())
-}
+pub use crate::tool_policy::{
+    is_allowed_http_url, validate_browser_media_args, validate_browser_tab_control_action,
+};
 
 /// Deterministic high-risk keyword detector for browser actions and numbered badge clicks.
 /// Uses word-boundary tokenization so benign words like `"display"` or `"border"` do not
@@ -1325,49 +1303,6 @@ pub struct BrowserMediaResult {
     pub used_youtube_api: bool,
 }
 
-/// Validates and normalizes `browser_media` RPC arguments (`action` + optional `value`).
-pub fn validate_browser_media_args(
-    action: &str,
-    value: Option<f64>,
-) -> Result<(&'static str, Option<f64>), String> {
-    let norm = action.trim().to_ascii_lowercase();
-    let require_finite = |name: &str| -> Result<f64, String> {
-        let Some(v) = value else {
-            return Err(format!(
-                "browser_media action '{name}' requires a numeric 'value'"
-            ));
-        };
-        if !v.is_finite() {
-            return Err(format!(
-                "browser_media '{name}' value must be a finite number"
-            ));
-        }
-        Ok(v)
-    };
-    match norm.as_str() {
-        "volume_set" => Ok(("volume_set", Some(require_finite("volume_set")?.clamp(0.0, 100.0)))),
-        "volume_adjust" => Ok((
-            "volume_adjust",
-            Some(require_finite("volume_adjust")?.clamp(-100.0, 100.0)),
-        )),
-        "mute" => Ok(("mute", None)),
-        "unmute" => Ok(("unmute", None)),
-        "toggle_mute" => Ok(("toggle_mute", None)),
-        "play" => Ok(("play", None)),
-        "pause" => Ok(("pause", None)),
-        "toggle_play" => Ok(("toggle_play", None)),
-        "seek_relative" => Ok((
-            "seek_relative",
-            Some(require_finite("seek_relative")?.clamp(-86_400.0, 86_400.0)),
-        )),
-        "speed" => Ok(("speed", Some(require_finite("speed")?.clamp(0.25, 4.0)))),
-        "status" => Ok(("status", None)),
-        other => Err(format!(
-            "invalid browser_media action '{other}': expected one of volume_set, volume_adjust, mute, unmute, toggle_mute, play, pause, toggle_play, seek_relative, speed, status"
-        )),
-    }
-}
-
 /// Structured state returned by the MV3 extension's `"tab_control"` RPC (matching `#241`).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct BrowserTabControlResult {
@@ -1396,24 +1331,6 @@ pub struct BrowserTabControlResult {
     pub pinned: Option<bool>,
     #[serde(default)]
     pub muted: Option<bool>,
-}
-
-/// Validates and normalizes `browser_tab_control` RPC action names.
-pub fn validate_browser_tab_control_action(action: &str) -> Result<&'static str, String> {
-    match action.trim().to_ascii_lowercase().as_str() {
-        "close_tab" => Ok("close_tab"),
-        "go_back" => Ok("go_back"),
-        "go_forward" => Ok("go_forward"),
-        "reload_tab" => Ok("reload_tab"),
-        "duplicate_tab" => Ok("duplicate_tab"),
-        "pin_tab" => Ok("pin_tab"),
-        "unpin_tab" => Ok("unpin_tab"),
-        "mute_tab" => Ok("mute_tab"),
-        "unmute_tab" => Ok("unmute_tab"),
-        other => Err(format!(
-            "invalid browser_tab_control action '{other}': expected one of close_tab, go_back, go_forward, reload_tab, duplicate_tab, pin_tab, unpin_tab, mute_tab, unmute_tab"
-        )),
-    }
 }
 
 /// Optional execution parameters for [`BrowserManager::run_goal_with_options`].

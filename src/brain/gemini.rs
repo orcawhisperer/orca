@@ -16,7 +16,6 @@ use tokio::sync::{mpsc, RwLock};
 use tokio_util::sync::CancellationToken;
 use tracing::warn;
 
-use crate::actions::LlmTurnPolicy;
 use crate::brain::orchestrator::{
     resolve_system_prompt, BrainOrchestrator, OrchestratorConfig, SseParser,
 };
@@ -32,6 +31,7 @@ use crate::brain::{
     MAX_HTTP_RESPONSE_BYTES,
 };
 use crate::codec::encode_base64;
+use crate::tool_policy::LlmTurnPolicy;
 use crate::types::{DesktopContext, GeminiConfig, JobStatus, ToolCall, ToolResult, ToolSpec};
 
 const API_KEY_HEADER: HeaderName = HeaderName::from_static("x-goog-api-key");

@@ -1,13 +1,50 @@
-[package]
-name = "orca"
+[workspace]
+members = [".", "crates/orca-tcb", "crates/orca-browser-host"]
+default-members = [".", "crates/orca-tcb", "crates/orca-browser-host"]
+resolver = "2"
+
+[workspace.package]
 version = "0.4.0"
 edition = "2021"
 rust-version = "1.89"
-description = "Local-first, low-latency voice assistant daemon and native Omarchy Linux presence layer"
 license = "Apache-2.0"
-readme = "README.md"
 repository = "https://github.com/orcawhisperer/orca"
 homepage = "https://orcawhisperer.github.io/orca/"
+
+[workspace.lints.rust]
+non_ascii_idents = "deny"
+unused_extern_crates = "warn"
+unused_import_braces = "warn"
+unused_lifetimes = "warn"
+unused_macro_rules = "warn"
+unsafe_op_in_unsafe_fn = "warn"
+
+[workspace.lints.clippy]
+dbg_macro = "warn"
+todo = "warn"
+unimplemented = "warn"
+mem_forget = "warn"
+rc_buffer = "warn"
+rc_mutex = "warn"
+lossy_float_literal = "warn"
+inefficient_to_string = "warn"
+macro_use_imports = "warn"
+rest_pat_in_fully_bound_structs = "warn"
+zero_sized_map_values = "warn"
+empty_structs_with_brackets = "warn"
+flat_map_option = "warn"
+mutex_atomic = "warn"
+
+[package]
+name = "orca"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "Local-first, low-latency voice assistant daemon and native Omarchy Linux presence layer"
+license.workspace = true
+readme = "README.md"
+repository.workspace = true
+homepage.workspace = true
 keywords = ["voice", "assistant", "hyprland", "linux", "omarchy"]
 categories = ["command-line-utilities", "os::linux-apis"]
 
@@ -23,10 +60,6 @@ path = "src/main.rs"
 name = "orca-ctl"
 path = "src/bin/orca-ctl.rs"
 
-[[bin]]
-name = "orca-browser-host"
-path = "src/bin/orca-browser-host.rs"
-
 [dependencies]
 async-trait = "0.1"
 chrono = { version = "0.4", features = ["serde", "clock"] }
@@ -34,6 +67,7 @@ clap = { version = "4", features = ["derive"] }
 futures-util = "0.3"
 hound = "3.5"
 libc = "0.2"
+orca-tcb = { path = "crates/orca-tcb" }
 ort = { version = "=2.0.0-rc.13", default-features = false, features = ["std", "load-dynamic", "api-24"] }
 regex = "1"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "http2", "stream", "json", "charset"] }
@@ -61,29 +95,8 @@ url = { version = "2", features = ["serde"] }
 uuid = { version = "1", features = ["v4", "serde"] }
 zbus = { version = "5", default-features = false, features = ["tokio"] }
 
-[lints.rust]
-non_ascii_idents = "deny"
-unused_extern_crates = "warn"
-unused_import_braces = "warn"
-unused_lifetimes = "warn"
-unused_macro_rules = "warn"
-unsafe_op_in_unsafe_fn = "warn"
-
-[lints.clippy]
-dbg_macro = "warn"
-todo = "warn"
-unimplemented = "warn"
-mem_forget = "warn"
-rc_buffer = "warn"
-rc_mutex = "warn"
-lossy_float_literal = "warn"
-inefficient_to_string = "warn"
-macro_use_imports = "warn"
-rest_pat_in_fully_bound_structs = "warn"
-zero_sized_map_values = "warn"
-empty_structs_with_brackets = "warn"
-flat_map_option = "warn"
-mutex_atomic = "warn"
+[lints]
+workspace = true
 
 [profile.release]
 lto = "thin"

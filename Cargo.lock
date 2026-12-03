@@ -1002,6 +1002,7 @@ dependencies = [
  "futures-util",
  "hound",
  "libc",
+ "orca-tcb",
  "ort",
  "regex",
  "reqwest",
@@ -1017,6 +1018,25 @@ dependencies = [
  "url",
  "uuid",
  "zbus",
+]
+
+[[package]]
+name = "orca-browser-host"
+version = "0.4.0"
+dependencies = [
+ "orca-tcb",
+ "serde_json",
+ "thiserror",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
+name = "orca-tcb"
+version = "0.4.0"
+dependencies = [
+ "libc",
 ]
 
 [[package]]

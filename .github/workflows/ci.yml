@@ -38,12 +38,12 @@ jobs:
         run: cargo fmt --all -- --check
 
       - name: Run Clippy
-        run: cargo clippy --all-targets -- -D warnings
+        run: cargo clippy --workspace --all-targets -- -D warnings
 
       - name: Check Rustdoc (deny warnings)
         env:
           RUSTDOCFLAGS: "-D warnings"
-        run: cargo doc --no-deps
+        run: cargo doc --workspace --no-deps
 
       - name: Run Rust test suite
         run: |
@@ -139,15 +139,15 @@ jobs:
           if bwrap --ro-bind / / --unshare-pid --unshare-ipc --unshare-uts --die-with-parent -- /usr/bin/true >/dev/null 2>&1; then
             if probe_pasta_pid_attach; then
               echo "Host runner supports unprivileged bwrap + PID-attach pasta; running full strict suite (ORCA_REQUIRE_BWRAP_TESTS=1)."
-              ORCA_REQUIRE_BWRAP_TESTS=1 cargo test --all-targets
+              ORCA_REQUIRE_BWRAP_TESTS=1 cargo test --workspace --all-targets
             else
               echo "::notice::Host runner supports bwrap but lacks working PID-attach pasta (passt) user/net namespaces; skipping host pasta loopback tests (bwrap_pasta_*) while enforcing ORCA_REQUIRE_BWRAP_TESTS=1 for the remaining live bwrap tests."
-              ORCA_REQUIRE_BWRAP_TESTS=1 cargo test --all-targets -- \
+              ORCA_REQUIRE_BWRAP_TESTS=1 cargo test --workspace --all-targets -- \
                 --skip harness::sandbox::tests::bwrap_pasta_
             fi
           else
             echo "::notice::Host runner blocks unprivileged user namespaces for bubblewrap (e.g., Ubuntu AppArmor userns restriction); skipping live-namespace bwrap_* tests while still running all argv-construction, fail-closed, env-scrub, and non-bwrap tests."
-            cargo test --all-targets -- \
+            cargo test --workspace --all-targets -- \
               --skip harness::sandbox::tests::bwrap_
           fi
 

@@ -1,0 +1,32 @@
+[package]
+name = "orca-browser-host"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "Chrome/Brave Native Messaging Host bridge for Orca"
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+
+[[bin]]
+name = "orca-browser-host"
+path = "src/main.rs"
+
+[dependencies]
+orca-tcb = { path = "../orca-tcb" }
+serde_json = "1"
+thiserror = "2"
+tokio = { version = "1", features = [
+    "io-std",
+    "io-util",
+    "macros",
+    "net",
+    "rt",
+    "sync",
+    "time",
+] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+
+[lints]
+workspace = true

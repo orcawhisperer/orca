@@ -20,7 +20,7 @@ use tokio::sync::mpsc;
 use tracing::{debug, error, info, warn};
 use tracing_subscriber::EnvFilter;
 
-use orca::types::{current_effective_uid, default_browser_socket_path};
+use orca_tcb::socket_paths::{current_effective_uid, default_browser_socket_path};
 
 /// Strict maximum Native Messaging stdio frame size (512 KiB).
 pub const MAX_NMH_FRAME_BYTES: usize = 512 * 1024;
@@ -566,7 +566,10 @@ mod tests {
 
     #[tokio::test]
     async fn mock_unix_socket_round_trip_and_reconnect_replays_hello() {
-        let dir = std::env::temp_dir().join(format!("orca-nmh-test-{}", uuid::Uuid::new_v4()));
+        let dir = std::env::temp_dir().join(format!(
+            "orca-nmh-test-{}",
+            orca_tcb::fs_safe::unique_nonce_hex()
+        ));
         std::fs::create_dir_all(&dir).unwrap();
         let sock_path = dir.join("browser.sock");
         let expected_uid = current_effective_uid();
@@ -710,7 +713,10 @@ mod tests {
 
     #[tokio::test]
     async fn m7_drops_stale_non_hello_frames_across_daemon_restart() {
-        let dir = std::env::temp_dir().join(format!("orca-nmh-m7-{}", uuid::Uuid::new_v4()));
+        let dir = std::env::temp_dir().join(format!(
+            "orca-nmh-m7-{}",
+            orca_tcb::fs_safe::unique_nonce_hex()
+        ));
         std::fs::create_dir_all(&dir).unwrap();
         let sock_path = dir.join("browser.sock");
         let expected_uid = current_effective_uid();

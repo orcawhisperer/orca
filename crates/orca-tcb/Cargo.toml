@@ -1,0 +1,15 @@
+[package]
+name = "orca-tcb"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "Layer-0 Trusted Computing Base (TCB) for Orca: safe filesystem/POSIX wrappers, pure-Rust codecs, and socket paths"
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+
+[dependencies]
+libc = "0.2"
+
+[lints]
+workspace = true

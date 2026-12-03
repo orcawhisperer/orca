@@ -1449,41 +1449,9 @@ pub struct UiConfig {
     pub glow_mode: GlowMode,
 }
 
-pub fn default_browser_socket_path() -> PathBuf {
-    if let Ok(runtime) = std::env::var("XDG_RUNTIME_DIR") {
-        if !runtime.is_empty() {
-            return PathBuf::from(runtime).join("orca").join("browser.sock");
-        }
-    }
-    PathBuf::from(format!("/tmp/orca-{}", current_effective_uid())).join("browser.sock")
-}
-
-/// Returns the current process effective UID on Unix without requiring external FFI crates.
-pub fn current_effective_uid() -> u32 {
-    #[cfg(unix)]
-    {
-        if let Ok(status) = std::fs::read_to_string("/proc/self/status") {
-            for line in status.lines() {
-                if let Some(rest) = line.strip_prefix("Uid:") {
-                    let mut parts = rest.split_whitespace();
-                    let real = parts.next().and_then(|s| s.parse::<u32>().ok());
-                    let eff = parts.next().and_then(|s| s.parse::<u32>().ok());
-                    if let Some(uid) = eff.or(real) {
-                        return uid;
-                    }
-                }
-            }
-        }
-        use std::os::unix::fs::MetadataExt;
-        std::fs::metadata("/proc/self")
-            .map(|m| m.uid())
-            .unwrap_or(1000)
-    }
-    #[cfg(not(unix))]
-    {
-        1000
-    }
-}
+pub use orca_tcb::socket_paths::{
+    current_effective_uid, default_browser_socket_path, default_socket_path,
+};
 
 pub fn default_agent_usage_dir() -> PathBuf {
     if let Ok(xdg) = std::env::var("XDG_STATE_HOME") {
@@ -1568,15 +1536,6 @@ pub fn default_file_index_db_path() -> PathBuf {
         .join("state")
         .join("orca")
         .join("file_index.db")
-}
-
-pub fn default_socket_path() -> PathBuf {
-    if let Ok(runtime) = std::env::var("XDG_RUNTIME_DIR") {
-        if !runtime.is_empty() {
-            return PathBuf::from(runtime).join("orca.sock");
-        }
-    }
-    PathBuf::from("/tmp/orca.sock")
 }
 
 pub fn default_ptt_wav_path() -> PathBuf {

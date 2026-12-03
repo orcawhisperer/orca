@@ -5682,7 +5682,7 @@ fn finalize_lexical_fallback(
 
 /// Builds a compact, high-signal semantic text representation of an indexed file or folder
 /// (`"{name} | {kind} {ext} | {parent_display} | {bounded_snippet}"`), capped at
-/// [`MAX_FILE_EMBED_TEXT_CHARS`] Unicode scalar characters for fast WordPiece tokenization.
+/// `MAX_FILE_EMBED_TEXT_CHARS` Unicode scalar characters for fast WordPiece tokenization.
 pub fn build_file_embed_text(
     name: &str,
     display_path: &str,

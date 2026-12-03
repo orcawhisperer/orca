@@ -299,7 +299,7 @@ pub fn has_explicit_reset_phrase(transcript: &str) -> bool {
 pub fn reply_ends_with_question(reply: &str) -> bool {
     let trimmed = reply
         .trim()
-        .trim_end_matches(|c: char| matches!(c, '"' | '\'' | ')' | ']' | '\u{201D}' | '\u{2019}'));
+        .trim_end_matches(['"', '\'', ')', ']', '\u{201D}', '\u{2019}']);
     trimmed.ends_with('?')
 }
 

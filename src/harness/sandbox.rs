@@ -1711,7 +1711,7 @@ pub struct BuiltSandboxCommand {
 
 /// Handle returned by [`spawn_sandboxed_child`] wrapping the spawned sandboxed child process,
 /// whether `spec.session_staging_dir` was bind-mounted inside `bwrap`, and an optional RAII
-/// [`PastaNetGuard`] that cleans up the PID-attached `pasta` daemon and pidfile on drop.
+/// `PastaNetGuard` that cleans up the PID-attached `pasta` daemon and pidfile on drop.
 #[derive(Debug)]
 pub struct SpawnedSandboxedChild {
     pub child: tokio::process::Child,
@@ -1721,7 +1721,7 @@ pub struct SpawnedSandboxedChild {
 
 impl SpawnedSandboxedChild {
     /// Awaits the spawned child to completion and collects stdout/stderr while keeping any
-    /// attached [`PastaNetGuard`] alive until the child has exited.
+    /// attached `PastaNetGuard` alive until the child has exited.
     pub async fn wait_with_output(self) -> io::Result<std::process::Output> {
         let Self {
             child,
@@ -2738,7 +2738,7 @@ impl SessionStaging {
     /// - For follow-up resumed jobs (`resume_conversation_id = Some(resumed)`): returns `true`
     ///   ONLY when `conv_id == resumed`.
     /// - For brand-new jobs (`resume_conversation_id = None`): validates `conv_id` (including
-    ///   strict [`validate_codex_session_id`] for Codex and blocking `"memory"` for Claude) and
+    ///   strict `validate_codex_session_id` for Codex and blocking `"memory"` for Claude) and
     ///   returns `false` if ANY existing host session already owns `conv_id` across the entire
     ///   host session store (or if the host session store fails non-symlink safety validation).
     pub fn accept_observed_conversation_id(&self, conv_id: &str) -> bool {

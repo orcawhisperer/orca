@@ -2,6 +2,7 @@
 name = "orca"
 version = "0.4.0"
 edition = "2021"
+rust-version = "1.89"
 description = "Local-first, low-latency voice assistant daemon and native Omarchy Linux presence layer"
 license = "Apache-2.0"
 readme = "README.md"
@@ -32,6 +33,7 @@ chrono = { version = "0.4", features = ["serde", "clock"] }
 clap = { version = "4", features = ["derive"] }
 futures-util = "0.3"
 hound = "3.5"
+libc = "0.2"
 ort = { version = "=2.0.0-rc.13", default-features = false, features = ["std", "load-dynamic", "api-24"] }
 regex = "1"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "http2", "stream", "json", "charset"] }
@@ -39,7 +41,18 @@ rusqlite = { version = "0.43", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"
-tokio = { version = "1", features = ["full"] }
+tokio = { version = "1", features = [
+    "fs",
+    "io-std",
+    "io-util",
+    "macros",
+    "net",
+    "process",
+    "rt-multi-thread",
+    "signal",
+    "sync",
+    "time",
+] }
 tokio-util = { version = "0.7", features = ["rt"] }
 toml = "0.9"
 tracing = "0.1"
@@ -47,3 +60,32 @@ tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 url = { version = "2", features = ["serde"] }
 uuid = { version = "1", features = ["v4", "serde"] }
 zbus = { version = "5", default-features = false, features = ["tokio"] }
+
+[lints.rust]
+non_ascii_idents = "deny"
+unused_extern_crates = "warn"
+unused_import_braces = "warn"
+unused_lifetimes = "warn"
+unused_macro_rules = "warn"
+# unsafe_op_in_unsafe_fn = "warn" # Pending migration of manual extern "C" blocks to libc
+
+[lints.clippy]
+dbg_macro = "warn"
+todo = "warn"
+unimplemented = "warn"
+mem_forget = "warn"
+rc_buffer = "warn"
+rc_mutex = "warn"
+lossy_float_literal = "warn"
+inefficient_to_string = "warn"
+macro_use_imports = "warn"
+rest_pat_in_fully_bound_structs = "warn"
+zero_sized_map_values = "warn"
+empty_structs_with_brackets = "warn"
+flat_map_option = "warn"
+mutex_atomic = "warn"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"

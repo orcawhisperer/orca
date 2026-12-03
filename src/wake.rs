@@ -1786,7 +1786,7 @@ struct LoadedSileroOrt {
     is_v5: bool,
 }
 
-/// Silero VAD ONNX session supporting both v5 (`state` [2,1,128], 576 samples) and v4 (`h`/`c`).
+/// Silero VAD ONNX session supporting both v5 (`state` `[2,1,128]`, 576 samples) and v4 (`h`/`c`).
 ///
 /// Supports both eager loading ([`Self::load`], used by wake-word initialization and download
 /// verification) and lazy loading ([`Self::new_lazy`] / [`try_load_silero_vad`], used by

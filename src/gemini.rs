@@ -1,7 +1,8 @@
-//! Compatibility re-export shim for [`crate::brain::gemini`] and [`crate::brain::orchestrator`].
+//! Deprecated compatibility re-export shim for [`crate::brain::gemini`] and
+//! [`crate::brain::orchestrator`].
 //!
-//! Preserves 100% public API compatibility for `crate::gemini::*` callers while all brain
-//! orchestration and Gemini REST transport live under `crate::brain`.
+//! Deprecated since `v0.5.0` and scheduled for removal in `v0.6.0`. New callers should import
+//! directly from [`crate::brain`].
 
 pub use crate::brain::gemini::{tool_specs_to_gemini_tools, GeminiClient, GeminiProvider};
 pub use crate::brain::orchestrator::{

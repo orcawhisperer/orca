@@ -15,6 +15,10 @@ pub mod embed;
 pub mod events;
 pub mod files;
 pub mod fs_safe;
+#[deprecated(
+    since = "0.5.0",
+    note = "Use `orca::brain` directly; legacy `orca::gemini` compatibility shim is scheduled for removal in v0.6.0."
+)]
 pub mod gemini;
 pub mod harness;
 pub mod ipc;

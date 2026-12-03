@@ -4,6 +4,17 @@ All notable changes to **Orca** are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.0] - 2026-12-03
+
+### Changed
+
+- **Modular `orcad` Daemon Architecture (`src/daemon/`):** Split the 17.8k-line `src/main.rs` (-92.5%, down to 1,342 lines of CLI, startup, event-loop, and shutdown wiring) into focused submodules (`state.rs`, `input.rs`, `voice.rs`, `surfaces.rs`, `ui_actions.rs`, `file_surfaces.rs`, `bridges.rs`, `crash_triage.rs`, `ipc_handler.rs`, `turn.rs`, and modular `src/daemon/tests/*`), grouped `DaemonState` into 5 cohesive domain sub-structs (`VoiceState`, `BrainState`, `UiSurfaceState`, `StorageState`, `DelegationState`), and decomposed `handle_ipc` and `process_single_turn_locked` into typed domain handlers and named pipeline stages with zero behavior change.
+- **Declarative `Tool` Registry (`src/actions.rs`):** Unified all 58 tools into a single declarative `TOOL_REGISTRY` (`ToolRegistryEntry` with name, risk class, LLM eligibility, privacy sensitivity, JSON schema builder, argument validator, and backend/taint metadata) while preserving exact 55-tool golden wire parity and fail-closed unknown tool blocking.
+- **Typed & Versioned IPC (`src/types.rs`, `src/ipc.rs`):** Added `IPC_PROTOCOL_VERSION = 1` with backward-compatible wire negotiation and clean rejection of unsupported versions, added `protocol_version` to `DaemonStatus`, and upgraded stringly-typed IPC fields (`UsageTimeframe`, `BrowserBadgesAction`, `BrainProviderKind`, `FileKind`) to strongly-typed serde enums with 100% legacy JSON wire compatibility.
+- **Provider-Agnostic `Brain` Naming (`BrainError`, `RouteKind::Brain`, `UiRoute::Brain`):** Completed the `Gemini*` → `Brain*` rename across `src/brain/`, `src/types.rs`, `src/ledger.rs`, `src/metrics.rs`, `src/ui_state.rs`, `src/daemon/`, and `shell-plugin/orca.presence/Model.js`, keeping `GeminiError` compatibility aliases, serde `"gemini_flash"` aliases, `gemini_flash_*` pricing aliases, `brain_model`/`brain_configured` alongside legacy `gemini_*` fields on `DaemonStatus`, and transparent SQLite aggregation over both `'brain'` and legacy `'gemini_flash'` rows.
+
+---
+
 ## [0.3.3] - 2026-12-02
 
 ### Added

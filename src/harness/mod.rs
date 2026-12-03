@@ -6,6 +6,7 @@
 pub mod agy;
 pub mod claude;
 pub mod codex;
+pub(crate) mod runner;
 pub mod sandbox;
 
 pub use agy::AgyAdapter;

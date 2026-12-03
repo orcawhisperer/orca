@@ -10,39 +10,31 @@
 //!   all child processes (`SIGTERM` -> grace window -> `SIGKILL`).
 
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use async_trait::async_trait;
 use serde_json::Value;
-use tokio::io::BufReader;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, warn};
 
+use crate::harness::runner::{
+    build_harness_terminal_launch_command, run_sandboxed_harness_job, HarnessJobLaunch,
+    HarnessRunnerConfig, HarnessStreamParser, TerminalLaunchRequest,
+};
+use crate::harness::sandbox::HarnessKind;
 use crate::harness::{
-    build_plain_terminal_command, build_terminal_wrapper_command_with_ctl, collect_stderr_bounded,
-    find_in_path, is_executable_file, push_bounded_step, read_bounded_line, resolve_orca_ctl_bin,
-    resolve_uwsm_app_bin, resolve_xdg_terminal_exec_bin, short_display_path,
-    spawn_bounded_stderr_drain, spawn_detached_for_harness, summarize_response,
-    terminate_process_group, truncate_chars, truncate_utf8_bytes, validate_conversation_id,
-    BoundedLine, HarnessAdapter, HarnessError, HarnessProgress, HarnessRunOutput,
-    HarnessRunRequest, SandboxConfig, DEFAULT_POST_RESULT_GRACE_MS, DEFAULT_SIGTERM_GRACE_MS,
-    DEFAULT_STDOUT_IDLE_TIMEOUT_SECS, MAX_FULL_RESPONSE_BYTES, MAX_HARNESS_LINE_BYTES, MAX_STEPS,
-    MAX_STEP_LABEL_CHARS, MAX_STREAMED_BUFFER_BYTES, MAX_SUMMARY_CHARS, STDERR_DRAIN_TIMEOUT,
+    push_bounded_step, short_display_path, summarize_response, truncate_chars, truncate_utf8_bytes,
+    validate_conversation_id, HarnessAdapter, HarnessError, HarnessProgress, HarnessRunOutput,
+    HarnessRunRequest, SandboxConfig, MAX_FULL_RESPONSE_BYTES, MAX_STEPS, MAX_STEP_LABEL_CHARS,
+    MAX_STREAMED_BUFFER_BYTES, MAX_SUMMARY_CHARS,
 };
 use crate::types::{JobEffort, JobMode, JobStep};
 
 /// Antigravity CLI (`agy`) harness adapter.
 #[derive(Debug, Clone)]
 pub struct AgyAdapter {
-    bin_override: Option<PathBuf>,
-    idle_timeout: Duration,
-    term_grace: Duration,
-    post_result_grace: Duration,
-    uwsm_app_bin_override: Option<PathBuf>,
-    xdg_terminal_exec_bin_override: Option<PathBuf>,
-    sandbox_config: SandboxConfig,
+    runner: HarnessRunnerConfig,
 }
 
 impl Default for AgyAdapter {
@@ -55,39 +47,32 @@ impl AgyAdapter {
     /// Creates an [`AgyAdapter`] that auto-discovers `agy` from `$PATH` and standard mise/local paths.
     pub fn new() -> Self {
         Self {
-            bin_override: None,
-            idle_timeout: Duration::from_secs(DEFAULT_STDOUT_IDLE_TIMEOUT_SECS),
-            term_grace: Duration::from_millis(DEFAULT_SIGTERM_GRACE_MS),
-            post_result_grace: Duration::from_millis(DEFAULT_POST_RESULT_GRACE_MS),
-            uwsm_app_bin_override: None,
-            xdg_terminal_exec_bin_override: None,
-            sandbox_config: SandboxConfig::default(),
+            runner: HarnessRunnerConfig::new(),
         }
     }
 
     /// Creates an [`AgyAdapter`] pinned to an explicit binary path (useful for tests).
     pub fn with_bin(bin_path: impl Into<PathBuf>) -> Self {
         Self {
-            bin_override: Some(bin_path.into()),
-            ..Self::new()
+            runner: HarnessRunnerConfig::with_bin(bin_path),
         }
     }
 
     /// Overrides the stdout idle watchdog duration (default: 120s).
     pub fn with_idle_timeout(mut self, timeout: Duration) -> Self {
-        self.idle_timeout = timeout;
+        self.runner.idle_timeout = timeout;
         self
     }
 
     /// Overrides the `SIGTERM` grace period before escalating to `SIGKILL` (default: 2s).
     pub fn with_term_grace(mut self, grace: Duration) -> Self {
-        self.term_grace = grace;
+        self.runner.term_grace = grace;
         self
     }
 
     /// Overrides the post-`result` exit grace period (default: 2s).
     pub fn with_post_result_grace(mut self, grace: Duration) -> Self {
-        self.post_result_grace = grace;
+        self.runner.post_result_grace = grace;
         self
     }
 
@@ -97,51 +82,21 @@ impl AgyAdapter {
         uwsm_app_bin: Option<PathBuf>,
         xdg_terminal_exec_bin: Option<PathBuf>,
     ) -> Self {
-        self.uwsm_app_bin_override = uwsm_app_bin;
-        self.xdg_terminal_exec_bin_override = xdg_terminal_exec_bin;
+        self.runner.uwsm_app_bin_override = uwsm_app_bin;
+        self.runner.xdg_terminal_exec_bin_override = xdg_terminal_exec_bin;
         self
     }
 
     /// Applies `orcad`-owned [`SandboxConfig`] (credential pass-through and loopback isolation policy).
     pub fn with_sandbox_config(mut self, config: SandboxConfig) -> Self {
-        self.sandbox_config = config;
+        self.runner.sandbox_config = config;
         self
     }
 
     /// Resolves the executable path to `agy`, probing `$PATH` first and then standard mise/local
     /// locations so `orcad.service` finds `agy` even under a minimal systemd `PATH`.
     pub fn resolve_bin(&self) -> Option<PathBuf> {
-        if let Some(ref explicit) = self.bin_override {
-            return is_executable_file(explicit).then(|| explicit.clone());
-        }
-        if let Some(found) = find_in_path("agy") {
-            return Some(found);
-        }
-        let home = std::env::var_os("HOME").map(PathBuf::from);
-        let mut candidates = Vec::new();
-        if let Some(h) = home {
-            candidates.push(
-                h.join(".local")
-                    .join("share")
-                    .join("mise")
-                    .join("installs")
-                    .join("antigravity-cli")
-                    .join("latest")
-                    .join("agy"),
-            );
-            candidates.push(
-                h.join(".local")
-                    .join("share")
-                    .join("mise")
-                    .join("shims")
-                    .join("agy"),
-            );
-            candidates.push(h.join(".local").join("bin").join("agy"));
-        }
-        candidates.push(PathBuf::from("/usr/local/bin/agy"));
-        candidates.push(PathBuf::from("/usr/bin/agy"));
-
-        candidates.into_iter().find(|p| is_executable_file(p))
+        self.runner.resolve_bin(HarnessKind::Agy)
     }
 }
 
@@ -215,19 +170,7 @@ fn verify_safe_agy_argv(argv: &[String]) -> Result<(), HarnessError> {
     Ok(())
 }
 
-/// Builds the detached terminal launch command (`(program, args)`) to run
-/// `agy --sandbox --mode <plan|accept-edits> --resume <id>` via `uwsm-app -- xdg-terminal-exec`
-/// (or direct `xdg-terminal-exec` / `$TERMINAL`), optionally wrapping via
-/// `orca-ctl exec-session --harness agy --`.
-pub fn build_terminal_launch_command_with_ctl(
-    launcher: super::TerminalLauncherEnv<'_>,
-    agy_bin: &Path,
-    conversation_id: &str,
-    workdir: Option<&Path>,
-    mode: JobMode,
-    orca_ctl_bin: Option<&Path>,
-) -> Result<(PathBuf, Vec<String>), HarnessError> {
-    let valid_id = validate_conversation_id(conversation_id)?;
+fn build_agy_terminal_flags(valid_id: &str, mode: JobMode) -> Result<Vec<String>, HarnessError> {
     let mode_arg = match mode {
         JobMode::Plan => "plan",
         JobMode::Execute => "accept-edits",
@@ -240,14 +183,31 @@ pub fn build_terminal_launch_command_with_ctl(
         valid_id.to_string(),
     ];
     verify_safe_agy_argv(&agy_flags)?;
+    Ok(agy_flags)
+}
 
-    build_terminal_wrapper_command_with_ctl(
-        launcher,
-        agy_bin,
-        &agy_flags,
-        workdir,
-        orca_ctl_bin,
-        Some(crate::harness::sandbox::HarnessKind::Agy),
+/// Builds the detached terminal launch command (`(program, args)`) to run
+/// `agy --sandbox --mode <plan|accept-edits> --resume <id>` via `uwsm-app -- xdg-terminal-exec`
+/// (or direct `xdg-terminal-exec` / `$TERMINAL`), optionally wrapping via
+/// `orca-ctl exec-session --harness agy --`.
+pub fn build_terminal_launch_command_with_ctl(
+    launcher: super::TerminalLauncherEnv<'_>,
+    agy_bin: &Path,
+    conversation_id: &str,
+    workdir: Option<&Path>,
+    mode: JobMode,
+    orca_ctl_bin: Option<&Path>,
+) -> Result<(PathBuf, Vec<String>), HarnessError> {
+    build_harness_terminal_launch_command(
+        TerminalLaunchRequest {
+            launcher,
+            harness_kind: HarnessKind::Agy,
+            harness_bin: agy_bin,
+            conversation_id,
+            workdir,
+            orca_ctl_bin,
+        },
+        |valid_id| build_agy_terminal_flags(valid_id, mode),
     )
 }
 
@@ -299,275 +259,21 @@ impl HarnessAdapter for AgyAdapter {
             )
         })?;
         let argv = build_agy_argv(&req)?;
+        let parser = AgyStreamParser::new(req.resume_conversation_id.clone());
 
-        let mut session_staging = if req.worker_sandbox != crate::harness::WorkerSandboxMode::Off {
-            Some(crate::harness::sandbox::SessionStaging::prepare(
-                crate::harness::sandbox::HarnessKind::Agy,
-                &req.job_id,
-                req.resume_conversation_id.as_deref(),
-            )?)
-        } else {
-            None
-        };
-
-        let sandbox_spec = crate::harness::sandbox::SandboxSpec {
-            mode: req.worker_sandbox,
-            harness: crate::harness::sandbox::HarnessKind::Agy,
-            job_mode: req.mode,
-            exec_workdir: req.workdir.clone(),
-            worktree_path: req.worktree_path.clone(),
-            worktree_git_admin_dir: req.worktree_git_admin_dir.clone(),
-            bwrap_bin: None,
-            pasta_bin: None,
-            config: self.sandbox_config.clone(),
-            session_staging_dir: session_staging
-                .as_ref()
-                .map(|s| s.session_dir().to_path_buf()),
-            empty_history_file: session_staging
-                .as_ref()
-                .map(|s| s.empty_history_file().to_path_buf()),
-            agy_conversations_staging_dir: session_staging
-                .as_ref()
-                .and_then(|s| s.agy_conversations_dir().map(Path::to_path_buf)),
-            agy_ephemeral_masks_dir: session_staging
-                .as_ref()
-                .and_then(|s| s.agy_ephemeral_masks_dir().map(Path::to_path_buf)),
-        };
-
-        let started = Instant::now();
-        let mut spawned = crate::harness::sandbox::spawn_sandboxed_child(
-            &bin,
-            &argv,
-            &sandbox_spec,
-            Stdio::null(),
-            Stdio::piped(),
-            Stdio::piped(),
+        run_sandboxed_harness_job(
+            &self.runner,
+            HarnessJobLaunch {
+                kind: HarnessKind::Agy,
+                bin: &bin,
+                argv: &argv,
+                req: &req,
+            },
+            parser,
+            progress_tx,
+            cancel,
         )
-        .await?;
-        if !spawned.staging_mounted {
-            session_staging = None;
-        }
-        let pid = spawned.child.id();
-
-        let stdout =
-            spawned.child.stdout.take().ok_or_else(|| {
-                HarnessError::SpawnFailed("failed to capture agy stdout".to_string())
-            })?;
-        let stderr =
-            spawned.child.stderr.take().ok_or_else(|| {
-                HarnessError::SpawnFailed("failed to capture agy stderr".to_string())
-            })?;
-
-        // Drain stderr concurrently (bounded at MAX_STDERR_BYTES) so the child can never deadlock on stderr pipe.
-        let stderr_task = spawn_bounded_stderr_drain(stderr);
-
-        let mut parser = AgyStreamParser::new(req.resume_conversation_id.clone());
-        let mut observed_id_cache = crate::harness::sandbox::ObservedIdCache::default();
-        let mut stdout_reader = BufReader::new(stdout);
-
-        let total_timeout = if req.timeout.is_zero() {
-            Duration::from_secs(900)
-        } else {
-            req.timeout
-        };
-        let idle_timeout = if self.idle_timeout.is_zero() {
-            Duration::from_secs(DEFAULT_STDOUT_IDLE_TIMEOUT_SECS)
-        } else {
-            self.idle_timeout
-        };
-        let post_result_grace = if self.post_result_grace.is_zero() {
-            Duration::from_millis(DEFAULT_POST_RESULT_GRACE_MS)
-        } else {
-            self.post_result_grace
-        };
-
-        let total_sleep = tokio::time::sleep(total_timeout);
-        tokio::pin!(total_sleep);
-        let idle_sleep = tokio::time::sleep(idle_timeout);
-        tokio::pin!(idle_sleep);
-        let mut post_result_grace_elapsed = false;
-
-        loop {
-            tokio::select! {
-                biased;
-
-                _ = cancel.cancelled() => {
-                    terminate_process_group(&mut spawned.child, pid, self.term_grace).await;
-                    stderr_task.abort();
-                    if let Some(ref staging) = session_staging {
-                        staging.commit_or_warn(parser.conversation_id(), &req.job_id);
-                    }
-                    return Err(HarnessError::Cancelled);
-                }
-
-                _ = &mut total_sleep => {
-                    terminate_process_group(&mut spawned.child, pid, self.term_grace).await;
-                    stderr_task.abort();
-                    if let Some(ref staging) = session_staging {
-                        staging.commit_or_warn(parser.conversation_id(), &req.job_id);
-                    }
-                    return Err(HarnessError::TimedOut {
-                        secs: total_timeout.as_secs(),
-                    });
-                }
-
-                _ = &mut idle_sleep => {
-                    if parser.has_result() {
-                        // A final `result` event already arrived, but a straggling child is still
-                        // holding stdout open; reap cleanly without discarding the finished result.
-                        post_result_grace_elapsed = true;
-                        terminate_process_group(&mut spawned.child, pid, self.term_grace).await;
-                        stderr_task.abort();
-                        break;
-                    }
-                    terminate_process_group(&mut spawned.child, pid, self.term_grace).await;
-                    stderr_task.abort();
-                    if let Some(ref staging) = session_staging {
-                        staging.commit_or_warn(parser.conversation_id(), &req.job_id);
-                    }
-                    return Err(HarnessError::Stalled {
-                        secs: idle_timeout.as_secs(),
-                    });
-                }
-
-                line_res = read_bounded_line(&mut stdout_reader, MAX_HARNESS_LINE_BYTES) => {
-                    match line_res {
-                        Ok(BoundedLine::Line(line)) => {
-                            let had_result = parser.has_result();
-                            if let Some(mut progress) = parser.feed_line(&line) {
-                                if let Some(ref staging) = session_staging {
-                                    observed_id_cache.sanitize_progress(
-                                        staging,
-                                        &mut progress,
-                                        &req.job_id,
-                                    );
-                                }
-                                let _ = progress_tx.send(progress).await;
-                            }
-                            if let Some(fatal) = parser.fatal_security_error().map(ToOwned::to_owned) {
-                                terminate_process_group(&mut spawned.child, pid, self.term_grace).await;
-                                stderr_task.abort();
-                                return Err(HarnessError::ProcessFailed {
-                                    exit_code: None,
-                                    message: fatal,
-                                });
-                            }
-                            if parser.has_result() {
-                                if !had_result {
-                                    idle_sleep
-                                        .as_mut()
-                                        .reset(tokio::time::Instant::now() + post_result_grace);
-                                }
-                            } else {
-                                idle_sleep
-                                    .as_mut()
-                                    .reset(tokio::time::Instant::now() + idle_timeout);
-                            }
-                        }
-                        Ok(BoundedLine::Truncated { bytes_discarded }) => {
-                            warn!(
-                                bytes = bytes_discarded,
-                                limit = MAX_HARNESS_LINE_BYTES,
-                                "discarded oversized agy stdout line"
-                            );
-                            if !parser.has_result() {
-                                idle_sleep
-                                    .as_mut()
-                                    .reset(tokio::time::Instant::now() + idle_timeout);
-                            }
-                        }
-                        Ok(BoundedLine::Eof) => break,
-                        Err(e) => {
-                            terminate_process_group(&mut spawned.child, pid, self.term_grace).await;
-                            stderr_task.abort();
-                            if let Some(ref staging) = session_staging {
-                                staging.commit_or_warn(parser.conversation_id(), &req.job_id);
-                            }
-                            return Err(HarnessError::Io(e));
-                        }
-                    }
-                }
-            }
-        }
-
-        // Wait for child exit (cancellable and bounded by remaining timeout / post-result grace).
-        let (exit_status_opt, stderr_text) = if post_result_grace_elapsed {
-            (None, String::new())
-        } else {
-            let status_opt = tokio::select! {
-                biased;
-                _ = cancel.cancelled() => {
-                    terminate_process_group(&mut spawned.child, pid, self.term_grace).await;
-                    stderr_task.abort();
-                    if let Some(ref staging) = session_staging {
-                        staging.commit_or_warn(parser.conversation_id(), &req.job_id);
-                    }
-                    return Err(HarnessError::Cancelled);
-                }
-                _ = &mut total_sleep => {
-                    terminate_process_group(&mut spawned.child, pid, self.term_grace).await;
-                    stderr_task.abort();
-                    if let Some(ref staging) = session_staging {
-                        staging.commit_or_warn(parser.conversation_id(), &req.job_id);
-                    }
-                    return Err(HarnessError::TimedOut {
-                        secs: total_timeout.as_secs(),
-                    });
-                }
-                _ = tokio::time::sleep(post_result_grace), if parser.has_result() => {
-                    terminate_process_group(&mut spawned.child, pid, self.term_grace).await;
-                    None
-                }
-                status_res = spawned.child.wait() => {
-                    Some(status_res.map_err(HarnessError::Io)?)
-                }
-            };
-            let stderr_text = collect_stderr_bounded(stderr_task, STDERR_DRAIN_TIMEOUT).await;
-            (status_opt, stderr_text)
-        };
-
-        let keep_conv_id = if let Some(ref staging) = session_staging {
-            staging.commit_and_check_output_id(parser.conversation_id(), &req.job_id)
-        } else {
-            true
-        };
-
-        let duration_ms = started.elapsed().as_millis() as i64;
-
-        if let Some(err_msg) = parser.take_error() {
-            return Err(HarnessError::ProcessFailed {
-                exit_code: exit_status_opt.and_then(|s| s.code()),
-                message: truncate_chars(&err_msg, 512),
-            });
-        }
-
-        if parser.result_succeeded() {
-            let mut output = parser.into_output(duration_ms);
-            if !keep_conv_id {
-                output.conversation_id = None;
-            }
-            return Ok(output);
-        }
-
-        if let Some(exit_status) = exit_status_opt {
-            if !exit_status.success() {
-                let detail = if !stderr_text.is_empty() {
-                    truncate_chars(&stderr_text, 512)
-                } else {
-                    format!("agy exited with status {exit_status}")
-                };
-                return Err(HarnessError::ProcessFailed {
-                    exit_code: exit_status.code(),
-                    message: detail,
-                });
-            }
-        }
-
-        let mut output = parser.into_output(duration_ms);
-        if !keep_conv_id {
-            output.conversation_id = None;
-        }
-        Ok(output)
+        .await
     }
 
     fn open_in_terminal(
@@ -582,44 +288,14 @@ impl HarnessAdapter for AgyAdapter {
                 "Antigravity CLI (`agy`) not found on PATH or mise installs".to_string(),
             )
         })?;
-        let uwsm_bin = resolve_uwsm_app_bin(self.uwsm_app_bin_override.as_deref());
-        let xte_bin = resolve_xdg_terminal_exec_bin(self.xdg_terminal_exec_bin_override.as_deref());
-        let orca_ctl_bin = resolve_orca_ctl_bin(None);
-        let terminal_env = std::env::var("TERMINAL").ok();
-
-        let (program, args) = build_terminal_launch_command_with_ctl(
-            super::TerminalLauncherEnv {
-                uwsm_app_bin: uwsm_bin.as_deref(),
-                xdg_terminal_exec_bin: xte_bin.as_deref(),
-                terminal_env: terminal_env.as_deref(),
-            },
-            &agy_bin,
-            valid_id,
-            workdir,
-            mode,
-            orca_ctl_bin.as_deref(),
-        )?;
-
-        spawn_detached_for_harness(
-            &program,
-            &args,
-            workdir,
-            Some(crate::harness::sandbox::HarnessKind::Agy),
-            &self.sandbox_config,
-        )
+        self.runner
+            .open_in_terminal(HarnessKind::Agy, &agy_bin, valid_id, workdir, |id| {
+                build_agy_terminal_flags(id, mode)
+            })
     }
 
     fn open_directory_in_terminal(&self, workdir: Option<&Path>) -> Result<(), HarnessError> {
-        let uwsm_bin = resolve_uwsm_app_bin(self.uwsm_app_bin_override.as_deref());
-        let xte_bin = resolve_xdg_terminal_exec_bin(self.xdg_terminal_exec_bin_override.as_deref());
-        let terminal_env = std::env::var("TERMINAL").ok();
-        let (program, args) = build_plain_terminal_command(
-            uwsm_bin.as_deref(),
-            xte_bin.as_deref(),
-            terminal_env.as_deref(),
-            workdir,
-        )?;
-        spawn_detached_for_harness(&program, &args, workdir, None, &self.sandbox_config)
+        self.runner.open_directory_in_terminal(workdir)
     }
 }
 
@@ -975,6 +651,36 @@ impl AgyStreamParser {
     }
 }
 
+impl HarnessStreamParser for AgyStreamParser {
+    fn feed_line_progress(&mut self, raw_line: &str) -> Vec<HarnessProgress> {
+        self.feed_line(raw_line).into_iter().collect()
+    }
+
+    fn conversation_id(&self) -> Option<&str> {
+        AgyStreamParser::conversation_id(self)
+    }
+
+    fn fatal_security_error(&self) -> Option<&str> {
+        AgyStreamParser::fatal_security_error(self)
+    }
+
+    fn has_result(&self) -> bool {
+        AgyStreamParser::has_result(self)
+    }
+
+    fn result_succeeded(&self) -> bool {
+        AgyStreamParser::result_succeeded(self)
+    }
+
+    fn take_error(&mut self) -> Option<String> {
+        AgyStreamParser::take_error(self)
+    }
+
+    fn into_output(self, duration_ms: i64) -> HarnessRunOutput {
+        AgyStreamParser::into_output(self, duration_ms)
+    }
+}
+
 fn extract_error_string(obj: &Value) -> Option<String> {
     if let Some(err_val) = obj.get("error") {
         if let Some(s) = err_val.as_str() {
@@ -1074,6 +780,7 @@ mod tests {
     use std::fs;
     #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
+    use std::time::Instant;
 
     fn sample_req(mode: JobMode, effort: JobEffort, resume: Option<&str>) -> HarnessRunRequest {
         HarnessRunRequest {

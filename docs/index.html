@@ -38,7 +38,7 @@
     <a class="brand" href="#top">
       <img src="logo.svg" alt="" width="34" height="34">
       <span class="brand-name">orca</span>
-      <span class="brand-version">v0.5</span>
+      <span class="brand-version">v0.6.0</span>
     </a>
     <div class="nav-links">
       <a href="#say">What it does</a>
@@ -56,7 +56,7 @@
 
 <section id="top" class="wrap hero">
   <h1 class="h1">Talk to your Omarchy desktop.</h1>
-  <p class="lede">Orca is an open-source voice assistant for Omarchy. Hold <kbd>Super</kbd> + <kbd>Alt</kbd> + <kbd>Space</kbd>, say what you want, and it does it: moves windows, opens files, works in your browser, or hands coding jobs to Claude Code, Codex or agy. Built-in commands never leave your machine.</p>
+  <p class="lede">Orca is an open-source voice assistant for Omarchy. Hold <kbd>Super</kbd> + <kbd>Alt</kbd> + <kbd>Space</kbd>, say what you want, and it moves windows, opens files, works in your browser with Vision-on-Stall planning, or hands coding jobs to Claude Code, Codex or agy. Switch live between <strong>Local</strong> (zero-cloud), <strong>Hybrid</strong>, and <strong>Cloud</strong> (<code>gemini-4-live</code> full-duplex voice) modes — with built-in local Moonshine ONNX speech-to-text.</p>
   <div class="actions">
     <a class="btn btn--primary" href="#install">Install Orca</a>
     <a class="btn btn--outline" href="https://github.com/orcawhisperer/orca">View on GitHub</a>
@@ -253,7 +253,7 @@
                     <span class="arch-step" aria-hidden="true">1</span>
                   </span>
                 </div>
-                <p class="arch-node-desc">PipeWire AEC + Push-to-Talk or optional <code>hey_orca</code> wake word → Superwhisper local STT (offline Whisper/Cohere).</p>
+                <p class="arch-node-desc">PipeWire AEC + Push-to-Talk or optional <code>hey_orca</code> wake word → warm local Moonshine ONNX STT (<code>--asr</code>) or Superwhisper CLI, or native <code>gemini-4-live</code> in <strong>Cloud</strong> mode.</p>
               </div>
 
               <div class="arch-node" id="node-presence" data-node="presence" data-state="active">
@@ -321,7 +321,7 @@
                     <span class="arch-step" aria-hidden="true" hidden></span>
                   </span>
                 </div>
-                <p class="arch-node-desc">Brave/Chromium MV3 extension over local Unix socket (<code>orca-browser-host</code>), Shadow DOM badges, <code>AuxiliaryDecisionGate</code> / JSON fallback.</p>
+                <p class="arch-node-desc">Brave/Chromium MV3 extension over local Unix socket (<code>orca-browser-host</code>), Shadow DOM badges, active-brain Vision-on-Stall planner &amp; post-read approval overlays.</p>
               </div>
 
               <div class="arch-node" id="node-sandbox" data-node="sandbox" data-state="idle">
@@ -364,10 +364,10 @@
                 <span class="arch-step" aria-hidden="true" hidden></span>
               </span>
             </div>
-            <p class="arch-node-desc">Gemini (<code>gemini-3.5-flash-lite</code>), Anthropic Claude 5.5 (<code>claude-haiku-5-5</code>, <code>claude-sonnet-5-5</code>, <code>claude-opus-5-5</code> with prompt caching), OpenAI (<code>gpt-6-luna</code>, stateless Responses API <code>store: false</code>), or local OpenAI-compatible (<code>$0</code>).</p>
+            <p class="arch-node-desc">Switch live between <strong>Local</strong> (loopback-only <code>$0</code>), <strong>Hybrid</strong> (Gemini <code>gemini-3.5-flash-lite</code>, Anthropic Claude 5.5, OpenAI <code>gpt-6-luna</code> <code>store: false</code>, or local server), and <strong>Cloud</strong> (native <code>gemini-4-live</code> full-duplex voice).</p>
           </div>
           <div class="arch-providers" aria-hidden="true">
-            <span class="arch-provider-chip">Gemini 3.5</span>
+            <span class="arch-provider-chip">Gemini 4 Live</span>
             <span class="arch-provider-chip">Claude 5.5</span>
             <span class="arch-provider-chip">GPT-6 Luna</span>
             <span class="arch-provider-chip">Local $0</span>
@@ -500,7 +500,7 @@
         <div class="col-head"><svg aria-hidden="true" width="16" height="16" viewBox="0 0 16 16"><circle cx="8" cy="8" r="7" fill="currentColor"/></svg><h3>Stays on your machine</h3></div>
         <ul class="plain">
           <li>Your microphone audio</li>
-          <li>Speech-to-text, done by Superwhisper</li>
+          <li>Speech-to-text, done locally by Moonshine ONNX (<code>--asr</code>) or Superwhisper (unless you switch to Cloud <code>gemini-4-live</code> mode)</li>
           <li>Built-in commands and your routines</li>
           <li>Your file index and file search</li>
           <li>Orca’s voice, made by Kokoro</li>
@@ -688,6 +688,7 @@ systemctl --user restart orcad</code></pre>
     <div class="optional">
       <h3>Optional</h3>
       <div class="optional-grid">
+        <p><strong>Built-in local speech-to-text.</strong> Run <code>orca-ctl download-models --asr</code> (~76 MB, 0 MiB idle RAM) for warm resident Moonshine Base INT8 ONNX transcription with zero external STT daemon required.</p>
         <p><strong>Browser extension.</strong> Lets Orca read and act in Brave or Chromium. Load extension/orca-browser-bridge from the extensions page with developer mode on.</p>
         <p><strong>Search by meaning.</strong> A small local model finds files and memories by what they’re about. Run orca-ctl download-models --embed.</p>
         <p><strong>“Hey Orca”.</strong> A hands-free wake word, off by default. Add a model trained on your voice, as the README explains, then press Super + Shift + Alt + O.</p>

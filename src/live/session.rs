@@ -186,10 +186,8 @@ impl LiveSessionMachine {
         if self.config.blocking_tool_names.contains(tool_name) {
             return true;
         }
-        if !self.config.non_blocking_tool_names.is_empty() {
-            return !self.config.non_blocking_tool_names.contains(tool_name);
-        }
-        false
+        !self.config.non_blocking_tool_names.is_empty()
+            && !self.config.non_blocking_tool_names.contains(tool_name)
     }
 
     /// Processes an inbound [`BidiServerMessage`] and returns deterministic [`LiveEffect`]s.

@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Orca Browser Bridge",
-  "version": "0.5.0",
+  "version": "0.6.0",
   "description": "Local Native Messaging bridge connecting Brave/Chromium to the Orca voice daemon.",
   "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA2sqkBZ9qLhsNpvr8kwkmFpSXsIGwyNvmGPcsL8ix5doPNmsuIm1vqX7+zffTpQVsSAvlysEXsTF7dlbbEDG5kpdqGXjc3bB4YJBXTuddZePZDssGjnN7Y/f5SqJmeVNngo+lnlyuKubDyLkbSUnEq6aNPsVETevN1qPc90KHFbaJLTbib0+EXK7VkCjci2P84CmRRZI97kttFosydsZhfVJIDEvrFIFadSj0q3wvOsm/sbGMzhvieN+f/cELVhG6yNjz7t3eQo3MqXSapWh0l8rji2ohxBRR0xAZOo0xTsq0/cXLk3wa9JdeH4ThK+7el378b+vBTA8jSTuuotWXIQIDAQAB",
   "permissions": [

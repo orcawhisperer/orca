@@ -1,7 +1,7 @@
 # Maintainer: Orca Contributors <https://github.com/orcawhisperer/orca>
 
 pkgname=orca
-pkgver=0.5.0
+pkgver=0.6.0
 pkgrel=1
 pkgdesc='Local-first, low-latency voice assistant daemon and native Omarchy Linux presence layer'
 arch=('aarch64' 'x86_64')

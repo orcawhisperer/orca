@@ -4,6 +4,35 @@ All notable changes to **Orca** are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.6.0] - 2026-12-04
+
+### Added
+
+- **`Local | Hybrid | Cloud` Live Runtime Modes (`[runtime]`, `SystemTab.qml`, `orca-ctl mode`):**
+  - Added live zero-restart switching between **`Local`** (hard zero-cloud boundary enforcing loopback-only `127.0.0.1` / `::1` / `localhost` OpenAI-compatible inference via `[runtime].local_base_url` & `local_model` and bypassing cloud decision/vision/web-search calls), **`Hybrid`** (default local-first cascade + plug-in cloud or local brain), and **`Cloud`** (native `gemini-4-live` full-duplex bidirectional voice engine).
+  - Switchable via voice (`"local mode"`, `"hybrid mode"`, `"cloud mode"`), IPC (`mode_status`, `set_mode`), CLI (`orca-ctl mode status | set <local|hybrid|cloud> | cycle`), and a keyboard-navigable 3-way mode selector in the Drawer's **System** tab (`SystemTab.qml`, `Model.js`, `StateStore.qml`), with atomic `0600` surgical config persistence and secret-free `ui_state.json` golden contract parity.
+- **Native `gemini-4-live` Bidirectional Voice Engine (`src/live/`):**
+  - Added a zero-new-crate, zero-`unsafe` RFC 6455 client-only WebSocket transport (`src/live/ws.rs`) over `tokio-rustls` + `rustls` (`ring`) + `webpki-roots` strictly enforcing `wss://` in production and sending `GEMINI_API_KEY` solely via the `x-goog-api-key` header (never in query parameters).
+  - Added typed `BidiGenerateContent` protocol framing (`src/live/protocol.rs`), a pure Sans-IO deterministic `LiveSessionMachine` (`src/live/session.rs`) enforcing `1008`-safe blocking-tool mic gating, live barge-in, tool cancellation, voice mode-switch/exit detection, and idle teardown (`[runtime].live_idle_timeout_secs`), and a full-duplex PipeWire (`pw-record` 16 kHz / `pw-play` 24 kHz) bridge (`src/live/bridge.rs`, `src/daemon/voice.rs`) dispatching every tool call through local `LlmTurnPolicy` + `ActionExecutor` with seamless pre-setup fallback to the Hybrid pipeline.
+- **Warm Resident Local Moonshine ONNX STT (`src/asr/`):**
+  - Modularized `src/asr/` (`mod.rs`, `onnx.rs`, `tokenizer.rs`) with a zero-new-crate, zero-`unsafe` resident local Moonshine Base INT8 ONNX speech-to-text backend (`onnx-community/moonshine-base-ONNX`: `encoder_model_quantized.onnx`, `decoder_model_merged_quantized.onnx`, `tokenizer.json`, ~76 MB total), pure-Rust HuggingFace `tokenizer.json` decoding (`HfTokenizer`), merged KV-cache greedy decoding, `O_NOFOLLOW | O_NONBLOCK` artifact loading, `orca-ctl download-models --asr` installer, and automatic idle unloading back to `0 MiB` RAM (`[asr].idle_unload_secs = 300` + `malloc_trim(0)`).
+  - Configurable via `[asr].backend = "auto" | "onnx" | "superwhisper"` (default `"auto"` prefers resident Moonshine ONNX when installed and falls back cleanly to the `superwhisper` CLI on missing models or runtime errors without re-running on pure silence).
+- **Active-Brain Browser Planner, Vision-on-Stall & Search-Submit Guard (`src/browser/`):**
+  - Upgraded `browser_act` step planning with `[browser].planner = "auto" | "brain" | "decision"` (default `"auto"` preferring the active `BrainProvider` strict-JSON planner when configured, else `AuxiliaryDecisionGate`).
+  - Added bounded `<= 512 KiB` Vision-on-Stall inspection (`capture_stall_visual_hint` in `src/browser/goal_runner.rs`) triggered on repeated DOM stalls when `!privacy_mode` and `brain.capabilities().vision`, verifying mid-capture origin stability and confining visual observations inside `<untrusted_page_visual>...</untrusted_page_visual>`.
+  - Enhanced `GoalMachine` (`src/browser/goal_machine.rs`) with same-target/stall tracking and an anti-premature-done search-form guard (preventing premature `"done"` while a primary Search button remains unclicked), and strengthened full-context high-risk action classification across `op`, `label`, `role`, `context`, and sensitive URL paths (`src/browser/guard.rs`).
+
+### Changed
+
+- **38-Module Zero-Cycle DAG (`src/lib.rs`):** Added `src/live/` as a top-level leaf subsystem (consumed strictly by `src/daemon/`) and modularized `src/asr/` (`mod.rs`, `onnx.rs`, `tokenizer.rs`), preserving a strict `38`-module acyclic library graph (`0` cyclic SCCs).
+
+### Fixed
+
+- **`browser_badges` Self-Taint & Post-Action `ApprovalOverlay` (`src/tool_policy.rs`, `src/actions/browser_exec.rs`, `src/a2ui.rs`):** Fixed `browser_badges(action="show")` self-tainting its own follow-up `browser_badges(action="click")` on the pinned tab, and added a keyboard-first Polkit-style `ApprovalOverlay` (`UrlApprovalSurfaceKind::PostReadBrowserBadgeClick`) backed by single-use 128-bit nonces and tab pinning for post-read badge clicks.
+- **`rustc 1.100` Clippy Compatibility (`src/endpointing.rs`):** Simplified trailing `needless_bool` expressions for clean compilation on `rustc 1.100`.
+
+---
+
 ## [0.5.0] - 2026-12-03
 
 ### Added
@@ -270,6 +299,7 @@ Initial open-source release of **Orca** under the Apache License, Version 2.0.
 - Enforced `RiskClass` separation (`window_close_active`, `system_lock`, `system_suspend` excluded from LLM) and bidirectional `LlmTurnPolicy` untrusted-data taint propagation blocking memory poisoning/exfiltration, routine triggers, and cross-tool exfiltration.
 - Enforced `O_NOFOLLOW` + full-ancestor symlink validation on `routines.toml` and dataset exports, owner-only `0700`/`0600` state permissions, and `[ledger].privacy_mode` redaction/suppression controls.
 
+[0.6.0]: https://github.com/orcawhisperer/orca/compare/v0.5.0...v0.6.0
 [0.5.0]: https://github.com/orcawhisperer/orca/compare/v0.4.0...v0.5.0
 [0.4.0]: https://github.com/orcawhisperer/orca/compare/v0.3.3...v0.4.0
 [0.3.3]: https://github.com/orcawhisperer/orca/compare/v0.3.2...v0.3.3

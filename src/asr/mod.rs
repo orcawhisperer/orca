@@ -1165,7 +1165,7 @@ mod tests {
 
     fn write_dummy_wav(dir: &Path) -> PathBuf {
         let wav_path = dir.join("test.wav");
-        write_wav_i16(&wav_path, &vec![0i16; 1600], 16_000).unwrap();
+        write_wav_i16(&wav_path, &[0i16; 1600], 16_000).unwrap();
         wav_path
     }
 

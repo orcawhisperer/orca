@@ -305,15 +305,11 @@ fn is_exact_reversible_composer_label(label_tokens: &[&str], role_lower: &str) -
         return true;
     }
     // On X/Twitter, the editable draft textbox itself has `role="textbox"` with exact label `"Post text"`.
-    if role_lower == "textbox"
+    role_lower == "textbox"
         && matches!(
             label_tokens,
             ["post", "text"] | ["tweet", "text"] | ["reply", "text"] | ["post", "your", "reply"]
         )
-    {
-        return true;
-    }
-    false
 }
 
 /// Strictly exact full-label allowlist for harmless menu-opener controls (`"More"`, `"..."`,
@@ -1234,12 +1230,9 @@ pub(super) fn is_safe_primary_search_button(action: &SnapshotAction, page_url: &
     ) {
         return false;
     }
-    if let Some(ctx) = action.context.as_deref() {
-        if detect_high_risk_action_with_context("click", "", None, Some(ctx), None).is_some() {
-            return false;
-        }
-    }
-    true
+    action.context.as_deref().is_none_or(|ctx| {
+        detect_high_risk_action_with_context("click", "", None, Some(ctx), None).is_none()
+    })
 }
 
 /// Returns `true` if `snap` contains at least one visible, safe primary search-submission button.

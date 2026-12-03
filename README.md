@@ -5,6 +5,7 @@
 <h1 align="center">Orca — Talk to your Omarchy desktop</h1>
 
 <p align="center">
+  <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/Release-v0.6.0-7c3aed.svg" alt="Release: v0.6.0"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-Apache--2.0-blue.svg" alt="License: Apache-2.0"></a>
   <a href="Cargo.toml"><img src="https://img.shields.io/badge/Rust-2021-orange.svg" alt="Rust 2021"></a>
   <a href="ARCHITECTURE.md"><img src="https://img.shields.io/badge/Linux-Omarchy%20%7C%20Hyprland%20%7C%20PipeWire-0ea5e9.svg" alt="Platform"></a>
@@ -20,7 +21,7 @@ See the live interactive showcase at **[orcawhisperer.github.io/orca](https://or
 ## What you need
 
 1. **Omarchy Linux** — Arch Linux with Hyprland, PipeWire, and `omarchy-shell`. Built and used daily on Apple Silicon (Asahi Linux); also builds and passes tests on `x86_64`.
-2. **Superwhisper for Linux** — Installed from Omarchy's package repository. Superwhisper's **Free tier** includes unlimited offline local transcription with Whisper and Cohere models; a paid Pro plan is **not** required for Orca (only for Superwhisper's optional cloud/AI modes).
+2. **Local Speech-to-Text (built-in or Superwhisper)** — Choose either Orca's built-in warm resident **Moonshine Base INT8 ONNX** STT (`orca-ctl download-models --asr`, ~76 MB, `0 MiB` idle RAM, zero external STT daemon required) or **Superwhisper for Linux** from Omarchy's package repository (free tier includes unlimited offline transcription; `[asr].backend = "auto"` prefers local Moonshine ONNX when installed and falls back automatically to `superwhisper`).
 3. **Your choice of brain API key** (or a local OpenAI-compatible server):
    - **Gemini (default):** `GEMINI_API_KEY` (`gemini-3.5-flash-lite` — fast and **~$0.06/day** in real use: a week of 337 daily requests cost $0.39). Use a paid key with billing enabled so your requests aren't used to train Google's models. Also powers Orca's optional 230 ms Tier-0.5 turn gate (`gemini-decision-1`).
    - **Anthropic Claude 5.5:** `ANTHROPIC_API_KEY` (`claude-haiku-5-5` fast voice default, `claude-sonnet-5-5` with live-verified `between_tools` thinking replay, and `claude-opus-5-5` adaptive low effort — all with ephemeral prompt caching and built-in web search; use a **workspace-scoped** Anthropic API key for least privilege — never an org-level key — or set optional `ANTHROPIC_WORKSPACE_ID` / `anthropic_workspace_id` explicitly if required).
@@ -32,6 +33,10 @@ See the live interactive showcase at **[orcawhisperer.github.io/orca](https://or
 
 ## Highlights & Capabilities
 
+- **`Local | Hybrid | Cloud` Live Runtime Modes & Native `gemini-4-live` Voice (`[runtime]`, `src/live/`):**
+  - Switch live without restarting `orcad` via voice (`"local mode"`, `"hybrid mode"`, `"cloud mode"`), CLI (`orca-ctl mode status | set <local|hybrid|cloud> | cycle`), or the Drawer's **System** tab: **`Local`** enforces a hard zero-cloud boundary with loopback-only OpenAI-compatible inference, **`Hybrid`** (default) runs Orca's local-first cascade + plug-in brain, and **`Cloud`** opens a native zero-`unsafe` RFC 6455 `wss://` full-duplex **`gemini-4-live`** voice session (PipeWire 16 kHz / 24 kHz PCM, `1008`-safe blocking-tool mic gating, live barge-in, local `LlmTurnPolicy` tool execution, and seamless pre-setup Hybrid fallback).
+- **Warm Resident Local Moonshine ONNX STT (`src/asr/`):**
+  - Built-in quantized **Moonshine Base INT8 ONNX** speech-to-text (`orca-ctl download-models --asr`, ~76 MB, pure-Rust HuggingFace tokenizer, merged KV-cache greedy decoding) keeps voice capture warm during active sessions and auto-unloads back to **`0 MiB` RAM** after `idle_unload_secs = 300`, with automatic fallback to the `superwhisper` CLI (`[asr].backend = "auto"`).
 - **Cognitive Cascade (`<20 ms` Local First -> Cloud -> Sandboxed Agents):**
   1. **Local `$0` Voice Routines (`~/.config/orca/routines.toml`, `<20 ms`):** User-defined multi-step voice macros (up to 6 steps from 18 strictly allowlisted safe local tools, hot-reloaded on mtime, zero `sh -c`, zero cloud calls).
   2. **Tier-0 Fixed Command Router (`<2 ms`, `$0`):** Deterministic parser for instant desktop, display brightness, fullscreen/floating/tiling window modes, monitor swap, audio output, weather, screen recording, browser tab actions, usage metrics, personal memory listing, routine listing, countdown timers, local file index status, and explicit-only lock/suspend.
@@ -54,7 +59,7 @@ See the live interactive showcase at **[orcawhisperer.github.io/orca](https://or
   - Ref-counted RAII PipeWire playback ducking lowers external media streams during voice turns while preserving Asahi's `audio_effect.j316-convolver` DSP and automatically recovering volumes across restarts/drops, alongside warm harmonic start/stop/`Cancel`/`ApprovalPrompt` chimes (`25 ms` convolver anti-clip lead-in, configurable via `[audio].chime_volume`, `0.0..=1.0`, default `0.65`).
 - **Zero-CDP SPA-Resilient MV3 Browser Bridge (`orca-browser-host` + `extension/orca-browser-bridge/`):**
   - Bridges Brave/Chromium to `orcad` over `$XDG_RUNTIME_DIR/orca/browser.sock` (`0600` + `SO_PEERCRED` UID verified) with deterministic extension ID `impkpchfibifmcehmadlbcgchiaccean` and crisp bundled PNG toolbar/extension icons.
-  - Preserves Gmail/SPA modal compose dialogs on 200+ row pages, resolves committed SPA navigations cleanly, renders closed Shadow DOM numbered voice badges, controls YouTube/HTML5 playback (`browser_media`), and runs single-RTT `gemini-decision-1` autonomous goals (or strict-JSON fallback on your configured brain when no Gemini key is set) with `ApprovalOverlay` gating and prompt-injection hard-abort.
+  - Preserves Gmail/SPA modal compose dialogs on 200+ row pages, resolves committed SPA navigations cleanly, renders closed Shadow DOM numbered voice badges (with post-read `ApprovalOverlay` gating), controls YouTube/HTML5 playback (`browser_media`), and drives autonomous goals via the active-brain strict-JSON planner (`[browser].planner = "auto" | "brain" | "decision"`) with bounded Vision-on-Stall screenshot recovery (`<untrusted_page_visual>` confinement), search-form anti-premature-done guard, `ApprovalOverlay` gating, and prompt-injection hard-abort.
 
 ---
 
@@ -69,7 +74,7 @@ Measured on live daily-driver hardware (**Apple M1 Pro, 15 GiB RAM, Omarchy Arch
 | **IPC CLI & Barge-In Cancel** | **`<2 ms`** | `orca-ctl` over `$XDG_RUNTIME_DIR/orca.sock` (`SO_PEERCRED`) |
 | **Local File FTS5 & Tier-0** | **`<5 ms` FTS5 / `<20 ms` Routines** | 100% local execution, `$0` API cost, zero cloud roundtrips |
 | **Kokoro-82M Neural TTS (FP32)** | **`~254 ms`** (short) / **`~563 ms`** (medium) | Local ONNX Runtime (`intra_threads = 8`), ~4x faster than INT8 on M1 Pro |
-| **Automated Verification Suite** | **`574+` Rust + `41` Browser + `10` QML** | Live kernel `bwrap`, `pasta` loopback & transient cgroup checks, FTS5/ONNX/entity-graph tests, `0` `clippy` / `qmllint` warnings |
+| **Automated Verification Suite** | **`897` Rust + `41` Browser + `15` QML** | Live kernel `bwrap`, `pasta` loopback & transient cgroup checks, FTS5/ONNX/live-WS/entity-graph tests, `0` `clippy` / `rustdoc` / `qmllint` warnings |
 
 ---
 
@@ -252,6 +257,7 @@ orca-ctl ask [--no-tts] "<utterance>"
 orca-ctl ptt-start | ptt-stop | ptt-toggle
 orca-ctl wake on | off | toggle
 orca-ctl duplex status | on | off | toggle [--json]
+orca-ctl mode status | set <local|hybrid|cloud> | cycle
 orca-ctl brain status | list | set <provider> <model>
 orca-ctl glow status | set <pill|edge|off> | cycle
 orca-ctl cancel
@@ -276,7 +282,7 @@ orca-ctl routines list | run <name>
 orca-ctl timers list | cancel [target]
 
 # Models, usage metrics & training ledger
-orca-ctl download-models --list | --embed | --kokoro | --wake | --piper
+orca-ctl download-models --list | --asr | --embed | --kokoro | --wake | --piper
 orca-ctl stats
 orca-ctl usage [--days 1|7|30|all] [--card] [--json]
 orca-ctl tail -n 10
@@ -334,6 +340,7 @@ For a desktop voice assistant, **use a Paid Tier Gemini API key** and enable `[l
 
 `orcad` starts cleanly and runs push-to-talk + Tier-0 + local FTS5 file search + your configured brain even before ONNX models are downloaded. Place models in `~/.local/share/orca/models/` or install via `orca-ctl download-models`. ONNX Runtime (`libonnxruntime.so`) is auto-discovered in priority order: `ORT_DYLIB_PATH` / explicit `ort_dylib_path` -> `/usr/lib/libonnxruntime.so` -> `~/.local/share/orca/lib/libonnxruntime.so` -> `/opt/superwhisper/lib/libonnxruntime.so`.
 
+- **Local Speech-to-Text (opt-in, `0 MiB` idle RAM):** `orca-ctl download-models --asr` downloads `encoder_model_quantized.onnx`, `decoder_model_merged_quantized.onnx`, and `tokenizer.json` (Moonshine Base INT8 ONNX, ~76 MB) into `~/.local/share/orca/models/asr/` for fast resident local STT with automatic `idle_unload_secs = 300` unloading and `superwhisper` fallback.
 - **Semantic Embeddings (opt-in, `0 MiB` idle RAM):** `orca-ctl download-models --embed` downloads `bge-small-en-v1.5-int8.onnx` + `bge-small-en-v1.5-vocab.txt` for hybrid FTS5 + dense cosine Reciprocal Rank Fusion over indexed files and memories. Auto-unloads after `idle_unload_secs = 300`.
 - **Wake Word (opt-in, off by default):** `silero_vad.onnx`, `melspectrogram.onnx`, `embedding_model.onnx`, and `hey_orca.onnx` (no silent fallback unless `fallback_wake_model` is explicitly set).
 - **Kokoro-82M TTS:** `kokoro-v1.0.onnx` (FP32 recommended; auto-falls back to `kokoro-v1.0.int8.onnx`) + `voices-v1.0.bin`. Install `espeak-ng` for best phonemization.

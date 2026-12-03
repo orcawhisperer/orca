@@ -572,15 +572,10 @@ fn is_open_code_dictation(tokens: &[Token]) -> bool {
 
     // 4. Short 2-char token immediately preceded by a 1-2 char spelled token (e.g. "a b c").
     let prev = &tokens[tokens.len() - 2];
-    if last_norm.len() <= 2
+    last_norm.len() <= 2
         && prev.norm.len() <= 2
         && prev.norm.bytes().all(|b| b.is_ascii_alphanumeric())
         && !is_common_short_english_word(prev.norm.as_str())
-    {
-        return true;
-    }
-
-    false
 }
 
 fn is_strict_question_dangling_connector(prev: Option<&str>, last: &str) -> bool {

@@ -4,10 +4,10 @@ import qs.Commons as Commons
 import qs.Ui as Ui
 import "Model.js" as Model
 
-// System tab for the Orca Drawer: Voice & Presence card (engine summary, browser
-// bridge dot, Wake & Conversation toggles, AEC badge), live keyboard-navigable
-// Brain Switcher, 3-way Presence Glow selector, Local File Index status + Details
-// card trigger, and Usage & Telemetry KPI tiles + Usage card trigger.
+// System tab for the Orca Drawer: live 3-way Runtime Mode selector (Local | Hybrid | Cloud),
+// Voice & Presence card (engine summary, browser bridge dot, Wake & Conversation toggles,
+// AEC badge), live keyboard-navigable Brain Switcher, 3-way Presence Glow selector, Local
+// File Index status + Details card trigger, and Usage & Telemetry KPI tiles + Usage card trigger.
 Item {
   id: root
 
@@ -59,6 +59,16 @@ Item {
     brain_model: brainModel
   })
   readonly property string glowMode: store ? store.glowMode : "pill"
+  readonly property string runtimeMode: store ? store.runtimeMode : "hybrid"
+  readonly property string runtimeModeLabel: store ? store.runtimeModeLabel : ""
+  readonly property bool localAvailable: store ? store.localAvailable : false
+  readonly property bool cloudLiveAvailable: store ? store.cloudLiveAvailable : false
+  readonly property string activeRuntimeModeDisplayLabel: Model.runtimeModeDisplayLabel({
+    runtime_mode: runtimeMode,
+    runtime_mode_label: runtimeModeLabel
+  })
+  readonly property bool switchingRuntimeMode: runtimeModeRunner.busy
+  readonly property string runtimeModeErrorText: runtimeModeRunner.errorText
 
   readonly property var fileIndexSummary: store ? store.fileIndexSummary : null
   readonly property bool hasFileIndexSummary: fileIndexSummary !== null
@@ -77,8 +87,10 @@ Item {
   readonly property bool cardRequestBusy: usageCardRunner.busy || fileIndexCardRunner.busy
 
   // Tab-scoped keyboard cursor rows (-2 = absent).
-  readonly property int systemBrainRow: hasAvailableBrainOption ? 1 : -2
-  readonly property int systemGlowRow: hasAvailableBrainOption ? 2 : 1
+  readonly property int systemModeRow: 0
+  readonly property int systemVoiceRow: 1
+  readonly property int systemBrainRow: hasAvailableBrainOption ? 2 : -2
+  readonly property int systemGlowRow: hasAvailableBrainOption ? 3 : 2
   readonly property int systemFileIndexRow: hasFileIndexSummary ? (systemGlowRow + 1) : -2
   readonly property int systemUsageRow: hasUsageSummary ? (systemFileIndexRow >= 0 ? systemFileIndexRow + 1 : systemGlowRow + 1) : -2
   readonly property int systemMaxRow: systemUsageRow >= 0
@@ -127,6 +139,15 @@ Item {
   }
 
   OrcaCtlRunner {
+    id: runtimeModeRunner
+    timeoutMs: 8000
+    errorClearMs: 5000
+    reportErrors: true
+    errorFallbackTemplate: root.strings.t("mode.switchFailed")
+    timeoutMessage: root.strings.t("mode.switchTimedOut")
+  }
+
+  OrcaCtlRunner {
     id: usageCardRunner
     timeoutMs: 8000
     onFinished: function(key, exitCode, didTimeout) {
@@ -140,6 +161,10 @@ Item {
     onFinished: function(key, exitCode, didTimeout) {
       root.cardRequestFinished(!didTimeout && exitCode === 0)
     }
+  }
+
+  onPanelOpenChanged: {
+    runtimeModeRunner.clearError()
   }
 
   onSystemMaxRowChanged: {
@@ -218,6 +243,17 @@ Item {
     )
   }
 
+  function triggerModeSet(mode) {
+    if (!Model.isSafeRuntimeMode(mode)) return
+    if (mode === runtimeMode) return
+    if (runtimeModeRunner.busy) return
+    runtimeModeRunner.runArgv(["orca-ctl", "mode", "set", mode], mode)
+  }
+
+  function cycleRuntimeMode() {
+    triggerModeSet(Model.nextRuntimeMode(runtimeMode))
+  }
+
   function triggerWakeToggle() {
     if (!wakeAvailable) return
     Util.execArgv(["orca-ctl", "wake", "toggle"])
@@ -257,13 +293,17 @@ Item {
   }
 
   function rowMaxCol(row) {
-    if (row === 0) return 1
+    if (row === systemModeRow) return 2
+    if (row === systemVoiceRow) return 1
     if (systemBrainRow >= 0 && row === systemBrainRow) return Math.max(0, brainOptions.length - 1)
     if (row === systemGlowRow) return 2
     return 0
   }
 
   function initialColForRow(row, currentCol) {
+    if (row === systemModeRow) {
+      return Model.runtimeModeIndex(runtimeMode)
+    }
     if (systemBrainRow >= 0 && row === systemBrainRow) {
       return Model.findInitialBrainCursorCol(brainOptions, brainProvider, brainModel)
     }
@@ -274,7 +314,10 @@ Item {
   }
 
   function stepColForRow(row, col, dx) {
-    if (row === 0) {
+    if (row === systemModeRow) {
+      return Math.max(0, Math.min(2, col + dx))
+    }
+    if (row === systemVoiceRow) {
       return Math.max(0, Math.min(1, col + dx))
     }
     if (systemBrainRow >= 0 && row === systemBrainRow) {
@@ -287,7 +330,12 @@ Item {
   }
 
   function activateRow(row, col) {
-    if (row === 0) {
+    if (row === systemModeRow) {
+      var targetMode = Model.runtimeModeAt(col)
+      if (targetMode !== "") triggerModeSet(targetMode)
+      return
+    }
+    if (row === systemVoiceRow) {
       if (col === 0) triggerWakeToggle()
       else if (col === 1) triggerDuplexToggle()
       return
@@ -316,6 +364,290 @@ Item {
     id: systemTabColumn
     width: root.width
     spacing: Style.space(12)
+
+    // Row 0: Live Runtime Mode Selector (Local | Hybrid | Cloud)
+    Ui.BorderSurface {
+      id: runtimeModeCard
+      width: parent.width
+      implicitHeight: runtimeModeCol.implicitHeight + Style.space(16) + borderTop + borderBottom
+      radius: Style.cornerRadius
+      color: Style.normalFillFor(root.foregroundColor, Commons.Color.accent)
+      borderSpec: Border.controlSpec("normal", root.foregroundColor, Commons.Color.accent)
+
+      Column {
+        id: runtimeModeCol
+        anchors.left: parent.left
+        anchors.right: parent.right
+        anchors.verticalCenter: parent.verticalCenter
+        anchors.leftMargin: runtimeModeCard.borderLeft + Style.space(10)
+        anchors.rightMargin: runtimeModeCard.borderRight + Style.space(10)
+        spacing: Style.space(8)
+
+        Item {
+          id: runtimeModeHeaderRow
+          width: parent.width
+          implicitHeight: Math.max(runtimeModeSectionHeader.implicitHeight, activeRuntimeModeLabelText.implicitHeight)
+
+          Ui.PanelSectionHeader {
+            id: runtimeModeSectionHeader
+            text: root.strings.t("mode.sectionTitle")
+            foreground: root.foregroundColor
+            fontFamily: root.fontFamily
+            anchors.left: parent.left
+            anchors.verticalCenter: parent.verticalCenter
+          }
+
+          PlainText {
+            id: activeRuntimeModeLabelText
+            anchors.right: parent.right
+            anchors.left: runtimeModeSectionHeader.right
+            anchors.leftMargin: Style.space(8)
+            anchors.verticalCenter: parent.verticalCenter
+            horizontalAlignment: Text.AlignRight
+            text: root.activeRuntimeModeDisplayLabel
+            color: Commons.Color.accent
+            font.family: root.fontFamily
+            font.pixelSize: Style.font.caption
+            font.bold: true
+            elide: Text.ElideRight
+            maximumLineCount: 1
+          }
+        }
+
+        Ui.BorderSurface {
+          id: runtimeModeSegmentedContainer
+          width: parent.width
+          implicitHeight: runtimeModeSegmentedRow.implicitHeight + Style.space(4) + borderTop + borderBottom
+          radius: Style.cornerRadius > 0 ? Math.max(0, Style.cornerRadius - Style.space(1)) : 0
+          color: Util.alpha(root.foregroundColor, 0.04)
+          borderSpec: Border.controlSpec("normal", root.foregroundColor, Commons.Color.accent)
+          opacity: root.switchingRuntimeMode ? 0.72 : 1.0
+
+          Row {
+            id: runtimeModeSegmentedRow
+            anchors.left: parent.left
+            anchors.right: parent.right
+            anchors.verticalCenter: parent.verticalCenter
+            anchors.leftMargin: runtimeModeSegmentedContainer.borderLeft + Style.space(2)
+            anchors.rightMargin: runtimeModeSegmentedContainer.borderRight + Style.space(2)
+            spacing: Style.space(2)
+            readonly property real segmentWidth: Math.floor((width - spacing * 2) / 3)
+
+            Repeater {
+              id: runtimeModeRepeater
+              model: Model.asList(Model.RUNTIME_MODES)
+
+              Ui.BorderSurface {
+                id: runtimeModeSegment
+                required property string modelData
+                required property int index
+                readonly property bool isSelected: root.runtimeMode === modelData
+                readonly property bool isCloudUnavailable: modelData === "cloud" && !root.cloudLiveAvailable
+                readonly property bool isLocalUnavailable: modelData === "local" && !root.localAvailable
+                readonly property bool isUnavailable: isCloudUnavailable || isLocalUnavailable
+                readonly property bool hasCursor: root.tabActive
+                  && root.cursorActive
+                  && root.cursorRow === root.systemModeRow
+                  && root.cursorCol === index
+                readonly property bool isHovered: runtimeModeSegmentMouse.containsMouse
+
+                width: index < 2
+                  ? runtimeModeSegmentedRow.segmentWidth
+                  : (runtimeModeSegmentedRow.width - runtimeModeSegmentedRow.segmentWidth * 2 - runtimeModeSegmentedRow.spacing * 2)
+                radius: Style.cornerRadius > 0 ? Math.max(0, Style.cornerRadius - Style.space(2)) : 0
+                implicitHeight: runtimeModeSegmentContent.implicitHeight + Style.space(8)
+                color: runtimeModeSegmentMouse.pressed
+                  ? Style.pressedFillFor(root.foregroundColor, Commons.Color.accent)
+                  : (isSelected
+                    ? Util.alpha(Commons.Color.accent, hasCursor ? 0.24 : 0.18)
+                    : ((isHovered || hasCursor)
+                      ? Style.hoverFillFor(root.foregroundColor, Commons.Color.accent)
+                      : "transparent"))
+                borderSpec: hasCursor
+                  ? Border.controlSpec("hover-cursor", root.foregroundColor, Commons.Color.accent)
+                  : (isSelected
+                    ? Border.flat(Util.alpha(Commons.Color.accent, 0.55), 1)
+                    : (isHovered
+                      ? Border.controlSpec("hover-cursor", root.foregroundColor, Commons.Color.accent)
+                      : Border.none()))
+
+                Behavior on color {
+                  ColorAnimation { duration: Style.duration(120) }
+                }
+
+                Row {
+                  id: runtimeModeSegmentContent
+                  anchors.centerIn: parent
+                  spacing: Style.space(5)
+
+                  PlainText {
+                    id: runtimeModeSegmentText
+                    text: root.strings.t(Model.runtimeModeLabelKey(runtimeModeSegment.modelData))
+                    color: runtimeModeSegment.isSelected
+                      ? Commons.Color.accent
+                      : ((runtimeModeSegment.isHovered || runtimeModeSegment.hasCursor)
+                        ? root.foregroundColor
+                        : root.dimColor)
+                    opacity: (!runtimeModeSegment.isSelected && runtimeModeSegment.isUnavailable) ? 0.72 : 1.0
+                    font.family: root.fontFamily
+                    font.pixelSize: Style.font.caption
+                    font.bold: runtimeModeSegment.isSelected
+                    anchors.verticalCenter: parent.verticalCenter
+                  }
+
+                  Rectangle {
+                    id: runtimeModeUnavailableDot
+                    visible: runtimeModeSegment.isCloudUnavailable
+                    width: Style.space(5)
+                    height: Style.space(5)
+                    radius: width / 2
+                    color: Util.alpha(root.urgentColor, 0.78)
+                    anchors.verticalCenter: parent.verticalCenter
+                  }
+                }
+
+                MouseArea {
+                  id: runtimeModeSegmentMouse
+                  anchors.fill: parent
+                  hoverEnabled: true
+                  enabled: !root.switchingRuntimeMode
+                  cursorShape: !root.switchingRuntimeMode ? Qt.PointingHandCursor : Qt.ArrowCursor
+                  onEntered: {
+                    if (root.tabActive) {
+                      root.cursorFocused(root.systemModeRow, runtimeModeSegment.index)
+                    }
+                  }
+                  onClicked: root.triggerModeSet(runtimeModeSegment.modelData)
+                }
+              }
+            }
+          }
+        }
+
+        Item {
+          id: runtimeModeFooterRow
+          width: parent.width
+          implicitHeight: Math.max(
+            runtimeModeSubtitleText.implicitHeight,
+            cloudUnavailableBadge.visible ? cloudUnavailableBadge.implicitHeight : 0
+          )
+
+          PlainText {
+            id: runtimeModeSubtitleText
+            anchors.left: parent.left
+            anchors.right: cloudUnavailableBadge.visible ? cloudUnavailableBadge.left : parent.right
+            anchors.rightMargin: cloudUnavailableBadge.visible ? Style.space(8) : 0
+            anchors.verticalCenter: parent.verticalCenter
+            text: root.strings.t(Model.runtimeModeSubtitleKey(root.runtimeMode))
+            color: root.dimColor
+            font.family: root.fontFamily
+            font.pixelSize: Style.font.caption
+            elide: Text.ElideRight
+            maximumLineCount: 1
+          }
+
+          Rectangle {
+            id: cloudUnavailableBadge
+            visible: !root.cloudLiveAvailable
+            anchors.right: parent.right
+            anchors.verticalCenter: parent.verticalCenter
+            radius: Style.cornerRadius > 0 ? Math.min(Style.cornerRadius, Style.space(4)) : 0
+            color: Util.alpha(root.urgentColor, 0.12)
+            border.width: 1
+            border.color: Util.alpha(root.urgentColor, 0.40)
+            implicitWidth: cloudUnavailableBadgeText.implicitWidth + Style.space(8)
+            implicitHeight: cloudUnavailableBadgeText.implicitHeight + Style.space(3)
+
+            PlainText {
+              id: cloudUnavailableBadgeText
+              anchors.centerIn: parent
+              text: root.strings.t("mode.cloudUnavailableBadge")
+              color: root.urgentColor
+              font.family: root.fontFamily
+              font.pixelSize: Style.font.caption
+              font.bold: true
+            }
+          }
+        }
+
+        PlainText {
+          id: runtimeModeSetupHintText
+          visible: (!root.cloudLiveAvailable && root.runtimeMode === "cloud")
+            || (!root.localAvailable && root.runtimeMode === "local")
+          width: parent.width
+          text: (!root.cloudLiveAvailable && root.runtimeMode === "cloud")
+            ? root.strings.t("mode.cloudNeedsKey")
+            : root.strings.t("mode.localUnavailableHint")
+          color: root.dimColor
+          font.family: root.fontFamily
+          font.pixelSize: Style.font.caption
+          wrapMode: Text.WordWrap
+          maximumLineCount: 2
+          elide: Text.ElideRight
+        }
+
+        Ui.BorderSurface {
+          id: runtimeModeErrorBanner
+          visible: root.runtimeModeErrorText !== ""
+          width: parent.width
+          implicitHeight: runtimeModeErrorRow.implicitHeight + Style.space(10) + borderTop + borderBottom
+          radius: Style.cornerRadius > 0 ? Math.max(0, Style.cornerRadius - Style.space(1)) : 0
+          color: Util.alpha(root.urgentColor, 0.12)
+          borderSpec: Border.flat(Util.alpha(root.urgentColor, 0.55), 1)
+
+          Item {
+            id: runtimeModeErrorRow
+            anchors.left: parent.left
+            anchors.right: parent.right
+            anchors.verticalCenter: parent.verticalCenter
+            anchors.leftMargin: runtimeModeErrorBanner.borderLeft + Style.space(8)
+            anchors.rightMargin: runtimeModeErrorBanner.borderRight + Style.space(6)
+            implicitHeight: Math.max(runtimeModeErrorMsg.implicitHeight, runtimeModeErrorDismiss.implicitHeight)
+
+            PlainText {
+              id: runtimeModeErrorIcon
+              anchors.left: parent.left
+              anchors.top: parent.top
+              anchors.topMargin: Style.space(1)
+              text: "󰀪"
+              color: root.urgentColor
+              font.family: root.fontFamily
+              font.pixelSize: Style.font.iconSmall
+            }
+
+            PlainText {
+              id: runtimeModeErrorMsg
+              anchors.left: runtimeModeErrorIcon.right
+              anchors.leftMargin: Style.space(6)
+              anchors.right: runtimeModeErrorDismiss.left
+              anchors.rightMargin: Style.space(6)
+              anchors.verticalCenter: parent.verticalCenter
+              text: root.runtimeModeErrorText
+              color: root.urgentColor
+              font.family: root.fontFamily
+              font.pixelSize: Style.font.caption
+              font.bold: true
+              wrapMode: Text.WordWrap
+              maximumLineCount: 3
+              elide: Text.ElideRight
+            }
+
+            Ui.PanelActionButton {
+              id: runtimeModeErrorDismiss
+              anchors.right: parent.right
+              anchors.verticalCenter: parent.verticalCenter
+              iconText: "󰅖"
+              tooltipText: Model.sanitizeForSharedUi(root.strings.t("tooltip.dismiss"), 60)
+              foreground: root.urgentColor
+              hoverColor: root.foregroundColor
+              fontFamily: root.fontFamily
+              fontSize: Style.font.iconSmall
+              onClicked: runtimeModeRunner.clearError()
+            }
+          }
+        }
+      }
+    }
 
     // Card 1: Voice & Presence
     Column {
@@ -426,7 +758,7 @@ Item {
               enabled: root.wakeAvailable
               selected: root.wakeAvailable && root.wakeEnabled
               opacity: root.wakeAvailable ? 1.0 : 0.45
-              hasCursor: root.tabActive && root.cursorActive && root.cursorRow === 0 && root.cursorCol === 0
+              hasCursor: root.tabActive && root.cursorActive && root.cursorRow === root.systemVoiceRow && root.cursorCol === 0
               horizontalPadding: Style.space(8)
               verticalPadding: Style.space(4)
               fontSize: Style.font.bodySmall
@@ -442,7 +774,7 @@ Item {
               )
               onHovered: function(on) {
                 if (on && root.tabActive) {
-                  root.cursorFocused(0, 0)
+                  root.cursorFocused(root.systemVoiceRow, 0)
                 }
               }
               onClicked: root.triggerWakeToggle()
@@ -453,7 +785,7 @@ Item {
               width: duplexControlRow.width - duplexControlRow.toggleW - duplexControlRow.spacing
               bordered: true
               selected: root.conversationMode
-              hasCursor: root.tabActive && root.cursorActive && root.cursorRow === 0 && root.cursorCol === 1
+              hasCursor: root.tabActive && root.cursorActive && root.cursorRow === root.systemVoiceRow && root.cursorCol === 1
               horizontalPadding: Style.space(8)
               verticalPadding: Style.space(4)
               fontSize: Style.font.bodySmall
@@ -468,7 +800,7 @@ Item {
               tooltipText: Model.sanitizeForSharedUi(root.strings.t("tooltip.conversationToggle"), 140)
               onHovered: function(on) {
                 if (on && root.tabActive) {
-                  root.cursorFocused(0, 1)
+                  root.cursorFocused(root.systemVoiceRow, 1)
                 }
               }
               onClicked: root.triggerDuplexToggle()

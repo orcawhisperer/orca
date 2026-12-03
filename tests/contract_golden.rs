@@ -20,7 +20,7 @@ use orca::browser::{
     NATIVE_HOST_NAME, ORCA_EXPECTED_EXTENSION_ID, PROTOCOL_VERSION,
 };
 use orca::metrics::UiUsageSummary;
-use orca::types::{GlowMode, JobEffort, JobMode, JobStatus, RouteKind};
+use orca::types::{GlowMode, JobEffort, JobMode, JobStatus, RouteKind, RuntimeMode};
 use orca::ui_state::{
     UiBrainOption, UiFileIndexSummary, UiJobAnnouncement, UiJobItem, UiLocality, UiPresenceState,
     UiRecentTurn, UiRoute, UiStateSnapshot, UiTriggerMode, UI_STATE_VERSION,
@@ -411,6 +411,10 @@ fn build_golden_ui_state_snapshot() -> UiStateSnapshot {
                 available: true,
             },
         ],
+        runtime_mode: RuntimeMode::Hybrid,
+        runtime_mode_label: "Hybrid · Claude Haiku 5.5".to_string(),
+        local_available: true,
+        cloud_live_available: true,
     }
 }
 

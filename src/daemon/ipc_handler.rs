@@ -6,15 +6,15 @@ use std::sync::Arc;
 
 use tracing::warn;
 
-use orca::browser::{DEFAULT_MAX_ELEMENTS, DEFAULT_MAX_TEXT_CHARS};
+use orca::browser::{BrowserGoalOptions, DEFAULT_MAX_ELEMENTS, DEFAULT_MAX_TEXT_CHARS};
 use orca::config::expand_tilde;
 use orca::files::{expand_tilde_path, format_size_label, FileKind, FileSearchQuery};
 use orca::ipc::{IpcRequest, IpcResponse};
 use orca::ledger::{validate_export_path, ExportDatasetOptions, ExportFormat};
 use orca::memory::normalize_routine_phrase;
 use orca::types::{
-    BrainProviderKind, BrowserBadgesAction, GlowMode, JobEffort, JobMode, SubmitJobRequest,
-    TriggerMode, UsageTimeframe, WakeAction,
+    BrainProviderKind, BrowserBadgesAction, GlowMode, JobEffort, JobMode, RuntimeMode,
+    SubmitJobRequest, TriggerMode, UsageTimeframe, WakeAction,
 };
 use orca::ui_state::UiTriggerMode;
 
@@ -183,6 +183,10 @@ enum ConfigAndUsageReq {
     GlowStatus,
     SetGlowMode {
         mode: GlowMode,
+    },
+    ModeStatus,
+    SetMode {
+        mode: RuntimeMode,
     },
 }
 
@@ -460,6 +464,14 @@ impl DaemonState {
             }
             IpcRequest::SetGlowMode { mode } => {
                 self.handle_ipc_config_and_usage(ConfigAndUsageReq::SetGlowMode { mode })
+                    .await
+            }
+            IpcRequest::ModeStatus => {
+                self.handle_ipc_config_and_usage(ConfigAndUsageReq::ModeStatus)
+                    .await
+            }
+            IpcRequest::SetMode { mode } => {
+                self.handle_ipc_config_and_usage(ConfigAndUsageReq::SetMode { mode })
                     .await
             }
         }
@@ -1256,10 +1268,17 @@ impl DaemonState {
                 };
                 let (cancel, _cancel_guard) = self.register_ipc_browser_cancel();
                 let brain_provider = self.current_brain_provider();
+                let is_local_mode = RuntimeMode::from_u8(self.runtime_mode.load(Ordering::Acquire))
+                    == RuntimeMode::Local;
                 match browser
-                    .run_goal(
+                    .run_goal_with_options(
                         &goal,
-                        None,
+                        BrowserGoalOptions {
+                            tab_id: None,
+                            start_url: None,
+                            new_tab: None,
+                            privacy_mode: browser.privacy_mode() || is_local_mode,
+                        },
                         self.brain.aux_decisions.as_ref(),
                         brain_provider.as_ref(),
                         &self.delegation.browser_approver,
@@ -1512,6 +1531,8 @@ impl DaemonState {
             }
             ConfigAndUsageReq::GlowStatus => self.handle_glow_status(),
             ConfigAndUsageReq::SetGlowMode { mode } => self.handle_set_glow_mode(mode).await,
+            ConfigAndUsageReq::ModeStatus => self.handle_mode_status(),
+            ConfigAndUsageReq::SetMode { mode } => self.handle_set_mode(mode).await,
         }
     }
 }

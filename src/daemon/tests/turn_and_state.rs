@@ -916,6 +916,7 @@ async fn live_brain_and_glow_swap_updates_runtime_proxy_ui_state_and_config_atom
     assert_eq!(snap.brain_provider.as_deref(), Some("anthropic"));
     assert_eq!(snap.brain_model.as_deref(), Some("claude-haiku-5-5"));
     assert_eq!(snap.brain_label.as_deref(), Some("Claude Haiku 5.5"));
+    assert_eq!(snap.runtime_mode_label, "Hybrid · Claude Haiku 5.5");
     assert_eq!(snap.model_id.as_deref(), Some("claude-haiku-5-5"));
     assert_eq!(snap.brain_options.len(), 4);
     assert_eq!(snap.active_thread_turns, 0);
@@ -1048,6 +1049,329 @@ async fn live_brain_and_glow_swap_updates_runtime_proxy_ui_state_and_config_atom
             ("openai", "gpt-6-luna"),
         ]
     );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn live_runtime_mode_swap_enforces_zero_cloud_in_local_mode_and_persists_atomically() {
+    use std::sync::atomic::AtomicU8;
+
+    use orca::brain::{build_brain_for_runtime_mode, BrainProvider};
+    use orca::config::load_config_read_only;
+    use orca::decisions::{
+        AuxiliaryDecisionGate, BrowserStepDecisionInput, DecisionError, TurnGate, TurnGateInput,
+    };
+    use orca::types::RuntimeMode;
+
+    let dir = std::env::temp_dir().join(format!("orca-main-rt-swap-{}", Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let config_path = dir.join("config.toml");
+    let ui_path = dir.join("ui_state.json");
+
+    std::fs::write(
+        &config_path,
+        "# preserve runtime swap comment\n[brain]\nprovider = \"anthropic\"\nmodel = \"claude-sonnet-5-5\"\n\n[runtime]\nmode = \"hybrid\"\nlocal_base_url = \"http://127.0.0.1:11434/v1\"\nlocal_model = \"ollama/qwen3:8b\"\n",
+    )
+    .unwrap();
+
+    let env_with_gem = HashMap::from([
+        ("GEMINI_API_KEY", "test-gem-secret-no-leak".to_string()),
+        ("ANTHROPIC_API_KEY", "test-ant-secret-no-leak".to_string()),
+    ]);
+    let env_no_gem = HashMap::from([("ANTHROPIC_API_KEY", "test-ant-secret-no-leak".to_string())]);
+
+    let mut init_cfg =
+        toml::from_str::<Config>(&std::fs::read_to_string(&config_path).unwrap()).unwrap();
+    let startup_brain_cfg = init_cfg.brain.clone();
+    orca::config::apply_env_overrides(&mut init_cfg, |k| env_with_gem.get(k).cloned());
+
+    let (init_provider, init_orch) = build_brain_for_runtime_mode(&init_cfg).unwrap();
+    assert_eq!(init_provider.provider_id(), "anthropic");
+    let brain_runtime = Arc::new(RwLock::new(BrainRuntime {
+        provider: Arc::clone(&init_provider),
+        orchestrator: Arc::clone(&init_orch),
+    }));
+    let provider_proxy = RuntimeBrainProviderProxy::new(Arc::clone(&brain_runtime));
+    let runtime_mode_atomic = Arc::new(AtomicU8::new(RuntimeMode::Hybrid.to_u8()));
+    let live_config = Arc::new(RwLock::new(Arc::new(init_cfg)));
+
+    // Wrap a configured DecisionClient behind RuntimeModeDecisionGate.
+    let raw_decisions = Arc::new(
+        DecisionClient::new(
+            orca::types::DecisionsConfig::default(),
+            Some("test-gem-secret-no-leak".to_string()),
+        )
+        .unwrap(),
+    );
+    let gated_decisions =
+        RuntimeModeDecisionGate::new(raw_decisions, Arc::clone(&runtime_mode_atomic));
+    assert!(TurnGate::is_available(&gated_decisions));
+    assert!(AuxiliaryDecisionGate::is_available(&gated_decisions));
+
+    let ui = UiStatePublisher::new_with_glow_mode(
+        ui_path.clone(),
+        UiPublisherInit {
+            default_model_id: Some("claude-sonnet-5-5"),
+            tts_engine: "noop",
+            wake_enabled: false,
+            wake_available: false,
+            privacy_mode: false,
+            glow_mode: GlowMode::Pill,
+        },
+        None,
+    );
+    let thread_expiry_cancel = Arc::new(Mutex::new(None));
+    let session = Arc::new(Mutex::new(SessionService::new(120)));
+    session
+        .lock()
+        .unwrap()
+        .commit_llm_turn("thread-hybrid", "hello", "hi");
+    assert_eq!(session.lock().unwrap().active_thread_turns(), 1);
+    let last_file_results = Arc::new(Mutex::new(None));
+
+    // 1. Switch Hybrid -> Local: swaps BrainRuntime to loopback OpenAiCompatProvider, resets thread,
+    //    disables RuntimeModeDecisionGate (TurnGate + AuxiliaryDecisionGate), persists [runtime].mode,
+    //    and updates ui_state.json cleanly.
+    let local_resp = swap_runtime_mode_live_with_env(
+        SwapRuntimeModeLiveCtx {
+            brain_runtime: &brain_runtime,
+            live_config: &live_config,
+            runtime_mode: &runtime_mode_atomic,
+            startup_brain_cfg: &startup_brain_cfg,
+            startup_gemini_api_key: None,
+            custom_startup_brain: None,
+            config_path: &config_path,
+            thread_expiry_cancel: &thread_expiry_cancel,
+            session: &session,
+            last_file_results: &last_file_results,
+            ui: &ui,
+        },
+        RuntimeMode::Local,
+        |k| env_with_gem.get(k).cloned(),
+    )
+    .await;
+    match local_resp {
+        IpcResponse::ModeStatus {
+            mode,
+            label,
+            local_available,
+            cloud_live_available,
+        } => {
+            assert_eq!(mode, RuntimeMode::Local);
+            assert_eq!(label, "Local · Ollama");
+            assert!(local_available);
+            assert!(cloud_live_available);
+        }
+        other => panic!("expected ModeStatus(Local), got {other:?}"),
+    }
+
+    assert_eq!(provider_proxy.provider_id(), "openai_compatible");
+    assert!(provider_proxy.capabilities().is_local);
+    assert!(!provider_proxy.capabilities().native_web_search);
+    assert!(!provider_proxy.capabilities().vision);
+    assert_eq!(session.lock().unwrap().active_thread_turns(), 0);
+    assert_eq!(
+        load_config_read_only(Some(&config_path))
+            .unwrap()
+            .runtime
+            .mode,
+        RuntimeMode::Local
+    );
+    let snap_local = ui.snapshot();
+    assert_eq!(snap_local.runtime_mode, RuntimeMode::Local);
+    assert_eq!(snap_local.runtime_mode_label, "Local · Ollama");
+    assert!(snap_local.local_available);
+    assert!(snap_local.cloud_live_available);
+
+    // DecisionClient MUST be completely skipped/short-circuited in Local mode!
+    assert!(!TurnGate::is_available(&gated_decisions));
+    assert!(!AuxiliaryDecisionGate::is_available(&gated_decisions));
+    let cancel = CancellationToken::new();
+    let turn_err = gated_decisions
+        .evaluate_turn_cancellable(
+            &TurnGateInput {
+                utterance: "turn volume up".to_string(),
+                include_discourse: false,
+                prior_topic: None,
+                prior_assistant_question: None,
+                active_jobs: Vec::new(),
+            },
+            &cancel,
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(turn_err, DecisionError::Disabled));
+    let browser_err = gated_decisions
+        .evaluate_browser_step(
+            &BrowserStepDecisionInput {
+                goal: "click login".to_string(),
+                page_url: "https://example.com".to_string(),
+                page_title: "Example".to_string(),
+                page_text: "hello".to_string(),
+                elements: Vec::new(),
+                recent_actions: Vec::new(),
+                click_targets: std::collections::BTreeMap::new(),
+                type_text_targets: std::collections::BTreeMap::new(),
+                select_targets: std::collections::BTreeMap::new(),
+                can_scroll_up: false,
+                can_scroll_down: false,
+                can_scroll_top: false,
+                can_scroll_bottom: false,
+                viewport_scroll_pct: None,
+                viewport_at_top: None,
+                viewport_at_bottom: None,
+                screenshot_b64: None,
+                screenshot_mime_type: None,
+            },
+            &cancel,
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(browser_err, DecisionError::Disabled));
+    let ss_err = gated_decisions
+        .evaluate_screenshot_safety("AAAA", "image/png", "click", &cancel)
+        .await
+        .unwrap_err();
+    assert!(matches!(ss_err, DecisionError::Disabled));
+    let crash_err = gated_decisions
+        .evaluate_crash("app", "/usr/bin/app", "SIGSEGV", "bt", &cancel)
+        .await
+        .unwrap_err();
+    assert!(matches!(crash_err, DecisionError::Disabled));
+
+    // Attempting to swap to a cloud brain while in Local mode MUST fail closed!
+    let blocked_brain = swap_brain_live_with_env(
+        SwapBrainLiveCtx {
+            brain_runtime: &brain_runtime,
+            live_config: &live_config,
+            startup_brain_cfg: &startup_brain_cfg,
+            startup_gemini_api_key: None,
+            custom_startup_brain: None,
+            config_path: &config_path,
+            thread_expiry_cancel: &thread_expiry_cancel,
+            session: &session,
+            last_file_results: &last_file_results,
+            ui: &ui,
+        },
+        "anthropic",
+        "claude-haiku-5-5",
+        |k| env_with_gem.get(k).cloned(),
+    )
+    .await;
+    assert!(
+        matches!(blocked_brain, IpcResponse::Error { ref message } if message.contains("Local mode"))
+    );
+    assert_eq!(provider_proxy.provider_id(), "openai_compatible");
+
+    // 2. Attempting Cloud mode when GEMINI_API_KEY is absent fails cleanly without mutating state.
+    {
+        let mut cfg_w = live_config.write().unwrap();
+        let mut no_key_cfg = (**cfg_w).clone();
+        no_key_cfg.gemini.api_key = None;
+        *cfg_w = Arc::new(no_key_cfg);
+    }
+    let cloud_err = swap_runtime_mode_live_with_env(
+        SwapRuntimeModeLiveCtx {
+            brain_runtime: &brain_runtime,
+            live_config: &live_config,
+            runtime_mode: &runtime_mode_atomic,
+            startup_brain_cfg: &startup_brain_cfg,
+            startup_gemini_api_key: None,
+            custom_startup_brain: None,
+            config_path: &config_path,
+            thread_expiry_cancel: &thread_expiry_cancel,
+            session: &session,
+            last_file_results: &last_file_results,
+            ui: &ui,
+        },
+        RuntimeMode::Cloud,
+        |k| env_no_gem.get(k).cloned(),
+    )
+    .await;
+    assert!(
+        matches!(cloud_err, IpcResponse::Error { ref message } if message.contains("GEMINI_API_KEY"))
+    );
+    assert_eq!(live_config.read().unwrap().runtime.mode, RuntimeMode::Local);
+
+    // 3. Switch Local -> Hybrid restores configured Anthropic brain and re-enables DecisionGate!
+    let hybrid_resp = swap_runtime_mode_live_with_env(
+        SwapRuntimeModeLiveCtx {
+            brain_runtime: &brain_runtime,
+            live_config: &live_config,
+            runtime_mode: &runtime_mode_atomic,
+            startup_brain_cfg: &startup_brain_cfg,
+            startup_gemini_api_key: None,
+            custom_startup_brain: None,
+            config_path: &config_path,
+            thread_expiry_cancel: &thread_expiry_cancel,
+            session: &session,
+            last_file_results: &last_file_results,
+            ui: &ui,
+        },
+        RuntimeMode::Hybrid,
+        |k| env_with_gem.get(k).cloned(),
+    )
+    .await;
+    match hybrid_resp {
+        IpcResponse::ModeStatus { mode, label, .. } => {
+            assert_eq!(mode, RuntimeMode::Hybrid);
+            assert_eq!(label, "Hybrid · Claude Sonnet 5.5");
+        }
+        other => panic!("expected ModeStatus(Hybrid), got {other:?}"),
+    }
+    assert_eq!(provider_proxy.provider_id(), "anthropic");
+    assert_eq!(
+        brain_runtime.read().unwrap().provider.model_id(),
+        "claude-sonnet-5-5"
+    );
+    assert!(TurnGate::is_available(&gated_decisions));
+    assert!(AuxiliaryDecisionGate::is_available(&gated_decisions));
+
+    // 4. Switch Hybrid -> Cloud with GEMINI_API_KEY succeeds and preserves active thread when brain didn't change.
+    session
+        .lock()
+        .unwrap()
+        .commit_llm_turn("thread-keep", "hi", "hello");
+    let cloud_resp = swap_runtime_mode_live_with_env(
+        SwapRuntimeModeLiveCtx {
+            brain_runtime: &brain_runtime,
+            live_config: &live_config,
+            runtime_mode: &runtime_mode_atomic,
+            startup_brain_cfg: &startup_brain_cfg,
+            startup_gemini_api_key: None,
+            custom_startup_brain: None,
+            config_path: &config_path,
+            thread_expiry_cancel: &thread_expiry_cancel,
+            session: &session,
+            last_file_results: &last_file_results,
+            ui: &ui,
+        },
+        RuntimeMode::Cloud,
+        |k| env_with_gem.get(k).cloned(),
+    )
+    .await;
+    match cloud_resp {
+        IpcResponse::ModeStatus { mode, label, .. } => {
+            assert_eq!(mode, RuntimeMode::Cloud);
+            assert_eq!(label, "Cloud · Gemini 4 Live");
+        }
+        other => panic!("expected ModeStatus(Cloud), got {other:?}"),
+    }
+    assert_eq!(session.lock().unwrap().active_thread_turns(), 1);
+    assert_eq!(ui.snapshot().runtime_mode, RuntimeMode::Cloud);
+    assert_eq!(ui.snapshot().runtime_mode_label, "Cloud · Gemini 4 Live");
+    assert_eq!(
+        load_config_read_only(Some(&config_path))
+            .unwrap()
+            .runtime
+            .mode,
+        RuntimeMode::Cloud
+    );
+    let raw_cfg = std::fs::read_to_string(&config_path).unwrap();
+    assert!(raw_cfg.contains("# preserve runtime swap comment"));
+    assert!(!raw_cfg.contains("test-gem-secret-no-leak"));
+    assert!(!raw_cfg.contains("test-ant-secret-no-leak"));
 
     let _ = std::fs::remove_dir_all(&dir);
 }

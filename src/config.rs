@@ -4,12 +4,13 @@ use std::sync::Mutex;
 
 use thiserror::Error;
 
-use crate::brain::build_brain_from_config;
+use crate::brain::openai::validate_openai_compat_model_id;
+use crate::brain::{build_brain_from_config, validate_strict_loopback_base_url};
 use crate::fs_safe;
 use crate::types::{
     default_config_path, default_ptt_wav_path, default_shell_plugin_manifest_path,
     normalize_brain_effort, validate_anthropic_effort_for_model, BrainConfig, BrainProviderKind,
-    Config, GlowMode,
+    Config, GlowMode, RuntimeConfig, RuntimeMode, ALLOWED_LIVE_THINKING_LEVELS,
 };
 use crate::ui_state::{sanitize_bounded, UiBrainOption, MAX_BRAIN_OPTIONS};
 
@@ -63,6 +64,19 @@ const KNOWN_CONFIG_SECTIONS: &[(&str, &[&str])] = &[
             "history_idle_reset_secs",
             "system_prompt",
             "send_window_title",
+        ],
+    ),
+    (
+        "runtime",
+        &[
+            "mode",
+            "local_base_url",
+            "local_model",
+            "live_model",
+            "live_voice",
+            "live_thinking_level",
+            "live_idle_timeout_secs",
+            "live_proactive_screen",
         ],
     ),
     (
@@ -387,12 +401,187 @@ fn load_config_inner(
 
 fn normalize_config_values(cfg: &mut Config) {
     cfg.audio.chime_volume = cfg.audio.effective_chime_volume();
+    cfg.runtime.live_idle_timeout_secs = cfg.runtime.effective_live_idle_timeout_secs();
 }
 
-/// Normalizes and validates a parsed [`Config`] (including `[brain]` provider/effort rules).
+/// Normalizes and validates a parsed [`Config`] (including `[brain]` provider/effort rules and
+/// `[runtime]` loopback, model, voice, and thinking-level invariants).
 pub fn validate_config(cfg: &mut Config) -> Result<(), String> {
     normalize_config_values(cfg);
-    validate_brain_config(cfg)
+    validate_brain_config(cfg)?;
+    validate_runtime_config(cfg)
+}
+
+/// Validates `[runtime].local_base_url` as a strictly loopback HTTP(S) URL
+/// (`127.0.0.1`, `::1`, or `localhost`).
+pub fn validate_runtime_local_base_url(raw: &str) -> Result<String, String> {
+    validate_strict_loopback_base_url(raw, "runtime.local_base_url").map_err(|e| e.to_string())
+}
+
+/// Validates `[runtime].live_voice` as a safe ASCII identifier (`1..=64` bytes, `[A-Za-z0-9_-]+`).
+pub fn validate_runtime_live_voice(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("runtime.live_voice cannot be empty".to_string());
+    }
+    if trimmed.len() > 64 {
+        return Err(format!(
+            "runtime.live_voice '{}' exceeds maximum length of 64 bytes",
+            trimmed.chars().take(24).collect::<String>()
+        ));
+    }
+    if !trimmed
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    {
+        return Err(format!(
+            "invalid runtime.live_voice '{trimmed}' (expected ASCII [A-Za-z0-9_-]+, <= 64 chars)"
+        ));
+    }
+    Ok(trimmed.to_string())
+}
+
+/// Validates and normalizes `[runtime].live_thinking_level` (`MINIMAL | LOW | MEDIUM | HIGH`).
+pub fn normalize_live_thinking_level(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(
+            "runtime.live_thinking_level cannot be empty (expected MINIMAL, LOW, MEDIUM, or HIGH)"
+                .to_string(),
+        );
+    }
+    let upper = trimmed.to_ascii_uppercase();
+    if ALLOWED_LIVE_THINKING_LEVELS.contains(&upper.as_str()) {
+        Ok(upper)
+    } else {
+        Err(format!(
+            "invalid runtime.live_thinking_level '{trimmed}' (expected one of: MINIMAL, LOW, MEDIUM, HIGH)"
+        ))
+    }
+}
+
+/// Validates a live-audio model identifier (`[runtime].live_model`) ensuring safe ASCII path
+/// characters without traversal or query injection.
+pub fn validate_runtime_live_model_id(raw: &str) -> Result<String, String> {
+    let clean = validate_brain_model_id(raw.trim())?;
+    if clean.contains("..") || clean.contains('/') || clean.contains('?') || clean.contains('#') {
+        return Err(format!(
+            "invalid runtime.live_model '{clean}' (cannot contain '..', '/', '?', or '#')"
+        ));
+    }
+    Ok(clean)
+}
+
+/// Validates and normalizes all `[runtime]` settings, enforcing strict loopback-only
+/// `local_base_url`, validated `local_model` / `live_model`, safe `live_voice`, allowed
+/// `live_thinking_level`, and clamped `live_idle_timeout_secs` (`10..=300`).
+pub fn validate_runtime_config(cfg: &mut Config) -> Result<(), String> {
+    cfg.runtime.local_base_url = validate_runtime_local_base_url(&cfg.runtime.local_base_url)?;
+    let clean_local_model = validate_brain_model_id(cfg.runtime.local_model.trim())?;
+    validate_openai_compat_model_id(&clean_local_model).map_err(|e| e.to_string())?;
+    cfg.runtime.local_model = clean_local_model;
+    cfg.runtime.live_model = validate_runtime_live_model_id(&cfg.runtime.live_model)?;
+    cfg.runtime.live_voice = validate_runtime_live_voice(&cfg.runtime.live_voice)?;
+    cfg.runtime.live_thinking_level =
+        normalize_live_thinking_level(&cfg.runtime.live_thinking_level)?;
+    cfg.runtime.live_idle_timeout_secs = cfg.runtime.effective_live_idle_timeout_secs();
+    Ok(())
+}
+
+/// Returns `true` when `[runtime]` has a valid strictly-loopback `local_base_url` and valid
+/// `local_model` suitable for zero-cloud [`RuntimeMode::Local`] execution.
+pub fn is_local_runtime_configured(cfg: &Config) -> bool {
+    validate_runtime_local_base_url(&cfg.runtime.local_base_url).is_ok()
+        && validate_brain_model_id(cfg.runtime.local_model.trim()).is_ok()
+        && validate_openai_compat_model_id(cfg.runtime.local_model.trim()).is_ok()
+}
+
+/// Returns `true` when a Gemini API key is configured (via `GEMINI_API_KEY`, `[gemini].api_key`,
+/// startup config key, or Gemini `[brain].api_key`) and `[runtime].live_model` is valid for
+/// [`RuntimeMode::Cloud`].
+pub fn is_cloud_live_configured_with_env<F>(
+    cfg: &Config,
+    startup_gemini_api_key: Option<&str>,
+    get_env: F,
+) -> bool
+where
+    F: Fn(&str) -> Option<String>,
+{
+    if validate_runtime_live_model_id(&cfg.runtime.live_model).is_err() {
+        return false;
+    }
+    if get_env("GEMINI_API_KEY").is_some_and(|v| !v.trim().is_empty()) {
+        return true;
+    }
+    if cfg
+        .gemini
+        .api_key
+        .as_deref()
+        .is_some_and(|v| !v.trim().is_empty())
+    {
+        return true;
+    }
+    if startup_gemini_api_key.is_some_and(|v| !v.trim().is_empty()) {
+        return true;
+    }
+    cfg.effective_brain_provider() == BrainProviderKind::Gemini
+        && cfg
+            .effective_brain_api_key()
+            .is_some_and(|v| !v.trim().is_empty())
+}
+
+/// Process-environment convenience wrapper around [`is_cloud_live_configured_with_env`].
+pub fn is_cloud_live_configured(cfg: &Config) -> bool {
+    is_cloud_live_configured_with_env(cfg, None, |k| std::env::var(k).ok())
+}
+
+/// Formats a bounded, sanitized UI label for the active runtime mode (e.g. `"Local · Ollama"`,
+/// `"Hybrid · Claude Sonnet 5.5"`, `"Cloud · Gemini 4 Live"`).
+pub fn format_runtime_mode_label(
+    mode: RuntimeMode,
+    active_brain_label: &str,
+    runtime: &RuntimeConfig,
+) -> String {
+    match mode {
+        RuntimeMode::Local => {
+            let raw = runtime.local_model.trim();
+            let lower = raw.to_ascii_lowercase();
+            let detail =
+                if lower.starts_with("ollama/") || runtime.local_base_url.contains(":11434") {
+                    "Ollama".to_string()
+                } else {
+                    let tail = raw.strip_prefix("local/").unwrap_or(raw).trim();
+                    if tail.is_empty() || tail.eq_ignore_ascii_case("default") {
+                        "Local LLM".to_string()
+                    } else {
+                        sanitize_bounded(tail, 48)
+                    }
+                };
+            sanitize_bounded(&format!("Local · {detail}"), 96)
+        }
+        RuntimeMode::Hybrid => {
+            let clean = sanitize_bounded(active_brain_label, 64);
+            if clean.is_empty() {
+                "Hybrid".to_string()
+            } else {
+                sanitize_bounded(&format!("Hybrid · {clean}"), 96)
+            }
+        }
+        RuntimeMode::Cloud => {
+            let raw = runtime.live_model.trim();
+            let detail = if raw.eq_ignore_ascii_case("gemini-4-live") {
+                "Gemini 4 Live".to_string()
+            } else {
+                let clean = sanitize_bounded(raw, 48);
+                if clean.is_empty() {
+                    "Gemini Live".to_string()
+                } else {
+                    clean
+                }
+            };
+            sanitize_bounded(&format!("Cloud · {detail}"), 96)
+        }
+    }
 }
 
 /// Validates and normalizes `[brain]` fields (including `[brain].effort` against allowed values
@@ -1075,6 +1264,56 @@ pub fn persist_glow_mode(config_path: &Path, mode: GlowMode) -> Result<(), Confi
             path: expanded,
             reason: format!(
                 "persisted glow_mode did not match expected '{}'",
+                mode.as_str()
+            ),
+        });
+    }
+
+    write_atomic_0600_no_symlink(&expanded, updated.as_bytes())
+}
+
+/// Surgically persists `[runtime].mode` (`"local" | "hybrid" | "cloud"`) to `config_path` (`0o600`),
+/// preserving all existing comments, formatting, and unrelated sections.
+///
+/// Refuses symlinks on every existing ancestor directory and target file, validates the updated
+/// TOML parses cleanly and passes [`validate_config`] BEFORE atomic rename.
+pub fn persist_runtime_mode(config_path: &Path, mode: RuntimeMode) -> Result<(), ConfigError> {
+    let expanded = expand_tilde(config_path);
+    let _guard = CONFIG_PERSIST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let existing = read_existing_config_no_symlink(&expanded)?;
+
+    let mode_toml = toml::Value::String(mode.as_str().to_string()).to_string();
+    let updates = [("mode", mode_toml)];
+
+    let mut updated = surgical_upsert_toml_section_keys(&existing, "runtime", &updates);
+    let mut parsed = match toml::from_str::<Config>(&updated) {
+        Ok(cfg) if cfg.runtime.mode == mode => cfg,
+        _ => {
+            updated = fallback_table_upsert_string_keys(
+                &existing,
+                &expanded,
+                "runtime",
+                &[("mode", mode.as_str())],
+                &[],
+            )?;
+            toml::from_str::<Config>(&updated).map_err(|source| ConfigError::Parse {
+                path: expanded.clone(),
+                source,
+            })?
+        }
+    };
+
+    validate_config(&mut parsed).map_err(|reason| ConfigError::Validation {
+        path: expanded.clone(),
+        reason,
+    })?;
+    if parsed.runtime.mode != mode {
+        return Err(ConfigError::Validation {
+            path: expanded,
+            reason: format!(
+                "persisted runtime.mode did not match expected '{}'",
                 mode.as_str()
             ),
         });
@@ -3527,5 +3766,215 @@ glow_mode = "edge"
         assert!(!json.contains("test-gem-secret-value"));
         assert!(!json.contains("test-ant-secret-value"));
         assert!(!json.contains("127.0.0.1"));
+    }
+
+    #[test]
+    fn runtime_config_validation_loopback_rejection_and_known_keys() {
+        let dir = std::env::temp_dir().join(format!("orca-rt-cfg-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // 1. Valid [runtime] section parses, normalizes thinking level, clamps timeout, and has 0 unknown keys.
+        let valid_raw = r#"
+[runtime]
+mode = "local"
+local_base_url = "http://127.0.0.1:11434/v1/"
+local_model = "ollama/qwen3:8b"
+live_model = "gemini-4-live"
+live_voice = "Aoede"
+live_thinking_level = "low"
+live_idle_timeout_secs = 999
+live_proactive_screen = true
+"#;
+        assert!(find_unknown_config_keys(valid_raw).is_empty());
+        let p_valid = dir.join("valid.toml");
+        std::fs::write(&p_valid, valid_raw).unwrap();
+        let cfg = load_config_read_only(Some(&p_valid)).unwrap();
+        assert_eq!(cfg.runtime.mode, RuntimeMode::Local);
+        assert_eq!(cfg.runtime.local_base_url, "http://127.0.0.1:11434/v1");
+        assert_eq!(cfg.runtime.local_model, "ollama/qwen3:8b");
+        assert_eq!(cfg.runtime.live_model, "gemini-4-live");
+        assert_eq!(cfg.runtime.live_voice, "Aoede");
+        assert_eq!(cfg.runtime.live_thinking_level, "LOW");
+        assert_eq!(cfg.runtime.live_idle_timeout_secs, 300);
+        assert!(cfg.runtime.live_proactive_screen);
+        assert!(is_local_runtime_configured(&cfg));
+
+        // Typo inside [runtime] is surfaced by find_unknown_config_keys.
+        let typo_keys = find_unknown_config_keys("[runtime]\nmod = \"local\"\n");
+        assert_eq!(typo_keys, vec!["runtime.mod".to_string()]);
+
+        // 2. Non-loopback local_base_url MUST fail closed in load_config!
+        for bad_url in [
+            "https://evil.example/v1",
+            "http://evil.example/v1",
+            "http://192.168.1.50:11434/v1",
+            "http://0.0.0.0:11434/v1",
+            "http://user:pw@127.0.0.1:11434/v1",
+            "http://127.0.0.1:11434/v1?leak=1",
+        ] {
+            let p_bad = dir.join("bad_url.toml");
+            std::fs::write(
+                &p_bad,
+                format!("[runtime]\nlocal_base_url = \"{bad_url}\"\n"),
+            )
+            .unwrap();
+            assert!(
+                matches!(
+                    load_config_read_only(Some(&p_bad)),
+                    Err(ConfigError::Validation { .. })
+                ),
+                "expected non-loopback local_base_url '{bad_url}' to fail validation"
+            );
+        }
+
+        // 3. Invalid live_thinking_level, live_voice, and live_model fail closed.
+        let p_bad_think = dir.join("bad_think.toml");
+        std::fs::write(
+            &p_bad_think,
+            "[runtime]\nlive_thinking_level = \"EXTREME\"\n",
+        )
+        .unwrap();
+        assert!(matches!(
+            load_config_read_only(Some(&p_bad_think)),
+            Err(ConfigError::Validation { .. })
+        ));
+
+        let p_bad_voice = dir.join("bad_voice.toml");
+        std::fs::write(
+            &p_bad_voice,
+            format!("[runtime]\nlive_voice = \"{}\"\n", "a".repeat(65)),
+        )
+        .unwrap();
+        assert!(matches!(
+            load_config_read_only(Some(&p_bad_voice)),
+            Err(ConfigError::Validation { .. })
+        ));
+
+        let p_bad_voice_chars = dir.join("bad_voice_chars.toml");
+        std::fs::write(
+            &p_bad_voice_chars,
+            "[runtime]\nlive_voice = \"bad voice!\"\n",
+        )
+        .unwrap();
+        assert!(matches!(
+            load_config_read_only(Some(&p_bad_voice_chars)),
+            Err(ConfigError::Validation { .. })
+        ));
+
+        let p_bad_live_model = dir.join("bad_live_model.toml");
+        std::fs::write(&p_bad_live_model, "[runtime]\nlive_model = \"../escape\"\n").unwrap();
+        assert!(matches!(
+            load_config_read_only(Some(&p_bad_live_model)),
+            Err(ConfigError::Validation { .. })
+        ));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn format_runtime_mode_label_and_cloud_live_readiness() {
+        let mut cfg = Config::default();
+        assert_eq!(
+            format_runtime_mode_label(RuntimeMode::Local, "Claude Sonnet 5.5", &cfg.runtime),
+            "Local · Ollama"
+        );
+        assert_eq!(
+            format_runtime_mode_label(RuntimeMode::Hybrid, "Claude Sonnet 5.5", &cfg.runtime),
+            "Hybrid · Claude Sonnet 5.5"
+        );
+        assert_eq!(
+            format_runtime_mode_label(RuntimeMode::Cloud, "Claude Sonnet 5.5", &cfg.runtime),
+            "Cloud · Gemini 4 Live"
+        );
+
+        let mut custom_rt = cfg.runtime.clone();
+        custom_rt.local_base_url = "http://127.0.0.1:1234/v1".to_string();
+        custom_rt.local_model = "local/qwen3-8b".to_string();
+        assert_eq!(
+            format_runtime_mode_label(RuntimeMode::Local, "", &custom_rt),
+            "Local · qwen3-8b"
+        );
+
+        assert!(!is_cloud_live_configured_with_env(&cfg, None, |_| None));
+        assert!(is_cloud_live_configured_with_env(&cfg, None, |k| {
+            (k == "GEMINI_API_KEY").then(|| "test-key".to_string())
+        }));
+        assert!(is_cloud_live_configured_with_env(
+            &cfg,
+            Some("startup-gem-key"),
+            |_| None
+        ));
+        cfg.gemini.api_key = Some("cfg-gem-key".to_string());
+        assert!(is_cloud_live_configured_with_env(&cfg, None, |_| None));
+    }
+
+    #[test]
+    fn persist_runtime_mode_surgical_0600_roundtrip_and_symlink_rejection() {
+        let dir = std::env::temp_dir().join(format!("orca-persist-rt-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.toml");
+
+        // 1. Updates existing [runtime] surgically while preserving comments & unrelated sections.
+        std::fs::write(
+            &path,
+            "# keep header comment\n[brain]\nprovider = \"anthropic\"\nmodel = \"claude-sonnet-5-5\"\n\n[runtime]\n# runtime comment\nmode = \"hybrid\"   # inline runtime comment\nlocal_base_url = \"http://127.0.0.1:11434/v1\"\n\n[ui]\nglow_mode = \"edge\"\n",
+        )
+        .unwrap();
+
+        for mode in [RuntimeMode::Local, RuntimeMode::Cloud, RuntimeMode::Hybrid] {
+            persist_runtime_mode(&path, mode).unwrap();
+            let raw = std::fs::read_to_string(&path).unwrap();
+            assert!(raw.contains("# keep header comment"));
+            assert!(raw.contains("# runtime comment"));
+            assert!(raw.contains("# inline runtime comment"));
+            assert!(raw.contains("glow_mode = \"edge\""));
+            assert!(raw.contains("model = \"claude-sonnet-5-5\""));
+            let reloaded = load_config_read_only(Some(&path)).unwrap();
+            assert_eq!(reloaded.runtime.mode, mode);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let perms = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+                assert_eq!(perms, 0o600);
+            }
+        }
+
+        // 2. Creates fresh file with 0600 permissions when missing.
+        let fresh = dir.join("nested").join("config.toml");
+        persist_runtime_mode(&fresh, RuntimeMode::Local).unwrap();
+        let fresh_cfg = load_config_read_only(Some(&fresh)).unwrap();
+        assert_eq!(fresh_cfg.runtime.mode, RuntimeMode::Local);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let perms = std::fs::metadata(&fresh).unwrap().permissions().mode() & 0o777;
+            assert_eq!(perms, 0o600);
+        }
+
+        // 3. Rejects symlink target & symlink parent directory without mutating target.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let real_file = dir.join("real.toml");
+            std::fs::write(&real_file, "[runtime]\nmode = \"hybrid\"\n").unwrap();
+            let link_file = dir.join("link.toml");
+            symlink(&real_file, &link_file).unwrap();
+            assert!(persist_runtime_mode(&link_file, RuntimeMode::Local).is_err());
+            assert_eq!(
+                std::fs::read_to_string(&real_file).unwrap(),
+                "[runtime]\nmode = \"hybrid\"\n"
+            );
+
+            let real_parent = dir.join("real-parent");
+            std::fs::create_dir_all(&real_parent).unwrap();
+            let link_parent = dir.join("link-parent");
+            symlink(&real_parent, &link_parent).unwrap();
+            assert!(
+                persist_runtime_mode(&link_parent.join("config.toml"), RuntimeMode::Cloud).is_err()
+            );
+            assert!(!real_parent.join("config.toml").exists());
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

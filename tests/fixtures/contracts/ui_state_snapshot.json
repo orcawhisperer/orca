@@ -339,5 +339,9 @@
       "short_label": "Haiku 4.5",
       "available": true
     }
-  ]
+  ],
+  "runtime_mode": "hybrid",
+  "runtime_mode_label": "Hybrid · Claude Haiku 5.5",
+  "local_available": true,
+  "cloud_live_available": true
 }

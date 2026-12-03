@@ -20,8 +20,8 @@ pub use crate::fs_safe::write_atomic_0600;
 use crate::ledger::Ledger;
 use crate::metrics::UiUsageSummary;
 use crate::types::{
-    GlowMode, JobEffort, JobMode, JobStatus, JobSummary, LedgerStats, RouteKind, TriggerMode,
-    TurnRecord,
+    GlowMode, JobEffort, JobMode, JobStatus, JobSummary, LedgerStats, RouteKind, RuntimeMode,
+    TriggerMode, TurnRecord,
 };
 
 /// Schema version for `~/.local/state/orca/ui_state.json`.
@@ -295,6 +295,14 @@ pub struct UiStateSnapshot {
     pub brain_label: Option<String>,
     #[serde(default)]
     pub brain_options: Vec<UiBrainOption>,
+    #[serde(default)]
+    pub runtime_mode: RuntimeMode,
+    #[serde(default)]
+    pub runtime_mode_label: String,
+    #[serde(default)]
+    pub local_available: bool,
+    #[serde(default)]
+    pub cloud_live_available: bool,
 }
 
 /// Strips control & bidi override characters, normalizes whitespace to single spaces,
@@ -829,6 +837,10 @@ impl UiStatePublisher {
             brain_model: None,
             brain_label: None,
             brain_options: Vec::new(),
+            runtime_mode: RuntimeMode::Hybrid,
+            runtime_mode_label: String::new(),
+            local_available: false,
+            cloud_live_available: false,
         };
 
         let io_lock = Arc::new(Mutex::new(0u64));
@@ -997,6 +1009,35 @@ impl UiStatePublisher {
     pub fn with_glow_mode(self: Arc<Self>, glow_mode: GlowMode) -> Arc<Self> {
         self.set_glow_mode(glow_mode);
         self
+    }
+
+    /// Updates `runtime_mode`, `runtime_mode_label`, `local_available`, and `cloud_live_available`
+    /// in `ui_state.json` without disturbing the live presence state, skipping redundant disk
+    /// writes when unchanged.
+    pub fn set_runtime_mode(
+        &self,
+        mode: RuntimeMode,
+        label: &str,
+        local_available: bool,
+        cloud_live_available: bool,
+    ) {
+        let clean_label = sanitize_bounded(label, MAX_LABEL_CHARS);
+        let snapshot = {
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if inner.snapshot.runtime_mode == mode
+                && inner.snapshot.runtime_mode_label == clean_label
+                && inner.snapshot.local_available == local_available
+                && inner.snapshot.cloud_live_available == cloud_live_available
+            {
+                return;
+            }
+            inner.snapshot.runtime_mode = mode;
+            inner.snapshot.runtime_mode_label = clean_label;
+            inner.snapshot.local_available = local_available;
+            inner.snapshot.cloud_live_available = cloud_live_available;
+            commit_snapshot(&mut inner)
+        };
+        self.dispatch_persist(snapshot);
     }
 
     pub fn path(&self) -> &Path {
@@ -2634,6 +2675,62 @@ mod tests {
         legacy.as_object_mut().unwrap().remove("glow_mode");
         let parsed: UiStateSnapshot = serde_json::from_value(legacy).unwrap();
         assert_eq!(parsed.glow_mode, GlowMode::Pill);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn runtime_mode_serializes_survives_transitions_and_defaults_on_legacy_json() {
+        let root = std::env::temp_dir().join(format!("orca-ui-rtmode-{}", uuid::Uuid::new_v4()));
+        let path = root.join("orca").join("ui_state.json");
+
+        let pub_rt = UiStatePublisher::new(
+            path.clone(),
+            Some("claude-haiku-5-5"),
+            "noop",
+            false,
+            false,
+            false,
+            None,
+        );
+        assert_eq!(pub_rt.snapshot().runtime_mode, RuntimeMode::Hybrid);
+        assert_eq!(pub_rt.snapshot().runtime_mode_label, "");
+        assert!(!pub_rt.snapshot().local_available);
+        assert!(!pub_rt.snapshot().cloud_live_available);
+
+        pub_rt.set_runtime_mode(RuntimeMode::Local, "Local · Ollama\n\u{202E}", true, false);
+        let seq_after_set = pub_rt.snapshot().seq;
+        // Redundant identical call skips disk write (seq stays unchanged).
+        pub_rt.set_runtime_mode(RuntimeMode::Local, "Local · Ollama", true, false);
+        assert_eq!(pub_rt.snapshot().seq, seq_after_set);
+
+        pub_rt.set_listening(UiTriggerMode::Ptt);
+        pub_rt.set_idle();
+        let snap = pub_rt.snapshot();
+        assert_eq!(snap.runtime_mode, RuntimeMode::Local);
+        assert_eq!(snap.runtime_mode_label, "Local · Ollama");
+        assert!(snap.local_available);
+        assert!(!snap.cloud_live_available);
+
+        let raw: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(raw["runtime_mode"], "local");
+        assert_eq!(raw["runtime_mode_label"], "Local · Ollama");
+        assert_eq!(raw["local_available"], true);
+        assert_eq!(raw["cloud_live_available"], false);
+
+        // Legacy JSON missing all 4 runtime_mode fields deserializes to safe defaults.
+        let mut legacy = raw;
+        let obj = legacy.as_object_mut().unwrap();
+        obj.remove("runtime_mode");
+        obj.remove("runtime_mode_label");
+        obj.remove("local_available");
+        obj.remove("cloud_live_available");
+        let parsed: UiStateSnapshot = serde_json::from_value(legacy).unwrap();
+        assert_eq!(parsed.runtime_mode, RuntimeMode::Hybrid);
+        assert_eq!(parsed.runtime_mode_label, "");
+        assert!(!parsed.local_available);
+        assert!(!parsed.cloud_live_available);
 
         let _ = fs::remove_dir_all(&root);
     }

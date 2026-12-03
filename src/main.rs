@@ -3,8 +3,7 @@ mod daemon;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::process::ExitCode;
-use std::str::FromStr;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -23,7 +22,8 @@ use orca::audio::{AudioDucker, AudioManager};
 use orca::browser::{ActivityCallback, BrowserManager};
 use orca::config::{
     brain_model_display_label, build_brain_options_with_env, expand_tilde,
-    find_unknown_config_keys, load_config,
+    find_unknown_config_keys, format_runtime_mode_label, is_cloud_live_configured_with_env,
+    is_local_runtime_configured, load_config,
 };
 use orca::decisions::{AuxiliaryDecisionGate, DecisionClient, TurnGate};
 use orca::discourse::SessionService;
@@ -39,9 +39,7 @@ use orca::ledger::Ledger;
 use orca::memory::{default_routines_path, RoutineStore, TimerCompletion, TimerManager};
 use orca::os_tools::detect_builtin_speaker_output_for_target;
 use orca::tts::create_tts_engine;
-use orca::types::{
-    default_config_path, default_ui_state_path, BrainConfig, BrainProviderKind, Config, JobEvent,
-};
+use orca::types::{default_config_path, default_ui_state_path, BrainConfig, Config, JobEvent};
 use orca::ui_state::{UiPublisherInit, UiStatePublisher};
 use orca::wake::{try_load_silero_vad, WakeController, WakeNotification};
 
@@ -57,8 +55,8 @@ use daemon::input::{ActiveTurn, PttSessionManager, SubmapController, WakeHoldSta
 use daemon::state::{
     build_daemon_brain_with_fallback, build_daemon_gemini_tools, build_daemon_sandbox_config,
     is_curated_brain_preset, register_daemon_scrubbed_env_vars, BrainRuntime, BrainState,
-    DaemonState, DelegationState, RuntimeBrainProviderProxy, StorageState, UiSurfaceState,
-    VoiceState,
+    DaemonState, DelegationState, RuntimeBrainProviderProxy, RuntimeModeDecisionGate, StorageState,
+    UiSurfaceState, VoiceState,
 };
 use daemon::surfaces::{
     cancel_glance_expiry, format_coalesced_announcement, load_routines_from_disk,
@@ -191,11 +189,11 @@ async fn main() -> ExitCode {
     };
 
     let (brain_provider, brain, brain_init_err) = build_daemon_brain_with_fallback(&cfg);
+    let configured_brain_provider = cfg.effective_brain_provider();
+    let configured_brain_model = cfg.effective_brain_model();
     let custom_startup_brain =
-        if !is_curated_brain_preset(brain_provider.provider_id(), brain_provider.model_id()) {
-            BrainProviderKind::from_str(brain_provider.provider_id())
-                .ok()
-                .map(|kind| (kind, brain_provider.model_id().to_string()))
+        if !is_curated_brain_preset(configured_brain_provider.as_str(), &configured_brain_model) {
+            Some((configured_brain_provider, configured_brain_model))
         } else {
             None
         };
@@ -214,6 +212,8 @@ async fn main() -> ExitCode {
         }
     }
 
+    let runtime_mode_atomic = Arc::new(AtomicU8::new(cfg.runtime.mode.to_u8()));
+
     let decision_client = Arc::new(
         match DecisionClient::new(cfg.decisions.clone(), cfg.gemini.api_key.clone()) {
             Ok(d) => d,
@@ -226,9 +226,13 @@ async fn main() -> ExitCode {
             }
         },
     );
-    let turn_gate: Arc<dyn TurnGate> = Arc::clone(&decision_client) as Arc<dyn TurnGate>;
+    let gated_decisions = Arc::new(RuntimeModeDecisionGate::new(
+        decision_client,
+        Arc::clone(&runtime_mode_atomic),
+    ));
+    let turn_gate: Arc<dyn TurnGate> = Arc::clone(&gated_decisions) as Arc<dyn TurnGate>;
     let aux_decisions: Arc<dyn AuxiliaryDecisionGate> =
-        Arc::clone(&decision_client) as Arc<dyn AuxiliaryDecisionGate>;
+        gated_decisions as Arc<dyn AuxiliaryDecisionGate>;
 
     if cli.validate_model {
         if brain.is_configured() {
@@ -357,6 +361,19 @@ async fn main() -> ExitCode {
             &initial_brain_label,
             initial_brain_options,
         );
+        let initial_runtime_label =
+            format_runtime_mode_label(cfg.runtime.mode, &initial_brain_label, &cfg.runtime);
+        let initial_local_available = is_local_runtime_configured(&cfg);
+        let initial_cloud_live_available =
+            is_cloud_live_configured_with_env(&cfg, startup_gemini_api_key.as_deref(), |k| {
+                std::env::var(k).ok()
+            });
+        ui.set_runtime_mode(
+            cfg.runtime.mode,
+            &initial_runtime_label,
+            initial_local_available,
+            initial_cloud_live_available,
+        );
     }
     let surfaces = Arc::new(SurfaceRegistry::new());
     let overlay_expiry_cancel: Arc<Mutex<Option<CancellationToken>>> = Arc::new(Mutex::new(None));
@@ -473,6 +490,7 @@ async fn main() -> ExitCode {
         .with_brain_provider(Arc::new(RuntimeBrainProviderProxy::new(Arc::clone(
             &brain_runtime,
         ))))
+        .with_shared_runtime_mode(Arc::clone(&runtime_mode_atomic))
         .with_screen_inspect_privacy_mode(cfg.ledger.privacy_mode)
         .with_memory_privacy_mode(cfg.ledger.privacy_mode);
     let routine_actions = actions.clone();
@@ -509,6 +527,7 @@ async fn main() -> ExitCode {
             browser: browser_mgr.clone(),
             aux_decisions: Arc::clone(&aux_decisions),
             brain_runtime: Arc::clone(&brain_runtime),
+            runtime_mode: Arc::clone(&runtime_mode_atomic),
             approver: browser_approver.clone(),
             active_turn: Arc::clone(&active_turn),
             sandbox_config: daemon_sandbox_cfg.clone(),
@@ -559,6 +578,7 @@ async fn main() -> ExitCode {
         tts = tts.name(),
         wake_enabled = wake.is_enabled(),
         wake_available = wake.is_available(),
+        runtime_mode = cfg.runtime.mode.as_str(),
         brain_provider = brain_provider.provider_id(),
         brain_model = brain_provider.model_id(),
         brain_configured = brain_provider.is_configured(),
@@ -594,6 +614,7 @@ async fn main() -> ExitCode {
 
     let state = Arc::new(DaemonState {
         live_config,
+        runtime_mode: runtime_mode_atomic,
         active_config_path,
         sandbox_config: daemon_sandbox_cfg,
         session_id,

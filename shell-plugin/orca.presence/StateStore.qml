@@ -70,6 +70,10 @@ Item {
   readonly property string brainLabel: snapshot.brain_label || ""
   property var brainOptions: []
   readonly property string glowMode: snapshot.glow_mode || "pill"
+  readonly property string runtimeMode: Model.normalizeRuntimeMode(snapshot.runtime_mode)
+  readonly property string runtimeModeLabel: snapshot.runtime_mode_label || ""
+  readonly property bool localAvailable: snapshot.local_available === true
+  readonly property bool cloudLiveAvailable: snapshot.cloud_live_available === true
   readonly property bool pillVisible: Model.pillVisible(snapshot)
   readonly property bool pillGlowActive: Model.pillGlowActive(snapshot)
   readonly property bool edgeGlowActive: Model.edgeGlowActive(snapshot)

@@ -1,6 +1,7 @@
 //! Validated zero-sudo action execution, backend traits, and untrusted-content wrappers.
 
 use std::fmt;
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -18,7 +19,8 @@ use crate::memory::{ActiveTimer, VoiceRoutine};
 use crate::metrics::UsageReport;
 pub use crate::tool_policy::*;
 use crate::types::{
-    Config, GeminiConfig, JobDetail, JobSummary, JobsConfig, SubmitJobRequest, ToolResult,
+    Config, GeminiConfig, JobDetail, JobSummary, JobsConfig, RuntimeMode, SubmitJobRequest,
+    ToolResult,
 };
 
 mod browser_exec;
@@ -334,6 +336,7 @@ pub struct ActionExecutor {
     pub(super) privacy_mode: bool,
     pub(super) screen_inspect_privacy_mode: bool,
     pub(super) memory_privacy_mode: bool,
+    pub(super) runtime_mode: Arc<AtomicU8>,
     pub(super) send_window_title: bool,
     pub(super) send_open_apps: bool,
     pub(super) dry_run: bool,
@@ -356,6 +359,7 @@ impl fmt::Debug for ActionExecutor {
                 &self.screen_inspect_privacy_mode,
             )
             .field("memory_privacy_mode", &self.memory_privacy_mode)
+            .field("runtime_mode", &self.current_runtime_mode())
             .field("send_window_title", &self.send_window_title)
             .field("send_open_apps", &self.send_open_apps)
             .field("dry_run", &self.dry_run)
@@ -383,6 +387,7 @@ impl ActionExecutor {
             privacy_mode,
             screen_inspect_privacy_mode: privacy_mode,
             memory_privacy_mode: privacy_mode,
+            runtime_mode: Arc::new(AtomicU8::new(RuntimeMode::Hybrid.to_u8())),
             send_window_title: false,
             send_open_apps: true,
             dry_run: false,
@@ -402,6 +407,7 @@ impl ActionExecutor {
             privacy_mode: config.ledger.privacy_mode,
             screen_inspect_privacy_mode: config.ledger.privacy_mode,
             memory_privacy_mode: config.ledger.privacy_mode,
+            runtime_mode: Arc::new(AtomicU8::new(config.runtime.mode.to_u8())),
             send_window_title: config.gemini.send_window_title,
             send_open_apps: config.gemini.send_open_apps,
             dry_run: false,
@@ -451,6 +457,24 @@ impl ActionExecutor {
     pub fn with_memory_privacy_mode(mut self, privacy_mode: bool) -> Self {
         self.memory_privacy_mode = privacy_mode;
         self
+    }
+
+    /// Sets the static [`RuntimeMode`] enforced by this executor (e.g. [`RuntimeMode::Local`]
+    /// hard-blocks cloud `web_search` and `screen_inspect`).
+    pub fn with_runtime_mode(mut self, mode: RuntimeMode) -> Self {
+        self.runtime_mode = Arc::new(AtomicU8::new(mode.to_u8()));
+        self
+    }
+
+    /// Attaches a live-swappable shared atomic [`RuntimeMode`] handle (`RuntimeMode::to_u8`).
+    pub fn with_shared_runtime_mode(mut self, mode: Arc<AtomicU8>) -> Self {
+        self.runtime_mode = mode;
+        self
+    }
+
+    /// Returns the currently active [`RuntimeMode`] observed by this executor.
+    pub fn current_runtime_mode(&self) -> RuntimeMode {
+        RuntimeMode::from_u8(self.runtime_mode.load(Ordering::Acquire))
     }
 
     /// Configures whether `get_desktop_status` may include `active_window_title` or `open_apps`

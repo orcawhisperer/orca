@@ -16,7 +16,7 @@ use tracing::{debug, warn};
 
 use crate::types::{
     BrainProviderKind, BrowserBadgesAction, GlowMode, JobDetail, JobEffort, JobMode, JobSummary,
-    LedgerStats, TurnRecord, UsageTimeframe, WakeAction,
+    LedgerStats, RuntimeMode, TurnRecord, UsageTimeframe, WakeAction,
 };
 
 /// Current wire protocol version for Unix-socket IPC between `orca-ctl` and `orcad`.
@@ -311,6 +311,12 @@ pub enum IpcRequest {
     SetGlowMode {
         mode: GlowMode,
     },
+    /// Query the live runtime execution mode (`local`, `hybrid`, or `cloud`) and readiness (`orca-ctl mode status`).
+    ModeStatus,
+    /// Switch the live runtime execution mode without restarting `orcad` and persist to `config.toml` (`orca-ctl mode set|cycle`).
+    SetMode {
+        mode: RuntimeMode,
+    },
 }
 
 /// Snapshot of live `orcad` state returned by `orca-ctl status`.
@@ -357,6 +363,8 @@ pub struct DaemonStatus {
     pub embeddings_loaded: bool,
     #[serde(default)]
     pub embeddings_vectors_total: usize,
+    #[serde(default)]
+    pub runtime_mode: RuntimeMode,
 }
 
 impl DaemonStatus {
@@ -482,6 +490,12 @@ pub enum IpcResponse {
     },
     GlowStatus {
         mode: GlowMode,
+    },
+    ModeStatus {
+        mode: RuntimeMode,
+        label: String,
+        local_available: bool,
+        cloud_live_available: bool,
     },
 }
 
@@ -945,6 +959,7 @@ mod tests {
             embeddings_available: true,
             embeddings_loaded: false,
             embeddings_vectors_total: 128,
+            runtime_mode: RuntimeMode::Hybrid,
         }
     }
 
@@ -3391,5 +3406,110 @@ mod tests {
             Err(IpcError::Io(e)) => assert_eq!(e.kind(), std::io::ErrorKind::InvalidData),
             other => panic!("expected InvalidData for non-UTF-8 frame, got {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn runtime_mode_ipc_requests_responses_and_daemon_status_round_trip() {
+        // 1. Wire JSON tags for ModeStatus and SetMode match contract exactly.
+        let req_status_json = serde_json::to_value(&IpcRequest::ModeStatus).unwrap();
+        assert_eq!(req_status_json["cmd"], "mode_status");
+        assert_eq!(
+            decode_wire_request(r#"{"cmd":"mode_status"}"#).unwrap(),
+            IpcRequest::ModeStatus
+        );
+
+        for (mode, wire) in [
+            (RuntimeMode::Local, "local"),
+            (RuntimeMode::Hybrid, "hybrid"),
+            (RuntimeMode::Cloud, "cloud"),
+        ] {
+            let req = IpcRequest::SetMode { mode };
+            let val = serde_json::to_value(&req).unwrap();
+            assert_eq!(val["cmd"], "set_mode");
+            assert_eq!(val["mode"], wire);
+            let encoded = String::from_utf8(encode_wire_request(&req).unwrap()).unwrap();
+            assert_eq!(decode_wire_request(encoded.trim()).unwrap(), req);
+        }
+        assert!(decode_wire_request(r#"{"cmd":"set_mode","mode":"invalid"}"#).is_err());
+
+        // 2. DaemonStatus defaults runtime_mode to Hybrid on legacy payloads missing the field.
+        let mut legacy_status = serde_json::to_value(sample_daemon_status(Some("gemini"))).unwrap();
+        legacy_status
+            .as_object_mut()
+            .unwrap()
+            .remove("runtime_mode");
+        let parsed_legacy: DaemonStatus = serde_json::from_value(legacy_status).unwrap();
+        assert_eq!(parsed_legacy.runtime_mode, RuntimeMode::Hybrid);
+
+        // 3. Full live Unix socket round-trip for ModeStatus & SetMode.
+        let (dir, sock) = temp_socket_path("runtime-mode");
+        let server = IpcServer::bind(&sock).await.unwrap();
+        let shutdown = CancellationToken::new();
+        let srv_shutdown = shutdown.clone();
+        let handle = tokio::spawn(async move {
+            server
+                .serve(srv_shutdown, |req| async move {
+                    match req {
+                        IpcRequest::ModeStatus => IpcResponse::ModeStatus {
+                            mode: RuntimeMode::Hybrid,
+                            label: "Hybrid · Claude Haiku 5.5".to_string(),
+                            local_available: true,
+                            cloud_live_available: true,
+                        },
+                        IpcRequest::SetMode { mode } => IpcResponse::ModeStatus {
+                            mode,
+                            label: format!("{} · Test", mode.display_label()),
+                            local_available: true,
+                            cloud_live_available: false,
+                        },
+                        other => IpcResponse::Error {
+                            message: format!("unexpected: {other:?}"),
+                        },
+                    }
+                })
+                .await
+                .unwrap();
+        });
+
+        let client = IpcClient::new(&sock);
+        match client.send(&IpcRequest::ModeStatus).await.unwrap() {
+            IpcResponse::ModeStatus {
+                mode,
+                label,
+                local_available,
+                cloud_live_available,
+            } => {
+                assert_eq!(mode, RuntimeMode::Hybrid);
+                assert_eq!(label, "Hybrid · Claude Haiku 5.5");
+                assert!(local_available);
+                assert!(cloud_live_available);
+            }
+            other => panic!("expected ModeStatus, got {other:?}"),
+        }
+
+        match client
+            .send(&IpcRequest::SetMode {
+                mode: RuntimeMode::Local,
+            })
+            .await
+            .unwrap()
+        {
+            IpcResponse::ModeStatus {
+                mode,
+                label,
+                local_available,
+                cloud_live_available,
+            } => {
+                assert_eq!(mode, RuntimeMode::Local);
+                assert_eq!(label, "Local · Test");
+                assert!(local_available);
+                assert!(!cloud_live_available);
+            }
+            other => panic!("expected ModeStatus, got {other:?}"),
+        }
+
+        shutdown.cancel();
+        handle.await.unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

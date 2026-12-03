@@ -199,6 +199,10 @@ assert.equal(parsedState.brain_label, "Gemini 3.5 Flash Lite");
 assert.equal(parsedState.brain_options.length, 2);
 assert.equal(parsedState.brain_options[0].provider, "gemini");
 assert.equal(parsedState.brain_options[1].provider, "anthropic");
+assert.equal(parsedState.runtime_mode, "hybrid");
+assert.equal(parsedState.runtime_mode_label, "Hybrid · Claude Haiku 5.5");
+assert.equal(parsedState.local_available, true);
+assert.equal(parsedState.cloud_live_available, true);
 
 // shouldApplySnapshot monotonicity & daemon-restart handling
 assert.equal(

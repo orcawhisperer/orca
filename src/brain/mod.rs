@@ -19,7 +19,7 @@ use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 use tracing::warn;
 
-use crate::types::{BrainProviderKind, Config};
+use crate::types::{BrainProviderKind, Config, RuntimeMode};
 
 pub use anthropic::{AnthropicConfig, AnthropicProvider};
 pub use gemini::{tool_specs_to_gemini_tools, GeminiClient, GeminiProvider};
@@ -110,6 +110,56 @@ pub(crate) fn validate_provider_base_url(
             "{provider_name}.api_base_url has unsupported scheme '{other}' (expected https://)"
         ))),
     }
+}
+
+/// Validates and normalizes a strictly-loopback base URL (`127.0.0.1`, `::1`, or `localhost`).
+///
+/// Used by [`build_brain_for_runtime_mode`] and config validation to enforce hard zero-cloud
+/// isolation in [`RuntimeMode::Local`]: rejects ANY non-loopback host (including `https://`
+/// remote endpoints, `0.0.0.0`, LAN IPs, or lookalike domains), embedded credentials, query
+/// parameters, fragments, and schemes other than `http` / `https`.
+pub fn validate_strict_loopback_base_url(
+    base_url: &str,
+    field_name: &str,
+) -> Result<String, BrainError> {
+    let normalized = base_url.trim().trim_end_matches('/');
+    if normalized.is_empty() {
+        return Err(BrainError::ClientInit(format!(
+            "{field_name} cannot be empty"
+        )));
+    }
+
+    let parsed = url::Url::parse(normalized)
+        .map_err(|e| BrainError::ClientInit(format!("invalid {field_name} '{normalized}': {e}")))?;
+
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err(BrainError::ClientInit(format!(
+            "{field_name} has unsupported scheme '{}' (expected http:// or https:// on loopback)",
+            parsed.scheme()
+        )));
+    }
+    if parsed.host().is_none() {
+        return Err(BrainError::ClientInit(format!(
+            "{field_name} must include a loopback host"
+        )));
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(BrainError::ClientInit(format!(
+            "{field_name} must not contain embedded credentials"
+        )));
+    }
+    if parsed.query().is_some() || parsed.fragment().is_some() {
+        return Err(BrainError::ClientInit(format!(
+            "{field_name} must not contain query parameters or fragments"
+        )));
+    }
+    if !is_loopback_url(&parsed) {
+        return Err(BrainError::ClientInit(format!(
+            "{field_name} must target a strict loopback host (127.0.0.1, ::1, or localhost); refusing non-loopback endpoint"
+        )));
+    }
+
+    Ok(normalized.to_string())
 }
 
 /// Builds a hardened persistent HTTP/2 `reqwest::Client` for a brain provider.
@@ -545,6 +595,55 @@ pub fn build_brain_from_config(
     Ok((provider, orchestrator))
 }
 
+/// Builds the active [`BrainProvider`] and [`BrainOrchestrator`] respecting `[runtime].mode`.
+///
+/// - [`RuntimeMode::Local`]: enforces hard zero-cloud isolation by constructing ONLY a strictly
+///   loopback [`OpenAiCompatProvider`] targeting `cfg.runtime.local_base_url` and
+///   `cfg.runtime.local_model` with zero cloud API keys and `vision = false` /
+///   `native_web_search = false`. Refuses any non-loopback `local_base_url` fail-closed.
+/// - [`RuntimeMode::Hybrid`] / [`RuntimeMode::Cloud`]: delegates to [`build_brain_from_config`],
+///   keeping `Cloud` mode cleanly functional via the active brain until live-audio transport plugs
+///   into `cfg.runtime.mode == RuntimeMode::Cloud`.
+pub fn build_brain_for_runtime_mode(
+    cfg: &Config,
+) -> Result<(Arc<dyn BrainProvider>, Arc<BrainOrchestrator>), BrainError> {
+    if cfg.runtime.mode == RuntimeMode::Local {
+        let local_base_url = validate_strict_loopback_base_url(
+            &cfg.runtime.local_base_url,
+            "runtime.local_base_url",
+        )?;
+        let defaults = OpenAiCompatConfig::default();
+        let provider: Arc<dyn BrainProvider> =
+            Arc::new(OpenAiCompatProvider::new(OpenAiCompatConfig {
+                api_key: None,
+                model: cfg.runtime.local_model.trim().to_string(),
+                api_base_url: local_base_url,
+                timeout_secs: cfg.effective_brain_timeout_secs(),
+                max_output_tokens: cfg
+                    .brain
+                    .max_output_tokens
+                    .unwrap_or(defaults.max_output_tokens),
+                vision: false,
+            })?);
+        let orchestrator_cfg = OrchestratorConfig {
+            max_history_turns: cfg.effective_brain_max_history_turns(),
+            history_idle_reset_secs: cfg.effective_brain_history_idle_reset_secs(),
+            max_tool_rounds: cfg.gemini.max_tool_rounds,
+            system_prompt: cfg.effective_brain_system_prompt().map(str::to_string),
+            send_window_title: cfg.effective_brain_send_window_title(),
+            send_open_apps: cfg.gemini.send_open_apps,
+            allowed_url_hosts: cfg.gemini.allowed_url_hosts.clone(),
+        };
+        let orchestrator = Arc::new(BrainOrchestrator::with_provider(
+            Arc::clone(&provider),
+            orchestrator_cfg,
+        ));
+        return Ok((provider, orchestrator));
+    }
+
+    build_brain_from_config(cfg)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -841,5 +940,77 @@ mod tests {
             started.elapsed() < Duration::from_millis(500),
             "retry sleep must abort promptly on cancel"
         );
+    }
+
+    #[test]
+    fn build_brain_for_runtime_mode_enforces_strict_loopback_in_local_mode() {
+        // 1. Even with cloud Anthropic configured in [brain], Local mode builds ONLY loopback OpenAiCompatProvider.
+        let mut cfg = Config::default();
+        cfg.brain.provider = Some(BrainProviderKind::Anthropic);
+        cfg.brain.model = Some("claude-sonnet-5-5".to_string());
+        cfg.brain.api_key = Some("sk-ant-do-not-use-in-local".to_string());
+        cfg.runtime.mode = RuntimeMode::Local;
+        cfg.runtime.local_base_url = "http://127.0.0.1:11434/v1/".to_string();
+        cfg.runtime.local_model = "ollama/qwen3:8b".to_string();
+
+        let (provider, orch) = build_brain_for_runtime_mode(&cfg).unwrap();
+        assert_eq!(provider.provider_id(), "openai_compatible");
+        assert_eq!(provider.model_id(), "ollama/qwen3:8b");
+        assert_eq!(orch.model_id(), "ollama/qwen3:8b");
+        assert!(provider.is_configured());
+        assert!(provider.capabilities().is_local);
+        assert!(!provider.capabilities().native_web_search);
+        assert!(!provider.capabilities().vision);
+
+        // Loopback IPv6 & localhost are accepted.
+        for ok_url in [
+            "http://127.0.0.1:11434/v1",
+            "http://[::1]:11434/v1",
+            "http://localhost:11434/v1",
+            "https://127.0.0.1:8443/v1",
+        ] {
+            let mut ok_cfg = cfg.clone();
+            ok_cfg.runtime.local_base_url = ok_url.to_string();
+            let (p, _) = build_brain_for_runtime_mode(&ok_cfg)
+                .unwrap_or_else(|e| panic!("expected loopback URL '{ok_url}' to succeed: {e}"));
+            assert!(p.capabilities().is_local);
+        }
+
+        // 2. Non-loopback or unsafe URLs MUST be rejected fail-closed in Local mode!
+        for bad_url in [
+            "https://evil.example/v1",
+            "http://evil.example/v1",
+            "https://api.openai.com/v1",
+            "http://0.0.0.0:11434/v1",
+            "http://192.168.1.10:11434/v1",
+            "http://169.254.169.254/latest",
+            "http://localhost.evil.example/v1",
+            "http://user:pass@127.0.0.1:11434/v1",
+            "http://127.0.0.1:11434/v1?x=1",
+            "http://127.0.0.1:11434/v1#frag",
+            "file:///etc/passwd",
+            "",
+        ] {
+            let mut bad_cfg = cfg.clone();
+            bad_cfg.runtime.local_base_url = bad_url.to_string();
+            assert!(
+                matches!(
+                    build_brain_for_runtime_mode(&bad_cfg),
+                    Err(BrainError::ClientInit(_))
+                ),
+                "Local mode MUST reject non-loopback/unsafe URL '{bad_url}'"
+            );
+        }
+
+        // 3. Hybrid and Cloud modes use the configured [brain] provider cleanly.
+        cfg.runtime.mode = RuntimeMode::Hybrid;
+        let (hybrid_provider, _) = build_brain_for_runtime_mode(&cfg).unwrap();
+        assert_eq!(hybrid_provider.provider_id(), "anthropic");
+        assert_eq!(hybrid_provider.model_id(), "claude-sonnet-5-5");
+
+        cfg.runtime.mode = RuntimeMode::Cloud;
+        let (cloud_provider, _) = build_brain_for_runtime_mode(&cfg).unwrap();
+        assert_eq!(cloud_provider.provider_id(), "anthropic");
+        assert_eq!(cloud_provider.model_id(), "claude-sonnet-5-5");
     }
 }

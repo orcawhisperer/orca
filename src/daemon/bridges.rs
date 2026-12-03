@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, SystemTime};
 
@@ -57,7 +57,8 @@ use orca::metrics::{
 };
 use orca::proc::tokio_command;
 use orca::types::{
-    EmbeddingsConfig, JobDetail, JobMode, JobSummary, JobsConfig, SubmitJobRequest, ToolResult,
+    EmbeddingsConfig, JobDetail, JobMode, JobSummary, JobsConfig, RuntimeMode, SubmitJobRequest,
+    ToolResult,
 };
 use orca::ui_state::UiStatePublisher;
 
@@ -1361,6 +1362,7 @@ pub(crate) struct DaemonBrowserBridge {
     pub(crate) browser: BrowserManager,
     pub(crate) aux_decisions: Arc<dyn AuxiliaryDecisionGate>,
     pub(crate) brain_runtime: Arc<RwLock<BrainRuntime>>,
+    pub(crate) runtime_mode: Arc<AtomicU8>,
     pub(crate) approver: DaemonBrowserApprovalRequester,
     pub(crate) active_turn: Arc<Mutex<Option<ActiveTurn>>>,
     pub(crate) sandbox_config: SandboxConfig,
@@ -1467,6 +1469,8 @@ impl BrowserToolBackend for DaemonBrowserBridge {
                 .unwrap_or_else(|e| e.into_inner())
                 .provider,
         );
+        let is_local_mode =
+            RuntimeMode::from_u8(self.runtime_mode.load(Ordering::Acquire)) == RuntimeMode::Local;
         self.browser
             .run_goal_with_options(
                 goal,
@@ -1477,7 +1481,7 @@ impl BrowserToolBackend for DaemonBrowserBridge {
                         .filter(|s| !s.is_empty())
                         .map(str::to_string),
                     new_tab: Some(new_tab),
-                    privacy_mode: self.browser.privacy_mode(),
+                    privacy_mode: self.browser.privacy_mode() || is_local_mode,
                 },
                 self.aux_decisions.as_ref(),
                 active_brain.as_ref(),

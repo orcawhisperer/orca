@@ -5,10 +5,13 @@
 //! All locks inside [`DaemonState`] follow a strict acyclic hierarchy to guarantee zero deadlocks,
 //! zero lock-order inversions, and zero `std::sync::{Mutex, RwLock}` guards held across `.await`:
 //!
-//! - **Level 0 — Coarse async serialization gates (`tokio::sync::Mutex`, never nested with each other,
-//!   never acquired while holding any Level 1–3 sync lock):**
-//!   - [`DaemonState::config_swap_lock`] — serializes live brain / glow swaps and `config.toml` writes.
-//!   - [`BrainState::turn_mutex`] — serializes voice/CLI turns, bare-wake prompts, and announcements.
+//! - **Level 0 — Coarse async serialization gates (`tokio::sync::Mutex`, never acquired while
+//!   holding any Level 1–3 sync lock):**
+//!   - **Strict pair order (`0a -> 0b`):** [`BrainState::turn_mutex`] (`0a`, serializing voice/CLI
+//!     turns, bare-wake prompts, and announcements) may acquire [`DaemonState::config_swap_lock`]
+//!     (`0b`, serializing live brain / glow / runtime-mode swaps and `config.toml` writes) during
+//!     Tier-0 voice mode switching; `config_swap_lock` NEVER acquires `turn_mutex`, `ptt`, or
+//!     `wake_hold`.
 //!   - [`VoiceState::ptt`] (`PttSessionManager::session`) — serializes PTT hold/toggle/cancel sessions.
 //!   - [`VoiceState::wake_hold`] (`WakeHoldState::inner`) — serializes wake-hold transitions (never held across `.await`).
 //! - **Level 1 — Short-lived atomic snapshot locks (`std::sync::RwLock`, never held across `.await`,
@@ -38,7 +41,7 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -56,18 +59,25 @@ use orca::actions::{
 use orca::asr::AsrEngine;
 use orca::audio::{AudioDucker, AudioManager};
 use orca::brain::{
-    build_brain_from_config, BrainCapabilities, BrainError, BrainJsonOutput, BrainJsonRequest,
-    BrainOrchestrator, BrainProvider, BrainRoundOutput, BrainRoundRequest, BrainTextOutput,
-    BrainVisionOutput, BrainVisionRequest, BrainWebSearchOutput, BrainWebSearchRequest,
-    CachingMode, GeminiProvider, ModelInfo, OrchestratorConfig,
+    build_brain_for_runtime_mode, build_brain_from_config, BrainCapabilities, BrainError,
+    BrainJsonOutput, BrainJsonRequest, BrainOrchestrator, BrainProvider, BrainRoundOutput,
+    BrainRoundRequest, BrainTextOutput, BrainVisionOutput, BrainVisionRequest,
+    BrainWebSearchOutput, BrainWebSearchRequest, CachingMode, GeminiProvider, ModelInfo,
+    OrchestratorConfig,
 };
 use orca::browser::BrowserManager;
 use orca::config::{
     brain_model_display_label, build_brain_options_with_env, build_candidate_brain_config,
+    format_runtime_mode_label, is_cloud_live_configured_with_env, is_local_runtime_configured,
     is_shell_presence_plugin_present, persist_brain_selection, persist_glow_mode,
-    should_send_desktop_toast, validate_brain_model_id, CURATED_BRAIN_PRESETS,
+    persist_runtime_mode, should_send_desktop_toast, validate_brain_model_id, validate_config,
+    CURATED_BRAIN_PRESETS,
 };
-use orca::decisions::{AuxiliaryDecisionGate, TurnGate};
+use orca::decisions::{
+    AuxiliaryDecisionGate, BrowserStepDecisionInput, BrowserStepVerdict, CrashTriageVerdict,
+    DecisionClient, DecisionError, ScreenshotSafetyVerdict, TurnGate, TurnGateInput,
+    TurnGateVerdict,
+};
 use orca::discourse::{PriorJobHint, SessionService, MAX_PRIOR_CONTEXT_JOBS};
 use orca::embed::{EmbeddingBackend, OnnxEmbedder};
 use orca::events::CrashTriageTracker;
@@ -84,7 +94,7 @@ use orca::metrics::{
 use orca::proc::{register_extra_scrubbed_env_var, tokio_command};
 use orca::types::{
     BrainConfig, BrainProviderKind, Config, GeminiConfig, GlowMode, JobDetail, JobSummary,
-    ToolSpec, TtsEngine,
+    RuntimeMode, ToolSpec, TtsEngine,
 };
 use orca::ui_state::{UiBrainOption, UiStatePublisher, MAX_RECENT_JOBS};
 use orca::wake::{SileroVadSession, WakeController};
@@ -148,8 +158,9 @@ pub(crate) fn register_daemon_scrubbed_env_vars(cfg: &Config) {
 }
 
 /// Constructs the active [`BrainProvider`] and [`BrainOrchestrator`] via
-/// [`build_brain_from_config`], falling back cleanly to an unconfigured Tier-0-only Gemini client
-/// if `[brain]` configuration is malformed so `orcad` still boots safely for local Tier-0 commands.
+/// [`build_brain_for_runtime_mode`], falling back cleanly to an unconfigured Tier-0-only client
+/// if configuration is malformed so `orcad` still boots safely for local Tier-0 commands with zero
+/// unintended network calls.
 pub(crate) fn build_daemon_brain_with_fallback(
     cfg: &Config,
 ) -> (
@@ -157,7 +168,7 @@ pub(crate) fn build_daemon_brain_with_fallback(
     Arc<BrainOrchestrator>,
     Option<String>,
 ) {
-    match build_brain_from_config(cfg) {
+    match build_brain_for_runtime_mode(cfg) {
         Ok((provider, orchestrator)) => (provider, orchestrator, None),
         Err(err) => {
             let err_msg = err.to_string();
@@ -175,6 +186,131 @@ pub(crate) fn build_daemon_brain_with_fallback(
             ));
             (fallback_provider, fallback_orch, Some(err_msg))
         }
+    }
+}
+
+/// Live runtime-mode wrapper over [`TurnGate`] and [`AuxiliaryDecisionGate`] enforcing hard
+/// zero-cloud isolation whenever [`RuntimeMode::Local`] is active: reports `is_available() == false`
+/// and returns `Err(DecisionError::Disabled)` for every Decisions API call without touching the
+/// network.
+pub(crate) struct RuntimeModeDecisionGate {
+    inner_turn: Arc<dyn TurnGate>,
+    inner_aux: Arc<dyn AuxiliaryDecisionGate>,
+    runtime_mode: Arc<AtomicU8>,
+}
+
+impl RuntimeModeDecisionGate {
+    pub(crate) fn new(client: Arc<DecisionClient>, runtime_mode: Arc<AtomicU8>) -> Self {
+        let inner_turn: Arc<dyn TurnGate> = Arc::clone(&client) as Arc<dyn TurnGate>;
+        let inner_aux: Arc<dyn AuxiliaryDecisionGate> = client as Arc<dyn AuxiliaryDecisionGate>;
+        Self {
+            inner_turn,
+            inner_aux,
+            runtime_mode,
+        }
+    }
+
+    fn is_local(&self) -> bool {
+        RuntimeMode::from_u8(self.runtime_mode.load(Ordering::Acquire)) == RuntimeMode::Local
+    }
+}
+
+#[async_trait]
+impl TurnGate for RuntimeModeDecisionGate {
+    fn backend_id(&self) -> &'static str {
+        if self.is_local() {
+            "local_blocked"
+        } else {
+            self.inner_turn.backend_id()
+        }
+    }
+
+    fn model_id(&self) -> &str {
+        if self.is_local() {
+            "disabled"
+        } else {
+            self.inner_turn.model_id()
+        }
+    }
+
+    fn is_available(&self) -> bool {
+        !self.is_local() && self.inner_turn.is_available()
+    }
+
+    async fn evaluate_turn_cancellable(
+        &self,
+        req: &TurnGateInput,
+        cancel: &CancellationToken,
+    ) -> Result<TurnGateVerdict, DecisionError> {
+        if self.is_local() {
+            return Err(DecisionError::Disabled);
+        }
+        self.inner_turn.evaluate_turn_cancellable(req, cancel).await
+    }
+}
+
+#[async_trait]
+impl AuxiliaryDecisionGate for RuntimeModeDecisionGate {
+    fn backend_id(&self) -> &'static str {
+        if self.is_local() {
+            "local_blocked"
+        } else {
+            self.inner_aux.backend_id()
+        }
+    }
+
+    fn model_id(&self) -> &str {
+        if self.is_local() {
+            "disabled"
+        } else {
+            self.inner_aux.model_id()
+        }
+    }
+
+    fn is_available(&self) -> bool {
+        !self.is_local() && self.inner_aux.is_available()
+    }
+
+    async fn evaluate_browser_step(
+        &self,
+        input: &BrowserStepDecisionInput,
+        cancel: &CancellationToken,
+    ) -> Result<BrowserStepVerdict, DecisionError> {
+        if self.is_local() {
+            return Err(DecisionError::Disabled);
+        }
+        self.inner_aux.evaluate_browser_step(input, cancel).await
+    }
+
+    async fn evaluate_screenshot_safety(
+        &self,
+        image_b64: &str,
+        mime_type: &str,
+        proposed_action: &str,
+        cancel: &CancellationToken,
+    ) -> Result<ScreenshotSafetyVerdict, DecisionError> {
+        if self.is_local() {
+            return Err(DecisionError::Disabled);
+        }
+        self.inner_aux
+            .evaluate_screenshot_safety(image_b64, mime_type, proposed_action, cancel)
+            .await
+    }
+
+    async fn evaluate_crash(
+        &self,
+        comm: &str,
+        exe: &str,
+        signal: &str,
+        backtrace_excerpt: &str,
+        cancel: &CancellationToken,
+    ) -> Result<CrashTriageVerdict, DecisionError> {
+        if self.is_local() {
+            return Err(DecisionError::Disabled);
+        }
+        self.inner_aux
+            .evaluate_crash(comm, exe, signal, backtrace_excerpt, cancel)
+            .await
     }
 }
 
@@ -406,6 +542,13 @@ where
         }
     };
 
+    if base_cfg.runtime.mode == RuntimeMode::Local && !new_provider.capabilities().is_local {
+        return IpcResponse::Error {
+            message: "Local mode is active — cloud brain providers are blocked. Switch to Hybrid or Cloud mode first."
+                .to_string(),
+        };
+    }
+
     if !new_provider.is_configured() {
         let env_hint = candidate
             .effective_brain_api_key_env()
@@ -481,6 +624,17 @@ where
         &label,
         options.clone(),
     );
+    let runtime_label =
+        format_runtime_mode_label(candidate_arc.runtime.mode, &label, &candidate_arc.runtime);
+    let local_available = is_local_runtime_configured(&candidate_arc);
+    let cloud_live_available =
+        is_cloud_live_configured_with_env(&candidate_arc, startup_gemini_api_key, &get_env);
+    ui.set_runtime_mode(
+        candidate_arc.runtime.mode,
+        &runtime_label,
+        local_available,
+        cloud_live_available,
+    );
     info!(
         provider = %active_provider_id,
         model = %active_model_id,
@@ -526,6 +680,177 @@ pub(crate) async fn swap_glow_mode_live(
     ui.set_glow_mode(mode);
     info!(glow_mode = mode.as_str(), "Updated presence glow mode live");
     IpcResponse::GlowStatus { mode }
+}
+
+pub(crate) struct SwapRuntimeModeLiveCtx<'a> {
+    pub(crate) brain_runtime: &'a Arc<RwLock<BrainRuntime>>,
+    pub(crate) live_config: &'a Arc<RwLock<Arc<Config>>>,
+    pub(crate) runtime_mode: &'a Arc<AtomicU8>,
+    pub(crate) startup_brain_cfg: &'a BrainConfig,
+    pub(crate) startup_gemini_api_key: Option<&'a str>,
+    pub(crate) custom_startup_brain: Option<&'a (BrainProviderKind, String)>,
+    pub(crate) config_path: &'a Path,
+    pub(crate) thread_expiry_cancel: &'a Arc<Mutex<Option<CancellationToken>>>,
+    pub(crate) session: &'a Arc<Mutex<SessionService>>,
+    pub(crate) last_file_results: &'a Arc<Mutex<Option<RecentFileSearchContext>>>,
+    pub(crate) ui: &'a Arc<UiStatePublisher>,
+}
+
+pub(crate) async fn swap_runtime_mode_live_with_env<F>(
+    ctx: SwapRuntimeModeLiveCtx<'_>,
+    target_mode: RuntimeMode,
+    get_env: F,
+) -> IpcResponse
+where
+    F: Fn(&str) -> Option<String>,
+{
+    let SwapRuntimeModeLiveCtx {
+        brain_runtime,
+        live_config,
+        runtime_mode,
+        startup_brain_cfg,
+        startup_gemini_api_key,
+        custom_startup_brain,
+        config_path,
+        thread_expiry_cancel,
+        session,
+        last_file_results,
+        ui,
+    } = ctx;
+
+    let base_cfg = Arc::clone(&*live_config.read().unwrap_or_else(|e| e.into_inner()));
+    let mut candidate = (*base_cfg).clone();
+    candidate.runtime.mode = target_mode;
+    if let Err(reason) = validate_config(&mut candidate) {
+        return IpcResponse::Error { message: reason };
+    }
+
+    let local_available = is_local_runtime_configured(&candidate);
+    let cloud_live_available =
+        is_cloud_live_configured_with_env(&candidate, startup_gemini_api_key, &get_env);
+
+    if target_mode == RuntimeMode::Local && !local_available {
+        return IpcResponse::Error {
+            message: "Local mode requires a valid loopback [runtime].local_base_url and [runtime].local_model in config.toml."
+                .to_string(),
+        };
+    }
+    if target_mode == RuntimeMode::Cloud && !cloud_live_available {
+        return IpcResponse::Error {
+            message: "Cloud mode requires GEMINI_API_KEY — add GEMINI_API_KEY=... to ~/.config/orca/env and restart orcad."
+                .to_string(),
+        };
+    }
+
+    let (new_provider, new_orchestrator) = match build_brain_for_runtime_mode(&candidate) {
+        Ok(pair) => pair,
+        Err(err) => {
+            return IpcResponse::Error {
+                message: format!(
+                    "failed to initialize brain for {} mode: {err}",
+                    target_mode.display_label()
+                ),
+            };
+        }
+    };
+
+    let (prev_provider_id, prev_model_id) = {
+        let rt = brain_runtime.read().unwrap_or_else(|e| e.into_inner());
+        (
+            rt.provider.provider_id().to_string(),
+            rt.provider.model_id().to_string(),
+        )
+    };
+    let entering_or_leaving_local =
+        (base_cfg.runtime.mode == RuntimeMode::Local) != (target_mode == RuntimeMode::Local);
+    let brain_changed = entering_or_leaving_local
+        || prev_provider_id != new_provider.provider_id()
+        || prev_model_id != new_provider.model_id();
+
+    // Persist atomically to config.toml BEFORE mutating in-memory handles so disk and memory
+    // stay strictly synchronized if config.toml is unwritable or symlinked.
+    let persist_path = config_path.to_path_buf();
+    match tokio::task::spawn_blocking(move || persist_runtime_mode(&persist_path, target_mode))
+        .await
+    {
+        Ok(Ok(())) => {}
+        Ok(Err(err)) => {
+            return IpcResponse::Error {
+                message: format!("failed to persist runtime mode to config.toml: {err}"),
+            };
+        }
+        Err(err) => {
+            return IpcResponse::Error {
+                message: format!("runtime mode persistence task failed: {err}"),
+            };
+        }
+    }
+
+    // When entering Local mode, flip the atomic runtime_mode gate FIRST so no concurrent task
+    // (e.g. crash triage or tool execution) can slip a cloud call through during the swap;
+    // when leaving Local mode, install the restored brain/config before lifting the gate.
+    if target_mode == RuntimeMode::Local {
+        runtime_mode.store(target_mode.to_u8(), Ordering::Release);
+    }
+    if brain_changed {
+        let mut rt = brain_runtime.write().unwrap_or_else(|e| e.into_inner());
+        rt.provider = Arc::clone(&new_provider);
+        rt.orchestrator = Arc::clone(&new_orchestrator);
+    }
+    let candidate_arc = Arc::new(candidate);
+    {
+        let mut cfg_guard = live_config.write().unwrap_or_else(|e| e.into_inner());
+        *cfg_guard = Arc::clone(&candidate_arc);
+    }
+    if target_mode != RuntimeMode::Local {
+        runtime_mode.store(target_mode.to_u8(), Ordering::Release);
+    }
+    if brain_changed {
+        reset_in_memory_thread_state(thread_expiry_cancel, session, last_file_results, ui);
+    }
+
+    let (active_provider_id, active_model_id) = {
+        let rt = brain_runtime.read().unwrap_or_else(|e| e.into_inner());
+        (
+            rt.provider.provider_id().to_string(),
+            rt.provider.model_id().to_string(),
+        )
+    };
+    let (active_brain_label, _) = brain_model_display_label(&active_provider_id, &active_model_id);
+    if brain_changed {
+        let options = build_brain_options_with_env(
+            &candidate_arc,
+            Some(startup_brain_cfg),
+            startup_gemini_api_key,
+            custom_startup_brain,
+            (&active_provider_id, &active_model_id),
+            &get_env,
+        );
+        ui.set_brain_state(
+            &active_provider_id,
+            &active_model_id,
+            &active_brain_label,
+            options,
+        );
+    }
+    let label = format_runtime_mode_label(target_mode, &active_brain_label, &candidate_arc.runtime);
+    ui.set_runtime_mode(target_mode, &label, local_available, cloud_live_available);
+
+    info!(
+        runtime_mode = target_mode.as_str(),
+        label = %label,
+        provider = %active_provider_id,
+        model = %active_model_id,
+        brain_changed,
+        "Switched runtime mode live"
+    );
+
+    IpcResponse::ModeStatus {
+        mode: target_mode,
+        label,
+        local_available,
+        cloud_live_available,
+    }
 }
 
 /// Builds the Gemini tool declaration set for the daemon, applying `privacy_mode` filtering
@@ -635,6 +960,7 @@ pub(crate) struct DelegationState {
 /// invariants across all `AsyncMutex`, `RwLock`, and `Mutex` fields.
 pub(crate) struct DaemonState {
     pub(crate) live_config: Arc<RwLock<Arc<Config>>>,
+    pub(crate) runtime_mode: Arc<AtomicU8>,
     pub(crate) active_config_path: PathBuf,
     pub(crate) sandbox_config: SandboxConfig,
     pub(crate) session_id: String,
@@ -1211,6 +1537,48 @@ impl DaemonState {
         .await
     }
 
+    pub(crate) fn handle_mode_status(&self) -> IpcResponse {
+        let cfg = self.config_snapshot();
+        let provider = self.current_brain_provider();
+        let (brain_label, _) =
+            brain_model_display_label(provider.provider_id(), provider.model_id());
+        let label = format_runtime_mode_label(cfg.runtime.mode, &brain_label, &cfg.runtime);
+        let local_available = is_local_runtime_configured(&cfg);
+        let cloud_live_available = is_cloud_live_configured_with_env(
+            &cfg,
+            self.brain.startup_gemini_api_key.as_deref(),
+            |k| std::env::var(k).ok(),
+        );
+        IpcResponse::ModeStatus {
+            mode: cfg.runtime.mode,
+            label,
+            local_available,
+            cloud_live_available,
+        }
+    }
+
+    pub(crate) async fn handle_set_mode(&self, mode: RuntimeMode) -> IpcResponse {
+        let _swap_guard = self.config_swap_lock.lock().await;
+        swap_runtime_mode_live_with_env(
+            SwapRuntimeModeLiveCtx {
+                brain_runtime: &self.brain.brain_runtime,
+                live_config: &self.live_config,
+                runtime_mode: &self.runtime_mode,
+                startup_brain_cfg: &self.brain.startup_brain_cfg,
+                startup_gemini_api_key: self.brain.startup_gemini_api_key.as_deref(),
+                custom_startup_brain: self.brain.custom_startup_brain.as_ref(),
+                config_path: &self.active_config_path,
+                thread_expiry_cancel: &self.brain.thread_expiry_cancel,
+                session: &self.brain.session,
+                last_file_results: &self.brain.last_file_results,
+                ui: &self.ui.publisher,
+            },
+            mode,
+            |k| std::env::var(k).ok(),
+        )
+        .await
+    }
+
     pub(crate) async fn status_async(&self) -> DaemonStatus {
         let mut wake_note = self.voice.wake.status_note();
         if wake_note.is_none() {
@@ -1275,6 +1643,7 @@ impl DaemonState {
             embeddings_available,
             embeddings_loaded,
             embeddings_vectors_total,
+            runtime_mode: self.config_snapshot().runtime.mode,
         }
     }
 }

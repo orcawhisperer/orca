@@ -2503,4 +2503,192 @@ assert.equal(ctx.normalizeRoute("gemini_flash"), "brain");
 assert.equal(ctx.normalizeRoute("t0_fixed"), "t0_fixed");
 assert.equal(ctx.normalizeRoute("evil"), "");
 
-console.log(`PASS: ${qmlFiles.length} QML files + Model.js A2UI v1.1/glance/usage/file-index/3-tab-drawer/job/browser/duplex/glow/brain/safety/markup/stale-seq tests passed.`);
+// 16. Live-switchable 3-way Runtime Modes ("local" | "hybrid" | "cloud")
+assert.deepEqual(Array.from(ctx.RUNTIME_MODES), ["local", "hybrid", "cloud"], "RUNTIME_MODES must list local, hybrid, cloud in order");
+
+// normalizeRuntimeMode & safety/index/cycle/i18n helpers
+assert.equal(ctx.normalizeRuntimeMode("local"), "local");
+assert.equal(ctx.normalizeRuntimeMode("hybrid"), "hybrid");
+assert.equal(ctx.normalizeRuntimeMode("cloud"), "cloud");
+for (const badMode of ["", "LOCAL", "HYBRID", "CLOUD", "offline", "bogus", "toString", "__proto__", "constructor", null, undefined, 123, true, {}, []]) {
+  assert.equal(
+    ctx.normalizeRuntimeMode(badMode),
+    "hybrid",
+    `normalizeRuntimeMode(${JSON.stringify(badMode)}) must default to hybrid`,
+  );
+  assert.equal(
+    ctx.isSafeRuntimeMode(badMode),
+    false,
+    `isSafeRuntimeMode(${JSON.stringify(badMode)}) must be false`,
+  );
+}
+assert.equal(ctx.isSafeRuntimeMode("local"), true);
+assert.equal(ctx.isSafeRuntimeMode("hybrid"), true);
+assert.equal(ctx.isSafeRuntimeMode("cloud"), true);
+assert.equal(ctx.isSafeRuntimeMode("--evil"), false);
+
+assert.equal(ctx.runtimeModeIndex("local"), 0);
+assert.equal(ctx.runtimeModeIndex("hybrid"), 1);
+assert.equal(ctx.runtimeModeIndex("cloud"), 2);
+assert.equal(ctx.runtimeModeIndex("unknown"), 1, "unknown runtimeModeIndex defaults to hybrid (1)");
+assert.equal(ctx.runtimeModeAt(0), "local");
+assert.equal(ctx.runtimeModeAt(1), "hybrid");
+assert.equal(ctx.runtimeModeAt(2), "cloud");
+assert.equal(ctx.runtimeModeAt(-1), "");
+assert.equal(ctx.runtimeModeAt(3), "");
+assert.equal(ctx.nextRuntimeMode("local"), "hybrid");
+assert.equal(ctx.nextRuntimeMode("hybrid"), "cloud");
+assert.equal(ctx.nextRuntimeMode("cloud"), "local");
+assert.equal(ctx.runtimeModeLabelKey("local"), "mode.local");
+assert.equal(ctx.runtimeModeLabelKey("hybrid"), "mode.hybrid");
+assert.equal(ctx.runtimeModeLabelKey("cloud"), "mode.cloud");
+assert.equal(ctx.runtimeModeSubtitleKey("local"), "mode.subtitle.local");
+assert.equal(ctx.runtimeModeSubtitleKey("hybrid"), "mode.subtitle.hybrid");
+assert.equal(ctx.runtimeModeSubtitleKey("cloud"), "mode.subtitle.cloud");
+
+// defaultState() and invalid/omitted JSON runtime_mode defaults
+const modeDefault = ctx.defaultState();
+assert.equal(modeDefault.runtime_mode, "hybrid", "defaultState runtime_mode must default to hybrid");
+assert.equal(modeDefault.runtime_mode_label, "", "defaultState runtime_mode_label must default to empty string");
+assert.equal(modeDefault.local_available, false, "defaultState local_available must default to false");
+assert.equal(modeDefault.cloud_live_available, false, "defaultState cloud_live_available must default to false");
+
+assert.equal(invalid.runtime_mode, "hybrid", "malformed JSON fallback runtime_mode must default to hybrid");
+assert.equal(invalid.runtime_mode_label, "", "malformed JSON fallback runtime_mode_label must default to empty string");
+assert.equal(invalid.local_available, false, "malformed JSON fallback local_available must default to false");
+assert.equal(invalid.cloud_live_available, false, "malformed JSON fallback cloud_live_available must default to false");
+
+const modeOmitted = ctx.parseUiState(JSON.stringify({ version: 1, state: "idle" }));
+assert.equal(modeOmitted.runtime_mode, "hybrid");
+assert.equal(modeOmitted.runtime_mode_label, "");
+assert.equal(modeOmitted.local_available, false);
+assert.equal(modeOmitted.cloud_live_available, false);
+
+// parseUiState with valid local / hybrid / cloud payloads
+const modeLocalState = ctx.parseUiState(JSON.stringify({
+  version: 1,
+  state: "idle",
+  runtime_mode: "local",
+  runtime_mode_label: "Local · Ollama",
+  local_available: true,
+  cloud_live_available: false,
+}));
+assert.equal(modeLocalState.runtime_mode, "local");
+assert.equal(modeLocalState.runtime_mode_label, "Local · Ollama");
+assert.equal(modeLocalState.local_available, true);
+assert.equal(modeLocalState.cloud_live_available, false);
+
+const modeHybridState = ctx.parseUiState(JSON.stringify({
+  version: 1,
+  state: "idle",
+  runtime_mode: "hybrid",
+  runtime_mode_label: "Hybrid · Claude Sonnet 5.5",
+  local_available: true,
+  cloud_live_available: true,
+}));
+assert.equal(modeHybridState.runtime_mode, "hybrid");
+assert.equal(modeHybridState.runtime_mode_label, "Hybrid · Claude Sonnet 5.5");
+assert.equal(modeHybridState.local_available, true);
+assert.equal(modeHybridState.cloud_live_available, true);
+
+const modeCloudState = ctx.parseUiState(JSON.stringify({
+  version: 1,
+  state: "idle",
+  runtime_mode: "cloud",
+  runtime_mode_label: "Cloud · Gemini 4 Live",
+  local_available: false,
+  cloud_live_available: true,
+}));
+assert.equal(modeCloudState.runtime_mode, "cloud");
+assert.equal(modeCloudState.runtime_mode_label, "Cloud · Gemini 4 Live");
+assert.equal(modeCloudState.local_available, false);
+assert.equal(modeCloudState.cloud_live_available, true);
+
+// Malicious / non-boolean / overlong runtime_mode fields clamp and sanitize safely
+const modeAdversarial = ctx.parseUiState(JSON.stringify({
+  version: 1,
+  state: "idle",
+  runtime_mode: "CLOUD",
+  runtime_mode_label: `<b>Cloud</b>\n\x00\u202E\u009b31m ` + "X".repeat(200),
+  local_available: "yes",
+  cloud_live_available: 1,
+}));
+assert.equal(modeAdversarial.runtime_mode, "hybrid", "invalid runtime_mode must clamp to hybrid");
+assert.equal(modeAdversarial.runtime_mode_label.includes("<"), false, "runtime_mode_label must neutralize '<'");
+assert.equal(modeAdversarial.runtime_mode_label.includes(">"), false, "runtime_mode_label must neutralize '>'");
+assert.equal(modeAdversarial.runtime_mode_label.includes("\n"), false, "runtime_mode_label must strip newlines");
+assert.equal(modeAdversarial.runtime_mode_label.includes("\x00"), false, "runtime_mode_label must strip NUL");
+assert.equal(modeAdversarial.runtime_mode_label.includes("\u202E"), false, "runtime_mode_label must strip bidi chars");
+assert.equal(modeAdversarial.runtime_mode_label.includes("\u009b"), false, "runtime_mode_label must strip C1 CSI");
+assert.equal(modeAdversarial.runtime_mode_label.length, ctx.MAX_RUNTIME_MODE_LABEL, "runtime_mode_label must cap cleanly");
+assert.equal(modeAdversarial.local_available, false, "non-boolean local_available must clamp to false");
+assert.equal(modeAdversarial.cloud_live_available, false, "non-boolean cloud_live_available must clamp to false");
+
+// runtimeModeDisplayLabel fallbacks & sanitization
+assert.equal(ctx.runtimeModeDisplayLabel(modeLocalState), "Local · Ollama");
+assert.equal(ctx.runtimeModeDisplayLabel(modeHybridState), "Hybrid · Claude Sonnet 5.5");
+assert.equal(ctx.runtimeModeDisplayLabel(modeCloudState), "Cloud · Gemini 4 Live");
+assert.equal(ctx.runtimeModeDisplayLabel({ runtime_mode: "local", runtime_mode_label: "" }), "Local");
+assert.equal(ctx.runtimeModeDisplayLabel({ runtime_mode: "hybrid", runtime_mode_label: "" }), "Hybrid");
+assert.equal(ctx.runtimeModeDisplayLabel({ runtime_mode: "cloud", runtime_mode_label: "   \n " }), "Cloud");
+assert.equal(ctx.runtimeModeDisplayLabel({ runtime_mode: "bogus", runtime_mode_label: "" }), "Hybrid");
+assert.equal(ctx.runtimeModeDisplayLabel({ runtime_mode: "local" }), "Local");
+assert.equal(ctx.runtimeModeDisplayLabel({ runtime_mode: "cloud", runtime_mode_label: "<b>Live</b>\u202E" }), "\u2039b\u203ALive\u2039/b\u203A");
+assert.equal(ctx.runtimeModeDisplayLabel(null), "Hybrid");
+assert.equal(ctx.runtimeModeDisplayLabel(undefined), "Hybrid");
+
+// i18n/en.json required Runtime Mode keys
+assert.equal(enCatalog["mode.sectionTitle"], "Mode");
+assert.equal(enCatalog["mode.local"], "Local");
+assert.equal(enCatalog["mode.hybrid"], "Hybrid");
+assert.equal(enCatalog["mode.cloud"], "Cloud");
+for (const key of [
+  "mode.sectionTitle",
+  "mode.local",
+  "mode.hybrid",
+  "mode.cloud",
+  "mode.subtitle.local",
+  "mode.subtitle.hybrid",
+  "mode.subtitle.cloud",
+  "mode.cloudUnavailableBadge",
+  "mode.cloudNeedsKey",
+  "mode.localUnavailableHint",
+  "mode.switchFailed",
+  "mode.switchTimedOut",
+]) {
+  assert.ok(key in enCatalog && typeof enCatalog[key] === "string" && enCatalog[key].length > 0, `i18n/en.json missing runtime mode key: ${key}`);
+}
+
+// StateStore.qml runtime mode properties
+assert.equal(storeSrc.includes("readonly property string runtimeMode:"), true, "StateStore must expose runtimeMode");
+assert.equal(storeSrc.includes("readonly property string runtimeModeLabel:"), true, "StateStore must expose runtimeModeLabel");
+assert.equal(storeSrc.includes("readonly property bool localAvailable:"), true, "StateStore must expose localAvailable");
+assert.equal(storeSrc.includes("readonly property bool cloudLiveAvailable:"), true, "StateStore must expose cloudLiveAvailable");
+
+// SystemTab.qml & Panel.qml static wiring & safety assertions for 3-way Runtime Mode selector
+assert.equal(
+  systemTabSrc.includes('runtimeModeRunner.runArgv(["orca-ctl", "mode", "set", mode], mode)'),
+  true,
+  "SystemTab.qml must dispatch argv-only orca-ctl mode set via OrcaCtlRunner",
+);
+assert.equal(systemTabSrc.includes("id: runtimeModeRunner"), true, "SystemTab.qml must host runtimeModeRunner via OrcaCtlRunner");
+assert.equal(systemTabSrc.includes("Model.isSafeRuntimeMode(mode)"), true, "SystemTab.qml must validate runtime mode via Model.isSafeRuntimeMode before dispatch");
+assert.equal(/\bProcess\s*\{/.test(systemTabSrc), false, "SystemTab.qml must keep zero raw Process {} declarations");
+assert.equal(systemTabSrc.includes("id: runtimeModeCard"), true, "SystemTab.qml must render runtimeModeCard");
+assert.equal(systemTabSrc.includes("id: runtimeModeSegmentedContainer"), true, "SystemTab.qml must render 3-way segmented runtimeModeSegmentedContainer");
+assert.equal(systemTabSrc.includes("model: Model.asList(Model.RUNTIME_MODES)"), true, "SystemTab.qml runtimeMode Repeater must use Model.asList(Model.RUNTIME_MODES)");
+assert.equal(systemTabSrc.includes("id: cloudUnavailableBadge"), true, "SystemTab.qml must render subtle cloudUnavailableBadge when !cloudLiveAvailable");
+assert.equal(systemTabSrc.includes("id: runtimeModeErrorBanner"), true, "SystemTab.qml must render inline error banner for mode switch failures");
+assert.equal(systemTabSrc.includes("readonly property int systemModeRow: 0"), true, "SystemTab.qml must expose systemModeRow as row 0");
+assert.equal(systemTabSrc.includes("readonly property int systemVoiceRow: 1"), true, "SystemTab.qml must expose systemVoiceRow as row 1");
+assert.equal(systemTabSrc.includes("Model.runtimeModeDisplayLabel("), true, "SystemTab.qml must resolve mode display label via Model.runtimeModeDisplayLabel");
+assert.equal(systemTabSrc.includes('root.strings.t("mode.sectionTitle")'), true, "SystemTab.qml must use i18n mode.sectionTitle");
+assert.equal(systemTabSrc.includes('root.strings.t("mode.cloudUnavailableBadge")'), true, "SystemTab.qml must use i18n mode.cloudUnavailableBadge");
+assert.equal(systemTabSrc.includes('root.strings.t("mode.cloudNeedsKey")'), true, "SystemTab.qml must use i18n mode.cloudNeedsKey");
+assert.equal(systemTabSrc.includes('root.strings.t("mode.switchFailed")'), true, "SystemTab.qml must use i18n mode.switchFailed");
+assert.equal(systemTabSrc.includes('root.strings.t("mode.switchTimedOut")'), true, "SystemTab.qml must use i18n mode.switchTimedOut");
+assert.equal(panelSrc.includes("readonly property string runtimeMode:"), true, "Panel.qml must bind store.runtimeMode");
+assert.equal(panelSrc.includes("id: headerModeBadge"), true, "Panel.qml must render subtle headerModeBadge");
+assert.equal(panelSrc.includes('root.activeTab === "system" && (t === "m" || t === "M")'), true, "Panel.qml must bind m/M shortcut in System tab to cycle Runtime Mode");
+
+console.log(`PASS: ${qmlFiles.length} QML files + Model.js A2UI v1.1/glance/usage/file-index/3-tab-drawer/job/browser/duplex/glow/brain/runtime-mode/safety/markup/stale-seq tests passed.`);

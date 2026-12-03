@@ -22,8 +22,8 @@ use crate::tool_policy::{
     MAX_JOB_LLM_RESPONSE_BYTES,
 };
 use crate::types::{
-    GeminiConfig, JobControlAction, JobEffort, JobMode, JobsConfig, SubmitJobRequest, ToolCall,
-    ToolOrigin, ToolResult,
+    GeminiConfig, JobControlAction, JobEffort, JobMode, JobsConfig, RuntimeMode, SubmitJobRequest,
+    ToolCall, ToolOrigin, ToolResult,
 };
 use crate::vision::{
     exec_screen_inspect, exec_screen_inspect_with_provider, exec_web_search,
@@ -899,8 +899,18 @@ pub(super) async fn exec_screen_inspect_tool(
     brain_provider: Option<&dyn BrainProvider>,
     gemini_cfg: Option<&GeminiConfig>,
     privacy_mode: bool,
+    runtime_mode: RuntimeMode,
     cancel: &CancellationToken,
 ) -> ActionOutcome {
+    if privacy_mode {
+        return Err("Screen inspection is disabled while privacy mode is enabled.".to_string());
+    }
+    if runtime_mode == RuntimeMode::Local {
+        return Err(
+            "Local mode is active — cloud calls are blocked. Switch to Hybrid or Cloud mode to use screen inspection."
+                .to_string(),
+        );
+    }
     if let Some(provider) = brain_provider {
         exec_screen_inspect_with_provider(args, provider, privacy_mode, cancel).await
     } else {
@@ -915,8 +925,15 @@ pub(super) async fn exec_web_search_tool(
     args: &Value,
     brain_provider: Option<&dyn BrainProvider>,
     gemini_cfg: Option<&GeminiConfig>,
+    runtime_mode: RuntimeMode,
     cancel: &CancellationToken,
 ) -> ActionOutcome {
+    if runtime_mode == RuntimeMode::Local {
+        return Err(
+            "Local mode is active — cloud calls are blocked. Switch to Hybrid or Cloud mode to use web search."
+                .to_string(),
+        );
+    }
     if let Some(provider) = brain_provider {
         exec_web_search_with_provider(args, provider, cancel).await
     } else {

@@ -54,6 +54,14 @@ var VALID_GLOW_MODES = {
 
 var GLOW_MODES = ["pill", "edge", "off"]
 
+var VALID_RUNTIME_MODES = {
+  local: true,
+  hybrid: true,
+  cloud: true
+}
+
+var RUNTIME_MODES = ["local", "hybrid", "cloud"]
+
 var VALID_JOB_MODES = {
   plan: true,
   execute: true
@@ -171,6 +179,7 @@ var MAX_BRAIN_MODEL = 128
 var MAX_BRAIN_LABEL = 64
 var MAX_BRAIN_SHORT_LABEL = 32
 var MAX_BRAIN_OPTIONS = 8
+var MAX_RUNTIME_MODE_LABEL = 96
 var MAX_TOOL_NAME = 64
 var MAX_TTS_ENGINE = 40
 var MAX_FEEDBACK = 32
@@ -335,6 +344,56 @@ function glowModeLabelKey(mode) {
   if (mode === "edge") return "label.glowEdge"
   if (mode === "off") return "label.glowOff"
   return "label.glowPill"
+}
+
+function normalizeRuntimeMode(raw) {
+  return typeof raw === "string" && VALID_RUNTIME_MODES[raw] === true ? raw : "hybrid"
+}
+
+function isSafeRuntimeMode(mode) {
+  return typeof mode === "string" && VALID_RUNTIME_MODES[mode] === true
+}
+
+function runtimeModeIndex(mode) {
+  if (mode === "local") return 0
+  if (mode === "cloud") return 2
+  return 1
+}
+
+function runtimeModeAt(index) {
+  var idx = Math.floor(Number(index))
+  if (!isFinite(idx) || idx < 0 || idx >= RUNTIME_MODES.length) return ""
+  return RUNTIME_MODES[idx]
+}
+
+function nextRuntimeMode(mode) {
+  if (mode === "local") return "hybrid"
+  if (mode === "hybrid") return "cloud"
+  return "local"
+}
+
+function runtimeModeLabelKey(mode) {
+  if (mode === "local") return "mode.local"
+  if (mode === "cloud") return "mode.cloud"
+  return "mode.hybrid"
+}
+
+function runtimeModeSubtitleKey(mode) {
+  if (mode === "local") return "mode.subtitle.local"
+  if (mode === "cloud") return "mode.subtitle.cloud"
+  return "mode.subtitle.hybrid"
+}
+
+function runtimeModeDisplayLabel(snapshot) {
+  if (snapshot && typeof snapshot === "object") {
+    var label = cleanText(snapshot.runtime_mode_label, MAX_RUNTIME_MODE_LABEL)
+    if (label !== "") return label
+    var mode = normalizeRuntimeMode(snapshot.runtime_mode)
+    if (mode === "local") return "Local"
+    if (mode === "cloud") return "Cloud"
+    return "Hybrid"
+  }
+  return "Hybrid"
 }
 
 function parseBrainOption(raw) {
@@ -886,7 +945,11 @@ function defaultState() {
     brain_model: "",
     brain_label: "",
     brain_options: [],
-    glow_mode: "pill"
+    glow_mode: "pill",
+    runtime_mode: "hybrid",
+    runtime_mode_label: "",
+    local_available: false,
+    cloud_live_available: false
   }
 }
 
@@ -1479,7 +1542,11 @@ function parseUiState(rawText) {
     brain_model: parseBrainModelField(obj.brain_model),
     brain_label: cleanText(obj.brain_label, MAX_BRAIN_LABEL),
     brain_options: brainOptions,
-    glow_mode: glowMode
+    glow_mode: glowMode,
+    runtime_mode: normalizeRuntimeMode(obj.runtime_mode),
+    runtime_mode_label: cleanText(obj.runtime_mode_label, MAX_RUNTIME_MODE_LABEL),
+    local_available: obj.local_available === true,
+    cloud_live_available: obj.cloud_live_available === true
   }
 }
 

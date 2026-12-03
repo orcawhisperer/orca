@@ -153,6 +153,8 @@ pub struct Config {
     pub hyprland_escape_submap: Option<String>,
     #[serde(default)]
     pub brain: BrainConfig,
+    #[serde(default)]
+    pub runtime: RuntimeConfig,
     pub gemini: GeminiConfig,
     #[serde(default)]
     pub decisions: DecisionsConfig,
@@ -184,6 +186,7 @@ impl Default for Config {
         Self {
             hyprland_escape_submap: Some(DEFAULT_HYPRLAND_ESCAPE_SUBMAP.to_string()),
             brain: BrainConfig::default(),
+            runtime: RuntimeConfig::default(),
             gemini: GeminiConfig::default(),
             decisions: DecisionsConfig::default(),
             audio: AudioConfig::default(),
@@ -1526,6 +1529,159 @@ impl Default for EmbeddingsConfig {
     }
 }
 
+/// Top-level live-switchable runtime execution mode (`local`, `hybrid`, or `cloud`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RuntimeMode {
+    /// Strict zero-cloud local execution (loopback OpenAI-compatible LLM only; cloud tools and
+    /// Decisions API calls are hard-blocked).
+    Local,
+    /// Local voice (ASR/TTS/Tier-0) paired with the configured `[brain]` LLM and optional
+    /// Decisions API (default).
+    #[default]
+    Hybrid,
+    /// Full cloud live-audio mode targeting native Gemini Live (`gemini-4-live`).
+    Cloud,
+}
+
+impl RuntimeMode {
+    /// Canonical lowercase wire/config string (`"local"`, `"hybrid"`, or `"cloud"`).
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Local => "local",
+            Self::Hybrid => "hybrid",
+            Self::Cloud => "cloud",
+        }
+    }
+
+    /// Human-readable short display label (`"Local"`, `"Hybrid"`, or `"Cloud"`).
+    pub fn display_label(&self) -> &'static str {
+        match self {
+            Self::Local => "Local",
+            Self::Hybrid => "Hybrid",
+            Self::Cloud => "Cloud",
+        }
+    }
+
+    /// Cycles runtime execution mode deterministically (`Local -> Hybrid -> Cloud -> Local`).
+    pub fn cycle(self) -> Self {
+        match self {
+            Self::Local => Self::Hybrid,
+            Self::Hybrid => Self::Cloud,
+            Self::Cloud => Self::Local,
+        }
+    }
+
+    /// Compact atomic encoding for lock-free cross-subsystem runtime mode checks.
+    pub fn to_u8(self) -> u8 {
+        match self {
+            Self::Local => 0,
+            Self::Hybrid => 1,
+            Self::Cloud => 2,
+        }
+    }
+
+    /// Decodes a compact atomic encoding back to [`RuntimeMode`] (defaults to [`Self::Hybrid`]).
+    pub fn from_u8(raw: u8) -> Self {
+        match raw {
+            0 => Self::Local,
+            2 => Self::Cloud,
+            _ => Self::Hybrid,
+        }
+    }
+}
+
+impl fmt::Display for RuntimeMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for RuntimeMode {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "local" => Ok(Self::Local),
+            "hybrid" => Ok(Self::Hybrid),
+            "cloud" => Ok(Self::Cloud),
+            other => Err(format!(
+                "invalid runtime mode '{other}' (expected 'local', 'hybrid', or 'cloud')"
+            )),
+        }
+    }
+}
+
+/// Default strictly-loopback OpenAI-compatible server base URL used in [`RuntimeMode::Local`].
+pub const DEFAULT_RUNTIME_LOCAL_BASE_URL: &str = "http://127.0.0.1:11434/v1";
+/// Default local model identifier used in [`RuntimeMode::Local`].
+pub const DEFAULT_RUNTIME_LOCAL_MODEL: &str = "ollama/qwen3:8b";
+/// Default live-audio model identifier used in [`RuntimeMode::Cloud`].
+pub const DEFAULT_RUNTIME_LIVE_MODEL: &str = "gemini-4-live";
+/// Default voice preset identifier used in [`RuntimeMode::Cloud`].
+pub const DEFAULT_RUNTIME_LIVE_VOICE: &str = "Aoede";
+/// Default thinking level used in [`RuntimeMode::Cloud`].
+pub const DEFAULT_RUNTIME_LIVE_THINKING_LEVEL: &str = "MINIMAL";
+/// Allowed canonical thinking levels for `[runtime].live_thinking_level`.
+pub const ALLOWED_LIVE_THINKING_LEVELS: &[&str] = &["MINIMAL", "LOW", "MEDIUM", "HIGH"];
+/// Default idle teardown timeout (seconds) for a live cloud session.
+pub const DEFAULT_RUNTIME_LIVE_IDLE_TIMEOUT_SECS: u64 = 45;
+/// Minimum clamped idle teardown timeout (seconds) for a live cloud session.
+pub const MIN_RUNTIME_LIVE_IDLE_TIMEOUT_SECS: u64 = 10;
+/// Maximum clamped idle teardown timeout (seconds) for a live cloud session.
+pub const MAX_RUNTIME_LIVE_IDLE_TIMEOUT_SECS: u64 = 300;
+
+/// Live-switchable runtime mode and local/cloud-live settings under `[runtime]`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RuntimeConfig {
+    /// Active runtime execution mode (`"local"`, `"hybrid"` (default), or `"cloud"`).
+    pub mode: RuntimeMode,
+    /// Strictly loopback OpenAI-compatible base URL used in [`RuntimeMode::Local`]
+    /// (default: `"http://127.0.0.1:11434/v1"`). Non-loopback hosts are rejected fail-closed.
+    pub local_base_url: String,
+    /// Local OpenAI-compatible model identifier used in [`RuntimeMode::Local`]
+    /// (default: `"ollama/qwen3:8b"`).
+    pub local_model: String,
+    /// Live-audio model identifier targeted in [`RuntimeMode::Cloud`]
+    /// (default: `"gemini-4-live"`).
+    pub live_model: String,
+    /// Voice preset identifier for [`RuntimeMode::Cloud`] (default: `"Aoede"`, `<= 64` chars).
+    pub live_voice: String,
+    /// Thinking level for [`RuntimeMode::Cloud`] (`"MINIMAL"`, `"LOW"`, `"MEDIUM"`, `"HIGH"`).
+    pub live_thinking_level: String,
+    /// Idle timeout in seconds before closing an idle live cloud session (default: `45`,
+    /// clamped to `10..=300`).
+    pub live_idle_timeout_secs: u64,
+    /// Opt-in proactive screen context sharing in [`RuntimeMode::Cloud`] (default: `false`).
+    pub live_proactive_screen: bool,
+}
+
+impl Default for RuntimeConfig {
+    fn default() -> Self {
+        Self {
+            mode: RuntimeMode::Hybrid,
+            local_base_url: DEFAULT_RUNTIME_LOCAL_BASE_URL.to_string(),
+            local_model: DEFAULT_RUNTIME_LOCAL_MODEL.to_string(),
+            live_model: DEFAULT_RUNTIME_LIVE_MODEL.to_string(),
+            live_voice: DEFAULT_RUNTIME_LIVE_VOICE.to_string(),
+            live_thinking_level: DEFAULT_RUNTIME_LIVE_THINKING_LEVEL.to_string(),
+            live_idle_timeout_secs: DEFAULT_RUNTIME_LIVE_IDLE_TIMEOUT_SECS,
+            live_proactive_screen: false,
+        }
+    }
+}
+
+impl RuntimeConfig {
+    /// Returns `live_idle_timeout_secs` clamped strictly to `10..=300`.
+    pub fn effective_live_idle_timeout_secs(&self) -> u64 {
+        self.live_idle_timeout_secs.clamp(
+            MIN_RUNTIME_LIVE_IDLE_TIMEOUT_SECS,
+            MAX_RUNTIME_LIVE_IDLE_TIMEOUT_SECS,
+        )
+    }
+}
+
 /// Visual presence feedback mode rendered by Orca's native `omarchy-shell` plugin.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -1951,6 +2107,8 @@ pub enum RouterDecision {
     ResetThread { rule_id: String },
     /// Enable or disable Full-Duplex Conversation Mode ("conversation mode", "exit conversation mode").
     SetConversationMode { rule_id: String, enabled: bool },
+    /// Live-switch the runtime execution mode ("switch to local mode", "use cloud mode", etc.).
+    SetRuntimeMode { rule_id: String, mode: RuntimeMode },
     /// Execute a single verified desktop action directly without invoking Gemini.
     Action {
         rule_id: String,
@@ -2936,5 +3094,53 @@ mod tests {
 
         assert!(RouteKind::from_str("unknown_route").is_err());
         assert!(serde_json::from_str::<RouteKind>("\"unknown_route\"").is_err());
+    }
+
+    #[test]
+    fn runtime_mode_parse_cycle_display_serde_and_defaults() {
+        assert_eq!(RuntimeMode::default(), RuntimeMode::Hybrid);
+
+        let cases = [
+            (RuntimeMode::Local, "local", "Local", RuntimeMode::Hybrid),
+            (RuntimeMode::Hybrid, "hybrid", "Hybrid", RuntimeMode::Cloud),
+            (RuntimeMode::Cloud, "cloud", "Cloud", RuntimeMode::Local),
+        ];
+        for (mode, wire, label, next) in cases {
+            assert_eq!(mode.as_str(), wire);
+            assert_eq!(mode.to_string(), wire);
+            assert_eq!(mode.display_label(), label);
+            assert_eq!(mode.cycle(), next);
+            assert_eq!(RuntimeMode::from_str(wire).unwrap(), mode);
+            assert_eq!(
+                RuntimeMode::from_str(&format!("  {}  ", wire.to_ascii_uppercase())).unwrap(),
+                mode
+            );
+            assert_eq!(RuntimeMode::from_u8(mode.to_u8()), mode);
+
+            let encoded = serde_json::to_string(&mode).unwrap();
+            assert_eq!(encoded, format!("\"{wire}\""));
+            let decoded: RuntimeMode = serde_json::from_str(&encoded).unwrap();
+            assert_eq!(decoded, mode);
+        }
+
+        assert!(RuntimeMode::from_str("offline").is_err());
+        assert!(serde_json::from_str::<RuntimeMode>("\"offline\"").is_err());
+
+        let rt = RuntimeConfig::default();
+        assert_eq!(rt.mode, RuntimeMode::Hybrid);
+        assert_eq!(rt.local_base_url, "http://127.0.0.1:11434/v1");
+        assert_eq!(rt.local_model, "ollama/qwen3:8b");
+        assert_eq!(rt.live_model, "gemini-4-live");
+        assert_eq!(rt.live_voice, "Aoede");
+        assert_eq!(rt.live_thinking_level, "MINIMAL");
+        assert_eq!(rt.live_idle_timeout_secs, 45);
+        assert!(!rt.live_proactive_screen);
+
+        let mut low = rt.clone();
+        low.live_idle_timeout_secs = 2;
+        assert_eq!(low.effective_live_idle_timeout_secs(), 10);
+        let mut high = rt;
+        high.live_idle_timeout_secs = 999;
+        assert_eq!(high.effective_live_idle_timeout_secs(), 300);
     }
 }

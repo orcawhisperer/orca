@@ -10,10 +10,11 @@ use orca::audio::{
     inspect_aec_readiness, parse_pactl_info, parse_pactl_short_sources, run_pactl_stdout,
     AecReadinessReport, ORCA_AEC_SOURCE_NODE, PIPEWIRE_AEC_SNIPPET,
 };
-use orca::brain::build_brain_from_config;
+use orca::brain::build_brain_for_runtime_mode;
 use orca::config::{
-    brain_model_display_label, build_brain_options, expand_tilde, find_unknown_config_keys,
-    load_config, load_config_read_only, validate_brain_model_id,
+    brain_model_display_label, build_brain_options_with_env, expand_tilde,
+    find_unknown_config_keys, format_runtime_mode_label, is_cloud_live_configured,
+    is_local_runtime_configured, load_config, load_config_read_only, validate_brain_model_id,
 };
 use orca::files::FileKind;
 use orca::harness::resolve_allowed_harness_binaries;
@@ -31,8 +32,8 @@ use orca::metrics::{
 };
 use orca::types::{
     default_config_path, BrainProviderKind, BrowserBadgesAction, Config, GlowMode, JobDetail,
-    JobEffort, JobMode, JobSummary, JobsConfig, LedgerStats, TurnRecord, UsageTimeframe,
-    WakeAction,
+    JobEffort, JobMode, JobSummary, JobsConfig, LedgerStats, RuntimeMode, TurnRecord,
+    UsageTimeframe, WakeAction,
 };
 use orca::ui_state::UiBrainOption;
 
@@ -363,6 +364,11 @@ enum Command {
         #[command(subcommand)]
         action: GlowAction,
     },
+    /// Inspect or live-switch the runtime execution mode (`status`, `set <local|hybrid|cloud>`, `cycle`)
+    Mode {
+        #[command(subcommand)]
+        action: ModeAction,
+    },
     /// Internal terminal session wrapper for interactive harness resume (`agy` / `claude` / `codex`)
     #[command(hide = true, name = "exec-session")]
     ExecSession {
@@ -398,6 +404,19 @@ enum GlowAction {
         mode: String,
     },
     /// Cycle presence glow mode (`pill -> edge -> off -> pill`)
+    Cycle,
+}
+
+#[derive(Debug, Subcommand)]
+enum ModeAction {
+    /// Show the active runtime execution mode (`local`, `hybrid`, or `cloud`) and readiness
+    Status,
+    /// Switch the runtime execution mode live (`local`, `hybrid`, or `cloud`)
+    Set {
+        /// Runtime mode (`local`, `hybrid`, or `cloud`)
+        mode: String,
+    },
+    /// Cycle runtime execution mode (`local -> hybrid -> cloud -> local`)
     Cycle,
 }
 
@@ -700,6 +719,15 @@ async fn main() -> ExitCode {
         }
     ) {
         return handle_glow_cycle(&cfg.ipc.socket_path, cli.json).await;
+    }
+
+    if matches!(
+        &cli.command,
+        Command::Mode {
+            action: ModeAction::Cycle
+        }
+    ) {
+        return handle_mode_cycle(&cfg.ipc.socket_path, cli.json).await;
     }
 
     let (req, timeout) = match &cli.command {
@@ -1091,6 +1119,20 @@ async fn main() -> ExitCode {
             }
             GlowAction::Cycle => unreachable!("handled above"),
         },
+        Command::Mode { action } => match action {
+            ModeAction::Status => (IpcRequest::ModeStatus, Duration::from_secs(3)),
+            ModeAction::Set { mode } => {
+                let parsed = match RuntimeMode::from_str(mode) {
+                    Ok(m) => m,
+                    Err(err) => {
+                        eprintln!("error: {err}");
+                        return ExitCode::FAILURE;
+                    }
+                };
+                (IpcRequest::SetMode { mode: parsed }, Duration::from_secs(5))
+            }
+            ModeAction::Cycle => unreachable!("handled above"),
+        },
         Command::DownloadModels { .. }
         | Command::Audio { .. }
         | Command::Doctor
@@ -1402,6 +1444,98 @@ async fn main() -> ExitCode {
         IpcResponse::GlowStatus { mode } => {
             println!("glow_mode: {}", mode.as_str());
             ExitCode::SUCCESS
+        }
+        IpcResponse::ModeStatus {
+            mode,
+            label,
+            local_available,
+            cloud_live_available,
+        } => {
+            println!(
+                "mode: {} ({})  local_available={}  cloud_live_available={}",
+                mode.as_str(),
+                sanitize_terminal_text(&label),
+                local_available,
+                cloud_live_available
+            );
+            ExitCode::SUCCESS
+        }
+    }
+}
+
+async fn handle_mode_cycle(socket_path: &Path, as_json: bool) -> ExitCode {
+    let client = IpcClient::new(socket_path);
+    let current = match client
+        .send_with_timeout(&IpcRequest::ModeStatus, Duration::from_secs(3))
+        .await
+    {
+        Ok(IpcResponse::ModeStatus { mode, .. }) => mode,
+        Ok(IpcResponse::Error { message }) => {
+            eprintln!("error: {message}");
+            return ExitCode::FAILURE;
+        }
+        Ok(other) => {
+            eprintln!("error: unexpected response to mode_status: {other:?}");
+            return ExitCode::FAILURE;
+        }
+        Err(err) => {
+            eprintln!("error: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let next_mode = current.cycle();
+    let resp = match client
+        .send_with_timeout(
+            &IpcRequest::SetMode { mode: next_mode },
+            Duration::from_secs(5),
+        )
+        .await
+    {
+        Ok(r) => r,
+        Err(err) => {
+            eprintln!("error: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    if as_json {
+        match serde_json::to_string_pretty(&resp) {
+            Ok(s) => println!("{s}"),
+            Err(err) => {
+                eprintln!("error: failed to format JSON: {err}");
+                return ExitCode::FAILURE;
+            }
+        }
+        return match resp {
+            IpcResponse::Error { .. } => ExitCode::FAILURE,
+            _ => ExitCode::SUCCESS,
+        };
+    }
+
+    match resp {
+        IpcResponse::ModeStatus {
+            mode,
+            label,
+            local_available,
+            cloud_live_available,
+        } => {
+            println!(
+                "mode: {} ({})  local_available={}  cloud_live_available={}",
+                mode.as_str(),
+                sanitize_terminal_text(&label),
+                local_available,
+                cloud_live_available
+            );
+            ExitCode::SUCCESS
+        }
+        IpcResponse::Error { message } => {
+            eprintln!("error: {message}");
+            ExitCode::FAILURE
+        }
+        other => {
+            eprintln!("error: unexpected response to set_mode: {other:?}");
+            ExitCode::FAILURE
         }
     }
 }
@@ -1930,13 +2064,23 @@ fn offline_ledger_fallback_with_privacy(
             } else {
                 Config::load_or_default()
             };
-            let provider = cfg.effective_brain_provider().as_str().to_string();
-            let model = cfg.effective_brain_model();
+            let (provider, model, configured) = match build_brain_for_runtime_mode(&cfg) {
+                Ok((p, _)) => (
+                    p.provider_id().to_string(),
+                    p.model_id().to_string(),
+                    p.is_configured(),
+                ),
+                Err(_) => (
+                    cfg.effective_brain_provider().as_str().to_string(),
+                    cfg.effective_brain_model(),
+                    false,
+                ),
+            };
             let (label, _) = brain_model_display_label(&provider, &model);
-            let configured = build_brain_from_config(&cfg)
-                .map(|(p, _)| p.is_configured())
-                .unwrap_or(false);
-            let options = build_brain_options(&cfg);
+            let options =
+                build_brain_options_with_env(&cfg, None, None, None, (&provider, &model), |k| {
+                    std::env::var(k).ok()
+                });
             Ok(IpcResponse::BrainStatus {
                 provider,
                 model,
@@ -1953,6 +2097,28 @@ fn offline_ledger_fallback_with_privacy(
             };
             Ok(IpcResponse::GlowStatus {
                 mode: cfg.ui.glow_mode,
+            })
+        })()),
+        IpcRequest::ModeStatus => Some((|| {
+            let cfg = if active_config_path.exists() {
+                load_config_read_only(Some(active_config_path)).map_err(|e| e.to_string())?
+            } else {
+                Config::load_or_default()
+            };
+            let (provider, model) = match build_brain_for_runtime_mode(&cfg) {
+                Ok((p, _)) => (p.provider_id().to_string(), p.model_id().to_string()),
+                Err(_) => (
+                    cfg.effective_brain_provider().as_str().to_string(),
+                    cfg.effective_brain_model(),
+                ),
+            };
+            let (brain_label, _) = brain_model_display_label(&provider, &model);
+            let label = format_runtime_mode_label(cfg.runtime.mode, &brain_label, &cfg.runtime);
+            Ok(IpcResponse::ModeStatus {
+                mode: cfg.runtime.mode,
+                label,
+                local_available: is_local_runtime_configured(&cfg),
+                cloud_live_available: is_cloud_live_configured(&cfg),
             })
         })()),
         _ => None,
@@ -2010,6 +2176,7 @@ fn print_status(s: &DaemonStatus) {
             .unwrap_or_default()
     );
     println!("  tts_engine: {}", s.tts_engine);
+    println!("  runtime_mode: {}", s.runtime_mode.as_str());
     println!("  {}", format_brain_status_line(s));
     println!("  turns_this_session: {}", s.turns_this_session);
     println!("  active_jobs: {}", s.active_jobs);
@@ -6015,6 +6182,143 @@ mod tests {
         // Cycle 3: off -> pill
         assert_eq!(handle_glow_cycle(&sock, false).await, ExitCode::SUCCESS);
         assert_eq!(*current_mode.lock().unwrap(), GlowMode::Pill);
+
+        shutdown.cancel();
+        task.await.unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn mode_cli_subcommands_offline_fallback_and_cycle_round_trip() {
+        use orca::ipc::IpcServer;
+        use std::sync::{Arc, Mutex};
+        use tokio_util::sync::CancellationToken;
+
+        // 1. CLI parsing for `orca-ctl mode status|set|cycle`.
+        let cli_status = Cli::try_parse_from(["orca-ctl", "mode", "status"]).unwrap();
+        assert!(matches!(
+            cli_status.command,
+            Command::Mode {
+                action: ModeAction::Status
+            }
+        ));
+        let cli_set = Cli::try_parse_from(["orca-ctl", "mode", "set", "local"]).unwrap();
+        assert!(matches!(
+            cli_set.command,
+            Command::Mode {
+                action: ModeAction::Set { ref mode }
+            } if mode == "local"
+        ));
+        let cli_cycle = Cli::try_parse_from(["orca-ctl", "mode", "cycle"]).unwrap();
+        assert!(matches!(
+            cli_cycle.command,
+            Command::Mode {
+                action: ModeAction::Cycle
+            }
+        ));
+
+        // 2. Offline fallback for ModeStatus reads [runtime] cleanly from config.toml.
+        let dir = std::env::temp_dir().join(format!("orca-ctl-mode-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg_path = dir.join("config.toml");
+        let db_path = dir.join("ledger.db");
+        std::fs::write(
+            &cfg_path,
+            "[brain]\nprovider = \"anthropic\"\nmodel = \"claude-sonnet-5-5\"\n\n[runtime]\nmode = \"local\"\nlocal_base_url = \"http://127.0.0.1:11434/v1\"\nlocal_model = \"ollama/qwen3:8b\"\n",
+        )
+        .unwrap();
+        let mode_offline = offline_ledger_fallback(
+            &db_path,
+            &cfg_path,
+            &JobsConfig::default(),
+            &IpcRequest::ModeStatus,
+        )
+        .expect("ModeStatus must support offline fallback")
+        .unwrap();
+        match mode_offline {
+            IpcResponse::ModeStatus {
+                mode,
+                label,
+                local_available,
+                ..
+            } => {
+                assert_eq!(mode, RuntimeMode::Local);
+                assert_eq!(label, "Local · Ollama");
+                assert!(local_available);
+            }
+            other => panic!("expected ModeStatus, got {other:?}"),
+        }
+        let brain_offline = offline_ledger_fallback(
+            &db_path,
+            &cfg_path,
+            &JobsConfig::default(),
+            &IpcRequest::BrainStatus,
+        )
+        .expect("BrainStatus must support offline fallback")
+        .unwrap();
+        match brain_offline {
+            IpcResponse::BrainStatus {
+                provider,
+                model,
+                configured,
+                ..
+            } => {
+                assert_eq!(provider, "openai_compatible");
+                assert_eq!(model, "ollama/qwen3:8b");
+                assert!(configured);
+            }
+            other => panic!("expected BrainStatus, got {other:?}"),
+        }
+
+        // 3. Live `orca-ctl mode cycle` cycles Local -> Hybrid -> Cloud -> Local over IPC.
+        let sock = dir.join("orca.sock");
+        let server = IpcServer::bind(&sock).await.unwrap();
+        let current_mode = Arc::new(Mutex::new(RuntimeMode::Local));
+        let srv_mode = Arc::clone(&current_mode);
+        let shutdown = CancellationToken::new();
+        let srv_shutdown = shutdown.clone();
+        let task = tokio::spawn(async move {
+            server
+                .serve(srv_shutdown, move |req| {
+                    let mode_lock = Arc::clone(&srv_mode);
+                    async move {
+                        match req {
+                            IpcRequest::ModeStatus => {
+                                let m = *mode_lock.lock().unwrap();
+                                IpcResponse::ModeStatus {
+                                    mode: m,
+                                    label: m.display_label().to_string(),
+                                    local_available: true,
+                                    cloud_live_available: true,
+                                }
+                            }
+                            IpcRequest::SetMode { mode } => {
+                                *mode_lock.lock().unwrap() = mode;
+                                IpcResponse::ModeStatus {
+                                    mode,
+                                    label: mode.display_label().to_string(),
+                                    local_available: true,
+                                    cloud_live_available: true,
+                                }
+                            }
+                            _ => IpcResponse::Error {
+                                message: "unexpected".to_string(),
+                            },
+                        }
+                    }
+                })
+                .await
+                .unwrap();
+        });
+
+        assert_eq!(handle_mode_cycle(&sock, false).await, ExitCode::SUCCESS);
+        assert_eq!(*current_mode.lock().unwrap(), RuntimeMode::Hybrid);
+
+        assert_eq!(handle_mode_cycle(&sock, true).await, ExitCode::SUCCESS);
+        assert_eq!(*current_mode.lock().unwrap(), RuntimeMode::Cloud);
+
+        assert_eq!(handle_mode_cycle(&sock, false).await, ExitCode::SUCCESS);
+        assert_eq!(*current_mode.lock().unwrap(), RuntimeMode::Local);
 
         shutdown.cancel();
         task.await.unwrap();

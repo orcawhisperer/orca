@@ -2532,3 +2532,86 @@ fn redact_routine_run_preserves_taint_untrusted_flag() {
     pol_private.observe_tool_result(&routine_call, &redacted_private);
     assert!(!pol_private.is_local_content_tainted());
 }
+
+#[tokio::test]
+async fn local_runtime_mode_hard_blocks_web_search_and_screen_inspect_with_zero_network() {
+    use std::sync::atomic::{AtomicU8, Ordering};
+
+    use crate::brain::GeminiProvider;
+    use crate::types::{GeminiConfig, RuntimeMode};
+
+    // Even when a configured cloud GeminiProvider AND GeminiConfig are attached (pointing at a
+    // non-routable/unused host), Local mode MUST short-circuit before touching network or capture.
+    let gem_cfg = GeminiConfig {
+        api_key: Some("test-local-block-key".to_string()),
+        api_base_url: "https://generativelanguage.googleapis.com".to_string(),
+        ..GeminiConfig::default()
+    };
+    let cloud_provider: Arc<dyn crate::brain::BrainProvider> =
+        Arc::new(GeminiProvider::new(gem_cfg.clone()).unwrap());
+
+    let shared_mode = Arc::new(AtomicU8::new(RuntimeMode::Local.to_u8()));
+    let exec = ActionExecutor::new(false)
+        .with_gemini_config(gem_cfg)
+        .with_brain_provider(cloud_provider)
+        .with_shared_runtime_mode(Arc::clone(&shared_mode));
+
+    let ws_res = exec
+        .execute_with_origin(
+            &ToolCall {
+                name: "web_search".into(),
+                args: json!({ "query": "rust 1.90 release notes" }),
+            },
+            ToolOrigin::Llm,
+        )
+        .await;
+    assert!(!ws_res.ok, "web_search MUST be hard-blocked in Local mode");
+    assert_eq!(
+        ws_res.summary,
+        "Local mode is active — cloud calls are blocked. Switch to Hybrid or Cloud mode to use web search."
+    );
+
+    let screen_res = exec
+        .execute_with_origin(
+            &ToolCall {
+                name: "screen_inspect".into(),
+                args: json!({ "target": "active_window", "question": "what is on screen" }),
+            },
+            ToolOrigin::Llm,
+        )
+        .await;
+    assert!(
+        !screen_res.ok,
+        "screen_inspect MUST be hard-blocked in Local mode"
+    );
+    assert!(
+        screen_res
+            .summary
+            .contains("Local mode is active — cloud calls are blocked"),
+        "unexpected screen_inspect Local block message: {}",
+        screen_res.summary
+    );
+
+    // Tool declaration filter strips cloud-only tools in Local mode and preserves them in Hybrid/Cloud.
+    let all_tools = brain_tool_declarations();
+    assert!(all_tools.iter().any(|t| t.name == "web_search"));
+    assert!(all_tools.iter().any(|t| t.name == "screen_inspect"));
+
+    let local_tools = filter_tools_for_runtime_mode(all_tools.clone(), RuntimeMode::Local);
+    assert!(!local_tools.iter().any(|t| t.name == "web_search"));
+    assert!(!local_tools.iter().any(|t| t.name == "screen_inspect"));
+    assert!(local_tools.iter().any(|t| t.name == "volume_adjust"));
+
+    let hybrid_tools = filter_tools_for_runtime_mode(all_tools.clone(), RuntimeMode::Hybrid);
+    assert!(hybrid_tools.iter().any(|t| t.name == "web_search"));
+    assert!(hybrid_tools.iter().any(|t| t.name == "screen_inspect"));
+
+    let cloud_tools = filter_tools_for_runtime_mode(all_tools, RuntimeMode::Cloud);
+    assert!(cloud_tools.iter().any(|t| t.name == "web_search"));
+    assert!(cloud_tools.iter().any(|t| t.name == "screen_inspect"));
+
+    // Live atomic mode switch is immediately observed by ActionExecutor.
+    assert_eq!(exec.current_runtime_mode(), RuntimeMode::Local);
+    shared_mode.store(RuntimeMode::Hybrid.to_u8(), Ordering::Release);
+    assert_eq!(exec.current_runtime_mode(), RuntimeMode::Hybrid);
+}

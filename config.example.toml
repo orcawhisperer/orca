@@ -60,6 +60,16 @@ hyprland_escape_submap = "orca_active"
 # # api_key = ""                    # Optional on loopback; OPENAI_API_KEY is never auto-read for loopback or third-party hosts
 # # api_key_env = "OPENROUTER_API_KEY"  # Specify a dedicated env var for hosted gateways (OpenRouter, Groq, etc.)
 
+[runtime]
+mode = "hybrid"                     # Live-switchable mode: "local" (hard zero-cloud) | "hybrid" (default) | "cloud" (Gemini Live)
+local_base_url = "http://127.0.0.1:11434/v1"  # Strictly loopback host (127.0.0.1 / ::1 / localhost) used in "local" mode
+local_model = "ollama/qwen3:8b"     # Local OpenAI-compatible model identifier used in "local" mode
+live_model = "gemini-4-live"        # Cloud live-audio model targeted in "cloud" mode
+live_voice = "Aoede"                # Cloud live-audio voice preset (<= 64 safe ASCII chars)
+live_thinking_level = "MINIMAL"     # Cloud live thinking level: "MINIMAL" | "LOW" | "MEDIUM" | "HIGH"
+live_idle_timeout_secs = 45         # Idle teardown timeout (seconds, clamped 10..=300) for cloud live sessions
+live_proactive_screen = false       # Opt-in proactive screen context sharing in "cloud" mode
+
 [gemini]
 # api_key = ""                      # Optional fallback; GEMINI_API_KEY env var takes precedence
 model = "gemini-3.5-flash-lite"     # Fastest tool-capable Flash (~530-555ms TTFT vs ~2027ms on gemini-3.8-flash)

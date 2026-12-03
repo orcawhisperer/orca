@@ -18,7 +18,8 @@ use url::Url;
 
 use crate::fs_safe::expand_tilde_path;
 use crate::types::{
-    JobControlAction, JobEffort, JobMode, RiskClass, ToolCall, ToolOrigin, ToolResult, ToolSpec,
+    JobControlAction, JobEffort, JobMode, RiskClass, RuntimeMode, ToolCall, ToolOrigin, ToolResult,
+    ToolSpec,
 };
 
 // ============================================================================
@@ -2470,6 +2471,25 @@ pub fn filter_tools_for_privacy_mode(tools: Vec<ToolSpec>, privacy_mode: bool) -
 /// Thin delegating alias for [`brain_tool_declarations_for_privacy_mode`].
 pub fn gemini_tool_declarations_for_privacy_mode(privacy_mode: bool) -> Vec<ToolSpec> {
     brain_tool_declarations_for_privacy_mode(privacy_mode)
+}
+
+/// Returns `true` for tools whose execution requires outbound cloud API calls and are therefore
+/// hard-blocked in [`RuntimeMode::Local`].
+pub fn is_cloud_only_tool_name(name: &str) -> bool {
+    matches!(name, "web_search" | "screen_inspect")
+}
+
+/// Filters a list of tool declarations for the active [`RuntimeMode`], stripping cloud-only
+/// tools (`web_search`, `screen_inspect`) when `mode == RuntimeMode::Local` so a local LLM never
+/// wastes a round on guaranteed-blocked cloud calls.
+pub fn filter_tools_for_runtime_mode(tools: Vec<ToolSpec>, mode: RuntimeMode) -> Vec<ToolSpec> {
+    if mode != RuntimeMode::Local {
+        return tools;
+    }
+    tools
+        .into_iter()
+        .filter(|spec| !is_cloud_only_tool_name(&spec.name))
+        .collect()
 }
 
 /// Returns the static `RiskClass` for a tool name from [`TOOL_REGISTRY`], if known.

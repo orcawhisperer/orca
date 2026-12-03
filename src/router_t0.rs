@@ -5,7 +5,7 @@ use regex::Regex;
 use serde_json::json;
 
 use crate::tool_policy::validate_app_name;
-use crate::types::{DesktopContext, RouterDecision, ToolCall};
+use crate::types::{DesktopContext, RouterDecision, RuntimeMode, ToolCall};
 
 struct CompiledPatterns {
     workspace_switch: Regex,
@@ -255,6 +255,14 @@ pub fn route_at(transcript: &str, now: DateTime<Local>) -> RouterDecision {
         return RouterDecision::SetConversationMode {
             rule_id: rule_id.to_string(),
             enabled,
+        };
+    }
+
+    // 1d. Explicit Runtime Mode switching ("switch to local mode", "use cloud mode", "enable hybrid mode")
+    if let Some((rule_id, mode)) = match_runtime_mode(&norm) {
+        return RouterDecision::SetRuntimeMode {
+            rule_id: rule_id.to_string(),
+            mode,
         };
     }
 
@@ -582,6 +590,33 @@ fn match_conversation_mode(norm: &str) -> Option<(&'static str, bool)> {
         | "stop duplex mode"
         | "disable duplex mode"
         | "turn off duplex mode" => Some(("conversation_mode_off", false)),
+        _ => None,
+    }
+}
+
+fn match_runtime_mode(norm: &str) -> Option<(&'static str, RuntimeMode)> {
+    match norm {
+        "switch to local mode"
+        | "use local mode"
+        | "enable local mode"
+        | "enter local mode"
+        | "turn on local mode"
+        | "go to local mode"
+        | "local mode" => Some(("runtime_mode_local", RuntimeMode::Local)),
+        "switch to hybrid mode"
+        | "use hybrid mode"
+        | "enable hybrid mode"
+        | "enter hybrid mode"
+        | "turn on hybrid mode"
+        | "go to hybrid mode"
+        | "hybrid mode" => Some(("runtime_mode_hybrid", RuntimeMode::Hybrid)),
+        "switch to cloud mode"
+        | "use cloud mode"
+        | "enable cloud mode"
+        | "enter cloud mode"
+        | "turn on cloud mode"
+        | "go to cloud mode"
+        | "cloud mode" => Some(("runtime_mode_cloud", RuntimeMode::Cloud)),
         _ => None,
     }
 }
@@ -2353,6 +2388,73 @@ mod tests {
             route("how does conversation mode work?"),
             RouterDecision::EscalateToLlm
         );
+    }
+
+    #[test]
+    fn matches_runtime_mode_switching_without_false_positives() {
+        for phrase in [
+            "switch to local mode",
+            "Hey Orca, switch to local mode.",
+            "use local mode",
+            "enable local mode",
+            "local mode",
+        ] {
+            assert_eq!(
+                route(phrase),
+                RouterDecision::SetRuntimeMode {
+                    rule_id: "runtime_mode_local".to_string(),
+                    mode: RuntimeMode::Local,
+                },
+                "expected runtime_mode_local for '{phrase}'"
+            );
+        }
+
+        for phrase in [
+            "switch to hybrid mode",
+            "Hey Orca, switch to hybrid mode!",
+            "use hybrid mode",
+            "enable hybrid mode",
+            "hybrid mode",
+        ] {
+            assert_eq!(
+                route(phrase),
+                RouterDecision::SetRuntimeMode {
+                    rule_id: "runtime_mode_hybrid".to_string(),
+                    mode: RuntimeMode::Hybrid,
+                },
+                "expected runtime_mode_hybrid for '{phrase}'"
+            );
+        }
+
+        for phrase in [
+            "switch to cloud mode",
+            "Hey Orca, switch to cloud mode.",
+            "use cloud mode",
+            "enable cloud mode",
+            "cloud mode",
+        ] {
+            assert_eq!(
+                route(phrase),
+                RouterDecision::SetRuntimeMode {
+                    rule_id: "runtime_mode_cloud".to_string(),
+                    mode: RuntimeMode::Cloud,
+                },
+                "expected runtime_mode_cloud for '{phrase}'"
+            );
+        }
+
+        for natural in [
+            "what is local mode?",
+            "how does cloud mode work?",
+            "tell me about hybrid mode",
+            "switch to dark mode",
+        ] {
+            assert_eq!(
+                route(natural),
+                RouterDecision::EscalateToLlm,
+                "expected EscalateToLlm for '{natural}'"
+            );
+        }
     }
 
     #[test]

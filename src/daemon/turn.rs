@@ -13,7 +13,7 @@ use tracing::{error, warn};
 use uuid::Uuid;
 
 use orca::actions::{
-    filter_tools_for_privacy_mode, is_privacy_sensitive_tool_name,
+    filter_tools_for_privacy_mode, filter_tools_for_runtime_mode, is_privacy_sensitive_tool_name,
     is_privacy_sensitive_tool_result, redact_tool_result_for_ledger, tool_risk, LlmTurnPolicy,
 };
 use orca::audio::ChimeKind;
@@ -29,6 +29,7 @@ use orca::decisions::{
 use orca::discourse::{
     extract_assistant_question, reply_ends_with_question, DiscourseMode, PriorJobHint, ThreadState,
 };
+use orca::ipc::IpcResponse;
 use orca::jobs::format_workdirs_context_hint;
 use orca::ledger::{
     API_USAGE_KIND_GEMINI_DECISION, API_USAGE_KIND_SCREEN_INSPECT, API_USAGE_KIND_WEB_SEARCH,
@@ -37,8 +38,8 @@ use orca::memory::{normalize_routine_phrase, VoiceRoutine};
 use orca::router_t0::{route_with_context, strip_wake_prefix};
 use orca::tts::{speak_stream, SpeakOutcome};
 use orca::types::{
-    Config, DesktopContext, RiskClass, RouteKind, RouterDecision, ToolOrigin, ToolResult,
-    TriggerMode, TurnCacheUsage, TurnRecord,
+    Config, DesktopContext, RiskClass, RouteKind, RouterDecision, RuntimeMode, ToolOrigin,
+    ToolResult, TriggerMode, TurnCacheUsage, TurnRecord,
 };
 use orca::ui_state::{SpeakingUpdate, UiRoute, UiTriggerMode, PRIVACY_REDACTED_REPLY};
 
@@ -555,6 +556,51 @@ impl DaemonState {
                         .await;
                 }
             }
+            RouterDecision::SetRuntimeMode { rule_id, mode } => {
+                let exec_started = Instant::now();
+                let resp = self.handle_set_mode(mode).await;
+                state.record.latency_exec_ms = Some(exec_started.elapsed().as_millis() as i64);
+                state.record.matched_rule = Some(rule_id);
+                state.record.discourse_mode = Some(DiscourseMode::EphemeralT0.as_str().to_string());
+                let (reply, error_text) = match resp {
+                    IpcResponse::ModeStatus { mode: active, .. } => {
+                        state.record.route = RouteKind::T0Fixed;
+                        let spoken = match active {
+                            RuntimeMode::Local => "Switched to Local mode — zero cloud traffic.",
+                            RuntimeMode::Hybrid => "Switched to Hybrid mode.",
+                            RuntimeMode::Cloud => "Switched to Cloud mode.",
+                        };
+                        (spoken.to_string(), None)
+                    }
+                    IpcResponse::Error { message } => {
+                        state.record.route = RouteKind::Error;
+                        (message.clone(), Some(message))
+                    }
+                    other => {
+                        state.record.route = RouteKind::Error;
+                        let msg = format!("Unexpected response switching runtime mode: {other:?}");
+                        (msg.clone(), Some(msg))
+                    }
+                };
+                state.record.error_text = error_text;
+                state.record.reply_text = Some(reply.clone());
+                self.notify_status(&reply);
+                if ctx.speak && !reply.is_empty() {
+                    state.barge_in_capture = self
+                        .speak_turn_reply_with_barge_in(
+                            ctx,
+                            &reply,
+                            SpokenReplyMeta {
+                                route: UiRoute::T0Fixed,
+                                model_id: None,
+                                tool_name: None,
+                                redact_reply: false,
+                            },
+                            &mut state.record,
+                        )
+                        .await;
+                }
+            }
             RouterDecision::DirectReply { rule_id, reply } => {
                 state.record.route = RouteKind::T0Fixed;
                 state.record.matched_rule = Some(rule_id);
@@ -722,7 +768,9 @@ impl DaemonState {
             .active_thread()
             .cloned();
         let has_active_thread = active_thread_snapshot.is_some();
-        let decisions_available = self.brain.turn_gate.is_available();
+        // Hard zero-cloud enforcement: never invoke cloud Decisions API in Local mode.
+        let decisions_available =
+            ctx.cfg.runtime.mode != RuntimeMode::Local && self.brain.turn_gate.is_available();
         let recent_file_snapshot = self
             .brain
             .last_file_results
@@ -894,8 +942,14 @@ impl DaemonState {
             active_browser_origin,
             user_memory,
         };
-        let turn_tools = filter_tools_for_privacy_mode(self.brain.tools.clone(), ctx.privacy_mode);
+        let turn_tools = filter_tools_for_runtime_mode(
+            filter_tools_for_privacy_mode(self.brain.tools.clone(), ctx.privacy_mode),
+            ctx.cfg.runtime.mode,
+        );
 
+        // Cloud mode live-audio hook: when `ctx.cfg.runtime.mode == RuntimeMode::Cloud`, turns
+        // continue cleanly through the active BrainOrchestrator until native `gemini-4-live`
+        // WebSocket transport plugs in here.
         let race_outcome = self
             .execute_brain_or_parallel_race(
                 ctx,

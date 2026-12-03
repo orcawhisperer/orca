@@ -45,6 +45,8 @@ Ui.KeyboardPanel {
   readonly property int activeTimersCount: usageSummary ? usageSummary.active_timers : 0
   readonly property string browserActivity: store ? store.browserActivity : ""
   readonly property bool isBrowserActive: store ? store.browserActive : false
+  readonly property string runtimeMode: store ? store.runtimeMode : "hybrid"
+  readonly property string runtimeModeLabel: store ? store.runtimeModeLabel : ""
 
   // Active drawer tab ("now" | "activity" | "system") and smart auto-focus tracking.
   property string activeTab: "now"
@@ -55,8 +57,8 @@ Ui.KeyboardPanel {
   // - All tabs: row -1 (headerCursorRow) = pinned header Listen (col 0) / Cancel (col 1)
   // - Now:      row 0.. = optional Thread New Topic, optional Active Jobs chip
   // - Activity: row 0..jobs.length-1 = job cards, row jobs.length..end = recent turn cards
-  // - System:   row 0 = Wake / Conversation toggles, optional Brain chips, Presence Glow 3-way,
-  //             optional File Index Details, optional Usage Card
+  // - System:   row 0 = Runtime Mode 3-way (Local | Hybrid | Cloud), row 1 = Wake / Conversation toggles,
+  //             optional Brain chips, Presence Glow 3-way, optional File Index Details, optional Usage Card
   readonly property int headerCursorRow: -1
   property bool cursorActive: false
   property int cursorRow: -1
@@ -237,6 +239,11 @@ Ui.KeyboardPanel {
     if (sysTab) sysTab.cycleGlowMode()
   }
 
+  function cycleRuntimeMode() {
+    var sysTab = root.loadedContent ? root.loadedContent.systemTab : null
+    if (sysTab) sysTab.cycleRuntimeMode()
+  }
+
   function copySelectedTurn() {
     var actTab = root.loadedContent ? root.loadedContent.activityTab : null
     if (!actTab) return false
@@ -278,7 +285,7 @@ Ui.KeyboardPanel {
       if (!cursorActive) {
         cursorActive = true
         cursorRow = 0
-        cursorCol = 0
+        cursorCol = sysTab ? sysTab.initialColForRow(0, 0) : 0
         return
       }
       if (dy !== 0) {
@@ -383,6 +390,7 @@ Ui.KeyboardPanel {
       else if (t === "u" || t === "U") root.triggerUsageCard()
       else if (t === "f" || t === "F") root.triggerFileIndexCard()
       else if (root.activeTab === "system" && (t === "g" || t === "G")) root.cycleGlowMode()
+      else if (root.activeTab === "system" && (t === "m" || t === "M")) root.cycleRuntimeMode()
     }
 
     // ---------- Pinned Compact Top Chrome (never scrolls out of sight) ----------
@@ -475,7 +483,10 @@ Ui.KeyboardPanel {
                 : ((root.isBusy || root.isJobDone) ? Util.alpha(Commons.Color.accent, 0.50) : Util.alpha(root.foregroundColor, 0.22))
               readonly property real maxBadgeWidth: Math.max(
                 Style.space(48),
-                heroTitleRow.width - appNameText.implicitWidth - heroTitleRow.spacing
+                heroTitleRow.width
+                  - appNameText.implicitWidth
+                  - heroTitleRow.spacing
+                  - (headerModeBadge.visible ? (headerModeBadge.implicitWidth + heroTitleRow.spacing) : 0)
               )
               implicitWidth: Math.min(stateBadgeLabel.implicitWidth + Style.space(10), maxBadgeWidth)
               implicitHeight: stateBadgeLabel.implicitHeight + Style.space(4)
@@ -493,6 +504,47 @@ Ui.KeyboardPanel {
                 font.bold: true
                 elide: Text.ElideRight
                 maximumLineCount: 1
+              }
+            }
+
+            Rectangle {
+              id: headerModeBadge
+              visible: !root.isBusy
+              anchors.verticalCenter: parent.verticalCenter
+              radius: Style.cornerRadius > 0 ? Math.min(Style.cornerRadius, Style.space(5)) : 0
+              color: headerModeMouse.containsMouse
+                ? Style.hoverFillFor(root.foregroundColor, Commons.Color.accent)
+                : (root.runtimeMode === "local" || root.runtimeMode === "cloud"
+                  ? Util.alpha(Commons.Color.accent, 0.14)
+                  : Style.normalFillFor(root.foregroundColor, Commons.Color.accent))
+              border.width: 1
+              border.color: headerModeMouse.containsMouse
+                ? Util.alpha(Commons.Color.accent, 0.55)
+                : (root.runtimeMode === "local" || root.runtimeMode === "cloud"
+                  ? Util.alpha(Commons.Color.accent, 0.42)
+                  : Util.alpha(root.foregroundColor, 0.20))
+              implicitWidth: headerModeBadgeLabel.implicitWidth + Style.space(10)
+              implicitHeight: headerModeBadgeLabel.implicitHeight + Style.space(4)
+
+              PlainText {
+                id: headerModeBadgeLabel
+                anchors.centerIn: parent
+                text: root.strings.t(Model.runtimeModeLabelKey(root.runtimeMode))
+                color: (root.runtimeMode === "local" || root.runtimeMode === "cloud" || headerModeMouse.containsMouse)
+                  ? Commons.Color.accent
+                  : root.dimColor
+                font.family: root.fontFamily
+                font.pixelSize: Style.font.caption
+                font.bold: root.runtimeMode === "local" || root.runtimeMode === "cloud"
+                maximumLineCount: 1
+              }
+
+              MouseArea {
+                id: headerModeMouse
+                anchors.fill: parent
+                hoverEnabled: true
+                cursorShape: Qt.PointingHandCursor
+                onClicked: root.selectTab("system")
               }
             }
           }

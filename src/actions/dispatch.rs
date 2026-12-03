@@ -16,7 +16,7 @@ use crate::tool_policy::{
     is_risk_allowed_for_origin, lookup_tool, tool_risk, ActionError, InteractivePolicyChallenge,
     LlmTurnPolicy, ToolBackend, ToolRegistryEntry,
 };
-use crate::types::{GeminiConfig, RiskClass, ToolCall, ToolOrigin, ToolResult};
+use crate::types::{GeminiConfig, RiskClass, RuntimeMode, ToolCall, ToolOrigin, ToolResult};
 
 use super::browser_exec::{exec_browser_tool, BrowserExecContext};
 use super::desktop::{
@@ -43,6 +43,7 @@ pub(super) struct DesktopStatusPrivacy {
 struct DesktopExecCtx<'a> {
     privacy_mode: bool,
     screen_inspect_privacy_mode: bool,
+    runtime_mode: RuntimeMode,
     gemini_cfg: Option<&'a GeminiConfig>,
     brain_provider: Option<&'a dyn BrainProvider>,
     ctx_privacy: DesktopStatusPrivacy,
@@ -348,6 +349,7 @@ impl ActionExecutor {
                     let exec_ctx = DesktopExecCtx {
                         privacy_mode: self.privacy_mode,
                         screen_inspect_privacy_mode: self.screen_inspect_privacy_mode,
+                        runtime_mode: self.current_runtime_mode(),
                         gemini_cfg: self.gemini_cfg.as_ref(),
                         brain_provider: active_brain.as_deref(),
                         ctx_privacy,
@@ -400,6 +402,7 @@ pub async fn execute_tool_with_privacy(call: &ToolCall, privacy_mode: bool) -> T
     let exec_ctx = DesktopExecCtx {
         privacy_mode,
         screen_inspect_privacy_mode: privacy_mode,
+        runtime_mode: RuntimeMode::Hybrid,
         gemini_cfg: None,
         brain_provider: None,
         ctx_privacy: DesktopStatusPrivacy {
@@ -478,12 +481,20 @@ async fn execute_tool_internal(
                 ctx.brain_provider,
                 ctx.gemini_cfg,
                 ctx.screen_inspect_privacy_mode,
+                ctx.runtime_mode,
                 cancel,
             )
             .await
         }
         "web_search" => {
-            exec_web_search_tool(&call.args, ctx.brain_provider, ctx.gemini_cfg, cancel).await
+            exec_web_search_tool(
+                &call.args,
+                ctx.brain_provider,
+                ctx.gemini_cfg,
+                ctx.runtime_mode,
+                cancel,
+            )
+            .await
         }
         other => Err(format!("unknown tool '{other}'")),
     };

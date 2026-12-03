@@ -23,9 +23,7 @@ use crate::types::{BrainProviderKind, Config};
 
 pub use anthropic::{AnthropicConfig, AnthropicProvider};
 pub use gemini::{tool_specs_to_gemini_tools, GeminiClient, GeminiProvider};
-pub use openai::{
-    OpenAiCompatConfig, OpenAiCompatProvider, OpenAiConfig, OpenAiResponsesProvider,
-};
+pub use openai::{OpenAiCompatConfig, OpenAiCompatProvider, OpenAiConfig, OpenAiResponsesProvider};
 pub use orchestrator::{
     ensure_matched_tool_results, filter_tools_for_capabilities, format_executed_tools_summary,
     format_local_time_context, format_user_turn_prompt, format_user_turn_prompt_full,
@@ -34,16 +32,16 @@ pub use orchestrator::{
     has_only_failed_browser_act, has_only_failed_file_open, inject_history_context_into_prompt,
     join_heard_sentences, parse_browser_field_text_json, reply_admits_failure,
     reply_claims_approval_overlay, synthesize_fallback_reply, tool_declarations,
-    watch_to_cancel_token, BrainOrchestrator, ConversationHistory, HistoryTurn,
-    OrchestratorConfig, PendingInterruptionContext, SentenceSplitter, SseFrame, SseParser,
-    DEFAULT_SYSTEM_PROMPT, MAX_SSE_BUFFER_BYTES,
+    watch_to_cancel_token, BrainOrchestrator, ConversationHistory, HistoryTurn, OrchestratorConfig,
+    PendingInterruptionContext, SentenceSplitter, SseFrame, SseParser, DEFAULT_SYSTEM_PROMPT,
+    MAX_SSE_BUFFER_BYTES,
 };
 pub use types::{
-    BrainCapabilities, BrainError, BrainJsonOutput, BrainJsonRequest, BrainRole,
-    BrainRoundMessage, BrainRoundOutput, BrainRoundRequest, BrainStopReason, BrainTextOutput,
-    BrainTextRequest, BrainToolCall, BrainToolDeclaration, BrainToolResult, BrainUsage,
-    BrainVisionOutput, BrainVisionRequest, BrainWebSearchOutput, BrainWebSearchRequest,
-    BrainWebSource, CachingMode, GeminiError, ModelInfo, TurnOutput, TurnPromptContext,
+    BrainCapabilities, BrainError, BrainJsonOutput, BrainJsonRequest, BrainRole, BrainRoundMessage,
+    BrainRoundOutput, BrainRoundRequest, BrainStopReason, BrainTextOutput, BrainTextRequest,
+    BrainToolCall, BrainToolDeclaration, BrainToolResult, BrainUsage, BrainVisionOutput,
+    BrainVisionRequest, BrainWebSearchOutput, BrainWebSearchRequest, BrainWebSource, CachingMode,
+    GeminiError, ModelInfo, TurnOutput, TurnPromptContext,
 };
 
 fn is_loopback_url(parsed: &url::Url) -> bool {
@@ -655,7 +653,10 @@ mod tests {
         );
         assert_eq!(extract_api_error_message("   \n\t "), "empty error body");
         let huge = "x".repeat(MAX_API_ERROR_BODY_BYTES + 200);
-        assert_eq!(extract_api_error_message(&huge).len(), MAX_API_ERROR_BODY_BYTES);
+        assert_eq!(
+            extract_api_error_message(&huge).len(),
+            MAX_API_ERROR_BODY_BYTES
+        );
     }
 
     #[tokio::test]

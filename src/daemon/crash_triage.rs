@@ -30,20 +30,15 @@ use super::surfaces::sync_surfaces_to_ui;
 
 impl DaemonState {
     pub(crate) fn crash_diagnose_workdir(&self) -> Option<PathBuf> {
-        self.config
-            .jobs
-            .default_workdir
-            .clone()
-            .or_else(|| {
-                self.config
-                    .jobs
-                    .allowed_workdirs
-                    .iter()
-                    .find(|p| p.is_dir())
-                    .cloned()
-            })
+        self.config.jobs.default_workdir.clone().or_else(|| {
+            self.config
+                .jobs
+                .allowed_workdirs
+                .iter()
+                .find(|p| p.is_dir())
+                .cloned()
+        })
     }
-
 
     pub(crate) async fn ingest_crash_notification(
         &self,
@@ -67,7 +62,6 @@ impl DaemonState {
         )
         .await
     }
-
 
     /// Spawns the lightweight periodic `coredumpctl` poller (never auto-runs paid jobs;
     /// only surfaces A2UI cards for NEW user-owned crashes strictly after daemon startup,

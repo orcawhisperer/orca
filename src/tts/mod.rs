@@ -141,7 +141,11 @@ pub async fn download_models(
             downloaded.push(dest);
             continue;
         }
-        info!(file = spec.filename, url = spec.url, "downloading TTS model");
+        info!(
+            file = spec.filename,
+            url = spec.url,
+            "downloading TTS model"
+        );
         let resp = client
             .get(spec.url)
             .send()
@@ -228,9 +232,8 @@ pub fn create_tts_engine(config: &TtsConfig) -> (Arc<dyn TtsEngine>, Option<Stri
                 debug!(error = %kokoro_err, "Kokoro TTS unavailable; trying Piper fallback");
                 match PiperEngine::load(config) {
                     Ok(engine) => {
-                        let note = format!(
-                            "Using Piper fallback (Kokoro unavailable: {kokoro_err})"
-                        );
+                        let note =
+                            format!("Using Piper fallback (Kokoro unavailable: {kokoro_err})");
                         info!("{note}");
                         (Arc::new(engine), Some(note))
                     }
@@ -351,7 +354,8 @@ impl SentenceChunker {
             // Em-dash / en-dash may appear spaced ("ready — go") or unspaced ("ready—go").
             if is_first_dash {
                 let mut end_idx = idx + 1;
-                while end_idx < chars.len() && matches!(chars[end_idx].1, '"' | '\'' | ')' | '”') {
+                while end_idx < chars.len() && matches!(chars[end_idx].1, '"' | '\'' | ')' | '”')
+                {
                     end_idx += 1;
                 }
                 if end_idx >= chars.len() {
@@ -499,10 +503,7 @@ pub fn sanitize_for_speech(text: &str) -> String {
     {
         cleaned = rest.to_string();
     }
-    cleaned
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
+    cleaned.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 /// Streams sentences from `sentence_rx`, synthesizes each immediately with 1-sentence prefetch
@@ -1157,9 +1158,7 @@ mod tests {
 
         // Em-dash, semicolon, and colon first-chunk clause breaks (>= 20 chars).
         assert_eq!(
-            split_sentences(
-                "I checked your calendar — nothing left today, so you are free."
-            ),
+            split_sentences("I checked your calendar — nothing left today, so you are free."),
             vec![
                 "I checked your calendar —",
                 "nothing left today, so you are free.",
@@ -1167,10 +1166,7 @@ mod tests {
         );
         assert_eq!(
             split_sentences("Your system is ready—starting playback now, all set."),
-            vec![
-                "Your system is ready—",
-                "starting playback now, all set.",
-            ]
+            vec!["Your system is ready—", "starting playback now, all set.",]
         );
         assert_eq!(
             split_sentences("Here is your summary; everything looks healthy, and tests passed."),
@@ -1388,7 +1384,10 @@ mod tests {
             .send("Buffered but unheard sentence.".into())
             .await
             .unwrap();
-        tx_buf.send("Second unheard sentence.".into()).await.unwrap();
+        tx_buf
+            .send("Second unheard sentence.".into())
+            .await
+            .unwrap();
         drop(tx_buf);
 
         let cancel_buf = CancellationToken::new();
@@ -1434,7 +1433,10 @@ mod tests {
         // 3. Interrupted AFTER 1st sentence actually finished playing past output latency:
         //    20ms sentence 1 + 120ms latency = 140ms; wait 180ms before cancelling sentence 2.
         let (tx_after1, rx_after1) = mpsc::channel::<String>(8);
-        tx_after1.send("First heard sentence.".into()).await.unwrap();
+        tx_after1
+            .send("First heard sentence.".into())
+            .await
+            .unwrap();
         tx_after1
             .send("Second interrupted sentence.".into())
             .await
@@ -1489,7 +1491,10 @@ mod tests {
             .send("First cut-off sentence.".into())
             .await
             .unwrap();
-        tx_before1.send("Second unheard sentence.".into()).await.unwrap();
+        tx_before1
+            .send("Second unheard sentence.".into())
+            .await
+            .unwrap();
         drop(tx_before1);
 
         let cancel_before1 = CancellationToken::new();

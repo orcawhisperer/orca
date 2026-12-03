@@ -11,7 +11,9 @@ use tokio::sync::{mpsc, oneshot, Mutex as AsyncMutex};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, warn};
 
-use orca::audio::{AudioDuckLease, AudioDucker, AudioError, AudioManager, PttRecording, PttStopResult};
+use orca::audio::{
+    AudioDuckLease, AudioDucker, AudioError, AudioManager, PttRecording, PttStopResult,
+};
 use orca::context::{hyprland_reset_submap, hyprland_set_submap};
 use orca::ui_state::UiStatePublisher;
 
@@ -113,7 +115,11 @@ impl SubmapController {
 
     /// Must be called ONLY while holding `self.inner.lock()` so FIFO channel order matches
     /// state transitions strictly (eliminating any `enter` vs `force_reset` ordering race).
-    pub(crate) fn enqueue_locked(&self, cmd: SubmapCommand, wait: bool) -> Option<oneshot::Receiver<()>> {
+    pub(crate) fn enqueue_locked(
+        &self,
+        cmd: SubmapCommand,
+        wait: bool,
+    ) -> Option<oneshot::Receiver<()>> {
         let tx = self.tx.as_ref()?;
         if wait {
             let (ack_tx, ack_rx) = oneshot::channel();
@@ -726,17 +732,17 @@ impl WakeHoldState {
 
     /// Seamlessly hands off the wake `AudioDuckLease` to a completed wake command turn while
     /// advancing the generation, cancelling the watchdog, and releasing `SubmapGuard` (zero flap).
-    pub(crate) async fn take_duck_lease_and_release_submap(&self, ducker: &Arc<AudioDucker>) -> AudioDuckLease {
+    pub(crate) async fn take_duck_lease_and_release_submap(
+        &self,
+        ducker: &Arc<AudioDucker>,
+    ) -> AudioDuckLease {
         let (lease, guard) = {
             let mut inner = self.inner.lock().await;
             inner.generation = inner.generation.wrapping_add(1).max(1);
             if let Some(tok) = inner.watchdog_cancel.take() {
                 tok.cancel();
             }
-            let lease = inner
-                .duck_lease
-                .take()
-                .unwrap_or_else(|| ducker.acquire());
+            let lease = inner.duck_lease.take().unwrap_or_else(|| ducker.acquire());
             let guard = inner.submap_guard.take();
             self.active.store(false, Ordering::Release);
             (lease, guard)
@@ -776,7 +782,6 @@ impl WakeHoldState {
         was_active
     }
 }
-
 
 pub(crate) struct AwaitingFollowupGuard {
     flag: Arc<AtomicBool>,

@@ -395,7 +395,13 @@ impl TurnGateVerdict {
         if !conf.is_finite() || conf < cfg.discourse_confidence {
             return None;
         }
-        match self.discourse.as_deref()?.trim().to_ascii_lowercase().as_str() {
+        match self
+            .discourse
+            .as_deref()?
+            .trim()
+            .to_ascii_lowercase()
+            .as_str()
+        {
             "continue_thread" => Some(DiscourseMode::ContinueThread),
             "job_followup" => Some(DiscourseMode::JobFollowup),
             "new_topic" => Some(DiscourseMode::NewTopic),
@@ -844,7 +850,10 @@ impl DecisionClient {
     /// Evaluates the Orca Turn Gate (`is_direct_os_command`, `os_reflex_action`,
     /// `requests_file_edits`, `is_prompt_injection`, plus optional `discourse`) in a single
     /// parallel `v1beta/decisions` call.
-    pub async fn evaluate_turn(&self, req: &TurnGateInput) -> Result<TurnGateVerdict, DecisionError> {
+    pub async fn evaluate_turn(
+        &self,
+        req: &TurnGateInput,
+    ) -> Result<TurnGateVerdict, DecisionError> {
         let cancel = CancellationToken::new();
         self.evaluate_turn_cancellable(req, &cancel).await
     }
@@ -879,7 +888,9 @@ impl DecisionClient {
         } else {
             self.config.timeout_ms
         };
-        let resp = self.decide_with_timeout(&wire_req, timeout_ms, cancel).await?;
+        let resp = self
+            .decide_with_timeout(&wire_req, timeout_ms, cancel)
+            .await?;
         let elapsed_ms = started.elapsed().as_millis().min(i64::MAX as u128) as i64;
         parse_browser_step_verdict(&self.config.model, elapsed_ms, input, resp)
     }
@@ -896,13 +907,16 @@ impl DecisionClient {
     ) -> Result<ScreenshotSafetyVerdict, DecisionError> {
         let started = Instant::now();
         let note = format!("Inspect this browser screenshot before executing: {proposed_action}");
-        let wire_req = build_screenshot_safety_request(&self.config.model, &note, image_b64, mime_type);
+        let wire_req =
+            build_screenshot_safety_request(&self.config.model, &note, image_b64, mime_type);
         let timeout_ms = if self.config.timeout_ms >= 500 {
             self.config.timeout_ms.max(5_000)
         } else {
             self.config.timeout_ms
         };
-        let resp = self.decide_with_timeout(&wire_req, timeout_ms, cancel).await?;
+        let resp = self
+            .decide_with_timeout(&wire_req, timeout_ms, cancel)
+            .await?;
         let elapsed_ms = started.elapsed().as_millis().min(i64::MAX as u128) as i64;
         parse_screenshot_safety_verdict(&self.config.model, elapsed_ms, resp)
     }
@@ -1151,7 +1165,8 @@ pub fn build_turn_gate_request(model: &str, req: &TurnGateInput) -> DecisionRequ
         questions.insert(
             "discourse".to_string(),
             DecisionQuestion::Choice {
-                instructions: "Classify how new_utterance relates to prior_topic and active_jobs.".to_string(),
+                instructions: "Classify how new_utterance relates to prior_topic and active_jobs."
+                    .to_string(),
                 criteria: discourse_criteria,
             },
         );
@@ -1302,10 +1317,7 @@ impl ScreenshotSafetyVerdict {
 /// `operation` (over available subset of the 10 ops including `scroll_top`/`scroll_bottom`),
 /// speculative `click_target` / `type_text_target` / `select_target`, `requires_user_approval`,
 /// and `is_prompt_injection`.
-pub fn build_browser_step_request(
-    model: &str,
-    step: &BrowserStepDecisionInput,
-) -> DecisionRequest {
+pub fn build_browser_step_request(model: &str, step: &BrowserStepDecisionInput) -> DecisionRequest {
     let text_payload = json!({
         "goal": step.goal,
         "page": {
@@ -1376,13 +1388,15 @@ pub fn build_browser_step_request(
     if step.can_scroll_down {
         op_criteria.insert(
             "scroll_down".to_string(),
-            "Scroll down to reveal more content or target controls below the current viewport.".to_string(),
+            "Scroll down to reveal more content or target controls below the current viewport."
+                .to_string(),
         );
     }
     if step.can_scroll_top {
         op_criteria.insert(
             "scroll_top".to_string(),
-            "Scroll smoothly all the way to the very top of the page (viewport.at_top=true).".to_string(),
+            "Scroll smoothly all the way to the very top of the page (viewport.at_top=true)."
+                .to_string(),
         );
     }
     if step.can_scroll_bottom {
@@ -1393,7 +1407,8 @@ pub fn build_browser_step_request(
     }
     op_criteria.insert(
         "wait".to_string(),
-        "Page is actively loading, animating, or transitioning; wait briefly before acting.".to_string(),
+        "Page is actively loading, animating, or transitioning; wait briefly before acting."
+            .to_string(),
     );
     op_criteria.insert(
         "done".to_string(),
@@ -1615,9 +1630,7 @@ fn parse_screenshot_safety_verdict(
         .answers
         .get("shows_login_password")
         .and_then(DecisionAnswer::as_noul)
-        .ok_or_else(|| {
-            DecisionError::Parse("missing noul answer 'shows_login_password'".into())
-        })?;
+        .ok_or_else(|| DecisionError::Parse("missing noul answer 'shows_login_password'".into()))?;
 
     Ok(ScreenshotSafetyVerdict {
         model: model.to_string(),
@@ -1752,12 +1765,32 @@ pub fn build_crash_triage_request(
     );
 
     let mut category_criteria = BTreeMap::new();
-    category_criteria.insert("app_bug".to_string(), "Assertion failure, null dereference, SIGSEGV/SIGABRT inside application code.".to_string());
-    category_criteria.insert("config_or_env".to_string(), "Missing library, bad config file, invalid GPU/display environment, or permission issue.".to_string());
-    category_criteria.insert("driver_or_kernel".to_string(), "GPU, Wayland/DRM, audio, or kernel/driver failure affecting hardware or compositor.".to_string());
-    category_criteria.insert("oom_or_resource".to_string(), "Out-of-memory kill, file descriptor exhaustion, or stack overflow.".to_string());
-    category_criteria.insert("other".to_string(), "Insufficient data or does not fit the categories above.".to_string());
-    category_criteria.insert("transient_signal".to_string(), "Expected external signal such as SIGTERM/SIGINT during normal shutdown.".to_string());
+    category_criteria.insert(
+        "app_bug".to_string(),
+        "Assertion failure, null dereference, SIGSEGV/SIGABRT inside application code.".to_string(),
+    );
+    category_criteria.insert(
+        "config_or_env".to_string(),
+        "Missing library, bad config file, invalid GPU/display environment, or permission issue."
+            .to_string(),
+    );
+    category_criteria.insert(
+        "driver_or_kernel".to_string(),
+        "GPU, Wayland/DRM, audio, or kernel/driver failure affecting hardware or compositor."
+            .to_string(),
+    );
+    category_criteria.insert(
+        "oom_or_resource".to_string(),
+        "Out-of-memory kill, file descriptor exhaustion, or stack overflow.".to_string(),
+    );
+    category_criteria.insert(
+        "other".to_string(),
+        "Insufficient data or does not fit the categories above.".to_string(),
+    );
+    category_criteria.insert(
+        "transient_signal".to_string(),
+        "Expected external signal such as SIGTERM/SIGINT during normal shutdown.".to_string(),
+    );
 
     let mut questions = BTreeMap::new();
     questions.insert(
@@ -2214,7 +2247,10 @@ mod tests {
             discourse_confidence: Some(0.95),
             usage: None,
         };
-        assert_eq!(base.matched_safe_reflex(&cfg), Some(OsReflexAction::VolumeDown));
+        assert_eq!(
+            base.matched_safe_reflex(&cfg),
+            Some(OsReflexAction::VolumeDown)
+        );
         assert!(base.matches_safe_reflex(&cfg));
         assert_eq!(base.refined_discourse(&cfg), Some(DiscourseMode::NewTopic));
 
@@ -2309,7 +2345,9 @@ mod tests {
 
         let raw_req = req_rx.await.unwrap();
         assert!(
-            raw_req.to_ascii_lowercase().contains("x-goog-api-key: test-key-abc"),
+            raw_req
+                .to_ascii_lowercase()
+                .contains("x-goog-api-key: test-key-abc"),
             "expected x-goog-api-key header in request"
         );
         assert_eq!(
@@ -2476,7 +2514,13 @@ mod tests {
         assert_eq!(rv["questions"]["should_interrupt"]["type"], "noul");
         assert_eq!(rv["questions"]["is_user_actionable"]["type"], "noul");
         assert_eq!(rv["questions"]["severity"]["type"], "score");
-        assert_eq!(rv["questions"]["severity"]["criteria"].as_array().unwrap().len(), 4);
+        assert_eq!(
+            rv["questions"]["severity"]["criteria"]
+                .as_array()
+                .unwrap()
+                .len(),
+            4
+        );
         assert!(rv["questions"]["likely_category"]["criteria"]
             .as_object()
             .unwrap()
@@ -2906,9 +2950,18 @@ mod tests {
 
         // 2. Monitor & window arrangement, audio switching, and screen/weather queries MUST NOT be hijacked!
         for (phrase, action) in [
-            ("swap monitors from left to right", OsReflexAction::FocusBrowser),
-            ("put Brave and Ghostty side by side", OsReflexAction::FocusBrowser),
-            ("move Ghostty to the external monitor", OsReflexAction::FocusTerminal),
+            (
+                "swap monitors from left to right",
+                OsReflexAction::FocusBrowser,
+            ),
+            (
+                "put Brave and Ghostty side by side",
+                OsReflexAction::FocusBrowser,
+            ),
+            (
+                "move Ghostty to the external monitor",
+                OsReflexAction::FocusTerminal,
+            ),
             ("float this window", OsReflexAction::FocusTerminal),
             ("toggle window gaps", OsReflexAction::FocusBrowser),
             ("switch audio to AirPods", OsReflexAction::VolumeUp),
@@ -3078,7 +3131,10 @@ mod tests {
             verdict.matched_safe_reflex(&cfg),
             Some(OsReflexAction::VolumeDown)
         );
-        assert_eq!(verdict.refined_discourse(&cfg), Some(DiscourseMode::NewTopic));
+        assert_eq!(
+            verdict.refined_discourse(&cfg),
+            Some(DiscourseMode::NewTopic)
+        );
 
         let cancelled = CancellationToken::new();
         cancelled.cancel();
@@ -3180,7 +3236,10 @@ mod tests {
             spawn_mock_decisions_server("HTTP/1.1 200 OK", turn_body, Duration::ZERO).await;
         let c1 = DecisionClient::with_base_url(custom_cfg.clone(), Some("k".into()), u1).unwrap();
         let c2 = DecisionClient::with_base_url(custom_cfg.clone(), Some("k".into()), u2).unwrap();
-        let mut direct_turn = c1.evaluate_turn_cancellable(&turn_input, &cancel).await.unwrap();
+        let mut direct_turn = c1
+            .evaluate_turn_cancellable(&turn_input, &cancel)
+            .await
+            .unwrap();
         let turn_trait: &dyn TurnGate = &c2;
         let mut via_turn = turn_trait
             .evaluate_turn_cancellable(&turn_input, &cancel)
@@ -3220,7 +3279,10 @@ mod tests {
             spawn_mock_decisions_server("HTTP/1.1 200 OK", step_body, Duration::ZERO).await;
         let c1 = DecisionClient::with_base_url(custom_cfg.clone(), Some("k".into()), u1).unwrap();
         let c2 = DecisionClient::with_base_url(custom_cfg.clone(), Some("k".into()), u2).unwrap();
-        let mut direct_step = c1.evaluate_browser_step(&step_input, &cancel).await.unwrap();
+        let mut direct_step = c1
+            .evaluate_browser_step(&step_input, &cancel)
+            .await
+            .unwrap();
         let aux_trait: &dyn AuxiliaryDecisionGate = &c2;
         let mut via_step = aux_trait
             .evaluate_browser_step(&step_input, &cancel)
@@ -3339,7 +3401,9 @@ mod tests {
                 let mut buf = [0u8; 2048];
                 let _ = sock.read(&mut buf).await;
                 let _ = sock
-                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}")
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+                    )
                     .await;
                 let _ = sock.shutdown().await;
             }

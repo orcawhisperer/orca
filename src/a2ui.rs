@@ -1246,9 +1246,7 @@ fn insert_surface_locked(
 }
 
 fn is_expired(surface: &A2UiSurface, now_ms: i64) -> bool {
-    surface
-        .expires_at_ms
-        .is_some_and(|exp| now_ms >= exp)
+    surface.expires_at_ms.is_some_and(|exp| now_ms >= exp)
 }
 
 fn prune_expired_locked(inner: &mut SurfaceRegistryInner, now_ms: i64) -> bool {
@@ -1328,7 +1326,11 @@ pub fn generate_surface_id(prefix: &str) -> String {
         .take(32)
         .collect();
     let trimmed = clean_prefix.trim_matches(|c| c == '-' || c == '_');
-    let base = if trimmed.is_empty() { "surface" } else { trimmed };
+    let base = if trimmed.is_empty() {
+        "surface"
+    } else {
+        trimmed
+    };
     let suffix = &generate_nonce()[..12];
     format!("{base}_{suffix}")
 }
@@ -1759,12 +1761,7 @@ fn validate_component(
                 )?;
             }
             if let Some(ref val) = value {
-                validate_single_line_field(
-                    "list_row.value",
-                    val,
-                    MAX_LIST_ROW_VALUE_CHARS,
-                    false,
-                )?;
+                validate_single_line_field("list_row.value", val, MAX_LIST_ROW_VALUE_CHARS, false)?;
             }
             if let Some(ref b) = badge {
                 validate_single_line_field("list_row.badge", b, MAX_BADGE_CHARS, false)?;
@@ -2360,8 +2357,8 @@ pub fn build_crash_triage_surface_with_assessment(
 
     let risk = match assessment {
         Some(a) => {
-            let sev_raw = sanitize_single_line(&a.severity_label, MAX_BADGE_CHARS)
-                .to_ascii_lowercase();
+            let sev_raw =
+                sanitize_single_line(&a.severity_label, MAX_BADGE_CHARS).to_ascii_lowercase();
             let sev_label = if sev_raw.is_empty() {
                 if !a.severity_score.is_finite() || a.severity_score < 0.5 {
                     "low".to_string()
@@ -2857,7 +2854,10 @@ pub fn build_usage_metrics_surface(input: &UsageSurfaceInput) -> Result<A2UiSurf
         A2UiComponent::MetricTile {
             label: "Turns".to_string(),
             value: input.total_turns.to_string(),
-            sublabel: Some(format!("{} local · {} cloud", input.local_turns, input.cloud_turns)),
+            sublabel: Some(format!(
+                "{} local · {} cloud",
+                input.local_turns, input.cloud_turns
+            )),
             tone: Some(A2UiTone::Default),
         },
         A2UiComponent::MetricTile {
@@ -3353,8 +3353,7 @@ pub fn build_audio_devices_surface(
         });
 
         if !sink.active && switch_buttons < 4 {
-            let btn_label =
-                sanitize_single_line(&format!("Use {label}"), MAX_BUTTON_LABEL_CHARS);
+            let btn_label = sanitize_single_line(&format!("Use {label}"), MAX_BUTTON_LABEL_CHARS);
             actions.push(A2UiComponent::Button {
                 action_id: format!("switch_{idx}"),
                 label: if btn_label.is_empty() {
@@ -4086,7 +4085,8 @@ pub fn build_file_results_surface_with_total(
             } else {
                 raw_name
             };
-            let label = sanitize_single_line(&format!("#{num} {item_name}"), MAX_LIST_ROW_LABEL_CHARS);
+            let label =
+                sanitize_single_line(&format!("#{num} {item_name}"), MAX_LIST_ROW_LABEL_CHARS);
 
             let mut sub_parts = Vec::new();
             if let Some(parent) = sanitize_optional_line(Some(&item.parent_display), 96) {
@@ -4549,7 +4549,10 @@ pub fn build_file_index_status_surface(
         "scanning" => {
             if input.roots_total > 0 {
                 Some(sanitize_single_line(
-                    &format!("Indexing {clamped_done}/{} {folder_word}…", input.roots_total),
+                    &format!(
+                        "Indexing {clamped_done}/{} {folder_word}…",
+                        input.roots_total
+                    ),
                     MAX_SURFACE_SUBTITLE_CHARS,
                 ))
             } else {
@@ -4560,10 +4563,7 @@ pub fn build_file_index_status_surface(
             let total_items = input.total_files.saturating_add(input.total_folders);
             let item_word = if total_items == 1 { "item" } else { "items" };
             Some(sanitize_single_line(
-                &format!(
-                    "{total_items} {item_word} · {} watched",
-                    input.watched_dirs
-                ),
+                &format!("{total_items} {item_word} · {} watched", input.watched_dirs),
                 MAX_SURFACE_SUBTITLE_CHARS,
             ))
         }
@@ -4684,13 +4684,8 @@ mod tests {
         assert!(diff_actions.contains("dismiss"));
         assert_eq!(diff.placement, A2UiPlacement::Drawer);
 
-        let crash = build_crash_triage_surface(
-            4242,
-            "demo-app",
-            "/usr/bin/demo-app",
-            "SIGSEGV",
-            now,
-        );
+        let crash =
+            build_crash_triage_surface(4242, "demo-app", "/usr/bin/demo-app", "SIGSEGV", now);
         let crash_actions = validate_surface(&crash).expect("crash surface must validate");
         assert!(crash_actions.contains("diagnose_crash"));
         assert!(crash_actions.contains("dismiss"));
@@ -4839,20 +4834,35 @@ mod tests {
         // Wrong nonce fails AND does not consume the active overlay.
         let wrong_nonce = "0".repeat(32);
         assert_eq!(
-            reg.consume_action_at(&overlay.surface_id, "approve_execute", &wrong_nonce, now + 100),
+            reg.consume_action_at(
+                &overlay.surface_id,
+                "approve_execute",
+                &wrong_nonce,
+                now + 100
+            ),
             Err(A2UiError::InvalidNonce)
         );
         assert!(reg.snapshot_at(now + 100).0.is_some());
 
         // Unauthorized action_id fails AND does not consume.
         assert!(matches!(
-            reg.consume_action_at(&overlay.surface_id, "forged_action", &overlay.nonce, now + 100),
+            reg.consume_action_at(
+                &overlay.surface_id,
+                "forged_action",
+                &overlay.nonce,
+                now + 100
+            ),
             Err(A2UiError::ActionNotAllowed { .. })
         ));
 
         // Valid single-use consume succeeds.
         let consumed = reg
-            .consume_action_at(&overlay.surface_id, "approve_execute", &overlay.nonce, now + 500)
+            .consume_action_at(
+                &overlay.surface_id,
+                "approve_execute",
+                &overlay.nonce,
+                now + 500,
+            )
             .unwrap();
         assert_eq!(consumed.action_id, "approve_execute");
         assert_eq!(
@@ -4862,7 +4872,12 @@ mod tests {
 
         // Replay of the exact same nonce MUST fail immediately!
         assert!(matches!(
-            reg.consume_action_at(&overlay.surface_id, "approve_execute", &overlay.nonce, now + 501),
+            reg.consume_action_at(
+                &overlay.surface_id,
+                "approve_execute",
+                &overlay.nonce,
+                now + 501
+            ),
             Err(A2UiError::SurfaceNotFound(_))
         ));
         assert!(reg.snapshot_at(now + 501).0.is_none());
@@ -4948,8 +4963,14 @@ mod tests {
             .iter()
             .filter(|s| s.category == "crash_triage")
             .count();
-        assert_eq!(diff_count, 4, "all 4 job_diff cards must survive crash flood");
-        assert_eq!(crash_count, 2, "remaining 2 drawer slots hold newest crash cards");
+        assert_eq!(
+            diff_count, 4,
+            "all 4 job_diff cards must survive crash flood"
+        );
+        assert_eq!(
+            crash_count, 2,
+            "remaining 2 drawer slots hold newest crash cards"
+        );
         assert!(drawer[0].title.starts_with("app-5"));
 
         // Re-registering an existing dedup_key replaces it cleanly and moves it to front.
@@ -5006,8 +5027,14 @@ mod tests {
         let now = 1_700_000_000_000;
 
         // Without assessment: matches legacy default risk ("low") and 2 badges.
-        let plain =
-            build_crash_triage_surface_with_assessment(101, "viewer", "/usr/bin/viewer", "SIGSEGV", now, None);
+        let plain = build_crash_triage_surface_with_assessment(
+            101,
+            "viewer",
+            "/usr/bin/viewer",
+            "SIGSEGV",
+            now,
+            None,
+        );
         validate_surface(&plain).expect("plain crash surface must validate");
         assert_eq!(plain.risk.as_deref(), Some("low"));
         let plain_json = serde_json::to_string(&plain).unwrap();
@@ -5612,12 +5639,18 @@ mod tests {
         let audio_surface = build_audio_devices_surface(&sinks).unwrap();
         let audio_actions = validate_surface(&audio_surface).unwrap();
         assert_eq!(audio_surface.category, "quick_control");
-        assert!(!audio_actions.contains("switch_0"), "active sink gets no switch button");
+        assert!(
+            !audio_actions.contains("switch_0"),
+            "active sink gets no switch button"
+        );
         assert!(audio_actions.contains("switch_1"));
         assert!(audio_actions.contains("switch_2"));
         assert!(audio_actions.contains("switch_3"));
         assert!(audio_actions.contains("switch_4"));
-        assert!(!audio_actions.contains("switch_5"), "capped at 4 switch buttons");
+        assert!(
+            !audio_actions.contains("switch_5"),
+            "capped at 4 switch buttons"
+        );
         assert!(audio_actions.contains("dismiss"));
 
         let payload = audio_quick_control_payload(&sinks);
@@ -5628,8 +5661,14 @@ mod tests {
         assert_eq!(p_sinks[idx].0, "42");
         assert_eq!(p_sinks[idx].1, "bluez_output.airpods");
         assert_eq!(p_sinks[idx].2, "AirPods Pro");
-        assert_eq!(SurfacePayload::parse_indexed_action("switch_6", "switch_", 6), None);
-        assert_eq!(SurfacePayload::parse_indexed_action("switch_abc", "switch_", 6), None);
+        assert_eq!(
+            SurfacePayload::parse_indexed_action("switch_6", "switch_", 6),
+            None
+        );
+        assert_eq!(
+            SurfacePayload::parse_indexed_action("switch_abc", "switch_", 6),
+            None
+        );
     }
 
     #[test]
@@ -5814,10 +5853,19 @@ mod tests {
                 now_ms: Some(now + i64::from(window)),
             })
             .unwrap();
-            reg.register_response_surface_at(usage, SurfacePayload::UsageMetrics, None, true, now + i64::from(window))
-                .unwrap();
+            reg.register_response_surface_at(
+                usage,
+                SurfacePayload::UsageMetrics,
+                None,
+                true,
+                now + i64::from(window),
+            )
+            .unwrap();
         }
-        assert_eq!(reg.pending_drawer_count_by_category_at("usage_metrics", now + 50), 1);
+        assert_eq!(
+            reg.pending_drawer_count_by_category_at("usage_metrics", now + 50),
+            1
+        );
 
         // Register 2 Timer cards -> only 1 Timer card retained.
         for i in 0..2 {
@@ -5840,7 +5888,10 @@ mod tests {
             )
             .unwrap();
         }
-        assert_eq!(reg.pending_drawer_count_by_category_at("timer", now + 70), 1);
+        assert_eq!(
+            reg.pending_drawer_count_by_category_at("timer", now + 70),
+            1
+        );
 
         // Flood 4 InfoCards -> all 4 job_diff cards MUST survive!
         for i in 0..4 {
@@ -5856,8 +5907,14 @@ mod tests {
                 None,
             )
             .unwrap();
-            reg.register_response_surface_at(info, SurfacePayload::InfoCard, None, true, now + 100 + i)
-                .unwrap();
+            reg.register_response_surface_at(
+                info,
+                SurfacePayload::InfoCard,
+                None,
+                true,
+                now + 100 + i,
+            )
+            .unwrap();
         }
 
         let (_, drawer, _) = reg.snapshot_with_glance_at(now + 120);
@@ -5899,7 +5956,13 @@ mod tests {
         }
         let info = build_weather_status_surface("Blocked", "Full", &[], Some(80)).unwrap();
         assert!(matches!(
-            full_reg.register_response_surface_at(info, SurfacePayload::InfoCard, None, true, now + 10),
+            full_reg.register_response_surface_at(
+                info,
+                SurfacePayload::InfoCard,
+                None,
+                true,
+                now + 10
+            ),
             Err(A2UiError::DrawerFull {
                 max: A2UI_MAX_DRAWER_SURFACES
             })
@@ -5950,8 +6013,7 @@ mod tests {
         assert_eq!(g.expires_at_ms, Some(now + A2UI_GLANCE_TTL_MS));
 
         // After 12s TTL: active_glance expires cleanly, while the card stays in drawer_surfaces!
-        let (_, drawer_after, glance_after) =
-            reg.snapshot_with_glance_at(now + A2UI_GLANCE_TTL_MS);
+        let (_, drawer_after, glance_after) = reg.snapshot_with_glance_at(now + A2UI_GLANCE_TTL_MS);
         assert!(glance_after.is_none(), "active_glance must expire at TTL");
         assert_eq!(
             drawer_after.len(),
@@ -6004,7 +6066,12 @@ mod tests {
         assert!(reg.active_glance_at(now + 51_000).is_some());
 
         let act = reg
-            .resolve_action_at(&monitors.surface_id, "swap_sides", &monitors.nonce, now + 52_000)
+            .resolve_action_at(
+                &monitors.surface_id,
+                "swap_sides",
+                &monitors.nonce,
+                now + 52_000,
+            )
             .unwrap();
         assert_eq!(act.action_id, "swap_sides");
         assert_eq!(act.payload, SurfacePayload::MonitorQuickControl);
@@ -6016,10 +6083,22 @@ mod tests {
         // and clear_glance() only clears glance while preserving drawer.
         let card1 = build_weather_status_surface("Card 1", "", &[], Some(90)).unwrap();
         let card2 = build_weather_status_surface("Card 2", "", &[], Some(80)).unwrap();
-        reg.register_response_surface_at(card1.clone(), SurfacePayload::InfoCard, None, true, now + 60_000)
-            .unwrap();
-        reg.register_response_surface_at(card2.clone(), SurfacePayload::InfoCard, None, false, now + 61_000)
-            .unwrap();
+        reg.register_response_surface_at(
+            card1.clone(),
+            SurfacePayload::InfoCard,
+            None,
+            true,
+            now + 60_000,
+        )
+        .unwrap();
+        reg.register_response_surface_at(
+            card2.clone(),
+            SurfacePayload::InfoCard,
+            None,
+            false,
+            now + 61_000,
+        )
+        .unwrap();
         assert_eq!(
             reg.active_glance_at(now + 61_500).unwrap().surface_id,
             card1.surface_id
@@ -6079,8 +6158,8 @@ mod tests {
     }
 
     #[test]
-    fn file_results_builder_handles_single_previewable_non_previewable_empty_and_max_budget_5_items()
-    {
+    fn file_results_builder_handles_single_previewable_non_previewable_empty_and_max_budget_5_items(
+    ) {
         let nonce = generate_nonce();
 
         // 1. Single previewable file detail card.
@@ -6125,7 +6204,10 @@ mod tests {
             .expect("non-previewable file results must build");
             let a_np = validate_surface(&s_np).unwrap();
             assert!(a_np.contains("open_0"));
-            assert!(!a_np.contains("preview_0"), "non-previewable {kind} must not expose preview_0");
+            assert!(
+                !a_np.contains("preview_0"),
+                "non-previewable {kind} must not expose preview_0"
+            );
             assert!(a_np.contains("reveal_0"));
             assert!(a_np.contains("dismiss"));
             assert_eq!(a_np.len(), 3);
@@ -6294,7 +6376,10 @@ mod tests {
         // After 20s TTL: Glance expires cleanly, while the FileResults card STILL persists in Drawer!
         let (_, drawer_25s, glance_25s) =
             reg.snapshot_with_glance_at(now + A2UI_FILE_RESULTS_TTL_MS + 5_000);
-        assert!(glance_25s.is_none(), "FileResults glance must expire after 20s");
+        assert!(
+            glance_25s.is_none(),
+            "FileResults glance must expire after 20s"
+        );
         assert_eq!(
             drawer_25s.len(),
             1,
@@ -6308,8 +6393,14 @@ mod tests {
         );
 
         // Non-previewable preview_1 and out-of-bounds indices rejected without consuming.
-        for bad_action in ["preview_1", "open_2", "preview_2", "reveal_2", "open_5", "open_editor"]
-        {
+        for bad_action in [
+            "preview_1",
+            "open_2",
+            "preview_2",
+            "reveal_2",
+            "open_5",
+            "open_editor",
+        ] {
             assert!(
                 matches!(
                     reg.consume_action_at(&s.surface_id, bad_action, &s.nonce, now + 25_000),
@@ -6334,7 +6425,10 @@ mod tests {
         reg.register_at(
             forged.clone(),
             SurfacePayload::FileResults {
-                paths: vec!["/home/orca/a.md".to_string(), "/home/orca/b.pdf".to_string()],
+                paths: vec![
+                    "/home/orca/a.md".to_string(),
+                    "/home/orca/b.pdf".to_string(),
+                ],
                 previewable: vec![true, false],
             },
             None,
@@ -6412,8 +6506,14 @@ mod tests {
             &generate_nonce(),
         )
         .unwrap();
-        reg.register_response_surface_at(p1.clone(), preview_payload.clone(), None, true, now + 400)
-            .unwrap();
+        reg.register_response_surface_at(
+            p1.clone(),
+            preview_payload.clone(),
+            None,
+            true,
+            now + 400,
+        )
+        .unwrap();
         reg.register_response_surface_at(p2.clone(), preview_payload, None, true, now + 401)
             .unwrap();
         // p2 deduplicated p1 via category:file_preview.
@@ -6502,7 +6602,10 @@ mod tests {
         assert!(j_ready.contains("~/Work"));
         assert!(j_ready.contains("33 items"));
         assert!(j_ready.contains("1 item"));
-        assert!(!j_ready.contains("~/ExtraRoot7"), "per_root_counts must cap strictly at 6");
+        assert!(
+            !j_ready.contains("~/ExtraRoot7"),
+            "per_root_counts must cap strictly at 6"
+        );
         assert!(j_ready.contains("\"action_id\":\"reindex\""));
         assert!(j_ready.contains("\"label\":\"Reindex Now\""));
         assert!(j_ready.contains("\"action_id\":\"dismiss\""));
@@ -6621,13 +6724,9 @@ mod tests {
         assert_eq!(s_exact.subtitle.as_deref(), Some("5 local matches"));
 
         // Single visible item when total_count = 3 reports "Showing top 1 of 3 local matches".
-        let s_one_of_three = build_file_results_surface_with_total(
-            "report",
-            &five_items[..1],
-            3,
-            &generate_nonce(),
-        )
-        .expect("1-of-3 file results must build");
+        let s_one_of_three =
+            build_file_results_surface_with_total("report", &five_items[..1], 3, &generate_nonce())
+                .expect("1-of-3 file results must build");
         assert_eq!(
             s_one_of_three.subtitle.as_deref(),
             Some("Showing top 1 of 3 local matches")
@@ -6691,7 +6790,9 @@ mod tests {
             .expect("drawer-only preserve must succeed");
         assert!(reg.has_active_dedup_key("category:file_results"));
         assert!(!reg.active_glance_has_dedup_key("category:file_results"));
-        assert!(preserved_drawer_only.surface_id.starts_with("file_results_"));
+        assert!(preserved_drawer_only
+            .surface_id
+            .starts_with("file_results_"));
 
         // Deterministic expiry check: once Glance TTL elapses, `active_glance_has_dedup_key_at`
         // turns false while `has_active_dedup_key_at` stays true for the persistent Drawer card.

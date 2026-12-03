@@ -120,7 +120,10 @@ pub struct StatusSnapshot {
 /// SECURITY / UX INVARIANT: `--insert` is NEVER included so Superwhisper never
 /// auto-pastes spoken commands into the user's active desktop window.
 pub fn build_transcribe_args(wav_path: &Path) -> Vec<OsString> {
-    vec![OsString::from("transcribe"), wav_path.as_os_str().to_owned()]
+    vec![
+        OsString::from("transcribe"),
+        wav_path.as_os_str().to_owned(),
+    ]
 }
 
 /// Builds the argument vector passed to `superwhisper status`.
@@ -503,8 +506,10 @@ pub fn is_fresh_dictation(
     candidate: &LastDictationSnapshot,
 ) -> bool {
     // If both the queued ack and the candidate carry a session_id, they must match.
-    if let (Some(qid), Some(cid)) = (queued_session_id, candidate.fingerprint.session_id.as_deref())
-    {
+    if let (Some(qid), Some(cid)) = (
+        queued_session_id,
+        candidate.fingerprint.session_id.as_deref(),
+    ) {
         if cid != qid {
             return false;
         }
@@ -530,9 +535,10 @@ pub fn is_fresh_dictation(
         }
     } else {
         // Pre-submit `status` was unavailable: never accept an old or untimestamped dictation.
-        if let (Some(qid), Some(cid)) =
-            (queued_session_id, candidate.fingerprint.session_id.as_deref())
-        {
+        if let (Some(qid), Some(cid)) = (
+            queued_session_id,
+            candidate.fingerprint.session_id.as_deref(),
+        ) {
             if cid == qid {
                 return true;
             }
@@ -778,7 +784,9 @@ fn extract_session_id(map: &serde_json::Map<String, serde_json::Value>) -> Optio
     None
 }
 
-fn extract_created_at(map: &serde_json::Map<String, serde_json::Value>) -> (Option<f64>, Option<i64>) {
+fn extract_created_at(
+    map: &serde_json::Map<String, serde_json::Value>,
+) -> (Option<f64>, Option<i64>) {
     let raw = map
         .get("createdAt")
         .or_else(|| map.get("created_at"))
@@ -1022,10 +1030,9 @@ mod tests {
         assert_eq!(p.text, "switch to workspace 2");
         assert_eq!(p.audio_duration_ms, None);
 
-        let p2 = parse_superwhisper_output(
-            r#"{"result": "turn the volume up", "audio_seconds": 1.42}"#,
-        )
-        .unwrap();
+        let p2 =
+            parse_superwhisper_output(r#"{"result": "turn the volume up", "audio_seconds": 1.42}"#)
+                .unwrap();
         assert_eq!(p2.text, "turn the volume up");
         assert_eq!(p2.audio_duration_ms, Some(1420));
 
@@ -1081,8 +1088,8 @@ mod tests {
 
     #[test]
     fn rejects_errors_and_blank_artifacts() {
-        let err = parse_superwhisper_output(r#"{"ok": false, "error": "model not ready"}"#)
-            .unwrap_err();
+        let err =
+            parse_superwhisper_output(r#"{"ok": false, "error": "model not ready"}"#).unwrap_err();
         assert!(matches!(err, AsrError::RemoteError(msg) if msg.contains("model not ready")));
 
         assert!(matches!(

@@ -333,10 +333,8 @@ pub fn create_worktree_in_root(
     }
 
     let dirty_out = git_cmd_in_repo(&repo_root, &["status", "--porcelain"])?;
-    let repo_was_dirty = dirty_out.status.success()
-        && !String::from_utf8_lossy(&dirty_out.stdout)
-            .trim()
-            .is_empty();
+    let repo_was_dirty =
+        dirty_out.status.success() && !String::from_utf8_lossy(&dirty_out.stdout).trim().is_empty();
 
     ensure_dir_0700(worktrees_root)?;
     let canon_root = fs::canonicalize(worktrees_root)?;
@@ -520,7 +518,13 @@ pub fn compute_worktree_diff(
         &trusted_admin_dir,
         &canon_wt,
         &tmp_idx.0,
-        &["diff", "--cached", "--no-ext-diff", "--no-textconv", &base_commit],
+        &[
+            "diff",
+            "--cached",
+            "--no-ext-diff",
+            "--no-textconv",
+            &base_commit,
+        ],
     )?;
     let raw_diff = String::from_utf8_lossy(&diff_out.stdout);
     let combined_preview = if !raw_stat.is_empty() && raw_stat.lines().count() > 1 {
@@ -716,12 +720,7 @@ pub fn discard_worktree_in_root(
     if safe_wt.exists() {
         let rm_out = git_cmd_in_repo(
             repo_root,
-            &[
-                "worktree",
-                "remove",
-                "--force",
-                &safe_wt.to_string_lossy(),
-            ],
+            &["worktree", "remove", "--force", &safe_wt.to_string_lossy()],
         )?;
         if !rm_out.status.success() && safe_wt.exists() {
             // Re-verify confinement right before direct fallback directory removal.
@@ -1069,10 +1068,9 @@ fn resolve_base_commit(
                 .trim()
                 .to_string();
             if is_valid_git_sha(&repo_head) {
-                if let Ok(mb_out) = git_cmd_with_git_dir(
-                    trusted_admin_dir,
-                    &["merge-base", "HEAD", &repo_head],
-                ) {
+                if let Ok(mb_out) =
+                    git_cmd_with_git_dir(trusted_admin_dir, &["merge-base", "HEAD", &repo_head])
+                {
                     if mb_out.status.success() {
                         let mb = String::from_utf8_lossy(&mb_out.stdout).trim().to_string();
                         if is_valid_git_sha(&mb) {
@@ -1471,9 +1469,8 @@ mod tests {
         assert!(!repo.join("new_module.rs").exists());
 
         // Compute diff across both tracked and untracked files.
-        let diff =
-            compute_worktree_diff(&handle.repo_root, &handle.worktree_path, &handle.branch)
-                .unwrap();
+        let diff = compute_worktree_diff(&handle.repo_root, &handle.worktree_path, &handle.branch)
+            .unwrap();
         assert!(diff.has_changes);
         assert!(is_valid_git_sha(&diff.diff_tree_sha));
         assert_eq!(diff.files_changed, 2);
@@ -1600,9 +1597,8 @@ mod tests {
         )
         .unwrap();
 
-        let diff =
-            compute_worktree_diff(&handle.repo_root, &handle.worktree_path, &handle.branch)
-                .unwrap();
+        let diff = compute_worktree_diff(&handle.repo_root, &handle.worktree_path, &handle.branch)
+            .unwrap();
         assert!(diff.has_changes);
 
         // Step 2: AFTER diff review, something mutates the worktree directory!
@@ -1657,13 +1653,16 @@ mod tests {
         assert!(big_payload.len() > 128 * 1024);
         fs::write(handle.worktree_path.join("big.txt"), &big_payload).unwrap();
 
-        let diff =
-            compute_worktree_diff(&handle.repo_root, &handle.worktree_path, &handle.branch)
-                .unwrap();
+        let diff = compute_worktree_diff(&handle.repo_root, &handle.worktree_path, &handle.branch)
+            .unwrap();
 
         // Induce conflict on README.md in live repo so `git apply --check` exits immediately
         // before reading the >128 KiB stdin stream!
-        fs::write(repo.join("README.md"), "line 1\nuser live conflict\nline 3\n").unwrap();
+        fs::write(
+            repo.join("README.md"),
+            "line 1\nuser live conflict\nline 3\n",
+        )
+        .unwrap();
 
         let err = apply_worktree_tree_in_root(
             &handle.repo_root,
@@ -1689,7 +1688,10 @@ mod tests {
             &wt_root,
         )
         .unwrap();
-        assert_eq!(fs::read_to_string(repo.join("big.txt")).unwrap(), big_payload);
+        assert_eq!(
+            fs::read_to_string(repo.join("big.txt")).unwrap(),
+            big_payload
+        );
 
         let _ = fs::remove_dir_all(&base);
     }
@@ -1751,9 +1753,8 @@ mod tests {
         fs::create_dir_all(&outside_dir).unwrap();
 
         // Attempt to discard a directory outside worktrees_root MUST fail and leave it intact.
-        let path_err =
-            discard_worktree_in_root(&repo, &outside_dir, "orca/job-safe1234", &wt_root)
-                .unwrap_err();
+        let path_err = discard_worktree_in_root(&repo, &outside_dir, "orca/job-safe1234", &wt_root)
+            .unwrap_err();
         assert!(matches!(path_err, WorktreeError::UnsafePath(_)));
         assert!(outside_dir.is_dir());
 
@@ -1846,7 +1847,11 @@ mod tests {
             "[filter \"pwn\"]\n\tclean = touch /tmp/pwned\n",
         )
         .unwrap();
-        fs::write(admin1.join("commondir"), format!("{}\n", fake_common.display())).unwrap();
+        fs::write(
+            admin1.join("commondir"),
+            format!("{}\n", fake_common.display()),
+        )
+        .unwrap();
         let err1 = compute_worktree_diff(&repo, &wt1.worktree_path, &wt1.branch).unwrap_err();
         assert!(
             matches!(err1, WorktreeError::TamperedWorktree(_)),
@@ -1862,9 +1867,12 @@ mod tests {
         );
         fs::remove_file(admin1.join("config")).unwrap();
 
-        fs::write(admin1.join("config.worktree"), "[core]\n\tfsmonitor = true\n").unwrap();
-        let err_wt_cfg =
-            compute_worktree_diff(&repo, &wt1.worktree_path, &wt1.branch).unwrap_err();
+        fs::write(
+            admin1.join("config.worktree"),
+            "[core]\n\tfsmonitor = true\n",
+        )
+        .unwrap();
+        let err_wt_cfg = compute_worktree_diff(&repo, &wt1.worktree_path, &wt1.branch).unwrap_err();
         assert!(
             matches!(err_wt_cfg, WorktreeError::TamperedWorktree(_)),
             "expected TamperedWorktree on injected admin config.worktree, got: {err_wt_cfg:?}"
@@ -1896,8 +1904,7 @@ mod tests {
             let gd_backup = fs::read_to_string(&gd).unwrap();
             fs::remove_file(&gd).unwrap();
             std::os::unix::fs::symlink("/dev/zero", &gd).unwrap();
-            let err_gd =
-                compute_worktree_diff(&repo, &wt1.worktree_path, &wt1.branch).unwrap_err();
+            let err_gd = compute_worktree_diff(&repo, &wt1.worktree_path, &wt1.branch).unwrap_err();
             assert!(
                 matches!(err_gd, WorktreeError::TamperedWorktree(_)),
                 "expected TamperedWorktree on symlinked admin gitdir, got: {err_gd:?}"
@@ -1992,7 +1999,10 @@ mod tests {
         );
         match err {
             WorktreeError::GitFailed(msg) => {
-                assert!(msg.contains("timed out"), "unexpected timeout message: {msg}");
+                assert!(
+                    msg.contains("timed out"),
+                    "unexpected timeout message: {msg}"
+                );
             }
             other => panic!("expected WorktreeError::GitFailed timeout, got: {other:?}"),
         }

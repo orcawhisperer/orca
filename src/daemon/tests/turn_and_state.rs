@@ -59,7 +59,10 @@ async fn r2_finding_20_t0_file_find_followup_continuity_and_ordinal_pinning() {
     let (summary, data) = bridge
         .file_find(
             tool_call.args["query"].as_str().unwrap(),
-            tool_call.args.get("kind").and_then(serde_json::Value::as_str),
+            tool_call
+                .args
+                .get("kind")
+                .and_then(serde_json::Value::as_str),
             None,
             false,
             8,
@@ -97,12 +100,8 @@ async fn r2_finding_20_t0_file_find_followup_continuity_and_ordinal_pinning() {
     // Turn 2: Immediate follow-up "play the first one" MUST continue thread (NOT NewTopic!),
     // inject sanitized `<recent_file_search>` context, and pin #1 in `LlmTurnPolicy`!
     let t1_now = t0_now + Duration::from_secs(3);
-    let prepared = session.prepare_llm_turn_with_override_at(
-        "play the first one",
-        &[],
-        None,
-        t1_now,
-    );
+    let prepared =
+        session.prepare_llm_turn_with_override_at("play the first one", &[], None, t1_now);
     assert_eq!(prepared.mode, DiscourseMode::ContinueThread);
     assert!(!prepared.clear_history);
     assert_eq!(prepared.thread_id, cached.thread_id);
@@ -212,7 +211,6 @@ async fn r2_finding_20_t0_file_find_followup_continuity_and_ordinal_pinning() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
-
 #[test]
 fn m4_wire_privacy_mode_omits_screen_inspect_from_gemini_tools() {
     let non_priv = build_daemon_gemini_tools(false, true, true, true);
@@ -236,9 +234,10 @@ fn m4_wire_privacy_mode_omits_screen_inspect_from_gemini_tools() {
     // Feature gates still apply alongside privacy_mode.
     let gated = build_daemon_gemini_tools(true, false, false, false);
     assert!(!gated.iter().any(|t| t.name == "screen_inspect"));
-    assert!(!gated
-        .iter()
-        .any(|t| matches!(t.name.as_str(), "delegate_task" | "get_job_details" | "control_job")));
+    assert!(!gated.iter().any(|t| matches!(
+        t.name.as_str(),
+        "delegate_task" | "get_job_details" | "control_job"
+    )));
     assert!(!gated.iter().any(|t| is_file_tool_name(&t.name)));
     assert!(!gated.iter().any(|t| is_browser_tool_name(&t.name)));
 }
@@ -504,7 +503,10 @@ fn m4_wire_k18_bridged_browser_t0_gate_and_k26_full_transcript_check() {
         decision_ms: None,
     };
     let ui_normal = recent_turn_from_record(&rec, false);
-    assert_eq!(ui_normal.full_transcript.as_deref(), Some(long_prompt.as_str()));
+    assert_eq!(
+        ui_normal.full_transcript.as_deref(),
+        Some(long_prompt.as_str())
+    );
     let ui_private = recent_turn_from_record(&rec, true);
     assert_eq!(ui_private.full_transcript, None);
 }
@@ -568,9 +570,11 @@ async fn m4_wire_n9_pinned_tab_refusal_turn_to_turn_state_and_resets() {
             t2.mode,
             gemini.last_turn_refused_pinned_tab(),
         );
-        assert!(carry, "expected prior_turn_refused_pinned_tab for {short:?}");
-        let t2_policy = LlmTurnPolicy::new(short, vec![])
-            .with_prior_turn_refused_pinned_tab(carry);
+        assert!(
+            carry,
+            "expected prior_turn_refused_pinned_tab for {short:?}"
+        );
+        let t2_policy = LlmTurnPolicy::new(short, vec![]).with_prior_turn_refused_pinned_tab(carry);
         let force_call = ToolCall {
             name: "browser_tab_control".to_string(),
             args: serde_json::json!({
@@ -610,7 +614,6 @@ async fn m4_wire_n9_pinned_tab_refusal_turn_to_turn_state_and_resets() {
         "after NewTopic / clear_history, bare 'sure' must NOT unlock force_pinned=true"
     );
 }
-
 
 #[test]
 fn cancelled_interruption_gate_and_privacy_session_redaction() {
@@ -696,7 +699,6 @@ fn wave3_daemon_brain_with_fallback_resilient_on_malformed_config() {
     assert!(!brain.is_configured());
 }
 
-
 #[test]
 fn brain_provider_display_name_maps_all_providers_including_openai_compatible() {
     assert_eq!(brain_provider_display_name("gemini"), "Gemini");
@@ -735,8 +737,7 @@ fn register_daemon_scrubbed_env_vars_registers_custom_brain_and_agy_keys() {
 }
 
 #[tokio::test]
-async fn live_brain_and_glow_swap_updates_runtime_shared_provider_ui_state_and_config_atomically()
-{
+async fn live_brain_and_glow_swap_updates_runtime_shared_provider_ui_state_and_config_atomically() {
     use orca::config::load_config_read_only;
 
     let dir = std::env::temp_dir().join(format!("orca-main-live-swap-{}", Uuid::new_v4()));
@@ -754,8 +755,8 @@ async fn live_brain_and_glow_swap_updates_runtime_shared_provider_ui_state_and_c
         ("GEMINI_API_KEY", "test-gem-key-do-not-leak".to_string()),
         ("ANTHROPIC_API_KEY", "test-ant-key-do-not-leak".to_string()),
     ]);
-    let mut init_cfg = toml::from_str::<Config>(&std::fs::read_to_string(&config_path).unwrap())
-        .unwrap();
+    let mut init_cfg =
+        toml::from_str::<Config>(&std::fs::read_to_string(&config_path).unwrap()).unwrap();
     let startup_brain_cfg = init_cfg.brain.clone();
     orca::config::apply_env_overrides(&mut init_cfg, |k| env.get(k).cloned());
 
@@ -873,10 +874,22 @@ async fn live_brain_and_glow_swap_updates_runtime_shared_provider_ui_state_and_c
     }
 
     // Runtime, shared provider (used by ActionExecutor & DaemonBrowserBridge), UI, and config all updated.
-    assert_eq!(brain_runtime.read().unwrap().provider.provider_id(), "anthropic");
-    assert_eq!(brain_runtime.read().unwrap().provider.model_id(), "claude-haiku-5-5");
-    assert_eq!(shared_brain_provider.read().unwrap().provider_id(), "anthropic");
-    assert_eq!(shared_brain_provider.read().unwrap().model_id(), "claude-haiku-5-5");
+    assert_eq!(
+        brain_runtime.read().unwrap().provider.provider_id(),
+        "anthropic"
+    );
+    assert_eq!(
+        brain_runtime.read().unwrap().provider.model_id(),
+        "claude-haiku-5-5"
+    );
+    assert_eq!(
+        shared_brain_provider.read().unwrap().provider_id(),
+        "anthropic"
+    );
+    assert_eq!(
+        shared_brain_provider.read().unwrap().model_id(),
+        "claude-haiku-5-5"
+    );
     assert_eq!(live_config.read().unwrap().brain.effort, None);
 
     // In-memory SessionService thread, expiry timer, cached file search context, and UI thread
@@ -896,7 +909,10 @@ async fn live_brain_and_glow_swap_updates_runtime_shared_provider_ui_state_and_c
     assert_eq!(snap.discourse_mode, None);
 
     let disk_cfg = load_config_read_only(Some(&config_path)).unwrap();
-    assert_eq!(disk_cfg.effective_brain_provider(), BrainProviderKind::Anthropic);
+    assert_eq!(
+        disk_cfg.effective_brain_provider(),
+        BrainProviderKind::Anthropic
+    );
     assert_eq!(disk_cfg.effective_brain_model(), "claude-haiku-5-5");
     assert_eq!(disk_cfg.brain.effort, None);
 
@@ -932,8 +948,14 @@ async fn live_brain_and_glow_swap_updates_runtime_shared_provider_ui_state_and_c
         err_resp,
         IpcResponse::Error { ref message } if message.contains("OPENAI_API_KEY")
     ));
-    assert_eq!(brain_runtime.read().unwrap().provider.provider_id(), "anthropic");
-    assert_eq!(shared_brain_provider.read().unwrap().provider_id(), "anthropic");
+    assert_eq!(
+        brain_runtime.read().unwrap().provider.provider_id(),
+        "anthropic"
+    );
+    assert_eq!(
+        shared_brain_provider.read().unwrap().provider_id(),
+        "anthropic"
+    );
     assert_eq!(
         load_config_read_only(Some(&config_path))
             .unwrap()
@@ -991,7 +1013,10 @@ async fn live_brain_and_glow_swap_updates_runtime_shared_provider_ui_state_and_c
     assert_eq!(ui.snapshot().glow_mode, GlowMode::Edge);
     assert_eq!(live_config.read().unwrap().ui.glow_mode, GlowMode::Edge);
     assert_eq!(
-        load_config_read_only(Some(&config_path)).unwrap().ui.glow_mode,
+        load_config_read_only(Some(&config_path))
+            .unwrap()
+            .ui
+            .glow_mode,
         GlowMode::Edge
     );
 

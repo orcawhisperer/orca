@@ -352,16 +352,14 @@ impl HarnessAdapter for AgyAdapter {
         }
         let pid = spawned.child.id();
 
-        let stdout = spawned
-            .child
-            .stdout
-            .take()
-            .ok_or_else(|| HarnessError::SpawnFailed("failed to capture agy stdout".to_string()))?;
-        let stderr = spawned
-            .child
-            .stderr
-            .take()
-            .ok_or_else(|| HarnessError::SpawnFailed("failed to capture agy stderr".to_string()))?;
+        let stdout =
+            spawned.child.stdout.take().ok_or_else(|| {
+                HarnessError::SpawnFailed("failed to capture agy stdout".to_string())
+            })?;
+        let stderr =
+            spawned.child.stderr.take().ok_or_else(|| {
+                HarnessError::SpawnFailed("failed to capture agy stderr".to_string())
+            })?;
 
         // Drain stderr concurrently (bounded at MAX_STDERR_BYTES) so the child can never deadlock on stderr pipe.
         let stderr_task = spawn_bounded_stderr_drain(stderr);
@@ -1430,7 +1428,9 @@ mod tests {
         while let Ok(p) = rx.try_recv() {
             progress_steps.push(p.current_step);
         }
-        assert!(progress_steps.iter().any(|s| s == "Reading orca/Cargo.toml"));
+        assert!(progress_steps
+            .iter()
+            .any(|s| s == "Reading orca/Cargo.toml"));
 
         assert_eq!(
             out.conversation_id.as_deref(),
@@ -1450,7 +1450,9 @@ mod tests {
         assert!(!recorded_argv
             .iter()
             .any(|a| a == "--dangerously-skip-permissions"));
-        assert!(recorded_argv.windows(2).any(|w| w == ["--mode", "accept-edits"]));
+        assert!(recorded_argv
+            .windows(2)
+            .any(|w| w == ["--mode", "accept-edits"]));
         assert!(recorded_argv.windows(2).any(|w| w == ["--effort", "high"]));
         assert!(recorded_argv
             .windows(2)

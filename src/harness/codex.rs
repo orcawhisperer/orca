@@ -770,8 +770,7 @@ impl CodexStreamParser {
                 self.got_result = true;
                 self.result_succeeded = false;
                 self.error_message = Some(
-                    extract_codex_error(&val)
-                        .unwrap_or_else(|| "codex turn failed".to_string()),
+                    extract_codex_error(&val).unwrap_or_else(|| "codex turn failed".to_string()),
                 );
                 None
             }
@@ -1071,10 +1070,28 @@ mod tests {
     #[test]
     fn verify_safe_codex_argv_rejects_all_forbidden_flags_and_modes() {
         let forbidden_cases: Vec<Vec<&str>> = vec![
-            vec!["exec", "--json", "--sandbox", "read-only", "--dangerously-bypass-approvals-and-sandbox"],
+            vec![
+                "exec",
+                "--json",
+                "--sandbox",
+                "read-only",
+                "--dangerously-bypass-approvals-and-sandbox",
+            ],
             vec!["exec", "--json", "--sandbox", "workspace-write", "--yolo"],
-            vec!["exec", "--json", "--sandbox", "workspace-write", "--approve-for-me"],
-            vec!["exec", "--json", "--sandbox", "workspace-write", "--full-auto"],
+            vec![
+                "exec",
+                "--json",
+                "--sandbox",
+                "workspace-write",
+                "--approve-for-me",
+            ],
+            vec![
+                "exec",
+                "--json",
+                "--sandbox",
+                "workspace-write",
+                "--full-auto",
+            ],
             vec!["exec", "--json", "--sandbox", "workspace-write", "--trust"],
             vec!["exec", "--json", "--sandbox", "danger-full-access"],
             vec!["exec", "--json", "--sandbox=danger-full-access"],
@@ -1262,9 +1279,7 @@ mod tests {
         assert!(recorded.windows(2).any(|w| w == ["--sandbox", "read-only"]));
         assert!(!recorded
             .iter()
-            .any(|a| a == "--yolo"
-                || a == "--approve-for-me"
-                || a.contains("dangerously-bypass")));
+            .any(|a| a == "--yolo" || a == "--approve-for-me" || a.contains("dangerously-bypass")));
 
         let _ = fs::remove_dir_all(&tmp);
     }

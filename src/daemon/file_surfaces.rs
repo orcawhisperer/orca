@@ -84,9 +84,11 @@ pub(crate) fn publish_file_index_status_surface_shared(
     let nonce = generate_nonce();
     let surface = build_file_index_status_surface(&input, &nonce).map_err(|e| e.to_string())?;
     let payload = SurfacePayload::FileIndexStatus;
-    let glance_expires_at = surface
-        .expires_at_ms
-        .unwrap_or_else(|| Utc::now().timestamp_millis().saturating_add(A2UI_GLANCE_TTL_MS));
+    let glance_expires_at = surface.expires_at_ms.unwrap_or_else(|| {
+        Utc::now()
+            .timestamp_millis()
+            .saturating_add(A2UI_GLANCE_TTL_MS)
+    });
     surfaces
         .register_response_surface_with_key(
             surface,
@@ -277,7 +279,10 @@ pub(crate) fn build_file_index_config(cfg: &FilesConfig) -> FileIndexConfig {
     }
 }
 
-pub(crate) fn file_hits_to_card_items(hits: &[FileHit], privacy_mode: bool) -> Vec<FileResultCardItem> {
+pub(crate) fn file_hits_to_card_items(
+    hits: &[FileHit],
+    privacy_mode: bool,
+) -> Vec<FileResultCardItem> {
     hits.iter()
         .take(MAX_VISIBLE_FILE_RESULTS_CARD_ITEMS)
         .map(|h| FileResultCardItem {
@@ -289,7 +294,11 @@ pub(crate) fn file_hits_to_card_items(hits: &[FileHit], privacy_mode: bool) -> V
             size_label: format_size_label(h.size_bytes),
             modified_label: format_modified_label(h.mtime_unix),
             previewable: h.previewable,
-            snippet: if privacy_mode { None } else { h.snippet.clone() },
+            snippet: if privacy_mode {
+                None
+            } else {
+                h.snippet.clone()
+            },
         })
         .collect()
 }
@@ -328,17 +337,15 @@ pub(crate) fn publish_file_results_surface_shared_with_total(
 ) -> Result<(), String> {
     let items = file_hits_to_card_items(hits, privacy_mode);
     let nonce = generate_nonce();
-    let surface = build_file_results_surface_with_total(
-        query,
-        &items,
-        total_count.max(hits.len()),
-        &nonce,
-    )
-    .map_err(|e| e.to_string())?;
+    let surface =
+        build_file_results_surface_with_total(query, &items, total_count.max(hits.len()), &nonce)
+            .map_err(|e| e.to_string())?;
     let payload = file_results_payload(&items);
-    let glance_expires_at = surface
-        .expires_at_ms
-        .unwrap_or_else(|| Utc::now().timestamp_millis().saturating_add(A2UI_FILE_RESULTS_TTL_MS));
+    let glance_expires_at = surface.expires_at_ms.unwrap_or_else(|| {
+        Utc::now()
+            .timestamp_millis()
+            .saturating_add(A2UI_FILE_RESULTS_TTL_MS)
+    });
     surfaces
         .register_response_surface_with_key(
             surface,
@@ -379,9 +386,11 @@ pub(crate) fn publish_file_preview_surface_shared(
     let payload = SurfacePayload::FilePreview {
         path: preview.path.to_string_lossy().to_string(),
     };
-    let glance_expires_at = surface
-        .expires_at_ms
-        .unwrap_or_else(|| Utc::now().timestamp_millis().saturating_add(A2UI_GLANCE_TTL_MS));
+    let glance_expires_at = surface.expires_at_ms.unwrap_or_else(|| {
+        Utc::now()
+            .timestamp_millis()
+            .saturating_add(A2UI_GLANCE_TTL_MS)
+    });
     surfaces
         .register_response_surface_with_key(
             surface,
@@ -402,7 +411,11 @@ pub(crate) fn publish_file_preview_surface_shared(
     Ok(())
 }
 
-pub(crate) fn format_file_open_spoken(original_path: &Path, display_path: &str, reveal: bool) -> String {
+pub(crate) fn format_file_open_spoken(
+    original_path: &Path,
+    display_path: &str,
+    reveal: bool,
+) -> String {
     let label = original_path
         .file_name()
         .and_then(|n| n.to_str())
@@ -414,7 +427,6 @@ pub(crate) fn format_file_open_spoken(original_path: &Path, display_path: &str, 
         format!("Opened {label}.")
     }
 }
-
 
 /// Strips ANSI CSI (`\x1b[...`), OSC (`\x1b]...(\x07|\x1b\\)`), and standalone ESC sequences as
 /// well as unsafe control/bidi characters, collapsing whitespace into a clean single line safe for
@@ -495,7 +507,11 @@ pub(crate) fn sanitize_file_spoken_label(raw: &str) -> String {
     sanitize_terminal_single_line(raw)
 }
 
-pub(crate) fn format_files_find_ipc_output(query: &str, hits: &[FileHit], privacy_mode: bool) -> String {
+pub(crate) fn format_files_find_ipc_output(
+    query: &str,
+    hits: &[FileHit],
+    privacy_mode: bool,
+) -> String {
     let clean_query = sanitize_terminal_single_line(query);
     if hits.is_empty() {
         return format!("No matching local files found for '{clean_query}'.");
@@ -1047,7 +1063,10 @@ pub(crate) fn build_recent_file_search_context_at(
     };
 
     let mut clean_args = serde_json::Map::new();
-    clean_args.insert("query".to_string(), serde_json::Value::String(query.clone()));
+    clean_args.insert(
+        "query".to_string(),
+        serde_json::Value::String(query.clone()),
+    );
     if let Some(ref k) = kind {
         clean_args.insert("kind".to_string(), serde_json::Value::String(k.clone()));
     }
@@ -1121,8 +1140,13 @@ pub(crate) fn record_t0_file_find_context_at(
         numbered_names.join(", ")
     );
 
-    let active_turns =
-        session.commit_llm_turn_with_taint_at(&thread_id, transcript_raw, &compact_summary, true, now);
+    let active_turns = session.commit_llm_turn_with_taint_at(
+        &thread_id,
+        transcript_raw,
+        &compact_summary,
+        true,
+        now,
+    );
 
     *cache = Some(ctx);
 
@@ -1243,8 +1267,20 @@ pub(crate) fn transcript_looks_like_file_results_followup(transcript: &str) -> b
     let has_ordinal_tok = tokens.iter().any(|t| {
         matches!(
             *t,
-            "first" | "1st" | "second" | "2nd" | "third" | "3rd" | "fourth" | "4th" | "fifth"
-                | "5th" | "sixth" | "6th" | "last" | "one"
+            "first"
+                | "1st"
+                | "second"
+                | "2nd"
+                | "third"
+                | "3rd"
+                | "fourth"
+                | "4th"
+                | "fifth"
+                | "5th"
+                | "sixth"
+                | "6th"
+                | "last"
+                | "one"
         )
     });
     has_file_verb && has_ordinal_tok
@@ -1357,4 +1393,3 @@ pub(crate) fn gate_t0_file_decision(
         other => other,
     }
 }
-

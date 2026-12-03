@@ -42,9 +42,7 @@ pub(super) use orca::memory::{
     MAX_HYBRID_MEMORY_PROMPT_CHARS,
 };
 pub(super) use orca::metrics::{build_usage_report_with_privacy, UsagePricing};
-pub(super) use orca::router_t0::{
-    is_bare_wake_transcript, route_with_context, strip_wake_prefix,
-};
+pub(super) use orca::router_t0::{is_bare_wake_transcript, route_with_context, strip_wake_prefix};
 pub(super) use orca::tts::SpeakOutcome;
 pub(super) use orca::types::{
     BrainProviderKind, Config, EmbeddingsConfig, GlowMode, IpcResponse, JobEffort, JobMode,
@@ -68,7 +66,6 @@ mod crash_triage;
 mod input;
 mod surfaces;
 mod turn_and_state;
-
 
 pub(super) struct MockCaptureBackend {
     active: AtomicBool,
@@ -132,7 +129,9 @@ impl CaptureBackend for MockCaptureBackend {
     }
 }
 
-pub(super) fn recording_submap(name: Option<&str>) -> (Arc<SubmapController>, Arc<Mutex<Vec<SubmapCommand>>>) {
+pub(super) fn recording_submap(
+    name: Option<&str>,
+) -> (Arc<SubmapController>, Arc<Mutex<Vec<SubmapCommand>>>) {
     let log = Arc::new(Mutex::new(Vec::new()));
     let log_clone = Arc::clone(&log);
     let ctrl = SubmapController::with_dispatcher(name, move |cmd| {
@@ -143,4 +142,3 @@ pub(super) fn recording_submap(name: Option<&str>) -> (Arc<SubmapController>, Ar
     });
     (ctrl, log)
 }
-

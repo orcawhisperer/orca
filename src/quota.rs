@@ -336,11 +336,9 @@ fn format_exhausted_desc(status: &HarnessQuotaStatus) -> String {
 }
 
 fn effective_pressure(status: &HarnessQuotaStatus) -> f64 {
-    let base = status.utilization_pct.unwrap_or(if status.retry_advised {
-        100.0
-    } else {
-        0.0
-    });
+    let base = status
+        .utilization_pct
+        .unwrap_or(if status.retry_advised { 100.0 } else { 0.0 });
     if status.retry_advised {
         base.max(100.0)
     } else {
@@ -503,14 +501,8 @@ mod tests {
         )
         .unwrap();
 
-        let (chosen, note) = select_harness_at(
-            Some("auto"),
-            "agy",
-            &["agy", "claude", "codex"],
-            &dir,
-            now,
-        )
-        .unwrap();
+        let (chosen, note) =
+            select_harness_at(Some("auto"), "agy", &["agy", "claude", "codex"], &dir, now).unwrap();
         assert_eq!(chosen, "claude");
         let reason = note.expect("expected fallback reason note");
         assert!(reason.contains("agy"), "reason: {reason}");
@@ -518,14 +510,8 @@ mod tests {
         assert!(reason.contains("claude"), "reason: {reason}");
 
         // Explicit "agy" STILL honors user request even when at 98%.
-        let (explicit, explicit_note) = select_harness_at(
-            Some("agy"),
-            "agy",
-            &["agy", "claude", "codex"],
-            &dir,
-            now,
-        )
-        .unwrap();
+        let (explicit, explicit_note) =
+            select_harness_at(Some("agy"), "agy", &["agy", "claude", "codex"], &dir, now).unwrap();
         assert_eq!(explicit, "agy");
         assert!(explicit_note.is_none());
 
@@ -544,12 +530,16 @@ mod tests {
         // Exercises 0..=100 usedPercent alongside 0.0..=1.0 percent fractions.
         fs::write(
             dir.join("agy.json"),
-            format!(r#"{{"updatedAt":"{ts}","limits":[{{"label":"Session","usedPercent":96.0}}]}}"#),
+            format!(
+                r#"{{"updatedAt":"{ts}","limits":[{{"label":"Session","usedPercent":96.0}}]}}"#
+            ),
         )
         .unwrap();
         fs::write(
             dir.join("claude.json"),
-            format!(r#"{{"updatedAt":"{ts}","limits":[{{"label":"Weekly (7-day)","percent":0.97}}]}}"#),
+            format!(
+                r#"{{"updatedAt":"{ts}","limits":[{{"label":"Weekly (7-day)","percent":0.97}}]}}"#
+            ),
         )
         .unwrap();
         fs::write(

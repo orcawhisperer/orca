@@ -144,14 +144,8 @@ pub fn route_with_context(transcript: &str, ctx: &DesktopContext) -> RouterDecis
         let cleaned_original = trim_outer_punctuation(raw_stripped);
         let norm = normalize_command(cleaned_original);
         match norm.as_str() {
-            "scroll to top"
-            | "scroll to the top"
-            | "go to top"
-            | "go to the top"
-            | "top of the page"
-            | "top of page"
-            | "back to top"
-            | "back to the top" => {
+            "scroll to top" | "scroll to the top" | "go to top" | "go to the top"
+            | "top of the page" | "top of page" | "back to top" | "back to the top" => {
                 return action(
                     "browser_scroll_top",
                     "browser_act",
@@ -188,14 +182,8 @@ pub fn route_with_context(transcript: &str, ctx: &DesktopContext) -> RouterDecis
                     json!({ "goal": "scroll up" }),
                 );
             }
-            "copy this page"
-            | "copy this document"
-            | "copy the page"
-            | "copy the document"
-            | "copy page content"
-            | "copy page text"
-            | "copy entire page"
-            | "copy whole page"
+            "copy this page" | "copy this document" | "copy the page" | "copy the document"
+            | "copy page content" | "copy page text" | "copy entire page" | "copy whole page"
             | "copy full page" => {
                 return action("browser_copy_page", "browser_copy_page", json!({}));
             }
@@ -213,14 +201,8 @@ pub fn route_with_context(transcript: &str, ctx: &DesktopContext) -> RouterDecis
                     json!({ "action": "go_forward" }),
                 );
             }
-            "refresh page"
-            | "refresh this page"
-            | "refresh the page"
-            | "reload page"
-            | "reload this page"
-            | "reload the page"
-            | "reload tab"
-            | "reload this tab" => {
+            "refresh page" | "refresh this page" | "refresh the page" | "reload page"
+            | "reload this page" | "reload the page" | "reload tab" | "reload this tab" => {
                 return action(
                     "browser_reload_tab",
                     "browser_tab_control",
@@ -484,7 +466,11 @@ pub fn route_at(transcript: &str, now: DateTime<Local>) -> RouterDecision {
     if let Some(caps) = p.timer_cancel_named.captures(&norm) {
         let candidate = caps[1].trim();
         if matches!(candidate, "all" | "every" | "all my") {
-            return action("timer_cancel_all", "timer_cancel", json!({ "target": "all" }));
+            return action(
+                "timer_cancel_all",
+                "timer_cancel",
+                json!({ "target": "all" }),
+            );
         }
         if matches!(candidate, "my" | "the" | "active" | "current" | "running") {
             return action("timer_cancel", "timer_cancel", json!({}));
@@ -655,24 +641,15 @@ fn match_exact_actions(norm: &str) -> Option<RouterDecision> {
         )),
 
         // Direct allowlisted app launches (<5ms local T0)
-        "open terminal"
-        | "open a terminal"
-        | "open my terminal"
-        | "open the terminal"
-        | "launch terminal"
-        | "launch a terminal"
-        | "new terminal" => Some(action(
+        "open terminal" | "open a terminal" | "open my terminal" | "open the terminal"
+        | "launch terminal" | "launch a terminal" | "new terminal" => Some(action(
             "launch_terminal",
             "launch_app",
             json!({ "app": "terminal" }),
         )),
 
-        "open browser"
-        | "open a browser"
-        | "open my browser"
-        | "open the browser"
-        | "launch browser"
-        | "launch a browser" => Some(action(
+        "open browser" | "open a browser" | "open my browser" | "open the browser"
+        | "launch browser" | "launch a browser" => Some(action(
             "launch_browser",
             "launch_app",
             json!({ "app": "browser" }),
@@ -691,10 +668,7 @@ fn match_exact_actions(norm: &str) -> Option<RouterDecision> {
             json!({ "app": "files" }),
         )),
 
-        "open editor"
-        | "open my editor"
-        | "open the editor"
-        | "launch editor" => Some(action(
+        "open editor" | "open my editor" | "open the editor" | "launch editor" => Some(action(
             "launch_editor",
             "launch_app",
             json!({ "app": "editor" }),
@@ -713,10 +687,7 @@ fn match_exact_actions(norm: &str) -> Option<RouterDecision> {
             json!({}),
         )),
 
-        "fullscreen"
-        | "full screen"
-        | "toggle fullscreen"
-        | "toggle full screen" => Some(action(
+        "fullscreen" | "full screen" | "toggle fullscreen" | "toggle full screen" => Some(action(
             "window_toggle_fullscreen",
             "window_toggle_fullscreen",
             json!({ "action": "toggle" }),
@@ -735,12 +706,8 @@ fn match_exact_actions(norm: &str) -> Option<RouterDecision> {
             json!({ "action": "set" }),
         )),
 
-        "exit fullscreen"
-        | "exit full screen"
-        | "leave fullscreen"
-        | "leave full screen"
-        | "unfullscreen"
-        | "un-fullscreen" => Some(action(
+        "exit fullscreen" | "exit full screen" | "leave fullscreen" | "leave full screen"
+        | "unfullscreen" | "un-fullscreen" => Some(action(
             "window_exit_fullscreen",
             "window_toggle_fullscreen",
             json!({ "action": "unset" }),
@@ -801,27 +768,15 @@ fn match_exact_actions(norm: &str) -> Option<RouterDecision> {
             json!({ "delta": "lower" }),
         )),
 
-        "mute"
-        | "mute audio"
-        | "mute sound"
-        | "mute volume"
-        | "mute speakers"
-        | "mute the audio"
-        | "mute the sound"
-        | "mute the volume" => Some(action(
+        "mute" | "mute audio" | "mute sound" | "mute volume" | "mute speakers"
+        | "mute the audio" | "mute the sound" | "mute the volume" => Some(action(
             "volume_mute",
             "volume_mute_toggle",
             json!({ "action": "mute" }),
         )),
 
-        "unmute"
-        | "unmute audio"
-        | "unmute sound"
-        | "unmute volume"
-        | "unmute speakers"
-        | "unmute the audio"
-        | "unmute the sound"
-        | "unmute the volume" => Some(action(
+        "unmute" | "unmute audio" | "unmute sound" | "unmute volume" | "unmute speakers"
+        | "unmute the audio" | "unmute the sound" | "unmute the volume" => Some(action(
             "volume_unmute",
             "volume_mute_toggle",
             json!({ "action": "unmute" }),
@@ -872,11 +827,7 @@ fn match_exact_actions(norm: &str) -> Option<RouterDecision> {
             "media_control",
             json!({ "action": "next" }),
         )),
-        "previous track"
-        | "previous song"
-        | "prev track"
-        | "last track"
-        | "last song"
+        "previous track" | "previous song" | "prev track" | "last track" | "last song"
         | "previous media" => Some(action(
             "media_previous",
             "media_control",
@@ -921,14 +872,13 @@ fn match_exact_actions(norm: &str) -> Option<RouterDecision> {
             json!({ "value": "15%-" }),
         )),
 
-        "brighten screen"
-        | "brighten the screen"
-        | "brighten display"
-        | "brighten the display" => Some(action(
-            "brightness_brighten",
-            "brightness_adjust",
-            json!({ "value": "+15%" }),
-        )),
+        "brighten screen" | "brighten the screen" | "brighten display" | "brighten the display" => {
+            Some(action(
+                "brightness_brighten",
+                "brightness_adjust",
+                json!({ "value": "+15%" }),
+            ))
+        }
 
         "max brightness"
         | "full brightness"
@@ -1060,14 +1010,13 @@ fn match_exact_actions(norm: &str) -> Option<RouterDecision> {
             json!({ "action": "toggle_floating" }),
         )),
 
-        "pop out window"
-        | "pop out this window"
-        | "pop out the window"
-        | "pop this window out" => Some(action(
-            "window_pop_out",
-            "window_arrange",
-            json!({ "action": "pop_out" }),
-        )),
+        "pop out window" | "pop out this window" | "pop out the window" | "pop this window out" => {
+            Some(action(
+                "window_pop_out",
+                "window_arrange",
+                json!({ "action": "pop_out" }),
+            ))
+        }
 
         // Explicit-only system suspend (never exposed to LLM)
         "suspend computer"
@@ -1077,9 +1026,7 @@ fn match_exact_actions(norm: &str) -> Option<RouterDecision> {
         | "suspend the system"
         | "put computer to sleep"
         | "put the computer to sleep"
-        | "put my computer to sleep" => {
-            Some(action("system_suspend", "system_suspend", json!({})))
-        }
+        | "put my computer to sleep" => Some(action("system_suspend", "system_suspend", json!({}))),
 
         // Nightlight
         "nightlight"
@@ -1140,38 +1087,35 @@ fn match_exact_actions(norm: &str) -> Option<RouterDecision> {
         )),
 
         // Lock screen
-        "lock screen"
-        | "lock the screen"
-        | "lock my screen"
-        | "lock computer"
-        | "lock the computer"
-        | "lock my computer"
-        | "lock system" => Some(action("system_lock", "system_lock", json!({}))),
+        "lock screen" | "lock the screen" | "lock my screen" | "lock computer"
+        | "lock the computer" | "lock my computer" | "lock system" => {
+            Some(action("system_lock", "system_lock", json!({})))
+        }
 
         // Native browser voice controls (low-ambiguity T0 fast path)
-        "show numbers"
-        | "show browser numbers"
-        | "show badges"
-        | "show browser badges" => Some(action(
-            "browser_badges_show",
-            "browser_badges",
-            json!({ "action": "show" }),
-        )),
+        "show numbers" | "show browser numbers" | "show badges" | "show browser badges" => {
+            Some(action(
+                "browser_badges_show",
+                "browser_badges",
+                json!({ "action": "show" }),
+            ))
+        }
 
-        "hide numbers"
-        | "hide browser numbers"
-        | "hide badges"
-        | "hide browser badges" => Some(action(
-            "browser_badges_hide",
-            "browser_badges",
-            json!({ "action": "hide" }),
-        )),
+        "hide numbers" | "hide browser numbers" | "hide badges" | "hide browser badges" => {
+            Some(action(
+                "browser_badges_hide",
+                "browser_badges",
+                json!({ "action": "hide" }),
+            ))
+        }
 
         "list browser tabs"
         | "list open browser tabs"
         | "what tabs are open"
         | "what browser tabs are open"
-        | "which tabs are open" => Some(action("browser_list_tabs", "browser_list_tabs", json!({}))),
+        | "which tabs are open" => {
+            Some(action("browser_list_tabs", "browser_list_tabs", json!({})))
+        }
 
         // M5: Usage metrics, personal memories, timers & local routines ($0 instant T0)
         "show my usage"
@@ -1224,9 +1168,7 @@ fn match_exact_actions(norm: &str) -> Option<RouterDecision> {
         | "list memories"
         | "my memories"
         | "what do you remember"
-        | "what do you remember about me" => {
-            Some(action("memory_list", "memory_list", json!({})))
-        }
+        | "what do you remember about me" => Some(action("memory_list", "memory_list", json!({}))),
 
         "show timers"
         | "show my timers"
@@ -1246,12 +1188,8 @@ fn match_exact_actions(norm: &str) -> Option<RouterDecision> {
         | "stop my timer"
         | "stop the timer" => Some(action("timer_cancel", "timer_cancel", json!({}))),
 
-        "cancel all timers"
-        | "cancel timers"
-        | "cancel my timers"
-        | "stop all timers"
-        | "clear all timers"
-        | "clear timers" => Some(action(
+        "cancel all timers" | "cancel timers" | "cancel my timers" | "stop all timers"
+        | "clear all timers" | "clear timers" => Some(action(
             "timer_cancel_all",
             "timer_cancel",
             json!({ "target": "all" }),
@@ -1415,10 +1353,7 @@ fn normalize_command(input: &str) -> String {
         })
         .collect();
 
-    let collapsed = lowered
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ");
+    let collapsed = lowered.split_whitespace().collect::<Vec<_>>().join(" ");
 
     let stripped = trim_outer_punctuation(&collapsed);
     let stripped = stripped.strip_prefix("please ").unwrap_or(stripped);
@@ -1511,8 +1446,8 @@ fn is_plausible_focus_app_target(candidate: &str) -> bool {
     }
     // Avoid stealing natural-language sentences like "focus on my work" or "focus on the theme".
     const DISALLOWED_WORDS: &[&str] = &[
-        "my", "the", "this", "that", "your", "our", "their", "a", "an", "work", "homework",
-        "task", "tasks", "theme", "what", "how", "why", "when", "where", "who",
+        "my", "the", "this", "that", "your", "our", "their", "a", "an", "work", "homework", "task",
+        "tasks", "theme", "what", "how", "why", "when", "where", "who",
     ];
     !words.iter().any(|w| DISALLOWED_WORDS.contains(w))
 }
@@ -1640,7 +1575,11 @@ fn match_local_file_find(norm: &str) -> Option<RouterDecision> {
     if let Some(k) = kind {
         args.insert("kind".to_string(), json!(k));
     }
-    Some(action("file_find", "file_find", serde_json::Value::Object(args)))
+    Some(action(
+        "file_find",
+        "file_find",
+        serde_json::Value::Object(args),
+    ))
 }
 
 fn is_standard_root_folder_query(query: &str, explicit_folder_prefix: bool) -> bool {
@@ -1668,7 +1607,10 @@ fn is_standard_root_folder_query(query: &str, explicit_folder_prefix: bool) -> b
     if explicit_folder_prefix || stripped != query {
         return STANDARD_ROOTS.contains(&stripped);
     }
-    matches!(query, "home" | "desktop" | "downloads" | "download" | "documents")
+    matches!(
+        query,
+        "home" | "desktop" | "downloads" | "download" | "documents"
+    )
 }
 
 fn has_file_find_negative_guard(norm: &str) -> bool {
@@ -2007,10 +1949,12 @@ fn infer_local_file_kind(query: &str) -> Option<&'static str> {
     if tokens.iter().any(|t| matches!(*t, "folder" | "folders")) {
         return Some("folder");
     }
-    if tokens
-        .iter()
-        .any(|t| matches!(*t, "movie" | "movies" | "video" | "videos" | "film" | "films"))
-    {
+    if tokens.iter().any(|t| {
+        matches!(
+            *t,
+            "movie" | "movies" | "video" | "videos" | "film" | "films"
+        )
+    }) {
         return Some("video");
     }
     if tokens.iter().any(|t| {
@@ -2078,7 +2022,10 @@ fn parse_percent_phrase(raw: &str) -> Option<u32> {
     let trimmed = raw.trim();
     let stripped = if let Some(rest) = trimmed.strip_suffix("percent") {
         // Require whitespace before "percent" (or digit directly preceding it) to avoid stripping unrelated words.
-        if rest.is_empty() || rest.ends_with(char::is_whitespace) || rest.ends_with(|c: char| c.is_ascii_digit()) {
+        if rest.is_empty()
+            || rest.ends_with(char::is_whitespace)
+            || rest.ends_with(|c: char| c.is_ascii_digit())
+        {
             rest.trim()
         } else {
             trimmed
@@ -2229,14 +2176,26 @@ mod tests {
 
     #[test]
     fn strips_wake_prefixes_safely() {
-        assert_eq!(strip_wake_prefix("Hey Orca, mute the mic."), "mute the mic.");
+        assert_eq!(
+            strip_wake_prefix("Hey Orca, mute the mic."),
+            "mute the mic."
+        );
         assert_eq!(strip_wake_prefix("Hey, Orca, open Firefox"), "open Firefox");
         assert_eq!(strip_wake_prefix("Hey Orka! Volume up"), "Volume up");
         assert_eq!(strip_wake_prefix("OK, Orca: lock screen"), "lock screen");
-        assert_eq!(strip_wake_prefix("Okay Orca, what time is it?"), "what time is it?");
-        assert_eq!(strip_wake_prefix("Hi Orca, battery status"), "battery status");
+        assert_eq!(
+            strip_wake_prefix("Okay Orca, what time is it?"),
+            "what time is it?"
+        );
+        assert_eq!(
+            strip_wake_prefix("Hi Orca, battery status"),
+            "battery status"
+        );
         assert_eq!(strip_wake_prefix("Yo, Orca - stop"), "stop");
-        assert_eq!(strip_wake_prefix("Hello, Orca. Open terminal"), "Open terminal");
+        assert_eq!(
+            strip_wake_prefix("Hello, Orca. Open terminal"),
+            "Open terminal"
+        );
         assert_eq!(strip_wake_prefix("Hey Arca, mute"), "mute");
         assert_eq!(strip_wake_prefix("Hey Aorca, stop"), "stop");
         assert_eq!(strip_wake_prefix("Hey Aurca, workspace 3"), "workspace 3");
@@ -2245,7 +2204,10 @@ mod tests {
         // Must not strip mid-word, possessives, or unrelated phrases.
         assert_eq!(strip_wake_prefix("orcas are whales"), "orcas are whales");
         assert_eq!(strip_wake_prefix("Orca's memory"), "Orca's memory");
-        assert_eq!(strip_wake_prefix("Hey worker, check logs"), "Hey worker, check logs");
+        assert_eq!(
+            strip_wake_prefix("Hey worker, check logs"),
+            "Hey worker, check logs"
+        );
         assert_eq!(strip_wake_prefix("Arca songs"), "Arca songs");
     }
 
@@ -2422,24 +2384,68 @@ mod tests {
             json!({ "workspace": 3 }),
         );
         assert_action("close window", "window_close_active", json!({}));
-        assert_action("Hey Orca, close this window.", "window_close_active", json!({}));
+        assert_action(
+            "Hey Orca, close this window.",
+            "window_close_active",
+            json!({}),
+        );
         assert_action(
             "fullscreen",
             "window_toggle_fullscreen",
             json!({ "action": "toggle" }),
         );
         assert_action("toggle layout", "workspace_layout_toggle", json!({}));
-        assert_action("focus Firefox", "window_focus_app", json!({ "app_name": "firefox" }));
-        assert_action("Hey Orca, focus Slack!", "window_focus_app", json!({ "app_name": "slack" }));
-        assert_action("focus terminal", "window_focus_app", json!({ "app_name": "terminal" }));
-        assert_action("focus my terminal", "window_focus_app", json!({ "app_name": "terminal" }));
-        assert_action("focus browser", "window_focus_app", json!({ "app_name": "browser" }));
-        assert_action("focus my browser", "window_focus_app", json!({ "app_name": "browser" }));
-        assert_action("focus files", "window_focus_app", json!({ "app_name": "files" }));
-        assert_action("focus file manager", "window_focus_app", json!({ "app_name": "files" }));
-        assert_action("focus my editor", "window_focus_app", json!({ "app_name": "editor" }));
+        assert_action(
+            "focus Firefox",
+            "window_focus_app",
+            json!({ "app_name": "firefox" }),
+        );
+        assert_action(
+            "Hey Orca, focus Slack!",
+            "window_focus_app",
+            json!({ "app_name": "slack" }),
+        );
+        assert_action(
+            "focus terminal",
+            "window_focus_app",
+            json!({ "app_name": "terminal" }),
+        );
+        assert_action(
+            "focus my terminal",
+            "window_focus_app",
+            json!({ "app_name": "terminal" }),
+        );
+        assert_action(
+            "focus browser",
+            "window_focus_app",
+            json!({ "app_name": "browser" }),
+        );
+        assert_action(
+            "focus my browser",
+            "window_focus_app",
+            json!({ "app_name": "browser" }),
+        );
+        assert_action(
+            "focus files",
+            "window_focus_app",
+            json!({ "app_name": "files" }),
+        );
+        assert_action(
+            "focus file manager",
+            "window_focus_app",
+            json!({ "app_name": "files" }),
+        );
+        assert_action(
+            "focus my editor",
+            "window_focus_app",
+            json!({ "app_name": "editor" }),
+        );
         assert_action("open terminal", "launch_app", json!({ "app": "terminal" }));
-        assert_action("open my terminal", "launch_app", json!({ "app": "terminal" }));
+        assert_action(
+            "open my terminal",
+            "launch_app",
+            json!({ "app": "terminal" }),
+        );
         assert_action("open browser", "launch_app", json!({ "app": "browser" }));
         assert_action("open my browser", "launch_app", json!({ "app": "browser" }));
         assert_action("open files", "launch_app", json!({ "app": "files" }));
@@ -2449,7 +2455,11 @@ mod tests {
     #[test]
     fn matches_audio_media_display_and_system_commands() {
         assert_action("volume up", "volume_adjust", json!({ "delta": "raise" }));
-        assert_action("Turn the volume up!", "volume_adjust", json!({ "delta": "raise" }));
+        assert_action(
+            "Turn the volume up!",
+            "volume_adjust",
+            json!({ "delta": "raise" }),
+        );
         assert_action("volume down", "volume_adjust", json!({ "delta": "lower" }));
         assert_action("volume up 15", "volume_adjust", json!({ "delta": "+15" }));
         assert_action(
@@ -2458,24 +2468,52 @@ mod tests {
             json!({ "delta": "-10" }),
         );
         assert_action("set volume 40", "volume_adjust", json!({ "delta": "40%" }));
-        assert_action("set volume to fifty percent", "volume_adjust", json!({ "delta": "50%" }));
+        assert_action(
+            "set volume to fifty percent",
+            "volume_adjust",
+            json!({ "delta": "50%" }),
+        );
         assert_action(
             "set volume to one hundred percent",
             "volume_adjust",
             json!({ "delta": "100%" }),
         );
         assert_action("mute", "volume_mute_toggle", json!({ "action": "mute" }));
-        assert_action("unmute", "volume_mute_toggle", json!({ "action": "unmute" }));
+        assert_action(
+            "unmute",
+            "volume_mute_toggle",
+            json!({ "action": "unmute" }),
+        );
         assert_action("mute the mic", "mic_mute_toggle", json!({}));
         assert_action("play", "media_control", json!({ "action": "play" }));
         assert_action("pause", "media_control", json!({ "action": "pause" }));
         assert_action("next track", "media_control", json!({ "action": "next" }));
-        assert_action("previous track", "media_control", json!({ "action": "previous" }));
+        assert_action(
+            "previous track",
+            "media_control",
+            json!({ "action": "previous" }),
+        );
 
-        assert_action("brightness up", "brightness_adjust", json!({ "value": "+10%" }));
-        assert_action("brightness down", "brightness_adjust", json!({ "value": "10%-" }));
-        assert_action("brightness 80 percent", "brightness_adjust", json!({ "value": "80%" }));
-        assert_action("brightness fifty percent", "brightness_adjust", json!({ "value": "50%" }));
+        assert_action(
+            "brightness up",
+            "brightness_adjust",
+            json!({ "value": "+10%" }),
+        );
+        assert_action(
+            "brightness down",
+            "brightness_adjust",
+            json!({ "value": "10%-" }),
+        );
+        assert_action(
+            "brightness 80 percent",
+            "brightness_adjust",
+            json!({ "value": "80%" }),
+        );
+        assert_action(
+            "brightness fifty percent",
+            "brightness_adjust",
+            json!({ "value": "50%" }),
+        );
         assert_action(
             "set brightness to twenty five percent",
             "brightness_adjust",
@@ -2484,8 +2522,16 @@ mod tests {
 
         assert_action("toggle nightlight", "nightlight_toggle", json!({}));
         assert_action("do not disturb", "dnd_toggle", json!({}));
-        assert_action("take a screenshot", "screenshot_take", json!({ "mode": "fullscreen" }));
-        assert_action("screenshot region", "screenshot_take", json!({ "mode": "region" }));
+        assert_action(
+            "take a screenshot",
+            "screenshot_take",
+            json!({ "mode": "fullscreen" }),
+        );
+        assert_action(
+            "screenshot region",
+            "screenshot_take",
+            json!({ "mode": "region" }),
+        );
         assert_action("lock screen", "system_lock", json!({}));
     }
 
@@ -2610,12 +2656,36 @@ mod tests {
 
     #[test]
     fn matches_browser_badges_tabs_read_page_and_context_scroll() {
-        assert_action("show numbers", "browser_badges", json!({ "action": "show" }));
-        assert_action("Hey Orca, show browser numbers.", "browser_badges", json!({ "action": "show" }));
-        assert_action("hide numbers", "browser_badges", json!({ "action": "hide" }));
-        assert_action("click 14", "browser_badges", json!({ "action": "click", "num": 14 }));
-        assert_action("click number fourteen", "browser_badges", json!({ "action": "click", "num": 14 }));
-        assert_action("click one hundred twenty", "browser_badges", json!({ "action": "click", "num": 120 }));
+        assert_action(
+            "show numbers",
+            "browser_badges",
+            json!({ "action": "show" }),
+        );
+        assert_action(
+            "Hey Orca, show browser numbers.",
+            "browser_badges",
+            json!({ "action": "show" }),
+        );
+        assert_action(
+            "hide numbers",
+            "browser_badges",
+            json!({ "action": "hide" }),
+        );
+        assert_action(
+            "click 14",
+            "browser_badges",
+            json!({ "action": "click", "num": 14 }),
+        );
+        assert_action(
+            "click number fourteen",
+            "browser_badges",
+            json!({ "action": "click", "num": 14 }),
+        );
+        assert_action(
+            "click one hundred twenty",
+            "browser_badges",
+            json!({ "action": "click", "num": 120 }),
+        );
         assert_action("list browser tabs", "browser_list_tabs", json!({}));
         assert_action("what tabs are open", "browser_list_tabs", json!({}));
 
@@ -2766,15 +2836,31 @@ mod tests {
         // Plain system speaker commands still route via T0!
         assert_action("mute", "volume_mute_toggle", json!({ "action": "mute" }));
         assert_action("volume up 10", "volume_adjust", json!({ "delta": "+10" }));
-        assert_action("set volume to 80 percent", "volume_adjust", json!({ "delta": "80%" }));
+        assert_action(
+            "set volume to 80 percent",
+            "volume_adjust",
+            json!({ "delta": "80%" }),
+        );
     }
 
     #[test]
     fn m4_exact_brightness_and_everyday_t0_reflexes() {
         // 1. Expanded natural brightness phrasings
-        assert_action("brightness to 50%", "brightness_adjust", json!({ "value": "50%" }));
-        assert_action("brightness 50%", "brightness_adjust", json!({ "value": "50%" }));
-        assert_action("set brightness to 100%", "brightness_adjust", json!({ "value": "100%" }));
+        assert_action(
+            "brightness to 50%",
+            "brightness_adjust",
+            json!({ "value": "50%" }),
+        );
+        assert_action(
+            "brightness 50%",
+            "brightness_adjust",
+            json!({ "value": "50%" }),
+        );
+        assert_action(
+            "set brightness to 100%",
+            "brightness_adjust",
+            json!({ "value": "100%" }),
+        );
         assert_action(
             "set screen brightness to 50 percent",
             "brightness_adjust",
@@ -2790,15 +2876,51 @@ mod tests {
             "brightness_adjust",
             json!({ "value": "75%" }),
         );
-        assert_action("max brightness", "brightness_adjust", json!({ "value": "100%" }));
-        assert_action("full brightness", "brightness_adjust", json!({ "value": "100%" }));
-        assert_action("half brightness", "brightness_adjust", json!({ "value": "50%" }));
-        assert_action("minimum brightness", "brightness_adjust", json!({ "value": "10%" }));
-        assert_action("min brightness", "brightness_adjust", json!({ "value": "10%" }));
-        assert_action("dim the screen", "brightness_adjust", json!({ "value": "15%-" }));
-        assert_action("dim screen", "brightness_adjust", json!({ "value": "15%-" }));
-        assert_action("brighten the screen", "brightness_adjust", json!({ "value": "+15%" }));
-        assert_action("brighten screen", "brightness_adjust", json!({ "value": "+15%" }));
+        assert_action(
+            "max brightness",
+            "brightness_adjust",
+            json!({ "value": "100%" }),
+        );
+        assert_action(
+            "full brightness",
+            "brightness_adjust",
+            json!({ "value": "100%" }),
+        );
+        assert_action(
+            "half brightness",
+            "brightness_adjust",
+            json!({ "value": "50%" }),
+        );
+        assert_action(
+            "minimum brightness",
+            "brightness_adjust",
+            json!({ "value": "10%" }),
+        );
+        assert_action(
+            "min brightness",
+            "brightness_adjust",
+            json!({ "value": "10%" }),
+        );
+        assert_action(
+            "dim the screen",
+            "brightness_adjust",
+            json!({ "value": "15%-" }),
+        );
+        assert_action(
+            "dim screen",
+            "brightness_adjust",
+            json!({ "value": "15%-" }),
+        );
+        assert_action(
+            "brighten the screen",
+            "brightness_adjust",
+            json!({ "value": "+15%" }),
+        );
+        assert_action(
+            "brighten screen",
+            "brightness_adjust",
+            json!({ "value": "+15%" }),
+        );
 
         // Keyboard brightness MUST NOT be hijacked into display brightness_adjust!
         assert_eq!(
@@ -2883,11 +3005,7 @@ mod tests {
             "omarchy_utility",
             json!({ "action": "weather" }),
         );
-        assert_action(
-            "weather",
-            "omarchy_utility",
-            json!({ "action": "weather" }),
-        );
+        assert_action("weather", "omarchy_utility", json!({ "action": "weather" }));
         assert_action(
             "start screen recording",
             "omarchy_utility",
@@ -2957,11 +3075,7 @@ mod tests {
             "unfloat this window",
             "Hey Orca, tile this window.",
         ] {
-            assert_action(
-                phrase,
-                "window_arrange",
-                json!({ "action": "set_tiled" }),
-            );
+            assert_action(phrase, "window_arrange", json!({ "action": "set_tiled" }));
         }
         for phrase in ["toggle floating", "toggle window floating"] {
             assert_action(
@@ -3004,7 +3118,9 @@ mod tests {
                     assert_eq!(tool_call.name, "browser_tab_control");
                     assert_eq!(tool_call.args, json!({ "action": expected_action }));
                 }
-                other => panic!("expected browser_tab_control({expected_action}) for '{phrase}', got {other:?}"),
+                other => panic!(
+                    "expected browser_tab_control({expected_action}) for '{phrase}', got {other:?}"
+                ),
             }
             assert_eq!(
                 route_with_context(phrase, &terminal_ctx),
@@ -3017,17 +3133,41 @@ mod tests {
     #[test]
     fn m5_usage_memory_timer_and_routine_t0_reflexes() {
         // 1. Usage stats
-        assert_action("show my usage", "get_usage_metrics", json!({ "window": "today" }));
-        assert_action("Hey Orca, usage stats", "get_usage_metrics", json!({ "window": "today" }));
-        assert_action("usage metrics", "get_usage_metrics", json!({ "window": "today" }));
+        assert_action(
+            "show my usage",
+            "get_usage_metrics",
+            json!({ "window": "today" }),
+        );
+        assert_action(
+            "Hey Orca, usage stats",
+            "get_usage_metrics",
+            json!({ "window": "today" }),
+        );
+        assert_action(
+            "usage metrics",
+            "get_usage_metrics",
+            json!({ "window": "today" }),
+        );
         assert_action(
             "how much did I spend today?",
             "get_usage_metrics",
             json!({ "window": "today" }),
         );
-        assert_action("usage this week", "get_usage_metrics", json!({ "window": "7d" }));
-        assert_action("30 day usage", "get_usage_metrics", json!({ "window": "30d" }));
-        assert_action("all time usage", "get_usage_metrics", json!({ "window": "all" }));
+        assert_action(
+            "usage this week",
+            "get_usage_metrics",
+            json!({ "window": "7d" }),
+        );
+        assert_action(
+            "30 day usage",
+            "get_usage_metrics",
+            json!({ "window": "30d" }),
+        );
+        assert_action(
+            "all time usage",
+            "get_usage_metrics",
+            json!({ "window": "all" }),
+        );
 
         // 2. Memory list (saving/forgetting still escalates to LLM!)
         assert_action("what did I ask you to remember?", "memory_list", json!({}));
@@ -3485,7 +3625,12 @@ mod tests {
         }
 
         // Bridged browsers DO route close_tab / reload_tab / go_back / go_forward via Tier-0.
-        for bridged_class in ["brave-browser", "brave-origin", "chromium", "google-chrome-stable"] {
+        for bridged_class in [
+            "brave-browser",
+            "brave-origin",
+            "chromium",
+            "google-chrome-stable",
+        ] {
             let ctx = DesktopContext {
                 active_window_class: Some(bridged_class.to_string()),
                 ..DesktopContext::default()

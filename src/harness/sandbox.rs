@@ -584,8 +584,7 @@ pub fn resolve_harness_env_plan(
             || (preserve_openai_key && name == "OPENAI_API_KEY")
     };
 
-    let mut remove_keys: Vec<OsString> =
-        Vec::with_capacity(12 + config.extra_scrub_env_vars.len());
+    let mut remove_keys: Vec<OsString> = Vec::with_capacity(12 + config.extra_scrub_env_vars.len());
     if !preserve_gemini_key {
         push_unique_os_key(&mut remove_keys, OsString::from("GEMINI_API_KEY"));
     }
@@ -993,8 +992,8 @@ fn write_unblock_byte(fd: std::os::fd::OwnedFd) -> io::Result<()> {
 /// Parses `"child-pid"` (`u32`, `> 1`, fitting positive `pid_t`) from `bwrap --info-fd` JSON.
 #[cfg(any(target_os = "linux", test))]
 fn parse_bwrap_child_pid(raw: &[u8]) -> Result<u32, String> {
-    let val: serde_json::Value = serde_json::from_slice(raw)
-        .map_err(|e| format!("invalid bwrap --info-fd JSON: {e}"))?;
+    let val: serde_json::Value =
+        serde_json::from_slice(raw).map_err(|e| format!("invalid bwrap --info-fd JSON: {e}"))?;
     let pid_u64 = val
         .get("child-pid")
         .and_then(serde_json::Value::as_u64)
@@ -1063,7 +1062,11 @@ fn proc_cmdline_contains_pidfile(pid: u32, pidfile: &Path) -> bool {
         return false;
     };
     let mut buf = Vec::with_capacity(256);
-    if file.take(MAX_PROC_CMDLINE_BYTES).read_to_end(&mut buf).is_err() {
+    if file
+        .take(MAX_PROC_CMDLINE_BYTES)
+        .read_to_end(&mut buf)
+        .is_err()
+    {
         return false;
     }
     cmdline_contains_exact_arg(&buf, pidfile.as_os_str().as_bytes())
@@ -2128,12 +2131,8 @@ async fn spawn_bwrap_with_pasta_attach<S: AsRef<OsStr>>(
                 _pasta_guard: None,
             });
         }
-        crate::harness::terminate_process_group(
-            &mut child,
-            bwrap_pid,
-            Duration::from_millis(500),
-        )
-        .await;
+        crate::harness::terminate_process_group(&mut child, bwrap_pid, Duration::from_millis(500))
+            .await;
         drop(blk_w);
         drop(pasta_guard);
         return Err(HarnessError::SpawnFailed(format!(
@@ -2445,8 +2444,8 @@ fn passwd_home_for_euid(euid: u32) -> Option<PathBuf> {
 /// can be determined.
 fn resolve_effective_home(home_override: Option<&Path>) -> Result<PathBuf, HarnessError> {
     if let Some(h) = home_override {
-        let trimmed_empty = h.as_os_str().is_empty()
-            || h.to_str().is_some_and(|s| s.trim().is_empty());
+        let trimmed_empty =
+            h.as_os_str().is_empty() || h.to_str().is_some_and(|s| s.trim().is_empty());
         if trimmed_empty || !h.is_absolute() {
             return Err(HarnessError::InvalidInput(format!(
                 "sandbox home override '{}' must be a non-empty absolute path",
@@ -2457,8 +2456,8 @@ fn resolve_effective_home(home_override: Option<&Path>) -> Result<PathBuf, Harne
     }
 
     if let Some(raw_home) = std::env::var_os("HOME") {
-        let is_blank = raw_home.is_empty()
-            || raw_home.to_str().is_some_and(|s| s.trim().is_empty());
+        let is_blank =
+            raw_home.is_empty() || raw_home.to_str().is_some_and(|s| s.trim().is_empty());
         if !is_blank {
             let p = PathBuf::from(raw_home);
             if p.is_absolute() && p != Path::new("/") {
@@ -2779,8 +2778,10 @@ impl SessionStaging {
     fn host_session_exists_checked(&self, valid_id: &str) -> Result<bool, HarnessError> {
         match self.harness {
             HarnessKind::Claude => {
-                let Some(host_projects) =
-                    checked_existing_non_symlink_dir_chain(&self.host_home, &[".claude", "projects"])?
+                let Some(host_projects) = checked_existing_non_symlink_dir_chain(
+                    &self.host_home,
+                    &[".claude", "projects"],
+                )?
                 else {
                     return Ok(false);
                 };
@@ -2839,8 +2840,10 @@ impl SessionStaging {
                 if validate_codex_session_id(valid_id).is_err() {
                     return Ok(false);
                 }
-                let Some(host_sessions) =
-                    checked_existing_non_symlink_dir_chain(&self.host_home, &[".codex", "sessions"])?
+                let Some(host_sessions) = checked_existing_non_symlink_dir_chain(
+                    &self.host_home,
+                    &[".codex", "sessions"],
+                )?
                 else {
                     return Ok(false);
                 };
@@ -3456,11 +3459,8 @@ impl SessionStaging {
                             "session copy-back exceeded {MAX_SESSION_COPY_FILES} file limit"
                         )));
                     }
-                    let n = copy_file_bounded_create_new(
-                        src_jsonl,
-                        &host_jsonl,
-                        &mut remaining_bytes,
-                    )?;
+                    let n =
+                        copy_file_bounded_create_new(src_jsonl, &host_jsonl, &mut remaining_bytes)?;
                     remaining_files -= 1;
                     stats.files_copied += 1;
                     stats.bytes_copied += n;
@@ -3787,9 +3787,8 @@ impl SessionStaging {
             if is_resume && staged_has_db && self.seeded_agy_conversation_files.contains(&db_name) {
                 for wal_suffix in [".db-wal", ".db-shm"] {
                     let stale_name = format!("{target_id}{wal_suffix}");
-                    let present_in_staging = staged_conv_files
-                        .iter()
-                        .any(|f| f.file_name == stale_name);
+                    let present_in_staging =
+                        staged_conv_files.iter().any(|f| f.file_name == stale_name);
                     if !present_in_staging {
                         let host_stale = host_conv_dir.join(&stale_name);
                         match fs::symlink_metadata(&host_stale) {
@@ -4917,8 +4916,7 @@ fn make_real_dirs_removable(root: &Path) {
         if let Ok(entries) = fs::read_dir(&dir) {
             for entry_res in entries.flatten() {
                 let p = entry_res.path();
-                if fs::symlink_metadata(&p)
-                    .is_ok_and(|m| !m.file_type().is_symlink() && m.is_dir())
+                if fs::symlink_metadata(&p).is_ok_and(|m| !m.file_type().is_symlink() && m.is_dir())
                 {
                     stack.push(p);
                 }
@@ -5661,9 +5659,10 @@ fn push_session_quarantine_mount(
 
     if let Some(stage) = staging_dir_opt {
         let stage_ok = stage.is_absolute()
-            && !stage.components().any(|c| matches!(c, Component::ParentDir))
-            && fs::symlink_metadata(stage)
-                .is_ok_and(|m| !m.file_type().is_symlink() && m.is_dir());
+            && !stage
+                .components()
+                .any(|c| matches!(c, Component::ParentDir))
+            && fs::symlink_metadata(stage).is_ok_and(|m| !m.file_type().is_symlink() && m.is_dir());
         if stage_ok {
             bwrap_args.push(OsString::from("--bind"));
             bwrap_args.push(stage.as_os_str().to_os_string());
@@ -5929,7 +5928,13 @@ pub(crate) fn build_bwrap_argv<S: AsRef<OsStr>>(
     spec: &SandboxSpec,
     home_override: Option<&Path>,
 ) -> Result<Vec<OsString>, HarnessError> {
-    build_bwrap_argv_with_tmp_overlay(program, args, spec, home_override, bwrap_supports_tmp_overlay())
+    build_bwrap_argv_with_tmp_overlay(
+        program,
+        args,
+        spec,
+        home_override,
+        bwrap_supports_tmp_overlay(),
+    )
 }
 
 #[cfg(test)]
@@ -6034,12 +6039,7 @@ fn build_bwrap_argv_inner<S: AsRef<OsStr>>(
         if let Some(xdg_rt) = std::env::var_os("XDG_RUNTIME_DIR") {
             let p = PathBuf::from(xdg_rt);
             if p.is_absolute() && p != Path::new("/") && p != Path::new("/tmp") {
-                push_mask_dir(
-                    &mut bwrap_args,
-                    &mut mounted_masks,
-                    &mut sensitive_paths,
-                    p,
-                );
+                push_mask_dir(&mut bwrap_args, &mut mounted_masks, &mut sensitive_paths, p);
             }
         }
     }
@@ -6066,12 +6066,7 @@ fn build_bwrap_argv_inner<S: AsRef<OsStr>>(
         if let Some(xdg_cfg) = std::env::var_os("XDG_CONFIG_HOME") {
             let p = PathBuf::from(xdg_cfg).join("orca");
             if p.is_absolute() {
-                push_mask_dir(
-                    &mut bwrap_args,
-                    &mut mounted_masks,
-                    &mut sensitive_paths,
-                    p,
-                );
+                push_mask_dir(&mut bwrap_args, &mut mounted_masks, &mut sensitive_paths, p);
             }
         }
         if let Some(xdg_state) = std::env::var_os("XDG_STATE_HOME") {
@@ -6079,12 +6074,7 @@ fn build_bwrap_argv_inner<S: AsRef<OsStr>>(
             if p.is_absolute() {
                 let canon_xdg_state = fs::canonicalize(&p).unwrap_or_else(|_| p.clone());
                 allowed_state_roots.push(canon_xdg_state);
-                push_mask_dir(
-                    &mut bwrap_args,
-                    &mut mounted_masks,
-                    &mut sensitive_paths,
-                    p,
-                );
+                push_mask_dir(&mut bwrap_args, &mut mounted_masks, &mut sensitive_paths, p);
             }
         }
     }
@@ -6190,12 +6180,13 @@ fn build_bwrap_argv_inner<S: AsRef<OsStr>>(
 
                 if let Some(ref admin_dir) = spec.worktree_git_admin_dir {
                     let canon_admin = validate_worktree_git_admin_dir(admin_dir)?;
-                    let common_dir = canon_admin.parent().and_then(Path::parent).ok_or_else(|| {
-                        HarnessError::InvalidInput(format!(
-                            "worktree_git_admin_dir '{}' missing git common dir",
-                            canon_admin.display()
-                        ))
-                    })?;
+                    let common_dir =
+                        canon_admin.parent().and_then(Path::parent).ok_or_else(|| {
+                            HarnessError::InvalidInput(format!(
+                                "worktree_git_admin_dir '{}' missing git common dir",
+                                canon_admin.display()
+                            ))
+                        })?;
                     if is_path_inside_masked(&canon_admin, &sensitive_paths)
                         || is_path_inside_masked(common_dir, &sensitive_paths)
                     {
@@ -6813,11 +6804,12 @@ mod tests {
         };
 
         // 1) Cannot read ~/.config/orca/env (ENOENT) and ~/.config/orca appears empty if present.
-        let env_cat = build_sandboxed_command(Path::new("/usr/bin/cat"), &[&orca_env_file], &plan_spec)
-            .unwrap()
-            .output()
-            .await
-            .unwrap();
+        let env_cat =
+            build_sandboxed_command(Path::new("/usr/bin/cat"), &[&orca_env_file], &plan_spec)
+                .unwrap()
+                .output()
+                .await
+                .unwrap();
         assert!(
             !env_cat.status.success(),
             "sandbox child MUST NOT read ~/.config/orca/env"
@@ -6858,11 +6850,12 @@ mod tests {
         // 3) If ~/API_KEYS exists, it is masked to /dev/null (0 bytes readable).
         let api_keys = home.join("API_KEYS");
         if fs::symlink_metadata(&api_keys).is_ok_and(|m| m.is_file()) {
-            let ak_cat = build_sandboxed_command(Path::new("/usr/bin/cat"), &[&api_keys], &plan_spec)
-                .unwrap()
-                .output()
-                .await
-                .unwrap();
+            let ak_cat =
+                build_sandboxed_command(Path::new("/usr/bin/cat"), &[&api_keys], &plan_spec)
+                    .unwrap()
+                    .output()
+                    .await
+                    .unwrap();
             assert!(
                 ak_cat.stdout.is_empty(),
                 "~/API_KEYS must be masked to /dev/null (0 bytes)"
@@ -7038,7 +7031,10 @@ mod tests {
 
         let admin_dir = fs::canonicalize(repo.join(".git").join("worktrees").join("job1")).unwrap();
         let orig_commondir = fs::read_to_string(admin_dir.join("commondir")).unwrap();
-        assert_eq!(validate_worktree_git_admin_dir(&admin_dir).unwrap(), admin_dir);
+        assert_eq!(
+            validate_worktree_git_admin_dir(&admin_dir).unwrap(),
+            admin_dir
+        );
 
         // Security validator MUST reject whole `.git`, `.git/worktrees`, `.git/hooks`, AND any
         // fake dir that only contains a `config` file without both `HEAD` and `objects/`!
@@ -7178,7 +7174,10 @@ mod tests {
         fs::write(&evil_src, "/tmp/attacker-fake-common\n").unwrap();
         let cp_commondir = build_sandboxed_command_with_home(
             Path::new("/usr/bin/cp"),
-            &[evil_src.as_os_str(), admin_dir.join("commondir").as_os_str()],
+            &[
+                evil_src.as_os_str(),
+                admin_dir.join("commondir").as_os_str(),
+            ],
             &spec,
             Some(&fake_home),
         )
@@ -7321,7 +7320,11 @@ mod tests {
         fs::create_dir_all(fake_home.join(".config").join("gcloud")).unwrap();
         fs::write(fake_home.join(".git-credentials"), "secret\n").unwrap();
         fs::create_dir_all(fake_home.join(".cargo")).unwrap();
-        fs::write(fake_home.join(".cargo").join("credentials.toml"), "secret\n").unwrap();
+        fs::write(
+            fake_home.join(".cargo").join("credentials.toml"),
+            "secret\n",
+        )
+        .unwrap();
         fs::write(fake_home.join(".npmrc"), "//registry/:_authToken=secret\n").unwrap();
         fs::create_dir_all(fake_home.join("Work").join("proj")).unwrap();
 
@@ -7510,16 +7513,12 @@ mod tests {
         let symlink_harness = local_bin.join("claude-link");
         std::os::unix::fs::symlink(&mock_orcad, &symlink_harness).unwrap();
         assert!(!is_safe_local_bin_harness(&symlink_harness, &fake_home));
-        let orcad_out = build_sandboxed_command_with_home(
-            &mock_orcad,
-            &[] as &[&str],
-            &spec,
-            Some(&fake_home),
-        )
-        .unwrap()
-        .output()
-        .await
-        .unwrap();
+        let orcad_out =
+            build_sandboxed_command_with_home(&mock_orcad, &[] as &[&str], &spec, Some(&fake_home))
+                .unwrap()
+                .output()
+                .await
+                .unwrap();
         assert!(
             !orcad_out.status.success(),
             "~/.local/bin/orcad MUST remain hidden and unexecutable inside bwrap"
@@ -7625,7 +7624,9 @@ mod tests {
             let spec = SandboxSpec {
                 session_staging_dir: Some(staging.session_dir().to_path_buf()),
                 empty_history_file: Some(staging.empty_history_file().to_path_buf()),
-                agy_conversations_staging_dir: staging.agy_conversations_dir().map(Path::to_path_buf),
+                agy_conversations_staging_dir: staging
+                    .agy_conversations_dir()
+                    .map(Path::to_path_buf),
                 agy_ephemeral_masks_dir: staging.agy_ephemeral_masks_dir().map(Path::to_path_buf),
                 ..unstaged_spec
             };
@@ -7778,19 +7779,25 @@ mod tests {
                     "inactive harness path {p} must NOT be mounted via --tmp-overlay when running {harness:?}"
                 );
             }
-            let cj = fake_home.join(".claude.json").to_string_lossy().into_owned();
+            let cj = fake_home
+                .join(".claude.json")
+                .to_string_lossy()
+                .into_owned();
             assert!(
                 !argv.windows(3).any(|w| w == ["--bind", &cj, &cj]),
                 ".claude.json must NEVER be bound read-write for {harness:?}"
             );
             if claude_json_masked {
                 assert!(
-                    argv.windows(3).any(|w| w == ["--ro-bind", "/dev/null", &cj]),
+                    argv.windows(3)
+                        .any(|w| w == ["--ro-bind", "/dev/null", &cj]),
                     "expected /dev/null mask on .claude.json when running {harness:?}"
                 );
             } else {
                 assert!(
-                    !argv.windows(3).any(|w| w == ["--ro-bind", "/dev/null", &cj]),
+                    !argv
+                        .windows(3)
+                        .any(|w| w == ["--ro-bind", "/dev/null", &cj]),
                     ".claude.json must not be masked when running Claude"
                 );
                 assert!(
@@ -7968,7 +7975,11 @@ mod tests {
                 build_bwrap_argv(
                     Path::new("/usr/bin/env"),
                     &[] as &[&str],
-                    &mk_spec(HarnessKind::Agy, WorkerSandboxMode::Bwrap, default_cfg.clone()),
+                    &mk_spec(
+                        HarnessKind::Agy,
+                        WorkerSandboxMode::Bwrap,
+                        default_cfg.clone(),
+                    ),
                     Some(&fake_home),
                 )
                 .unwrap(),
@@ -7986,7 +7997,11 @@ mod tests {
                 build_bwrap_argv(
                     Path::new("/usr/bin/env"),
                     &[] as &[&str],
-                    &mk_spec(HarnessKind::Agy, WorkerSandboxMode::Bwrap, opt_in_cfg.clone()),
+                    &mk_spec(
+                        HarnessKind::Agy,
+                        WorkerSandboxMode::Bwrap,
+                        opt_in_cfg.clone(),
+                    ),
                     Some(&fake_home),
                 )
                 .unwrap(),
@@ -7995,7 +8010,11 @@ mod tests {
                 build_bwrap_argv(
                     Path::new("/usr/bin/env"),
                     &[] as &[&str],
-                    &mk_spec(HarnessKind::Claude, WorkerSandboxMode::Bwrap, opt_in_cfg.clone()),
+                    &mk_spec(
+                        HarnessKind::Claude,
+                        WorkerSandboxMode::Bwrap,
+                        opt_in_cfg.clone(),
+                    ),
                     Some(&fake_home),
                 )
                 .unwrap(),
@@ -8026,10 +8045,8 @@ mod tests {
                 )
                 .unwrap(),
             );
-            let unset_agy_keys = collect_scrubbed_env_keys_for_harness(
-                Some(HarnessKind::Agy),
-                &dedicated_unset_cfg,
-            );
+            let unset_agy_keys =
+                collect_scrubbed_env_keys_for_harness(Some(HarnessKind::Agy), &dedicated_unset_cfg);
 
             let spawn_off = |harness, cfg| {
                 let mut cmd = build_sandboxed_command_with_home(
@@ -8046,8 +8063,7 @@ mod tests {
             let default_agy_child = spawn_off(HarnessKind::Agy, default_cfg.clone());
             let optin_agy_child = spawn_off(HarnessKind::Agy, opt_in_cfg.clone());
             let optin_claude_child = spawn_off(HarnessKind::Claude, opt_in_cfg.clone());
-            let dedicated_orca_agy_child =
-                spawn_off(HarnessKind::Agy, dedicated_orca_cfg.clone());
+            let dedicated_orca_agy_child = spawn_off(HarnessKind::Agy, dedicated_orca_cfg.clone());
             let dedicated_custom_agy_child =
                 spawn_off(HarnessKind::Agy, dedicated_custom_cfg.clone());
             let dedicated_custom_claude_child =
@@ -8471,7 +8487,10 @@ mod tests {
             "staged brain/ transcript dir must be writable inside sandbox: {}",
             String::from_utf8_lossy(&touch_brain.stderr)
         );
-        assert!(staging.session_dir().join("session_transcript.json").is_file());
+        assert!(staging
+            .session_dir()
+            .join("session_transcript.json")
+            .is_file());
         assert!(
             !brain_transcript.exists(),
             "writes to staged brain/ must NEVER touch host directly before commit"
@@ -8844,7 +8863,10 @@ mod tests {
             "positive control with isolate_worker_loopback=false should reach 127.0.0.1:{port}: {}",
             String::from_utf8_lossy(&shared_out.stderr)
         );
-        assert_eq!(String::from_utf8_lossy(&shared_out.stdout).trim(), "CONNECTED");
+        assert_eq!(
+            String::from_utf8_lossy(&shared_out.stdout).trim(),
+            "CONNECTED"
+        );
 
         drop(listener);
         let _ = fs::remove_dir_all(&fake_home);
@@ -8953,82 +8975,85 @@ mod tests {
             )
         };
 
-        let sensitive_goal =
-            "inspect ${HOME} and $GEMINI_API_KEY with literal $$ top-secret-goal";
+        let sensitive_goal = "inspect ${HOME} and $GEMINI_API_KEY with literal $$ top-secret-goal";
         let workdir_str = workdir.to_string_lossy().into_owned();
 
-        let assert_scope_header =
-            |cmd: &tokio::process::Command, expected_harness: &str| -> (String, Vec<String>) {
-                let std_cmd = cmd.as_std();
-                assert_eq!(std_cmd.get_program(), OsStr::new("/usr/bin/systemd-run"));
-                assert_eq!(std_cmd.get_current_dir(), Some(workdir.as_path()));
-                let args: Vec<String> = std_cmd
-                    .get_args()
-                    .map(|a| a.to_string_lossy().into_owned())
-                    .collect();
-                assert!(
-                    args.len() >= 11,
-                    "expected systemd-run header + separator + inner program, got: {args:?}"
-                );
-                let sep_idx = args
-                    .iter()
-                    .position(|a| a == "--")
-                    .expect("systemd-run wrapper argv must include `--` separator");
-                let header = &args[..sep_idx];
+        let assert_scope_header = |cmd: &tokio::process::Command,
+                                   expected_harness: &str|
+         -> (String, Vec<String>) {
+            let std_cmd = cmd.as_std();
+            assert_eq!(std_cmd.get_program(), OsStr::new("/usr/bin/systemd-run"));
+            assert_eq!(std_cmd.get_current_dir(), Some(workdir.as_path()));
+            let args: Vec<String> = std_cmd
+                .get_args()
+                .map(|a| a.to_string_lossy().into_owned())
+                .collect();
+            assert!(
+                args.len() >= 11,
+                "expected systemd-run header + separator + inner program, got: {args:?}"
+            );
+            let sep_idx = args
+                .iter()
+                .position(|a| a == "--")
+                .expect("systemd-run wrapper argv must include `--` separator");
+            let header = &args[..sep_idx];
 
-                assert_eq!(
-                    &args[0..4],
-                    &["--user", "--scope", "--quiet", "--expand-environment=no"]
-                );
-                let expand_idx = header
-                    .iter()
-                    .position(|a| a == "--expand-environment=no")
-                    .expect("wrapper must pass --expand-environment=no before `--`");
-                assert!(expand_idx < sep_idx);
+            assert_eq!(
+                &args[0..4],
+                &["--user", "--scope", "--quiet", "--expand-environment=no"]
+            );
+            let expand_idx = header
+                .iter()
+                .position(|a| a == "--expand-environment=no")
+                .expect("wrapper must pass --expand-environment=no before `--`");
+            assert!(expand_idx < sep_idx);
 
-                let prefix = format!("--unit=orca-worker-{expected_harness}-");
-                let suffix = args[4]
-                    .strip_prefix(&prefix)
-                    .unwrap_or_else(|| {
-                        panic!("expected unit arg starting with '{prefix}', got '{}'", args[4])
-                    });
-                assert_eq!(suffix.len(), 8, "expected 8-char hex suffix, got '{suffix}'");
-                assert!(
-                    suffix
-                        .chars()
-                        .all(|c| matches!(c, '0'..='9' | 'a'..='f')),
-                    "expected lowercase hex suffix, got '{suffix}'"
-                );
+            let prefix = format!("--unit=orca-worker-{expected_harness}-");
+            let suffix = args[4].strip_prefix(&prefix).unwrap_or_else(|| {
+                panic!(
+                    "expected unit arg starting with '{prefix}', got '{}'",
+                    args[4]
+                )
+            });
+            assert_eq!(
+                suffix.len(),
+                8,
+                "expected 8-char hex suffix, got '{suffix}'"
+            );
+            assert!(
+                suffix.chars().all(|c| matches!(c, '0'..='9' | 'a'..='f')),
+                "expected lowercase hex suffix, got '{suffix}'"
+            );
 
-                let expected_desc = format!("--description=Orca {expected_harness} worker");
-                assert_eq!(args[5], expected_desc);
-                let desc_idx = header
-                    .iter()
-                    .position(|a| a == &expected_desc)
-                    .expect("wrapper must pass static --description before `--`");
-                assert!(desc_idx < sep_idx);
+            let expected_desc = format!("--description=Orca {expected_harness} worker");
+            assert_eq!(args[5], expected_desc);
+            let desc_idx = header
+                .iter()
+                .position(|a| a == &expected_desc)
+                .expect("wrapper must pass static --description before `--`");
+            assert!(desc_idx < sep_idx);
 
-                assert_eq!(
-                    &args[6..10],
-                    &[
-                        "--property=ManagedOOMSwap=kill",
-                        "--property=ManagedOOMMemoryPressure=kill",
-                        "--property=OOMPolicy=kill",
-                        "--",
-                    ]
-                );
-                assert!(
-                    !header.iter().any(|a| a.contains("OOMScoreAdjust")),
-                    "systemd-run --scope rejects OOMScoreAdjust and must never receive it"
-                );
-                assert!(
+            assert_eq!(
+                &args[6..10],
+                &[
+                    "--property=ManagedOOMSwap=kill",
+                    "--property=ManagedOOMMemoryPressure=kill",
+                    "--property=OOMPolicy=kill",
+                    "--",
+                ]
+            );
+            assert!(
+                !header.iter().any(|a| a.contains("OOMScoreAdjust")),
+                "systemd-run --scope rejects OOMScoreAdjust and must never receive it"
+            );
+            assert!(
                     !header
                         .iter()
                         .any(|a| a.contains("top-secret-goal") || a.contains(&workdir_str)),
                     "systemd-run header (unit/description) MUST NEVER include goal, prompt, or workdir: {header:?}"
                 );
-                (args[4].clone(), args[10..].to_vec())
-            };
+            (args[4].clone(), args[10..].to_vec())
+        };
 
         // Verify direct wrapped command argv + env preservation + scrubbing.
         let (_agy_unit, direct_tail) = assert_scope_header(&wrapped_direct, "agy");
@@ -9049,10 +9074,7 @@ mod tests {
         assert!(direct_envs.contains(&("GEMINI_API_KEY".to_string(), None)));
         assert!(direct_envs.contains(&("GOOGLE_API_KEY".to_string(), None)));
         assert!(direct_envs.contains(&("ORCA_SCOPE_SECRET".to_string(), None)));
-        assert!(direct_envs.contains(&(
-            "CUSTOM_PASSTHROUGH".to_string(),
-            Some("ok".to_string())
-        )));
+        assert!(direct_envs.contains(&("CUSTOM_PASSTHROUGH".to_string(), Some("ok".to_string()))));
         assert!(
             !direct_envs
                 .iter()
@@ -9068,7 +9090,10 @@ mod tests {
 
         // Verify bwrap wrapped command preserves inner bwrap program, flags, and env scrubbing.
         let (_claude_unit, bwrap_tail) = assert_scope_header(&wrapped_bwrap, "claude");
-        assert_eq!(bwrap_tail.first().map(String::as_str), Some("/usr/bin/bwrap"));
+        assert_eq!(
+            bwrap_tail.first().map(String::as_str),
+            Some("/usr/bin/bwrap")
+        );
         assert!(
             bwrap_tail.ends_with(&[
                 "--".to_string(),
@@ -9162,8 +9187,8 @@ mod tests {
         //    - older systemd < 254 rejects `--expand-environment=no` (probe -> false, clean fallback).
         #[cfg(unix)]
         {
-            let tmp = std::env::temp_dir()
-                .join(format!("orca-sandbox-probe-{}", uuid::Uuid::new_v4()));
+            let tmp =
+                std::env::temp_dir().join(format!("orca-sandbox-probe-{}", uuid::Uuid::new_v4()));
             fs::create_dir_all(&tmp).unwrap();
             let recorded_args = tmp.join("recorded_args.txt");
             let mock_modern = tmp.join("mock-systemd-run-modern");
@@ -9461,8 +9486,7 @@ mod tests {
 
     #[test]
     fn multi_provider_env_scrub_plan_and_per_harness_opt_in_matrix() {
-        let tmp =
-            std::env::temp_dir().join(format!("orca-sandbox-multi-{}", uuid::Uuid::new_v4()));
+        let tmp = std::env::temp_dir().join(format!("orca-sandbox-multi-{}", uuid::Uuid::new_v4()));
         let fake_home = tmp.join("home");
         let workdir = fake_home.join("Work").join("proj");
         fs::create_dir_all(&workdir).unwrap();
@@ -9811,12 +9835,18 @@ mod tests {
                 ..SandboxConfig::default()
             };
             let default_children = [
-                (HarnessKind::Agy, spawn_off(HarnessKind::Agy, default_cfg.clone())),
+                (
+                    HarnessKind::Agy,
+                    spawn_off(HarnessKind::Agy, default_cfg.clone()),
+                ),
                 (
                     HarnessKind::Claude,
                     spawn_off(HarnessKind::Claude, default_cfg.clone()),
                 ),
-                (HarnessKind::Codex, spawn_off(HarnessKind::Codex, default_cfg)),
+                (
+                    HarnessKind::Codex,
+                    spawn_off(HarnessKind::Codex, default_cfg),
+                ),
             ];
 
             let claude_optin_cfg = SandboxConfig {
@@ -9895,9 +9925,8 @@ mod tests {
             }
         }
         for (label, child) in [("agy", claude_optin_agy), ("codex", claude_optin_codex)] {
-            let stdout =
-                String::from_utf8_lossy(&child.wait_with_output().await.unwrap().stdout)
-                    .into_owned();
+            let stdout = String::from_utf8_lossy(&child.wait_with_output().await.unwrap().stdout)
+                .into_owned();
             for (key, val) in &secrets {
                 assert!(
                     !stdout.contains(&format!("{key}=")),
@@ -9919,9 +9948,8 @@ mod tests {
             }
         }
         for (label, child) in [("agy", codex_optin_agy), ("claude", codex_optin_claude)] {
-            let stdout =
-                String::from_utf8_lossy(&child.wait_with_output().await.unwrap().stdout)
-                    .into_owned();
+            let stdout = String::from_utf8_lossy(&child.wait_with_output().await.unwrap().stdout)
+                .into_owned();
             for (key, val) in &secrets {
                 assert!(
                     !stdout.contains(&format!("{key}=")),
@@ -10103,10 +10131,9 @@ mod tests {
             .expect("expected staging --bind for ~/.claude/projects");
         assert!(proj_stage_idx > claude_ov_idx);
         assert!(
-            !claude_overlay_argv
-                .windows(3)
-                .any(|w| w == ["--bind", &claude_projects_str, &claude_projects_str]
-                    || w == ["--bind", &claude_sessions_str, &claude_sessions_str]),
+            !claude_overlay_argv.windows(3).any(|w| w
+                == ["--bind", &claude_projects_str, &claude_projects_str]
+                || w == ["--bind", &claude_sessions_str, &claude_sessions_str]),
             "host ~/.claude/projects and ~/.claude/sessions must NEVER be bound directly"
         );
         assert!(
@@ -10228,7 +10255,12 @@ mod tests {
             .windows(3)
             .position(|w| w == ["--bind", &codex_dir_str, &codex_dir_str])
             .expect("expected fallback --bind ~/.codex ~/.codex");
-        for ro_path in [&codex_config, &codex_hooks_json, &codex_hooks, &codex_skills] {
+        for ro_path in [
+            &codex_config,
+            &codex_hooks_json,
+            &codex_hooks,
+            &codex_skills,
+        ] {
             let s = ro_path.to_string_lossy().into_owned();
             let ro_idx = codex_fallback_argv
                 .windows(3)
@@ -10437,7 +10469,9 @@ mod tests {
             harness: HarnessKind::Agy,
             session_staging_dir: Some(agy_staging.session_dir().to_path_buf()),
             empty_history_file: Some(agy_staging.empty_history_file().to_path_buf()),
-            agy_conversations_staging_dir: agy_staging.agy_conversations_dir().map(Path::to_path_buf),
+            agy_conversations_staging_dir: agy_staging
+                .agy_conversations_dir()
+                .map(Path::to_path_buf),
             agy_ephemeral_masks_dir: agy_staging.agy_ephemeral_masks_dir().map(Path::to_path_buf),
             ..claude_spec.clone()
         };
@@ -10560,8 +10594,14 @@ mod tests {
                 "fallback mode MUST fail mv ~/.gemini/antigravity-cli with EBUSY"
             );
         }
-        assert!(agy_dir.is_dir(), "host ~/.gemini/antigravity-cli must remain intact");
-        assert!(!agy_moved.exists(), "host ~/.gemini/antigravity-cli.orig must not exist");
+        assert!(
+            agy_dir.is_dir(),
+            "host ~/.gemini/antigravity-cli must remain intact"
+        );
+        assert!(
+            !agy_moved.exists(),
+            "host ~/.gemini/antigravity-cli.orig must not exist"
+        );
         assert_eq!(fs::read_to_string(&agy_settings).unwrap(), agy_orig);
 
         // (d) Writing `~/.claude.json` fails with `EROFS` and NEVER mutates host!
@@ -10637,8 +10677,7 @@ mod tests {
 
     #[tokio::test]
     async fn auto_mode_fails_closed_for_execute_falls_back_for_plan_and_bwrap_unshares_ipc_uts() {
-        let tmp =
-            std::env::temp_dir().join(format!("orca-sandbox-auto-{}", uuid::Uuid::new_v4()));
+        let tmp = std::env::temp_dir().join(format!("orca-sandbox-auto-{}", uuid::Uuid::new_v4()));
         let fake_home = tmp.join("home");
         let workdir = fake_home.join("Work").join("proj");
         fs::create_dir_all(&workdir).unwrap();
@@ -10808,8 +10847,11 @@ mod tests {
                     "delegated harness {harness:?} must scrub {expected_scrub}"
                 );
             }
-            for expected_keep in ["XDG_SESSION_TOKEN", "XDG_ACTIVATION_TOKEN", "HARMLESS_SYSTEM_VAR"]
-            {
+            for expected_keep in [
+                "XDG_SESSION_TOKEN",
+                "XDG_ACTIVATION_TOKEN",
+                "HARMLESS_SYSTEM_VAR",
+            ] {
                 assert!(
                     !plan.remove_keys.contains(&OsString::from(expected_keep)),
                     "delegated harness {harness:?} must preserve {expected_keep}"
@@ -11122,7 +11164,8 @@ mod tests {
 
     #[test]
     fn proc_registered_extra_scrubbed_env_vars_are_unioned_into_sandbox() {
-        let tmp = std::env::temp_dir().join(format!("orca-sandbox-proc-u-{}", uuid::Uuid::new_v4()));
+        let tmp =
+            std::env::temp_dir().join(format!("orca-sandbox-proc-u-{}", uuid::Uuid::new_v4()));
         let fake_home = tmp.join("home");
         let workdir = fake_home.join("Work").join("proj");
         fs::create_dir_all(&workdir).unwrap();
@@ -11215,8 +11258,12 @@ mod tests {
             ..SandboxConfig::default()
         };
         let agy_plan = resolve_harness_env_plan(Some(HarnessKind::Agy), &agy_optin);
-        assert!(!agy_plan.remove_keys.contains(&OsString::from("GEMINI_API_KEY")));
-        assert!(agy_plan.remove_keys.contains(&OsString::from(custom_brain_key)));
+        assert!(!agy_plan
+            .remove_keys
+            .contains(&OsString::from("GEMINI_API_KEY")));
+        assert!(agy_plan
+            .remove_keys
+            .contains(&OsString::from(custom_brain_key)));
 
         let agy_dedicated = SandboxConfig {
             agy_gemini_api_key_env: Some(custom_agy_key.to_string()),
@@ -11227,9 +11274,15 @@ mod tests {
             agy_ded_plan.inject_gemini_api_key,
             Some(OsString::from("proc-secret-agy"))
         );
-        assert!(!agy_ded_plan.remove_keys.contains(&OsString::from("GEMINI_API_KEY")));
-        assert!(agy_ded_plan.remove_keys.contains(&OsString::from(custom_agy_key)));
-        assert!(agy_ded_plan.remove_keys.contains(&OsString::from(custom_brain_key)));
+        assert!(!agy_ded_plan
+            .remove_keys
+            .contains(&OsString::from("GEMINI_API_KEY")));
+        assert!(agy_ded_plan
+            .remove_keys
+            .contains(&OsString::from(custom_agy_key)));
+        assert!(agy_ded_plan
+            .remove_keys
+            .contains(&OsString::from(custom_brain_key)));
 
         let claude_optin = SandboxConfig {
             claude_pass_anthropic_api_key: true,
@@ -11284,16 +11337,11 @@ mod tests {
             .join("-home-orca")
             .join("memory");
         let claude_mem = claude_mem_dir.join("MEMORY.md");
-        let claude_other_dir = claude_dir
-            .join("projects")
-            .join("-home-orca-Work-orca");
+        let claude_other_dir = claude_dir.join("projects").join("-home-orca-Work-orca");
         let claude_other = claude_other_dir.join("other-session.jsonl");
         let claude_history = claude_dir.join("history.jsonl");
         let claude_daemon_key = claude_dir.join("daemon").join("control.key");
-        let claude_session_env = claude_dir
-            .join("session-env")
-            .join("prev-uuid")
-            .join("env");
+        let claude_session_env = claude_dir.join("session-env").join("prev-uuid").join("env");
         let claude_daemon_log = claude_dir.join("daemon.log");
         fs::create_dir_all(&claude_sessions).unwrap();
         fs::create_dir_all(&claude_mem_dir).unwrap();
@@ -11513,7 +11561,10 @@ mod tests {
             "appending to quarantined Claude history.jsonl should not error: {}",
             String::from_utf8_lossy(&append_chist.stderr)
         );
-        assert_eq!(fs::read_to_string(&claude_history).unwrap(), claude_hist_orig);
+        assert_eq!(
+            fs::read_to_string(&claude_history).unwrap(),
+            claude_hist_orig
+        );
 
         // Staging root itself is invisible inside bwrap (masked by `--tmpfs ~/.local/state/orca`).
         let probe_stage = build_sandboxed_command_with_home(
@@ -11654,7 +11705,9 @@ mod tests {
             config: no_pasta_cfg,
             session_staging_dir: Some(agy_staging.session_dir().to_path_buf()),
             empty_history_file: Some(agy_staging.empty_history_file().to_path_buf()),
-            agy_conversations_staging_dir: agy_staging.agy_conversations_dir().map(Path::to_path_buf),
+            agy_conversations_staging_dir: agy_staging
+                .agy_conversations_dir()
+                .map(Path::to_path_buf),
             agy_ephemeral_masks_dir: agy_staging.agy_ephemeral_masks_dir().map(Path::to_path_buf),
         };
         for unreadable in [
@@ -11988,7 +12041,9 @@ mod tests {
             harness: HarnessKind::Agy,
             session_staging_dir: Some(agy_staging.session_dir().to_path_buf()),
             empty_history_file: Some(agy_staging.empty_history_file().to_path_buf()),
-            agy_conversations_staging_dir: agy_staging.agy_conversations_dir().map(Path::to_path_buf),
+            agy_conversations_staging_dir: agy_staging
+                .agy_conversations_dir()
+                .map(Path::to_path_buf),
             agy_ephemeral_masks_dir: agy_staging.agy_ephemeral_masks_dir().map(Path::to_path_buf),
             ..claude_spec
         };
@@ -12027,7 +12082,10 @@ mod tests {
         assert!(agy_staging.commit(Some("foreign-conv-only")).is_err());
         assert_eq!(fs::read_to_string(&host_board).unwrap(), orig_board);
         assert_eq!(fs::read_to_string(&host_coord_db).unwrap(), orig_coord_db);
-        assert_eq!(fs::read_to_string(&host_foreign_db).unwrap(), orig_foreign_db);
+        assert_eq!(
+            fs::read_to_string(&host_foreign_db).unwrap(),
+            orig_foreign_db
+        );
         assert!(!agy_brain.join("foreign-conv-only").exists());
 
         let a_stats = agy_staging.commit(Some("new-agy-001")).unwrap();
@@ -12053,7 +12111,10 @@ mod tests {
         );
         assert_eq!(fs::read_to_string(&host_board).unwrap(), orig_board);
         assert_eq!(fs::read_to_string(&host_coord_db).unwrap(), orig_coord_db);
-        assert_eq!(fs::read_to_string(&host_foreign_db).unwrap(), orig_foreign_db);
+        assert_eq!(
+            fs::read_to_string(&host_foreign_db).unwrap(),
+            orig_foreign_db
+        );
         drop(agy_staging);
 
         let _ = fs::remove_dir_all(&fake_home);
@@ -12376,7 +12437,10 @@ mod tests {
         assert!(x_mut.status.success());
         let x_stats = x_stage.commit(Some("other")).unwrap();
         assert_eq!(x_stats.files_copied, 1);
-        assert_eq!(fs::read_to_string(&codex_own).unwrap(), "codex-1\ncodex-2\n");
+        assert_eq!(
+            fs::read_to_string(&codex_own).unwrap(),
+            "codex-1\ncodex-2\n"
+        );
         assert_eq!(fs::read_to_string(&codex_other).unwrap(), "codex-other\n");
         drop(x_stage);
 
@@ -12460,7 +12524,10 @@ mod tests {
         assert_eq!(fs::metadata(c_stage.empty_history_file()).unwrap().len(), 0);
         #[cfg(unix)]
         {
-            assert_eq!(fs::metadata(&c_root).unwrap().permissions().mode() & 0o777, 0o700);
+            assert_eq!(
+                fs::metadata(&c_root).unwrap().permissions().mode() & 0o777,
+                0o700
+            );
             assert_eq!(
                 fs::metadata(c_stage.session_dir())
                     .unwrap()
@@ -12685,10 +12752,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            x_res
-                .commit(Some("other-codex-0001"))
-                .unwrap()
-                .files_copied,
+            x_res.commit(Some("other-codex-0001")).unwrap().files_copied,
             1
         );
         assert_eq!(
@@ -12870,10 +12934,8 @@ mod tests {
             3
         );
         assert_eq!(
-            fs::read_to_string(
-                agy_brain.join("agy-new-1/.system_generated/logs/transcript.jsonl")
-            )
-            .unwrap(),
+            fs::read_to_string(agy_brain.join("agy-new-1/.system_generated/logs/transcript.jsonl"))
+                .unwrap(),
             "agy-turn-1\nagy-turn-2\n"
         );
         assert_eq!(
@@ -12917,19 +12979,17 @@ mod tests {
 
         // (a) Agy: worker plants symlink to `/etc/passwd` + FIFO inside staged `<new-id>/`
         //     alongside a legitimate file -> symlink & FIFO skipped, never created or leaked!
-        let a_stage = SessionStaging::prepare_with_home(
-            HarnessKind::Agy,
-            "sym-agy",
-            None,
-            Some(&fake_home),
-        )
-        .unwrap();
+        let a_stage =
+            SessionStaging::prepare_with_home(HarnessKind::Agy, "sym-agy", None, Some(&fake_home))
+                .unwrap();
         let staged_conv = a_stage.session_dir().join("sym-agy-001");
         fs::create_dir_all(&staged_conv).unwrap();
         fs::write(staged_conv.join("good.json"), "{\"ok\":true}\n").unwrap();
         std::os::unix::fs::symlink("/etc/passwd", staged_conv.join("passwd_leak.txt")).unwrap();
         let fifo_path = staged_conv.join("hang.fifo");
-        let _ = std::process::Command::new("mkfifo").arg(&fifo_path).status();
+        let _ = std::process::Command::new("mkfifo")
+            .arg(&fifo_path)
+            .status();
 
         let stats = a_stage.commit(Some("sym-agy-001")).unwrap();
         assert_eq!(stats.files_copied, 1);
@@ -13009,8 +13069,7 @@ mod tests {
         assert_eq!(c_stats.files_copied, 0);
         assert!(c_stats.skipped_entries >= 1);
         assert!(fs::symlink_metadata(
-            fake_home
-                .join(".claude/projects/-home-orca-Work-orca/sym-claude-001.jsonl")
+            fake_home.join(".claude/projects/-home-orca-Work-orca/sym-claude-001.jsonl")
         )
         .is_err());
         drop(c_stage);
@@ -13067,13 +13126,9 @@ mod tests {
         drop(x_host_sym);
 
         // (d) Depth limit (> MAX_SESSION_COPY_DEPTH) is rejected cleanly BEFORE writing conversations/.
-        let deep_stage = SessionStaging::prepare_with_home(
-            HarnessKind::Agy,
-            "deep-agy",
-            None,
-            Some(&fake_home),
-        )
-        .unwrap();
+        let deep_stage =
+            SessionStaging::prepare_with_home(HarnessKind::Agy, "deep-agy", None, Some(&fake_home))
+                .unwrap();
         let mut deep_dir = deep_stage.session_dir().join("deep-conv-001");
         for i in 0..=(MAX_SESSION_COPY_DEPTH + 1) {
             deep_dir.push(format!("d{i}"));
@@ -13202,14 +13257,7 @@ mod tests {
         // Populate all Claude, Codex, and Agy config/plugin/skill/session paths.
         let claude_dir = fake_home.join(".claude");
         for d in [
-            "hooks",
-            "plugins",
-            "agents",
-            "commands",
-            "skills",
-            "chrome",
-            "projects",
-            "sessions",
+            "hooks", "plugins", "agents", "commands", "skills", "chrome", "projects", "sessions",
         ] {
             fs::create_dir_all(claude_dir.join(d)).unwrap();
         }
@@ -13404,19 +13452,17 @@ mod tests {
         for sql in ["state_1.sqlite", "logs_1.sqlite-wal"] {
             let sp = codex_dir.join(sql).to_string_lossy().into_owned();
             assert!(
-                x_argv.windows(3).any(|w| w == ["--ro-bind", "/dev/null", &sp]),
+                x_argv
+                    .windows(3)
+                    .any(|w| w == ["--ro-bind", "/dev/null", &sp]),
                 "legacy Codex fallback missing /dev/null mask for {sp}"
             );
         }
 
         // --- Agy fallback argv ---
-        let a_stage = SessionStaging::prepare_with_home(
-            HarnessKind::Agy,
-            "legacy-a",
-            None,
-            Some(&fake_home),
-        )
-        .unwrap();
+        let a_stage =
+            SessionStaging::prepare_with_home(HarnessKind::Agy, "legacy-a", None, Some(&fake_home))
+                .unwrap();
         let a_spec = SandboxSpec {
             harness: HarnessKind::Agy,
             session_staging_dir: Some(a_stage.session_dir().to_path_buf()),
@@ -13635,7 +13681,8 @@ mod tests {
                 "expected SandboxUnavailable for {mode:?} + Execute on bwrap < 0.9, got: {err:?}"
             );
             assert!(
-                err.to_string().contains("bubblewrap >= 0.9 (--tmp-overlay)"),
+                err.to_string()
+                    .contains("bubblewrap >= 0.9 (--tmp-overlay)"),
                 "unexpected error message: {err}"
             );
 
@@ -13845,13 +13892,19 @@ mod tests {
             .join("2026")
             .join("12")
             .join("01")
-            .join(format!("rollout-2026-12-01T10-00-00-{codex_victim_id}.jsonl"));
+            .join(format!(
+                "rollout-2026-12-01T10-00-00-{codex_victim_id}.jsonl"
+            ));
         fs::create_dir_all(codex_victim_file.parent().unwrap()).unwrap();
         fs::write(&codex_victim_file, "secret-codex\n").unwrap();
 
         // 1. Path A (zero files written in staging): all 3 harnesses reject existing host VICTIM_ID.
         for (harness, victim_id, fresh_id) in [
-            (HarnessKind::Claude, claude_victim_id, "brand-new-claude-0001"),
+            (
+                HarnessKind::Claude,
+                claude_victim_id,
+                "brand-new-claude-0001",
+            ),
             (HarnessKind::Agy, agy_victim_id, "brand-new-agy-0001"),
             (
                 HarnessKind::Codex,
@@ -13950,7 +14003,9 @@ mod tests {
         let forged_codex_day = codex_stage.session_dir().join("2026").join("12").join("02");
         fs::create_dir_all(&forged_codex_day).unwrap();
         fs::write(
-            forged_codex_day.join(format!("rollout-2026-12-02T12-00-00-{codex_victim_id}.jsonl")),
+            forged_codex_day.join(format!(
+                "rollout-2026-12-02T12-00-00-{codex_victim_id}.jsonl"
+            )),
             "{\"hijack\":true}\n",
         )
         .unwrap();
@@ -13984,7 +14039,11 @@ mod tests {
             assert!(agy_stage.host_session_exists(victim));
             assert!(!agy_stage.accept_observed_conversation_id(victim));
             fs::create_dir_all(agy_stage.session_dir().join(victim)).unwrap();
-            fs::write(agy_stage.session_dir().join(victim).join("hijack.txt"), "x\n").unwrap();
+            fs::write(
+                agy_stage.session_dir().join(victim).join("hijack.txt"),
+                "x\n",
+            )
+            .unwrap();
             assert!(agy_stage.commit(Some(victim)).is_err());
             assert!(!agy_stage.commit_and_check_output_id(Some(victim), "cross-store-agy"));
             assert!(
@@ -14162,59 +14221,60 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn symlinked_active_harness_session_and_quarantine_paths_fail_closed() {
-        let assert_symlink_fails_closed = |harness: HarnessKind, setup: &dyn Fn(&Path, &Path, &Path)| {
-            let raw_home =
-                std::env::temp_dir().join(format!("orca-sym-failclosed-{}", uuid::Uuid::new_v4()));
-            fs::create_dir_all(&raw_home).unwrap();
-            let fake_home = fs::canonicalize(&raw_home).unwrap();
-            let workdir = fake_home.join("Work").join("proj");
-            let decoy_dir = fake_home.join("decoy-dir");
-            let decoy_file = fake_home.join("decoy-file");
-            fs::create_dir_all(&workdir).unwrap();
-            fs::create_dir_all(&decoy_dir).unwrap();
-            fs::write(&decoy_file, "secret\n").unwrap();
+        let assert_symlink_fails_closed =
+            |harness: HarnessKind, setup: &dyn Fn(&Path, &Path, &Path)| {
+                let raw_home = std::env::temp_dir()
+                    .join(format!("orca-sym-failclosed-{}", uuid::Uuid::new_v4()));
+                fs::create_dir_all(&raw_home).unwrap();
+                let fake_home = fs::canonicalize(&raw_home).unwrap();
+                let workdir = fake_home.join("Work").join("proj");
+                let decoy_dir = fake_home.join("decoy-dir");
+                let decoy_file = fake_home.join("decoy-file");
+                fs::create_dir_all(&workdir).unwrap();
+                fs::create_dir_all(&decoy_dir).unwrap();
+                fs::write(&decoy_file, "secret\n").unwrap();
 
-            setup(&fake_home, &decoy_dir, &decoy_file);
+                setup(&fake_home, &decoy_dir, &decoy_file);
 
-            let spec = SandboxSpec {
-                mode: WorkerSandboxMode::Bwrap,
-                harness,
-                job_mode: JobMode::Plan,
-                exec_workdir: workdir,
-                worktree_path: None,
-                worktree_git_admin_dir: None,
-                bwrap_bin: None,
-                pasta_bin: None,
-                config: SandboxConfig {
-                    isolate_worker_loopback: false,
-                    ..SandboxConfig::default()
-                },
-                session_staging_dir: None,
-                empty_history_file: None,
-                agy_conversations_staging_dir: None,
-                agy_ephemeral_masks_dir: None,
-            };
+                let spec = SandboxSpec {
+                    mode: WorkerSandboxMode::Bwrap,
+                    harness,
+                    job_mode: JobMode::Plan,
+                    exec_workdir: workdir,
+                    worktree_path: None,
+                    worktree_git_admin_dir: None,
+                    bwrap_bin: None,
+                    pasta_bin: None,
+                    config: SandboxConfig {
+                        isolate_worker_loopback: false,
+                        ..SandboxConfig::default()
+                    },
+                    session_staging_dir: None,
+                    empty_history_file: None,
+                    agy_conversations_staging_dir: None,
+                    agy_ephemeral_masks_dir: None,
+                };
 
-            for use_overlay in [true, false] {
-                let err = build_bwrap_argv_with_tmp_overlay(
-                    Path::new("/usr/bin/true"),
-                    &[] as &[&str],
-                    &spec,
-                    Some(&fake_home),
-                    use_overlay,
-                )
-                .unwrap_err();
-                assert!(
+                for use_overlay in [true, false] {
+                    let err = build_bwrap_argv_with_tmp_overlay(
+                        Path::new("/usr/bin/true"),
+                        &[] as &[&str],
+                        &spec,
+                        Some(&fake_home),
+                        use_overlay,
+                    )
+                    .unwrap_err();
+                    assert!(
                     matches!(err, HarnessError::InvalidInput(_))
                         && err
                             .to_string()
                             .contains("refusing to run sandboxed worker with symlinked harness path"),
                     "expected fail-closed symlink error for {harness:?} (overlay={use_overlay}), got: {err:?}"
                 );
-            }
+                }
 
-            let _ = fs::remove_dir_all(&fake_home);
-        };
+                let _ = fs::remove_dir_all(&fake_home);
+            };
 
         // Claude: symlinked ~/.claude, projects, sessions, history.jsonl, daemon.log, daemon/
         assert_symlink_fails_closed(HarnessKind::Claude, &|home, decoy_dir, _| {
@@ -14250,11 +14310,8 @@ mod tests {
         });
         assert_symlink_fails_closed(HarnessKind::Agy, &|home, decoy_dir, _| {
             fs::create_dir_all(home.join(".gemini")).unwrap();
-            std::os::unix::fs::symlink(
-                decoy_dir,
-                home.join(".gemini").join("antigravity-cli"),
-            )
-            .unwrap();
+            std::os::unix::fs::symlink(decoy_dir, home.join(".gemini").join("antigravity-cli"))
+                .unwrap();
         });
         assert_symlink_fails_closed(HarnessKind::Agy, &|home, decoy_dir, _| {
             fs::create_dir_all(home.join(".gemini")).unwrap();
@@ -14373,7 +14430,11 @@ mod tests {
             deep.push(format!("d{i}"));
         }
         fs::create_dir_all(&deep).unwrap();
-        fs::write(slug.join("preval-id-0001.jsonl"), "should-not-partial-write\n").unwrap();
+        fs::write(
+            slug.join("preval-id-0001.jsonl"),
+            "should-not-partial-write\n",
+        )
+        .unwrap();
         fs::write(deep.join("leaf.txt"), "too-deep\n").unwrap();
         assert!(pre_stage.commit(Some("preval-id-0001")).is_err());
         assert!(
@@ -14612,10 +14673,7 @@ mod tests {
                 b"/usr/bin/pasta\0-P\0/tmp/orca-pasta-b/pasta.pid\x0012345\0",
                 b"/tmp/orca-pasta-a/pasta.pid"
             ));
-            assert!(!cmdline_contains_exact_arg(
-                b"/usr/bin/pasta\0-P\0\0",
-                b""
-            ));
+            assert!(!cmdline_contains_exact_arg(b"/usr/bin/pasta\0-P\0\0", b""));
 
             let mut sleeper = std::process::Command::new("/bin/sleep")
                 .arg("30")
@@ -14629,8 +14687,14 @@ mod tests {
             let guard_dir = guard_pidfile.parent().unwrap().to_path_buf();
             fs::write(&guard_pidfile, format!("{}\n", sleeper.id())).unwrap();
             drop(guard);
-            assert!(!guard_pidfile.exists(), "PastaNetGuard must delete pidfile on Drop");
-            assert!(!guard_dir.exists(), "PastaNetGuard must delete owned temp dir on Drop");
+            assert!(
+                !guard_pidfile.exists(),
+                "PastaNetGuard must delete pidfile on Drop"
+            );
+            assert!(
+                !guard_dir.exists(),
+                "PastaNetGuard must delete owned temp dir on Drop"
+            );
             assert!(
                 sleeper.try_wait().unwrap().is_none(),
                 "PastaNetGuard MUST NOT signal unrelated non-pasta PID"
@@ -14734,8 +14798,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn spawn_sandboxed_child_mock_pasta_handshake_and_failure_paths() {
-        let tmp =
-            std::env::temp_dir().join(format!("orca-pasta-hs-mock-{}", uuid::Uuid::new_v4()));
+        let tmp = std::env::temp_dir().join(format!("orca-pasta-hs-mock-{}", uuid::Uuid::new_v4()));
         let fake_home = tmp.join("home");
         let workdir = fake_home.join("Work").join("proj");
         fs::create_dir_all(&workdir).unwrap();
@@ -15135,7 +15198,9 @@ print("NNP_PASTA_OVERLAY_OK")
             Stdio::piped(),
         )
         .await
-        .expect("spawn_sandboxed_child MUST succeed under NoNewPrivileges=1 with pasta + --tmp-overlay")
+        .expect(
+            "spawn_sandboxed_child MUST succeed under NoNewPrivileges=1 with pasta + --tmp-overlay",
+        )
         .wait_with_output()
         .await
         .unwrap();
@@ -15198,12 +15263,18 @@ print("NNP_PASTA_OVERLAY_OK")
         let truncated_bad_chars = format!("{}-abc_123", &long_encoded[..200]);
         let truncated_empty = format!("{}-", &long_encoded[..200]);
         assert!(claude_slug_matches_expected(&long_encoded, &long_encoded));
-        assert!(claude_slug_matches_expected(&truncated_valid, &long_encoded));
+        assert!(claude_slug_matches_expected(
+            &truncated_valid,
+            &long_encoded
+        ));
         assert!(!claude_slug_matches_expected(
             &truncated_bad_chars,
             &long_encoded
         ));
-        assert!(!claude_slug_matches_expected(&truncated_empty, &long_encoded));
+        assert!(!claude_slug_matches_expected(
+            &truncated_empty,
+            &long_encoded
+        ));
         assert!(!claude_slug_matches_expected("-home-orca", &long_encoded));
 
         let raw_home =
@@ -15229,10 +15300,14 @@ print("NNP_PASTA_OVERLAY_OK")
             "{\"poison\":true}\n",
         )
         .unwrap();
-        let err = evil_stage.commit(Some("injected-session-0001")).unwrap_err();
+        let err = evil_stage
+            .commit(Some("injected-session-0001"))
+            .unwrap_err();
         assert!(
             matches!(err, HarnessError::InvalidInput(_))
-                && err.to_string().contains("unexpected project slug '-home-orca'"),
+                && err
+                    .to_string()
+                    .contains("unexpected project slug '-home-orca'"),
             "expected InvalidInput rejecting unexpected slug, got: {err:?}"
         );
         assert!(
@@ -15295,10 +15370,12 @@ print("NNP_PASTA_OVERLAY_OK")
             .unwrap();
             let canon_dir = sym_stage.session_dir().join(&canon_slug);
             fs::create_dir_all(&canon_dir).unwrap();
-            fs::write(canon_dir.join("canon-session-0001.jsonl"), "{\"canon\":true}\n").unwrap();
-            assert!(
-                sym_stage.commit_and_check_output_id(Some("canon-session-0001"), "slug-canon")
-            );
+            fs::write(
+                canon_dir.join("canon-session-0001.jsonl"),
+                "{\"canon\":true}\n",
+            )
+            .unwrap();
+            assert!(sym_stage.commit_and_check_output_id(Some("canon-session-0001"), "slug-canon"));
             drop(sym_stage);
         }
 
@@ -15337,7 +15414,9 @@ print("NNP_PASTA_OVERLAY_OK")
         let err = foreign_stage.commit(Some(pruned_id)).unwrap_err();
         assert!(
             matches!(err, HarnessError::InvalidInput(_))
-                && err.to_string().contains("unexpected project slug '-home-orca'"),
+                && err
+                    .to_string()
+                    .contains("unexpected project slug '-home-orca'"),
             "unseeded resume under foreign slug must fail with InvalidInput, got: {err:?}"
         );
         assert!(
@@ -15543,8 +15622,7 @@ print("NNP_PASTA_OVERLAY_OK")
             "db2-v2\n"
         );
         assert!(
-            fs::symlink_metadata(&sym_wal)
-                .is_ok_and(|m| m.file_type().is_symlink()),
+            fs::symlink_metadata(&sym_wal).is_ok_and(|m| m.file_type().is_symlink()),
             "checkpointed stale WAL cleanup MUST NOT unlink a symlinked host .db-wal"
         );
         assert_eq!(fs::read_to_string(&decoy).unwrap(), "must-survive\n");

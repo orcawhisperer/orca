@@ -15,8 +15,7 @@ use uuid::Uuid;
 
 use orca::a2ui::{
     build_browser_approval_surface, build_execute_approval_surface,
-    build_execute_followup_approval_surface, SurfacePayload, SurfaceRegistry,
-    A2UI_APPROVAL_TTL_MS,
+    build_execute_followup_approval_surface, SurfacePayload, SurfaceRegistry, A2UI_APPROVAL_TTL_MS,
 };
 use orca::actions::{
     resolve_focus_app_alias, validate_app_name, wrap_untrusted_file_content,
@@ -413,12 +412,7 @@ impl AssistantMoatBackend for DaemonAssistantBridge {
         .map_err(|e| e.to_string())
     }
 
-    async fn memory_recall(
-        &self,
-        query: &str,
-        include_turns: bool,
-        limit: usize,
-    ) -> ActionOutcome {
+    async fn memory_recall(&self, query: &str, include_turns: bool, limit: usize) -> ActionOutcome {
         let ledger = self.ledger.clone();
         let query_owned = query.to_string();
         let privacy_mode = self.privacy_mode;
@@ -447,9 +441,11 @@ impl AssistantMoatBackend for DaemonAssistantBridge {
         duration_secs: u64,
         label: Option<&str>,
     ) -> Result<ActiveTimer, String> {
-        let timer = self
-            .timers
-            .start_timer(duration_secs, label.unwrap_or("Timer"), self.timer_fire_tx.clone())?;
+        let timer = self.timers.start_timer(
+            duration_secs,
+            label.unwrap_or("Timer"),
+            self.timer_fire_tx.clone(),
+        )?;
         let ledger = self.ledger.clone();
         let timers = self.timers.clone();
         let ui = Arc::clone(&self.ui);
@@ -500,8 +496,11 @@ impl AssistantMoatBackend for DaemonAssistantBridge {
             .find(|r| r.name.eq_ignore_ascii_case(trimmed))
             .or_else(|| store.match_trigger(&norm))
             .cloned()
-            .ok_or_else(|| format!("No saved voice routine named '{trimmed}' found in routines.toml."))?;
-        let (reply, step_results) = execute_validated_routine(&routine, &self.routine_actions).await?;
+            .ok_or_else(|| {
+                format!("No saved voice routine named '{trimmed}' found in routines.toml.")
+            })?;
+        let (reply, step_results) =
+            execute_validated_routine(&routine, &self.routine_actions).await?;
         Ok(propagate_routine_privacy_and_taint(
             &routine.name,
             reply,
@@ -788,7 +787,6 @@ pub(crate) fn format_memory_graph_ipc_text(
     Ok(lines.join("\n"))
 }
 
-
 pub(crate) struct DaemonFileBridge {
     pub(crate) index: Arc<FileIndex>,
     pub(crate) privacy_mode: bool,
@@ -804,7 +802,6 @@ impl DaemonFileBridge {
     }
 }
 
-
 #[async_trait]
 impl FileToolBackend for DaemonFileBridge {
     async fn file_find(
@@ -816,7 +813,9 @@ impl FileToolBackend for DaemonFileBridge {
         limit: usize,
     ) -> ActionOutcome {
         let parsed_kind = match kind {
-            Some(k) => Some(FileKind::parse_str(k).ok_or_else(|| format!("unknown file kind '{k}'"))?),
+            Some(k) => {
+                Some(FileKind::parse_str(k).ok_or_else(|| format!("unknown file kind '{k}'"))?)
+            }
             None => None,
         };
         // Query past the requested limit (up to 20) so we ALWAYS know the true untruncated match
@@ -1086,7 +1085,6 @@ impl FileToolBackend for DaemonFileBridge {
     }
 }
 
-
 pub(crate) type PendingBrowserApprovals = Arc<Mutex<HashMap<String, oneshot::Sender<bool>>>>;
 
 pub(crate) fn deny_all_pending_browser_approvals(pending: &PendingBrowserApprovals) {
@@ -1276,7 +1274,13 @@ impl BrowserToolBackend for DaemonBrowserBridge {
     async fn read_page(&self, tab_id: Option<i64>) -> Result<BrowserSnapshot, String> {
         let cancel = self.current_cancel();
         self.browser
-            .snapshot(tab_id, DEFAULT_MAX_ELEMENTS, DEFAULT_MAX_TEXT_CHARS, false, &cancel)
+            .snapshot(
+                tab_id,
+                DEFAULT_MAX_ELEMENTS,
+                DEFAULT_MAX_TEXT_CHARS,
+                false,
+                &cancel,
+            )
             .await
             .map_err(|e| e.to_string())
     }
@@ -1450,7 +1454,10 @@ impl BrowserToolBackend for DaemonBrowserBridge {
 
 /// Formats live `BrowserManager` activity for `ui_state.json`, redacting DOM button labels
 /// and hostnames to generic `"Controlling browser…"` when `privacy_mode` is enabled (L6).
-pub(crate) fn format_browser_activity_for_ui(activity: Option<&str>, privacy_mode: bool) -> Option<String> {
+pub(crate) fn format_browser_activity_for_ui(
+    activity: Option<&str>,
+    privacy_mode: bool,
+) -> Option<String> {
     let raw = activity.map(str::trim).filter(|s| !s.is_empty())?;
     if privacy_mode {
         Some("Controlling browser…".to_string())
@@ -1548,11 +1555,9 @@ impl JobToolBackend for DaemonJobBridge {
             };
 
             let workdir_display = shorten_home_for_display(&validated_workdir, &home);
-            let isolation = inspect_approval_isolation(
-                validated_workdir,
-                self.jobs_cfg.isolate_git_worktree,
-            )
-            .await;
+            let isolation =
+                inspect_approval_isolation(validated_workdir, self.jobs_cfg.isolate_git_worktree)
+                    .await;
             let now_ms = Utc::now().timestamp_millis();
             let surface = build_execute_approval_surface(
                 &req.goal,
@@ -1591,20 +1596,13 @@ impl JobToolBackend for DaemonJobBridge {
             });
         }
 
-        let job = self
-            .jobs
-            .submit_job(req)
-            .await
-            .map_err(|e| e.to_string())?;
+        let job = self.jobs.submit_job(req).await.map_err(|e| e.to_string())?;
         Ok(SubmitJobOutcome::Started(Box::new(job)))
     }
 
     async fn get_job(&self, job_id: Option<&str>) -> Result<JobDetail, String> {
         if let Some(explicit) = job_id.map(str::trim).filter(|s| !s.is_empty()) {
-            return self
-                .jobs
-                .get_job(Some(explicit))
-                .map_err(|e| e.to_string());
+            return self.jobs.get_job(Some(explicit)).map_err(|e| e.to_string());
         }
         if let Some(preferred) = self.preferred_job_id(None) {
             if let Ok(detail) = self.jobs.get_job(Some(&preferred)) {
@@ -1732,4 +1730,3 @@ impl JobToolBackend for DaemonJobBridge {
         Ok(SubmitJobOutcome::Started(Box::new(job)))
     }
 }
-

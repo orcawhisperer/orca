@@ -14,9 +14,7 @@ use std::time::Duration;
 
 use serde_json::Value;
 use thiserror::Error;
-use tokio::io::{
-    AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader,
-};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
 use tokio::sync::mpsc;
 use tracing::{debug, error, info, warn};
@@ -65,7 +63,9 @@ pub fn resolve_browser_socket_path() -> PathBuf {
 
 /// Reads a single Chrome Native Messaging 4-byte native-endian length-prefixed JSON frame.
 /// Returns `Ok(None)` on clean EOF at the start of a frame, or compact single-line JSON bytes.
-pub async fn read_nmh_frame<R: AsyncRead + Unpin>(reader: &mut R) -> Result<Option<Vec<u8>>, NmhError> {
+pub async fn read_nmh_frame<R: AsyncRead + Unpin>(
+    reader: &mut R,
+) -> Result<Option<Vec<u8>>, NmhError> {
     let mut header = [0u8; 4];
     let mut read_so_far = 0usize;
     while read_so_far < 4 {
@@ -100,10 +100,9 @@ pub async fn read_nmh_frame<R: AsyncRead + Unpin>(reader: &mut R) -> Result<Opti
     })?;
 
     // Validate UTF-8 JSON and normalize to compact single-line JSON so no raw '\n' splits NDJSON.
-    let parsed: Value = serde_json::from_slice(&payload)
-        .map_err(|e| NmhError::InvalidJson(e.to_string()))?;
-    let compact =
-        serde_json::to_vec(&parsed).map_err(|e| NmhError::InvalidJson(e.to_string()))?;
+    let parsed: Value =
+        serde_json::from_slice(&payload).map_err(|e| NmhError::InvalidJson(e.to_string()))?;
+    let compact = serde_json::to_vec(&parsed).map_err(|e| NmhError::InvalidJson(e.to_string()))?;
     if compact.len() > MAX_NMH_FRAME_BYTES {
         return Err(NmhError::FrameTooLarge {
             len: compact.len(),
@@ -178,7 +177,11 @@ fn is_hello_frame(compact_json: &[u8]) -> bool {
         .unwrap_or(false)
 }
 
-fn build_oversized_request_error_line(raw_daemon_line: &[u8], len: usize, max: usize) -> Option<Vec<u8>> {
+fn build_oversized_request_error_line(
+    raw_daemon_line: &[u8],
+    len: usize,
+    max: usize,
+) -> Option<Vec<u8>> {
     let req_id = serde_json::from_slice::<Value>(raw_daemon_line)
         .ok()
         .and_then(|v| v.get("id").and_then(Value::as_str).map(ToOwned::to_owned))?;
@@ -468,7 +471,8 @@ async fn main() -> ExitCode {
     tracing_subscriber::fmt()
         .with_writer(std::io::stderr)
         .with_env_filter(
-            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("orca_browser_host=info")),
+            EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| EnvFilter::new("orca_browser_host=info")),
         )
         .with_target(false)
         .compact()
@@ -581,7 +585,9 @@ mod tests {
 
         // Extension sends `hello` frame.
         let hello = br#"{"v":1,"type":"hello","extension_id":"impkpchfibifmcehmadlbcgchiaccean","extension_version":"0.1.0","capabilities":["tabs","snapshot","act"]}"#;
-        write_nmh_frame(&mut ext_write_to_host, hello).await.unwrap();
+        write_nmh_frame(&mut ext_write_to_host, hello)
+            .await
+            .unwrap();
 
         let (stream1, _) = tokio::time::timeout(Duration::from_secs(2), listener1.accept())
             .await
@@ -627,7 +633,10 @@ mod tests {
             .await
             .unwrap()
             .expect("pong line");
-        assert_eq!(serde_json::from_slice::<Value>(&pong_line).unwrap()["type"], "pong");
+        assert_eq!(
+            serde_json::from_slice::<Value>(&pong_line).unwrap()["type"],
+            "pong"
+        );
 
         // Simulate orcad restart: close stream1 + drop listener1, rebind listener2!
         drop(br1);
@@ -691,7 +700,10 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        assert!(bridge_res.is_ok(), "bridge exited with error: {bridge_res:?}");
+        assert!(
+            bridge_res.is_ok(),
+            "bridge exited with error: {bridge_res:?}"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -744,7 +756,10 @@ mod tests {
         .unwrap()
         .unwrap()
         .expect("hello");
-        assert_eq!(serde_json::from_slice::<Value>(&first).unwrap()["type"], "hello");
+        assert_eq!(
+            serde_json::from_slice::<Value>(&first).unwrap()["type"],
+            "hello"
+        );
 
         // Send a fresh pong after connect -> next line MUST be pong, NOT stale req-1!
         write_nmh_frame(

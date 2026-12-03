@@ -84,12 +84,8 @@ async fn execute_approval_bridge_gates_execute_jobs_validates_workdir_and_auto_e
         Arc::new(FakeHarnessAdapter("agy")),
         Arc::new(FakeHarnessAdapter("claude")),
     ];
-    let (jobs, _rx) = JobManager::open_in_memory_with_home(
-        jobs_cfg.clone(),
-        adapters,
-        root.clone(),
-    )
-    .unwrap();
+    let (jobs, _rx) =
+        JobManager::open_in_memory_with_home(jobs_cfg.clone(), adapters, root.clone()).unwrap();
     let ui = UiStatePublisher::new(
         ui_path.clone(),
         Some("gemini-3.5-flash-lite"),
@@ -206,7 +202,9 @@ async fn execute_approval_bridge_gates_execute_jobs_validates_workdir_and_auto_e
 
     // ui_state.json immediately reflects the active_overlay with a 32-hex nonce.
     let snap = ui.snapshot();
-    let overlay = snap.active_overlay.expect("active_overlay must be published");
+    let overlay = snap
+        .active_overlay
+        .expect("active_overlay must be published");
     assert_eq!(overlay.surface_id, surface_id);
     assert_eq!(overlay.category, "approval");
     assert_eq!(overlay.risk.as_deref(), Some("medium"));
@@ -439,7 +437,6 @@ async fn browser_approval_requester_mints_overlay_and_resolves_approve_deny_and_
     let _ = std::fs::remove_dir_all(&root);
 }
 
-
 #[test]
 fn m25_l6_privacy_mode_redacts_browser_activity_labels_and_hostnames() {
     // privacy_mode = false: preserves rich live activity label cleanly.
@@ -466,7 +463,6 @@ fn m25_l6_privacy_mode_redacts_browser_activity_labels_and_hostnames() {
     assert_eq!(format_browser_activity_for_ui(None, true), None);
 }
 
-
 #[tokio::test]
 async fn m7a_file_results_and_file_preview_ui_action_resolution_and_cards() {
     let root = std::env::temp_dir().join(format!("orca-m7a-ui-{}", uuid::Uuid::new_v4()));
@@ -475,7 +471,11 @@ async fn m7a_file_results_and_file_preview_ui_action_resolution_and_cards() {
 
     let notes_path = docs.join("project_notes.md");
     let pdf_path = docs.join("Resume_2026.pdf");
-    std::fs::write(&notes_path, "# Project Notes\nMilestone 7 local file search.\n").unwrap();
+    std::fs::write(
+        &notes_path,
+        "# Project Notes\nMilestone 7 local file search.\n",
+    )
+    .unwrap();
     std::fs::write(&pdf_path, b"%PDF-1.4\n% minimal fake pdf\n").unwrap();
 
     let db_path = root.join("file_index.db");
@@ -511,7 +511,10 @@ async fn m7a_file_results_and_file_preview_ui_action_resolution_and_cards() {
     let priv_items = file_hits_to_card_items(std::slice::from_ref(&hit_with_snip), true);
     assert!(priv_items[0].snippet.is_none());
     let norm_items = file_hits_to_card_items(std::slice::from_ref(&hit_with_snip), false);
-    assert_eq!(norm_items[0].snippet.as_deref(), Some("sensitive snippet body"));
+    assert_eq!(
+        norm_items[0].snippet.as_deref(),
+        Some("sensitive snippet body")
+    );
 
     // Register a 2-hit FileResults card: #0 previewable .md, #1 non-previewable .pdf.
     let pdf_hits = index
@@ -559,7 +562,11 @@ async fn m7a_file_results_and_file_preview_ui_action_resolution_and_cards() {
     // Non-previewable item #1 (`preview_1`) MUST be rejected by SurfaceRegistry!
     assert!(
         surfaces
-            .consume_action(&results_surface.surface_id, "preview_1", &results_surface.nonce)
+            .consume_action(
+                &results_surface.surface_id,
+                "preview_1",
+                &results_surface.nonce
+            )
             .is_err(),
         "non-previewable .pdf MUST reject preview_1"
     );
@@ -567,7 +574,11 @@ async fn m7a_file_results_and_file_preview_ui_action_resolution_and_cards() {
     // Previewable item #0 (`preview_0`) resolves, reads file preview, and registers a fresh
     // FilePreview surface in active_glance + Drawer when privacy_mode == false!
     let consumed = surfaces
-        .consume_action(&results_surface.surface_id, "preview_0", &results_surface.nonce)
+        .consume_action(
+            &results_surface.surface_id,
+            "preview_0",
+            &results_surface.nonce,
+        )
         .expect("preview_0 must consume cleanly");
     // Under privacy_mode == true, `execute_file_ui_action` MUST suppress FilePreview card writes!
     let priv_preview_resp = execute_file_ui_action(
@@ -624,18 +635,33 @@ async fn m7a_file_results_and_file_preview_ui_action_resolution_and_cards() {
     );
     assert!(
         surfaces
-            .consume_action(&results_surface.surface_id, "preview_0", &results_surface.nonce)
+            .consume_action(
+                &results_surface.surface_id,
+                "preview_0",
+                &results_surface.nonce
+            )
             .is_err(),
         "old consumed FileResults nonce must remain non-replayable"
     );
 
     // Dismiss on FilePreview consumes cleanly and refuses replay!
     let dismissed = surfaces
-        .consume_action(&preview_surface.surface_id, "dismiss", &preview_surface.nonce)
+        .consume_action(
+            &preview_surface.surface_id,
+            "dismiss",
+            &preview_surface.nonce,
+        )
         .expect("dismiss must consume cleanly");
-    assert!(matches!(dismissed.payload, SurfacePayload::FilePreview { .. }));
+    assert!(matches!(
+        dismissed.payload,
+        SurfacePayload::FilePreview { .. }
+    ));
     assert!(surfaces
-        .consume_action(&preview_surface.surface_id, "dismiss", &preview_surface.nonce)
+        .consume_action(
+            &preview_surface.surface_id,
+            "dismiss",
+            &preview_surface.nonce
+        )
         .is_err());
 
     // DaemonFileBridge metadata-only `file_find` (`search_content=false`) sets
@@ -718,7 +744,6 @@ async fn m7a_file_results_and_file_preview_ui_action_resolution_and_cards() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
-
 #[tokio::test]
 async fn m7b_file_index_status_card_reindex_ui_action_and_files_stats_ipc() {
     let root = std::env::temp_dir().join(format!("orca-m7b-fidx-{}", uuid::Uuid::new_v4()));
@@ -788,9 +813,7 @@ async fn m7b_file_index_status_card_reindex_ui_action_and_files_stats_ipc() {
 
     let stats_card =
         execute_file_stats_ipc(Some(&index), &surfaces, &glance_cancel, &ui, true).await;
-    assert!(
-        matches!(stats_card, IpcResponse::Ok { ref message } if message.contains("1 files"))
-    );
+    assert!(matches!(stats_card, IpcResponse::Ok { ref message } if message.contains("1 files")));
     let glance = ui
         .snapshot()
         .active_glance
@@ -886,7 +909,10 @@ async fn m7b_file_index_status_card_reindex_ui_action_and_files_stats_ipc() {
     assert_eq!(json_data["total_files"], 2);
     assert!(!json_data.to_string().contains("alpha_notes.md"));
     assert!(priv_ui.snapshot().active_glance.is_some());
-    assert_eq!(priv_ui.snapshot().file_index_summary.unwrap().total_files, 2);
+    assert_eq!(
+        priv_ui.snapshot().file_index_summary.unwrap().total_files,
+        2
+    );
 
     cancel_glance_expiry(&glance_cancel);
     let _ = std::fs::remove_dir_all(&root);
@@ -909,10 +935,18 @@ async fn m7b_hybrid_memory_prompt_recall_and_os_graph_wiring() {
         .save_memory("preference", "Prefer concise terminal output", true)
         .unwrap();
     ledger
-        .save_memory("project", "demo-service handles audio routing in Rust", false)
+        .save_memory(
+            "project",
+            "demo-service handles audio routing in Rust",
+            false,
+        )
         .unwrap();
     ledger
-        .save_memory("general", "Unrelated gardening reminder about tomatoes", false)
+        .save_memory(
+            "general",
+            "Unrelated gardening reminder about tomatoes",
+            false,
+        )
         .unwrap();
 
     let synced = ledger
@@ -973,8 +1007,7 @@ async fn m7b_hybrid_memory_prompt_recall_and_os_graph_wiring() {
     assert!(prompt_no_graph.contains("Prefer concise terminal output"));
     assert!(!prompt_no_graph.contains("[graph]"));
     assert!(
-        build_hybrid_user_memory_prompt(&ledger, "demo-service rust", true, true, None)
-            .is_none(),
+        build_hybrid_user_memory_prompt(&ledger, "demo-service rust", true, true, None).is_none(),
         "privacy_mode MUST suppress hybrid memory prompt injection"
     );
 
@@ -994,9 +1027,8 @@ async fn m7b_hybrid_memory_prompt_recall_and_os_graph_wiring() {
             .expect("no-turns recall should succeed");
     assert_eq!(no_turns_opt.unwrap()["turns_count"].as_u64().unwrap(), 0);
 
-    let (_, priv_opt) =
-        run_hybrid_memory_recall(&ledger, "demo-service rust", true, 5, true, None)
-            .expect("privacy recall should skip past turns");
+    let (_, priv_opt) = run_hybrid_memory_recall(&ledger, "demo-service rust", true, 5, true, None)
+        .expect("privacy recall should skip past turns");
     assert_eq!(priv_opt.unwrap()["turns_count"].as_u64().unwrap(), 0);
 
     // 3. IPC formatters for MemoryRecall and MemoryGraph.
@@ -1128,7 +1160,11 @@ async fn m7c_embeddings_wiring_hybrid_search_sync_guard_and_bare_wake_helpers() 
     // 4. Hybrid Ledger memory recall + prompt builder with active mock embedder.
     let ledger = Ledger::open(&root.join("ledger.db")).expect("open temp ledger");
     ledger
-        .save_memory("project", "Orca uses quantized ONNX semantic embeddings", false)
+        .save_memory(
+            "project",
+            "Orca uses quantized ONNX semantic embeddings",
+            false,
+        )
         .unwrap();
     let mem_report = ledger
         .sync_embeddings(&mock_emb, 100, 100)
@@ -1179,8 +1215,7 @@ async fn m7c_embeddings_wiring_hybrid_search_sync_guard_and_bare_wake_helpers() 
 }
 
 #[tokio::test]
-async fn r2_finding_1_memory_recall_wraps_turns_taints_policy_and_skips_fts_for_tainted_turns()
-{
+async fn r2_finding_1_memory_recall_wraps_turns_taints_policy_and_skips_fts_for_tainted_turns() {
     let root = std::env::temp_dir().join(format!("orca-r2-f1-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&root).unwrap();
     let ledger = Ledger::open(&root.join("ledger.db")).expect("open temp ledger");
@@ -1238,8 +1273,7 @@ async fn r2_finding_1_memory_recall_wraps_turns_taints_policy_and_skips_fts_for_
 
     // Tainted turn must NEVER appear in recall!
     let (_, tainted_recall) =
-        run_hybrid_memory_recall(&ledger, "poisoned_quasar_token", true, 5, false, None)
-            .unwrap();
+        run_hybrid_memory_recall(&ledger, "poisoned_quasar_token", true, 5, false, None).unwrap();
     let tainted_data = tainted_recall.unwrap();
     assert_eq!(tainted_data["turns_count"], 0);
     assert!(tainted_data["turns"].as_array().unwrap().is_empty());
@@ -1386,10 +1420,8 @@ async fn r2_finding_4_untruncated_ambiguity_5_item_card_cap_and_privacy_prompt()
     );
 
     // Ordinal pinning on "open the last one" pins visible item #5 (NEVER unseen #7)!
-    let fifth_display = unwrap_file_metadata_tag(
-        data["hits"][4]["display_path"].as_str().unwrap(),
-    )
-    .to_string();
+    let fifth_display =
+        unwrap_file_metadata_tag(data["hits"][4]["display_path"].as_str().unwrap()).to_string();
     let policy_last = LlmTurnPolicy::new("open the last one", vec![]);
     let call = ToolCall {
         name: "file_find".to_string(),
@@ -1451,8 +1483,7 @@ async fn r2_finding_4_untruncated_ambiguity_5_item_card_cap_and_privacy_prompt()
 }
 
 #[test]
-fn r2_finding_13_default_install_user_memory_includes_unpinned_preferences_on_unrelated_query()
-{
+fn r2_finding_13_default_install_user_memory_includes_unpinned_preferences_on_unrelated_query() {
     let root = std::env::temp_dir().join(format!("orca-r2-f13-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&root).unwrap();
     let ledger = Ledger::open(&root.join("ledger.db")).expect("open temp ledger");
@@ -1489,7 +1520,6 @@ fn r2_finding_13_default_install_user_memory_includes_unpinned_preferences_on_un
 
     let _ = std::fs::remove_dir_all(&root);
 }
-
 
 #[tokio::test]
 async fn r2_secondary_ansi_sanitization_embed_drain_and_file_results_preservation() {
@@ -1565,7 +1595,10 @@ async fn r2_secondary_ansi_sanitization_embed_drain_and_file_results_preservatio
         false,
     )
     .await;
-    assert_eq!(files_embedded, 5, "multi-batch drain must embed all 5 eligible files");
+    assert_eq!(
+        files_embedded, 5,
+        "multi-batch drain must embed all 5 eligible files"
+    );
     assert_eq!(
         index
             .pending_embeddings_count(mock_emb.model_version(), 100)
@@ -1594,8 +1627,11 @@ async fn r2_secondary_ansi_sanitization_embed_drain_and_file_results_preservatio
     assert_eq!(added_embedded, 1);
 
     // Pre-set shutdown_cancel aborts both embedding drain and startup reconcile cleanly.
-    std::fs::write(docs.join("doc_7.md"), "# Doc 7\nShould not embed when cancelled.\n")
-        .unwrap();
+    std::fs::write(
+        docs.join("doc_7.md"),
+        "# Doc 7\nShould not embed when cancelled.\n",
+    )
+    .unwrap();
     index.reindex().expect("reindex with doc_7");
     shutdown_cancel.store(true, Ordering::SeqCst);
     let (cancelled_embedded, _) = drain_background_embeddings(
@@ -1724,4 +1760,3 @@ async fn r2_secondary_ansi_sanitization_embed_drain_and_file_results_preservatio
     cancel_glance_expiry(&glance_cancel);
     let _ = std::fs::remove_dir_all(&root);
 }
-

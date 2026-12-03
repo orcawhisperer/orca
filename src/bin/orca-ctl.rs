@@ -517,9 +517,7 @@ enum TimersCommand {
     /// List active countdown timers
     List,
     /// Cancel a timer by label/ID, `'all'`, or omit to cancel the soonest timer
-    Cancel {
-        target: Vec<String>,
-    },
+    Cancel { target: Vec<String> },
 }
 
 #[derive(Debug, Subcommand)]
@@ -649,9 +647,7 @@ async fn main() -> ExitCode {
     if let Command::Audio { command } = &cli.command {
         return match command {
             AudioCommand::AecStatus { .. } => unreachable!("handled read-only above"),
-            AudioCommand::AecEnable => {
-                handle_audio_aec_enable(&active_config_path, cli.json).await
-            }
+            AudioCommand::AecEnable => handle_audio_aec_enable(&active_config_path, cli.json).await,
             AudioCommand::AecDisable => {
                 handle_audio_aec_disable(&active_config_path, cli.json).await
             }
@@ -677,7 +673,10 @@ async fn main() -> ExitCode {
                         }
                     }
                 } else {
-                    println!("Installed Native Messaging Host ({})", orca::browser::NATIVE_HOST_NAME);
+                    println!(
+                        "Installed Native Messaging Host ({})",
+                        orca::browser::NATIVE_HOST_NAME
+                    );
                     println!("  host binary:  {}", report.host_binary.display());
                     println!("  extension id: {}", report.extension_id);
                     for p in &report.manifest_paths {
@@ -1631,10 +1630,7 @@ fn format_offline_memory_recall(
     sections.join("\n")
 }
 
-fn format_offline_memory_graph(
-    query: Option<&str>,
-    facts: &[orca::ledger::GraphFact],
-) -> String {
+fn format_offline_memory_graph(query: Option<&str>, facts: &[orca::ledger::GraphFact]) -> String {
     if facts.is_empty() {
         return match query {
             Some(q) => format!(
@@ -1769,12 +1765,9 @@ fn offline_ledger_fallback_with_privacy(
             exclude_errors,
         } => Some((|| {
             let expanded = expand_tilde(out_path);
-            let validated = validate_export_path(
-                &expanded,
-                Some(db_path),
-                Some(active_config_path),
-            )
-            .map_err(|e| e.to_string())?;
+            let validated =
+                validate_export_path(&expanded, Some(db_path), Some(active_config_path))
+                    .map_err(|e| e.to_string())?;
             let stats = Ledger::open(db_path)
                 .and_then(|l| {
                     l.export_dataset(
@@ -1866,7 +1859,10 @@ fn offline_ledger_fallback_with_privacy(
         })()),
         IpcRequest::MemoryForget { id_or_query } => Some((|| {
             let ledger = Ledger::open(db_path).map_err(|e| e.to_string())?;
-            match ledger.forget_memory(id_or_query).map_err(|e| e.to_string())? {
+            match ledger
+                .forget_memory(id_or_query)
+                .map_err(|e| e.to_string())?
+            {
                 Some(removed) => Ok(IpcResponse::Ok {
                     message: format!("Forgot memory: {}", removed.content),
                 }),
@@ -2037,9 +2033,7 @@ fn looks_like_job_id_token(token: &str) -> bool {
     if token.starts_with('-') || token.ends_with('-') {
         return false;
     }
-    let all_hex_or_dash = token
-        .bytes()
-        .all(|b| b.is_ascii_hexdigit() || b == b'-');
+    let all_hex_or_dash = token.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-');
     let has_digit = token.bytes().any(|b| b.is_ascii_digit());
     all_hex_or_dash && has_digit
 }
@@ -2294,8 +2288,10 @@ fn print_turn(t: &TurnRecord) {
 }
 
 fn print_stats(s: &LedgerStats) {
-    println!("Turns: {} total (t0={} gemini={} cancelled={} error={})",
-        s.total_turns, s.t0_turns, s.gemini_turns, s.cancelled_turns, s.error_turns);
+    println!(
+        "Turns: {} total (t0={} gemini={} cancelled={} error={})",
+        s.total_turns, s.t0_turns, s.gemini_turns, s.cancelled_turns, s.error_turns
+    );
     println!("T0 hit rate: {:.1}%", s.t0_hit_rate * 100.0);
     println!(
         "Tokens: prompt={} completion={}",
@@ -2373,16 +2369,23 @@ async fn handle_download_models(
         if do_wake {
             println!("\nWake-word models (Silero VAD + openWakeWord):");
             for spec in orca::wake::wake_model_specs() {
-                println!("  {} -> {}\n    {}", spec.filename, spec.url, spec.description);
+                println!(
+                    "  {} -> {}\n    {}",
+                    spec.filename, spec.url, spec.description
+                );
             }
         }
         if do_kokoro || do_piper {
             println!("\nTTS models:");
             for spec in orca::tts::tts_model_specs() {
-                let is_kokoro = spec.filename.starts_with("kokoro") || spec.filename.starts_with("voices");
+                let is_kokoro =
+                    spec.filename.starts_with("kokoro") || spec.filename.starts_with("voices");
                 let is_piper = spec.filename.contains("lessac");
                 if (do_kokoro && is_kokoro) || (do_piper && is_piper) {
-                    println!("  {} -> {}\n    {}", spec.filename, spec.url, spec.description);
+                    println!(
+                        "  {} -> {}\n    {}",
+                        spec.filename, spec.url, spec.description
+                    );
                 }
             }
         }
@@ -2392,7 +2395,10 @@ async fn handle_download_models(
                 cfg.embeddings.models_dir.display()
             );
             for spec in orca::embed::embed_model_specs() {
-                println!("  {} -> {}\n    {}", spec.filename, spec.url, spec.description);
+                println!(
+                    "  {} -> {}\n    {}",
+                    spec.filename, spec.url, spec.description
+                );
             }
         }
         return ExitCode::SUCCESS;
@@ -2572,7 +2578,10 @@ fn check_orca_env_file(path: &Path) -> DoctorCheckResult {
             name: "env_file".to_string(),
             status: DoctorStatus::Fail,
             summary: format!("{display_path} could not be inspected"),
-            issues: vec![format!("metadata error: {}", sanitize_terminal_text(&err.to_string()))],
+            issues: vec![format!(
+                "metadata error: {}",
+                sanitize_terminal_text(&err.to_string())
+            )],
         };
     }
 
@@ -2583,7 +2592,10 @@ fn check_orca_env_file(path: &Path) -> DoctorCheckResult {
                 name: "env_file".to_string(),
                 status: DoctorStatus::Fail,
                 summary: format!("{display_path} is not accessible"),
-                issues: vec![format!("stat error: {}", sanitize_terminal_text(&err.to_string()))],
+                issues: vec![format!(
+                    "stat error: {}",
+                    sanitize_terminal_text(&err.to_string())
+                )],
             };
         }
     };
@@ -2913,8 +2925,7 @@ fn validate_exec_session_binary_against(
         // (e.g. `/bin/agy` vs `/usr/bin/agy` under usrmerge) or when `path` is the real
         // target executable rather than a symlink planted in an untrusted directory.
         !path_is_symlink
-            || (path_canon_parent.is_some()
-                && path_canon_parent == canonical_parent_dir(candidate))
+            || (path_canon_parent.is_some() && path_canon_parent == canonical_parent_dir(candidate))
     });
     if !matches_resolved {
         return Err(format!(
@@ -3317,7 +3328,8 @@ fn handle_audio_aec_status(cfg: &Config, print_config: bool, as_json: bool) -> E
         return ExitCode::SUCCESS;
     }
 
-    let wake_model = (!cfg.wake.wake_model.trim().is_empty()).then_some(cfg.wake.wake_model.as_str());
+    let wake_model =
+        (!cfg.wake.wake_model.trim().is_empty()).then_some(cfg.wake.wake_model.as_str());
     let report = inspect_aec_readiness(
         cfg.audio.capture_target.as_deref(),
         &cfg.wake.models_dir,
@@ -3450,8 +3462,8 @@ async fn handle_audio_aec_enable(active_config_path: &std::path::Path, as_json: 
                 .as_deref()
                 .map(parse_pactl_info)
                 .unwrap_or((None, None));
-            asahi_convolver_intact = !had_asahi_convolver
-                || detect_asahi_convolver(sink.as_deref(), &sources);
+            asahi_convolver_intact =
+                !had_asahi_convolver || detect_asahi_convolver(sink.as_deref(), &sources);
             default_sink = sink;
             break;
         }
@@ -3471,7 +3483,10 @@ async fn handle_audio_aec_enable(active_config_path: &std::path::Path, as_json: 
     } else {
         (
             false,
-            Some("skipped restarting orcad.service because AEC verification did not pass".to_string()),
+            Some(
+                "skipped restarting orcad.service because AEC verification did not pass"
+                    .to_string(),
+            ),
         )
     };
 
@@ -3504,7 +3519,10 @@ async fn handle_audio_aec_enable(active_config_path: &std::path::Path, as_json: 
     }
 
     println!("Enabled PipeWire WebRTC AEC:");
-    println!("  pipewire config: {}", enabled.pipewire_config_path.display());
+    println!(
+        "  pipewire config: {}",
+        enabled.pipewire_config_path.display()
+    );
     println!(
         "  orca config:     {} ([audio] capture_target = \"{}\")",
         enabled.orca_config_path.display(),
@@ -3513,7 +3531,14 @@ async fn handle_audio_aec_enable(active_config_path: &std::path::Path, as_json: 
     if let Some(ref bak) = enabled.backup_config_path {
         println!("  config backup:   {}", bak.display());
     }
-    println!("  orca_aec_source: {}", if aec_source_live { "active" } else { "NOT DETECTED after 3s" });
+    println!(
+        "  orca_aec_source: {}",
+        if aec_source_live {
+            "active"
+        } else {
+            "NOT DETECTED after 3s"
+        }
+    );
     println!(
         "  default_sink:    {}",
         default_sink.as_deref().unwrap_or("(unavailable)")
@@ -3584,7 +3609,10 @@ async fn handle_audio_aec_disable(active_config_path: &std::path::Path, as_json:
     } else {
         (
             false,
-            Some("skipped restarting orcad.service because orca_aec_source is still present".to_string()),
+            Some(
+                "skipped restarting orcad.service because orca_aec_source is still present"
+                    .to_string(),
+            ),
         )
     };
 
@@ -3724,7 +3752,10 @@ fn print_aec_readiness(r: &AecReadinessReport) {
         },
         r.opt_in_config_path.display()
     );
-    println!("\nLive PipeWire Sources (pactl available={}):", r.pactl_available);
+    println!(
+        "\nLive PipeWire Sources (pactl available={}):",
+        r.pactl_available
+    );
     println!(
         "  default_sink:                      {}",
         r.default_sink.as_deref().unwrap_or("(unavailable)")
@@ -3744,9 +3775,7 @@ fn print_aec_readiness(r: &AecReadinessReport) {
     );
     println!(
         "  [audio] capture_target:            {} (uses_aec={})",
-        r.configured_capture_target
-            .as_deref()
-            .unwrap_or("(unset)"),
+        r.configured_capture_target.as_deref().unwrap_or("(unset)"),
         r.capture_target_uses_aec
     );
     println!(
@@ -4047,7 +4076,9 @@ mod tests {
         assert!(matches!(
             plain.command,
             Command::Audio {
-                command: AudioCommand::AecStatus { print_config: false }
+                command: AudioCommand::AecStatus {
+                    print_config: false
+                }
             }
         ));
     }
@@ -4487,7 +4518,9 @@ mod tests {
         assert!(reindex.json);
         assert!(matches!(
             reindex.command,
-            Command::Files { cmd: FilesCmd::Reindex }
+            Command::Files {
+                cmd: FilesCmd::Reindex
+            }
         ));
 
         let stats = Cli::try_parse_from(["orca-ctl", "files", "stats", "--json"])
@@ -4500,9 +4533,8 @@ mod tests {
             }
         ));
 
-        let stats_card =
-            Cli::try_parse_from(["orca-ctl", "files", "stats", "--card", "--json"])
-                .expect("parse files stats --card");
+        let stats_card = Cli::try_parse_from(["orca-ctl", "files", "stats", "--card", "--json"])
+            .expect("parse files stats --card");
         assert!(stats_card.json);
         assert!(matches!(
             stats_card.command,
@@ -4555,8 +4587,8 @@ mod tests {
         ));
 
         // 2. `memory graph` default and with `--query`, `--limit`, `--json`.
-        let graph_all = Cli::try_parse_from(["orca-ctl", "memory", "graph"])
-            .expect("parse memory graph");
+        let graph_all =
+            Cli::try_parse_from(["orca-ctl", "memory", "graph"]).expect("parse memory graph");
         assert!(matches!(
             graph_all.command,
             Command::Memory {
@@ -4568,14 +4600,7 @@ mod tests {
         ));
 
         let graph_filtered = Cli::try_parse_from([
-            "orca-ctl",
-            "memory",
-            "graph",
-            "--query",
-            "orca",
-            "--limit",
-            "10",
-            "--json",
+            "orca-ctl", "memory", "graph", "--query", "orca", "--limit", "10", "--json",
         ])
         .expect("parse memory graph filtered");
         assert!(graph_filtered.json);
@@ -4764,10 +4789,7 @@ mod tests {
         );
         assert_eq!(resolve_cli_file_path_from("~", Some(cwd)), "~");
         assert_eq!(resolve_cli_file_path_from("", Some(cwd)), "");
-        assert_eq!(
-            resolve_cli_file_path_from("docs/a.txt", None),
-            "docs/a.txt"
-        );
+        assert_eq!(resolve_cli_file_path_from("docs/a.txt", None), "docs/a.txt");
     }
 
     #[test]
@@ -5252,8 +5274,7 @@ mod tests {
     fn doctor_checks_bwrap_and_pasta_pass_and_warn() {
         use std::os::unix::fs::PermissionsExt;
 
-        let dir =
-            std::env::temp_dir().join(format!("orca-ctl-doctor-sb-{}", uuid::Uuid::new_v4()));
+        let dir = std::env::temp_dir().join(format!("orca-ctl-doctor-sb-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
 
         let mock_ok = dir.join("mock-ok");
@@ -5465,8 +5486,7 @@ mod tests {
             "exec-session must stay hidden from top-level --help"
         );
 
-        let dir =
-            std::env::temp_dir().join(format!("orca-ctl-exec-sess-{}", uuid::Uuid::new_v4()));
+        let dir = std::env::temp_dir().join(format!("orca-ctl-exec-sess-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
 
         // 1. Validate binary checks: allow resolved matching harness bin, reject relative paths,
@@ -5506,8 +5526,12 @@ mod tests {
             fake_agy
         );
         // Relative paths MUST be rejected.
-        assert!(validate_exec_session_binary_against(HarnessKind::Agy, "./agy", &allowed_agy).is_err());
-        assert!(validate_exec_session_binary_against(HarnessKind::Agy, "agy", &allowed_agy).is_err());
+        assert!(
+            validate_exec_session_binary_against(HarnessKind::Agy, "./agy", &allowed_agy).is_err()
+        );
+        assert!(
+            validate_exec_session_binary_against(HarnessKind::Agy, "agy", &allowed_agy).is_err()
+        );
         // Parent traversal MUST be rejected.
         let traversal = format!("{}/../trusted-bin/agy", trusted_bin_dir.display());
         assert!(
@@ -5525,27 +5549,28 @@ mod tests {
             "arbitrary /tmp/.../agy script outside resolved installs must be rejected"
         );
         // Mismatched harness & raw shell paths MUST be rejected.
+        assert!(validate_exec_session_binary_against(
+            HarnessKind::Claude,
+            fake_agy.to_str().unwrap(),
+            &allowed_agy
+        )
+        .is_err());
         assert!(
-            validate_exec_session_binary_against(
-                HarnessKind::Claude,
-                fake_agy.to_str().unwrap(),
-                &allowed_agy
-            )
-            .is_err()
-        );
-        assert!(validate_exec_session_binary_against(HarnessKind::Agy, "/bin/sh", &allowed_agy).is_err());
-        assert!(
-            validate_exec_session_binary_against(HarnessKind::Agy, "/usr/bin/bash", &allowed_agy)
+            validate_exec_session_binary_against(HarnessKind::Agy, "/bin/sh", &allowed_agy)
                 .is_err()
         );
-        assert!(
-            validate_exec_session_binary_against(
-                HarnessKind::Agy,
-                dir.join("missing/agy").to_str().unwrap(),
-                &allowed_agy
-            )
-            .is_err()
-        );
+        assert!(validate_exec_session_binary_against(
+            HarnessKind::Agy,
+            "/usr/bin/bash",
+            &allowed_agy
+        )
+        .is_err());
+        assert!(validate_exec_session_binary_against(
+            HarnessKind::Agy,
+            dir.join("missing/agy").to_str().unwrap(),
+            &allowed_agy
+        )
+        .is_err());
         // Symlinks to shells or interpreters MUST be rejected even if present in `allowed_bins`.
         let shell_symlink = trusted_bin_dir.join("codex");
         if Path::new("/bin/sh").exists() {
@@ -5628,7 +5653,10 @@ mod tests {
             ("OPENAI_API_KEY", None),
             ("ORCA_AGY_DEDICATED_KEY", None),
             ("GOOGLE_API_KEY", Some("ambient-google-must-be-scrubbed")),
-            ("ORCA_INTERNAL_SECRET", Some("ambient-orca-must-be-scrubbed")),
+            (
+                "ORCA_INTERNAL_SECRET",
+                Some("ambient-orca-must-be-scrubbed"),
+            ),
             (
                 "CUSTOM_BRAIN_SECRET_ENV",
                 Some("ambient-custom-brain-must-be-scrubbed"),
@@ -5668,14 +5696,12 @@ mod tests {
             fake_agy
         );
         assert!(validate_exec_session_binary(HarnessKind::Agy, "./agy", &jobs_cfg).is_err());
-        assert!(
-            validate_exec_session_binary(
-                HarnessKind::Agy,
-                untrusted_agy.to_str().unwrap(),
-                &jobs_cfg
-            )
-            .is_err()
-        );
+        assert!(validate_exec_session_binary(
+            HarnessKind::Agy,
+            untrusted_agy.to_str().unwrap(),
+            &jobs_cfg
+        )
+        .is_err());
 
         // 2a. `agy` with `agy_pass_gemini_api_key = true` gets ONLY `GEMINI_API_KEY` from env file,
         //     scrubs non-opted-in provider keys / `ORCA_*` / custom brain env, AND preserves
@@ -5836,14 +5862,9 @@ mod tests {
             }
         ));
 
-        let cli_set = Cli::try_parse_from([
-            "orca-ctl",
-            "brain",
-            "set",
-            "anthropic",
-            "claude-haiku-5-5",
-        ])
-        .unwrap();
+        let cli_set =
+            Cli::try_parse_from(["orca-ctl", "brain", "set", "anthropic", "claude-haiku-5-5"])
+                .unwrap();
         assert!(matches!(
             cli_set.command,
             Command::Brain {
@@ -5889,7 +5910,8 @@ mod tests {
         assert_eq!(GlowMode::Off.next_cycle(), GlowMode::Pill);
 
         // 4. Offline fallback for BrainStatus & GlowStatus reads config.toml cleanly.
-        let dir = std::env::temp_dir().join(format!("orca-ctl-brain-glow-{}", uuid::Uuid::new_v4()));
+        let dir =
+            std::env::temp_dir().join(format!("orca-ctl-brain-glow-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
         let cfg_path = dir.join("config.toml");
         let db_path = dir.join("ledger.db");
@@ -5919,7 +5941,8 @@ mod tests {
                 assert_eq!(model, "claude-sonnet-5-5");
                 assert_eq!(label, "Claude Sonnet 5.5");
                 assert_eq!(options.len(), 4);
-                let rendered = format_brain_status_report(&provider, &model, &label, true, &options);
+                let rendered =
+                    format_brain_status_report(&provider, &model, &label, true, &options);
                 assert!(rendered.contains("Claude Sonnet 5.5"));
                 assert!(rendered.contains("* anthropic"));
             }
@@ -5950,7 +5973,8 @@ mod tests {
         use std::sync::{Arc, Mutex};
         use tokio_util::sync::CancellationToken;
 
-        let dir = std::env::temp_dir().join(format!("orca-ctl-glow-cycle-{}", uuid::Uuid::new_v4()));
+        let dir =
+            std::env::temp_dir().join(format!("orca-ctl-glow-cycle-{}", uuid::Uuid::new_v4()));
         let sock = dir.join("orca.sock");
         let server = IpcServer::bind(&sock).await.unwrap();
         let current_mode = Arc::new(Mutex::new(GlowMode::Pill));

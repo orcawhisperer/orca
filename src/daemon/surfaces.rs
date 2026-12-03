@@ -239,7 +239,10 @@ pub(crate) async fn inspect_approval_isolation(
     .unwrap_or(ApprovalIsolation::DirectWorkspace)
 }
 
-pub(crate) fn shorten_home_for_display(path: &std::path::Path, home_path: &std::path::Path) -> String {
+pub(crate) fn shorten_home_for_display(
+    path: &std::path::Path,
+    home_path: &std::path::Path,
+) -> String {
     if let Ok(rel) = path.strip_prefix(home_path) {
         if rel.as_os_str().is_empty() {
             return "~".to_string();
@@ -522,10 +525,18 @@ pub(crate) fn usage_report_to_surface_input(report: &UsageReport) -> UsageSurfac
     let mut stage_latencies = Vec::new();
     for row in [
         fmt_stage("ASR", report.stage_asr.p50_ms, report.stage_asr.p95_ms),
-        fmt_stage("Route", report.stage_route.p50_ms, report.stage_route.p95_ms),
+        fmt_stage(
+            "Route",
+            report.stage_route.p50_ms,
+            report.stage_route.p95_ms,
+        ),
         fmt_stage("Exec", report.stage_exec.p50_ms, report.stage_exec.p95_ms),
         fmt_stage("TTFA", report.stage_ttfa.p50_ms, report.stage_ttfa.p95_ms),
-        fmt_stage("Total", report.stage_total.p50_ms, report.stage_total.p95_ms),
+        fmt_stage(
+            "Total",
+            report.stage_total.p50_ms,
+            report.stage_total.p95_ms,
+        ),
     ]
     .into_iter()
     .flatten()
@@ -547,7 +558,9 @@ pub(crate) fn usage_report_to_surface_input(report: &UsageReport) -> UsageSurfac
         local_turns: report.local_turns,
         cloud_turns: report.cloud_turns.saturating_add(report.decision_turns),
         local_pct: report.local_pct,
-        total_tokens: report.prompt_tokens.saturating_add(report.completion_tokens),
+        total_tokens: report
+            .prompt_tokens
+            .saturating_add(report.completion_tokens),
         est_cost_usd: report.est_cost_usd,
         p50_ttfa_ms: report.stage_ttfa.p50_ms,
         stage_latencies,
@@ -615,17 +628,34 @@ pub(crate) fn parse_monitor_surface_rows(data: &serde_json::Value) -> Vec<Monito
     arr.iter()
         .take(6)
         .filter_map(|m| {
-            let name = m.get("name").and_then(serde_json::Value::as_str)?.to_string();
-            let w = m.get("width").and_then(serde_json::Value::as_i64).unwrap_or(0);
-            let h = m.get("height").and_then(serde_json::Value::as_i64).unwrap_or(0);
+            let name = m
+                .get("name")
+                .and_then(serde_json::Value::as_str)?
+                .to_string();
+            let w = m
+                .get("width")
+                .and_then(serde_json::Value::as_i64)
+                .unwrap_or(0);
+            let h = m
+                .get("height")
+                .and_then(serde_json::Value::as_i64)
+                .unwrap_or(0);
             let x = m.get("x").and_then(serde_json::Value::as_i64).unwrap_or(0);
             let y = m.get("y").and_then(serde_json::Value::as_i64).unwrap_or(0);
-            let scale = m
-                .get("scale")
-                .and_then(serde_json::Value::as_f64)
-                .map(|s| format!("{s:.2}x").trim_end_matches('0').trim_end_matches('.').to_string());
-            let focused = m.get("focused").and_then(serde_json::Value::as_bool).unwrap_or(false);
-            let disabled = m.get("disabled").and_then(serde_json::Value::as_bool).unwrap_or(false);
+            let scale = m.get("scale").and_then(serde_json::Value::as_f64).map(|s| {
+                format!("{s:.2}x")
+                    .trim_end_matches('0')
+                    .trim_end_matches('.')
+                    .to_string()
+            });
+            let focused = m
+                .get("focused")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false);
+            let disabled = m
+                .get("disabled")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false);
             let mirrored = m
                 .get("mirror_of")
                 .and_then(serde_json::Value::as_str)
@@ -712,8 +742,8 @@ pub(crate) fn strip_untrusted_xml_tags(raw: &str) -> String {
     while let Some(start) = rest.find('<') {
         out.push_str(&rest[..start]);
         let after = &rest[start..];
-        let is_untrusted_tag = after.starts_with("<untrusted_")
-            || after.starts_with("</untrusted_");
+        let is_untrusted_tag =
+            after.starts_with("<untrusted_") || after.starts_with("</untrusted_");
         if is_untrusted_tag {
             if let Some(end) = after.find('>') {
                 rest = &after[end + 1..];
@@ -724,7 +754,10 @@ pub(crate) fn strip_untrusted_xml_tags(raw: &str) -> String {
         rest = &after[1..];
     }
     out.push_str(rest);
-    out.replace("&lt;", "<").replace("&gt;", ">").trim().to_string()
+    out.replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .trim()
+        .to_string()
 }
 
 /// Validates a workdir from [`SurfacePayload::OpenWorkdirCard`] strictly against
@@ -764,7 +797,10 @@ pub(crate) async fn set_audio_output_sink_direct(
         return Err(format!("invalid PipeWire sink_name '{sink_name}'"));
     }
     if sname.to_ascii_lowercase().contains("rawspeakers") {
-        return Err("refusing direct switch to RawSpeakers sink (speaker-protection DSP required)".to_string());
+        return Err(
+            "refusing direct switch to RawSpeakers sink (speaker-protection DSP required)"
+                .to_string(),
+        );
     }
 
     let mut cmd = tokio_command("omarchy");
@@ -794,7 +830,9 @@ pub(crate) fn validated_work_rel_path(raw: &str) -> Option<PathBuf> {
     if trimmed.is_empty()
         || trimmed.contains('\0')
         || trimmed.contains('\\')
-        || trimmed.chars().any(|c| c.is_control() || matches!(c, '<' | '>'))
+        || trimmed
+            .chars()
+            .any(|c| c.is_control() || matches!(c, '<' | '>'))
     {
         return None;
     }
@@ -863,7 +901,10 @@ pub(crate) fn build_a2ui_card_for_tool_result(
                                 .get("command")
                                 .and_then(serde_json::Value::as_str)
                                 .unwrap_or("proc");
-                            let pid = p.get("pid").and_then(serde_json::Value::as_u64).unwrap_or(0);
+                            let pid = p
+                                .get("pid")
+                                .and_then(serde_json::Value::as_u64)
+                                .unwrap_or(0);
                             let cpu = p
                                 .get("cpu_pct")
                                 .and_then(serde_json::Value::as_f64)
@@ -1326,9 +1367,9 @@ pub(crate) fn build_a2ui_card_for_tool_result(
 }
 
 pub(crate) fn is_cancel_all_timers_target(target: Option<&str>) -> bool {
-    target.map(str::trim).is_some_and(|t| {
-        t.eq_ignore_ascii_case("all") || t.eq_ignore_ascii_case("all timers")
-    })
+    target
+        .map(str::trim)
+        .is_some_and(|t| t.eq_ignore_ascii_case("all") || t.eq_ignore_ascii_case("all timers"))
 }
 
 #[cfg(test)]
@@ -1353,7 +1394,6 @@ pub(crate) fn build_timer_done_surface_with_remaining(
     };
     build_grounded_answer_surface("Timer Done", &subtitle, &body, &[], "")
 }
-
 
 pub(crate) fn schedule_overlay_expiry(
     timer_slot: &Arc<Mutex<Option<CancellationToken>>>,
@@ -1389,11 +1429,7 @@ pub(crate) fn schedule_overlay_expiry(
 }
 
 pub(crate) fn cancel_overlay_expiry(timer_slot: &Arc<Mutex<Option<CancellationToken>>>) {
-    if let Some(prev) = timer_slot
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .take()
-    {
+    if let Some(prev) = timer_slot.lock().unwrap_or_else(|e| e.into_inner()).take() {
         prev.cancel();
     }
 }

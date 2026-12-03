@@ -290,8 +290,7 @@ impl UsagePricing {
                     .saturating_sub(cache_read.saturating_add(cache_write))
             };
 
-            let input_cost =
-                (uncached_input as f64 / 1_000_000.0) * sanitize_rate(mp.input_per_1m);
+            let input_cost = (uncached_input as f64 / 1_000_000.0) * sanitize_rate(mp.input_per_1m);
             let cache_read_cost =
                 (cache_read as f64 / 1_000_000.0) * sanitize_rate(mp.cache_read_per_1m);
             let cache_write_cost =
@@ -316,8 +315,7 @@ impl UsagePricing {
             .web_search_calls
             .saturating_sub(total_model_web_searches);
         if unattributed_web_searches > 0 {
-            total +=
-                unattributed_web_searches as f64 * sanitize_rate(self.web_search_per_call_usd);
+            total += unattributed_web_searches as f64 * sanitize_rate(self.web_search_per_call_usd);
         }
 
         if raw.screen_inspect_calls > 0 && !raw.has_screen_inspect_tokens {
@@ -430,7 +428,9 @@ impl UiUsageSummary {
             today_turns: report.total_turns,
             today_local_pct: report.local_pct,
             today_est_cost_usd: est,
-            today_tokens: report.prompt_tokens.saturating_add(report.completion_tokens),
+            today_tokens: report
+                .prompt_tokens
+                .saturating_add(report.completion_tokens),
             active_timers,
         }
     }
@@ -597,7 +597,9 @@ pub fn format_usage_spoken_summary(report: &UsageReport) -> String {
     } else {
         "turns"
     };
-    let total_tokens = report.prompt_tokens.saturating_add(report.completion_tokens);
+    let total_tokens = report
+        .prompt_tokens
+        .saturating_add(report.completion_tokens);
 
     let first_sentence = if total_tokens == 0 && report.est_cost_usd <= 0.0 {
         format!(
@@ -728,7 +730,10 @@ pub fn sanitize_terminal_text(raw: &str) -> String {
             continue;
         }
         // 8-bit C1 DCS (U+0090), SOS (U+0098), OSC (U+009D), PM (U+009E), APC (U+009F)
-        if matches!(ch, '\u{0090}' | '\u{0098}' | '\u{009D}' | '\u{009E}' | '\u{009F}') {
+        if matches!(
+            ch,
+            '\u{0090}' | '\u{0098}' | '\u{009D}' | '\u{009E}' | '\u{009F}'
+        ) {
             while let Some(c) = chars.next() {
                 if c == '\x07' || c == '\u{009C}' {
                     break;
@@ -757,7 +762,9 @@ pub fn sanitize_terminal_text(raw: &str) -> String {
 /// Formats an aligned, human-readable terminal table for `orca-ctl usage`.
 pub fn format_usage_cli_table(report: &UsageReport) -> String {
     let mut out = String::new();
-    let total_tokens = report.prompt_tokens.saturating_add(report.completion_tokens);
+    let total_tokens = report
+        .prompt_tokens
+        .saturating_add(report.completion_tokens);
     let clean_window = {
         let s = sanitize_terminal_text(&report.window_label);
         if s.is_empty() {
@@ -779,7 +786,10 @@ pub fn format_usage_cli_table(report: &UsageReport) -> String {
     ));
     out.push_str(&format!(
         "{:<22} {:>10}   {:<20} {:>8}\n",
-        "Cloud (Gemini):", report.cloud_turns, "Errors / Bad:", format!("{}/{}", report.error_turns, report.bad_feedback_turns)
+        "Cloud (Gemini):",
+        report.cloud_turns,
+        "Errors / Bad:",
+        format!("{}/{}", report.error_turns, report.bad_feedback_turns)
     ));
     out.push_str("------------------------------------------------------------\n");
     out.push_str(&format!(
@@ -801,7 +811,10 @@ pub fn format_usage_cli_table(report: &UsageReport) -> String {
         "Decision API calls:",
         report.decision_calls,
         "Search / Vision:",
-        format!("{}/{}", report.web_search_calls, report.screen_inspect_calls)
+        format!(
+            "{}/{}",
+            report.web_search_calls, report.screen_inspect_calls
+        )
     ));
 
     out.push_str("------------------------------------------------------------\n");
@@ -835,7 +848,11 @@ pub fn format_usage_cli_table(report: &UsageReport) -> String {
         for (tool, count) in &report.top_tools {
             let clean_tool = {
                 let s = sanitize_terminal_text(tool);
-                if s.is_empty() { "-".to_string() } else { s }
+                if s.is_empty() {
+                    "-".to_string()
+                } else {
+                    s
+                }
             };
             out.push_str(&format!("  {:<32} {:>8}\n", clean_tool, count));
         }
@@ -1177,8 +1194,7 @@ mod tests {
             }],
             ..Default::default()
         };
-        let big_report =
-            build_usage_report(&big, "30 days", Some(30), &UsagePricing::default());
+        let big_report = build_usage_report(&big, "30 days", Some(30), &UsagePricing::default());
         let spoken_big = format_usage_spoken_summary(&big_report);
         assert!(spoken_big.contains("Over the last 30 days you've run 120 turns"));
         assert!(spoken_big.contains("about 1.9 million tokens"));
@@ -1248,8 +1264,14 @@ mod tests {
         let table = format_usage_cli_table(&report);
         assert!(!table.contains('\x1b'), "ESC leaked into table: {table:?}");
         assert!(!table.contains('\x07'), "BEL leaked into table: {table:?}");
-        assert!(!table.contains('\u{202E}'), "bidi leaked into table: {table:?}");
-        assert!(!table.contains("pwn"), "OSC payload leaked into table: {table:?}");
+        assert!(
+            !table.contains('\u{202E}'),
+            "bidi leaked into table: {table:?}"
+        );
+        assert!(
+            !table.contains("pwn"),
+            "OSC payload leaked into table: {table:?}"
+        );
         assert!(table.contains("Orca Usage Report (Today)"));
         assert!(table.contains("RED_TOOL next"));
         assert!(table.contains("agy"));
@@ -1287,13 +1309,8 @@ mod tests {
             },
         ];
 
-        let priv_report = build_usage_report_with_privacy(
-            &raw,
-            "Today",
-            Some(1),
-            &UsagePricing::default(),
-            true,
-        );
+        let priv_report =
+            build_usage_report_with_privacy(&raw, "Today", Some(1), &UsagePricing::default(), true);
         assert_eq!(priv_report.reflex_candidates.len(), 1);
         assert_eq!(priv_report.reflex_candidates[0].phrase, "open spotify");
     }
@@ -1607,13 +1624,19 @@ mod tests {
         }
 
         // Exact & snapshot/provider-prefixed GPT-6 families match cleanly.
-        assert!(pricing.try_pricing_for_model("openai/gpt-6-luna-2026-10-01").is_some());
-        assert!(pricing.try_pricing_for_model("gpt-6.1-terra@2026").is_some());
+        assert!(pricing
+            .try_pricing_for_model("openai/gpt-6-luna-2026-10-01")
+            .is_some());
+        assert!(pricing
+            .try_pricing_for_model("gpt-6.1-terra@2026")
+            .is_some());
         let sol_mp = pricing
             .try_pricing_for_model("openai/gpt-6.2-sol-20261021")
             .expect("gpt-6.2-sol snapshot should match");
         assert!((sol_mp.input_per_1m - 2.00).abs() < 1e-12);
-        assert!(pricing.try_pricing_for_model("gpt-6.2-astra-preview").is_some());
+        assert!(pricing
+            .try_pricing_for_model("gpt-6.2-astra-preview")
+            .is_some());
 
         // Provider-prefixed Gemini models preserve 100% existing Gemini pricing.
         let gem_lite = pricing

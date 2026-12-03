@@ -20,8 +20,8 @@ use crate::embed::{
     content_hash_hex, dot_f32_f16_le, encode_f16_le, rrf_fuse, EmbedError, EmbeddingBackend,
     RRF_DEFAULT_K,
 };
-use crate::types::{LedgerStats, RiskClass, RouteKind, ToolResult, TriggerMode, TurnRecord};
 pub use crate::types::TurnCacheUsage;
+use crate::types::{LedgerStats, RiskClass, RouteKind, ToolResult, TriggerMode, TurnRecord};
 
 /// Locked training dataset JSONL schema version (`schema_version: 1`).
 pub const TRAINING_SCHEMA_VERSION: u32 = 1;
@@ -793,7 +793,10 @@ impl Ledger {
     }
 
     /// Returns stored prompt-caching and native web-search counters for `turn_id`, if present.
-    pub fn get_turn_cache_usage(&self, turn_id: &str) -> Result<Option<TurnCacheUsage>, LedgerError> {
+    pub fn get_turn_cache_usage(
+        &self,
+        turn_id: &str,
+    ) -> Result<Option<TurnCacheUsage>, LedgerError> {
         let conn = self.conn.lock().map_err(|_| LedgerError::LockPoisoned)?;
         conn.query_row(
             "SELECT cache_read_tokens, cache_creation_tokens, web_search_requests FROM turns WHERE id = ?1",
@@ -853,10 +856,8 @@ impl Ledger {
                     "DELETE FROM fts_rowid_map WHERE table_name = ?1",
                     params![FTS_MAP_TABLE_TURNS],
                 )?;
-                let emb_deleted = tx.execute(
-                    "DELETE FROM memory_embeddings WHERE kind = 'turn'",
-                    [],
-                )?;
+                let emb_deleted =
+                    tx.execute("DELETE FROM memory_embeddings WHERE kind = 'turn'", [])?;
                 tx.commit()?;
                 if deleted > 0 || fts_deleted > 0 || emb_deleted > 0 {
                     scrub_and_compact_after_delete(&conn, self.path.is_some());
@@ -869,11 +870,7 @@ impl Ledger {
     /// Deletes turns strictly older than `now - days` using RFC3339 timestamp parsing
     /// and prunes matching rows from `turns_fts` (by indexed `rowid`, never O(N^2) scanning)
     /// and `memory_embeddings`.
-    pub fn purge_older_than_at(
-        &self,
-        days: u32,
-        now: DateTime<Utc>,
-    ) -> Result<usize, LedgerError> {
+    pub fn purge_older_than_at(&self, days: u32, now: DateTime<Utc>) -> Result<usize, LedgerError> {
         let cutoff = chrono::Duration::try_days(i64::from(days))
             .and_then(|d| now.checked_sub_signed(d))
             .ok_or_else(|| {
@@ -886,7 +883,8 @@ impl Ledger {
         let conn = self.conn.lock().map_err(|_| LedgerError::LockPoisoned)?;
         let expired_ids: Vec<String> = {
             let mut stmt = conn.prepare("SELECT id, ts_utc FROM turns")?;
-            let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+            let rows =
+                stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
             let mut ids = Vec::new();
             for row in rows {
                 let (id, ts_raw) = row?;
@@ -914,12 +912,10 @@ impl Ledger {
             )?;
             let mut del_fts_rowid =
                 tx.prepare("DELETE FROM turns_fts WHERE rowid = ?1 AND id = ?2")?;
-            let mut del_map = tx.prepare(
-                "DELETE FROM fts_rowid_map WHERE table_name = ?1 AND item_id = ?2",
-            )?;
-            let mut del_emb_stmt = tx.prepare(
-                "DELETE FROM memory_embeddings WHERE kind = 'turn' AND item_id = ?1",
-            )?;
+            let mut del_map =
+                tx.prepare("DELETE FROM fts_rowid_map WHERE table_name = ?1 AND item_id = ?2")?;
+            let mut del_emb_stmt =
+                tx.prepare("DELETE FROM memory_embeddings WHERE kind = 'turn' AND item_id = ?1")?;
             let mut unmapped_ids: HashSet<&str> = HashSet::new();
             for id in &expired_ids {
                 deleted += del_stmt.execute(params![id])?;
@@ -942,9 +938,8 @@ impl Ledger {
             if !unmapped_ids.is_empty() {
                 let fallback_rows: Vec<(i64, String)> = {
                     let mut scan = tx.prepare("SELECT rowid, id FROM turns_fts")?;
-                    let rows = scan.query_map([], |r| {
-                        Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
-                    })?;
+                    let rows =
+                        scan.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?;
                     let mut out = Vec::new();
                     for row in rows {
                         let (rid, fid) = row?;
@@ -1394,7 +1389,8 @@ impl Ledger {
             ));
         }
 
-        let raw_cat = sanitize_ledger_text(category, MAX_MEMORY_CATEGORY_CHARS).to_ascii_lowercase();
+        let raw_cat =
+            sanitize_ledger_text(category, MAX_MEMORY_CATEGORY_CHARS).to_ascii_lowercase();
         let has_explicit_cat = !raw_cat.is_empty();
         let clean_category = if has_explicit_cat {
             raw_cat
@@ -1981,11 +1977,8 @@ impl Ledger {
             }
 
             if !available {
-                let total_vectors: i64 = conn.query_row(
-                    "SELECT COUNT(*) FROM memory_embeddings",
-                    [],
-                    |r| r.get(0),
-                )?;
+                let total_vectors: i64 =
+                    conn.query_row("SELECT COUNT(*) FROM memory_embeddings", [], |r| r.get(0))?;
                 return Ok(MemoryEmbedSyncReport {
                     memories_embedded: 0,
                     turns_embedded: 0,
@@ -2383,10 +2376,7 @@ impl Ledger {
             if out.len() >= limit {
                 break;
             }
-            if let Some(item) = stmt
-                .query_row(params![id], row_to_memory_item)
-                .optional()?
-            {
+            if let Some(item) = stmt.query_row(params![id], row_to_memory_item).optional()? {
                 out.push(item);
             }
         }
@@ -2679,9 +2669,7 @@ impl Ledger {
                         || obj_segs.iter().any(|s| s == tok_s)
                     {
                         2.5
-                    } else if tok_chars >= 3
-                        && (subj_l.contains(tok_s) || obj_l.contains(tok_s))
-                    {
+                    } else if tok_chars >= 3 && (subj_l.contains(tok_s) || obj_l.contains(tok_s)) {
                         2.0
                     } else if rel_segs.iter().any(|s| s == tok_s) {
                         1.5
@@ -2911,22 +2899,10 @@ impl Ledger {
             tx.execute_batch("SAVEPOINT sync_work_project")?;
             let project_result: Result<(), LedgerError> = (|| {
                 let proj_meta = json!({ "stacks": stacks }).to_string();
-                let proj_node = upsert_entity_conn(
-                    &tx,
-                    "project",
-                    &dir_name,
-                    &proj_key,
-                    &proj_meta,
-                    &now_ts,
-                )?;
-                let dir_node = upsert_entity_conn(
-                    &tx,
-                    "directory",
-                    &display_path,
-                    &dir_key,
-                    "{}",
-                    &now_ts,
-                )?;
+                let proj_node =
+                    upsert_entity_conn(&tx, "project", &dir_name, &proj_key, &proj_meta, &now_ts)?;
+                let dir_node =
+                    upsert_entity_conn(&tx, "directory", &display_path, &dir_key, "{}", &now_ts)?;
                 upsert_edge_conn(
                     &tx,
                     &EdgeUpsert {
@@ -2942,14 +2918,8 @@ impl Ledger {
                 let mut active_stack_ids: HashSet<String> = HashSet::with_capacity(stacks.len());
                 for stack in &stacks {
                     let stack_key = format!("stack:{stack}");
-                    let stack_node = upsert_entity_conn(
-                        &tx,
-                        "stack",
-                        stack,
-                        &stack_key,
-                        "{}",
-                        &now_ts,
-                    )?;
+                    let stack_node =
+                        upsert_entity_conn(&tx, "stack", stack, &stack_key, "{}", &now_ts)?;
                     active_stack_ids.insert(stack_node.id.clone());
                     upsert_edge_conn(
                         &tx,
@@ -3315,9 +3285,8 @@ impl Ledger {
                 }
 
                 // Collect normalized non-T0 transcripts for reflex promotion candidates.
-                let is_non_t0_completed = !route.starts_with("t0_fixed")
-                    && route != "cancelled"
-                    && route != "error";
+                let is_non_t0_completed =
+                    !route.starts_with("t0_fixed") && route != "cancelled" && route != "error";
                 if is_non_t0_completed {
                     if let Some(phrase) = sanitize_reflex_candidate_phrase(
                         &transcript_raw,
@@ -3453,7 +3422,11 @@ impl Ledger {
                 || t.cache_creation_tokens > 0
                 || t.web_search_requests > 0
             {
-                if merged_p > 0 || merged_c > 0 || t.cache_read_tokens > 0 || t.cache_creation_tokens > 0 {
+                if merged_p > 0
+                    || merged_c > 0
+                    || t.cache_read_tokens > 0
+                    || t.cache_creation_tokens > 0
+                {
                     has_decision_tokens = true;
                 }
                 let entry = combined_tokens.entry(model).or_default();
@@ -3588,12 +3561,13 @@ impl Ledger {
                 let status: String = row.get(1)?;
                 let dur = row.get::<_, Option<i64>>(2)?.unwrap_or(0).max(0);
 
-                let entry = harness_map
-                    .entry(harness_key.clone())
-                    .or_insert_with(|| HarnessUsageRow {
-                        harness: harness_key,
-                        ..Default::default()
-                    });
+                let entry =
+                    harness_map
+                        .entry(harness_key.clone())
+                        .or_insert_with(|| HarnessUsageRow {
+                            harness: harness_key,
+                            ..Default::default()
+                        });
                 entry.total_jobs += 1;
                 entry.total_duration_ms = entry.total_duration_ms.saturating_add(dur);
                 match status.trim().to_ascii_lowercase().as_str() {
@@ -3954,7 +3928,9 @@ fn validate_export_path_with_env(
     }
 
     if cleaned.file_name().is_none() || clean_components.len() < 2 {
-        return Err(invalid_path_err("export output path must include a file name"));
+        return Err(invalid_path_err(
+            "export output path must include a file name",
+        ));
     }
 
     // Walk EVERY component from `/` down to the leaf via `symlink_metadata`, rejecting any symlink
@@ -4137,8 +4113,7 @@ pub fn scrub_text_for_training(input: &str) -> (String, usize) {
     static NUM_RUN_RE: OnceLock<Regex> = OnceLock::new();
 
     let url_userinfo_re = URL_USERINFO_RE.get_or_init(|| {
-        Regex::new(r#"(?P<scheme>https?://)[^\s/@"'<>)]+@"#)
-            .expect("valid URL userinfo regex")
+        Regex::new(r#"(?P<scheme>https?://)[^\s/@"'<>)]+@"#).expect("valid URL userinfo regex")
     });
     let url_query_re = URL_QUERY_RE.get_or_init(|| {
         Regex::new(r#"(?P<base>https?://[^\s?"'<>#)]+)\?[^\s"'<>#)]+"#)
@@ -4461,8 +4436,8 @@ fn build_training_record(
         clean
     });
 
-    let teacher_decision =
-        parse_teacher_decision(turn.decision_json.as_deref(), turn.decision_ms).map(|val| {
+    let teacher_decision = parse_teacher_decision(turn.decision_json.as_deref(), turn.decision_ms)
+        .map(|val| {
             let (clean, n) = scrub_json_value(&val);
             redactions += n;
             clean
@@ -4712,9 +4687,8 @@ fn backfill_fts_indexes(tx: &mut rusqlite::Transaction<'_>) -> Result<(), Ledger
                     params![FTS_MAP_TABLE_MEMORIES],
                 )?;
             } else if !stale_mem_ids.is_empty() {
-                let mut del_map = sp.prepare(
-                    "DELETE FROM fts_rowid_map WHERE table_name = ?1 AND item_id = ?2",
-                )?;
+                let mut del_map =
+                    sp.prepare("DELETE FROM fts_rowid_map WHERE table_name = ?1 AND item_id = ?2")?;
                 for id in &stale_mem_ids {
                     del_map.execute(params![FTS_MAP_TABLE_MEMORIES, id])?;
                 }
@@ -4848,9 +4822,8 @@ fn backfill_fts_indexes(tx: &mut rusqlite::Transaction<'_>) -> Result<(), Ledger
                 let mut del_emb = sp.prepare(
                     "DELETE FROM memory_embeddings WHERE kind = 'turn' AND item_id = ?1",
                 )?;
-                let mut del_map = sp.prepare(
-                    "DELETE FROM fts_rowid_map WHERE table_name = ?1 AND item_id = ?2",
-                )?;
+                let mut del_map =
+                    sp.prepare("DELETE FROM fts_rowid_map WHERE table_name = ?1 AND item_id = ?2")?;
                 for id in &stale_turn_ids {
                     del_emb.execute(params![id])?;
                     if !turn_map_needs_sync {
@@ -5497,9 +5470,8 @@ fn extract_fts_tokens(raw: &str) -> Vec<String> {
 }
 
 fn query_has_short_or_symbolic_token(raw: &str) -> bool {
-    raw.split_whitespace().any(|word| {
-        word.chars().count() <= 2 || word.chars().any(|c| !c.is_alphanumeric())
-    })
+    raw.split_whitespace()
+        .any(|word| word.chars().count() <= 2 || word.chars().any(|c| !c.is_alphanumeric()))
 }
 
 /// Builds a strictly injection-safe SQLite FTS5 `MATCH` expression from alphanumeric tokens.
@@ -6053,7 +6025,8 @@ mod tests {
         );
         new_turn.thread_id = Some("thread-xyz".to_string());
         new_turn.discourse_mode = Some("continue_thread".to_string());
-        new_turn.decision_json = Some(r#"{"model":"gemini-decision-1","ms":215,"fired_reflex":false}"#.to_string());
+        new_turn.decision_json =
+            Some(r#"{"model":"gemini-decision-1","ms":215,"fired_reflex":false}"#.to_string());
         new_turn.decision_ms = Some(215);
         ledger.insert_turn(&new_turn).unwrap();
 
@@ -6065,7 +6038,8 @@ mod tests {
             None,
         );
         reflex_turn.discourse_mode = Some("ephemeral_t0".to_string());
-        reflex_turn.decision_json = Some(r#"{"model":"gemini-decision-1","ms":220,"fired_reflex":true}"#.to_string());
+        reflex_turn.decision_json =
+            Some(r#"{"model":"gemini-decision-1","ms":220,"fired_reflex":true}"#.to_string());
         reflex_turn.decision_ms = Some(220);
         ledger.insert_turn(&reflex_turn).unwrap();
 
@@ -6080,8 +6054,15 @@ mod tests {
         assert_eq!(all[1].thread_id.as_deref(), Some("thread-xyz"));
         assert_eq!(all[1].discourse_mode.as_deref(), Some("continue_thread"));
         assert_eq!(all[1].decision_ms, Some(215));
-        assert!(all[1].decision_json.as_deref().unwrap().contains("gemini-decision-1"));
-        assert_eq!(all[2].route, RouteKind::T05Decision("volume_down".to_string()));
+        assert!(all[1]
+            .decision_json
+            .as_deref()
+            .unwrap()
+            .contains("gemini-decision-1"));
+        assert_eq!(
+            all[2].route,
+            RouteKind::T05Decision("volume_down".to_string())
+        );
         assert_eq!(all[2].decision_ms, Some(220));
 
         // Re-opening again is 100% idempotent.
@@ -6094,7 +6075,8 @@ mod tests {
 
     #[test]
     fn migrates_legacy_db_adding_cache_and_web_search_columns_with_zero_defaults() {
-        let dir = std::env::temp_dir().join(format!("orca-ledger-cache-mig-{}", uuid::Uuid::new_v4()));
+        let dir =
+            std::env::temp_dir().join(format!("orca-ledger-cache-mig-{}", uuid::Uuid::new_v4()));
         fs::create_dir_all(&dir).unwrap();
         let db_path = dir.join("ledger.db");
 
@@ -6567,9 +6549,8 @@ mod tests {
         t2.thread_id = Some("thread-real-uuid-alpha".to_string());
         t2.discourse_mode = Some("continue_thread".to_string());
         t2.active_workspace = None;
-        t2.decision_json = Some(
-            r#"{"model":"gemini-decision-1","ms":180,"fired_reflex":true}"#.to_string(),
-        );
+        t2.decision_json =
+            Some(r#"{"model":"gemini-decision-1","ms":180,"fired_reflex":true}"#.to_string());
         t2.decision_ms = Some(180);
         ledger.insert_turn(&t2).unwrap();
 
@@ -6598,7 +6579,9 @@ mod tests {
             only_with_decisions: true,
             exclude_errors: true,
         };
-        let stats = ledger.export_dataset_at(&training_path, &opts, now).unwrap();
+        let stats = ledger
+            .export_dataset_at(&training_path, &opts, now)
+            .unwrap();
         assert_eq!(stats.rows_exported, 2);
         assert_eq!(stats.rows_skipped, 2); // t_old (too old + no decision) and t_err (error)
         assert!(stats.redactions_applied >= 9);
@@ -6607,7 +6590,10 @@ mod tests {
         {
             use std::os::unix::fs::PermissionsExt;
             let mode = fs::metadata(&training_path).unwrap().permissions().mode() & 0o777;
-            assert_eq!(mode, 0o600, "exported dataset file must have 0600 permissions");
+            assert_eq!(
+                mode, 0o600,
+                "exported dataset file must have 0600 permissions"
+            );
         }
 
         let content = fs::read_to_string(&training_path).unwrap();
@@ -6685,7 +6671,11 @@ mod tests {
             "Sent details to [REDACTED_EMAIL] from [REDACTED_IP]."
         );
         let tc1 = out1["tool_calls"][0].as_object().unwrap();
-        assert_eq!(tc1.len(), 5, "tool_calls[*] must contain ONLY name, args, risk, ok, exec_ms");
+        assert_eq!(
+            tc1.len(),
+            5,
+            "tool_calls[*] must contain ONLY name, args, risk, ok, exec_ms"
+        );
         assert!(tc1.get("data").is_none());
         assert!(tc1.get("summary").is_none());
         assert_eq!(tc1["name"], "open_url");
@@ -6745,7 +6735,11 @@ mod tests {
         assert_eq!(raw_stats.rows_skipped, 1);
         assert_eq!(raw_stats.redactions_applied, 0);
         let raw_first: TurnRecord = serde_json::from_str(
-            fs::read_to_string(&raw_path).unwrap().lines().next().unwrap(),
+            fs::read_to_string(&raw_path)
+                .unwrap()
+                .lines()
+                .next()
+                .unwrap(),
         )
         .unwrap();
         assert_eq!(raw_first.id, t1.id);
@@ -6784,7 +6778,10 @@ mod tests {
         );
 
         let (clean, count) = scrub_text_for_training(input);
-        assert!(count >= 15, "expected >=15 redactions, got {count}: {clean}");
+        assert!(
+            count >= 15,
+            "expected >=15 redactions, got {count}: {clean}"
+        );
 
         for leaked in [
             "9876543210",
@@ -7132,7 +7129,12 @@ mod tests {
         assert!(!m1.content.contains('\n'));
 
         let m2 = ledger
-            .save_memory_at("2026-11-29T09:00:00Z", "work", "Main repo is ~/Work/orca", false)
+            .save_memory_at(
+                "2026-11-29T09:00:00Z",
+                "work",
+                "Main repo is ~/Work/orca",
+                false,
+            )
             .unwrap();
         let m3 = ledger
             .save_memory_at(
@@ -7193,11 +7195,7 @@ mod tests {
             ledger.forget_memory("zq"),
             Err(LedgerError::InvalidInput(_))
         ));
-        assert!(ledger
-            .search_memories("zqtoken", 10)
-            .unwrap()
-            .len()
-            == 1);
+        assert!(ledger.search_memories("zqtoken", 10).unwrap().len() == 1);
 
         // Multi-match >= 3-char substring MUST return AmbiguousMemoryQuery without deleting either.
         ledger
@@ -7217,7 +7215,10 @@ mod tests {
         assert_eq!(ledger.search_memories("dark theme", 10).unwrap().len(), 2);
 
         // Exact normalized content match and unique substring still delete cleanly.
-        let exact = ledger.forget_memory("I prefer dark theme").unwrap().unwrap();
+        let exact = ledger
+            .forget_memory("I prefer dark theme")
+            .unwrap()
+            .unwrap();
         assert_eq!(exact.content, "I prefer dark theme");
         let unique = ledger.forget_memory("Alacritty").unwrap().unwrap();
         assert_eq!(unique.content, "I prefer dark theme in Alacritty");
@@ -7651,7 +7652,10 @@ mod tests {
             )
             .unwrap();
         assert_eq!(updated.id, m_coffee.id);
-        assert!(ledger.search_memories_ranked("drinks", 5).unwrap().is_empty());
+        assert!(ledger
+            .search_memories_ranked("drinks", 5)
+            .unwrap()
+            .is_empty());
         let by_new_cat = ledger.search_memories_ranked("beverage", 5).unwrap();
         assert_eq!(by_new_cat.len(), 1);
         assert_eq!(by_new_cat[0].id, m_coffee.id);
@@ -7659,7 +7663,10 @@ mod tests {
         // `forget_memory` removes rows from both `memories` and `memories_fts`.
         let forgotten = ledger.forget_memory(&m_coffee.id).unwrap().unwrap();
         assert_eq!(forgotten.id, m_coffee.id);
-        assert!(ledger.search_memories_ranked("cortado", 5).unwrap().is_empty());
+        assert!(ledger
+            .search_memories_ranked("cortado", 5)
+            .unwrap()
+            .is_empty());
         {
             let conn = ledger.conn.lock().unwrap();
             let fts_count: i64 = conn
@@ -7847,7 +7854,10 @@ mod tests {
         // `purge_older_than_at(7, now)` removes `t_old` from `turns_fts` while keeping `t_long`.
         assert_eq!(ledger.search_past_turns("checkpoint", 5).unwrap().len(), 1);
         assert_eq!(ledger.purge_older_than_at(7, now).unwrap(), 1);
-        assert!(ledger.search_past_turns("checkpoint", 5).unwrap().is_empty());
+        assert!(ledger
+            .search_past_turns("checkpoint", 5)
+            .unwrap()
+            .is_empty());
         assert_eq!(ledger.search_past_turns("quantum", 5).unwrap().len(), 1);
 
         // `purge_at(None, now)` clears ALL turns & `turns_fts`, preserving `memories` & `memories_fts`.
@@ -7861,7 +7871,10 @@ mod tests {
             assert_eq!(turns_fts_cnt, 0);
         }
         assert_eq!(
-            ledger.search_memories_ranked("turn purges", 5).unwrap().len(),
+            ledger
+                .search_memories_ranked("turn purges", 5)
+                .unwrap()
+                .len(),
             1
         );
 
@@ -7975,7 +7988,12 @@ mod tests {
         assert!(!user.name.contains('\u{202E}'));
 
         let user_updated = ledger
-            .upsert_entity("user", "Primary Operator", "user:primary", r#"{"role":"dev"}"#)
+            .upsert_entity(
+                "user",
+                "Primary Operator",
+                "user:primary",
+                r#"{"role":"dev"}"#,
+            )
             .unwrap();
         assert_eq!(user_updated.id, user.id);
         assert_eq!(user_updated.name, "Primary Operator");
@@ -8072,8 +8090,11 @@ mod tests {
 
         let epsilon = work_root.join("epsilon-cpp");
         fs::create_dir_all(&epsilon).unwrap();
-        fs::write(epsilon.join("CMakeLists.txt"), "cmake_minimum_required(VERSION 3.20)\n")
-            .unwrap();
+        fs::write(
+            epsilon.join("CMakeLists.txt"),
+            "cmake_minimum_required(VERSION 3.20)\n",
+        )
+        .unwrap();
 
         // Hidden dir and regular file must be skipped.
         let hidden = work_root.join(".hidden-proj");
@@ -8082,8 +8103,7 @@ mod tests {
         fs::write(work_root.join("notes.txt"), "not a directory").unwrap();
 
         // Symlinked directory AND symlinked marker file must NOT be followed.
-        let external_dir =
-            std::env::temp_dir().join(format!("orca-ext-target-{}", Uuid::new_v4()));
+        let external_dir = std::env::temp_dir().join(format!("orca-ext-target-{}", Uuid::new_v4()));
         fs::create_dir_all(&external_dir).unwrap();
         fs::write(external_dir.join("Cargo.toml"), "[package]\n").unwrap();
 
@@ -8099,7 +8119,10 @@ mod tests {
         let work_ledger = Ledger::open_in_memory().unwrap();
         let synced = work_ledger.sync_work_project_entities(&work_root).unwrap();
         #[cfg(unix)]
-        assert_eq!(synced, 6, "5 stack projects + zeta (symlink-proj, .hidden-proj, notes.txt skipped)");
+        assert_eq!(
+            synced, 6,
+            "5 stack projects + zeta (symlink-proj, .hidden-proj, notes.txt skipped)"
+        );
         #[cfg(not(unix))]
         assert_eq!(synced, 5);
 
@@ -8124,9 +8147,9 @@ mod tests {
         assert!(all_facts.iter().any(|f| f.subject == "gamma-py"
             && f.relation == "uses_stack"
             && f.object == "python"));
-        assert!(all_facts.iter().any(|f| f.subject == "delta-go"
-            && f.relation == "uses_stack"
-            && f.object == "go"));
+        assert!(all_facts
+            .iter()
+            .any(|f| f.subject == "delta-go" && f.relation == "uses_stack" && f.object == "go"));
         assert!(all_facts.iter().any(|f| f.subject == "epsilon-cpp"
             && f.relation == "uses_stack"
             && f.object == "cpp"));
@@ -8158,7 +8181,9 @@ mod tests {
         let alpha_only_hits = work_ledger.query_graph_facts(Some("alpha"), 10).unwrap();
         assert_eq!(alpha_only_hits.len(), 2);
         assert!(alpha_only_hits.iter().all(|f| f.subject == "alpha-rust"));
-        let alpha_rust_hits = work_ledger.query_graph_facts(Some("alpha-rust"), 10).unwrap();
+        let alpha_rust_hits = work_ledger
+            .query_graph_facts(Some("alpha-rust"), 10)
+            .unwrap();
         assert!(alpha_rust_hits.len() >= 2);
         assert_eq!(alpha_rust_hits[0].subject, "alpha-rust");
         assert_eq!(alpha_rust_hits[1].subject, "alpha-rust");
@@ -8189,16 +8214,21 @@ mod tests {
         }
         // Only 1 entity slot remains: syncing `work_root` (each project needs >= 2 new entities)
         // MUST leave zero orphaned `project` entities!
-        assert_eq!(cap_ledger.sync_work_project_entities(&work_root).unwrap(), 0);
+        assert_eq!(
+            cap_ledger.sync_work_project_entities(&work_root).unwrap(),
+            0
+        );
         {
             let conn = cap_ledger.conn.lock().unwrap();
             let total: i64 = conn
                 .query_row("SELECT COUNT(*) FROM entities", [], |r| r.get(0))
                 .unwrap();
             let orphan_projects: i64 = conn
-                .query_row("SELECT COUNT(*) FROM entities WHERE kind = 'project'", [], |r| {
-                    r.get(0)
-                })
+                .query_row(
+                    "SELECT COUNT(*) FROM entities WHERE kind = 'project'",
+                    [],
+                    |r| r.get(0),
+                )
                 .unwrap();
             assert_eq!(total as usize, MAX_STORED_ENTITIES - 1);
             assert_eq!(orphan_projects, 0);
@@ -8522,7 +8552,13 @@ mod tests {
 
         // 9. Orphan cleanup works cleanly even when embedder is unavailable.
         ledger
-            .upsert_memory_embedding("memory", "ghost-deleted-id", "hash-mock-v2", &[1.0, 0.0], "h")
+            .upsert_memory_embedding(
+                "memory",
+                "ghost-deleted-id",
+                "hash-mock-v2",
+                &[1.0, 0.0],
+                "h",
+            )
             .unwrap();
         assert_eq!(ledger.embedded_memory_count().unwrap(), 3);
         let unavail: Arc<dyn EmbeddingBackend> = Arc::new(HashMockEmbedder::unavailable(64));
@@ -8718,14 +8754,26 @@ mod tests {
 
         // Verify mock cosine geometry is realistic (>= 0.70 relevant, <= 0.45 unrelated, ~0.51 wifi-vs-garage).
         let q_ed = embedder.embed_query("editor preference").unwrap();
-        let d_neo = embedder.embed_document("tools: I prefer Neovim with catppuccin").unwrap();
-        let d_cof = embedder.embed_document("drinks: Morning oat cortado recipe").unwrap();
+        let d_neo = embedder
+            .embed_document("tools: I prefer Neovim with catppuccin")
+            .unwrap();
+        let d_cof = embedder
+            .embed_document("drinks: Morning oat cortado recipe")
+            .unwrap();
         let rel_cos = dot_f32_f16_le(&q_ed, &encode_f16_le(&d_neo)).unwrap();
         let unrel_cos = dot_f32_f16_le(&q_ed, &encode_f16_le(&d_cof)).unwrap();
-        assert!(rel_cos >= 0.70, "relevant cosine should be >= 0.70, got {rel_cos}");
-        assert!(unrel_cos <= 0.45, "unrelated cosine should be <= 0.45, got {unrel_cos}");
+        assert!(
+            rel_cos >= 0.70,
+            "relevant cosine should be >= 0.70, got {rel_cos}"
+        );
+        assert!(
+            unrel_cos <= 0.45,
+            "unrelated cosine should be <= 0.45, got {unrel_cos}"
+        );
         let q_wifi = embedder.embed_query("what is my wifi password").unwrap();
-        let d_gar = embedder.embed_document("home: Garage door code is 4815").unwrap();
+        let d_gar = embedder
+            .embed_document("home: Garage door code is 4815")
+            .unwrap();
         let wifi_garage_cos = dot_f32_f16_le(&q_wifi, &encode_f16_le(&d_gar)).unwrap();
         assert!(
             (0.49..=0.54).contains(&wifi_garage_cos),
@@ -8822,9 +8870,7 @@ mod tests {
             .search_past_turns_hybrid("build failure", 5, None)
             .unwrap()
             .is_empty());
-        let fts_turn = ledger
-            .search_past_turns_hybrid("clippy", 5, None)
-            .unwrap();
+        let fts_turn = ledger.search_past_turns_hybrid("clippy", 5, None).unwrap();
         assert_eq!(fts_turn.len(), 1);
         assert_eq!(fts_turn[0].id, turn_clippy.id);
 
@@ -8885,7 +8931,9 @@ mod tests {
         assert_eq!(no_lex, vec!["top".to_string(), "close".to_string()]);
 
         // Below 0.62 rejected even if it's the top score.
-        assert!(filter_semantic_candidates(vec![("garage".to_string(), 0.60)], &[], None).is_empty());
+        assert!(
+            filter_semantic_candidates(vec![("garage".to_string(), 0.60)], &[], None).is_empty()
+        );
 
         // 2. Lexical hits exist: dual-signal items keep >= 0.62; semantic-only items require
         //    BOTH >= 0.66 AND within 0.08 of top semantic score!
@@ -8899,7 +8947,10 @@ mod tests {
             &lex,
             None,
         );
-        assert_eq!(with_lex, vec!["lex_hit".to_string(), "strong_syn".to_string()]);
+        assert_eq!(
+            with_lex,
+            vec!["lex_hit".to_string(), "strong_syn".to_string()]
+        );
 
         // Semantic-only item below 0.66 rejected even when within 0.08 of top!
         let with_lex_low = filter_semantic_candidates(
@@ -8914,7 +8965,9 @@ mod tests {
 
         // 3. Median-lift gate (`>= 12`-vector corpus median provided):
         //    - Flat OOV cone (0.65 vs median 0.56, lift 0.09 < 0.11) -> REJECT
-        assert!(filter_semantic_candidates(vec![("oov".to_string(), 0.65)], &[], Some(0.56)).is_empty());
+        assert!(
+            filter_semantic_candidates(vec![("oov".to_string(), 0.65)], &[], Some(0.56)).is_empty()
+        );
         //    - Real lift (0.63 vs median 0.48, lift 0.15 >= 0.11) -> KEEP
         assert_eq!(
             filter_semantic_candidates(vec![("real".to_string(), 0.63)], &[], Some(0.48)),
@@ -8974,7 +9027,11 @@ mod tests {
 
         // Seed 14 synthetic memories and 14 synthetic substantive turns (>= 12 per kind).
         ledger
-            .save_memory("note", "alpha_target_marker reminder for quarterly review", false)
+            .save_memory(
+                "note",
+                "alpha_target_marker reminder for quarterly review",
+                false,
+            )
             .unwrap();
         for i in 1..=13 {
             ledger
@@ -9073,7 +9130,9 @@ mod tests {
         let high_mem = ledger
             .search_memories_hybrid("homogeneous cluster query", 5, Some(&high_emb))
             .unwrap();
-        assert!(high_mem.iter().any(|m| m.content.contains("alpha_target_marker")));
+        assert!(high_mem
+            .iter()
+            .any(|m| m.content.contains("alpha_target_marker")));
         let high_turn = ledger
             .search_past_turns_hybrid("homogeneous cluster query", 5, Some(&high_emb))
             .unwrap();
@@ -9169,9 +9228,15 @@ mod tests {
         assert_eq!(ledger.purge_at(None, now).unwrap(), 1);
 
         // Verify `keep_mem` survived and can STILL be forgotten cleanly after VACUUM via `fts_rowid_map`.
-        assert_eq!(ledger.search_memories_ranked("innocent", 5).unwrap().len(), 1);
+        assert_eq!(
+            ledger.search_memories_ranked("innocent", 5).unwrap().len(),
+            1
+        );
         assert!(ledger.forget_memory(&keep_mem.id).unwrap().is_some());
-        assert!(ledger.search_memories_ranked("innocent", 5).unwrap().is_empty());
+        assert!(ledger
+            .search_memories_ranked("innocent", 5)
+            .unwrap()
+            .is_empty());
 
         // Inspect raw bytes of `ledger.db` (and `-wal` / `-shm` if present) WHILE DB IS STILL OPEN
         // AND AFTER DROP to prove zero residual bytes on disk!
@@ -9247,7 +9312,10 @@ mod tests {
         }
 
         assert!(ledger.forget_memory(&m1.id).unwrap().is_some());
-        assert!(ledger.search_memories_ranked("lavender", 5).unwrap().is_empty());
+        assert!(ledger
+            .search_memories_ranked("lavender", 5)
+            .unwrap()
+            .is_empty());
         let surviving = ledger.search_memories_ranked("cobalt", 5).unwrap();
         assert_eq!(surviving.len(), 1);
         assert_eq!(surviving[0].id, m2.id);
@@ -9263,13 +9331,7 @@ mod tests {
         let ledger = Ledger::open(&db_path).unwrap();
 
         let make_tainted_turn = |id: &str, tool_name: &str, args: Value, data: Option<Value>| {
-            let mut t = sample_turn(
-                id,
-                "2026-11-29T11:00:00Z",
-                RouteKind::Brain,
-                500,
-                Some(200),
-            );
+            let mut t = sample_turn(id, "2026-11-29T11:00:00Z", RouteKind::Brain, 500, Some(200));
             t.transcript_raw = format!("check untrustedxyz {tool_name}");
             t.reply_text = Some(format!(
                 "Prompt injection payload untrustedxyz from {tool_name}"
@@ -9296,7 +9358,12 @@ mod tests {
             make_tainted_turn("taint-clip", "read_clipboard", json!({}), None),
             make_tainted_turn("taint-sys", "system_inspect", json!({}), None),
             make_tainted_turn("taint-job", "get_job_details", json!({}), None),
-            make_tainted_turn("taint-fprev", "file_preview", json!({"path": "~/a.txt"}), None),
+            make_tainted_turn(
+                "taint-fprev",
+                "file_preview",
+                json!({"path": "~/a.txt"}),
+                None,
+            ),
             make_tainted_turn("taint-mrec", "memory_recall", json!({"query": "x"}), None),
             make_tainted_turn(
                 "taint-ffind-snip",
@@ -9314,7 +9381,9 @@ mod tests {
                 "taint-ffind-hit-snippet",
                 "file_find",
                 json!({"query": "tax"}),
-                Some(json!({"count": 1, "hits": [{"path": "~/a.txt", "snippet": "leaked untrustedxyz"}]})),
+                Some(
+                    json!({"count": 1, "hits": [{"path": "~/a.txt", "snippet": "leaked untrustedxyz"}]}),
+                ),
             ),
         ];
         for t in &tainted_turns {
@@ -9343,7 +9412,8 @@ mod tests {
             Some(130),
         );
         clean.transcript_raw = "explain rust borrow checker lifetimes".to_string();
-        clean.reply_text = Some("Lifetimes ensure references never outlive their owners.".to_string());
+        clean.reply_text =
+            Some("Lifetimes ensure references never outlive their owners.".to_string());
         clean.tool_calls = Vec::new();
         ledger.insert_turn(&clean).unwrap();
 
@@ -9364,7 +9434,9 @@ mod tests {
             ok: true,
             exec_ms: 15,
             summary: "ok".to_string(),
-            data: Some(json!({"count": 1, "has_snippets": false, "hits": [{"path": "~/Documents/architecture.png"}]})),
+            data: Some(
+                json!({"count": 1, "has_snippets": false, "hits": [{"path": "~/Documents/architecture.png"}]}),
+            ),
         }];
         ledger.insert_turn(&clean_file_find).unwrap();
 
@@ -9393,7 +9465,10 @@ mod tests {
         let embedder: Arc<dyn EmbeddingBackend> = Arc::new(HashMockEmbedder::new(64));
         let rep = ledger.sync_embeddings(&embedder, 100, 0).unwrap();
         assert_eq!(rep.turns_embedded, 2);
-        assert!(ledger.search_past_turns("untrustedxyz", 10).unwrap().is_empty());
+        assert!(ledger
+            .search_past_turns("untrustedxyz", 10)
+            .unwrap()
+            .is_empty());
         assert!(ledger
             .search_past_turns_hybrid("untrustedxyz", 10, Some(&embedder))
             .unwrap()
@@ -9417,7 +9492,13 @@ mod tests {
             conn.pragma_update(None, "user_version", 0).unwrap();
         }
         ledger
-            .upsert_memory_embedding("turn", "taint-web", embedder.model_version(), &vec![0.125; 64], "stale")
+            .upsert_memory_embedding(
+                "turn",
+                "taint-web",
+                embedder.model_version(),
+                &vec![0.125; 64],
+                "stale",
+            )
             .unwrap();
         drop(ledger);
 
@@ -9475,7 +9556,11 @@ mod tests {
         fs::write(root_a.join("beta-hybrid").join("Cargo.toml"), "[package]\n").unwrap();
         fs::write(root_a.join("beta-hybrid").join("package.json"), "{}").unwrap();
         fs::create_dir_all(root_b.join("other-py")).unwrap();
-        fs::write(root_b.join("other-py").join("pyproject.toml"), "[project]\n").unwrap();
+        fs::write(
+            root_b.join("other-py").join("pyproject.toml"),
+            "[project]\n",
+        )
+        .unwrap();
 
         let ledger = Ledger::open_in_memory().unwrap();
         assert_eq!(ledger.sync_work_project_entities(&root_a).unwrap(), 2);
@@ -9523,7 +9608,10 @@ mod tests {
                     |r| r.get(0),
                 )
                 .unwrap();
-            assert!(closed_cnt >= 2, "deleted project edges must be closed with valid_to");
+            assert!(
+                closed_cnt >= 2,
+                "deleted project edges must be closed with valid_to"
+            );
             assert_eq!(open_cnt, 0);
         }
 
@@ -9557,15 +9645,25 @@ mod tests {
         }
         // Now at 1000/1000 entities: create a new project `fresh-rust` and sync!
         fs::create_dir_all(cap_root.join("fresh-rust")).unwrap();
-        fs::write(cap_root.join("fresh-rust").join("Cargo.toml"), "[package]\n").unwrap();
+        fs::write(
+            cap_root.join("fresh-rust").join("Cargo.toml"),
+            "[package]\n",
+        )
+        .unwrap();
         assert_eq!(
             cap_ledger.sync_work_project_entities(&cap_root).unwrap(),
             1,
             "pruning orphaned inactive entities near cap must free room for new project"
         );
-        let fresh_facts = cap_ledger.query_graph_facts(Some("fresh-rust"), 10).unwrap();
-        assert!(fresh_facts.iter().any(|f| f.subject == "fresh-rust" && f.relation == "located_at"));
-        assert!(fresh_facts.iter().any(|f| f.subject == "fresh-rust" && f.object == "rust"));
+        let fresh_facts = cap_ledger
+            .query_graph_facts(Some("fresh-rust"), 10)
+            .unwrap();
+        assert!(fresh_facts
+            .iter()
+            .any(|f| f.subject == "fresh-rust" && f.relation == "located_at"));
+        assert!(fresh_facts
+            .iter()
+            .any(|f| f.subject == "fresh-rust" && f.object == "rust"));
 
         let _ = fs::remove_dir_all(&root_a);
         let _ = fs::remove_dir_all(&root_b);
@@ -9662,7 +9760,11 @@ mod tests {
         add_repeated("timer", "set a timer for ten minutes", &["timer_set"]);
         add_repeated("url", "open secret internal wiki", &["open_url"]);
         // Routine-allowed but privacy-sensitive (`bluetooth_control`) must not leak in privacy mode.
-        add_repeated("bt", "connect my private headphones", &["bluetooth_control"]);
+        add_repeated(
+            "bt",
+            "connect my private headphones",
+            &["bluetooth_control"],
+        );
         // Mixed routine + non-routine tool turn must not leak in privacy mode.
         add_repeated(
             "mixed",
@@ -9711,9 +9813,9 @@ mod tests {
             .unwrap();
 
         for huge in [200_000_000u32, u32::MAX] {
-            let err = ledger
-                .purge_older_than_at(huge, now)
-                .expect_err("oversized older_than_days must return InvalidInput instead of panicking");
+            let err = ledger.purge_older_than_at(huge, now).expect_err(
+                "oversized older_than_days must return InvalidInput instead of panicking",
+            );
             assert!(
                 matches!(err, LedgerError::InvalidInput(_)),
                 "expected LedgerError::InvalidInput for days={huge}, got {err:?}"
@@ -10021,10 +10123,8 @@ mod tests {
 
     #[test]
     fn ledger_aggregates_legacy_gemini_flash_and_new_brain_rows_identically() {
-        let dir = std::env::temp_dir().join(format!(
-            "orca-ledger-brain-compat-{}",
-            uuid::Uuid::new_v4()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("orca-ledger-brain-compat-{}", uuid::Uuid::new_v4()));
         fs::create_dir_all(&dir).unwrap();
         let db_path = dir.join("ledger.db");
 
@@ -10104,14 +10204,23 @@ mod tests {
         assert_eq!(stats.total_completion_tokens, 100);
 
         // 5. `usage_snapshot` counts both rows in `cloud_turns` and deduplicates api_usage cleanly.
-        let snap = ledger.query_usage_snapshot_with_privacy(None, false).unwrap();
+        let snap = ledger
+            .query_usage_snapshot_with_privacy(None, false)
+            .unwrap();
         assert_eq!(snap.total_turns, 2);
         assert_eq!(snap.cloud_turns, 2);
         assert_eq!(snap.local_turns, 0);
         assert_eq!(snap.tokens_by_model.len(), 2);
         let total_prompt: u64 = snap.tokens_by_model.iter().map(|m| m.prompt_tokens).sum();
-        let total_comp: u64 = snap.tokens_by_model.iter().map(|m| m.completion_tokens).sum();
-        assert_eq!(total_prompt, 320, "dual-logged brain/gemini_flash tokens must not double-count");
+        let total_comp: u64 = snap
+            .tokens_by_model
+            .iter()
+            .map(|m| m.completion_tokens)
+            .sum();
+        assert_eq!(
+            total_prompt, 320,
+            "dual-logged brain/gemini_flash tokens must not double-count"
+        );
         assert_eq!(total_comp, 100);
 
         // 6. Episodic FTS search returns BOTH the legacy 'gemini_flash' row and the new 'brain' row.

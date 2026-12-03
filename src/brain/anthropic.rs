@@ -848,10 +848,7 @@ fn tool_decls_to_anthropic_tools(decls: &[BrainToolDeclaration]) -> Option<Value
                 normalize_anthropic_tool_input_schema(&decl.parameters),
             );
             if idx == last_idx {
-                obj.insert(
-                    "cache_control".to_string(),
-                    json!({ "type": "ephemeral" }),
-                );
+                obj.insert("cache_control".to_string(), json!({ "type": "ephemeral" }));
             }
             Value::Object(obj)
         })
@@ -962,20 +959,19 @@ fn round_messages_to_anthropic_messages(
 ) -> Result<Vec<Value>, BrainError> {
     let mut role_blocks: Vec<(&'static str, Vec<Value>)> = Vec::with_capacity(messages.len());
 
-    let push_blocks = |acc: &mut Vec<(&'static str, Vec<Value>)>,
-                       role: &'static str,
-                       blocks: Vec<Value>| {
-        if blocks.is_empty() {
-            return;
-        }
-        if let Some((last_role, last_blocks)) = acc.last_mut() {
-            if *last_role == role {
-                last_blocks.extend(blocks);
+    let push_blocks =
+        |acc: &mut Vec<(&'static str, Vec<Value>)>, role: &'static str, blocks: Vec<Value>| {
+            if blocks.is_empty() {
                 return;
             }
-        }
-        acc.push((role, blocks));
-    };
+            if let Some((last_role, last_blocks)) = acc.last_mut() {
+                if *last_role == role {
+                    last_blocks.extend(blocks);
+                    return;
+                }
+            }
+            acc.push((role, blocks));
+        };
 
     let mut iter = messages.iter().peekable();
     while let Some(msg) = iter.next() {
@@ -1033,7 +1029,9 @@ fn round_messages_to_anthropic_messages(
                     .filter_map(|b| {
                         let obj = b.as_object()?;
                         if obj.get("type").and_then(Value::as_str) == Some("tool_use") {
-                            obj.get("id").and_then(Value::as_str).map(ToString::to_string)
+                            obj.get("id")
+                                .and_then(Value::as_str)
+                                .map(ToString::to_string)
                         } else {
                             None
                         }
@@ -1129,7 +1127,10 @@ fn round_messages_to_anthropic_messages(
 fn is_empty_text_block(block: &Value) -> bool {
     block.as_object().is_some_and(|obj| {
         obj.get("type").and_then(Value::as_str) == Some("text")
-            && obj.get("text").and_then(Value::as_str).is_none_or(str::is_empty)
+            && obj
+                .get("text")
+                .and_then(Value::as_str)
+                .is_none_or(str::is_empty)
     })
 }
 
@@ -1571,10 +1572,8 @@ fn parse_anthropic_message_response(val: &Value) -> Result<ParsedAnthropicMessag
         }
     }
 
-    let stop_reason = map_anthropic_stop_reason(
-        val.get("stop_reason").and_then(Value::as_str),
-        has_tool_use,
-    );
+    let stop_reason =
+        map_anthropic_stop_reason(val.get("stop_reason").and_then(Value::as_str), has_tool_use);
 
     Ok(ParsedAnthropicMessage {
         text,
@@ -1814,10 +1813,7 @@ mod tests {
             "claude-sonnet-5-5-20261021",
             "claude-custom_next.1",
         ] {
-            assert_eq!(
-                validate_anthropic_model_id(good_model).unwrap(),
-                good_model
-            );
+            assert_eq!(validate_anthropic_model_id(good_model).unwrap(), good_model);
         }
 
         // Invalid model IDs rejected cleanly.
@@ -1887,7 +1883,10 @@ mod tests {
             let hits = Arc::clone(&target_hits_srv);
             async move {
                 hits.fetch_add(1, Ordering::SeqCst);
-                http_json_response("200 OK", &json!({"content":[{"type":"text","text":"nope"}]}).to_string())
+                http_json_response(
+                    "200 OK",
+                    &json!({"content":[{"type":"text","text":"nope"}]}).to_string(),
+                )
             }
         })
         .await;
@@ -1962,7 +1961,10 @@ mod tests {
                             "delta": { "type": "text_delta", "text": "Ready." }
                         }),
                     ),
-                    ("content_block_stop", json!({ "type": "content_block_stop", "index": 0 })),
+                    (
+                        "content_block_stop",
+                        json!({ "type": "content_block_stop", "index": 0 }),
+                    ),
                     (
                         "message_delta",
                         json!({
@@ -2019,10 +2021,16 @@ mod tests {
             assert!(lower.contains("anthropic-version: 2026-10-21"));
             assert!(lower.contains("x-api-key: sk-ant-test-key"));
             assert!(lower.contains("content-type: application/json"));
-            assert!(body.get("temperature").is_none(), "temperature must NEVER be sent");
+            assert!(
+                body.get("temperature").is_none(),
+                "temperature must NEVER be sent"
+            );
             assert!(body.get("top_p").is_none(), "top_p must NEVER be sent");
             assert!(body.get("top_k").is_none(), "top_k must NEVER be sent");
-            assert!(body.get("effort").is_none(), "effort must NEVER be top-level");
+            assert!(
+                body.get("effort").is_none(),
+                "effort must NEVER be top-level"
+            );
         }
 
         // 0: Haiku -> thinking disabled, no output_config
@@ -2369,7 +2377,10 @@ mod tests {
             .await
             .unwrap();
 
-        assert_eq!(out1.reply_text, "Index is healthy, but workspace 99 failed.");
+        assert_eq!(
+            out1.reply_text,
+            "Index is healthy, but workspace 99 failed."
+        );
         // Final counts merged from message_delta across both rounds!
         assert_eq!(out1.prompt_tokens, Some(335)); // 210 + 125
         assert_eq!(out1.completion_tokens, Some(80)); // 62 + 18
@@ -2395,7 +2406,10 @@ mod tests {
 
         // Verify prompt cache breakpoints on system + LAST tool ONLY, and zero-arg `properties: {}`.
         let r1 = &bodies[0];
-        assert_eq!(r1["system"][0]["cache_control"], json!({ "type": "ephemeral" }));
+        assert_eq!(
+            r1["system"][0]["cache_control"],
+            json!({ "type": "ephemeral" })
+        );
         let r1_tools = r1["tools"].as_array().unwrap();
         assert_eq!(r1_tools.len(), 2);
         assert!(r1_tools[0].get("cache_control").is_none());
@@ -2415,7 +2429,10 @@ mod tests {
         let assistant_blocks = r2_msgs[1]["content"].as_array().unwrap();
         assert_eq!(assistant_blocks.len(), 4); // thinking, redacted_thinking, tool_use x2 (NO empty text!)
         assert_eq!(assistant_blocks[0]["type"], "thinking");
-        assert_eq!(assistant_blocks[0]["thinking"], "Checking index and workspace.");
+        assert_eq!(
+            assistant_blocks[0]["thinking"],
+            "Checking index and workspace."
+        );
         assert_eq!(assistant_blocks[0]["signature"], "sig-opus-abc123");
         assert_eq!(assistant_blocks[1]["type"], "redacted_thinking");
         assert_eq!(assistant_blocks[1]["data"], "opaque-redacted-xyz");
@@ -2438,7 +2455,10 @@ mod tests {
         assert!(!t2_str.contains("sig-opus-abc123"));
         assert!(!t2_str.contains("opaque-redacted-xyz"));
         assert!(!t2_str.contains("toolu_zero_arg"));
-        assert_eq!(bodies[2]["messages"].as_array().unwrap().last().unwrap()["role"], "user");
+        assert_eq!(
+            bodies[2]["messages"].as_array().unwrap().last().unwrap()["role"],
+            "user"
+        );
     }
 
     #[tokio::test]
@@ -2833,7 +2853,10 @@ mod tests {
         assert_eq!(ws_out.usage.web_search_requests, 2);
         assert_eq!(ws_out.sources.len(), 2);
         assert_eq!(ws_out.sources[0].domain.as_deref(), Some("britannica.com"));
-        assert_eq!(ws_out.sources[1].domain.as_deref(), Some("en.wikipedia.org"));
+        assert_eq!(
+            ws_out.sources[1].domain.as_deref(),
+            Some("en.wikipedia.org")
+        );
 
         // 4. validate_model (200 OK & 404 -> ModelNotFound)
         let info = provider.validate_model().await.unwrap();
@@ -2865,14 +2888,18 @@ mod tests {
             json!(false)
         );
         assert_eq!(
-            json_body["output_config"]["format"]["schema"]["properties"]["meta"]["additionalProperties"],
+            json_body["output_config"]["format"]["schema"]["properties"]["meta"]
+                ["additionalProperties"],
             json!(false)
         );
 
         let vis_body: Value = serde_json::from_str(&caps[1].1).unwrap();
         assert!(vis_body.get("temperature").is_none());
         assert_eq!(vis_body["messages"][0]["content"][0]["type"], "image");
-        assert_eq!(vis_body["messages"][0]["content"][0]["source"]["type"], "base64");
+        assert_eq!(
+            vis_body["messages"][0]["content"][0]["source"]["type"],
+            "base64"
+        );
         assert_eq!(
             vis_body["messages"][0]["content"][0]["source"]["media_type"],
             "image/png"
@@ -3042,8 +3069,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn anthropic_org_level_400_never_auto_discovers_workspace_and_recommends_workspace_scoped_key()
-    {
+    async fn anthropic_org_level_400_never_auto_discovers_workspace_and_recommends_workspace_scoped_key(
+    ) {
         let ws_list_hits = Arc::new(AtomicUsize::new(0));
         let ws_hits_srv = Arc::clone(&ws_list_hits);
         let seen_requests: Arc<std::sync::Mutex<Vec<String>>> =

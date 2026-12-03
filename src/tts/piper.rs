@@ -487,16 +487,31 @@ for line in sys.stdin:
         );
 
         let a1 = engine.synthesize("First sentence.").await.unwrap();
-        let pid1 = engine.active_worker_pid().await.expect("worker should stay warm");
+        let pid1 = engine
+            .active_worker_pid()
+            .await
+            .expect("worker should stay warm");
 
         let a2 = engine.synthesize("Second sentence here.").await.unwrap();
-        let pid2 = engine.active_worker_pid().await.expect("worker should stay warm");
+        let pid2 = engine
+            .active_worker_pid()
+            .await
+            .expect("worker should stay warm");
 
         let a3 = engine.synthesize("Third!").await.unwrap();
-        let pid3 = engine.active_worker_pid().await.expect("worker should stay warm");
+        let pid3 = engine
+            .active_worker_pid()
+            .await
+            .expect("worker should stay warm");
 
-        assert_eq!(pid1, pid2, "Piper must reuse the same warm PID for sentence 2");
-        assert_eq!(pid2, pid3, "Piper must reuse the same warm PID for sentence 3");
+        assert_eq!(
+            pid1, pid2,
+            "Piper must reuse the same warm PID for sentence 2"
+        );
+        assert_eq!(
+            pid2, pid3,
+            "Piper must reuse the same warm PID for sentence 3"
+        );
         assert_eq!(a1.pcm_i16, vec![(pid1 & 0x7fff) as i16, 1, 15, 1234]);
         assert_eq!(a2.pcm_i16, vec![(pid1 & 0x7fff) as i16, 2, 21, 1234]);
         assert_eq!(a3.pcm_i16, vec![(pid1 & 0x7fff) as i16, 3, 6, 1234]);
@@ -541,7 +556,10 @@ for line in sys.stdin:
             engine.synthesize("SLOW sentence interrupted"),
         )
         .await;
-        assert!(cancelled.is_err(), "SLOW synthesis should be interrupted by timeout/cancel");
+        assert!(
+            cancelled.is_err(),
+            "SLOW synthesis should be interrupted by timeout/cancel"
+        );
 
         // Next turn must cleanly respawn a fresh worker with seq=1 and zero stale bytes.
         let a2 = engine.synthesize("Fresh turn after cancel.").await.unwrap();

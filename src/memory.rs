@@ -1449,7 +1449,8 @@ mod tests {
         let store = save_routine(&path, focus).unwrap();
         assert_eq!(store.len(), 1);
         assert_eq!(
-            store.routines()[0].steps[0].tool, "dnd_toggle",
+            store.routines()[0].steps[0].tool,
+            "dnd_toggle",
             "save_routine & from_routines must trim step.tool"
         );
 
@@ -1464,7 +1465,9 @@ mod tests {
         assert_eq!(reloaded.len(), 1);
         assert_eq!(reloaded.routines()[0].steps[0].tool, "dnd_toggle");
         assert_eq!(
-            reloaded.match_trigger("focus mode").map(|r| r.name.as_str()),
+            reloaded
+                .match_trigger("focus mode")
+                .map(|r| r.name.as_str()),
             Some("Focus Mode")
         );
         assert_eq!(
@@ -1477,7 +1480,11 @@ mod tests {
 
         // Reject files > 128 KiB.
         let huge_path = dir.join("huge.toml");
-        fs::write(&huge_path, vec![b' '; (MAX_ROUTINES_FILE_BYTES + 16) as usize]).unwrap();
+        fs::write(
+            &huge_path,
+            vec![b' '; (MAX_ROUTINES_FILE_BYTES + 16) as usize],
+        )
+        .unwrap();
         assert!(matches!(
             RoutineStore::load(&huge_path),
             Err(RoutineError::FileTooLarge { .. })
@@ -1641,14 +1648,23 @@ mod tests {
             .unwrap();
         assert!(!inner.contains('<'), "unescaped '<' in {inner}");
         assert!(!inner.contains('>'), "unescaped '>' in {inner}");
-        assert!(!inner.contains('\u{202E}'), "unstripped bidi char in {inner}");
+        assert!(
+            !inner.contains('\u{202E}'),
+            "unstripped bidi char in {inner}"
+        );
         assert!(inner.contains("&lt;/user_memory&gt;"));
         assert!(inner.contains("&lt;rust&gt;"));
 
         // Exact deduplication across pinned & relevant and graph facts.
         assert_eq!(inner.matches("Default editor is Neovim").count(), 1);
-        assert_eq!(inner.matches("Active crate uses Rust 2021 edition").count(), 1);
-        assert_eq!(inner.matches("alpha-app uses_stack &lt;rust&gt;").count(), 1);
+        assert_eq!(
+            inner.matches("Active crate uses Rust 2021 edition").count(),
+            1
+        );
+        assert_eq!(
+            inner.matches("alpha-app uses_stack &lt;rust&gt;").count(),
+            1
+        );
         assert!(!inner.contains("[graph] [graph]"));
 
         // Ordering: pinned first, then relevant, then graph facts.
@@ -1720,8 +1736,8 @@ mod tests {
     }
 
     #[test]
-    fn format_query_conditioned_memory_with_baseline_includes_unpinned_preferences_on_unrelated_query()
-    {
+    fn format_query_conditioned_memory_with_baseline_includes_unpinned_preferences_on_unrelated_query(
+    ) {
         // End-to-end check with an in-memory SQLite ledger: saving an unpinned preference
         // ("I prefer Celsius") yields 0 lexical hits for the unrelated query
         // "what's the weather in Chicago?", yet recent unpinned baseline injection still
@@ -1926,9 +1942,7 @@ mod tests {
         assert!(mgr.start_timer(86_401, "too long", tx.clone()).is_err());
 
         // Start two real timers via public API & verify label sanitization + ordering.
-        let t_long = mgr
-            .start_timer(120, "Laundry", tx.clone())
-            .unwrap();
+        let t_long = mgr.start_timer(120, "Laundry", tx.clone()).unwrap();
         let t_short = mgr
             .start_timer(60, "Steep\u{202E} green tea\nplease", tx.clone())
             .unwrap();
@@ -1938,7 +1952,10 @@ mod tests {
 
         let listed = mgr.list_timers();
         assert_eq!(listed.len(), 2);
-        assert_eq!(listed[0].id, t_short.id, "soonest expiry should be listed first");
+        assert_eq!(
+            listed[0].id, t_short.id,
+            "soonest expiry should be listed first"
+        );
         assert_eq!(listed[1].id, t_long.id);
         assert!(listed[0].remaining_secs <= 60 && listed[0].remaining_secs >= 59);
         assert!(listed[0].progress_pct <= 5);

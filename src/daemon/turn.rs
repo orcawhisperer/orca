@@ -464,7 +464,9 @@ impl DaemonState {
                 }
             }
             RouterDecision::SetConversationMode { rule_id, enabled } => {
-                self.voice.conversation_mode.store(enabled, Ordering::SeqCst);
+                self.voice
+                    .conversation_mode
+                    .store(enabled, Ordering::SeqCst);
                 let _ = self.refresh_duplex_status().await;
                 let reply = if enabled {
                     "Conversation mode on."
@@ -573,11 +575,8 @@ impl DaemonState {
                 }
                 if tool_call.name == "file_find" && result.ok {
                     let recorded_turns = {
-                        let mut session_guard = self
-                            .brain
-                            .session
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner());
+                        let mut session_guard =
+                            self.brain.session.lock().unwrap_or_else(|e| e.into_inner());
                         let mut cache_guard = self
                             .brain
                             .last_file_results
@@ -594,10 +593,9 @@ impl DaemonState {
                     };
                     if let Some(turns) = recorded_turns {
                         self.current_brain_orchestrator().clear_history().await;
-                        self.ui.publisher.update_thread_state(
-                            turns,
-                            Some(DiscourseMode::EphemeralT0.as_str()),
-                        );
+                        self.ui
+                            .publisher
+                            .update_thread_state(turns, Some(DiscourseMode::EphemeralT0.as_str()));
                         self.schedule_thread_expiry();
                     }
                 }
@@ -905,7 +903,10 @@ impl DaemonState {
             state.barge_in_capture = stream_barge;
         }
 
-        match race_outcome.gemini_res.unwrap_or(Err(BrainError::Cancelled)) {
+        match race_outcome
+            .gemini_res
+            .unwrap_or(Err(BrainError::Cancelled))
+        {
             Ok(out) => {
                 self.finalize_brain_turn_ok(
                     ctx,
@@ -1260,12 +1261,7 @@ impl DaemonState {
                     if is_privacy_sensitive_tool_name(&call.name) {
                         sensitive.store(true, Ordering::Relaxed);
                     }
-                    ui.set_tool_running(
-                        turn_gen,
-                        &call.name,
-                        Some(UiRoute::Brain),
-                        Some(&model),
-                    );
+                    ui.set_tool_running(turn_gen, &call.name, Some(UiRoute::Brain), Some(&model));
                     let res = exec
                         .execute_with_policy_cancellable(
                             &call,
@@ -1454,7 +1450,9 @@ impl DaemonState {
             if let Some(safe_reply) =
                 guard_failed_file_open_reply(&out.reply_text, &out.tool_results)
             {
-                warn!("Post-turn file_open no-hallucination guard overrode fabricated success claim");
+                warn!(
+                    "Post-turn file_open no-hallucination guard overrode fabricated success claim"
+                );
                 out.reply_text = safe_reply.clone();
                 overrode_by_safety_guard = true;
                 turn_brain.replace_last_assistant_reply(&safe_reply).await;
@@ -1509,9 +1507,7 @@ impl DaemonState {
             None
         };
         if !out.cancelled {
-            let card_reply = fallback_reply
-                .as_deref()
-                .unwrap_or(out.reply_text.as_str());
+            let card_reply = fallback_reply.as_deref().unwrap_or(out.reply_text.as_str());
             self.publish_cards_for_turn_tools(&out.tool_results, card_reply)
                 .await;
         }
@@ -1683,8 +1679,11 @@ impl DaemonState {
             // Preserve thread continuity on mid-stream voice barge-in
             // using only clean spoken words (no `[interrupted]` tags),
             // while redacting sensitive replies consistently in privacy_mode.
-            let partial =
-                cancelled_barge_in_session_reply(redact_sensitive_reply, tts_outcome, streamed_reply);
+            let partial = cancelled_barge_in_session_reply(
+                redact_sensitive_reply,
+                tts_outcome,
+                streamed_reply,
+            );
             let active_turns = self
                 .brain
                 .session
@@ -1724,8 +1723,7 @@ impl DaemonState {
         }
         state.record.barge_in_interrupted = true;
         state.turn_tainted = turn_policy.is_any_untrusted_taint_active();
-        let redact_sensitive_reply =
-            ctx.privacy_mode && saw_sensitive_tool.load(Ordering::Relaxed);
+        let redact_sensitive_reply = ctx.privacy_mode && saw_sensitive_tool.load(Ordering::Relaxed);
         let omit_sensitive = state.turn_tainted || redact_sensitive_reply;
         if let Some(o) = tts_outcome {
             let heard = join_heard_sentences(&o.spoken_sentences);
@@ -1743,8 +1741,11 @@ impl DaemonState {
             }
         }
         if state.barge_in_capture.is_some() {
-            let partial =
-                cancelled_barge_in_session_reply(redact_sensitive_reply, tts_outcome, streamed_reply);
+            let partial = cancelled_barge_in_session_reply(
+                redact_sensitive_reply,
+                tts_outcome,
+                streamed_reply,
+            );
             let active_turns = self
                 .brain
                 .session

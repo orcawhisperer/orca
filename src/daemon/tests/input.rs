@@ -6,7 +6,10 @@ async fn submap_raii_ref_counting_enter_nested_drop_and_disabled() {
 
     let g1 = submap.enter().await;
     assert_eq!(submap.active_count(), 1);
-    assert_eq!(*events.lock().unwrap(), vec![SubmapCommand::Enter("orca_active".into())]);
+    assert_eq!(
+        *events.lock().unwrap(),
+        vec![SubmapCommand::Enter("orca_active".into())]
+    );
 
     // Nested enter (e.g. barge-in while speaking) keeps submap active without duplicate dispatch.
     let g2 = submap.enter().await;
@@ -85,13 +88,13 @@ async fn ptt_toggle_state_machine_and_hold_isolation() {
     assert_eq!(submap.active_count(), 1);
 
     // 3. Second `ptt-toggle` stops recording, releases submap, and returns Recorded for ASR.
-    let stopped = ptt
-        .toggle(&backend, || {}, |_| {})
-        .await
-        .unwrap();
+    let stopped = ptt.toggle(&backend, || {}, |_| {}).await.unwrap();
     match stopped {
         PttToggleAction::Recorded(rec, _) => assert_eq!(rec.duration_ms, 600),
-        other => panic!("expected Recorded, got {:?}", std::mem::discriminant(&other)),
+        other => panic!(
+            "expected Recorded, got {:?}",
+            std::mem::discriminant(&other)
+        ),
     }
     assert!(!backend.is_active());
     assert_eq!(backend.stops.load(Ordering::SeqCst), 1);
@@ -135,7 +138,10 @@ async fn submap_enter_force_reset_and_guard_drop_never_traps_submap() {
     assert_eq!(submap.active_count(), 0);
     {
         let log = events.lock().unwrap();
-        assert_eq!(log.first(), Some(&SubmapCommand::Enter("orca_active".into())));
+        assert_eq!(
+            log.first(),
+            Some(&SubmapCommand::Enter("orca_active".into()))
+        );
         assert_eq!(log.last(), Some(&SubmapCommand::Reset));
     }
 
@@ -167,13 +173,21 @@ async fn idle_hold_defers_submap_by_min_ptt_duration_to_preserve_ctrl_alt_chords
     //    MUST start capturing immediately, NEVER enter `orca_active`, NEVER fire Listening toast.
     let p1 = Arc::clone(&deferred_pills);
     let start1 = ptt
-        .start_hold(&backend, || {}, |_| {}, move || {
-            p1.fetch_add(1, Ordering::SeqCst);
-        })
+        .start_hold(
+            &backend,
+            || {},
+            |_| {},
+            move || {
+                p1.fetch_add(1, Ordering::SeqCst);
+            },
+        )
         .await
         .unwrap();
     assert_eq!(start1, PttStartOutcome::StartedDeferred);
-    assert!(backend.is_active(), "capture must start immediately at t=0ms");
+    assert!(
+        backend.is_active(),
+        "capture must start immediately at t=0ms"
+    );
     assert_eq!(submap.active_count(), 0);
     assert!(events.lock().unwrap().is_empty());
 
@@ -195,9 +209,14 @@ async fn idle_hold_defers_submap_by_min_ptt_duration_to_preserve_ctrl_alt_chords
     backend.set_next_duration_ms(120);
     let p2 = Arc::clone(&deferred_pills);
     let start2 = ptt
-        .start_hold(&backend, || {}, |_| {}, move || {
-            p2.fetch_add(1, Ordering::SeqCst);
-        })
+        .start_hold(
+            &backend,
+            || {},
+            |_| {},
+            move || {
+                p2.fetch_add(1, Ordering::SeqCst);
+            },
+        )
         .await
         .unwrap();
     assert_eq!(start2, PttStartOutcome::StartedDeferred);
@@ -260,7 +279,10 @@ async fn min_ptt_duration_silently_discards_short_accidental_taps() {
     let asr_calls = AtomicUsize::new(0);
 
     // Ultra-short 120ms tap (< 250ms): silently discarded, zero ASR call, never enters submap.
-    let _ = ptt.start_hold(&backend, || {}, |_| {}, || {}).await.unwrap();
+    let _ = ptt
+        .start_hold(&backend, || {}, |_| {}, || {})
+        .await
+        .unwrap();
     let res = ptt.stop_hold(&backend).await.unwrap();
     match res {
         PttStopAction::TooShort { duration_ms } => assert_eq!(duration_ms, 120),
@@ -276,7 +298,10 @@ async fn min_ptt_duration_silently_discards_short_accidental_taps() {
 
     // Normal 300ms hold (>= 250ms): proceeds to ASR.
     backend.set_next_duration_ms(300);
-    let _ = ptt.start_hold(&backend, || {}, |_| {}, || {}).await.unwrap();
+    let _ = ptt
+        .start_hold(&backend, || {}, |_| {}, || {})
+        .await
+        .unwrap();
     match ptt.stop_hold(&backend).await.unwrap() {
         PttStopAction::Recorded(rec, _) => {
             asr_calls.fetch_add(1, Ordering::SeqCst);
@@ -318,7 +343,10 @@ async fn m27_ptt_session_transfers_duck_lease_without_flapping_and_restores_on_d
     let backend = MockCaptureBackend::new(400, 120);
 
     // 1. PTT start ducks Brave -> stop hands duck_lease to caller -> ZERO mid-turn restore!
-    let _ = ptt.start_hold(&backend, || {}, |_| {}, || {}).await.unwrap();
+    let _ = ptt
+        .start_hold(&backend, || {}, |_| {}, || {})
+        .await
+        .unwrap();
     ducker.flush_sync();
     assert_eq!(ducker.active_count(), 1);
     assert_eq!(*mock.calls.lock().unwrap(), vec![(1408, 18)]);
@@ -343,7 +371,10 @@ async fn m27_ptt_session_transfers_duck_lease_without_flapping_and_restores_on_d
 
     // 2. Short tap (<120ms) or Cancel immediately drops lease and restores volume!
     backend.set_next_duration_ms(40);
-    let _ = ptt.start_hold(&backend, || {}, |_| {}, || {}).await.unwrap();
+    let _ = ptt
+        .start_hold(&backend, || {}, |_| {}, || {})
+        .await
+        .unwrap();
     ducker.flush_sync();
     assert!(matches!(
         ptt.stop_hold(&backend).await.unwrap(),
@@ -356,7 +387,6 @@ async fn m27_ptt_session_transfers_duck_lease_without_flapping_and_restores_on_d
         vec![(1408, 18), (1408, 100), (1408, 18), (1408, 100)]
     );
 }
-
 
 #[tokio::test]
 async fn awaiting_followup_raii_guard_and_submap_never_stick_on_drop() {
@@ -382,7 +412,10 @@ async fn awaiting_followup_raii_guard_and_submap_never_stick_on_drop() {
 
         assert!(awaiting_flag.load(Ordering::SeqCst));
         assert!(ui.snapshot().awaiting_followup);
-        assert_eq!(ui.current_state(), orca::ui_state::UiPresenceState::Listening);
+        assert_eq!(
+            ui.current_state(),
+            orca::ui_state::UiPresenceState::Listening
+        );
         assert_eq!(submap.active_count(), 1);
         // H3: Simulate `duplex off` cancelling follow-up without bumping UI generation:
         // guard drop MUST transition state back from `Listening` to `Idle`!
@@ -418,7 +451,6 @@ async fn awaiting_followup_raii_guard_and_submap_never_stick_on_drop() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
-
 #[tokio::test]
 async fn m7a_wake_duck_lease_never_leaks_across_wake_ptt_cancel_and_timeout() {
     struct MockDuckBackend {
@@ -452,15 +484,20 @@ async fn m7a_wake_duck_lease_never_leaks_across_wake_ptt_cancel_and_timeout() {
 
     // 1. Wake detected -> PTT hold starts -> wake_hold releases -> PTT short-tap ends:
     //    ZERO mid-transition volume flapping and ZERO leaked ref-count!
-    assert!(wake_hold
-        .acquire_with_watchdog_if(&submap, &ducker, Duration::from_secs(10), || true, || {})
-        .await);
+    assert!(
+        wake_hold
+            .acquire_with_watchdog_if(&submap, &ducker, Duration::from_secs(10), || true, || {})
+            .await
+    );
     ducker.flush_sync();
     assert_eq!(ducker.active_count(), 1);
     assert_eq!(submap.active_count(), 1);
     assert_eq!(*mock.calls.lock().unwrap(), vec![(1408, 18)]);
 
-    let _ = ptt.start_hold(&backend, || {}, |_| {}, || {}).await.unwrap();
+    let _ = ptt
+        .start_hold(&backend, || {}, |_| {}, || {})
+        .await
+        .unwrap();
     assert_eq!(ducker.active_count(), 2);
     // Mirrors `handle_ptt_start`: release wake hold AFTER PTT acquired its own duck lease.
     wake_hold.release().await;
@@ -481,9 +518,11 @@ async fn m7a_wake_duck_lease_never_leaks_across_wake_ptt_cancel_and_timeout() {
     // 2. Wake detected -> PTT toggle starts -> wake_hold releases -> PTT toggle stops:
     //    ZERO flapping and ZERO leak!
     mock.calls.lock().unwrap().clear();
-    assert!(wake_hold
-        .acquire_with_watchdog_if(&submap, &ducker, Duration::from_secs(10), || true, || {})
-        .await);
+    assert!(
+        wake_hold
+            .acquire_with_watchdog_if(&submap, &ducker, Duration::from_secs(10), || true, || {})
+            .await
+    );
     ducker.flush_sync();
     assert_eq!(ducker.active_count(), 1);
 
@@ -504,9 +543,11 @@ async fn m7a_wake_duck_lease_never_leaks_across_wake_ptt_cancel_and_timeout() {
 
     // 3. Wake detected -> cancel / CaptureAborted (`wake_hold.release()`) restores cleanly!
     mock.calls.lock().unwrap().clear();
-    assert!(wake_hold
-        .acquire_with_watchdog_if(&submap, &ducker, Duration::from_secs(10), || true, || {})
-        .await);
+    assert!(
+        wake_hold
+            .acquire_with_watchdog_if(&submap, &ducker, Duration::from_secs(10), || true, || {})
+            .await
+    );
     ducker.flush_sync();
     assert_eq!(ducker.active_count(), 1);
     wake_hold.release().await;
@@ -517,9 +558,11 @@ async fn m7a_wake_duck_lease_never_leaks_across_wake_ptt_cancel_and_timeout() {
 
     // 4. Wake detected -> SegmentReady handoff preserves lease with zero flap until turn ends!
     mock.calls.lock().unwrap().clear();
-    assert!(wake_hold
-        .acquire_with_watchdog_if(&submap, &ducker, Duration::from_secs(10), || true, || {})
-        .await);
+    assert!(
+        wake_hold
+            .acquire_with_watchdog_if(&submap, &ducker, Duration::from_secs(10), || true, || {})
+            .await
+    );
     ducker.flush_sync();
     assert_eq!(ducker.active_count(), 1);
     let handed_off = wake_hold.take_duck_lease_and_release_submap(&ducker).await;
@@ -537,17 +580,19 @@ async fn m7a_wake_duck_lease_never_leaks_across_wake_ptt_cancel_and_timeout() {
     mock.calls.lock().unwrap().clear();
     let timed_out = Arc::new(AtomicBool::new(false));
     let timed_out_cb = Arc::clone(&timed_out);
-    assert!(wake_hold
-        .acquire_with_watchdog_if(
-            &submap,
-            &ducker,
-            Duration::from_millis(50),
-            || true,
-            move || {
-                timed_out_cb.store(true, Ordering::SeqCst);
-            },
-        )
-        .await);
+    assert!(
+        wake_hold
+            .acquire_with_watchdog_if(
+                &submap,
+                &ducker,
+                Duration::from_millis(50),
+                || true,
+                move || {
+                    timed_out_cb.store(true, Ordering::SeqCst);
+                },
+            )
+            .await
+    );
     ducker.flush_sync();
     assert_eq!(ducker.active_count(), 1);
     tokio::time::sleep(Duration::from_millis(120)).await;
@@ -570,17 +615,25 @@ async fn m7a_wake_duck_lease_never_leaks_across_wake_ptt_cancel_and_timeout() {
             || {},
         )
         .await;
-    assert!(!raced, "raced acquire after submap.enter() must abort cleanly");
+    assert!(
+        !raced,
+        "raced acquire after submap.enter() must abort cleanly"
+    );
     ducker.flush_sync();
     assert_eq!(ducker.active_count(), 0);
     assert_eq!(submap.active_count(), 0);
     assert!(mock.calls.lock().unwrap().is_empty());
 
-    assert!(wake_hold
-        .acquire_with_watchdog_if(&submap, &ducker, Duration::from_secs(10), || true, || {})
-        .await);
+    assert!(
+        wake_hold
+            .acquire_with_watchdog_if(&submap, &ducker, Duration::from_secs(10), || true, || {})
+            .await
+    );
     ducker.flush_sync();
-    assert!(!wake_hold.release_if_generation(1).await, "stale generation must not release newer hold");
+    assert!(
+        !wake_hold.release_if_generation(1).await,
+        "stale generation must not release newer hold"
+    );
     assert_eq!(ducker.active_count(), 1);
     assert_eq!(submap.active_count(), 1);
     wake_hold.release().await;
@@ -588,7 +641,6 @@ async fn m7a_wake_duck_lease_never_leaks_across_wake_ptt_cancel_and_timeout() {
     assert_eq!(ducker.active_count(), 0);
     assert_eq!(submap.active_count(), 0);
 }
-
 
 #[tokio::test]
 async fn r2_finding_19_cancel_active_capture_epoch_and_wake_hold_release() {
@@ -605,15 +657,17 @@ async fn r2_finding_19_cancel_active_capture_epoch_and_wake_hold_release() {
         !wake_hold.release_returning_was_active().await,
         "releasing an idle wake hold must return false"
     );
-    assert!(wake_hold
-        .acquire_with_watchdog_if(
-            &submap,
-            &ducker,
-            Duration::from_secs(10),
-            || wake.current_cancel_epoch() == epoch1,
-            || {},
-        )
-        .await);
+    assert!(
+        wake_hold
+            .acquire_with_watchdog_if(
+                &submap,
+                &ducker,
+                Duration::from_secs(10),
+                || wake.current_cancel_epoch() == epoch1,
+                || {},
+            )
+            .await
+    );
     assert!(
         wake_hold.release_returning_was_active().await,
         "releasing an active wake hold on Escape/cancel must return true"
@@ -622,17 +676,18 @@ async fn r2_finding_19_cancel_active_capture_epoch_and_wake_hold_release() {
 
     // Stale epoch after cancel prevents re-acquiring a raced wake hold.
     let _epoch2 = wake.cancel_active_capture();
-    assert!(!wake_hold
-        .acquire_with_watchdog_if(
-            &submap,
-            &ducker,
-            Duration::from_secs(10),
-            || wake.current_cancel_epoch() == epoch1,
-            || {},
-        )
-        .await);
+    assert!(
+        !wake_hold
+            .acquire_with_watchdog_if(
+                &submap,
+                &ducker,
+                Duration::from_secs(10),
+                || wake.current_cancel_epoch() == epoch1,
+                || {},
+            )
+            .await
+    );
 }
-
 
 #[tokio::test]
 async fn v021_wake_hold_state_is_active_tracks_lifecycle() {
@@ -657,44 +712,50 @@ async fn v021_wake_hold_state_is_active_tracks_lifecycle() {
     assert!(!wake_hold.is_active());
 
     // Rejected acquisition must never flip is_active.
-    assert!(!wake_hold
-        .acquire_with_watchdog_if(&submap, &ducker, Duration::from_secs(5), || false, || {})
-        .await);
+    assert!(
+        !wake_hold
+            .acquire_with_watchdog_if(&submap, &ducker, Duration::from_secs(5), || false, || {})
+            .await
+    );
     assert!(!wake_hold.is_active());
 
     // Successful acquisition -> true; explicit release -> false.
-    assert!(wake_hold
-        .acquire_with_watchdog_if(&submap, &ducker, Duration::from_secs(5), || true, || {})
-        .await);
+    assert!(
+        wake_hold
+            .acquire_with_watchdog_if(&submap, &ducker, Duration::from_secs(5), || true, || {})
+            .await
+    );
     assert!(wake_hold.is_active());
     wake_hold.release().await;
     assert!(!wake_hold.is_active());
 
     // Handoff via take_duck_lease_and_release_submap -> false.
-    assert!(wake_hold
-        .acquire_with_watchdog_if(&submap, &ducker, Duration::from_secs(5), || true, || {})
-        .await);
+    assert!(
+        wake_hold
+            .acquire_with_watchdog_if(&submap, &ducker, Duration::from_secs(5), || true, || {})
+            .await
+    );
     assert!(wake_hold.is_active());
-    let lease = wake_hold
-        .take_duck_lease_and_release_submap(&ducker)
-        .await;
+    let lease = wake_hold.take_duck_lease_and_release_submap(&ducker).await;
     assert!(!wake_hold.is_active());
     drop(lease);
 
     // Watchdog expiry -> false.
     let timed_out = Arc::new(AtomicBool::new(false));
     let flag = Arc::clone(&timed_out);
-    assert!(wake_hold
-        .acquire_with_watchdog_if(
-            &submap,
-            &ducker,
-            Duration::from_millis(25),
-            || true,
-            move || {
-                flag.store(true, Ordering::SeqCst);
-            },
-        )
-        .await);
+    assert!(
+        wake_hold
+            .acquire_with_watchdog_if(
+                &submap,
+                &ducker,
+                Duration::from_millis(25),
+                || true,
+                move || {
+                    flag.store(true, Ordering::SeqCst);
+                },
+            )
+            .await
+    );
     assert!(wake_hold.is_active());
     for _ in 0..40 {
         if !wake_hold.is_active() && timed_out.load(Ordering::SeqCst) {
@@ -705,4 +766,3 @@ async fn v021_wake_hold_state_is_active_tracks_lifecycle() {
     assert!(timed_out.load(Ordering::SeqCst));
     assert!(!wake_hold.is_active());
 }
-

@@ -201,7 +201,8 @@ fn extract_stored_zip_entry(
             zip_bytes[offset + 20],
             zip_bytes[offset + 21],
         ]) as usize;
-        let name_len = u16::from_le_bytes([zip_bytes[offset + 26], zip_bytes[offset + 27]]) as usize;
+        let name_len =
+            u16::from_le_bytes([zip_bytes[offset + 26], zip_bytes[offset + 27]]) as usize;
         let extra_len =
             u16::from_le_bytes([zip_bytes[offset + 28], zip_bytes[offset + 29]]) as usize;
         let name_start = offset + 30;
@@ -210,8 +211,8 @@ fn extract_stored_zip_entry(
         if data_end > zip_bytes.len() {
             break;
         }
-        let entry_name = std::str::from_utf8(&zip_bytes[name_start..name_start + name_len])
-            .unwrap_or("");
+        let entry_name =
+            std::str::from_utf8(&zip_bytes[name_start..name_start + name_len]).unwrap_or("");
         let matches_voice = entry_name == voice_name || entry_name == target_with_ext;
 
         if method == 0 {
@@ -314,8 +315,12 @@ pub fn split_for_phonemization(text: &str) -> Vec<TextSegment> {
         let next = chars.get(i + 1).copied();
 
         let is_internal_numeric_punct = match ch {
-            '.' => prev.is_some_and(|c| c.is_ascii_digit()) && next.is_some_and(|c| c.is_ascii_digit()),
-            ':' => prev.is_some_and(|c| c.is_ascii_digit()) && next.is_some_and(|c| c.is_ascii_digit()),
+            '.' => {
+                prev.is_some_and(|c| c.is_ascii_digit()) && next.is_some_and(|c| c.is_ascii_digit())
+            }
+            ':' => {
+                prev.is_some_and(|c| c.is_ascii_digit()) && next.is_some_and(|c| c.is_ascii_digit())
+            }
             ',' => {
                 prev.is_some_and(|c| c.is_ascii_digit())
                     && chars
@@ -457,7 +462,9 @@ impl PersistentEspeak {
         let mut line = String::new();
         let n = tokio::time::timeout(ESPEAK_IO_TIMEOUT, stdout.read_line(&mut line))
             .await
-            .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "espeak-ng init read"))??;
+            .map_err(|_| {
+                std::io::Error::new(std::io::ErrorKind::TimedOut, "espeak-ng init read")
+            })??;
         let sentinel_ipa = line.trim().to_string();
         if n == 0 || sentinel_ipa.is_empty() {
             return Err(std::io::Error::other(
@@ -1206,8 +1213,8 @@ fn rule_based_word_g2p(word: &str) -> String {
                     'q' => out.push('k'),
                     'r' => out.push('ɹ'),
                     'x' => out.push_str("ks"),
-                    'b' | 'd' | 'f' | 'h' | 'k' | 'l' | 'm' | 'n' | 'p' | 's' | 't' | 'v'
-                    | 'w' | 'z' => out.push(cur),
+                    'b' | 'd' | 'f' | 'h' | 'k' | 'l' | 'm' | 'n' | 'p' | 's' | 't' | 'v' | 'w'
+                    | 'z' => out.push(cur),
                     _ => {}
                 }
                 i += 1;
@@ -1363,10 +1370,7 @@ impl KokoroSessionStore {
         }
     }
 
-    fn ensure_loaded_locked(
-        &self,
-        guard: &mut KokoroSessionState,
-    ) -> Result<bool, TtsError> {
+    fn ensure_loaded_locked(&self, guard: &mut KokoroSessionState) -> Result<bool, TtsError> {
         if guard.session.is_some() {
             guard.last_used = Some(Instant::now());
             self.loaded.store(true, Ordering::Release);
@@ -1693,7 +1697,10 @@ mod tests {
         assert_eq!(toks.first(), Some(&0));
         assert_eq!(toks.last(), Some(&0));
         assert!(toks.contains(&3), "comma token ID 3 must be preserved");
-        assert!(toks.contains(&6), "question mark token ID 6 must be preserved");
+        assert!(
+            toks.contains(&6),
+            "question mark token ID 6 must be preserved"
+        );
 
         let long = "a".repeat(600);
         let clamped = tokenize_phonemes(&long);
@@ -1752,11 +1759,20 @@ mod tests {
     fn fallback_g2p_preserves_punctuation_and_numbers_in_tokens() {
         let ipa = english_fallback_g2p("Battery is 82% at 3:15 — ready?");
         assert!(ipa.contains("ˈeɪti"), "82% should expand to eighty: {ipa}");
-        assert!(ipa.contains("pəɹsˈɛnt"), "82% should include percent: {ipa}");
+        assert!(
+            ipa.contains("pəɹsˈɛnt"),
+            "82% should include percent: {ipa}"
+        );
         assert!(ipa.contains("θɹˈiː"), "3:15 should include three: {ipa}");
-        assert!(ipa.contains("fˌɪftˈiːn"), "3:15 should include fifteen: {ipa}");
+        assert!(
+            ipa.contains("fˌɪftˈiːn"),
+            "3:15 should include fifteen: {ipa}"
+        );
         assert!(ipa.contains('—'), "em-dash should be preserved: {ipa}");
-        assert!(ipa.ends_with('?'), "question mark should be preserved: {ipa}");
+        assert!(
+            ipa.ends_with('?'),
+            "question mark should be preserved: {ipa}"
+        );
 
         let tokens = tokenize_phonemes(&ipa);
         assert!(tokens.len() > 20);
@@ -1883,7 +1899,10 @@ mod tests {
         assert!(ipa1.ends_with('.'), "period must be preserved: {ipa1}");
         assert!(ipa2.contains(','), "comma must be preserved: {ipa2}");
         assert!(ipa2.contains('—'), "em-dash must be preserved: {ipa2}");
-        assert!(ipa2.ends_with('?'), "question mark must be preserved: {ipa2}");
+        assert!(
+            ipa2.ends_with('?'),
+            "question mark must be preserved: {ipa2}"
+        );
         assert!(tokenize_phonemes(&ipa1).len() > 10);
         assert!(tokenize_phonemes(&ipa2).len() > 25);
     }
@@ -1982,10 +2001,8 @@ mod tests {
 
     #[test]
     fn kokoro_lazy_load_rejects_missing_ort_dylib_and_prior_init_error() {
-        let tmp = std::env::temp_dir().join(format!(
-            "orca-kokoro-missing-ort-{}",
-            uuid::Uuid::new_v4()
-        ));
+        let tmp =
+            std::env::temp_dir().join(format!("orca-kokoro-missing-ort-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&tmp).unwrap();
         let _voices = write_minimal_kokoro_voice_pack(&tmp);
         std::fs::write(tmp.join(DEFAULT_KOKORO_MODEL), b"dummy-onnx-header").unwrap();
@@ -2080,24 +2097,23 @@ mod tests {
         assert!(engine.is_session_loaded());
 
         // Once idle >= idle_unload_secs -> drops session + trims glibc heap.
-        assert!(
-            engine
-                .store
-                .unload_if_idle_at(Instant::now() + Duration::from_secs(301))
-        );
+        assert!(engine
+            .store
+            .unload_if_idle_at(Instant::now() + Duration::from_secs(301)));
         assert!(!engine.is_session_loaded());
 
         // Subsequent synthesize transparently reloads the ONNX session.
-        let reloaded = engine.synthesize("Done.").await.expect("reloaded synthesize");
+        let reloaded = engine
+            .synthesize("Done.")
+            .await
+            .expect("reloaded synthesize");
         assert!(!reloaded.pcm_i16.is_empty());
         assert!(engine.is_session_loaded());
 
         // Clean up RAM before test returns.
-        assert!(
-            engine
-                .store
-                .unload_if_idle_at(Instant::now() + Duration::from_secs(301))
-        );
+        assert!(engine
+            .store
+            .unload_if_idle_at(Instant::now() + Duration::from_secs(301)));
         assert!(!engine.is_session_loaded());
     }
 }

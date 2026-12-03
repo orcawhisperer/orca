@@ -228,7 +228,11 @@ pub fn truncate_chars(input: &str, max_chars: usize) -> String {
 
 /// Appends a sanitized step label to `steps`, deduplicating consecutive identical labels and
 /// keeping at most `max_steps` entries.
-pub fn push_bounded_step(steps: &mut Vec<JobStep>, label: &str, max_steps: usize) -> Option<JobStep> {
+pub fn push_bounded_step(
+    steps: &mut Vec<JobStep>,
+    label: &str,
+    max_steps: usize,
+) -> Option<JobStep> {
     if max_steps == 0 {
         return None;
     }
@@ -407,7 +411,10 @@ pub(crate) fn resolve_xdg_terminal_exec_bin(explicit: Option<&Path>) -> Option<P
     if let Some(found) = find_in_path("xdg-terminal-exec") {
         return Some(found);
     }
-    for candidate in ["/usr/bin/xdg-terminal-exec", "/usr/local/bin/xdg-terminal-exec"] {
+    for candidate in [
+        "/usr/bin/xdg-terminal-exec",
+        "/usr/local/bin/xdg-terminal-exec",
+    ] {
         let p = PathBuf::from(candidate);
         if is_executable_file(&p) {
             return Some(p);
@@ -1224,10 +1231,7 @@ mod tests {
     fn summarize_response_strips_markdown_links_and_keeps_one_sentence() {
         let raw = "Found 12 `.rs` files in [src/main.rs](file:///home/orca/Work/orca/src/main.rs) and [Cargo.toml](file:///home/orca/Work/orca/Cargo.toml). Second sentence should be omitted.";
         let summary = summarize_response(raw, MAX_SUMMARY_CHARS);
-        assert_eq!(
-            summary,
-            "Found 12 .rs files in src/main.rs and Cargo.toml."
-        );
+        assert_eq!(summary, "Found 12 .rs files in src/main.rs and Cargo.toml.");
     }
 
     #[test]
@@ -1569,8 +1573,7 @@ mod tests {
             std::fs::set_permissions(bin, std::fs::Permissions::from_mode(0o755)).unwrap();
         }
 
-        let joined_path =
-            std::env::join_paths([Path::new("."), path_bin_dir.as_path()]).unwrap();
+        let joined_path = std::env::join_paths([Path::new("."), path_bin_dir.as_path()]).unwrap();
         let agy_bins = resolve_allowed_harness_binaries_with_env(
             sandbox::HarnessKind::Agy,
             Some(joined_path.as_os_str()),
@@ -1728,7 +1731,9 @@ mod tests {
             ]
         );
         // Zero `sh -c` and zero secret names or values on argv!
-        assert!(!args.iter().any(|a| a == "sh" || a == "-c" || a.contains("API_KEY")));
+        assert!(!args
+            .iter()
+            .any(|a| a == "sh" || a == "-c" || a.contains("API_KEY")));
 
         // 2. Direct xdg-terminal-exec + orca-ctl exec-session for claude.
         let (prog_c, args_c) = build_terminal_wrapper_command_with_ctl(
@@ -1765,7 +1770,11 @@ mod tests {
             None,
             Some("/usr/bin/true"),
             Path::new("/usr/local/bin/codex"),
-            &["resume".to_string(), "--".to_string(), "thread-9999".to_string()],
+            &[
+                "resume".to_string(),
+                "--".to_string(),
+                "thread-9999".to_string(),
+            ],
             None,
             Some(Path::new("/home/orca/.local/bin/orca-ctl")),
             Some(sandbox::HarnessKind::Codex),

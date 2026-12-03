@@ -525,11 +525,7 @@ pub fn parse_coredumpctl_list_json(
         let Ok(pid) = u32::try_from(pid_u64) else {
             continue;
         };
-        let exe = obj
-            .get("exe")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .trim();
+        let exe = obj.get("exe").and_then(Value::as_str).unwrap_or("").trim();
         let comm = obj
             .get("comm")
             .and_then(Value::as_str)
@@ -725,7 +721,10 @@ mod tests {
             crash_cooldown_secs: 300,
         });
         let ev = sanitize_crash_event(42, "demo", "/usr/bin/demo", "SIGSEGV").unwrap();
-        assert_eq!(disabled.evaluate_at(ev, 0, 1000), CrashTriageDecision::Disabled);
+        assert_eq!(
+            disabled.evaluate_at(ev, 0, 1000),
+            CrashTriageDecision::Disabled
+        );
 
         let enabled = CrashTriageTracker::new(&EventsConfig::default());
         let self_ev =

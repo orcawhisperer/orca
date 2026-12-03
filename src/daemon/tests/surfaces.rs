@@ -125,7 +125,6 @@ async fn announcement_queue_waits_for_active_turn_gate_and_coalesces_without_clo
     assert!(got[0].message.contains("2 background tasks finished"));
 }
 
-
 #[test]
 fn m5_open_workdir_card_confinement_enforces_allowed_workdirs() {
     let root = std::env::temp_dir().join(format!("orca-m5-wd-{}", uuid::Uuid::new_v4()));
@@ -250,7 +249,12 @@ fn m5_a2ui_auto_card_generation_and_privacy_mode_suppression() {
     assert_eq!(bad_git_payload, SurfacePayload::InfoCard);
 
     // Finding #2: ui_state::turn_uses_sensitive_grounding covers system_inspect & get_job_details!
-    for sensitive_tool in ["system_inspect", "get_job_details", "memory_save", "memory_list"] {
+    for sensitive_tool in [
+        "system_inspect",
+        "get_job_details",
+        "memory_save",
+        "memory_list",
+    ] {
         let turn = TurnRecord {
             id: "t-1".into(),
             ts_utc: "2026-11-30T00:00:00Z".into(),
@@ -361,7 +365,9 @@ fn m5_a2ui_auto_card_generation_and_privacy_mode_suppression() {
     let (audio_card, audio_payload, _) =
         build_a2ui_card_for_tool_result(&audio_res, "2 outputs.", false, &home).unwrap();
     assert_eq!(audio_card.category, "quick_control");
-    assert!(matches!(audio_payload, SurfacePayload::AudioQuickControl { ref sinks } if sinks.len() == 2));
+    assert!(
+        matches!(audio_payload, SurfacePayload::AudioQuickControl { ref sinks } if sinks.len() == 2)
+    );
     // Finding #5: RawSpeakers, unsafe PipeWire chars, and non-numeric node_id MUST be rejected!
     assert!(is_valid_audio_sink_target("42", "alsa_output.speakers"));
     assert!(!is_valid_audio_sink_target(
@@ -375,8 +381,12 @@ fn m5_a2ui_auto_card_generation_and_privacy_mode_suppression() {
     let done_card = build_timer_done_surface("Boil pasta").expect("timer done card");
     assert_eq!(done_card.category, "info_card");
     assert_eq!(done_card.title, "Timer Done");
-    assert!(serde_json::to_string(&done_card).unwrap().contains("Boil pasta"));
-    assert!(serde_json::to_string(&done_card).unwrap().contains("\"dismiss\""));
+    assert!(serde_json::to_string(&done_card)
+        .unwrap()
+        .contains("Boil pasta"));
+    assert!(serde_json::to_string(&done_card)
+        .unwrap()
+        .contains("\"dismiss\""));
 
     // Finding #10: "all" and "all timers" both match cancel-all helper.
     assert!(is_cancel_all_timers_target(Some("all")));
@@ -395,7 +405,9 @@ fn m5_a2ui_auto_card_generation_and_privacy_mode_suppression() {
             ok: true,
             exec_ms: 100,
             summary: "Rust 1.87".into(),
-            data: Some(json!({ "query": "Rust 1.87", "result": "Rust 1.87 released.", "sources": [{ "domain": "rust-lang.org" }] })),
+            data: Some(
+                json!({ "query": "Rust 1.87", "result": "Rust 1.87 released.", "sources": [{ "domain": "rust-lang.org" }] }),
+            ),
         },
         ToolResult {
             name: "screen_inspect".into(),
@@ -561,7 +573,10 @@ args = { value = "70%" }
         .unwrap();
     sync_surfaces_to_ui(&surfaces, &ui);
     assert_eq!(
-        ui.snapshot().active_glance.as_ref().map(|g| g.surface_id.as_str()),
+        ui.snapshot()
+            .active_glance
+            .as_ref()
+            .map(|g| g.surface_id.as_str()),
         Some(card.surface_id.as_str())
     );
 
@@ -581,7 +596,6 @@ args = { value = "70%" }
     let _ = std::fs::remove_dir_all(&root);
 }
 
-
 #[test]
 fn v021_surface_row_helpers_preserve_counts_beyond_eight_and_timer_done_subtitle() {
     let timers: Vec<ActiveTimer> = (1..=10)
@@ -600,10 +614,7 @@ fn v021_surface_row_helpers_preserve_counts_beyond_eight_and_timer_done_subtitle
     let timer_surface = build_timers_surface(&timer_rows).expect("timers surface");
     let timer_json = serde_json::to_string(&timer_surface).unwrap();
     assert!(timer_json.contains("Showing 8 of 10 active timers."));
-    assert_eq!(
-        timer_surface.subtitle.as_deref(),
-        Some("10 active timers")
-    );
+    assert_eq!(timer_surface.subtitle.as_deref(), Some("10 active timers"));
     assert!(matches!(
         timer_list_payload(&timer_rows),
         SurfacePayload::TimerList { timer_ids } if timer_ids.len() == 8
@@ -624,10 +635,7 @@ fn v021_surface_row_helpers_preserve_counts_beyond_eight_and_timer_done_subtitle
     let mem_surface = build_memory_list_surface(&mem_rows).expect("memory list surface");
     let mem_json = serde_json::to_string(&mem_surface).unwrap();
     assert!(mem_json.contains("Showing 8 of 11 saved memories."));
-    assert_eq!(
-        mem_surface.subtitle.as_deref(),
-        Some("11 saved memories")
-    );
+    assert_eq!(mem_surface.subtitle.as_deref(), Some("11 saved memories"));
     assert!(matches!(
         memory_list_payload(&mem_rows),
         SurfacePayload::MemoryList { memory_ids } if memory_ids.len() == 8
@@ -692,11 +700,17 @@ async fn v021_routine_run_privacy_and_taint_propagation_end_to_end() {
     );
     assert!(unredacted_reply.contains("SecretHeadset"));
     assert_eq!(
-        unredacted_steps[0].data.as_ref().and_then(|d| d.get("taint_untrusted")),
+        unredacted_steps[0]
+            .data
+            .as_ref()
+            .and_then(|d| d.get("taint_untrusted")),
         Some(&json!(true))
     );
     assert_eq!(
-        unredacted_steps[0].data.as_ref().and_then(|d| d.get("redacted")),
+        unredacted_steps[0]
+            .data
+            .as_ref()
+            .and_then(|d| d.get("redacted")),
         None
     );
 
@@ -710,18 +724,23 @@ async fn v021_routine_run_privacy_and_taint_propagation_end_to_end() {
     assert!(!redacted_reply.contains("11:22:33"));
     assert!(redacted_reply.contains("redacted in privacy mode"));
     assert_eq!(
-        redacted_steps[0].data.as_ref().and_then(|d| d.get("taint_untrusted")),
+        redacted_steps[0]
+            .data
+            .as_ref()
+            .and_then(|d| d.get("taint_untrusted")),
         Some(&json!(true))
     );
     assert_eq!(
-        redacted_steps[0].data.as_ref().and_then(|d| d.get("redacted")),
+        redacted_steps[0]
+            .data
+            .as_ref()
+            .and_then(|d| d.get("redacted")),
         Some(&json!(true))
     );
     assert!(is_privacy_sensitive_tool_result(&redacted_steps[0]));
 
     // 3. End-to-end DaemonAssistantBridge + ActionExecutor("routine_run") + LlmTurnPolicy.
-    let tmp_dir =
-        std::env::temp_dir().join(format!("orca-v021-routine-{}", Uuid::new_v4()));
+    let tmp_dir = std::env::temp_dir().join(format!("orca-v021-routine-{}", Uuid::new_v4()));
     std::fs::create_dir_all(&tmp_dir).unwrap();
     let routines_path = tmp_dir.join("routines.toml");
     std::fs::write(
@@ -793,7 +812,6 @@ args = { action = "status" }
 
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }
-
 
 #[test]
 fn wave3_refresh_usage_summary_uses_config_pricing_overrides_and_cache_telemetry() {
@@ -877,7 +895,10 @@ fn wave3_refresh_usage_summary_uses_config_pricing_overrides_and_cache_telemetry
     // Web searches   = 2 @ $0.05                      -> $0.10
     // Expected total = $5.80
     refresh_usage_summary_for(&ledger, &timers, &ui, &custom_pricing, false);
-    let summary = ui.snapshot().usage_summary.expect("usage_summary populated");
+    let summary = ui
+        .snapshot()
+        .usage_summary
+        .expect("usage_summary populated");
     assert!(
         (summary.today_est_cost_usd - 5.80).abs() < 1e-6,
         "expected config-overridden cost $5.80, got {}",
@@ -886,4 +907,3 @@ fn wave3_refresh_usage_summary_uses_config_pricing_overrides_and_cache_telemetry
 
     let _ = std::fs::remove_dir_all(&root);
 }
-

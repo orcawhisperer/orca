@@ -2806,10 +2806,7 @@ mod tests {
         assert_eq!(top.files.watch_enabled, cfg.watch_enabled);
         assert_eq!(top.files.max_watches, cfg.max_watches);
         assert_eq!(top.files.max_pdf_bytes, cfg.max_pdf_bytes);
-        assert_eq!(
-            top.files.max_text_preview_chars,
-            cfg.max_text_preview_chars
-        );
+        assert_eq!(top.files.max_text_preview_chars, cfg.max_text_preview_chars);
     }
 
     #[test]
@@ -2830,9 +2827,7 @@ mod tests {
         let cfg = EmbeddingsConfig::default();
         assert!(cfg.enabled);
         assert_eq!(cfg.models_dir, default_models_dir());
-        assert!(cfg
-            .models_dir
-            .ends_with(Path::new("orca").join("models")));
+        assert!(cfg.models_dir.ends_with(Path::new("orca").join("models")));
         assert_eq!(cfg.ort_dylib_path, default_ort_dylib_path());
         assert!(cfg.ort_dylib_path.as_os_str().is_empty());
         assert_eq!(cfg.model_filename, "bge-small-en-v1.5-int8.onnx");
@@ -3052,9 +3047,8 @@ mod tests {
             .expect("partial [tts] TOML should default idle_unload_secs");
         assert_eq!(partial_toml.tts.idle_unload_secs, 300);
 
-        let override_toml: Config =
-            toml::from_str("[tts]\nidle_unload_secs = 0\n")
-                .expect("explicit TOML override idle_unload_secs = 0");
+        let override_toml: Config = toml::from_str("[tts]\nidle_unload_secs = 0\n")
+            .expect("explicit TOML override idle_unload_secs = 0");
         assert_eq!(override_toml.tts.idle_unload_secs, 0);
     }
 
@@ -3202,7 +3196,10 @@ mod tests {
 
         for bad in ["lower_case", "BAD-NAME", "FOO=BAR", "HAS SPACE"] {
             let err = toml::from_str::<Config>(&format!("[brain]\napi_key_env = \"{bad}\"\n"));
-            assert!(err.is_err(), "expected invalid brain.api_key_env '{bad}' to fail");
+            assert!(
+                err.is_err(),
+                "expected invalid brain.api_key_env '{bad}' to fail"
+            );
         }
     }
 
@@ -3230,9 +3227,15 @@ mod tests {
             assert_eq!(decoded, tf);
         }
         assert_eq!(UsageTimeframe::from_window_days(Some(14)), None);
-        assert_eq!(UsageTimeframe::from_str("1d").unwrap(), UsageTimeframe::Today);
+        assert_eq!(
+            UsageTimeframe::from_str("1d").unwrap(),
+            UsageTimeframe::Today
+        );
         assert_eq!(UsageTimeframe::from_str("7").unwrap(), UsageTimeframe::Week);
-        assert_eq!(UsageTimeframe::from_str("30d").unwrap(), UsageTimeframe::Month);
+        assert_eq!(
+            UsageTimeframe::from_str("30d").unwrap(),
+            UsageTimeframe::Month
+        );
         assert_eq!(UsageTimeframe::from_str("0").unwrap(), UsageTimeframe::All);
         assert!(UsageTimeframe::from_str("decade").is_err());
 
@@ -3254,7 +3257,10 @@ mod tests {
             UsageTimeframe::resolve_window_days(None, Some(UsageTimeframe::All)),
             None
         );
-        assert_eq!(UsageTimeframe::resolve_window_days(Some(14), None), Some(14));
+        assert_eq!(
+            UsageTimeframe::resolve_window_days(Some(14), None),
+            Some(14)
+        );
 
         // BrowserBadgesAction canonical serde, Display, FromStr, and case-insensitive IPC decode.
         for (act, wire) in [

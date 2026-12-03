@@ -297,9 +297,9 @@ pub fn has_explicit_reset_phrase(transcript: &str) -> bool {
 
 /// Returns `true` if the assistant reply appears to end with a direct question to the user.
 pub fn reply_ends_with_question(reply: &str) -> bool {
-    let trimmed = reply.trim().trim_end_matches(|c: char| {
-        matches!(c, '"' | '\'' | ')' | ']' | '\u{201D}' | '\u{2019}')
-    });
+    let trimmed = reply
+        .trim()
+        .trim_end_matches(|c: char| matches!(c, '"' | '\'' | ')' | ']' | '\u{201D}' | '\u{2019}'));
     trimmed.ends_with('?')
 }
 
@@ -347,7 +347,10 @@ pub fn format_prior_context_hint(
 ) -> Option<String> {
     let mut parts: Vec<String> = Vec::new();
 
-    if let Some(topic) = prior_topic.map(sanitize_hint_text).filter(|s| !s.is_empty()) {
+    if let Some(topic) = prior_topic
+        .map(sanitize_hint_text)
+        .filter(|s| !s.is_empty())
+    {
         parts.push(format!("prior_topic=\"{topic}\""));
     }
 
@@ -355,13 +358,12 @@ pub fn format_prior_context_hint(
         .iter()
         .take(MAX_PRIOR_CONTEXT_JOBS)
         .filter_map(|j| {
-            let short_id: String = j
-                .id
-                .trim()
-                .chars()
-                .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
-                .take(8)
-                .collect();
+            let short_id: String =
+                j.id.trim()
+                    .chars()
+                    .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+                    .take(8)
+                    .collect();
             if short_id.is_empty() {
                 return None;
             }
@@ -382,7 +384,10 @@ pub fn format_prior_context_hint(
     if parts.is_empty() {
         None
     } else {
-        Some(format!("<prior_context>{}</prior_context>", parts.join("; ")))
+        Some(format!(
+            "<prior_context>{}</prior_context>",
+            parts.join("; ")
+        ))
     }
 }
 
@@ -466,11 +471,7 @@ impl SessionService {
 
     /// Classifies an incoming LLM turn and prepares its `thread_id`, history reset flag,
     /// and optional 1-line `<prior_context>` hint without mutating committed turn counts yet.
-    pub fn prepare_llm_turn(
-        &self,
-        transcript: &str,
-        recent_jobs: &[PriorJobHint],
-    ) -> PreparedTurn {
+    pub fn prepare_llm_turn(&self, transcript: &str, recent_jobs: &[PriorJobHint]) -> PreparedTurn {
         self.prepare_llm_turn_with_override_at(transcript, recent_jobs, None, Instant::now())
     }
 
@@ -1350,14 +1351,17 @@ mod tests {
 
     #[test]
     fn reply_question_detection_handles_trailing_punctuation_and_quotes() {
-        assert!(reply_ends_with_question("Would you like me to run tests too?"));
+        assert!(reply_ends_with_question(
+            "Would you like me to run tests too?"
+        ));
         assert!(reply_ends_with_question("Did you mean \"orca\"? "));
         assert!(!reply_ends_with_question("The capital of Peru is Lima."));
         assert!(!reply_ends_with_question("Done!"));
     }
 
     #[test]
-    fn awaiting_clarification_keeps_answers_and_choices_on_active_thread_and_skips_tainted_questions() {
+    fn awaiting_clarification_keeps_answers_and_choices_on_active_thread_and_skips_tainted_questions(
+    ) {
         let mut svc = SessionService::new(120);
         let t0 = Instant::now();
 

@@ -329,9 +329,9 @@ impl FollowupEndpointMachine {
         let pre_roll =
             AudioRingBuffer::for_duration_ms(effective_pre_roll_ms, CAPTURE_SAMPLE_RATE_HZ);
         let pre_roll_capacity = pre_roll.capacity();
-        let max_utterance_samples =
-            ((max_utterance_ms.max(VAD_FRAME_MS) as u128 * CAPTURE_SAMPLE_RATE_HZ as u128) / 1000)
-                as usize;
+        let max_utterance_samples = ((max_utterance_ms.max(VAD_FRAME_MS) as u128
+            * CAPTURE_SAMPLE_RATE_HZ as u128)
+            / 1000) as usize;
         Self {
             pre_roll,
             phase: EndpointPhase::WaitingForSpeech,
@@ -355,9 +355,9 @@ impl FollowupEndpointMachine {
         speech_end_silence_ms: u64,
         max_utterance_ms: u64,
     ) -> Self {
-        let max_post_samples =
-            ((max_utterance_ms.max(VAD_FRAME_MS) as u128 * CAPTURE_SAMPLE_RATE_HZ as u128) / 1000)
-                as usize;
+        let max_post_samples = ((max_utterance_ms.max(VAD_FRAME_MS) as u128
+            * CAPTURE_SAMPLE_RATE_HZ as u128)
+            / 1000) as usize;
         let max_recording_samples = pre_roll_samples.len().saturating_add(max_post_samples);
         Self {
             pre_roll: AudioRingBuffer::new(1),
@@ -961,16 +961,18 @@ where
         if remaining.is_zero() {
             break Ok(BargeInOutcome::Cancelled);
         }
-        let frame_res =
-            match tokio::time::timeout(remaining.min(stall_timeout), stream.next_frame(&outer_cancel))
-                .await
-            {
-                Ok(res) => res,
-                Err(_) => {
-                    warn!("Barge-in Phase 2 PipeWire capture stalled; aborting cleanly");
-                    break Ok(BargeInOutcome::Cancelled);
-                }
-            };
+        let frame_res = match tokio::time::timeout(
+            remaining.min(stall_timeout),
+            stream.next_frame(&outer_cancel),
+        )
+        .await
+        {
+            Ok(res) => res,
+            Err(_) => {
+                warn!("Barge-in Phase 2 PipeWire capture stalled; aborting cleanly");
+                break Ok(BargeInOutcome::Cancelled);
+            }
+        };
 
         let frame = match frame_res {
             Ok(Some(f)) => f,
@@ -1588,7 +1590,10 @@ mod tests {
 
         // Push 10 quiet pre-roll frames tagged 1..=10 (so pre-roll fills & wraps past 8000 samples).
         for tag in 1..=10i16 {
-            assert_eq!(m.push_frame(&tagged_frame(tag), 0.1), EndpointStep::Continue);
+            assert_eq!(
+                m.push_frame(&tagged_frame(tag), 0.1),
+                EndpointStep::Continue
+            );
             assert!(!m.is_recording());
         }
 
@@ -1600,13 +1605,19 @@ mod tests {
 
         // Sustained 4 frames (128ms) of speech latches into Recording WITH full 500ms pre-roll!
         for tag in 20..=23i16 {
-            assert_eq!(m.push_frame(&tagged_frame(tag), 0.85), EndpointStep::Continue);
+            assert_eq!(
+                m.push_frame(&tagged_frame(tag), 0.85),
+                EndpointStep::Continue
+            );
         }
         assert!(m.is_recording());
 
         // 5 more speech frames.
         for tag in 24..=28i16 {
-            assert_eq!(m.push_frame(&tagged_frame(tag), 0.9), EndpointStep::Continue);
+            assert_eq!(
+                m.push_frame(&tagged_frame(tag), 0.9),
+                EndpointStep::Continue
+            );
         }
 
         // 23 silent frames (< 750ms) -> still recording; 24th silent frame (>= 750ms) -> Complete!
@@ -1677,14 +1688,20 @@ mod tests {
         // Real sustained interrupting speech: 9 consecutive frames (288ms >= 280ms) while armed -> TRIGGERS!
         for i in 0..8 {
             assert!(
-                trigger.push_frame(&tagged_frame(200 + i), 0.85, true).is_none(),
+                trigger
+                    .push_frame(&tagged_frame(200 + i), 0.85, true)
+                    .is_none(),
                 "should not trigger before 9th frame (frame {i})"
             );
         }
         let pre_roll = trigger
             .push_frame(&tagged_frame(208), 0.85, true)
             .expect("9th sustained speech frame (>= 280ms) must trigger barge-in");
-        assert_eq!(pre_roll.len(), 8_000, "500ms pre-roll = 8000 samples at 16kHz");
+        assert_eq!(
+            pre_roll.len(),
+            8_000,
+            "500ms pre-roll = 8000 samples at 16kHz"
+        );
         assert_eq!(*pre_roll.last().unwrap(), 208);
         assert!(
             pre_roll.contains(&70) && pre_roll.contains(&200),
@@ -1874,7 +1891,10 @@ mod tests {
                 duration_ms,
             } => {
                 assert_eq!(out, wav_path);
-                assert!(duration_ms >= 500, "must include 500ms pre-roll + continuation, got {duration_ms}ms");
+                assert!(
+                    duration_ms >= 500,
+                    "must include 500ms pre-roll + continuation, got {duration_ms}ms"
+                );
                 #[cfg(unix)]
                 {
                     use std::os::unix::fs::PermissionsExt;
@@ -1985,7 +2005,11 @@ mod tests {
         frames.extend(vec![silent_frame(); 6]);
         let stopped = Arc::new(AtomicBool::new(false));
         let err = capture_followup_utterance_from_source(
-            Box::new(VecFrameSource::new(frames, Duration::ZERO, Arc::clone(&stopped))),
+            Box::new(VecFrameSource::new(
+                frames,
+                Duration::ZERO,
+                Arc::clone(&stopped),
+            )),
             VadDetector::rms_fallback(),
             &duplex_cfg,
             level_path.clone(),
@@ -1995,7 +2019,10 @@ mod tests {
         .await
         .unwrap_err();
         assert!(matches!(err, AudioError::Io(_)));
-        assert!(stopped.load(Ordering::SeqCst), "stream must be reaped on WAV write error");
+        assert!(
+            stopped.load(Ordering::SeqCst),
+            "stream must be reaped on WAV write error"
+        );
         assert_eq!(
             std::fs::read_to_string(&level_path).unwrap(),
             "0.00\n",
@@ -2232,7 +2259,10 @@ mod tests {
         // Genuine user barge-ins & short control/exit commands MUST return `false`.
         let genuine_user_barge_ins = [
             ("Stop", "Hyprland doesn't tile floating windows."),
-            ("Wait hold on", "I can see your active Brave browser window."),
+            (
+                "Wait hold on",
+                "I can see your active Brave browser window.",
+            ),
             ("Hold on", "Hold on, let me check your active Brave window."),
             ("No wait", "No wait, let me explain how Hyprland works."),
             ("Wait stop", "Wait stop and listen to the options."),

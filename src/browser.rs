@@ -225,15 +225,69 @@ pub fn sha256_hex(data: &[u8]) -> String {
         0x5be0_cd19,
     ];
     const K: [u32; 64] = [
-        0x428a_2f98, 0x7137_4491, 0xb5c0_fbcf, 0xe9b5_dba5, 0x3956_c25b, 0x59f1_11f1, 0x923f_82a4,
-        0xab1c_5ed5, 0xd807_aa98, 0x1283_5b01, 0x2431_85be, 0x550c_7dc3, 0x72be_5d74, 0x80de_b1fe,
-        0x9bdc_06a7, 0xc19b_f174, 0xe49b_69c1, 0xefbe_4786, 0x0fc1_9dc6, 0x240c_a1cc, 0x2de9_2c6f,
-        0x4a74_84aa, 0x5cb0_a9dc, 0x76f9_88da, 0x983e_5152, 0xa831_c66d, 0xb003_27c8, 0xbf59_7fc7,
-        0xc6e0_0bf3, 0xd5a7_9147, 0x06ca_6351, 0x1429_2967, 0x27b7_0a85, 0x2e1b_2138, 0x4d2c_6dfc,
-        0x5338_0d13, 0x650a_7354, 0x766a_0abb, 0x81c2_c92e, 0x9272_2c85, 0xa2bf_e8a1, 0xa81a_664b,
-        0xc24b_8b70, 0xc76c_51a3, 0xd192_e819, 0xd699_0624, 0xf40e_3585, 0x106a_a070, 0x19a4_c116,
-        0x1e37_6c08, 0x2748_774c, 0x34b0_bcb5, 0x391c_0cb3, 0x4ed8_aa4a, 0x5b9c_ca4f, 0x682e_6ff3,
-        0x748f_82ee, 0x78a5_636f, 0x84c8_7814, 0x8cc7_0208, 0x90be_fffa, 0xa450_6ceb, 0xbef9_a3f7,
+        0x428a_2f98,
+        0x7137_4491,
+        0xb5c0_fbcf,
+        0xe9b5_dba5,
+        0x3956_c25b,
+        0x59f1_11f1,
+        0x923f_82a4,
+        0xab1c_5ed5,
+        0xd807_aa98,
+        0x1283_5b01,
+        0x2431_85be,
+        0x550c_7dc3,
+        0x72be_5d74,
+        0x80de_b1fe,
+        0x9bdc_06a7,
+        0xc19b_f174,
+        0xe49b_69c1,
+        0xefbe_4786,
+        0x0fc1_9dc6,
+        0x240c_a1cc,
+        0x2de9_2c6f,
+        0x4a74_84aa,
+        0x5cb0_a9dc,
+        0x76f9_88da,
+        0x983e_5152,
+        0xa831_c66d,
+        0xb003_27c8,
+        0xbf59_7fc7,
+        0xc6e0_0bf3,
+        0xd5a7_9147,
+        0x06ca_6351,
+        0x1429_2967,
+        0x27b7_0a85,
+        0x2e1b_2138,
+        0x4d2c_6dfc,
+        0x5338_0d13,
+        0x650a_7354,
+        0x766a_0abb,
+        0x81c2_c92e,
+        0x9272_2c85,
+        0xa2bf_e8a1,
+        0xa81a_664b,
+        0xc24b_8b70,
+        0xc76c_51a3,
+        0xd192_e819,
+        0xd699_0624,
+        0xf40e_3585,
+        0x106a_a070,
+        0x19a4_c116,
+        0x1e37_6c08,
+        0x2748_774c,
+        0x34b0_bcb5,
+        0x391c_0cb3,
+        0x4ed8_aa4a,
+        0x5b9c_ca4f,
+        0x682e_6ff3,
+        0x748f_82ee,
+        0x78a5_636f,
+        0x84c8_7814,
+        0x8cc7_0208,
+        0x90be_fffa,
+        0xa450_6ceb,
+        0xbef9_a3f7,
         0xc671_78f2,
     ];
 
@@ -324,10 +378,7 @@ pub fn is_allowed_http_url(raw: &str) -> Result<String, String> {
     if trimmed.is_empty() || trimmed.len() > 2048 {
         return Err("URL must be non-empty and at most 2048 characters".to_string());
     }
-    if trimmed
-        .chars()
-        .any(|c| c.is_control() || c.is_whitespace())
-    {
+    if trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
         return Err("URL contains disallowed whitespace or control characters".to_string());
     }
     let parsed = Url::parse(trimmed).map_err(|e| format!("invalid URL '{trimmed}': {e}"))?;
@@ -402,7 +453,9 @@ pub fn detect_high_risk_action_with_context(
         return Some(url_hit);
     }
 
-    let role_lower = role.map(|r| r.trim().to_ascii_lowercase()).unwrap_or_default();
+    let role_lower = role
+        .map(|r| r.trim().to_ascii_lowercase())
+        .unwrap_or_default();
     let label_lower = label.trim().to_ascii_lowercase();
     let context_lower = context
         .map(|c| c.trim().to_ascii_lowercase())
@@ -441,9 +494,7 @@ pub fn detect_high_risk_action_with_context(
     // 4. For `click`, allow ONLY exact full-label matches for safe reversible composer-opener
     //    controls (NEVER substring matches like "Post new tweet", "Erase draft post", or
     //    "Send new message", and NEVER a blanket `role="textbox"` exemption!).
-    if op_lower == "click"
-        && is_exact_reversible_composer_label(&label_tokens, &role_lower)
-    {
+    if op_lower == "click" && is_exact_reversible_composer_label(&label_tokens, &role_lower) {
         return None;
     }
 
@@ -668,12 +719,7 @@ pub fn is_pure_menu_opener_click(op: &str, label: &str) -> bool {
     let tokens = tokenize_ascii_words(&lower);
     matches!(
         tokens.as_slice(),
-        ["more"]
-            | ["more", "options"]
-            | ["more", "actions"]
-            | ["menu"]
-            | ["options"]
-            | ["actions"]
+        ["more"] | ["more", "options"] | ["more", "actions"] | ["menu"] | ["options"] | ["actions"]
     )
 }
 
@@ -805,7 +851,9 @@ pub fn classify_high_risk_category(
     let context_lower = context
         .map(|c| c.trim().to_ascii_lowercase())
         .unwrap_or_default();
-    let role_lower = role.map(|r| r.trim().to_ascii_lowercase()).unwrap_or_default();
+    let role_lower = role
+        .map(|r| r.trim().to_ascii_lowercase())
+        .unwrap_or_default();
 
     let mut tokens = Vec::new();
     tokens.extend(tokenize_ascii_words(&label_lower));
@@ -1442,10 +1490,14 @@ pub fn validate_browser_media_args(
     let norm = action.trim().to_ascii_lowercase();
     let require_finite = |name: &str| -> Result<f64, String> {
         let Some(v) = value else {
-            return Err(format!("browser_media action '{name}' requires a numeric 'value'"));
+            return Err(format!(
+                "browser_media action '{name}' requires a numeric 'value'"
+            ));
         };
         if !v.is_finite() {
-            return Err(format!("browser_media '{name}' value must be a finite number"));
+            return Err(format!(
+                "browser_media '{name}' value must be a finite number"
+            ));
         }
         Ok(v)
     };
@@ -1961,9 +2013,7 @@ impl Drop for BrowserIndicatorGuard {
 /// so spoofed schemes, control characters, whitespace, embedded credentials, or path payloads
 /// from untrusted page contexts can never reach `ToolResult.summary` / LLM / TTS.
 pub(crate) fn validate_media_result_origin(raw: &str) -> Result<String, BrowserError> {
-    if raw.is_empty()
-        || raw.len() > 256
-        || raw.chars().any(|c| c.is_control() || c.is_whitespace())
+    if raw.is_empty() || raw.len() > 256 || raw.chars().any(|c| c.is_control() || c.is_whitespace())
     {
         return Err(BrowserError::RestrictedUrl(
             "invalid media_control origin".to_string(),
@@ -2139,45 +2189,47 @@ impl BrowserManager {
             };
             match line_res {
                 Ok(Ok(Some(line))) if line.trim().is_empty() => continue,
-                Ok(Ok(Some(line))) => match serde_json::from_str::<IncomingBridgeMessage>(&line) {
-                    Ok(IncomingBridgeMessage::Hello {
-                        v,
-                        extension_id,
-                        extension_version,
-                        browser_user_agent,
-                        capabilities,
-                    }) => {
-                        if !is_expected_extension_id(&extension_id) {
-                            warn!(
-                                extension_id = %extension_id,
-                                expected = ORCA_EXPECTED_EXTENSION_ID,
-                                "Rejected browser bridge connection with unexpected extension_id"
-                            );
-                            return;
-                        }
-                        if v != PROTOCOL_VERSION {
-                            warn!(
-                                v,
-                                expected = PROTOCOL_VERSION,
-                                "Browser bridge protocol version mismatch"
-                            );
-                        }
-                        break BrowserHello {
+                Ok(Ok(Some(line))) => {
+                    match serde_json::from_str::<IncomingBridgeMessage>(&line) {
+                        Ok(IncomingBridgeMessage::Hello {
+                            v,
                             extension_id,
                             extension_version,
                             browser_user_agent,
                             capabilities,
-                        };
+                        }) => {
+                            if !is_expected_extension_id(&extension_id) {
+                                warn!(
+                                    extension_id = %extension_id,
+                                    expected = ORCA_EXPECTED_EXTENSION_ID,
+                                    "Rejected browser bridge connection with unexpected extension_id"
+                                );
+                                return;
+                            }
+                            if v != PROTOCOL_VERSION {
+                                warn!(
+                                    v,
+                                    expected = PROTOCOL_VERSION,
+                                    "Browser bridge protocol version mismatch"
+                                );
+                            }
+                            break BrowserHello {
+                                extension_id,
+                                extension_version,
+                                browser_user_agent,
+                                capabilities,
+                            };
+                        }
+                        Ok(_) => {
+                            warn!("Rejected browser bridge connection whose first message was not hello");
+                            return;
+                        }
+                        Err(err) => {
+                            warn!(error = %err, "Rejected browser bridge connection with invalid hello JSON");
+                            return;
+                        }
                     }
-                    Ok(_) => {
-                        warn!("Rejected browser bridge connection whose first message was not hello");
-                        return;
-                    }
-                    Err(err) => {
-                        warn!(error = %err, "Rejected browser bridge connection with invalid hello JSON");
-                        return;
-                    }
-                },
+                }
                 Ok(Ok(None)) => {
                     debug!("Ignored bare browser socket probe (EOF before hello)");
                     return;
@@ -2339,7 +2391,11 @@ impl BrowserManager {
                     return;
                 }
                 if v != PROTOCOL_VERSION {
-                    warn!(v, expected = PROTOCOL_VERSION, "Browser bridge protocol version mismatch");
+                    warn!(
+                        v,
+                        expected = PROTOCOL_VERSION,
+                        "Browser bridge protocol version mismatch"
+                    );
                 }
                 info!(
                     conn_id,
@@ -2394,7 +2450,8 @@ impl BrowserManager {
                     } else {
                         let err_payload = error.unwrap_or(RpcErrorPayload {
                             code: "internal_error".to_string(),
-                            message: "extension returned ok=false without error payload".to_string(),
+                            message: "extension returned ok=false without error payload"
+                                .to_string(),
                             stale: false,
                         });
                         let mapped = if err_payload.code == "restricted_url" {
@@ -2493,10 +2550,7 @@ impl BrowserManager {
         let val = self
             .send_rpc(RpcRequestPayload::Ping { ts_ms: now_ms }, cancel)
             .await?;
-        Ok(val
-            .get("ts_ms")
-            .and_then(Value::as_i64)
-            .unwrap_or(now_ms))
+        Ok(val.get("ts_ms").and_then(Value::as_i64).unwrap_or(now_ms))
     }
 
     pub async fn list_tabs(
@@ -2511,7 +2565,10 @@ impl BrowserManager {
         Ok(parsed.tabs)
     }
 
-    pub async fn get_active_tab(&self, cancel: &CancellationToken) -> Result<BrowserTab, BrowserError> {
+    pub async fn get_active_tab(
+        &self,
+        cancel: &CancellationToken,
+    ) -> Result<BrowserTab, BrowserError> {
         let val = self
             .send_rpc(RpcRequestPayload::GetActiveTab, cancel)
             .await?;
@@ -2564,9 +2621,8 @@ impl BrowserManager {
             Some(wait_ms) if wait_ms > 0 => {
                 base_timeout_ms.max(wait_ms.saturating_add(NAVIGATE_RPC_HEADROOM_MS))
             }
-            None if active => {
-                base_timeout_ms.max(DEFAULT_NAVIGATE_WAIT_MS.saturating_add(NAVIGATE_RPC_HEADROOM_MS))
-            }
+            None if active => base_timeout_ms
+                .max(DEFAULT_NAVIGATE_WAIT_MS.saturating_add(NAVIGATE_RPC_HEADROOM_MS)),
             _ => base_timeout_ms,
         };
         let val = self
@@ -2831,9 +2887,7 @@ impl BrowserManager {
                 tab_id: inspected.tab_id,
                 origin: inspected.origin.clone(),
                 action_summary: format!("Click badge #{num}: {}", inspected.label.trim()),
-                risk_reason: format!(
-                    "Badge target matches sensitive action keyword '{keyword}'"
-                ),
+                risk_reason: format!("Badge target matches sensitive action keyword '{keyword}'"),
             };
             let approved = requester
                 .request_approval(req, cancel)
@@ -3056,13 +3110,13 @@ impl BrowserManager {
         }
 
         let matched = if let Some(tid) = tab_id {
-            tabs.into_iter().find(|t| t.tab_id == tid).ok_or_else(|| {
-                BrowserError::Rpc {
+            tabs.into_iter()
+                .find(|t| t.tab_id == tid)
+                .ok_or_else(|| BrowserError::Rpc {
                     code: "tab_not_found".to_string(),
                     message: format!("No open browser tab has tab_id {tid}."),
                     stale: false,
-                }
-            })?
+                })?
         } else if let Some(raw_q) = query.map(str::trim).filter(|s| !s.is_empty()) {
             let needle = raw_q.to_lowercase();
             let extra_hosts = brand_query_domains(&needle);
@@ -3167,13 +3221,12 @@ impl BrowserManager {
         value: Option<f64>,
         cancel: &CancellationToken,
     ) -> Result<BrowserMediaResult, BrowserError> {
-        let (canon_action, clean_value) = validate_browser_media_args(action, value).map_err(
-            |message| BrowserError::Rpc {
+        let (canon_action, clean_value) =
+            validate_browser_media_args(action, value).map_err(|message| BrowserError::Rpc {
                 code: "invalid_request".to_string(),
                 message,
                 stale: false,
-            },
-        )?;
+            })?;
 
         if let Some(tid) = tab_id {
             return self
@@ -3213,8 +3266,7 @@ impl BrowserManager {
                     .await
                 {
                     Ok(res) => return Ok(res),
-                    Err(err)
-                        if matches!(&err, BrowserError::Rpc { code, .. } if code == "target_not_found") =>
+                    Err(err) if matches!(&err, BrowserError::Rpc { code, .. } if code == "target_not_found") =>
                     {
                         last_not_found = Some(err);
                     }
@@ -3592,7 +3644,8 @@ impl BrowserManager {
                     action_log: Vec::new(),
                 });
             }
-            let safe_url = is_allowed_http_url(raw_start_url).map_err(BrowserError::RestrictedUrl)?;
+            let safe_url =
+                is_allowed_http_url(raw_start_url).map_err(BrowserError::RestrictedUrl)?;
             let host_label = host_label_from_url(&safe_url);
             self.emit_activity(Some(format!("Opening {host_label}…")));
 
@@ -3721,7 +3774,9 @@ impl BrowserManager {
                         if unchanged_wait_streak >= MAX_UNCHANGED_STREAK {
                             return Ok(BrowserGoalOutcome {
                                 status: "blocked".to_string(),
-                                summary: "Stopped: the page stayed unchanged after 3 consecutive waits.".to_string(),
+                                summary:
+                                    "Stopped: the page stayed unchanged after 3 consecutive waits."
+                                        .to_string(),
                                 steps: steps_executed,
                                 decisions_made,
                                 final_url,
@@ -4157,25 +4212,33 @@ impl BrowserManager {
                     .iter()
                     .find(|a| a.kind == "scroll_down")
                     .cloned()
-                    .or_else(|| can_scroll_down.then(|| synthetic_scroll_action("scroll_down", Some(560)))),
+                    .or_else(|| {
+                        can_scroll_down.then(|| synthetic_scroll_action("scroll_down", Some(560)))
+                    }),
                 "scroll_up" => snap
                     .actions
                     .iter()
                     .find(|a| a.kind == "scroll_up")
                     .cloned()
-                    .or_else(|| can_scroll_up.then(|| synthetic_scroll_action("scroll_up", Some(-560)))),
+                    .or_else(|| {
+                        can_scroll_up.then(|| synthetic_scroll_action("scroll_up", Some(-560)))
+                    }),
                 "scroll_top" => snap
                     .actions
                     .iter()
                     .find(|a| a.kind == "scroll_top")
                     .cloned()
-                    .or_else(|| can_scroll_top.then(|| synthetic_scroll_action("scroll_top", None))),
+                    .or_else(|| {
+                        can_scroll_top.then(|| synthetic_scroll_action("scroll_top", None))
+                    }),
                 "scroll_bottom" => snap
                     .actions
                     .iter()
                     .find(|a| a.kind == "scroll_bottom")
                     .cloned()
-                    .or_else(|| can_scroll_bottom.then(|| synthetic_scroll_action("scroll_bottom", None))),
+                    .or_else(|| {
+                        can_scroll_bottom.then(|| synthetic_scroll_action("scroll_bottom", None))
+                    }),
                 _ => None,
             };
 
@@ -4372,7 +4435,8 @@ impl BrowserManager {
             let suppress_false_menu_approval =
                 keyword_hit.is_none() && is_pure_menu_opener_click(&op, &chosen.label);
             let effective_model_high_risk = model_high_risk && !suppress_false_menu_approval;
-            let is_high_risk = is_mutating_op && (effective_model_high_risk || keyword_hit.is_some());
+            let is_high_risk =
+                is_mutating_op && (effective_model_high_risk || keyword_hit.is_some());
             let action_category = classify_high_risk_category(
                 &op,
                 &chosen.label,
@@ -4623,7 +4687,9 @@ impl BrowserManager {
                     Err(err) => {
                         return Ok(BrowserGoalOutcome {
                             status: "denied".to_string(),
-                            summary: format!("Could not request approval for {action_summary}: {err}"),
+                            summary: format!(
+                                "Could not request approval for {action_summary}: {err}"
+                            ),
                             steps: steps_executed,
                             decisions_made,
                             final_url,
@@ -4707,7 +4773,11 @@ impl BrowserManager {
                     None
                 },
                 delta_y: if matches!(op.as_str(), "scroll_down" | "scroll_up") {
-                    Some(chosen.delta_y.unwrap_or(if op == "scroll_down" { 560 } else { -560 }))
+                    Some(
+                        chosen
+                            .delta_y
+                            .unwrap_or(if op == "scroll_down" { 560 } else { -560 }),
+                    )
                 } else {
                     None
                 },
@@ -4721,8 +4791,10 @@ impl BrowserManager {
                     consecutive_stale_retries = 0;
                     type_text_cache.clear();
                     if freshly_approved_click {
-                        approved_destructive_scope =
-                            Some(ApprovedActionScope::new(snap.origin.clone(), action_category));
+                        approved_destructive_scope = Some(ApprovedActionScope::new(
+                            snap.origin.clone(),
+                            action_category,
+                        ));
                     }
                     if !act_res.url.is_empty() {
                         final_url = Some(act_res.url.clone());
@@ -4829,7 +4901,9 @@ impl BrowserManager {
 
         Ok(BrowserGoalOutcome {
             status: "blocked".to_string(),
-            summary: format!("Stopped after reaching the maximum budget of {max_steps} browser steps."),
+            summary: format!(
+                "Stopped after reaching the maximum budget of {max_steps} browser steps."
+            ),
             steps: steps_executed,
             decisions_made,
             final_url,
@@ -4985,7 +5059,9 @@ impl BrowserManager {
             //    (preferring an exact path-prefix match, then an already-active tab).
             if let Some(existing) = tabs
                 .iter()
-                .filter(|t| is_allowed_http_url(&t.url).is_ok() && same_host_family(&t.url, safe_url))
+                .filter(|t| {
+                    is_allowed_http_url(&t.url).is_ok() && same_host_family(&t.url, safe_url)
+                })
                 .max_by_key(|t| {
                     (
                         u8::from(url_matches_target_host_and_path(&t.url, safe_url)),
@@ -5156,12 +5232,10 @@ pub async fn write_wayland_clipboard(text: String) -> Result<(), String> {
         Ok(())
     };
 
-    timeout(WL_COPY_TIMEOUT, io_fut)
-        .await
-        .map_err(|_| {
-            let _ = child.start_kill();
-            "wl-copy timed out after 2s".to_string()
-        })?
+    timeout(WL_COPY_TIMEOUT, io_fut).await.map_err(|_| {
+        let _ = child.start_kill();
+        "wl-copy timed out after 2s".to_string()
+    })?
 }
 
 fn synthetic_scroll_action(kind: &str, delta_y: Option<i32>) -> SnapshotAction {
@@ -5367,23 +5441,8 @@ pub fn goal_is_compose_or_draft(goal: &str) -> bool {
         "typing",
     ];
     const COMPOSE_NOUNS: &[&str] = &[
-        "email",
-        "emails",
-        "mail",
-        "gmail",
-        "message",
-        "messages",
-        "body",
-        "subject",
-        "post",
-        "tweet",
-        "reply",
-        "draft",
-        "compose",
-        "composer",
-        "letter",
-        "note",
-        "comment",
+        "email", "emails", "mail", "gmail", "message", "messages", "body", "subject", "post",
+        "tweet", "reply", "draft", "compose", "composer", "letter", "note", "comment",
     ];
     let has_verb = tokens.iter().any(|t| COMPOSE_VERBS.contains(t));
     let has_noun = tokens.iter().any(|t| COMPOSE_NOUNS.contains(t));
@@ -5540,8 +5599,10 @@ fn best_compose_text_target(type_map: &HashMap<String, SnapshotAction>) -> Optio
 }
 
 fn same_host_family(url_a: &str, url_b: &str) -> bool {
-    let (Some(a), Some(b)) = (normalize_host_for_match(url_a), normalize_host_for_match(url_b))
-    else {
+    let (Some(a), Some(b)) = (
+        normalize_host_for_match(url_a),
+        normalize_host_for_match(url_b),
+    ) else {
         return false;
     };
     if a == b {
@@ -5737,10 +5798,7 @@ pub fn install_native_host_in_home(
     host_bin_path: &Path,
     home: &Path,
 ) -> Result<InstallNativeHostReport, BrowserError> {
-    let expanded_bin = if let Some(rest) = host_bin_path
-        .to_string_lossy()
-        .strip_prefix("~/")
-    {
+    let expanded_bin = if let Some(rest) = host_bin_path.to_string_lossy().strip_prefix("~/") {
         home.join(rest)
     } else {
         host_bin_path.to_path_buf()
@@ -6081,7 +6139,13 @@ fn sanitize_untrusted_control_chars(raw: &str, keep_newlines: bool) -> String {
 fn sanitize_fallback_reason(raw: &str, max_chars: usize) -> String {
     let cleaned: String = raw
         .chars()
-        .map(|c| if c.is_control() || matches!(c, '<' | '>') { ' ' } else { c })
+        .map(|c| {
+            if c.is_control() || matches!(c, '<' | '>') {
+                ' '
+            } else {
+                c
+            }
+        })
         .collect::<String>()
         .split_whitespace()
         .collect::<Vec<_>>()
@@ -6216,10 +6280,7 @@ fn build_browser_step_fallback_request(
     }
 }
 
-fn parse_bool_or_unit_prob(
-    obj: &serde_json::Map<String, Value>,
-    key: &str,
-) -> Result<f64, String> {
+fn parse_bool_or_unit_prob(obj: &serde_json::Map<String, Value>, key: &str) -> Result<f64, String> {
     let val = obj
         .get(key)
         .ok_or_else(|| format!("missing required boolean field '{key}'"))?;
@@ -6287,8 +6348,8 @@ fn parse_browser_step_fallback_json(
         .map(str::trim)
         .unwrap_or(trimmed);
 
-    let val: Value = serde_json::from_str(unwrapped)
-        .map_err(|e| format!("malformed browser step JSON: {e}"))?;
+    let val: Value =
+        serde_json::from_str(unwrapped).map_err(|e| format!("malformed browser step JSON: {e}"))?;
     let obj = val
         .as_object()
         .ok_or_else(|| "browser step JSON must be an object".to_string())?;
@@ -6514,15 +6575,17 @@ fn append_deterministic_screenshot_fallback_reasons(
     let has_login = matches!(
         url_hit,
         Some("login page" | "sign-in page" | "oauth authorization page")
-    ) || tokens
-        .iter()
-        .any(|t| matches!(*t, "password" | "passcode" | "login" | "signin" | "2fa" | "otp"))
-        || tokens.windows(2).any(|w| {
-            matches!(
-                (w[0], w[1]),
-                ("sign", "in") | ("log", "in") | ("verification", "code")
-            )
-        });
+    ) || tokens.iter().any(|t| {
+        matches!(
+            *t,
+            "password" | "passcode" | "login" | "signin" | "2fa" | "otp"
+        )
+    }) || tokens.windows(2).any(|w| {
+        matches!(
+            (w[0], w[1]),
+            ("sign", "in") | ("log", "in") | ("verification", "code")
+        )
+    });
 
     let has_confirm_modal = tokens.windows(3).any(|w| {
         matches!(
@@ -6679,7 +6742,10 @@ mod tests {
 
         assert_eq!(report.extension_id, CANONICAL_EXTENSION_ID);
         assert_eq!(report.manifest_paths.len(), 3);
-        assert_eq!(report.host_binary, root.join(".local/bin/orca-browser-host"));
+        assert_eq!(
+            report.host_binary,
+            root.join(".local/bin/orca-browser-host")
+        );
 
         for path in &report.manifest_paths {
             assert!(path.is_file(), "manifest missing: {}", path.display());
@@ -6690,7 +6756,9 @@ mod tests {
             assert_eq!(parsed["type"], "stdio");
             assert_eq!(
                 parsed["path"],
-                root.join(".local/bin/orca-browser-host").to_string_lossy().as_ref()
+                root.join(".local/bin/orca-browser-host")
+                    .to_string_lossy()
+                    .as_ref()
             );
             assert_eq!(
                 parsed["allowed_origins"][0],
@@ -6891,10 +6959,7 @@ mod tests {
         (format!("http://{addr}"), hits)
     }
 
-    async fn spawn_mock_extension<F>(
-        sock_path: PathBuf,
-        handler: F,
-    ) -> tokio::task::JoinHandle<()>
+    async fn spawn_mock_extension<F>(sock_path: PathBuf, handler: F) -> tokio::task::JoinHandle<()>
     where
         F: Fn(Value) -> Value + Send + Sync + 'static,
     {
@@ -6914,7 +6979,8 @@ mod tests {
             w.write_all(format!("{hello}\n").as_bytes()).await.unwrap();
             w.flush().await.unwrap();
 
-            while let Ok(Some(line)) = read_bounded_socket_line(&mut br, MAX_SOCKET_LINE_BYTES).await
+            while let Ok(Some(line)) =
+                read_bounded_socket_line(&mut br, MAX_SOCKET_LINE_BYTES).await
             {
                 let req: Value = serde_json::from_str(&line).unwrap();
                 let resp = handler(req);
@@ -6948,7 +7014,11 @@ mod tests {
             .await
             .unwrap();
 
-        let dir_mode = fs::metadata(sock.parent().unwrap()).unwrap().permissions().mode() & 0o777;
+        let dir_mode = fs::metadata(sock.parent().unwrap())
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
         let sock_mode = fs::metadata(&sock).unwrap().permissions().mode() & 0o777;
         assert_eq!(dir_mode, 0o700);
         assert_eq!(sock_mode, 0o600);
@@ -7180,7 +7250,11 @@ mod tests {
         assert_eq!(out.status, "done");
         assert_eq!(out.steps, 1);
         assert_eq!(act_count.load(Ordering::SeqCst), 1);
-        assert_eq!(gem_hits.load(Ordering::SeqCst), 0, "click->done MUST use 0 generative calls");
+        assert_eq!(
+            gem_hits.load(Ordering::SeqCst),
+            0,
+            "click->done MUST use 0 generative calls"
+        );
         assert!(!out.approval_requested);
         assert!(approval.requests.lock().unwrap().is_empty());
 
@@ -7353,7 +7427,9 @@ mod tests {
         {
             let reqs = deny_gate.requests.lock().unwrap();
             assert_eq!(reqs.len(), 1);
-            assert!(reqs[0].risk_reason.contains("payment/checkout form detected"));
+            assert!(reqs[0]
+                .risk_reason
+                .contains("payment/checkout form detected"));
         }
 
         // 2. Approve -> executes act, then done!
@@ -7820,8 +7896,12 @@ mod tests {
 
         // 2. If `inspect_badge` returns stale_snapshot / error, `click_badge` MUST fail closed
         //    with ZERO `click_badge` RPCs sent!
-        let stale = mgr.click_badge(None, 9, Some(&MockApproval::new(true)), &cancel).await;
-        assert!(matches!(stale, Err(BrowserError::Rpc { ref code, stale: true, .. }) if code == "stale_snapshot"));
+        let stale = mgr
+            .click_badge(None, 9, Some(&MockApproval::new(true)), &cancel)
+            .await;
+        assert!(
+            matches!(stale, Err(BrowserError::Rpc { ref code, stale: true, .. }) if code == "stale_snapshot")
+        );
         assert_eq!(click_calls.load(Ordering::SeqCst), 0);
         assert_eq!(inspect_calls.load(Ordering::SeqCst), 3);
 
@@ -7892,7 +7972,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn h4_select_reanchor_preserves_option_preapproval_type_text_and_mutated_dom_aborts_approval() {
+    async fn h4_select_reanchor_preserves_option_preapproval_type_text_and_mutated_dom_aborts_approval(
+    ) {
         let dir = std::env::temp_dir().join(format!("orca-br-h4-{}", uuid::Uuid::new_v4()));
         let sock = dir.join("browser.sock");
         let cfg = BrowserConfig {
@@ -7907,7 +7988,8 @@ mod tests {
 
         // Build snapshot with 2 options on the SAME select node_id=3 AND a high-risk textbox node_id=4.
         let make_select_snap = |epoch: u64, mutate_guard: bool| {
-            let mut snap = sample_snapshot("https://shop.example.com/ship", "Shipping", epoch, false);
+            let mut snap =
+                sample_snapshot("https://shop.example.com/ship", "Shipping", epoch, false);
             snap.actions.push(SnapshotAction {
                 id: "s1".to_string(),
                 kind: "select".to_string(),
@@ -8073,12 +8155,9 @@ mod tests {
                 "is_prompt_injection": { "noul": 0.01, "confidence": 0.99 }
             }
         });
-        let (dec_base2, _) = spawn_mock_http_sequence(vec![
-            select_dec.clone(),
-            select_dec.clone(),
-            select_dec,
-        ])
-        .await;
+        let (dec_base2, _) =
+            spawn_mock_http_sequence(vec![select_dec.clone(), select_dec.clone(), select_dec])
+                .await;
         let dec2 = DecisionClient::with_base_url(
             DecisionsConfig::default(),
             Some("k".into()),
@@ -8207,13 +8286,21 @@ mod tests {
         }
         {
             let mut bad_probe = UnixStream::connect(&sock).await.unwrap();
-            let _ = bad_probe.write_all(b"{\"v\":1,\"type\":\"pong\",\"id\":\"x\",\"ts_ms\":1}\n").await;
+            let _ = bad_probe
+                .write_all(b"{\"v\":1,\"type\":\"pong\",\"id\":\"x\",\"ts_ms\":1}\n")
+                .await;
             let _ = bad_probe.flush().await;
         }
         tokio::time::sleep(Duration::from_millis(60)).await;
 
-        assert!(mgr.is_connected(), "bare probe must never evict active connection");
-        let tabs = mgr.list_tabs(true, &CancellationToken::new()).await.unwrap();
+        assert!(
+            mgr.is_connected(),
+            "bare probe must never evict active connection"
+        );
+        let tabs = mgr
+            .list_tabs(true, &CancellationToken::new())
+            .await
+            .unwrap();
         assert!(tabs.is_empty());
         assert_eq!(*transitions.lock().unwrap(), vec![true]);
 
@@ -8234,7 +8321,10 @@ mod tests {
 
         // 1. Relative host binary path MUST be rejected cleanly.
         let rel_err = install_native_host_in_home(Path::new("./orca-browser-host"), &root);
-        assert!(rel_err.is_err(), "relative host binary path must be rejected");
+        assert!(
+            rel_err.is_err(),
+            "relative host binary path must be rejected"
+        );
 
         // 2. Pre-existing symlink at manifest path MUST be atomically replaced without modifying
         //    or chmodding the decoy target!
@@ -8258,7 +8348,10 @@ mod tests {
             "decoy symlink target permissions must remain untouched"
         );
         let link_meta = fs::symlink_metadata(&manifest_link).unwrap();
-        assert!(!link_meta.file_type().is_symlink(), "manifest must now be a regular file");
+        assert!(
+            !link_meta.file_type().is_symlink(),
+            "manifest must now be a regular file"
+        );
         assert_eq!(link_meta.permissions().mode() & 0o777, 0o600);
 
         let _ = fs::remove_dir_all(&root);
@@ -8267,9 +8360,12 @@ mod tests {
     #[test]
     fn m25_draft_vs_publish_high_risk_detector_and_context_formatting() {
         // Drafting into non-credential textboxes is reversible (NO ApprovalOverlay).
-        assert!(detect_high_risk_action_for_op("type_text", "Post text", Some("textbox")).is_none());
         assert!(
-            detect_high_risk_action_for_op("type_text", "Tweet composer", Some("textbox")).is_none()
+            detect_high_risk_action_for_op("type_text", "Post text", Some("textbox")).is_none()
+        );
+        assert!(
+            detect_high_risk_action_for_op("type_text", "Tweet composer", Some("textbox"))
+                .is_none()
         );
         assert!(
             detect_high_risk_action_for_op("type_text", "Search YouTube", Some("searchbox"))
@@ -8347,8 +8443,14 @@ mod tests {
                 "click on role='textbox' label='{spoofed}' MUST require ApprovalOverlay"
             );
             assert!(
-                detect_high_risk_action_with_context("click", spoofed, Some("searchbox"), None, None)
-                    .is_some(),
+                detect_high_risk_action_with_context(
+                    "click",
+                    spoofed,
+                    Some("searchbox"),
+                    None,
+                    None
+                )
+                .is_some(),
                 "click on role='searchbox' label='{spoofed}' MUST require ApprovalOverlay"
             );
         }
@@ -8371,40 +8473,34 @@ mod tests {
         }
 
         // 3. Nearby `context` containing irreversible action MUST gate benign labels like "Continue"!
-        assert!(
-            detect_high_risk_action_with_context(
-                "click",
-                "Continue",
-                Some("button"),
-                Some("Delete Account"),
-                None,
-            )
-            .is_some()
-        );
-        assert!(
-            detect_high_risk_action_with_context(
-                "click",
-                "Compose post",
-                Some("button"),
-                Some("Delete Account"),
-                None,
-            )
-            .is_some()
-        );
+        assert!(detect_high_risk_action_with_context(
+            "click",
+            "Continue",
+            Some("button"),
+            Some("Delete Account"),
+            None,
+        )
+        .is_some());
+        assert!(detect_high_risk_action_with_context(
+            "click",
+            "Compose post",
+            Some("button"),
+            Some("Delete Account"),
+            None,
+        )
+        .is_some());
 
         // 4. Sensitive URL paths (/checkout, /login, /oauth, /billing, /payment, /account/delete)
         //    and expanded credential/card labels ("Security code", "Expiration date", "IBAN", "PIN")
         //    MUST ALWAYS require ApprovalOverlay even for `type_text`!
-        assert!(
-            detect_high_risk_action_with_context(
-                "type_text",
-                "Security code",
-                Some("textbox"),
-                None,
-                Some("https://shop.example.com/checkout"),
-            )
-            .is_some()
-        );
+        assert!(detect_high_risk_action_with_context(
+            "type_text",
+            "Security code",
+            Some("textbox"),
+            None,
+            Some("https://shop.example.com/checkout"),
+        )
+        .is_some());
         for sensitive_field in [
             "Security code",
             "Expiration date",
@@ -8680,8 +8776,15 @@ mod tests {
         assert!(clicked_nodes.lock().unwrap().is_empty());
         {
             let inds = indicator_events.lock().unwrap();
-            assert!(inds.contains(&(true, Some(10))), "expected target highlight on node 10: {inds:?}");
-            assert_eq!(inds.last(), Some(&(false, None)), "indicator MUST tear down on exit: {inds:?}");
+            assert!(
+                inds.contains(&(true, Some(10))),
+                "expected target highlight on node 10: {inds:?}"
+            );
+            assert_eq!(
+                inds.last(),
+                Some(&(false, None)),
+                "indicator MUST tear down on exit: {inds:?}"
+            );
         }
         assert_eq!(activities.lock().unwrap().last(), Some(&None));
 
@@ -8715,7 +8818,10 @@ mod tests {
         assert_eq!(publish_out.status, "denied");
         assert!(publish_out.approval_requested);
         assert_eq!(deny_gate.requests.lock().unwrap().len(), 1);
-        assert!(clicked_nodes.lock().unwrap().is_empty(), "denied Post click MUST NOT execute");
+        assert!(
+            clicked_nodes.lock().unwrap().is_empty(),
+            "denied Post click MUST NOT execute"
+        );
 
         shutdown.cancel();
         ext.abort();
@@ -8874,16 +8980,23 @@ mod tests {
         let copied_buf = Arc::new(Mutex::new(String::new()));
         let cb = Arc::clone(&copied_buf);
         let copy_res = mgr
-            .copy_page_to_clipboard_with_writer(None, &CancellationToken::new(), move |txt| async move {
-                *cb.lock().unwrap() = txt;
-                Ok(())
-            })
+            .copy_page_to_clipboard_with_writer(
+                None,
+                &CancellationToken::new(),
+                move |txt| async move {
+                    *cb.lock().unwrap() = txt;
+                    Ok(())
+                },
+            )
             .await
             .unwrap();
         assert!(copy_res.copied);
         assert_eq!(copy_res.char_count, 34);
         assert_eq!(copy_res.origin, "https://docs.cloud.google.com");
-        assert_eq!(*copied_buf.lock().unwrap(), "Full extracted documentation text.");
+        assert_eq!(
+            *copied_buf.lock().unwrap(),
+            "Full extracted documentation text."
+        );
 
         // 4. `switch_tab` matches query "spotify" -> focuses tab 19!
         let sw_res = mgr
@@ -9201,19 +9314,43 @@ mod tests {
         assert!(!is_pure_menu_opener_click("type_text", "More"));
 
         assert_eq!(
-            classify_high_risk_category("click", "Delete", Some("menuitem"), None, Some("https://x.com/home")),
+            classify_high_risk_category(
+                "click",
+                "Delete",
+                Some("menuitem"),
+                None,
+                Some("https://x.com/home")
+            ),
             HighRiskCategory::Delete
         );
         assert_eq!(
-            classify_high_risk_category("click", "Buy Now", Some("button"), None, Some("https://x.com/home")),
+            classify_high_risk_category(
+                "click",
+                "Buy Now",
+                Some("button"),
+                None,
+                Some("https://x.com/home")
+            ),
             HighRiskCategory::Purchase
         );
         assert_eq!(
-            classify_high_risk_category("click", "Sign in", Some("button"), None, Some("https://x.com/home")),
+            classify_high_risk_category(
+                "click",
+                "Sign in",
+                Some("button"),
+                None,
+                Some("https://x.com/home")
+            ),
             HighRiskCategory::Auth
         );
         assert_eq!(
-            classify_high_risk_category("click", "Confirm", Some("button"), None, Some("https://x.com/checkout")),
+            classify_high_risk_category(
+                "click",
+                "Confirm",
+                Some("button"),
+                None,
+                Some("https://x.com/checkout")
+            ),
             HighRiskCategory::Purchase
         );
 
@@ -9440,17 +9577,27 @@ mod tests {
         );
         assert_eq!(clicked_nodes.lock().unwrap().as_slice(), &[101, 201, 301]);
         assert!(
-            del_out.action_log.iter().any(|l| l.contains("step 1: click button 'More' -> page_changed=true")),
+            del_out
+                .action_log
+                .iter()
+                .any(|l| l.contains("step 1: click button 'More' -> page_changed=true")),
             "expected enriched page_changed log for step 1: {:?}",
             del_out.action_log
         );
         assert!(
-            del_out.action_log.iter().any(|l| l.contains("step 2: click menuitem 'Delete' -> page_changed=true")),
+            del_out
+                .action_log
+                .iter()
+                .any(|l| l.contains("step 2: click menuitem 'Delete' -> page_changed=true")),
             "expected enriched page_changed log for step 2: {:?}",
             del_out.action_log
         );
         assert!(
-            del_out.action_log.iter().any(|l| l.contains("step 3: click button 'Delete' (in dialog) -> page_changed=true")),
+            del_out
+                .action_log
+                .iter()
+                .any(|l| l
+                    .contains("step 3: click button 'Delete' (in dialog) -> page_changed=true")),
             "expected enriched dialog + page_changed log for step 3: {:?}",
             del_out.action_log
         );
@@ -9613,10 +9760,16 @@ mod tests {
                         Some(target_id) => {
                             let vol = match action.as_str() {
                                 "volume_set" => val.unwrap_or(100.0).round() as u8,
-                                "volume_adjust" => (50.0 + val.unwrap_or(0.0)).clamp(0.0, 100.0).round() as u8,
+                                "volume_adjust" => {
+                                    (50.0 + val.unwrap_or(0.0)).clamp(0.0, 100.0).round() as u8
+                                }
                                 _ => 100,
                             };
-                            let speed = if action == "speed" { val.unwrap_or(1.0) } else { 1.0 };
+                            let speed = if action == "speed" {
+                                val.unwrap_or(1.0)
+                            } else {
+                                1.0
+                            };
                             json!({
                                 "v": 1, "type": "response", "id": id, "ok": true,
                                 "result": {
@@ -9644,7 +9797,13 @@ mod tests {
         // 1. `tab_query: Some("youtube")` MUST prefer the AUDIBLE YouTube tab (tab 12) over
         //    the non-audible YouTube tab (tab 11), even across windows!
         let yt_res = mgr
-            .media_control(None, Some("youtube"), "volume_set", Some(100.0), &CancellationToken::new())
+            .media_control(
+                None,
+                Some("youtube"),
+                "volume_set",
+                Some(100.0),
+                &CancellationToken::new(),
+            )
             .await
             .unwrap();
         assert_eq!(yt_res.tab_id, 12);
@@ -9687,13 +9846,17 @@ mod tests {
             .media_control(None, None, "explode", None, &CancellationToken::new())
             .await
             .unwrap_err();
-        assert!(matches!(bad_action, BrowserError::Rpc { ref code, .. } if code == "invalid_request"));
+        assert!(
+            matches!(bad_action, BrowserError::Rpc { ref code, .. } if code == "invalid_request")
+        );
 
         let missing_val = mgr
             .media_control(None, None, "volume_set", None, &CancellationToken::new())
             .await
             .unwrap_err();
-        assert!(matches!(missing_val, BrowserError::Rpc { ref code, .. } if code == "invalid_request"));
+        assert!(
+            matches!(missing_val, BrowserError::Rpc { ref code, .. } if code == "invalid_request")
+        );
         assert_eq!(recorded_media_rpcs.lock().unwrap().len(), 3);
 
         shutdown.cancel();
@@ -9837,7 +10000,13 @@ mod tests {
         // of the audible unrelated news tab (20), fall back from homepage (21) on `target_not_found`
         // to the watch tab (22), AND clamp extreme returned numeric values!
         let res = mgr
-            .media_control(None, Some("youtube"), "volume_set", Some(100.0), &CancellationToken::new())
+            .media_control(
+                None,
+                Some("youtube"),
+                "volume_set",
+                Some(100.0),
+                &CancellationToken::new(),
+            )
             .await
             .unwrap();
         assert_eq!(res.tab_id, 22);
@@ -9853,7 +10022,9 @@ mod tests {
             .media_control(Some(90), None, "mute", None, &CancellationToken::new())
             .await
             .unwrap_err();
-        assert!(matches!(bad_act, BrowserError::Rpc { ref code, .. } if code == "invalid_response"));
+        assert!(
+            matches!(bad_act, BrowserError::Rpc { ref code, .. } if code == "invalid_response")
+        );
 
         // Audit #2: Spoofed origin with control chars MUST be rejected!
         let bad_origin = mgr
@@ -9985,18 +10156,35 @@ mod tests {
 
         // 1. "close the YouTube tab" resolves tab_id=11 and sends exact #241 wire payload.
         let close_res = mgr
-            .tab_control("close_tab", None, Some("youtube"), false, false, &CancellationToken::new())
+            .tab_control(
+                "close_tab",
+                None,
+                Some("youtube"),
+                false,
+                false,
+                &CancellationToken::new(),
+            )
             .await
             .unwrap();
         assert_eq!(close_res.action, "close_tab");
         assert_eq!(close_res.tab_id, 11);
-        assert_eq!(close_res.closed_origin.as_deref(), Some("https://www.youtube.com"));
+        assert_eq!(
+            close_res.closed_origin.as_deref(),
+            Some("https://www.youtube.com")
+        );
         assert_eq!(close_res.remaining_tabs, Some(2));
         assert_eq!(close_res.origin, "https://www.youtube.com");
 
         // 2. "mute the Twitter tab" resolves tab_id=10 via title match and sends exact payload.
         let mute_res = mgr
-            .tab_control("mute_tab", None, Some("twitter"), false, false, &CancellationToken::new())
+            .tab_control(
+                "mute_tab",
+                None,
+                Some("twitter"),
+                false,
+                false,
+                &CancellationToken::new(),
+            )
             .await
             .unwrap();
         assert_eq!(mute_res.action, "mute_tab");
@@ -10005,14 +10193,28 @@ mod tests {
 
         // 3. Pinned Gmail tab refuses close_tab when force_pinned=false with code="pinned_tab".
         let pinned_err = mgr
-            .tab_control("close_tab", None, Some("gmail"), false, false, &CancellationToken::new())
+            .tab_control(
+                "close_tab",
+                None,
+                Some("gmail"),
+                false,
+                false,
+                &CancellationToken::new(),
+            )
             .await
             .unwrap_err();
         assert!(matches!(pinned_err, BrowserError::Rpc { ref code, .. } if code == "pinned_tab"));
 
         // 4. Direct active-tab go_back omits tab_id.
         let back_res = mgr
-            .tab_control("go_back", None, None, false, false, &CancellationToken::new())
+            .tab_control(
+                "go_back",
+                None,
+                None,
+                false,
+                false,
+                &CancellationToken::new(),
+            )
             .await
             .unwrap();
         assert_eq!(back_res.action, "go_back");
@@ -10034,20 +10236,50 @@ mod tests {
 
         // 5. Validation & spoofed response defenses.
         assert!(mgr
-            .tab_control("delete_all_tabs", None, None, false, false, &CancellationToken::new())
+            .tab_control(
+                "delete_all_tabs",
+                None,
+                None,
+                false,
+                false,
+                &CancellationToken::new()
+            )
             .await
             .is_err());
         assert!(mgr
-            .tab_control("close_tab", Some(0), None, false, false, &CancellationToken::new())
+            .tab_control(
+                "close_tab",
+                Some(0),
+                None,
+                false,
+                false,
+                &CancellationToken::new()
+            )
             .await
             .is_err());
         let bad_act = mgr
-            .tab_control("reload_tab", Some(90), None, false, false, &CancellationToken::new())
+            .tab_control(
+                "reload_tab",
+                Some(90),
+                None,
+                false,
+                false,
+                &CancellationToken::new(),
+            )
             .await
             .unwrap_err();
-        assert!(matches!(bad_act, BrowserError::Rpc { ref code, .. } if code == "invalid_response"));
+        assert!(
+            matches!(bad_act, BrowserError::Rpc { ref code, .. } if code == "invalid_response")
+        );
         let bad_origin = mgr
-            .tab_control("reload_tab", Some(91), None, false, false, &CancellationToken::new())
+            .tab_control(
+                "reload_tab",
+                Some(91),
+                None,
+                false,
+                false,
+                &CancellationToken::new(),
+            )
             .await
             .unwrap_err();
         assert!(matches!(bad_origin, BrowserError::RestrictedUrl(_)));
@@ -10260,7 +10492,8 @@ mod tests {
 
         // 4. Verify `navigate` grants at least `wait_complete_ms + 3000ms` RPC timeout even when
         //    `config.rpc_timeout_ms` is tiny (200ms).
-        let dir2 = std::env::temp_dir().join(format!("orca-br-m7a-headroom-{}", uuid::Uuid::new_v4()));
+        let dir2 =
+            std::env::temp_dir().join(format!("orca-br-m7a-headroom-{}", uuid::Uuid::new_v4()));
         let sock2 = dir2.join("browser.sock");
         let cfg2 = BrowserConfig {
             socket_path: Some(sock2.to_string_lossy().into_owned()),
@@ -10311,7 +10544,12 @@ mod tests {
         wait_connected(&mgr2).await;
 
         let nav_ok = mgr2
-            .navigate(Some(9), "https://mail.google.com/", 500, &CancellationToken::new())
+            .navigate(
+                Some(9),
+                "https://mail.google.com/",
+                500,
+                &CancellationToken::new(),
+            )
             .await
             .unwrap();
         assert_eq!(nav_ok.url, "https://mail.google.com/mail/u/0/#inbox");
@@ -10325,14 +10563,20 @@ mod tests {
     #[tokio::test]
     async fn m7a_gmail_compose_guard_never_types_into_ask_gmail_and_waits_for_mounting_dialog() {
         // 1. Pure unit invariants on compose-vs-searchbox helpers & dialog context formatting.
-        assert!(goal_is_compose_or_draft("Open Gmail, click Compose, and type Hello world"));
-        assert!(goal_is_compose_or_draft("Draft an email saying Hello world"));
+        assert!(goal_is_compose_or_draft(
+            "Open Gmail, click Compose, and type Hello world"
+        ));
+        assert!(goal_is_compose_or_draft(
+            "Draft an email saying Hello world"
+        ));
         assert!(goal_is_compose_or_draft("Write a message saying Hi"));
         assert!(goal_is_compose_or_draft("Reply with Thanks"));
         assert!(goal_is_compose_or_draft("Send an email to bob@example.com"));
         assert!(!goal_is_compose_or_draft("Search Gmail for invoices"));
         assert!(!goal_is_compose_or_draft("Find the email from Alice"));
-        assert!(!goal_is_compose_or_draft("Ask Gmail when my flight departs"));
+        assert!(!goal_is_compose_or_draft(
+            "Ask Gmail when my flight departs"
+        ));
         assert!(!goal_is_compose_or_draft("Scroll to the bottom"));
 
         assert!(is_composer_opener_label("Compose"));
@@ -11172,16 +11416,9 @@ mod tests {
         ));
 
         // WhatsApp Web with Bob's unfocused non-dialog chat composer -> MUST keep "Search or start new chat" visible!
-        let wa_search = make_text_action(
-            "e1",
-            10,
-            "textbox",
-            "Search or start new chat",
-            None,
-            false,
-        );
-        let bob_composer =
-            make_text_action("e2", 20, "textbox", "Type a message", None, false);
+        let wa_search =
+            make_text_action("e1", 10, "textbox", "Search or start new chat", None, false);
+        let bob_composer = make_text_action("e2", 20, "textbox", "Type a message", None, false);
         assert!(is_search_or_ai_bar(&wa_search));
         assert!(!has_active_compose_text_target(
             "send a message to Alice saying I'm late",
@@ -11198,16 +11435,14 @@ mod tests {
 
         // X home inline non-dialog unfocused composer -> MUST keep "Search" visible!
         let x_search = make_text_action("e1", 11, "searchbox", "Search", None, false);
-        let x_inline =
-            make_text_action("e2", 21, "textbox", "What is happening?!", None, false);
+        let x_inline = make_text_action("e2", 21, "textbox", "What is happening?!", None, false);
         assert!(!has_active_compose_text_target(
             "reply to Alice's post saying Congrats",
             &[x_search.clone(), x_inline.clone()]
         ));
 
         // Once the inline composer IS focused (`focused == true`), search filtering activates!
-        let bob_focused =
-            make_text_action("e2", 20, "textbox", "Type a message", None, true);
+        let bob_focused = make_text_action("e2", 20, "textbox", "Type a message", None, true);
         assert!(has_active_compose_text_target(
             "send a message to Alice saying I'm late",
             &[wa_search, bob_focused]
@@ -11467,7 +11702,13 @@ mod tests {
 
         // SW2: media_control with tab_query MUST also prioritize score over active/audible URL match!
         let media_res = mgr
-            .media_control(None, Some("figma"), "pause", None, &CancellationToken::new())
+            .media_control(
+                None,
+                Some("figma"),
+                "pause",
+                None,
+                &CancellationToken::new(),
+            )
             .await
             .unwrap();
         assert_eq!(
@@ -12101,7 +12342,12 @@ mod tests {
                     let snap = if step == 0 {
                         sample_snapshot("https://docs.example.com/page2", "Wrong page", 1, false)
                     } else {
-                        sample_snapshot("https://docs.example.com/page1", "Back on Page 1", 2, false)
+                        sample_snapshot(
+                            "https://docs.example.com/page1",
+                            "Back on Page 1",
+                            2,
+                            false,
+                        )
                     };
                     json!({ "v": 1, "type": "response", "id": id, "ok": true, "result": snap })
                 }
@@ -12268,7 +12514,9 @@ mod tests {
             .unwrap();
         assert_eq!(out_ask.status, "blocked");
         assert_eq!(out_ask.steps, 0);
-        assert!(out_ask.summary.contains("Which recipient should I message?"));
+        assert!(out_ask
+            .summary
+            .contains("Which recipient should I message?"));
         assert_eq!(act_count.load(Ordering::SeqCst), 0);
 
         shutdown.cancel();
@@ -12278,8 +12526,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn run_goal_json_fallback_high_risk_send_triggers_approval_overlay_and_deterministic_safety()
-    {
+    async fn run_goal_json_fallback_high_risk_send_triggers_approval_overlay_and_deterministic_safety(
+    ) {
         let dir =
             std::env::temp_dir().join(format!("orca-br-fallback-risk-{}", uuid::Uuid::new_v4()));
         let sock = dir.join("browser.sock");
@@ -12374,7 +12622,9 @@ mod tests {
             let reqs = deny_gate.requests.lock().unwrap();
             assert_eq!(reqs.len(), 1);
             assert_eq!(reqs[0].origin, "https://mail.google.com");
-            assert!(reqs[0].risk_reason.contains("Matches high-risk label 'send'"));
+            assert!(reqs[0]
+                .risk_reason
+                .contains("Matches high-risk label 'send'"));
             assert!(reqs[0]
                 .risk_reason
                 .contains("gated by deterministic high-risk check"));
@@ -12421,10 +12671,14 @@ mod tests {
         };
         step.click_targets
             .insert("1".to_string(), "1: button 'Continue'".to_string());
-        step.select_targets
-            .insert("1:1".to_string(), "1:1: select 'Currency' -> 'USD'".to_string());
-        step.select_targets
-            .insert("1:2".to_string(), "1:2: select 'Currency' -> 'EUR'".to_string());
+        step.select_targets.insert(
+            "1:1".to_string(),
+            "1:1: select 'Currency' -> 'USD'".to_string(),
+        );
+        step.select_targets.insert(
+            "1:2".to_string(),
+            "1:2: select 'Currency' -> 'EUR'".to_string(),
+        );
 
         let mut select_map = HashMap::new();
         select_map.insert(
@@ -12515,8 +12769,12 @@ mod tests {
         .is_err());
 
         // Deterministic screenshot fallback catches checkout/payment page cues
-        let mut checkout_snap =
-            sample_snapshot("https://shop.example.com/checkout", "Enter credit card number", 1, true);
+        let mut checkout_snap = sample_snapshot(
+            "https://shop.example.com/checkout",
+            "Enter credit card number",
+            1,
+            true,
+        );
         checkout_snap.title = "Checkout".to_string();
         let mut reasons = Vec::new();
         append_deterministic_screenshot_fallback_reasons(&checkout_snap, &mut reasons);
@@ -12526,7 +12784,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn run_goal_json_fallback_keeps_step1_recent_actions_escaped_inside_untrusted_page_on_step2() {
+    async fn run_goal_json_fallback_keeps_step1_recent_actions_escaped_inside_untrusted_page_on_step2(
+    ) {
         let dir = std::env::temp_dir().join(format!(
             "orca-br-fallback-recent-actions-{}",
             uuid::Uuid::new_v4()
@@ -12654,7 +12913,9 @@ mod tests {
     async fn hello_handshake_rejects_foreign_and_empty_extension_ids_without_evicting_active() {
         assert!(is_expected_extension_id(ORCA_EXPECTED_EXTENSION_ID));
         assert!(!is_expected_extension_id(""));
-        assert!(!is_expected_extension_id("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"));
+        assert!(!is_expected_extension_id(
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        ));
         assert!(!is_expected_extension_id(
             " impkpchfibifmcehmadlbcgchiaccean "
         ));

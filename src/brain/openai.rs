@@ -28,8 +28,7 @@ use crate::brain::types::{
     BrainCapabilities, BrainError, BrainJsonOutput, BrainJsonRequest, BrainRoundMessage,
     BrainRoundOutput, BrainRoundRequest, BrainStopReason, BrainTextOutput, BrainToolCall,
     BrainToolDeclaration, BrainToolResult, BrainUsage, BrainVisionOutput, BrainVisionRequest,
-    BrainWebSearchOutput, BrainWebSearchRequest, BrainWebSource, CachingMode,
-    ModelInfo,
+    BrainWebSearchOutput, BrainWebSearchRequest, BrainWebSource, CachingMode, ModelInfo,
 };
 use crate::brain::{
     build_provider_http_client, extract_api_error_message, is_loopback_base_url,
@@ -241,8 +240,8 @@ fn build_bearer_header(raw_key: &str) -> Result<HeaderValue, BrainError> {
     if key.chars().any(|c| c.is_control() || c.is_whitespace()) {
         return Err(BrainError::InvalidApiKeyFormat);
     }
-    let mut header =
-        HeaderValue::from_str(&format!("Bearer {key}")).map_err(|_| BrainError::InvalidApiKeyFormat)?;
+    let mut header = HeaderValue::from_str(&format!("Bearer {key}"))
+        .map_err(|_| BrainError::InvalidApiKeyFormat)?;
     header.set_sensitive(true);
     Ok(header)
 }
@@ -369,7 +368,10 @@ fn normalize_openai_strict_json_schema(schema: &Value) -> Value {
             }
             "anyOf" | "oneOf" | "allOf" => {
                 if let Some(arr) = v.as_array() {
-                    let normalized = arr.iter().map(normalize_openai_strict_json_schema).collect();
+                    let normalized = arr
+                        .iter()
+                        .map(normalize_openai_strict_json_schema)
+                        .collect();
                     out.insert(k.clone(), Value::Array(normalized));
                 }
             }
@@ -1293,7 +1295,10 @@ fn is_empty_responses_message_item(item: &Value) -> bool {
                         matches!(
                             p.get("type").and_then(Value::as_str),
                             Some("output_text" | "text" | "input_text")
-                        ) && p.get("text").and_then(Value::as_str).is_none_or(str::is_empty)
+                        ) && p
+                            .get("text")
+                            .and_then(Value::as_str)
+                            .is_none_or(str::is_empty)
                     })
                 })
         }
@@ -1602,7 +1607,8 @@ impl OpenAiResponsesStreamState {
                     .unwrap_or_default();
 
                 // Preserve streamed arguments if the done item omitted or left `arguments` empty.
-                let final_args = if item.get("type").and_then(Value::as_str) == Some("function_call")
+                let final_args = if item.get("type").and_then(Value::as_str)
+                    == Some("function_call")
                 {
                     let done_args = item
                         .get("arguments")
@@ -1705,10 +1711,8 @@ impl OpenAiResponsesStreamState {
                                 .get(&idx)
                                 .map(|s| s.accumulated_args.clone())
                                 .unwrap_or_default();
-                            let prev_received_delta = self
-                                .items
-                                .get(&idx)
-                                .is_some_and(|s| s.received_text_delta);
+                            let prev_received_delta =
+                                self.items.get(&idx).is_some_and(|s| s.received_text_delta);
                             let mut merged_item = out_item.clone();
                             let final_args = if merged_item.get("type").and_then(Value::as_str)
                                 == Some("function_call")
@@ -2298,7 +2302,12 @@ impl BrainProvider for OpenAiCompatProvider {
         let timeout = self.request_timeout();
         let deadline = tokio::time::Instant::now() + timeout;
         let mut resp = match self
-            .send_chat_request(auth.as_ref(), &Value::Object(body.clone()), deadline, cancel)
+            .send_chat_request(
+                auth.as_ref(),
+                &Value::Object(body.clone()),
+                deadline,
+                cancel,
+            )
             .await
         {
             Ok(r) => r,
@@ -2720,7 +2729,11 @@ impl BrainProvider for OpenAiCompatProvider {
         let suggestions = if available_ids.is_empty() {
             "no models advertised by /v1/models".to_string()
         } else {
-            available_ids.into_iter().take(5).collect::<Vec<_>>().join(", ")
+            available_ids
+                .into_iter()
+                .take(5)
+                .collect::<Vec<_>>()
+                .join(", ")
         };
         Err(BrainError::ModelNotFound {
             model: self.normalized_model.clone(),
@@ -2803,7 +2816,8 @@ fn round_messages_to_chat_messages(
                     }
                 } else if !text.is_empty() || !tool_calls.is_empty() {
                     let mut assistant_obj = Map::new();
-                    assistant_obj.insert("role".to_string(), Value::String("assistant".to_string()));
+                    assistant_obj
+                        .insert("role".to_string(), Value::String("assistant".to_string()));
                     if !text.is_empty() {
                         assistant_obj.insert("content".to_string(), Value::String(text.clone()));
                     } else {
@@ -3183,9 +3197,7 @@ fn parse_chat_completion_response(val: &Value) -> Result<ParsedChatCompletion, B
         })?;
 
     let msg = choice.get("message");
-    let text = msg
-        .map(extract_chat_message_text)
-        .unwrap_or_default();
+    let text = msg.map(extract_chat_message_text).unwrap_or_default();
     let has_tool_calls = msg
         .and_then(|m| m.get("tool_calls"))
         .and_then(Value::as_array)
@@ -3700,7 +3712,10 @@ mod tests {
             })
             .unwrap(),
         );
-        assert_eq!(provider.current_thinking_level().await.as_deref(), Some("low"));
+        assert_eq!(
+            provider.current_thinking_level().await.as_deref(),
+            Some("low")
+        );
 
         let orch = BrainOrchestrator::with_provider(
             Arc::clone(&provider) as Arc<dyn BrainProvider>,
@@ -3761,7 +3776,10 @@ mod tests {
             .await
             .unwrap();
 
-        assert_eq!(out1.reply_text, "Index is healthy, but workspace 99 failed.");
+        assert_eq!(
+            out1.reply_text,
+            "Index is healthy, but workspace 99 failed."
+        );
         assert_eq!(out1.prompt_tokens, Some(1100)); // 500 + 600
         assert_eq!(out1.completion_tokens, Some(63)); // 45 + 18
         assert_eq!(out1.cache_read_tokens, Some(600)); // 120 + 480
@@ -3997,7 +4015,9 @@ mod tests {
                         let hits = Arc::clone(&hits);
                         async move {
                             hits.fetch_add(1, Ordering::SeqCst);
-                            unreachable!("tool MUST NOT execute on incomplete refusal/max_output_tokens")
+                            unreachable!(
+                                "tool MUST NOT execute on incomplete refusal/max_output_tokens"
+                            )
                         }
                     },
                 )
@@ -4228,7 +4248,10 @@ mod tests {
             )
             .await
             .unwrap();
-        assert_eq!(js_schema.raw_json, "{\"text\":\"Hello\",\"meta\":{\"len\":5}}");
+        assert_eq!(
+            js_schema.raw_json,
+            "{\"text\":\"Hello\",\"meta\":{\"len\":5}}"
+        );
 
         let js_plain = provider
             .generate_json(
@@ -4281,7 +4304,10 @@ mod tests {
         assert_eq!(vis_body["input"][0]["content"][1]["type"], "input_image");
         assert_eq!(
             vis_body["input"][0]["content"][1]["image_url"],
-            format!("data:image/png;base64,{}", encode_base64(b"\x89PNG\r\nfake"))
+            format!(
+                "data:image/png;base64,{}",
+                encode_base64(b"\x89PNG\r\nfake")
+            )
         );
 
         let js_body: Value = serde_json::from_str(&caps[2].1).unwrap();
@@ -4296,10 +4322,16 @@ mod tests {
             root_schema["properties"]["meta"]["additionalProperties"],
             json!(false)
         );
-        assert_eq!(root_schema["properties"]["meta"]["required"], json!(["len"]));
+        assert_eq!(
+            root_schema["properties"]["meta"]["required"],
+            json!(["len"])
+        );
 
         let js_plain_body: Value = serde_json::from_str(&caps[3].1).unwrap();
-        assert_eq!(js_plain_body["text"]["format"], json!({ "type": "json_object" }));
+        assert_eq!(
+            js_plain_body["text"]["format"],
+            json!({ "type": "json_object" })
+        );
 
         // Verify all 55 Orca tools convert cleanly to Responses flat format!
         let all_tools = tool_decls_to_responses_tools(&tool_declarations()).unwrap();
@@ -4752,7 +4784,10 @@ mod tests {
             ..OpenAiCompatConfig::default()
         })
         .unwrap();
-        assert_eq!(ollama.validate_model().await.unwrap().model_id, "ollama/qwen3:8b");
+        assert_eq!(
+            ollama.validate_model().await.unwrap().model_id,
+            "ollama/qwen3:8b"
+        );
         assert!(matches!(
             ollama
                 .describe_image(
@@ -4790,7 +4825,10 @@ mod tests {
         assert!(vis_body.get("max_tokens").is_none());
         assert_eq!(
             vis_body["messages"][1]["content"][1]["image_url"]["url"],
-            format!("data:image/png;base64,{}", encode_base64(b"\x89PNG\r\nfake"))
+            format!(
+                "data:image/png;base64,{}",
+                encode_base64(b"\x89PNG\r\nfake")
+            )
         );
 
         let j1_body: Value = serde_json::from_str(&caps[1].1).unwrap();
@@ -5112,7 +5150,10 @@ mod tests {
 
         let caps = captured.lock().unwrap();
         assert_eq!(caps[3]["response_format"]["type"], "json_schema");
-        assert_eq!(caps[3]["response_format"]["json_schema"]["strict"], json!(true));
+        assert_eq!(
+            caps[3]["response_format"]["json_schema"]["strict"],
+            json!(true)
+        );
         assert_eq!(
             caps[3]["response_format"]["json_schema"]["schema"]["additionalProperties"],
             json!(false)
@@ -5239,7 +5280,10 @@ mod tests {
         assert_eq!(vis_out.model_id, "ollama/qwen3:8b");
 
         let models = captured_models.lock().unwrap();
-        assert_eq!(models.as_slice(), &["qwen3:8b", "qwen3:8b", "qwen3:8b", "qwen3:8b"]);
+        assert_eq!(
+            models.as_slice(),
+            &["qwen3:8b", "qwen3:8b", "qwen3:8b", "qwen3:8b"]
+        );
 
         // `local/` prefix is also stripped on loopback, whereas remote gateways keep prefixes untouched.
         let local_prefix = OpenAiCompatProvider::new(OpenAiCompatConfig {
@@ -5343,7 +5387,9 @@ mod tests {
                     let hits = Arc::clone(&hits);
                     async move {
                         hits.fetch_add(1, Ordering::SeqCst);
-                        unreachable!("tool MUST NOT execute when status is incomplete with null details")
+                        unreachable!(
+                            "tool MUST NOT execute when status is incomplete with null details"
+                        )
                     }
                 },
             )

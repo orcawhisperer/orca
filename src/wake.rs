@@ -134,7 +134,8 @@ pub const SILERO_VAD_MAX_BYTES: u64 = 10 * 1024 * 1024;
 pub fn silero_vad_model_spec() -> ModelDownloadSpec {
     ModelDownloadSpec {
         filename: "silero_vad.onnx",
-        url: "https://github.com/snakers4/silero-vad/raw/master/src/silero_vad/data/silero_vad.onnx",
+        url:
+            "https://github.com/snakers4/silero-vad/raw/master/src/silero_vad/data/silero_vad.onnx",
         description: "Silero VAD v5 voice activity detector (~2 MB)",
     }
 }
@@ -431,7 +432,11 @@ pub async fn download_wake_models(models_dir: &Path) -> Result<Vec<PathBuf>, Wak
             downloaded.push(dest);
             continue;
         }
-        info!(file = spec.filename, url = spec.url, "downloading wake ONNX model");
+        info!(
+            file = spec.filename,
+            url = spec.url,
+            "downloading wake ONNX model"
+        );
         let resp = client
             .get(spec.url)
             .send()
@@ -1265,10 +1270,7 @@ impl ContinuousWakeGate {
             return false;
         }
 
-        if wake_score.is_finite()
-            && wake_score >= self.threshold
-            && self.has_recent_vad_speech()
-        {
+        if wake_score.is_finite() && wake_score >= self.threshold && self.has_recent_vad_speech() {
             self.arm_cooldown();
             return true;
         }
@@ -1538,7 +1540,9 @@ fn deterministic_baseline_audio(sample_count: usize) -> Vec<i16> {
     let mut state: u64 = 0x5EED_0DCA_1600_0001;
     let mut samples = Vec::with_capacity(sample_count);
     for _ in 0..sample_count {
-        state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        state = state
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
         let centered = ((state >> 57) as i16) - 64; // [-64, 63]
         samples.push(centered);
     }
@@ -1620,9 +1624,9 @@ impl WakeCommandCapture {
         // Budget the full 5s initial silent wait PLUS `config.max_command_ms` so pausing 4.5s
         // before speaking a full-length command is never cut off early.
         let max_post_ms = MIN_POST_WAKE_LISTEN_MS.saturating_add(config.max_command_ms);
-        let max_post_samples =
-            (((max_post_ms as u128 * CAPTURE_SAMPLE_RATE_HZ as u128) / 1000) as usize)
-                .max(VAD_FRAME_SAMPLES);
+        let max_post_samples = (((max_post_ms as u128 * CAPTURE_SAMPLE_RATE_HZ as u128) / 1000)
+            as usize)
+            .max(VAD_FRAME_SAMPLES);
 
         Self {
             pre_buffer,
@@ -1727,7 +1731,10 @@ impl WakeCommandCapture {
             .map(|idx| idx.saturating_sub(PRE_SPEECH_PAD_SAMPLES))
             .unwrap_or(0)
             .min(self.post_wake_samples.len());
-        (self.post_wake_samples[start_idx..].to_vec(), self.wake_score)
+        (
+            self.post_wake_samples[start_idx..].to_vec(),
+            self.wake_score,
+        )
     }
 
     /// Returns trimmed post-wake command samples (or empty `Vec` on bare wake) and wake score.
@@ -2146,9 +2153,9 @@ impl OpenWakeWordPipeline {
                         window,
                     ))
                     .map_err(|e| WakeError::OrtRuntime(e.to_string()))?;
-                    let emb_out = emb_session
-                        .run(ort::inputs![emb_in])
-                        .map_err(|e| WakeError::OrtRuntime(format!("embedding_model warmup: {e}")))?;
+                    let emb_out = emb_session.run(ort::inputs![emb_in]).map_err(|e| {
+                        WakeError::OrtRuntime(format!("embedding_model warmup: {e}"))
+                    })?;
                     let (_, emb_vec) = emb_out[0]
                         .try_extract_tensor::<f32>()
                         .map_err(|e| WakeError::OrtRuntime(e.to_string()))?;
@@ -2223,11 +2230,9 @@ impl OpenWakeWordPipeline {
                             wake_window_scratch.as_slice(),
                         ))
                         .map_err(|e| WakeError::OrtRuntime(e.to_string()))?;
-                        let wake_out = wake_session
-                            .run(ort::inputs![wake_in])
-                            .map_err(|e| {
-                                WakeError::OrtRuntime(format!("wake classifier run: {e}"))
-                            })?;
+                        let wake_out = wake_session.run(ort::inputs![wake_in]).map_err(|e| {
+                            WakeError::OrtRuntime(format!("wake classifier run: {e}"))
+                        })?;
                         let (_, score_slice) = wake_out[0]
                             .try_extract_tensor::<f32>()
                             .map_err(|e| WakeError::OrtRuntime(e.to_string()))?;
@@ -3325,9 +3330,9 @@ mod tests {
             assert!((last_val - 3.0).abs() < 1e-6);
 
             let emb = vec![(step + 1) as f32; OWW_EMBEDDING_DIM];
-            let wake_win = bufs
-                .push_embedding(&emb)
-                .expect("pre-seeded embedding buffer must yield [1, 16, 96] on the very first step");
+            let wake_win = bufs.push_embedding(&emb).expect(
+                "pre-seeded embedding buffer must yield [1, 16, 96] on the very first step",
+            );
             assert_eq!(wake_win.len(), OWW_EMBEDDING_WINDOW * OWW_EMBEDDING_DIM);
             assert_eq!(*wake_win.last().unwrap(), (step + 1) as f32);
             wake_evaluations += 1;
@@ -3376,10 +3381,8 @@ mod tests {
 
     #[test]
     fn resolve_wake_models_no_silent_fallback_unless_configured() {
-        let tmp = std::env::temp_dir().join(format!(
-            "orca-wake-fallback-test-{}",
-            uuid::Uuid::new_v4()
-        ));
+        let tmp =
+            std::env::temp_dir().join(format!("orca-wake-fallback-test-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&tmp).unwrap();
         for f in [
             "silero_vad.onnx",
@@ -3458,7 +3461,12 @@ mod tests {
         // Test 1..=5 voiced frames immediately after trigger (final vowel "a" of "Orca" decaying
         // within 128 ms grace window or with < 2 post-grace frames) followed by silence:
         // every case MUST wait ~5s and stay a bare wake!
-        for tail_frames in [1usize, 3, CONTINUOUS_GRACE_FRAMES, CONTINUOUS_GRACE_FRAMES + 1] {
+        for tail_frames in [
+            1usize,
+            3,
+            CONTINUOUS_GRACE_FRAMES,
+            CONTINUOUS_GRACE_FRAMES + 1,
+        ] {
             let pre = vec![42i16; 16_000];
             let mut cap = WakeCommandCapture::start(pre, 0.88, &cfg);
 
@@ -3569,7 +3577,10 @@ mod tests {
             fast_samples.len(),
             16_000 + (6 + 5 + 17) * VAD_FRAME_SAMPLES
         );
-        assert_eq!(fast_samples.iter().take_while(|&&s| s == 42).count(), 16_000);
+        assert_eq!(
+            fast_samples.iter().take_while(|&&s| s == 42).count(),
+            16_000
+        );
         assert_eq!(fast_samples[16_000], 150);
     }
 
@@ -3709,10 +3720,8 @@ mod tests {
 
     #[test]
     fn graceful_degradation_when_models_missing() {
-        let missing_dir = std::env::temp_dir().join(format!(
-            "orca-missing-models-{}",
-            uuid::Uuid::new_v4()
-        ));
+        let missing_dir =
+            std::env::temp_dir().join(format!("orca-missing-models-{}", uuid::Uuid::new_v4()));
         let wake_cfg = WakeConfig {
             enabled: true,
             models_dir: missing_dir,
@@ -3811,10 +3820,9 @@ mod tests {
             let victim = root.join("victim.onnx");
             std::fs::write(&victim, b"keep-me").unwrap();
             std::os::unix::fs::symlink(&victim, &dest).unwrap();
-            let sym_err =
-                write_and_verify_vad_bytes(b"evil", &models_dir, &dest, 1024, |_| Ok(()))
-                    .await
-                    .unwrap_err();
+            let sym_err = write_and_verify_vad_bytes(b"evil", &models_dir, &dest, 1024, |_| Ok(()))
+                .await
+                .unwrap_err();
             assert!(sym_err.to_string().contains("symlink"));
             assert_eq!(std::fs::read(&victim).unwrap(), b"keep-me");
         }
@@ -3921,8 +3929,8 @@ mod tests {
     }
 
     #[test]
-    fn continuous_feature_feed_advances_mel_and_embeddings_on_pre_vad_onset_and_never_resets_mid_silence()
-    {
+    fn continuous_feature_feed_advances_mel_and_embeddings_on_pre_vad_onset_and_never_resets_mid_silence(
+    ) {
         let mut backend = FakeContinuousWakeBackend::new(0.05, 0.01);
         let mut gate = ContinuousWakeGate::new(0.90, 0.50);
 
@@ -3998,12 +4006,16 @@ mod tests {
             let mut backend_no_vad = FakeContinuousWakeBackend::new(0.0, 0.95);
             let mut gate_no_vad = ContinuousWakeGate::new(0.90, disabled_thresh);
             // 3 x 512 samples = 1536 >= 1280 -> first 80 ms step emits 0.95 and fires immediately.
-            assert!(process_listening_frame(&mut backend_no_vad, &mut gate_no_vad, &frame)
-                .unwrap()
-                .is_none());
-            assert!(process_listening_frame(&mut backend_no_vad, &mut gate_no_vad, &frame)
-                .unwrap()
-                .is_none());
+            assert!(
+                process_listening_frame(&mut backend_no_vad, &mut gate_no_vad, &frame)
+                    .unwrap()
+                    .is_none()
+            );
+            assert!(
+                process_listening_frame(&mut backend_no_vad, &mut gate_no_vad, &frame)
+                    .unwrap()
+                    .is_none()
+            );
             let fired = process_listening_frame(&mut backend_no_vad, &mut gate_no_vad, &frame)
                 .unwrap()
                 .expect("vad_threshold <= 0.0 must disable VAD gating");
@@ -4023,7 +4035,8 @@ mod tests {
         // - Step 4 (frames 10..12):   Silero already dropped to 0.10 at end of "ca", while
         //                             `hey_orca.onnx` peaks at 0.96 >= 0.90!
         backend.vad_schedule = VecDeque::from(vec![
-            0.05, 0.08, 0.10, // step 0 (3 frames -> 1536 samples, 1 chunk, 256 left): pre-VAD lag
+            0.05, 0.08,
+            0.10, // step 0 (3 frames -> 1536 samples, 1 chunk, 256 left): pre-VAD lag
             0.12, 0.18, // step 1 (2 frames -> 1280 samples, 1 chunk, 0 left): pre-VAD lag
             0.85, 0.90, 0.88, // step 2 (3 frames): Silero fires!
             0.91, 0.82, // step 3 (2 frames): Silero active
@@ -4234,14 +4247,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn r2_finding_19_cancel_active_capture_aborts_immediately_and_blocks_segment_and_bare_wake()
-    {
+    async fn r2_finding_19_cancel_active_capture_aborts_immediately_and_blocks_segment_and_bare_wake(
+    ) {
         // 1. WakeController exposes monotonic `cancel_active_capture` + `current_cancel_epoch`
         //    and immediately notifies `state_notify`.
-        let missing_dir = std::env::temp_dir().join(format!(
-            "orca-r2-cancel-epoch-{}",
-            uuid::Uuid::new_v4()
-        ));
+        let missing_dir =
+            std::env::temp_dir().join(format!("orca-r2-cancel-epoch-{}", uuid::Uuid::new_v4()));
         let ctrl = WakeController::new(
             WakeConfig {
                 enabled: false,
@@ -4261,12 +4272,10 @@ mod tests {
         assert_eq!(ctrl.current_cancel_epoch(), 1);
         assert_eq!(ctrl.cancel_active_capture(), 2);
         assert_eq!(ctrl.current_cancel_epoch(), 2);
-        assert!(
-            tokio::time::timeout(Duration::from_secs(1), waiter)
-                .await
-                .expect("cancel_active_capture must wake state_notify")
-                .unwrap()
-        );
+        assert!(tokio::time::timeout(Duration::from_secs(1), waiter)
+            .await
+            .expect("cancel_active_capture must wake state_notify")
+            .unwrap());
 
         // 2. Mid-capture Escape cancellation during an active command capture immediately discards
         //    `active_capture`, clears `pre_buffer`, runs `on_finished`, emits `CaptureAborted`,
@@ -4277,10 +4286,8 @@ mod tests {
             vad_threshold: 0.5,
             ..WakeConfig::default()
         };
-        let wav_path = std::env::temp_dir().join(format!(
-            "orca-r2-cancel-test-{}.wav",
-            uuid::Uuid::new_v4()
-        ));
+        let wav_path =
+            std::env::temp_dir().join(format!("orca-r2-cancel-test-{}.wav", uuid::Uuid::new_v4()));
         let cancel_epoch = Arc::new(AtomicU64::new(7));
         let (tx, mut rx) = mpsc::channel::<WakeNotification>(8);
         let shutdown = CancellationToken::new();
@@ -4318,7 +4325,10 @@ mod tests {
         assert!(active_capture.is_none());
         assert!(finished_called);
         assert!(pre_buf.snapshot().is_empty());
-        assert!(!wav_path.exists(), "cancelled capture must NEVER write wake WAV");
+        assert!(
+            !wav_path.exists(),
+            "cancelled capture must NEVER write wake WAV"
+        );
         assert!(matches!(
             rx.try_recv(),
             Ok(WakeNotification::CaptureAborted)
@@ -4401,9 +4411,7 @@ mod tests {
         ));
         assert!(is_mic_mute_subscribe_event("Event 'new' on source #55"));
         assert!(is_mic_mute_subscribe_event("Event 'remove' on source #55"));
-        assert!(is_mic_mute_subscribe_event(
-            "Event 'change' on server #0\n"
-        ));
+        assert!(is_mic_mute_subscribe_event("Event 'change' on server #0\n"));
         assert!(is_mic_mute_subscribe_event("Event 'change' on server"));
 
         // Must be ignored (0 redundant wpctl queries): sink-input, source-output, client, sink, card.
@@ -4416,24 +4424,16 @@ mod tests {
         assert!(!is_mic_mute_subscribe_event(
             "Event 'remove' on sink-input #34\n"
         ));
-        assert!(!is_mic_mute_subscribe_event(
-            "Event 'new' on client #12\n"
-        ));
+        assert!(!is_mic_mute_subscribe_event("Event 'new' on client #12\n"));
         assert!(!is_mic_mute_subscribe_event(
             "Event 'change' on client #12\n"
         ));
         assert!(!is_mic_mute_subscribe_event(
             "Event 'new' on source-output #91\n"
         ));
-        assert!(!is_mic_mute_subscribe_event(
-            "Event 'change' on sink #40\n"
-        ));
-        assert!(!is_mic_mute_subscribe_event(
-            "Event 'change' on card #1\n"
-        ));
-        assert!(!is_mic_mute_subscribe_event(
-            "Event 'new' on module #3\n"
-        ));
+        assert!(!is_mic_mute_subscribe_event("Event 'change' on sink #40\n"));
+        assert!(!is_mic_mute_subscribe_event("Event 'change' on card #1\n"));
+        assert!(!is_mic_mute_subscribe_event("Event 'new' on module #3\n"));
         assert!(!is_mic_mute_subscribe_event(""));
         assert!(!is_mic_mute_subscribe_event("unrelated log output"));
     }
@@ -4457,11 +4457,8 @@ mod tests {
             )
             .await
             .unwrap();
-        let ignored = tokio::time::timeout(
-            Duration::from_millis(90),
-            watcher.wait_for_refresh(),
-        )
-        .await;
+        let ignored =
+            tokio::time::timeout(Duration::from_millis(90), watcher.wait_for_refresh()).await;
         assert!(
             ignored.is_err(),
             "sink-input/client/source-output lines must never wake mute refresh"
@@ -4564,13 +4561,9 @@ mod tests {
         //    rolling PCM ring strictly prior to onset, then feed the current 512-sample frame!
         let soft_speech = [200i16; VAD_FRAME_SAMPLES];
         backend.default_vad = 0.65;
-        let hit = process_silence_gated_listening_frame(
-            &mut backend,
-            &mut gate,
-            &mut sg,
-            &soft_speech,
-        )
-        .unwrap();
+        let hit =
+            process_silence_gated_listening_frame(&mut backend, &mut gate, &mut sg, &soft_speech)
+                .unwrap();
         assert!(hit.is_none());
         assert!(!sg.is_oww_sleeping());
         assert_eq!(sg.active_tail_frames(), SILENCE_GATE_ACTIVE_TAIL_FRAMES);
@@ -4595,14 +4588,10 @@ mod tests {
         )
         .unwrap()
         .is_none());
-        let fired = process_silence_gated_listening_frame(
-            &mut backend,
-            &mut gate,
-            &mut sg,
-            &soft_speech,
-        )
-        .unwrap()
-        .expect("wake phrase after silence-gate backfill must trigger cleanly");
+        let fired =
+            process_silence_gated_listening_frame(&mut backend, &mut gate, &mut sg, &soft_speech)
+                .unwrap()
+                .expect("wake phrase after silence-gate backfill must trigger cleanly");
         assert!((fired.0 - 0.95).abs() < 1e-6);
         assert_eq!(fired.1, "hey_orca.onnx");
         assert_eq!(backend.reset_calls, 1);
@@ -4614,13 +4603,9 @@ mod tests {
         gate.reset();
         backend.default_vad = 0.70;
         backend.default_score = 0.05;
-        let _ = process_silence_gated_listening_frame(
-            &mut backend,
-            &mut gate,
-            &mut sg,
-            &soft_speech,
-        )
-        .unwrap();
+        let _ =
+            process_silence_gated_listening_frame(&mut backend, &mut gate, &mut sg, &soft_speech)
+                .unwrap();
         assert!(!sg.is_oww_sleeping());
         assert_eq!(sg.active_tail_frames(), SILENCE_GATE_ACTIVE_TAIL_FRAMES);
 
@@ -4708,14 +4693,11 @@ mod tests {
         let plosive = [500i16; VAD_FRAME_SAMPLES];
         assert!(rms_f32(&plosive) >= FAST_ONSET_RMS_THRESHOLD);
         backend.default_vad = 0.02;
-        assert!(process_silence_gated_listening_frame(
-            &mut backend,
-            &mut gate,
-            &mut sg,
-            &plosive,
-        )
-        .unwrap()
-        .is_none());
+        assert!(
+            process_silence_gated_listening_frame(&mut backend, &mut gate, &mut sg, &plosive,)
+                .unwrap()
+                .is_none()
+        );
         assert!(!sg.is_oww_sleeping());
         assert_eq!(sg.active_tail_frames(), SILENCE_GATE_ACTIVE_TAIL_FRAMES);
         assert_eq!(backend.oww_reset_calls, 1);
@@ -4727,10 +4709,7 @@ mod tests {
 
     #[test]
     fn try_load_silero_vad_is_lazy_and_unload_is_idempotent() {
-        let tmp = std::env::temp_dir().join(format!(
-            "orca-lazy-vad-test-{}",
-            uuid::Uuid::new_v4()
-        ));
+        let tmp = std::env::temp_dir().join(format!("orca-lazy-vad-test-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&tmp).unwrap();
         let fake_ort = tmp.join("libonnxruntime.so");
         std::fs::write(&fake_ort, b"stub-ort").unwrap();
@@ -4844,7 +4823,10 @@ mod tests {
                 .await
                 .expect("worker response")
                 .expect("no error");
-            assert!(matches!(out, WakeStepOutcome::Listening { triggered: None }));
+            assert!(matches!(
+                out,
+                WakeStepOutcome::Listening { triggered: None }
+            ));
         }
         let cmd_out = worker
             .infer_command_vad(vec![123i16; VAD_FRAME_SAMPLES], &shutdown)

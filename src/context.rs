@@ -116,7 +116,12 @@ pub async fn hyprland_request_on_path(
         String::from_utf8(buf).map_err(|e| format!("non-UTF-8 Hyprland response: {e}"))
     })
     .await
-    .map_err(|_| format!("Hyprland socket request timed out after {}ms", req_timeout.as_millis()))?
+    .map_err(|_| {
+        format!(
+            "Hyprland socket request timed out after {}ms",
+            req_timeout.as_millis()
+        )
+    })?
 }
 
 /// Sends a raw command to the active Hyprland Unix socket (`$XDG_RUNTIME_DIR/hypr/$SIG/.socket.sock`).
@@ -314,7 +319,11 @@ async fn read_desktop_context_via_hyprctl(total_timeout: Duration) -> DesktopCon
             run_hyprctl_json("clients", total_timeout),
         );
 
-        assemble_context(win_res.as_deref(), ws_res.as_deref(), clients_res.as_deref())
+        assemble_context(
+            win_res.as_deref(),
+            ws_res.as_deref(),
+            clients_res.as_deref(),
+        )
     };
 
     timeout(total_timeout, fut).await.unwrap_or_default()
@@ -451,10 +460,8 @@ mod tests {
 
     #[tokio::test]
     async fn reads_desktop_context_from_mock_hyprland_socket_under_100ms() {
-        let sock_path = std::env::temp_dir().join(format!(
-            "orca-test-hypr-{}.sock",
-            uuid::Uuid::new_v4()
-        ));
+        let sock_path =
+            std::env::temp_dir().join(format!("orca-test-hypr-{}.sock", uuid::Uuid::new_v4()));
         let listener = UnixListener::bind(&sock_path).expect("bind mock hypr socket");
 
         let server = tokio::spawn(async move {
@@ -508,10 +515,8 @@ mod tests {
         assert_eq!(ctx, DesktopContext::default());
 
         // Stalled socket must time out quickly without hanging.
-        let sock_path = std::env::temp_dir().join(format!(
-            "orca-test-stall-{}.sock",
-            uuid::Uuid::new_v4()
-        ));
+        let sock_path =
+            std::env::temp_dir().join(format!("orca-test-stall-{}.sock", uuid::Uuid::new_v4()));
         let listener = UnixListener::bind(&sock_path).expect("bind stalled socket");
         let _hold = tokio::spawn(async move {
             let mut conns = Vec::new();
@@ -535,11 +540,15 @@ mod tests {
     #[tokio::test]
     async fn rejects_control_characters_in_hyprland_request() {
         let missing = std::env::temp_dir().join("orca-unused.sock");
-        assert!(hyprland_request_on_path(&missing, "dispatch exec\nsh", Duration::from_millis(20))
+        assert!(
+            hyprland_request_on_path(&missing, "dispatch exec\nsh", Duration::from_millis(20))
+                .await
+                .is_err()
+        );
+        assert!(hyprland_dispatch("workspace;rm", Some("1")).await.is_err());
+        assert!(hyprland_dispatch("workspace", Some("1\nexec"))
             .await
             .is_err());
-        assert!(hyprland_dispatch("workspace;rm", Some("1")).await.is_err());
-        assert!(hyprland_dispatch("workspace", Some("1\nexec")).await.is_err());
     }
 
     #[tokio::test]
@@ -573,10 +582,8 @@ mod tests {
             Some("hl.dsp.window.close()")
         );
 
-        let sock_path = std::env::temp_dir().join(format!(
-            "orca-test-submap-{}.sock",
-            uuid::Uuid::new_v4()
-        ));
+        let sock_path =
+            std::env::temp_dir().join(format!("orca-test-submap-{}.sock", uuid::Uuid::new_v4()));
         let listener = UnixListener::bind(&sock_path).expect("bind mock hypr socket");
 
         let server = tokio::spawn(async move {

@@ -111,7 +111,11 @@ pub(crate) fn register_daemon_scrubbed_env_vars(cfg: &Config) {
 /// if `[brain]` configuration is malformed so `orcad` still boots safely for local Tier-0 commands.
 pub(crate) fn build_daemon_brain_with_fallback(
     cfg: &Config,
-) -> (Arc<dyn BrainProvider>, Arc<BrainOrchestrator>, Option<String>) {
+) -> (
+    Arc<dyn BrainProvider>,
+    Arc<BrainOrchestrator>,
+    Option<String>,
+) {
     match build_brain_from_config(cfg) {
         Ok((provider, orchestrator)) => (provider, orchestrator, None),
         Err(err) => {
@@ -178,9 +182,7 @@ pub(crate) fn reset_in_memory_thread_state(
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .reset_thread();
-    *last_file_results
-        .lock()
-        .unwrap_or_else(|e| e.into_inner()) = None;
+    *last_file_results.lock().unwrap_or_else(|e| e.into_inner()) = None;
     ui.update_thread_state(0, None);
 }
 
@@ -313,7 +315,12 @@ where
         &get_env,
     );
 
-    ui.set_brain_state(&active_provider_id, &active_model_id, &label, options.clone());
+    ui.set_brain_state(
+        &active_provider_id,
+        &active_model_id,
+        &label,
+        options.clone(),
+    );
     info!(
         provider = %active_provider_id,
         model = %active_model_id,
@@ -481,7 +488,10 @@ pub(crate) struct DaemonState {
 
 impl DaemonState {
     pub(crate) fn active_embedder(&self) -> Option<&Arc<dyn EmbeddingBackend>> {
-        self.storage.embedder.is_available().then_some(&self.storage.embedder)
+        self.storage
+            .embedder
+            .is_available()
+            .then_some(&self.storage.embedder)
     }
 
     /// Asynchronously pre-loads any lazy TTS model session (e.g. Kokoro-82M FP32) on a detached
@@ -571,9 +581,14 @@ impl DaemonState {
     }
 
     pub(crate) fn register_ipc_browser_cancel(&self) -> (CancellationToken, IpcBrowserCancelGuard) {
-        let id = self.delegation.next_browser_op_id.fetch_add(1, Ordering::Relaxed) + 1;
+        let id = self
+            .delegation
+            .next_browser_op_id
+            .fetch_add(1, Ordering::Relaxed)
+            + 1;
         let token = self.shutdown.child_token();
-        self.delegation.active_browser_cancels
+        self.delegation
+            .active_browser_cancels
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .insert(id, token.clone());
@@ -588,7 +603,8 @@ impl DaemonState {
 
     pub(crate) fn cancel_active_browser_ops(&self) -> bool {
         let tokens: Vec<CancellationToken> = self
-            .delegation.active_browser_cancels
+            .delegation
+            .active_browser_cancels
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .values()
@@ -684,7 +700,8 @@ impl DaemonState {
     pub(crate) fn refresh_ui_jobs(&self) {
         let active = self.delegation.jobs.active_jobs().unwrap_or_default();
         let recent = self
-            .delegation.jobs
+            .delegation
+            .jobs
             .recent_terminal_jobs(MAX_RECENT_JOBS)
             .unwrap_or_default();
         self.ui.publisher.update_jobs(&active, &recent);
@@ -698,7 +715,10 @@ impl DaemonState {
         load_routines_from_disk(&self.ui.routines_path, &self.ui.routines_cache)
     }
 
-    pub(crate) async fn query_usage_report(&self, window_days: Option<u32>) -> Result<UsageReport, String> {
+    pub(crate) async fn query_usage_report(
+        &self,
+        window_days: Option<u32>,
+    ) -> Result<UsageReport, String> {
         let ledger = self.storage.ledger.clone();
         let pricing = self.config.usage.clone();
         let privacy_mode = self.config.ledger.privacy_mode;
@@ -740,16 +760,21 @@ impl DaemonState {
         completion_tokens: i64,
         latency_ms: Option<i64>,
     ) {
-        if let Err(err) =
-            self.storage.ledger
-                .record_api_usage(kind, model_id, prompt_tokens, completion_tokens, latency_ms)
-        {
+        if let Err(err) = self.storage.ledger.record_api_usage(
+            kind,
+            model_id,
+            prompt_tokens,
+            completion_tokens,
+            latency_ms,
+        ) {
             debug!(kind, error = %err, "Failed to record api_usage row");
         }
     }
 
-
-    pub(crate) async fn apply_worktree_job(&self, job_id: Option<&str>) -> Result<JobSummary, String> {
+    pub(crate) async fn apply_worktree_job(
+        &self,
+        job_id: Option<&str>,
+    ) -> Result<JobSummary, String> {
         let jobs = self.delegation.jobs.clone();
         let owned_id = job_id.map(ToOwned::to_owned);
         tokio::task::spawn_blocking(move || jobs.apply_job_changes(owned_id.as_deref()))
@@ -758,7 +783,10 @@ impl DaemonState {
             .map_err(|e| e.to_string())
     }
 
-    pub(crate) async fn discard_worktree_job(&self, job_id: Option<&str>) -> Result<JobSummary, String> {
+    pub(crate) async fn discard_worktree_job(
+        &self,
+        job_id: Option<&str>,
+    ) -> Result<JobSummary, String> {
         let jobs = self.delegation.jobs.clone();
         let owned_id = job_id.map(ToOwned::to_owned);
         tokio::task::spawn_blocking(move || jobs.discard_job_changes(owned_id.as_deref()))
@@ -767,15 +795,16 @@ impl DaemonState {
             .map_err(|e| e.to_string())
     }
 
-
     pub(crate) fn set_last_announced_job(&self, job_id: &str) {
         let mut guard = self
-            .delegation.last_announced_job_id
+            .delegation
+            .last_announced_job_id
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         *guard = Some(job_id.to_string());
         drop(guard);
-        self.brain.session
+        self.brain
+            .session
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .note_job_announced(job_id);
@@ -797,7 +826,8 @@ impl DaemonState {
         }
         if out.len() < MAX_PRIOR_CONTEXT_JOBS {
             if let Ok(recent) = self
-                .delegation.jobs
+                .delegation
+                .jobs
                 .recent_terminal_jobs(MAX_PRIOR_CONTEXT_JOBS - out.len())
             {
                 for j in recent {
@@ -817,7 +847,8 @@ impl DaemonState {
 
     pub(crate) fn cancel_thread_expiry_timer(&self) {
         if let Some(prev) = self
-            .brain.thread_expiry_cancel
+            .brain
+            .thread_expiry_cancel
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .take()
@@ -831,7 +862,8 @@ impl DaemonState {
         let cancel = CancellationToken::new();
         {
             let mut guard = self
-                .brain.thread_expiry_cancel
+                .brain
+                .thread_expiry_cancel
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
             if let Some(prev) = guard.replace(cancel.clone()) {
@@ -875,12 +907,14 @@ impl DaemonState {
 
     pub(crate) async fn reset_conversation_thread(&self) {
         self.cancel_thread_expiry_timer();
-        self.brain.session
+        self.brain
+            .session
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .reset_thread();
         *self
-            .brain.last_file_results
+            .brain
+            .last_file_results
             .lock()
             .unwrap_or_else(|e| e.into_inner()) = None;
         let brain = self.current_brain_orchestrator();
@@ -889,7 +923,8 @@ impl DaemonState {
     }
 
     pub(crate) fn current_brain_runtime(&self) -> BrainRuntime {
-        self.brain.brain_runtime
+        self.brain
+            .brain_runtime
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .clone()
@@ -898,7 +933,8 @@ impl DaemonState {
     pub(crate) fn current_brain_provider(&self) -> Arc<dyn BrainProvider> {
         Arc::clone(
             &self
-                .brain.brain_runtime
+                .brain
+                .brain_runtime
                 .read()
                 .unwrap_or_else(|e| e.into_inner())
                 .provider,
@@ -908,7 +944,8 @@ impl DaemonState {
     pub(crate) fn current_brain_orchestrator(&self) -> Arc<BrainOrchestrator> {
         Arc::clone(
             &self
-                .brain.brain_runtime
+                .brain
+                .brain_runtime
                 .read()
                 .unwrap_or_else(|e| e.into_inner())
                 .orchestrator,
@@ -945,7 +982,11 @@ impl DaemonState {
         }
     }
 
-    pub(crate) async fn handle_set_brain(&self, provider: BrainProviderKind, model: String) -> IpcResponse {
+    pub(crate) async fn handle_set_brain(
+        &self,
+        provider: BrainProviderKind,
+        model: String,
+    ) -> IpcResponse {
         let _swap_guard = self.config_swap_lock.lock().await;
         swap_brain_live_with_env(
             &self.brain.brain_runtime,
@@ -978,9 +1019,14 @@ impl DaemonState {
 
     pub(crate) async fn handle_set_glow_mode(&self, mode: GlowMode) -> IpcResponse {
         let _swap_guard = self.config_swap_lock.lock().await;
-        swap_glow_mode_live(&self.live_config, &self.active_config_path, &self.ui.publisher, mode).await
+        swap_glow_mode_live(
+            &self.live_config,
+            &self.active_config_path,
+            &self.ui.publisher,
+            mode,
+        )
+        .await
     }
-
 
     pub(crate) fn status(&self) -> DaemonStatus {
         let mut wake_note = self.voice.wake.status_note();
@@ -996,7 +1042,8 @@ impl DaemonState {
         let embeddings_available = self.storage.embedder_onnx.is_available();
         let embeddings_loaded = self.storage.embedder_onnx.is_loaded();
         let embeddings_vectors_total = self
-            .storage.file_index
+            .storage
+            .file_index
             .as_ref()
             .map(|idx| idx.embedded_count())
             .unwrap_or(0)
@@ -1020,14 +1067,21 @@ impl DaemonState {
             gemini_model: brain_provider.model_id().to_string(),
             gemini_configured: brain_provider.is_configured(),
             turns_this_session: self.brain.turns_this_session.load(Ordering::Relaxed),
-            active_jobs: self.delegation.jobs.active_jobs().map(|v| v.len()).unwrap_or(0),
+            active_jobs: self
+                .delegation
+                .jobs
+                .active_jobs()
+                .map(|v| v.len())
+                .unwrap_or(0),
             active_thread_turns: self
-                .brain.session
+                .brain
+                .session
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .active_thread_turns(),
             browser_connected: self
-                .delegation.browser
+                .delegation
+                .browser
                 .as_ref()
                 .is_some_and(BrowserManager::is_connected),
             conversation_mode: self.is_conversation_mode(),
@@ -1038,5 +1092,4 @@ impl DaemonState {
             embeddings_vectors_total,
         }
     }
-
 }

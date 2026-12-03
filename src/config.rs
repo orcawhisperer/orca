@@ -145,7 +145,11 @@ const KNOWN_CONFIG_SECTIONS: &[(&str, &[&str])] = &[
     ("ledger", &["db_path", "privacy_mode", "retention_days"]),
     (
         "notifications",
-        &["enabled", "replace_id", "suppress_toasts_when_plugin_present"],
+        &[
+            "enabled",
+            "replace_id",
+            "suppress_toasts_when_plugin_present",
+        ],
     ),
     (
         "jobs",
@@ -533,7 +537,10 @@ pub fn is_shell_presence_plugin_present_at(manifest_path: &Path) -> bool {
 }
 
 /// Evaluates whether `orcad` should send desktop notification toasts given config and plugin presence.
-pub fn should_send_desktop_toast(cfg: &crate::types::NotificationsConfig, plugin_present: bool) -> bool {
+pub fn should_send_desktop_toast(
+    cfg: &crate::types::NotificationsConfig,
+    plugin_present: bool,
+) -> bool {
     cfg.enabled && !(cfg.suppress_toasts_when_plugin_present && plugin_present)
 }
 
@@ -599,7 +606,11 @@ fn expand_config_paths(cfg: &mut Config) {
         if trimmed.is_empty() {
             cfg.browser.socket_path = None;
         } else {
-            cfg.browser.socket_path = Some(expand_tilde(Path::new(trimmed)).to_string_lossy().into_owned());
+            cfg.browser.socket_path = Some(
+                expand_tilde(Path::new(trimmed))
+                    .to_string_lossy()
+                    .into_owned(),
+            );
         }
     }
 }
@@ -662,9 +673,7 @@ pub fn brain_model_display_label(provider: &str, model: &str) -> (String, String
         }
     }
     match (prov.as_str(), trimmed_model) {
-        ("anthropic", "claude-opus-5-5") => {
-            ("Claude Opus 5.5".to_string(), "Opus 5.5".to_string())
-        }
+        ("anthropic", "claude-opus-5-5") => ("Claude Opus 5.5".to_string(), "Opus 5.5".to_string()),
         ("gemini", "gemini-3.8-flash") => {
             ("Gemini 3.8 Flash".to_string(), "Gemini 3.8".to_string())
         }
@@ -895,11 +904,10 @@ pub fn persist_brain_selection(
             path: expanded.clone(),
             reason,
         })?;
-    let clean_model =
-        validate_brain_model_id(model).map_err(|reason| ConfigError::Validation {
-            path: expanded.clone(),
-            reason,
-        })?;
+    let clean_model = validate_brain_model_id(model).map_err(|reason| ConfigError::Validation {
+        path: expanded.clone(),
+        reason,
+    })?;
 
     let _guard = CONFIG_PERSIST_LOCK
         .lock()
@@ -925,10 +933,7 @@ pub fn persist_brain_selection(
 
     let provider_toml = toml::Value::String(provider_kind.as_str().to_string()).to_string();
     let model_toml = toml::Value::String(clean_model.clone()).to_string();
-    let updates = [
-        ("provider", provider_toml),
-        ("model", model_toml),
-    ];
+    let updates = [("provider", provider_toml), ("model", model_toml)];
 
     let mut updated = surgical_upsert_toml_section_keys(&existing, "brain", &updates);
     for &key in strip_keys {
@@ -983,9 +988,7 @@ pub fn persist_brain_selection(
         {
             let stripped = surgical_remove_toml_section_key(&updated, "brain", "effort");
             let mut reparsed = match toml::from_str::<Config>(&stripped) {
-                Ok(cfg)
-                    if matches_expected_brain(&cfg) && cfg.brain.effort.is_none() =>
-                {
+                Ok(cfg) if matches_expected_brain(&cfg) && cfg.brain.effort.is_none() => {
                     updated = stripped;
                     cfg
                 }
@@ -1066,7 +1069,10 @@ pub fn persist_glow_mode(config_path: &Path, mode: GlowMode) -> Result<(), Confi
     if parsed.ui.glow_mode != mode {
         return Err(ConfigError::Validation {
             path: expanded,
-            reason: format!("persisted glow_mode did not match expected '{}'", mode.as_str()),
+            reason: format!(
+                "persisted glow_mode did not match expected '{}'",
+                mode.as_str()
+            ),
         });
     }
 
@@ -1242,10 +1248,12 @@ fn fallback_table_upsert_string_keys(
     let entry = doc
         .entry(section.to_string())
         .or_insert_with(|| toml::Value::Table(toml::Table::new()));
-    let tbl = entry.as_table_mut().ok_or_else(|| ConfigError::Validation {
-        path: path.to_path_buf(),
-        reason: format!("[{section}] in config.toml is not a TOML table"),
-    })?;
+    let tbl = entry
+        .as_table_mut()
+        .ok_or_else(|| ConfigError::Validation {
+            path: path.to_path_buf(),
+            reason: format!("[{section}] in config.toml is not a TOML table"),
+        })?;
     for &(k, v) in updates {
         tbl.insert(k.to_string(), toml::Value::String(v.to_string()));
     }
@@ -1699,7 +1707,11 @@ models_dir = "~/custom-models"
             .embeddings
             .models_dir
             .ends_with(Path::new("orca").join("models")));
-        assert!(!cfg.embeddings.models_dir.to_string_lossy().starts_with("~/"));
+        assert!(!cfg
+            .embeddings
+            .models_dir
+            .to_string_lossy()
+            .starts_with("~/"));
         assert!(cfg.embeddings.ort_dylib_path.as_os_str().is_empty());
         assert_eq!(cfg.embeddings.model_filename, "bge-small-en-v1.5-int8.onnx");
         assert_eq!(cfg.embeddings.vocab_filename, "bge-small-en-v1.5-vocab.txt");
@@ -1842,7 +1854,11 @@ models_dir = "~/custom-models"
             .embeddings
             .models_dir
             .ends_with(Path::new("orca").join("models")));
-        assert!(!cfg.embeddings.models_dir.to_string_lossy().starts_with("~/"));
+        assert!(!cfg
+            .embeddings
+            .models_dir
+            .to_string_lossy()
+            .starts_with("~/"));
         assert!(cfg.embeddings.ort_dylib_path.as_os_str().is_empty());
         assert_eq!(cfg.embeddings.model_filename, "bge-small-en-v1.5-int8.onnx");
         assert_eq!(cfg.embeddings.vocab_filename, "bge-small-en-v1.5-vocab.txt");
@@ -2018,8 +2034,11 @@ isolate_worker_loopback = false
         // 4. Invalid env var names fail cleanly with ConfigError::Parse.
         for bad in ["lower_case", "BAD-NAME", "FOO=BAR", "HAS SPACE", "FOO$BAR"] {
             let p_bad = dir.join(format!("bad-{}.toml", uuid::Uuid::new_v4()));
-            std::fs::write(&p_bad, format!("[jobs]\nagy_gemini_api_key_env = \"{bad}\"\n"))
-                .unwrap();
+            std::fs::write(
+                &p_bad,
+                format!("[jobs]\nagy_gemini_api_key_env = \"{bad}\"\n"),
+            )
+            .unwrap();
             let err = load_config_read_only(Some(&p_bad)).unwrap_err();
             assert!(
                 matches!(err, ConfigError::Parse { .. }),
@@ -2161,7 +2180,11 @@ isolate_worker_loopback = false
             .files
             .db_path
             .ends_with(Path::new("orca").join("file_index.db")));
-        assert!(!cfg_default.files.db_path.to_string_lossy().starts_with("~/"));
+        assert!(!cfg_default
+            .files
+            .db_path
+            .to_string_lossy()
+            .starts_with("~/"));
         assert_eq!(cfg_default.files.roots.len(), 7);
         assert!(cfg_default.files.roots.iter().all(|r| !r.starts_with("~/")));
         assert!(cfg_default.files.index_document_text);
@@ -2390,22 +2413,31 @@ max_embedded_memories = 2500
 
         // 3. Out-of-range low and high `chime_volume` values clamp to 0.0..=1.0 on load.
         let p_low = dir.join("low.toml");
-        std::fs::write(&p_low, "[audio]\nchime_volume = -0.4\n[ui]\nglow_mode = \"edge\"\n")
-            .unwrap();
+        std::fs::write(
+            &p_low,
+            "[audio]\nchime_volume = -0.4\n[ui]\nglow_mode = \"edge\"\n",
+        )
+        .unwrap();
         let cfg_low = load_config_read_only(Some(&p_low)).unwrap();
         assert!((cfg_low.audio.chime_volume - 0.0).abs() < 1e-6);
         assert_eq!(cfg_low.ui.glow_mode, GlowMode::Edge);
 
         let p_high = dir.join("high.toml");
-        std::fs::write(&p_high, "[audio]\nchime_volume = 1.9\n[ui]\nglow_mode = \"off\"\n")
-            .unwrap();
+        std::fs::write(
+            &p_high,
+            "[audio]\nchime_volume = 1.9\n[ui]\nglow_mode = \"off\"\n",
+        )
+        .unwrap();
         let cfg_high = load_config_read_only(Some(&p_high)).unwrap();
         assert!((cfg_high.audio.chime_volume - 1.0).abs() < 1e-6);
         assert_eq!(cfg_high.ui.glow_mode, GlowMode::Off);
 
         let p_mid = dir.join("mid.toml");
-        std::fs::write(&p_mid, "[audio]\nchime_volume = 0.35\n[ui]\nglow_mode = \"pill\"\n")
-            .unwrap();
+        std::fs::write(
+            &p_mid,
+            "[audio]\nchime_volume = 0.35\n[ui]\nglow_mode = \"pill\"\n",
+        )
+        .unwrap();
         let cfg_mid = load_config_read_only(Some(&p_mid)).unwrap();
         assert!((cfg_mid.audio.chime_volume - 0.35).abs() < 1e-6);
         assert_eq!(cfg_mid.ui.glow_mode, GlowMode::Pill);
@@ -2452,9 +2484,15 @@ max_history_turns = 8
         )
         .unwrap();
         let cfg_legacy = load_config_read_only(Some(&p_legacy)).unwrap();
-        assert_eq!(cfg_legacy.effective_brain_provider(), BrainProviderKind::Gemini);
+        assert_eq!(
+            cfg_legacy.effective_brain_provider(),
+            BrainProviderKind::Gemini
+        );
         assert_eq!(cfg_legacy.effective_brain_model(), "gemini-3.8-flash");
-        assert_eq!(cfg_legacy.effective_brain_thinking_level(), Some("BUDGET_0"));
+        assert_eq!(
+            cfg_legacy.effective_brain_thinking_level(),
+            Some("BUDGET_0")
+        );
         assert_eq!(cfg_legacy.effective_brain_timeout_secs(), 30);
         assert_eq!(cfg_legacy.effective_brain_max_history_turns(), 8);
 
@@ -2489,9 +2527,15 @@ input_excludes_cache = true
             ("ANTHROPIC_API_KEY", "ant-secret-for-brain".to_string()),
         ]);
         apply_env_overrides(&mut cfg_ant, |k| env_both.get(k).cloned());
-        assert_eq!(cfg_ant.effective_brain_provider(), BrainProviderKind::Anthropic);
+        assert_eq!(
+            cfg_ant.effective_brain_provider(),
+            BrainProviderKind::Anthropic
+        );
         assert_eq!(cfg_ant.effective_brain_model(), "claude-sonnet-5-5");
-        assert_eq!(cfg_ant.brain.api_key.as_deref(), Some("ant-secret-for-brain"));
+        assert_eq!(
+            cfg_ant.brain.api_key.as_deref(),
+            Some("ant-secret-for-brain")
+        );
         assert_eq!(
             cfg_ant.gemini.api_key.as_deref(),
             Some("gem-secret-for-decisions")
@@ -2639,10 +2683,14 @@ api_key_env = "OPENROUTER_API_KEY"
 
     #[test]
     fn anthropic_workspace_id_resolves_from_toml_or_env_override() {
-        let env = HashMap::from([("ANTHROPIC_WORKSPACE_ID", "  wrkspc_env_default  ".to_string())]);
+        let env = HashMap::from([(
+            "ANTHROPIC_WORKSPACE_ID",
+            "  wrkspc_env_default  ".to_string(),
+        )]);
 
         // 1. Omitted in TOML -> read from ANTHROPIC_WORKSPACE_ID env var.
-        let mut cfg_omitted: Config = toml::from_str("[brain]\nprovider = \"anthropic\"\n").unwrap();
+        let mut cfg_omitted: Config =
+            toml::from_str("[brain]\nprovider = \"anthropic\"\n").unwrap();
         apply_env_overrides(&mut cfg_omitted, |k| env.get(k).cloned());
         assert_eq!(
             cfg_omitted.brain.anthropic_workspace_id.as_deref(),
@@ -2650,10 +2698,9 @@ api_key_env = "OPENROUTER_API_KEY"
         );
 
         // 2. Whitespace-only in TOML -> falls through to ANTHROPIC_WORKSPACE_ID env var.
-        let mut cfg_blank: Config = toml::from_str(
-            "[brain]\nprovider = \"anthropic\"\nanthropic_workspace_id = \"   \"\n",
-        )
-        .unwrap();
+        let mut cfg_blank: Config =
+            toml::from_str("[brain]\nprovider = \"anthropic\"\nanthropic_workspace_id = \"   \"\n")
+                .unwrap();
         apply_env_overrides(&mut cfg_blank, |k| env.get(k).cloned());
         assert_eq!(
             cfg_blank.brain.anthropic_workspace_id.as_deref(),
@@ -2734,7 +2781,10 @@ api_key_env = "OPENROUTER_API_KEY"
                 "expected Validation error for Haiku + '{eff}', got {err_explicit:?}"
             );
             let msg = err_explicit.to_string();
-            assert!(msg.contains("disabled") && msg.contains("claude-opus-5-5"), "got: {msg}");
+            assert!(
+                msg.contains("disabled") && msg.contains("claude-opus-5-5"),
+                "got: {msg}"
+            );
 
             let err_default_haiku = write_and_load(
                 &format!("haiku-default-{eff}.toml"),
@@ -2915,7 +2965,8 @@ inpt_per_1m = 9.9
 
     #[test]
     fn persist_brain_selection_preserves_comments_sibling_keys_and_round_trips() {
-        let dir = std::env::temp_dir().join(format!("orca-cfg-persist-brain-{}", uuid::Uuid::new_v4()));
+        let dir =
+            std::env::temp_dir().join(format!("orca-cfg-persist-brain-{}", uuid::Uuid::new_v4()));
         let orca_dir = dir.join("orca");
         std::fs::create_dir_all(&orca_dir).unwrap();
         let path = orca_dir.join("config.toml");
@@ -2978,7 +3029,10 @@ glow_mode = "edge" # keep ui section intact
         assert_eq!(entries, vec!["config.toml"]);
 
         let reloaded = load_config_read_only(Some(&path)).unwrap();
-        assert_eq!(reloaded.effective_brain_provider(), BrainProviderKind::Anthropic);
+        assert_eq!(
+            reloaded.effective_brain_provider(),
+            BrainProviderKind::Anthropic
+        );
         assert_eq!(reloaded.effective_brain_model(), "claude-sonnet-5-5");
         assert_eq!(reloaded.brain.effort.as_deref(), Some("low"));
         assert_eq!(
@@ -3000,7 +3054,8 @@ glow_mode = "edge" # keep ui section intact
 
     #[test]
     fn persist_brain_selection_strips_provider_specific_keys_on_cross_provider_switch() {
-        let dir = std::env::temp_dir().join(format!("orca-cfg-cross-prov-{}", uuid::Uuid::new_v4()));
+        let dir =
+            std::env::temp_dir().join(format!("orca-cfg-cross-prov-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
 
         // 1. Cross-provider switch `openai_compatible` -> `anthropic` MUST strip old `base_url`,
@@ -3048,7 +3103,10 @@ glow_mode = "edge"
         assert!(!saved.contains("effort = \"high\""));
 
         let reloaded = load_config_read_only(Some(&compat_path)).unwrap();
-        assert_eq!(reloaded.effective_brain_provider(), BrainProviderKind::Anthropic);
+        assert_eq!(
+            reloaded.effective_brain_provider(),
+            BrainProviderKind::Anthropic
+        );
         assert_eq!(reloaded.effective_brain_model(), "claude-haiku-5-5");
         assert_eq!(reloaded.brain.base_url, None);
         assert_eq!(reloaded.brain.api_key_env, None);
@@ -3079,7 +3137,10 @@ glow_mode = "edge"
         assert!(saved_openai.contains("anthropic_workspace_id = \"ws_opus\""));
         assert!(saved_openai.contains("glow_mode = \"pill\""));
         let raw_openai: Config = toml::from_str(&saved_openai).unwrap();
-        assert_eq!(raw_openai.effective_brain_provider(), BrainProviderKind::Openai);
+        assert_eq!(
+            raw_openai.effective_brain_provider(),
+            BrainProviderKind::Openai
+        );
         assert_eq!(raw_openai.effective_brain_model(), "gpt-6-luna");
         assert_eq!(raw_openai.brain.base_url, None);
         assert_eq!(raw_openai.brain.api_key, None);
@@ -3117,7 +3178,10 @@ glow_mode = "edge"
         persist_brain_selection(&inline_path, "openai", "gpt-6-luna").unwrap();
         let raw_inline: Config =
             toml::from_str(&std::fs::read_to_string(&inline_path).unwrap()).unwrap();
-        assert_eq!(raw_inline.effective_brain_provider(), BrainProviderKind::Openai);
+        assert_eq!(
+            raw_inline.effective_brain_provider(),
+            BrainProviderKind::Openai
+        );
         assert_eq!(raw_inline.effective_brain_model(), "gpt-6-luna");
         assert_eq!(raw_inline.brain.base_url, None);
         assert_eq!(raw_inline.brain.api_key, None);
@@ -3158,7 +3222,10 @@ glow_mode = "edge"
             ("ORCA_FILE_INDEX_DB", "~/unexpanded-files.db".to_string()),
             ("ORCA_MODELS_DIR", "~/unexpanded-models".to_string()),
             ("ORT_DYLIB_PATH", "~/unexpanded-ort.so".to_string()),
-            ("ORCA_BROWSER_SOCKET", "~/unexpanded-browser.sock".to_string()),
+            (
+                "ORCA_BROWSER_SOCKET",
+                "~/unexpanded-browser.sock".to_string(),
+            ),
             ("ORCA_GEMINI_MODEL", "gemini-override-ignored".to_string()),
         ]);
 
@@ -3174,18 +3241,39 @@ glow_mode = "edge"
             |k| env.get(k).cloned(),
         )
         .unwrap();
-        assert_eq!(to_openai.effective_brain_provider(), BrainProviderKind::Openai);
+        assert_eq!(
+            to_openai.effective_brain_provider(),
+            BrainProviderKind::Openai
+        );
         assert_eq!(to_openai.effective_brain_model(), "gpt-6-luna");
         assert_eq!(to_openai.brain.effort, None);
         assert_eq!(to_openai.brain.base_url, None);
         assert_eq!(to_openai.brain.api_key_env, None);
         assert_eq!(to_openai.brain.api_key.as_deref(), Some("sk-openai-test"));
-        assert_eq!(to_openai.ipc.socket_path, PathBuf::from("/run/custom-cli/orca.sock"));
-        assert_eq!(to_openai.ledger.db_path, PathBuf::from("/var/tmp/custom-cli/ledger.db"));
-        assert_eq!(to_openai.files.db_path, PathBuf::from("/var/tmp/custom-cli/files.db"));
-        assert_eq!(to_openai.wake.models_dir, PathBuf::from("/opt/custom/models"));
-        assert_eq!(to_openai.tts.models_dir, PathBuf::from("/opt/custom/models"));
-        assert_eq!(to_openai.embeddings.models_dir, PathBuf::from("/opt/custom/models"));
+        assert_eq!(
+            to_openai.ipc.socket_path,
+            PathBuf::from("/run/custom-cli/orca.sock")
+        );
+        assert_eq!(
+            to_openai.ledger.db_path,
+            PathBuf::from("/var/tmp/custom-cli/ledger.db")
+        );
+        assert_eq!(
+            to_openai.files.db_path,
+            PathBuf::from("/var/tmp/custom-cli/files.db")
+        );
+        assert_eq!(
+            to_openai.wake.models_dir,
+            PathBuf::from("/opt/custom/models")
+        );
+        assert_eq!(
+            to_openai.tts.models_dir,
+            PathBuf::from("/opt/custom/models")
+        );
+        assert_eq!(
+            to_openai.embeddings.models_dir,
+            PathBuf::from("/opt/custom/models")
+        );
         assert_eq!(
             to_openai.wake.ort_dylib_path,
             PathBuf::from("/opt/custom/libonnxruntime.so")
@@ -3230,7 +3318,10 @@ glow_mode = "edge"
                 Some("https://anthropic-proxy.example.invalid")
             );
             assert_eq!(cand.brain.api_key_env.as_deref(), Some("CUSTOM_ANT_KEY"));
-            assert_eq!(cand.brain.anthropic_workspace_id.as_deref(), Some("ws_custom"));
+            assert_eq!(
+                cand.brain.anthropic_workspace_id.as_deref(),
+                Some("ws_custom")
+            );
         }
 
         // 3. Same-provider Anthropic with compatible effort (`"low"`) keeps effort + sibling keys.
@@ -3251,12 +3342,16 @@ glow_mode = "edge"
             to_sonnet.brain.base_url.as_deref(),
             Some("https://anthropic-proxy.example.invalid")
         );
-        assert_eq!(to_sonnet.brain.anthropic_workspace_id.as_deref(), Some("ws_custom"));
+        assert_eq!(
+            to_sonnet.brain.anthropic_workspace_id.as_deref(),
+            Some("ws_custom")
+        );
     }
 
     #[test]
     fn persist_brain_selection_creates_missing_file_and_appends_section_when_absent() {
-        let dir = std::env::temp_dir().join(format!("orca-cfg-persist-create-{}", uuid::Uuid::new_v4()));
+        let dir =
+            std::env::temp_dir().join(format!("orca-cfg-persist-create-{}", uuid::Uuid::new_v4()));
         let missing_path = dir.join("orca").join("config.toml");
 
         // 1. Creates missing directory (0700) and file (0600) cleanly.
@@ -3269,7 +3364,11 @@ glow_mode = "edge"
                 .permissions()
                 .mode()
                 & 0o777;
-            let file_mode = std::fs::metadata(&missing_path).unwrap().permissions().mode() & 0o777;
+            let file_mode = std::fs::metadata(&missing_path)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
             assert_eq!(dir_mode, 0o700);
             assert_eq!(file_mode, 0o600);
         }
@@ -3279,13 +3378,17 @@ glow_mode = "edge"
 
         // 2. Appends [brain] without clobbering commented `# [brain]` examples.
         let commented_path = dir.join("commented.toml");
-        let commented = "# Example:\n# [brain]\n# provider = \"gemini\"\n\n[ui]\nglow_mode = \"pill\"\n";
+        let commented =
+            "# Example:\n# [brain]\n# provider = \"gemini\"\n\n[ui]\nglow_mode = \"pill\"\n";
         std::fs::write(&commented_path, commented).unwrap();
         persist_brain_selection(&commented_path, "anthropic", "claude-haiku-5-5").unwrap();
         let saved = std::fs::read_to_string(&commented_path).unwrap();
         assert!(saved.contains("# [brain]\n# provider = \"gemini\""));
         let reloaded = load_config_read_only(Some(&commented_path)).unwrap();
-        assert_eq!(reloaded.effective_brain_provider(), BrainProviderKind::Anthropic);
+        assert_eq!(
+            reloaded.effective_brain_provider(),
+            BrainProviderKind::Anthropic
+        );
         assert_eq!(reloaded.effective_brain_model(), "claude-haiku-5-5");
         assert_eq!(reloaded.ui.glow_mode, GlowMode::Pill);
 
@@ -3330,7 +3433,8 @@ glow_mode = "edge"
 
     #[test]
     fn persist_glow_mode_updates_creates_preserves_comments_and_round_trips() {
-        let dir = std::env::temp_dir().join(format!("orca-cfg-persist-glow-{}", uuid::Uuid::new_v4()));
+        let dir =
+            std::env::temp_dir().join(format!("orca-cfg-persist-glow-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
 
         // 1. Existing [ui] section preserves inline comments and unrelated sections.
@@ -3349,7 +3453,10 @@ glow_mode = "edge"
             assert!(raw.contains("# inline glow comment"));
             let reloaded = load_config_read_only(Some(&path)).unwrap();
             assert_eq!(reloaded.ui.glow_mode, mode);
-            assert_eq!(reloaded.effective_brain_provider(), BrainProviderKind::Gemini);
+            assert_eq!(
+                reloaded.effective_brain_provider(),
+                BrainProviderKind::Gemini
+            );
         }
 
         // 2. Creates file + [ui] section cleanly when absent.
@@ -3415,7 +3522,10 @@ glow_mode = "edge"
             ("ANTHROPIC_API_KEY", "test-ant-secret-value".to_string()),
         ]);
 
-        let custom_startup = (BrainProviderKind::OpenaiCompatible, "ollama/qwen3:8b".to_string());
+        let custom_startup = (
+            BrainProviderKind::OpenaiCompatible,
+            "ollama/qwen3:8b".to_string(),
+        );
         let opts = build_brain_options_with_env(
             &cfg,
             Some(&startup_brain),
@@ -3444,12 +3554,18 @@ glow_mode = "edge"
 
         assert_eq!(opts[3].provider, "openai");
         assert_eq!(opts[3].model, "gpt-6-luna");
-        assert!(!opts[3].available, "OpenAI key is unset so must be unavailable");
+        assert!(
+            !opts[3].available,
+            "OpenAI key is unset so must be unavailable"
+        );
 
         assert_eq!(opts[4].provider, "openai_compatible");
         assert_eq!(opts[4].model, "ollama/qwen3:8b");
         assert_eq!(opts[4].short_label, "qwen3:8b");
-        assert!(opts[4].available, "local loopback Ollama should be available");
+        assert!(
+            opts[4].available,
+            "local loopback Ollama should be available"
+        );
 
         // Zero secrets or URLs in serialized options.
         let json = serde_json::to_string(&opts).unwrap();

@@ -463,10 +463,7 @@ impl DaemonState {
         }
     }
 
-    async fn handle_ipc_status_and_voice(
-        self: Arc<Self>,
-        req: StatusAndVoiceReq,
-    ) -> IpcResponse {
+    async fn handle_ipc_status_and_voice(self: Arc<Self>, req: StatusAndVoiceReq) -> IpcResponse {
         match req {
             StatusAndVoiceReq::PttStart => self.handle_ptt_start().await,
             StatusAndVoiceReq::PttStop => self.handle_ptt_stop().await,
@@ -529,7 +526,10 @@ impl DaemonState {
                         self.voice.conversation_mode.store(v, Ordering::SeqCst);
                         v
                     }
-                    None => !self.voice.conversation_mode.fetch_xor(true, Ordering::SeqCst),
+                    None => !self
+                        .voice
+                        .conversation_mode
+                        .fetch_xor(true, Ordering::SeqCst),
                 };
                 if !new_mode && self.is_awaiting_followup() {
                     self.cancel_active_turn();
@@ -537,10 +537,8 @@ impl DaemonState {
                 let (aec_active, builtin_speaker_active) = self.refresh_duplex_status().await;
                 let vad_loaded = self.voice.vad_session.is_some();
                 let duplex_barge_in_armed = self.is_duplex_barge_in_armed();
-                let barge_in_paused_builtin_speaker = self
-                    .config
-                    .duplex
-                    .is_barge_in_paused_for_builtin_speaker(
+                let barge_in_paused_builtin_speaker =
+                    self.config.duplex.is_barge_in_paused_for_builtin_speaker(
                         vad_loaded,
                         aec_active,
                         builtin_speaker_active,
@@ -562,10 +560,8 @@ impl DaemonState {
             StatusAndVoiceReq::DuplexStatus => {
                 let (aec_active, builtin_speaker_active) = self.refresh_duplex_status().await;
                 let vad_loaded = self.voice.vad_session.is_some();
-                let barge_in_paused_builtin_speaker = self
-                    .config
-                    .duplex
-                    .is_barge_in_paused_for_builtin_speaker(
+                let barge_in_paused_builtin_speaker =
+                    self.config.duplex.is_barge_in_paused_for_builtin_speaker(
                         vad_loaded,
                         aec_active,
                         builtin_speaker_active,
@@ -652,9 +648,7 @@ impl DaemonState {
                         Ok(active) if active.len() > 1 => {
                             let list = active
                                 .iter()
-                                .map(|j| {
-                                    format!("{} ({})", &j.id[..j.id.len().min(8)], j.title)
-                                })
+                                .map(|j| format!("{} ({})", &j.id[..j.id.len().min(8)], j.title))
                                 .collect::<Vec<_>>()
                                 .join(", ");
                             return IpcResponse::Error {
@@ -1133,7 +1127,11 @@ impl DaemonState {
                 comm,
                 exe,
                 signal,
-            } => self.ingest_crash_notification(pid, &comm, &exe, &signal).await.0,
+            } => {
+                self.ingest_crash_notification(pid, &comm, &exe, &signal)
+                    .await
+                    .0
+            }
             BrowserAndUiReq::BrowserStatus => {
                 if let Some(ref browser) = self.delegation.browser {
                     let st = browser.status();
@@ -1143,14 +1141,8 @@ impl DaemonState {
                         socket_path: st.socket_path,
                         extension_id: st.hello.as_ref().map(|h| h.extension_id.clone()),
                         extension_version: st.hello.as_ref().map(|h| h.extension_version.clone()),
-                        browser_user_agent: st
-                            .hello
-                            .as_ref()
-                            .map(|h| h.browser_user_agent.clone()),
-                        capabilities: st
-                            .hello
-                            .map(|h| h.capabilities)
-                            .unwrap_or_default(),
+                        browser_user_agent: st.hello.as_ref().map(|h| h.browser_user_agent.clone()),
+                        capabilities: st.hello.map(|h| h.capabilities).unwrap_or_default(),
                         cached_badges_count: st.cached_badges_count,
                     }
                 } else {
@@ -1256,7 +1248,10 @@ impl DaemonState {
                 let (cancel, _cancel_guard) = self.register_ipc_browser_cancel();
                 match action {
                     BrowserBadgesAction::Show => {
-                        match browser.show_badges(None, DEFAULT_MAX_ELEMENTS, &cancel).await {
+                        match browser
+                            .show_badges(None, DEFAULT_MAX_ELEMENTS, &cancel)
+                            .await
+                        {
                             Ok(res) => IpcResponse::BrowserBadges {
                                 message: format!("Showing {} numbered badges.", res.count),
                                 data: serde_json::to_value(res).unwrap_or(serde_json::Value::Null),
@@ -1290,7 +1285,11 @@ impl DaemonState {
                                     message: if res.label.trim().is_empty() {
                                         format!("Clicked badge #{}.", res.num)
                                     } else {
-                                        format!("Clicked badge #{} ({}).", res.num, res.label.trim())
+                                        format!(
+                                            "Clicked badge #{} ({}).",
+                                            res.num,
+                                            res.label.trim()
+                                        )
                                     },
                                     data: serde_json::to_value(res)
                                         .unwrap_or(serde_json::Value::Null),

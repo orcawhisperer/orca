@@ -133,8 +133,7 @@ fn decode_wire_request(line: &str) -> Result<IpcRequest, String> {
         }
     }
 
-    serde_json::from_value::<IpcRequest>(value)
-        .map_err(|err| format!("invalid IPC request: {err}"))
+    serde_json::from_value::<IpcRequest>(value).map_err(|err| format!("invalid IPC request: {err}"))
 }
 
 /// Sends a single newline-delimited JSON request to `orcad` over its Unix domain socket,
@@ -270,8 +269,7 @@ where
     if peer.uid() != expected_uid {
         warn!(
             peer_uid = peer.uid(),
-            expected_uid,
-            "Rejected IPC client with mismatched SO_PEERCRED UID"
+            expected_uid, "Rejected IPC client with mismatched SO_PEERCRED UID"
         );
         return Ok(());
     }
@@ -462,7 +460,10 @@ mod tests {
                 p50_ms: Some(95),
                 p95_ms: Some(140),
             },
-            top_tools: vec![("volume_adjust".to_string(), 6), ("file_find".to_string(), 4)],
+            top_tools: vec![
+                ("volume_adjust".to_string(), 6),
+                ("file_find".to_string(), 4),
+            ],
             tokens_by_model: vec![ModelTokenUsage {
                 model_id: "claude-haiku-5-5".to_string(),
                 prompt_tokens: 12_500,
@@ -650,10 +651,16 @@ mod tests {
             matches!(resp4, IpcResponse::Ok { ref message } if message == "job:plan:low:count rs files")
         );
 
-        let resp5 = send_request(&sock, &IpcRequest::JobList { limit: 10 }, Duration::from_secs(2))
-            .await
-            .unwrap();
-        assert!(matches!(resp5, IpcResponse::Jobs { ref active, ref recent } if active.is_empty() && recent.is_empty()));
+        let resp5 = send_request(
+            &sock,
+            &IpcRequest::JobList { limit: 10 },
+            Duration::from_secs(2),
+        )
+        .await
+        .unwrap();
+        assert!(
+            matches!(resp5, IpcResponse::Jobs { ref active, ref recent } if active.is_empty() && recent.is_empty())
+        );
 
         let resp6 = send_request(
             &sock,
@@ -808,7 +815,9 @@ mod tests {
         let resp_routines = send_request(&sock, &IpcRequest::RoutineList, Duration::from_secs(2))
             .await
             .unwrap();
-        assert!(matches!(resp_routines, IpcResponse::Routines { ref routines } if routines.is_empty()));
+        assert!(
+            matches!(resp_routines, IpcResponse::Routines { ref routines } if routines.is_empty())
+        );
 
         let resp_routine_run = send_request(
             &sock,
@@ -1315,10 +1324,7 @@ mod tests {
             modern_back.brain_provider.as_deref(),
             Some("openai_compatible")
         );
-        assert_eq!(
-            modern_back.brain_model.as_deref(),
-            Some("claude-haiku-5-5")
-        );
+        assert_eq!(modern_back.brain_model.as_deref(), Some("claude-haiku-5-5"));
         assert_eq!(modern_back.brain_configured, Some(true));
         assert_eq!(modern_back.effective_brain_model(), "claude-haiku-5-5");
         assert!(modern_back.effective_brain_configured());
@@ -1482,7 +1488,9 @@ mod tests {
         )
         .await
         .unwrap();
-        assert!(matches!(r_job_open, IpcResponse::Ok { ref message } if message == "opened:job-42"));
+        assert!(
+            matches!(r_job_open, IpcResponse::Ok { ref message } if message == "opened:job-42")
+        );
 
         let r_job_open_latest = send_request(
             &sock,
@@ -2092,10 +2100,7 @@ mod tests {
                                 message: format!("badges:{}:{:?}", action.as_str(), num),
                             },
                             IpcRequest::FilesFind { query, kind, .. } => IpcResponse::Ok {
-                                message: format!(
-                                    "files:{query}:{:?}",
-                                    kind.map(FileKind::as_str)
-                                ),
+                                message: format!("files:{query}:{:?}", kind.map(FileKind::as_str)),
                             },
                             IpcRequest::SetBrain { provider, model } => IpcResponse::Ok {
                                 message: format!("brain:{}:{model}", provider.as_str()),
@@ -2125,15 +2130,21 @@ mod tests {
             IpcResponse::Ok { ref message } if message == "usage:tf=Some(\"today\"):days=Some(1):card=false"
         ));
 
-        let r_week_raw =
-            send_raw_line(&sock, r#"{"cmd":"usage","timeframe":"week","publish_card":true}"#).await;
+        let r_week_raw = send_raw_line(
+            &sock,
+            r#"{"cmd":"usage","timeframe":"week","publish_card":true}"#,
+        )
+        .await;
         assert!(matches!(
             r_week_raw,
             IpcResponse::Ok { ref message } if message == "usage:tf=Some(\"week\"):days=Some(7):card=true"
         ));
 
-        let r_legacy_usage =
-            send_raw_line(&sock, r#"{"cmd":"usage","window_days":30,"publish_card":false}"#).await;
+        let r_legacy_usage = send_raw_line(
+            &sock,
+            r#"{"cmd":"usage","window_days":30,"publish_card":false}"#,
+        )
+        .await;
         assert!(matches!(
             r_legacy_usage,
             IpcResponse::Ok { ref message } if message == "usage:tf=None:days=Some(30):card=false"

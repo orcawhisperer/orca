@@ -441,8 +441,8 @@ impl HarnessAdapter for ClaudeAdapter {
 
         let effective_cwd = if req.mode == JobMode::Execute {
             if let Some(ref wt) = req.worktree_path {
-                let canon_wd = std::fs::canonicalize(&req.workdir)
-                    .unwrap_or_else(|_| req.workdir.clone());
+                let canon_wd =
+                    std::fs::canonicalize(&req.workdir).unwrap_or_else(|_| req.workdir.clone());
                 let canon_wt = std::fs::canonicalize(wt).unwrap_or_else(|_| wt.clone());
                 if canon_wd.starts_with(&canon_wt) {
                     req.workdir.as_path()
@@ -456,12 +456,14 @@ impl HarnessAdapter for ClaudeAdapter {
             req.workdir.as_path()
         };
         let mut session_staging = if req.worker_sandbox != crate::harness::WorkerSandboxMode::Off {
-            Some(crate::harness::sandbox::SessionStaging::prepare_for_workdir(
-                crate::harness::sandbox::HarnessKind::Claude,
-                &req.job_id,
-                req.resume_conversation_id.as_deref(),
-                effective_cwd,
-            )?)
+            Some(
+                crate::harness::sandbox::SessionStaging::prepare_for_workdir(
+                    crate::harness::sandbox::HarnessKind::Claude,
+                    &req.job_id,
+                    req.resume_conversation_id.as_deref(),
+                    effective_cwd,
+                )?,
+            )
         } else {
             None
         };
@@ -946,10 +948,7 @@ impl ClaudeStreamParser {
                             continue;
                         }
                     }
-                    let name = block
-                        .get("name")
-                        .and_then(Value::as_str)
-                        .unwrap_or("tool");
+                    let name = block.get("name").and_then(Value::as_str).unwrap_or("tool");
                     let input = block.get("input");
                     let label = format_generic_tool_step(name, input);
                     if let Some(p) = self.emit_step(&label, true) {
@@ -1194,9 +1193,7 @@ mod tests {
                     .windows(2)
                     .any(|w| w == ["--permission-prompts", "none"]));
                 assert!(argv.iter().any(|a| a == "--setting-sources="));
-                assert!(!argv
-                    .windows(2)
-                    .any(|w| w == ["--setting-sources", "user"]));
+                assert!(!argv.windows(2).any(|w| w == ["--setting-sources", "user"]));
                 assert!(argv.iter().any(|a| a == "--strict-mcp-config"));
 
                 let expected_perm = match mode {
@@ -1211,9 +1208,7 @@ mod tests {
                 } else {
                     assert!(!argv.iter().any(|a| a == "--restricted"));
                 }
-                assert!(argv
-                    .windows(2)
-                    .any(|w| w == ["--effort", effort.as_str()]));
+                assert!(argv.windows(2).any(|w| w == ["--effort", effort.as_str()]));
                 assert!(!argv
                     .iter()
                     .any(|a| a.contains("dangerously-skip-permissions")
@@ -1274,7 +1269,12 @@ mod tests {
                 "--strict-mcp-config",
             ],
             // Missing --setting-sources= or loading user/project/local settings
-            vec!["-p", "--permission-mode", "acceptEdits", "--strict-mcp-config"],
+            vec![
+                "-p",
+                "--permission-mode",
+                "acceptEdits",
+                "--strict-mcp-config",
+            ],
             vec![
                 "-p",
                 "--permission-mode",

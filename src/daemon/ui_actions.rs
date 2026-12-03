@@ -22,9 +22,7 @@ use orca::types::{IpcResponse, JobDetail, JobEffort, JobMode, SubmitJobRequest, 
 use orca::ui_state::MAX_RECENT_JOBS;
 
 use super::bridges::deny_all_pending_browser_approvals;
-use super::file_surfaces::{
-    execute_file_index_status_reindex_ui_action, execute_file_ui_action,
-};
+use super::file_surfaces::{execute_file_index_status_reindex_ui_action, execute_file_ui_action};
 use super::state::DaemonState;
 use super::surfaces::{
     active_timers_to_surface_rows, build_a2ui_card_for_tool_result,
@@ -43,14 +41,17 @@ impl DaemonState {
         dedup_key: Option<String>,
         show_glance: bool,
     ) {
-        let glance_expires_at = surface
-            .expires_at_ms
-            .unwrap_or_else(|| Utc::now().timestamp_millis().saturating_add(A2UI_GLANCE_TTL_MS));
-        if let Err(err) = self
-            .ui
-            .registry
-            .register_response_surface_with_key(surface, payload, dedup_key, show_glance)
-        {
+        let glance_expires_at = surface.expires_at_ms.unwrap_or_else(|| {
+            Utc::now()
+                .timestamp_millis()
+                .saturating_add(A2UI_GLANCE_TTL_MS)
+        });
+        if let Err(err) = self.ui.registry.register_response_surface_with_key(
+            surface,
+            payload,
+            dedup_key,
+            show_glance,
+        ) {
             warn!(error = %err, "Failed to register A2UI v1.1 response surface");
             return;
         }
@@ -335,10 +336,7 @@ impl DaemonState {
                 _ = turn_cancel.cancelled() => true,
                 _ = self.voice.audio.play_chime(ChimeKind::WakeStart) => false,
             };
-            if !chime_cancelled
-                && !turn_cancel.is_cancelled()
-                && !self.shutdown.is_cancelled()
-            {
+            if !chime_cancelled && !turn_cancel.is_cancelled() && !self.shutdown.is_cancelled() {
                 let shutdown_tok = self.shutdown.clone();
                 let speak_cancel = turn_cancel.clone();
                 let bridge = tokio::spawn(async move {
@@ -396,11 +394,7 @@ impl DaemonState {
         cleared
     }
 
-    pub(crate) fn attach_job_diff_surface(
-        &self,
-        detail: &JobDetail,
-        conflict_note: Option<&str>,
-    ) {
+    pub(crate) fn attach_job_diff_surface(&self, detail: &JobDetail, conflict_note: Option<&str>) {
         if detail.job.worktree_state.as_deref() != Some("pending_review") {
             return;
         }
@@ -553,7 +547,10 @@ impl DaemonState {
                     signal,
                 },
                 "diagnose_crash",
-            ) => self.handle_ui_diagnose_crash(pid, &comm, &exe, &signal).await,
+            ) => {
+                self.handle_ui_diagnose_crash(pid, &comm, &exe, &signal)
+                    .await
+            }
             (SurfacePayload::CrashTriage { .. }, "dismiss")
             | (SurfacePayload::Info, "dismiss")
             | (SurfacePayload::InfoCard, "dismiss")
@@ -587,7 +584,10 @@ impl DaemonState {
             (SurfacePayload::OpenWorkdirCard { workdir }, "open_workdir") => {
                 self.handle_ui_open_workdir(&workdir)
             }
-            (payload @ (SurfacePayload::FileResults { .. } | SurfacePayload::FilePreview { .. }), act) => {
+            (
+                payload @ (SurfacePayload::FileResults { .. } | SurfacePayload::FilePreview { .. }),
+                act,
+            ) => {
                 execute_file_ui_action(
                     &payload,
                     act,
@@ -959,17 +959,19 @@ impl DaemonState {
     fn handle_ui_open_workdir(&self, workdir: &str) -> IpcResponse {
         let home = host_home_dir();
         match validate_open_workdir_path(workdir, &self.config.jobs.allowed_workdirs, &home) {
-            Ok(validated) => match open_plain_terminal_with_config(
-                Some(&validated),
-                &self.sandbox_config,
-            ) {
-                Ok(()) => IpcResponse::Ok {
-                    message: format!("Opened terminal in {}.", display_path_with_tilde(&validated)),
-                },
-                Err(err) => IpcResponse::Error {
-                    message: err.to_string(),
-                },
-            },
+            Ok(validated) => {
+                match open_plain_terminal_with_config(Some(&validated), &self.sandbox_config) {
+                    Ok(()) => IpcResponse::Ok {
+                        message: format!(
+                            "Opened terminal in {}.",
+                            display_path_with_tilde(&validated)
+                        ),
+                    },
+                    Err(err) => IpcResponse::Error {
+                        message: err.to_string(),
+                    },
+                }
+            }
             Err(err) => IpcResponse::Error {
                 message: format!("Refused to open workdir: {err}"),
             },

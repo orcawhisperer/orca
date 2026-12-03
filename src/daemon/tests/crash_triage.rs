@@ -224,11 +224,15 @@ async fn crash_triage_decision_scoring_suppresses_noise_surfaces_high_severity_a
     assert_eq!(high_card.risk.as_deref(), Some("high"));
     let badges = collect_surface_badges(high_card);
     assert!(
-        badges.iter().any(|(l, t)| l == "critical" && t.as_deref() == Some("error")),
+        badges
+            .iter()
+            .any(|(l, t)| l == "critical" && t.as_deref() == Some("error")),
         "expected critical severity badge, got {badges:?}"
     );
     assert!(
-        badges.iter().any(|(l, t)| l == "driver_or_kernel" && t.as_deref() == Some("accent")),
+        badges
+            .iter()
+            .any(|(l, t)| l == "driver_or_kernel" && t.as_deref() == Some("accent")),
         "expected category badge, got {badges:?}"
     );
     high_stop.cancel();
@@ -336,8 +340,7 @@ async fn crash_triage_concurrent_in_flight_cap_and_drawer_full_rollback() {
         }
     })
     .to_string();
-    let (url, hits, stop) =
-        spawn_mock_crash_decisions_server("HTTP/1.1 200 OK", high_body).await;
+    let (url, hits, stop) = spawn_mock_crash_decisions_server("HTTP/1.1 200 OK", high_body).await;
     let client = DecisionClient::with_base_url(
         orca::types::DecisionsConfig::default(),
         Some("test-key-race".to_string()),
@@ -425,10 +428,7 @@ async fn crash_triage_concurrent_in_flight_cap_and_drawer_full_rollback() {
     assert!(!deferred_retry);
     assert!(matches!(resp_retry, IpcResponse::Ok { ref message } if message.contains("Surfaced")));
     assert_eq!(tracker.in_flight(), 0);
-    assert_eq!(
-        surfaces.pending_drawer_count_by_category("crash_triage"),
-        1
-    );
+    assert_eq!(surfaces.pending_drawer_count_by_category("crash_triage"), 1);
 
     // 2. Concurrent distinct crashes capped by atomic `in_flight` permit reservation:
     //    Clear drawer, max_pending = 2; hold 2 evaluations in-flight simultaneously and verify
@@ -568,9 +568,21 @@ fn shared_validate_export_path_rejects_sensitive_files_and_parent_symlinks() {
     std::fs::write(&db_path, b"").unwrap();
     std::fs::write(&cfg_path, b"").unwrap();
 
-    assert!(validate_export_path(std::path::Path::new(""), Some(&db_path), Some(&cfg_path)).is_err());
-    assert!(validate_export_path(std::path::Path::new("relative/out.jsonl"), Some(&db_path), Some(&cfg_path)).is_err());
-    assert!(validate_export_path(&root.join("sub/../out.jsonl"), Some(&db_path), Some(&cfg_path)).is_err());
+    assert!(
+        validate_export_path(std::path::Path::new(""), Some(&db_path), Some(&cfg_path)).is_err()
+    );
+    assert!(validate_export_path(
+        std::path::Path::new("relative/out.jsonl"),
+        Some(&db_path),
+        Some(&cfg_path)
+    )
+    .is_err());
+    assert!(validate_export_path(
+        &root.join("sub/../out.jsonl"),
+        Some(&db_path),
+        Some(&cfg_path)
+    )
+    .is_err());
     assert!(validate_export_path(&root, Some(&db_path), Some(&cfg_path)).is_err());
     assert!(validate_export_path(&db_path, Some(&db_path), Some(&cfg_path)).is_err());
     assert!(validate_export_path(&cfg_path, Some(&db_path), Some(&cfg_path)).is_err());
@@ -580,8 +592,7 @@ fn shared_validate_export_path_rejects_sensitive_files_and_parent_symlinks() {
     if let Ok(home) = std::env::var("HOME") {
         let home_p = PathBuf::from(home);
         assert!(
-            validate_export_path(&home_p.join(".bashrc"), Some(&db_path), Some(&cfg_path))
-                .is_err()
+            validate_export_path(&home_p.join(".bashrc"), Some(&db_path), Some(&cfg_path)).is_err()
         );
         assert!(validate_export_path(
             &home_p.join(".local/bin/orcad"),
@@ -610,4 +621,3 @@ fn shared_validate_export_path_rejects_sensitive_files_and_parent_symlinks() {
 
     let _ = std::fs::remove_dir_all(&root);
 }
-

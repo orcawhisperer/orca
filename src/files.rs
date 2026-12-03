@@ -165,11 +165,60 @@ const PREVIEWABLE_TEXT_EXTS: &[&str] = &[
 /// Defense-in-depth denylist of executable/script/launcher/active extensions rejected by
 /// [`validate_safe_open_path`] (in addition to strict allowlist-first extension checking).
 const BLOCKED_OPEN_EXTS: &[&str] = &[
-    "sh", "bash", "zsh", "fish", "ksh", "csh", "tcsh", "dash", "py", "pyw", "pyc", "js", "mjs",
-    "cjs", "jsx", "ts", "tsx", "rb", "pl", "php", "lua", "awk", "ps1", "vbs", "wsf", "desktop",
-    "appimage", "flatpakref", "snap", "apk", "command", "url", "lnk", "service", "html", "htm",
-    "xhtml", "mhtml", "mht", "svgz", "bin", "run", "elf", "so", "exe", "msi", "bat", "cmd", "jar",
-    "class", "out", "deb", "rpm", "pkg",
+    "sh",
+    "bash",
+    "zsh",
+    "fish",
+    "ksh",
+    "csh",
+    "tcsh",
+    "dash",
+    "py",
+    "pyw",
+    "pyc",
+    "js",
+    "mjs",
+    "cjs",
+    "jsx",
+    "ts",
+    "tsx",
+    "rb",
+    "pl",
+    "php",
+    "lua",
+    "awk",
+    "ps1",
+    "vbs",
+    "wsf",
+    "desktop",
+    "appimage",
+    "flatpakref",
+    "snap",
+    "apk",
+    "command",
+    "url",
+    "lnk",
+    "service",
+    "html",
+    "htm",
+    "xhtml",
+    "mhtml",
+    "mht",
+    "svgz",
+    "bin",
+    "run",
+    "elf",
+    "so",
+    "exe",
+    "msi",
+    "bat",
+    "cmd",
+    "jar",
+    "class",
+    "out",
+    "deb",
+    "rpm",
+    "pkg",
 ];
 
 /// Temporary in-progress download/editor suffixes ignored by indexing and `inotify`.
@@ -591,7 +640,15 @@ pub fn is_sensitive_filename(name: &str) -> bool {
         return true;
     }
     const SENSITIVE_EXTS: &[&str] = &[
-        ".pem", ".key", ".p12", ".pfx", ".kdbx", ".ppk", ".jks", ".keystore", ".ovpn",
+        ".pem",
+        ".key",
+        ".p12",
+        ".pfx",
+        ".kdbx",
+        ".ppk",
+        ".jks",
+        ".keystore",
+        ".ovpn",
     ];
     SENSITIVE_EXTS.iter().any(|ext| lower.ends_with(ext))
 }
@@ -1295,9 +1352,13 @@ fn query_aggregate_snapshot(
     allowed_roots: &[PathBuf],
 ) -> Result<AggregateSnapshot, FileError> {
     let total_files: i64 =
-        conn.query_row("SELECT COUNT(*) FROM files WHERE is_dir = 0", [], |r| r.get(0))?;
+        conn.query_row("SELECT COUNT(*) FROM files WHERE is_dir = 0", [], |r| {
+            r.get(0)
+        })?;
     let total_folders: i64 =
-        conn.query_row("SELECT COUNT(*) FROM files WHERE is_dir = 1", [], |r| r.get(0))?;
+        conn.query_row("SELECT COUNT(*) FROM files WHERE is_dir = 1", [], |r| {
+            r.get(0)
+        })?;
     let total_snippets: i64 =
         conn.query_row("SELECT COUNT(*) FROM file_snippets", [], |r| r.get(0))?;
     let embedded_files: i64 =
@@ -1430,8 +1491,7 @@ impl FileIndex {
             let Ok(canon) = fs::canonicalize(&expanded) else {
                 continue;
             };
-            if !is_root_confined_inner(&canon, allow_temp_roots)
-                || is_network_or_fuse_mount(&canon)
+            if !is_root_confined_inner(&canon, allow_temp_roots) || is_network_or_fuse_mount(&canon)
             {
                 continue;
             }
@@ -1819,7 +1879,8 @@ impl FileIndex {
                     {
                         pruned_prefixes.push(anc_path.clone());
                         scopes.push(anc_path.to_string_lossy().to_string());
-                        if anc_insp == DirInspection::LandmarkBoundary && !visited.contains(&anc_path)
+                        if anc_insp == DirInspection::LandmarkBoundary
+                            && !visited.contains(&anc_path)
                         {
                             let anc_depth = anc_path
                                 .strip_prefix(root)
@@ -1905,8 +1966,7 @@ impl FileIndex {
                         let mut stmt = tx.prepare(
                             "SELECT path FROM files WHERE path = ?1 OR dir = ?1 OR substr(path, 1, length(?2)) = ?2",
                         )?;
-                        let iter =
-                            stmt.query_map(params![d, prefix], |r| r.get::<_, String>(0))?;
+                        let iter = stmt.query_map(params![d, prefix], |r| r.get::<_, String>(0))?;
                         let mut out = Vec::new();
                         for p in iter {
                             let p = p?;
@@ -1923,8 +1983,7 @@ impl FileIndex {
                         let mut stmt = tx.prepare(
                             "SELECT path FROM directories WHERE path = ?1 OR substr(path, 1, length(?2)) = ?2",
                         )?;
-                        let iter =
-                            stmt.query_map(params![d, prefix], |r| r.get::<_, String>(0))?;
+                        let iter = stmt.query_map(params![d, prefix], |r| r.get::<_, String>(0))?;
                         let mut out = Vec::new();
                         for p in iter {
                             let p = p?;
@@ -2007,9 +2066,13 @@ impl FileIndex {
     pub fn stats(&self) -> Result<FileIndexStats, FileError> {
         let conn = self.reader.lock().map_err(|_| FileError::LockPoisoned)?;
         let total_files: i64 =
-            conn.query_row("SELECT COUNT(*) FROM files WHERE is_dir = 0", [], |r| r.get(0))?;
+            conn.query_row("SELECT COUNT(*) FROM files WHERE is_dir = 0", [], |r| {
+                r.get(0)
+            })?;
         let total_folders: i64 =
-            conn.query_row("SELECT COUNT(*) FROM files WHERE is_dir = 1", [], |r| r.get(0))?;
+            conn.query_row("SELECT COUNT(*) FROM files WHERE is_dir = 1", [], |r| {
+                r.get(0)
+            })?;
         let total_snippets: i64 =
             conn.query_row("SELECT COUNT(*) FROM file_snippets", [], |r| r.get(0))?;
         let degraded_dirs: i64 = conn.query_row(
@@ -2183,8 +2246,8 @@ impl FileIndex {
         dirs: &mut Vec<DirRecord>,
     ) {
         let work_root = is_work_root(root);
-        let text_allowed =
-            self.config.index_document_text && root_allows_text_extraction(root, &self.allowed_roots);
+        let text_allowed = self.config.index_document_text
+            && root_allows_text_extraction(root, &self.allowed_roots);
         let mut stack: Vec<(PathBuf, usize)> = vec![(start_dir.to_path_buf(), start_depth)];
 
         while let Some((dir, depth)) = stack.pop() {
@@ -2312,9 +2375,7 @@ impl FileIndex {
         rows: &[IndexRow],
     ) -> Result<HashMap<String, String>, FileError> {
         let mut extracted = HashMap::new();
-        if !self.config.index_document_text
-            || !rows.iter().any(|r| r.extract_text && !r.is_dir)
-        {
+        if !self.config.index_document_text || !rows.iter().any(|r| r.extract_text && !r.is_dir) {
             return Ok(extracted);
         }
         let existing = self.load_existing_snippet_meta()?;
@@ -2351,9 +2412,8 @@ impl FileIndex {
 
         // Load existing (mtime_ns, size_bytes, dev, ino, is_dir) to skip unchanged FTS rewrites.
         let existing_files: HashMap<String, (i64, u64, u64, u64, bool)> = {
-            let mut stmt = conn.prepare(
-                "SELECT path, mtime_ns, size_bytes, dev, ino, is_dir FROM files",
-            )?;
+            let mut stmt =
+                conn.prepare("SELECT path, mtime_ns, size_bytes, dev, ino, is_dir FROM files")?;
             let iter = stmt.query_map([], |r| {
                 Ok((
                     r.get::<_, String>(0)?,
@@ -2378,13 +2438,16 @@ impl FileIndex {
         for chunk in rows.chunks(SCAN_TX_CHUNK_SIZE) {
             let tx = conn.transaction()?;
             for row in chunk {
-                let unchanged = existing_files.get(&row.path).is_some_and(|&(mt, sz, d, i, dir)| {
-                    mt == row.mtime_ns
-                        && sz == row.size_bytes
-                        && d == row.dev
-                        && i == row.ino
-                        && dir == row.is_dir
-                });
+                let unchanged =
+                    existing_files
+                        .get(&row.path)
+                        .is_some_and(|&(mt, sz, d, i, dir)| {
+                            mt == row.mtime_ns
+                                && sz == row.size_bytes
+                                && d == row.dev
+                                && i == row.ino
+                                && dir == row.is_dir
+                        });
                 let carried = if self.config.index_document_text
                     && row.extract_text
                     && !snippets.contains_key(&row.path)
@@ -2424,9 +2487,7 @@ impl FileIndex {
         // and update tracked directories in chunked transactions.
         let stale_paths: Vec<String> = {
             let mut stmt = conn.prepare("SELECT path, indexed_at FROM files")?;
-            let iter = stmt.query_map([], |r| {
-                Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
-            })?;
+            let iter = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))?;
             let mut stale = Vec::new();
             for item in iter {
                 let (p, row_indexed_at) = item?;
@@ -2714,8 +2775,8 @@ impl FileIndex {
             DirInspection::LandmarkBoundary | DirInspection::Traverse => {}
         }
 
-        let text_allowed =
-            self.config.index_document_text && root_allows_text_extraction(root, &self.allowed_roots);
+        let text_allowed = self.config.index_document_text
+            && root_allows_text_extraction(root, &self.allowed_roots);
         let Some(row) = build_file_row(&canon, name, root, text_allowed) else {
             return Ok(());
         };
@@ -2861,8 +2922,8 @@ impl FileIndex {
             DirInspection::LandmarkBoundary | DirInspection::Traverse => {}
         }
 
-        let text_allowed =
-            self.config.index_document_text && root_allows_text_extraction(root, &self.allowed_roots);
+        let text_allowed = self.config.index_document_text
+            && root_allows_text_extraction(root, &self.allowed_roots);
         let Some(row) = build_file_row(&canon_new, new_name, root, text_allowed) else {
             return self.delete_path(old_path);
         };
@@ -2967,11 +3028,9 @@ impl FileIndex {
             let iter = stmt.query_map(params![old_dir, old_prefix], |r| {
                 let snip: Option<String> = r.get(10)?;
                 let snippet = match snip {
-                    Some(text) if keep_snippets => Some((
-                        r.get::<_, i64>(8)?,
-                        r.get::<_, i64>(9)?.max(0) as u64,
-                        text,
-                    )),
+                    Some(text) if keep_snippets => {
+                        Some((r.get::<_, i64>(8)?, r.get::<_, i64>(9)?.max(0) as u64, text))
+                    }
                     _ => None,
                 };
                 Ok(RenamedRow {
@@ -3182,8 +3241,8 @@ fn build_file_row(path: &Path, name: &str, root: &Path, text_allowed: bool) -> O
         .parent()
         .map(|p| p.to_string_lossy().to_string())
         .unwrap_or_default();
-    let extract_text = text_allowed
-        && matches!(ext.as_str(), "txt" | "md" | "markdown" | "csv" | "pdf");
+    let extract_text =
+        text_allowed && matches!(ext.as_str(), "txt" | "md" | "markdown" | "csv" | "pdf");
     Some(IndexRow {
         path: canon.to_string_lossy().to_string(),
         dir,
@@ -3434,13 +3493,7 @@ fn build_bwrap_pdftotext_args(pdftotext_bin: &Path) -> Vec<std::ffi::OsString> {
     .map(std::ffi::OsString::from)
     .collect();
 
-    for sys_item in [
-        "/lib",
-        "/lib64",
-        "/bin",
-        "/etc/ld.so.cache",
-        "/etc/fonts",
-    ] {
+    for sys_item in ["/lib", "/lib64", "/bin", "/etc/ld.so.cache", "/etc/fonts"] {
         if Path::new(sys_item).exists() {
             args.push(std::ffi::OsString::from("--ro-bind"));
             args.push(std::ffi::OsString::from(sys_item));
@@ -3687,10 +3740,11 @@ mod inotify_ffi {
         }
 
         pub fn add_watch(&self, path: &std::path::Path) -> std::io::Result<c_int> {
-            let cpath = std::ffi::CString::new(std::os::unix::ffi::OsStrExt::as_bytes(
-                path.as_os_str(),
-            ))
-            .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "NUL in path"))?;
+            let cpath =
+                std::ffi::CString::new(std::os::unix::ffi::OsStrExt::as_bytes(path.as_os_str()))
+                    .map_err(|_| {
+                        std::io::Error::new(std::io::ErrorKind::InvalidInput, "NUL in path")
+                    })?;
             // SAFETY: `self.fd` is a live inotify fd and `cpath` is a valid NUL-terminated string.
             let wd = unsafe { inotify_add_watch(self.fd, cpath.as_ptr(), WATCH_MASK) };
             if wd < 0 {
@@ -3850,120 +3904,123 @@ impl FileIndex {
             }
         };
 
-        let register_watch_recursive = |start_dir: &Path,
-                                        wd_to_path: &mut HashMap<i32, PathBuf>,
-                                        path_to_wd: &mut HashMap<PathBuf, i32>| {
-            let Some(root) = self.owner_root_for(start_dir) else {
-                return;
-            };
-            if !self.is_dir_watchable(start_dir) {
-                return;
-            }
-            let Ok(start_canon) = fs::canonicalize(start_dir) else {
-                return;
-            };
-            let start_depth = start_canon
-                .strip_prefix(root)
-                .map(|r| r.components().count())
-                .unwrap_or(0);
-            let work_root = is_work_root(root);
-            let mut visited: HashSet<PathBuf> = HashSet::new();
-            let mut stack: Vec<(PathBuf, usize)> = vec![(start_canon, start_depth)];
+        let register_watch_recursive =
+            |start_dir: &Path,
+             wd_to_path: &mut HashMap<i32, PathBuf>,
+             path_to_wd: &mut HashMap<PathBuf, i32>| {
+                let Some(root) = self.owner_root_for(start_dir) else {
+                    return;
+                };
+                if !self.is_dir_watchable(start_dir) {
+                    return;
+                }
+                let Ok(start_canon) = fs::canonicalize(start_dir) else {
+                    return;
+                };
+                let start_depth = start_canon
+                    .strip_prefix(root)
+                    .map(|r| r.components().count())
+                    .unwrap_or(0);
+                let work_root = is_work_root(root);
+                let mut visited: HashSet<PathBuf> = HashSet::new();
+                let mut stack: Vec<(PathBuf, usize)> = vec![(start_canon, start_depth)];
 
-            while let Some((dir, depth)) = stack.pop() {
-                let Ok(meta) = fs::symlink_metadata(&dir) else {
-                    continue;
-                };
-                if meta.file_type().is_symlink() || !meta.is_dir() {
-                    continue;
-                }
-                let Ok(canon_dir) = fs::canonicalize(&dir) else {
-                    continue;
-                };
-                if !canon_dir.starts_with(root) || is_network_or_fuse_mount(&canon_dir) {
-                    continue;
-                }
-                if canon_dir != *root && has_hidden_or_sensitive_relative(&canon_dir, root) {
-                    continue;
-                }
-                if !visited.insert(canon_dir.clone()) {
-                    continue;
-                }
-                let (inspection, children) =
-                    inspect_directory(&canon_dir, depth, work_root, &self.non_utf8_skipped);
-                if inspection != DirInspection::Traverse {
-                    continue;
-                }
-                register_watch(&canon_dir, wd_to_path, path_to_wd);
-                for child in children {
-                    if child.is_dir {
-                        stack.push((child.path, depth + 1));
+                while let Some((dir, depth)) = stack.pop() {
+                    let Ok(meta) = fs::symlink_metadata(&dir) else {
+                        continue;
+                    };
+                    if meta.file_type().is_symlink() || !meta.is_dir() {
+                        continue;
                     }
-                }
-            }
-        };
-
-        let unwatch_subtree = |prefix: &Path,
-                               wd_to_path: &mut HashMap<i32, PathBuf>,
-                               path_to_wd: &mut HashMap<PathBuf, i32>,
-                               dir_rates: &mut HashMap<i32, (Instant, usize)>,
-                               degraded_at: &mut HashMap<PathBuf, Instant>| {
-            let removed: Vec<(i32, PathBuf)> = wd_to_path
-                .iter()
-                .filter(|(_, p)| *p == prefix || p.starts_with(prefix))
-                .map(|(&w, p)| (w, p.clone()))
-                .collect();
-            for (w, p) in removed {
-                handle.rm_watch(w);
-                wd_to_path.remove(&w);
-                path_to_wd.remove(&p);
-                dir_rates.remove(&w);
-                degraded_at.remove(&p);
-            }
-            degraded_at.retain(|p, _| p != prefix && !p.starts_with(prefix));
-            self.watched_dirs.store(wd_to_path.len(), Ordering::Relaxed);
-        };
-
-        let seed_all_watches = |wd_to_path: &mut HashMap<i32, PathBuf>,
-                                path_to_wd: &mut HashMap<PathBuf, i32>,
-                                dir_rates: &mut HashMap<i32, (Instant, usize)>,
-                                degraded_at: &mut HashMap<PathBuf, Instant>| {
-            let mut list = Vec::new();
-            if let Ok(conn) = self.reader.lock() {
-                if let Ok(mut stmt) =
-                    conn.prepare("SELECT path FROM directories WHERE degraded = 0")
-                {
-                    if let Ok(iter) = stmt.query_map([], |r| r.get::<_, String>(0)) {
-                        for p in iter.flatten() {
-                            list.push(PathBuf::from(p));
+                    let Ok(canon_dir) = fs::canonicalize(&dir) else {
+                        continue;
+                    };
+                    if !canon_dir.starts_with(root) || is_network_or_fuse_mount(&canon_dir) {
+                        continue;
+                    }
+                    if canon_dir != *root && has_hidden_or_sensitive_relative(&canon_dir, root) {
+                        continue;
+                    }
+                    if !visited.insert(canon_dir.clone()) {
+                        continue;
+                    }
+                    let (inspection, children) =
+                        inspect_directory(&canon_dir, depth, work_root, &self.non_utf8_skipped);
+                    if inspection != DirInspection::Traverse {
+                        continue;
+                    }
+                    register_watch(&canon_dir, wd_to_path, path_to_wd);
+                    for child in children {
+                        if child.is_dir {
+                            stack.push((child.path, depth + 1));
                         }
                     }
                 }
-            }
-            for root in &self.allowed_roots {
-                list.push(root.clone());
-            }
-            for dir in list {
-                register_watch(&dir, wd_to_path, path_to_wd);
-                if path_to_wd.contains_key(&dir) {
-                    degraded_at.remove(&dir);
+            };
+
+        let unwatch_subtree =
+            |prefix: &Path,
+             wd_to_path: &mut HashMap<i32, PathBuf>,
+             path_to_wd: &mut HashMap<PathBuf, i32>,
+             dir_rates: &mut HashMap<i32, (Instant, usize)>,
+             degraded_at: &mut HashMap<PathBuf, Instant>| {
+                let removed: Vec<(i32, PathBuf)> = wd_to_path
+                    .iter()
+                    .filter(|(_, p)| *p == prefix || p.starts_with(prefix))
+                    .map(|(&w, p)| (w, p.clone()))
+                    .collect();
+                for (w, p) in removed {
+                    handle.rm_watch(w);
+                    wd_to_path.remove(&w);
+                    path_to_wd.remove(&p);
+                    dir_rates.remove(&w);
+                    degraded_at.remove(&p);
                 }
-            }
-            // Drop any previously held watches that became opted-out or deleted during scan.
-            let stale: Vec<(i32, PathBuf)> = wd_to_path
-                .iter()
-                .filter(|(_, p)| !self.is_dir_watchable(p))
-                .map(|(&w, p)| (w, p.clone()))
-                .collect();
-            for (w, p) in stale {
-                handle.rm_watch(w);
-                wd_to_path.remove(&w);
-                path_to_wd.remove(&p);
-                dir_rates.remove(&w);
-                degraded_at.remove(&p);
-            }
-            self.watched_dirs.store(wd_to_path.len(), Ordering::Relaxed);
-        };
+                degraded_at.retain(|p, _| p != prefix && !p.starts_with(prefix));
+                self.watched_dirs.store(wd_to_path.len(), Ordering::Relaxed);
+            };
+
+        let seed_all_watches =
+            |wd_to_path: &mut HashMap<i32, PathBuf>,
+             path_to_wd: &mut HashMap<PathBuf, i32>,
+             dir_rates: &mut HashMap<i32, (Instant, usize)>,
+             degraded_at: &mut HashMap<PathBuf, Instant>| {
+                let mut list = Vec::new();
+                if let Ok(conn) = self.reader.lock() {
+                    if let Ok(mut stmt) =
+                        conn.prepare("SELECT path FROM directories WHERE degraded = 0")
+                    {
+                        if let Ok(iter) = stmt.query_map([], |r| r.get::<_, String>(0)) {
+                            for p in iter.flatten() {
+                                list.push(PathBuf::from(p));
+                            }
+                        }
+                    }
+                }
+                for root in &self.allowed_roots {
+                    list.push(root.clone());
+                }
+                for dir in list {
+                    register_watch(&dir, wd_to_path, path_to_wd);
+                    if path_to_wd.contains_key(&dir) {
+                        degraded_at.remove(&dir);
+                    }
+                }
+                // Drop any previously held watches that became opted-out or deleted during scan.
+                let stale: Vec<(i32, PathBuf)> = wd_to_path
+                    .iter()
+                    .filter(|(_, p)| !self.is_dir_watchable(p))
+                    .map(|(&w, p)| (w, p.clone()))
+                    .collect();
+                for (w, p) in stale {
+                    handle.rm_watch(w);
+                    wd_to_path.remove(&w);
+                    path_to_wd.remove(&p);
+                    dir_rates.remove(&w);
+                    degraded_at.remove(&p);
+                }
+                self.watched_dirs.store(wd_to_path.len(), Ordering::Relaxed);
+            };
 
         // Snapshot reseed generation BEFORE initial seed so any concurrent startup reconcile
         // finishing mid-seed triggers a re-seed pass on the first loop tick (zero race window).
@@ -4104,8 +4161,8 @@ impl FileIndex {
                             continue;
                         }
 
-                        let child_ignored =
-                            is_hidden_or_sensitive_name(name_str) || is_temp_artifact_name(name_str);
+                        let child_ignored = is_hidden_or_sensitive_name(name_str)
+                            || is_temp_artifact_name(name_str);
                         let child_path = dir_path.join(name_str);
                         let is_dir_evt = (hdr.mask & IN_ISDIR) != 0;
 
@@ -4693,8 +4750,8 @@ impl FileIndex {
         let plan = plan_search_query(&query.query);
         let folder_filter = FolderFilter::from_raw(query.folder.as_deref());
         let has_scope_filter = folder_filter.is_some() || query.kind.is_some();
-        let browse_mode =
-            is_wildcard_browse_query(&query.query, has_scope_filter) || plan.search_tokens.is_empty();
+        let browse_mode = is_wildcard_browse_query(&query.query, has_scope_filter)
+            || plan.search_tokens.is_empty();
 
         let mut candidates: HashMap<String, CandidateRow> = HashMap::new();
 
@@ -4870,10 +4927,7 @@ impl FileIndex {
             let pb = PathBuf::from(&cand.path);
             match fs::symlink_metadata(&pb) {
                 Ok(meta) if !meta.file_type().is_symlink() => {
-                    let parent_display = pb
-                        .parent()
-                        .map(format_display_path)
-                        .unwrap_or_default();
+                    let parent_display = pb.parent().map(format_display_path).unwrap_or_default();
                     let display_path = format_display_path(&pb);
                     let previewable = !cand.is_dir && FileKind::is_previewable_ext(&cand.ext);
                     let mtime_unix = cand.mtime_ns / 1_000_000_000;
@@ -5325,13 +5379,7 @@ impl FileIndex {
             let mut scored = Vec::new();
             let mut all_scores = Vec::new();
             let mut rows = stmt.query(params![
-                model_ver,
-                query_dims,
-                kind_str,
-                f_exact,
-                f_prefix,
-                f_end,
-                f_mid,
+                model_ver, query_dims, kind_str, f_exact, f_prefix, f_end, f_mid,
             ])?;
             while let Some(row) = rows.next()? {
                 let rusqlite::types::ValueRef::Text(path_bytes) = row.get_ref(0)? else {
@@ -5551,10 +5599,8 @@ impl FileIndex {
                 let pb = PathBuf::from(&meta_row.path);
                 match fs::symlink_metadata(&pb) {
                     Ok(fs_meta) if !fs_meta.file_type().is_symlink() => {
-                        let parent_display = pb
-                            .parent()
-                            .map(format_display_path)
-                            .unwrap_or_default();
+                        let parent_display =
+                            pb.parent().map(format_display_path).unwrap_or_default();
                         let display_path = format_display_path(&pb);
                         let previewable =
                             !meta_row.is_dir && FileKind::is_previewable_ext(&meta_row.ext);
@@ -5900,10 +5946,7 @@ fn score_candidate(
 }
 
 fn summarize_snippet(snippet: &str, tokens: &[String]) -> String {
-    let single_line: String = snippet
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ");
+    let single_line: String = snippet.split_whitespace().collect::<Vec<_>>().join(" ");
     if single_line.chars().count() <= 180 {
         return single_line;
     }
@@ -5934,9 +5977,8 @@ fn reject_symlink_components_in_root(path: &Path, roots: &[PathBuf]) -> Result<(
     if path.as_os_str().is_empty() {
         return Err(FileError::PathRejected("empty path".to_string()));
     }
-    let lmeta = fs::symlink_metadata(path).map_err(|e| {
-        FileError::PathRejected(format!("cannot stat '{}': {e}", path.display()))
-    })?;
+    let lmeta = fs::symlink_metadata(path)
+        .map_err(|e| FileError::PathRejected(format!("cannot stat '{}': {e}", path.display())))?;
     if lmeta.file_type().is_symlink() {
         return Err(FileError::PathRejected(format!(
             "refusing symlink '{}'",
@@ -6160,7 +6202,10 @@ fn svg_contains_active_content(data: &[u8]) -> bool {
 
 /// Scans an entire `.svg` file up to `MAX_SVG_OPEN_SCAN_BYTES` in overlapping 64 KiB windows so
 /// leading comment padding or chunk-boundary splits cannot smuggle active HTML/script payloads.
-fn svg_file_contains_active_content(file: &mut fs::File, initial: &[u8]) -> Result<bool, FileError> {
+fn svg_file_contains_active_content(
+    file: &mut fs::File,
+    initial: &[u8],
+) -> Result<bool, FileError> {
     if initial.len() >= 2 && initial[0] == 0x1F && initial[1] == 0x8B {
         return Ok(true);
     }
@@ -6398,9 +6443,9 @@ fn extract_safe_desktop_exec_bin(exec_line: &str) -> Option<String> {
 }
 
 fn is_versioned_interpreter(lower: &str, prefix: &str) -> bool {
-    lower
-        .strip_prefix(prefix)
-        .is_some_and(|rest| !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit() || c == '.'))
+    lower.strip_prefix(prefix).is_some_and(|rest| {
+        !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit() || c == '.')
+    })
 }
 
 fn is_safe_exec_basename(name: &str) -> bool {
@@ -6546,12 +6591,20 @@ fn run_argv_short(program: &str, args: &[&OsStr], max_wait: Duration) -> Option<
 fn detect_default_desktop_entry(canon_path: &Path) -> Option<DesktopEntryInfo> {
     let mime = run_argv_short(
         "xdg-mime",
-        &[OsStr::new("query"), OsStr::new("filetype"), canon_path.as_os_str()],
+        &[
+            OsStr::new("query"),
+            OsStr::new("filetype"),
+            canon_path.as_os_str(),
+        ],
         Duration::from_secs(2),
     )?;
     let desktop_id = run_argv_short(
         "xdg-mime",
-        &[OsStr::new("query"), OsStr::new("default"), OsStr::new(&mime)],
+        &[
+            OsStr::new("query"),
+            OsStr::new("default"),
+            OsStr::new(&mime),
+        ],
         Duration::from_secs(2),
     )?;
     find_and_parse_desktop_entry(&desktop_id)
@@ -6774,7 +6827,11 @@ fn open_file_inner(
         xte.as_deref(),
         xdg_open.as_deref(),
     )?;
-    let arg_refs: Vec<&OsStr> = plan.args.iter().map(std::ffi::OsString::as_os_str).collect();
+    let arg_refs: Vec<&OsStr> = plan
+        .args
+        .iter()
+        .map(std::ffi::OsString::as_os_str)
+        .collect();
     spawn_detached(&plan.program, &arg_refs)?;
     Ok(FileOpenOutcome {
         path: canon,
@@ -6832,7 +6889,11 @@ fn reveal_file_inner(
         flea.as_deref(),
         xdg_open.as_deref(),
     )?;
-    let arg_refs: Vec<&OsStr> = plan.args.iter().map(std::ffi::OsString::as_os_str).collect();
+    let arg_refs: Vec<&OsStr> = plan
+        .args
+        .iter()
+        .map(std::ffi::OsString::as_os_str)
+        .collect();
     spawn_detached(&plan.program, &arg_refs)?;
     Ok(FileOpenOutcome {
         path: target_dir,
@@ -7170,13 +7231,19 @@ mod tests {
             write_bytes(&sdk.join("lib").join(format!("mod_{i}.py")), b"pass\n");
         }
         write_bytes(&sdk.join("README.md"), b"# Google Cloud SDK\n");
-        write_bytes(&sdk.join("lib").join("nested").join("deep_manual.pdf"), b"%PDF");
+        write_bytes(
+            &sdk.join("lib").join("nested").join("deep_manual.pdf"),
+            b"%PDF",
+        );
 
         // Mock Cargo repo inside Documents
         let docs = tmp.path().join("Documents");
         let repo = docs.join("my-rust-app");
         write_bytes(&repo.join("Cargo.toml"), b"[package]\nname = \"app\"\n");
-        write_bytes(&repo.join("target").join("docs").join("nested.pdf"), b"%PDF");
+        write_bytes(
+            &repo.join("target").join("docs").join("nested.pdf"),
+            b"%PDF",
+        );
 
         // Mock ~/Work root with direct child project
         let work = tmp.path().join("Work");
@@ -7295,7 +7362,9 @@ mod tests {
         assert!(validate_safe_open_path(&link_file, idx.allowed_roots()).is_err());
         assert!(validate_safe_open_path(&link_dir.join("leak.txt"), idx.allowed_roots()).is_err());
         assert!(read_file_preview(&link_file, idx.allowed_roots(), 1000).is_err());
-        assert!(validate_safe_open_path(Path::new("/etc/hosts"), &[PathBuf::from("/etc")]).is_err());
+        assert!(
+            validate_safe_open_path(Path::new("/etc/hosts"), &[PathBuf::from("/etc")]).is_err()
+        );
         assert!(
             validate_safe_open_path(&outside.join("leak.txt"), &[std::env::temp_dir()]).is_err()
         );
@@ -7430,8 +7499,14 @@ mod tests {
                 )
                 .optional()
                 .unwrap();
-            assert_eq!(orig_snip.as_deref(), Some("UNIQUE_SENTINEL_CARRYOVER_TOKEN"));
-            assert_eq!(link_snip, None, "hardlink must not steal snippet while original exists");
+            assert_eq!(
+                orig_snip.as_deref(),
+                Some("UNIQUE_SENTINEL_CARRYOVER_TOKEN")
+            );
+            assert_eq!(
+                link_snip, None,
+                "hardlink must not steal snippet while original exists"
+            );
         }
 
         // Clean up hardlink, then perform a genuine rename (`orig` becomes ENOENT).
@@ -7465,7 +7540,11 @@ mod tests {
         idx.reindex().unwrap();
 
         // Verify 0600 file permissions and PRAGMA secure_delete = ON
-        let db_mode = fs::metadata(&idx.config.db_path).unwrap().permissions().mode() & 0o777;
+        let db_mode = fs::metadata(&idx.config.db_path)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
         assert_eq!(db_mode, 0o600);
         {
             let conn = idx.writer.lock().unwrap();
@@ -7592,7 +7671,8 @@ Type=Application
         assert!(parsed.terminal);
         assert_eq!(parsed.exec_bin, "nvim");
 
-        let env_wrapped = "[Desktop Entry]\nExec=env TERM=xterm-256color /usr/bin/helix %F\nTerminal=true\n";
+        let env_wrapped =
+            "[Desktop Entry]\nExec=env TERM=xterm-256color /usr/bin/helix %F\nTerminal=true\n";
         let parsed_env = parse_desktop_entry(env_wrapped).expect("parse env-wrapped");
         assert!(parsed_env.terminal);
         assert_eq!(parsed_env.exec_bin, "helix");
@@ -7935,7 +8015,10 @@ Type=Application
         );
         // Must read PDF from stdin (`-`) and write text to stdout (`-`), zero host PDF path bind.
         assert_eq!(as_strs.last().map(String::as_str), Some("-"));
-        assert_eq!(as_strs.get(as_strs.len() - 2).map(String::as_str), Some("-"));
+        assert_eq!(
+            as_strs.get(as_strs.len() - 2).map(String::as_str),
+            Some("-")
+        );
     }
 
     #[test]
@@ -8014,7 +8097,8 @@ Terminal=true
             "poisoned Exec= must never fall back to TryExec="
         );
 
-        let shell_exec_with_try = "[Desktop Entry]\nTryExec=nvim\nExec=sh -c 'nvim %F'\nTerminal=true\n";
+        let shell_exec_with_try =
+            "[Desktop Entry]\nTryExec=nvim\nExec=sh -c 'nvim %F'\nTerminal=true\n";
         assert!(parse_desktop_entry(shell_exec_with_try).is_none());
 
         // When `Exec=` is omitted, `TryExec=` still works cleanly.
@@ -8083,7 +8167,8 @@ Terminal=true
 
     #[cfg(target_os = "linux")]
     #[tokio::test]
-    async fn inotify_dir_rename_preserves_child_watches_directories_orcaignore_delete_and_watch_cap() {
+    async fn inotify_dir_rename_preserves_child_watches_directories_orcaignore_delete_and_watch_cap(
+    ) {
         struct CancelOnDrop(CancellationToken);
         impl Drop for CancelOnDrop {
             fn drop(&mut self) {
@@ -8170,11 +8255,17 @@ Terminal=true
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
-        assert!(dir_updated, "renamed directory subtree must be re-inserted in directories table");
+        assert!(
+            dir_updated,
+            "renamed directory subtree must be re-inserted in directories table"
+        );
 
         // Now create a new file inside `FolderNew/Nested` — must be caught by the preserved
         // descendant inotify watch!
-        write_bytes(&nested_new.join("after_rename.md"), b"LiveAfterDirRenameToken");
+        write_bytes(
+            &nested_new.join("after_rename.md"),
+            b"LiveAfterDirRenameToken",
+        );
         let mut caught_nested = false;
         for _ in 0..40 {
             let hits = idx
@@ -8254,7 +8345,11 @@ Terminal=true
             })
             .unwrap();
 
-        assert_eq!(events.len(), 6, "expected start + 4 root completions + ready");
+        assert_eq!(
+            events.len(),
+            6,
+            "expected start + 4 root completions + ready"
+        );
         assert_eq!(events[0].state, "scanning");
         assert_eq!(events[0].roots_done, 0);
         assert_eq!(events[0].roots_total, 4);
@@ -8324,7 +8419,10 @@ Terminal=true
             warm_events.push((st.state, st.roots_done, st.roots_total));
         })
         .unwrap();
-        assert_eq!(warm_events.first().unwrap(), &("scanning".to_string(), 0, 4));
+        assert_eq!(
+            warm_events.first().unwrap(),
+            &("scanning".to_string(), 0, 4)
+        );
         assert_eq!(warm_events.last().unwrap(), &("ready".to_string(), 4, 4));
         let after_warm = idx.status();
         assert_eq!(after_warm.total_files, 8);
@@ -8464,7 +8562,8 @@ Terminal=true
 
     #[cfg(target_os = "linux")]
     #[tokio::test]
-    async fn spawn_watcher_with_on_ready_reports_seeded_watches_and_status_guard_prevents_stale_overwrite() {
+    async fn spawn_watcher_with_on_ready_reports_seeded_watches_and_status_guard_prevents_stale_overwrite(
+    ) {
         struct CancelOnDrop(CancellationToken);
         impl Drop for CancelOnDrop {
             fn drop(&mut self) {
@@ -8964,7 +9063,8 @@ Terminal=true
             .unwrap();
         assert_eq!(scoped_all_hits.len(), 2);
 
-        let unavail_embedder: Arc<dyn EmbeddingBackend> = Arc::new(HashMockEmbedder::unavailable(8));
+        let unavail_embedder: Arc<dyn EmbeddingBackend> =
+            Arc::new(HashMockEmbedder::unavailable(8));
         let unavail_hits = idx
             .search_hybrid(
                 &FileSearchQuery {
@@ -9176,7 +9276,10 @@ Terminal=true
             .unwrap();
             assert_eq!(term_plan.program, xte);
             assert!(!term_plan.launcher.contains("uwsm-app"));
-            assert_eq!(term_plan.args.last().map(std::ffi::OsString::as_os_str), Some(dollar_path.as_os_str()));
+            assert_eq!(
+                term_plan.args.last().map(std::ffi::OsString::as_os_str),
+                Some(dollar_path.as_os_str())
+            );
 
             let reveal_flea =
                 plan_reveal_launch(dollar_path, Some(uwsm), Some(flea), Some(xdg_open)).unwrap();
@@ -9221,7 +9324,10 @@ Terminal=true
         write_bytes(&priv_dir.join(".orcaignore"), b"");
         write_bytes(&priv_nested.join("sneaky_new.pdf"), b"%PDF-1.4\n");
 
-        write_bytes(&cache_dir.join("CACHEDIR.TAG"), b"Signature: 8a477f597d28d172789f06886806bc55\n");
+        write_bytes(
+            &cache_dir.join("CACHEDIR.TAG"),
+            b"Signature: 8a477f597d28d172789f06886806bc55\n",
+        );
         write_bytes(&cache_sub.join("sneaky_cache.md"), b"should skip");
 
         write_bytes(&proj_dir.join("Cargo.toml"), b"[package]\nname = \"box\"\n");
@@ -9236,20 +9342,37 @@ Terminal=true
         // All descendant `directories` rows under Private, CacheRoot, and ProjectBox must be purged!
         {
             let conn = idx.reader.lock().unwrap();
-            for forbidden in [&priv_dir, &priv_nested, &cache_dir, &cache_sub, &proj_dir, &proj_sub] {
+            for forbidden in [
+                &priv_dir,
+                &priv_nested,
+                &cache_dir,
+                &cache_sub,
+                &proj_dir,
+                &proj_sub,
+            ] {
                 let p = forbidden.to_string_lossy().to_string();
                 let count: i64 = conn
-                    .query_row("SELECT COUNT(*) FROM directories WHERE path = ?1", params![p], |r| r.get(0))
+                    .query_row(
+                        "SELECT COUNT(*) FROM directories WHERE path = ?1",
+                        params![p],
+                        |r| r.get(0),
+                    )
                     .unwrap();
-                assert_eq!(count, 0, "directory '{p}' must be purged from directories table");
+                assert_eq!(
+                    count, 0,
+                    "directory '{p}' must be purged from directories table"
+                );
             }
         }
 
         // Direct `upsert_single_path` & `is_dir_watchable` MUST walk ancestors and REFUSE!
-        idx.upsert_single_path(&priv_nested.join("sneaky_new.pdf")).unwrap();
+        idx.upsert_single_path(&priv_nested.join("sneaky_new.pdf"))
+            .unwrap();
         idx.upsert_single_path(&priv_nested).unwrap();
-        idx.upsert_single_path(&cache_sub.join("sneaky_cache.md")).unwrap();
-        idx.upsert_single_path(&proj_sub.join("sneaky_deep.pdf")).unwrap();
+        idx.upsert_single_path(&cache_sub.join("sneaky_cache.md"))
+            .unwrap();
+        idx.upsert_single_path(&proj_sub.join("sneaky_deep.pdf"))
+            .unwrap();
         idx.upsert_single_path(&proj_sub).unwrap();
         // Non-top-doc directly inside landmark boundary also refused:
         let non_top = proj_dir.join("scratch.txt");
@@ -9314,7 +9437,10 @@ Terminal=true
             }
             tokio::time::sleep(Duration::from_millis(40)).await;
         }
-        assert!(purged, "creating .orcaignore must unwatch Vault + descendants and purge DB");
+        assert!(
+            purged,
+            "creating .orcaignore must unwatch Vault + descendants and purge DB"
+        );
 
         // Writing another file inside Level2 after debounce must NEVER be indexed.
         write_bytes(&nested_dir.join("after_ignore.md"), b"must stay ignored");
@@ -9437,7 +9563,12 @@ Terminal=true
         // are NEVER padded! (`Old_Resume.pdf` at 0.70 vs 0.78 - 0.08 = 0.70: due to f16 rounding,
         // check specifically that NONE of CoverLetter, Tax_2025, Receipt, Notes are included!)
         assert_eq!(single_lex[0].name, "Resume_2026.pdf");
-        for noisy in ["CoverLetter.pdf", "Tax_2025.pdf", "Receipt.pdf", "Notes.txt"] {
+        for noisy in [
+            "CoverLetter.pdf",
+            "Tax_2025.pdf",
+            "Receipt.pdf",
+            "Notes.txt",
+        ] {
             assert!(
                 !single_lex.iter().any(|h| h.name == noisy),
                 "lexical match must not be padded with weak/unrelated file '{noisy}'"
@@ -9694,7 +9825,10 @@ Terminal=true
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
-        assert!(found_atomic, "atomic rename from .tmp -> .md must be indexed");
+        assert!(
+            found_atomic,
+            "atomic rename from .tmp -> .md must be indexed"
+        );
 
         cancel.cancel();
         handle.await.unwrap();
@@ -9757,7 +9891,10 @@ Terminal=true
         // 2. Moved-in directory tree from outside root -> recursively watched & indexed!
         let incoming_src = outside.join("IncomingTree");
         let incoming_nested_src = incoming_src.join("SubFolder");
-        write_bytes(&incoming_nested_src.join("moved_in.md"), b"zqmovedtreemarker");
+        write_bytes(
+            &incoming_nested_src.join("moved_in.md"),
+            b"zqmovedtreemarker",
+        );
         let incoming_dst = docs.join("IncomingTree");
         fs::rename(&incoming_src, &incoming_dst).unwrap();
 
@@ -9777,7 +9914,10 @@ Terminal=true
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
-        assert!(caught_moved_tree, "moved-in directory tree must be recursively watched & indexed");
+        assert!(
+            caught_moved_tree,
+            "moved-in directory tree must be recursively watched & indexed"
+        );
 
         // Verify nested subdir inside moved-in tree is actively watched:
         write_bytes(
@@ -9800,7 +9940,10 @@ Terminal=true
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
-        assert!(caught_live_child, "nested dir inside moved-in tree must catch live writes");
+        assert!(
+            caught_live_child,
+            "nested dir inside moved-in tree must catch live writes"
+        );
 
         // 3. Paired rename overwriting an existing empty watched directory (Edge Case #3):
         let empty_target = docs.join("EmptyTarget");
@@ -9842,7 +9985,10 @@ Terminal=true
 
         // 4. Move directory from landmark root (`Work`) into full-index root (`Documents`) (Edge Case #4):
         let work_proj = work.join("ProjectMove");
-        write_bytes(&work_proj.join("Sub").join("handbook.md"), b"zqlandmarktofullmarker");
+        write_bytes(
+            &work_proj.join("Sub").join("handbook.md"),
+            b"zqlandmarktofullmarker",
+        );
         idx.reconcile_startup().unwrap();
         // In `Work`, `ProjectMove` is a LandmarkBoundary so `Sub/handbook.md` is NOT indexed yet.
         assert!(idx
@@ -10046,7 +10192,9 @@ Terminal=true
                 params![doc_str],
             )
             .unwrap();
-            let ver: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
+            let ver: i64 = conn
+                .query_row("PRAGMA user_version", [], |r| r.get(0))
+                .unwrap();
             assert_eq!(ver, 0);
         }
 
@@ -10054,13 +10202,23 @@ Terminal=true
         let idx = FileIndex::open(cfg.clone()).unwrap();
         {
             let conn = idx.reader.lock().unwrap();
-            let ver: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
+            let ver: i64 = conn
+                .query_row("PRAGMA user_version", [], |r| r.get(0))
+                .unwrap();
             assert_eq!(ver, FILE_INDEX_SCHEMA_VERSION);
-            let f_rowid: i64 = conn.query_row("SELECT rowid FROM files", [], |r| r.get(0)).unwrap();
-            let fts_rowid: i64 = conn.query_row("SELECT rowid FROM files_fts", [], |r| r.get(0)).unwrap();
+            let f_rowid: i64 = conn
+                .query_row("SELECT rowid FROM files", [], |r| r.get(0))
+                .unwrap();
+            let fts_rowid: i64 = conn
+                .query_row("SELECT rowid FROM files_fts", [], |r| r.get(0))
+                .unwrap();
             assert_eq!(f_rowid, fts_rowid);
-            let s_rowid: i64 = conn.query_row("SELECT rowid FROM file_snippets", [], |r| r.get(0)).unwrap();
-            let sfts_rowid: i64 = conn.query_row("SELECT rowid FROM file_snippets_fts", [], |r| r.get(0)).unwrap();
+            let s_rowid: i64 = conn
+                .query_row("SELECT rowid FROM file_snippets", [], |r| r.get(0))
+                .unwrap();
+            let sfts_rowid: i64 = conn
+                .query_row("SELECT rowid FROM file_snippets_fts", [], |r| r.get(0))
+                .unwrap();
             assert_eq!(s_rowid, sfts_rowid);
             let trig_sql: String = conn
                 .query_row(
@@ -10095,8 +10253,12 @@ Terminal=true
         idx.delete_path(&doc).unwrap();
         {
             let conn = idx.reader.lock().unwrap();
-            let c_fts: i64 = conn.query_row("SELECT COUNT(*) FROM files_fts", [], |r| r.get(0)).unwrap();
-            let c_sfts: i64 = conn.query_row("SELECT COUNT(*) FROM file_snippets_fts", [], |r| r.get(0)).unwrap();
+            let c_fts: i64 = conn
+                .query_row("SELECT COUNT(*) FROM files_fts", [], |r| r.get(0))
+                .unwrap();
+            let c_sfts: i64 = conn
+                .query_row("SELECT COUNT(*) FROM file_snippets_fts", [], |r| r.get(0))
+                .unwrap();
             assert_eq!((c_fts, c_sfts), (0, 0));
         }
 
@@ -10130,7 +10292,9 @@ Terminal=true
                 let _ = tx.send(st);
             })
             .unwrap();
-        let _ = tokio::time::timeout(Duration::from_secs(3), rx).await.unwrap();
+        let _ = tokio::time::timeout(Duration::from_secs(3), rx)
+            .await
+            .unwrap();
 
         // 1. Burst of 240 temp files MUST NOT trip the circuit breaker (filtered events only)!
         for i in 0..240 {
@@ -10156,7 +10320,10 @@ Terminal=true
             }
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
-        assert!(tripped, "burst of >200 filtered file writes/s should trip circuit breaker");
+        assert!(
+            tripped,
+            "burst of >200 filtered file writes/s should trip circuit breaker"
+        );
 
         // Wait for 600ms cooldown + scoped rescan + watch re-arm!
         let mut rearmed = false;
@@ -10188,7 +10355,10 @@ Terminal=true
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
-        assert!(caught, "re-armed watch must detect new files written after recovery");
+        assert!(
+            caught,
+            "re-armed watch must detect new files written after recovery"
+        );
 
         cancel.cancel();
         handle.await.unwrap();
@@ -10212,12 +10382,24 @@ Terminal=true
         // Malicious / active-content SVGs & SVGZ/XHTML/MHTML must ALL be rejected!
         let evil_payloads: &[(&str, &[u8])] = &[
             ("script.svg", b"<svg><script>alert(1)</script></svg>"),
-            ("html_doctype.svg", b"<!DOCTYPE html><html><body>hi</body></html>"),
+            (
+                "html_doctype.svg",
+                b"<!DOCTYPE html><html><body>hi</body></html>",
+            ),
             ("html_tag.svg", b"<HTML><BODY>hi</BODY></HTML>"),
             ("onload.svg", b"<svg onload=\"fetch('http://evil')\"></svg>"),
-            ("onerror_space.svg", b"<svg><image href='x' onerror = 'alert(1)'/></svg>"),
-            ("js_uri.svg", b"<svg><a href=\"javascript:alert(1)\">x</a></svg>"),
-            ("foreign.svg", b"<svg><foreignObject><div>x</div></foreignObject></svg>"),
+            (
+                "onerror_space.svg",
+                b"<svg><image href='x' onerror = 'alert(1)'/></svg>",
+            ),
+            (
+                "js_uri.svg",
+                b"<svg><a href=\"javascript:alert(1)\">x</a></svg>",
+            ),
+            (
+                "foreign.svg",
+                b"<svg><foreignObject><div>x</div></foreignObject></svg>",
+            ),
             ("gzip_disguised.svg", b"\x1f\x8b\x08\x00fake-gzip-svg"),
             ("compressed.svgz", b"<svg/>"),
             ("page.xhtml", b"<html/>"),
@@ -10306,7 +10488,11 @@ Terminal=true
         // 1. `/var/home` support (Fedora Silverblue / Atomic): `$HOME` checked BEFORE `/var`.
         let var_home = Path::new("/var/home/alice");
         assert!(
-            is_root_confined_with_home(Path::new("/var/home/alice/Documents"), Some(var_home), false),
+            is_root_confined_with_home(
+                Path::new("/var/home/alice/Documents"),
+                Some(var_home),
+                false
+            ),
             "/var/home/alice/Documents must be allowed when HOME=/var/home/alice"
         );
         assert!(
@@ -10322,7 +10508,11 @@ Terminal=true
             "/var/log outside $HOME must still be rejected"
         );
         assert!(
-            !is_root_confined_with_home(Path::new("/var/home/bob/Documents"), Some(var_home), false),
+            !is_root_confined_with_home(
+                Path::new("/var/home/bob/Documents"),
+                Some(var_home),
+                false
+            ),
             "other user's dir under /var/home must still be rejected"
         );
 
@@ -10333,7 +10523,11 @@ Terminal=true
         write_bytes(&root_a.join("existing_a.md"), b"existing a");
         write_bytes(&root_b.join("existing_b.md"), b"existing b");
 
-        let idx = FileIndex::open(test_config(tmp.path(), vec![root_a.clone(), root_b.clone()])).unwrap();
+        let idx = FileIndex::open(test_config(
+            tmp.path(),
+            vec![root_a.clone(), root_b.clone()],
+        ))
+        .unwrap();
         let added_mid_scan = root_a.join("mid_scan_watcher_add.md");
         let mut injected = false;
         let gen_before = idx.embeddings_dirty_generation();
@@ -10359,14 +10553,19 @@ Terminal=true
         let parent_root = tmp_narrow.path().join("Documents");
         let child_root = parent_root.join("Projects");
         write_bytes(&parent_root.join("outside_projects.md"), b"will be purged");
-        write_bytes(&child_root.join("keep_project.md"), b"must survive narrowing");
+        write_bytes(
+            &child_root.join("keep_project.md"),
+            b"must survive narrowing",
+        );
 
-        let idx_wide = FileIndex::open(test_config(tmp_narrow.path(), vec![parent_root.clone()])).unwrap();
+        let idx_wide =
+            FileIndex::open(test_config(tmp_narrow.path(), vec![parent_root.clone()])).unwrap();
         idx_wide.reindex().unwrap();
         assert_eq!(idx_wide.stats().unwrap().total_files, 2);
         drop(idx_wide);
 
-        let idx_narrow = FileIndex::open(test_config(tmp_narrow.path(), vec![child_root.clone()])).unwrap();
+        let idx_narrow =
+            FileIndex::open(test_config(tmp_narrow.path(), vec![child_root.clone()])).unwrap();
         let st_narrow = idx_narrow.reconcile_startup().unwrap();
         assert_eq!(
             st_narrow.total_files, 1,

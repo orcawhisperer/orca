@@ -49,13 +49,11 @@ impl Drop for WakeDuplexPauseGuard {
     }
 }
 
-
 pub(crate) struct ActiveBargeIn {
     pub(crate) monitor: SpeakingBargeInMonitor,
     pub(crate) triggered_ui_gen: Arc<AtomicU64>,
     pub(crate) _wake_pause: WakeDuplexPauseGuard,
 }
-
 
 /// Delay before re-probing PipeWire's default playback sink after a Bluetooth `connect` or
 /// `disconnect` so BlueZ/PipeWire A2DP sink switching completes before caching speaker status.
@@ -142,7 +140,6 @@ pub(crate) fn schedule_delayed_speaker_reprobe_with<F, Fut>(
     });
 }
 
-
 impl DaemonState {
     pub(crate) fn install_first_audio_hook(
         &self,
@@ -151,10 +148,12 @@ impl DaemonState {
         fallback_reply: Option<String>,
     ) {
         let ui = Arc::clone(&self.ui.publisher);
-        self.voice.audio.set_playback_start_hook(Some(Arc::new(move || {
-            let ttfa_ms = turn_start.elapsed().as_millis() as i64;
-            ui.record_first_audio(turn_gen, ttfa_ms, fallback_reply.as_deref());
-        })));
+        self.voice
+            .audio
+            .set_playback_start_hook(Some(Arc::new(move || {
+                let ttfa_ms = turn_start.elapsed().as_millis() as i64;
+                ui.record_first_audio(turn_gen, ttfa_ms, fallback_reply.as_deref());
+            })));
     }
 
     pub(crate) fn is_conversation_mode(&self) -> bool {
@@ -177,7 +176,8 @@ impl DaemonState {
         const SPEAKER_CACHE_TTL: Duration = Duration::from_secs(10);
         if !force {
             let cached_fresh = self
-                .voice.builtin_speaker_checked_at
+                .voice
+                .builtin_speaker_checked_at
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .is_some_and(|t| t.elapsed() < SPEAKER_CACHE_TTL);
@@ -185,16 +185,19 @@ impl DaemonState {
                 return self.voice.builtin_speaker_active.load(Ordering::SeqCst);
             }
         }
-        let builtin = detect_builtin_speaker_output_for_target(
-            self.config.audio.playback_target.as_deref(),
-        )
-        .await;
-        self.voice.builtin_speaker_active.store(builtin, Ordering::SeqCst);
+        let builtin =
+            detect_builtin_speaker_output_for_target(self.config.audio.playback_target.as_deref())
+                .await;
+        self.voice
+            .builtin_speaker_active
+            .store(builtin, Ordering::SeqCst);
         *self
-            .voice.builtin_speaker_checked_at
+            .voice
+            .builtin_speaker_checked_at
             .lock()
             .unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
-        self.ui.publisher
+        self.ui
+            .publisher
             .update_duplex_state(self.is_conversation_mode(), self.is_duplex_barge_in_armed());
         builtin
     }
@@ -206,7 +209,8 @@ impl DaemonState {
         const SPEAKER_CACHE_TTL: Duration = Duration::from_secs(10);
         {
             let mut guard = self
-                .voice.builtin_speaker_checked_at
+                .voice
+                .builtin_speaker_checked_at
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
             if !force && guard.is_some_and(|t| t.elapsed() < SPEAKER_CACHE_TTL) {
@@ -239,7 +243,10 @@ impl DaemonState {
 
     /// Dispatches immediate or delayed speaker-cache invalidation/re-probe based on completed
     /// tool results (`audio_device` vs `bluetooth_control` `connect`/`disconnect`).
-    pub(crate) fn handle_speaker_cache_refresh_for_results(self: &Arc<Self>, results: &[ToolResult]) {
+    pub(crate) fn handle_speaker_cache_refresh_for_results(
+        self: &Arc<Self>,
+        results: &[ToolResult],
+    ) {
         let mut saw_immediate = false;
         let mut saw_bt_delayed = false;
         for res in results {
@@ -281,14 +288,16 @@ impl DaemonState {
         }
         let Some(ref vad) = self.voice.vad_session else {
             if !self
-                .voice.barge_in_missing_vad_logged
+                .voice
+                .barge_in_missing_vad_logged
                 .swap(true, Ordering::Relaxed)
             {
                 info!("Speaking-time voice barge-in skipped: silero_vad.onnx is not installed (run `orca-ctl audio download-vad` to enable)");
             }
             return None;
         };
-        if self.config.duplex.barge_in_require_aec && !self.voice.aec_active.load(Ordering::SeqCst) {
+        if self.config.duplex.barge_in_require_aec && !self.voice.aec_active.load(Ordering::SeqCst)
+        {
             return None;
         }
         let headset_only = self.config.duplex.barge_in_headset_only;
@@ -397,7 +406,6 @@ impl DaemonState {
         (outcome, capture)
     }
 
-
     pub(crate) async fn release_wake_submap(&self) {
         self.voice.wake_hold.release().await;
     }
@@ -406,7 +414,11 @@ impl DaemonState {
         // Immediately abort any in-flight post-wake command capture so Escape stops wake
         // listening right away and prevents raced BareWake/SegmentReady dispatch.
         self.voice.wake.cancel_active_capture();
-        let aborted_recording = self.voice.ptt.abort_for_cancel(self.voice.audio.as_ref()).await;
+        let aborted_recording = self
+            .voice
+            .ptt
+            .abort_for_cancel(self.voice.audio.as_ref())
+            .await;
         if aborted_recording {
             self.voice.wake.set_paused(false);
         }
@@ -452,7 +464,8 @@ impl DaemonState {
     pub(crate) async fn handle_ptt_start(self: Arc<Self>) -> IpcResponse {
         let notify_state = Arc::clone(&self);
         let res = self
-            .voice.ptt
+            .voice
+            .ptt
             .start_hold(
                 self.voice.audio.as_ref(),
                 || {
@@ -538,7 +551,8 @@ impl DaemonState {
 
     pub(crate) async fn handle_ptt_toggle(self: Arc<Self>) -> IpcResponse {
         match self
-            .voice.ptt
+            .voice
+            .ptt
             .toggle(
                 self.voice.audio.as_ref(),
                 || {
@@ -641,7 +655,9 @@ impl DaemonState {
             Err(err) => {
                 drop(duck_lease);
                 self.voice.audio.play_chime(ChimeKind::Error).await;
-                self.ui.publisher.set_error(&format!("Transcription failed: {err}"));
+                self.ui
+                    .publisher
+                    .set_error(&format!("Transcription failed: {err}"));
                 self.notify_status("Transcription failed");
                 IpcResponse::Error {
                     message: format!("ASR failed: {err}"),
@@ -664,7 +680,8 @@ impl DaemonState {
             Duration::from_millis(self.config.wake.max_command_ms.saturating_add(12_000));
         let st_timeout = Arc::clone(self);
         let acquired = self
-            .voice.wake_hold
+            .voice
+            .wake_hold
             .acquire_with_watchdog_if(
                 &self.voice.submap,
                 &self.voice.ducker,
@@ -732,7 +749,8 @@ impl DaemonState {
         }
         self.spawn_tts_prewarm();
         let duck_lease = Some(
-            self.voice.wake_hold
+            self.voice
+                .wake_hold
                 .take_duck_lease_and_release_submap(&self.voice.ducker)
                 .await,
         );
@@ -780,7 +798,10 @@ impl DaemonState {
             model = %model_used,
             "Bare wake phrase detected; speaking local prompt and opening follow-up capture"
         );
-        let prompt_gen = self.ui.publisher.begin_turn(UiTriggerMode::Wake, "Hey Orca");
+        let prompt_gen = self
+            .ui
+            .publisher
+            .begin_turn(UiTriggerMode::Wake, "Hey Orca");
         let speaking_submap = self.voice.submap.enter().await;
         if bare_cancel.is_cancelled()
             || self.shutdown.is_cancelled()
@@ -836,8 +857,10 @@ impl DaemonState {
             return;
         }
 
-        let awaiting_guard =
-            AwaitingFollowupGuard::new(&self.voice.awaiting_followup, Arc::clone(&self.ui.publisher));
+        let awaiting_guard = AwaitingFollowupGuard::new(
+            &self.voice.awaiting_followup,
+            Arc::clone(&self.ui.publisher),
+        );
         let followup_submap = self.voice.submap.enter().await;
         if bare_cancel.is_cancelled()
             || self.shutdown.is_cancelled()
@@ -857,7 +880,10 @@ impl DaemonState {
             duck_lease = Some(self.voice.ducker.acquire());
         }
 
-        let followup_gen = self.ui.publisher.set_followup_listening(UiTriggerMode::Wake);
+        let followup_gen = self
+            .ui
+            .publisher
+            .set_followup_listening(UiTriggerMode::Wake);
         awaiting_guard.set_ui_gen(followup_gen);
 
         let wav_path = next_duplex_wav_path(&self.config.audio, "bare_wake");
@@ -905,7 +931,9 @@ impl DaemonState {
                 let Some(asr_res) = asr_res else {
                     drop(wake_pause);
                     drop(duck_lease);
-                    self.ui.publisher.transition_to_idle_if_gen(transcribing_gen);
+                    self.ui
+                        .publisher
+                        .transition_to_idle_if_gen(transcribing_gen);
                     return;
                 };
 
@@ -917,7 +945,9 @@ impl DaemonState {
                 {
                     drop(wake_pause);
                     drop(duck_lease);
-                    self.ui.publisher.transition_to_idle_if_gen(transcribing_gen);
+                    self.ui
+                        .publisher
+                        .transition_to_idle_if_gen(transcribing_gen);
                     return;
                 }
 
@@ -948,19 +978,25 @@ impl DaemonState {
                         debug!("Bare-wake follow-up produced empty or bare-wake transcript; returning to Idle");
                         drop(wake_pause);
                         drop(duck_lease);
-                        self.ui.publisher.transition_to_idle_if_gen(transcribing_gen);
+                        self.ui
+                            .publisher
+                            .transition_to_idle_if_gen(transcribing_gen);
                     }
                     Err(err) if err.is_no_speech() => {
                         debug!(error = %err, "Bare-wake follow-up audio had no speech; returning to Idle");
                         drop(wake_pause);
                         drop(duck_lease);
-                        self.ui.publisher.transition_to_idle_if_gen(transcribing_gen);
+                        self.ui
+                            .publisher
+                            .transition_to_idle_if_gen(transcribing_gen);
                     }
                     Err(err) => {
                         warn!(error = %err, "Bare-wake follow-up ASR failed");
                         drop(wake_pause);
                         drop(duck_lease);
-                        self.ui.publisher.transition_to_idle_if_gen(transcribing_gen);
+                        self.ui
+                            .publisher
+                            .transition_to_idle_if_gen(transcribing_gen);
                     }
                 }
             }
@@ -1000,7 +1036,8 @@ impl DaemonState {
         }
         // Carry the wake duck lease seamlessly across wake submap release -> ASR -> TTS -> follow-up!
         let duck_lease = Some(
-            self.voice.wake_hold
+            self.voice
+                .wake_hold
                 .take_duck_lease_and_release_submap(&self.voice.ducker)
                 .await,
         );
@@ -1075,7 +1112,9 @@ impl DaemonState {
             Err(err) => {
                 drop(duck_lease);
                 warn!(error = %err, "Wake-triggered ASR failed");
-                self.ui.publisher.set_error(&format!("Transcription failed: {err}"));
+                self.ui
+                    .publisher
+                    .set_error(&format!("Transcription failed: {err}"));
                 self.voice.audio.play_chime(ChimeKind::Error).await;
             }
         }
@@ -1109,9 +1148,7 @@ impl DaemonState {
                 duck_lease,
             )
             .await;
-            return rx
-                .await
-                .expect("single-shot turn must deliver TurnRecord");
+            return rx.await.expect("single-shot turn must deliver TurnRecord");
         }
 
         let (tx, rx) = oneshot::channel();
@@ -1285,8 +1322,10 @@ impl DaemonState {
                     }
 
                     let wake_pause = WakeDuplexPauseGuard::new(self);
-                    let awaiting_guard =
-                        AwaitingFollowupGuard::new(&self.voice.awaiting_followup, Arc::clone(&self.ui.publisher));
+                    let awaiting_guard = AwaitingFollowupGuard::new(
+                        &self.voice.awaiting_followup,
+                        Arc::clone(&self.ui.publisher),
+                    );
                     let followup_submap = self.voice.submap.enter().await;
 
                     // Re-check cancellation & overlay right AFTER `submap.enter().await` so an
@@ -1384,7 +1423,9 @@ impl DaemonState {
             let _ = std::fs::remove_file(&next_wav);
 
             let Some(asr_res) = asr_res else {
-                self.ui.publisher.transition_to_idle_if_gen(transcribing_gen);
+                self.ui
+                    .publisher
+                    .transition_to_idle_if_gen(transcribing_gen);
                 break;
             };
 
@@ -1392,7 +1433,9 @@ impl DaemonState {
                 || self.shutdown.is_cancelled()
                 || self.ui.registry.snapshot().0.is_some()
             {
-                self.ui.publisher.transition_to_idle_if_gen(transcribing_gen);
+                self.ui
+                    .publisher
+                    .transition_to_idle_if_gen(transcribing_gen);
                 break;
             }
 
@@ -1403,7 +1446,9 @@ impl DaemonState {
                     audio_duration_ms,
                 }) => {
                     if transcript_raw.trim().is_empty() {
-                        self.ui.publisher.transition_to_idle_if_gen(transcribing_gen);
+                        self.ui
+                            .publisher
+                            .transition_to_idle_if_gen(transcribing_gen);
                         break;
                     }
                     (
@@ -1414,12 +1459,16 @@ impl DaemonState {
                 }
                 Err(err) if err.is_no_speech() => {
                     debug!(error = %err, "Hands-free follow-up audio had no speech");
-                    self.ui.publisher.transition_to_idle_if_gen(transcribing_gen);
+                    self.ui
+                        .publisher
+                        .transition_to_idle_if_gen(transcribing_gen);
                     break;
                 }
                 Err(err) => {
                     warn!(error = %err, "Hands-free follow-up ASR failed");
-                    self.ui.publisher.transition_to_idle_if_gen(transcribing_gen);
+                    self.ui
+                        .publisher
+                        .transition_to_idle_if_gen(transcribing_gen);
                     break;
                 }
             };
@@ -1435,7 +1484,9 @@ impl DaemonState {
                             reply_chars = last_reply.chars().count(),
                             "Discarded probable speaking-time self-echo barge-in transcript"
                         );
-                        self.ui.publisher.transition_to_idle_if_gen(transcribing_gen);
+                        self.ui
+                            .publisher
+                            .transition_to_idle_if_gen(transcribing_gen);
                         break;
                     }
                 }
@@ -1446,7 +1497,8 @@ impl DaemonState {
                 let explicit_disable = is_explicit_disable_conversation_mode_phrase(&transcript);
                 let ack = if explicit_disable {
                     self.voice.conversation_mode.store(false, Ordering::SeqCst);
-                    self.ui.publisher
+                    self.ui
+                        .publisher
                         .update_duplex_state(false, self.is_duplex_barge_in_armed());
                     "Conversation mode off."
                 } else {
@@ -1456,7 +1508,9 @@ impl DaemonState {
                 let speaking_guard = self.voice.submap.enter().await;
                 let _ = self.speak_single(ack, burst_cancel.clone()).await;
                 speaking_guard.release().await;
-                self.ui.publisher.transition_to_idle_if_gen(transcribing_gen);
+                self.ui
+                    .publisher
+                    .transition_to_idle_if_gen(transcribing_gen);
                 break;
             }
 
@@ -1490,9 +1544,19 @@ impl DaemonState {
         }
     }
 
-
-    pub(crate) async fn speak_single(&self, text: &str, cancel: CancellationToken) -> Option<SpeakOutcome> {
-        match speak_text(Arc::clone(&self.voice.tts), Arc::clone(&self.voice.audio), text, cancel).await {
+    pub(crate) async fn speak_single(
+        &self,
+        text: &str,
+        cancel: CancellationToken,
+    ) -> Option<SpeakOutcome> {
+        match speak_text(
+            Arc::clone(&self.voice.tts),
+            Arc::clone(&self.voice.audio),
+            text,
+            cancel,
+        )
+        .await
+        {
             Ok(outcome) => Some(outcome),
             Err(err) => {
                 warn!(error = %err, "TTS playback failed");

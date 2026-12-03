@@ -304,10 +304,15 @@ pub fn encode_chime_pcm_scaled(samples: &[i16], volume: f32) -> Option<Vec<u8>> 
 /// - `1.0x` fundamental + `0.18x` 2nd harmonic + `0.05x` fast-decaying 3rd harmonic
 /// - ~6 ms raised-cosine onset (click-free mallet attack)
 /// - dual-exponential decay (fast transient + warm body sustain) with smooth zero-ending tail.
-fn synth_warm_tone(freq_hz: f32, duration_ms: u32, sample_rate_hz: u32, amplitude: f32) -> Vec<i16> {
+fn synth_warm_tone(
+    freq_hz: f32,
+    duration_ms: u32,
+    sample_rate_hz: u32,
+    amplitude: f32,
+) -> Vec<i16> {
     let total_samples = ((sample_rate_hz as u64 * duration_ms as u64) / 1000).max(1) as usize;
-    let attack_samples = ((sample_rate_hz as u64 * 6) / 1000)
-        .clamp(1, (total_samples / 3).max(1) as u64) as usize;
+    let attack_samples =
+        ((sample_rate_hz as u64 * 6) / 1000).clamp(1, (total_samples / 3).max(1) as u64) as usize;
     let tail_samples = (total_samples / 5).max(1);
     let decay_span = total_samples.saturating_sub(attack_samples).max(1) as f32;
     let mut pcm = Vec::with_capacity(total_samples);
@@ -323,7 +328,8 @@ fn synth_warm_tone(freq_hz: f32, duration_ms: u32, sample_rate_hz: u32, amplitud
         };
         let third_harmonic_env = (-8.0 * decay_progress).exp();
         let w = 2.0 * std::f32::consts::PI * freq_hz * t;
-        let carrier = w.sin() + 0.18 * (2.0 * w).sin() + 0.05 * third_harmonic_env * (3.0 * w).sin();
+        let carrier =
+            w.sin() + 0.18 * (2.0 * w).sin() + 0.05 * third_harmonic_env * (3.0 * w).sin();
         let attack = if i < attack_samples {
             0.5 * (1.0 - (std::f32::consts::PI * i as f32 / attack_samples as f32).cos())
         } else {
@@ -337,8 +343,8 @@ fn synth_warm_tone(freq_hz: f32, duration_ms: u32, sample_rate_hz: u32, amplitud
             1.0
         };
         let env = attack * decay * tail;
-        let sample = (carrier * amp * env * i16::MAX as f32)
-            .clamp(i16::MIN as f32, i16::MAX as f32) as i16;
+        let sample =
+            (carrier * amp * env * i16::MAX as f32).clamp(i16::MIN as f32, i16::MAX as f32) as i16;
         pcm.push(sample);
     }
     pcm
@@ -346,11 +352,7 @@ fn synth_warm_tone(freq_hz: f32, duration_ms: u32, sample_rate_hz: u32, amplitud
 
 /// Writes mono 16-bit PCM samples to a WAV file (creating parent directories if needed)
 /// and returns the audio duration in milliseconds.
-pub fn write_wav_i16(
-    path: &Path,
-    samples: &[i16],
-    sample_rate_hz: u32,
-) -> Result<i64, AudioError> {
+pub fn write_wav_i16(path: &Path, samples: &[i16], sample_rate_hz: u32) -> Result<i64, AudioError> {
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
             std::fs::create_dir_all(parent)?;
@@ -705,7 +707,9 @@ impl StreamingPlayer {
         playback_cleanup: Option<PlaybackSlotCleanup>,
     ) -> Result<Self, AudioError> {
         if cancel.is_cancelled() {
-            return Err(AudioError::ProcessFailed("cancelled before playback".into()));
+            return Err(AudioError::ProcessFailed(
+                "cancelled before playback".into(),
+            ));
         }
         let mut child = crate::proc::tokio_command(program)
             .args(args)
@@ -1018,7 +1022,9 @@ impl AudioManager {
         token: CancellationToken,
     ) -> Result<StreamingPlayer, AudioError> {
         if token.is_cancelled() {
-            return Err(AudioError::ProcessFailed("cancelled before playback".into()));
+            return Err(AudioError::ProcessFailed(
+                "cancelled before playback".into(),
+            ));
         }
         // Always cancel any in-flight chime (e.g. ApprovalPrompt spawned during tool calls
         // after `begin_playback_token`) before starting TTS playback so chime and TTS never overlap.
@@ -2097,8 +2103,7 @@ pub fn build_aec_readiness_report(
         .cloned()
         .collect();
     let aec_source_active = !detected_aec_sources.is_empty();
-    let asahi_convolver_detected =
-        detect_asahi_convolver(default_sink.as_deref(), &all_sources);
+    let asahi_convolver_detected = detect_asahi_convolver(default_sink.as_deref(), &all_sources);
 
     let configured_capture_target = capture_target
         .map(str::trim)
@@ -2648,7 +2653,10 @@ pub fn is_safe_external_playback_stream(input: &PactlSinkInput) -> bool {
         .flatten()
     {
         let lower = field.trim().to_ascii_lowercase();
-        if FORBIDDEN_MEDIA_SUBSTRS.iter().any(|pat| lower.contains(pat)) {
+        if FORBIDDEN_MEDIA_SUBSTRS
+            .iter()
+            .any(|pat| lower.contains(pat))
+        {
             return false;
         }
     }
@@ -2846,12 +2854,7 @@ impl PactlSubscribeHandle {
 impl Drop for PactlSubscribeHandle {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Release);
-        if let Some(mut child) = self
-            .child
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .take()
-        {
+        if let Some(mut child) = self.child.lock().unwrap_or_else(|e| e.into_inner()).take() {
             let _ = child.kill();
             let _ = child.wait();
         }
@@ -3531,10 +3534,7 @@ impl AudioDucker {
 
     /// Returns `true` if the ducker currently considers streams ducked.
     pub fn is_ducked(&self) -> bool {
-        self.inner
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .ducked
+        self.inner.lock().unwrap_or_else(|e| e.into_inner()).ducked
     }
 
     /// Returns `true` when playback ducking is enabled and backed by a live worker thread.
@@ -3665,11 +3665,7 @@ impl AudioDuckLease {
         if self.released || !self.ducker.enabled {
             return false;
         }
-        let inner = self
-            .ducker
-            .inner
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let inner = self.ducker.inner.lock().unwrap_or_else(|e| e.into_inner());
         inner.generation == self.generation && inner.ducked && inner.active_count > 0
     }
 
@@ -3739,10 +3735,8 @@ mod tests {
 
     #[test]
     fn wav_roundtrip_and_duration() {
-        let tmp_dir = std::env::temp_dir().join(format!(
-            "orca-audio-test-{}",
-            uuid::Uuid::new_v4()
-        ));
+        let tmp_dir =
+            std::env::temp_dir().join(format!("orca-audio-test-{}", uuid::Uuid::new_v4()));
         let wav_path = tmp_dir.join("sample.wav");
         // 0.25s at 16 kHz = 4000 samples
         let samples: Vec<i16> = (0..4000)
@@ -3767,7 +3761,10 @@ mod tests {
     #[test]
     fn chime_generation_is_bounded_and_click_free() {
         let lead_in = chime_lead_in_samples(CHIME_SAMPLE_RATE_HZ);
-        assert_eq!(lead_in, 600, "25 ms silent lead-in at 24 kHz is 600 samples");
+        assert_eq!(
+            lead_in, 600,
+            "25 ms silent lead-in at 24 kHz is 600 samples"
+        );
 
         let mut ptt_start_peak = 0u16;
         let mut cancel_peak = 0u16;
@@ -4157,7 +4154,9 @@ Default Source: omarchy_asahi_mic
             &fake_spa,
         )
         .unwrap_err();
-        assert!(missing_err.to_string().contains("echo-cancel module missing"));
+        assert!(missing_err
+            .to_string()
+            .contains("echo-cancel module missing"));
         assert!(!config_dir
             .join("pipewire/pipewire.conf.d/60-orca-aec.conf")
             .exists());
@@ -4240,10 +4239,13 @@ vad_threshold = 0.62
             let target = root.join("victim.conf");
             std::fs::write(&target, b"do not touch").unwrap();
             std::os::unix::fs::symlink(&target, &enabled.pipewire_config_path).unwrap();
-            assert!(
-                enable_pipewire_aec_with_lib_paths(&config_dir, &orca_cfg, &fake_ec, &fake_spa)
-                    .is_err()
-            );
+            assert!(enable_pipewire_aec_with_lib_paths(
+                &config_dir,
+                &orca_cfg,
+                &fake_ec,
+                &fake_spa
+            )
+            .is_err());
             assert!(disable_pipewire_aec(&config_dir, &orca_cfg).is_err());
             assert_eq!(std::fs::read_to_string(&target).unwrap(), "do not touch");
         }
@@ -4285,10 +4287,13 @@ vad_threshold = 0.62
             std::fs::write(&victim, b"safe").unwrap();
             let bak_link = PathBuf::from(format!("{}.bak", orca_cfg.display()));
             std::os::unix::fs::symlink(&victim, &bak_link).unwrap();
-            assert!(
-                enable_pipewire_aec_with_lib_paths(&config_dir, &orca_cfg, &fake_ec, &fake_spa)
-                    .is_err()
-            );
+            assert!(enable_pipewire_aec_with_lib_paths(
+                &config_dir,
+                &orca_cfg,
+                &fake_ec,
+                &fake_spa
+            )
+            .is_err());
             assert!(
                 !pw_conf.exists(),
                 "60-orca-aec.conf must NOT be written when .bak is a symlink"

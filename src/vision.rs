@@ -192,12 +192,20 @@ impl Drop for TempFileGuard {
 /// and has `0o700` permissions.
 pub fn ensure_private_dir(dir: &Path) -> Result<(), String> {
     reject_symlink_components(dir)?;
-    fs::create_dir_all(dir)
-        .map_err(|e| format!("failed to create runtime directory '{}': {e}", dir.display()))?;
+    fs::create_dir_all(dir).map_err(|e| {
+        format!(
+            "failed to create runtime directory '{}': {e}",
+            dir.display()
+        )
+    })?;
     reject_symlink_components(dir)?;
 
-    let meta = fs::symlink_metadata(dir)
-        .map_err(|e| format!("failed to inspect runtime directory '{}': {e}", dir.display()))?;
+    let meta = fs::symlink_metadata(dir).map_err(|e| {
+        format!(
+            "failed to inspect runtime directory '{}': {e}",
+            dir.display()
+        )
+    })?;
     if meta.file_type().is_symlink() || !meta.is_dir() {
         return Err(format!(
             "refusing non-directory or symlink runtime path '{}'",
@@ -284,8 +292,7 @@ fn runtime_orca_dir() -> PathBuf {
 // Pure Base64 Encoder (Zero External Crate Required)
 // ============================================================================
 
-const BASE64_TABLE: &[u8; 64] =
-    b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+const BASE64_TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
 /// Standard RFC 4648 base64 encoder (used for inline PNG uploads to Gemini Vision).
 pub fn encode_base64(input: &[u8]) -> String {
@@ -431,11 +438,7 @@ fn cap_chars_clean(raw: &str, max_chars: usize) -> (String, bool) {
 
 /// Wraps untrusted visual analysis in `<untrusted_screen_content target="...">...</untrusted_screen_content>`,
 /// escaping `<`/`>` and attribute quotes to prevent delimiter breakout.
-pub fn wrap_untrusted_screen_content(
-    target: &str,
-    raw: &str,
-    max_chars: usize,
-) -> (String, bool) {
+pub fn wrap_untrusted_screen_content(target: &str, raw: &str, max_chars: usize) -> (String, bool) {
     let safe_target: String = target
         .chars()
         .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
@@ -460,7 +463,9 @@ pub fn wrap_untrusted_web_search_content(raw: &str, max_chars: usize) -> (String
     let (capped, truncated) = cap_chars_clean(raw, max_chars);
     let escaped = capped.replace('<', "&lt;").replace('>', "&gt;");
     (
-        format!("<untrusted_web_content source=\"google_search\">{escaped}</untrusted_web_content>"),
+        format!(
+            "<untrusted_web_content source=\"google_search\">{escaped}</untrusted_web_content>"
+        ),
         truncated,
     )
 }
@@ -606,7 +611,10 @@ pub fn parse_gemini_grounded_response(val: &Value) -> Result<ParsedGeminiText, S
                 continue;
             }
             let entry = GroundedSource { title, domain };
-            if !sources.iter().any(|s| s.title == entry.title && s.domain == entry.domain) {
+            if !sources
+                .iter()
+                .any(|s| s.title == entry.title && s.domain == entry.domain)
+            {
                 sources.push(entry);
             }
         }
@@ -708,8 +716,8 @@ fn api_key_header_from_config(cfg: &GeminiConfig) -> Result<HeaderValue, String>
         .ok_or_else(|| {
             "Gemini API key is not configured. Set GEMINI_API_KEY or gemini.api_key in ~/.config/orca/config.toml.".to_string()
         })?;
-    let mut hv =
-        HeaderValue::from_str(key).map_err(|_| "invalid Gemini API key header format".to_string())?;
+    let mut hv = HeaderValue::from_str(key)
+        .map_err(|_| "invalid Gemini API key header format".to_string())?;
     hv.set_sensitive(true);
     Ok(hv)
 }
@@ -833,15 +841,22 @@ async fn send_gemini_generate_content(
 // Subprocess Helpers for Screen Capture & Downscale
 // ============================================================================
 
-async fn run_cmd(program: &str, args: &[&str], cmd_timeout: Duration) -> Result<(bool, String, String), String> {
+async fn run_cmd(
+    program: &str,
+    args: &[&str],
+    cmd_timeout: Duration,
+) -> Result<(bool, String, String), String> {
     let mut cmd = crate::proc::tokio_command(program);
-    cmd.args(args)
-        .stdin(Stdio::null())
-        .kill_on_drop(true);
+    cmd.args(args).stdin(Stdio::null()).kill_on_drop(true);
 
     let out = timeout(cmd_timeout, cmd.output())
         .await
-        .map_err(|_| format!("command '{program}' timed out after {}s", cmd_timeout.as_secs()))?
+        .map_err(|_| {
+            format!(
+                "command '{program}' timed out after {}s",
+                cmd_timeout.as_secs()
+            )
+        })?
         .map_err(|e| format!("failed to spawn '{program}': {e}"))?;
 
     Ok((
@@ -854,7 +869,8 @@ async fn run_cmd(program: &str, args: &[&str], cmd_timeout: Duration) -> Result<
 async fn capture_screen_png_bytes(target: ScreenTarget) -> Result<(Vec<u8>, &'static str), String> {
     let dir = runtime_orca_dir();
     let capture_id = uuid::Uuid::new_v4();
-    let raw_guard = TempFileGuard::create_private(&dir, &format!("screen-inspect-{capture_id}.png"))?;
+    let raw_guard =
+        TempFileGuard::create_private(&dir, &format!("screen-inspect-{capture_id}.png"))?;
     let scaled_guard =
         TempFileGuard::create_private(&dir, &format!("screen-inspect-{capture_id}-scaled.png"))?;
 
@@ -886,8 +902,12 @@ async fn capture_screen_png_bytes(target: ScreenTarget) -> Result<(Vec<u8>, &'st
                 );
             };
             let geom_arg = geom.to_grim_arg();
-            let (ok, stdout, stderr) =
-                run_cmd("grim", &["-g", &geom_arg, raw_path_str], CAPTURE_CMD_TIMEOUT).await?;
+            let (ok, stdout, stderr) = run_cmd(
+                "grim",
+                &["-g", &geom_arg, raw_path_str],
+                CAPTURE_CMD_TIMEOUT,
+            )
+            .await?;
             if !ok {
                 let detail = if !stderr.trim().is_empty() {
                     stderr.trim().to_string()
@@ -911,9 +931,12 @@ async fn capture_screen_png_bytes(target: ScreenTarget) -> Result<(Vec<u8>, &'st
                     "Could not determine a valid focused monitor to capture.".to_string()
                 })?;
 
-            let (ok, stdout, stderr) =
-                run_cmd("grim", &["-o", &focused_monitor, raw_path_str], CAPTURE_CMD_TIMEOUT)
-                    .await?;
+            let (ok, stdout, stderr) = run_cmd(
+                "grim",
+                &["-o", &focused_monitor, raw_path_str],
+                CAPTURE_CMD_TIMEOUT,
+            )
+            .await?;
             if !ok {
                 let detail = if !stderr.trim().is_empty() {
                     stderr.trim().to_string()
@@ -935,7 +958,13 @@ async fn capture_screen_png_bytes(target: ScreenTarget) -> Result<(Vec<u8>, &'st
     let magick_out_arg = format!("png:{scaled_path_str}");
     let magick_ok = run_cmd(
         "magick",
-        &[&magick_in_arg, "-resize", "1280x1280>", "-strip", &magick_out_arg],
+        &[
+            &magick_in_arg,
+            "-resize",
+            "1280x1280>",
+            "-strip",
+            &magick_out_arg,
+        ],
         CAPTURE_CMD_TIMEOUT,
     )
     .await
@@ -945,10 +974,9 @@ async fn capture_screen_png_bytes(target: ScreenTarget) -> Result<(Vec<u8>, &'st
     let png_bytes = if magick_ok {
         match read_private_file_bounded(scaled_guard.path(), MAX_UPLOAD_IMAGE_BYTES) {
             Ok(scaled_bytes) if !scaled_bytes.is_empty() => scaled_bytes,
-            _ => read_private_file_bounded(raw_guard.path(), MAX_ORIGINAL_FALLBACK_BYTES)
-                .map_err(|_| {
-                    "Captured screenshot exceeds the 2 MiB vision upload limit.".to_string()
-                })?,
+            _ => read_private_file_bounded(raw_guard.path(), MAX_ORIGINAL_FALLBACK_BYTES).map_err(
+                |_| "Captured screenshot exceeds the 2 MiB vision upload limit.".to_string(),
+            )?,
         }
     } else {
         read_private_file_bounded(raw_guard.path(), MAX_ORIGINAL_FALLBACK_BYTES).map_err(|_| {
@@ -1040,9 +1068,8 @@ pub async fn inspect_png_bytes_with_gemini(
     let (wrapped_analysis, truncated) =
         wrap_untrusted_screen_content(effective_target, &parsed.text, MAX_GROUNDED_OUTPUT_CHARS);
 
-    let summary = format!(
-        "Inspected {effective_target} screen content (untrusted visual analysis in data)."
-    );
+    let summary =
+        format!("Inspected {effective_target} screen content (untrusted visual analysis in data).");
     Ok((
         summary,
         Some(json!({
@@ -1065,9 +1092,7 @@ pub async fn exec_screen_inspect(
     privacy_mode: bool,
 ) -> ActionOutcome {
     if privacy_mode {
-        return Err(
-            "Screen inspection is disabled while privacy mode is enabled.".to_string(),
-        );
+        return Err("Screen inspection is disabled while privacy mode is enabled.".to_string());
     }
 
     let target = validate_screen_target(args.get("target").and_then(Value::as_str))?;
@@ -1077,8 +1102,13 @@ pub async fn exec_screen_inspect(
     let _ = api_key_header_from_config(gemini_cfg)?;
 
     let (png_bytes, effective_target) = capture_screen_png_bytes(target).await?;
-    inspect_png_bytes_with_gemini(&png_bytes, effective_target, question.as_deref(), gemini_cfg)
-        .await
+    inspect_png_bytes_with_gemini(
+        &png_bytes,
+        effective_target,
+        question.as_deref(),
+        gemini_cfg,
+    )
+    .await
 }
 
 /// Provider-agnostic variant of [`inspect_png_bytes_with_gemini`] routing through
@@ -1136,9 +1166,8 @@ pub async fn inspect_png_bytes_with_provider(
     let (wrapped_analysis, truncated) =
         wrap_untrusted_screen_content(effective_target, &out.text, MAX_GROUNDED_OUTPUT_CHARS);
 
-    let summary = format!(
-        "Inspected {effective_target} screen content (untrusted visual analysis in data)."
-    );
+    let summary =
+        format!("Inspected {effective_target} screen content (untrusted visual analysis in data).");
     Ok((
         summary,
         Some(json!({
@@ -1162,9 +1191,7 @@ pub async fn exec_screen_inspect_with_provider(
     cancel: &CancellationToken,
 ) -> ActionOutcome {
     if privacy_mode {
-        return Err(
-            "Screen inspection is disabled while privacy mode is enabled.".to_string(),
-        );
+        return Err("Screen inspection is disabled while privacy mode is enabled.".to_string());
     }
 
     let target = validate_screen_target(args.get("target").and_then(Value::as_str))?;
@@ -1299,9 +1326,7 @@ pub async fn exec_web_search_with_provider(
     let query = validate_web_search_query(raw_query)?;
 
     if !brain.capabilities().native_web_search {
-        return Err(
-            BrainError::UnsupportedCapability("native_web_search".to_string()).to_string(),
-        );
+        return Err(BrainError::UnsupportedCapability("native_web_search".to_string()).to_string());
     }
     if !brain.is_configured() {
         return Err(BrainError::MissingApiKey.to_string());
@@ -1401,7 +1426,10 @@ mod tests {
                 assert_eq!(file_mode, 0o600);
             }
         }
-        assert!(!captured_path.exists(), "TempFileGuard must unlink file on drop");
+        assert!(
+            !captured_path.exists(),
+            "TempFileGuard must unlink file on drop"
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -1471,7 +1499,10 @@ mod tests {
 
         let long_q = "a".repeat(500);
         assert_eq!(
-            sanitize_screen_question(Some(&long_q)).unwrap().chars().count(),
+            sanitize_screen_question(Some(&long_q))
+                .unwrap()
+                .chars()
+                .count(),
             MAX_SCREEN_QUESTION_CHARS
         );
     }
@@ -1501,9 +1532,15 @@ mod tests {
         let parsed = parse_gemini_grounded_response(&resp).unwrap();
         assert_eq!(parsed.text, "Rust 1.85 stabilized Edition 2024.");
         assert_eq!(parsed.sources.len(), 3);
-        assert_eq!(parsed.sources[0].domain.as_deref(), Some("blog.rust-lang.org"));
+        assert_eq!(
+            parsed.sources[0].domain.as_deref(),
+            Some("blog.rust-lang.org")
+        );
         assert_eq!(parsed.sources[1].domain.as_deref(), Some("rust-lang.org"));
-        assert_eq!(parsed.sources[2].domain.as_deref(), Some("doc.rust-lang.org"));
+        assert_eq!(
+            parsed.sources[2].domain.as_deref(),
+            Some("doc.rust-lang.org")
+        );
     }
 
     #[tokio::test]
@@ -1517,7 +1554,9 @@ mod tests {
         assert!(res.unwrap_err().contains("privacy mode"));
     }
 
-    async fn spawn_mock_gemini_server(response_body: String) -> (String, tokio::task::JoinHandle<String>) {
+    async fn spawn_mock_gemini_server(
+        response_body: String,
+    ) -> (String, tokio::task::JoinHandle<String>) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let handle = tokio::spawn(async move {
@@ -1563,7 +1602,9 @@ mod tests {
         let raw_req = server.await.unwrap();
 
         assert!(raw_req.contains("/v1beta/models/gemini-3.5-flash-lite:generateContent"));
-        assert!(raw_req.to_ascii_lowercase().contains("x-goog-api-key: secret-test-key"));
+        assert!(raw_req
+            .to_ascii_lowercase()
+            .contains("x-goog-api-key: secret-test-key"));
         assert!(raw_req.contains("\"google_search\""));
         assert!(summary.contains("1 source"));
         let d = data.unwrap();
@@ -1608,7 +1649,9 @@ mod tests {
         .unwrap();
         let raw_req = server.await.unwrap();
 
-        assert!(raw_req.to_ascii_lowercase().contains("x-goog-api-key: secret-vision-key"));
+        assert!(raw_req
+            .to_ascii_lowercase()
+            .contains("x-goog-api-key: secret-vision-key"));
         assert!(raw_req.contains("\"inlineData\""));
         assert!(raw_req.contains("\"image/png\""));
         assert!(raw_req.contains(&encode_base64(fake_png)));
@@ -1701,7 +1744,10 @@ mod tests {
                     .read(true)
                     .custom_flags(LINUX_O_NOFOLLOW)
                     .open(&link_file);
-                assert!(direct.is_err(), "O_NOFOLLOW must fail on symlink on this arch");
+                assert!(
+                    direct.is_err(),
+                    "O_NOFOLLOW must fail on symlink on this arch"
+                );
             }
         }
 
@@ -1829,7 +1875,10 @@ mod tests {
         let ws_req_prov = ws_srv_prov.await.unwrap();
         assert_eq!(legacy_ws, prov_ws);
         assert_eq!(
-            prov_ws.1.as_ref().and_then(|d| d.get("web_search_requests")),
+            prov_ws
+                .1
+                .as_ref()
+                .and_then(|d| d.get("web_search_requests")),
             Some(&json!(1))
         );
         assert_eq!(
@@ -1837,7 +1886,9 @@ mod tests {
             ws_req_prov.split("\r\n\r\n").nth(1),
             "web_search wire JSON body via BrainProvider MUST be byte-identical"
         );
-        assert!(ws_req_prov.starts_with("POST /v1beta/models/gemini-3.5-flash-lite:generateContent "));
+        assert!(
+            ws_req_prov.starts_with("POST /v1beta/models/gemini-3.5-flash-lite:generateContent ")
+        );
 
         // Multi-query search preserves exact `web_search_requests` count in ToolResult.data.
         let multi_resp = json!({
@@ -1860,13 +1911,10 @@ mod tests {
             ..GeminiConfig::default()
         })
         .unwrap();
-        let (_, multi_data) = exec_web_search_with_provider(
-            &json!({ "query": "multi query" }),
-            &multi_prov,
-            &cancel,
-        )
-        .await
-        .unwrap();
+        let (_, multi_data) =
+            exec_web_search_with_provider(&json!({ "query": "multi query" }), &multi_prov, &cancel)
+                .await
+                .unwrap();
         let _ = multi_srv.await.unwrap();
         assert_eq!(
             multi_data

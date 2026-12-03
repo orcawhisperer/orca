@@ -213,9 +213,7 @@ mod tests {
             tokio_cmd
                 .stdout(std::process::Stdio::piped())
                 .stderr(std::process::Stdio::piped());
-            let tokio_child = tokio_cmd
-                .spawn()
-                .expect("tokio_command(env) should spawn");
+            let tokio_child = tokio_cmd.spawn().expect("tokio_command(env) should spawn");
 
             let std_out = std_command("env")
                 .output()
@@ -246,15 +244,36 @@ mod tests {
                     "{label} leaked scrubbed env key {key}"
                 );
             }
-            assert!(!raw.contains("fake-gemini-secret-proc"), "{label} leaked value");
-            assert!(!raw.contains("fake-anthropic-secret-proc"), "{label} leaked value");
-            assert!(!raw.contains("fake-openai-secret-proc"), "{label} leaked value");
-            assert!(!raw.contains("fake-orca-internal-secret"), "{label} leaked value");
-            assert!(!raw.contains("fake-custom-brain-secret"), "{label} leaked value");
+            assert!(
+                !raw.contains("fake-gemini-secret-proc"),
+                "{label} leaked value"
+            );
+            assert!(
+                !raw.contains("fake-anthropic-secret-proc"),
+                "{label} leaked value"
+            );
+            assert!(
+                !raw.contains("fake-openai-secret-proc"),
+                "{label} leaked value"
+            );
+            assert!(
+                !raw.contains("fake-orca-internal-secret"),
+                "{label} leaked value"
+            );
+            assert!(
+                !raw.contains("fake-custom-brain-secret"),
+                "{label} leaked value"
+            );
 
             // Desktop session variables MUST be preserved.
-            assert_eq!(map.get("WAYLAND_DISPLAY").map(String::as_str), Some("wayland-test-0"));
-            assert_eq!(map.get("XDG_SESSION_TYPE").map(String::as_str), Some("wayland"));
+            assert_eq!(
+                map.get("WAYLAND_DISPLAY").map(String::as_str),
+                Some("wayland-test-0")
+            );
+            assert_eq!(
+                map.get("XDG_SESSION_TYPE").map(String::as_str),
+                Some("wayland")
+            );
             assert_eq!(
                 map.get("SSH_AUTH_SOCK").map(String::as_str),
                 Some("/tmp/test-ssh-auth.sock")

@@ -96,7 +96,10 @@ CREATE INDEX IF NOT EXISTS idx_jobs_status ON jobs(status);
 
 /// Nullable Slice 1B worktree columns safely added to existing `ledger.db` tables via `ALTER TABLE`.
 const WORKTREE_MIGRATION_COLUMNS: &[(&str, &str)] = &[
-    ("worktree_path", "ALTER TABLE jobs ADD COLUMN worktree_path TEXT"),
+    (
+        "worktree_path",
+        "ALTER TABLE jobs ADD COLUMN worktree_path TEXT",
+    ),
     (
         "worktree_branch",
         "ALTER TABLE jobs ADD COLUMN worktree_branch TEXT",
@@ -135,7 +138,9 @@ pub enum JobError {
     AmbiguousId(String, usize),
     #[error("no active background job to cancel")]
     NoActiveJob,
-    #[error("multiple jobs ({count}) are currently running ({summary}) — specify which job to cancel")]
+    #[error(
+        "multiple jobs ({count}) are currently running ({summary}) — specify which job to cancel"
+    )]
     AmbiguousActiveJobs { count: usize, summary: String },
     #[error("job '{0}' is not currently running")]
     NotActive(String),
@@ -738,7 +743,9 @@ impl JobManager {
                 },
             );
             if let Some(ref cid) = resume_conversation_id {
-                active.conversation_leases.insert(cid.clone(), job_id.clone());
+                active
+                    .conversation_leases
+                    .insert(cid.clone(), job_id.clone());
             }
         }
 
@@ -759,33 +766,32 @@ impl JobManager {
         // Optionally isolate `execute` jobs inside a clean temporary git worktree (or reuse the
         // parent's pending_review worktree on follow-up). Offloaded to `spawn_blocking` (M6).
         let worktrees_root = self.effective_worktrees_root();
-        let (worktree_handle, transfer_parent_id, newly_created_wt) =
-            if let Some(transfer) = parent_worktree_transfer {
-                (Some(transfer.handle), Some(transfer.parent_job_id), false)
-            } else if mode == JobMode::Execute && self.inner.cfg.isolate_git_worktree {
-                let wd_clone = workdir.clone();
-                let jid_clone = job_id.clone();
-                let wt_root_clone = worktrees_root.clone();
-                let create_res = tokio::task::spawn_blocking(move || {
-                    worktree::create_worktree_in_root(&wd_clone, &jid_clone, &wt_root_clone)
-                })
-                .await
-                .map_err(|e| {
-                    WorktreeError::GitFailed(format!("worktree creation task panicked: {e}"))
-                });
-                match create_res {
-                    Ok(Ok(handle)) => {
-                        let created = handle.is_some();
-                        (handle, None, created)
-                    }
-                    Ok(Err(err)) | Err(err) => {
-                        release_slot();
-                        return Err(JobError::Worktree(err));
-                    }
+        let (worktree_handle, transfer_parent_id, newly_created_wt) = if let Some(transfer) =
+            parent_worktree_transfer
+        {
+            (Some(transfer.handle), Some(transfer.parent_job_id), false)
+        } else if mode == JobMode::Execute && self.inner.cfg.isolate_git_worktree {
+            let wd_clone = workdir.clone();
+            let jid_clone = job_id.clone();
+            let wt_root_clone = worktrees_root.clone();
+            let create_res = tokio::task::spawn_blocking(move || {
+                worktree::create_worktree_in_root(&wd_clone, &jid_clone, &wt_root_clone)
+            })
+            .await
+            .map_err(|e| WorktreeError::GitFailed(format!("worktree creation task panicked: {e}")));
+            match create_res {
+                Ok(Ok(handle)) => {
+                    let created = handle.is_some();
+                    (handle, None, created)
                 }
-            } else {
-                (None, None, false)
-            };
+                Ok(Err(err)) | Err(err) => {
+                    release_slot();
+                    return Err(JobError::Worktree(err));
+                }
+            }
+        } else {
+            (None, None, false)
+        };
 
         let exec_workdir = worktree_handle
             .as_ref()
@@ -948,9 +954,7 @@ impl JobManager {
 
         let started_instant = Instant::now();
         let started_utc = Utc::now().to_rfc3339();
-        if let Ok(running_summary) =
-            self.mark_job_running(&job_id, &started_utc, "Starting...")
-        {
+        if let Ok(running_summary) = self.mark_job_running(&job_id, &started_utc, "Starting...") {
             let _ = self.inner.event_tx.send(JobEvent::Updated(running_summary));
         }
 
@@ -984,10 +988,7 @@ impl JobManager {
                     &prog.current_step,
                     &steps,
                 ) {
-                    let _ = progress_mgr
-                        .inner
-                        .event_tx
-                        .send(JobEvent::Updated(updated));
+                    let _ = progress_mgr.inner.event_tx.send(JobEvent::Updated(updated));
                 }
             }
             (steps, latest_conv_id)
@@ -1010,8 +1011,7 @@ impl JobManager {
                     output.steps
                 };
                 let summary_text = truncate_chars(&output.summary, MAX_SUMMARY_CHARS);
-                let full_resp =
-                    truncate_utf8_bytes(&output.full_response, MAX_FULL_RESPONSE_BYTES);
+                let full_resp = truncate_utf8_bytes(&output.full_response, MAX_FULL_RESPONSE_BYTES);
                 let duration_ms = if output.duration_ms > 0 {
                     output.duration_ms
                 } else {
@@ -1112,8 +1112,7 @@ impl JobManager {
                     (WorktreeFinalization::none(false), None)
                 };
 
-                let err_text =
-                    truncate_chars(&extra_err.unwrap_or_else(|| err.to_string()), 512);
+                let err_text = truncate_chars(&extra_err.unwrap_or_else(|| err.to_string()), 512);
                 let detail_res = self.finalize_job_row(
                     &job_id,
                     JobStatus::Failed,
@@ -1242,16 +1241,12 @@ impl JobManager {
             });
 
             if let Some(ref cid) = effective_conv_id {
-                let owner_id = active
-                    .conversation_leases
-                    .get(cid)
-                    .cloned()
-                    .or_else(|| {
-                        active
-                            .running
-                            .contains_key(&detail.job.id)
-                            .then(|| detail.job.id.clone())
-                    });
+                let owner_id = active.conversation_leases.get(cid).cloned().or_else(|| {
+                    active
+                        .running
+                        .contains_key(&detail.job.id)
+                        .then(|| detail.job.id.clone())
+                });
                 let wait = owner_id.and_then(|oid| {
                     active.running.get(&oid).map(|h| {
                         (
@@ -1567,11 +1562,8 @@ impl JobManager {
             cancel.cancel();
         }
         for (_, mut done_rx) in handles {
-            let _ = tokio::time::timeout(
-                Duration::from_secs(3),
-                done_rx.wait_for(|&done| done),
-            )
-            .await;
+            let _ =
+                tokio::time::timeout(Duration::from_secs(3), done_rx.wait_for(|&done| done)).await;
         }
     }
 
@@ -2607,7 +2599,10 @@ pub fn format_workdirs_context_hint_with_home(
     if projects.is_empty() {
         Some(display_root)
     } else {
-        Some(format!("{display_root} (projects: {})", projects.join(", ")))
+        Some(format!(
+            "{display_root} (projects: {})",
+            projects.join(", ")
+        ))
     }
 }
 
@@ -3667,14 +3662,10 @@ mod tests {
         {
             let link = home.join("Work/evil-ssh");
             std::os::unix::fs::symlink(home.join(".ssh"), &link).unwrap();
-            assert!(validate_workdir_with_home(
-                Some(&link),
-                None,
-                &allowed,
-                JobMode::Plan,
-                &home,
-            )
-            .is_err());
+            assert!(
+                validate_workdir_with_home(Some(&link), None, &allowed, JobMode::Plan, &home,)
+                    .is_err()
+            );
         }
 
         let _ = fs::remove_dir_all(&home);
@@ -3761,8 +3752,8 @@ mod tests {
         }
 
         // 4. Existing ~/Notes stays ~/Notes (allowed in Plan, rejected in Execute).
-        let notes = resolve_delegate_workdir_with_home(Some("~/Notes"), None, &allowed, &home)
-            .unwrap();
+        let notes =
+            resolve_delegate_workdir_with_home(Some("~/Notes"), None, &allowed, &home).unwrap();
         assert_eq!(notes, home.join("Notes"));
         assert!(
             validate_workdir_with_home(Some(&notes), None, &allowed, JobMode::Plan, &home).is_ok()
@@ -3868,7 +3859,8 @@ mod tests {
         let mut cfg = cfg_for_home(&home);
         cfg.max_concurrent = 2;
 
-        let adapter = Arc::new(MockAdapter::new("conv-busy-9999").with_delay(Duration::from_secs(10)));
+        let adapter =
+            Arc::new(MockAdapter::new("conv-busy-9999").with_delay(Duration::from_secs(10)));
         let opens = adapter.terminal_opens.clone();
         let (mgr, _rx) =
             JobManager::open_in_memory_with_home(cfg, vec![adapter], home.clone()).unwrap();
@@ -3919,7 +3911,10 @@ mod tests {
 
         // Ambiguous cancel without job_id refuses when >1 active.
         let ambig_err = mgr.cancel_job(None).await.unwrap_err();
-        assert!(matches!(ambig_err, JobError::AmbiguousActiveJobs { count: 2, .. }));
+        assert!(matches!(
+            ambig_err,
+            JobError::AmbiguousActiveJobs { count: 2, .. }
+        ));
 
         // Explicit cancel of j2 succeeds swiftly (no 5s Notify missed-wakeup hang!).
         let cancel_started = Instant::now();
@@ -4088,13 +4083,9 @@ mod tests {
         // Opening via JobManager must safely ALTER TABLE to add all 6 nullable worktree columns,
         // preserve `legacy-done-1`, and recover `orphan-1` as `failed`.
         let adapter = Arc::new(MockAdapter::new("conv-orphan-2"));
-        let (mgr2, _rx2) = JobManager::open_with_adapters(
-            &db_path,
-            cfg_for_home(&home),
-            0,
-            vec![adapter],
-        )
-        .unwrap();
+        let (mgr2, _rx2) =
+            JobManager::open_with_adapters(&db_path, cfg_for_home(&home), 0, vec![adapter])
+                .unwrap();
 
         {
             let conn = mgr2.inner.conn.lock().unwrap();
@@ -4189,9 +4180,12 @@ mod tests {
         let mut cfg = cfg_for_home(&home);
         cfg.usage_dir = Some(usage_dir);
 
-        let (mgr, mut rx) =
-            JobManager::open_in_memory_with_home(cfg, vec![agy.clone(), claude.clone()], home.clone())
-                .unwrap();
+        let (mgr, mut rx) = JobManager::open_in_memory_with_home(
+            cfg,
+            vec![agy.clone(), claude.clone()],
+            home.clone(),
+        )
+        .unwrap();
 
         let auto_job = mgr
             .submit_job(SubmitJobRequest {
@@ -4304,12 +4298,31 @@ mod tests {
             }
         };
 
-        assert_eq!(detail1.job.worktree_state.as_deref(), Some("pending_review"));
-        assert!(detail1.job.diff_stat.as_deref().unwrap_or("").contains("2 files changed"));
-        assert!(detail1.diff_preview.as_deref().unwrap_or("").contains("hello isolated world"));
+        assert_eq!(
+            detail1.job.worktree_state.as_deref(),
+            Some("pending_review")
+        );
+        assert!(detail1
+            .job
+            .diff_stat
+            .as_deref()
+            .unwrap_or("")
+            .contains("2 files changed"));
+        assert!(detail1
+            .diff_preview
+            .as_deref()
+            .unwrap_or("")
+            .contains("hello isolated world"));
         assert!(detail1.worktree_path.is_some());
-        assert!(detail1.worktree_branch.as_deref().unwrap_or("").starts_with("orca/job-"));
-        assert_eq!(fs::read_to_string(repo.join("hello.txt")).unwrap(), "hello world\n");
+        assert!(detail1
+            .worktree_branch
+            .as_deref()
+            .unwrap_or("")
+            .starts_with("orca/job-"));
+        assert_eq!(
+            fs::read_to_string(repo.join("hello.txt")).unwrap(),
+            "hello world\n"
+        );
         assert!(!repo.join("added.txt").exists());
 
         // Induce conflict in live repo -> apply_job_changes refuses safely without corrupting repo!
@@ -4324,7 +4337,11 @@ mod tests {
             "user conflicting edit\n"
         );
         assert_eq!(
-            mgr.get_job(Some(&job1.id)).unwrap().job.worktree_state.as_deref(),
+            mgr.get_job(Some(&job1.id))
+                .unwrap()
+                .job
+                .worktree_state
+                .as_deref(),
             Some("pending_review")
         );
 
@@ -4364,7 +4381,10 @@ mod tests {
                 }
             }
         };
-        assert_eq!(detail2.job.worktree_state.as_deref(), Some("pending_review"));
+        assert_eq!(
+            detail2.job.worktree_state.as_deref(),
+            Some("pending_review")
+        );
         let wt2_path = PathBuf::from(detail2.worktree_path.unwrap());
         assert!(wt2_path.is_dir());
 
@@ -4452,7 +4472,10 @@ mod tests {
                 }
             }
         };
-        assert_eq!(failed_empty_detail.job.worktree_state.as_deref(), Some("none"));
+        assert_eq!(
+            failed_empty_detail.job.worktree_state.as_deref(),
+            Some("none")
+        );
         assert!(failed_empty_detail.worktree_path.is_none());
         assert!(fs::read_dir(&wt_root).unwrap().next().is_none());
 
@@ -4460,7 +4483,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn h2_h3_m4_open_terminal_preserves_worktree_followup_reuses_it_and_apply_blocks_toctou() {
+    async fn h2_h3_m4_open_terminal_preserves_worktree_followup_reuses_it_and_apply_blocks_toctou()
+    {
         let home = make_fake_home();
         let repo = home.join("Work").join("demo-h2h3");
         let wt_root = home.join("worktrees");
@@ -4604,7 +4628,12 @@ mod tests {
             }
         };
         assert_eq!(
-            mgr_h3.get_job(Some(&j1.id)).unwrap().job.worktree_state.as_deref(),
+            mgr_h3
+                .get_job(Some(&j1.id))
+                .unwrap()
+                .job
+                .worktree_state
+                .as_deref(),
             Some("none")
         );
         assert_eq!(d2.job.worktree_state.as_deref(), Some("pending_review"));
@@ -4620,8 +4649,14 @@ mod tests {
         fs::write(Path::new(&wt1_path).join("sneaky.txt"), "unreviewed\n").unwrap();
         let applied = mgr_h3.apply_job_changes(Some(&j2.id)).unwrap();
         assert_eq!(applied.worktree_state.as_deref(), Some("applied"));
-        assert_eq!(fs::read_to_string(repo.join("a.txt")).unwrap(), "turn 1 edit\n");
-        assert_eq!(fs::read_to_string(repo.join("b.txt")).unwrap(), "turn 2 edit\n");
+        assert_eq!(
+            fs::read_to_string(repo.join("a.txt")).unwrap(),
+            "turn 1 edit\n"
+        );
+        assert_eq!(
+            fs::read_to_string(repo.join("b.txt")).unwrap(),
+            "turn 2 edit\n"
+        );
         assert!(!repo.join("sneaky.txt").exists());
         assert!(!Path::new(&wt1_path).exists());
 
@@ -4663,7 +4698,10 @@ mod tests {
                 .worktree_git_admin_dir
                 .as_ref()
                 .expect("worktree_git_admin_dir should be set during run");
-            assert!(admin.is_dir(), "worktree_git_admin_dir must exist during run");
+            assert!(
+                admin.is_dir(),
+                "worktree_git_admin_dir must exist during run"
+            );
             assert_eq!(admin.parent(), Some(expected_admin_parent_cb.as_path()));
             assert!(admin.join("gitdir").is_file());
             fs::write(req.workdir.join("lib.rs"), "pub fn ok() { /* edited */ }\n").unwrap();
@@ -4712,21 +4750,28 @@ mod tests {
         assert_eq!(reqs.len(), 1);
         let req = &reqs[0];
         assert_eq!(req.worker_sandbox, WorkerSandboxMode::Bwrap);
-        let wt = req.worktree_path.as_ref().expect("worktree_path should be set");
+        let wt = req
+            .worktree_path
+            .as_ref()
+            .expect("worktree_path should be set");
         let admin = req
             .worktree_git_admin_dir
             .as_ref()
             .expect("worktree_git_admin_dir should be resolved");
         assert_eq!(admin.parent(), Some(expected_admin_parent.as_path()));
         assert_ne!(admin, &canon_repo_git);
-        assert_eq!(wt.parent(), Some(fs::canonicalize(&wt_root).unwrap().as_path()));
+        assert_eq!(
+            wt.parent(),
+            Some(fs::canonicalize(&wt_root).unwrap().as_path())
+        );
 
         let _ = mgr.discard_job_changes(Some(&job.id));
         let _ = fs::remove_dir_all(&home);
     }
 
     #[tokio::test]
-    async fn open_job_terminal_falls_back_to_target_dir_without_conversation_id_or_on_resume_error() {
+    async fn open_job_terminal_falls_back_to_target_dir_without_conversation_id_or_on_resume_error()
+    {
         let home = make_fake_home();
         let proj = home.join("Work").join("orca");
 
@@ -4764,7 +4809,12 @@ mod tests {
                 break;
             }
         }
-        assert!(mgr.get_job(Some(&job.id)).unwrap().job.conversation_id.is_none());
+        assert!(mgr
+            .get_job(Some(&job.id))
+            .unwrap()
+            .job
+            .conversation_id
+            .is_none());
 
         let opened = mgr.open_job_terminal(Some(&job.id)).await.unwrap();
         assert_eq!(opened.id, job.id);
@@ -4776,8 +4826,7 @@ mod tests {
 
         // 2. Job HAS conversation_id, but harness resume fails -> falls back to interactive terminal in target_dir!
         let resume_fail_adapter = Arc::new(
-            MockAdapter::new("conv-resume-broken")
-                .with_open_in_terminal_failure("session missing"),
+            MockAdapter::new("conv-resume-broken").with_open_in_terminal_failure("session missing"),
         );
         let dir_opens2 = resume_fail_adapter.directory_opens.clone();
         let (mgr2, mut rx2) = JobManager::open_in_memory_with_home(
@@ -4846,7 +4895,10 @@ mod tests {
             }
         }
         let err3 = mgr3.open_job_terminal(Some(&job3.id)).await.unwrap_err();
-        assert!(matches!(err3, JobError::Harness(HarnessError::SpawnFailed(_))));
+        assert!(matches!(
+            err3,
+            JobError::Harness(HarnessError::SpawnFailed(_))
+        ));
 
         // 4. When workdir no longer exists on disk and job has no conversation_id -> clear InvalidWorkdir error!
         let vanished = home.join("Work").join("vanished-dir");
@@ -4886,7 +4938,10 @@ mod tests {
             .unwrap();
         }
         let dir_opens_before = dir_opens.lock().unwrap().len();
-        let err5 = mgr.open_job_terminal(Some("tampered-wd-001")).await.unwrap_err();
+        let err5 = mgr
+            .open_job_terminal(Some("tampered-wd-001"))
+            .await
+            .unwrap_err();
         assert!(matches!(err5, JobError::InvalidWorkdir(_)));
         assert_eq!(dir_opens.lock().unwrap().len(), dir_opens_before);
 
@@ -4895,7 +4950,8 @@ mod tests {
 
     #[test]
     fn jobs_sqlite_enables_secure_delete_and_scrubs_purged_rows_on_disk() {
-        let dir = std::env::temp_dir().join(format!("orca-jobs-secure-del-{}", uuid::Uuid::new_v4()));
+        let dir =
+            std::env::temp_dir().join(format!("orca-jobs-secure-del-{}", uuid::Uuid::new_v4()));
         fs::create_dir_all(&dir).unwrap();
         let db_path = dir.join("ledger.db");
 
@@ -5343,7 +5399,8 @@ mod tests {
 
     #[test]
     fn purge_older_than_at_rejects_out_of_range_days_without_panicking() {
-        let root = std::env::temp_dir().join(format!("orca-jobs-purge-oob-{}", uuid::Uuid::new_v4()));
+        let root =
+            std::env::temp_dir().join(format!("orca-jobs-purge-oob-{}", uuid::Uuid::new_v4()));
         fs::create_dir_all(&root).unwrap();
         let db = root.join("jobs.db");
         let (mgr, _rx) = JobManager::open(&db, JobsConfig::default(), 0).unwrap();
@@ -5567,7 +5624,9 @@ mod tests {
             .output()
             .unwrap();
         assert!(
-            String::from_utf8_lossy(&branches_out.stdout).trim().is_empty(),
+            String::from_utf8_lossy(&branches_out.stdout)
+                .trim()
+                .is_empty(),
             "expected all temporary branches cleaned up, got: {}",
             String::from_utf8_lossy(&branches_out.stdout)
         );

@@ -219,7 +219,10 @@ fn sanitize_interruption_note_snippet(text: &str, max_chars: usize) -> String {
     if count <= max_chars {
         collapsed
     } else {
-        let mut truncated: String = collapsed.chars().take(max_chars.saturating_sub(1)).collect();
+        let mut truncated: String = collapsed
+            .chars()
+            .take(max_chars.saturating_sub(1))
+            .collect();
         while truncated.ends_with(' ') {
             truncated.pop();
         }
@@ -428,7 +431,13 @@ impl ConversationHistory {
         heard_sentences: &[String],
         executed_tools: Vec<(String, bool)>,
     ) {
-        self.record_tts_interruption_with_context(true, None, heard_sentences, executed_tools, false);
+        self.record_tts_interruption_with_context(
+            true,
+            None,
+            heard_sentences,
+            executed_tools,
+            false,
+        );
     }
 
     /// Privacy-, taint-, and commit-aware variant of [`Self::record_tts_interruption`].
@@ -450,7 +459,9 @@ impl ConversationHistory {
         let heard = join_heard_sentences(heard_sentences);
         let tools_suffix = format_executed_tools_summary(&executed_tools)
             .map(|summary| {
-                format!(" Tools already executed in that turn (do not repeat unless asked): {summary}.")
+                format!(
+                    " Tools already executed in that turn (do not repeat unless asked): {summary}."
+                )
             })
             .unwrap_or_default();
 
@@ -1131,9 +1142,10 @@ impl BrainOrchestrator {
                 .iter()
                 .any(|r| r.name == "file_find" && r.ok);
             let should_defer_tts = deferred_unsent_text
-                || (all_tool_results.iter().any(|r| {
-                    matches!(r.name.as_str(), "delegate_task" | "control_job") && !r.ok
-                }) && !all_tool_results.iter().any(tool_result_minted_overlay))
+                || (all_tool_results
+                    .iter()
+                    .any(|r| matches!(r.name.as_str(), "delegate_task" | "control_job") && !r.ok)
+                    && !all_tool_results.iter().any(tool_result_minted_overlay))
                 || has_only_failed_browser_act(&all_tool_results)
                 || has_only_failed_file_open(&all_tool_results)
                 || (allow_tools && file_find_ran_this_turn);
@@ -1592,10 +1604,11 @@ impl BrainOrchestrator {
             final_reply = safe_override;
             reply_overridden_by_guard = true;
         }
-        if let Some(safe_override) =
-            guard_failed_browser_act_reply(&final_reply, &all_tool_results)
+        if let Some(safe_override) = guard_failed_browser_act_reply(&final_reply, &all_tool_results)
         {
-            warn!("No-hallucination guard overrode fabricated browser_act success reply from brain");
+            warn!(
+                "No-hallucination guard overrode fabricated browser_act success reply from brain"
+            );
             final_reply = safe_override;
             reply_overridden_by_guard = true;
         }
@@ -1784,7 +1797,10 @@ impl TurnUsageTotals {
     }
 }
 
-pub(crate) fn resolve_system_prompt(custom_prompt: Option<&str>, send_window_title: bool) -> String {
+pub(crate) fn resolve_system_prompt(
+    custom_prompt: Option<&str>,
+    send_window_title: bool,
+) -> String {
     let base = custom_prompt
         .map(str::trim)
         .filter(|s| !s.is_empty())
@@ -2009,7 +2025,9 @@ impl SseParser {
             }
         } else if let Some(rest) = line.strip_prefix("data:") {
             let data = rest.strip_prefix(' ').unwrap_or(rest);
-            let added = data.len().saturating_add(usize::from(!self.data_lines.is_empty()));
+            let added = data
+                .len()
+                .saturating_add(usize::from(!self.data_lines.is_empty()));
             let next_pending = self.pending_data_bytes.saturating_add(added);
             if next_pending > self.max_buffer_bytes {
                 self.clear_buffers();
@@ -2360,10 +2378,7 @@ fn sanitize_untrusted_window_title(raw: &str) -> String {
         .chars()
         .map(|c| if c.is_control() { ' ' } else { c })
         .collect();
-    let collapsed = single_line
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ");
+    let collapsed = single_line.split_whitespace().collect::<Vec<_>>().join(" ");
     let escaped = collapsed.replace('<', "&lt;").replace('>', "&gt;");
     truncate_str(&escaped, 120).to_string()
 }
@@ -2508,10 +2523,7 @@ pub fn reply_admits_failure(reply: &str) -> bool {
 /// turn failed (`ok == false`) with NO successful mutating browser calls, and the reply does not
 /// honestly admit failure, returns an honest concise failure message derived strictly from
 /// trusted tool outcome fields.
-pub fn guard_failed_browser_act_reply(
-    reply: &str,
-    tool_results: &[ToolResult],
-) -> Option<String> {
+pub fn guard_failed_browser_act_reply(reply: &str, tool_results: &[ToolResult]) -> Option<String> {
     if !has_only_failed_browser_act(tool_results) {
         return None;
     }
@@ -2562,7 +2574,9 @@ pub fn guard_failed_browser_act_reply(
         .collect::<Vec<_>>()
         .join(" ");
     let concise = truncate_str(&single_line, 180);
-    Some(format!("I couldn't complete that browser action: {concise}."))
+    Some(format!(
+        "I couldn't complete that browser action: {concise}."
+    ))
 }
 
 /// Returns `true` when at least one `file_open` tool ran in `tool_results`, EVERY `file_open`
@@ -2683,7 +2697,10 @@ pub fn guard_failed_file_open_reply(reply: &str, tool_results: &[ToolResult]) ->
 
 /// Formats the live host local date, day of week, clock time, and UTC offset for turn grounding.
 pub fn format_local_time_context(now: DateTime<Local>) -> String {
-    format!("Local time: {}", now.format("%A, %B %-d, %Y %-I:%M %p (%:z)"))
+    format!(
+        "Local time: {}",
+        now.format("%A, %B %-d, %Y %-I:%M %p (%:z)")
+    )
 }
 
 /// Deterministic variant of [`format_user_turn_prompt_full`] parameterized by local time (for tests).
@@ -3036,7 +3053,10 @@ mod tests {
 
         assert_eq!(out.model_id, "mock-model-1");
         assert_eq!(out.reply_text, "Workspace 3 is active. Ready when you are.");
-        assert_eq!(sentences, vec!["Workspace 3 is active.", "Ready when you are."]);
+        assert_eq!(
+            sentences,
+            vec!["Workspace 3 is active.", "Ready when you are."]
+        );
         assert_eq!(out.prompt_tokens, Some(125));
         assert_eq!(out.completion_tokens, Some(22));
         assert_eq!(orch.history_len().await, 1);
@@ -3274,8 +3294,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn orchestrator_hard_stops_without_executing_tools_on_refusal_context_malformed_and_truncated()
-    {
+    async fn orchestrator_hard_stops_without_executing_tools_on_refusal_context_malformed_and_truncated(
+    ) {
         let full_caps = BrainCapabilities {
             vision: true,
             native_web_search: true,
@@ -3367,7 +3387,10 @@ mod tests {
             );
             assert!(out.tool_results.is_empty());
             assert_eq!(out.reply_text, expected_reply);
-            let spoken = rx.recv().await.expect("fallback sentence should be emitted");
+            let spoken = rx
+                .recv()
+                .await
+                .expect("fallback sentence should be emitted");
             assert_eq!(spoken, expected_reply);
         }
     }
@@ -3498,7 +3521,10 @@ mod tests {
         let reqs = scripted.captured_requests.lock().unwrap();
         assert_eq!(reqs.len(), 2);
         assert_eq!(reqs[1].messages.len(), 1);
-        assert!(matches!(reqs[1].messages[0], BrainRoundMessage::User { .. }));
+        assert!(matches!(
+            reqs[1].messages[0],
+            BrainRoundMessage::User { .. }
+        ));
 
         // Verify ensure_matched_tool_results synthesizes Cancelled by user (ok=false) for orphans.
         let mut orphaned = vec![
@@ -3754,7 +3780,9 @@ mod tests {
                     saw_err = true;
                     break;
                 }
-                Err(other) => panic!("expected BrainError::Parse on oversized SSE line, got {other:?}"),
+                Err(other) => {
+                    panic!("expected BrainError::Parse on oversized SSE line, got {other:?}")
+                }
             }
         }
         assert!(
@@ -3779,7 +3807,9 @@ mod tests {
                     saw_event_err = true;
                     break;
                 }
-                Err(other) => panic!("expected BrainError::Parse on oversized SSE event, got {other:?}"),
+                Err(other) => {
+                    panic!("expected BrainError::Parse on oversized SSE event, got {other:?}")
+                }
             }
         }
         assert!(

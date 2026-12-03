@@ -40,7 +40,9 @@ use orca::ledger::Ledger;
 use orca::memory::{default_routines_path, RoutineStore, TimerCompletion, TimerManager};
 use orca::os_tools::detect_builtin_speaker_output_for_target;
 use orca::tts::create_tts_engine;
-use orca::types::{default_config_path, default_ui_state_path, BrainConfig, BrainProviderKind, Config, JobEvent};
+use orca::types::{
+    default_config_path, default_ui_state_path, BrainConfig, BrainProviderKind, Config, JobEvent,
+};
 use orca::ui_state::UiStatePublisher;
 use orca::wake::{try_load_silero_vad, WakeController, WakeNotification};
 
@@ -64,7 +66,11 @@ use daemon::surfaces::{
 };
 
 #[derive(Debug, Parser)]
-#[command(name = "orcad", version, about = "Omarchy Orca v0 voice assistant daemon")]
+#[command(
+    name = "orcad",
+    version,
+    about = "Omarchy Orca v0 voice assistant daemon"
+)]
 struct Cli {
     /// Path to config.toml (defaults to ~/.config/orca/config.toml)
     #[arg(long)]
@@ -185,16 +191,14 @@ async fn main() -> ExitCode {
     };
 
     let (brain_provider, brain, brain_init_err) = build_daemon_brain_with_fallback(&cfg);
-    let custom_startup_brain = if !is_curated_brain_preset(
-        brain_provider.provider_id(),
-        brain_provider.model_id(),
-    ) {
-        BrainProviderKind::from_str(brain_provider.provider_id())
-            .ok()
-            .map(|kind| (kind, brain_provider.model_id().to_string()))
-    } else {
-        None
-    };
+    let custom_startup_brain =
+        if !is_curated_brain_preset(brain_provider.provider_id(), brain_provider.model_id()) {
+            BrainProviderKind::from_str(brain_provider.provider_id())
+                .ok()
+                .map(|kind| (kind, brain_provider.model_id().to_string()))
+        } else {
+            None
+        };
     let shared_brain_provider: Arc<RwLock<Arc<dyn BrainProvider>>> =
         Arc::new(RwLock::new(Arc::clone(&brain_provider)));
     let brain_runtime: Arc<RwLock<BrainRuntime>> = Arc::new(RwLock::new(BrainRuntime {
@@ -219,7 +223,8 @@ async fn main() -> ExitCode {
                 warn!(error = %err, "Failed to initialize Decisions API client; running fail-open without Decisions");
                 let mut disabled = cfg.decisions.clone();
                 disabled.enabled = false;
-                DecisionClient::new(disabled, None).expect("disabled DecisionClient must initialize")
+                DecisionClient::new(disabled, None)
+                    .expect("disabled DecisionClient must initialize")
             }
         },
     );
@@ -364,8 +369,7 @@ async fn main() -> ExitCode {
     let _ = load_routines_from_disk(&routines_path, &routines_cache);
     let crash_triage = CrashTriageTracker::new(&cfg.events);
     let active_turn: Arc<Mutex<Option<ActiveTurn>>> = Arc::new(Mutex::new(None));
-    let pending_browser_approvals: PendingBrowserApprovals =
-        Arc::new(Mutex::new(HashMap::new()));
+    let pending_browser_approvals: PendingBrowserApprovals = Arc::new(Mutex::new(HashMap::new()));
     let browser_approver = DaemonBrowserApprovalRequester {
         surfaces: Arc::clone(&surfaces),
         overlay_expiry_cancel: Arc::clone(&overlay_expiry_cancel),
@@ -1143,11 +1147,9 @@ fn spawn_background_workers(
                 }
 
                 let items = ann_queue.drain();
-                if let Some(coalesced) = format_coalesced_announcement(
-                    &items,
-                    Instant::now(),
-                    STALE_ANNOUNCEMENT_WINDOW,
-                ) {
+                if let Some(coalesced) =
+                    format_coalesced_announcement(&items, Instant::now(), STALE_ANNOUNCEMENT_WINDOW)
+                {
                     // Inject strictly (job_id, user-derived short title, status) into brain history
                     // right as the announcement is delivered (NEVER untrusted summary/full_response).
                     for item in &items {
@@ -1174,8 +1176,7 @@ fn spawn_background_workers(
         let wake_consumer_state = Arc::clone(state);
         let wake_consumer_shutdown = shutdown.clone();
         tokio::spawn(async move {
-            let mut detected_cancel_epoch =
-                wake_consumer_state.voice.wake.current_cancel_epoch();
+            let mut detected_cancel_epoch = wake_consumer_state.voice.wake.current_cancel_epoch();
             loop {
                 tokio::select! {
                     _ = wake_consumer_shutdown.cancelled() => break,

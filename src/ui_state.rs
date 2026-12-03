@@ -393,12 +393,12 @@ pub fn recent_turn_from_record(turn: &TurnRecord, privacy_mode: bool) -> UiRecen
     };
     let sanitized_full = sanitize_bounded(&turn.transcript_raw, MAX_FULL_TRANSCRIPT_CHARS);
     let transcript = sanitize_bounded(&turn.transcript_raw, MAX_TRANSCRIPT_CHARS);
-    let full_transcript =
-        if privacy_mode || sanitized_full.chars().count() <= MAX_TRANSCRIPT_CHARS {
-            None
-        } else {
-            Some(sanitized_full)
-        };
+    let full_transcript = if privacy_mode || sanitized_full.chars().count() <= MAX_TRANSCRIPT_CHARS
+    {
+        None
+    } else {
+        Some(sanitized_full)
+    };
     let tool_names = turn
         .tool_calls
         .iter()
@@ -856,11 +856,7 @@ fn should_auto_enable_async_writer() -> bool {
 
 /// Serializes atomic writes to `path` under `io_lock` while enforcing strictly monotonic `seq`
 /// ordering so an older snapshot can never overwrite a newer `seq` on disk.
-fn write_snapshot_if_newer(
-    path: &Path,
-    io_lock: &Mutex<u64>,
-    snapshot: &UiStateSnapshot,
-) -> bool {
+fn write_snapshot_if_newer(path: &Path, io_lock: &Mutex<u64>, snapshot: &UiStateSnapshot) -> bool {
     let mut last_written_seq = io_lock.lock().unwrap_or_else(|e| e.into_inner());
     if snapshot.seq <= *last_written_seq {
         return false;
@@ -1017,11 +1013,7 @@ impl UiStatePublisher {
         publisher
     }
 
-    fn try_init_async_writer(
-        slot: &OnceLock<AsyncWriter>,
-        path: &Path,
-        io_lock: &Arc<Mutex<u64>>,
-    ) {
+    fn try_init_async_writer(slot: &OnceLock<AsyncWriter>, path: &Path, io_lock: &Arc<Mutex<u64>>) {
         if slot.get().is_none() {
             match AsyncWriter::try_spawn(path.to_path_buf(), Arc::clone(io_lock)) {
                 Ok(writer) => {
@@ -1094,8 +1086,8 @@ impl UiStatePublisher {
     ) {
         let clean_provider = sanitize_optional(Some(provider), MAX_LABEL_CHARS);
         let clean_model = sanitize_optional(Some(model), MAX_LABEL_CHARS);
-        let clean_label = sanitize_optional(Some(label), MAX_LABEL_CHARS)
-            .or_else(|| clean_model.clone());
+        let clean_label =
+            sanitize_optional(Some(label), MAX_LABEL_CHARS).or_else(|| clean_model.clone());
         let clean_options: Vec<UiBrainOption> = options
             .into_iter()
             .filter_map(|opt| {
@@ -1106,11 +1098,19 @@ impl UiStatePublisher {
                 }
                 let lbl = {
                     let s = sanitize_bounded(&opt.label, MAX_LABEL_CHARS);
-                    if s.is_empty() { m.clone() } else { s }
+                    if s.is_empty() {
+                        m.clone()
+                    } else {
+                        s
+                    }
                 };
                 let short = {
                     let s = sanitize_bounded(&opt.short_label, 48);
-                    if s.is_empty() { lbl.clone() } else { s }
+                    if s.is_empty() {
+                        lbl.clone()
+                    } else {
+                        s
+                    }
                 };
                 Some(UiBrainOption {
                     provider: p,
@@ -1125,7 +1125,9 @@ impl UiStatePublisher {
 
         let snapshot = {
             let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            let next_default_model = clean_model.clone().or_else(|| inner.default_model_id.clone());
+            let next_default_model = clean_model
+                .clone()
+                .or_else(|| inner.default_model_id.clone());
             let idle_model_update = inner.snapshot.state == UiPresenceState::Idle
                 && clean_model.is_some()
                 && inner.snapshot.model_id != clean_model;
@@ -1248,12 +1250,7 @@ impl UiStatePublisher {
     }
 
     /// Transitions to `Thinking` if `turn_gen` still owns the live UI state.
-    pub fn set_thinking(
-        &self,
-        turn_gen: u64,
-        route: Option<UiRoute>,
-        model_id: Option<&str>,
-    ) {
+    pub fn set_thinking(&self, turn_gen: u64, route: Option<UiRoute>, model_id: Option<&str>) {
         let snapshot = {
             let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             if inner.generation != turn_gen {
@@ -1423,7 +1420,10 @@ impl UiStatePublisher {
                 inner.snapshot.route = ui_route;
                 inner.snapshot.locality = ui_route.map(UiRoute::locality);
                 inner.snapshot.model_id = sanitize_optional(
-                    record.model_id.as_deref().or(inner.default_model_id.as_deref()),
+                    record
+                        .model_id
+                        .as_deref()
+                        .or(inner.default_model_id.as_deref()),
                     MAX_LABEL_CHARS,
                 );
                 inner.snapshot.tool_name = record
@@ -1995,7 +1995,9 @@ mod tests {
 
         let long_reply = "a".repeat(MAX_REPLY_CHARS + 100);
         assert_eq!(
-            sanitize_bounded(&long_reply, MAX_REPLY_CHARS).chars().count(),
+            sanitize_bounded(&long_reply, MAX_REPLY_CHARS)
+                .chars()
+                .count(),
             MAX_REPLY_CHARS
         );
 
@@ -2079,7 +2081,8 @@ mod tests {
         // and resets cleanly to "0.00\n".
         let root = std::env::temp_dir().join(format!("orca-lvl-{}", uuid::Uuid::new_v4()));
         let level_path = root.join("orca").join("level");
-        let mut writer = AudioLevelWriter::with_interval(level_path.clone(), Duration::from_millis(65));
+        let mut writer =
+            AudioLevelWriter::with_interval(level_path.clone(), Duration::from_millis(65));
         let t0 = Instant::now();
 
         let (lvl1, wrote1) = writer.push_samples_at(&loud, t0);
@@ -2173,7 +2176,10 @@ mod tests {
         assert_eq!(pub_arc.current_state(), UiPresenceState::Thinking);
 
         pub_arc.set_tool_running(turn_gen, "get_desktop_status", None, None);
-        assert_eq!(pub_arc.snapshot().tool_name.as_deref(), Some("get_desktop_status"));
+        assert_eq!(
+            pub_arc.snapshot().tool_name.as_deref(),
+            Some("get_desktop_status")
+        );
 
         pub_arc.set_speaking(
             turn_gen,
@@ -2308,7 +2314,10 @@ mod tests {
         assert_eq!(raw["active_jobs"][0]["title"], "Fix testsin demo-app");
         assert_eq!(raw["active_jobs"][0]["current_step"], "Running cargo test");
         assert_eq!(raw["active_jobs"][0]["conversation_id"], "conv_valid-1234");
-        assert_eq!(raw["recent_jobs"].as_array().unwrap().len(), MAX_RECENT_JOBS);
+        assert_eq!(
+            raw["recent_jobs"].as_array().unwrap().len(),
+            MAX_RECENT_JOBS
+        );
         assert!(raw["recent_jobs"][0]["conversation_id"].is_null());
         assert_eq!(raw["recent_jobs"][1]["conversation_id"], "conv-done-01");
 
@@ -2371,7 +2380,10 @@ mod tests {
         let disk_raw: serde_json::Value =
             serde_json::from_str(&fs::read_to_string(&ui_path).unwrap()).unwrap();
         assert_eq!(disk_raw["active_overlay"]["surface_id"], overlay.surface_id);
-        assert_eq!(disk_raw["drawer_surfaces"][0]["surface_id"], crash_card.surface_id);
+        assert_eq!(
+            disk_raw["drawer_surfaces"][0]["surface_id"],
+            crash_card.surface_id
+        );
         assert_eq!(disk_raw["active_thread_turns"], 2);
         assert_eq!(disk_raw["discourse_mode"], "continue_thread");
 
@@ -2423,7 +2435,11 @@ mod tests {
             "Rust 1.87 is the latest stable release.",
         )
         .unwrap();
-        pub_arc.set_surfaces_with_glance(None, vec![glance_card.clone()], Some(glance_card.clone()));
+        pub_arc.set_surfaces_with_glance(
+            None,
+            vec![glance_card.clone()],
+            Some(glance_card.clone()),
+        );
         pub_arc.set_usage_summary(UiUsageSummary {
             today_turns: 14,
             today_local_pct: 71,
@@ -2433,8 +2449,14 @@ mod tests {
         });
         let with_m5: serde_json::Value =
             serde_json::from_str(&fs::read_to_string(&ui_path).unwrap()).unwrap();
-        assert_eq!(with_m5["active_glance"]["surface_id"], glance_card.surface_id);
-        assert_eq!(with_m5["drawer_surfaces"][0]["surface_id"], glance_card.surface_id);
+        assert_eq!(
+            with_m5["active_glance"]["surface_id"],
+            glance_card.surface_id
+        );
+        assert_eq!(
+            with_m5["drawer_surfaces"][0]["surface_id"],
+            glance_card.surface_id
+        );
         assert_eq!(with_m5["usage_summary"]["today_turns"], 14);
         assert_eq!(with_m5["usage_summary"]["today_local_pct"], 71);
         assert_eq!(with_m5["usage_summary"]["today_tokens"], 4200);
@@ -2493,7 +2515,10 @@ mod tests {
         assert_eq!(raw_scan["file_index_summary"]["total_snippets"], 18);
         assert_eq!(raw_scan["file_index_summary"]["watched_dirs"], 3);
         assert_eq!(raw_scan["file_index_summary"]["degraded_dirs"], 1);
-        assert_eq!(raw_scan["file_index_summary"]["last_scan_label"], "scanning...");
+        assert_eq!(
+            raw_scan["file_index_summary"]["last_scan_label"],
+            "scanning..."
+        );
 
         // Re-publishing identical summary skips redundant disk write (seq unchanged).
         pub_arc.set_file_index_summary(Some(scanning));
@@ -2530,7 +2555,12 @@ mod tests {
             last_scan_label: "".to_string(),
         }));
         assert_eq!(
-            pub_arc.snapshot().file_index_summary.as_ref().unwrap().state,
+            pub_arc
+                .snapshot()
+                .file_index_summary
+                .as_ref()
+                .unwrap()
+                .state,
             "idle"
         );
 
@@ -2597,7 +2627,12 @@ mod tests {
             assert_eq!(redacted.reply.as_deref(), Some(PRIVACY_REDACTED_REPLY));
         }
 
-        for benign in ["volume_adjust", "workspace_switch", "file_index_status", "timer_list"] {
+        for benign in [
+            "volume_adjust",
+            "workspace_switch",
+            "file_index_status",
+            "timer_list",
+        ] {
             let turn = sample_turn(
                 "t-safe",
                 "2026-12-01T10:00:00Z",
@@ -2652,7 +2687,10 @@ mod tests {
         let long_ui = recent_turn_from_record(&long_turn, false);
         assert_eq!(long_ui.transcript.chars().count(), MAX_TRANSCRIPT_CHARS);
         assert!(long_ui.transcript.ends_with('…'));
-        assert_eq!(long_ui.full_transcript.as_deref(), Some(long_prompt.as_str()));
+        assert_eq!(
+            long_ui.full_transcript.as_deref(),
+            Some(long_prompt.as_str())
+        );
         let long_json = serde_json::to_string(&long_ui).unwrap();
         assert!(long_json.contains("\"full_transcript\""));
 
@@ -2668,7 +2706,10 @@ mod tests {
             vec![],
         );
         let huge_ui = recent_turn_from_record(&huge_turn, false);
-        let full = huge_ui.full_transcript.as_deref().expect("full_transcript populated");
+        let full = huge_ui
+            .full_transcript
+            .as_deref()
+            .expect("full_transcript populated");
         assert_eq!(full.chars().count(), MAX_FULL_TRANSCRIPT_CHARS);
         assert!(full.ends_with('…'));
         assert!(!full.contains('\u{202E}'));
@@ -2950,7 +2991,10 @@ mod tests {
 
         let waiter_shared = Arc::clone(&shared);
         let waiter = std::thread::spawn(move || {
-            let mut q = waiter_shared.queue.lock().unwrap_or_else(|e| e.into_inner());
+            let mut q = waiter_shared
+                .queue
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
             while q.completed_seq < 5 {
                 if q.shutdown && q.pending.is_none() {
                     break;
@@ -2973,7 +3017,10 @@ mod tests {
             };
             panic!("simulated unexpected panic inside orca-ui-state writer thread");
         });
-        assert!(panicker.join().is_err(), "simulated writer thread should panic");
+        assert!(
+            panicker.join().is_err(),
+            "simulated writer thread should panic"
+        );
 
         let observed_shutdown = waiter.join().expect("waiter must wake without deadlocking");
         assert!(observed_shutdown);

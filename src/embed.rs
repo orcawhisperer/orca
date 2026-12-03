@@ -867,11 +867,8 @@ impl OnnxEmbedder {
         let ready = cfg.enabled
             && is_regular_non_symlink_file(&cfg.model_path)
             && is_regular_non_symlink_file(&cfg.vocab_path);
-        let base_model_version = derive_onnx_model_version(
-            &cfg.model_path,
-            &cfg.model_version,
-            DEFAULT_EMBED_DIMS,
-        );
+        let base_model_version =
+            derive_onnx_model_version(&cfg.model_path, &cfg.model_version, DEFAULT_EMBED_DIMS);
         Self {
             cfg,
             base_model_version,
@@ -1054,9 +1051,8 @@ impl OnnxEmbedder {
 
         let input_ids_tensor = Tensor::from_array(([1usize, seq_len], encoded.input_ids))
             .map_err(|e| EmbedError::Inference(e.to_string()))?;
-        let attention_mask_tensor =
-            Tensor::from_array(([1usize, seq_len], encoded.attention_mask))
-                .map_err(|e| EmbedError::Inference(e.to_string()))?;
+        let attention_mask_tensor = Tensor::from_array(([1usize, seq_len], encoded.attention_mask))
+            .map_err(|e| EmbedError::Inference(e.to_string()))?;
 
         let outputs = if loaded.has_token_type_ids {
             let token_type_ids_tensor =
@@ -1096,11 +1092,8 @@ impl OnnxEmbedder {
         loaded.last_used = Instant::now();
         self.dims.store(dims, Ordering::Relaxed);
         if dims != DEFAULT_EMBED_DIMS {
-            let derived = derive_onnx_model_version(
-                &self.cfg.model_path,
-                &self.cfg.model_version,
-                dims,
-            );
+            let derived =
+                derive_onnx_model_version(&self.cfg.model_path, &self.cfg.model_version, dims);
             if derived != self.base_model_version {
                 let _ = self.loaded_model_version.set(derived);
             }
@@ -1201,11 +1194,7 @@ pub fn trim_glibc_heap() {
 #[cfg(not(all(target_os = "linux", target_env = "gnu")))]
 pub fn trim_glibc_heap() {}
 
-fn derive_onnx_model_version(
-    model_path: &Path,
-    configured_version: &str,
-    dims: usize,
-) -> String {
+fn derive_onnx_model_version(model_path: &Path, configured_version: &str, dims: usize) -> String {
     let trimmed_ver = configured_version.trim();
     if !trimmed_ver.is_empty() && trimmed_ver != DEFAULT_EMBED_MODEL_VER {
         return trimmed_ver.to_string();
@@ -1247,9 +1236,8 @@ fn extract_cls_dims(shape: &[i64], data_len: usize) -> Result<usize, EmbedError>
             )));
         }
     };
-    let dims = usize::try_from(dims_i64).map_err(|_| {
-        EmbedError::Inference(format!("invalid embedding dimension {dims_i64}"))
-    })?;
+    let dims = usize::try_from(dims_i64)
+        .map_err(|_| EmbedError::Inference(format!("invalid embedding dimension {dims_i64}")))?;
     if data_len < dims {
         return Err(EmbedError::Inference(format!(
             "embedding tensor data too short ({data_len} < {dims})"
@@ -1425,15 +1413,69 @@ const SHA256_H0: [u32; 8] = [
 ];
 
 const SHA256_K: [u32; 64] = [
-    0x428a_2f98, 0x7137_4491, 0xb5c0_fbcf, 0xe9b5_dba5, 0x3956_c25b, 0x59f1_11f1, 0x923f_82a4,
-    0xab1c_5ed5, 0xd807_aa98, 0x1283_5b01, 0x2431_85be, 0x550c_7dc3, 0x72be_5d74, 0x80de_b1fe,
-    0x9bdc_06a7, 0xc19b_f174, 0xe49b_69c1, 0xefbe_4786, 0x0fc1_9dc6, 0x240c_a1cc, 0x2de9_2c6f,
-    0x4a74_84aa, 0x5cb0_a9dc, 0x76f9_88da, 0x983e_5152, 0xa831_c66d, 0xb003_27c8, 0xbf59_7fc7,
-    0xc6e0_0bf3, 0xd5a7_9147, 0x06ca_6351, 0x1429_2967, 0x27b7_0a85, 0x2e1b_2138, 0x4d2c_6dfc,
-    0x5338_0d13, 0x650a_7354, 0x766a_0abb, 0x81c2_c92e, 0x9272_2c85, 0xa2bf_e8a1, 0xa81a_664b,
-    0xc24b_8b70, 0xc76c_51a3, 0xd192_e819, 0xd699_0624, 0xf40e_3585, 0x106a_a070, 0x19a4_c116,
-    0x1e37_6c08, 0x2748_774c, 0x34b0_bcb5, 0x391c_0cb3, 0x4ed8_aa4a, 0x5b9c_ca4f, 0x682e_6ff3,
-    0x748f_82ee, 0x78a5_636f, 0x84c8_7814, 0x8cc7_0208, 0x90be_fffa, 0xa450_6ceb, 0xbef9_a3f7,
+    0x428a_2f98,
+    0x7137_4491,
+    0xb5c0_fbcf,
+    0xe9b5_dba5,
+    0x3956_c25b,
+    0x59f1_11f1,
+    0x923f_82a4,
+    0xab1c_5ed5,
+    0xd807_aa98,
+    0x1283_5b01,
+    0x2431_85be,
+    0x550c_7dc3,
+    0x72be_5d74,
+    0x80de_b1fe,
+    0x9bdc_06a7,
+    0xc19b_f174,
+    0xe49b_69c1,
+    0xefbe_4786,
+    0x0fc1_9dc6,
+    0x240c_a1cc,
+    0x2de9_2c6f,
+    0x4a74_84aa,
+    0x5cb0_a9dc,
+    0x76f9_88da,
+    0x983e_5152,
+    0xa831_c66d,
+    0xb003_27c8,
+    0xbf59_7fc7,
+    0xc6e0_0bf3,
+    0xd5a7_9147,
+    0x06ca_6351,
+    0x1429_2967,
+    0x27b7_0a85,
+    0x2e1b_2138,
+    0x4d2c_6dfc,
+    0x5338_0d13,
+    0x650a_7354,
+    0x766a_0abb,
+    0x81c2_c92e,
+    0x9272_2c85,
+    0xa2bf_e8a1,
+    0xa81a_664b,
+    0xc24b_8b70,
+    0xc76c_51a3,
+    0xd192_e819,
+    0xd699_0624,
+    0xf40e_3585,
+    0x106a_a070,
+    0x19a4_c116,
+    0x1e37_6c08,
+    0x2748_774c,
+    0x34b0_bcb5,
+    0x391c_0cb3,
+    0x4ed8_aa4a,
+    0x5b9c_ca4f,
+    0x682e_6ff3,
+    0x748f_82ee,
+    0x78a5_636f,
+    0x84c8_7814,
+    0x8cc7_0208,
+    0x90be_fffa,
+    0xa450_6ceb,
+    0xbef9_a3f7,
     0xc671_78f2,
 ];
 
@@ -1489,12 +1531,8 @@ impl Sha256 {
         let mut w = [0u32; 64];
         for (i, word) in w.iter_mut().take(16).enumerate() {
             let off = i * 4;
-            *word = u32::from_be_bytes([
-                chunk[off],
-                chunk[off + 1],
-                chunk[off + 2],
-                chunk[off + 3],
-            ]);
+            *word =
+                u32::from_be_bytes([chunk[off], chunk[off + 1], chunk[off + 2], chunk[off + 3]]);
         }
         for i in 16..64 {
             let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
@@ -1760,10 +1798,7 @@ pub async fn download_embed_models(models_dir: &Path) -> Result<Vec<PathBuf>, Em
     for spec in embed_model_specs() {
         let max_bytes = max_download_bytes_for_spec(&spec);
         let expected_sha256 = expected_embed_sha256(spec.filename).ok_or_else(|| {
-            EmbedError::Http(format!(
-                "{}: missing pinned SHA-256 digest",
-                spec.filename
-            ))
+            EmbedError::Http(format!("{}: missing pinned SHA-256 digest", spec.filename))
         })?;
         let dest = download_verified_artifact(
             &client,
@@ -2093,8 +2128,16 @@ mod tests {
 
     #[test]
     fn rrf_fuse_consensus_ranking_dedup_and_deterministic_tiebreak() {
-        let fts = vec!["doc-a".to_string(), "doc-b".to_string(), "doc-c".to_string()];
-        let vec_hits = vec!["doc-b".to_string(), "doc-d".to_string(), "doc-a".to_string()];
+        let fts = vec![
+            "doc-a".to_string(),
+            "doc-b".to_string(),
+            "doc-c".to_string(),
+        ];
+        let vec_hits = vec![
+            "doc-b".to_string(),
+            "doc-d".to_string(),
+            "doc-a".to_string(),
+        ];
 
         let fused = rrf_fuse(&[(&fts, 1.0), (&vec_hits, 1.0)], RRF_DEFAULT_K, 10);
         // doc-b: 1/62 + 1/61, doc-a: 1/61 + 1/63 -> doc-b strictly outranks doc-a
@@ -2246,9 +2289,13 @@ mod tests {
         let specs = embed_model_specs();
         assert_eq!(specs.len(), 2);
         assert_eq!(specs[0].filename, DEFAULT_EMBED_MODEL_FILENAME);
-        assert!(specs[0].url.starts_with("https://huggingface.co/Xenova/bge-small-en-v1.5/"));
+        assert!(specs[0]
+            .url
+            .starts_with("https://huggingface.co/Xenova/bge-small-en-v1.5/"));
         assert_eq!(specs[1].filename, DEFAULT_EMBED_VOCAB_FILENAME);
-        assert!(specs[1].url.starts_with("https://huggingface.co/Xenova/bge-small-en-v1.5/"));
+        assert!(specs[1]
+            .url
+            .starts_with("https://huggingface.co/Xenova/bge-small-en-v1.5/"));
 
         let dir = unique_temp_dir("dl-guards");
         let dest = atomic_write_artifact_bytes(&dir, "vocab.txt", sample_vocab().as_bytes(), 1024)
@@ -2347,7 +2394,10 @@ mod tests {
             .find(|s| s.filename == DEFAULT_EMBED_VOCAB_FILENAME)
             .expect("vocab spec present");
 
-        assert_eq!(max_download_bytes_for_spec(vocab_spec), MAX_VOCAB_FILE_BYTES);
+        assert_eq!(
+            max_download_bytes_for_spec(vocab_spec),
+            MAX_VOCAB_FILE_BYTES
+        );
         assert_eq!(max_download_bytes_for_spec(vocab_spec), 4 * 1024 * 1024);
         assert_eq!(
             max_download_bytes_for_spec(onnx_spec),
@@ -2430,7 +2480,10 @@ mod tests {
         });
 
         assert!(embedder.is_available());
-        assert!(!embedder.is_loaded(), "must stay unloaded until first embed");
+        assert!(
+            !embedder.is_loaded(),
+            "must stay unloaded until first embed"
+        );
 
         let t_cold = std::time::Instant::now();
         let q = embedder
@@ -2616,7 +2669,10 @@ mod tests {
         })
         .with_load_failure_cooldown(Duration::from_millis(80));
 
-        assert!(embedder.is_available(), "files exist before first load attempt");
+        assert!(
+            embedder.is_available(),
+            "files exist before first load attempt"
+        );
 
         // First attempt hits InvalidVocab and caches the load failure.
         let err1 = embedder.embed_document("hello world").unwrap_err();

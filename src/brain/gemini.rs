@@ -24,8 +24,7 @@ use crate::brain::types::{
     BrainCapabilities, BrainError, BrainJsonOutput, BrainJsonRequest, BrainRoundMessage,
     BrainRoundOutput, BrainRoundRequest, BrainStopReason, BrainTextOutput, BrainToolCall,
     BrainToolDeclaration, BrainUsage, BrainVisionOutput, BrainVisionRequest, BrainWebSearchOutput,
-    BrainWebSearchRequest, BrainWebSource, CachingMode, ModelInfo, TurnOutput,
-    TurnPromptContext,
+    BrainWebSearchRequest, BrainWebSource, CachingMode, ModelInfo, TurnOutput, TurnPromptContext,
 };
 use crate::brain::{
     build_provider_http_client, extract_api_error_message, read_bounded_response_text,
@@ -133,8 +132,7 @@ impl GeminiProvider {
             .map(str::trim)
             .filter(|k| !k.is_empty())
             .ok_or(BrainError::MissingApiKey)?;
-        let mut header =
-            HeaderValue::from_str(key).map_err(|_| BrainError::InvalidApiKeyFormat)?;
+        let mut header = HeaderValue::from_str(key).map_err(|_| BrainError::InvalidApiKeyFormat)?;
         header.set_sensitive(true);
         Ok(header)
     }
@@ -347,8 +345,12 @@ impl BrainProvider for GeminiProvider {
 
         loop {
             let mode = self.thinking_mode.read().await.clone();
-            let payload =
-                build_generate_request_body_from_decls(&req.system_prompt, &contents, &req.tools, &mode);
+            let payload = build_generate_request_body_from_decls(
+                &req.system_prompt,
+                &contents,
+                &req.tools,
+                &mode,
+            );
 
             let resp = match send_with_transient_retry(
                 || {
@@ -785,7 +787,8 @@ impl GeminiClient {
     pub fn new(config: GeminiConfig) -> Result<Self, BrainError> {
         let orch_cfg = OrchestratorConfig::from(&config);
         let gemini_provider = Arc::new(GeminiProvider::new(config)?);
-        let provider: Arc<dyn BrainProvider> = Arc::clone(&gemini_provider) as Arc<dyn BrainProvider>;
+        let provider: Arc<dyn BrainProvider> =
+            Arc::clone(&gemini_provider) as Arc<dyn BrainProvider>;
         let orchestrator = BrainOrchestrator::with_provider(provider, orch_cfg);
         Ok(Self {
             orchestrator,
@@ -1245,10 +1248,7 @@ fn model_text_content(text: String) -> Value {
 fn build_function_response_part(name: &str, id: Option<&str>, result: &ToolResult) -> Value {
     let mut response_obj = Map::new();
     response_obj.insert("ok".to_string(), Value::Bool(result.ok));
-    response_obj.insert(
-        "summary".to_string(),
-        Value::String(result.summary.clone()),
-    );
+    response_obj.insert("summary".to_string(), Value::String(result.summary.clone()));
     if let Some(data) = &result.data {
         response_obj.insert("data".to_string(), data.clone());
     }
@@ -1281,10 +1281,7 @@ fn apply_sse_event_json(
         .map_err(|e| BrainError::Parse(format!("invalid Gemini SSE JSON chunk: {e}")))?;
 
     if let Some(err_obj) = chunk_json.get("error") {
-        let code = err_obj
-            .get("code")
-            .and_then(Value::as_u64)
-            .unwrap_or(500) as u16;
+        let code = err_obj.get("code").and_then(Value::as_u64).unwrap_or(500) as u16;
         let msg = err_obj
             .get("message")
             .and_then(Value::as_str)
@@ -1425,7 +1422,10 @@ fn parse_generate_content_response(val: &Value) -> Result<ParsedResponseChunk, B
                 })?
                 .to_string();
             let args = fc.get("args").cloned().unwrap_or_else(|| json!({}));
-            let id = fc.get("id").and_then(Value::as_str).map(ToString::to_string);
+            let id = fc
+                .get("id")
+                .and_then(Value::as_str)
+                .map(ToString::to_string);
             out.function_calls.push(BrainToolCall { id, name, args });
         } else if !is_thought {
             if let Some(text) = part.get("text").and_then(Value::as_str) {
@@ -1454,10 +1454,9 @@ fn coalesce_model_parts(parts: Vec<Value>) -> Vec<Value> {
                 .filter(|obj| obj.len() == 1 && obj.contains_key("text"))
                 .and_then(|obj| obj.get_mut("text"))
             {
-                if let (Some(existing), Some(delta)) = (
-                    last_text.as_str(),
-                    part.get("text").and_then(Value::as_str),
-                ) {
+                if let (Some(existing), Some(delta)) =
+                    (last_text.as_str(), part.get("text").and_then(Value::as_str))
+                {
                     let mut combined = String::with_capacity(existing.len() + delta.len());
                     combined.push_str(existing);
                     combined.push_str(delta);
@@ -1644,9 +1643,9 @@ mod tests {
     fn sentence_splitter_handles_quotes_initials_and_colons() {
         let mut s = SentenceSplitter::new();
         let mut emitted = Vec::new();
-        emitted.extend(s.push(
-            "J. K. Rowling wrote \"Hello!\" Here is your status: battery is at 85 percent.",
-        ));
+        emitted.extend(
+            s.push("J. K. Rowling wrote \"Hello!\" Here is your status: battery is at 85 percent."),
+        );
         if let Some(tail) = s.flush() {
             emitted.push(tail);
         }
@@ -1734,7 +1733,11 @@ mod tests {
                 chunks.push(tail);
             }
             assert_eq!(chunks.first().map(String::as_str), Some(expected_first));
-            assert_eq!(chunks.len(), 2, "expected 2 chunks for '{input}': {chunks:?}");
+            assert_eq!(
+                chunks.len(),
+                2,
+                "expected 2 chunks for '{input}': {chunks:?}"
+            );
         }
     }
 
@@ -1915,7 +1918,10 @@ mod tests {
 
         hist.record_tts_interruption(
             &["I started that job.".to_string()],
-            vec![("delegate_task".to_string(), true), ("notify".to_string(), false)],
+            vec![
+                ("delegate_task".to_string(), true),
+                ("notify".to_string(), false),
+            ],
         );
 
         let snap = hist.snapshot_at(base + Duration::from_secs(10));
@@ -1929,7 +1935,10 @@ mod tests {
         );
         assert_eq!(
             snap[1].executed_tools,
-            vec![("delegate_task".to_string(), true), ("notify".to_string(), false)]
+            vec![
+                ("delegate_task".to_string(), true),
+                ("notify".to_string(), false)
+            ]
         );
 
         let (note, covers_last) = hist.take_pending_interruption_context();
@@ -1942,7 +1951,8 @@ mod tests {
         assert!(hist.take_pending_interruption_note().is_none());
 
         // Prompt injection: Turn N+1 gets the one-shot `[CONTEXT]` note without duplicating tools.
-        let base_prompt = "Local time: Tue\n[Desktop context: workspace=1]\nMake it brief.".to_string();
+        let base_prompt =
+            "Local time: Tue\n[Desktop context: workspace=1]\nMake it brief.".to_string();
         let injected_t1 = inject_history_context_into_prompt(
             base_prompt.clone(),
             "Make it brief.",
@@ -2034,7 +2044,11 @@ mod tests {
         assert!(tainted_note.contains("browser_read (ok)"));
 
         // 5. Idle eviction clears turns, pending interruption note, and typed flag.
-        hist.push_at("turn before idle".into(), "full reply".into(), Instant::now());
+        hist.push_at(
+            "turn before idle".into(),
+            "full reply".into(),
+            Instant::now(),
+        );
         hist.record_tts_interruption(&["full".to_string()], vec![("notify".to_string(), true)]);
         assert!(hist.peek_pending_interruption_note().is_some());
         assert!(hist.pending_note_covers_last_turn_tools());
@@ -2323,10 +2337,10 @@ mod tests {
                 if first_line.contains("key=") {
                     qk.fetch_add(1, Ordering::SeqCst);
                 }
-                if headers
-                    .lines()
-                    .any(|l| l.to_ascii_lowercase().starts_with("x-goog-api-key: test-secret"))
-                {
+                if headers.lines().any(|l| {
+                    l.to_ascii_lowercase()
+                        .starts_with("x-goog-api-key: test-secret")
+                }) {
                     hk.fetch_add(1, Ordering::SeqCst);
                 }
                 let body = json!({
@@ -2357,7 +2371,10 @@ mod tests {
         })
         .unwrap();
 
-        let info = ok_client.validate_model().await.expect("model should match");
+        let info = ok_client
+            .validate_model()
+            .await
+            .expect("model should match");
         assert_eq!(info.model_id, "gemini-3.8-flash");
         assert_eq!(saw_header_key.load(Ordering::SeqCst), 1);
         assert_eq!(saw_query_key.load(Ordering::SeqCst), 0);
@@ -2539,7 +2556,10 @@ mod tests {
         assert!(!out.cancelled);
         assert_eq!(out.thinking_level.as_deref(), Some("BUDGET_0"));
         assert_eq!(out.reply_text, "Switched to workspace 2. Anything else?");
-        assert_eq!(sentences, vec!["Switched to workspace 2.", "Anything else?"]);
+        assert_eq!(
+            sentences,
+            vec!["Switched to workspace 2.", "Anything else?"]
+        );
         assert_eq!(out.tool_results.len(), 1);
         assert_eq!(out.latency_exec_ms, 14);
         assert_eq!(out.prompt_tokens, Some(190)); // 80 + 110 across 2 rounds
@@ -2714,9 +2734,9 @@ mod tests {
         let base_url = spawn_mock_server(move |headers, body| {
             let att = Arc::clone(&att);
             async move {
-                assert!(headers
-                    .lines()
-                    .any(|l| l.to_ascii_lowercase().starts_with("x-goog-api-key: key-xyz")));
+                assert!(headers.lines().any(|l| l
+                    .to_ascii_lowercase()
+                    .starts_with("x-goog-api-key: key-xyz")));
                 let n = att.fetch_add(1, Ordering::SeqCst);
                 let req_json: Value = serde_json::from_str(&body).unwrap();
                 match n {
@@ -2791,7 +2811,8 @@ mod tests {
     }
 
     #[test]
-    fn prompt_privacy_omits_window_title_by_default_includes_open_apps_and_wraps_title_when_enabled() {
+    fn prompt_privacy_omits_window_title_by_default_includes_open_apps_and_wraps_title_when_enabled(
+    ) {
         let ctx = DesktopContext {
             active_window_class: Some("firefox".to_string()),
             active_window_title: Some(
@@ -2799,7 +2820,11 @@ mod tests {
                     .to_string(),
             ),
             active_workspace: Some(3),
-            open_apps: vec!["firefox".to_string(), "1password".to_string(), "signal".to_string()],
+            open_apps: vec![
+                "firefox".to_string(),
+                "1password".to_string(),
+                "signal".to_string(),
+            ],
         };
 
         // Default: workspace + active_window_class + open_apps class names are included,
@@ -2833,7 +2858,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn run_turn_respects_privacy_toggles_blocks_clipboard_to_url_exfil_and_unmentioned_hosts() {
+    async fn run_turn_respects_privacy_toggles_blocks_clipboard_to_url_exfil_and_unmentioned_hosts()
+    {
         let captured_bodies = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
         let req_count = Arc::new(AtomicUsize::new(0));
         let cb = Arc::clone(&captured_bodies);
@@ -3367,7 +3393,10 @@ mod tests {
             )
             .await
             .unwrap();
-        assert_eq!(t1.reply_text, "TAINTED_SECOND_ORDER_PAYLOAD_DO_NOT_CARRY_OVER");
+        assert_eq!(
+            t1.reply_text,
+            "TAINTED_SECOND_ORDER_PAYLOAD_DO_NOT_CARRY_OVER"
+        );
 
         let _t2 = client3
             .run_turn(
@@ -3416,10 +3445,7 @@ mod tests {
         assert!(overridden.contains("missing_xyz"));
 
         // 2. Overlay genuinely minted -> MUST preserve the reply untouched!
-        assert_eq!(
-            guard_unminted_approval_reply(hallucinated, &[], true),
-            None
-        );
+        assert_eq!(guard_unminted_approval_reply(hallucinated, &[], true), None);
 
         // 3. Honest error reply (no approval claim) -> untouched!
         assert_eq!(
@@ -3585,15 +3611,25 @@ mod tests {
             ),
             user_thread_transcripts: Vec::new(),
             active_browser_origin: Some("https://private.example".to_string()),
-            user_memory: Some("<user_memory>\n- [preference] Prefer Rust\n</user_memory>".to_string()),
+            user_memory: Some(
+                "<user_memory>\n- [preference] Prefer Rust\n</user_memory>".to_string(),
+            ),
         };
-        let prompt = format_user_turn_prompt_full("edit README in orca", &ctx, false, true, &extras);
+        let prompt =
+            format_user_turn_prompt_full("edit README in orca", &ctx, false, true, &extras);
         assert!(prompt.starts_with("Local time: "));
-        assert!(prompt.contains("[Desktop context: workspace=2; active_window_class=foot; open_apps=[foot]]"));
+        assert!(prompt.contains(
+            "[Desktop context: workspace=2; active_window_class=foot; open_apps=[foot]]"
+        ));
         assert!(prompt.contains("Workdirs: ~/Work (projects: orca, test)"));
-        assert!(prompt.contains("<prior_context>prior_topic=\"What is the capital of Peru?\"</prior_context>"));
+        assert!(prompt.contains(
+            "<prior_context>prior_topic=\"What is the capital of Peru?\"</prior_context>"
+        ));
         assert!(prompt.contains("<user_memory>\n- [preference] Prefer Rust\n</user_memory>"));
-        assert!(!prompt.contains("private.example"), "active_browser_origin MUST never be injected into LLM prompt");
+        assert!(
+            !prompt.contains("private.example"),
+            "active_browser_origin MUST never be injected into LLM prompt"
+        );
         assert!(prompt.ends_with("edit README in orca"));
     }
 
@@ -3603,9 +3639,8 @@ mod tests {
 
         let fixed_now = Local.with_ymd_and_hms(2026, 11, 29, 23, 33, 0).unwrap();
         let expected_offset = fixed_now.format("%:z").to_string();
-        let expected_line = format!(
-            "Local time: Sunday, November 29, 2026 11:33 PM ({expected_offset})"
-        );
+        let expected_line =
+            format!("Local time: Sunday, November 29, 2026 11:33 PM ({expected_offset})");
 
         let prompt = format_user_turn_prompt_full_at(
             "What day of the week is tomorrow?",
@@ -3836,7 +3871,8 @@ mod tests {
             summary: "browser decision error: Decisions API error (HTTP 400): must contain at least 2 entries".to_string(),
             data: None,
         }];
-        let hallucinated = "I opened a new tab for YouTube and started playing Shape of View for you.";
+        let hallucinated =
+            "I opened a new tab for YouTube and started playing Shape of View for you.";
         let guarded = guard_failed_browser_act_reply(hallucinated, &failed_400)
             .expect("hallucinated success after failed browser_act MUST be overridden");
         assert!(
@@ -3845,7 +3881,8 @@ mod tests {
         );
 
         // Honest failure admission MUST pass through untouched.
-        let honest = "I couldn't play Shape of You on YouTube because the browser action returned an error.";
+        let honest =
+            "I couldn't play Shape of You on YouTube because the browser action returned an error.";
         assert_eq!(guard_failed_browser_act_reply(honest, &failed_400), None);
 
         // Blocked outcome with structured status emits concise non-leaking failure message.
@@ -3858,8 +3895,9 @@ mod tests {
             summary: "Browser action finished (status: blocked, steps: 0, origin: https://x.com; untrusted details in data).".to_string(),
             data: Some(json!({ "status": "blocked", "summary": "<untrusted_web_content>SECRET_PAGE_TEXT</untrusted_web_content>" })),
         }];
-        let blocked_guard = guard_failed_browser_act_reply("I deleted your tweet!", &failed_blocked)
-            .expect("hallucinated delete success on blocked status MUST be overridden");
+        let blocked_guard =
+            guard_failed_browser_act_reply("I deleted your tweet!", &failed_blocked)
+                .expect("hallucinated delete success on blocked status MUST be overridden");
         assert!(blocked_guard.contains("blocked"));
         assert!(!blocked_guard.contains("SECRET_PAGE_TEXT"));
 
@@ -4253,8 +4291,9 @@ mod tests {
                             risk: RiskClass::ReadOnly,
                             ok: true,
                             exec_ms: 1,
-                            summary: "<untrusted_screen_content>error[E0382]</untrusted_screen_content>"
-                                .to_string(),
+                            summary:
+                                "<untrusted_screen_content>error[E0382]</untrusted_screen_content>"
+                                    .to_string(),
                             data: None,
                         }
                     }
@@ -4262,7 +4301,10 @@ mod tests {
             )
             .await
             .unwrap();
-        assert_eq!(*executed.lock().unwrap(), vec!["screen_inspect".to_string()]);
+        assert_eq!(
+            *executed.lock().unwrap(),
+            vec!["screen_inspect".to_string()]
+        );
         assert!(!out1.tool_results[0].ok);
         assert_eq!(out1.tool_results[0].name, "write_clipboard");
         assert!(out1.tool_results[1].ok);
@@ -4271,7 +4313,9 @@ mod tests {
             let mut h = client.orchestrator().history_mutex().lock().await;
             let snap = h.snapshot_at(Instant::now());
             assert_eq!(snap.len(), 1);
-            assert!(snap[0].assistant_text.contains("untrusted screen content omitted"));
+            assert!(snap[0]
+                .assistant_text
+                .contains("untrusted screen content omitted"));
             assert!(!snap[0].assistant_text.contains("borrow checker"));
         }
 
@@ -4314,7 +4358,9 @@ mod tests {
             let mut h = client.orchestrator().history_mutex().lock().await;
             let snap = h.snapshot_at(Instant::now());
             assert_eq!(snap.len(), 2);
-            assert!(snap[1].assistant_text.contains("untrusted search content omitted"));
+            assert!(snap[1]
+                .assistant_text
+                .contains("untrusted search content omitted"));
         }
 
         // Verify overhauled voice persona & Finding #3 / #15 schema sync invariants
@@ -4525,7 +4571,10 @@ mod tests {
             )
             .await
             .unwrap();
-        assert_eq!(*executed.lock().unwrap(), vec!["system_inspect".to_string()]);
+        assert_eq!(
+            *executed.lock().unwrap(),
+            vec!["system_inspect".to_string()]
+        );
         assert!(!out2.tool_results[0].ok);
         assert_eq!(out2.tool_results[0].name, "write_clipboard");
         assert!(out2.tool_results[1].ok);
@@ -4534,7 +4583,9 @@ mod tests {
             let mut h = client.orchestrator().history_mutex().lock().await;
             let snap = h.snapshot_at(Instant::now());
             assert_eq!(snap.len(), 2);
-            assert!(snap[1].assistant_text.contains("untrusted local content omitted"));
+            assert!(snap[1]
+                .assistant_text
+                .contains("untrusted local content omitted"));
             assert!(!snap[1].assistant_text.contains("Fix auth"));
         }
     }
@@ -4678,7 +4729,10 @@ mod tests {
             .await
             .unwrap();
 
-        assert_eq!(*executed.lock().unwrap(), vec!["read_clipboard".to_string()]);
+        assert_eq!(
+            *executed.lock().unwrap(),
+            vec!["read_clipboard".to_string()]
+        );
         assert_eq!(out_clip.tool_results.len(), 3);
         assert!(!out_clip.tool_results[0].ok && out_clip.tool_results[0].name == "memory_list");
         assert!(!out_clip.tool_results[1].ok && out_clip.tool_results[1].name == "routine_list");
@@ -4686,7 +4740,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn m7b_zero_hit_file_find_retry_opens_resume_while_blocking_mixed_batch_and_tainted_recall() {
+    async fn m7b_zero_hit_file_find_retry_opens_resume_while_blocking_mixed_batch_and_tainted_recall(
+    ) {
         let req_count = Arc::new(AtomicUsize::new(0));
         let count_clone = Arc::clone(&req_count);
         let resume_path = "/home/user/Downloads/Resume_2026.pdf";
@@ -4806,7 +4861,8 @@ mod tests {
                     async move {
                         ex.lock().unwrap().push(call.name.clone());
                         if call.name == "file_find" {
-                            let has_folder = call.args.get("folder").and_then(Value::as_str).is_some();
+                            let has_folder =
+                                call.args.get("folder").and_then(Value::as_str).is_some();
                             if has_folder {
                                 ToolResult {
                                     name: call.name,
@@ -5512,7 +5568,9 @@ mod tests {
         let history = client.orchestrator().history_mutex().lock().await;
         let last_turn = history.turns.back().expect("history recorded");
         assert!(
-            !last_turn.assistant_text.contains("Yesterday we talked about PipeWire."),
+            !last_turn
+                .assistant_text
+                .contains("Yesterday we talked about PipeWire."),
             "tainted memory_recall reply must be omitted from ConversationHistory: {}",
             last_turn.assistant_text
         );
@@ -5672,7 +5730,10 @@ mod tests {
         while let Ok(s) = rx1.try_recv() {
             spoken1.push(s);
         }
-        assert_eq!(out1.reply_text, "Let me search for that. I found two resumes on disk.");
+        assert_eq!(
+            out1.reply_text,
+            "Let me search for that. I found two resumes on disk."
+        );
         assert_eq!(
             spoken1,
             vec!["Let me search for that.", "I found two resumes on disk."],
@@ -5726,7 +5787,11 @@ mod tests {
         while let Ok(s) = rx3.try_recv() {
             spoken3.push(s);
         }
-        assert_eq!(spoken3.len(), 2, "expected preamble + single override: {spoken3:?}");
+        assert_eq!(
+            spoken3.len(),
+            2,
+            "expected preamble + single override: {spoken3:?}"
+        );
         assert_eq!(spoken3[0], "On it.");
         assert_eq!(spoken3[1], out3.reply_text);
         assert!(!spoken3[1].contains("I clicked submit"));
@@ -6018,7 +6083,10 @@ mod tests {
             )
             .await
             .unwrap();
-        assert_eq!(*executed.lock().unwrap(), vec!["screen_inspect", "volume_adjust"]);
+        assert_eq!(
+            *executed.lock().unwrap(),
+            vec!["screen_inspect", "volume_adjust"]
+        );
         assert!(!out2.tool_results[0].ok && out2.tool_results[0].name == "screen_inspect");
         assert!(out2.tool_results[1].ok && out2.tool_results[1].name == "volume_adjust");
 
@@ -6097,9 +6165,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn m4_p0_shared_policy_file_find_then_file_open_succeeds_once_and_denies_second_and_parallel() {
-        use async_trait::async_trait;
+    async fn m4_p0_shared_policy_file_find_then_file_open_succeeds_once_and_denies_second_and_parallel(
+    ) {
         use crate::actions::{ActionExecutor, ActionOutcome, FileToolBackend};
+        use async_trait::async_trait;
 
         struct RecordingFileBackend {
             resume_path: String,
@@ -6324,7 +6393,9 @@ mod tests {
             !out2.tool_results[2].ok && out2.tool_results[2].name == "file_open",
             "2nd file_open in same parallel batch MUST be denied"
         );
-        assert!(out2.tool_results[2].summary.contains("at most one file_open"));
+        assert!(out2.tool_results[2]
+            .summary
+            .contains("at most one file_open"));
         assert_eq!(*opened_paths.lock().unwrap(), vec![resume_path]);
         assert!(shared_policy_2.single_safe_file_find_path().is_none());
     }
@@ -6453,15 +6524,19 @@ mod tests {
         let provider = client.provider();
         let all_55_specs = crate::actions::gemini_tool_declarations();
         assert_eq!(all_55_specs.len(), 55);
-        let all_55_decls: Vec<BrainToolDeclaration> =
-            all_55_specs.iter().map(BrainToolDeclaration::from).collect();
+        let all_55_decls: Vec<BrainToolDeclaration> = all_55_specs
+            .iter()
+            .map(BrainToolDeclaration::from)
+            .collect();
 
         let cancel = CancellationToken::new();
         let fixed_prompt = "Local time: Monday, June 15, 2026 2:30 PM (+00:00)\n[Desktop context: workspace=1; active_window_class=Alacritty; open_apps=[Alacritty, brave-browser]]\nmove me over to workspace two".to_string();
 
         // 1A + 1B: Direct BrainProvider::stream_round Round 1 and Round 2 (zero substitution).
         let mut messages = vec![
-            BrainRoundMessage::User { text: "what workspace am i on".to_string() },
+            BrainRoundMessage::User {
+                text: "what workspace am i on".to_string(),
+            },
             BrainRoundMessage::Assistant {
                 text: "You're on workspace 1.".to_string(),
                 tool_calls: Vec::new(),
@@ -6509,7 +6584,10 @@ mod tests {
         // 1C: Full BrainOrchestrator::run_turn_with_policy (2 rounds with 55 tools + history).
         {
             let mut h = client.orchestrator().history_mutex().lock().await;
-            h.push("what workspace am i on".to_string(), "You're on workspace 1.".to_string());
+            h.push(
+                "what workspace am i on".to_string(),
+                "You're on workspace 1.".to_string(),
+            );
         }
         let ctx = DesktopContext {
             active_window_class: Some("Alacritty".to_string()),
@@ -6541,7 +6619,10 @@ mod tests {
             )
             .await
             .unwrap();
-        assert_eq!(orch_out.reply_text, "Switching now. Switched to workspace 2.");
+        assert_eq!(
+            orch_out.reply_text,
+            "Switching now. Switched to workspace 2."
+        );
 
         // 2: Single-shot text generation (generate_text).
         let text_out = provider
@@ -6601,7 +6682,10 @@ mod tests {
             .unwrap();
         assert_eq!(ws_out.text, "Tokyo is the capital of Japan.");
         assert_eq!(ws_out.sources.len(), 1);
-        assert_eq!(ws_out.sources[0].domain.as_deref(), Some("en.wikipedia.org"));
+        assert_eq!(
+            ws_out.sources[0].domain.as_deref(),
+            Some("en.wikipedia.org")
+        );
         assert_eq!(ws_out.usage.web_search_requests, 1);
 
         let items = captured.lock().unwrap().clone();
@@ -6612,12 +6696,18 @@ mod tests {
             items[0].1,
             "POST /v1beta/models/gemini-3.5-flash-lite:streamGenerateContent?alt=sse HTTP/1.1"
         );
-        assert_eq!(items[0].2, GOLDEN_STREAM_ROUND_1, "stream Round 1 wire JSON MUST be byte-identical");
+        assert_eq!(
+            items[0].2, GOLDEN_STREAM_ROUND_1,
+            "stream Round 1 wire JSON MUST be byte-identical"
+        );
         assert_eq!(
             items[1].1,
             "POST /v1beta/models/gemini-3.5-flash-lite:streamGenerateContent?alt=sse HTTP/1.1"
         );
-        assert_eq!(items[1].2, GOLDEN_STREAM_ROUND_2, "stream Round 2 wire JSON MUST be byte-identical");
+        assert_eq!(
+            items[1].2, GOLDEN_STREAM_ROUND_2,
+            "stream Round 2 wire JSON MUST be byte-identical"
+        );
 
         // Orchestrated run_turn_with_policy matches Round 1 & Round 2 byte-for-byte once live timestamp is normalized.
         assert_eq!(
@@ -6635,25 +6725,37 @@ mod tests {
             items[4].1,
             "POST /v1beta/models/gemini-3.5-flash-lite:generateContent HTTP/1.1"
         );
-        assert_eq!(items[4].2, GOLDEN_GENERATE_TEXT, "generate_text wire JSON MUST be byte-identical");
+        assert_eq!(
+            items[4].2, GOLDEN_GENERATE_TEXT,
+            "generate_text wire JSON MUST be byte-identical"
+        );
 
         assert_eq!(
             items[5].1,
             "POST /v1beta/models/gemini-3.5-flash-lite:generateContent HTTP/1.1"
         );
-        assert_eq!(items[5].2, GOLDEN_BROWSER_FIELD_JSON, "browser field JSON wire body MUST be byte-identical");
+        assert_eq!(
+            items[5].2, GOLDEN_BROWSER_FIELD_JSON,
+            "browser field JSON wire body MUST be byte-identical"
+        );
 
         assert_eq!(
             items[6].1,
             "POST /v1beta/models/gemini-3.5-flash-lite:generateContent HTTP/1.1"
         );
-        assert_eq!(items[6].2, GOLDEN_VISION_DESCRIBE_IMAGE, "vision describe_image wire JSON MUST be byte-identical");
+        assert_eq!(
+            items[6].2, GOLDEN_VISION_DESCRIBE_IMAGE,
+            "vision describe_image wire JSON MUST be byte-identical"
+        );
 
         assert_eq!(
             items[7].1,
             "POST /v1beta/models/gemini-3.5-flash-lite:generateContent HTTP/1.1"
         );
-        assert_eq!(items[7].2, GOLDEN_WEB_SEARCH, "web_search wire JSON MUST be byte-identical");
+        assert_eq!(
+            items[7].2, GOLDEN_WEB_SEARCH,
+            "web_search wire JSON MUST be byte-identical"
+        );
     }
 
     // -------------------------------------------------------------------------
@@ -6983,8 +7085,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn gemini_stream_round_retries_transient_429_without_duplicating_text_and_never_retries_400()
-    {
+    async fn gemini_stream_round_retries_transient_429_without_duplicating_text_and_never_retries_400(
+    ) {
         // 1. HTTP 429 -> HTTP 200 succeeds transparently with zero duplicated streamed deltas.
         let attempts_429 = Arc::new(AtomicUsize::new(0));
         let attempts_429_srv = Arc::clone(&attempts_429);

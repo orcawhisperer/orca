@@ -1118,6 +1118,10 @@ const qmlFiles = fs
 assert.equal(qmlFiles.includes("SurfaceRenderer.qml"), true, "SurfaceRenderer.qml must exist");
 assert.equal(qmlFiles.includes("ApprovalOverlay.qml"), true, "ApprovalOverlay.qml must exist");
 assert.equal(qmlFiles.includes("GlanceCard.qml"), true, "GlanceCard.qml must exist");
+assert.equal(qmlFiles.includes("OrcaCtlRunner.qml"), true, "OrcaCtlRunner.qml must exist");
+assert.equal(qmlFiles.includes("NowTab.qml"), true, "NowTab.qml must exist");
+assert.equal(qmlFiles.includes("ActivityTab.qml"), true, "ActivityTab.qml must exist");
+assert.equal(qmlFiles.includes("SystemTab.qml"), true, "SystemTab.qml must exist");
 
 for (const file of qmlFiles) {
   const src = fs.readFileSync(path.join(pluginDir, file), "utf8");
@@ -1237,42 +1241,86 @@ const serviceSrc = fs.readFileSync(path.join(pluginDir, "Service.qml"), "utf8");
 assert.equal(serviceSrc.includes("ApprovalOverlay"), true, "Service.qml must host ApprovalOverlay");
 assert.equal(serviceSrc.includes("GlanceCard"), true, "Service.qml must host GlanceCard");
 
-// Ensure Panel.qml guards job-cancel/job-open, renders drawer_surfaces via SurfaceRenderer
-// with a long-lived uiActionProcess (M1), wires usage strip + Usage button, and wires New Topic.
+// Ensure modular Drawer components (Panel.qml + OrcaCtlRunner.qml + NowTab.qml + ActivityTab.qml + SystemTab.qml)
+// preserve every behavioral, Process/Timer consolidation, and security invariant.
 const panelSrc = fs.readFileSync(path.join(pluginDir, "Panel.qml"), "utf8");
-assert.equal(panelSrc.includes('["orca-ctl", "job-cancel", job.id]'), true, "Panel.qml must wire job-cancel argv");
-assert.equal(panelSrc.includes('["orca-ctl", "job-open", job.id]'), true, "Panel.qml must wire job-open argv");
-assert.equal(panelSrc.includes('Util.execArgv(["orca-ctl", "job-open"'), false, "Panel.qml must NOT fire-and-forget job-open via Util.execArgv");
-assert.equal(panelSrc.includes("id: openJobProcess"), true, "Panel.qml must host openJobProcess inside runtimeHelpers");
-assert.equal(panelSrc.includes("id: openJobStderr"), true, "Panel.qml must capture job-open stderr via StdioCollector");
-assert.equal(panelSrc.includes("id: openJobErrorBanner"), true, "Panel.qml must display inline job-open error banner");
-assert.equal(panelSrc.includes("id: openJobErrorTimer"), true, "Panel.qml must auto-clear job-open error banner after 5s");
-assert.equal(panelSrc.includes("openJobTimedOut"), true, "Panel.qml must track openJobTimedOut so SIGTERM does not overwrite timeout banner (#17)");
-assert.equal(panelSrc.includes("askAgainTimedOut"), true, "Panel.qml must track askAgainTimedOut so SIGTERM does not overwrite timeout banner (#17)");
-assert.equal(panelSrc.includes("job.action.opening"), true, "Panel.qml must show inline Opening… state while launching");
-assert.equal(panelSrc.includes("tooltip.jobOpenFolder"), true, "Panel.qml must show distinct tooltip when opening project folder");
-assert.equal(panelSrc.includes("expandedTurnKey"), true, "Panel.qml must support expanding/collapsing recent turns");
-assert.equal(panelSrc.includes("toggleTurnExpanded"), true, "Panel.qml must toggle expand/collapse when clicking a recent turn");
-assert.equal(panelSrc.includes("id: askAgainProcess"), true, "Panel.qml must host askAgainProcess inside runtimeHelpers");
-assert.equal(panelSrc.includes("Model.buildAskAgainArgv"), true, "Panel.qml must build argv-only Ask Again command");
-assert.equal(panelSrc.includes("Model.turnCardKey"), true, "Panel.qml must key turns via Model.turnCardKey");
-assert.equal(panelSrc.includes("Model.extractProcessError"), true, "Panel.qml must sanitize process error output via Model.extractProcessError");
-assert.equal(panelSrc.includes("Model.asList(turn.tool_names)"), true, "Panel.qml must normalize turn.tool_names via Model.asList()");
-assert.equal(panelSrc.includes('["orca-ctl", "ui-action", surfaceId, actionId, nonce]'), true, "Panel.qml must hoist drawer ui-action Process into runtimeHelpers (M1)");
-assert.equal(panelSrc.includes('["orca-ctl", "new-topic"]'), true, "Panel.qml must wire argv-only new-topic reset Process");
-assert.equal(panelSrc.includes("newTopicProcess"), true, "Panel.qml must host newTopicProcess inside runtimeHelpers");
-assert.equal(panelSrc.includes('["orca-ctl", "usage", "--card"]'), true, "Panel.qml must wire argv-only usage --card trigger");
-assert.equal(panelSrc.includes("id: usageSummaryStrip"), true, "Panel.qml must render compact usageSummaryStrip");
-assert.equal(panelSrc.includes("id: usageCardButton"), true, "Panel.qml must render compact Usage button");
-assert.equal(panelSrc.includes("id: activeTimersPill"), true, "Panel.qml must render optional activeTimersPill");
-assert.equal(panelSrc.includes("id: surfaceDismissButton"), true, "Panel.qml must render crisp dismiss icon on dismissible drawer cards");
+const runnerSrc = fs.readFileSync(path.join(pluginDir, "OrcaCtlRunner.qml"), "utf8");
+const nowTabSrc = fs.readFileSync(path.join(pluginDir, "NowTab.qml"), "utf8");
+const activityTabSrc = fs.readFileSync(path.join(pluginDir, "ActivityTab.qml"), "utf8");
+const systemTabSrc = fs.readFileSync(path.join(pluginDir, "SystemTab.qml"), "utf8");
+const drawerModules = [
+  ["Panel.qml", panelSrc],
+  ["OrcaCtlRunner.qml", runnerSrc],
+  ["NowTab.qml", nowTabSrc],
+  ["ActivityTab.qml", activityTabSrc],
+  ["SystemTab.qml", systemTabSrc],
+];
+
+// OrcaCtlRunner consolidates all tracked Process execution + timeout/error/success-hold timers.
+assert.equal((runnerSrc.match(/\bProcess\s*\{/g) || []).length, 1, "OrcaCtlRunner.qml must encapsulate exactly 1 Process");
+assert.equal(runnerSrc.includes('var cmd = ["orca-ctl"]'), true, "OrcaCtlRunner must enforce argv-only orca-ctl prefix");
+assert.equal(runnerSrc.includes('list[0] !== "orca-ctl"'), true, "OrcaCtlRunner.runArgv must validate leading orca-ctl binary");
+assert.equal(runnerSrc.includes("if (proc.running) return false"), true, "OrcaCtlRunner must guard against overlapping double-clicks");
+assert.equal(runnerSrc.includes("id: stderrCollector"), true, "OrcaCtlRunner must capture stderr via StdioCollector");
+assert.equal(runnerSrc.includes("id: stdoutCollector"), true, "OrcaCtlRunner must capture stdout via StdioCollector");
+assert.equal(runnerSrc.includes("id: timeoutTimer"), true, "OrcaCtlRunner must enforce watchdog timeout");
+assert.equal(runnerSrc.includes("id: errorClearTimer"), true, "OrcaCtlRunner must auto-clear inline error banner state");
+assert.equal(runnerSrc.includes("id: successHoldTimer"), true, "OrcaCtlRunner must manage post-success hold/badge state");
+assert.equal(runnerSrc.includes("_timedOutPending"), true, "OrcaCtlRunner must track _timedOutPending so SIGTERM does not overwrite timeout banner");
+assert.equal(runnerSrc.includes("Model.extractProcessError"), true, "OrcaCtlRunner must sanitize process error output via Model.extractProcessError");
+
+// Zero raw Process {} declarations in Panel.qml or any tab component
+for (const [modName, modSrc] of [
+  ["Panel.qml", panelSrc],
+  ["NowTab.qml", nowTabSrc],
+  ["ActivityTab.qml", activityTabSrc],
+  ["SystemTab.qml", systemTabSrc],
+]) {
+  assert.equal(/\bProcess\s*\{/.test(modSrc), false, `${modName} must delegate tracked Process execution to OrcaCtlRunner`);
+}
+assert.equal((panelSrc.match(/\bTimer\s*\{/g) || []).length, 1, "Panel.qml must retain only focusNowArrivalTimer");
+assert.equal(panelSrc.includes("NowTab {"), true, "Panel.qml must compose NowTab");
+assert.equal(panelSrc.includes("ActivityTab {"), true, "Panel.qml must compose ActivityTab");
+assert.equal(panelSrc.includes("SystemTab {"), true, "Panel.qml must compose SystemTab");
+
+// ActivityTab.qml invariants: jobs + turns + OrcaCtlRunner banners
+assert.equal(activityTabSrc.includes('["orca-ctl", "job-cancel", job.id]'), true, "ActivityTab.qml must wire job-cancel argv");
+assert.equal(activityTabSrc.includes('["orca-ctl", "job-open", job.id]'), true, "ActivityTab.qml must wire job-open argv");
+assert.equal(activityTabSrc.includes('Util.execArgv(["orca-ctl", "job-open"'), false, "ActivityTab.qml must NOT fire-and-forget job-open via Util.execArgv");
+assert.equal(activityTabSrc.includes("id: openJobRunner"), true, "ActivityTab.qml must host openJobRunner via OrcaCtlRunner");
+assert.equal(activityTabSrc.includes("id: openJobErrorBanner"), true, "ActivityTab.qml must display inline job-open error banner");
+assert.equal(activityTabSrc.includes("errorClearMs: 5000"), true, "ActivityTab.qml must auto-clear error banners after 5s");
+assert.equal(activityTabSrc.includes('root.strings.t("job.openTimedOut")'), true, "ActivityTab.qml must configure job.openTimedOut on openJobRunner");
+assert.equal(activityTabSrc.includes('root.strings.t("turn.askTimedOut")'), true, "ActivityTab.qml must configure turn.askTimedOut on askAgainRunner");
+assert.equal(activityTabSrc.includes("job.action.opening"), true, "ActivityTab.qml must show inline Opening… state while launching");
+assert.equal(activityTabSrc.includes("tooltip.jobOpenFolder"), true, "ActivityTab.qml must show distinct tooltip when opening project folder");
+assert.equal(activityTabSrc.includes("expandedTurnKey"), true, "ActivityTab.qml must support expanding/collapsing recent turns");
+assert.equal(activityTabSrc.includes("toggleTurnExpanded"), true, "ActivityTab.qml must toggle expand/collapse when clicking a recent turn");
+assert.equal(activityTabSrc.includes("id: askAgainRunner"), true, "ActivityTab.qml must host askAgainRunner via OrcaCtlRunner");
+assert.equal(activityTabSrc.includes("Model.buildAskAgainArgv"), true, "ActivityTab.qml must build argv-only Ask Again command");
+assert.equal(activityTabSrc.includes("Model.turnCardKey"), true, "ActivityTab.qml must key turns via Model.turnCardKey");
+assert.equal(activityTabSrc.includes("Model.asList(turn.tool_names)"), true, "ActivityTab.qml must normalize turn.tool_names via Model.asList()");
+assert.equal(activityTabSrc.includes("Model.isSafeJobId(job.id)"), true, "ActivityTab.qml must guard job actions with isSafeJobId");
+assert.equal(activityTabSrc.includes("Model.isSafeConversationId(job.conversation_id)"), true, "ActivityTab.qml must validate conversation_id");
+assert.equal(activityTabSrc.includes("clearCancellingId"), true, "ActivityTab.qml must clear localCancellingIds on cancel failure");
+assert.equal(activityTabSrc.includes("pruneCancellingIds"), true, "ActivityTab.qml must expire localCancellingIds on timeout/state change");
+
+// NowTab.qml invariants: A2UI drawer surfaces, long-lived uiActionRunner outside Repeater, New Topic
+assert.equal(nowTabSrc.includes('["orca-ctl", "ui-action", surfaceId, actionId, nonce]'), true, "NowTab.qml must dispatch drawer ui-action via long-lived uiActionRunner outside Repeater");
+assert.equal(nowTabSrc.includes("id: uiActionRunner"), true, "NowTab.qml must host uiActionRunner outside drawerSurfaces Repeater");
+assert.equal(nowTabSrc.includes('["orca-ctl", "new-topic"]'), true, "NowTab.qml must wire argv-only new-topic reset via OrcaCtlRunner");
+assert.equal(nowTabSrc.includes("id: newTopicRunner"), true, "NowTab.qml must host newTopicRunner via OrcaCtlRunner");
+assert.equal(nowTabSrc.includes("id: surfaceDismissButton"), true, "NowTab.qml must render crisp dismiss icon on dismissible drawer cards");
+assert.equal(nowTabSrc.includes("activeThreadTurns"), true, "NowTab.qml must display thread indicator when activeThreadTurns > 0");
+assert.equal(nowTabSrc.includes("SurfaceRenderer"), true, "NowTab.qml must render drawer_surfaces via SurfaceRenderer");
 assert.equal(panelSrc.includes("syncPanelOpenToStore"), true, "Panel.qml must sync open state to StateStore for GlanceCard gating");
-assert.equal(panelSrc.includes("activeThreadTurns"), true, "Panel.qml must display thread indicator when activeThreadTurns > 0");
-assert.equal(panelSrc.includes("Model.isSafeJobId(job.id)"), true, "Panel.qml must guard job actions with isSafeJobId");
-assert.equal(panelSrc.includes("Model.isSafeConversationId(job.conversation_id)"), true, "Panel.qml must validate conversation_id");
-assert.equal(panelSrc.includes("clearCancellingId"), true, "Panel.qml must clear localCancellingIds on cancel failure");
-assert.equal(panelSrc.includes("pruneCancellingIds"), true, "Panel.qml must expire localCancellingIds on timeout/state change");
-assert.equal(panelSrc.includes("SurfaceRenderer"), true, "Panel.qml must render drawer_surfaces via SurfaceRenderer");
+
+// SystemTab.qml invariants: Usage strip + Usage button + timers pill
+assert.equal(systemTabSrc.includes('["orca-ctl", "usage", "--card"]'), true, "SystemTab.qml must wire argv-only usage --card trigger");
+assert.equal(systemTabSrc.includes("id: usageCardRunner"), true, "SystemTab.qml must host usageCardRunner via OrcaCtlRunner");
+assert.equal(systemTabSrc.includes("id: usageSummaryStrip"), true, "SystemTab.qml must render compact usageSummaryStrip");
+assert.equal(systemTabSrc.includes("id: usageCardButton"), true, "SystemTab.qml must render compact Usage button");
+assert.equal(systemTabSrc.includes("id: activeTimersPill"), true, "SystemTab.qml must render optional activeTimersPill");
 
 // Ensure OverlayPill.qml preserves WlrKeyboardFocus.None and empty mask, and wires browser activity
 const pillSrc = fs.readFileSync(path.join(pluginDir, "OverlayPill.qml"), "utf8");
@@ -1291,16 +1339,16 @@ const barSrc = fs.readFileSync(path.join(pluginDir, "BarWidget.qml"), "utf8");
 assert.equal(barSrc.includes("isBrowserActive"), true, "BarWidget.qml must reflect browser activity state");
 assert.equal(barSrc.includes("tooltip.barBrowserActive"), true, "BarWidget.qml must show sanitized browser activity tooltip");
 
-// Ensure Panel.qml renders compact read-only browser status line & Full-Duplex controls
-assert.equal(panelSrc.includes("browserStatusRow"), true, "Panel.qml must render read-only browser status indicator");
-assert.equal(panelSrc.includes("browser.connected"), true, "Panel.qml must show browser.connected label");
-assert.equal(panelSrc.includes("browser.activity"), true, "Panel.qml must show live browser.activity label");
-assert.equal(panelSrc.includes('["orca-ctl", "duplex", "toggle"]'), true, "Panel.qml must wire argv-only duplex toggle");
-assert.equal(panelSrc.includes("conversationModeButton"), true, "Panel.qml must render conversationModeButton");
-assert.equal(panelSrc.includes("duplexAecBadge"), true, "Panel.qml must render duplexAecBadge");
-assert.equal(panelSrc.includes("action.conversationOn"), true, "Panel.qml must use action.conversationOn");
-assert.equal(panelSrc.includes("action.conversationOff"), true, "Panel.qml must use action.conversationOff");
-assert.equal(panelSrc.includes("badge.fullDuplexAec"), true, "Panel.qml must use badge.fullDuplexAec");
+// Ensure SystemTab.qml renders compact read-only browser status line & Full-Duplex controls
+assert.equal(systemTabSrc.includes("browserStatusRow"), true, "SystemTab.qml must render read-only browser status indicator");
+assert.equal(systemTabSrc.includes("browser.connected"), true, "SystemTab.qml must show browser.connected label");
+assert.equal(systemTabSrc.includes("browser.activity"), true, "SystemTab.qml must show live browser.activity label");
+assert.equal(systemTabSrc.includes('["orca-ctl", "duplex", "toggle"]'), true, "SystemTab.qml must wire argv-only duplex toggle");
+assert.equal(systemTabSrc.includes("conversationModeButton"), true, "SystemTab.qml must render conversationModeButton");
+assert.equal(systemTabSrc.includes("duplexAecBadge"), true, "SystemTab.qml must render duplexAecBadge");
+assert.equal(systemTabSrc.includes("action.conversationOn"), true, "SystemTab.qml must use action.conversationOn");
+assert.equal(systemTabSrc.includes("action.conversationOff"), true, "SystemTab.qml must use action.conversationOff");
+assert.equal(systemTabSrc.includes("badge.fullDuplexAec"), true, "SystemTab.qml must use badge.fullDuplexAec");
 
 // 11. Milestone 7B: file_index_summary parsing, formatting, and Panel.qml status strip safety checks
 const stateWithoutFileIndex = ctx.parseUiState(JSON.stringify({ version: 1, state: "idle" }));
@@ -1451,33 +1499,30 @@ assert.equal(
 assert.equal(storeSrc.includes("property var fileIndexSummary: null"), true, "StateStore must expose fileIndexSummary");
 assert.equal(storeSrc.includes("Model.isSameFileIndexSummary"), true, "StateStore must diff fileIndexSummary cleanly");
 
-// Ensure Panel.qml wires the compact File Index status strip cleanly with Quickshell safety invariants
+// Ensure modular Drawer files wire the compact File Index status strip cleanly with Quickshell safety invariants
+for (const [modName, modSrc] of drawerModules) {
+  assert.equal(modSrc.includes("#34d399"), false, `${modName} must use theme color tokens instead of hardcoded #34d399`);
+  assert.equal(/#[0-9A-Fa-f]{3,8}\b/.test(modSrc), false, `${modName} must contain zero hardcoded hex colors`);
+  assert.equal(/\bqsTr\s*\(/.test(modSrc), false, `${modName} must use strings.t()/tn() instead of hardcoded qsTr()`);
+}
 assert.equal(panelSrc.includes("store ? store.fileIndexSummary : null"), true, "Panel.qml must read deduplicated store.fileIndexSummary");
-assert.equal(panelSrc.includes("#34d399"), false, "Panel.qml must use theme color tokens instead of hardcoded #34d399");
-assert.equal(/#[0-9A-Fa-f]{3,8}\b/.test(panelSrc), false, "Panel.qml must contain zero hardcoded hex colors");
-assert.equal(/\bqsTr\s*\(/.test(panelSrc), false, "Panel.qml must use root.strings.t()/tn() instead of hardcoded qsTr()");
-assert.equal(panelSrc.includes("id: fileIndexStatusStrip"), true, "Panel.qml must render compact fileIndexStatusStrip");
-assert.equal(panelSrc.includes("visible: root.hasFileIndexSummary"), true, "fileIndexStatusStrip must be shown ONLY when file_index_summary is present");
-assert.equal(panelSrc.includes("id: fileIndexCardButton"), true, "Panel.qml must render compact Details button on fileIndexStatusStrip");
-assert.equal(panelSrc.includes('root.strings.t("action.details")'), true, "Panel.qml must use i18n key action.details for File Index button");
-assert.equal(panelSrc.includes('root.strings.t("tooltip.fileIndexCard")'), true, "Panel.qml must use i18n key tooltip.fileIndexCard");
-assert.equal(panelSrc.includes("id: fileIndexCardProcess"), true, "Panel.qml must host fileIndexCardProcess inside runtimeHelpers");
-assert.equal(panelSrc.includes('["orca-ctl", "files", "stats", "--card"]'), true, "Panel.qml must invoke argv-only orca-ctl files stats --card");
-assert.equal(panelSrc.includes("Model.formatFileIndexSummary("), true, "Panel.qml must format File Index strip via Model.formatFileIndexSummary with root.strings");
-assert.equal(panelSrc.includes("root.formatFileIndexSummaryText()"), true, "Panel.qml must bind fileIndexSummaryText through i18n formatFileIndexSummaryText()");
+assert.equal(systemTabSrc.includes("store ? store.fileIndexSummary : null"), true, "SystemTab.qml must read deduplicated store.fileIndexSummary");
+assert.equal(systemTabSrc.includes("id: fileIndexStatusStrip"), true, "SystemTab.qml must render compact fileIndexStatusStrip");
+assert.equal(systemTabSrc.includes("visible: root.hasFileIndexSummary"), true, "fileIndexStatusStrip must be shown ONLY when file_index_summary is present");
+assert.equal(systemTabSrc.includes("id: fileIndexCardButton"), true, "SystemTab.qml must render compact Details button on fileIndexStatusStrip");
+assert.equal(systemTabSrc.includes('root.strings.t("action.details")'), true, "SystemTab.qml must use i18n key action.details for File Index button");
+assert.equal(systemTabSrc.includes('root.strings.t("tooltip.fileIndexCard")'), true, "SystemTab.qml must use i18n key tooltip.fileIndexCard");
+assert.equal(systemTabSrc.includes("id: fileIndexCardRunner"), true, "SystemTab.qml must host fileIndexCardRunner via OrcaCtlRunner");
+assert.equal(systemTabSrc.includes('["orca-ctl", "files", "stats", "--card"]'), true, "SystemTab.qml must invoke argv-only orca-ctl files stats --card");
+assert.equal(systemTabSrc.includes("Model.formatFileIndexSummary("), true, "SystemTab.qml must format File Index strip via Model.formatFileIndexSummary with root.strings");
+assert.equal(systemTabSrc.includes("root.formatFileIndexSummaryText()"), true, "SystemTab.qml must bind fileIndexSummaryText through i18n formatFileIndexSummaryText()");
 const runtimeHelpersIdx = panelSrc.indexOf("id: runtimeHelpers");
-const fileIndexProcIdx = panelSrc.indexOf("id: fileIndexCardProcess");
 const focusNowTimerIdx = panelSrc.indexOf("id: focusNowArrivalTimer");
 const contentAnchorIdx = panelSrc.indexOf("content: Ui.PanelKeyCatcher");
 assert.equal(
-  runtimeHelpersIdx > 0 && fileIndexProcIdx > runtimeHelpersIdx && fileIndexProcIdx < contentAnchorIdx,
-  true,
-  "fileIndexCardProcess must live inside runtimeHelpers (never a direct non-Item child of Ui.KeyboardPanel)",
-);
-assert.equal(
   runtimeHelpersIdx > 0 && focusNowTimerIdx > runtimeHelpersIdx && focusNowTimerIdx < contentAnchorIdx,
   true,
-  "focusNowArrivalTimer must live inside runtimeHelpers",
+  "focusNowArrivalTimer must live inside runtimeHelpers (never a direct non-Item child of Ui.KeyboardPanel)",
 );
 
 // 12. Milestone 7C: 3-tab drawer helpers, i18n keys, pinned chrome above ScrollView, and signature-based auto-focus
@@ -1630,7 +1675,7 @@ assert.equal(panelSrc.includes("property var _lastDrawerSurfaceSigs: []"), true,
 assert.equal(panelSrc.includes("Model.surfaceSignatureList"), true, "Panel.qml must compute surface signatures via Model.surfaceSignatureList");
 assert.equal(panelSrc.includes("Model.shouldAutoFocusNowTab"), true, "Panel.qml must auto-focus Now tab on drawer surface arrival");
 assert.equal(panelSrc.includes("clearFocusNowPending"), true, "Panel.qml must clear _focusNowOnCardArrival cleanly on arrival/timeout/close/tab-switch");
-assert.equal(panelSrc.includes("Model.shouldCloseDrawerAfterUiAction(aid)"), true, "Panel.qml must close drawer on open_* and reveal_* ui-actions while keeping preview_*/dismiss/reindex open");
+assert.equal(nowTabSrc.includes("Model.shouldCloseDrawerAfterUiAction(aid)"), true, "NowTab.qml must close drawer on open_* and reveal_* ui-actions while keeping preview_*/dismiss/reindex open");
 assert.equal(panelSrc.includes("readonly property int headerCursorRow: -1"), true, "Panel.qml must scope pinned header cursor cleanly to headerCursorRow across all tabs");
 assert.equal(panelSrc.includes("if (cursorRow === headerCursorRow)"), true, "Panel.qml activateCursor must dispatch headerCursorRow before tab-specific rows");
 assert.equal(panelSrc.includes('if (t === "1") root.selectTab("now")'), true, "Panel.qml must bind hotkey 1 to Now tab");
@@ -1638,12 +1683,12 @@ assert.equal(panelSrc.includes('else if (t === "2") root.selectTab("activity")')
 assert.equal(panelSrc.includes('else if (t === "3") root.selectTab("system")'), true, "Panel.qml must bind hotkey 3 to System tab");
 assert.equal(panelSrc.includes('else if (t === "t" || t === "T" || t === "L") root.triggerListenToggle()'), true, "Panel.qml must bind unambiguous lowercase t/T alongside Shift+L for Listen");
 assert.equal(panelSrc.includes('else if (t === "f" || t === "F") root.triggerFileIndexCard()'), true, "Panel.qml must bind hotkey f/F to triggerFileIndexCard()");
-assert.equal(panelSrc.includes("id: activeJobsGlanceChip"), true, "Panel.qml Now tab must include activeJobsGlanceChip linking to Activity");
-assert.equal(panelSrc.includes("id: nowEmptyState"), true, "Panel.qml Now tab must include serene nowEmptyState");
-assert.equal(panelSrc.includes("id: activityEmptyState"), true, "Panel.qml Activity tab must include activityEmptyState");
-assert.equal(panelSrc.includes("model: Model.asList(root.jobs)"), true, "Panel.qml jobs Repeater must normalize model via Model.asList()");
-assert.equal(panelSrc.includes("model: Model.asList(root.turns)"), true, "Panel.qml turns Repeater must normalize model via Model.asList()");
-assert.equal(panelSrc.includes("model: Model.asList(root.drawerSurfaces)"), true, "Panel.qml drawerSurfaces Repeater must normalize model via Model.asList()");
+assert.equal(nowTabSrc.includes("id: activeJobsGlanceChip"), true, "NowTab.qml must include activeJobsGlanceChip linking to Activity");
+assert.equal(nowTabSrc.includes("id: nowEmptyState"), true, "NowTab.qml must include serene nowEmptyState");
+assert.equal(activityTabSrc.includes("id: activityEmptyState"), true, "ActivityTab.qml must include activityEmptyState");
+assert.equal(activityTabSrc.includes("model: Model.asList(root.jobs)"), true, "ActivityTab.qml jobs Repeater must normalize model via Model.asList()");
+assert.equal(activityTabSrc.includes("model: Model.asList(root.turns)"), true, "ActivityTab.qml turns Repeater must normalize model via Model.asList()");
+assert.equal(nowTabSrc.includes("model: Model.asList(root.drawerSurfaces)"), true, "NowTab.qml drawerSurfaces Repeater must normalize model via Model.asList()");
 
 // 13. M4 Drawer UI fixes: K22 (non-destructive Open Folder label/tooltip), K26 (untruncated Ask Again),
 //     and K39 (keyboard Copy `y` & Ask Again `r` on selected Activity turn rows).
@@ -1802,14 +1847,14 @@ for (const key of [
   assert.ok(key in enCatalog, `i18n/en.json missing M4 drawer key: ${key}`);
 }
 
-assert.equal(panelSrc.includes("Model.jobOpenActionLabelKey(jobCard.job)"), true, "Panel.qml must distinguish Open vs Open Folder via Model.jobOpenActionLabelKey");
-assert.equal(panelSrc.includes("tooltip.jobOpenFolderStarting"), true, "Panel.qml must show non-destructive starting-job tooltip when conversation_id is absent");
-assert.equal(panelSrc.includes("Model.replayTranscriptForTurn(turn)"), true, "Panel.qml askTurnAgain must replay via Model.replayTranscriptForTurn");
-assert.equal(panelSrc.includes("Model.canAskTurnAgain(turn)"), true, "Panel.qml must guard Ask Again availability via Model.canAskTurnAgain");
+assert.equal(activityTabSrc.includes("Model.jobOpenActionLabelKey(jobCard.job)"), true, "ActivityTab.qml must distinguish Open vs Open Folder via Model.jobOpenActionLabelKey");
+assert.equal(activityTabSrc.includes("tooltip.jobOpenFolderStarting"), true, "ActivityTab.qml must show non-destructive starting-job tooltip when conversation_id is absent");
+assert.equal(activityTabSrc.includes("Model.replayTranscriptForTurn(turn)"), true, "ActivityTab.qml askTurnAgain must replay via Model.replayTranscriptForTurn");
+assert.equal(activityTabSrc.includes("Model.canAskTurnAgain(turn)"), true, "ActivityTab.qml must guard Ask Again availability via Model.canAskTurnAgain");
 assert.equal(panelSrc.includes("Model.activityTurnActionForKey("), true, "Panel.qml onTextKey must dispatch y/r turn actions on Activity tab");
 assert.equal(panelSrc.includes("root.copySelectedTurn()"), true, "Panel.qml must wire y shortcut to copySelectedTurn()");
 assert.equal(panelSrc.includes("root.askSelectedTurnAgain()"), true, "Panel.qml must wire r shortcut to askSelectedTurnAgain()");
-assert.equal(panelSrc.includes("id: expandedTurnKeyHint"), true, "Panel.qml must show subtle y/r keyboard hint in expanded turn actions");
+assert.equal(activityTabSrc.includes("id: expandedTurnKeyHint"), true, "ActivityTab.qml must show subtle y/r keyboard hint in expanded turn actions");
 
 // C1 control characters (\x80-\x9f, including 8-bit CSI \u009b) & copy_button shared-UI RichText neutralization
 assert.equal(
@@ -2366,47 +2411,49 @@ assert.equal(storeSrc.includes("readonly property string brainLabel:"), true, "S
 assert.equal(storeSrc.includes("property var brainOptions: []"), true, "StateStore must expose stable brainOptions");
 assert.equal(storeSrc.includes("Model.isSameBrainOptions"), true, "StateStore must diff brainOptions via Model.isSameBrainOptions");
 
-// Panel.qml static assertions for Brain Switcher, Presence Glow toggle, keyboard nav, and security invariants
+// Modular Drawer static assertions for Brain Switcher, Presence Glow toggle, keyboard nav, and security invariants
 assert.equal(
-  panelSrc.includes('Util.execArgv(["orca-ctl", "brain", "set", opt.provider, opt.model])'),
+  systemTabSrc.includes('Util.execArgv(["orca-ctl", "brain", "set", opt.provider, opt.model])'),
   true,
-  "Panel.qml must invoke argv-only orca-ctl brain set",
+  "SystemTab.qml must invoke argv-only orca-ctl brain set",
 );
 assert.equal(
-  panelSrc.includes('Util.execArgv(["orca-ctl", "glow", "set", mode])'),
+  systemTabSrc.includes('Util.execArgv(["orca-ctl", "glow", "set", mode])'),
   true,
-  "Panel.qml must invoke argv-only orca-ctl glow set",
+  "SystemTab.qml must invoke argv-only orca-ctl glow set",
 );
-assert.equal(panelSrc.includes("Model.isSafeBrainProvider(opt.provider)"), true, "Panel.qml must validate brain provider before execArgv");
-assert.equal(panelSrc.includes("Model.isSafeBrainModel(opt.model)"), true, "Panel.qml must validate brain model before execArgv");
-assert.equal(panelSrc.includes("Model.isSafeGlowMode(mode)"), true, "Panel.qml must validate glow mode before execArgv");
-assert.equal(panelSrc.includes("sh -c"), false, "Panel.qml must NEVER invoke sh -c");
-assert.equal(panelSrc.includes("bash -c"), false, "Panel.qml must NEVER invoke bash -c");
-assert.equal(/\b(TextInput|TextField|TextEdit|TextArea)\b/.test(panelSrc), false, "Panel.qml must contain ZERO free-text input controls");
-assert.equal(/\b(api_key|apiKey|API_KEY|GEMINI_API_KEY|OPENAI_API_KEY|ANTHROPIC_API_KEY)\b/.test(panelSrc), false, "Panel.qml must contain ZERO API key fields");
-assert.equal(/https?:\/\//.test(panelSrc), false, "Panel.qml must contain ZERO hardcoded URLs");
-assert.equal(panelSrc.includes("Text.RichText"), false, "Panel.qml must NEVER use Text.RichText");
-assert.equal(panelSrc.includes("Text.StyledText"), false, "Panel.qml must NEVER use Text.StyledText");
-assert.equal(panelSrc.includes("Array.isArray("), false, "Panel.qml must use Model.asList() instead of Array.isArray()");
+assert.equal(systemTabSrc.includes("Model.isSafeBrainProvider(opt.provider)"), true, "SystemTab.qml must validate brain provider before execArgv");
+assert.equal(systemTabSrc.includes("Model.isSafeBrainModel(opt.model)"), true, "SystemTab.qml must validate brain model before execArgv");
+assert.equal(systemTabSrc.includes("Model.isSafeGlowMode(mode)"), true, "SystemTab.qml must validate glow mode before execArgv");
+for (const [modName, modSrc] of drawerModules) {
+  assert.equal(modSrc.includes("sh -c"), false, `${modName} must NEVER invoke sh -c`);
+  assert.equal(modSrc.includes("bash -c"), false, `${modName} must NEVER invoke bash -c`);
+  assert.equal(/\b(TextInput|TextField|TextEdit|TextArea)\b/.test(modSrc), false, `${modName} must contain ZERO free-text input controls`);
+  assert.equal(/\b(api_key|apiKey|API_KEY|GEMINI_API_KEY|OPENAI_API_KEY|ANTHROPIC_API_KEY)\b/.test(modSrc), false, `${modName} must contain ZERO API key fields`);
+  assert.equal(/https?:\/\//.test(modSrc), false, `${modName} must contain ZERO hardcoded URLs`);
+  assert.equal(modSrc.includes("Text.RichText"), false, `${modName} must NEVER use Text.RichText`);
+  assert.equal(modSrc.includes("Text.StyledText"), false, `${modName} must NEVER use Text.StyledText`);
+  assert.equal(modSrc.includes("Array.isArray("), false, `${modName} must use Model.asList() instead of Array.isArray()`);
+}
 
-assert.equal(panelSrc.includes("id: brainSwitcherCard"), true, "Panel.qml must render Brain Switcher card");
-assert.equal(panelSrc.includes("id: brainChipsFlow"), true, "Panel.qml must render brain chips inside Flow");
-assert.equal(panelSrc.includes("id: glowSelectorBar"), true, "Panel.qml must render compact Presence Glow bar");
-assert.equal(panelSrc.includes("id: glowSegmentedContainer"), true, "Panel.qml must render 3-way segmented Glow selector");
-assert.equal(panelSrc.includes("readonly property int systemBrainRow:"), true, "Panel.qml must expose systemBrainRow");
-assert.equal(panelSrc.includes("readonly property int systemGlowRow:"), true, "Panel.qml must expose systemGlowRow");
-assert.equal(panelSrc.includes("readonly property int systemFileIndexRow:"), true, "Panel.qml must expose systemFileIndexRow");
-assert.equal(panelSrc.includes("readonly property int systemUsageRow:"), true, "Panel.qml must expose systemUsageRow");
-assert.equal(panelSrc.includes("readonly property int systemMaxRow:"), true, "Panel.qml must expose systemMaxRow");
-assert.equal(panelSrc.includes("opacity: isAvailable ? 1.0 : 0.45"), true, "Unavailable brain chips must dim to opacity 0.45");
-assert.equal(panelSrc.includes("enabled: brainChip.isAvailable"), true, "Unavailable brain chips must be non-clickable");
+assert.equal(systemTabSrc.includes("id: brainSwitcherCard"), true, "SystemTab.qml must render Brain Switcher card");
+assert.equal(systemTabSrc.includes("id: brainChipsFlow"), true, "SystemTab.qml must render brain chips inside Flow");
+assert.equal(systemTabSrc.includes("id: glowSelectorBar"), true, "SystemTab.qml must render compact Presence Glow bar");
+assert.equal(systemTabSrc.includes("id: glowSegmentedContainer"), true, "SystemTab.qml must render 3-way segmented Glow selector");
+assert.equal(systemTabSrc.includes("readonly property int systemBrainRow:"), true, "SystemTab.qml must expose systemBrainRow");
+assert.equal(systemTabSrc.includes("readonly property int systemGlowRow:"), true, "SystemTab.qml must expose systemGlowRow");
+assert.equal(systemTabSrc.includes("readonly property int systemFileIndexRow:"), true, "SystemTab.qml must expose systemFileIndexRow");
+assert.equal(systemTabSrc.includes("readonly property int systemUsageRow:"), true, "SystemTab.qml must expose systemUsageRow");
+assert.equal(systemTabSrc.includes("readonly property int systemMaxRow:"), true, "SystemTab.qml must expose systemMaxRow");
+assert.equal(systemTabSrc.includes("opacity: isAvailable ? 1.0 : 0.45"), true, "Unavailable brain chips must dim to opacity 0.45");
+assert.equal(systemTabSrc.includes("enabled: brainChip.isAvailable"), true, "Unavailable brain chips must be non-clickable");
 assert.equal(panelSrc.includes('root.activeTab === "system" && (t === "g" || t === "G")'), true, "Panel.qml must bind g/G shortcut in System tab to cycle Glow mode");
-assert.equal(panelSrc.includes("model: Model.asList(root.brainOptions)"), true, "Panel.qml brainOptions Repeater must use Model.asList()");
-assert.equal(panelSrc.includes("model: Model.asList(Model.GLOW_MODES)"), true, "Panel.qml glowMode Repeater must use Model.asList()");
-assert.equal(panelSrc.includes('root.strings.t("section.brain")'), true, "Panel.qml must use i18n section.brain");
-assert.equal(panelSrc.includes('root.strings.t("section.glow")'), true, "Panel.qml must use i18n section.glow");
-assert.equal(panelSrc.includes('root.strings.t("label.brainNeedsKey")'), true, "Panel.qml must use i18n label.brainNeedsKey");
-assert.equal(panelSrc.includes('root.strings.t("action.brainHint")'), true, "Panel.qml must use i18n action.brainHint");
+assert.equal(systemTabSrc.includes("model: Model.asList(root.brainOptions)"), true, "SystemTab.qml brainOptions Repeater must use Model.asList()");
+assert.equal(systemTabSrc.includes("model: Model.asList(Model.GLOW_MODES)"), true, "SystemTab.qml glowMode Repeater must use Model.asList()");
+assert.equal(systemTabSrc.includes('root.strings.t("section.brain")'), true, "SystemTab.qml must use i18n section.brain");
+assert.equal(systemTabSrc.includes('root.strings.t("section.glow")'), true, "SystemTab.qml must use i18n section.glow");
+assert.equal(systemTabSrc.includes('root.strings.t("label.brainNeedsKey")'), true, "SystemTab.qml must use i18n label.brainNeedsKey");
+assert.equal(systemTabSrc.includes('root.strings.t("action.brainHint")'), true, "SystemTab.qml must use i18n action.brainHint");
 
 // Route compatibility: both canonical "brain" and legacy "gemini_flash" normalize identically to "brain".
 const routeCompatModern = ctx.parseUiState(JSON.stringify({

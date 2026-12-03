@@ -13,10 +13,12 @@ use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 use uuid::Uuid;
 
+use orca::actions::{filter_tools_for_privacy_mode, filter_tools_for_runtime_mode};
 use orca::asr::AsrError;
 use orca::audio::{
     write_wav_i16_0600, AudioDuckLease, ChimeKind, PttRecording, CAPTURE_SAMPLE_RATE_HZ,
 };
+use orca::context::read_desktop_context;
 use orca::duplex::{
     advance_barge_in_circuit_breaker, capture_followup_session, is_conversation_exit_phrase,
     is_explicit_disable_conversation_mode_phrase, is_probable_self_echo, next_duplex_wav_path,
@@ -28,10 +30,14 @@ use orca::endpointing::{
     TurnCompletenessEvaluator,
 };
 use orca::ipc::IpcResponse;
+use orca::live::{run_cloud_live_session, LiveBridgeParams, LiveSessionOutcome};
 use orca::os_tools::detect_builtin_speaker_output_for_target;
 use orca::router_t0::is_bare_wake_transcript;
 use orca::tts::{speak_text, SpeakOutcome};
-use orca::types::{AsrResult, RouteKind, ToolResult, TriggerMode, TurnRecord};
+use orca::types::{
+    AsrResult, BrainProviderKind, Config, RouteKind, RuntimeMode, ToolResult, TriggerMode,
+    TurnRecord,
+};
 use orca::ui_state::{SpeakingUpdate, UiRoute, UiStatePublisher, UiTriggerMode};
 use orca::wake::WakeEvent;
 
@@ -254,7 +260,254 @@ pub(crate) fn schedule_delayed_speaker_reprobe_with<F, Fut>(
     });
 }
 
+/// Maximum PCM samples loaded from a pre-captured WAV when seeding a Cloud Live session
+/// (120 seconds at 16 kHz = 1,920,000 samples / ~3.84 MiB).
+const MAX_LIVE_SEED_WAV_SAMPLES: usize = 16_000 * 120;
+
+fn read_wav_pcm_16k_bounded(path: &Path) -> Vec<i16> {
+    let Ok(mut reader) = hound::WavReader::open(path) else {
+        return Vec::new();
+    };
+    let spec = reader.spec();
+    if spec.bits_per_sample != 16
+        || spec.sample_format != hound::SampleFormat::Int
+        || spec.channels == 0
+    {
+        return Vec::new();
+    }
+    let channels = usize::from(spec.channels);
+    let mut out = Vec::new();
+    for (idx, sample_res) in reader.samples::<i16>().enumerate() {
+        let Ok(sample) = sample_res else {
+            break;
+        };
+        if idx.is_multiple_of(channels) {
+            out.push(sample);
+            if out.len() >= MAX_LIVE_SEED_WAV_SAMPLES {
+                break;
+            }
+        }
+    }
+    out
+}
+
+struct CloudLiveLaunchReq {
+    trigger_mode: TriggerMode,
+    ui_trigger: UiTriggerMode,
+    wake_score: Option<f64>,
+    initial_pcm: Vec<i16>,
+    single_turn: bool,
+    cancel_epoch: Option<u64>,
+    on_setup_complete: Option<oneshot::Sender<()>>,
+}
+
+enum CloudLiveAttempt {
+    Handled(LiveSessionOutcome),
+    Fallback,
+}
+
 impl DaemonState {
+    /// Resolves the Gemini API key used for `RuntimeMode::Cloud` live audio sessions following
+    /// the exact same precedence as [`orca::config::is_cloud_live_configured_with_env`].
+    pub(crate) fn resolve_cloud_live_api_key(&self, cfg: &Config) -> Option<String> {
+        if let Ok(key) = std::env::var("GEMINI_API_KEY") {
+            let trimmed = key.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
+            }
+        }
+        if let Some(key) = cfg
+            .gemini
+            .api_key
+            .as_deref()
+            .map(str::trim)
+            .filter(|k| !k.is_empty())
+        {
+            return Some(key.to_string());
+        }
+        if let Some(key) = self
+            .brain
+            .startup_gemini_api_key
+            .as_deref()
+            .map(str::trim)
+            .filter(|k| !k.is_empty())
+        {
+            return Some(key.to_string());
+        }
+        if cfg.effective_brain_provider() == BrainProviderKind::Gemini {
+            if let Some(key) = cfg
+                .effective_brain_api_key()
+                .as_deref()
+                .map(str::trim)
+                .filter(|k| !k.is_empty())
+            {
+                return Some(key.to_string());
+            }
+        }
+        None
+    }
+
+    async fn try_run_cloud_live_session(
+        self: &Arc<Self>,
+        req: CloudLiveLaunchReq,
+        duck_lease: &mut Option<AudioDuckLease>,
+    ) -> CloudLiveAttempt {
+        let cfg = self.config_snapshot();
+        if cfg.runtime.mode != RuntimeMode::Cloud {
+            return CloudLiveAttempt::Fallback;
+        }
+        if self.resolve_cloud_live_api_key(&cfg).is_none() {
+            warn!("Cloud mode is active but GEMINI_API_KEY is missing; falling back to Hybrid voice pipeline");
+            return CloudLiveAttempt::Fallback;
+        }
+
+        self.cancel_active_turn();
+        let gate = self.brain.turn_mutex.lock().await;
+        // Re-snapshot live config after acquiring turn_mutex so a racing `orca-ctl mode set`
+        // cannot start a Cloud Live session after leaving RuntimeMode::Cloud.
+        let cfg = self.config_snapshot();
+        if cfg.runtime.mode != RuntimeMode::Cloud {
+            drop(gate);
+            return CloudLiveAttempt::Fallback;
+        }
+        let Some(api_key) = self.resolve_cloud_live_api_key(&cfg) else {
+            drop(gate);
+            warn!("Cloud mode is active but GEMINI_API_KEY is missing; falling back to Hybrid voice pipeline");
+            return CloudLiveAttempt::Fallback;
+        };
+        if let Some(epoch) = req.cancel_epoch {
+            if self.should_abort_bare_wake(epoch) {
+                drop(gate);
+                return CloudLiveAttempt::Handled(LiveSessionOutcome::UserCancelled {
+                    turns_completed: 0,
+                });
+            }
+        }
+        if self.shutdown.is_cancelled() {
+            drop(gate);
+            return CloudLiveAttempt::Handled(LiveSessionOutcome::UserCancelled {
+                turns_completed: 0,
+            });
+        }
+
+        let (turn_seq, turn_cancel) = self.install_turn_cancel();
+        let active_turn_guard = ActiveTurnGuard {
+            state: Arc::clone(self),
+            id: turn_seq,
+        };
+        let wake_pause = WakeDuplexPauseGuard::new(self);
+
+        if !duck_lease.as_ref().is_some_and(AudioDuckLease::is_live) {
+            *duck_lease = Some(self.voice.ducker.acquire());
+        }
+
+        let submap_guard = self.voice.submap.enter().await;
+        if turn_cancel.is_cancelled()
+            || self.shutdown.is_cancelled()
+            || req
+                .cancel_epoch
+                .is_some_and(|epoch| self.should_abort_bare_wake(epoch))
+        {
+            submap_guard.release().await;
+            drop(wake_pause);
+            drop(active_turn_guard);
+            drop(gate);
+            return CloudLiveAttempt::Handled(LiveSessionOutcome::UserCancelled {
+                turns_completed: 0,
+            });
+        }
+
+        let desktop_context = read_desktop_context().await;
+        let active_browser_origin = if let Some(ref browser) = self.delegation.browser {
+            browser
+                .active_tab_origin_fast(Duration::from_millis(120), &turn_cancel)
+                .await
+        } else {
+            None
+        };
+        let tools = filter_tools_for_runtime_mode(
+            filter_tools_for_privacy_mode(self.brain.tools.clone(), cfg.ledger.privacy_mode),
+            RuntimeMode::Cloud,
+        );
+
+        let res = run_cloud_live_session(LiveBridgeParams {
+            config: Arc::clone(&cfg),
+            runtime_mode_gate: Some(Arc::clone(&self.runtime_mode)),
+            api_key,
+            trigger_mode: req.trigger_mode,
+            ui_trigger: req.ui_trigger,
+            wake_score: req.wake_score,
+            session_id: self.session_id.clone(),
+            single_turn: req.single_turn,
+            initial_pcm: req.initial_pcm,
+            tools,
+            actions: self.brain.actions.clone(),
+            ui: Arc::clone(&self.ui.publisher),
+            ledger: self.storage.ledger.clone(),
+            desktop_context,
+            active_browser_origin,
+            level_path: self.voice.audio.level_path().to_path_buf(),
+            speaking_flag: self.voice.audio.speaking_flag(),
+            wake_enabled: self.voice.wake.is_enabled(),
+            wake_available: self.voice.wake.is_available(),
+            aec_active: self.voice.aec_active.load(Ordering::SeqCst),
+            cancel: turn_cancel.clone(),
+            shutdown: self.shutdown.clone(),
+            on_setup_complete: req.on_setup_complete,
+        })
+        .await;
+
+        submap_guard.release().await;
+        drop(wake_pause);
+        drop(active_turn_guard);
+        drop(gate);
+
+        match res {
+            Ok(outcome) => {
+                if let LiveSessionOutcome::ModeSwitch { target_mode, .. } = outcome {
+                    let resp = self.handle_set_mode(target_mode).await;
+                    let spoken = match resp {
+                        IpcResponse::ModeStatus { mode: active, .. } => match active {
+                            RuntimeMode::Local => {
+                                "Switched to Local mode — zero cloud traffic.".to_string()
+                            }
+                            RuntimeMode::Hybrid => "Switched to Hybrid mode.".to_string(),
+                            RuntimeMode::Cloud => "Switched to Cloud mode.".to_string(),
+                        },
+                        IpcResponse::Error { message } => message,
+                        _ => "Runtime mode updated.".to_string(),
+                    };
+                    self.notify_status(&spoken);
+                    let ack_submap = self.voice.submap.enter().await;
+                    let _ = self
+                        .speak_single(&spoken, self.shutdown.child_token())
+                        .await;
+                    ack_submap.release().await;
+                }
+                self.refresh_usage_summary().await;
+                CloudLiveAttempt::Handled(outcome)
+            }
+            Err(err) if err.is_pre_setup_failure() => {
+                warn!(
+                    error = %err,
+                    "Cloud Live session failed before setupComplete; falling back to Hybrid voice pipeline"
+                );
+                CloudLiveAttempt::Fallback
+            }
+            Err(err) => {
+                warn!(error = %err, "Cloud Live session ended with error");
+                self.ui
+                    .publisher
+                    .set_error(&format!("Cloud Live error: {err}"));
+                CloudLiveAttempt::Handled(LiveSessionOutcome::RemoteClosed {
+                    code: None,
+                    reason: err.to_string(),
+                    turns_completed: 0,
+                })
+            }
+        }
+    }
+
     pub(crate) fn install_first_audio_hook(
         &self,
         turn_gen: u64,
@@ -756,8 +1009,80 @@ impl DaemonState {
         self: Arc<Self>,
         recording: PttRecording,
         ui_trigger: UiTriggerMode,
-        duck_lease: Option<AudioDuckLease>,
+        mut duck_lease: Option<AudioDuckLease>,
     ) -> IpcResponse {
+        if self.config_snapshot().runtime.mode == RuntimeMode::Cloud {
+            let wav_for_pcm = recording.wav_path.clone();
+            let initial_pcm =
+                tokio::task::spawn_blocking(move || read_wav_pcm_16k_bounded(&wav_for_pcm))
+                    .await
+                    .unwrap_or_default();
+            let single_turn = !self.is_conversation_mode();
+            self.voice.wake.set_paused(false);
+            if single_turn {
+                if let CloudLiveAttempt::Handled(outcome) = self
+                    .try_run_cloud_live_session(
+                        CloudLiveLaunchReq {
+                            trigger_mode: TriggerMode::Ptt,
+                            ui_trigger,
+                            wake_score: None,
+                            initial_pcm,
+                            single_turn: true,
+                            cancel_epoch: None,
+                            on_setup_complete: None,
+                        },
+                        &mut duck_lease,
+                    )
+                    .await
+                {
+                    drop(duck_lease);
+                    return IpcResponse::Ok {
+                        message: format!("Cloud Live turn finished ({outcome:?})."),
+                    };
+                }
+            } else {
+                let (setup_tx, setup_rx) = oneshot::channel();
+                let (fallback_tx, fallback_rx) = oneshot::channel::<Option<AudioDuckLease>>();
+                let state_bg = Arc::clone(&self);
+                let mut lease_bg = duck_lease.take();
+                tokio::spawn(async move {
+                    let attempt = state_bg
+                        .try_run_cloud_live_session(
+                            CloudLiveLaunchReq {
+                                trigger_mode: TriggerMode::Ptt,
+                                ui_trigger,
+                                wake_score: None,
+                                initial_pcm,
+                                single_turn: false,
+                                cancel_epoch: None,
+                                on_setup_complete: Some(setup_tx),
+                            },
+                            &mut lease_bg,
+                        )
+                        .await;
+                    if matches!(attempt, CloudLiveAttempt::Fallback) {
+                        let _ = fallback_tx.send(lease_bg);
+                    }
+                });
+                tokio::select! {
+                    biased;
+                    Ok(()) = setup_rx => {
+                        return IpcResponse::Ok {
+                            message: "Cloud Live voice session active.".to_string(),
+                        };
+                    }
+                    Ok(returned_lease) = fallback_rx => {
+                        duck_lease = returned_lease;
+                    }
+                    else => {
+                        return IpcResponse::Ok {
+                            message: "Cloud Live session ended.".to_string(),
+                        };
+                    }
+                }
+            }
+        }
+
         self.ui.publisher.set_transcribing(ui_trigger);
         self.notify_status("Transcribing...");
         let asr_res = self.voice.asr.transcribe(&recording.wav_path).await;
@@ -927,6 +1252,26 @@ impl DaemonState {
                 self.ui.publisher.set_idle_if_active();
             }
             return;
+        }
+        if self.config_snapshot().runtime.mode == RuntimeMode::Cloud {
+            if let CloudLiveAttempt::Handled(_) = self
+                .try_run_cloud_live_session(
+                    CloudLiveLaunchReq {
+                        trigger_mode: TriggerMode::WakeWord,
+                        ui_trigger: UiTriggerMode::Wake,
+                        wake_score: Some(wake_score),
+                        initial_pcm: Vec::new(),
+                        single_turn: false,
+                        cancel_epoch: Some(cancel_epoch),
+                        on_setup_complete: None,
+                    },
+                    &mut duck_lease,
+                )
+                .await
+            {
+                drop(duck_lease);
+                return;
+            }
         }
         self.spawn_tts_prewarm();
 
@@ -1644,7 +1989,7 @@ impl DaemonState {
             return;
         }
         // Carry the wake duck lease seamlessly across wake submap release -> ASR -> TTS -> follow-up!
-        let duck_lease = Some(
+        let mut duck_lease = Some(
             self.voice
                 .wake_hold
                 .take_duck_lease_and_release_submap(&self.voice.ducker)
@@ -1656,6 +2001,32 @@ impl DaemonState {
             model = %event.model_used,
             "Wake command segment ready"
         );
+        if self.config_snapshot().runtime.mode == RuntimeMode::Cloud {
+            let wav_for_pcm = event.wav_path.clone();
+            let initial_pcm =
+                tokio::task::spawn_blocking(move || read_wav_pcm_16k_bounded(&wav_for_pcm))
+                    .await
+                    .unwrap_or_default();
+            if let CloudLiveAttempt::Handled(_) = self
+                .try_run_cloud_live_session(
+                    CloudLiveLaunchReq {
+                        trigger_mode: TriggerMode::WakeWord,
+                        ui_trigger: UiTriggerMode::Wake,
+                        wake_score: Some(event.wake_score),
+                        initial_pcm,
+                        single_turn: false,
+                        cancel_epoch: Some(cancel_epoch),
+                        on_setup_complete: None,
+                    },
+                    &mut duck_lease,
+                )
+                .await
+            {
+                let _ = std::fs::remove_file(&event.wav_path);
+                drop(duck_lease);
+                return;
+            }
+        }
         self.cancel_active_turn();
         self.ui.publisher.set_transcribing(UiTriggerMode::Wake);
         self.notify_status("Transcribing...");

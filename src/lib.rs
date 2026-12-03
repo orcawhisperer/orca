@@ -25,6 +25,7 @@ pub mod harness;
 pub mod ipc;
 pub mod jobs;
 pub mod ledger;
+pub mod live;
 pub mod memory;
 pub mod metrics;
 pub mod ort_runtime;

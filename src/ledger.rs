@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
 use regex::Regex;
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use thiserror::Error;
@@ -516,9 +516,17 @@ pub enum LedgerError {
 }
 
 /// Thread-safe SQLite WAL telemetry & training ledger (`~/.local/state/orca/ledger.db`).
+///
+/// File-backed handles maintain a dedicated concurrent WAL reader connection
+/// (`PRAGMA query_only = ON`) alongside the writer connection so pure read queries
+/// (`stats`, `tail`, `all_turns`, `list_memories`, `search_*`, `query_usage_snapshot*`,
+/// `export_*`, entity graph reads) never stall behind turn writes, `sync_embeddings`,
+/// `prune_retention`, or `VACUUM`. In-memory handles share a single connection between
+/// `writer` and `reader`.
 #[derive(Clone)]
 pub struct Ledger {
-    conn: Arc<Mutex<Connection>>,
+    writer: Arc<Mutex<Connection>>,
+    reader: Arc<Mutex<Connection>>,
     path: Option<PathBuf>,
     retention_days: u32,
     privacy_mode: bool,
@@ -526,10 +534,19 @@ pub struct Ledger {
 }
 
 impl Ledger {
+    fn lock_writer(&self) -> Result<std::sync::MutexGuard<'_, Connection>, LedgerError> {
+        self.writer.lock().map_err(|_| LedgerError::LockPoisoned)
+    }
+
+    fn lock_reader(&self) -> Result<std::sync::MutexGuard<'_, Connection>, LedgerError> {
+        self.reader.lock().map_err(|_| LedgerError::LockPoisoned)
+    }
+
     /// Opens (or creates) a persistent SQLite WAL database at `path` without automatic pruning.
     ///
-    /// Creates any missing parent directory with `0o700` permissions (and enforces `0o700` on a
-    /// dedicated `orca` state directory) and sets newly created database files to `0o600`.
+    /// Refuses symlinked path components and sidecars, creates any missing parent directory
+    /// with `0o700` permissions (and enforces `0o700` on a dedicated `orca` state directory),
+    /// and pre-creates `path` atomically with `0o600` permissions (no world-readable umask window).
     pub fn open(path: &Path) -> Result<Self, LedgerError> {
         Self::open_with_retention(path, 0)
     }
@@ -537,27 +554,20 @@ impl Ledger {
     /// Opens (or creates) a persistent SQLite WAL database at `path` and immediately prunes
     /// any turns older than `retention_days` (`0` = keep forever).
     pub fn open_with_retention(path: &Path, retention_days: u32) -> Result<Self, LedgerError> {
-        let existed = path.exists();
-        if let Some(parent) = path.parent() {
-            if !parent.as_os_str().is_empty() {
-                let parent_existed = parent.exists();
-                fs::create_dir_all(parent)?;
-                #[cfg(unix)]
-                if !parent_existed || parent.file_name().and_then(|n| n.to_str()) == Some("orca") {
-                    use std::os::unix::fs::PermissionsExt;
-                    fs::set_permissions(parent, fs::Permissions::from_mode(0o700))?;
-                }
-            }
-        }
-        let mut conn = Connection::open(path)?;
-        configure_and_migrate(&mut conn, true)?;
+        prepare_private_sqlite_path(path)?;
+
+        let mut writer = Connection::open(path)?;
+        configure_and_migrate(&mut writer, true)?;
+
+        let reader = Connection::open(path)?;
+        configure_sqlite_reader_pragmas(&reader)?;
+
         #[cfg(unix)]
-        if !existed {
-            set_db_permissions_0600(path)?;
-        }
+        set_db_permissions_0600(path)?;
 
         let ledger = Self {
-            conn: Arc::new(Mutex::new(conn)),
+            writer: Arc::new(Mutex::new(writer)),
+            reader: Arc::new(Mutex::new(reader)),
             path: Some(path.to_path_buf()),
             retention_days,
             privacy_mode: false,
@@ -566,9 +576,11 @@ impl Ledger {
 
         if retention_days > 0 {
             let _ = ledger.prune_retention(retention_days)?;
-            if let Ok(mut guard) = ledger.last_pruned.lock() {
-                *guard = Some(Instant::now());
-            }
+            let mut guard = ledger
+                .last_pruned
+                .lock()
+                .map_err(|_| LedgerError::LockPoisoned)?;
+            *guard = Some(Instant::now());
         }
 
         Ok(ledger)
@@ -583,8 +595,10 @@ impl Ledger {
     pub fn open_in_memory_with_retention(retention_days: u32) -> Result<Self, LedgerError> {
         let mut conn = Connection::open_in_memory()?;
         configure_and_migrate(&mut conn, false)?;
+        let shared = Arc::new(Mutex::new(conn));
         Ok(Self {
-            conn: Arc::new(Mutex::new(conn)),
+            writer: Arc::clone(&shared),
+            reader: shared,
             path: None,
             retention_days,
             privacy_mode: false,
@@ -613,7 +627,7 @@ impl Ledger {
 
     /// Returns the database's current SQLite `PRAGMA user_version` schema revision.
     pub fn schema_version(&self) -> Result<u32, LedgerError> {
-        let conn = self.conn.lock().map_err(|_| LedgerError::LockPoisoned)?;
+        let conn = self.lock_reader()?;
         let raw: i64 = conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
         Ok(u32::try_from(raw).unwrap_or(0))
     }
@@ -660,8 +674,8 @@ impl Ledger {
         let cache_creation_tokens = cache.cache_creation_tokens.map(|v| v.max(0));
         let web_search_requests = cache.web_search_requests.map(i64::from);
 
-        let conn = self.conn.lock().map_err(|_| LedgerError::LockPoisoned)?;
-        let tx = conn.unchecked_transaction()?;
+        let mut conn = self.lock_writer()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         tx.execute(
             r#"
             INSERT INTO turns (
@@ -744,18 +758,23 @@ impl Ledger {
         drop(conn);
 
         if self.retention_days > 0 {
-            let should_prune = self
-                .last_pruned
-                .lock()
-                .map(|guard| {
-                    guard
-                        .map(|t| t.elapsed() >= AUTO_PRUNE_INTERVAL)
-                        .unwrap_or(true)
-                })
-                .unwrap_or(false);
+            let should_prune = {
+                let guard = self
+                    .last_pruned
+                    .lock()
+                    .map_err(|_| LedgerError::LockPoisoned)?;
+                guard
+                    .map(|t| t.elapsed() >= AUTO_PRUNE_INTERVAL)
+                    .unwrap_or(true)
+            };
             if should_prune {
-                let _ = self.prune_retention(self.retention_days);
-                if let Ok(mut guard) = self.last_pruned.lock() {
+                if let Err(err) = self.prune_retention(self.retention_days) {
+                    warn!(error = %err, "opportunistic ledger retention prune failed");
+                } else {
+                    let mut guard = self
+                        .last_pruned
+                        .lock()
+                        .map_err(|_| LedgerError::LockPoisoned)?;
                     *guard = Some(Instant::now());
                 }
             }
@@ -773,7 +792,7 @@ impl Ledger {
         cache_creation_tokens: Option<i64>,
         web_search_requests: Option<u32>,
     ) -> Result<bool, LedgerError> {
-        let conn = self.conn.lock().map_err(|_| LedgerError::LockPoisoned)?;
+        let conn = self.lock_writer()?;
         let updated = conn.execute(
             r#"
             UPDATE turns
@@ -797,7 +816,7 @@ impl Ledger {
         &self,
         turn_id: &str,
     ) -> Result<Option<TurnCacheUsage>, LedgerError> {
-        let conn = self.conn.lock().map_err(|_| LedgerError::LockPoisoned)?;
+        let conn = self.lock_reader()?;
         conn.query_row(
             "SELECT cache_read_tokens, cache_creation_tokens, web_search_requests FROM turns WHERE id = ?1",
             params![turn_id],
@@ -848,8 +867,8 @@ impl Ledger {
         match older_than_days {
             Some(days) => self.purge_older_than_at(days, now),
             None => {
-                let conn = self.conn.lock().map_err(|_| LedgerError::LockPoisoned)?;
-                let tx = conn.unchecked_transaction()?;
+                let mut conn = self.lock_writer()?;
+                let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
                 let deleted = tx.execute("DELETE FROM turns", [])?;
                 let fts_deleted = tx.execute("DELETE FROM turns_fts", [])?;
                 tx.execute(
@@ -880,7 +899,7 @@ impl Ledger {
             })?;
         let cutoff_str = cutoff.to_rfc3339();
 
-        let conn = self.conn.lock().map_err(|_| LedgerError::LockPoisoned)?;
+        let mut conn = self.lock_writer()?;
         let expired_ids: Vec<String> = {
             let mut stmt = conn.prepare("SELECT id, ts_utc FROM turns")?;
             let rows =
@@ -903,7 +922,7 @@ impl Ledger {
             return Ok(0);
         }
 
-        let tx = conn.unchecked_transaction()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let mut deleted = 0usize;
         {
             let mut del_stmt = tx.prepare("DELETE FROM turns WHERE id = ?1")?;
@@ -964,7 +983,7 @@ impl Ledger {
 
     /// Returns the most recent `limit` turns in chronological order (oldest first).
     pub fn tail(&self, limit: usize) -> Result<Vec<TurnRecord>, LedgerError> {
-        let conn = self.conn.lock().map_err(|_| LedgerError::LockPoisoned)?;
+        let conn = self.lock_reader()?;
         let mut stmt = conn.prepare(
             r#"
             SELECT
@@ -992,7 +1011,7 @@ impl Ledger {
 
     /// Returns all turns in chronological order.
     pub fn all_turns(&self) -> Result<Vec<TurnRecord>, LedgerError> {
-        let conn = self.conn.lock().map_err(|_| LedgerError::LockPoisoned)?;
+        let conn = self.lock_reader()?;
         let mut stmt = conn.prepare(
             r#"
             SELECT
@@ -1024,26 +1043,30 @@ impl Ledger {
         feedback: &str,
         note: Option<&str>,
     ) -> Result<bool, LedgerError> {
-        let conn = self.conn.lock().map_err(|_| LedgerError::LockPoisoned)?;
-        let updated = conn.execute(
+        let mut conn = self.lock_writer()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let updated = tx.execute(
             "UPDATE turns SET user_feedback = ?1, correction_note = ?2 WHERE id = ?3",
             params![feedback, note, id_or_prefix],
         )?;
         if updated > 0 {
+            tx.commit()?;
             return Ok(true);
         }
 
         if id_or_prefix.len() >= 6 {
             let pattern = format!("{id_or_prefix}%");
-            let mut stmt = conn.prepare("SELECT id FROM turns WHERE id LIKE ?1")?;
-            let matches: Vec<String> = stmt
-                .query_map(params![pattern], |r| r.get::<_, String>(0))?
-                .collect::<Result<_, _>>()?;
+            let matches: Vec<String> = {
+                let mut stmt = tx.prepare("SELECT id FROM turns WHERE id LIKE ?1")?;
+                let rows = stmt.query_map(params![pattern], |r| r.get::<_, String>(0))?;
+                rows.collect::<Result<_, _>>()?
+            };
             if matches.len() == 1 {
-                conn.execute(
+                tx.execute(
                     "UPDATE turns SET user_feedback = ?1, correction_note = ?2 WHERE id = ?3",
                     params![feedback, note, &matches[0]],
                 )?;
+                tx.commit()?;
                 return Ok(true);
             } else if matches.len() > 1 {
                 return Err(LedgerError::AmbiguousId(
@@ -1057,7 +1080,7 @@ impl Ledger {
 
     /// Computes aggregate routing counts, token totals, T0 hit rate, and p50/p95 latencies.
     pub fn stats(&self) -> Result<LedgerStats, LedgerError> {
-        let conn = self.conn.lock().map_err(|_| LedgerError::LockPoisoned)?;
+        let conn = self.lock_reader()?;
         let mut stmt = conn.prepare(
             r#"
             SELECT
@@ -1330,7 +1353,7 @@ impl Ledger {
             latency_ms: latency_ms.map(|v| v.max(0)),
         };
 
-        let conn = self.conn.lock().map_err(|_| LedgerError::LockPoisoned)?;
+        let conn = self.lock_writer()?;
         conn.execute(
             r#"
             INSERT INTO api_usage (
@@ -1356,7 +1379,7 @@ impl Ledger {
         &self,
         since_utc: Option<&str>,
     ) -> Result<Vec<ApiUsageRecord>, LedgerError> {
-        let conn = self.conn.lock().map_err(|_| LedgerError::LockPoisoned)?;
+        let conn = self.lock_reader()?;
         query_api_usage_rows(&conn, since_utc)
     }
 
@@ -1406,9 +1429,10 @@ impl Ledger {
         };
 
         let target_norm = normalize_memory_content(&clean_content);
-        let conn = self.conn.lock().map_err(|_| LedgerError::LockPoisoned)?;
+        let mut conn = self.lock_writer()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
 
-        let existing_all = fetch_all_memories_ordered(&conn)?;
+        let existing_all = fetch_all_memories_ordered(&tx)?;
         if let Some(existing) = existing_all
             .iter()
             .find(|item| normalize_memory_content(&item.content) == target_norm)
@@ -1419,7 +1443,6 @@ impl Ledger {
             } else {
                 existing.category.clone()
             };
-            let tx = conn.unchecked_transaction()?;
             tx.execute(
                 "UPDATE memories SET updated_ts_utc = ?1, category = ?2, content = ?3, pinned = ?4 WHERE id = ?5",
                 params![
@@ -1465,7 +1488,6 @@ impl Ledger {
             content: clean_content,
             pinned,
         };
-        let tx = conn.unchecked_transaction()?;
         tx.execute(
             r#"
             INSERT INTO memories (id, ts_utc, updated_ts_utc, category, content, pinned)
@@ -1498,7 +1520,7 @@ impl Ledger {
         if limit == 0 {
             return Ok(Vec::new());
         }
-        let conn = self.conn.lock().map_err(|_| LedgerError::LockPoisoned)?;
+        let conn = self.lock_reader()?;
         let mut stmt = conn.prepare(
             r#"
             SELECT id, ts_utc, updated_ts_utc, category, content, pinned
@@ -1530,7 +1552,7 @@ impl Ledger {
             return self.list_memories(limit);
         }
 
-        let conn = self.conn.lock().map_err(|_| LedgerError::LockPoisoned)?;
+        let conn = self.lock_reader()?;
         let all = fetch_all_memories_ordered(&conn)?;
         let matches: Vec<MemoryItem> = all
             .into_iter()
@@ -1574,7 +1596,7 @@ impl Ledger {
         let has_short_or_symbolic = query_has_short_or_symbolic_token(&clean_query);
         let fetch_limit = (limit.saturating_mul(4)).max(24) as i64;
 
-        let conn = self.conn.lock().map_err(|_| LedgerError::LockPoisoned)?;
+        let conn = self.lock_reader()?;
         let mut candidates: HashMap<String, (f64, MemoryItem)> = HashMap::new();
 
         let run_fts = |fts_expr: &str,
@@ -1690,7 +1712,7 @@ impl Ledger {
 
         let now = Utc::now();
         let fetch_limit = (limit.saturating_mul(4)).max(24) as i64;
-        let conn = self.conn.lock().map_err(|_| LedgerError::LockPoisoned)?;
+        let conn = self.lock_reader()?;
         let mut candidates: HashMap<String, (f64, EpisodicTurnHit)> = HashMap::new();
 
         let run_fts = |fts_expr: &str,
@@ -1837,7 +1859,7 @@ impl Ledger {
         let dims = vec.len() as i64;
         let updated_ts_utc = Utc::now().to_rfc3339();
 
-        let conn = self.conn.lock().map_err(|_| LedgerError::LockPoisoned)?;
+        let conn = self.lock_writer()?;
         conn.execute(
             r#"
             INSERT INTO memory_embeddings (
@@ -1865,7 +1887,7 @@ impl Ledger {
 
     /// Returns the total number of cached vector rows currently stored in `memory_embeddings`.
     pub fn embedded_memory_count(&self) -> Result<usize, LedgerError> {
-        let conn = self.conn.lock().map_err(|_| LedgerError::LockPoisoned)?;
+        let conn = self.lock_reader()?;
         let count: i64 =
             conn.query_row("SELECT COUNT(*) FROM memory_embeddings", [], |r| r.get(0))?;
         Ok(count.max(0) as usize)
@@ -1911,7 +1933,7 @@ impl Ledger {
 
         // Steps 1 & 2 (brief DB lock — ZERO ONNX calls while locked).
         {
-            let conn = self.conn.lock().map_err(|_| LedgerError::LockPoisoned)?;
+            let mut conn = self.lock_writer()?;
 
             // Step 1a: prune orphan memory/turn embeddings, invalid kinds, and tainted/excluded turns.
             pruned += conn.execute(
@@ -1964,7 +1986,7 @@ impl Ledger {
                 bad
             };
             if !tainted_embedded_turns.is_empty() {
-                let tx = conn.unchecked_transaction()?;
+                let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
                 {
                     let mut del = tx.prepare(
                         "DELETE FROM memory_embeddings WHERE kind = 'turn' AND item_id = ?1",
@@ -2110,7 +2132,7 @@ impl Ledger {
             }
 
             if !over_cap.is_empty() {
-                let tx = conn.unchecked_transaction()?;
+                let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
                 {
                     let mut del = tx.prepare(
                         "DELETE FROM memory_embeddings WHERE kind = ?1 AND item_id = ?2",
@@ -2224,8 +2246,8 @@ impl Ledger {
         let updated_ts_utc = Utc::now().to_rfc3339();
         let total_vectors: usize;
         {
-            let conn = self.conn.lock().map_err(|_| LedgerError::LockPoisoned)?;
-            let tx = conn.unchecked_transaction()?;
+            let mut conn = self.lock_writer()?;
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
             if final_model_ver != model_ver {
                 pruned += tx.execute(
                     "DELETE FROM memory_embeddings WHERE model_ver != ?1",
@@ -2346,7 +2368,7 @@ impl Ledger {
 
         // 3. Brief DB lock: scan semantic embeddings, apply anti-padding thresholds, fuse via RRF, and fetch rows in rank order.
         let lexical_ids: Vec<String> = lexical_hits.iter().map(|m| m.id.clone()).collect();
-        let conn = self.conn.lock().map_err(|_| LedgerError::LockPoisoned)?;
+        let conn = self.lock_reader()?;
         let scan = scan_semantic_embeddings(
             &conn,
             MEMORY_EMBED_KIND_MEMORY,
@@ -2427,7 +2449,7 @@ impl Ledger {
 
         // 3. Brief DB lock: scan semantic embeddings, apply anti-padding thresholds, fuse via RRF, and fetch rows in rank order.
         let lexical_ids: Vec<String> = lexical_hits.iter().map(|h| h.id.clone()).collect();
-        let conn = self.conn.lock().map_err(|_| LedgerError::LockPoisoned)?;
+        let conn = self.lock_reader()?;
         let scan = scan_semantic_embeddings(
             &conn,
             MEMORY_EMBED_KIND_TURN,
@@ -2525,8 +2547,11 @@ impl Ledger {
         metadata_json: &str,
     ) -> Result<EntityNode, LedgerError> {
         let now_ts = Utc::now().to_rfc3339();
-        let conn = self.conn.lock().map_err(|_| LedgerError::LockPoisoned)?;
-        upsert_entity_conn(&conn, kind, name, canonical_key, metadata_json, &now_ts)
+        let mut conn = self.lock_writer()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let node = upsert_entity_conn(&tx, kind, name, canonical_key, metadata_json, &now_ts)?;
+        tx.commit()?;
+        Ok(node)
     }
 
     /// Upserts a directed temporal relationship edge in the OS entity graph (`edges` table).
@@ -2544,8 +2569,8 @@ impl Ledger {
         supersede_prior: bool,
     ) -> Result<EntityEdge, LedgerError> {
         let now_ts = Utc::now().to_rfc3339();
-        let conn = self.conn.lock().map_err(|_| LedgerError::LockPoisoned)?;
-        let tx = conn.unchecked_transaction()?;
+        let mut conn = self.lock_writer()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let edge = upsert_edge_conn(
             &tx,
             &EdgeUpsert {
@@ -2582,7 +2607,7 @@ impl Ledger {
             weight: f64,
         }
 
-        let conn = self.conn.lock().map_err(|_| LedgerError::LockPoisoned)?;
+        let conn = self.lock_reader()?;
         let mut stmt = conn.prepare(
             r#"
             SELECT
@@ -2777,8 +2802,8 @@ impl Ledger {
 
         projects.sort_by(|a, b| a.0.cmp(&b.0));
 
-        let conn = self.conn.lock().map_err(|_| LedgerError::LockPoisoned)?;
-        let tx = conn.unchecked_transaction()?;
+        let mut conn = self.lock_writer()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let now_ts = Utc::now().to_rfc3339();
 
         // Step 1: Close active `work_scan` edges for projects under `work_dir` that no longer
@@ -3004,75 +3029,45 @@ impl Ledger {
             return Ok(None);
         }
 
-        let conn = self.conn.lock().map_err(|_| LedgerError::LockPoisoned)?;
-        let all = fetch_all_memories_ordered(&conn)?;
+        let mut conn = self.lock_writer()?;
+        let is_file_backed = self.path.is_some();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let all = fetch_all_memories_ordered(&tx)?;
         if all.is_empty() {
             return Ok(None);
         }
 
-        let is_file_backed = self.path.is_some();
-
-        // 1. Exact ID match.
-        if let Some(found) = all.iter().find(|m| m.id == query).cloned() {
-            delete_memory_by_id(&conn, &found.id, is_file_backed)?;
-            return Ok(Some(found));
-        }
-
-        // 2. Unique ID prefix match (>= 6 chars).
-        if query.len() >= 6 {
+        let found: MemoryItem = if let Some(found) = all.iter().find(|m| m.id == query).cloned() {
+            // 1. Exact ID match.
+            found
+        } else if query.len() >= 6 {
+            // 2. Unique ID prefix match (>= 6 chars).
             let id_matches: Vec<&MemoryItem> =
                 all.iter().filter(|m| m.id.starts_with(&query)).collect();
             if id_matches.len() == 1 {
-                let found = id_matches[0].clone();
-                delete_memory_by_id(&conn, &found.id, is_file_backed)?;
-                return Ok(Some(found));
+                id_matches[0].clone()
             } else if id_matches.len() > 1 {
                 return Err(LedgerError::AmbiguousMemoryQuery {
                     query,
                     count: id_matches.len(),
                 });
+            } else {
+                match find_memory_by_content_or_substring(&all, &query)? {
+                    Some(found) => found,
+                    None => return Ok(None),
+                }
             }
-        }
+        } else {
+            match find_memory_by_content_or_substring(&all, &query)? {
+                Some(found) => found,
+                None => return Ok(None),
+            }
+        };
 
-        // 3. Exact normalized content match.
-        let query_norm = normalize_memory_content(&query);
-        if let Some(found) = all
-            .iter()
-            .find(|m| normalize_memory_content(&m.content) == query_norm)
-            .cloned()
-        {
-            delete_memory_by_id(&conn, &found.id, is_file_backed)?;
-            return Ok(Some(found));
-        }
-
-        // 4. Case-insensitive substring match on `content` (requires >= 3 chars & unique match).
-        let needle_lower = query.to_lowercase();
-        let needle_chars = needle_lower.chars().count();
-        if needle_chars < 3 {
-            return Err(LedgerError::InvalidInput(
-                "memory forget query must be at least 3 characters (or an exact memory ID)"
-                    .to_string(),
-            ));
-        }
-
-        let content_matches: Vec<&MemoryItem> = all
-            .iter()
-            .filter(|m| m.content.to_lowercase().contains(&needle_lower))
-            .collect();
-
-        if content_matches.is_empty() {
-            return Ok(None);
-        }
-        if content_matches.len() == 1 {
-            let found = content_matches[0].clone();
-            delete_memory_by_id(&conn, &found.id, is_file_backed)?;
-            return Ok(Some(found));
-        }
-
-        Err(LedgerError::AmbiguousMemoryQuery {
-            query,
-            count: content_matches.len(),
-        })
+        delete_memory_by_id_tx(&tx, &found.id)?;
+        tx.commit()?;
+        scrub_and_compact_after_delete(&conn, is_file_backed);
+        Ok(Some(found))
     }
 
     /// Aggregates turns, cloud API usage, delegated jobs, latencies, top tools, and reflex
@@ -3101,7 +3096,7 @@ impl Ledger {
             .and_then(|dt| dt.checked_sub_signed(chrono::Duration::days(1)))
             .map(|dt| dt.format("%Y-%m-%d").to_string());
 
-        let conn = self.conn.lock().map_err(|_| LedgerError::LockPoisoned)?;
+        let conn = self.lock_reader()?;
         let mut snap = RawUsageSnapshot::default();
 
         // 1. Aggregate `turns` table.
@@ -3525,14 +3520,11 @@ impl Ledger {
         snap.reflex_candidates = reflex_candidates;
 
         // 3. Aggregate `jobs` table gracefully (when `JobManager` has initialized it in this DB).
-        let jobs_table_exists: bool = conn
-            .query_row(
-                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'jobs')",
-                [],
-                |r| r.get::<_, i32>(0),
-            )
-            .unwrap_or(0)
-            != 0;
+        let jobs_table_exists: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'jobs')",
+            [],
+            |r| r.get::<_, i32>(0),
+        )? != 0;
         if jobs_table_exists {
             let mut harness_map: HashMap<String, HarnessUsageRow> = HashMap::new();
             let sql = if coarse_sql_cutoff.is_some() {
@@ -4531,13 +4523,178 @@ fn create_private_export_temp_file(out_path: &Path) -> Result<(PathBuf, File), L
     Ok((tmp_path, file))
 }
 
+const EXPECTED_LEDGER_TABLES: &[&str] = &[
+    "turns",
+    "api_usage",
+    "memories",
+    "memories_fts",
+    "turns_fts",
+    "fts_rowid_map",
+    "entities",
+    "edges",
+    "memory_embeddings",
+];
+
+const EXPECTED_LEDGER_INDEXES: &[&str] = &[
+    "idx_turns_ts_utc",
+    "idx_turns_route",
+    "idx_turns_thread_id",
+    "idx_api_usage_ts_utc",
+    "idx_api_usage_kind",
+    "idx_memories_updated_ts_utc",
+    "idx_entities_kind",
+    "idx_edges_src_rel",
+    "idx_edges_dst_id",
+    "idx_memory_embeddings_kind_ver",
+];
+
+/// Validates `db_path` (refusing any symlink component, non-regular target, or symlinked
+/// `-wal`/`-shm` sidecars), creates any missing parent directories with `0o700` permissions,
+/// enforces `0o700` on a dedicated `orca` state directory, and atomically pre-creates `db_path`
+/// with `0o600` permissions (`O_CREAT | O_EXCL`) so there is never a world-readable umask window.
+pub(crate) fn prepare_private_sqlite_path(db_path: &Path) -> std::io::Result<()> {
+    if db_path.as_os_str().is_empty() {
+        return Err(std::io::Error::new(
+            ErrorKind::InvalidInput,
+            "SQLite database path cannot be empty",
+        ));
+    }
+
+    let components: Vec<std::path::Component<'_>> = db_path.components().collect();
+    let mut prefix = PathBuf::new();
+    for (idx, comp) in components.iter().enumerate() {
+        prefix.push(comp.as_os_str());
+        let is_leaf = idx + 1 == components.len();
+        match fs::symlink_metadata(&prefix) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Err(std::io::Error::new(
+                        ErrorKind::InvalidInput,
+                        "refusing to open SQLite database through a symlink path component",
+                    ));
+                }
+                if is_leaf {
+                    if !meta.is_file() {
+                        return Err(std::io::Error::new(
+                            ErrorKind::InvalidInput,
+                            "SQLite database path must be a regular file",
+                        ));
+                    }
+                } else if !meta.is_dir() {
+                    return Err(std::io::Error::new(
+                        ErrorKind::InvalidInput,
+                        "SQLite database parent path component is not a directory",
+                    ));
+                }
+            }
+            Err(err) if err.kind() == ErrorKind::NotFound => break,
+            Err(err) => return Err(err),
+        }
+    }
+
+    for suffix in ["-wal", "-shm"] {
+        let mut sidecar_os = db_path.as_os_str().to_os_string();
+        sidecar_os.push(suffix);
+        let sidecar_path = PathBuf::from(sidecar_os);
+        match fs::symlink_metadata(&sidecar_path) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || !meta.is_file() {
+                    return Err(std::io::Error::new(
+                        ErrorKind::InvalidInput,
+                        format!(
+                            "refusing to open SQLite database with symlinked or non-regular {suffix} sidecar"
+                        ),
+                    ));
+                }
+            }
+            Err(err) if err.kind() == ErrorKind::NotFound => {}
+            Err(err) => return Err(err),
+        }
+    }
+
+    if let Some(parent) = db_path.parent() {
+        if !parent.as_os_str().is_empty() {
+            let parent_existed = fs::symlink_metadata(parent).is_ok();
+            if !parent_existed {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::DirBuilderExt;
+                    let mut builder = fs::DirBuilder::new();
+                    builder.recursive(true).mode(0o700);
+                    match builder.create(parent) {
+                        Ok(()) => {}
+                        Err(err) if err.kind() == ErrorKind::AlreadyExists => {}
+                        Err(err) => return Err(err),
+                    }
+                }
+                #[cfg(not(unix))]
+                fs::create_dir_all(parent)?;
+            }
+            let parent_meta = fs::symlink_metadata(parent)?;
+            if parent_meta.file_type().is_symlink() || !parent_meta.is_dir() {
+                return Err(std::io::Error::new(
+                    ErrorKind::InvalidInput,
+                    "SQLite database parent path must be a non-symlink directory",
+                ));
+            }
+            #[cfg(unix)]
+            if !parent_existed || parent.file_name().and_then(|n| n.to_str()) == Some("orca") {
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(parent, fs::Permissions::from_mode(0o700))?;
+            }
+        }
+    }
+
+    let mut opts = fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    match opts.open(db_path) {
+        Ok(file) => {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                file.set_permissions(fs::Permissions::from_mode(0o600))?;
+            }
+        }
+        Err(err) if err.kind() == ErrorKind::AlreadyExists => {
+            let meta = fs::symlink_metadata(db_path)?;
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                return Err(std::io::Error::new(
+                    ErrorKind::InvalidInput,
+                    "refusing to open symlinked or non-regular SQLite database file",
+                ));
+            }
+        }
+        Err(err) => return Err(err),
+    }
+
+    Ok(())
+}
+
 fn read_user_version(conn: &Connection) -> Result<u32, LedgerError> {
     let raw_version: i64 = conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
     Ok(u32::try_from(raw_version).unwrap_or(0))
 }
 
-fn enable_wal_mode_with_retry(conn: &Connection) -> Result<(), LedgerError> {
-    const MAX_ATTEMPTS: u32 = 20;
+fn wal_retry_delay(attempt: u32) -> Duration {
+    use std::collections::hash_map::DefaultHasher;
+    use std::hash::{Hash, Hasher};
+
+    let mut hasher = DefaultHasher::new();
+    std::thread::current().id().hash(&mut hasher);
+    attempt.hash(&mut hasher);
+    let jitter_ms = hasher.finish() % 13;
+    Duration::from_millis(10 + u64::from(attempt) * 8 + jitter_ms)
+}
+
+/// Enables SQLite WAL journal mode with bounded jittered retry/backoff on transient
+/// `SQLITE_BUSY` / `SQLITE_LOCKED` contention during concurrent startup on `ledger.db`.
+pub(crate) fn enable_wal_mode_with_retry(conn: &Connection) -> rusqlite::Result<()> {
+    const MAX_ATTEMPTS: u32 = 30;
     for attempt in 0..MAX_ATTEMPTS {
         let mode_res: rusqlite::Result<String> =
             conn.pragma_query_value(None, "journal_mode", |row| row.get(0));
@@ -4550,30 +4707,53 @@ fn enable_wal_mode_with_retry(conn: &Connection) -> Result<(), LedgerError> {
                     rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked
                 ) && attempt + 1 < MAX_ATTEMPTS =>
             {
-                std::thread::sleep(Duration::from_millis(10 + u64::from(attempt) * 5));
+                std::thread::sleep(wal_retry_delay(attempt));
                 continue;
             }
-            Err(err) => return Err(err.into()),
+            Err(err) => return Err(err),
         }
-        match conn.pragma_update(None, "journal_mode", "WAL") {
-            Ok(()) => return Ok(()),
+
+        match conn.query_row("PRAGMA journal_mode = WAL", [], |row| {
+            row.get::<_, String>(0)
+        }) {
+            Ok(mode) if mode.eq_ignore_ascii_case("wal") => return Ok(()),
+            Ok(other) if attempt + 1 < MAX_ATTEMPTS => {
+                let _ = other;
+                std::thread::sleep(wal_retry_delay(attempt));
+            }
+            Ok(other) => {
+                return Err(rusqlite::Error::SqliteFailure(
+                    rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_BUSY),
+                    Some(format!(
+                        "failed to activate SQLite WAL mode (journal_mode remained '{other}')"
+                    )),
+                ));
+            }
             Err(rusqlite::Error::SqliteFailure(err, _))
                 if matches!(
                     err.code,
                     rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked
                 ) && attempt + 1 < MAX_ATTEMPTS =>
             {
-                std::thread::sleep(Duration::from_millis(10 + u64::from(attempt) * 5));
+                std::thread::sleep(wal_retry_delay(attempt));
             }
-            Err(err) => return Err(err.into()),
+            Err(err) => return Err(err),
         }
     }
-    Ok(())
+    Err(rusqlite::Error::SqliteFailure(
+        rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_BUSY),
+        Some("exhausted retries activating SQLite WAL mode".to_string()),
+    ))
 }
 
-fn configure_and_migrate(conn: &mut Connection, enable_wal: bool) -> Result<(), LedgerError> {
-    // Configure `busy_timeout` first so concurrent openers wait cleanly during WAL activation
-    // and transactional schema migration instead of immediately returning `SQLITE_BUSY`.
+/// Configures every writer SQLite connection on `ledger.db` in crash-consistent order:
+/// 1. `PRAGMA busy_timeout = 5000` FIRST (before touching the DB header for WAL).
+/// 2. `PRAGMA journal_mode = WAL` (with retry/backoff) + `PRAGMA synchronous = NORMAL` when `enable_wal`.
+/// 3. `PRAGMA secure_delete = ON` and `PRAGMA foreign_keys = ON`.
+pub(crate) fn configure_sqlite_writer_pragmas(
+    conn: &Connection,
+    enable_wal: bool,
+) -> rusqlite::Result<()> {
     conn.pragma_update(None, "busy_timeout", 5000)?;
     if enable_wal {
         enable_wal_mode_with_retry(conn)?;
@@ -4581,20 +4761,52 @@ fn configure_and_migrate(conn: &mut Connection, enable_wal: bool) -> Result<(), 
     }
     conn.pragma_update(None, "secure_delete", "ON")?;
     conn.pragma_update(None, "foreign_keys", "ON")?;
+    Ok(())
+}
 
-    // Fast path: already-migrated databases run idempotent `SCHEMA_SQL` (no-op when all tables
-    // and indexes already exist) and return immediately with zero write lock.
-    if read_user_version(conn)? >= LEDGER_SCHEMA_VERSION {
-        conn.execute_batch(SCHEMA_SQL)?;
+/// Configures a dedicated concurrent WAL reader connection on `ledger.db` (`PRAGMA query_only = ON`).
+pub(crate) fn configure_sqlite_reader_pragmas(conn: &Connection) -> rusqlite::Result<()> {
+    conn.pragma_update(None, "busy_timeout", 5000)?;
+    conn.pragma_update(None, "query_only", "ON")?;
+    conn.pragma_update(None, "foreign_keys", "ON")?;
+    Ok(())
+}
+
+fn ledger_schema_is_current(conn: &Connection) -> Result<bool, LedgerError> {
+    let mut stmt = conn.prepare("SELECT name FROM sqlite_master WHERE type = 'table'")?;
+    let tables: HashSet<String> = stmt
+        .query_map([], |r| r.get::<_, String>(0))?
+        .collect::<Result<_, _>>()?;
+    drop(stmt);
+    if !EXPECTED_LEDGER_TABLES.iter().all(|t| tables.contains(*t)) {
+        return Ok(false);
+    }
+
+    let mut idx_stmt = conn.prepare("SELECT name FROM sqlite_master WHERE type = 'index'")?;
+    let indexes: HashSet<String> = idx_stmt
+        .query_map([], |r| r.get::<_, String>(0))?
+        .collect::<Result<_, _>>()?;
+    drop(idx_stmt);
+    Ok(EXPECTED_LEDGER_INDEXES
+        .iter()
+        .all(|idx| indexes.contains(*idx)))
+}
+
+fn configure_and_migrate(conn: &mut Connection, enable_wal: bool) -> Result<(), LedgerError> {
+    configure_sqlite_writer_pragmas(conn, enable_wal)?;
+
+    // Fast path: already-migrated databases with all expected tables and indexes present
+    // return immediately with zero write lock.
+    if read_user_version(conn)? >= LEDGER_SCHEMA_VERSION && ledger_schema_is_current(conn)? {
         return Ok(());
     }
 
-    // Legacy or freshly created database (`user_version < LEDGER_SCHEMA_VERSION`):
+    // Legacy, freshly created, or incomplete database:
     // serialize DDL, FTS5 configuration, column additions, FTS backfill, and `user_version`
     // stamping inside a single `BEGIN IMMEDIATE ... COMMIT` write transaction (rolled back
     // automatically on error), re-checking `user_version` inside the write lock so concurrent
     // openers never race on `ALTER TABLE` or backfill.
-    let mut tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let mut tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     if read_user_version(&tx)? < LEDGER_SCHEMA_VERSION {
         tx.execute_batch(SCHEMA_SQL)?;
         tx.execute_batch(
@@ -4605,8 +4817,9 @@ fn configure_and_migrate(conn: &mut Connection, enable_wal: bool) -> Result<(), 
         tx.execute_batch("CREATE INDEX IF NOT EXISTS idx_turns_thread_id ON turns(thread_id);")?;
         backfill_fts_indexes(&mut tx)?;
         tx.pragma_update(None, "user_version", LEDGER_SCHEMA_VERSION)?;
-    } else {
+    } else if !ledger_schema_is_current(&tx)? {
         tx.execute_batch(SCHEMA_SQL)?;
+        tx.execute_batch("CREATE INDEX IF NOT EXISTS idx_turns_thread_id ON turns(thread_id);")?;
     }
     tx.commit()?;
     Ok(())
@@ -4905,30 +5118,70 @@ fn delete_memory_fts_row_tx(conn: &Connection, id: &str) -> Result<(), LedgerErr
 /// databases, runs `VACUUM` followed by `PRAGMA wal_checkpoint(TRUNCATE)` so deleted text cannot
 /// persist in main DB pages, FTS5 b-trees, or the WAL file.
 fn scrub_and_compact_after_delete(conn: &Connection, is_file_backed: bool) {
-    let _ = conn.execute_batch(
+    if let Err(err) = conn.execute_batch(
         "INSERT INTO memories_fts(memories_fts) VALUES('optimize');\
          INSERT INTO turns_fts(turns_fts) VALUES('optimize');",
-    );
+    ) {
+        warn!(error = %err, "FTS5 optimize after delete failed");
+    }
     if is_file_backed {
-        let _ = conn.execute_batch("VACUUM;");
-        let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+        if let Err(err) = conn.execute_batch("VACUUM;") {
+            warn!(error = %err, "SQLite VACUUM after delete failed");
+        }
+        if let Err(err) = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);") {
+            warn!(error = %err, "SQLite WAL truncate checkpoint after delete failed");
+        }
     }
 }
 
-fn delete_memory_by_id(
-    conn: &Connection,
-    id: &str,
-    is_file_backed: bool,
-) -> Result<(), LedgerError> {
-    let tx = conn.unchecked_transaction()?;
+fn find_memory_by_content_or_substring(
+    all: &[MemoryItem],
+    query: &str,
+) -> Result<Option<MemoryItem>, LedgerError> {
+    // 3. Exact normalized content match.
+    let query_norm = normalize_memory_content(query);
+    if let Some(found) = all
+        .iter()
+        .find(|m| normalize_memory_content(&m.content) == query_norm)
+        .cloned()
+    {
+        return Ok(Some(found));
+    }
+
+    // 4. Case-insensitive substring match on `content` (requires >= 3 chars & unique match).
+    let needle_lower = query.to_lowercase();
+    let needle_chars = needle_lower.chars().count();
+    if needle_chars < 3 {
+        return Err(LedgerError::InvalidInput(
+            "memory forget query must be at least 3 characters (or an exact memory ID)".to_string(),
+        ));
+    }
+
+    let content_matches: Vec<&MemoryItem> = all
+        .iter()
+        .filter(|m| m.content.to_lowercase().contains(&needle_lower))
+        .collect();
+
+    if content_matches.is_empty() {
+        return Ok(None);
+    }
+    if content_matches.len() == 1 {
+        return Ok(Some(content_matches[0].clone()));
+    }
+
+    Err(LedgerError::AmbiguousMemoryQuery {
+        query: query.to_string(),
+        count: content_matches.len(),
+    })
+}
+
+fn delete_memory_by_id_tx(tx: &Connection, id: &str) -> Result<(), LedgerError> {
     tx.execute("DELETE FROM memories WHERE id = ?1", params![id])?;
-    delete_memory_fts_row_tx(&tx, id)?;
+    delete_memory_fts_row_tx(tx, id)?;
     tx.execute(
         "DELETE FROM memory_embeddings WHERE kind = 'memory' AND item_id = ?1",
         params![id],
     )?;
-    tx.commit()?;
-    scrub_and_compact_after_delete(conn, is_file_backed);
     Ok(())
 }
 
@@ -5749,24 +6002,30 @@ fn ensure_discourse_columns(conn: &Connection) -> Result<(), LedgerError> {
 }
 
 #[cfg(unix)]
-fn set_db_permissions_0600(db_path: &Path) -> std::io::Result<()> {
+pub(crate) fn set_db_permissions_0600(db_path: &Path) -> std::io::Result<()> {
     use std::os::unix::fs::PermissionsExt;
 
     let mode = fs::Permissions::from_mode(0o600);
-    if db_path.exists() {
-        fs::set_permissions(db_path, mode.clone())?;
+    match fs::symlink_metadata(db_path) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            return Err(std::io::Error::new(
+                ErrorKind::InvalidInput,
+                "refusing to set permissions on symlinked SQLite database",
+            ));
+        }
+        Ok(_) => fs::set_permissions(db_path, mode.clone())?,
+        Err(err) if err.kind() == ErrorKind::NotFound => {}
+        Err(err) => return Err(err),
     }
-    let mut wal_os = db_path.as_os_str().to_os_string();
-    wal_os.push("-wal");
-    let wal_path = PathBuf::from(wal_os);
-    if wal_path.exists() {
-        let _ = fs::set_permissions(&wal_path, mode.clone());
-    }
-    let mut shm_os = db_path.as_os_str().to_os_string();
-    shm_os.push("-shm");
-    let shm_path = PathBuf::from(shm_os);
-    if shm_path.exists() {
-        let _ = fs::set_permissions(&shm_path, mode);
+    for suffix in ["-wal", "-shm"] {
+        let mut sidecar_os = db_path.as_os_str().to_os_string();
+        sidecar_os.push(suffix);
+        let sidecar_path = PathBuf::from(sidecar_os);
+        if let Ok(meta) = fs::symlink_metadata(&sidecar_path) {
+            if !meta.file_type().is_symlink() && meta.is_file() {
+                let _ = fs::set_permissions(&sidecar_path, mode.clone());
+            }
+        }
     }
     Ok(())
 }
@@ -5904,7 +6163,7 @@ mod tests {
         let db_path = dir.join("ledger.db");
         let ledger = Ledger::open(&db_path).unwrap();
 
-        let conn = ledger.conn.lock().unwrap();
+        let conn = ledger.writer.lock().unwrap();
         let journal: String = conn
             .pragma_query_value(None, "journal_mode", |r| r.get(0))
             .unwrap();
@@ -7467,7 +7726,7 @@ mod tests {
 
         // Now create `jobs` table (matching JobManager schema) and insert sample rows.
         {
-            let conn = ledger.conn.lock().unwrap();
+            let conn = ledger.writer.lock().unwrap();
             conn.execute_batch(
                 r#"
                 CREATE TABLE jobs (
@@ -7668,7 +7927,7 @@ mod tests {
             .unwrap()
             .is_empty());
         {
-            let conn = ledger.conn.lock().unwrap();
+            let conn = ledger.writer.lock().unwrap();
             let fts_count: i64 = conn
                 .query_row("SELECT COUNT(*) FROM memories_fts", [], |r| r.get(0))
                 .unwrap();
@@ -7711,7 +7970,7 @@ mod tests {
         drop(migrated);
         let reopened = Ledger::open(&db_path).unwrap();
         {
-            let conn = reopened.conn.lock().unwrap();
+            let conn = reopened.writer.lock().unwrap();
             let fts_rows: i64 = conn
                 .query_row("SELECT COUNT(*) FROM memories_fts", [], |r| r.get(0))
                 .unwrap();
@@ -7864,7 +8123,7 @@ mod tests {
         assert!(ledger.purge_at(None, now).unwrap() >= 1);
         assert!(ledger.search_past_turns("quantum", 5).unwrap().is_empty());
         {
-            let conn = ledger.conn.lock().unwrap();
+            let conn = ledger.writer.lock().unwrap();
             let turns_fts_cnt: i64 = conn
                 .query_row("SELECT COUNT(*) FROM turns_fts", [], |r| r.get(0))
                 .unwrap();
@@ -7935,7 +8194,7 @@ mod tests {
         // Simulate stale pre-fix `error` / `t0_5_decision:*` rows in a legacy `user_version = 0` DB;
         // reopening migrates and prunes them.
         {
-            let conn = migrated.conn.lock().unwrap();
+            let conn = migrated.writer.lock().unwrap();
             conn.execute(
                 "INSERT INTO turns_fts (id, transcript_raw, reply_text) VALUES ('leg-err', 'nebula failed sensitive request', 'Request failed.')",
                 [],
@@ -7948,7 +8207,7 @@ mod tests {
         // Idempotent reopen produces zero duplicate FTS rows and prunes stale non-gemini_flash rows.
         let reopened = Ledger::open(&db_path).unwrap();
         {
-            let conn = reopened.conn.lock().unwrap();
+            let conn = reopened.writer.lock().unwrap();
             let count: i64 = conn
                 .query_row("SELECT COUNT(*) FROM turns_fts", [], |r| r.get(0))
                 .unwrap();
@@ -8021,7 +8280,7 @@ mod tests {
 
         // Old edge must still exist in `edges` with `valid_to IS NOT NULL`.
         {
-            let conn = ledger.conn.lock().unwrap();
+            let conn = ledger.writer.lock().unwrap();
             let old_valid_to: Option<String> = conn
                 .query_row(
                     "SELECT valid_to FROM edges WHERE id = ?1",
@@ -8058,7 +8317,7 @@ mod tests {
 
         // ON DELETE CASCADE removes edges when an entity is deleted.
         {
-            let conn = ledger.conn.lock().unwrap();
+            let conn = ledger.writer.lock().unwrap();
             conn.execute("DELETE FROM entities WHERE id = ?1", params![ghostty.id])
                 .unwrap();
         }
@@ -8219,7 +8478,7 @@ mod tests {
             0
         );
         {
-            let conn = cap_ledger.conn.lock().unwrap();
+            let conn = cap_ledger.writer.lock().unwrap();
             let total: i64 = conn
                 .query_row("SELECT COUNT(*) FROM entities", [], |r| r.get(0))
                 .unwrap();
@@ -8414,7 +8673,7 @@ mod tests {
 
         // Verify NO non-eligible / private / error turns were embedded.
         {
-            let conn = ledger.conn.lock().unwrap();
+            let conn = ledger.writer.lock().unwrap();
             let mut stmt = conn
                 .prepare("SELECT kind, item_id FROM memory_embeddings")
                 .unwrap();
@@ -8484,7 +8743,7 @@ mod tests {
         assert_eq!(r_cap.pruned, 4);
         assert_eq!(r_cap.total_vectors, 2);
         {
-            let conn = ledger.conn.lock().unwrap();
+            let conn = ledger.writer.lock().unwrap();
             let mut stmt = conn
                 .prepare("SELECT kind, item_id FROM memory_embeddings")
                 .unwrap();
@@ -8516,7 +8775,7 @@ mod tests {
         assert_eq!(ledger.purge_older_than_at(7, now).unwrap(), 1);
         assert_eq!(ledger.embedded_memory_count().unwrap(), 3);
         {
-            let conn = ledger.conn.lock().unwrap();
+            let conn = ledger.writer.lock().unwrap();
             let old_exists: i64 = conn
                 .query_row(
                     "SELECT EXISTS(SELECT 1 FROM memory_embeddings WHERE kind = 'turn' AND item_id = ?1)",
@@ -8531,7 +8790,7 @@ mod tests {
         assert!(ledger.purge_at(None, now).unwrap() >= 1);
         assert_eq!(ledger.embedded_memory_count().unwrap(), 2);
         {
-            let conn = ledger.conn.lock().unwrap();
+            let conn = ledger.writer.lock().unwrap();
             let turn_vecs: i64 = conn
                 .query_row(
                     "SELECT COUNT(*) FROM memory_embeddings WHERE kind = 'turn'",
@@ -9154,7 +9413,7 @@ mod tests {
 
         // 1. Verify PRAGMA secure_delete = ON and FTS5 'secure-delete' = 1 on both FTS5 tables.
         {
-            let conn = ledger.conn.lock().unwrap();
+            let conn = ledger.writer.lock().unwrap();
             let sd: i64 = conn
                 .query_row("PRAGMA secure_delete;", [], |r| r.get(0))
                 .unwrap();
@@ -9210,7 +9469,7 @@ mod tests {
 
         // Force a checkpoint so the secret is definitely written into `ledger.db` before deletion.
         {
-            let conn = ledger.conn.lock().unwrap();
+            let conn = ledger.writer.lock().unwrap();
             conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
                 .unwrap();
         }
@@ -9282,7 +9541,7 @@ mod tests {
             .unwrap();
 
         {
-            let conn = ledger.conn.lock().unwrap();
+            let conn = ledger.writer.lock().unwrap();
             let plan: String = conn
                 .query_row(
                     "EXPLAIN QUERY PLAN DELETE FROM turns_fts WHERE rowid = ?1 AND id = ?2",
@@ -9443,7 +9702,7 @@ mod tests {
         // All turns are persisted in `turns` table, but ONLY the 2 clean turns are in `turns_fts`!
         assert_eq!(ledger.all_turns().unwrap().len(), tainted_turns.len() + 3);
         {
-            let conn = ledger.conn.lock().unwrap();
+            let conn = ledger.writer.lock().unwrap();
             let mut fts_ids: Vec<String> = conn
                 .prepare("SELECT id FROM turns_fts")
                 .unwrap()
@@ -9483,7 +9742,7 @@ mod tests {
         // in `turns_fts` AND `memory_embeddings`; reopening via `Ledger::open` MUST prune both
         // and NOT resurrect `taint-optout`!
         {
-            let conn = ledger.conn.lock().unwrap();
+            let conn = ledger.writer.lock().unwrap();
             conn.execute(
                 "INSERT INTO turns_fts (id, transcript_raw, reply_text) VALUES ('taint-web', 'untrustedxyz', 'injected')",
                 [],
@@ -9504,7 +9763,7 @@ mod tests {
 
         let reopened = Ledger::open(&db_path).unwrap();
         {
-            let conn = reopened.conn.lock().unwrap();
+            let conn = reopened.writer.lock().unwrap();
             let mut fts_ids: Vec<String> = conn
                 .prepare("SELECT id FROM turns_fts")
                 .unwrap()
@@ -9591,7 +9850,7 @@ mod tests {
 
         // Verify `beta-hybrid`'s historical edges exist with `valid_to IS NOT NULL`.
         {
-            let conn = ledger.conn.lock().unwrap();
+            let conn = ledger.writer.lock().unwrap();
             let closed_cnt: i64 = conn
                 .query_row(
                     "SELECT COUNT(*) FROM edges e JOIN entities p ON p.id = e.src_id \
@@ -9915,7 +10174,7 @@ mod tests {
         let migrated = Ledger::open(&db_path).unwrap();
         assert_eq!(migrated.schema_version().unwrap(), LEDGER_SCHEMA_VERSION);
         {
-            let conn = migrated.conn.lock().unwrap();
+            let conn = migrated.writer.lock().unwrap();
             let cols: HashSet<String> = conn
                 .prepare("PRAGMA table_info(turns)")
                 .unwrap()
@@ -9937,7 +10196,7 @@ mod tests {
         // 3. Insert an unindexed row directly into `turns` while `user_version == LEDGER_SCHEMA_VERSION`,
         //    then reopen: startup MUST skip the redundant full FTS backfill scan and keep `user_version`.
         {
-            let conn = migrated.conn.lock().unwrap();
+            let conn = migrated.writer.lock().unwrap();
             conn.execute(
                 "INSERT INTO turns (id, ts_utc, session_id, trigger_mode, transcript_raw, route, tool_calls_json, reply_text) \
                  VALUES ('raw-unindexed', '2026-11-28T10:05:00Z', 'sess-raw', 'cli_text', 'sentinelunindexedtoken', 'gemini_flash', '[]', 'skip scan')",
@@ -10087,7 +10346,7 @@ mod tests {
 
         // Verify all 8 columns exist and FTS backfill ran exactly once with zero duplicates.
         {
-            let conn = ledgers[0].conn.lock().unwrap();
+            let conn = ledgers[0].writer.lock().unwrap();
             let cols: HashSet<String> = conn
                 .prepare("PRAGMA table_info(turns)")
                 .unwrap()
@@ -10133,7 +10392,7 @@ mod tests {
         {
             let ledger = Ledger::open(&db_path).unwrap();
             {
-                let conn = ledger.conn.lock().unwrap();
+                let conn = ledger.writer.lock().unwrap();
                 conn.execute(
                     "INSERT INTO turns (
                         id, ts_utc, session_id, trigger_mode, transcript_raw, route,
@@ -10229,6 +10488,371 @@ mod tests {
         assert_eq!(hits.len(), 2);
         assert!(hit_ids.contains("legacy-gf-turn-1"));
         assert!(hit_ids.contains("modern-brain-turn-1"));
+
+        drop(ledger);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dedicated_wal_reader_runs_concurrently_with_writer_and_enforces_query_only() {
+        let dir = std::env::temp_dir().join(format!("orca-ledger-wal-rw-{}", uuid::Uuid::new_v4()));
+        let db_path = dir.join("orca").join("ledger.db");
+
+        // In-memory ledger shares writer & reader Arc; file-backed uses distinct connections.
+        let mem = Ledger::open_in_memory().unwrap();
+        assert!(
+            Arc::ptr_eq(&mem.writer, &mem.reader),
+            "in-memory ledger must share one connection between writer and reader"
+        );
+
+        let ledger = Ledger::open(&db_path).unwrap();
+        assert!(
+            !Arc::ptr_eq(&ledger.writer, &ledger.reader),
+            "file-backed ledger must use distinct writer and reader connections"
+        );
+
+        // Verify PRAGMAs on both writer and reader connections.
+        {
+            let w = ledger.writer.lock().unwrap();
+            let jm: String = w
+                .pragma_query_value(None, "journal_mode", |r| r.get(0))
+                .unwrap();
+            let bt: i64 = w
+                .pragma_query_value(None, "busy_timeout", |r| r.get(0))
+                .unwrap();
+            let sd: i64 = w
+                .pragma_query_value(None, "secure_delete", |r| r.get(0))
+                .unwrap();
+            let fk: i64 = w
+                .pragma_query_value(None, "foreign_keys", |r| r.get(0))
+                .unwrap();
+            let qo: i64 = w
+                .pragma_query_value(None, "query_only", |r| r.get(0))
+                .unwrap();
+            assert_eq!(jm.to_ascii_lowercase(), "wal");
+            assert_eq!(bt, 5000);
+            assert_eq!(sd, 1);
+            assert_eq!(fk, 1);
+            assert_eq!(qo, 0);
+        }
+        {
+            let r = ledger.reader.lock().unwrap();
+            let bt: i64 = r
+                .pragma_query_value(None, "busy_timeout", |r| r.get(0))
+                .unwrap();
+            let qo: i64 = r
+                .pragma_query_value(None, "query_only", |r| r.get(0))
+                .unwrap();
+            let fk: i64 = r
+                .pragma_query_value(None, "foreign_keys", |r| r.get(0))
+                .unwrap();
+            assert_eq!(bt, 5000);
+            assert_eq!(qo, 1, "dedicated WAL reader must enforce query_only = ON");
+            assert_eq!(fk, 1);
+            assert!(
+                r.execute("DELETE FROM turns", []).is_err(),
+                "query_only reader connection must reject mutations"
+            );
+        }
+
+        // Seed initial data so all read queries return non-empty results.
+        let mut seed_turn = sample_turn(
+            "wal-seed-turn-1",
+            "2026-12-01T12:00:00Z",
+            RouteKind::Brain,
+            250,
+            Some(90),
+        );
+        seed_turn.transcript_raw = "check rust sqlite wal concurrency".to_string();
+        seed_turn.reply_text = Some("WAL reader runs without writer contention.".to_string());
+        ledger
+            .insert_turn_with_cache(
+                &seed_turn,
+                true,
+                TurnCacheUsage {
+                    cache_read_tokens: Some(32),
+                    cache_creation_tokens: Some(16),
+                    web_search_requests: Some(1),
+                },
+            )
+            .unwrap();
+        ledger
+            .save_memory("prefs", "wal dedicated reader sentinel memory", true)
+            .unwrap();
+        let proj = ledger
+            .upsert_entity("project", "orca", "project:orca", "{}")
+            .unwrap();
+        let stack = ledger
+            .upsert_entity("stack", "rust", "stack:rust", "{}")
+            .unwrap();
+        ledger
+            .upsert_edge(&proj.id, "uses_stack", &stack.id, 1.0, "test", true)
+            .unwrap();
+
+        // Proof of zero read-vs-write lock contention: hold `writer` lock on a background thread
+        // while verifying ALL pure read queries complete immediately on `reader`!
+        let (writer_locked_tx, writer_locked_rx) = std::sync::mpsc::channel();
+        let (release_writer_tx, release_writer_rx) = std::sync::mpsc::channel();
+        let ledger_w = ledger.clone();
+        let writer_holder = std::thread::spawn(move || {
+            let _guard = ledger_w.writer.lock().unwrap();
+            writer_locked_tx.send(()).unwrap();
+            release_writer_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("reads must finish while writer lock is held");
+        });
+        writer_locked_rx
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap();
+
+        let ledger_r = ledger.clone();
+        let export_path = dir.join("export-while-writer-held.jsonl");
+        let export_path_r = export_path.clone();
+        let (reads_done_tx, reads_done_rx) = std::sync::mpsc::channel();
+        let reader_thread = std::thread::spawn(move || {
+            assert_eq!(ledger_r.schema_version().unwrap(), LEDGER_SCHEMA_VERSION);
+            assert_eq!(ledger_r.stats().unwrap().total_turns, 1);
+            assert_eq!(ledger_r.tail(10).unwrap().len(), 1);
+            assert_eq!(ledger_r.all_turns().unwrap().len(), 1);
+            assert_eq!(
+                ledger_r
+                    .get_turn_cache_usage("wal-seed-turn-1")
+                    .unwrap()
+                    .unwrap()
+                    .cache_read_tokens,
+                Some(32)
+            );
+            assert_eq!(ledger_r.list_memories(10).unwrap().len(), 1);
+            assert_eq!(ledger_r.search_memories("sentinel", 10).unwrap().len(), 1);
+            assert_eq!(
+                ledger_r
+                    .search_memories_ranked("sentinel", 10)
+                    .unwrap()
+                    .len(),
+                1
+            );
+            assert_eq!(
+                ledger_r.search_past_turns("concurrency", 10).unwrap().len(),
+                1
+            );
+            assert_eq!(ledger_r.embedded_memory_count().unwrap(), 0);
+            assert_eq!(
+                ledger_r
+                    .query_usage_snapshot_with_privacy(None, false)
+                    .unwrap()
+                    .total_turns,
+                1
+            );
+            assert_eq!(
+                ledger_r.query_graph_facts(Some("orca"), 5).unwrap().len(),
+                1
+            );
+            let exp_stats = ledger_r
+                .export_dataset(&export_path_r, &ExportDatasetOptions::default())
+                .unwrap();
+            assert_eq!(exp_stats.rows_exported, 1);
+            reads_done_tx.send(()).unwrap();
+        });
+
+        reads_done_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("all read queries must complete without stalling behind held writer mutex");
+        release_writer_tx.send(()).unwrap();
+        writer_holder.join().unwrap();
+        reader_thread.join().unwrap();
+
+        // Stress test concurrent writers (including VACUUM via forget_memory) + readers under WAL.
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let start_barrier = Arc::new(std::sync::Barrier::new(6));
+        let mut writer_handles = Vec::new();
+        for w_idx in 0..2usize {
+            let l = ledger.clone();
+            let b = Arc::clone(&start_barrier);
+            writer_handles.push(std::thread::spawn(move || {
+                b.wait();
+                for i in 0..25usize {
+                    let mut turn = sample_turn(
+                        &format!("wal-stress-w{w_idx}-t{i}"),
+                        &format!("2026-12-02T10:{:02}:{:02}Z", w_idx, i),
+                        RouteKind::Brain,
+                        150 + i as i64,
+                        Some(50),
+                    );
+                    turn.transcript_raw = format!("concurrent write worker {w_idx} item {i}");
+                    turn.reply_text = Some(format!("reply {w_idx}-{i}"));
+                    l.insert_turn(&turn).unwrap();
+
+                    let mem = l
+                        .save_memory("stress", &format!("worker {w_idx} memory {i}"), false)
+                        .unwrap();
+                    if i % 10 == 9 {
+                        // Exercise VACUUM + wal_checkpoint(TRUNCATE) while readers are active!
+                        let _ = l.forget_memory(&mem.id).unwrap();
+                    }
+                }
+            }));
+        }
+
+        let mut reader_handles = Vec::new();
+        for _ in 0..4usize {
+            let l = ledger.clone();
+            let b = Arc::clone(&start_barrier);
+            let stop_flag = Arc::clone(&stop);
+            reader_handles.push(std::thread::spawn(move || {
+                b.wait();
+                let mut iterations = 0usize;
+                while !stop_flag.load(std::sync::atomic::Ordering::Acquire) || iterations < 10 {
+                    let st = l.stats().unwrap();
+                    assert!(st.total_turns >= 1);
+                    let _ = l.tail(10).unwrap();
+                    let mems = l.list_memories(50).unwrap();
+                    assert!(!mems.is_empty());
+                    let _ = l.search_memories_ranked("worker", 10).unwrap();
+                    let _ = l.search_past_turns("concurrent", 10).unwrap();
+                    let snap = l.query_usage_snapshot_with_privacy(None, false).unwrap();
+                    assert!(snap.total_turns >= 1);
+                    let _ = l.query_graph_facts(Some("orca"), 5).unwrap();
+                    iterations += 1;
+                }
+                iterations
+            }));
+        }
+
+        for h in writer_handles {
+            h.join().expect("writer thread must complete cleanly");
+        }
+        stop.store(true, std::sync::atomic::Ordering::Release);
+        for h in reader_handles {
+            let count = h.join().expect("reader thread must complete cleanly");
+            assert!(count >= 10);
+        }
+
+        // Verify exact final consistency after all concurrent writers & readers finish.
+        // 1 seed turn + 2 * 25 stress turns = 51 turns.
+        assert_eq!(ledger.stats().unwrap().total_turns, 51);
+        assert_eq!(
+            ledger
+                .query_usage_snapshot_with_privacy(None, false)
+                .unwrap()
+                .total_turns,
+            51
+        );
+        // 1 seed memory + 2 * (25 - 2 forgotten) = 47 memories.
+        assert_eq!(ledger.list_memories(200).unwrap().len(), 47);
+
+        drop(ledger);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ledger_open_refuses_symlinks_and_enforces_private_0600_0700_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!("orca-ledger-perm-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+
+        // 1. Fresh `orca/ledger.db` creates `orca/` with 0700 and `ledger.db` (+ sidecars) with 0600.
+        let state_dir = dir.join("orca");
+        let db_path = state_dir.join("ledger.db");
+        let ledger = Ledger::open(&db_path).unwrap();
+        let dir_mode = fs::symlink_metadata(&state_dir)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        let db_mode = fs::symlink_metadata(&db_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(dir_mode, 0o700);
+        assert_eq!(db_mode, 0o600);
+        for suffix in ["-wal", "-shm"] {
+            let sidecar = PathBuf::from(format!("{}{suffix}", db_path.display()));
+            if sidecar.exists() {
+                let smode = fs::symlink_metadata(&sidecar).unwrap().permissions().mode() & 0o777;
+                assert_eq!(smode, 0o600, "sidecar {suffix} must be 0600");
+            }
+        }
+        drop(ledger);
+
+        // 2. Symlinked parent directory is refused.
+        let real_dir = dir.join("real_parent");
+        fs::create_dir_all(&real_dir).unwrap();
+        let link_parent = dir.join("link_parent");
+        std::os::unix::fs::symlink(&real_dir, &link_parent).unwrap();
+        let err = Ledger::open(&link_parent.join("ledger.db")).err().unwrap();
+        assert!(
+            matches!(err, LedgerError::Io(_)),
+            "symlinked parent must be rejected, got {err:?}"
+        );
+
+        // 3. Dangling and existing leaf symlinks at `ledger.db` are refused.
+        let dangling = dir.join("dangling.db");
+        std::os::unix::fs::symlink(dir.join("nonexistent_target.db"), &dangling).unwrap();
+        assert!(matches!(Ledger::open(&dangling), Err(LedgerError::Io(_))));
+
+        let target_file = dir.join("real_target.db");
+        fs::write(&target_file, b"").unwrap();
+        let existing_link = dir.join("existing_link.db");
+        std::os::unix::fs::symlink(&target_file, &existing_link).unwrap();
+        assert!(matches!(
+            Ledger::open(&existing_link),
+            Err(LedgerError::Io(_))
+        ));
+
+        // 4. Symlinked `-wal` sidecar is refused.
+        let sidecar_db = dir.join("sidecar_victim.db");
+        let wal_link = PathBuf::from(format!("{}-wal", sidecar_db.display()));
+        std::os::unix::fs::symlink(dir.join("some_victim"), &wal_link).unwrap();
+        assert!(matches!(Ledger::open(&sidecar_db), Err(LedgerError::Io(_))));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn poisoned_ledger_mutexes_fail_cleanly_with_lock_poisoned() {
+        let dir = std::env::temp_dir().join(format!("orca-ledger-poison-{}", uuid::Uuid::new_v4()));
+        let db_path = dir.join("ledger.db");
+        let ledger = Ledger::open(&db_path).unwrap();
+
+        // Poison the reader mutex only -> reader queries must return `LedgerError::LockPoisoned`
+        // while writer still works independently!
+        let reader_arc = Arc::clone(&ledger.reader);
+        let _ = std::thread::spawn(move || {
+            let _guard = reader_arc.lock().unwrap();
+            panic!("intentional reader poison");
+        })
+        .join();
+        assert!(matches!(ledger.stats(), Err(LedgerError::LockPoisoned)));
+        assert!(matches!(
+            ledger.list_memories(5),
+            Err(LedgerError::LockPoisoned)
+        ));
+        assert!(matches!(
+            ledger.query_usage_snapshot_with_privacy(None, false),
+            Err(LedgerError::LockPoisoned)
+        ));
+
+        // Poison the writer mutex -> writer calls must return `LedgerError::LockPoisoned`.
+        let writer_arc = Arc::clone(&ledger.writer);
+        let _ = std::thread::spawn(move || {
+            let _guard = writer_arc.lock().unwrap();
+            panic!("intentional writer poison");
+        })
+        .join();
+        let turn = sample_turn(
+            "poison-turn",
+            "2026-12-01T10:00:00Z",
+            RouteKind::T0Fixed,
+            10,
+            None,
+        );
+        assert!(matches!(
+            ledger.insert_turn(&turn),
+            Err(LedgerError::LockPoisoned)
+        ));
+        assert!(matches!(
+            ledger.save_memory("general", "blocked", false),
+            Err(LedgerError::LockPoisoned)
+        ));
 
         drop(ledger);
         let _ = fs::remove_dir_all(&dir);

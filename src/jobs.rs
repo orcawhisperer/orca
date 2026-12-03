@@ -15,7 +15,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use thiserror::Error;
 use tokio::sync::{mpsc, watch};
 use tokio_util::sync::CancellationToken;
@@ -213,20 +213,28 @@ impl ActiveJobGuard {
             return;
         }
         self.released = true;
-        if let Ok(mut active) = self.inner.active.lock() {
-            let removed = active.running.remove(&self.job_id);
-            if let Some(handle) = removed {
-                if let Some(cid) = handle.conversation_id {
-                    if active.conversation_leases.get(&cid).map(String::as_str)
-                        == Some(self.job_id.as_str())
-                    {
-                        active.conversation_leases.remove(&cid);
+        match self.inner.active.lock() {
+            Ok(mut active) => {
+                let removed = active.running.remove(&self.job_id);
+                if let Some(handle) = removed {
+                    if let Some(cid) = handle.conversation_id {
+                        if active.conversation_leases.get(&cid).map(String::as_str)
+                            == Some(self.job_id.as_str())
+                        {
+                            active.conversation_leases.remove(&cid);
+                        }
                     }
                 }
+                active
+                    .conversation_leases
+                    .retain(|_, owner| owner != &self.job_id);
             }
-            active
-                .conversation_leases
-                .retain(|_, owner| owner != &self.job_id);
+            Err(_) => {
+                warn!(
+                    job_id = %self.job_id,
+                    "active job state mutex poisoned during ActiveJobGuard release"
+                );
+            }
         }
         let _ = self.done_tx.send(true);
     }
@@ -315,25 +323,12 @@ impl JobManager {
         adapters: Vec<Arc<dyn HarnessAdapter>>,
         recover_orphans: bool,
     ) -> Result<(Self, mpsc::UnboundedReceiver<JobEvent>), JobError> {
-        let existed = db_path.exists();
-        if let Some(parent) = db_path.parent() {
-            if !parent.as_os_str().is_empty() {
-                let parent_existed = parent.exists();
-                fs::create_dir_all(parent)?;
-                #[cfg(unix)]
-                if !parent_existed || parent.file_name().and_then(|n| n.to_str()) == Some("orca") {
-                    use std::os::unix::fs::PermissionsExt;
-                    fs::set_permissions(parent, fs::Permissions::from_mode(0o700))?;
-                }
-            }
-        }
+        crate::ledger::prepare_private_sqlite_path(db_path)?;
 
-        let conn = Connection::open(db_path)?;
-        configure_and_migrate(&conn, true)?;
+        let mut conn = Connection::open(db_path)?;
+        configure_and_migrate(&mut conn, true)?;
         #[cfg(unix)]
-        if !existed {
-            set_db_permissions_0600(db_path)?;
-        }
+        crate::ledger::set_db_permissions_0600(db_path)?;
 
         Self::from_connection(
             conn,
@@ -353,8 +348,8 @@ impl JobManager {
         cfg: JobsConfig,
         adapters: Vec<Arc<dyn HarnessAdapter>>,
     ) -> Result<(Self, mpsc::UnboundedReceiver<JobEvent>), JobError> {
-        let conn = Connection::open_in_memory()?;
-        configure_and_migrate(&conn, false)?;
+        let mut conn = Connection::open_in_memory()?;
+        configure_and_migrate(&mut conn, false)?;
         Self::from_connection(
             conn,
             None,
@@ -375,8 +370,8 @@ impl JobManager {
         adapters: Vec<Arc<dyn HarnessAdapter>>,
         home_dir: PathBuf,
     ) -> Result<(Self, mpsc::UnboundedReceiver<JobEvent>), JobError> {
-        let conn = Connection::open_in_memory()?;
-        configure_and_migrate(&conn, false)?;
+        let mut conn = Connection::open_in_memory()?;
+        configure_and_migrate(&mut conn, false)?;
         Self::from_connection(
             conn,
             None,
@@ -398,8 +393,8 @@ impl JobManager {
         home_dir: PathBuf,
         worktrees_root: PathBuf,
     ) -> Result<(Self, mpsc::UnboundedReceiver<JobEvent>), JobError> {
-        let conn = Connection::open_in_memory()?;
-        configure_and_migrate(&conn, false)?;
+        let mut conn = Connection::open_in_memory()?;
+        configure_and_migrate(&mut conn, false)?;
         Self::from_connection(
             conn,
             None,
@@ -463,9 +458,12 @@ impl JobManager {
 
         if retention_days > 0 {
             let _ = manager.prune_older_than(retention_days)?;
-            if let Ok(mut guard) = manager.inner.last_pruned.lock() {
-                *guard = Some(Instant::now());
-            }
+            let mut guard = manager
+                .inner
+                .last_pruned
+                .lock()
+                .map_err(|_| JobError::LockPoisoned)?;
+            *guard = Some(Instant::now());
         }
 
         Ok((manager, event_rx))
@@ -750,14 +748,22 @@ impl JobManager {
         }
 
         let release_slot = || {
-            if let Ok(mut active) = self.inner.active.lock() {
-                active.running.remove(&job_id);
-                if let Some(ref cid) = resume_conversation_id {
-                    if active.conversation_leases.get(cid).map(String::as_str)
-                        == Some(job_id.as_str())
-                    {
-                        active.conversation_leases.remove(cid);
+            match self.inner.active.lock() {
+                Ok(mut active) => {
+                    active.running.remove(&job_id);
+                    if let Some(ref cid) = resume_conversation_id {
+                        if active.conversation_leases.get(cid).map(String::as_str)
+                            == Some(job_id.as_str())
+                        {
+                            active.conversation_leases.remove(cid);
+                        }
                     }
+                }
+                Err(_) => {
+                    warn!(
+                        job_id = %job_id,
+                        "active job state mutex poisoned while rolling back reserved job slot"
+                    );
                 }
             }
             let _ = done_tx.send(true);
@@ -1135,13 +1141,21 @@ impl JobManager {
     }
 
     fn register_conversation_lease(&self, job_id: &str, conv_id: &str) {
-        if let Ok(mut active) = self.inner.active.lock() {
-            if let Some(handle) = active.running.get_mut(job_id) {
-                handle.conversation_id = Some(conv_id.to_string());
+        match self.inner.active.lock() {
+            Ok(mut active) => {
+                if let Some(handle) = active.running.get_mut(job_id) {
+                    handle.conversation_id = Some(conv_id.to_string());
+                }
+                active
+                    .conversation_leases
+                    .insert(conv_id.to_string(), job_id.to_string());
             }
-            active
-                .conversation_leases
-                .insert(conv_id.to_string(), job_id.to_string());
+            Err(_) => {
+                warn!(
+                    job_id = %job_id,
+                    "active job state mutex poisoned while registering conversation lease"
+                );
+            }
         }
     }
 
@@ -1550,6 +1564,7 @@ impl JobManager {
     pub async fn shutdown(&self) {
         let handles: Vec<(CancellationToken, watch::Receiver<bool>)> = {
             let Ok(active) = self.inner.active.lock() else {
+                warn!("active job state mutex poisoned during JobManager::shutdown");
                 return;
             };
             active
@@ -1708,7 +1723,7 @@ impl JobManager {
                             r.get::<_, String>(2)?,
                         ))
                     })?;
-                    rows.filter_map(Result::ok).collect()
+                    rows.collect::<Result<Vec<_>, _>>()?
                 };
                 for (repo, wt, branch) in pending_wts {
                     let _ = worktree::discard_worktree_in_root(
@@ -1725,8 +1740,12 @@ impl JobManager {
                     [],
                 )?;
                 if deleted > 0 && self.inner.db_path.is_some() {
-                    let _ = conn.execute_batch("VACUUM;");
-                    let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+                    if let Err(err) = conn.execute_batch("VACUUM;") {
+                        warn!(error = %err, "SQLite VACUUM after jobs purge failed");
+                    }
+                    if let Err(err) = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);") {
+                        warn!(error = %err, "SQLite WAL truncate checkpoint after jobs purge failed");
+                    }
                 }
                 Ok(deleted)
             }
@@ -1793,8 +1812,8 @@ impl JobManager {
             );
         }
 
-        let conn = self.inner.conn.lock().map_err(|_| JobError::LockPoisoned)?;
-        let tx = conn.unchecked_transaction()?;
+        let mut conn = self.inner.conn.lock().map_err(|_| JobError::LockPoisoned)?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let mut deleted = 0usize;
         {
             let mut del_stmt = tx.prepare("DELETE FROM jobs WHERE id = ?1")?;
@@ -1805,8 +1824,12 @@ impl JobManager {
         tx.commit()?;
 
         if deleted > 0 && self.inner.db_path.is_some() {
-            let _ = conn.execute_batch("VACUUM;");
-            let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+            if let Err(err) = conn.execute_batch("VACUUM;") {
+                warn!(error = %err, "SQLite VACUUM after jobs retention purge failed");
+            }
+            if let Err(err) = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);") {
+                warn!(error = %err, "SQLite WAL truncate checkpoint after jobs retention purge failed");
+            }
         }
         Ok(deleted)
     }
@@ -1815,11 +1838,8 @@ impl JobManager {
         if self.inner.retention_days == 0 {
             return;
         }
-        let should_prune = self
-            .inner
-            .last_pruned
-            .lock()
-            .map(|mut guard| {
+        let should_prune = match self.inner.last_pruned.lock() {
+            Ok(mut guard) => {
                 let due = guard
                     .map(|t| t.elapsed() >= AUTO_PRUNE_INTERVAL)
                     .unwrap_or(true);
@@ -1827,8 +1847,12 @@ impl JobManager {
                     *guard = Some(Instant::now());
                 }
                 due
-            })
-            .unwrap_or(false);
+            }
+            Err(_) => {
+                warn!("last_pruned mutex poisoned during opportunistic jobs prune check");
+                false
+            }
+        };
         if should_prune {
             // M6: Offload retention pruning (which may invoke git worktree cleanup) off Tokio workers.
             let mgr = self.clone();
@@ -1994,8 +2018,8 @@ impl JobManager {
         let repo_root = worktree.map(|w| w.repo_root.to_string_lossy().to_string());
         let wt_state = job.worktree_state.as_deref().unwrap_or("none");
 
-        let conn = self.inner.conn.lock().map_err(|_| JobError::LockPoisoned)?;
-        let tx = conn.unchecked_transaction()?;
+        let mut conn = self.inner.conn.lock().map_err(|_| JobError::LockPoisoned)?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
 
         let parent_state: Option<String> = tx
             .query_row(
@@ -2804,15 +2828,59 @@ fn derive_followup_title(original_title: &str, message: &str) -> String {
     }
 }
 
-fn configure_and_migrate(conn: &Connection, enable_wal: bool) -> Result<(), JobError> {
-    if enable_wal {
-        conn.pragma_update(None, "journal_mode", "WAL")?;
-        conn.pragma_update(None, "synchronous", "NORMAL")?;
+const EXPECTED_JOBS_INDEXES: &[&str] = &["idx_jobs_created_at_utc", "idx_jobs_status"];
+
+/// Returns `true` iff the `jobs` table, all `WORKTREE_MIGRATION_COLUMNS`, and all expected
+/// indexes already exist — allowing already-migrated databases to skip write locks on boot.
+fn jobs_schema_is_current(conn: &Connection) -> Result<bool, JobError> {
+    let mut stmt = conn.prepare("PRAGMA table_info(jobs)")?;
+    let existing_cols: HashSet<String> = stmt
+        .query_map([], |r| r.get::<_, String>(1))?
+        .collect::<Result<_, _>>()?;
+    drop(stmt);
+
+    if existing_cols.is_empty()
+        || !existing_cols.contains("id")
+        || !WORKTREE_MIGRATION_COLUMNS
+            .iter()
+            .all(|&(col_name, _)| existing_cols.contains(col_name))
+    {
+        return Ok(false);
     }
-    conn.pragma_update(None, "secure_delete", "ON")?;
-    conn.pragma_update(None, "busy_timeout", 5000)?;
-    conn.execute_batch(JOBS_SCHEMA_SQL)?;
-    ensure_worktree_columns(conn)?;
+
+    let mut idx_stmt =
+        conn.prepare("SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'jobs'")?;
+    let existing_indexes: HashSet<String> = idx_stmt
+        .query_map([], |r| r.get::<_, String>(0))?
+        .collect::<Result<_, _>>()?;
+    drop(idx_stmt);
+
+    Ok(EXPECTED_JOBS_INDEXES
+        .iter()
+        .all(|idx| existing_indexes.contains(*idx)))
+}
+
+fn configure_and_migrate(conn: &mut Connection, enable_wal: bool) -> Result<(), JobError> {
+    // Use the exact same crash-consistent PRAGMA protocol as `Ledger`:
+    // 1. `busy_timeout = 5000` FIRST (before WAL)
+    // 2. WAL with jittered retry/backoff + `synchronous = NORMAL`
+    // 3. `secure_delete = ON` + `foreign_keys = ON`
+    crate::ledger::configure_sqlite_writer_pragmas(conn, enable_wal)?;
+
+    // Fast path: skip write locks completely when all expected columns and indexes already exist.
+    if jobs_schema_is_current(conn)? {
+        return Ok(());
+    }
+
+    // Serialize `JOBS_SCHEMA_SQL` + `ensure_worktree_columns` inside a single
+    // `BEGIN IMMEDIATE ... COMMIT` write transaction, re-checking inside the write lock so
+    // concurrent `Ledger::open` / `JobManager::open` callers on the same `ledger.db` never race.
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    if !jobs_schema_is_current(&tx)? {
+        tx.execute_batch(JOBS_SCHEMA_SQL)?;
+        ensure_worktree_columns(&tx)?;
+    }
+    tx.commit()?;
     Ok(())
 }
 
@@ -2904,6 +2972,16 @@ fn inspect_or_discard_worktree(
 }
 
 fn recover_orphaned_jobs(conn: &Connection, worktrees_root: &Path) -> Result<usize, JobError> {
+    // Fast path: avoid acquiring any write lock on clean startup when no orphaned jobs exist.
+    let has_orphans: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM jobs WHERE status IN ('queued', 'running'))",
+        [],
+        |r| r.get::<_, i32>(0),
+    )? != 0;
+    if !has_orphans {
+        return Ok(0);
+    }
+
     let now_utc = Utc::now().to_rfc3339();
     // Inspect isolated worktrees owned by crashed `queued`/`running` jobs so partial code edits
     // survive daemon restarts as `pending_review` instead of being discarded; clean up only
@@ -2922,7 +3000,7 @@ fn recover_orphaned_jobs(conn: &Connection, worktrees_root: &Path) -> Result<usi
                 r.get::<_, String>(3)?,
             ))
         })?;
-        rows.filter_map(Result::ok).collect()
+        rows.collect::<Result<Vec<_>, _>>()?
     };
 
     let mut handled_updated = 0usize;
@@ -3010,29 +3088,6 @@ fn recover_orphaned_jobs(conn: &Connection, worktrees_root: &Path) -> Result<usi
         params![now_utc],
     )?;
     Ok(handled_updated.saturating_add(updated))
-}
-
-#[cfg(unix)]
-fn set_db_permissions_0600(db_path: &Path) -> std::io::Result<()> {
-    use std::os::unix::fs::PermissionsExt;
-
-    let mode = fs::Permissions::from_mode(0o600);
-    if db_path.exists() {
-        fs::set_permissions(db_path, mode.clone())?;
-    }
-    let mut wal_os = db_path.as_os_str().to_os_string();
-    wal_os.push("-wal");
-    let wal_path = PathBuf::from(wal_os);
-    if wal_path.exists() {
-        let _ = fs::set_permissions(&wal_path, mode.clone());
-    }
-    let mut shm_os = db_path.as_os_str().to_os_string();
-    shm_os.push("-shm");
-    let shm_path = PathBuf::from(shm_os);
-    if shm_path.exists() {
-        let _ = fs::set_permissions(&shm_path, mode);
-    }
-    Ok(())
 }
 
 fn query_job_summary(conn: &Connection, job_id: &str) -> Result<JobSummary, JobError> {
@@ -3952,8 +4007,8 @@ mod tests {
                 .ignoring_cancel(),
         );
         let opens = adapter.terminal_opens.clone();
-        let conn = Connection::open_in_memory().unwrap();
-        configure_and_migrate(&conn, false).unwrap();
+        let mut conn = Connection::open_in_memory().unwrap();
+        configure_and_migrate(&mut conn, false).unwrap();
         let (mgr, _rx) = JobManager::from_connection(
             conn,
             None,
@@ -5487,8 +5542,8 @@ mod tests {
 
         // Persist all three as active (`running`/`queued`) rows directly in SQLite.
         {
-            let conn = Connection::open(&db_path).unwrap();
-            configure_and_migrate(&conn, true).unwrap();
+            let mut conn = Connection::open(&db_path).unwrap();
+            configure_and_migrate(&mut conn, true).unwrap();
             let insert_row = |id: &str, status: &str, wt: &WorktreeHandle| {
                 conn.execute(
                     r#"
@@ -5522,8 +5577,8 @@ mod tests {
         // Simulate daemon restart opening the SQLite DB with orphan recovery enabled.
         let mut cfg = cfg_for_home(&home);
         cfg.isolate_git_worktree = true;
-        let conn = Connection::open(&db_path).unwrap();
-        configure_and_migrate(&conn, true).unwrap();
+        let mut conn = Connection::open(&db_path).unwrap();
+        configure_and_migrate(&mut conn, true).unwrap();
         let (mgr, _rx) = JobManager::from_connection(
             conn,
             Some(db_path.clone()),
@@ -5630,6 +5685,320 @@ mod tests {
             "expected all temporary branches cleaned up, got: {}",
             String::from_utf8_lossy(&branches_out.stdout)
         );
+
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn concurrent_ledger_and_job_manager_open_same_db_zero_busy_and_unified_pragmas() {
+        let dir = std::env::temp_dir().join(format!("orca-unified-open-{}", uuid::Uuid::new_v4()));
+        let state_dir = dir.join("orca");
+        let db_path = state_dir.join("ledger.db");
+        let home = make_fake_home();
+
+        // Wave 1: 8 simultaneous threads (4 Ledger::open + 4 JobManager::open_with_adapters)
+        // racing to initialize the EXACT SAME nonexistent `orca/ledger.db` behind a barrier.
+        let barrier = Arc::new(std::sync::Barrier::new(8));
+        let mut ledger_handles = Vec::new();
+        let mut job_handles = Vec::new();
+
+        for i in 0..8usize {
+            let b = Arc::clone(&barrier);
+            let p = db_path.clone();
+            if i % 2 == 0 {
+                ledger_handles.push(std::thread::spawn(move || {
+                    b.wait();
+                    crate::ledger::Ledger::open(&p)
+                }));
+            } else {
+                let cfg = cfg_for_home(&home);
+                job_handles.push(std::thread::spawn(move || {
+                    b.wait();
+                    let adapter: Arc<dyn HarnessAdapter> =
+                        Arc::new(MockAdapter::new(&format!("conv-race-{i}")));
+                    JobManager::open_with_adapters(&p, cfg, 0, vec![adapter]).map(|(m, _rx)| m)
+                }));
+            }
+        }
+
+        let mut ledgers = Vec::new();
+        for (idx, h) in ledger_handles.into_iter().enumerate() {
+            let l = h
+                .join()
+                .expect("Ledger::open thread must not panic")
+                .unwrap_or_else(|err| panic!("Ledger::open thread {idx} failed: {err}"));
+            assert_eq!(
+                l.schema_version().unwrap(),
+                crate::ledger::LEDGER_SCHEMA_VERSION
+            );
+            ledgers.push(l);
+        }
+
+        let mut managers = Vec::new();
+        for (idx, h) in job_handles.into_iter().enumerate() {
+            let mgr = h
+                .join()
+                .expect("JobManager::open thread must not panic")
+                .unwrap_or_else(|err| panic!("JobManager::open thread {idx} failed: {err}"));
+            // Verify unified PRAGMAs on every opened JobManager connection.
+            {
+                let conn = mgr.inner.conn.lock().unwrap();
+                let jm: String = conn
+                    .pragma_query_value(None, "journal_mode", |r| r.get(0))
+                    .unwrap();
+                let fk: i64 = conn
+                    .pragma_query_value(None, "foreign_keys", |r| r.get(0))
+                    .unwrap();
+                let sd: i64 = conn
+                    .pragma_query_value(None, "secure_delete", |r| r.get(0))
+                    .unwrap();
+                let bt: i64 = conn
+                    .pragma_query_value(None, "busy_timeout", |r| r.get(0))
+                    .unwrap();
+                let sync_mode: i64 = conn
+                    .pragma_query_value(None, "synchronous", |r| r.get(0))
+                    .unwrap();
+                assert_eq!(jm.to_ascii_lowercase(), "wal");
+                assert_eq!(fk, 1, "JobManager must enable PRAGMA foreign_keys = ON");
+                assert_eq!(sd, 1, "JobManager must enable PRAGMA secure_delete = ON");
+                assert_eq!(bt, 5000, "JobManager must set PRAGMA busy_timeout = 5000");
+                assert_eq!(
+                    sync_mode, 1,
+                    "JobManager must set PRAGMA synchronous = NORMAL"
+                );
+            }
+            managers.push(mgr);
+        }
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let dir_mode = fs::symlink_metadata(&state_dir)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            let db_mode = fs::symlink_metadata(&db_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(dir_mode, 0o700, "state directory must be 0700");
+            assert_eq!(db_mode, 0o600, "ledger.db must be 0600");
+            for suffix in ["-wal", "-shm"] {
+                let sidecar = PathBuf::from(format!("{}{suffix}", db_path.display()));
+                if sidecar.exists() {
+                    let smode =
+                        fs::symlink_metadata(&sidecar).unwrap().permissions().mode() & 0o777;
+                    assert_eq!(smode, 0o600, "sidecar {suffix} must be 0600");
+                }
+            }
+        }
+
+        // Cross-component consistency: insert a job row via JobManager and read usage via Ledger.
+        {
+            let conn = managers[0].inner.conn.lock().unwrap();
+            conn.execute(
+                "INSERT INTO jobs (id, harness, title, goal, workdir, mode, effort, status, steps_json, created_at_utc, duration_ms) \
+                 VALUES ('unified-job-1', 'agy', 'Unified test', 'goal', '/tmp', 'plan', 'low', 'completed', '[]', '2026-12-01T12:00:00Z', 1200)",
+                [],
+            )
+            .unwrap();
+        }
+        let snap = ledgers[0]
+            .query_usage_snapshot_with_privacy(None, false)
+            .unwrap();
+        assert_eq!(snap.jobs_by_harness.len(), 1);
+        assert_eq!(snap.jobs_by_harness[0].harness, "agy");
+        assert_eq!(snap.jobs_by_harness[0].completed_jobs, 1);
+
+        drop(ledgers);
+        drop(managers);
+
+        // Wave 2: 8 simultaneous openers racing on a legacy rollback-journal DB missing BOTH
+        // Ledger's migration columns/FTS AND JobManager's 7 worktree columns + indexes.
+        let legacy_dir =
+            std::env::temp_dir().join(format!("orca-unified-legacy-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&legacy_dir).unwrap();
+        let legacy_db = legacy_dir.join("ledger.db");
+        {
+            let c = Connection::open(&legacy_db).unwrap();
+            c.execute_batch(
+                r#"
+                CREATE TABLE turns (
+                  id TEXT PRIMARY KEY, ts_utc TEXT NOT NULL, session_id TEXT NOT NULL,
+                  trigger_mode TEXT NOT NULL, wake_score REAL, transcript_raw TEXT NOT NULL,
+                  audio_duration_ms INTEGER, active_window_class TEXT, active_window_title TEXT,
+                  active_workspace INTEGER, open_apps_json TEXT, route TEXT NOT NULL,
+                  matched_rule TEXT, model_id TEXT, thinking_level TEXT,
+                  prompt_tokens INTEGER, completion_tokens INTEGER, tool_calls_json TEXT NOT NULL,
+                  reply_text TEXT, error_text TEXT, latency_asr_ms INTEGER,
+                  latency_route_ms INTEGER, latency_exec_ms INTEGER, latency_ttfa_ms INTEGER,
+                  latency_total_ms INTEGER, barge_in_interrupted INTEGER DEFAULT 0,
+                  user_feedback TEXT, correction_note TEXT
+                );
+                CREATE TABLE jobs (
+                  id TEXT PRIMARY KEY, harness TEXT NOT NULL, conversation_id TEXT,
+                  title TEXT NOT NULL, goal TEXT NOT NULL, workdir TEXT NOT NULL,
+                  mode TEXT NOT NULL, effort TEXT NOT NULL, status TEXT NOT NULL,
+                  current_step TEXT, steps_json TEXT NOT NULL, summary TEXT,
+                  full_response TEXT, error_text TEXT, created_at_utc TEXT NOT NULL,
+                  started_at_utc TEXT, finished_at_utc TEXT, duration_ms INTEGER
+                );
+                "#,
+            )
+            .unwrap();
+        }
+
+        let b2 = Arc::new(std::sync::Barrier::new(8));
+        let mut h2 = Vec::new();
+        for i in 0..8usize {
+            let b = Arc::clone(&b2);
+            let p = legacy_db.clone();
+            let cfg = cfg_for_home(&home);
+            h2.push(std::thread::spawn(move || {
+                b.wait();
+                if i % 2 == 0 {
+                    crate::ledger::Ledger::open(&p)
+                        .map(|_| ())
+                        .map_err(|e| e.to_string())
+                } else {
+                    JobManager::open_without_recovery(&p, cfg)
+                        .map(|_| ())
+                        .map_err(|e| e.to_string())
+                }
+            }));
+        }
+        for (idx, h) in h2.into_iter().enumerate() {
+            h.join()
+                .expect("legacy race thread must not panic")
+                .unwrap_or_else(|err| panic!("legacy race thread {idx} failed: {err}"));
+        }
+
+        let verify_mgr =
+            JobManager::open_without_recovery(&legacy_db, cfg_for_home(&home)).unwrap();
+        {
+            let conn = verify_mgr.inner.conn.lock().unwrap();
+            assert!(
+                jobs_schema_is_current(&conn).unwrap(),
+                "all worktree columns and indexes must exist after concurrent legacy migration"
+            );
+            let jm: String = conn
+                .pragma_query_value(None, "journal_mode", |r| r.get(0))
+                .unwrap();
+            assert_eq!(jm.to_ascii_lowercase(), "wal");
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&legacy_dir);
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn jobs_fast_path_skips_write_lock_and_open_refuses_symlinks() {
+        let dir = std::env::temp_dir().join(format!("orca-jobs-fastpath-{}", uuid::Uuid::new_v4()));
+        let state_dir = dir.join("orca");
+        let db_path = state_dir.join("ledger.db");
+        let home = make_fake_home();
+
+        // Initialize both Ledger and JobManager schemas cleanly.
+        {
+            let _l = crate::ledger::Ledger::open(&db_path).unwrap();
+            let _m = JobManager::open_without_recovery(&db_path, cfg_for_home(&home)).unwrap();
+        }
+
+        // Hold an active `BEGIN IMMEDIATE` write lock on another connection — BOTH `JobManager`
+        // and `Ledger` fast-path opens MUST succeed immediately with ZERO write lock acquired!
+        let mut locker = Connection::open(&db_path).unwrap();
+        let tx = locker
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .unwrap();
+        tx.execute(
+            "INSERT INTO jobs (id, harness, title, goal, workdir, mode, effort, status, steps_json, created_at_utc) \
+             VALUES ('uncommitted-lock-holder', 'agy', 'Holder', 'goal', '/tmp', 'plan', 'low', 'completed', '[]', '2026-12-01T00:00:00Z')",
+            [],
+        )
+        .unwrap();
+
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let db_clone = db_path.clone();
+        let home_clone = home.clone();
+        let opener = std::thread::spawn(move || {
+            let _m1 =
+                JobManager::open_without_recovery(&db_clone, cfg_for_home(&home_clone)).unwrap();
+            let (_m2, _rx) =
+                JobManager::open_with_adapters(&db_clone, cfg_for_home(&home_clone), 0, Vec::new())
+                    .unwrap();
+            let _l = crate::ledger::Ledger::open(&db_clone).unwrap();
+            done_tx.send(()).unwrap();
+        });
+
+        done_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("already-migrated JobManager/Ledger opens must skip write locks on boot");
+        drop(tx);
+        drop(locker);
+        opener.join().unwrap();
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let dir_mode = fs::symlink_metadata(&state_dir)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            let db_mode = fs::symlink_metadata(&db_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(dir_mode, 0o700);
+            assert_eq!(db_mode, 0o600);
+
+            // Symlinked parent directory, dangling leaf symlink, and symlinked `-wal` refused.
+            let real_dir = dir.join("real_dir");
+            fs::create_dir_all(&real_dir).unwrap();
+            let sym_dir = dir.join("sym_dir");
+            std::os::unix::fs::symlink(&real_dir, &sym_dir).unwrap();
+            assert!(matches!(
+                JobManager::open_without_recovery(&sym_dir.join("ledger.db"), cfg_for_home(&home)),
+                Err(JobError::Io(_))
+            ));
+
+            let dangling = dir.join("dangling_jobs.db");
+            std::os::unix::fs::symlink(dir.join("nowhere.db"), &dangling).unwrap();
+            assert!(matches!(
+                JobManager::open_without_recovery(&dangling, cfg_for_home(&home)),
+                Err(JobError::Io(_))
+            ));
+
+            let wal_victim = dir.join("wal_victim.db");
+            std::os::unix::fs::symlink(
+                dir.join("target_wal"),
+                PathBuf::from(format!("{}-wal", wal_victim.display())),
+            )
+            .unwrap();
+            assert!(matches!(
+                JobManager::open_without_recovery(&wal_victim, cfg_for_home(&home)),
+                Err(JobError::Io(_))
+            ));
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn job_manager_poisoned_conn_lock_returns_lock_poisoned() {
+        let home = make_fake_home();
+        let (mgr, _rx) = JobManager::open_in_memory(cfg_for_home(&home), Vec::new()).unwrap();
+
+        let inner = Arc::clone(&mgr.inner);
+        let _ = std::thread::spawn(move || {
+            let _guard = inner.conn.lock().unwrap();
+            panic!("intentional job conn poison");
+        })
+        .join();
+
+        assert!(matches!(mgr.list_jobs(10), Err(JobError::LockPoisoned)));
+        assert!(matches!(mgr.active_jobs(), Err(JobError::LockPoisoned)));
+        assert!(matches!(
+            mgr.recent_terminal_jobs(5),
+            Err(JobError::LockPoisoned)
+        ));
 
         let _ = fs::remove_dir_all(&home);
     }

@@ -37,8 +37,8 @@ use orca::memory::{normalize_routine_phrase, VoiceRoutine};
 use orca::router_t0::{route_with_context, strip_wake_prefix};
 use orca::tts::{speak_stream, SpeakOutcome};
 use orca::types::{
-    DesktopContext, RiskClass, RouteKind, RouterDecision, ToolOrigin, ToolResult, TriggerMode,
-    TurnCacheUsage, TurnRecord,
+    Config, DesktopContext, RiskClass, RouteKind, RouterDecision, ToolOrigin, ToolResult,
+    TriggerMode, TurnCacheUsage, TurnRecord,
 };
 use orca::ui_state::{UiRoute, UiTriggerMode, PRIVACY_REDACTED_REPLY};
 
@@ -128,6 +128,7 @@ pub(crate) fn spoken_brain_error(err: &BrainError, provider_id: &str) -> String 
 }
 
 struct TurnRunContext<'a> {
+    cfg: &'a Config,
     turn_gen: u64,
     turn_start: Instant,
     ui_trigger: UiTriggerMode,
@@ -185,6 +186,7 @@ impl DaemonState {
         turn_cancel: &CancellationToken,
         prev_interrupted: bool,
     ) -> SingleTurnExecution {
+        let cfg = self.config_snapshot();
         let turn_start = Instant::now();
         let turn_gen = self.ui.publisher.begin_turn(ui_trigger, &transcript_raw);
         let desktop_ctx = read_desktop_context().await;
@@ -197,7 +199,7 @@ impl DaemonState {
         } else {
             gate_t0_file_decision(
                 route_with_context(&transcript_raw, &desktop_ctx),
-                self.config.files.enabled,
+                cfg.files.enabled,
                 self.storage.file_index.is_some(),
             )
         };
@@ -247,13 +249,14 @@ impl DaemonState {
         };
 
         let ctx = TurnRunContext {
+            cfg: cfg.as_ref(),
             turn_gen,
             turn_start,
             ui_trigger,
             transcript_raw: &transcript_raw,
             speak,
             duplex_enabled,
-            privacy_mode: self.config.ledger.privacy_mode,
+            privacy_mode: cfg.ledger.privacy_mode,
             turn_cancel,
             prev_interrupted,
         };
@@ -650,7 +653,7 @@ impl DaemonState {
         }
 
         let configured_model = turn_brain.model_id().to_string();
-        let recent_hints = self.recent_prior_job_hints();
+        let recent_hints = self.recent_prior_job_hints_async().await;
         let active_thread_snapshot = self
             .brain
             .session
@@ -673,7 +676,7 @@ impl DaemonState {
                     && now_turn
                         .saturating_duration_since(recent.recorded_at)
                         .as_secs()
-                        <= self.config.gemini.thread_idle_secs
+                        <= ctx.cfg.gemini.thread_idle_secs
                     && transcript_looks_like_file_results_followup(ctx.transcript_raw)
             }
             _ => false,
@@ -707,7 +710,7 @@ impl DaemonState {
         } else {
             path_a_verdict
                 .as_ref()
-                .and_then(|v| v.refined_discourse(&self.config.decisions))
+                .and_then(|v| v.refined_discourse(&ctx.cfg.decisions))
         };
         let prepared = self
             .brain
@@ -767,7 +770,7 @@ impl DaemonState {
         } else {
             let mem_ledger = self.storage.ledger.clone();
             let mem_query = ctx.transcript_raw.to_string();
-            let include_graph = self.config.jobs.enabled;
+            let include_graph = ctx.cfg.jobs.enabled;
             let embedder = self.active_embedder().cloned();
             tokio::task::spawn_blocking(move || {
                 build_hybrid_user_memory_prompt(
@@ -794,12 +797,12 @@ impl DaemonState {
         let turn_policy = Arc::new(
             LlmTurnPolicy::new(
                 ctx.transcript_raw.to_string(),
-                self.config.gemini.allowed_url_hosts.clone(),
+                ctx.cfg.gemini.allowed_url_hosts.clone(),
             )
             .with_user_thread_transcripts(prepared.prior_user_transcripts.clone())
             .with_active_browser_origin(active_browser_origin.clone())
             .with_prior_turn_refused_pinned_tab(prior_turn_refused_pinned_tab)
-            .with_edit_veto_threshold(self.config.decisions.edit_veto_threshold),
+            .with_edit_veto_threshold(ctx.cfg.decisions.edit_veto_threshold),
         );
         if let Some(ref v) = path_a_verdict {
             turn_policy.set_decision_requests_file_edits(v.requests_file_edits);
@@ -809,7 +812,7 @@ impl DaemonState {
             &prepared.thread_id,
             prepared.mode,
             ctx.transcript_raw,
-            self.config.gemini.thread_idle_secs,
+            ctx.cfg.gemini.thread_idle_secs,
             now_turn,
             &mut prior_context_hint,
             &turn_policy,
@@ -817,8 +820,8 @@ impl DaemonState {
             tts_setup.saw_sensitive_tool.store(true, Ordering::Relaxed);
         }
         let prompt_extras = TurnPromptContext {
-            workdirs_hint: if self.config.jobs.enabled {
-                format_workdirs_context_hint(&self.config.jobs)
+            workdirs_hint: if ctx.cfg.jobs.enabled {
+                format_workdirs_context_hint(&ctx.cfg.jobs)
             } else {
                 None
             },
@@ -964,7 +967,7 @@ impl DaemonState {
         state: &mut TurnMutableState,
     ) {
         let provider_label = brain_provider_display_name(turn_brain_provider.provider_id());
-        let env_hint = self.current_config_snapshot().effective_brain_api_key_env();
+        let env_hint = ctx.cfg.effective_brain_api_key_env();
         let short_spoken = format!("{provider_label} API key is not configured.");
         let msg = if turn_brain_provider.provider_id() == "gemini" {
             let env_name = env_hint.as_deref().unwrap_or("GEMINI_API_KEY");
@@ -1040,7 +1043,7 @@ impl DaemonState {
             .await
         {
             Ok(verdict) => {
-                self.record_api_usage_best_effort(
+                self.record_api_usage_async(
                     API_USAGE_KIND_GEMINI_DECISION,
                     &verdict.model,
                     verdict
@@ -1054,9 +1057,10 @@ impl DaemonState {
                         .map(|u| u.total_output_tokens as i64)
                         .unwrap_or(0),
                     Some(verdict.ms),
-                );
+                )
+                .await;
                 if let Some(action) = verdict
-                    .matched_safe_reflex_for_utterance(ctx.transcript_raw, &self.config.decisions)
+                    .matched_safe_reflex_for_utterance(ctx.transcript_raw, &ctx.cfg.decisions)
                 {
                     state.barge_in_capture = self
                         .execute_decision_reflex(ctx, verdict, action, &mut state.record)
@@ -1288,13 +1292,15 @@ impl DaemonState {
                             .and_then(|d| d.get("model"))
                             .and_then(serde_json::Value::as_str)
                             .unwrap_or(&model);
-                        audio_refresh_state.record_api_usage_best_effort(
-                            API_USAGE_KIND_WEB_SEARCH,
-                            m,
-                            0,
-                            0,
-                            Some(res.exec_ms),
-                        );
+                        audio_refresh_state
+                            .record_api_usage_async(
+                                API_USAGE_KIND_WEB_SEARCH,
+                                m,
+                                0,
+                                0,
+                                Some(res.exec_ms),
+                            )
+                            .await;
                     } else if res.ok && call.name == "screen_inspect" {
                         let m = res
                             .data
@@ -1302,13 +1308,15 @@ impl DaemonState {
                             .and_then(|d| d.get("model"))
                             .and_then(serde_json::Value::as_str)
                             .unwrap_or(&model);
-                        audio_refresh_state.record_api_usage_best_effort(
-                            API_USAGE_KIND_SCREEN_INSPECT,
-                            m,
-                            0,
-                            0,
-                            Some(res.exec_ms),
-                        );
+                        audio_refresh_state
+                            .record_api_usage_async(
+                                API_USAGE_KIND_SCREEN_INSPECT,
+                                m,
+                                0,
+                                0,
+                                Some(res.exec_ms),
+                            )
+                            .await;
                     }
                     audio_refresh_state
                         .handle_speaker_cache_refresh_for_results(std::slice::from_ref(&res));
@@ -1346,7 +1354,7 @@ impl DaemonState {
                         decision_done = true;
                         match res {
                             Ok(verdict) => {
-                                self.record_api_usage_best_effort(
+                                self.record_api_usage_async(
                                     API_USAGE_KIND_GEMINI_DECISION,
                                     &verdict.model,
                                     verdict
@@ -1360,13 +1368,14 @@ impl DaemonState {
                                         .map(|u| u.total_output_tokens as i64)
                                         .unwrap_or(0),
                                     Some(verdict.ms),
-                                );
+                                )
+                                .await;
                                 turn_policy.set_decision_requests_file_edits(
                                     verdict.requests_file_edits,
                                 );
                                 if let Some(action) = verdict.matched_safe_reflex_for_utterance(
                                     ctx.transcript_raw,
-                                    &self.config.decisions,
+                                    &ctx.cfg.decisions,
                                 ) {
                                     if gate.try_claim_reflex() {
                                         winning_reflex = Some((verdict, action));
@@ -1943,7 +1952,7 @@ impl DaemonState {
         let record_for_db = state.record.clone();
         let ui_for_db = Arc::clone(&self.ui.publisher);
         let timers_for_db = self.ui.timers.clone();
-        let pricing_for_db = self.config.usage.clone();
+        let pricing_for_db = ctx.cfg.usage.clone();
         let wake_enabled = self.voice.wake.is_enabled();
         let wake_available = self.voice.wake.is_available();
         let privacy_mode = ctx.privacy_mode;

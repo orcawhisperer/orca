@@ -570,33 +570,12 @@ fn open_routines_file_nofollow(path: &Path) -> Result<fs::File, RoutineError> {
     {
         use std::os::unix::fs::OpenOptionsExt;
 
-        #[cfg(any(
-            target_arch = "aarch64",
-            target_arch = "arm",
-            target_arch = "powerpc",
-            target_arch = "powerpc64"
-        ))]
-        const O_NOFOLLOW: i32 = 0o100_000;
-        #[cfg(not(any(
-            target_arch = "aarch64",
-            target_arch = "arm",
-            target_arch = "powerpc",
-            target_arch = "powerpc64"
-        )))]
-        const O_NOFOLLOW: i32 = 0o400_000;
-
-        /// Linux `O_NONBLOCK` (`0o4000` / `0x800`) so opening a FIFO never blocks before
-        /// regular-file verification.
-        #[cfg(target_os = "linux")]
-        const O_NONBLOCK: i32 = 0x800;
-        #[cfg(not(target_os = "linux"))]
-        const O_NONBLOCK: i32 = 0;
-
         let mut opts = OpenOptions::new();
-        opts.read(true).custom_flags(O_NOFOLLOW | O_NONBLOCK);
+        opts.read(true)
+            .custom_flags(crate::fs_safe::O_NOFOLLOW | crate::fs_safe::O_NONBLOCK);
         match opts.open(path) {
             Ok(file) => Ok(file),
-            Err(err) if err.raw_os_error() == Some(40) => {
+            Err(err) if crate::fs_safe::is_eloop(&err) => {
                 Err(RoutineError::SymlinkRejected(path.to_path_buf()))
             }
             Err(err) => Err(RoutineError::Io(err)),
@@ -1070,7 +1049,7 @@ impl TimerManager {
         &self,
         duration_secs: u64,
         label: &str,
-        on_fire_tx: mpsc::UnboundedSender<TimerCompletion>,
+        on_fire_tx: mpsc::Sender<TimerCompletion>,
     ) -> Result<ActiveTimer, String> {
         if !(MIN_TIMER_DURATION_SECS..=MAX_TIMER_DURATION_SECS).contains(&duration_secs) {
             return Err(format!(
@@ -1091,7 +1070,7 @@ impl TimerManager {
         sleep_duration: Duration,
         duration_secs: u64,
         label: &str,
-        on_fire_tx: mpsc::UnboundedSender<TimerCompletion>,
+        on_fire_tx: mpsc::Sender<TimerCompletion>,
     ) -> Result<ActiveTimer, String> {
         let clean_label = sanitize_single_line(label, MAX_TIMER_LABEL_CHARS);
         let final_label = if clean_label.is_empty() {
@@ -1143,11 +1122,13 @@ impl TimerManager {
                         guard.timers.remove(&id)
                     };
                     if let Some(entry) = removed {
-                        let _ = on_fire_tx.send(TimerCompletion {
-                            id: entry.id,
-                            label: entry.label,
-                            duration_secs: entry.duration_secs,
-                        });
+                        let _ = on_fire_tx
+                            .send(TimerCompletion {
+                                id: entry.id,
+                                label: entry.label,
+                                duration_secs: entry.duration_secs,
+                            })
+                            .await;
                     }
                 }
             }
@@ -1935,7 +1916,7 @@ mod tests {
     #[tokio::test]
     async fn timer_manager_starts_lists_fires_cancels_and_enforces_limits() {
         let mgr = TimerManager::new();
-        let (tx, mut rx) = mpsc::unbounded_channel();
+        let (tx, mut rx) = mpsc::channel(64);
 
         // Bounds validation on public `start_timer`.
         assert!(mgr.start_timer(4, "too short", tx.clone()).is_err());
@@ -2040,7 +2021,7 @@ mod tests {
     #[tokio::test]
     async fn m56_timer_cancel_unicode_case_and_soonest_tie_break() {
         let mgr = TimerManager::new();
-        let (tx, _rx) = mpsc::unbounded_channel();
+        let (tx, _rx) = mpsc::channel(64);
 
         // Non-ASCII uppercase query must match mixed-case Unicode label ("CAFÉ" -> "Café").
         let cafe = mgr.start_timer(300, "Café", tx.clone()).unwrap();

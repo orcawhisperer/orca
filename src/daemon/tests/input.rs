@@ -766,3 +766,52 @@ async fn v021_wake_hold_state_is_active_tracks_lifecycle() {
     assert!(timed_out.load(Ordering::SeqCst));
     assert!(!wake_hold.is_active());
 }
+
+#[tokio::test]
+async fn submap_bounded_queue_drops_overflow_without_panicking_and_recovers() {
+    use tokio::sync::watch;
+
+    let (release_tx, release_rx) = watch::channel(false);
+    let processed = Arc::new(AtomicUsize::new(0));
+    let processed_cb = Arc::clone(&processed);
+
+    let submap = SubmapController::with_dispatcher(Some("orca_active"), move |_cmd| {
+        let mut rx = release_rx.clone();
+        let processed = Arc::clone(&processed_cb);
+        async move {
+            let _ = rx.wait_for(|&go| go).await;
+            processed.fetch_add(1, Ordering::SeqCst);
+        }
+    });
+
+    // Flood well past SUBMAP_CHANNEL_CAPACITY while dispatcher is stalled; must neither panic nor hang.
+    let mut acks = Vec::new();
+    for _ in 0..(SUBMAP_CHANNEL_CAPACITY + 16) {
+        if let Some(rx) = submap.enqueue_locked(SubmapCommand::Reset, true) {
+            acks.push(rx);
+        }
+    }
+    // Bounded channel accepts at most capacity (+1 item actively parked inside dispatcher).
+    assert!(
+        acks.len() <= SUBMAP_CHANNEL_CAPACITY + 1,
+        "expected bounded queue to cap enqueued requests, got {}",
+        acks.len()
+    );
+    assert!(
+        acks.len() >= SUBMAP_CHANNEL_CAPACITY,
+        "expected at least full channel capacity accepted, got {}",
+        acks.len()
+    );
+
+    // Unblock dispatcher and verify all accepted requests drain and subsequent force_reset succeeds.
+    let _ = release_tx.send(true);
+    for rx in acks {
+        tokio::time::timeout(Duration::from_secs(1), rx)
+            .await
+            .expect("accepted submap ack should arrive once unblocked")
+            .unwrap();
+    }
+    let before_reset = processed.load(Ordering::SeqCst);
+    submap.force_reset().await;
+    assert_eq!(processed.load(Ordering::SeqCst), before_reset + 1);
+}

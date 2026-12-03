@@ -737,7 +737,8 @@ fn register_daemon_scrubbed_env_vars_registers_custom_brain_and_agy_keys() {
 }
 
 #[tokio::test]
-async fn live_brain_and_glow_swap_updates_runtime_shared_provider_ui_state_and_config_atomically() {
+async fn live_brain_and_glow_swap_updates_runtime_proxy_ui_state_and_config_atomically() {
+    use orca::brain::BrainProvider;
     use orca::config::load_config_read_only;
 
     let dir = std::env::temp_dir().join(format!("orca-main-live-swap-{}", Uuid::new_v4()));
@@ -765,8 +766,11 @@ async fn live_brain_and_glow_swap_updates_runtime_shared_provider_ui_state_and_c
         provider: Arc::clone(&init_provider),
         orchestrator: Arc::clone(&init_orch),
     }));
-    let shared_brain_provider = Arc::new(RwLock::new(Arc::clone(&init_provider)));
-    let live_config = Arc::new(RwLock::new(init_cfg));
+    let provider_proxy = RuntimeBrainProviderProxy::new(Arc::clone(&brain_runtime));
+    assert_eq!(provider_proxy.provider_id(), "gemini");
+    assert!(provider_proxy.is_configured());
+    let live_config = Arc::new(RwLock::new(Arc::new(init_cfg)));
+    let snapshot_before_swap = Arc::clone(&*live_config.read().unwrap());
     let ui = UiStatePublisher::new_with_glow_mode(
         ui_path.clone(),
         Some("gemini-3.5-flash-lite"),
@@ -812,7 +816,6 @@ async fn live_brain_and_glow_swap_updates_runtime_shared_provider_ui_state_and_c
     // 0. Failed swap MUST leave existing session thread, file results, and UI thread state untouched.
     let pre_err = swap_brain_live_with_env(
         &brain_runtime,
-        &shared_brain_provider,
         &live_config,
         &startup_brain_cfg,
         None,
@@ -833,11 +836,11 @@ async fn live_brain_and_glow_swap_updates_runtime_shared_provider_ui_state_and_c
     assert!(!expiry_token.is_cancelled());
     assert_eq!(ui.snapshot().active_thread_turns, 1);
 
-    // 1. Live swap from Gemini -> Anthropic Haiku succeeds, persists, updates UI + shared
-    //    handle, clears cross-provider effort, and resets in-memory thread/session state.
+    // 1. Live swap from Gemini -> Anthropic Haiku succeeds, persists, updates UI + single
+    //    brain_runtime lock (observed live by RuntimeBrainProviderProxy), clears cross-provider
+    //    effort, and resets in-memory thread/session state.
     let resp = swap_brain_live_with_env(
         &brain_runtime,
-        &shared_brain_provider,
         &live_config,
         &startup_brain_cfg,
         None,
@@ -873,7 +876,8 @@ async fn live_brain_and_glow_swap_updates_runtime_shared_provider_ui_state_and_c
         other => panic!("expected BrainStatus, got {other:?}"),
     }
 
-    // Runtime, shared provider (used by ActionExecutor & DaemonBrowserBridge), UI, and config all updated.
+    // Single brain_runtime lock + RuntimeBrainProviderProxy (used by ActionExecutor), UI, and
+    // copy-on-write live_config snapshot all updated atomically.
     assert_eq!(
         brain_runtime.read().unwrap().provider.provider_id(),
         "anthropic"
@@ -882,15 +886,14 @@ async fn live_brain_and_glow_swap_updates_runtime_shared_provider_ui_state_and_c
         brain_runtime.read().unwrap().provider.model_id(),
         "claude-haiku-5-5"
     );
-    assert_eq!(
-        shared_brain_provider.read().unwrap().provider_id(),
-        "anthropic"
-    );
-    assert_eq!(
-        shared_brain_provider.read().unwrap().model_id(),
-        "claude-haiku-5-5"
-    );
+    assert_eq!(provider_proxy.provider_id(), "anthropic");
+    assert!(provider_proxy.is_configured());
     assert_eq!(live_config.read().unwrap().brain.effort, None);
+    // Earlier Arc<Config> snapshot remains immutable for any in-flight turn.
+    assert_eq!(
+        snapshot_before_swap.effective_brain_provider(),
+        BrainProviderKind::Gemini
+    );
 
     // In-memory SessionService thread, expiry timer, cached file search context, and UI thread
     // state are all reset to stay in sync with the fresh BrainOrchestrator history.
@@ -929,7 +932,6 @@ async fn live_brain_and_glow_swap_updates_runtime_shared_provider_ui_state_and_c
     // 2. Switching to OpenAI (missing OPENAI_API_KEY) returns clean Error WITHOUT mutating active brain!
     let err_resp = swap_brain_live_with_env(
         &brain_runtime,
-        &shared_brain_provider,
         &live_config,
         &startup_brain_cfg,
         None,
@@ -952,10 +954,7 @@ async fn live_brain_and_glow_swap_updates_runtime_shared_provider_ui_state_and_c
         brain_runtime.read().unwrap().provider.provider_id(),
         "anthropic"
     );
-    assert_eq!(
-        shared_brain_provider.read().unwrap().provider_id(),
-        "anthropic"
-    );
+    assert_eq!(provider_proxy.provider_id(), "anthropic");
     assert_eq!(
         load_config_read_only(Some(&config_path))
             .unwrap()
@@ -966,7 +965,6 @@ async fn live_brain_and_glow_swap_updates_runtime_shared_provider_ui_state_and_c
     // 3. Invalid provider / unsafe model fail closed.
     let bad_prov = swap_brain_live_with_env(
         &brain_runtime,
-        &shared_brain_provider,
         &live_config,
         &startup_brain_cfg,
         None,
@@ -985,7 +983,6 @@ async fn live_brain_and_glow_swap_updates_runtime_shared_provider_ui_state_and_c
 
     let bad_model = swap_brain_live_with_env(
         &brain_runtime,
-        &shared_brain_provider,
         &live_config,
         &startup_brain_cfg,
         None,

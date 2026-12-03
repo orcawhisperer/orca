@@ -30,9 +30,9 @@ use super::surfaces::sync_surfaces_to_ui;
 
 impl DaemonState {
     pub(crate) fn crash_diagnose_workdir(&self) -> Option<PathBuf> {
-        self.config.jobs.default_workdir.clone().or_else(|| {
-            self.config
-                .jobs
+        let cfg = self.config_snapshot();
+        cfg.jobs.default_workdir.clone().or_else(|| {
+            cfg.jobs
                 .allowed_workdirs
                 .iter()
                 .find(|p| p.is_dir())
@@ -70,7 +70,7 @@ impl DaemonState {
         self: &Arc<Self>,
         shutdown: CancellationToken,
     ) -> Option<JoinHandle<()>> {
-        if !self.config.events.crash_triage_enabled {
+        if !self.config_snapshot().events.crash_triage_enabled {
             return None;
         }
         let poll_state = Arc::clone(self);
@@ -279,13 +279,19 @@ where
         {
             Ok(verdict) => {
                 if let Some(l) = ledger {
-                    let _ = l.record_api_usage(
-                        API_USAGE_KIND_CRASH_TRIAGE,
-                        aux_decisions.model_id(),
-                        0,
-                        0,
-                        Some(verdict.decision_ms.min(i64::MAX as u64) as i64),
-                    );
+                    let ledger_owned = l.clone();
+                    let model_owned = aux_decisions.model_id().to_string();
+                    let decision_ms = verdict.decision_ms.min(i64::MAX as u64) as i64;
+                    let _ = tokio::task::spawn_blocking(move || {
+                        let _ = ledger_owned.record_api_usage(
+                            API_USAGE_KIND_CRASH_TRIAGE,
+                            &model_owned,
+                            0,
+                            0,
+                            Some(decision_ms),
+                        );
+                    })
+                    .await;
                 }
                 if verdict.should_suppress() {
                     info!(

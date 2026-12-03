@@ -555,7 +555,7 @@ args = { value = "70%" }
     );
     let ledger = Ledger::open_in_memory().unwrap();
     let timers = TimerManager::new();
-    let (tx, _rx) = mpsc::unbounded_channel();
+    let (tx, _rx) = mpsc::channel(64);
     let t = timers.start_timer(60, "tea", tx).unwrap();
     refresh_usage_summary_for(&ledger, &timers, &ui, &UsagePricing::default(), false);
     assert_eq!(ui.snapshot().usage_summary.unwrap().active_timers, 1);
@@ -758,7 +758,7 @@ args = { action = "status" }
     )
     .unwrap();
     let ledger = Ledger::open(&tmp_dir.join("ledger.db")).unwrap();
-    let (timer_fire_tx, _timer_fire_rx) = mpsc::unbounded_channel();
+    let (timer_fire_tx, _timer_fire_rx) = mpsc::channel(64);
     let ui = UiStatePublisher::new(
         tmp_dir.join("ui_state.json"),
         None,

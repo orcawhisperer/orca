@@ -20,7 +20,6 @@ use orca::a2ui::SurfaceRegistry;
 use orca::actions::ActionExecutor;
 use orca::asr::AsrEngine;
 use orca::audio::{AudioDucker, AudioManager};
-use orca::brain::BrainProvider;
 use orca::browser::{ActivityCallback, BrowserManager};
 use orca::config::{
     brain_model_display_label, build_brain_options_with_env, expand_tilde,
@@ -58,7 +57,8 @@ use daemon::input::{ActiveTurn, PttSessionManager, SubmapController, WakeHoldSta
 use daemon::state::{
     build_daemon_brain_with_fallback, build_daemon_gemini_tools, build_daemon_sandbox_config,
     is_curated_brain_preset, register_daemon_scrubbed_env_vars, BrainRuntime, BrainState,
-    DaemonState, DelegationState, StorageState, UiSurfaceState, VoiceState,
+    DaemonState, DelegationState, RuntimeBrainProviderProxy, StorageState, UiSurfaceState,
+    VoiceState,
 };
 use daemon::surfaces::{
     cancel_glance_expiry, format_coalesced_announcement, load_routines_from_disk,
@@ -199,8 +199,6 @@ async fn main() -> ExitCode {
         } else {
             None
         };
-    let shared_brain_provider: Arc<RwLock<Arc<dyn BrainProvider>>> =
-        Arc::new(RwLock::new(Arc::clone(&brain_provider)));
     let brain_runtime: Arc<RwLock<BrainRuntime>> = Arc::new(RwLock::new(BrainRuntime {
         provider: Arc::clone(&brain_provider),
         orchestrator: Arc::clone(&brain),
@@ -362,7 +360,7 @@ async fn main() -> ExitCode {
     let overlay_expiry_cancel: Arc<Mutex<Option<CancellationToken>>> = Arc::new(Mutex::new(None));
     let glance_expiry_cancel: Arc<Mutex<Option<CancellationToken>>> = Arc::new(Mutex::new(None));
     let timers = TimerManager::new();
-    let (timer_fire_tx, timer_fire_rx) = mpsc::unbounded_channel::<TimerCompletion>();
+    let (timer_fire_tx, timer_fire_rx) = mpsc::channel::<TimerCompletion>(64);
     let routines_path = default_routines_path();
     let routines_cache: Arc<Mutex<(Option<SystemTime>, RoutineStore)>> =
         Arc::new(Mutex::new((None, RoutineStore::empty())));
@@ -469,7 +467,9 @@ async fn main() -> ExitCode {
             cfg.gemini.send_open_apps,
         )
         .with_jobs_config(cfg.jobs.clone())
-        .with_shared_brain_provider(Arc::clone(&shared_brain_provider))
+        .with_brain_provider(Arc::new(RuntimeBrainProviderProxy::new(Arc::clone(
+            &brain_runtime,
+        ))))
         .with_screen_inspect_privacy_mode(cfg.ledger.privacy_mode)
         .with_memory_privacy_mode(cfg.ledger.privacy_mode);
     let routine_actions = actions.clone();
@@ -504,7 +504,7 @@ async fn main() -> ExitCode {
         actions = actions.with_browser_backend(Arc::new(DaemonBrowserBridge {
             browser: browser_mgr.clone(),
             aux_decisions: Arc::clone(&aux_decisions),
-            brain_provider: Arc::clone(&shared_brain_provider),
+            brain_runtime: Arc::clone(&brain_runtime),
             approver: browser_approver.clone(),
             active_turn: Arc::clone(&active_turn),
             sandbox_config: daemon_sandbox_cfg.clone(),
@@ -586,10 +586,9 @@ async fn main() -> ExitCode {
 
     let session = Arc::new(Mutex::new(SessionService::new(cfg.gemini.thread_idle_secs)));
     let thread_expiry_cancel: Arc<Mutex<Option<CancellationToken>>> = Arc::new(Mutex::new(None));
-    let live_config = Arc::new(RwLock::new(cfg.clone()));
+    let live_config = Arc::new(RwLock::new(Arc::new(cfg)));
 
     let state = Arc::new(DaemonState {
-        config: cfg,
         live_config,
         active_config_path,
         sandbox_config: daemon_sandbox_cfg,
@@ -622,7 +621,6 @@ async fn main() -> ExitCode {
             startup_gemini_api_key,
             custom_startup_brain,
             brain_runtime,
-            shared_brain_provider,
             turn_gate,
             aux_decisions,
             actions,
@@ -669,8 +667,8 @@ async fn main() -> ExitCode {
         .ui
         .publisher
         .update_duplex_state(initial_conv_mode, initial_barge_in_armed);
-    state.refresh_ui_jobs();
-    state.rehydrate_pending_worktree_diff_cards();
+    state.refresh_ui_jobs_async().await;
+    state.rehydrate_pending_worktree_diff_cards_async().await;
     state.refresh_usage_summary().await;
 
     let workers = spawn_background_workers(
@@ -720,13 +718,15 @@ async fn main() -> ExitCode {
 fn spawn_background_workers(
     state: &Arc<DaemonState>,
     file_index: Option<&Arc<FileIndex>>,
-    mut timer_fire_rx: mpsc::UnboundedReceiver<TimerCompletion>,
+    mut timer_fire_rx: mpsc::Receiver<TimerCompletion>,
     mut job_rx: mpsc::UnboundedReceiver<JobEvent>,
     browser_server_handle: Option<JoinHandle<()>>,
     cli_validate_model: bool,
     shutdown: &CancellationToken,
     shutdown_cancel: &Arc<AtomicBool>,
 ) -> BackgroundWorkers {
+    let cfg = state.config_snapshot();
+
     // Unified lightweight idle-session reaper: ticks every 60s and offloads idle Kokoro TTS,
     // BGE embedding, and duplex Silero VAD ONNX session teardown + glibc heap trimming onto a
     // blocking thread so Tokio async workers are never stalled.
@@ -767,8 +767,8 @@ fn spawn_background_workers(
         let startup_shutdown_cancel = Arc::clone(shutdown_cancel);
         let startup_synced_gen = Arc::clone(&file_embed_synced_gen);
         let startup_ledger = state.storage.ledger.clone();
-        let max_embedded_files = state.config.embeddings.max_embedded_files;
-        let max_embedded_memories = state.config.embeddings.max_embedded_memories;
+        let max_embedded_files = cfg.embeddings.max_embedded_files;
+        let max_embedded_memories = cfg.embeddings.max_embedded_memories;
         Some(tokio::spawn(async move {
             let idx_for_reconcile = Arc::clone(&reconcile_idx);
             let ui_for_reconcile = Arc::clone(&reconcile_ui);
@@ -848,14 +848,14 @@ fn spawn_background_workers(
     };
 
     let file_embed_watcher = if let Some(idx) = file_index {
-        if state.config.embeddings.enabled {
+        if cfg.embeddings.enabled {
             let watch_idx = Arc::clone(idx);
             let watch_embedder = Arc::clone(&state.storage.embedder);
             let watch_busy = Arc::clone(&state.storage.embed_sync_busy);
             let watch_shutdown = shutdown.clone();
             let watch_shutdown_cancel = Arc::clone(shutdown_cancel);
             let watch_synced_gen = Arc::clone(&file_embed_synced_gen);
-            let max_embedded_files = state.config.embeddings.max_embedded_files;
+            let max_embedded_files = cfg.embeddings.max_embedded_files;
             Some(tokio::spawn(async move {
                 let mut interval = tokio::time::interval(Duration::from_secs(15));
                 interval.tick().await; // skip immediate startup tick
@@ -913,7 +913,7 @@ fn spawn_background_workers(
         None
     };
 
-    let file_watcher = if state.config.files.watch_enabled {
+    let file_watcher = if cfg.files.watch_enabled {
         file_index.and_then(|idx| {
             let watcher_ui = Arc::clone(&state.ui.publisher);
             match idx.spawn_watcher_with_on_ready(shutdown.clone(), move |st| {
@@ -930,10 +930,9 @@ fn spawn_background_workers(
         None
     };
 
-    let graph_sync = if !state.config.ledger.privacy_mode && state.config.jobs.enabled {
+    let graph_sync = if !cfg.ledger.privacy_mode && cfg.jobs.enabled {
         let graph_sync_ledger = state.storage.ledger.clone();
-        let graph_sync_dirs: Vec<PathBuf> = state
-            .config
+        let graph_sync_dirs: Vec<PathBuf> = cfg
             .jobs
             .allowed_workdirs
             .iter()
@@ -1007,9 +1006,9 @@ fn spawn_background_workers(
     }
 
     // Periodic background ledger retention pruning while orcad stays resident.
-    if state.config.ledger.retention_days > 0 {
+    if cfg.ledger.retention_days > 0 {
         let prune_state = Arc::clone(state);
-        let retention_days = state.config.ledger.retention_days;
+        let retention_days = cfg.ledger.retention_days;
         let prune_shutdown = shutdown.clone();
         tokio::spawn(async move {
             let mut interval = tokio::time::interval(Duration::from_secs(6 * 3600));
@@ -1018,24 +1017,40 @@ fn spawn_background_workers(
                 tokio::select! {
                     _ = prune_shutdown.cancelled() => break,
                     _ = interval.tick() => {
-                        match prune_state.storage.ledger.prune_retention(retention_days) {
-                            Ok(deleted) if deleted > 0 => {
-                                prune_state.refresh_ui_metadata();
+                        let ledger_for_prune = prune_state.storage.ledger.clone();
+                        match tokio::task::spawn_blocking(move || {
+                            ledger_for_prune.prune_retention(retention_days)
+                        })
+                        .await
+                        {
+                            Ok(Ok(deleted)) if deleted > 0 => {
+                                prune_state.refresh_ui_metadata_async().await;
                                 info!(deleted, retention_days, "Pruned expired ledger turns");
                             }
-                            Ok(_) => {}
-                            Err(err) => {
+                            Ok(Ok(_)) => {}
+                            Ok(Err(err)) => {
                                 warn!(error = %err, "Periodic ledger retention prune failed");
                             }
+                            Err(err) => {
+                                warn!(error = %err, "Periodic ledger retention prune task failed");
+                            }
                         }
-                        match prune_state.delegation.jobs.prune_older_than(retention_days) {
-                            Ok(deleted) if deleted > 0 => {
-                                prune_state.refresh_ui_jobs();
+                        let jobs_for_prune = prune_state.delegation.jobs.clone();
+                        match tokio::task::spawn_blocking(move || {
+                            jobs_for_prune.prune_older_than(retention_days)
+                        })
+                        .await
+                        {
+                            Ok(Ok(deleted)) if deleted > 0 => {
+                                prune_state.refresh_ui_jobs_async().await;
                                 info!(deleted, retention_days, "Pruned expired delegated jobs");
                             }
-                            Ok(_) => {}
-                            Err(err) => {
+                            Ok(Ok(_)) => {}
+                            Ok(Err(err)) => {
                                 warn!(error = %err, "Periodic delegated jobs retention prune failed");
+                            }
+                            Err(err) => {
+                                warn!(error = %err, "Periodic delegated jobs retention prune task failed");
                             }
                         }
                     }
@@ -1057,20 +1072,23 @@ fn spawn_background_workers(
                     maybe_ev = job_rx.recv() => {
                         match maybe_ev {
                             Some(JobEvent::Updated(_)) => {
-                                job_event_state.refresh_ui_jobs();
+                                job_event_state.refresh_ui_jobs_async().await;
                             }
                             Some(JobEvent::Cancelled(summary)) => {
                                 // Never announce user-initiated cancels; refresh authoritative job snapshot
                                 // and attach a review card if partial isolated edits were preserved.
-                                job_event_state.refresh_ui_jobs();
+                                job_event_state.refresh_ui_jobs_async().await;
                                 if summary.worktree_state.as_deref() == Some("pending_review") {
-                                    if let Ok(detail) = job_event_state.delegation.jobs.get_job(Some(&summary.id)) {
+                                    if let Ok(detail) = job_event_state
+                                        .get_job_async(Some(summary.id.clone()))
+                                        .await
+                                    {
                                         job_event_state.attach_job_diff_surface(&detail, None);
                                     }
                                 }
                             }
                             Some(JobEvent::Completed(detail)) => {
-                                job_event_state.refresh_ui_jobs();
+                                job_event_state.refresh_ui_jobs_async().await;
                                 if detail.job.worktree_state.as_deref() == Some("pending_review") {
                                     job_event_state.attach_job_diff_surface(&detail, None);
                                 }
@@ -1082,7 +1100,7 @@ fn spawn_background_workers(
                                 });
                             }
                             Some(JobEvent::Failed(detail)) => {
-                                job_event_state.refresh_ui_jobs();
+                                job_event_state.refresh_ui_jobs_async().await;
                                 if detail.job.worktree_state.as_deref() == Some("pending_review") {
                                     job_event_state.attach_job_diff_surface(&detail, None);
                                 }

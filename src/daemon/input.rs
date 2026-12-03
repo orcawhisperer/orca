@@ -40,13 +40,16 @@ pub(crate) struct SubmapInner {
     in_submap: bool,
 }
 
+/// Bounded capacity for serialized Hyprland submap transition commands.
+pub(crate) const SUBMAP_CHANNEL_CAPACITY: usize = 32;
+
 /// Ref-counted Hyprland submap controller ensuring `orca_active` is active ONLY while
 /// Orca is listening or speaking and ALWAYS resets back to `default` (on turn completion,
 /// error, cancel, drop, or daemon shutdown).
 pub(crate) struct SubmapController {
     submap_name: Option<String>,
     inner: Mutex<SubmapInner>,
-    tx: Option<mpsc::UnboundedSender<SubmapRequest>>,
+    tx: Option<mpsc::Sender<SubmapRequest>>,
 }
 
 impl SubmapController {
@@ -73,7 +76,7 @@ impl SubmapController {
             .map(ToOwned::to_owned);
 
         let tx = if cleaned.is_some() {
-            let (tx, mut rx) = mpsc::unbounded_channel::<SubmapRequest>();
+            let (tx, mut rx) = mpsc::channel::<SubmapRequest>(SUBMAP_CHANNEL_CAPACITY);
             tokio::spawn(async move {
                 while let Some(req) = rx.recv().await {
                     dispatch(req.cmd).await;
@@ -123,19 +126,33 @@ impl SubmapController {
         let tx = self.tx.as_ref()?;
         if wait {
             let (ack_tx, ack_rx) = oneshot::channel();
-            if tx
-                .send(SubmapRequest {
-                    cmd,
-                    ack: Some(ack_tx),
-                })
-                .is_ok()
-            {
-                Some(ack_rx)
-            } else {
-                None
+            match tx.try_send(SubmapRequest {
+                cmd,
+                ack: Some(ack_tx),
+            }) {
+                Ok(()) => Some(ack_rx),
+                Err(mpsc::error::TrySendError::Full(req)) => {
+                    warn!(
+                        cmd = ?req.cmd,
+                        capacity = SUBMAP_CHANNEL_CAPACITY,
+                        "Hyprland submap command queue full; dropping request"
+                    );
+                    None
+                }
+                Err(mpsc::error::TrySendError::Closed(_)) => None,
             }
         } else {
-            let _ = tx.send(SubmapRequest { cmd, ack: None });
+            match tx.try_send(SubmapRequest { cmd, ack: None }) {
+                Ok(()) => {}
+                Err(mpsc::error::TrySendError::Full(req)) => {
+                    warn!(
+                        cmd = ?req.cmd,
+                        capacity = SUBMAP_CHANNEL_CAPACITY,
+                        "Hyprland submap command queue full; dropping request"
+                    );
+                }
+                Err(mpsc::error::TrySendError::Closed(_)) => {}
+            }
             None
         }
     }

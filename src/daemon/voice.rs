@@ -165,7 +165,8 @@ impl DaemonState {
     }
 
     pub(crate) fn is_duplex_barge_in_armed(&self) -> bool {
-        self.config.duplex.should_arm_barge_in(
+        let cfg = self.config_snapshot();
+        cfg.duplex.should_arm_barge_in(
             self.voice.vad_session.is_some(),
             self.voice.aec_active.load(Ordering::SeqCst),
             self.voice.builtin_speaker_active.load(Ordering::SeqCst),
@@ -185,9 +186,8 @@ impl DaemonState {
                 return self.voice.builtin_speaker_active.load(Ordering::SeqCst);
             }
         }
-        let builtin =
-            detect_builtin_speaker_output_for_target(self.config.audio.playback_target.as_deref())
-                .await;
+        let playback_target = self.config_snapshot().audio.playback_target.clone();
+        let builtin = detect_builtin_speaker_output_for_target(playback_target.as_deref()).await;
         self.voice
             .builtin_speaker_active
             .store(builtin, Ordering::SeqCst);
@@ -264,7 +264,7 @@ impl DaemonState {
     }
 
     pub(crate) async fn refresh_duplex_status(&self) -> (bool, bool) {
-        let audio_cfg = self.config.audio.clone();
+        let audio_cfg = self.config_snapshot().audio.clone();
         let aec_live = tokio::task::spawn_blocking(move || probe_live_aec_active(&audio_cfg))
             .await
             .unwrap_or(false);
@@ -280,8 +280,9 @@ impl DaemonState {
         tts_cancel: CancellationToken,
         outer_cancel: CancellationToken,
     ) -> Option<ActiveBargeIn> {
+        let cfg = self.config_snapshot();
         if !duplex_enabled
-            || !self.config.duplex.barge_in_enabled
+            || !cfg.duplex.barge_in_enabled
             || self.ui.registry.snapshot().0.is_some()
         {
             return None;
@@ -296,11 +297,10 @@ impl DaemonState {
             }
             return None;
         };
-        if self.config.duplex.barge_in_require_aec && !self.voice.aec_active.load(Ordering::SeqCst)
-        {
+        if cfg.duplex.barge_in_require_aec && !self.voice.aec_active.load(Ordering::SeqCst) {
             return None;
         }
-        let headset_only = self.config.duplex.barge_in_headset_only;
+        let headset_only = cfg.duplex.barge_in_headset_only;
         if headset_only {
             // Refresh stale (>10s) speaker state in parallel with Gemini/TTS (0 ms turn-start delay).
             self.spawn_builtin_speaker_refresh_if_stale(false);
@@ -320,10 +320,10 @@ impl DaemonState {
             surfaces_for_block.snapshot().0.is_some()
                 || (headset_only && speaker_for_block.load(Ordering::SeqCst))
         });
-        let wav_path = next_duplex_wav_path(&self.config.audio, "bargein");
+        let wav_path = next_duplex_wav_path(&cfg.audio, "bargein");
         match SpeakingBargeInMonitor::spawn(
-            &self.config.audio,
-            &self.config.duplex,
+            &cfg.audio,
+            &cfg.duplex,
             Arc::clone(vad),
             self.voice.audio.speaking_flag(),
             is_blocked,
@@ -528,7 +528,7 @@ impl DaemonState {
                 self.ui.publisher.set_idle_if_active();
                 debug!(
                     duration_ms,
-                    min_ms = self.config.audio.min_ptt_duration_ms,
+                    min_ms = self.config_snapshot().audio.min_ptt_duration_ms,
                     "Silently discarded short push-to-talk capture"
                 );
                 IpcResponse::Ok {
@@ -580,7 +580,7 @@ impl DaemonState {
                 self.ui.publisher.set_idle_if_active();
                 debug!(
                     duration_ms,
-                    min_ms = self.config.audio.min_ptt_duration_ms,
+                    min_ms = self.config_snapshot().audio.min_ptt_duration_ms,
                     "Silently discarded short toggle-listen capture"
                 );
                 IpcResponse::Ok {
@@ -676,8 +676,12 @@ impl DaemonState {
         // flaps, re-checking `!ptt.is_active() && wake.is_enabled()` and `cancel_epoch` BOTH
         // before AND after `submap.enter().await` so racing PTT/cancel/disable can never leak a
         // wake duck lease.
-        let watchdog_timeout =
-            Duration::from_millis(self.config.wake.max_command_ms.saturating_add(12_000));
+        let watchdog_timeout = Duration::from_millis(
+            self.config_snapshot()
+                .wake
+                .max_command_ms
+                .saturating_add(12_000),
+        );
         let st_timeout = Arc::clone(self);
         let acquired = self
             .voice
@@ -835,7 +839,8 @@ impl DaemonState {
         .await;
         speaking_submap.release().await;
 
-        let decay_ms = self.config.duplex.post_tts_decay_ms.min(200);
+        let cfg = self.config_snapshot();
+        let decay_ms = cfg.duplex.post_tts_decay_ms.min(200);
         if decay_ms > 0 && !bare_cancel.is_cancelled() && !self.shutdown.is_cancelled() {
             tokio::select! {
                 biased;
@@ -886,10 +891,10 @@ impl DaemonState {
             .set_followup_listening(UiTriggerMode::Wake);
         awaiting_guard.set_ui_gen(followup_gen);
 
-        let wav_path = next_duplex_wav_path(&self.config.audio, "bare_wake");
+        let wav_path = next_duplex_wav_path(&cfg.audio, "bare_wake");
         let capture_res = capture_followup_utterance(
-            &self.config.audio,
-            &self.config.duplex,
+            &cfg.audio,
+            &cfg.duplex,
             self.voice.vad_session.clone(),
             self.voice.audio.level_path().to_path_buf(),
             wav_path,
@@ -1251,7 +1256,8 @@ impl DaemonState {
             return;
         }
 
-        let max_turns = self.config.duplex.max_continuous_turns;
+        let cfg = self.config_snapshot();
+        let max_turns = cfg.duplex.max_continuous_turns;
         let mut turn_streak: u32 = 0;
         let mut barge_in_streak: u32 = 0;
 
@@ -1293,7 +1299,7 @@ impl DaemonState {
                         && turn_streak < max_turns
                         && (last_exec.force_followup
                             || self.is_conversation_mode()
-                            || (self.config.duplex.auto_followup_on_question
+                            || (cfg.duplex.auto_followup_on_question
                                 && last_exec.reply_asks_question
                                 && !last_exec.turn_tainted));
 
@@ -1304,7 +1310,7 @@ impl DaemonState {
                     // Always enforce `post_tts_decay_ms` after TTS finishes before opening
                     // follow-up capture so PipeWire playback buffers and room reverb drain
                     // even when PipeWire WebRTC AEC is active.
-                    let decay_ms = self.config.duplex.post_tts_decay_ms;
+                    let decay_ms = cfg.duplex.post_tts_decay_ms;
                     if decay_ms > 0 {
                         tokio::select! {
                             biased;
@@ -1350,10 +1356,10 @@ impl DaemonState {
                     let followup_gen = self.ui.publisher.set_followup_listening(ui_trigger);
                     awaiting_guard.set_ui_gen(followup_gen);
 
-                    let wav_path = next_duplex_wav_path(&self.config.audio, "followup");
+                    let wav_path = next_duplex_wav_path(&cfg.audio, "followup");
                     let capture_res = capture_followup_utterance(
-                        &self.config.audio,
-                        &self.config.duplex,
+                        &cfg.audio,
+                        &cfg.duplex,
                         self.voice.vad_session.clone(),
                         self.voice.audio.level_path().to_path_buf(),
                         wav_path,

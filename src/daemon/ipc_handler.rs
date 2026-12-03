@@ -473,7 +473,7 @@ impl DaemonState {
                     if !enabled {
                         self.release_wake_submap().await;
                     }
-                    self.refresh_ui_metadata();
+                    self.refresh_ui_metadata_async().await;
                     let state_str = if enabled { "on" } else { "off" };
                     self.notify_status(&format!("Wake word {state_str}"));
                     IpcResponse::Ok {
@@ -512,7 +512,7 @@ impl DaemonState {
             StatusAndVoiceReq::Cancel => self.handle_cancel().await,
             StatusAndVoiceReq::Status => {
                 let _ = self.refresh_builtin_speaker_status(false).await;
-                IpcResponse::Status(self.status())
+                IpcResponse::Status(self.status_async().await)
             }
             StatusAndVoiceReq::ResetThread => {
                 self.reset_conversation_thread().await;
@@ -537,8 +537,10 @@ impl DaemonState {
                 let (aec_active, builtin_speaker_active) = self.refresh_duplex_status().await;
                 let vad_loaded = self.voice.vad_session.is_some();
                 let duplex_barge_in_armed = self.is_duplex_barge_in_armed();
-                let barge_in_paused_builtin_speaker =
-                    self.config.duplex.is_barge_in_paused_for_builtin_speaker(
+                let barge_in_paused_builtin_speaker = self
+                    .config_snapshot()
+                    .duplex
+                    .is_barge_in_paused_for_builtin_speaker(
                         vad_loaded,
                         aec_active,
                         builtin_speaker_active,
@@ -560,8 +562,10 @@ impl DaemonState {
             StatusAndVoiceReq::DuplexStatus => {
                 let (aec_active, builtin_speaker_active) = self.refresh_duplex_status().await;
                 let vad_loaded = self.voice.vad_session.is_some();
-                let barge_in_paused_builtin_speaker =
-                    self.config.duplex.is_barge_in_paused_for_builtin_speaker(
+                let barge_in_paused_builtin_speaker = self
+                    .config_snapshot()
+                    .duplex
+                    .is_barge_in_paused_for_builtin_speaker(
                         vad_loaded,
                         aec_active,
                         builtin_speaker_active,
@@ -581,23 +585,25 @@ impl DaemonState {
     async fn handle_ipc_jobs(&self, req: JobsReq) -> IpcResponse {
         match req {
             JobsReq::List { limit } => {
-                let active = match self.delegation.jobs.active_jobs() {
-                    Ok(v) => v,
-                    Err(err) => {
-                        return IpcResponse::Error {
-                            message: format!("failed to list active jobs: {err}"),
-                        };
-                    }
-                };
-                let recent = match self.delegation.jobs.recent_terminal_jobs(limit.max(1)) {
-                    Ok(v) => v,
-                    Err(err) => {
-                        return IpcResponse::Error {
-                            message: format!("failed to list recent jobs: {err}"),
-                        };
-                    }
-                };
-                IpcResponse::Jobs { active, recent }
+                let jobs = self.delegation.jobs.clone();
+                let recent_limit = limit.max(1);
+                match tokio::task::spawn_blocking(move || {
+                    let active = jobs
+                        .active_jobs()
+                        .map_err(|err| format!("failed to list active jobs: {err}"))?;
+                    let recent = jobs
+                        .recent_terminal_jobs(recent_limit)
+                        .map_err(|err| format!("failed to list recent jobs: {err}"))?;
+                    Ok::<_, String>((active, recent))
+                })
+                .await
+                {
+                    Ok(Ok((active, recent))) => IpcResponse::Jobs { active, recent },
+                    Ok(Err(message)) => IpcResponse::Error { message },
+                    Err(err) => IpcResponse::Error {
+                        message: format!("job list task failed: {err}"),
+                    },
+                }
             }
             JobsReq::Run {
                 goal,
@@ -606,7 +612,7 @@ impl DaemonState {
                 effort,
                 harness,
             } => {
-                if !self.config.jobs.enabled {
+                if !self.config_snapshot().jobs.enabled {
                     return IpcResponse::Error {
                         message: "Background job delegation is disabled in config.".to_string(),
                     };
@@ -624,7 +630,7 @@ impl DaemonState {
                     .await
                 {
                     Ok(job) => {
-                        self.refresh_ui_jobs();
+                        self.refresh_ui_jobs_async().await;
                         IpcResponse::JobSubmitted(Box::new(job))
                     }
                     Err(err) => IpcResponse::Error {
@@ -632,11 +638,9 @@ impl DaemonState {
                     },
                 }
             }
-            JobsReq::Show { job_id } => match self.delegation.jobs.get_job(job_id.as_deref()) {
+            JobsReq::Show { job_id } => match self.get_job_async(job_id).await {
                 Ok(detail) => IpcResponse::JobDetail(Box::new(detail)),
-                Err(err) => IpcResponse::Error {
-                    message: err.to_string(),
-                },
+                Err(message) => IpcResponse::Error { message },
             },
             JobsReq::Cancel { job_id } => {
                 let resolved_id = if let Some(id) =
@@ -644,8 +648,9 @@ impl DaemonState {
                 {
                     Some(id.to_string())
                 } else {
-                    match self.delegation.jobs.active_jobs() {
-                        Ok(active) if active.len() > 1 => {
+                    let jobs = self.delegation.jobs.clone();
+                    match tokio::task::spawn_blocking(move || jobs.active_jobs()).await {
+                        Ok(Ok(active)) if active.len() > 1 => {
                             let list = active
                                 .iter()
                                 .map(|j| format!("{} ({})", &j.id[..j.id.len().min(8)], j.title))
@@ -657,15 +662,20 @@ impl DaemonState {
                                 ),
                             };
                         }
-                        Ok(active) if active.len() == 1 => Some(active[0].id.clone()),
-                        Ok(_) => {
+                        Ok(Ok(active)) if active.len() == 1 => Some(active[0].id.clone()),
+                        Ok(Ok(_)) => {
                             return IpcResponse::Error {
                                 message: "No active background jobs to cancel.".to_string(),
                             };
                         }
-                        Err(err) => {
+                        Ok(Err(err)) => {
                             return IpcResponse::Error {
                                 message: err.to_string(),
+                            };
+                        }
+                        Err(err) => {
+                            return IpcResponse::Error {
+                                message: format!("active jobs lookup task failed: {err}"),
                             };
                         }
                     }
@@ -677,7 +687,7 @@ impl DaemonState {
                     .await
                 {
                     Ok(job) => {
-                        self.refresh_ui_jobs();
+                        self.refresh_ui_jobs_async().await;
                         IpcResponse::Ok {
                             message: format!(
                                 "Cancelled job {} ({}).",
@@ -699,7 +709,7 @@ impl DaemonState {
                     .await
                 {
                     Ok(job) => {
-                        self.refresh_ui_jobs();
+                        self.refresh_ui_jobs_async().await;
                         IpcResponse::Ok {
                             message: format!(
                                 "Opened job {} ({}) in terminal.",
@@ -714,7 +724,7 @@ impl DaemonState {
                 }
             }
             JobsReq::Followup { job_id, message } => {
-                if !self.config.jobs.enabled {
+                if !self.config_snapshot().jobs.enabled {
                     return IpcResponse::Error {
                         message: "Background job delegation is disabled in config.".to_string(),
                     };
@@ -726,7 +736,7 @@ impl DaemonState {
                     .await
                 {
                     Ok(job) => {
-                        self.refresh_ui_jobs();
+                        self.refresh_ui_jobs_async().await;
                         IpcResponse::JobSubmitted(Box::new(job))
                     }
                     Err(err) => IpcResponse::Error {
@@ -743,7 +753,7 @@ impl DaemonState {
                     if removed {
                         self.sync_ui_surfaces();
                     }
-                    self.refresh_ui_jobs();
+                    self.refresh_ui_jobs_async().await;
                     IpcResponse::Ok {
                         message: format!(
                             "Applied changes from job {} ({}).",
@@ -764,7 +774,7 @@ impl DaemonState {
                         if removed {
                             self.sync_ui_surfaces();
                         }
-                        self.refresh_ui_jobs();
+                        self.refresh_ui_jobs_async().await;
                         IpcResponse::Ok {
                             message: format!(
                                 "Discarded worktree changes from job {} ({}).",
@@ -782,14 +792,25 @@ impl DaemonState {
     async fn handle_ipc_files_and_memory(&self, req: FilesAndMemoryReq) -> IpcResponse {
         match req {
             FilesAndMemoryReq::MemoryList { query, limit } => {
-                let res = match query.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-                    Some(q) => self.storage.ledger.search_memories(q, limit.max(1)),
-                    None => self.storage.ledger.list_memories(limit.max(1)),
-                };
-                match res {
-                    Ok(items) => IpcResponse::Memories { items },
-                    Err(err) => IpcResponse::Error {
+                let ledger = self.storage.ledger.clone();
+                let query_owned = query
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned);
+                let capped = limit.max(1);
+                match tokio::task::spawn_blocking(move || match query_owned.as_deref() {
+                    Some(q) => ledger.search_memories(q, capped),
+                    None => ledger.list_memories(capped),
+                })
+                .await
+                {
+                    Ok(Ok(items)) => IpcResponse::Memories { items },
+                    Ok(Err(err)) => IpcResponse::Error {
                         message: err.to_string(),
+                    },
+                    Err(err) => IpcResponse::Error {
+                        message: format!("memory list task failed: {err}"),
                     },
                 }
             }
@@ -797,29 +818,42 @@ impl DaemonState {
                 content,
                 category,
                 pinned,
-            } => match self.storage.ledger.save_memory(
-                category.as_deref().unwrap_or("general"),
-                &content,
-                pinned,
-            ) {
-                Ok(item) => {
-                    self.spawn_ledger_embed_sync(8, false);
-                    IpcResponse::MemoryItem(item)
-                }
-                Err(err) => IpcResponse::Error {
-                    message: err.to_string(),
-                },
-            },
-            FilesAndMemoryReq::MemoryForget { id_or_query } => {
-                match self.storage.ledger.forget_memory(&id_or_query) {
-                    Ok(Some(removed)) => IpcResponse::Ok {
-                        message: format!("Forgot memory: {}", removed.content),
-                    },
-                    Ok(None) => IpcResponse::Error {
-                        message: format!("No saved memory matched '{id_or_query}'."),
+            } => {
+                let ledger = self.storage.ledger.clone();
+                let cat = category.unwrap_or_else(|| "general".to_string());
+                match tokio::task::spawn_blocking(move || {
+                    ledger.save_memory(&cat, &content, pinned)
+                })
+                .await
+                {
+                    Ok(Ok(item)) => {
+                        self.spawn_ledger_embed_sync(8, false);
+                        IpcResponse::MemoryItem(item)
+                    }
+                    Ok(Err(err)) => IpcResponse::Error {
+                        message: err.to_string(),
                     },
                     Err(err) => IpcResponse::Error {
+                        message: format!("memory save task failed: {err}"),
+                    },
+                }
+            }
+            FilesAndMemoryReq::MemoryForget { id_or_query } => {
+                let ledger = self.storage.ledger.clone();
+                let query_for_err = id_or_query.clone();
+                match tokio::task::spawn_blocking(move || ledger.forget_memory(&id_or_query)).await
+                {
+                    Ok(Ok(Some(removed))) => IpcResponse::Ok {
+                        message: format!("Forgot memory: {}", removed.content),
+                    },
+                    Ok(Ok(None)) => IpcResponse::Error {
+                        message: format!("No saved memory matched '{query_for_err}'."),
+                    },
+                    Ok(Err(err)) => IpcResponse::Error {
                         message: err.to_string(),
+                    },
+                    Err(err) => IpcResponse::Error {
+                        message: format!("memory forget task failed: {err}"),
                     },
                 }
             }
@@ -829,7 +863,7 @@ impl DaemonState {
                 limit,
             } => {
                 let ledger = self.storage.ledger.clone();
-                let privacy_mode = self.config.ledger.privacy_mode;
+                let privacy_mode = self.config_snapshot().ledger.privacy_mode;
                 let eff_limit = limit.unwrap_or(5);
                 let embedder = self.active_embedder().cloned();
                 match tokio::task::spawn_blocking(move || {
@@ -851,14 +885,21 @@ impl DaemonState {
                     },
                 }
             }
-            FilesAndMemoryReq::MemoryGraph { query, limit } => match format_memory_graph_ipc_text(
-                &self.storage.ledger,
-                query.as_deref(),
-                limit.unwrap_or(20),
-            ) {
-                Ok(message) => IpcResponse::Ok { message },
-                Err(message) => IpcResponse::Error { message },
-            },
+            FilesAndMemoryReq::MemoryGraph { query, limit } => {
+                let ledger = self.storage.ledger.clone();
+                let eff_limit = limit.unwrap_or(20);
+                match tokio::task::spawn_blocking(move || {
+                    format_memory_graph_ipc_text(&ledger, query.as_deref(), eff_limit)
+                })
+                .await
+                {
+                    Ok(Ok(message)) => IpcResponse::Ok { message },
+                    Ok(Err(message)) => IpcResponse::Error { message },
+                    Err(err) => IpcResponse::Error {
+                        message: format!("memory graph task failed: {err}"),
+                    },
+                }
+            }
             FilesAndMemoryReq::RoutineList => IpcResponse::Routines {
                 routines: self.load_routines_cached().routines().to_vec(),
             },
@@ -883,7 +924,7 @@ impl DaemonState {
                             &routine.name,
                             reply,
                             results,
-                            self.config.ledger.privacy_mode,
+                            self.config_snapshot().ledger.privacy_mode,
                         );
                         self.publish_cards_for_turn_tools(&safe_results, &safe_reply)
                             .await;
@@ -966,7 +1007,7 @@ impl DaemonState {
                 .await
                 {
                     Ok(Ok(hits)) => {
-                        let privacy_mode = self.config.ledger.privacy_mode;
+                        let privacy_mode = self.config_snapshot().ledger.privacy_mode;
                         if card && !privacy_mode {
                             if let Err(err) = publish_file_results_surface_shared(
                                 &self.ui.registry,
@@ -1035,7 +1076,7 @@ impl DaemonState {
                 let idx = Arc::clone(file_index);
                 match tokio::task::spawn_blocking(move || idx.preview_path(&expanded)).await {
                     Ok(Ok(preview)) => {
-                        if card && !self.config.ledger.privacy_mode {
+                        if card && !self.config_snapshot().ledger.privacy_mode {
                             if let Err(err) = publish_file_preview_surface_shared(
                                 &self.ui.registry,
                                 &self.ui.glance_expiry_cancel,
@@ -1146,15 +1187,11 @@ impl DaemonState {
                         cached_badges_count: st.cached_badges_count,
                     }
                 } else {
+                    let cfg = self.config_snapshot();
                     IpcResponse::BrowserStatus {
-                        enabled: self.config.browser.enabled,
+                        enabled: cfg.browser.enabled,
                         connected: false,
-                        socket_path: self
-                            .config
-                            .browser
-                            .effective_socket_path()
-                            .display()
-                            .to_string(),
+                        socket_path: cfg.browser.effective_socket_path().display().to_string(),
                         extension_id: None,
                         extension_version: None,
                         browser_user_agent: None,
@@ -1336,18 +1373,27 @@ impl DaemonState {
                 }
             }
             ConfigAndUsageReq::MarkBad { id, reason } => {
-                match self.storage.ledger.mark_feedback(&id, "bad", Some(&reason)) {
-                    Ok(true) => {
-                        self.refresh_ui_metadata();
+                let ledger = self.storage.ledger.clone();
+                let id_for_db = id.clone();
+                match tokio::task::spawn_blocking(move || {
+                    ledger.mark_feedback(&id_for_db, "bad", Some(&reason))
+                })
+                .await
+                {
+                    Ok(Ok(true)) => {
+                        self.refresh_ui_metadata_async().await;
                         IpcResponse::Ok {
                             message: format!("Marked turn {id} as bad."),
                         }
                     }
-                    Ok(false) => IpcResponse::Error {
+                    Ok(Ok(false)) => IpcResponse::Error {
                         message: format!("Turn '{id}' not found."),
                     },
-                    Err(err) => IpcResponse::Error {
+                    Ok(Err(err)) => IpcResponse::Error {
                         message: format!("failed to mark feedback: {err}"),
+                    },
+                    Err(err) => IpcResponse::Error {
+                        message: format!("mark feedback task failed: {err}"),
                     },
                 }
             }
@@ -1358,10 +1404,11 @@ impl DaemonState {
                 only_with_decisions,
                 exclude_errors,
             } => {
+                let cfg = self.config_snapshot();
                 let expanded = expand_tilde(&out_path);
                 let validated = match validate_export_path(
                     &expanded,
-                    Some(&self.config.ledger.db_path),
+                    Some(&cfg.ledger.db_path),
                     Some(&self.active_config_path),
                 ) {
                     Ok(p) => p,
@@ -1398,8 +1445,11 @@ impl DaemonState {
                 }
             }
             ConfigAndUsageReq::Purge { older_than_days } => {
-                match self.storage.ledger.purge(older_than_days) {
-                    Ok(deleted) => {
+                let ledger_for_purge = self.storage.ledger.clone();
+                match tokio::task::spawn_blocking(move || ledger_for_purge.purge(older_than_days))
+                    .await
+                {
+                    Ok(Ok(deleted)) => {
                         // Run job purge (which may discard git worktrees) inside spawn_blocking.
                         let jobs_for_purge = self.delegation.jobs.clone();
                         let deleted_jobs = match tokio::task::spawn_blocking(move || {
@@ -1417,18 +1467,21 @@ impl DaemonState {
                                 0
                             }
                         };
-                        self.refresh_ui_metadata();
-                        self.refresh_ui_jobs();
+                        self.refresh_ui_metadata_async().await;
+                        self.refresh_ui_jobs_async().await;
                         self.refresh_usage_summary().await;
                         // Prune stale job_diff drawer cards for purged/discarded jobs.
-                        self.prune_stale_job_diff_surfaces();
+                        self.prune_stale_job_diff_surfaces_async().await;
                         IpcResponse::Purged {
                             deleted,
                             deleted_jobs,
                         }
                     }
-                    Err(err) => IpcResponse::Error {
+                    Ok(Err(err)) => IpcResponse::Error {
                         message: format!("failed to purge ledger: {err}"),
+                    },
+                    Err(err) => IpcResponse::Error {
+                        message: format!("ledger purge task failed: {err}"),
                     },
                 }
             }

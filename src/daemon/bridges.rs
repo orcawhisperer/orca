@@ -24,7 +24,6 @@ use orca::actions::{
     MAX_VISIBLE_FILE_RESULTS_CARD_ITEMS,
 };
 use orca::audio::{AudioManager, ChimeKind};
-use orca::brain::BrainProvider;
 use orca::browser::{
     BrowserApprovalRequest, BrowserApprovalRequester, BrowserError, BrowserGoalOptions,
     BrowserGoalOutcome, BrowserManager, BrowserMediaResult, BrowserSnapshot, BrowserTab,
@@ -67,6 +66,7 @@ use super::file_surfaces::{
     publish_file_results_surface_shared_with_total, sanitize_file_spoken_label,
 };
 use super::input::ActiveTurn;
+use super::state::BrainRuntime;
 use super::surfaces::{
     cancel_overlay_expiry, execute_validated_routine, inspect_approval_isolation,
     is_cancel_all_timers_target, load_routines_from_disk, propagate_routine_privacy_and_taint,
@@ -330,7 +330,7 @@ pub(crate) struct DaemonAssistantBridge {
     pub(crate) usage_pricing: UsagePricing,
     pub(crate) privacy_mode: bool,
     pub(crate) timers: TimerManager,
-    pub(crate) timer_fire_tx: mpsc::UnboundedSender<TimerCompletion>,
+    pub(crate) timer_fire_tx: mpsc::Sender<TimerCompletion>,
     pub(crate) routines_path: PathBuf,
     pub(crate) routines_cache: Arc<Mutex<(Option<SystemTime>, RoutineStore)>>,
     pub(crate) routine_actions: ActionExecutor,
@@ -378,10 +378,15 @@ impl AssistantMoatBackend for DaemonAssistantBridge {
         content: &str,
         pinned: bool,
     ) -> Result<MemoryItem, String> {
-        let item = self
-            .ledger
-            .save_memory(category, content, pinned)
-            .map_err(|e| e.to_string())?;
+        let ledger = self.ledger.clone();
+        let category_owned = category.to_string();
+        let content_owned = content.to_string();
+        let item = tokio::task::spawn_blocking(move || {
+            ledger.save_memory(&category_owned, &content_owned, pinned)
+        })
+        .await
+        .map_err(|e| format!("memory_save task failed: {e}"))?
+        .map_err(|e| e.to_string())?;
         if self.embedder.is_available() {
             let _ = spawn_background_embed_sync(
                 Arc::clone(&self.embedder),
@@ -405,10 +410,17 @@ impl AssistantMoatBackend for DaemonAssistantBridge {
         query: Option<&str>,
         limit: usize,
     ) -> Result<Vec<MemoryItem>, String> {
-        match query.map(str::trim).filter(|s| !s.is_empty()) {
-            Some(q) => self.ledger.search_memories(q, limit),
-            None => self.ledger.list_memories(limit),
-        }
+        let ledger = self.ledger.clone();
+        let query_owned = query
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
+        tokio::task::spawn_blocking(move || match query_owned.as_deref() {
+            Some(q) => ledger.search_memories(q, limit),
+            None => ledger.list_memories(limit),
+        })
+        .await
+        .map_err(|e| format!("memory_list task failed: {e}"))?
         .map_err(|e| e.to_string())
     }
 
@@ -433,7 +445,12 @@ impl AssistantMoatBackend for DaemonAssistantBridge {
     }
 
     async fn memory_forget(&self, query: &str) -> Result<Option<MemoryItem>, String> {
-        self.ledger.forget_memory(query).map_err(|e| e.to_string())
+        let ledger = self.ledger.clone();
+        let query_owned = query.to_string();
+        tokio::task::spawn_blocking(move || ledger.forget_memory(&query_owned))
+            .await
+            .map_err(|e| format!("memory_forget task failed: {e}"))?
+            .map_err(|e| e.to_string())
     }
 
     async fn timer_set(
@@ -1239,12 +1256,12 @@ impl BrowserApprovalRequester for DaemonBrowserApprovalRequester {
 }
 
 /// Bridges `ActionExecutor`'s `BrowserToolBackend` trait to `BrowserManager`,
-/// `AuxiliaryDecisionGate`, `BrainProvider`, A2UI `ApprovalOverlay`, and the active turn's
+/// `AuxiliaryDecisionGate`, `BrainRuntime`, A2UI `ApprovalOverlay`, and the active turn's
 /// `CancellationToken`.
 pub(crate) struct DaemonBrowserBridge {
     pub(crate) browser: BrowserManager,
     pub(crate) aux_decisions: Arc<dyn AuxiliaryDecisionGate>,
-    pub(crate) brain_provider: Arc<RwLock<Arc<dyn BrainProvider>>>,
+    pub(crate) brain_runtime: Arc<RwLock<BrainRuntime>>,
     pub(crate) approver: DaemonBrowserApprovalRequester,
     pub(crate) active_turn: Arc<Mutex<Option<ActiveTurn>>>,
     pub(crate) sandbox_config: SandboxConfig,
@@ -1345,10 +1362,11 @@ impl BrowserToolBackend for DaemonBrowserBridge {
         }
 
         let active_brain = Arc::clone(
-            &*self
-                .brain_provider
+            &self
+                .brain_runtime
                 .read()
-                .unwrap_or_else(|e| e.into_inner()),
+                .unwrap_or_else(|e| e.into_inner())
+                .provider,
         );
         self.browser
             .run_goal_with_options(
@@ -1601,19 +1619,38 @@ impl JobToolBackend for DaemonJobBridge {
     }
 
     async fn get_job(&self, job_id: Option<&str>) -> Result<JobDetail, String> {
-        if let Some(explicit) = job_id.map(str::trim).filter(|s| !s.is_empty()) {
-            return self.jobs.get_job(Some(explicit)).map_err(|e| e.to_string());
-        }
-        if let Some(preferred) = self.preferred_job_id(None) {
-            if let Ok(detail) = self.jobs.get_job(Some(&preferred)) {
-                return Ok(detail);
+        let explicit = job_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
+        let preferred = if explicit.is_none() {
+            self.preferred_job_id(None)
+        } else {
+            None
+        };
+        let jobs = self.jobs.clone();
+        tokio::task::spawn_blocking(move || {
+            if let Some(id) = explicit {
+                return jobs.get_job(Some(&id));
             }
-        }
-        self.jobs.get_job(None).map_err(|e| e.to_string())
+            if let Some(pref) = preferred {
+                if let Ok(detail) = jobs.get_job(Some(&pref)) {
+                    return Ok(detail);
+                }
+            }
+            jobs.get_job(None)
+        })
+        .await
+        .map_err(|e| format!("get_job task failed: {e}"))?
+        .map_err(|e| e.to_string())
     }
 
     async fn active_jobs(&self) -> Result<Vec<JobSummary>, String> {
-        self.jobs.active_jobs().map_err(|e| e.to_string())
+        let jobs = self.jobs.clone();
+        tokio::task::spawn_blocking(move || jobs.active_jobs())
+            .await
+            .map_err(|e| format!("active_jobs task failed: {e}"))?
+            .map_err(|e| e.to_string())
     }
 
     async fn cancel_job(&self, job_id: Option<&str>) -> Result<JobSummary, String> {
@@ -1632,7 +1669,13 @@ impl JobToolBackend for DaemonJobBridge {
                 .map_err(|e| e.to_string());
         }
         if let Some(preferred) = self.preferred_job_id(None) {
-            if self.jobs.get_job(Some(&preferred)).is_ok() {
+            let jobs = self.jobs.clone();
+            let pref_check = preferred.clone();
+            let exists =
+                tokio::task::spawn_blocking(move || jobs.get_job(Some(&pref_check)).is_ok())
+                    .await
+                    .unwrap_or(false);
+            if exists {
                 return self
                     .jobs
                     .open_job_terminal(Some(&preferred))

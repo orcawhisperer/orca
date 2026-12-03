@@ -7,6 +7,7 @@ use std::time::Duration;
 use thiserror::Error;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
+use tokio::sync::Semaphore;
 use tokio::time::timeout;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, warn};
@@ -16,6 +17,32 @@ use crate::types::{IpcRequest, IpcResponse};
 
 /// Maximum single IPC frame size (4 MiB) to defend against unbounded reads.
 const MAX_LINE_BYTES: usize = 4 * 1024 * 1024;
+
+/// Maximum number of concurrent in-flight IPC client connections handled by [`IpcServer`].
+pub const MAX_CONCURRENT_IPC_CONNECTIONS: usize = 64;
+
+/// Server-side deadline for reading a single newline-delimited IPC request frame.
+const SERVER_READ_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Server-side deadline for writing and flushing a single IPC response frame.
+const SERVER_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
+
+#[derive(Debug, Clone, Copy)]
+struct ServerLimits {
+    max_concurrent_connections: usize,
+    read_timeout: Duration,
+    write_timeout: Duration,
+}
+
+impl Default for ServerLimits {
+    fn default() -> Self {
+        Self {
+            max_concurrent_connections: MAX_CONCURRENT_IPC_CONNECTIONS,
+            read_timeout: SERVER_READ_TIMEOUT,
+            write_timeout: SERVER_WRITE_TIMEOUT,
+        }
+    }
+}
 
 #[derive(Debug, Error)]
 pub enum IpcError {
@@ -208,10 +235,35 @@ impl IpcServer {
     }
 
     /// Runs the accept loop until `shutdown` is cancelled, dispatching each client request
-    /// concurrently via `handler`.
+    /// concurrently via `handler` with bounded concurrency ([`MAX_CONCURRENT_IPC_CONNECTIONS`])
+    /// and per-connection read/write deadlines.
     pub async fn serve<F, Fut>(
         self,
         shutdown: CancellationToken,
+        handler: F,
+    ) -> Result<(), IpcError>
+    where
+        F: Fn(IpcRequest) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = IpcResponse> + Send + 'static,
+    {
+        let limits = ServerLimits::default();
+        let semaphore = Arc::new(Semaphore::new(limits.max_concurrent_connections));
+        self.serve_with_semaphore(
+            shutdown,
+            limits.read_timeout,
+            limits.write_timeout,
+            semaphore,
+            handler,
+        )
+        .await
+    }
+
+    async fn serve_with_semaphore<F, Fut>(
+        self,
+        shutdown: CancellationToken,
+        read_timeout: Duration,
+        write_timeout: Duration,
+        semaphore: Arc<Semaphore>,
         handler: F,
     ) -> Result<(), IpcError>
     where
@@ -222,8 +274,22 @@ impl IpcServer {
         let expected_uid = self.owner_uid;
 
         loop {
-            tokio::select! {
+            let permit = tokio::select! {
+                biased;
                 _ = shutdown.cancelled() => {
+                    debug!(socket = %self.socket_path.display(), "IPC server shutting down");
+                    break;
+                }
+                permit = Arc::clone(&semaphore).acquire_owned() => match permit {
+                    Ok(p) => p,
+                    Err(_) => break,
+                },
+            };
+
+            tokio::select! {
+                biased;
+                _ = shutdown.cancelled() => {
+                    drop(permit);
                     debug!(socket = %self.socket_path.display(), "IPC server shutting down");
                     break;
                 }
@@ -231,13 +297,25 @@ impl IpcServer {
                     match accept_res {
                         Ok((stream, _addr)) => {
                             let h = Arc::clone(&handler);
+                            let conn_shutdown = shutdown.clone();
                             tokio::spawn(async move {
-                                if let Err(err) = handle_connection(stream, expected_uid, h).await {
+                                let _permit = permit;
+                                if let Err(err) = handle_connection(
+                                    stream,
+                                    expected_uid,
+                                    h,
+                                    conn_shutdown,
+                                    read_timeout,
+                                    write_timeout,
+                                )
+                                .await
+                                {
                                     warn!(error = %err, "IPC client connection failed");
                                 }
                             });
                         }
                         Err(err) => {
+                            drop(permit);
                             warn!(error = %err, "IPC accept error");
                         }
                     }
@@ -260,6 +338,9 @@ async fn handle_connection<F, Fut>(
     mut stream: UnixStream,
     expected_uid: u32,
     handler: Arc<F>,
+    shutdown: CancellationToken,
+    read_timeout: Duration,
+    write_timeout: Duration,
 ) -> Result<(), IpcError>
 where
     F: Fn(IpcRequest) -> Fut + Send + Sync + 'static,
@@ -276,10 +357,17 @@ where
     let (read_half, mut write_half) = stream.split();
     let mut reader = BufReader::new(read_half);
 
-    let line = match read_bounded_line(&mut reader, MAX_LINE_BYTES).await {
-        Ok(line) => line,
-        Err(IpcError::Closed) => return Ok(()),
-        Err(err) => return Err(err),
+    let line = tokio::select! {
+        biased;
+        _ = shutdown.cancelled() => return Ok(()),
+        res = timeout(read_timeout, read_bounded_line(&mut reader, MAX_LINE_BYTES)) => {
+            match res {
+                Ok(Ok(line)) => line,
+                Ok(Err(IpcError::Closed)) => return Ok(()),
+                Ok(Err(err)) => return Err(err),
+                Err(_) => return Err(IpcError::Timeout(read_timeout)),
+            }
+        }
     };
 
     let response = match decode_wire_request(&line) {
@@ -289,9 +377,18 @@ where
 
     let mut out = serde_json::to_vec(&response)?;
     out.push(b'\n');
-    write_half.write_all(&out).await?;
-    write_half.flush().await?;
-    Ok(())
+    tokio::select! {
+        biased;
+        _ = shutdown.cancelled() => Ok(()),
+        res = timeout(write_timeout, async {
+            write_half.write_all(&out).await?;
+            write_half.flush().await
+        }) => match res {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(err)) => Err(IpcError::Io(err)),
+            Err(_) => Err(IpcError::Timeout(write_timeout)),
+        },
+    }
 }
 
 async fn read_bounded_line<R: AsyncBufReadExt + Unpin>(
@@ -2227,6 +2324,228 @@ mod tests {
 
         shutdown.cancel();
         task.await.unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn stalled_client_read_timeout_closes_cleanly_without_hanging_server() {
+        use tokio::io::AsyncReadExt;
+
+        let (dir, sock) = temp_socket_path("read-timeout");
+        let server = IpcServer::bind(&sock).await.unwrap();
+        let semaphore = Arc::new(Semaphore::new(4));
+        let handled = Arc::new(AtomicUsize::new(0));
+        let handled_srv = Arc::clone(&handled);
+        let shutdown = CancellationToken::new();
+        let shutdown_srv = shutdown.clone();
+        let sem_srv = Arc::clone(&semaphore);
+
+        let task = tokio::spawn(async move {
+            server
+                .serve_with_semaphore(
+                    shutdown_srv,
+                    Duration::from_millis(80),
+                    Duration::from_millis(200),
+                    sem_srv,
+                    move |_req| {
+                        let handled = Arc::clone(&handled_srv);
+                        async move {
+                            handled.fetch_add(1, Ordering::SeqCst);
+                            IpcResponse::Ok {
+                                message: "ok".to_string(),
+                            }
+                        }
+                    },
+                )
+                .await
+                .unwrap();
+        });
+
+        // Slowloris peer connects and writes an incomplete line with no '\n'.
+        let mut stalled = UnixStream::connect(&sock).await.unwrap();
+        stalled.write_all(b"{\"cmd\":\"status\"").await.unwrap();
+        stalled.flush().await.unwrap();
+
+        let start = Instant::now();
+        let mut buf = [0u8; 64];
+        let n = timeout(Duration::from_secs(1), stalled.read(&mut buf))
+            .await
+            .expect("stalled peer should be closed by server read timeout")
+            .expect("read should return clean EOF");
+        assert_eq!(n, 0, "expected clean EOF after server read timeout");
+        assert!(
+            start.elapsed() < Duration::from_millis(600),
+            "read timeout took too long: {:?}",
+            start.elapsed()
+        );
+        assert_eq!(handled.load(Ordering::SeqCst), 0);
+
+        // Server remains healthy and serves normal requests immediately afterwards.
+        let resp = IpcClient::new(&sock)
+            .send(&IpcRequest::Status)
+            .await
+            .unwrap();
+        assert!(matches!(resp, IpcResponse::Ok { ref message } if message == "ok"));
+        assert_eq!(handled.load(Ordering::SeqCst), 1);
+
+        shutdown.cancel();
+        task.await.unwrap();
+        let permit_deadline = Instant::now() + Duration::from_secs(1);
+        while semaphore.available_permits() < 4 && Instant::now() < permit_deadline {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(semaphore.available_permits(), 4);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn shutdown_cancel_aborts_idle_connected_peer_promptly() {
+        use tokio::io::AsyncReadExt;
+
+        let (dir, sock) = temp_socket_path("shutdown-idle");
+        let server = IpcServer::bind(&sock).await.unwrap();
+        let semaphore = Arc::new(Semaphore::new(4));
+        let shutdown = CancellationToken::new();
+        let shutdown_srv = shutdown.clone();
+        let sem_srv = Arc::clone(&semaphore);
+
+        let task = tokio::spawn(async move {
+            server
+                .serve_with_semaphore(
+                    shutdown_srv,
+                    Duration::from_secs(30),
+                    Duration::from_secs(30),
+                    sem_srv,
+                    |_req| async {
+                        IpcResponse::Ok {
+                            message: "ok".to_string(),
+                        }
+                    },
+                )
+                .await
+                .unwrap();
+        });
+
+        let mut idle_peer = UnixStream::connect(&sock).await.unwrap();
+        // Wait until the server has accepted `idle_peer` (holding 1 permit) and pre-acquired the
+        // next accept-loop permit (`available_permits <= 2`).
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while semaphore.available_permits() > 2 && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(
+            semaphore.available_permits() <= 2,
+            "idle peer should be accepted before shutdown"
+        );
+        tokio::task::yield_now().await;
+
+        let start = Instant::now();
+        shutdown.cancel();
+
+        let mut buf = [0u8; 64];
+        let n = timeout(Duration::from_secs(1), idle_peer.read(&mut buf))
+            .await
+            .expect("shutdown should abort idle connected peer promptly")
+            .expect("read should observe clean EOF");
+        assert_eq!(n, 0, "expected EOF on shutdown cancellation");
+        timeout(Duration::from_secs(1), task)
+            .await
+            .expect("IPC server accept loop should stop promptly")
+            .unwrap();
+
+        let permit_deadline = Instant::now() + Duration::from_secs(1);
+        while semaphore.available_permits() < 4 && Instant::now() < permit_deadline {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(semaphore.available_permits(), 4);
+        assert!(
+            start.elapsed() < Duration::from_millis(600),
+            "shutdown took too long: {:?}",
+            start.elapsed()
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn concurrency_semaphore_bounds_simultaneous_in_flight_connections() {
+        use tokio::sync::watch;
+
+        let (dir, sock) = temp_socket_path("concurrency-cap");
+        let server = IpcServer::bind(&sock).await.unwrap();
+        let semaphore = Arc::new(Semaphore::new(2));
+        let in_flight = Arc::new(AtomicUsize::new(0));
+        let max_observed = Arc::new(AtomicUsize::new(0));
+        let (release_tx, release_rx) = watch::channel(false);
+        let shutdown = CancellationToken::new();
+
+        let shutdown_srv = shutdown.clone();
+        let sem_srv = Arc::clone(&semaphore);
+        let in_flight_srv = Arc::clone(&in_flight);
+        let max_obs_srv = Arc::clone(&max_observed);
+
+        let task = tokio::spawn(async move {
+            server
+                .serve_with_semaphore(
+                    shutdown_srv,
+                    Duration::from_secs(5),
+                    Duration::from_secs(5),
+                    sem_srv,
+                    move |_req| {
+                        let in_flight = Arc::clone(&in_flight_srv);
+                        let max_obs = Arc::clone(&max_obs_srv);
+                        let mut rx = release_rx.clone();
+                        async move {
+                            let cur = in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+                            max_obs.fetch_max(cur, Ordering::SeqCst);
+                            let _ = rx.wait_for(|&go| go).await;
+                            in_flight.fetch_sub(1, Ordering::SeqCst);
+                            IpcResponse::Ok {
+                                message: "done".to_string(),
+                            }
+                        }
+                    },
+                )
+                .await
+                .unwrap();
+        });
+
+        let mut clients = Vec::new();
+        for _ in 0..5 {
+            let sock_c = sock.clone();
+            clients.push(tokio::spawn(async move {
+                IpcClient::new(&sock_c)
+                    .with_timeout(Duration::from_secs(5))
+                    .send(&IpcRequest::Status)
+                    .await
+            }));
+        }
+
+        let wait_deadline = Instant::now() + Duration::from_secs(2);
+        while in_flight.load(Ordering::SeqCst) < 2 && Instant::now() < wait_deadline {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        // Let any excess connections attempt to enter the handler if unbounded.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(in_flight.load(Ordering::SeqCst), 2);
+        assert_eq!(max_observed.load(Ordering::SeqCst), 2);
+        assert_eq!(semaphore.available_permits(), 0);
+
+        let _ = release_tx.send(true);
+
+        for h in clients {
+            let resp = h.await.unwrap().expect("client request should succeed");
+            assert!(matches!(resp, IpcResponse::Ok { ref message } if message == "done"));
+        }
+        assert_eq!(max_observed.load(Ordering::SeqCst), 2);
+        assert_eq!(in_flight.load(Ordering::SeqCst), 0);
+
+        shutdown.cancel();
+        task.await.unwrap();
+        let permit_deadline = Instant::now() + Duration::from_secs(1);
+        while semaphore.available_permits() < 2 && Instant::now() < permit_deadline {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(semaphore.available_permits(), 2);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -1,5 +1,6 @@
 //! Daemon A2UI surface publishing, timer/job delivery, and decomposed interactive UI action handlers.
 
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -123,14 +124,14 @@ impl DaemonState {
         Ok(())
     }
 
-    pub(crate) fn publish_memories_card(&self, show_glance: bool) -> Result<(), String> {
-        if self.config.ledger.privacy_mode {
+    pub(crate) async fn publish_memories_card(&self, show_glance: bool) -> Result<(), String> {
+        if self.config_snapshot().ledger.privacy_mode {
             return Ok(());
         }
-        let items = self
-            .storage
-            .ledger
-            .list_memories(50)
+        let ledger = self.storage.ledger.clone();
+        let items = tokio::task::spawn_blocking(move || ledger.list_memories(50))
+            .await
+            .map_err(|e| format!("publish_memories_card task failed: {e}"))?
             .map_err(|e| e.to_string())?;
         let rows = memories_to_surface_rows(&items);
         let surface = build_memory_list_surface(&rows).map_err(|e| e.to_string())?;
@@ -185,7 +186,7 @@ impl DaemonState {
         results: &[ToolResult],
         spoken_reply: &str,
     ) {
-        let privacy_mode = self.config.ledger.privacy_mode;
+        let privacy_mode = self.config_snapshot().ledger.privacy_mode;
         let home = host_home_dir();
 
         // Pick the last successful card-worthy tool result in the turn so multi-tool turns
@@ -217,7 +218,7 @@ impl DaemonState {
         match tool_res.name.as_str() {
             "memory_list" | "memory_save" | "memory_forget" => {
                 if !privacy_mode {
-                    let _ = self.publish_memories_card(true);
+                    let _ = self.publish_memories_card(true).await;
                 }
                 return;
             }
@@ -363,7 +364,7 @@ impl DaemonState {
         self.set_last_announced_job(&ann.job_id);
         self.notify_status(&ann.message);
 
-        if !ann.speak || !self.config.jobs.announce_on_complete {
+        if !ann.speak || !self.config_snapshot().jobs.announce_on_complete {
             self.ui
                 .publisher
                 .announce_job(&ann.job_id, &ann.title, ann.status, &ann.message);
@@ -426,27 +427,61 @@ impl DaemonState {
         self.sync_ui_surfaces();
     }
 
-    pub(crate) fn rehydrate_pending_worktree_diff_cards(&self) {
-        let recent = self
-            .delegation
-            .jobs
-            .recent_terminal_jobs(MAX_RECENT_JOBS)
-            .unwrap_or_default();
-        for summary in recent.into_iter().rev() {
-            if summary.worktree_state.as_deref() == Some("pending_review") {
-                if let Ok(detail) = self.delegation.jobs.get_job(Some(&summary.id)) {
-                    self.attach_job_diff_surface(&detail, None);
+    pub(crate) async fn rehydrate_pending_worktree_diff_cards_async(&self) {
+        let jobs = self.delegation.jobs.clone();
+        let pending_details = tokio::task::spawn_blocking(move || {
+            let recent = jobs
+                .recent_terminal_jobs(MAX_RECENT_JOBS)
+                .unwrap_or_default();
+            let mut details = Vec::new();
+            for summary in recent.into_iter().rev() {
+                if summary.worktree_state.as_deref() == Some("pending_review") {
+                    if let Ok(detail) = jobs.get_job(Some(&summary.id)) {
+                        details.push(detail);
+                    }
                 }
             }
+            details
+        })
+        .await
+        .unwrap_or_default();
+        for detail in pending_details {
+            self.attach_job_diff_surface(&detail, None);
         }
     }
 
-    pub(crate) fn prune_stale_job_diff_surfaces(&self) {
-        let jobs = &self.delegation.jobs;
+    pub(crate) async fn prune_stale_job_diff_surfaces_async(&self) {
+        // Phase 1: Snapshot JobDiff IDs under a brief registry lock (no SQLite under lock).
+        let mut candidate_job_ids: Vec<String> = Vec::new();
+        let _ = self.ui.registry.retain_drawer(|_, payload| {
+            if let SurfacePayload::JobDiff { job_id } = payload {
+                candidate_job_ids.push(job_id.clone());
+            }
+            true
+        });
+        if candidate_job_ids.is_empty() {
+            return;
+        }
+        // Phase 2: Query SQLite on a blocking thread with zero registry lock held.
+        let jobs = self.delegation.jobs.clone();
+        let stale_job_ids: HashSet<String> = tokio::task::spawn_blocking(move || {
+            candidate_job_ids
+                .into_iter()
+                .filter(|job_id| {
+                    !jobs
+                        .get_job(Some(job_id))
+                        .is_ok_and(|d| d.job.worktree_state.as_deref() == Some("pending_review"))
+                })
+                .collect()
+        })
+        .await
+        .unwrap_or_default();
+        if stale_job_ids.is_empty() {
+            return;
+        }
+        // Phase 3: Remove only confirmed-stale IDs (preserving any concurrently-added fresh card).
         let removed = self.ui.registry.retain_drawer(|_, payload| match payload {
-            SurfacePayload::JobDiff { job_id } => jobs
-                .get_job(Some(job_id))
-                .is_ok_and(|d| d.job.worktree_state.as_deref() == Some("pending_review")),
+            SurfacePayload::JobDiff { job_id } => !stale_job_ids.contains(job_id),
             _ => true,
         });
         if removed {
@@ -576,6 +611,7 @@ impl DaemonState {
             }
             (SurfacePayload::MemoryList { memory_ids }, act) => {
                 self.handle_ui_memory_action(&memory_ids, act, was_glance)
+                    .await
             }
             (SurfacePayload::TimerList { timer_ids }, act) => {
                 self.handle_ui_timer_action(&timer_ids, act, was_glance)
@@ -597,18 +633,19 @@ impl DaemonState {
                     &self.ui.registry,
                     &self.ui.glance_expiry_cancel,
                     &self.ui.publisher,
-                    self.config.ledger.privacy_mode,
+                    self.config_snapshot().ledger.privacy_mode,
                 )
                 .await
             }
             (SurfacePayload::FileIndexStatus, "reindex") => {
+                let max_embedded_files = self.config_snapshot().embeddings.max_embedded_files;
                 let embed_on_complete = self.storage.embedder.is_available().then(|| {
                     (
                         Arc::clone(&self.storage.embedder),
                         Arc::clone(&self.storage.embed_sync_busy),
                         self.shutdown.clone(),
                         Arc::clone(&self.shutdown_cancel),
-                        self.config.embeddings.max_embedded_files,
+                        max_embedded_files,
                     )
                 });
                 execute_file_index_status_reindex_ui_action(
@@ -632,7 +669,7 @@ impl DaemonState {
         mut request: SubmitJobRequest,
         plan_only: bool,
     ) -> IpcResponse {
-        if !self.config.jobs.enabled {
+        if !self.config_snapshot().jobs.enabled {
             return IpcResponse::Error {
                 message: "Background job delegation is disabled in config.".to_string(),
             };
@@ -642,7 +679,7 @@ impl DaemonState {
         }
         match self.delegation.jobs.submit_job(request).await {
             Ok(job) => {
-                self.refresh_ui_jobs();
+                self.refresh_ui_jobs_async().await;
                 IpcResponse::JobSubmitted(Box::new(job))
             }
             Err(err) => IpcResponse::Error {
@@ -656,7 +693,7 @@ impl DaemonState {
         job_id: &str,
         message: &str,
     ) -> IpcResponse {
-        if !self.config.jobs.enabled {
+        if !self.config_snapshot().jobs.enabled {
             return IpcResponse::Error {
                 message: "Background job delegation is disabled in config.".to_string(),
             };
@@ -668,7 +705,7 @@ impl DaemonState {
             .await
         {
             Ok(job) => {
-                self.refresh_ui_jobs();
+                self.refresh_ui_jobs_async().await;
                 IpcResponse::JobSubmitted(Box::new(job))
             }
             Err(err) => IpcResponse::Error {
@@ -700,7 +737,7 @@ impl DaemonState {
         match action_id {
             "apply_changes" => match self.apply_worktree_job(Some(job_id)).await {
                 Ok(job) => {
-                    self.refresh_ui_jobs();
+                    self.refresh_ui_jobs_async().await;
                     IpcResponse::Ok {
                         message: format!(
                             "Applied changes from job {} ({}).",
@@ -710,8 +747,8 @@ impl DaemonState {
                     }
                 }
                 Err(err) => {
-                    self.refresh_ui_jobs();
-                    if let Ok(detail) = self.delegation.jobs.get_job(Some(job_id)) {
+                    self.refresh_ui_jobs_async().await;
+                    if let Ok(detail) = self.get_job_async(Some(job_id.to_string())).await {
                         if detail.job.worktree_state.as_deref() == Some("pending_review") {
                             // Re-mint card with a fresh nonce & conflict note so user can Open or Discard.
                             self.attach_job_diff_surface(&detail, Some(&err));
@@ -722,10 +759,10 @@ impl DaemonState {
             },
             "open_terminal" => {
                 let res = self.delegation.jobs.open_job_terminal(Some(job_id)).await;
-                self.refresh_ui_jobs();
+                self.refresh_ui_jobs_async().await;
                 // Re-mint card with a fresh single-use nonce if worktree is still pending review
                 // (old nonce remains consumed and unreplayable!).
-                if let Ok(detail) = self.delegation.jobs.get_job(Some(job_id)) {
+                if let Ok(detail) = self.get_job_async(Some(job_id.to_string())).await {
                     if detail.job.worktree_state.as_deref() == Some("pending_review") {
                         self.attach_job_diff_surface(&detail, None);
                     }
@@ -745,7 +782,7 @@ impl DaemonState {
             }
             "discard_worktree" => match self.discard_worktree_job(Some(job_id)).await {
                 Ok(job) => {
-                    self.refresh_ui_jobs();
+                    self.refresh_ui_jobs_async().await;
                     IpcResponse::Ok {
                         message: format!(
                             "Discarded worktree changes from job {} ({}).",
@@ -755,10 +792,10 @@ impl DaemonState {
                     }
                 }
                 Err(err) => {
-                    self.refresh_ui_jobs();
+                    self.refresh_ui_jobs_async().await;
                     // If discard failed and the worktree is still pending_review, re-mint
                     // the card with the error note & a fresh nonce rather than stranding it.
-                    if let Ok(detail) = self.delegation.jobs.get_job(Some(job_id)) {
+                    if let Ok(detail) = self.get_job_async(Some(job_id.to_string())).await {
                         if detail.job.worktree_state.as_deref() == Some("pending_review") {
                             self.attach_job_diff_surface(&detail, Some(&err));
                         }
@@ -782,7 +819,7 @@ impl DaemonState {
         exe: &str,
         signal: &str,
     ) -> IpcResponse {
-        if !self.config.jobs.enabled {
+        if !self.config_snapshot().jobs.enabled {
             return IpcResponse::Error {
                 message: "Background job delegation is disabled in config.".to_string(),
             };
@@ -797,7 +834,7 @@ impl DaemonState {
         };
         match self.delegation.jobs.submit_job(req).await {
             Ok(job) => {
-                self.refresh_ui_jobs();
+                self.refresh_ui_jobs_async().await;
                 IpcResponse::JobSubmitted(Box::new(job))
             }
             Err(err) => IpcResponse::Error {
@@ -881,7 +918,7 @@ impl DaemonState {
         }
     }
 
-    fn handle_ui_memory_action(
+    async fn handle_ui_memory_action(
         &self,
         memory_ids: &[String],
         act: &str,
@@ -890,22 +927,26 @@ impl DaemonState {
         if let Some(idx) =
             SurfacePayload::parse_indexed_action(act, "forget_", memory_ids.len().min(8))
         {
-            let target_id = &memory_ids[idx];
-            match self.storage.ledger.forget_memory(target_id) {
-                Ok(Some(_)) => {
-                    let _ = self.publish_memories_card(was_glance);
+            let target_id = memory_ids[idx].clone();
+            let ledger = self.storage.ledger.clone();
+            match tokio::task::spawn_blocking(move || ledger.forget_memory(&target_id)).await {
+                Ok(Ok(Some(_))) => {
+                    let _ = self.publish_memories_card(was_glance).await;
                     IpcResponse::Ok {
                         message: "Forgot personal memory.".to_string(),
                     }
                 }
-                Ok(None) => {
-                    let _ = self.publish_memories_card(was_glance);
+                Ok(Ok(None)) => {
+                    let _ = self.publish_memories_card(was_glance).await;
                     IpcResponse::Error {
                         message: "Memory already removed.".to_string(),
                     }
                 }
-                Err(err) => IpcResponse::Error {
+                Ok(Err(err)) => IpcResponse::Error {
                     message: err.to_string(),
+                },
+                Err(err) => IpcResponse::Error {
+                    message: format!("memory forget task failed: {err}"),
                 },
             }
         } else {
@@ -958,7 +999,8 @@ impl DaemonState {
 
     fn handle_ui_open_workdir(&self, workdir: &str) -> IpcResponse {
         let home = host_home_dir();
-        match validate_open_workdir_path(workdir, &self.config.jobs.allowed_workdirs, &home) {
+        let cfg = self.config_snapshot();
+        match validate_open_workdir_path(workdir, &cfg.jobs.allowed_workdirs, &home) {
             Ok(validated) => {
                 match open_plain_terminal_with_config(Some(&validated), &self.sandbox_config) {
                     Ok(()) => IpcResponse::Ok {

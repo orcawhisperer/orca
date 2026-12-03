@@ -1,4 +1,39 @@
 //! Core daemon runtime state grouped into cohesive sub-structs, plus live Brain/Glow swap and status helpers.
+//!
+//! # Lock Acquisition Hierarchy
+//!
+//! All locks inside [`DaemonState`] follow a strict acyclic hierarchy to guarantee zero deadlocks,
+//! zero lock-order inversions, and zero `std::sync::{Mutex, RwLock}` guards held across `.await`:
+//!
+//! - **Level 0 — Coarse async serialization gates (`tokio::sync::Mutex`, never nested with each other,
+//!   never acquired while holding any Level 1–3 sync lock):**
+//!   - [`DaemonState::config_swap_lock`] — serializes live brain / glow swaps and `config.toml` writes.
+//!   - [`BrainState::turn_mutex`] — serializes voice/CLI turns, bare-wake prompts, and announcements.
+//!   - [`VoiceState::ptt`] (`PttSessionManager::session`) — serializes PTT hold/toggle/cancel sessions.
+//!   - [`VoiceState::wake_hold`] (`WakeHoldState::inner`) — serializes wake-hold transitions (never held across `.await`).
+//! - **Level 1 — Short-lived atomic snapshot locks (`std::sync::RwLock`, never held across `.await`,
+//!   never nested with each other):**
+//!   - [`BrainState::brain_runtime`] (`Arc<RwLock<BrainRuntime>>`) — single atomic `(provider, orchestrator)` handle
+//!     also read by [`RuntimeBrainProviderProxy`] (`ActionExecutor`) and `DaemonBrowserBridge`.
+//!   - [`DaemonState::live_config`] (`Arc<RwLock<Arc<Config>>>`) — single canonical live config snapshot
+//!     accessed via [`DaemonState::config_snapshot`].
+//! - **Level 2 — Short-lived daemon sync locks (`std::sync::Mutex`, never held across `.await`):**
+//!   - **Strict pair order (`2a -> 2b`):** [`BrainState::session`] (`2a`) MUST always be acquired
+//!     before [`BrainState::last_file_results`] (`2b`) whenever both are held together.
+//!   - **Non-nested leaf daemon mutexes** (never held simultaneously with each other or `2a`/`2b`):
+//!     - [`BrainState::thread_expiry_cancel`], [`BrainState::active_turn`]
+//!     - [`VoiceState::submap`] (`SubmapController::inner`), [`VoiceState::builtin_speaker_checked_at`],
+//!       [`VoiceState::bluetooth_speaker_reprobe_cancel`], [`VoiceState::vad_session`] (blocking/capture
+//!       threads or `try_lock` in `run_idle_reap_cycle` only)
+//!     - [`UiSurfaceState::overlay_expiry_cancel`], [`UiSurfaceState::glance_expiry_cancel`],
+//!       [`UiSurfaceState::routines_cache`]
+//!     - [`DelegationState::last_announced_job_id`], [`DelegationState::pending_browser_approvals`],
+//!       [`DelegationState::active_browser_cancels`]
+//! - **Level 3 — Subsystem leaf locks (`orca` library internals):**
+//!   - [`UiSurfaceState`] (`publisher`, `registry`, `timers`, `crash_triage`), [`StorageState`]
+//!     (`ledger`, `file_index`, `embedder_onnx`), and [`DelegationState`] (`jobs`, `browser`).
+//!   - All synchronous SQLite operations (`ledger`, `jobs`, `file_index`) invoked from async contexts
+//!     MUST run inside `tokio::task::spawn_blocking` with no Level 1/2 lock held.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -7,8 +42,9 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant, SystemTime};
 
+use async_trait::async_trait;
 use chrono::Utc;
-use tokio::sync::Mutex as AsyncMutex;
+use tokio::sync::{mpsc, Mutex as AsyncMutex};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 
@@ -20,7 +56,10 @@ use orca::actions::{
 use orca::asr::AsrEngine;
 use orca::audio::{AudioDucker, AudioManager};
 use orca::brain::{
-    build_brain_from_config, BrainOrchestrator, BrainProvider, GeminiProvider, OrchestratorConfig,
+    build_brain_from_config, BrainCapabilities, BrainError, BrainJsonOutput, BrainJsonRequest,
+    BrainOrchestrator, BrainProvider, BrainRoundOutput, BrainRoundRequest, BrainTextOutput,
+    BrainVisionOutput, BrainVisionRequest, BrainWebSearchOutput, BrainWebSearchRequest,
+    CachingMode, GeminiProvider, ModelInfo, OrchestratorConfig,
 };
 use orca::browser::BrowserManager;
 use orca::config::{
@@ -44,7 +83,7 @@ use orca::metrics::{
 use orca::proc::{register_extra_scrubbed_env_var, tokio_command};
 use orca::types::{
     BrainConfig, BrainProviderKind, Config, DaemonStatus, GeminiConfig, GlowMode, IpcResponse,
-    JobSummary, ToolSpec, TtsEngine, IPC_PROTOCOL_VERSION,
+    JobDetail, JobSummary, ToolSpec, TtsEngine, IPC_PROTOCOL_VERSION,
 };
 use orca::ui_state::{UiBrainOption, UiStatePublisher, MAX_RECENT_JOBS};
 use orca::wake::{SileroVadSession, WakeController};
@@ -154,6 +193,117 @@ pub(crate) struct BrainRuntime {
     pub(crate) orchestrator: Arc<BrainOrchestrator>,
 }
 
+/// Live [`BrainProvider`] proxy backed directly by the single canonical `Arc<RwLock<BrainRuntime>>`
+/// lock so `ActionExecutor` (`screen_inspect`, `web_search`) always observes the exact provider
+/// swapped atomically alongside `BrainOrchestrator`, without any second lock or split-brain window.
+///
+/// Every async method clones the active `Arc<dyn BrainProvider>` out of the `RwLock` before `.await`.
+pub(crate) struct RuntimeBrainProviderProxy {
+    brain_runtime: Arc<RwLock<BrainRuntime>>,
+}
+
+impl RuntimeBrainProviderProxy {
+    pub(crate) fn new(brain_runtime: Arc<RwLock<BrainRuntime>>) -> Self {
+        Self { brain_runtime }
+    }
+
+    fn current(&self) -> Arc<dyn BrainProvider> {
+        Arc::clone(
+            &self
+                .brain_runtime
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .provider,
+        )
+    }
+}
+
+#[async_trait]
+impl BrainProvider for RuntimeBrainProviderProxy {
+    fn provider_id(&self) -> &'static str {
+        self.current().provider_id()
+    }
+
+    fn model_id(&self) -> &str {
+        // Callers needing the live model string inspect `BrainRuntime::provider.model_id()` or
+        // the `model_id` field returned by each async operation output (`BrainVisionOutput`,
+        // `BrainWebSearchOutput`, `ModelInfo`); `&str` cannot borrow across an `RwLock`.
+        "<live-runtime-provider>"
+    }
+
+    fn capabilities(&self) -> BrainCapabilities {
+        self.current().capabilities()
+    }
+
+    fn caching_mode(&self) -> CachingMode {
+        self.current().caching_mode()
+    }
+
+    fn is_configured(&self) -> bool {
+        self.current().is_configured()
+    }
+
+    async fn current_thinking_level(&self) -> Option<String> {
+        let provider = self.current();
+        provider.current_thinking_level().await
+    }
+
+    async fn stream_round(
+        &self,
+        req: &BrainRoundRequest,
+        text_delta_tx: Option<mpsc::UnboundedSender<String>>,
+        cancel: &CancellationToken,
+    ) -> Result<BrainRoundOutput, BrainError> {
+        let provider = self.current();
+        provider.stream_round(req, text_delta_tx, cancel).await
+    }
+
+    async fn generate_text(
+        &self,
+        prompt: &str,
+        system_prompt: Option<&str>,
+        max_output_tokens: Option<u32>,
+        cancel: &CancellationToken,
+    ) -> Result<BrainTextOutput, BrainError> {
+        let provider = self.current();
+        provider
+            .generate_text(prompt, system_prompt, max_output_tokens, cancel)
+            .await
+    }
+
+    async fn generate_json(
+        &self,
+        req: &BrainJsonRequest,
+        cancel: &CancellationToken,
+    ) -> Result<BrainJsonOutput, BrainError> {
+        let provider = self.current();
+        provider.generate_json(req, cancel).await
+    }
+
+    async fn describe_image(
+        &self,
+        req: &BrainVisionRequest,
+        cancel: &CancellationToken,
+    ) -> Result<BrainVisionOutput, BrainError> {
+        let provider = self.current();
+        provider.describe_image(req, cancel).await
+    }
+
+    async fn web_search(
+        &self,
+        req: &BrainWebSearchRequest,
+        cancel: &CancellationToken,
+    ) -> Result<BrainWebSearchOutput, BrainError> {
+        let provider = self.current();
+        provider.web_search(req, cancel).await
+    }
+
+    async fn validate_model(&self) -> Result<ModelInfo, BrainError> {
+        let provider = self.current();
+        provider.validate_model().await
+    }
+}
+
 #[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn build_brain_options(cfg: &Config) -> Vec<UiBrainOption> {
     orca::config::build_brain_options(cfg)
@@ -189,8 +339,7 @@ pub(crate) fn reset_in_memory_thread_state(
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn swap_brain_live_with_env<F>(
     brain_runtime: &Arc<RwLock<BrainRuntime>>,
-    shared_brain_provider: &Arc<RwLock<Arc<dyn BrainProvider>>>,
-    live_config: &Arc<RwLock<Config>>,
+    live_config: &Arc<RwLock<Arc<Config>>>,
     startup_brain_cfg: &BrainConfig,
     startup_gemini_api_key: Option<&str>,
     custom_startup_brain: Option<&(BrainProviderKind, String)>,
@@ -215,10 +364,7 @@ where
         Err(err) => return IpcResponse::Error { message: err },
     };
 
-    let base_cfg = live_config
-        .read()
-        .unwrap_or_else(|e| e.into_inner())
-        .clone();
+    let base_cfg = Arc::clone(&*live_config.read().unwrap_or_else(|e| e.into_inner()));
     let candidate = match build_candidate_brain_config(
         &base_cfg,
         Some(startup_brain_cfg),
@@ -282,20 +428,17 @@ where
         }
     }
 
+    // Swap `(provider, orchestrator)` atomically under the single `brain_runtime` write lock so
+    // `ActionExecutor`, `DaemonBrowserBridge`, and turn orchestration can never disagree.
     {
         let mut rt = brain_runtime.write().unwrap_or_else(|e| e.into_inner());
         rt.provider = Arc::clone(&new_provider);
         rt.orchestrator = Arc::clone(&new_orchestrator);
     }
-    {
-        let mut shared = shared_brain_provider
-            .write()
-            .unwrap_or_else(|e| e.into_inner());
-        *shared = Arc::clone(&new_provider);
-    }
+    let candidate_arc = Arc::new(candidate);
     {
         let mut cfg_guard = live_config.write().unwrap_or_else(|e| e.into_inner());
-        *cfg_guard = candidate.clone();
+        *cfg_guard = Arc::clone(&candidate_arc);
     }
 
     // The newly built BrainOrchestrator starts with an empty LLM conversation history;
@@ -307,7 +450,7 @@ where
     let active_model_id = new_provider.model_id().to_string();
     let (label, _) = brain_model_display_label(&active_provider_id, &active_model_id);
     let options = build_brain_options_with_env(
-        &candidate,
+        &candidate_arc,
         Some(startup_brain_cfg),
         startup_gemini_api_key,
         custom_startup_brain,
@@ -337,7 +480,7 @@ where
 }
 
 pub(crate) async fn swap_glow_mode_live(
-    live_config: &Arc<RwLock<Config>>,
+    live_config: &Arc<RwLock<Arc<Config>>>,
     config_path: &Path,
     ui: &Arc<UiStatePublisher>,
     mode: GlowMode,
@@ -359,7 +502,9 @@ pub(crate) async fn swap_glow_mode_live(
 
     {
         let mut cfg_guard = live_config.write().unwrap_or_else(|e| e.into_inner());
-        cfg_guard.ui.glow_mode = mode;
+        let mut updated = (**cfg_guard).clone();
+        updated.ui.glow_mode = mode;
+        *cfg_guard = Arc::new(updated);
     }
     ui.set_glow_mode(mode);
     info!(glow_mode = mode.as_str(), "Updated presence glow mode live");
@@ -421,7 +566,6 @@ pub(crate) struct BrainState {
     pub(crate) startup_gemini_api_key: Option<String>,
     pub(crate) custom_startup_brain: Option<(BrainProviderKind, String)>,
     pub(crate) brain_runtime: Arc<RwLock<BrainRuntime>>,
-    pub(crate) shared_brain_provider: Arc<RwLock<Arc<dyn BrainProvider>>>,
     pub(crate) turn_gate: Arc<dyn TurnGate>,
     pub(crate) aux_decisions: Arc<dyn AuxiliaryDecisionGate>,
     pub(crate) actions: ActionExecutor,
@@ -469,9 +613,11 @@ pub(crate) struct DelegationState {
 }
 
 /// Shared runtime state owned by `orcad`, decomposed into logical domain sub-structs.
+///
+/// See the module-level **Lock Acquisition Hierarchy** in `daemon::state` for exact lock ordering
+/// invariants across all `AsyncMutex`, `RwLock`, and `Mutex` fields.
 pub(crate) struct DaemonState {
-    pub(crate) config: Config,
-    pub(crate) live_config: Arc<RwLock<Config>>,
+    pub(crate) live_config: Arc<RwLock<Arc<Config>>>,
     pub(crate) active_config_path: PathBuf,
     pub(crate) sandbox_config: SandboxConfig,
     pub(crate) session_id: String,
@@ -487,6 +633,10 @@ pub(crate) struct DaemonState {
 }
 
 impl DaemonState {
+    /// Returns a cheap `Arc<Config>` snapshot of the single canonical live configuration.
+    pub(crate) fn config_snapshot(&self) -> Arc<Config> {
+        Arc::clone(&*self.live_config.read().unwrap_or_else(|e| e.into_inner()))
+    }
     pub(crate) fn active_embedder(&self) -> Option<&Arc<dyn EmbeddingBackend>> {
         self.storage
             .embedder
@@ -546,13 +696,14 @@ impl DaemonState {
         if !self.storage.embedder.is_available() {
             return;
         }
+        let cfg = self.config_snapshot();
         let _ = spawn_background_embed_sync(
             Arc::clone(&self.storage.embedder),
             Arc::clone(&self.storage.embed_sync_busy),
             self.shutdown.clone(),
             Arc::clone(&self.shutdown_cancel),
             Some(Arc::clone(file_index)),
-            self.config.embeddings.max_embedded_files,
+            cfg.embeddings.max_embedded_files,
             batch_limit,
             None,
             0,
@@ -565,6 +716,7 @@ impl DaemonState {
         if !self.storage.embedder.is_available() {
             return;
         }
+        let cfg = self.config_snapshot();
         let _ = spawn_background_embed_sync(
             Arc::clone(&self.storage.embedder),
             Arc::clone(&self.storage.embed_sync_busy),
@@ -574,7 +726,7 @@ impl DaemonState {
             0,
             0,
             Some(self.storage.ledger.clone()),
-            self.config.embeddings.max_embedded_memories,
+            cfg.embeddings.max_embedded_memories,
             batch_limit,
             log_unchanged_as_info,
         );
@@ -656,13 +808,11 @@ impl DaemonState {
     }
 
     pub(crate) fn notify_status(&self, status: &str) {
-        if !should_send_desktop_toast(
-            &self.config.notifications,
-            is_shell_presence_plugin_present(),
-        ) {
+        let cfg = self.config_snapshot();
+        if !should_send_desktop_toast(&cfg.notifications, is_shell_presence_plugin_present()) {
             return;
         }
-        let replace_id = self.config.notifications.replace_id.to_string();
+        let replace_id = cfg.notifications.replace_id.to_string();
         let body = status.to_string();
         let sandbox_cfg = self.sandbox_config.clone();
         tokio::spawn(async move {
@@ -689,22 +839,36 @@ impl DaemonState {
         });
     }
 
-    pub(crate) fn refresh_ui_metadata(&self) {
-        self.ui.publisher.refresh_from_ledger(
-            &self.storage.ledger,
-            self.voice.wake.is_enabled(),
-            self.voice.wake.is_available(),
-        );
+    pub(crate) async fn refresh_ui_metadata_async(&self) {
+        let ui = Arc::clone(&self.ui.publisher);
+        let ledger = self.storage.ledger.clone();
+        let wake_enabled = self.voice.wake.is_enabled();
+        let wake_available = self.voice.wake.is_available();
+        let _ = tokio::task::spawn_blocking(move || {
+            ui.refresh_from_ledger(&ledger, wake_enabled, wake_available);
+        })
+        .await;
     }
 
-    pub(crate) fn refresh_ui_jobs(&self) {
-        let active = self.delegation.jobs.active_jobs().unwrap_or_default();
-        let recent = self
-            .delegation
-            .jobs
-            .recent_terminal_jobs(MAX_RECENT_JOBS)
-            .unwrap_or_default();
-        self.ui.publisher.update_jobs(&active, &recent);
+    pub(crate) async fn refresh_ui_jobs_async(&self) {
+        let jobs = self.delegation.jobs.clone();
+        let ui = Arc::clone(&self.ui.publisher);
+        let _ = tokio::task::spawn_blocking(move || {
+            let active = jobs.active_jobs().unwrap_or_default();
+            let recent = jobs
+                .recent_terminal_jobs(MAX_RECENT_JOBS)
+                .unwrap_or_default();
+            ui.update_jobs(&active, &recent);
+        })
+        .await;
+    }
+
+    pub(crate) async fn get_job_async(&self, job_id: Option<String>) -> Result<JobDetail, String> {
+        let jobs = self.delegation.jobs.clone();
+        tokio::task::spawn_blocking(move || jobs.get_job(job_id.as_deref()))
+            .await
+            .map_err(|e| format!("get_job task failed: {e}"))?
+            .map_err(|e| e.to_string())
     }
 
     pub(crate) fn sync_ui_surfaces(&self) {
@@ -719,9 +883,10 @@ impl DaemonState {
         &self,
         window_days: Option<u32>,
     ) -> Result<UsageReport, String> {
+        let cfg = self.config_snapshot();
         let ledger = self.storage.ledger.clone();
-        let pricing = self.config.usage.clone();
-        let privacy_mode = self.config.ledger.privacy_mode;
+        let pricing = cfg.usage.clone();
+        let privacy_mode = cfg.ledger.privacy_mode;
         tokio::task::spawn_blocking(move || {
             let since = window_since_utc(window_days, Utc::now());
             let raw = ledger
@@ -741,18 +906,19 @@ impl DaemonState {
     }
 
     pub(crate) async fn refresh_usage_summary(&self) {
+        let cfg = self.config_snapshot();
         let ledger = self.storage.ledger.clone();
         let timers = self.ui.timers.clone();
         let ui = Arc::clone(&self.ui.publisher);
-        let pricing = self.config.usage.clone();
-        let privacy_mode = self.config.ledger.privacy_mode;
+        let pricing = cfg.usage.clone();
+        let privacy_mode = cfg.ledger.privacy_mode;
         let _ = tokio::task::spawn_blocking(move || {
             refresh_usage_summary_for(&ledger, &timers, &ui, &pricing, privacy_mode);
         })
         .await;
     }
 
-    pub(crate) fn record_api_usage_best_effort(
+    pub(crate) async fn record_api_usage_async(
         &self,
         kind: &str,
         model_id: &str,
@@ -760,15 +926,21 @@ impl DaemonState {
         completion_tokens: i64,
         latency_ms: Option<i64>,
     ) {
-        if let Err(err) = self.storage.ledger.record_api_usage(
-            kind,
-            model_id,
-            prompt_tokens,
-            completion_tokens,
-            latency_ms,
-        ) {
-            debug!(kind, error = %err, "Failed to record api_usage row");
-        }
+        let ledger = self.storage.ledger.clone();
+        let kind_owned = kind.to_string();
+        let model_owned = model_id.to_string();
+        let _ = tokio::task::spawn_blocking(move || {
+            if let Err(err) = ledger.record_api_usage(
+                &kind_owned,
+                &model_owned,
+                prompt_tokens,
+                completion_tokens,
+                latency_ms,
+            ) {
+                debug!(kind = %kind_owned, error = %err, "Failed to record api_usage row");
+            }
+        })
+        .await;
     }
 
     pub(crate) async fn apply_worktree_job(
@@ -810,29 +982,14 @@ impl DaemonState {
             .note_job_announced(job_id);
     }
 
-    pub(crate) fn recent_prior_job_hints(&self) -> Vec<PriorJobHint> {
-        let mut out: Vec<PriorJobHint> = Vec::with_capacity(MAX_PRIOR_CONTEXT_JOBS);
-        if let Ok(active) = self.delegation.jobs.active_jobs() {
-            for j in active {
-                if out.len() >= MAX_PRIOR_CONTEXT_JOBS {
-                    return out;
-                }
-                out.push(PriorJobHint {
-                    id: j.id,
-                    title: j.title,
-                    status: j.status,
-                });
-            }
-        }
-        if out.len() < MAX_PRIOR_CONTEXT_JOBS {
-            if let Ok(recent) = self
-                .delegation
-                .jobs
-                .recent_terminal_jobs(MAX_PRIOR_CONTEXT_JOBS - out.len())
-            {
-                for j in recent {
+    pub(crate) async fn recent_prior_job_hints_async(&self) -> Vec<PriorJobHint> {
+        let jobs = self.delegation.jobs.clone();
+        tokio::task::spawn_blocking(move || {
+            let mut out: Vec<PriorJobHint> = Vec::with_capacity(MAX_PRIOR_CONTEXT_JOBS);
+            if let Ok(active) = jobs.active_jobs() {
+                for j in active {
                     if out.len() >= MAX_PRIOR_CONTEXT_JOBS {
-                        break;
+                        return out;
                     }
                     out.push(PriorJobHint {
                         id: j.id,
@@ -841,8 +998,24 @@ impl DaemonState {
                     });
                 }
             }
-        }
-        out
+            if out.len() < MAX_PRIOR_CONTEXT_JOBS {
+                if let Ok(recent) = jobs.recent_terminal_jobs(MAX_PRIOR_CONTEXT_JOBS - out.len()) {
+                    for j in recent {
+                        if out.len() >= MAX_PRIOR_CONTEXT_JOBS {
+                            break;
+                        }
+                        out.push(PriorJobHint {
+                            id: j.id,
+                            title: j.title,
+                            status: j.status,
+                        });
+                    }
+                }
+            }
+            out
+        })
+        .await
+        .unwrap_or_default()
     }
 
     pub(crate) fn cancel_thread_expiry_timer(&self) {
@@ -858,7 +1031,7 @@ impl DaemonState {
     }
 
     pub(crate) fn schedule_thread_expiry(&self) {
-        let idle_secs = self.config.gemini.thread_idle_secs;
+        let idle_secs = self.config_snapshot().gemini.thread_idle_secs;
         let cancel = CancellationToken::new();
         {
             let mut guard = self
@@ -952,16 +1125,9 @@ impl DaemonState {
         )
     }
 
-    pub(crate) fn current_config_snapshot(&self) -> Config {
-        self.live_config
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone()
-    }
-
     pub(crate) fn handle_brain_status(&self) -> IpcResponse {
         let provider = self.current_brain_provider();
-        let cfg = self.current_config_snapshot();
+        let cfg = self.config_snapshot();
         let provider_id = provider.provider_id().to_string();
         let model_id = provider.model_id().to_string();
         let (label, _) = brain_model_display_label(&provider_id, &model_id);
@@ -990,7 +1156,6 @@ impl DaemonState {
         let _swap_guard = self.config_swap_lock.lock().await;
         swap_brain_live_with_env(
             &self.brain.brain_runtime,
-            &self.brain.shared_brain_provider,
             &self.live_config,
             &self.brain.startup_brain_cfg,
             self.brain.startup_gemini_api_key.as_deref(),
@@ -1008,12 +1173,7 @@ impl DaemonState {
     }
 
     pub(crate) fn handle_glow_status(&self) -> IpcResponse {
-        let mode = self
-            .live_config
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .ui
-            .glow_mode;
+        let mode = self.config_snapshot().ui.glow_mode;
         IpcResponse::GlowStatus { mode }
     }
 
@@ -1028,7 +1188,7 @@ impl DaemonState {
         .await
     }
 
-    pub(crate) fn status(&self) -> DaemonStatus {
+    pub(crate) async fn status_async(&self) -> DaemonStatus {
         let mut wake_note = self.voice.wake.status_note();
         if wake_note.is_none() {
             if let Some(model) = self.voice.wake.active_model_name() {
@@ -1041,13 +1201,20 @@ impl DaemonState {
         };
         let embeddings_available = self.storage.embedder_onnx.is_available();
         let embeddings_loaded = self.storage.embedder_onnx.is_loaded();
-        let embeddings_vectors_total = self
-            .storage
-            .file_index
-            .as_ref()
-            .map(|idx| idx.embedded_count())
-            .unwrap_or(0)
-            .saturating_add(self.storage.ledger.embedded_memory_count().unwrap_or(0));
+        let file_index = self.storage.file_index.clone();
+        let ledger = self.storage.ledger.clone();
+        let jobs = self.delegation.jobs.clone();
+        let (embeddings_vectors_total, active_jobs) = tokio::task::spawn_blocking(move || {
+            let file_embedded = file_index
+                .as_ref()
+                .map(|idx| idx.embedded_count())
+                .unwrap_or(0);
+            let mem_embedded = ledger.embedded_memory_count().unwrap_or(0);
+            let active_jobs = jobs.active_jobs().map(|v| v.len()).unwrap_or(0);
+            (file_embedded.saturating_add(mem_embedded), active_jobs)
+        })
+        .await
+        .unwrap_or((0, 0));
         let brain_provider = self.current_brain_provider();
         DaemonStatus {
             protocol_version: IPC_PROTOCOL_VERSION,
@@ -1067,12 +1234,7 @@ impl DaemonState {
             gemini_model: brain_provider.model_id().to_string(),
             gemini_configured: brain_provider.is_configured(),
             turns_this_session: self.brain.turns_this_session.load(Ordering::Relaxed),
-            active_jobs: self
-                .delegation
-                .jobs
-                .active_jobs()
-                .map(|v| v.len())
-                .unwrap_or(0),
+            active_jobs,
             active_thread_turns: self
                 .brain
                 .session

@@ -49,11 +49,20 @@ pub enum UrlApprovalRequest {
         goal: Option<String>,
     },
     /// Same-origin `browser_act` (without `start_url` or `new_tab`) invoked after
-    /// `browser_read_page` tainted the turn with `BROWSER_CONTENT` only.
+    /// `browser_read_page`, `browser_act`, or `browser_badges(click)` tainted the turn with
+    /// `BROWSER_CONTENT` only.
     PostReadBrowserAct {
         origin: String,
         domain: String,
         goal: String,
+        tab_id: Option<i64>,
+    },
+    /// Same-origin `browser_badges(action="click")` invoked after `BROWSER_CONTENT` taint on the
+    /// exact active/pinned browser tab and origin with zero non-browser taint.
+    PostReadBrowserBadgeClick {
+        origin: String,
+        domain: String,
+        badge_num: u32,
         tab_id: Option<i64>,
     },
 }

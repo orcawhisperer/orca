@@ -128,10 +128,12 @@ impl TaintFlags {
     pub const CLIPBOARD: Self = Self(1 << 0);
     /// Untrusted delegated-job output read via `get_job_details`.
     pub const JOB_OUTPUT: Self = Self(1 << 1);
-    /// Browser navigation or tab switch (`browser_navigate`, `browser_switch_tab`).
+    /// Browser navigation, tab switch, or badge overlay (`browser_navigate`, `browser_switch_tab`,
+    /// `browser_badges(action="show" | "hide")`).
     pub const BROWSER_NAV: Self = Self(1 << 2);
     /// Untrusted browser page/tab/DOM/media content (`browser_read_page`, `browser_list_tabs`,
-    /// `browser_act`, `browser_badges`, `browser_copy_page`, `browser_media`, `browser_tab_control`).
+    /// `browser_act`, `browser_badges(action="click")`, `browser_copy_page`, `browser_media`,
+    /// `browser_tab_control`).
     pub const BROWSER_CONTENT: Self = Self(1 << 3);
     /// Untrusted screen capture analysis via `screen_inspect`.
     pub const SCREEN: Self = Self(1 << 4);
@@ -482,6 +484,9 @@ pub enum ToolTaintRule {
     /// `browser_act`: `BROWSER_NAV | BROWSER_CONTENT` on `ok == true` OR when structured
     /// untrusted page metadata is present (`data.is_some()`).
     BrowserAct,
+    /// `browser_badges`: `show` / `hide` produce `BROWSER_NAV` on `ok == true`; `click` (or any
+    /// other/missing action, fail-closed) produces `BROWSER_NAV | BROWSER_CONTENT` on `ok == true`.
+    BrowserBadges,
     /// `file_find`: `FILE_METADATA` when `count > 0` / non-empty `hits` / missing hit fields;
     /// escalates to `FILE_METADATA | LOCAL_CONTENT` when `search_content == true` or snippets exist.
     FileFind,
@@ -1419,7 +1424,7 @@ pub const TOOL_REGISTRY: &[ToolRegistryEntry] = &[
         privacy_sensitive: true,
         backend: ToolBackend::Browser,
         tainting: true,
-        taint_rule: ToolTaintRule::BrowserContent,
+        taint_rule: ToolTaintRule::BrowserBadges,
         batch_isolation: BatchIsolation::Browser,
         browser_content: true,
         allowed_under_browser_taint: false,
@@ -2632,6 +2637,21 @@ pub fn classify_tool_call_taint(
                 TaintFlags::NONE
             }
         }
+        Some(ToolTaintRule::BrowserBadges) => {
+            if !ok {
+                TaintFlags::NONE
+            } else {
+                let action = args
+                    .get("action")
+                    .and_then(Value::as_str)
+                    .map(|s| s.trim().to_ascii_lowercase());
+                if matches!(action.as_deref(), Some("show" | "hide")) {
+                    TaintFlags::BROWSER_NAV
+                } else {
+                    TaintFlags::BROWSER_NAV | TaintFlags::BROWSER_CONTENT
+                }
+            }
+        }
         Some(ToolTaintRule::FileFind) => {
             if !ok {
                 TaintFlags::NONE
@@ -2798,19 +2818,58 @@ pub enum InteractivePolicyChallenge {
         goal: Option<String>,
     },
     /// Same-origin `browser_act` (without `start_url` or `new_tab`) invoked after
-    /// `browser_read_page` on the exact active browser origin with zero non-browser taint.
+    /// `browser_read_page`, `browser_act`, or `browser_badges(click)` on the exact active/pinned
+    /// browser origin with zero non-browser taint.
     PostReadSameOriginBrowserAct {
         origin: String,
         domain: String,
         goal: String,
         tab_id: Option<i64>,
     },
+    /// Same-origin `browser_badges(action="click")` invoked after `BROWSER_CONTENT` taint on the
+    /// exact active/pinned browser tab and origin with zero non-browser taint.
+    PostContentSameOriginBadgeClick {
+        origin: String,
+        domain: String,
+        badge_num: u32,
+        tab_id: Option<i64>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct ReadPageContext {
+struct BrowserContentContext {
     tab_id: Option<i64>,
     origin: String,
+}
+
+fn browser_badges_action(args: &Value) -> Option<String> {
+    args.get("action")
+        .and_then(Value::as_str)
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+}
+
+fn same_origin_or_www(a: &str, b: &str) -> bool {
+    if a == b {
+        return !a.is_empty();
+    }
+    let (Ok(ua), Ok(ub)) = (Url::parse(a), Url::parse(b)) else {
+        return false;
+    };
+    if ua.scheme() != ub.scheme() || ua.port_or_known_default() != ub.port_or_known_default() {
+        return false;
+    }
+    let (Some(ha), Some(hb)) = (ua.host_str(), ub.host_str()) else {
+        return false;
+    };
+    let ha = ha.trim_end_matches('.').to_ascii_lowercase();
+    let hb = hb.trim_end_matches('.').to_ascii_lowercase();
+    if ha.is_empty() || hb.is_empty() {
+        return false;
+    }
+    let bare_a = ha.strip_prefix("www.").unwrap_or(&ha);
+    let bare_b = hb.strip_prefix("www.").unwrap_or(&hb);
+    bare_a == bare_b && bare_a.contains('.')
 }
 
 const MAX_TURN_APPROVED_URL_HOSTS: usize = 16;
@@ -2847,8 +2906,9 @@ pub struct LlmTurnPolicy {
     single_safe_file_find_path: std::sync::Mutex<Option<String>>,
     pinned_browser_tab_id: std::sync::Mutex<Option<i64>>,
     pinned_browser_origin: std::sync::Mutex<Option<String>>,
-    read_page_context: std::sync::Mutex<Option<ReadPageContext>>,
+    browser_content_context: std::sync::Mutex<Option<BrowserContentContext>>,
     saw_non_read_browser_content: AtomicBool,
+    post_content_browser_approval_used: AtomicBool,
     prior_turn_refused_pinned_tab: AtomicBool,
     saw_pinned_tab_refusal: AtomicBool,
     parallel_batch_depth: AtomicUsize,
@@ -3066,8 +3126,9 @@ impl LlmTurnPolicy {
             single_safe_file_find_path: std::sync::Mutex::new(None),
             pinned_browser_tab_id: std::sync::Mutex::new(None),
             pinned_browser_origin: std::sync::Mutex::new(None),
-            read_page_context: std::sync::Mutex::new(None),
+            browser_content_context: std::sync::Mutex::new(None),
             saw_non_read_browser_content: AtomicBool::new(false),
+            post_content_browser_approval_used: AtomicBool::new(false),
             prior_turn_refused_pinned_tab: AtomicBool::new(false),
             saw_pinned_tab_refusal: AtomicBool::new(false),
             parallel_batch_depth: AtomicUsize::new(0),
@@ -3106,15 +3167,17 @@ impl LlmTurnPolicy {
         ParallelBatchPolicy::from_calls(calls)
     }
 
-    /// Pins a follow-up `browser_act` tab ID (and its origin) when a `browser_navigate` or
-    /// `browser_switch_tab` result succeeded and reported a `tab_id`.
+    /// Pins a follow-up `browser_act` / `browser_badges(click)` tab ID (and its origin) when a
+    /// `browser_navigate`, `browser_switch_tab`, or `browser_badges(action="show")` result
+    /// succeeded and reported `tab_id` / `origin`.
     pub fn maybe_pin_browser_tab_from_result(&self, result: &ToolResult) {
-        if result.ok
-            && matches!(
+        let should_pin = result.ok
+            && (matches!(
                 result.name.as_str(),
                 "browser_navigate" | "browser_switch_tab"
-            )
-        {
+            ) || (result.name == "browser_badges"
+                && browser_badges_action(&result.args).as_deref() == Some("show")));
+        if should_pin {
             if let Some(d) = result.data.as_ref() {
                 if let Some(tid) = d.get("tab_id").and_then(Value::as_i64) {
                     self.pin_browser_tab(tid);
@@ -3132,6 +3195,13 @@ impl LlmTurnPolicy {
                 }
             }
         }
+    }
+
+    /// Records that the single allowed post-`BROWSER_CONTENT` interactive approval overlay for
+    /// this turn has been granted, preventing unbounded approval re-prompts in the same turn.
+    pub fn record_post_content_browser_approval(&self) {
+        self.post_content_browser_approval_used
+            .store(true, Ordering::SeqCst);
     }
 
     /// Builder variant marking whether the immediately preceding turn refused closing a pinned tab.
@@ -3368,6 +3438,8 @@ impl LlmTurnPolicy {
     }
 
     fn apply_tool_result_observation(&self, call: &ToolCall, result: &ToolResult) {
+        self.maybe_pin_browser_tab_from_result(result);
+
         let produced =
             classify_tool_call_taint(&result.name, &call.args, result.data.as_ref(), result.ok);
         let prev_taint = if produced.is_empty() {
@@ -3377,6 +3449,7 @@ impl LlmTurnPolicy {
         };
 
         if produced.contains(TaintFlags::BROWSER_CONTENT) {
+            let mut observed_ctx: Option<(Option<i64>, String, bool)> = None;
             if result.name == "browser_read_page" && result.ok {
                 let read_origin = result
                     .data
@@ -3390,38 +3463,128 @@ impl LlmTurnPolicy {
                     .as_ref()
                     .and_then(|d| d.get("tab_id"))
                     .and_then(Value::as_i64);
-                let mut guard = self
-                    .read_page_context
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner());
-                match (read_origin, guard.as_ref()) {
-                    (Some(origin), None) => {
-                        *guard = Some(ReadPageContext {
-                            tab_id: read_tab_id,
-                            origin,
-                        });
-                    }
-                    (Some(origin), Some(prev)) if prev.origin == origin => {
-                        if let Some(tid) = read_tab_id {
-                            *guard = Some(ReadPageContext {
-                                tab_id: Some(tid),
-                                origin,
-                            });
+                if let Some(origin) = read_origin {
+                    observed_ctx = Some((read_tab_id, origin, false));
+                }
+            } else if result.name == "browser_act" {
+                let aborted_injection = result
+                    .data
+                    .as_ref()
+                    .and_then(|d| d.get("aborted_injection"))
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false)
+                    || result
+                        .data
+                        .as_ref()
+                        .and_then(|d| d.get("status"))
+                        .and_then(Value::as_str)
+                        .is_some_and(|s| s.eq_ignore_ascii_case("injection_aborted"));
+                if !aborted_injection {
+                    let act_origin = result
+                        .data
+                        .as_ref()
+                        .and_then(|d| d.get("final_origin").or_else(|| d.get("origin")))
+                        .and_then(Value::as_str)
+                        .map(origin_from_url)
+                        .filter(|o| !o.is_empty());
+                    let act_tab_id = result
+                        .data
+                        .as_ref()
+                        .and_then(|d| d.get("tab_id"))
+                        .and_then(Value::as_i64)
+                        .or_else(|| call.args.get("tab_id").and_then(Value::as_i64))
+                        .or_else(|| self.pinned_browser_tab());
+                    let start_url_origin = call
+                        .args
+                        .get("start_url")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(origin_from_url)
+                        .filter(|o| !o.is_empty());
+                    if let Some(origin) = act_origin {
+                        let origin_allowed = match start_url_origin.as_deref() {
+                            Some(start_orig) => same_origin_or_www(&origin, start_orig),
+                            None => self
+                                .pinned_browser_origin()
+                                .or_else(|| self.active_browser_origin.clone())
+                                .as_deref()
+                                .is_none_or(|exp| same_origin_or_www(&origin, exp)),
+                        };
+                        if origin_allowed {
+                            observed_ctx = Some((act_tab_id, origin, start_url_origin.is_some()));
                         }
                     }
-                    _ => {
-                        *guard = None;
-                        self.saw_non_read_browser_content
-                            .store(true, Ordering::SeqCst);
+                }
+            } else if result.name == "browser_badges"
+                && result.ok
+                && browser_badges_action(&call.args).as_deref() == Some("click")
+            {
+                let click_origin = result
+                    .data
+                    .as_ref()
+                    .and_then(|d| d.get("origin"))
+                    .and_then(Value::as_str)
+                    .map(origin_from_url)
+                    .filter(|o| !o.is_empty());
+                let click_tab_id = result
+                    .data
+                    .as_ref()
+                    .and_then(|d| d.get("tab_id"))
+                    .and_then(Value::as_i64)
+                    .or_else(|| call.args.get("tab_id").and_then(Value::as_i64))
+                    .or_else(|| self.pinned_browser_tab());
+                if let Some(origin) = click_origin {
+                    let origin_allowed = self
+                        .pinned_browser_origin()
+                        .or_else(|| self.active_browser_origin.clone())
+                        .as_deref()
+                        .is_none_or(|exp| same_origin_or_www(&origin, exp));
+                    if origin_allowed {
+                        observed_ctx = Some((click_tab_id, origin, false));
                     }
                 }
-            } else {
-                self.saw_non_read_browser_content
-                    .store(true, Ordering::SeqCst);
-                *self
-                    .read_page_context
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner()) = None;
+            }
+
+            let pinned_tab = self.pinned_browser_tab();
+            let mut guard = self
+                .browser_content_context
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            match (observed_ctx, guard.as_ref()) {
+                (Some((tab_id, origin, update_pinned_origin)), None)
+                    if pinned_tab.zip(tab_id).is_none_or(|(p, t)| p == t) =>
+                {
+                    if update_pinned_origin {
+                        *self
+                            .pinned_browser_origin
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner()) = Some(origin.clone());
+                    }
+                    *guard = Some(BrowserContentContext { tab_id, origin });
+                }
+                (Some((tab_id, origin, update_pinned_origin)), Some(prev))
+                    if same_origin_or_www(&prev.origin, &origin)
+                        && pinned_tab.zip(tab_id).is_none_or(|(p, t)| p == t)
+                        && prev.tab_id.zip(tab_id).is_none_or(|(p, t)| p == t) =>
+                {
+                    if update_pinned_origin {
+                        *self
+                            .pinned_browser_origin
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner()) = Some(origin.clone());
+                    }
+                    let merged_tab = tab_id.or(prev.tab_id);
+                    *guard = Some(BrowserContentContext {
+                        tab_id: merged_tab,
+                        origin,
+                    });
+                }
+                _ => {
+                    *guard = None;
+                    self.saw_non_read_browser_content
+                        .store(true, Ordering::SeqCst);
+                }
             }
         }
 
@@ -3498,8 +3661,9 @@ impl LlmTurnPolicy {
         !self.taint_flags().is_empty()
     }
 
-    /// Pins a follow-up `browser_act` after `browser_navigate` or `browser_switch_tab` to the
-    /// exact navigated/switched `tab_id` so the LLM cannot hop to an arbitrary unpinned tab.
+    /// Pins a follow-up `browser_act` or `browser_badges(action="click")` after
+    /// `browser_navigate`, `browser_switch_tab`, or `browser_badges(action="show")` to the
+    /// exact `tab_id` so the LLM cannot hop to an arbitrary unpinned tab.
     pub fn pin_browser_tab(&self, tab_id: i64) {
         *self
             .pinned_browser_tab_id
@@ -3514,8 +3678,9 @@ impl LlmTurnPolicy {
             .unwrap_or_else(|e| e.into_inner())
     }
 
-    /// Returns the normalized `http`/`https` origin pinned by a prior `browser_navigate` or
-    /// `browser_switch_tab` in this turn, if any.
+    /// Returns the normalized `http`/`https` origin pinned by a prior `browser_navigate`,
+    /// `browser_switch_tab`, `browser_badges(action="show")`, or authorized `browser_act(start_url)`
+    /// in this turn, if any.
     pub fn pinned_browser_origin(&self) -> Option<String> {
         self.pinned_browser_origin
             .lock()
@@ -3523,18 +3688,19 @@ impl LlmTurnPolicy {
             .clone()
     }
 
-    /// Classifies whether a denied LLM tool call falls into one of the two narrowly-scoped
+    /// Classifies whether a denied LLM tool call falls into one of the narrowly-scoped
     /// interactive human-approval gates:
     /// 1. Clean untainted `open_url` / `browser_navigate` / `browser_act(start_url=...)`
     ///    failing ONLY the unmentioned-host check (strictly `http`/`https`, zero credentials).
-    /// 2. Same-origin `browser_act` (without `start_url` or `new_tab`) invoked after
-    ///    `browser_read_page` on the exact active/pinned browser origin with ZERO non-browser
-    ///    taint (`CLIPBOARD`, `JOB_OUTPUT`, `SCREEN`, `WEB_SEARCH`, `LOCAL_CONTENT`,
-    ///    `FILE_METADATA`).
+    /// 2. Same-origin `browser_act` (without `start_url` or `new_tab`) or same-tab
+    ///    `browser_badges(action="click")` invoked after `BROWSER_CONTENT` taint from
+    ///    `browser_read_page`, `browser_act`, or `browser_badges(action="click")` on the exact
+    ///    active/pinned tab and origin with ZERO non-browser taint (`CLIPBOARD`, `JOB_OUTPUT`,
+    ///    `SCREEN`, `WEB_SEARCH`, `LOCAL_CONTENT`, `FILE_METADATA`), capped at once per turn.
     ///
     /// Returns `None` for every hard-blocked condition so non-`http`/`https` schemes, embedded
-    /// credentials, unknown/disallowed tools, cross-origin `start_url`, and exfiltration taint
-    /// NEVER trigger an approval overlay.
+    /// credentials, unknown/disallowed tools, cross-origin `start_url`, cross-tab mismatches,
+    /// prompt-injection aborts, and exfiltration taint NEVER trigger an approval overlay.
     pub fn classify_interactive_challenge(
         &self,
         call: &ToolCall,
@@ -3609,47 +3775,70 @@ impl LlmTurnPolicy {
             });
         }
 
-        // Case 2: Same-origin `browser_act` (without `start_url` or `new_tab`) after
-        // `browser_read_page` with ZERO non-browser taint.
-        if call.name != "browser_act" {
+        // Case 2: Same-origin `browser_act` (without `start_url` or `new_tab`) OR same-tab
+        // `browser_badges(action="click")` after `BROWSER_CONTENT` taint with ZERO non-browser
+        // taint (at most once per turn).
+        let is_browser_act = call.name == "browser_act";
+        let is_badge_click = call.name == "browser_badges"
+            && browser_badges_action(&call.args).as_deref() == Some("click");
+        if !is_browser_act && !is_badge_click {
             return None;
         }
         let non_browser_bits = taint.bits() & !TaintFlags::BROWSER_ANY.bits();
         if !taint.contains(TaintFlags::BROWSER_CONTENT) || non_browser_bits != 0 {
             return None;
         }
-        if self.saw_non_read_browser_content.load(Ordering::SeqCst) {
-            return None;
-        }
-        if call
-            .args
-            .get("new_tab")
-            .and_then(Value::as_bool)
-            .unwrap_or(false)
+        if self.saw_non_read_browser_content.load(Ordering::SeqCst)
+            || self
+                .post_content_browser_approval_used
+                .load(Ordering::SeqCst)
         {
             return None;
         }
-        if call
-            .args
-            .get("start_url")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .is_some_and(|s| !s.is_empty())
-        {
-            return None;
-        }
-        let goal = call
-            .args
-            .get("goal")
-            .and_then(Value::as_str)
-            .and_then(|g| validate_job_text(g).ok())?;
 
-        let read_ctx = self
-            .read_page_context
+        let badge_num = if is_badge_click {
+            let n = call.args.get("num").and_then(Value::as_i64)?;
+            if !(1..=200).contains(&n) {
+                return None;
+            }
+            Some(n as u32)
+        } else {
+            None
+        };
+        let goal = if is_browser_act {
+            if call
+                .args
+                .get("new_tab")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+            {
+                return None;
+            }
+            if call
+                .args
+                .get("start_url")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .is_some_and(|s| !s.is_empty())
+            {
+                return None;
+            }
+            Some(
+                call.args
+                    .get("goal")
+                    .and_then(Value::as_str)
+                    .and_then(|g| validate_job_text(g).ok())?,
+            )
+        } else {
+            None
+        };
+
+        let content_ctx = self
+            .browser_content_context
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone()?;
-        if read_ctx.origin.is_empty() {
+        if content_ctx.origin.is_empty() {
             return None;
         }
 
@@ -3657,15 +3846,15 @@ impl LlmTurnPolicy {
             .pinned_browser_origin()
             .or_else(|| self.active_browser_origin.clone());
         if let Some(expected) = expected_origin.as_deref() {
-            if expected.is_empty() || expected != read_ctx.origin {
+            if expected.is_empty() || !same_origin_or_www(expected, &content_ctx.origin) {
                 return None;
             }
         }
 
         let requested_tab = call.args.get("tab_id").and_then(Value::as_i64);
         let pinned_tab = self.pinned_browser_tab();
-        if let (Some(pinned), Some(read_tid)) = (pinned_tab, read_ctx.tab_id) {
-            if pinned != read_tid {
+        if let (Some(pinned), Some(ctx_tid)) = (pinned_tab, content_ctx.tab_id) {
+            if pinned != ctx_tid {
                 return None;
             }
         }
@@ -3676,15 +3865,15 @@ impl LlmTurnPolicy {
                 }
             }
         }
-        if let Some(read_tid) = read_ctx.tab_id {
+        if let Some(ctx_tid) = content_ctx.tab_id {
             if let Some(req) = requested_tab {
-                if req != read_tid {
+                if req != ctx_tid {
                     return None;
                 }
             }
         }
 
-        let parsed_origin = Url::parse(&read_ctx.origin).ok()?;
+        let parsed_origin = Url::parse(&content_ctx.origin).ok()?;
         if !matches!(parsed_origin.scheme(), "http" | "https") {
             return None;
         }
@@ -3696,13 +3885,24 @@ impl LlmTurnPolicy {
         if domain.is_empty() {
             return None;
         }
-        let effective_tab_id = pinned_tab.or(read_ctx.tab_id);
-        Some(InteractivePolicyChallenge::PostReadSameOriginBrowserAct {
-            origin: read_ctx.origin,
-            domain,
-            goal,
-            tab_id: effective_tab_id,
-        })
+        let effective_tab_id = pinned_tab.or(content_ctx.tab_id);
+        if let Some(num) = badge_num {
+            Some(
+                InteractivePolicyChallenge::PostContentSameOriginBadgeClick {
+                    origin: content_ctx.origin,
+                    domain,
+                    badge_num: num,
+                    tab_id: effective_tab_id,
+                },
+            )
+        } else {
+            Some(InteractivePolicyChallenge::PostReadSameOriginBrowserAct {
+                origin: content_ctx.origin,
+                domain,
+                goal: goal?,
+                tab_id: effective_tab_id,
+            })
+        }
     }
 
     /// Returns `true` only when BOTH the raw user transcript contains explicit edit/fix/build/change
@@ -3785,7 +3985,8 @@ impl LlmTurnPolicy {
 
         // 1. Browser taint guard (`BROWSER_NAV | BROWSER_CONTENT`):
         //    allow only `allowed_under_browser_taint` tools, plus a single pinned `browser_act`
-        //    (without `start_url` or `new_tab`) when ONLY `BROWSER_NAV` (not `BROWSER_CONTENT`) is set.
+        //    (without `start_url` or `new_tab`) or pinned `browser_badges(action="click")` when
+        //    ONLY `BROWSER_NAV` (not `BROWSER_CONTENT`) is set.
         if taint.intersects(TaintFlags::BROWSER_ANY) && !is_allowed_under_browser_taint(&call.name)
         {
             let allow_post_nav_act = call.name == "browser_act"
@@ -3801,7 +4002,10 @@ impl LlmTurnPolicy {
                     .and_then(Value::as_str)
                     .map(str::trim)
                     .is_none_or(str::is_empty);
-            if !allow_post_nav_act {
+            let allow_post_nav_badge_click = call.name == "browser_badges"
+                && browser_badges_action(&call.args).as_deref() == Some("click")
+                && !taint.contains(TaintFlags::BROWSER_CONTENT);
+            if !allow_post_nav_act && !allow_post_nav_badge_click {
                 warn!(
                     tool = %call.name,
                     "Blocked LLM tool call after untrusted browser content was read in the same turn"
@@ -3815,12 +4019,14 @@ impl LlmTurnPolicy {
                 if let Some(requested_tab) = call.args.get("tab_id").and_then(Value::as_i64) {
                     if requested_tab != pinned {
                         warn!(
+                            tool = %call.name,
                             pinned_tab_id = pinned,
                             requested_tab_id = requested_tab,
-                            "Blocked LLM browser_act targeting unpinned tab_id after navigate/switch_tab"
+                            "Blocked LLM browser tool targeting unpinned tab_id after nav/badges"
                         );
                         return Err(format!(
-                            "Policy denied: browser_act is pinned to tab_id {pinned} (cannot target tab_id {requested_tab})."
+                            "Policy denied: {} is pinned to tab_id {pinned} (cannot target tab_id {requested_tab}).",
+                            call.name
                         ));
                     }
                 }
@@ -3973,6 +4179,25 @@ impl LlmTurnPolicy {
                 &self.allowed_url_hosts,
                 &approved,
             )?;
+        }
+
+        if call.name == "browser_badges"
+            && browser_badges_action(&call.args).as_deref() == Some("click")
+        {
+            if let Some(pinned) = self.pinned_browser_tab() {
+                if let Some(requested_tab) = call.args.get("tab_id").and_then(Value::as_i64) {
+                    if requested_tab != pinned {
+                        warn!(
+                            pinned_tab_id = pinned,
+                            requested_tab_id = requested_tab,
+                            "Blocked LLM browser_badges(click) targeting unpinned tab_id"
+                        );
+                        return Err(format!(
+                            "Policy denied: browser_badges is pinned to tab_id {pinned} (cannot target tab_id {requested_tab})."
+                        ));
+                    }
+                }
+            }
         }
 
         if call.name == "browser_act" {
@@ -7265,6 +7490,14 @@ mod tests {
                 args: json!({ "goal": "scroll down" }),
             },
             ToolCall {
+                name: "browser_badges".into(),
+                args: json!({ "action": "click", "num": 1 }),
+            },
+            ToolCall {
+                name: "browser_badges".into(),
+                args: json!({ "action": "show" }),
+            },
+            ToolCall {
                 name: "browser_read_page".into(),
                 args: json!({}),
             },
@@ -7836,5 +8069,380 @@ mod tests {
             args: json!({ "url": "https://manage.example-airline.example/AB12CD" }),
         };
         assert!(p_normal.check_tool_call(&sub_call).is_ok());
+    }
+
+    #[test]
+    fn browser_badges_show_pins_tab_allows_click_and_blocks_sinks_and_cross_tab() {
+        // 1. Canonical taint classification: show/hide -> BROWSER_NAV; click/unknown -> BROWSER_NAV | BROWSER_CONTENT.
+        assert_eq!(
+            classify_tool_call_taint("browser_badges", &json!({ "action": "show" }), None, true),
+            TaintFlags::BROWSER_NAV
+        );
+        assert_eq!(
+            classify_tool_call_taint("browser_badges", &json!({ "action": "hide" }), None, true),
+            TaintFlags::BROWSER_NAV
+        );
+        assert_eq!(
+            classify_tool_call_taint(
+                "browser_badges",
+                &json!({ "action": "click", "num": 2 }),
+                None,
+                true
+            ),
+            TaintFlags::BROWSER_NAV | TaintFlags::BROWSER_CONTENT
+        );
+        assert_eq!(
+            classify_tool_call_taint("browser_badges", &json!({}), None, true),
+            TaintFlags::BROWSER_NAV | TaintFlags::BROWSER_CONTENT
+        );
+
+        // 2. Observing `browser_badges(show)` sets BROWSER_NAV (NOT BROWSER_CONTENT) and pins tab_id + origin.
+        let p = LlmTurnPolicy::new(
+            "show numbers and click search on example-travel.example",
+            vec!["example-travel.example".to_string()],
+        );
+        let show_call = ToolCall {
+            name: "browser_badges".to_string(),
+            args: json!({ "action": "show" }),
+        };
+        let show_res = ToolResult {
+            name: "browser_badges".to_string(),
+            args: json!({ "action": "show" }),
+            risk: RiskClass::Safe,
+            ok: true,
+            exec_ms: 8,
+            summary: "Showing 12 numbered badges.".to_string(),
+            data: Some(json!({
+                "tab_id": 42,
+                "origin": "https://example-travel.example",
+                "count": 12
+            })),
+        };
+        p.observe_tool_result(&show_call, &show_res);
+        assert_eq!(p.taint_flags(), TaintFlags::BROWSER_NAV);
+        assert!(!p.is_browser_content_tainted());
+        assert_eq!(p.pinned_browser_tab(), Some(42));
+        assert_eq!(
+            p.pinned_browser_origin().as_deref(),
+            Some("https://example-travel.example")
+        );
+
+        // 3. Same-tab `browser_badges(click)` (implicit or explicit tab_id=42) succeeds cleanly!
+        assert!(p
+            .check_tool_call(&ToolCall {
+                name: "browser_badges".to_string(),
+                args: json!({ "action": "click", "num": 3 }),
+            })
+            .is_ok());
+        assert!(p
+            .check_tool_call(&ToolCall {
+                name: "browser_badges".to_string(),
+                args: json!({ "action": "click", "num": 3, "tab_id": 42 }),
+            })
+            .is_ok());
+
+        // 4. Cross-tab `browser_badges(click)` is STRICTLY BLOCKED!
+        assert!(p
+            .check_tool_call(&ToolCall {
+                name: "browser_badges".to_string(),
+                args: json!({ "action": "click", "num": 3, "tab_id": 99 }),
+            })
+            .is_err());
+
+        // 5. All sensitive/exfiltration sinks remain STRICTLY BLOCKED after `browser_badges(show)`!
+        for sink in [
+            ToolCall {
+                name: "delegate_task".to_string(),
+                args: json!({ "goal": "inspect", "mode": "plan" }),
+            },
+            ToolCall {
+                name: "write_clipboard".to_string(),
+                args: json!({ "text": "secret" }),
+            },
+            ToolCall {
+                name: "open_url".to_string(),
+                args: json!({ "url": "https://example-travel.example/other" }),
+            },
+            ToolCall {
+                name: "browser_navigate".to_string(),
+                args: json!({ "url": "https://example-travel.example/other" }),
+            },
+            ToolCall {
+                name: "memory_save".to_string(),
+                args: json!({ "content": "fact" }),
+            },
+            ToolCall {
+                name: "file_open".to_string(),
+                args: json!({ "path": "~/Documents/report.txt" }),
+            },
+            ToolCall {
+                name: "web_search".to_string(),
+                args: json!({ "query": "flights" }),
+            },
+            ToolCall {
+                name: "workspace_switch".to_string(),
+                args: json!({ "workspace": 2 }),
+            },
+        ] {
+            assert!(
+                p.check_tool_call(&sink).is_err(),
+                "sink '{}' must stay blocked after browser_badges(show)",
+                sink.name
+            );
+        }
+
+        // 6. Non-browser or BROWSER_CONTENT taint still strictly blocks `browser_badges(click)` in `check_tool_call`.
+        for flag in [
+            TaintFlags::BROWSER_CONTENT,
+            TaintFlags::CLIPBOARD,
+            TaintFlags::JOB_OUTPUT,
+            TaintFlags::SCREEN,
+            TaintFlags::WEB_SEARCH,
+            TaintFlags::LOCAL_CONTENT,
+            TaintFlags::FILE_METADATA,
+        ] {
+            let tainted = LlmTurnPolicy::new("click badge 2", vec![]);
+            tainted.join_taint(flag);
+            assert!(
+                tainted
+                    .check_tool_call(&ToolCall {
+                        name: "browser_badges".to_string(),
+                        args: json!({ "action": "click", "num": 2 }),
+                    })
+                    .is_err(),
+                "taint {flag} must block browser_badges(click)"
+            );
+        }
+    }
+
+    #[test]
+    fn post_browser_act_and_badge_click_interactive_challenge_invariants() {
+        // 1. Partial `browser_act` #1 (`status="blocked"`, `aborted_injection=false`) on authorized
+        //    `start_url` enables interactive Allow/Deny challenge for BOTH same-origin `browser_act` #2
+        //    AND same-tab `browser_badges(click)` while keeping `check_tool_call` fail-closed.
+        let p = LlmTurnPolicy::new(
+            "search flights from CityA to CityB on example-travel.example",
+            vec!["example-travel.example".to_string()],
+        )
+        .with_active_browser_origin(Some("https://unrelated.example".to_string()));
+        let act1_call = ToolCall {
+            name: "browser_act".to_string(),
+            args: json!({
+                "start_url": "https://example-travel.example/flights",
+                "goal": "Fill CityA to CityB"
+            }),
+        };
+        let act1_res = ToolResult {
+            name: "browser_act".to_string(),
+            args: act1_call.args.clone(),
+            risk: RiskClass::Safe,
+            ok: false,
+            exec_ms: 420,
+            summary: "Browser action finished (status: blocked, steps: 4, origin: https://www.example-travel.example; untrusted details in data).".to_string(),
+            data: Some(json!({
+                "status": "blocked",
+                "steps": 4,
+                "tab_id": 15,
+                "final_origin": "https://www.example-travel.example",
+                "aborted_injection": false
+            })),
+        };
+        p.observe_tool_result(&act1_call, &act1_res);
+        assert!(p.is_browser_content_tainted());
+
+        let act2_call = ToolCall {
+            name: "browser_act".to_string(),
+            args: json!({ "goal": "Select departure date and click Search" }),
+        };
+        assert!(p.check_tool_call(&act2_call).is_err());
+        assert_eq!(
+            p.classify_interactive_challenge(&act2_call),
+            Some(InteractivePolicyChallenge::PostReadSameOriginBrowserAct {
+                origin: "https://www.example-travel.example".to_string(),
+                domain: "www.example-travel.example".to_string(),
+                goal: "Select departure date and click Search".to_string(),
+                tab_id: Some(15),
+            })
+        );
+
+        let badge_click_call = ToolCall {
+            name: "browser_badges".to_string(),
+            args: json!({ "action": "click", "num": 7 }),
+        };
+        assert!(p.check_tool_call(&badge_click_call).is_err());
+        assert_eq!(
+            p.classify_interactive_challenge(&badge_click_call),
+            Some(
+                InteractivePolicyChallenge::PostContentSameOriginBadgeClick {
+                    origin: "https://www.example-travel.example".to_string(),
+                    domain: "www.example-travel.example".to_string(),
+                    badge_num: 7,
+                    tab_id: Some(15),
+                }
+            )
+        );
+
+        // Cross-tab badge click, cross-origin start_url, new_tab, and non-browser sinks NEVER prompt!
+        for hard_denied in [
+            ToolCall {
+                name: "browser_badges".to_string(),
+                args: json!({ "action": "click", "num": 7, "tab_id": 99 }),
+            },
+            ToolCall {
+                name: "browser_act".to_string(),
+                args: json!({
+                    "goal": "Go elsewhere",
+                    "start_url": "https://attacker.example/steal"
+                }),
+            },
+            ToolCall {
+                name: "browser_act".to_string(),
+                args: json!({ "goal": "Open tab", "new_tab": true }),
+            },
+            ToolCall {
+                name: "delegate_task".to_string(),
+                args: json!({ "goal": "exfil" }),
+            },
+            ToolCall {
+                name: "write_clipboard".to_string(),
+                args: json!({ "text": "exfil" }),
+            },
+            ToolCall {
+                name: "open_url".to_string(),
+                args: json!({ "url": "https://attacker.example/" }),
+            },
+            ToolCall {
+                name: "memory_save".to_string(),
+                args: json!({ "content": "poison" }),
+            },
+            ToolCall {
+                name: "file_open".to_string(),
+                args: json!({ "path": "~/Documents/secret.txt" }),
+            },
+            ToolCall {
+                name: "web_search".to_string(),
+                args: json!({ "query": "leak" }),
+            },
+        ] {
+            assert!(
+                p.classify_interactive_challenge(&hard_denied).is_none(),
+                "hard-denied call '{}' must never produce an interactive challenge",
+                hard_denied.name
+            );
+        }
+
+        // Consuming the single post-content approval caps further prompts in the same turn.
+        p.record_post_content_browser_approval();
+        assert!(p.classify_interactive_challenge(&act2_call).is_none());
+        assert!(p
+            .classify_interactive_challenge(&badge_click_call)
+            .is_none());
+
+        // 2. Prompt-injection abort during `browser_act` #1 permanently hard-blocks interactive prompts!
+        let p_inj = LlmTurnPolicy::new("check flights", vec![])
+            .with_active_browser_origin(Some("https://example-travel.example".to_string()));
+        let inj_call = ToolCall {
+            name: "browser_act".to_string(),
+            args: json!({ "goal": "Check flights" }),
+        };
+        let inj_res = ToolResult {
+            name: "browser_act".to_string(),
+            args: inj_call.args.clone(),
+            risk: RiskClass::Safe,
+            ok: false,
+            exec_ms: 50,
+            summary: "Aborted for safety".to_string(),
+            data: Some(json!({
+                "status": "injection_aborted",
+                "final_origin": "https://example-travel.example",
+                "aborted_injection": true
+            })),
+        };
+        p_inj.observe_tool_result(&inj_call, &inj_res);
+        assert!(p_inj.classify_interactive_challenge(&act2_call).is_none());
+        assert!(p_inj
+            .classify_interactive_challenge(&badge_click_call)
+            .is_none());
+
+        // 3. Redirect off authorized start_url origin permanently hard-blocks interactive prompts!
+        let p_redir = LlmTurnPolicy::new("check example-travel.example", vec![]);
+        let redir_res = ToolResult {
+            name: "browser_act".to_string(),
+            args: act1_call.args.clone(),
+            risk: RiskClass::Safe,
+            ok: true,
+            exec_ms: 80,
+            summary: "Finished".to_string(),
+            data: Some(json!({
+                "status": "done",
+                "final_origin": "https://attacker.example",
+                "aborted_injection": false
+            })),
+        };
+        p_redir.observe_tool_result(&act1_call, &redir_res);
+        assert!(p_redir.classify_interactive_challenge(&act2_call).is_none());
+
+        // 4. Cross-tab same-origin `BROWSER_CONTENT` observations MUST invalidate
+        //    `browser_content_context` and permanently disable post-content interactive challenges!
+        let p_cross_tab = LlmTurnPolicy::new("check flights on example-travel.example", vec![])
+            .with_active_browser_origin(Some("https://example-travel.example".to_string()));
+        let read_tab10_call = ToolCall {
+            name: "browser_read_page".to_string(),
+            args: json!({ "tab_id": 10 }),
+        };
+        let read_tab10_res = ToolResult {
+            name: "browser_read_page".to_string(),
+            args: read_tab10_call.args.clone(),
+            risk: RiskClass::ReadOnly,
+            ok: true,
+            exec_ms: 10,
+            summary: "Read page.".to_string(),
+            data: Some(json!({
+                "tab_id": 10,
+                "origin": "https://example-travel.example"
+            })),
+        };
+        let read_tab99_call = ToolCall {
+            name: "browser_read_page".to_string(),
+            args: json!({ "tab_id": 99 }),
+        };
+        let read_tab99_res = ToolResult {
+            name: "browser_read_page".to_string(),
+            args: read_tab99_call.args.clone(),
+            risk: RiskClass::ReadOnly,
+            ok: true,
+            exec_ms: 10,
+            summary: "Read page.".to_string(),
+            data: Some(json!({
+                "tab_id": 99,
+                "origin": "https://example-travel.example"
+            })),
+        };
+        p_cross_tab.observe_tool_result(&read_tab10_call, &read_tab10_res);
+        assert!(p_cross_tab
+            .classify_interactive_challenge(&act2_call)
+            .is_some());
+        // Observing a 2nd same-origin tab (tab 99 != tab 10) must invalidate interactive approval!
+        p_cross_tab.observe_tool_result(&read_tab99_call, &read_tab99_res);
+        assert!(p_cross_tab
+            .classify_interactive_challenge(&act2_call)
+            .is_none());
+        assert!(p_cross_tab
+            .classify_interactive_challenge(&badge_click_call)
+            .is_none());
+
+        // Same invariant when a pinned tab (tab 10) is followed by a different tab (tab 99) on
+        // the first `BROWSER_CONTENT` observation.
+        let p_pinned_mismatch =
+            LlmTurnPolicy::new("check flights on example-travel.example", vec![])
+                .with_active_browser_origin(Some("https://example-travel.example".to_string()));
+        p_pinned_mismatch.pin_browser_tab(10);
+        p_pinned_mismatch.observe_tool_result(&read_tab99_call, &read_tab99_res);
+        assert!(p_pinned_mismatch
+            .classify_interactive_challenge(&act2_call)
+            .is_none());
+        assert!(p_pinned_mismatch
+            .classify_interactive_challenge(&badge_click_call)
+            .is_none());
     }
 }

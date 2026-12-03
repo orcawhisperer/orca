@@ -2012,3 +2012,232 @@ async fn post_read_same_origin_browser_act_prompts_overlay_and_rejects_cross_ori
         "cross-origin, mismatched-origin, new_tab, or clipboard-tainted browser_act must NEVER prompt"
     );
 }
+
+#[tokio::test]
+async fn browser_badges_show_allows_pinned_click_and_post_act_prompts_approval_overlay() {
+    // 1. `browser_badges(show)` sets BROWSER_NAV (not BROWSER_CONTENT), pins tab_id=1,
+    //    allows same-tab `browser_badges(click)` directly with zero popup, blocks cross-tab
+    //    badge clicks, and blocks all exfiltration / non-browser sinks!
+    let browser = Arc::new(MockBrowserBackend::new());
+    let approver = Arc::new(MockUrlApprover::allow());
+    let exec = ActionExecutor::new(false)
+        .with_browser_backend(Arc::clone(&browser) as Arc<dyn BrowserToolBackend>)
+        .with_url_approval_requester(Arc::clone(&approver) as Arc<dyn UrlApprovalRequester>);
+
+    let p_badges = LlmTurnPolicy::new(
+        "show numbers and click search on example.com",
+        vec!["example.com".to_string()],
+    )
+    .with_active_browser_origin(Some("https://example.com".to_string()));
+    let show_res = exec
+        .execute_with_policy(
+            &ToolCall {
+                name: "browser_badges".to_string(),
+                args: json!({ "action": "show" }),
+            },
+            ToolOrigin::Llm,
+            Some(&p_badges),
+        )
+        .await;
+    assert!(show_res.ok, "browser_badges(show) must succeed");
+    assert_eq!(p_badges.taint_flags(), TaintFlags::BROWSER_NAV);
+    assert!(!p_badges.is_browser_content_tainted());
+    assert_eq!(p_badges.pinned_browser_tab(), Some(1));
+
+    // Cross-tab badge click is HARD-DENIED (zero popup!).
+    let cross_tab_click = exec
+        .execute_with_policy(
+            &ToolCall {
+                name: "browser_badges".to_string(),
+                args: json!({ "action": "click", "num": 4, "tab_id": 99 }),
+            },
+            ToolOrigin::Llm,
+            Some(&p_badges),
+        )
+        .await;
+    assert!(!cross_tab_click.ok);
+    assert!(approver.requests().is_empty());
+
+    // Sensitive sinks remain strictly blocked after `browser_badges(show)` with zero popup.
+    for (name, args) in [
+        (
+            "delegate_task",
+            json!({ "goal": "inspect", "mode": "plan" }),
+        ),
+        ("write_clipboard", json!({ "text": "secret" })),
+        ("open_url", json!({ "url": "https://example.com/other" })),
+        ("memory_save", json!({ "content": "fact" })),
+        ("file_open", json!({ "path": "~/Documents/report.txt" })),
+    ] {
+        let blocked = exec
+            .execute_with_policy(
+                &ToolCall {
+                    name: name.to_string(),
+                    args,
+                },
+                ToolOrigin::Llm,
+                Some(&p_badges),
+            )
+            .await;
+        assert!(
+            !blocked.ok,
+            "sink '{name}' must stay blocked after browser_badges(show)"
+        );
+    }
+    assert!(approver.requests().is_empty());
+
+    // Same-tab `browser_badges(click)` succeeds directly without any popup!
+    let click_ok = exec
+        .execute_with_policy(
+            &ToolCall {
+                name: "browser_badges".to_string(),
+                args: json!({ "action": "click", "num": 4 }),
+            },
+            ToolOrigin::Llm,
+            Some(&p_badges),
+        )
+        .await;
+    assert!(
+        click_ok.ok,
+        "browser_badges(click) after browser_badges(show) must succeed: {}",
+        click_ok.summary
+    );
+    assert!(p_badges.is_browser_content_tainted());
+    assert!(approver.requests().is_empty());
+    assert_eq!(*browser.badges_clicked.lock().unwrap(), vec![4]);
+
+    // 2. Follow-up same-origin `browser_act` #2 after `browser_act` #1 prompts ApprovalOverlay!
+    let browser_act2 = Arc::new(MockBrowserBackend::new());
+    let approver_act2 = Arc::new(MockUrlApprover::allow());
+    let exec_act2 = ActionExecutor::new(false)
+        .with_browser_backend(Arc::clone(&browser_act2) as Arc<dyn BrowserToolBackend>)
+        .with_url_approval_requester(Arc::clone(&approver_act2) as Arc<dyn UrlApprovalRequester>);
+
+    let p_act2 = LlmTurnPolicy::new("search flights on example.com", vec!["example.com".into()])
+        .with_active_browser_origin(Some("https://example.com".to_string()));
+    let act1 = exec_act2
+        .execute_with_policy(
+            &ToolCall {
+                name: "browser_act".to_string(),
+                args: json!({ "goal": "Fill CityA to CityB" }),
+            },
+            ToolOrigin::Llm,
+            Some(&p_act2),
+        )
+        .await;
+    assert!(act1.ok);
+    assert!(p_act2.is_browser_content_tainted());
+    assert!(approver_act2.requests().is_empty());
+
+    let act2 = exec_act2
+        .execute_with_policy(
+            &ToolCall {
+                name: "browser_act".to_string(),
+                args: json!({ "goal": "Pick May 10 and click Search" }),
+            },
+            ToolOrigin::Llm,
+            Some(&p_act2),
+        )
+        .await;
+    assert!(
+        act2.ok,
+        "approved follow-up same-origin browser_act #2 must succeed: {}",
+        act2.summary
+    );
+    assert_eq!(
+        approver_act2.requests(),
+        vec![UrlApprovalRequest::PostReadBrowserAct {
+            origin: "https://example.com".to_string(),
+            domain: "example.com".to_string(),
+            goal: "Pick May 10 and click Search".to_string(),
+            tab_id: None,
+        }]
+    );
+    assert_eq!(browser_act2.goals.lock().unwrap().len(), 2);
+
+    // 3. Follow-up same-tab `browser_badges(click)` after `browser_act` #1 prompts ApprovalOverlay!
+    let browser_badge2 = Arc::new(MockBrowserBackend::new());
+    let approver_badge2 = Arc::new(MockUrlApprover::allow());
+    let exec_badge2 = ActionExecutor::new(false)
+        .with_browser_backend(Arc::clone(&browser_badge2) as Arc<dyn BrowserToolBackend>)
+        .with_url_approval_requester(Arc::clone(&approver_badge2) as Arc<dyn UrlApprovalRequester>);
+    let p_badge2 = LlmTurnPolicy::new("click search on example.com", vec!["example.com".into()])
+        .with_active_browser_origin(Some("https://example.com".to_string()));
+    assert!(
+        exec_badge2
+            .execute_with_policy(
+                &ToolCall {
+                    name: "browser_act".to_string(),
+                    args: json!({ "goal": "Fill CityA to CityB", "tab_id": 1 }),
+                },
+                ToolOrigin::Llm,
+                Some(&p_badge2),
+            )
+            .await
+            .ok
+    );
+    let approved_badge = exec_badge2
+        .execute_with_policy(
+            &ToolCall {
+                name: "browser_badges".to_string(),
+                args: json!({ "action": "click", "num": 7 }),
+            },
+            ToolOrigin::Llm,
+            Some(&p_badge2),
+        )
+        .await;
+    assert!(
+        approved_badge.ok,
+        "approved post-act browser_badges(click) must succeed: {}",
+        approved_badge.summary
+    );
+    assert_eq!(
+        approver_badge2.requests(),
+        vec![UrlApprovalRequest::PostReadBrowserBadgeClick {
+            origin: "https://example.com".to_string(),
+            domain: "example.com".to_string(),
+            badge_num: 7,
+            tab_id: Some(1),
+        }]
+    );
+    assert_eq!(*browser_badge2.badges_clicked.lock().unwrap(), vec![7]);
+
+    // 4. Deny on post-act `browser_badges(click)` fails closed without invoking backend.
+    let browser_deny = Arc::new(MockBrowserBackend::new());
+    let approver_deny = Arc::new(MockUrlApprover::deny());
+    let exec_deny = ActionExecutor::new(false)
+        .with_browser_backend(Arc::clone(&browser_deny) as Arc<dyn BrowserToolBackend>)
+        .with_url_approval_requester(Arc::clone(&approver_deny) as Arc<dyn UrlApprovalRequester>);
+    let p_deny = LlmTurnPolicy::new("click search on example.com", vec!["example.com".into()])
+        .with_active_browser_origin(Some("https://example.com".to_string()));
+    assert!(
+        exec_deny
+            .execute_with_policy(
+                &ToolCall {
+                    name: "browser_act".to_string(),
+                    args: json!({ "goal": "Fill CityA" }),
+                },
+                ToolOrigin::Llm,
+                Some(&p_deny),
+            )
+            .await
+            .ok
+    );
+    let denied_badge = exec_deny
+        .execute_with_policy(
+            &ToolCall {
+                name: "browser_badges".to_string(),
+                args: json!({ "action": "click", "num": 9 }),
+            },
+            ToolOrigin::Llm,
+            Some(&p_deny),
+        )
+        .await;
+    assert!(!denied_badge.ok);
+    assert!(denied_badge
+        .summary
+        .to_ascii_lowercase()
+        .contains("not approved"));
+    assert!(browser_deny.badges_clicked.lock().unwrap().is_empty());
+    assert_eq!(approver_deny.requests().len(), 1);
+}

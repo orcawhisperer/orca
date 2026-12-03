@@ -1323,6 +1323,22 @@ impl UrlApprovalRequester for DaemonBrowserApprovalRequester {
                 goal,
                 "Browser action requested after reading untrusted page content".to_string(),
             ),
+            UrlApprovalRequest::PostReadBrowserBadgeClick {
+                origin,
+                domain,
+                badge_num,
+                tab_id,
+            } => (
+                UrlApprovalSurfaceKind::PostReadBrowserBadgeClick {
+                    domain,
+                    origin: origin.clone(),
+                    badge_num,
+                },
+                tab_id.unwrap_or(0),
+                origin,
+                format!("Click browser badge #{badge_num}"),
+                "Browser badge click requested after accessing untrusted page content".to_string(),
+            ),
         };
 
         let surface = build_url_approval_surface(&surface_kind, now_ms);

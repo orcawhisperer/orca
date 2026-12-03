@@ -264,7 +264,7 @@ pub(super) async fn exec_browser_tool(
         "browser_navigate" => {
             exec_browser_navigate(&call.args, backend, tab_id, origin, llm_policy).await
         }
-        "browser_badges" => exec_browser_badges(&call.args, backend, tab_id, origin).await,
+        "browser_badges" => exec_browser_badges(&call.args, backend, tab_id, ctx).await,
         "browser_copy_page" => exec_browser_copy_page(backend, tab_id).await,
         "browser_switch_tab" => {
             exec_browser_switch_tab(&call.args, backend, tab_id, origin, llm_policy).await
@@ -547,7 +547,7 @@ async fn exec_browser_act(
                 .iter()
                 .map(|entry| wrap_untrusted_web_content(&act_origin, entry, 256).0)
                 .collect();
-            let data = json!({
+            let mut data = json!({
                 "status": out.status,
                 "summary": wrapped_summary,
                 "steps": out.steps,
@@ -560,6 +560,11 @@ async fn exec_browser_act(
                 "action_log": wrapped_action_log,
                 "security_notice": UNTRUSTED_WEB_NOTICE
             });
+            if let Some(tid) = effective_tab_id {
+                if let Some(obj) = data.as_object_mut() {
+                    obj.insert("tab_id".to_string(), json!(tid));
+                }
+            }
             let safe_summary = if origin == ToolOrigin::Llm {
                 let origin_display = if act_origin.is_empty() {
                     "unknown"
@@ -600,11 +605,11 @@ async fn exec_browser_badges(
     args: &Value,
     backend: &dyn BrowserToolBackend,
     tab_id: Option<i64>,
-    origin: ToolOrigin,
+    ctx: BrowserExecContext<'_>,
 ) -> ActionOutcome {
     let raw_action = required_str(args, "action")?;
     match raw_action.trim().to_ascii_lowercase().as_str() {
-        "show" => exec_browser_badges_show(backend, tab_id).await,
+        "show" => exec_browser_badges_show(backend, tab_id, ctx).await,
         "hide" => {
             let res = backend.hide_badges(tab_id).await?;
             Ok((
@@ -612,7 +617,7 @@ async fn exec_browser_badges(
                 Some(serde_json::to_value(&res).unwrap_or(Value::Null)),
             ))
         }
-        "click" => exec_browser_badges_click(args, backend, tab_id, origin).await,
+        "click" => exec_browser_badges_click(args, backend, tab_id, ctx).await,
         other => Err(format!(
             "invalid browser_badges action '{other}' (expected 'show', 'hide', or 'click')"
         )),
@@ -622,8 +627,14 @@ async fn exec_browser_badges(
 async fn exec_browser_badges_show(
     backend: &dyn BrowserToolBackend,
     tab_id: Option<i64>,
+    ctx: BrowserExecContext<'_>,
 ) -> ActionOutcome {
     let res = backend.show_badges(tab_id).await?;
+    if ctx.origin == ToolOrigin::Llm {
+        if let Some(policy) = ctx.llm_policy {
+            policy.pin_browser_tab(res.tab_id);
+        }
+    }
     let safe_origin = sanitize_origin_label(&res.origin, &res.origin);
     let wrapped_badges: Vec<Value> = res
         .badges
@@ -656,13 +667,40 @@ async fn exec_browser_badges_click(
     args: &Value,
     backend: &dyn BrowserToolBackend,
     tab_id: Option<i64>,
-    origin: ToolOrigin,
+    ctx: BrowserExecContext<'_>,
 ) -> ActionOutcome {
+    let origin = ctx.origin;
+    let effective_tab_id = if origin == ToolOrigin::Llm {
+        if let Some(pinned) = ctx.llm_policy.and_then(LlmTurnPolicy::pinned_browser_tab) {
+            if let Some(req_tid) = tab_id {
+                if req_tid != pinned {
+                    return Err(format!(
+                        "Policy denied: browser_badges is pinned to tab_id {pinned} (cannot target tab_id {req_tid})."
+                    ));
+                }
+            }
+            Some(pinned)
+        } else if let Some(approved_tid) = ctx.post_read_approved_tab_id {
+            if let Some(req_tid) = tab_id {
+                if req_tid != approved_tid {
+                    return Err(format!(
+                        "Policy denied: approved browser_badges click is pinned to tab_id {approved_tid} (cannot target tab_id {req_tid})."
+                    ));
+                }
+            }
+            Some(approved_tid)
+        } else {
+            tab_id
+        }
+    } else {
+        tab_id
+    };
+
     let n = required_i64(args, "num")?;
     if !(1..=200).contains(&n) {
         return Err(format!("badge number must be between 1 and 200, got {n}"));
     }
-    let res = backend.click_badge(n as u32, tab_id).await?;
+    let res = backend.click_badge(n as u32, effective_tab_id).await?;
     let click_origin = origin_from_url(&res.url);
     let wrapped_label = wrap_untrusted_web_content(&click_origin, &res.label, 256).0;
     let wrapped_url = wrap_untrusted_web_content(&click_origin, &res.url, 2048).0;
@@ -679,18 +717,21 @@ async fn exec_browser_badges_click(
             format!("Clicked number {}, {label}.", res.num)
         }
     };
-    Ok((
-        summary,
-        Some(json!({
-            "clicked": res.clicked,
-            "num": res.num,
-            "node_id": res.node_id,
-            "origin": click_origin,
-            "label": wrapped_label,
-            "url": wrapped_url,
-            "security_notice": UNTRUSTED_WEB_NOTICE
-        })),
-    ))
+    let mut data = json!({
+        "clicked": res.clicked,
+        "num": res.num,
+        "node_id": res.node_id,
+        "origin": click_origin,
+        "label": wrapped_label,
+        "url": wrapped_url,
+        "security_notice": UNTRUSTED_WEB_NOTICE
+    });
+    if let Some(tid) = effective_tab_id {
+        if let Some(obj) = data.as_object_mut() {
+            obj.insert("tab_id".to_string(), json!(tid));
+        }
+    }
+    Ok((summary, Some(data)))
 }
 
 async fn exec_browser_copy_page(

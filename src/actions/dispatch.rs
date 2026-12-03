@@ -171,6 +171,17 @@ impl ActionExecutor {
                             goal: goal.clone(),
                             tab_id: *tab_id,
                         },
+                        InteractivePolicyChallenge::PostContentSameOriginBadgeClick {
+                            origin: page_origin,
+                            domain,
+                            badge_num,
+                            tab_id,
+                        } => UrlApprovalRequest::PostReadBrowserBadgeClick {
+                            origin: page_origin.clone(),
+                            domain: domain.clone(),
+                            badge_num: *badge_num,
+                            tab_id: *tab_id,
+                        },
                     };
 
                     match approver.request_url_approval(approval_req, cancel).await {
@@ -195,6 +206,10 @@ impl ActionExecutor {
                             InteractivePolicyChallenge::PostReadSameOriginBrowserAct {
                                 tab_id,
                                 ..
+                            }
+                            | InteractivePolicyChallenge::PostContentSameOriginBadgeClick {
+                                tab_id,
+                                ..
                             } => {
                                 if policy.classify_interactive_challenge(call).is_none() {
                                     return ToolResult {
@@ -207,6 +222,7 @@ impl ActionExecutor {
                                         data: None,
                                     };
                                 }
+                                policy.record_post_content_browser_approval();
                                 post_read_approved_tab_id = tab_id;
                             }
                         },
@@ -225,6 +241,13 @@ impl ActionExecutor {
                                         ..
                                     } => format!(
                                         "Policy denied: browser action on {domain} was not approved by the user."
+                                    ),
+                                    InteractivePolicyChallenge::PostContentSameOriginBadgeClick {
+                                        domain,
+                                        badge_num,
+                                        ..
+                                    } => format!(
+                                        "Policy denied: clicking badge #{badge_num} on {domain} was not approved by the user."
                                     ),
                                 }
                             };

@@ -2094,11 +2094,17 @@ pub enum UrlApprovalSurfaceKind {
         url: String,
         goal: Option<String>,
     },
-    /// Same-origin `browser_act` requested after `browser_read_page` tainted the turn.
+    /// Same-origin `browser_act` requested after `BROWSER_CONTENT` tainted the turn.
     PostReadBrowserAct {
         domain: String,
         origin: String,
         goal: String,
+    },
+    /// Same-origin `browser_badges(action="click")` requested after `BROWSER_CONTENT` tainted the turn.
+    PostReadBrowserBadgeClick {
+        domain: String,
+        origin: String,
+        badge_num: u32,
     },
 }
 
@@ -2217,6 +2223,48 @@ pub fn build_url_approval_surface(kind: &UrlApprovalSurfaceKind, now_ms: i64) ->
                 "Pending Browser Action",
                 rows,
                 "Press Enter to allow this browser action, or Esc to deny.",
+            )
+        }
+        UrlApprovalSurfaceKind::PostReadBrowserBadgeClick {
+            domain,
+            origin,
+            badge_num,
+        } => {
+            let clean_domain = sanitize_plain_text_no_markup(domain, MAX_KV_VALUE_CHARS);
+            let clean_origin = sanitize_plain_text_no_markup(origin, MAX_KV_VALUE_CHARS);
+            let rows = vec![
+                A2UiComponent::KeyValue {
+                    key: "Site".to_string(),
+                    value: if clean_domain.is_empty() {
+                        "(unknown domain)".to_string()
+                    } else {
+                        clean_domain
+                    },
+                },
+                A2UiComponent::KeyValue {
+                    key: "Origin".to_string(),
+                    value: if clean_origin.is_empty() {
+                        "(unknown origin)".to_string()
+                    } else {
+                        clean_origin
+                    },
+                },
+                A2UiComponent::KeyValue {
+                    key: "Action".to_string(),
+                    value: format!("Click numbered badge #{badge_num}"),
+                },
+                A2UiComponent::KeyValue {
+                    key: "Why approval is required".to_string(),
+                    value: "Page content was accessed earlier in this turn".to_string(),
+                },
+            ];
+            (
+                "Allow Browser Badge Click",
+                "Orca observed this page and wants to click a numbered badge.",
+                "high",
+                "Pending Badge Click",
+                rows,
+                "Press Enter to allow this badge click, or Esc to deny.",
             )
         }
     };
@@ -7014,6 +7062,23 @@ mod tests {
         assert!(!act_json.contains('<'));
         assert!(!act_json.contains('>'));
         assert!(act_json.contains("AB12CD"));
+
+        // 2b. PostReadBrowserBadgeClick surface validation & sanitization.
+        let badge_kind = UrlApprovalSurfaceKind::PostReadBrowserBadgeClick {
+            domain: "example-travel.example".to_string(),
+            origin: "https://example-travel.example".to_string(),
+            badge_num: 12,
+        };
+        let badge_surface = build_url_approval_surface(&badge_kind, now);
+        assert!(
+            validate_surface(&badge_surface).is_ok(),
+            "PostReadBrowserBadgeClick approval surface must pass validate_surface"
+        );
+        assert_eq!(badge_surface.placement, A2UiPlacement::Overlay);
+        assert_eq!(badge_surface.risk.as_deref(), Some("high"));
+        let badge_json = serde_json::to_string(&badge_surface).unwrap();
+        assert!(badge_json.contains("example-travel.example"));
+        assert!(badge_json.contains("Click numbered badge #12"));
 
         // 3. Single-use nonce enforcement through SurfaceRegistry.
         let reg = SurfaceRegistry::new();

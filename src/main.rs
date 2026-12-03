@@ -444,6 +444,7 @@ async fn main() -> ExitCode {
                         format_browser_activity_for_ui(activity.as_deref(), activity_privacy);
                     ui_activity.update_browser_activity(display.as_deref());
                 });
+                mgr.set_privacy_mode(cfg.ledger.privacy_mode);
                 mgr.set_on_activity_change(Some(activity_cb));
                 (Some(mgr), Some(handle))
             }

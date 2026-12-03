@@ -1066,3 +1066,185 @@ pub(super) fn append_deterministic_screenshot_fallback_reasons(
         push_unique("visual screenshot check unavailable; gated by deterministic high-risk check");
     }
 }
+
+// ============================================================================
+// Premature-`done` Search-Submission Guard Heuristics
+// ============================================================================
+
+/// Returns `true` when the user goal explicitly asks to search, find, compare, or check
+/// results/prices/options on a web page (and is not a pure scroll-edge goal).
+pub(super) fn goal_requests_search_results(goal: &str) -> bool {
+    if goal_requires_scroll_edge(goal).is_some() {
+        return false;
+    }
+    let lower = goal.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return false;
+    }
+    let tokens = tokenize_ascii_words(&lower);
+    if tokens.is_empty() {
+        return false;
+    }
+    const SINGLE_WORDS: &[&str] = &[
+        "search",
+        "searching",
+        "find",
+        "finding",
+        "prices",
+        "price",
+        "fares",
+        "fare",
+        "results",
+        "lookup",
+        "query",
+        "compare",
+        "cheapest",
+        "availability",
+    ];
+    if tokens.iter().any(|t| SINGLE_WORDS.contains(t)) {
+        return true;
+    }
+    const PHRASES: &[(&str, &str)] = &[
+        ("check", "flights"),
+        ("check", "flight"),
+        ("check", "prices"),
+        ("check", "fares"),
+        ("check", "trains"),
+        ("check", "hotels"),
+        ("check", "status"),
+        ("check", "results"),
+        ("check", "options"),
+        ("show", "options"),
+        ("show", "results"),
+        ("show", "flights"),
+        ("show", "prices"),
+        ("look", "up"),
+    ];
+    PHRASES
+        .iter()
+        .any(|&(a, b)| tokens.windows(2).any(|w| w[0] == a && w[1] == b))
+}
+
+/// Returns `true` when `raw_url` already points to a search/results path or query string.
+pub(super) fn url_looks_like_search_results(raw_url: &str) -> bool {
+    let Ok(parsed) = Url::parse(raw_url.trim()) else {
+        return false;
+    };
+    let has_results_segment = parsed.path_segments().into_iter().flatten().any(|seg| {
+        matches!(
+            seg.to_ascii_lowercase().as_str(),
+            "search" | "results" | "result" | "listings" | "offers"
+        )
+    });
+    if has_results_segment {
+        return true;
+    }
+    parsed.query_pairs().any(|(k, v)| {
+        !v.trim().is_empty()
+            && matches!(
+                k.trim().to_ascii_lowercase().as_str(),
+                "q" | "query"
+                    | "search"
+                    | "search_query"
+                    | "k"
+                    | "tfs"
+                    | "s"
+                    | "keyword"
+                    | "keywords"
+                    | "results"
+            )
+    })
+}
+
+/// Exact-match allowlist for safe primary search-submission button labels.
+pub(super) fn is_primary_search_button_label(label: &str) -> bool {
+    let lower = label.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return false;
+    }
+    let tokens = tokenize_ascii_words(&lower);
+    matches!(
+        tokens.as_slice(),
+        ["search"]
+            | [
+                "search",
+                "flights" | "hotels" | "trains" | "results" | "now" | "trips" | "fares" | "options"
+            ]
+            | ["find"]
+            | [
+                "find",
+                "flights"
+                    | "hotels"
+                    | "trains"
+                    | "results"
+                    | "trips"
+                    | "fares"
+                    | "options"
+                    | "tickets"
+            ]
+            | ["find", "a", "flight"]
+            | ["submit"]
+            | ["submit", "search" | "query"]
+            | ["show", "results" | "flights" | "options" | "prices"]
+            | ["check", "availability" | "prices" | "flights"]
+    )
+}
+
+/// Returns `true` iff `action` is a visible, enabled, non-high-risk primary `"Search"` / `"Submit"`
+/// / `"Find"` button on a non-sensitive URL (never matching checkout, payment, login, or delete
+/// controls or pages).
+pub(super) fn is_safe_primary_search_button(action: &SnapshotAction, page_url: &str) -> bool {
+    if action.kind != "click" {
+        return false;
+    }
+    if let Some(ref role) = action.role {
+        if !role.trim().eq_ignore_ascii_case("button") {
+            return false;
+        }
+    }
+    if let Some(ref rect) = action.rect {
+        if !(rect.w > 0.0 && rect.h > 0.0) {
+            return false;
+        }
+    }
+    let label_lower = action.label.trim().to_ascii_lowercase();
+    if label_lower.contains("disabled") {
+        return false;
+    }
+    if let Some(ref ctx) = action.context {
+        if ctx.to_ascii_lowercase().contains("disabled") {
+            return false;
+        }
+    }
+    if !is_primary_search_button_label(&action.label) {
+        return false;
+    }
+    if detect_sensitive_url_path(page_url).is_some() {
+        return false;
+    }
+    if matches!(
+        classify_high_risk_category(
+            "click",
+            &action.label,
+            action.role.as_deref(),
+            action.context.as_deref(),
+            Some(page_url),
+        ),
+        HighRiskCategory::Auth | HighRiskCategory::Purchase | HighRiskCategory::Delete
+    ) {
+        return false;
+    }
+    if let Some(ctx) = action.context.as_deref() {
+        if detect_high_risk_action_with_context("click", "", None, Some(ctx), None).is_some() {
+            return false;
+        }
+    }
+    true
+}
+
+/// Returns `true` if `snap` contains at least one visible, safe primary search-submission button.
+pub(super) fn has_safe_primary_search_button(snap: &BrowserSnapshot) -> bool {
+    snap.actions
+        .iter()
+        .any(|a| is_safe_primary_search_button(a, &snap.url))
+}

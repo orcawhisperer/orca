@@ -23,7 +23,7 @@ mod tests;
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::AtomicU64;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -41,6 +41,7 @@ pub use bridge::{ActivityCallback, BrowserBridgeServer};
 pub use goal_machine::{
     GoalEvent, GoalMachine, GoalMachineConfig, GoalTransition, COMPOSER_CLICK_SETTLE_MS,
     COMPOSE_GUARD_WAIT_MS, MAX_COMPOSE_GUARD_DEFERS, MAX_STALE_RETRIES, MAX_UNCHANGED_STREAK,
+    MAX_VISION_STALL_HINTS, PREMATURE_DONE_SEARCH_HINT, STALL_CONSECUTIVE_THRESHOLD,
     WAIT_OP_DELAY_MS,
 };
 pub use goal_runner::DisabledAuxiliaryDecisionGate;
@@ -168,6 +169,7 @@ pub struct BrowserManager {
     status_notify_lock: Arc<Mutex<()>>,
     on_status_change: Option<StatusCallback>,
     on_activity_change: Arc<Mutex<Option<ActivityCallback>>>,
+    privacy_mode: Arc<AtomicBool>,
 }
 
 impl BrowserManager {
@@ -192,7 +194,18 @@ impl BrowserManager {
             status_notify_lock: Arc::new(Mutex::new(())),
             on_status_change,
             on_activity_change: Arc::new(Mutex::new(None)),
+            privacy_mode: Arc::new(AtomicBool::new(false)),
         }
+    }
+
+    /// Configures whether privacy mode suppresses optional visual stall screenshots.
+    pub fn set_privacy_mode(&self, enabled: bool) {
+        self.privacy_mode.store(enabled, Ordering::SeqCst);
+    }
+
+    /// Returns whether privacy mode is enabled on this browser manager.
+    pub fn privacy_mode(&self) -> bool {
+        self.privacy_mode.load(Ordering::SeqCst)
     }
 
     /// Registers or clears the live browser activity callback wired to `ui_state.json`

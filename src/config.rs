@@ -181,6 +181,7 @@ const KNOWN_CONFIG_SECTIONS: &[(&str, &[&str])] = &[
             "socket_path",
             "rpc_timeout_ms",
             "max_steps",
+            "planner",
             "approval_threshold",
             "injection_threshold",
             "screenshot_on_high_risk",
@@ -1578,7 +1579,8 @@ models_dir = "~/custom-models"
         assert!(cfg.browser.enabled);
         assert_eq!(cfg.browser.socket_path, None);
         assert_eq!(cfg.browser.rpc_timeout_ms, 10_000);
-        assert_eq!(cfg.browser.max_steps, 12);
+        assert_eq!(cfg.browser.max_steps, 16);
+        assert_eq!(cfg.browser.planner, crate::types::BrowserPlannerMode::Auto);
         assert!((cfg.browser.approval_threshold - 0.50).abs() < 1e-6);
         assert!((cfg.browser.injection_threshold - 0.60).abs() < 1e-6);
         assert!(cfg.browser.screenshot_on_high_risk);
@@ -1723,7 +1725,8 @@ models_dir = "~/custom-models"
         assert!(cfg.browser.enabled);
         assert_eq!(cfg.browser.socket_path, None);
         assert_eq!(cfg.browser.rpc_timeout_ms, 10_000);
-        assert_eq!(cfg.browser.max_steps, 12);
+        assert_eq!(cfg.browser.max_steps, 16);
+        assert_eq!(cfg.browser.planner, crate::types::BrowserPlannerMode::Auto);
         assert!((cfg.browser.approval_threshold - 0.50).abs() < 1e-6);
         assert!((cfg.browser.injection_threshold - 0.60).abs() < 1e-6);
         assert!(cfg.browser.screenshot_on_high_risk);

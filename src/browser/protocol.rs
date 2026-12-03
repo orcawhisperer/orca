@@ -723,6 +723,7 @@ pub struct BrowserGoalOptions {
     pub tab_id: Option<i64>,
     pub start_url: Option<String>,
     pub new_tab: Option<bool>,
+    pub privacy_mode: bool,
 }
 
 /// Request sent to the A2UI `ApprovalOverlay` requester when a browser action or badge click
@@ -846,6 +847,54 @@ pub(super) fn detect_screenshot_mime(b64: &str, explicit: Option<&str>) -> Strin
     } else {
         "image/png".to_string()
     }
+}
+
+/// Decodes standard RFC-4648 base64 payloads (ignoring ASCII whitespace) into raw bytes.
+/// Returns `None` on invalid characters, invalid length, or invalid padding.
+pub(super) fn decode_base64_strict(raw: &str) -> Option<Vec<u8>> {
+    let cleaned: Vec<u8> = raw.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
+    if cleaned.is_empty() || !cleaned.len().is_multiple_of(4) {
+        return None;
+    }
+    let decode_char = |b: u8| -> Option<u8> {
+        match b {
+            b'A'..=b'Z' => Some(b - b'A'),
+            b'a'..=b'z' => Some(b - b'a' + 26),
+            b'0'..=b'9' => Some(b - b'0' + 52),
+            b'+' => Some(62),
+            b'/' => Some(63),
+            _ => None,
+        }
+    };
+    let (chunks, remainder) = cleaned.as_chunks::<4>();
+    if !remainder.is_empty() {
+        return None;
+    }
+    let mut out = Vec::with_capacity(chunks.len() * 3);
+    let total_chunks = chunks.len();
+    for (idx, chunk) in chunks.iter().enumerate() {
+        let is_last = idx + 1 == total_chunks;
+        let a = decode_char(chunk[0])?;
+        let b = decode_char(chunk[1])?;
+        let pad2 = chunk[2] == b'=';
+        let pad3 = chunk[3] == b'=';
+        if (pad2 || pad3) && !is_last {
+            return None;
+        }
+        if pad2 && !pad3 {
+            return None;
+        }
+        let c = if pad2 { 0 } else { decode_char(chunk[2])? };
+        let d = if pad3 { 0 } else { decode_char(chunk[3])? };
+        out.push((a << 2) | (b >> 4));
+        if !pad2 {
+            out.push((b << 4) | (c >> 2));
+        }
+        if !pad3 {
+            out.push((c << 6) | d);
+        }
+    }
+    Some(out)
 }
 
 pub(super) fn host_label_from_url(raw_url: &str) -> String {

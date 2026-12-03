@@ -168,7 +168,8 @@ crash_cooldown_secs = 300           # Per-binary cooldown in seconds before show
 enabled = true                      # Enable native browser control bridge ($XDG_RUNTIME_DIR/orca/browser.sock)
 # socket_path = ""                  # Defaults to $XDG_RUNTIME_DIR/orca/browser.sock (0600, SO_PEERCRED UID checked)
 rpc_timeout_ms = 10000              # Per-RPC timeout waiting for browser extension responses
-max_steps = 12                      # Maximum autonomous steps per multi-step browser_act goal (hard-capped <= 30)
+max_steps = 16                      # Maximum autonomous steps per multi-step browser_act goal (hard-capped <= 30)
+planner = "auto"                    # Step planner: "auto" (Brain when configured, else Decision) | "brain" | "decision"
 approval_threshold = 0.50           # Minimum requires_user_approval probability to gate irreversible actions behind ApprovalOverlay
 injection_threshold = 0.60          # Minimum is_prompt_injection probability to hard-abort browser automation
 screenshot_on_high_risk = true      # Capture low-res screenshot ONLY on high-risk actions for visual safety check

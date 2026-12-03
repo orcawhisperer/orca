@@ -1477,6 +1477,7 @@ impl BrowserToolBackend for DaemonBrowserBridge {
                         .filter(|s| !s.is_empty())
                         .map(str::to_string),
                     new_tab: Some(new_tab),
+                    privacy_mode: self.browser.privacy_mode(),
                 },
                 self.aux_decisions.as_ref(),
                 active_brain.as_ref(),

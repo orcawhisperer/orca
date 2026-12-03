@@ -1103,8 +1103,26 @@ impl Default for EventsConfig {
     }
 }
 
+/// Default maximum autonomous steps per `browser_act` goal run.
+pub const DEFAULT_BROWSER_MAX_STEPS: usize = 16;
+
 /// Hard upper bound on autonomous steps per `browser_act` goal run.
 pub const MAX_BROWSER_STEPS_HARD_CAP: usize = 30;
+
+/// Step-planning backend selection for multi-step `browser_act` goals.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BrowserPlannerMode {
+    /// Use the active `BrainProvider` whenever configured for full multi-widget SPA reasoning,
+    /// falling back to `AuxiliaryDecisionGate` (`gemini-decision-1`) only if Brain is unconfigured.
+    #[default]
+    Auto,
+    /// Always plan browser steps via strict-JSON calls on the active `BrainProvider`.
+    Brain,
+    /// Prefer the fast zero-output-token `AuxiliaryDecisionGate` (`gemini-decision-1`), falling
+    /// back to `BrainProvider` strict-JSON when the decision gate is disabled or unconfigured.
+    Decision,
+}
 
 /// Configuration for native browser control (`orca-browser-host` <-> `orcad` bridge).
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1117,8 +1135,11 @@ pub struct BrowserConfig {
     pub socket_path: Option<String>,
     /// Per-RPC timeout in milliseconds waiting for extension responses (default: `10_000`).
     pub rpc_timeout_ms: u64,
-    /// Maximum steps per autonomous browser goal run (default: `12`, hard-capped `<= 30`).
+    /// Maximum steps per autonomous browser goal run (default: `16`, hard-capped `<= 30`).
     pub max_steps: usize,
+    /// Step-planning backend mode (`auto` (default), `brain`, or `decision`).
+    #[serde(default)]
+    pub planner: BrowserPlannerMode,
     /// Minimum `requires_user_approval` noul probability to gate behind `ApprovalOverlay` (default: `0.50`).
     pub approval_threshold: f64,
     /// Minimum `is_prompt_injection` noul probability to hard-abort a browser goal run (default: `0.60`).
@@ -1133,7 +1154,8 @@ impl Default for BrowserConfig {
             enabled: true,
             socket_path: None,
             rpc_timeout_ms: 10_000,
-            max_steps: 12,
+            max_steps: DEFAULT_BROWSER_MAX_STEPS,
+            planner: BrowserPlannerMode::Auto,
             approval_threshold: 0.50,
             injection_threshold: 0.60,
             screenshot_on_high_risk: true,

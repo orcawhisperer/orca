@@ -15,10 +15,11 @@ use crate::decisions::{BrowserStepDecisionInput, BrowserStepVerdict};
 
 use super::guard::{
     best_compose_text_target, evaluate_approval_policy, field_context_hash,
-    goal_is_compose_or_draft, goal_requires_scroll_edge, has_active_compose_text_target,
-    is_composer_opener_label, is_generic_confirm_click, is_prompt_injection_verdict,
-    is_search_or_ai_bar, matches_target_action, snapshot_fingerprint, ApprovedActionScope,
-    HighRiskCategory,
+    goal_is_compose_or_draft, goal_requests_search_results, goal_requires_scroll_edge,
+    has_active_compose_text_target, has_safe_primary_search_button, is_composer_opener_label,
+    is_generic_confirm_click, is_primary_search_button_label, is_prompt_injection_verdict,
+    is_search_or_ai_bar, matches_target_action, snapshot_fingerprint,
+    url_looks_like_search_results, ApprovedActionScope, HighRiskCategory,
 };
 use super::protocol::{
     format_preview_text, ActRequest, ActResult, BrowserApprovalRequest, BrowserGoalOutcome,
@@ -45,6 +46,18 @@ pub const COMPOSE_GUARD_WAIT_MS: u64 = 500;
 /// Maximum consecutive compose-guard defer waits allowed after clicking a composer opener so a
 /// stuck page with changing dynamic text cannot burn the entire `max_steps` + decision budget.
 pub const MAX_COMPOSE_GUARD_DEFERS: usize = 2;
+
+/// Number of consecutive same-element actions or unchanged-page steps required before emitting a
+/// one-shot visual stall recovery hint (`attach_screenshot_hint = true`).
+pub const STALL_CONSECUTIVE_THRESHOLD: usize = 2;
+
+/// Hard upper bound on Vision-on-Stall screenshot hints emitted during a single browser goal run.
+pub const MAX_VISION_STALL_HINTS: usize = 3;
+
+/// Concise corrective planner hint emitted at most once when premature `done` is rejected while
+/// an unclicked primary Search/Submit/Find button is still visible.
+pub const PREMATURE_DONE_SEARCH_HINT: &str =
+    "A primary Search button is still visible and unclicked — click it before finishing.";
 
 /// Immutable configuration for a single [`GoalMachine`] run.
 #[derive(Debug, Clone, PartialEq)]
@@ -137,11 +150,14 @@ pub enum GoalTransition {
     },
     /// Capture a lightweight DOM snapshot (no screenshot) from `tab_id`.
     TakeSnapshot { tab_id: Option<i64> },
-    /// Evaluate the next browser step via `AuxiliaryDecisionGate` (or `BrainProvider` fallback).
+    /// Evaluate the next browser step via `BrainProvider` strict-JSON or `AuxiliaryDecisionGate`.
     DecideNextStep {
         input: Box<BrowserStepDecisionInput>,
         origin: String,
         select_map: HashMap<String, SnapshotAction>,
+        tab_id: i64,
+        attach_screenshot_hint: bool,
+        corrective_hint: Option<String>,
     },
     /// Generate field text for `type_text` before approval/execution.
     GenerateFieldText {
@@ -287,6 +303,12 @@ pub struct GoalMachine {
     pending_page_change_annotation: bool,
     last_step_opened_composer: bool,
     compose_guard_defer_waits: usize,
+    last_action_target_key: Option<String>,
+    same_target_streak: usize,
+    stall_vision_emitted_for_cycle: bool,
+    vision_stall_hints_emitted: usize,
+    clicked_primary_search_button: bool,
+    premature_done_guard_fired: bool,
     final_url: Option<String>,
     final_title: Option<String>,
     active_tab_id: Option<i64>,
@@ -320,6 +342,12 @@ impl GoalMachine {
             pending_page_change_annotation: false,
             last_step_opened_composer: false,
             compose_guard_defer_waits: 0,
+            last_action_target_key: None,
+            same_target_streak: 0,
+            stall_vision_emitted_for_cycle: false,
+            vision_stall_hints_emitted: 0,
+            clicked_primary_search_button: false,
+            premature_done_guard_fired: false,
             final_url: None,
             final_title: None,
             active_tab_id,
@@ -349,6 +377,18 @@ impl GoalMachine {
 
     pub fn unchanged_wait_streak(&self) -> usize {
         self.unchanged_wait_streak
+    }
+
+    pub fn same_target_streak(&self) -> usize {
+        self.same_target_streak
+    }
+
+    pub fn vision_stall_hints_emitted(&self) -> usize {
+        self.vision_stall_hints_emitted
+    }
+
+    pub fn premature_done_guard_fired(&self) -> bool {
+        self.premature_done_guard_fired
     }
 
     /// Advances the state machine deterministically by one [`GoalEvent`] and returns the next
@@ -575,10 +615,37 @@ impl GoalMachine {
                         );
                     }
                 }
+                if page_changed && self.same_target_streak < STALL_CONSECUTIVE_THRESHOLD {
+                    self.stall_vision_emitted_for_cycle = false;
+                }
             }
         }
 
-        // Build speculative single-RTT decision payload.
+        let is_stalled = self.consecutive_stale_retries == 0
+            && (self.same_target_streak >= STALL_CONSECUTIVE_THRESHOLD
+                || self.unchanged_non_wait_streak >= STALL_CONSECUTIVE_THRESHOLD
+                || self.unchanged_wait_streak >= STALL_CONSECUTIVE_THRESHOLD);
+        let attach_screenshot_hint = if is_stalled
+            && !self.stall_vision_emitted_for_cycle
+            && self.vision_stall_hints_emitted < MAX_VISION_STALL_HINTS
+        {
+            self.stall_vision_emitted_for_cycle = true;
+            self.vision_stall_hints_emitted += 1;
+            true
+        } else {
+            false
+        };
+
+        self.emit_decide_next_step(snap, fp, attach_screenshot_hint, None)
+    }
+
+    fn emit_decide_next_step(
+        &mut self,
+        snap: BrowserSnapshot,
+        fp: String,
+        attach_screenshot_hint: bool,
+        corrective_hint: Option<String>,
+    ) -> GoalTransition {
         let mut click_targets = BTreeMap::new();
         let mut click_map: HashMap<String, SnapshotAction> = HashMap::new();
         let mut type_text_targets = BTreeMap::new();
@@ -644,6 +711,12 @@ impl GoalMachine {
             }
         }
 
+        let mut recent_actions = self.recent_actions.clone();
+        if let Some(ref hint) = corrective_hint {
+            recent_actions.push(format!("hint: {hint}"));
+        }
+
+        let tab_id = snap.tab_id;
         let origin = snap.origin.clone();
         let step_input = Box::new(BrowserStepDecisionInput {
             goal: self.config.goal.clone(),
@@ -651,7 +724,7 @@ impl GoalMachine {
             page_title: snap.title.clone(),
             page_text: snap.text.clone(),
             elements,
-            recent_actions: self.recent_actions.clone(),
+            recent_actions,
             click_targets,
             type_text_targets,
             select_targets,
@@ -686,6 +759,9 @@ impl GoalMachine {
             input: step_input,
             origin,
             select_map: select_map_for_driver,
+            tab_id,
+            attach_screenshot_hint,
+            corrective_hint,
         }
     }
 
@@ -711,7 +787,8 @@ impl GoalMachine {
             );
         }
 
-        // Terminal operations (with deterministic anti-premature-done guard for scroll-edge goals).
+        // Terminal operations (with deterministic anti-premature-done guards for scroll-edge
+        // goals and unclicked primary Search/Submit/Find buttons).
         let mut op = verdict.operation.trim().to_ascii_lowercase();
         if op == "done" {
             match goal_requires_scroll_edge(&self.config.goal) {
@@ -723,6 +800,23 @@ impl GoalMachine {
                 }
                 _ => {}
             }
+        }
+
+        if op == "done"
+            && !self.premature_done_guard_fired
+            && self.decisions_made < self.config.max_decisions
+            && !self.clicked_primary_search_button
+            && goal_requests_search_results(&self.config.goal)
+            && !url_looks_like_search_results(&active.snap.url)
+            && has_safe_primary_search_button(&active.snap)
+        {
+            self.premature_done_guard_fired = true;
+            return self.emit_decide_next_step(
+                active.snap,
+                active.fp,
+                false,
+                Some(PREMATURE_DONE_SEARCH_HINT.to_string()),
+            );
         }
 
         match op.as_str() {
@@ -1331,6 +1425,26 @@ impl GoalMachine {
         self.steps_executed += 1;
         self.last_action_was_wait = false;
         self.last_fingerprint = Some(pending.fp);
+        if pending.op == "click" && is_primary_search_button_label(&pending.chosen.label) {
+            self.clicked_primary_search_button = true;
+        }
+        if matches!(pending.op.as_str(), "click" | "type_text" | "select") {
+            let target_key = canonical_action_target_key(&pending.op, &pending.chosen);
+            if self.last_action_target_key.as_deref() == Some(target_key.as_str()) {
+                self.same_target_streak += 1;
+            } else {
+                self.last_action_target_key = Some(target_key);
+                self.same_target_streak = 1;
+                if self.unchanged_non_wait_streak < STALL_CONSECUTIVE_THRESHOLD
+                    && self.unchanged_wait_streak < STALL_CONSECUTIVE_THRESHOLD
+                {
+                    self.stall_vision_emitted_for_cycle = false;
+                }
+            }
+        } else {
+            self.last_action_target_key = None;
+            self.same_target_streak = 0;
+        }
         let opened_composer =
             pending.op == "click" && is_composer_opener_label(&pending.chosen.label);
         self.last_step_opened_composer = opened_composer;
@@ -1380,6 +1494,8 @@ impl GoalMachine {
         self.last_fingerprint = Some(fp);
         self.last_step_opened_composer = false;
         self.compose_guard_defer_waits = 0;
+        self.last_action_target_key = None;
+        self.same_target_streak = 0;
         self.next_snapshot_or_budget_exhausted()
     }
 
@@ -1391,7 +1507,35 @@ impl GoalMachine {
         self.consecutive_stale_retries = 0;
         self.last_action_was_wait = true;
         self.last_fingerprint = Some(fp);
+        self.last_action_target_key = None;
+        self.same_target_streak = 0;
         self.next_snapshot_or_budget_exhausted()
+    }
+}
+
+fn canonical_action_target_key(op: &str, chosen: &SnapshotAction) -> String {
+    let label_norm: String = chosen
+        .label
+        .trim()
+        .to_ascii_lowercase()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    let role_norm = chosen
+        .role
+        .as_deref()
+        .map(|r| r.trim().to_ascii_lowercase())
+        .unwrap_or_default();
+    if !label_norm.is_empty() {
+        format!("{op}:{role_norm}:{label_norm}")
+    } else {
+        format!(
+            "{op}:{role_norm}:#{}",
+            chosen
+                .node_id
+                .map(|n| n.to_string())
+                .unwrap_or_else(|| chosen.id.clone())
+        )
     }
 }
 
@@ -2114,6 +2258,466 @@ mod tests {
                 assert_eq!(outcome.steps, 2);
                 assert!(machine.is_finished());
             }
+        }
+    }
+
+    #[test]
+    fn sansio_vision_on_stall_triggers_on_repeated_same_target_or_unchanged_and_caps_per_cycle() {
+        // 1. Repeated same-element targeting (`>= 2` consecutive actions on `'Departure'`, even
+        //    when `page_changed == true`) triggers `attach_screenshot_hint == true` ONCE per stall
+        //    cycle, suppresses repeat hints while still stuck on `'Departure'`, and resets after
+        //    progress onto a different element!
+        let mut machine = GoalMachine::new(GoalMachineConfig::new(
+            "Search flights from CityA to CityB on May 10",
+            12,
+        ));
+        let _ = machine.step(GoalEvent::Start);
+
+        let form_actions = vec![
+            make_action("t1", "type_text", Some(10), Some("textbox"), "Departure"),
+            make_action("c1", "click", Some(20), Some("button"), "May 10"),
+        ];
+
+        // Step 1: type into Departure -> streak becomes 1, no vision hint yet.
+        let snap1 = make_snapshot(
+            "https://example-travel.example",
+            "https://example-travel.example/flights",
+            "Flights",
+            "Step 1",
+            1,
+            form_actions.clone(),
+        );
+        let GoalTransition::DecideNextStep {
+            attach_screenshot_hint,
+            ..
+        } = machine.step(GoalEvent::SnapshotCaptured(Box::new(snap1)))
+        else {
+            panic!("expected DecideNextStep on snap1");
+        };
+        assert!(!attach_screenshot_hint);
+
+        let mut type_dep = make_verdict("type_text");
+        type_dep.type_text_target = Some("1".to_string());
+        assert!(matches!(
+            machine.step(GoalEvent::DecisionReady {
+                verdict: Box::new(type_dep.clone()),
+                fallback_reason: None,
+                used_json_fallback: true,
+            }),
+            GoalTransition::GenerateFieldText { .. }
+        ));
+        assert!(matches!(
+            machine.step(GoalEvent::FieldTextGenerated(Some("May 10".to_string()))),
+            GoalTransition::ExecuteAct { .. }
+        ));
+        assert!(matches!(
+            machine.step(GoalEvent::ActSucceeded(make_act_result(
+                "type_text",
+                "https://example-travel.example/flights",
+                "Flights",
+            ))),
+            GoalTransition::TakeSnapshot { .. }
+        ));
+        assert_eq!(machine.same_target_streak(), 1);
+
+        // Step 2: type into Departure a 2nd time (page text changes slightly so unchanged=false).
+        let snap2 = make_snapshot(
+            "https://example-travel.example",
+            "https://example-travel.example/flights",
+            "Flights",
+            "Step 2 dropdown opened",
+            2,
+            form_actions.clone(),
+        );
+        let GoalTransition::DecideNextStep {
+            attach_screenshot_hint: hint2,
+            ..
+        } = machine.step(GoalEvent::SnapshotCaptured(Box::new(snap2)))
+        else {
+            panic!("expected DecideNextStep on snap2");
+        };
+        assert!(!hint2, "1st action on target must not trigger stall vision");
+
+        assert!(matches!(
+            machine.step(GoalEvent::DecisionReady {
+                verdict: Box::new(type_dep.clone()),
+                fallback_reason: None,
+                used_json_fallback: true,
+            }),
+            GoalTransition::GenerateFieldText { .. }
+        ));
+        assert!(matches!(
+            machine.step(GoalEvent::FieldTextGenerated(Some("May 10".to_string()))),
+            GoalTransition::ExecuteAct { .. }
+        ));
+        assert!(matches!(
+            machine.step(GoalEvent::ActSucceeded(make_act_result(
+                "type_text",
+                "https://example-travel.example/flights",
+                "Flights",
+            ))),
+            GoalTransition::TakeSnapshot { .. }
+        ));
+        assert_eq!(machine.same_target_streak(), 2);
+
+        // Snap 3: 2 consecutive actions on 'Departure' -> MUST emit attach_screenshot_hint = true!
+        let snap3 = make_snapshot(
+            "https://example-travel.example",
+            "https://example-travel.example/flights",
+            "Flights",
+            "Step 3 calendar still open",
+            3,
+            form_actions.clone(),
+        );
+        let GoalTransition::DecideNextStep {
+            attach_screenshot_hint: hint3,
+            ..
+        } = machine.step(GoalEvent::SnapshotCaptured(Box::new(snap3)))
+        else {
+            panic!("expected DecideNextStep on snap3");
+        };
+        assert!(
+            hint3,
+            "2 consecutive actions on same target must emit attach_screenshot_hint=true"
+        );
+        assert_eq!(machine.vision_stall_hints_emitted(), 1);
+
+        // Step 3: if planner STILL targets 'Departure', snap 4 must NOT re-emit within same cycle!
+        assert!(matches!(
+            machine.step(GoalEvent::DecisionReady {
+                verdict: Box::new(type_dep),
+                fallback_reason: None,
+                used_json_fallback: true,
+            }),
+            GoalTransition::GenerateFieldText { .. }
+        ));
+        assert!(matches!(
+            machine.step(GoalEvent::FieldTextGenerated(Some("May 10".to_string()))),
+            GoalTransition::ExecuteAct { .. }
+        ));
+        let _ = machine.step(GoalEvent::ActSucceeded(make_act_result(
+            "type_text",
+            "https://example-travel.example/flights",
+            "Flights",
+        )));
+        let snap4 = make_snapshot(
+            "https://example-travel.example",
+            "https://example-travel.example/flights",
+            "Flights",
+            "Step 4 still stuck",
+            4,
+            form_actions,
+        );
+        let GoalTransition::DecideNextStep {
+            attach_screenshot_hint: hint4,
+            ..
+        } = machine.step(GoalEvent::SnapshotCaptured(Box::new(snap4)))
+        else {
+            panic!("expected DecideNextStep on snap4");
+        };
+        assert!(
+            !hint4,
+            "must emit attach_screenshot_hint at most once per stall cycle"
+        );
+        assert_eq!(machine.vision_stall_hints_emitted(), 1);
+
+        // 2. Two consecutive `page_changed == false` steps on DIFFERENT buttons emit vision hint
+        //    once before the 3rd action, and a 3rd unchanged step still deterministically aborts!
+        let mut no_change_machine =
+            GoalMachine::new(GoalMachineConfig::new("Advance form wizard", 10));
+        let _ = no_change_machine.step(GoalEvent::Start);
+        let two_btns = vec![
+            make_action("c1", "click", Some(1), Some("button"), "Option A"),
+            make_action("c2", "click", Some(2), Some("button"), "Option B"),
+        ];
+        for (idx, target) in ["1", "2"].into_iter().enumerate() {
+            let snap = make_snapshot(
+                "https://example-travel.example",
+                "https://example-travel.example/wizard",
+                "Wizard",
+                "Unchanged body",
+                (idx + 1) as u64,
+                two_btns.clone(),
+            );
+            let GoalTransition::DecideNextStep {
+                attach_screenshot_hint,
+                ..
+            } = no_change_machine.step(GoalEvent::SnapshotCaptured(Box::new(snap)))
+            else {
+                panic!("expected DecideNextStep");
+            };
+            assert!(
+                !attach_screenshot_hint,
+                "should not fire before 2 unchanged steps (idx={idx})"
+            );
+            let mut v = make_verdict("click");
+            v.click_target = Some(target.to_string());
+            let _ = no_change_machine.step(GoalEvent::DecisionReady {
+                verdict: Box::new(v),
+                fallback_reason: None,
+                used_json_fallback: true,
+            });
+            let _ = no_change_machine.step(GoalEvent::ActSucceeded(make_act_result(
+                "click",
+                "https://example-travel.example/wizard",
+                "Wizard",
+            )));
+        }
+        // Snapshot 3 has unchanged_non_wait_streak == 2 -> triggers vision stall hint!
+        let snap_nc3 = make_snapshot(
+            "https://example-travel.example",
+            "https://example-travel.example/wizard",
+            "Wizard",
+            "Unchanged body",
+            3,
+            two_btns.clone(),
+        );
+        let GoalTransition::DecideNextStep {
+            attach_screenshot_hint: nc_hint,
+            ..
+        } = no_change_machine.step(GoalEvent::SnapshotCaptured(Box::new(snap_nc3)))
+        else {
+            panic!("expected DecideNextStep before 3rd action");
+        };
+        assert!(
+            nc_hint,
+            "2 consecutive page_changed=false steps must trigger attach_screenshot_hint=true"
+        );
+        assert_eq!(no_change_machine.vision_stall_hints_emitted(), 1);
+
+        // 3rd unchanged action still hits MAX_UNCHANGED_STREAK (3) and terminates cleanly!
+        let mut v3 = make_verdict("click");
+        v3.click_target = Some("1".to_string());
+        let _ = no_change_machine.step(GoalEvent::DecisionReady {
+            verdict: Box::new(v3),
+            fallback_reason: None,
+            used_json_fallback: true,
+        });
+        let _ = no_change_machine.step(GoalEvent::ActSucceeded(make_act_result(
+            "click",
+            "https://example-travel.example/wizard",
+            "Wizard",
+        )));
+        let snap_nc4 = make_snapshot(
+            "https://example-travel.example",
+            "https://example-travel.example/wizard",
+            "Wizard",
+            "Unchanged body",
+            4,
+            two_btns,
+        );
+        let GoalTransition::Finish(abort_out) =
+            no_change_machine.step(GoalEvent::SnapshotCaptured(Box::new(snap_nc4)))
+        else {
+            panic!("3rd unchanged action must still trip loop guard");
+        };
+        assert_eq!(abort_out.status, "blocked");
+    }
+
+    #[test]
+    fn sansio_premature_done_guard_rejects_once_on_unclicked_search_and_never_forces_high_risk() {
+        // 1. Search goal on form page with visible unclicked "Search" button rejects premature
+        //    `done` ONCE with corrective hint, then accepts a 2nd `done` (zero infinite loops!).
+        let mut m = GoalMachine::new(GoalMachineConfig::new(
+            "Search flights from CityA to CityB",
+            10,
+        ));
+        let _ = m.step(GoalEvent::Start);
+        let form_snap = make_snapshot(
+            "https://example-travel.example",
+            "https://example-travel.example/travel/flights",
+            "Flights",
+            "From: CityA, To: CityB",
+            1,
+            vec![make_action(
+                "c1",
+                "click",
+                Some(5),
+                Some("button"),
+                "Search",
+            )],
+        );
+        assert!(matches!(
+            m.step(GoalEvent::SnapshotCaptured(Box::new(form_snap))),
+            GoalTransition::DecideNextStep {
+                corrective_hint: None,
+                ..
+            }
+        ));
+
+        // 1st premature `done` MUST be rejected with corrective hint!
+        let GoalTransition::DecideNextStep {
+            input,
+            corrective_hint,
+            attach_screenshot_hint,
+            ..
+        } = m.step(GoalEvent::DecisionReady {
+            verdict: Box::new(make_verdict("done")),
+            fallback_reason: None,
+            used_json_fallback: true,
+        })
+        else {
+            panic!("premature done with visible unclicked Search button must re-prompt planner");
+        };
+        assert!(!attach_screenshot_hint);
+        assert_eq!(corrective_hint.as_deref(), Some(PREMATURE_DONE_SEARCH_HINT));
+        assert!(input
+            .recent_actions
+            .iter()
+            .any(|a| a.contains(PREMATURE_DONE_SEARCH_HINT)));
+        assert!(m.premature_done_guard_fired());
+
+        // 2nd `done` MUST be accepted immediately (at most once — zero infinite loops!).
+        let GoalTransition::Finish(out) = m.step(GoalEvent::DecisionReady {
+            verdict: Box::new(make_verdict("done")),
+            fallback_reason: None,
+            used_json_fallback: true,
+        }) else {
+            panic!("second done must finish immediately without looping");
+        };
+        assert_eq!(out.status, "done");
+        assert!(
+            out.action_log
+                .iter()
+                .all(|a| !a.contains(PREMATURE_DONE_SEARCH_HINT)),
+            "corrective hint must not pollute user-facing action_log"
+        );
+
+        // 2. When URL already transitioned to a search/results path, `done` is accepted on 1st try!
+        let mut m_results = GoalMachine::new(GoalMachineConfig::new(
+            "Check flights and prices from CityA to CityB",
+            10,
+        ));
+        let _ = m_results.step(GoalEvent::Start);
+        let results_snap = make_snapshot(
+            "https://example-travel.example",
+            "https://example-travel.example/travel/flights/search?tfs=abc123",
+            "Flights Results",
+            "CityA -> CityB $120",
+            1,
+            vec![make_action(
+                "c1",
+                "click",
+                Some(5),
+                Some("button"),
+                "Search",
+            )],
+        );
+        let _ = m_results.step(GoalEvent::SnapshotCaptured(Box::new(results_snap)));
+        let GoalTransition::Finish(res_out) = m_results.step(GoalEvent::DecisionReady {
+            verdict: Box::new(make_verdict("done")),
+            fallback_reason: None,
+            used_json_fallback: true,
+        }) else {
+            panic!("already on search results URL must accept done immediately");
+        };
+        assert_eq!(res_out.status, "done");
+        assert!(!m_results.premature_done_guard_fired());
+
+        // 3. Once "Search" button was clicked in action_log, `done` is accepted on 1st try!
+        let mut m_clicked = GoalMachine::new(GoalMachineConfig::new("Find flights to CityB", 10));
+        let _ = m_clicked.step(GoalEvent::Start);
+        let s1 = make_snapshot(
+            "https://example-travel.example",
+            "https://example-travel.example/flights",
+            "Flights",
+            "Form",
+            1,
+            vec![make_action(
+                "c1",
+                "click",
+                Some(5),
+                Some("button"),
+                "Search",
+            )],
+        );
+        let _ = m_clicked.step(GoalEvent::SnapshotCaptured(Box::new(s1)));
+        let mut click_search = make_verdict("click");
+        click_search.click_target = Some("1".to_string());
+        let _ = m_clicked.step(GoalEvent::DecisionReady {
+            verdict: Box::new(click_search),
+            fallback_reason: None,
+            used_json_fallback: true,
+        });
+        let _ = m_clicked.step(GoalEvent::ActSucceeded(make_act_result(
+            "click",
+            "https://example-travel.example/flights",
+            "Flights",
+        )));
+        let s2 = make_snapshot(
+            "https://example-travel.example",
+            "https://example-travel.example/flights",
+            "Flights",
+            "Options loaded",
+            2,
+            vec![make_action(
+                "c1",
+                "click",
+                Some(5),
+                Some("button"),
+                "Search",
+            )],
+        );
+        let _ = m_clicked.step(GoalEvent::SnapshotCaptured(Box::new(s2)));
+        let GoalTransition::Finish(clicked_out) = m_clicked.step(GoalEvent::DecisionReady {
+            verdict: Box::new(make_verdict("done")),
+            fallback_reason: None,
+            used_json_fallback: true,
+        }) else {
+            panic!("after Search was already clicked, done must succeed immediately");
+        };
+        assert_eq!(clicked_out.status, "done");
+        assert!(!m_clicked.premature_done_guard_fired());
+
+        // 4. SECURITY: High-risk checkout/payment/delete buttons or sensitive URLs NEVER trigger
+        //    the premature-done guard!
+        for (url, label, ctx) in [
+            ("https://example-travel.example/checkout", "Submit", None),
+            (
+                "https://example-travel.example/flights",
+                "Submit Payment",
+                None,
+            ),
+            (
+                "https://example-travel.example/flights",
+                "Submit Order",
+                None,
+            ),
+            ("https://example-travel.example/flights", "Pay Now", None),
+            ("https://example-travel.example/flights", "Delete", None),
+            (
+                "https://example-travel.example/flights",
+                "Submit",
+                Some("Credit Card Checkout"),
+            ),
+        ] {
+            let mut m_risk = GoalMachine::new(GoalMachineConfig::new(
+                "Check prices and search options",
+                10,
+            ));
+            let _ = m_risk.step(GoalEvent::Start);
+            let mut btn = make_action("c1", "click", Some(9), Some("button"), label);
+            btn.context = ctx.map(str::to_string);
+            let risk_snap = make_snapshot(
+                "https://example-travel.example",
+                url,
+                "Checkout",
+                "Review",
+                1,
+                vec![btn],
+            );
+            let _ = m_risk.step(GoalEvent::SnapshotCaptured(Box::new(risk_snap)));
+            let GoalTransition::Finish(risk_out) = m_risk.step(GoalEvent::DecisionReady {
+                verdict: Box::new(make_verdict("done")),
+                fallback_reason: None,
+                used_json_fallback: true,
+            }) else {
+                panic!(
+                    "high-risk button '{label}' on '{url}' must NEVER trigger premature-done guard"
+                );
+            };
+            assert_eq!(risk_out.status, "done");
+            assert!(!m_risk.premature_done_guard_fired());
         }
     }
 }

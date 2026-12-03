@@ -426,4 +426,156 @@ mod tests {
         assert_eq!(sanitize_single_line("abcdef", 1), "…");
         assert_eq!(sanitize_single_line("abcdef", 0), "");
     }
+
+    fn decode_base64_for_test(encoded: &str) -> Vec<u8> {
+        assert!(
+            encoded.len().is_multiple_of(4),
+            "base64 output length must be a multiple of 4"
+        );
+        let val = |b: u8| -> u8 {
+            match b {
+                b'A'..=b'Z' => b - b'A',
+                b'a'..=b'z' => b - b'a' + 26,
+                b'0'..=b'9' => b - b'0' + 52,
+                b'+' => 62,
+                b'/' => 63,
+                other => panic!("unexpected base64 byte: {other:#x}"),
+            }
+        };
+        let bytes = encoded.as_bytes();
+        let (chunks, rem) = bytes.as_chunks::<4>();
+        assert!(rem.is_empty());
+        let mut out = Vec::with_capacity((bytes.len() / 4) * 3);
+        for (idx, chunk) in chunks.iter().enumerate() {
+            let is_last = (idx + 1) * 4 == bytes.len();
+            let pad = chunk.iter().rev().take_while(|&&b| b == b'=').count();
+            assert!(
+                pad == 0 || (is_last && pad <= 2),
+                "padding only allowed at end (<=2)"
+            );
+            let a = val(chunk[0]);
+            let b = val(chunk[1]);
+            out.push((a << 2) | (b >> 4));
+            if chunk[2] != b'=' {
+                let c = val(chunk[2]);
+                out.push((b << 4) | (c >> 2));
+                if chunk[3] != b'=' {
+                    let d = val(chunk[3]);
+                    out.push((c << 6) | d);
+                }
+            } else {
+                assert_eq!(chunk[3], b'=', "double padding must be symmetric");
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn adversarial_bidi_overrides_c0_c1_controls_and_nul_are_stripped() {
+        // Every bidi override / isolate / directional mark in the guarded set.
+        let bidi_chars = [
+            '\u{061C}', '\u{200E}', '\u{200F}', '\u{202A}', '\u{202B}', '\u{202C}', '\u{202D}',
+            '\u{202E}', '\u{2066}', '\u{2067}', '\u{2068}', '\u{2069}',
+        ];
+        for ch in bidi_chars {
+            assert!(
+                is_bidi_control(ch),
+                "expected bidi control for U+{:04X}",
+                ch as u32
+            );
+            let payload = format!("safe{ch}text");
+            let cleaned = sanitize_single_line(&payload, 64);
+            assert_eq!(cleaned, "safetext", "failed to strip U+{:04X}", ch as u32);
+            assert!(!cleaned.chars().any(is_bidi_control));
+        }
+
+        // Trojan Source style mixed bidi + NUL + C0 + DEL + C1 controls.
+        let mut all_controls = String::from("alpha");
+        for code in 0x00u32..=0x1F {
+            if !matches!(code, 0x09 | 0x0A | 0x0D) {
+                all_controls.push(char::from_u32(code).unwrap());
+            }
+        }
+        all_controls.push('\u{007F}');
+        for code in 0x80u32..=0x9F {
+            all_controls.push(char::from_u32(code).unwrap());
+        }
+        all_controls.push_str("beta\0\u{202E}\u{2066}gamma\u{2069}");
+
+        let sanitized = sanitize_single_line(&all_controls, 128);
+        assert_eq!(sanitized, "alphabetagamma");
+        assert!(!sanitized
+            .chars()
+            .any(|c| c.is_control() || is_bidi_control(c)));
+
+        // Control-only and whitespace+bidi-only inputs collapse cleanly to empty string.
+        assert_eq!(
+            sanitize_single_line("\0\x01\x07\u{0085}\u{009F}\u{202E}\u{2066}", 32),
+            ""
+        );
+        assert_eq!(sanitize_single_line(" \t\r\n \u{200E}\u{202D} \t ", 32), "");
+    }
+
+    #[test]
+    fn adversarial_multibyte_utf8_truncation_boundaries_never_split_codepoints() {
+        // Mix 1-byte ASCII, 2-byte accented, 3-byte CJK/symbols, and 4-byte emoji.
+        let corpus = [
+            "café résumé naïve",
+            "日本語テスト文字列です",
+            "🦀🚀🔥✨🧪🎯",
+            "aé中🦀bö漢🚀c",
+            "word   \t\n  🦀🚀🔥  \u{202E}end",
+        ];
+        for raw in corpus {
+            let full = sanitize_single_line(raw, 1024);
+            let full_chars = full.chars().count();
+            for cap in 0..=(full_chars + 2) {
+                let s = sanitize_single_line(raw, cap);
+                let t = truncate_chars_ellipsis(&full, cap);
+                assert_eq!(s, t, "sanitize and truncate diverged at cap={cap}");
+                assert!(
+                    s.chars().count() <= cap,
+                    "exceeded char cap {cap}: got {} chars ({s:?})",
+                    s.chars().count()
+                );
+                if cap == 0 {
+                    assert!(s.is_empty());
+                } else if full_chars > cap {
+                    assert!(
+                        s.ends_with('…'),
+                        "expected ellipsis at cap={cap}, got {s:?}"
+                    );
+                } else {
+                    assert_eq!(s, full);
+                }
+            }
+        }
+
+        // Trailing space immediately before the truncation cut is trimmed before '…'.
+        assert_eq!(truncate_chars_ellipsis("abc def", 5), "abc…");
+    }
+
+    #[test]
+    fn adversarial_base64_roundtrip_across_all_byte_values_and_padding_boundaries() {
+        // Every length 0..=67 covers all mod-3 padding classes and multi-chunk boundaries.
+        for len in 0..=67usize {
+            let input: Vec<u8> = (0..len)
+                .map(|i| ((i.wrapping_mul(37).wrapping_add(13)) & 0xFF) as u8)
+                .collect();
+            let encoded = encode_base64(&input);
+            let decoded = decode_base64_for_test(&encoded);
+            assert_eq!(decoded, input, "base64 round-trip failed for len={len}");
+        }
+
+        // Full 0x00..=0xFF byte alphabet, all-NUL, and all-0xFF adversarial buffers.
+        let all_bytes: Vec<u8> = (0u8..=255).collect();
+        assert_eq!(
+            decode_base64_for_test(&encode_base64(&all_bytes)),
+            all_bytes
+        );
+        let all_nul = vec![0u8; 35];
+        assert_eq!(decode_base64_for_test(&encode_base64(&all_nul)), all_nul);
+        let all_ff = vec![0xFFu8; 37];
+        assert_eq!(decode_base64_for_test(&encode_base64(&all_ff)), all_ff);
+    }
 }

@@ -6,7 +6,7 @@
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::OnceLock;
 #[cfg(target_os = "linux")]
@@ -117,11 +117,56 @@ pub fn is_symlink_rejection(err: &io::Error) -> bool {
             && err.to_string().to_ascii_lowercase().contains("symlink"))
 }
 
+/// Validates that `path` is non-empty, contains no NUL or ASCII control bytes (`0x00..=0x1F`,
+/// `0x7F`), and contains no parent-directory traversal (`..`) components.
+pub fn validate_safe_path(path: &Path) -> io::Result<()> {
+    if path.as_os_str().is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "refusing empty path",
+        ));
+    }
+    #[cfg(unix)]
+    {
+        if path
+            .as_os_str()
+            .as_bytes()
+            .iter()
+            .any(|&b| b <= 0x1F || b == 0x7F)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "refusing path containing NUL or control characters",
+            ));
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        if path
+            .to_str()
+            .is_some_and(|s| s.chars().any(char::is_control))
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "refusing path containing NUL or control characters",
+            ));
+        }
+    }
+    if path.components().any(|c| matches!(c, Component::ParentDir)) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "refusing path containing parent-directory traversal ('..')",
+        ));
+    }
+    Ok(())
+}
+
 /// Rejects any existing symlink component among the ancestors (`path.parent()`) of `path`.
 ///
 /// Missing (`NotFound`) ancestor directories are permitted so callers may inspect a target
 /// path before creating parent directories. Any other metadata I/O error is propagated.
 pub fn reject_symlink_ancestors(path: &Path) -> io::Result<()> {
+    validate_safe_path(path)?;
     let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) else {
         return Ok(());
     };
@@ -170,6 +215,7 @@ pub fn reject_symlink_path(path: &Path) -> io::Result<()> {
 /// - Never blocks on FIFOs / named pipes (`O_NONBLOCK`), then verifies `file.metadata()?.is_file()`
 ///   on the opened file descriptor (returning `ErrorKind::InvalidData` for non-regular files).
 pub fn open_file_nofollow(path: &Path) -> io::Result<File> {
+    validate_safe_path(path)?;
     #[cfg(not(unix))]
     {
         if let Ok(meta) = fs::symlink_metadata(path) {
@@ -203,6 +249,7 @@ pub fn open_file_nofollow(path: &Path) -> io::Result<File> {
 /// Creates a brand-new owner-only (`0o600`) regular file atomically using
 /// `O_CREAT | O_EXCL | O_NOFOLLOW` on Unix and explicitly enforces `0o600` on the open descriptor.
 pub fn create_new_file_0600_nofollow(path: &Path) -> io::Result<File> {
+    validate_safe_path(path)?;
     let mut opts = OpenOptions::new();
     opts.write(true).create_new(true);
     #[cfg(unix)]
@@ -871,5 +918,216 @@ mod tests {
         assert_eq!(b.len(), 32);
         assert!(a.bytes().all(|c| c.is_ascii_hexdigit()));
         assert_ne!(a, b);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn adversarial_symlink_chains_loops_and_dangling_targets_are_rejected() {
+        let root = std::env::temp_dir().join(format!("orca-fs-chains-{}", unique_nonce_hex()));
+        fs::create_dir_all(&root).unwrap();
+
+        // 1. Multi-hop file symlink chain: link3 -> link2 -> link1 -> real.txt
+        let real = root.join("real.txt");
+        fs::write(&real, b"original").unwrap();
+        let link1 = root.join("link1");
+        let link2 = root.join("link2");
+        let link3 = root.join("link3");
+        std::os::unix::fs::symlink(&real, &link1).unwrap();
+        std::os::unix::fs::symlink(&link1, &link2).unwrap();
+        std::os::unix::fs::symlink(&link2, &link3).unwrap();
+
+        let err = reject_symlink_path(&link3).unwrap_err();
+        assert!(is_symlink_rejection(&err));
+        let open_err = open_file_nofollow(&link3).unwrap_err();
+        assert!(is_eloop(&open_err));
+        assert!(is_symlink_rejection(&open_err));
+        let write_err = write_atomic_0600(&link3, b"clobber").unwrap_err();
+        assert!(is_symlink_rejection(&write_err));
+        assert_eq!(fs::read_to_string(&real).unwrap(), "original");
+
+        // 2. Multi-hop directory symlink chain: dir_link2 -> dir_link1 -> real_dir
+        let real_dir = root.join("real_dir");
+        fs::create_dir_all(&real_dir).unwrap();
+        let dir_link1 = root.join("dir_link1");
+        let dir_link2 = root.join("dir_link2");
+        std::os::unix::fs::symlink(&real_dir, &dir_link1).unwrap();
+        std::os::unix::fs::symlink(&dir_link1, &dir_link2).unwrap();
+        let nested_via_chain = dir_link2.join("nested").join("secret.json");
+        assert!(is_symlink_rejection(
+            &reject_symlink_ancestors(&nested_via_chain).unwrap_err()
+        ));
+        assert!(is_symlink_rejection(
+            &write_atomic_0600(&nested_via_chain, b"x").unwrap_err()
+        ));
+        assert!(!real_dir.join("nested").exists());
+
+        // 3. Dangling symlink and circular symlink loop
+        let missing_target = root.join("does_not_exist.txt");
+        let dangling = root.join("dangling.txt");
+        std::os::unix::fs::symlink(&missing_target, &dangling).unwrap();
+        assert!(is_symlink_rejection(
+            &reject_symlink_path(&dangling).unwrap_err()
+        ));
+        assert!(is_eloop(&open_file_nofollow(&dangling).unwrap_err()));
+        assert!(write_atomic_0600(&dangling, b"created").is_err());
+        assert!(!missing_target.exists());
+
+        let loop_a = root.join("loop_a");
+        let loop_b = root.join("loop_b");
+        std::os::unix::fs::symlink(&loop_b, &loop_a).unwrap();
+        std::os::unix::fs::symlink(&loop_a, &loop_b).unwrap();
+        assert!(is_symlink_rejection(
+            &reject_symlink_path(&loop_a).unwrap_err()
+        ));
+        assert!(is_eloop(&open_file_nofollow(&loop_a).unwrap_err()));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn adversarial_parent_traversal_and_nul_or_control_paths_are_rejected() {
+        let root = std::env::temp_dir().join(format!("orca-fs-trav-{}", unique_nonce_hex()));
+        let sub = root.join("sub");
+        fs::create_dir_all(&sub).unwrap();
+        let victim = root.join("victim.txt");
+        fs::write(&victim, b"safe").unwrap();
+
+        // Parent-directory (`..`) traversal cases
+        let traversal_paths = [
+            sub.join("..").join("victim.txt"),
+            PathBuf::from("../etc/passwd"),
+            root.join("a").join("..").join("..").join("escape.json"),
+        ];
+        for p in &traversal_paths {
+            let err = validate_safe_path(p).unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+            assert!(!is_symlink_rejection(&err));
+            assert_eq!(
+                reject_symlink_path(p).unwrap_err().kind(),
+                io::ErrorKind::InvalidInput
+            );
+            assert_eq!(
+                open_file_nofollow(p).unwrap_err().kind(),
+                io::ErrorKind::InvalidInput
+            );
+            assert_eq!(
+                write_atomic_0600(p, b"pwn").unwrap_err().kind(),
+                io::ErrorKind::InvalidInput
+            );
+        }
+        assert_eq!(fs::read_to_string(&victim).unwrap(), "safe");
+
+        // Empty, NUL, C0 control, and DEL paths
+        let bad_paths = [
+            "",
+            "/tmp/orca\0nul.txt",
+            "/tmp/orca\nnewline.txt",
+            "/tmp/orca\rcr.txt",
+            "/tmp/orca\x07bell.txt",
+            "/tmp/orca\x1besc.txt",
+            "/tmp/orca\x7fdel.txt",
+        ];
+        for raw in bad_paths {
+            let p = Path::new(raw);
+            assert_eq!(
+                validate_safe_path(p).unwrap_err().kind(),
+                io::ErrorKind::InvalidInput,
+                "expected InvalidInput for {raw:?}"
+            );
+            assert_eq!(
+                write_atomic_0600(p, b"x").unwrap_err().kind(),
+                io::ErrorKind::InvalidInput,
+                "write_atomic_0600 must reject {raw:?}"
+            );
+            assert_eq!(
+                open_file_nofollow(p).unwrap_err().kind(),
+                io::ErrorKind::InvalidInput,
+                "open_file_nofollow must reject {raw:?}"
+            );
+        }
+
+        // Syscall wrappers also reject interior NUL safely
+        assert_eq!(
+            mkfifo_0600(Path::new("/tmp/orca\0fifo"))
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidInput
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_atomic_0600_concurrent_overwrites_never_tear_or_leak_temps() {
+        use std::io::Read;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+
+        let root = std::env::temp_dir().join(format!("orca-fs-conc-{}", unique_nonce_hex()));
+        let dir = root.join("orca");
+        let target = dir.join("state.json");
+        write_atomic_0600(&target, br#"{"writer":0,"iter":0,"pad":"init"}"#).unwrap();
+
+        let done = Arc::new(AtomicBool::new(false));
+        let reader_done = Arc::clone(&done);
+        let reader_target = target.clone();
+
+        std::thread::scope(|scope| {
+            // Concurrent reader verifying every snapshot observed is whole, valid, and 0o600.
+            let reader = scope.spawn(move || {
+                let mut reads = 0usize;
+                while !reader_done.load(Ordering::Acquire) || reads < 10 {
+                    let mut file = open_file_nofollow(&reader_target).unwrap();
+                    let mode = file.metadata().unwrap().permissions().mode() & 0o777;
+                    assert_eq!(mode, 0o600, "target file mode must always remain 0o600");
+                    let mut content = String::new();
+                    file.read_to_string(&mut content).unwrap();
+                    assert!(
+                        content.starts_with(r#"{"writer":"#) && content.ends_with('}'),
+                        "observed torn atomic write: {content:?}"
+                    );
+                    reads += 1;
+                    if reads > 5000 {
+                        break;
+                    }
+                }
+            });
+
+            // 6 concurrent writers racing atomic 0600 overwrites.
+            let mut writers = Vec::new();
+            for writer_id in 1..=6usize {
+                let path = target.clone();
+                writers.push(scope.spawn(move || {
+                    let pad = "x".repeat(writer_id * 37);
+                    for iter in 0..25usize {
+                        let body =
+                            format!(r#"{{"writer":{writer_id},"iter":{iter},"pad":"{pad}"}}"#);
+                        write_atomic_0600(&path, body.as_bytes()).unwrap();
+                    }
+                }));
+            }
+
+            for handle in writers {
+                handle.join().unwrap();
+            }
+            done.store(true, Ordering::Release);
+            reader.join().unwrap();
+        });
+
+        let final_mode = fs::metadata(&target).unwrap().permissions().mode() & 0o777;
+        assert_eq!(final_mode, 0o600);
+        let entries: Vec<String> = fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            entries,
+            vec!["state.json".to_string()],
+            "atomic temp files must never leak after concurrent writes"
+        );
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

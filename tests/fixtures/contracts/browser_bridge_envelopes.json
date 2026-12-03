@@ -1,0 +1,83 @@
+{
+  "protocol_version": 1,
+  "native_host_name": "com.orca.browser_bridge",
+  "expected_extension_id": "impkpchfibifmcehmadlbcgchiaccean",
+  "capabilities": [
+    "tabs",
+    "navigate",
+    "snapshot",
+    "check_fresh",
+    "act",
+    "screenshot",
+    "badges",
+    "inspect_badge",
+    "indicator",
+    "extract_text",
+    "media",
+    "tab_ops"
+  ],
+  "error_codes": [
+    "internal_error",
+    "invalid_option",
+    "invalid_request",
+    "navigation_timeout",
+    "no_active_tab",
+    "permission_denied",
+    "pinned_tab",
+    "restricted_url",
+    "stale_snapshot",
+    "target_disabled",
+    "target_not_found",
+    "target_occluded"
+  ],
+  "envelopes": {
+    "hello": {
+      "v": 1,
+      "type": "hello",
+      "extension_id": "impkpchfibifmcehmadlbcgchiaccean",
+      "extension_version": "0.4.0",
+      "browser_user_agent": "Brave/158",
+      "capabilities": [
+        "tabs",
+        "navigate",
+        "snapshot",
+        "check_fresh",
+        "act",
+        "screenshot",
+        "badges",
+        "inspect_badge",
+        "indicator",
+        "extract_text",
+        "media",
+        "tab_ops"
+      ]
+    },
+    "pong": {
+      "v": 1,
+      "type": "pong",
+      "id": "req-golden-1",
+      "ts_ms": 1764354600123
+    },
+    "ok": {
+      "v": 1,
+      "type": "response",
+      "id": "req-golden-2",
+      "ok": true,
+      "result": {
+        "closed": true,
+        "tab_id": 7
+      }
+    },
+    "err": {
+      "v": 1,
+      "type": "response",
+      "id": "req-golden-3",
+      "ok": false,
+      "error": {
+        "code": "stale_snapshot",
+        "message": "snapshot epoch expired",
+        "stale": true
+      }
+    }
+  }
+}

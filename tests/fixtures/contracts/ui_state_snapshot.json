@@ -1,0 +1,343 @@
+{
+  "version": 1,
+  "state": "tool_running",
+  "trigger_mode": "toggle",
+  "transcript": "Check my build status and show today's usage",
+  "reply": "Running workspace checks and summarizing today's usage.",
+  "route": "brain",
+  "locality": "cloud",
+  "model_id": "gemini-3.5-flash-lite",
+  "tool_name": "delegate_task",
+  "error_message": null,
+  "ttfa_ms": 285,
+  "total_ms": 1420,
+  "tts_engine": "kokoro",
+  "wake_enabled": true,
+  "wake_available": true,
+  "stats_turns_total": 42,
+  "stats_t0_hit_rate_pct": 64.5,
+  "stats_p50_ttfa_ms": 210,
+  "updated_at_ms": 1764354600000,
+  "seq": 108,
+  "recent_turns": [
+    {
+      "id": "turn-0001-local",
+      "ts_utc": "2026-11-28T18:19:00Z",
+      "trigger_mode": "ptt",
+      "route": "t0_fixed",
+      "locality": "local",
+      "transcript": "mute audio",
+      "reply": "Muted system output.",
+      "tool_names": [
+        "audio_mute"
+      ],
+      "ttfa_ms": 112,
+      "total_ms": 340,
+      "ok": true,
+      "user_feedback": null
+    },
+    {
+      "id": "turn-0002-cloud",
+      "ts_utc": "2026-11-28T18:20:00Z",
+      "trigger_mode": "cli",
+      "route": "brain",
+      "locality": "cloud",
+      "transcript": "Summarize the latest repository build status and review pending worktree changes",
+      "full_transcript": "Summarize the latest repository build status and review pending worktree changes before we merge into main",
+      "reply": "Build passed with 3 modified files ready for review.",
+      "tool_names": [
+        "delegate_task",
+        "usage_metrics"
+      ],
+      "ttfa_ms": 285,
+      "total_ms": 1420,
+      "ok": true,
+      "user_feedback": "thumbs_up"
+    }
+  ],
+  "active_jobs": [
+    {
+      "id": "job-active-001",
+      "harness": "agy",
+      "conversation_id": "conv-aaaa-1111",
+      "title": "Audit browser state machine",
+      "mode": "plan",
+      "effort": "medium",
+      "status": "running",
+      "current_step": "Checking transition coverage",
+      "summary": null,
+      "error_text": null,
+      "created_at_utc": "2026-11-28T18:20:00Z",
+      "started_at_utc": "2026-11-28T18:20:01Z",
+      "finished_at_utc": null,
+      "duration_ms": null,
+      "worktree_state": "none",
+      "diff_stat": null
+    }
+  ],
+  "recent_jobs": [
+    {
+      "id": "job-done-001",
+      "harness": "claude",
+      "conversation_id": "conv-bbbb-2222",
+      "title": "Refactor contract fixtures",
+      "mode": "execute",
+      "effort": "high",
+      "status": "completed",
+      "current_step": null,
+      "summary": "Added cross-language golden contract fixtures.",
+      "error_text": null,
+      "created_at_utc": "2026-11-28T18:10:00Z",
+      "started_at_utc": "2026-11-28T18:10:01Z",
+      "finished_at_utc": "2026-11-28T18:10:15Z",
+      "duration_ms": 14200,
+      "worktree_state": "pending_review",
+      "diff_stat": "3 files changed, 42 insertions(+)"
+    }
+  ],
+  "job_announcement": {
+    "job_id": "job-done-001",
+    "title": "Refactor contract fixtures",
+    "status": "completed",
+    "message": "Your task is done and ready to review."
+  },
+  "active_overlay": {
+    "version": 1,
+    "surface_id": "approval_aabbccddeeff",
+    "placement": "overlay",
+    "category": "approval",
+    "nonce": "fedcba9876543210fedcba9876543210",
+    "title": "Approve Browser Action",
+    "subtitle": "https://example.com",
+    "risk": "medium",
+    "components": [
+      {
+        "type": "column",
+        "spacing": 8,
+        "children": [
+          {
+            "type": "key_value",
+            "key": "Action",
+            "value": "Click 'Delete Draft'"
+          },
+          {
+            "type": "row",
+            "spacing": 8,
+            "children": [
+              {
+                "type": "button",
+                "action_id": "approve_execute",
+                "label": "Approve",
+                "style": "primary",
+                "hotkey": "enter"
+              },
+              {
+                "type": "button",
+                "action_id": "deny",
+                "label": "Deny",
+                "style": "danger",
+                "hotkey": "escape"
+              }
+            ]
+          }
+        ]
+      }
+    ],
+    "created_at_ms": 1764354600000,
+    "expires_at_ms": 1764354690000
+  },
+  "drawer_surfaces": [
+    {
+      "version": 1,
+      "surface_id": "golden_all_primitives_01",
+      "placement": "drawer",
+      "category": "usage_metrics",
+      "nonce": "0123456789abcdef0123456789abcdef",
+      "title": "Workspace Usage & Diagnostics",
+      "subtitle": "All 13 A2UI v1.1 primitives",
+      "risk": "low",
+      "components": [
+        {
+          "type": "column",
+          "spacing": 8,
+          "children": [
+            {
+              "type": "card",
+              "title": "Summary Card",
+              "children": [
+                {
+                  "type": "row",
+                  "spacing": 6,
+                  "children": [
+                    {
+                      "type": "metric_tile",
+                      "label": "Turns",
+                      "value": "24",
+                      "sublabel": "Today",
+                      "tone": "accent"
+                    },
+                    {
+                      "type": "metric_tile",
+                      "label": "Est. Cost",
+                      "value": "$0.01",
+                      "tone": "success"
+                    }
+                  ]
+                },
+                {
+                  "type": "text",
+                  "text": "Local reflex handled 62% of requests on-device.",
+                  "tone": "muted",
+                  "weight": "bold"
+                },
+                {
+                  "type": "badge",
+                  "label": "HEALTHY",
+                  "tone": "success"
+                },
+                {
+                  "type": "key_value",
+                  "key": "Active Brain",
+                  "value": "gemini / gemini-3.5-flash-lite"
+                }
+              ]
+            },
+            {
+              "type": "progress_bar",
+              "label": "On-device routing ratio",
+              "value": 62,
+              "value_text": "62% local",
+              "tone": "success"
+            },
+            {
+              "type": "list_row",
+              "label": "ASR stage",
+              "sublabel": "Whisper local",
+              "value": "184 ms",
+              "badge": "FAST",
+              "tone": "accent"
+            },
+            {
+              "type": "code_block",
+              "text": "route=t0_fixed p50=184ms\nroute=brain p50=410ms",
+              "max_lines": 8
+            },
+            {
+              "type": "divider"
+            },
+            {
+              "type": "row",
+              "spacing": 6,
+              "children": [
+                {
+                  "type": "copy_button",
+                  "label": "Copy report",
+                  "copy_text": "Turns: 24\nLocal: 62%",
+                  "style": "secondary"
+                },
+                {
+                  "type": "button",
+                  "action_id": "window_7",
+                  "label": "7 Days",
+                  "style": "primary",
+                  "hotkey": "1"
+                },
+                {
+                  "type": "button",
+                  "action_id": "dismiss",
+                  "label": "Dismiss",
+                  "style": "ghost",
+                  "hotkey": "escape"
+                }
+              ]
+            }
+          ]
+        }
+      ],
+      "created_at_ms": 1764354600000,
+      "expires_at_ms": null
+    }
+  ],
+  "active_glance": {
+    "version": 1,
+    "surface_id": "glance_weather_01",
+    "placement": "drawer",
+    "category": "info_card",
+    "nonce": "11112222333344445555666677778888",
+    "title": "Seattle Weather",
+    "subtitle": "Updated just now",
+    "risk": null,
+    "components": [
+      {
+        "type": "row",
+        "spacing": 6,
+        "children": [
+          {
+            "type": "metric_tile",
+            "label": "Temp",
+            "value": "18 C",
+            "tone": "accent"
+          },
+          {
+            "type": "metric_tile",
+            "label": "Wind",
+            "value": "8 km/h"
+          }
+        ]
+      },
+      {
+        "type": "copy_button",
+        "label": "Copy",
+        "copy_text": "Seattle 18 C",
+        "style": "secondary"
+      }
+    ],
+    "created_at_ms": 1764354600000,
+    "expires_at_ms": 1764354612000
+  },
+  "usage_summary": {
+    "today_turns": 24,
+    "today_local_pct": 62,
+    "today_est_cost_usd": 0.014,
+    "today_tokens": 88120,
+    "active_timers": 2
+  },
+  "file_index_summary": {
+    "state": "ready",
+    "roots_done": 3,
+    "roots_total": 3,
+    "total_files": 4820,
+    "total_folders": 312,
+    "total_snippets": 940,
+    "watched_dirs": 295,
+    "degraded_dirs": 0,
+    "last_scan_label": "2m ago"
+  },
+  "active_thread_turns": 3,
+  "discourse_mode": "continue_thread",
+  "browser_connected": true,
+  "browser_activity": "Clicking 'Merge'...",
+  "conversation_mode": true,
+  "duplex_barge_in_armed": true,
+  "awaiting_followup": false,
+  "glow_mode": "edge",
+  "brain_provider": "gemini",
+  "brain_model": "gemini-3.5-flash-lite",
+  "brain_label": "Gemini 3.5 Flash Lite",
+  "brain_options": [
+    {
+      "provider": "gemini",
+      "model": "gemini-3.5-flash-lite",
+      "label": "Gemini 3.5 Flash Lite",
+      "short_label": "Flash Lite",
+      "available": true
+    },
+    {
+      "provider": "anthropic",
+      "model": "claude-haiku-4-5",
+      "label": "Claude Haiku 4.5",
+      "short_label": "Haiku 4.5",
+      "available": true
+    }
+  ]
+}

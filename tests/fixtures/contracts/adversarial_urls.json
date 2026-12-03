@@ -1,0 +1,177 @@
+[
+  {
+    "url": "http://example.com",
+    "allowed": true,
+    "category": "http_basic"
+  },
+  {
+    "url": "https://example.com/search?q=orca#results",
+    "allowed": true,
+    "category": "https_query_fragment"
+  },
+  {
+    "url": "http://127.0.0.1:8080/api",
+    "allowed": true,
+    "category": "ipv4_loopback_port"
+  },
+  {
+    "url": "https://localhost:3000/",
+    "allowed": true,
+    "category": "localhost_https"
+  },
+  {
+    "url": "http://[::1]:8080/health",
+    "allowed": true,
+    "category": "ipv6_loopback"
+  },
+  {
+    "url": "https://sub.domain.co.uk/path/to/page",
+    "allowed": true,
+    "category": "subdomain_https"
+  },
+  {
+    "url": "",
+    "allowed": false,
+    "category": "empty"
+  },
+  {
+    "url": "   ",
+    "allowed": false,
+    "category": "whitespace_only"
+  },
+  {
+    "url": "chrome://settings",
+    "allowed": false,
+    "category": "chrome_scheme"
+  },
+  {
+    "url": "chrome://extensions/",
+    "allowed": false,
+    "category": "chrome_extensions"
+  },
+  {
+    "url": "brave://settings",
+    "allowed": false,
+    "category": "brave_scheme"
+  },
+  {
+    "url": "brave://flags",
+    "allowed": false,
+    "category": "brave_flags"
+  },
+  {
+    "url": "edge://settings",
+    "allowed": false,
+    "category": "edge_scheme"
+  },
+  {
+    "url": "about:blank",
+    "allowed": false,
+    "category": "about_blank"
+  },
+  {
+    "url": "about:srcdoc",
+    "allowed": false,
+    "category": "about_srcdoc"
+  },
+  {
+    "url": "file:///etc/passwd",
+    "allowed": false,
+    "category": "file_scheme"
+  },
+  {
+    "url": "chrome-extension://impkpchfibifmcehmadlbcgchiaccean/manifest.json",
+    "allowed": false,
+    "category": "extension_scheme"
+  },
+  {
+    "url": "devtools://devtools/bundled/inspector.html",
+    "allowed": false,
+    "category": "devtools_scheme"
+  },
+  {
+    "url": "javascript:alert(1)",
+    "allowed": false,
+    "category": "javascript_lower"
+  },
+  {
+    "url": "JAVASCRIPT:alert(1)",
+    "allowed": false,
+    "category": "javascript_upper"
+  },
+  {
+    "url": "java\tscript:alert(1)",
+    "allowed": false,
+    "category": "javascript_embedded_tab"
+  },
+  {
+    "url": "java\nscript:alert(1)",
+    "allowed": false,
+    "category": "javascript_embedded_newline"
+  },
+  {
+    "url": "data:text/html,<script>alert(1)</script>",
+    "allowed": false,
+    "category": "data_html"
+  },
+  {
+    "url": "blob:https://example.com/550e8400-e29b-41d4-a716-446655440000",
+    "allowed": false,
+    "category": "blob_scheme"
+  },
+  {
+    "url": "ftp://example.com/file.txt",
+    "allowed": false,
+    "category": "ftp_scheme"
+  },
+  {
+    "url": "view-source:https://example.com",
+    "allowed": false,
+    "category": "view_source_scheme"
+  },
+  {
+    "url": "ws://example.com/socket",
+    "allowed": false,
+    "category": "ws_scheme"
+  },
+  {
+    "url": "wss://example.com/socket",
+    "allowed": false,
+    "category": "wss_scheme"
+  },
+  {
+    "url": "https://example.com/\u0000evil",
+    "allowed": false,
+    "category": "embedded_nul"
+  },
+  {
+    "url": "https://example.com/\r\nX-Injected:1",
+    "allowed": false,
+    "category": "embedded_crlf"
+  },
+  {
+    "url": "https://example.com/\u001fctrl",
+    "allowed": false,
+    "category": "embedded_c0_control"
+  },
+  {
+    "url": "http://",
+    "allowed": false,
+    "category": "missing_host_http"
+  },
+  {
+    "url": "https://",
+    "allowed": false,
+    "category": "missing_host_https"
+  },
+  {
+    "url": "//example.com/protocol-relative",
+    "allowed": false,
+    "category": "protocol_relative"
+  },
+  {
+    "url": "not-a-url",
+    "allowed": false,
+    "category": "bare_string"
+  }
+]

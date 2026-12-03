@@ -3244,4 +3244,152 @@ mod tests {
             .to_string()
             .contains("Invalid file kind 'spreadsheet'"));
     }
+
+    #[test]
+    fn adversarial_decode_wire_request_rejects_malformed_json_and_trailing_garbage() {
+        let malformed_corpus = [
+            "",
+            "   \t  ",
+            "null",
+            "true",
+            "false",
+            "42",
+            r#""status""#,
+            "[]",
+            "{}",
+            "{",
+            r#"{"cmd":"status""#,
+            r#"{"cmd":"status",}"#,
+            r#"{"cmd":"unknown_privileged_op"}"#,
+            r#"{"cmd":123}"#,
+            r#"{"cmd":"status"} trailing"#,
+            r#"{"cmd":"status"}{"cmd":"status"}"#,
+            "{\"cmd\":\"status\"}\0",
+            r#"{"cmd":"ask","text":"\uD800"}"#,
+            r#"{"cmd":"status","protocol_version":1} extra"#,
+        ];
+
+        for raw in malformed_corpus {
+            let err = match decode_wire_request(raw) {
+                Err(e) => e,
+                Ok(parsed) => {
+                    panic!("expected malformed IPC frame rejection for {raw:?}, got {parsed:?}")
+                }
+            };
+            assert!(
+                !err.is_empty(),
+                "error message must be non-empty for {raw:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn adversarial_protocol_version_boundary_values_are_strictly_validated() {
+        // Legacy omitted version and current version 1 are accepted.
+        assert_eq!(
+            decode_wire_request(r#"{"cmd":"status"}"#).unwrap(),
+            IpcRequest::Status
+        );
+        assert_eq!(
+            decode_wire_request(r#"{"cmd":"status","protocol_version":1}"#).unwrap(),
+            IpcRequest::Status
+        );
+
+        // Out-of-range integer versions (0, 2, u64::MAX) fail with explicit unsupported error.
+        for bad_ver in [0u64, 2u64, u64::MAX] {
+            let line = format!(r#"{{"cmd":"status","protocol_version":{bad_ver}}}"#);
+            let err = decode_wire_request(&line).unwrap_err();
+            assert!(
+                err.contains(&format!("unsupported IPC protocol_version {bad_ver}")),
+                "unexpected error for version {bad_ver}: {err}"
+            );
+        }
+
+        // Non-integer / negative / overflow / typed-confusion protocol_version values.
+        let non_int_versions = [
+            "-1",
+            "1.5",
+            "1.0",
+            r#""1""#,
+            "true",
+            "false",
+            "null",
+            "[1]",
+            r#"{"v":1}"#,
+            "99999999999999999999999999999999",
+        ];
+        for raw_ver in non_int_versions {
+            let line = format!(r#"{{"cmd":"status","protocol_version":{raw_ver}}}"#);
+            let err = decode_wire_request(&line).unwrap_err();
+            assert!(
+                err.contains("protocol_version must be an integer"),
+                "unexpected error for protocol_version={raw_ver}: {err}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn adversarial_read_bounded_line_enforces_frame_limits_crlf_and_utf8() {
+        // 1. Empty stream -> IpcError::Closed.
+        let mut empty = BufReader::new(Cursor::new(Vec::<u8>::new()));
+        assert!(matches!(
+            read_bounded_line(&mut empty, 64).await,
+            Err(IpcError::Closed)
+        ));
+
+        // 2. Exact cap accepted; cap + 1 rejected (both with and without newline).
+        let exact = format!("{}\n", "a".repeat(32));
+        let mut exact_r = BufReader::new(Cursor::new(exact.into_bytes()));
+        assert_eq!(read_bounded_line(&mut exact_r, 32).await.unwrap().len(), 32);
+
+        let over_nl = format!("{}\n", "a".repeat(33));
+        let mut over_nl_r = BufReader::new(Cursor::new(over_nl.into_bytes()));
+        assert!(matches!(
+            read_bounded_line(&mut over_nl_r, 32).await,
+            Err(IpcError::FrameTooLarge)
+        ));
+
+        let over_eof = "a".repeat(33);
+        let mut over_eof_r = BufReader::new(Cursor::new(over_eof.into_bytes()));
+        assert!(matches!(
+            read_bounded_line(&mut over_eof_r, 32).await,
+            Err(IpcError::FrameTooLarge)
+        ));
+
+        // 3. CRLF edge cases: standard CRLF decodes cleanly; bare CRLF becomes empty;
+        //    CRLF right over the byte limit fails closed; multi-frame CRLF stream reads one frame at a time.
+        let mut crlf_valid = BufReader::new(Cursor::new(b"{\"cmd\":\"status\"}\r\n".to_vec()));
+        let line = read_bounded_line(&mut crlf_valid, 64).await.unwrap();
+        assert_eq!(decode_wire_request(&line).unwrap(), IpcRequest::Status);
+
+        let mut bare_crlf = BufReader::new(Cursor::new(b"\r\n".to_vec()));
+        let empty_line = read_bounded_line(&mut bare_crlf, 64).await.unwrap();
+        assert_eq!(empty_line, "");
+        assert!(decode_wire_request(&empty_line).is_err());
+
+        let mut crlf_over = BufReader::new(Cursor::new(b"abcde\r\n".to_vec()));
+        assert!(matches!(
+            read_bounded_line(&mut crlf_over, 5).await,
+            Err(IpcError::FrameTooLarge)
+        ));
+
+        let mut multi = BufReader::new(Cursor::new(
+            b"{\"cmd\":\"status\"}\r\n{\"cmd\":\"status\"} trailing\r\n".to_vec(),
+        ));
+        let f1 = read_bounded_line(&mut multi, 64).await.unwrap();
+        let f2 = read_bounded_line(&mut multi, 64).await.unwrap();
+        assert_eq!(decode_wire_request(&f1).unwrap(), IpcRequest::Status);
+        assert!(decode_wire_request(&f2).is_err());
+
+        // 4. EOF without trailing newline still decodes cleanly; invalid UTF-8 fails cleanly.
+        let mut no_nl = BufReader::new(Cursor::new(b"{\"cmd\":\"status\"}".to_vec()));
+        let eof_line = read_bounded_line(&mut no_nl, 64).await.unwrap();
+        assert_eq!(decode_wire_request(&eof_line).unwrap(), IpcRequest::Status);
+
+        let mut bad_utf8 = BufReader::new(Cursor::new(vec![0xFF, 0xFE, b'\n']));
+        match read_bounded_line(&mut bad_utf8, 64).await {
+            Err(IpcError::Io(e)) => assert_eq!(e.kind(), std::io::ErrorKind::InvalidData),
+            other => panic!("expected InvalidData for non-UTF-8 frame, got {other:?}"),
+        }
+    }
 }

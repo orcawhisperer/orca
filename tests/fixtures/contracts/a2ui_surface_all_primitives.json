@@ -1,0 +1,110 @@
+{
+  "version": 1,
+  "surface_id": "golden_all_primitives_01",
+  "placement": "drawer",
+  "category": "usage_metrics",
+  "nonce": "0123456789abcdef0123456789abcdef",
+  "title": "Workspace Usage & Diagnostics",
+  "subtitle": "All 13 A2UI v1.1 primitives",
+  "risk": "low",
+  "components": [
+    {
+      "type": "column",
+      "spacing": 8,
+      "children": [
+        {
+          "type": "card",
+          "title": "Summary Card",
+          "children": [
+            {
+              "type": "row",
+              "spacing": 6,
+              "children": [
+                {
+                  "type": "metric_tile",
+                  "label": "Turns",
+                  "value": "24",
+                  "sublabel": "Today",
+                  "tone": "accent"
+                },
+                {
+                  "type": "metric_tile",
+                  "label": "Est. Cost",
+                  "value": "$0.01",
+                  "tone": "success"
+                }
+              ]
+            },
+            {
+              "type": "text",
+              "text": "Local reflex handled 62% of requests on-device.",
+              "tone": "muted",
+              "weight": "bold"
+            },
+            {
+              "type": "badge",
+              "label": "HEALTHY",
+              "tone": "success"
+            },
+            {
+              "type": "key_value",
+              "key": "Active Brain",
+              "value": "gemini / gemini-3.5-flash-lite"
+            }
+          ]
+        },
+        {
+          "type": "progress_bar",
+          "label": "On-device routing ratio",
+          "value": 62,
+          "value_text": "62% local",
+          "tone": "success"
+        },
+        {
+          "type": "list_row",
+          "label": "ASR stage",
+          "sublabel": "Whisper local",
+          "value": "184 ms",
+          "badge": "FAST",
+          "tone": "accent"
+        },
+        {
+          "type": "code_block",
+          "text": "route=t0_fixed p50=184ms\nroute=brain p50=410ms",
+          "max_lines": 8
+        },
+        {
+          "type": "divider"
+        },
+        {
+          "type": "row",
+          "spacing": 6,
+          "children": [
+            {
+              "type": "copy_button",
+              "label": "Copy report",
+              "copy_text": "Turns: 24\nLocal: 62%",
+              "style": "secondary"
+            },
+            {
+              "type": "button",
+              "action_id": "window_7",
+              "label": "7 Days",
+              "style": "primary",
+              "hotkey": "1"
+            },
+            {
+              "type": "button",
+              "action_id": "dismiss",
+              "label": "Dismiss",
+              "style": "ghost",
+              "hotkey": "escape"
+            }
+          ]
+        }
+      ]
+    }
+  ],
+  "created_at_ms": 1764354600000,
+  "expires_at_ms": null
+}

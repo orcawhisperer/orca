@@ -860,6 +860,8 @@ impl DaemonState {
                 ctx.cfg.gemini.allowed_url_hosts.clone(),
             )
             .with_user_thread_transcripts(prepared.prior_user_transcripts.clone())
+            .with_approved_url_hosts(prepared.approved_url_hosts.clone())
+            .with_interactive_policy_approval(self.brain.actions.has_url_approval_requester())
             .with_active_browser_origin(active_browser_origin.clone())
             .with_prior_turn_refused_pinned_tab(prior_turn_refused_pinned_tab)
             .with_edit_veto_threshold(ctx.cfg.decisions.edit_veto_threshold),
@@ -1722,17 +1724,18 @@ impl DaemonState {
             state.reply_asks_question = !omit_sensitive
                 && (extract_assistant_question(committed_reply).is_some()
                     || reply_ends_with_question(committed_reply));
-            let active_turns = self
-                .brain
-                .session
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .commit_llm_turn_with_taint(
+            let approved_hosts = turn_policy.approved_url_hosts();
+            let active_turns = {
+                let mut session = self.brain.session.lock().unwrap_or_else(|e| e.into_inner());
+                let turns = session.commit_llm_turn_with_taint(
                     &prepared.thread_id,
                     ctx.transcript_raw,
                     committed_reply,
                     omit_sensitive,
                 );
+                session.record_approved_url_hosts(&prepared.thread_id, &approved_hosts);
+                turns
+            };
             self.ui
                 .publisher
                 .update_thread_state(active_turns, Some(prepared.mode.as_str()));
@@ -1746,17 +1749,18 @@ impl DaemonState {
                 tts_outcome,
                 streamed_reply,
             );
-            let active_turns = self
-                .brain
-                .session
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .commit_llm_turn_with_taint(
+            let approved_hosts = turn_policy.approved_url_hosts();
+            let active_turns = {
+                let mut session = self.brain.session.lock().unwrap_or_else(|e| e.into_inner());
+                let turns = session.commit_llm_turn_with_taint(
                     &prepared.thread_id,
                     ctx.transcript_raw,
                     &partial,
                     omit_sensitive,
                 );
+                session.record_approved_url_hosts(&prepared.thread_id, &approved_hosts);
+                turns
+            };
             self.ui
                 .publisher
                 .update_thread_state(active_turns, Some(prepared.mode.as_str()));
@@ -1811,17 +1815,18 @@ impl DaemonState {
                 tts_outcome,
                 streamed_reply,
             );
-            let active_turns = self
-                .brain
-                .session
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .commit_llm_turn_with_taint(
+            let approved_hosts = turn_policy.approved_url_hosts();
+            let active_turns = {
+                let mut session = self.brain.session.lock().unwrap_or_else(|e| e.into_inner());
+                let turns = session.commit_llm_turn_with_taint(
                     &prepared.thread_id,
                     ctx.transcript_raw,
                     &partial,
                     omit_sensitive,
                 );
+                session.record_approved_url_hosts(&prepared.thread_id, &approved_hosts);
+                turns
+            };
             self.ui
                 .publisher
                 .update_thread_state(active_turns, Some(prepared.mode.as_str()));

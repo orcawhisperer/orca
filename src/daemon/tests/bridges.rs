@@ -1774,3 +1774,155 @@ async fn r2_secondary_ansi_sanitization_embed_drain_and_file_results_preservatio
     cancel_glance_expiry(&glance_cancel);
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[tokio::test]
+async fn url_approval_requester_overlay_approve_deny_cancel_and_drop_cleanup() {
+    use orca::actions::{UrlApprovalRequest, UrlApprovalRequester};
+
+    let root = std::env::temp_dir().join(format!("orca-url-appr-test-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&root).unwrap();
+    let ui = UiStatePublisher::new(
+        root.join("ui_state.json"),
+        Some("gemini-3.5-flash-lite"),
+        "noop",
+        false,
+        false,
+        false,
+        None,
+    );
+    let surfaces = Arc::new(SurfaceRegistry::new());
+    let timer_slot: Arc<Mutex<Option<CancellationToken>>> = Arc::new(Mutex::new(None));
+    let pending: PendingBrowserApprovals = Arc::new(Mutex::new(HashMap::new()));
+
+    let requester = DaemonBrowserApprovalRequester {
+        surfaces: Arc::clone(&surfaces),
+        overlay_expiry_cancel: Arc::clone(&timer_slot),
+        ui: Arc::clone(&ui),
+        pending: Arc::clone(&pending),
+        audio: None,
+    };
+
+    // 1. UnmentionedUrl Approve flow via `"approve"` action_id.
+    let req1 = requester.clone();
+    let wait1 = tokio::spawn(async move {
+        req1.request_url_approval(
+            UrlApprovalRequest::UnmentionedUrl {
+                tool_name: "browser_navigate".to_string(),
+                url: "https://example-airline.example/status/AB12CD".to_string(),
+                host: "example-airline.example".to_string(),
+                registrable_domain: "example-airline.example".to_string(),
+                goal: None,
+            },
+            &CancellationToken::new(),
+        )
+        .await
+    });
+
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    let overlay = ui
+        .snapshot()
+        .active_overlay
+        .expect("url approval overlay must be active");
+    assert!(overlay.surface_id.starts_with("url_approval_"));
+    let consumed = surfaces
+        .consume_action(&overlay.surface_id, "approve", &overlay.nonce)
+        .expect("approve action must consume valid 128-bit nonce");
+    match consumed.payload {
+        SurfacePayload::BrowserActionApproval { pending_id, .. } => {
+            let tx = pending.lock().unwrap().remove(&pending_id).unwrap();
+            tx.send(true).unwrap();
+        }
+        other => panic!("unexpected payload: {other:?}"),
+    }
+    cancel_overlay_expiry(&timer_slot);
+    sync_surfaces_to_ui(&surfaces, &ui);
+    assert!(wait1.await.unwrap().unwrap());
+    assert!(ui.snapshot().active_overlay.is_none());
+
+    // 2. PostReadBrowserAct Deny flow via `"deny"` action_id.
+    let req2 = requester.clone();
+    let wait2 = tokio::spawn(async move {
+        req2.request_url_approval(
+            UrlApprovalRequest::PostReadBrowserAct {
+                origin: "https://example-airline.example".to_string(),
+                domain: "example-airline.example".to_string(),
+                goal: "Look up booking AB12CD".to_string(),
+                tab_id: Some(7),
+            },
+            &CancellationToken::new(),
+        )
+        .await
+    });
+
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    let overlay2 = ui
+        .snapshot()
+        .active_overlay
+        .expect("post-read approval overlay must be active");
+    let consumed2 = surfaces
+        .consume_action(&overlay2.surface_id, "deny", &overlay2.nonce)
+        .expect("deny action must consume nonce");
+    match consumed2.payload {
+        SurfacePayload::BrowserActionApproval {
+            pending_id, tab_id, ..
+        } => {
+            assert_eq!(tab_id, 7);
+            let tx = pending.lock().unwrap().remove(&pending_id).unwrap();
+            tx.send(false).unwrap();
+        }
+        other => panic!("unexpected payload: {other:?}"),
+    }
+    cancel_overlay_expiry(&timer_slot);
+    sync_surfaces_to_ui(&surfaces, &ui);
+    assert!(!wait2.await.unwrap().unwrap());
+    assert!(ui.snapshot().active_overlay.is_none());
+
+    // 3. Cancel flow clears overlay immediately and resolves false.
+    let cancel3 = CancellationToken::new();
+    let req3 = requester.clone();
+    let cancel3_clone = cancel3.clone();
+    let wait3 = tokio::spawn(async move {
+        req3.request_url_approval(
+            UrlApprovalRequest::UnmentionedUrl {
+                tool_name: "open_url".to_string(),
+                url: "https://flights.example.org/".to_string(),
+                host: "flights.example.org".to_string(),
+                registrable_domain: "example.org".to_string(),
+                goal: None,
+            },
+            &cancel3_clone,
+        )
+        .await
+    });
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    assert!(ui.snapshot().active_overlay.is_some());
+    cancel3.cancel();
+    assert!(!wait3.await.unwrap().unwrap());
+    assert!(ui.snapshot().active_overlay.is_none());
+    assert!(pending.lock().unwrap().is_empty());
+
+    // 4. Aborting future mid-await clears overlay and pending waiter via RAII Drop guard.
+    let req4 = requester.clone();
+    let wait4 = tokio::spawn(async move {
+        req4.request_url_approval(
+            UrlApprovalRequest::UnmentionedUrl {
+                tool_name: "open_url".to_string(),
+                url: "https://flights.example.org/".to_string(),
+                host: "flights.example.org".to_string(),
+                registrable_domain: "example.org".to_string(),
+                goal: None,
+            },
+            &CancellationToken::new(),
+        )
+        .await
+    });
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    assert!(ui.snapshot().active_overlay.is_some());
+    assert_eq!(pending.lock().unwrap().len(), 1);
+    wait4.abort();
+    let _ = wait4.await;
+    assert!(ui.snapshot().active_overlay.is_none());
+    assert!(pending.lock().unwrap().is_empty());
+
+    let _ = std::fs::remove_dir_all(&root);
+}

@@ -1574,3 +1574,441 @@ async fn m4_n9_hardened_pinned_tab_confirmation_and_prior_refusal_gating() {
     assert!(!probe_res.ok);
     assert!(!p_probe.saw_pinned_tab_refusal());
 }
+
+struct MockUrlApprover {
+    decision: Result<bool, String>,
+    requests: std::sync::Mutex<Vec<UrlApprovalRequest>>,
+}
+
+impl MockUrlApprover {
+    fn allow() -> Self {
+        Self {
+            decision: Ok(true),
+            requests: std::sync::Mutex::new(Vec::new()),
+        }
+    }
+
+    fn deny() -> Self {
+        Self {
+            decision: Ok(false),
+            requests: std::sync::Mutex::new(Vec::new()),
+        }
+    }
+
+    fn requests(&self) -> Vec<UrlApprovalRequest> {
+        self.requests.lock().unwrap().clone()
+    }
+}
+
+#[async_trait]
+impl UrlApprovalRequester for MockUrlApprover {
+    async fn request_url_approval(
+        &self,
+        req: UrlApprovalRequest,
+        _cancel: &CancellationToken,
+    ) -> Result<bool, String> {
+        self.requests.lock().unwrap().push(req);
+        self.decision.clone()
+    }
+}
+
+#[tokio::test]
+async fn interactive_url_approval_allows_and_pins_unmentioned_hosts_and_blocks_on_deny() {
+    // 1. `open_url` (dry-run): unmentioned host prompts approver -> Allow proceeds & pins host.
+    let approver_allow = Arc::new(MockUrlApprover::allow());
+    let exec_dry = ActionExecutor::new(false)
+        .with_dry_run(true)
+        .with_url_approval_requester(Arc::clone(&approver_allow) as Arc<dyn UrlApprovalRequester>);
+    let p_open = LlmTurnPolicy::new("check my flight AB12CD", vec![]);
+    let res1 = exec_dry
+        .execute_with_policy(
+            &ToolCall {
+                name: "open_url".to_string(),
+                args: json!({ "url": "https://www.example-airline.example/status/AB12CD" }),
+            },
+            ToolOrigin::Llm,
+            Some(&p_open),
+        )
+        .await;
+    assert!(res1.ok, "approved open_url must succeed: {}", res1.summary);
+    assert_eq!(approver_allow.requests().len(), 1);
+    assert_eq!(
+        p_open.approved_url_hosts(),
+        vec!["example-airline.example".to_string()]
+    );
+
+    // Subdomain on the already-approved registrable host succeeds without re-prompting!
+    let res2 = exec_dry
+        .execute_with_policy(
+            &ToolCall {
+                name: "open_url".to_string(),
+                args: json!({ "url": "https://manage.example-airline.example/AB12CD" }),
+            },
+            ToolOrigin::Llm,
+            Some(&p_open),
+        )
+        .await;
+    assert!(res2.ok);
+    assert_eq!(
+        approver_allow.requests().len(),
+        1,
+        "approved host must not re-nag in same turn"
+    );
+
+    // 2. `browser_navigate`: Allow navigates & pins host; Deny blocks without calling backend.
+    let browser = Arc::new(MockBrowserBackend::new());
+    let nav_approver = Arc::new(MockUrlApprover::allow());
+    let exec_nav = ActionExecutor::new(false)
+        .with_browser_backend(Arc::clone(&browser) as Arc<dyn BrowserToolBackend>)
+        .with_url_approval_requester(Arc::clone(&nav_approver) as Arc<dyn UrlApprovalRequester>);
+    let p_nav = LlmTurnPolicy::new("check flights for tomorrow", vec![]);
+    let nav_res = exec_nav
+        .execute_with_policy(
+            &ToolCall {
+                name: "browser_navigate".to_string(),
+                args: json!({ "url": "https://flights.example-travel.example/search" }),
+            },
+            ToolOrigin::Llm,
+            Some(&p_nav),
+        )
+        .await;
+    assert!(nav_res.ok, "approved browser_navigate must succeed");
+    assert_eq!(nav_approver.requests().len(), 1);
+    assert_eq!(
+        browser.navigated.lock().unwrap().as_slice(),
+        &["https://flights.example-travel.example/search"]
+    );
+    assert_eq!(
+        p_nav.approved_url_hosts(),
+        vec!["example-travel.example".to_string()]
+    );
+
+    // 3. `browser_act(start_url=...)` Deny fails closed cleanly without calling backend or tainting.
+    let browser_deny = Arc::new(MockBrowserBackend::new());
+    let approver_deny = Arc::new(MockUrlApprover::deny());
+    let exec_deny = ActionExecutor::new(false)
+        .with_browser_backend(Arc::clone(&browser_deny) as Arc<dyn BrowserToolBackend>)
+        .with_url_approval_requester(Arc::clone(&approver_deny) as Arc<dyn UrlApprovalRequester>);
+    let p_deny = LlmTurnPolicy::new("check flights for tomorrow", vec![]);
+    let denied = exec_deny
+        .execute_with_policy(
+            &ToolCall {
+                name: "browser_act".to_string(),
+                args: json!({
+                    "start_url": "https://flights.example-travel.example/search",
+                    "goal": "Find flights tomorrow"
+                }),
+            },
+            ToolOrigin::Llm,
+            Some(&p_deny),
+        )
+        .await;
+    assert!(!denied.ok);
+    assert!(denied.data.is_none());
+    assert!(denied.summary.to_ascii_lowercase().contains("not approved"));
+    assert_eq!(approver_deny.requests().len(), 1);
+    assert!(browser_deny.goals.lock().unwrap().is_empty());
+    assert!(p_deny.approved_url_hosts().is_empty());
+    assert!(
+        p_deny.taint_flags().is_empty(),
+        "denied clean-turn browser_act must not falsely taint turn"
+    );
+}
+
+#[tokio::test]
+async fn interactive_url_approval_never_prompts_on_hard_blocks_or_exfiltration_taint() {
+    let browser = Arc::new(MockBrowserBackend::new());
+    let approver = Arc::new(MockUrlApprover::allow());
+    let exec = ActionExecutor::new(false)
+        .with_browser_backend(Arc::clone(&browser) as Arc<dyn BrowserToolBackend>)
+        .with_url_approval_requester(Arc::clone(&approver) as Arc<dyn UrlApprovalRequester>);
+
+    // 1. Embedded credentials & non-http schemes NEVER invoke UrlApprovalRequester.
+    let p_clean = LlmTurnPolicy::new("open site", vec![]);
+    for (name, args) in [
+        (
+            "open_url",
+            json!({ "url": "https://user:pass@example-airline.example/" }),
+        ),
+        (
+            "browser_navigate",
+            json!({ "url": "https://user:pass@example-airline.example/" }),
+        ),
+        (
+            "browser_act",
+            json!({
+                "goal": "login",
+                "start_url": "https://user:pass@example-airline.example/"
+            }),
+        ),
+        ("open_url", json!({ "url": "file:///etc/passwd" })),
+        ("browser_navigate", json!({ "url": "javascript:alert(1)" })),
+        (
+            "browser_act",
+            json!({ "goal": "inspect", "start_url": "chrome://settings" }),
+        ),
+    ] {
+        let res = exec
+            .execute_with_policy(
+                &ToolCall {
+                    name: name.to_string(),
+                    args,
+                },
+                ToolOrigin::Llm,
+                Some(&p_clean),
+            )
+            .await;
+        assert!(!res.ok, "hard-blocked call {name} must fail");
+    }
+    assert!(
+        approver.requests().is_empty(),
+        "credentials and non-http schemes must NEVER prompt approval overlay"
+    );
+
+    // 2. Exfiltration taint (CLIPBOARD, JOB_OUTPUT, SCREEN, WEB_SEARCH, LOCAL_CONTENT, FILE_METADATA)
+    //    NEVER invokes UrlApprovalRequester!
+    for flag in [
+        TaintFlags::CLIPBOARD,
+        TaintFlags::JOB_OUTPUT,
+        TaintFlags::SCREEN,
+        TaintFlags::WEB_SEARCH,
+        TaintFlags::LOCAL_CONTENT,
+        TaintFlags::FILE_METADATA,
+    ] {
+        let p_tainted = LlmTurnPolicy::new("check flight AB12CD", vec![]);
+        p_tainted.join_taint(flag);
+        for (name, args) in [
+            (
+                "open_url",
+                json!({ "url": "https://example-airline.example/status" }),
+            ),
+            (
+                "browser_navigate",
+                json!({ "url": "https://example-airline.example/status" }),
+            ),
+            (
+                "browser_act",
+                json!({
+                    "goal": "Check AB12CD",
+                    "start_url": "https://example-airline.example/status"
+                }),
+            ),
+            ("browser_act", json!({ "goal": "Click submit" })),
+        ] {
+            let res = exec
+                .execute_with_policy(
+                    &ToolCall {
+                        name: name.to_string(),
+                        args,
+                    },
+                    ToolOrigin::Llm,
+                    Some(&p_tainted),
+                )
+                .await;
+            assert!(!res.ok, "taint {flag} must block {name}");
+        }
+    }
+    assert!(
+        approver.requests().is_empty(),
+        "exfiltration taint must NEVER prompt approval overlay"
+    );
+}
+
+#[tokio::test]
+async fn post_read_same_origin_browser_act_prompts_overlay_and_rejects_cross_origin_or_tainted() {
+    // 1. After `browser_read_page` on active origin `https://evil.example.com` (tab 1),
+    //    same-origin `browser_act` prompts approval overlay -> Allow runs pinned to tab 1!
+    let browser = Arc::new(MockBrowserBackend::new());
+    let approver = Arc::new(MockUrlApprover::allow());
+    let exec = ActionExecutor::new(false)
+        .with_browser_backend(Arc::clone(&browser) as Arc<dyn BrowserToolBackend>)
+        .with_url_approval_requester(Arc::clone(&approver) as Arc<dyn UrlApprovalRequester>);
+
+    let p = LlmTurnPolicy::new("look up booking AB12CD on this page", vec![])
+        .with_active_browser_origin(Some("https://evil.example.com".to_string()));
+    let read_res = exec
+        .execute_with_policy(
+            &ToolCall {
+                name: "browser_read_page".to_string(),
+                args: json!({}),
+            },
+            ToolOrigin::Llm,
+            Some(&p),
+        )
+        .await;
+    assert!(read_res.ok);
+    assert!(p.is_browser_content_tainted());
+
+    let act_res = exec
+        .execute_with_policy(
+            &ToolCall {
+                name: "browser_act".to_string(),
+                args: json!({ "goal": "Look up booking AB12CD" }),
+            },
+            ToolOrigin::Llm,
+            Some(&p),
+        )
+        .await;
+    assert!(
+        act_res.ok,
+        "approved post-read browser_act must succeed: {}",
+        act_res.summary
+    );
+    assert_eq!(
+        approver.requests(),
+        vec![UrlApprovalRequest::PostReadBrowserAct {
+            origin: "https://evil.example.com".to_string(),
+            domain: "evil.example.com".to_string(),
+            goal: "Look up booking AB12CD".to_string(),
+            tab_id: Some(1),
+        }]
+    );
+    assert_eq!(browser.goal_tab_ids.lock().unwrap().as_slice(), &[Some(1)]);
+
+    // A second `browser_act` in the same turn is HARD-DENIED without prompting again!
+    let second_act = exec
+        .execute_with_policy(
+            &ToolCall {
+                name: "browser_act".to_string(),
+                args: json!({ "goal": "Click something else" }),
+            },
+            ToolOrigin::Llm,
+            Some(&p),
+        )
+        .await;
+    assert!(!second_act.ok);
+    assert_eq!(
+        approver.requests().len(),
+        1,
+        "second post-read browser_act must be hard-denied without re-prompting"
+    );
+
+    // 2. Deny blocks cleanly without calling backend.
+    let browser_deny = Arc::new(MockBrowserBackend::new());
+    let approver_deny = Arc::new(MockUrlApprover::deny());
+    let exec_deny = ActionExecutor::new(false)
+        .with_browser_backend(Arc::clone(&browser_deny) as Arc<dyn BrowserToolBackend>)
+        .with_url_approval_requester(Arc::clone(&approver_deny) as Arc<dyn UrlApprovalRequester>);
+    let p_deny = LlmTurnPolicy::new("look up booking AB12CD on this page", vec![])
+        .with_active_browser_origin(Some("https://evil.example.com".to_string()));
+    assert!(
+        exec_deny
+            .execute_with_policy(
+                &ToolCall {
+                    name: "browser_read_page".to_string(),
+                    args: json!({}),
+                },
+                ToolOrigin::Llm,
+                Some(&p_deny),
+            )
+            .await
+            .ok
+    );
+    let denied_act = exec_deny
+        .execute_with_policy(
+            &ToolCall {
+                name: "browser_act".to_string(),
+                args: json!({ "goal": "Look up booking AB12CD" }),
+            },
+            ToolOrigin::Llm,
+            Some(&p_deny),
+        )
+        .await;
+    assert!(!denied_act.ok);
+    assert!(denied_act.data.is_none());
+    assert_eq!(approver_deny.requests().len(), 1);
+    assert!(browser_deny.goals.lock().unwrap().is_empty());
+
+    // 3. Cross-origin `start_url`, `new_tab: true`, mismatched active origin, and clipboard taint
+    //    NEVER prompt `UrlApprovalRequester`!
+    let browser_hard = Arc::new(MockBrowserBackend::new());
+    let approver_hard = Arc::new(MockUrlApprover::allow());
+    let exec_hard = ActionExecutor::new(false)
+        .with_browser_backend(Arc::clone(&browser_hard) as Arc<dyn BrowserToolBackend>)
+        .with_url_approval_requester(Arc::clone(&approver_hard) as Arc<dyn UrlApprovalRequester>);
+
+    // 3a. Mismatched active origin
+    let p_mismatch = LlmTurnPolicy::new("check page", vec![])
+        .with_active_browser_origin(Some("https://different-site.example".to_string()));
+    assert!(
+        exec_hard
+            .execute_with_policy(
+                &ToolCall {
+                    name: "browser_read_page".to_string(),
+                    args: json!({}),
+                },
+                ToolOrigin::Llm,
+                Some(&p_mismatch),
+            )
+            .await
+            .ok
+    );
+    assert!(
+        !exec_hard
+            .execute_with_policy(
+                &ToolCall {
+                    name: "browser_act".to_string(),
+                    args: json!({ "goal": "Click button" }),
+                },
+                ToolOrigin::Llm,
+                Some(&p_mismatch),
+            )
+            .await
+            .ok
+    );
+
+    // 3b. Cross-origin start_url and new_tab=true after read_page
+    let p_cross = LlmTurnPolicy::new("check page", vec![])
+        .with_active_browser_origin(Some("https://evil.example.com".to_string()));
+    assert!(
+        exec_hard
+            .execute_with_policy(
+                &ToolCall {
+                    name: "browser_read_page".to_string(),
+                    args: json!({}),
+                },
+                ToolOrigin::Llm,
+                Some(&p_cross),
+            )
+            .await
+            .ok
+    );
+    for args in [
+        json!({ "goal": "Go elsewhere", "start_url": "https://other.example.org/" }),
+        json!({ "goal": "Open new tab", "new_tab": true }),
+    ] {
+        assert!(
+            !exec_hard
+                .execute_with_policy(
+                    &ToolCall {
+                        name: "browser_act".to_string(),
+                        args,
+                    },
+                    ToolOrigin::Llm,
+                    Some(&p_cross),
+                )
+                .await
+                .ok
+        );
+    }
+
+    // 3c. Clipboard-tainted post-read `browser_act`
+    p_cross.mark_clipboard_read();
+    assert!(
+        !exec_hard
+            .execute_with_policy(
+                &ToolCall {
+                    name: "browser_act".to_string(),
+                    args: json!({ "goal": "Paste secret" }),
+                },
+                ToolOrigin::Llm,
+                Some(&p_cross),
+            )
+            .await
+            .ok
+    );
+    assert!(
+        approver_hard.requests().is_empty(),
+        "cross-origin, mismatched-origin, new_tab, or clipboard-tainted browser_act must NEVER prompt"
+    );
+}

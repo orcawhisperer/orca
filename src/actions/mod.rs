@@ -5,6 +5,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use serde_json::Value;
+use tokio_util::sync::CancellationToken;
 
 use crate::brain::BrainProvider;
 use crate::browser::{
@@ -33,6 +34,40 @@ pub use desktop::{
 };
 pub use dispatch::{execute_tool, execute_tool_with_privacy, redact_tool_result_for_ledger};
 pub use moat_exec::is_assistant_moat_tool_name;
+
+/// Interactive Polkit-style approval request minted at the [`ActionExecutor`] boundary
+/// when a narrowly-scoped browser or URL policy gate requires explicit human confirmation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UrlApprovalRequest {
+    /// Clean untainted turn requesting `open_url`, `browser_navigate`, or
+    /// `browser_act(start_url=...)` on an unmentioned `http`/`https` host.
+    UnmentionedUrl {
+        tool_name: String,
+        url: String,
+        host: String,
+        registrable_domain: String,
+        goal: Option<String>,
+    },
+    /// Same-origin `browser_act` (without `start_url` or `new_tab`) invoked after
+    /// `browser_read_page` tainted the turn with `BROWSER_CONTENT` only.
+    PostReadBrowserAct {
+        origin: String,
+        domain: String,
+        goal: String,
+        tab_id: Option<i64>,
+    },
+}
+
+/// Async human-approval requester wired by `orcad` (and mocks in unit tests) to display
+/// a Polkit-style A2UI `ApprovalOverlay` (`Allow` / `Deny`) and await the user's decision.
+#[async_trait]
+pub trait UrlApprovalRequester: Send + Sync {
+    async fn request_url_approval(
+        &self,
+        req: UrlApprovalRequest,
+        cancel: &CancellationToken,
+    ) -> Result<bool, String>;
+}
 
 /// Async backend interface implemented by `orcad`'s browser bridge (and mocks in unit tests)
 /// for the 8 native browser tools (`browser_list_tabs`, `browser_read_page`, `browser_navigate`,
@@ -298,6 +333,7 @@ pub struct ActionExecutor {
     pub(super) job_backend: Option<Arc<dyn JobToolBackend>>,
     pub(super) jobs_cfg: Option<JobsConfig>,
     pub(super) browser_backend: Option<Arc<dyn BrowserToolBackend>>,
+    pub(super) url_approver: Option<Arc<dyn UrlApprovalRequester>>,
     pub(super) assistant_backend: Option<Arc<dyn AssistantMoatBackend>>,
     pub(super) file_backend: Option<Arc<dyn FileToolBackend>>,
 }
@@ -319,6 +355,7 @@ impl fmt::Debug for ActionExecutor {
             .field("has_job_backend", &self.job_backend.is_some())
             .field("has_jobs_cfg", &self.jobs_cfg.is_some())
             .field("has_browser_backend", &self.browser_backend.is_some())
+            .field("has_url_approver", &self.url_approver.is_some())
             .field("has_assistant_backend", &self.assistant_backend.is_some())
             .field("has_file_backend", &self.file_backend.is_some())
             .finish()
@@ -345,6 +382,7 @@ impl ActionExecutor {
             job_backend: None,
             jobs_cfg: None,
             browser_backend: None,
+            url_approver: None,
             assistant_backend: None,
             file_backend: None,
         }
@@ -363,6 +401,7 @@ impl ActionExecutor {
             job_backend: None,
             jobs_cfg: Some(config.jobs.clone()),
             browser_backend: None,
+            url_approver: None,
             assistant_backend: None,
             file_backend: None,
         }
@@ -433,6 +472,18 @@ impl ActionExecutor {
     pub fn with_browser_backend(mut self, backend: Arc<dyn BrowserToolBackend>) -> Self {
         self.browser_backend = Some(backend);
         self
+    }
+
+    /// Attaches an interactive Polkit `ApprovalOverlay` requester for narrowly-scoped
+    /// unmentioned-URL and post-read same-origin `browser_act` policy approvals.
+    pub fn with_url_approval_requester(mut self, approver: Arc<dyn UrlApprovalRequester>) -> Self {
+        self.url_approver = Some(approver);
+        self
+    }
+
+    /// Returns `true` when an interactive [`UrlApprovalRequester`] is attached.
+    pub fn has_url_approval_requester(&self) -> bool {
+        self.url_approver.is_some()
     }
 
     /// Attaches the assistant-moat backend for usage metrics, personal memory, timers, and routines.

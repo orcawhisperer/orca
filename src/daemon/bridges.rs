@@ -15,13 +15,14 @@ use uuid::Uuid;
 
 use orca::a2ui::{
     build_browser_approval_surface, build_execute_approval_surface,
-    build_execute_followup_approval_surface, SurfacePayload, SurfaceRegistry, A2UI_APPROVAL_TTL_MS,
+    build_execute_followup_approval_surface, build_url_approval_surface, A2UiSurface,
+    SurfacePayload, SurfaceRegistry, UrlApprovalSurfaceKind, A2UI_APPROVAL_TTL_MS,
 };
 use orca::actions::{
-    resolve_focus_app_alias, validate_app_name, wrap_untrusted_file_content,
+    origin_from_url, resolve_focus_app_alias, validate_app_name, wrap_untrusted_file_content,
     wrap_untrusted_file_metadata, wrap_untrusted_recalled_turn, ActionExecutor, ActionOutcome,
     AssistantMoatBackend, BrowserToolBackend, FileToolBackend, JobToolBackend, SubmitJobOutcome,
-    MAX_VISIBLE_FILE_RESULTS_CARD_ITEMS,
+    UrlApprovalRequest, UrlApprovalRequester, MAX_VISIBLE_FILE_RESULTS_CARD_ITEMS,
 };
 use orca::audio::{AudioManager, ChimeKind};
 use orca::browser::{
@@ -1162,47 +1163,32 @@ pub(crate) struct DaemonBrowserApprovalRequester {
     pub(crate) audio: Option<Arc<AudioManager>>,
 }
 
-#[async_trait]
-impl BrowserApprovalRequester for DaemonBrowserApprovalRequester {
-    async fn request_approval(
+impl DaemonBrowserApprovalRequester {
+    async fn await_registered_overlay(
         &self,
-        req: BrowserApprovalRequest,
+        pending_id: String,
+        surface: A2UiSurface,
+        payload: SurfacePayload,
         cancel: &CancellationToken,
     ) -> Result<bool, String> {
         if cancel.is_cancelled() {
             return Ok(false);
         }
 
-        let pending_id = Uuid::new_v4().to_string();
         let (tx, rx) = oneshot::channel::<bool>();
-        let now_ms = Utc::now().timestamp_millis();
-        let surface = build_browser_approval_surface(
-            &req.origin,
-            &req.action_summary,
-            &req.risk_reason,
-            now_ms,
-        );
         let surface_id = surface.surface_id.clone();
-        let expires_at_ms = surface
-            .expires_at_ms
-            .unwrap_or_else(|| now_ms.saturating_add(A2UI_APPROVAL_TTL_MS));
+        let expires_at_ms = surface.expires_at_ms.unwrap_or_else(|| {
+            Utc::now()
+                .timestamp_millis()
+                .saturating_add(A2UI_APPROVAL_TTL_MS)
+        });
 
         self.pending
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .insert(pending_id.clone(), tx);
 
-        if let Err(err) = self.surfaces.register(
-            surface,
-            SurfacePayload::BrowserActionApproval {
-                pending_id: pending_id.clone(),
-                tab_id: req.tab_id,
-                origin: req.origin,
-                action_summary: req.action_summary,
-                risk_reason: req.risk_reason,
-            },
-            None,
-        ) {
+        if let Err(err) = self.surfaces.register(surface, payload, None) {
             self.pending
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
@@ -1215,8 +1201,8 @@ impl BrowserApprovalRequester for DaemonBrowserApprovalRequester {
             overlay_expiry_cancel: Arc::clone(&self.overlay_expiry_cancel),
             ui: Arc::clone(&self.ui),
             pending: Arc::clone(&self.pending),
-            pending_id: pending_id.clone(),
-            surface_id: surface_id.clone(),
+            pending_id,
+            surface_id,
             armed: true,
         };
 
@@ -1247,6 +1233,108 @@ impl BrowserApprovalRequester for DaemonBrowserApprovalRequester {
         };
 
         Ok(decision)
+    }
+}
+
+#[async_trait]
+impl BrowserApprovalRequester for DaemonBrowserApprovalRequester {
+    async fn request_approval(
+        &self,
+        req: BrowserApprovalRequest,
+        cancel: &CancellationToken,
+    ) -> Result<bool, String> {
+        if cancel.is_cancelled() {
+            return Ok(false);
+        }
+
+        let pending_id = Uuid::new_v4().to_string();
+        let now_ms = Utc::now().timestamp_millis();
+        let surface = build_browser_approval_surface(
+            &req.origin,
+            &req.action_summary,
+            &req.risk_reason,
+            now_ms,
+        );
+        let payload = SurfacePayload::BrowserActionApproval {
+            pending_id: pending_id.clone(),
+            tab_id: req.tab_id,
+            origin: req.origin,
+            action_summary: req.action_summary,
+            risk_reason: req.risk_reason,
+        };
+        self.await_registered_overlay(pending_id, surface, payload, cancel)
+            .await
+    }
+}
+
+#[async_trait]
+impl UrlApprovalRequester for DaemonBrowserApprovalRequester {
+    async fn request_url_approval(
+        &self,
+        req: UrlApprovalRequest,
+        cancel: &CancellationToken,
+    ) -> Result<bool, String> {
+        if cancel.is_cancelled() {
+            return Ok(false);
+        }
+
+        let pending_id = Uuid::new_v4().to_string();
+        let now_ms = Utc::now().timestamp_millis();
+        let (surface_kind, tab_id, origin, action_summary, risk_reason) = match req {
+            UrlApprovalRequest::UnmentionedUrl {
+                tool_name,
+                url,
+                host,
+                goal,
+                ..
+            } => {
+                let parsed_origin = origin_from_url(&url);
+                let summary = format!("{tool_name}: {url}");
+                (
+                    UrlApprovalSurfaceKind::UnmentionedUrl {
+                        tool_name,
+                        host: host.clone(),
+                        url,
+                        goal,
+                    },
+                    0,
+                    if parsed_origin.is_empty() {
+                        host
+                    } else {
+                        parsed_origin
+                    },
+                    summary,
+                    "Unmentioned external website requested by LLM".to_string(),
+                )
+            }
+            UrlApprovalRequest::PostReadBrowserAct {
+                origin,
+                domain,
+                goal,
+                tab_id,
+            } => (
+                UrlApprovalSurfaceKind::PostReadBrowserAct {
+                    domain,
+                    origin: origin.clone(),
+                    goal: goal.clone(),
+                },
+                tab_id.unwrap_or(0),
+                origin,
+                goal,
+                "Browser action requested after reading untrusted page content".to_string(),
+            ),
+        };
+
+        let surface = build_url_approval_surface(&surface_kind, now_ms);
+        let payload = SurfacePayload::BrowserActionApproval {
+            pending_id: pending_id.clone(),
+            tab_id,
+            origin,
+            action_summary,
+            risk_reason,
+        };
+        self.await_registered_overlay(pending_id, surface, payload, cancel)
+            .await
     }
 }
 

@@ -2084,6 +2084,192 @@ pub fn build_browser_approval_surface(
     }
 }
 
+/// Kind of browser/URL policy approval rendered by [`build_url_approval_surface`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UrlApprovalSurfaceKind {
+    /// Clean untainted turn requesting to open/navigate an unmentioned external website.
+    UnmentionedUrl {
+        tool_name: String,
+        host: String,
+        url: String,
+        goal: Option<String>,
+    },
+    /// Same-origin `browser_act` requested after `browser_read_page` tainted the turn.
+    PostReadBrowserAct {
+        domain: String,
+        origin: String,
+        goal: String,
+    },
+}
+
+fn sanitize_plain_text_no_markup(input: &str, max_chars: usize) -> String {
+    sanitize_single_line(input, max_chars)
+        .replace('<', "\u{2039}")
+        .replace('>', "\u{203A}")
+}
+
+/// Builds a Polkit-style A2UI `ApprovalOverlay` (`WlrLayer.Overlay`, 90 s TTL, 128-bit
+/// single-use nonce, `PlainText`-safe fields with zero raw markup) gating either:
+/// - an unmentioned external website open/navigation (`open_url`, `browser_navigate`,
+///   `browser_act(start_url=...)`) on a clean untainted turn, or
+/// - a same-origin `browser_act` invoked after `browser_read_page`.
+///
+/// Buttons:
+/// - `approve` (`Allow`, hotkey `enter`, style `primary`)
+/// - `deny` (`Deny`, hotkey `escape`, style `danger`)
+pub fn build_url_approval_surface(kind: &UrlApprovalSurfaceKind, now_ms: i64) -> A2UiSurface {
+    let (title, subtitle, risk, card_title, kv_rows, hint_text) = match kind {
+        UrlApprovalSurfaceKind::UnmentionedUrl {
+            tool_name,
+            host,
+            url,
+            goal,
+        } => {
+            let clean_host = sanitize_plain_text_no_markup(host, MAX_KV_VALUE_CHARS);
+            let clean_url = sanitize_plain_text_no_markup(url, MAX_KV_VALUE_CHARS);
+            let action_label = match tool_name.as_str() {
+                "browser_navigate" => "Navigate active browser tab",
+                "browser_act" => "Open site and run browser action",
+                _ => "Open website in browser",
+            };
+            let mut rows = vec![
+                A2UiComponent::KeyValue {
+                    key: "Site".to_string(),
+                    value: if clean_host.is_empty() {
+                        "(unknown host)".to_string()
+                    } else {
+                        clean_host
+                    },
+                },
+                A2UiComponent::KeyValue {
+                    key: "URL".to_string(),
+                    value: if clean_url.is_empty() {
+                        "(unknown URL)".to_string()
+                    } else {
+                        clean_url
+                    },
+                },
+            ];
+            if let Some(raw_goal) = goal.as_deref() {
+                let clean_goal = sanitize_plain_text_no_markup(raw_goal, MAX_KV_VALUE_CHARS);
+                if !clean_goal.is_empty() {
+                    rows.push(A2UiComponent::KeyValue {
+                        key: "Goal".to_string(),
+                        value: clean_goal,
+                    });
+                }
+            }
+            rows.push(A2UiComponent::KeyValue {
+                key: "Action".to_string(),
+                value: action_label.to_string(),
+            });
+            (
+                "Allow Opening Website",
+                "Orca wants to open a website you didn't name explicitly.",
+                "medium",
+                "Target Website",
+                rows,
+                "Press Enter to allow (pinned for this conversation), or Esc to deny.",
+            )
+        }
+        UrlApprovalSurfaceKind::PostReadBrowserAct {
+            domain,
+            origin,
+            goal,
+        } => {
+            let clean_domain = sanitize_plain_text_no_markup(domain, MAX_KV_VALUE_CHARS);
+            let clean_origin = sanitize_plain_text_no_markup(origin, MAX_KV_VALUE_CHARS);
+            let clean_goal = sanitize_plain_text_no_markup(goal, MAX_KV_VALUE_CHARS);
+            let rows = vec![
+                A2UiComponent::KeyValue {
+                    key: "Site".to_string(),
+                    value: if clean_domain.is_empty() {
+                        "(unknown domain)".to_string()
+                    } else {
+                        clean_domain
+                    },
+                },
+                A2UiComponent::KeyValue {
+                    key: "Origin".to_string(),
+                    value: if clean_origin.is_empty() {
+                        "(unknown origin)".to_string()
+                    } else {
+                        clean_origin
+                    },
+                },
+                A2UiComponent::KeyValue {
+                    key: "Goal".to_string(),
+                    value: if clean_goal.is_empty() {
+                        "Browser action".to_string()
+                    } else {
+                        clean_goal
+                    },
+                },
+                A2UiComponent::KeyValue {
+                    key: "Why approval is required".to_string(),
+                    value: "Page content was read earlier in this turn".to_string(),
+                },
+            ];
+            (
+                "Allow Browser Action",
+                "Orca read this page and wants to interact with it.",
+                "high",
+                "Pending Browser Action",
+                rows,
+                "Press Enter to allow this browser action, or Esc to deny.",
+            )
+        }
+    };
+
+    A2UiSurface {
+        version: A2UI_VERSION,
+        surface_id: generate_surface_id("url_approval"),
+        placement: A2UiPlacement::Overlay,
+        category: "approval".to_string(),
+        nonce: generate_nonce(),
+        title: title.to_string(),
+        subtitle: Some(subtitle.to_string()),
+        risk: Some(risk.to_string()),
+        components: vec![A2UiComponent::Column {
+            spacing: Some(8),
+            children: vec![
+                A2UiComponent::Card {
+                    title: Some(card_title.to_string()),
+                    children: vec![A2UiComponent::Column {
+                        spacing: Some(6),
+                        children: kv_rows,
+                    }],
+                },
+                A2UiComponent::Divider,
+                A2UiComponent::Text {
+                    text: hint_text.to_string(),
+                    tone: Some("muted".to_string()),
+                    weight: Some("normal".to_string()),
+                },
+                A2UiComponent::Row {
+                    spacing: Some(8),
+                    children: vec![
+                        A2UiComponent::Button {
+                            action_id: "approve".to_string(),
+                            label: "Allow".to_string(),
+                            style: Some("primary".to_string()),
+                            hotkey: Some("enter".to_string()),
+                        },
+                        A2UiComponent::Button {
+                            action_id: "deny".to_string(),
+                            label: "Deny".to_string(),
+                            style: Some("danger".to_string()),
+                            hotkey: Some("escape".to_string()),
+                        },
+                    ],
+                },
+            ],
+        }],
+        created_at_ms: now_ms,
+        expires_at_ms: Some(now_ms.saturating_add(A2UI_APPROVAL_TTL_MS)),
+    }
+}
+
 /// Builds a Drawer A2UI `JobDiffCard` for a completed isolated git-worktree job.
 ///
 /// Buttons:
@@ -6760,5 +6946,107 @@ mod tests {
         let after_glance_ttl = now + A2UI_FILE_RESULTS_TTL_MS + 1;
         assert!(reg_ttl.has_active_dedup_key_at("category:file_results", after_glance_ttl));
         assert!(!reg_ttl.active_glance_has_dedup_key_at("category:file_results", after_glance_ttl));
+    }
+
+    #[test]
+    fn build_url_approval_surface_validates_sanitizes_markup_and_enforces_single_use_nonce() {
+        let now = Utc::now().timestamp_millis();
+
+        // 1. UnmentionedUrl surface with hostile markup, bidi overrides, and control chars.
+        let url_kind = UrlApprovalSurfaceKind::UnmentionedUrl {
+            tool_name: "browser_act".to_string(),
+            host: "<b>example-airline.example\u{202E}</b>\n".to_string(),
+            url: "https://example-airline.example/status?ref=<script>AB12CD</script>".to_string(),
+            goal: Some("Look up <i>AB12CD</i>\tstatus".to_string()),
+        };
+        let url_surface = build_url_approval_surface(&url_kind, now);
+        assert!(
+            validate_surface(&url_surface).is_ok(),
+            "UnmentionedUrl approval surface must pass validate_surface"
+        );
+        assert_eq!(url_surface.placement, A2UiPlacement::Overlay);
+        assert_eq!(url_surface.category, "approval");
+        assert!(url_surface.surface_id.starts_with("url_approval_"));
+        assert_eq!(url_surface.risk.as_deref(), Some("medium"));
+        assert_eq!(url_surface.expires_at_ms, Some(now + A2UI_APPROVAL_TTL_MS));
+        assert_eq!(url_surface.nonce.len(), 32);
+        assert!(url_surface
+            .nonce
+            .chars()
+            .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()));
+
+        let json_str = serde_json::to_string(&url_surface).unwrap();
+        assert!(
+            !json_str.contains('<'),
+            "raw '<' markup must be neutralized"
+        );
+        assert!(
+            !json_str.contains('>'),
+            "raw '>' markup must be neutralized"
+        );
+        assert!(
+            !json_str.contains('\u{202E}'),
+            "bidi override chars must be stripped"
+        );
+        assert!(json_str.contains("example-airline.example"));
+        assert!(json_str.contains("\"action_id\":\"approve\""));
+        assert!(json_str.contains("\"label\":\"Allow\""));
+        assert!(json_str.contains("\"hotkey\":\"enter\""));
+        assert!(json_str.contains("\"action_id\":\"deny\""));
+        assert!(json_str.contains("\"label\":\"Deny\""));
+        assert!(json_str.contains("\"hotkey\":\"escape\""));
+
+        // 2. PostReadBrowserAct surface validation & sanitization.
+        let act_kind = UrlApprovalSurfaceKind::PostReadBrowserAct {
+            domain: "example-airline.example".to_string(),
+            origin: "https://example-airline.example".to_string(),
+            goal: "Click <img src=x onerror=alert(1)> check booking AB12CD".to_string(),
+        };
+        let act_surface = build_url_approval_surface(&act_kind, now);
+        assert!(
+            validate_surface(&act_surface).is_ok(),
+            "PostReadBrowserAct approval surface must pass validate_surface"
+        );
+        assert_eq!(act_surface.placement, A2UiPlacement::Overlay);
+        assert_eq!(act_surface.risk.as_deref(), Some("high"));
+        assert_ne!(act_surface.nonce, url_surface.nonce);
+        let act_json = serde_json::to_string(&act_surface).unwrap();
+        assert!(!act_json.contains('<'));
+        assert!(!act_json.contains('>'));
+        assert!(act_json.contains("AB12CD"));
+
+        // 3. Single-use nonce enforcement through SurfaceRegistry.
+        let reg = SurfaceRegistry::new();
+        reg.register(
+            url_surface.clone(),
+            SurfacePayload::BrowserActionApproval {
+                pending_id: "pending-url-1".to_string(),
+                tab_id: 0,
+                origin: "https://example-airline.example".to_string(),
+                action_summary: "browser_act: https://example-airline.example".to_string(),
+                risk_reason: "Unmentioned external website".to_string(),
+            },
+            None,
+        )
+        .expect("register url approval overlay");
+
+        assert!(
+            reg.consume_action(
+                &url_surface.surface_id,
+                "unknown_action",
+                &url_surface.nonce
+            )
+            .is_err(),
+            "undeclared action_id must be rejected"
+        );
+        let consumed = reg
+            .consume_action(&url_surface.surface_id, "approve", &url_surface.nonce)
+            .expect("approve with valid nonce must succeed");
+        assert_eq!(consumed.action_id, "approve");
+        assert!(
+            reg.consume_action(&url_surface.surface_id, "approve", &url_surface.nonce)
+                .is_err(),
+            "replaying consumed 128-bit nonce must fail"
+        );
     }
 }

@@ -569,9 +569,10 @@ impl DaemonState {
             (SurfacePayload::ExecuteFollowupApproval { .. }, "deny") => IpcResponse::Ok {
                 message: "Denied background execute follow-up.".to_string(),
             },
-            (SurfacePayload::BrowserActionApproval { pending_id, .. }, "approve_browser") => {
-                self.resolve_browser_approval(&pending_id, true)
-            }
+            (
+                SurfacePayload::BrowserActionApproval { pending_id, .. },
+                "approve_browser" | "approve",
+            ) => self.resolve_browser_approval(&pending_id, true),
             (SurfacePayload::BrowserActionApproval { pending_id, .. }, "deny") => {
                 self.resolve_browser_approval(&pending_id, false)
             }

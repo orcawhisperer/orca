@@ -475,6 +475,7 @@ async fn main() -> ExitCode {
         .with_screen_inspect_privacy_mode(cfg.ledger.privacy_mode)
         .with_memory_privacy_mode(cfg.ledger.privacy_mode);
     let routine_actions = actions.clone();
+    actions = actions.with_url_approval_requester(Arc::new(browser_approver.clone()));
     actions = actions.with_assistant_backend(Arc::new(DaemonAssistantBridge {
         ledger: ledger.clone(),
         usage_pricing: cfg.usage.clone(),

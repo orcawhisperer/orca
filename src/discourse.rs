@@ -34,6 +34,9 @@ const MAX_ASSISTANT_QUESTION_CHARS: usize = 160;
 /// Maximum user-only transcripts retained per active thread for host allowlist matching.
 const MAX_THREAD_USER_TRANSCRIPTS: usize = 8;
 
+/// Maximum user-approved registrable URL hosts retained per active thread.
+const MAX_THREAD_APPROVED_URL_HOSTS: usize = 16;
+
 /// Maximum recent jobs serialized into a compact 1-line `<prior_context>` hint.
 pub const MAX_PRIOR_CONTEXT_JOBS: usize = 3;
 
@@ -92,6 +95,9 @@ pub struct ThreadState {
     /// Prior user-only raw transcripts from this active thread (NEVER assistant replies or
     /// untrusted web/clipboard/job outputs).
     pub user_transcripts: Vec<String>,
+    /// Registrable hostnames explicitly approved by the user via Polkit `ApprovalOverlay`
+    /// during this active thread (cleared automatically on `NewTopic`, reset, or idle expiry).
+    pub approved_url_hosts: Vec<String>,
 }
 
 impl ThreadState {
@@ -134,6 +140,9 @@ pub struct PreparedTurn {
     pub prior_context_hint: Option<String>,
     /// Prior user-only transcripts carried from the active thread (empty on `NewTopic` / reset).
     pub prior_user_transcripts: Vec<String>,
+    /// Thread-scoped URL hosts approved via `ApprovalOverlay` in earlier turns of this thread
+    /// (empty on `NewTopic`, reset, or idle expiry).
+    pub approved_url_hosts: Vec<String>,
 }
 
 /// Classifies an incoming conversational utterance against active thread state, recent job
@@ -552,12 +561,16 @@ impl SessionService {
                 let prior_user_transcripts = non_expired_thread
                     .map(|s| s.user_transcripts.clone())
                     .unwrap_or_default();
+                let approved_url_hosts = non_expired_thread
+                    .map(|s| s.approved_url_hosts.clone())
+                    .unwrap_or_default();
                 PreparedTurn {
                     thread_id,
                     mode: DiscourseMode::ContinueThread,
                     clear_history: false,
                     prior_context_hint: None,
                     prior_user_transcripts,
+                    approved_url_hosts,
                 }
             }
             DiscourseMode::JobFollowup => {
@@ -572,6 +585,7 @@ impl SessionService {
                             format_prior_context_hint(None, recent_jobs)
                         },
                         prior_user_transcripts: existing.user_transcripts.clone(),
+                        approved_url_hosts: existing.approved_url_hosts.clone(),
                     }
                 } else {
                     // Active thread expired or absent, but a job was just announced (<90s ago):
@@ -582,6 +596,7 @@ impl SessionService {
                         clear_history: true,
                         prior_context_hint: format_prior_context_hint(None, recent_jobs),
                         prior_user_transcripts: Vec::new(),
+                        approved_url_hosts: Vec::new(),
                     }
                 }
             }
@@ -598,6 +613,7 @@ impl SessionService {
                     clear_history: true,
                     prior_context_hint: prior_hint,
                     prior_user_transcripts: Vec::new(),
+                    approved_url_hosts: Vec::new(),
                 }
             }
         }
@@ -704,8 +720,39 @@ impl SessionService {
             last_assistant_asked_question: asked_question,
             last_assistant_question: assistant_question,
             user_transcripts,
+            approved_url_hosts: Vec::new(),
         });
         1
+    }
+
+    /// Records user-approved registrable URL hosts onto the active thread matching `thread_id`
+    /// so subsequent turns in the same thread targeting those approved sites don't re-nag.
+    ///
+    /// Automatically ignored if `thread_id` no longer matches the active thread (e.g. reset).
+    pub fn record_approved_url_hosts(&mut self, thread_id: &str, hosts: &[String]) {
+        let Some(ref mut existing) = self.active_thread else {
+            return;
+        };
+        if existing.thread_id != thread_id {
+            return;
+        }
+        for raw in hosts {
+            let clean = raw
+                .trim()
+                .trim_start_matches("*.")
+                .trim_start_matches('.')
+                .trim_end_matches('.')
+                .to_ascii_lowercase();
+            if clean.is_empty() || clean.chars().any(|c| c.is_control() || c.is_whitespace()) {
+                continue;
+            }
+            if !existing.approved_url_hosts.contains(&clean) {
+                if existing.approved_url_hosts.len() >= MAX_THREAD_APPROVED_URL_HOSTS {
+                    existing.approved_url_hosts.remove(0);
+                }
+                existing.approved_url_hosts.push(clean);
+            }
+        }
     }
 }
 
@@ -1045,6 +1092,7 @@ mod tests {
             last_assistant_question: asked_question
                 .then(|| "Would you like more details about Lima?".to_string()),
             user_transcripts: vec!["What is the capital of Peru?".to_string()],
+            approved_url_hosts: Vec::new(),
         }
     }
 
@@ -1418,5 +1466,62 @@ mod tests {
         let after_tainted = svc.active_thread_at(t0 + Duration::from_secs(15)).unwrap();
         assert!(after_tainted.last_assistant_question.is_none());
         assert!(!after_tainted.awaiting_clarification());
+    }
+
+    #[test]
+    fn approved_url_hosts_persist_across_continue_thread_and_clear_on_new_topic_or_expiry() {
+        let mut svc = SessionService::new(120);
+        let t0 = Instant::now();
+
+        let p1 = svc.prepare_llm_turn_at("check my flight AB12CD", &[], t0);
+        assert!(p1.approved_url_hosts.is_empty());
+        svc.commit_llm_turn_at(
+            &p1.thread_id,
+            "check my flight AB12CD",
+            "Opened the flight portal.",
+            t0,
+        );
+
+        // Recording on a mismatched thread_id is ignored.
+        svc.record_approved_url_hosts("wrong-thread-id", &["other.example".to_string()]);
+        // Recording on the active thread normalizes and deduplicates hosts.
+        svc.record_approved_url_hosts(
+            &p1.thread_id,
+            &[
+                "Example-Airline.example.".to_string(),
+                "  flights.example.org ".to_string(),
+                "example-airline.example".to_string(),
+            ],
+        );
+
+        let p2 = svc.prepare_llm_turn_at(
+            "also check the baggage allowance for that flight",
+            &[],
+            t0 + Duration::from_secs(10),
+        );
+        assert_eq!(p2.mode, DiscourseMode::ContinueThread);
+        assert_eq!(p2.thread_id, p1.thread_id);
+        assert_eq!(
+            p2.approved_url_hosts,
+            vec![
+                "example-airline.example".to_string(),
+                "flights.example.org".to_string(),
+            ]
+        );
+
+        // Explicit new topic clears thread-scoped approved hosts.
+        let p_reset = svc.prepare_llm_turn_at(
+            "new topic, what is the weather",
+            &[],
+            t0 + Duration::from_secs(20),
+        );
+        assert_eq!(p_reset.mode, DiscourseMode::NewTopic);
+        assert!(p_reset.approved_url_hosts.is_empty());
+
+        // Idle expiry also clears thread-scoped approved hosts.
+        let p_expired =
+            svc.prepare_llm_turn_at("check it again", &[], t0 + Duration::from_secs(200));
+        assert_eq!(p_expired.mode, DiscourseMode::NewTopic);
+        assert!(p_expired.approved_url_hosts.is_empty());
     }
 }

@@ -13,12 +13,12 @@ use crate::os_tools::{
     exec_system_inspect, exec_system_suspend, exec_window_arrange, exec_write_clipboard,
 };
 use crate::tool_policy::{
-    is_risk_allowed_for_origin, lookup_tool, tool_risk, ActionError, LlmTurnPolicy, ToolBackend,
-    ToolRegistryEntry,
+    is_risk_allowed_for_origin, lookup_tool, tool_risk, ActionError, InteractivePolicyChallenge,
+    LlmTurnPolicy, ToolBackend, ToolRegistryEntry,
 };
 use crate::types::{GeminiConfig, RiskClass, ToolCall, ToolOrigin, ToolResult};
 
-use super::browser_exec::exec_browser_tool;
+use super::browser_exec::{exec_browser_tool, BrowserExecContext};
 use super::desktop::{
     exec_brightness_adjust, exec_dnd_toggle, exec_get_desktop_status, exec_launch_app,
     exec_media_control, exec_mic_mute_toggle, exec_nightlight_toggle, exec_open_url,
@@ -31,7 +31,7 @@ use super::moat_exec::{
     exec_assistant_moat_tool, exec_file_tool, exec_job_tool, exec_screen_inspect_tool,
     exec_web_search_tool,
 };
-use super::ActionExecutor;
+use super::{ActionExecutor, UrlApprovalRequest};
 
 #[derive(Debug, Clone, Copy)]
 pub(super) struct DesktopStatusPrivacy {
@@ -125,18 +125,138 @@ impl ActionExecutor {
             };
         }
 
+        let mut post_read_approved_tab_id: Option<i64> = None;
         if origin == ToolOrigin::Llm {
             if let Some(policy) = llm_policy {
                 if let Err(reason) = policy.check_tool_call(call) {
-                    return ToolResult {
-                        name: call.name.clone(),
-                        args: call.args.clone(),
-                        risk,
-                        ok: false,
-                        exec_ms: 0,
-                        summary: reason,
-                        data: None,
+                    let interactive = self.url_approver.as_deref().and_then(|approver| {
+                        policy
+                            .classify_interactive_challenge(call)
+                            .map(|challenge| (approver, challenge))
+                    });
+                    let Some((approver, challenge)) = interactive else {
+                        return ToolResult {
+                            name: call.name.clone(),
+                            args: call.args.clone(),
+                            risk,
+                            ok: false,
+                            exec_ms: 0,
+                            summary: reason,
+                            data: None,
+                        };
                     };
+
+                    let approval_req = match &challenge {
+                        InteractivePolicyChallenge::UnmentionedUrlHost {
+                            tool_name,
+                            url,
+                            host,
+                            registrable_domain,
+                            goal,
+                        } => UrlApprovalRequest::UnmentionedUrl {
+                            tool_name: tool_name.clone(),
+                            url: url.clone(),
+                            host: host.clone(),
+                            registrable_domain: registrable_domain.clone(),
+                            goal: goal.clone(),
+                        },
+                        InteractivePolicyChallenge::PostReadSameOriginBrowserAct {
+                            origin: page_origin,
+                            domain,
+                            goal,
+                            tab_id,
+                        } => UrlApprovalRequest::PostReadBrowserAct {
+                            origin: page_origin.clone(),
+                            domain: domain.clone(),
+                            goal: goal.clone(),
+                            tab_id: *tab_id,
+                        },
+                    };
+
+                    match approver.request_url_approval(approval_req, cancel).await {
+                        Ok(true) => match challenge {
+                            InteractivePolicyChallenge::UnmentionedUrlHost {
+                                registrable_domain,
+                                ..
+                            } => {
+                                policy.record_approved_url_host(&registrable_domain);
+                                if let Err(recheck_reason) = policy.check_tool_call(call) {
+                                    return ToolResult {
+                                        name: call.name.clone(),
+                                        args: call.args.clone(),
+                                        risk,
+                                        ok: false,
+                                        exec_ms: 0,
+                                        summary: recheck_reason,
+                                        data: None,
+                                    };
+                                }
+                            }
+                            InteractivePolicyChallenge::PostReadSameOriginBrowserAct {
+                                tab_id,
+                                ..
+                            } => {
+                                if policy.classify_interactive_challenge(call).is_none() {
+                                    return ToolResult {
+                                        name: call.name.clone(),
+                                        args: call.args.clone(),
+                                        risk,
+                                        ok: false,
+                                        exec_ms: 0,
+                                        summary: reason,
+                                        data: None,
+                                    };
+                                }
+                                post_read_approved_tab_id = tab_id;
+                            }
+                        },
+                        Ok(false) => {
+                            let denied_summary = if cancel.is_cancelled() {
+                                "Action cancelled before approval.".to_string()
+                            } else {
+                                match &challenge {
+                                    InteractivePolicyChallenge::UnmentionedUrlHost {
+                                        host, ..
+                                    } => format!(
+                                        "Policy denied: opening {host} was not approved by the user."
+                                    ),
+                                    InteractivePolicyChallenge::PostReadSameOriginBrowserAct {
+                                        domain,
+                                        ..
+                                    } => format!(
+                                        "Policy denied: browser action on {domain} was not approved by the user."
+                                    ),
+                                }
+                            };
+                            return ToolResult {
+                                name: call.name.clone(),
+                                args: call.args.clone(),
+                                risk,
+                                ok: false,
+                                exec_ms: 0,
+                                summary: denied_summary,
+                                data: None,
+                            };
+                        }
+                        Err(err) => {
+                            warn!(
+                                tool = %call.name,
+                                error = %err,
+                                "Interactive browser/URL approval request failed; failing closed"
+                            );
+                            return ToolResult {
+                                name: call.name.clone(),
+                                args: call.args.clone(),
+                                risk,
+                                ok: false,
+                                exec_ms: 0,
+                                summary: format!(
+                                    "Policy denied: approval request unavailable ({err})."
+                                ),
+                                data: None,
+                            };
+                        }
+                    }
                 }
             }
         }
@@ -161,8 +281,11 @@ impl ActionExecutor {
                         call,
                         entry,
                         self.browser_backend.as_deref(),
-                        origin,
-                        llm_policy,
+                        BrowserExecContext {
+                            origin,
+                            llm_policy,
+                            post_read_approved_tab_id,
+                        },
                     )
                     .await
                 }

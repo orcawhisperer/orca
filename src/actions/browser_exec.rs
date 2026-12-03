@@ -212,15 +212,23 @@ fn format_browser_tab_control_summary(
     }
 }
 
+#[derive(Clone, Copy)]
+pub(super) struct BrowserExecContext<'a> {
+    pub(super) origin: ToolOrigin,
+    pub(super) llm_policy: Option<&'a LlmTurnPolicy>,
+    pub(super) post_read_approved_tab_id: Option<i64>,
+}
+
 pub(super) async fn exec_browser_tool(
     call: &ToolCall,
     entry: &'static ToolRegistryEntry,
     backend: Option<&dyn BrowserToolBackend>,
-    origin: ToolOrigin,
-    llm_policy: Option<&LlmTurnPolicy>,
+    ctx: BrowserExecContext<'_>,
 ) -> ToolResult {
     let start = Instant::now();
     let risk = entry.risk;
+    let origin = ctx.origin;
+    let llm_policy = ctx.llm_policy;
     let Some(backend) = backend else {
         return ToolResult {
             name: call.name.clone(),
@@ -246,7 +254,7 @@ pub(super) async fn exec_browser_tool(
     }
 
     if entry.name == "browser_act" {
-        return exec_browser_act(call, risk, start, backend, origin, llm_policy).await;
+        return exec_browser_act(call, risk, start, backend, ctx).await;
     }
 
     let tab_id = call.args.get("tab_id").and_then(Value::as_i64);
@@ -432,9 +440,10 @@ async fn exec_browser_act(
     risk: RiskClass,
     start: Instant,
     backend: &dyn BrowserToolBackend,
-    origin: ToolOrigin,
-    llm_policy: Option<&LlmTurnPolicy>,
+    ctx: BrowserExecContext<'_>,
 ) -> ToolResult {
+    let origin = ctx.origin;
+    let llm_policy = ctx.llm_policy;
     let tab_id = call.args.get("tab_id").and_then(Value::as_i64);
     let effective_tab_id = if origin == ToolOrigin::Llm {
         if let Some(pinned) = llm_policy.and_then(LlmTurnPolicy::pinned_browser_tab) {
@@ -454,6 +463,23 @@ async fn exec_browser_act(
                 }
             }
             Some(pinned)
+        } else if let Some(approved_tid) = ctx.post_read_approved_tab_id {
+            if let Some(req_tid) = tab_id {
+                if req_tid != approved_tid {
+                    return ToolResult {
+                        name: call.name.clone(),
+                        args: call.args.clone(),
+                        risk,
+                        ok: false,
+                        exec_ms: 0,
+                        summary: format!(
+                            "Policy denied: approved browser_act is pinned to tab_id {approved_tid} (cannot target tab_id {req_tid})."
+                        ),
+                        data: None,
+                    };
+                }
+            }
+            Some(approved_tid)
         } else {
             tab_id
         }

@@ -839,7 +839,7 @@ impl Default for WakeConfig {
             fallback_wake_model: None,
             threshold: 0.5,
             vad_threshold: 0.5,
-            trailing_silence_ms: 550,
+            trailing_silence_ms: 950,
             pre_buffer_ms: 1000,
             max_command_ms: 10_000,
         }
@@ -1158,20 +1158,66 @@ impl BrowserConfig {
     }
 }
 
-/// Default speaking-time barge-in Silero VAD threshold (stricter than follow-up `vad_threshold`).
+/// Default trailing silence (ms) used to endpoint follow-up and barge-in utterances.
+pub const DEFAULT_SPEECH_END_SILENCE_MS: u64 = 1_050;
+/// Default extra wait window (ms) held on an open mic when semantic completeness is incomplete.
+pub const DEFAULT_SEMANTIC_EXTRA_WAIT_MS: u64 = 2_200;
+/// Upper clamp bound for `semantic_extra_wait_ms` (ms).
+pub const MAX_SEMANTIC_EXTRA_WAIT_MS: u64 = 6_000;
+/// Default maximum semantic continuation extensions per utterance.
+pub const DEFAULT_SEMANTIC_MAX_EXTENSIONS: u8 = 2;
+/// Upper clamp bound for `semantic_max_extensions`.
+pub const MAX_SEMANTIC_EXTENSIONS_CAP: u8 = 4;
+
+/// Default speaking-time barge-in Silero VAD threshold for built-in speakers + active AEC3.
 pub const DEFAULT_BARGE_IN_VAD_THRESHOLD: f32 = 0.85;
 /// Lower clamp bound for speaking-time barge-in Silero VAD threshold.
 pub const MIN_BARGE_IN_VAD_THRESHOLD: f32 = 0.50;
 /// Upper clamp bound for speaking-time barge-in Silero VAD threshold.
 pub const MAX_BARGE_IN_VAD_THRESHOLD: f32 = 0.99;
-/// Default speaking-time barge-in near-end PCM RMS energy floor.
+/// Default speaking-time barge-in near-end PCM RMS energy floor for built-in speakers + active AEC3.
 pub const DEFAULT_BARGE_IN_MIN_RMS: f32 = 0.045;
 /// Lower clamp bound for speaking-time barge-in RMS floor.
 pub const MIN_BARGE_IN_MIN_RMS: f32 = 0.0;
 /// Upper clamp bound for speaking-time barge-in RMS floor.
 pub const MAX_BARGE_IN_MIN_RMS: f32 = 0.5;
-/// Default AEC3 convergence warmup grace period (ms) after TTS audio starts playing.
-pub const DEFAULT_BARGE_IN_AEC_WARMUP_MS: u64 = 650;
+/// Default AEC3 convergence warmup grace period (ms) on built-in speakers after TTS starts.
+pub const DEFAULT_BARGE_IN_AEC_WARMUP_MS: u64 = 450;
+/// Default minimum sustained speech duration (ms) for built-in speaker + active AEC3 barge-in
+/// (`9` frames = `288 ms` with a `1`-frame plosive dip hangover).
+pub const DEFAULT_BARGE_IN_MIN_SPEECH_MS: u64 = 288;
+/// Plosive/consonant dip tolerance in 32 ms frames (`32 ms`) for built-in speaker + AEC3 barge-in.
+pub const DEFAULT_SPEAKER_BARGE_IN_HANGOVER_FRAMES: usize = 1;
+
+/// Crisp headset / Bluetooth / USB speaking-time barge-in Silero VAD threshold (no speaker echo).
+pub const HEADSET_BARGE_IN_VAD_THRESHOLD: f32 = 0.72;
+/// Crisp headset / Bluetooth / USB near-end PCM RMS energy floor.
+pub const HEADSET_BARGE_IN_MIN_RMS: f32 = 0.015;
+/// Crisp headset / Bluetooth / USB warmup grace period (ms) after TTS starts.
+pub const HEADSET_BARGE_IN_WARMUP_MS: u64 = 180;
+/// Crisp headset / Bluetooth / USB minimum sustained speech duration (ms) (`7` frames = `224 ms`).
+pub const HEADSET_BARGE_IN_MIN_SPEECH_MS: u64 = 224;
+/// Plosive/syllable dip tolerance in 32 ms frames (`64 ms`) for headset barge-in.
+pub const HEADSET_BARGE_IN_HANGOVER_FRAMES: usize = 2;
+
+fn default_semantic_extra_wait_ms() -> u64 {
+    DEFAULT_SEMANTIC_EXTRA_WAIT_MS
+}
+
+fn default_semantic_max_extensions() -> u8 {
+    DEFAULT_SEMANTIC_MAX_EXTENSIONS
+}
+
+/// Resolved speaking-time voice barge-in DSP thresholds for the active audio output path.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BargeInProfile {
+    pub vad_threshold: f32,
+    pub min_rms: f32,
+    pub aec_warmup_ms: u64,
+    pub min_speech_ms: u64,
+    pub hangover_frames: usize,
+    pub is_builtin_speaker: bool,
+}
 
 /// Configuration for Full-Duplex Conversation Mode & Live Voice Barge-In.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1185,32 +1231,45 @@ pub struct DuplexConfig {
     pub followup_listen_timeout_ms: u64,
     /// Continuous trailing silence (ms) used to endpoint follow-up / barge-in utterances.
     pub speech_end_silence_ms: u64,
+    /// Hold the live microphone open after soft endpointing when the transcript appears
+    /// mid-sentence, hesitant, or mid-dictation (adds `0 ms` latency on complete turns).
+    #[serde(default = "default_true")]
+    pub semantic_endpointing_enabled: bool,
+    /// Extra grace window (ms, default `2200`, clamped `0..=6000`) waited on the live microphone
+    /// when a transcript is classified as semantically incomplete.
+    #[serde(default = "default_semantic_extra_wait_ms")]
+    pub semantic_extra_wait_ms: u64,
+    /// Hard cap on semantic continuation extensions per spoken utterance (default `2`, clamped `0..=4`).
+    #[serde(default = "default_semantic_max_extensions")]
+    pub semantic_max_extensions: u8,
     /// Short room-decay wait (ms) after TTS completes before opening follow-up mic
     /// (always applied, even when PipeWire AEC is active, to drain playback buffers and reverb).
     pub post_tts_decay_ms: u64,
     /// Enable speaking-time live voice barge-in monitoring while TTS plays.
     pub barge_in_enabled: bool,
     /// Require an active PipeWire WebRTC AEC source (`orca_aec_source`) before arming
-    /// speaking-time voice barge-in.
+    /// speaking-time voice barge-in (always enforced fail-closed on built-in speakers).
     pub barge_in_require_aec: bool,
-    /// Only arm speaking-time voice barge-in when audio output is routed to headphones /
-    /// Bluetooth / USB / external audio (default `true`). When laptop built-in speakers are
-    /// active, speaking-time voice barge-in is skipped to permanently eliminate speaker
-    /// self-echo while keeping PTT/Escape barge-in and post-TTS follow-up 100% active.
-    #[serde(default = "default_true")]
+    /// When `true`, pauses speaking-time voice barge-in on built-in laptop speakers even when
+    /// PipeWire WebRTC AEC3 is active. Defaults to `false` so built-in speakers use the hardened
+    /// AEC3 anti-echo profile (`450 ms` warmup, `0.85` VAD, `0.045` RMS, `288 ms` speech, `1`-frame
+    /// hangover + self-echo filter + circuit breaker) whenever live AEC3 is verified active, while
+    /// failing closed whenever AEC is unavailable.
+    #[serde(default)]
     pub barge_in_headset_only: bool,
-    /// Minimum sustained speech duration (ms) during TTS before triggering voice barge-in.
+    /// Minimum sustained speech duration (ms) during TTS before triggering voice barge-in on
+    /// built-in speakers (headsets automatically use the crisper `224 ms` profile).
     pub barge_in_min_speech_ms: u64,
     /// Rolling pre-roll PCM buffer duration (ms) preserved ahead of barge-in / follow-up speech.
     pub barge_in_pre_roll_ms: u64,
-    /// Speaking-time Silero VAD speech probability threshold (`0.50..=0.99`, default `0.85`),
-    /// stricter than follow-up `vad_threshold` so residual speaker echo cannot trigger barge-in.
+    /// Speaking-time Silero VAD speech probability threshold (`0.50..=0.99`, default `0.85`) for
+    /// built-in speakers + active AEC3 (headsets automatically use `0.72`).
     pub barge_in_vad_threshold: f32,
     /// Near-end PCM frame RMS energy floor (`0.0..=0.5`, default `0.045`) required alongside
-    /// `barge_in_vad_threshold` during speaking-time barge-in.
+    /// `barge_in_vad_threshold` on built-in speakers + active AEC3 (headsets use `0.015`).
     pub barge_in_min_rms: f32,
-    /// Grace period (ms, default `650`) after TTS playback starts before speaking-time barge-in
-    /// arms, giving PipeWire WebRTC AEC3 time to converge from cold wake-up.
+    /// Grace period (ms, default `450`) after TTS playback starts on built-in speakers before
+    /// speaking-time barge-in arms (headsets use `180 ms`).
     pub barge_in_aec_warmup_ms: u64,
     /// Silero VAD speech probability threshold (`0.0..=1.0`) for post-TTS follow-up endpointing.
     pub vad_threshold: f32,
@@ -1224,12 +1283,15 @@ impl Default for DuplexConfig {
             auto_followup_on_question: true,
             conversation_mode_default: false,
             followup_listen_timeout_ms: 8_000,
-            speech_end_silence_ms: 750,
+            speech_end_silence_ms: DEFAULT_SPEECH_END_SILENCE_MS,
+            semantic_endpointing_enabled: true,
+            semantic_extra_wait_ms: DEFAULT_SEMANTIC_EXTRA_WAIT_MS,
+            semantic_max_extensions: DEFAULT_SEMANTIC_MAX_EXTENSIONS,
             post_tts_decay_ms: 350,
             barge_in_enabled: true,
             barge_in_require_aec: true,
-            barge_in_headset_only: true,
-            barge_in_min_speech_ms: 380,
+            barge_in_headset_only: false,
+            barge_in_min_speech_ms: DEFAULT_BARGE_IN_MIN_SPEECH_MS,
             barge_in_pre_roll_ms: 500,
             barge_in_vad_threshold: DEFAULT_BARGE_IN_VAD_THRESHOLD,
             barge_in_min_rms: DEFAULT_BARGE_IN_MIN_RMS,
@@ -1241,7 +1303,7 @@ impl Default for DuplexConfig {
 }
 
 impl DuplexConfig {
-    /// Returns `true` when speaking-time voice barge-in would otherwise be armed (VAD + required
+    /// Returns `true` when speaking-time voice barge-in would otherwise be armed (VAD + live
     /// AEC satisfied) and is paused solely because `barge_in_headset_only` is enabled while audio
     /// is currently routed to built-in speakers.
     pub fn is_barge_in_paused_for_builtin_speaker(
@@ -1252,23 +1314,75 @@ impl DuplexConfig {
     ) -> bool {
         self.barge_in_enabled
             && vad_loaded
-            && (!self.barge_in_require_aec || aec_active)
+            && aec_active
             && self.barge_in_headset_only
             && builtin_speaker_active
     }
 
     /// Evaluates whether speaking-time live voice barge-in should arm given live VAD, AEC,
     /// and built-in speaker output state.
+    ///
+    /// **Fail-closed safety invariant:** When audio is routed to built-in speakers, barge-in
+    /// NEVER arms unless live PipeWire WebRTC AEC (`aec_active`) is verified active AND
+    /// `barge_in_headset_only` is `false`.
     pub fn should_arm_barge_in(
         &self,
         vad_loaded: bool,
         aec_active: bool,
         builtin_speaker_active: bool,
     ) -> bool {
-        self.barge_in_enabled
-            && vad_loaded
-            && (!self.barge_in_require_aec || aec_active)
-            && !(self.barge_in_headset_only && builtin_speaker_active)
+        if !self.barge_in_enabled || !vad_loaded {
+            return false;
+        }
+        if builtin_speaker_active {
+            return aec_active && !self.barge_in_headset_only;
+        }
+        !self.barge_in_require_aec || aec_active
+    }
+
+    /// Resolves the active speaking-time voice barge-in DSP profile for the current output route:
+    /// - **Headset / Bluetooth / USB (`builtin_speaker_active == false`):** crisp `180 ms` warmup,
+    ///   `224 ms` min speech (`7` frames), `2`-frame (`64 ms`) hangover, `0.72` VAD, `0.015` RMS.
+    /// - **Built-in speakers + active AEC3 (`builtin_speaker_active == true`):** hardened
+    ///   anti-echo profile (`450 ms` warmup, `288 ms` min speech, `1`-frame hangover, `0.85` VAD,
+    ///   `0.045` RMS by default).
+    pub fn effective_barge_in_profile(&self, builtin_speaker_active: bool) -> BargeInProfile {
+        if builtin_speaker_active {
+            BargeInProfile {
+                vad_threshold: self.effective_barge_in_vad_threshold(),
+                min_rms: self.effective_barge_in_min_rms(),
+                aec_warmup_ms: self.barge_in_aec_warmup_ms,
+                min_speech_ms: self.barge_in_min_speech_ms,
+                hangover_frames: DEFAULT_SPEAKER_BARGE_IN_HANGOVER_FRAMES,
+                is_builtin_speaker: true,
+            }
+        } else {
+            BargeInProfile {
+                vad_threshold: self
+                    .effective_barge_in_vad_threshold()
+                    .min(HEADSET_BARGE_IN_VAD_THRESHOLD),
+                min_rms: self
+                    .effective_barge_in_min_rms()
+                    .min(HEADSET_BARGE_IN_MIN_RMS),
+                aec_warmup_ms: self.barge_in_aec_warmup_ms.min(HEADSET_BARGE_IN_WARMUP_MS),
+                min_speech_ms: self
+                    .barge_in_min_speech_ms
+                    .min(HEADSET_BARGE_IN_MIN_SPEECH_MS),
+                hangover_frames: HEADSET_BARGE_IN_HANGOVER_FRAMES,
+                is_builtin_speaker: false,
+            }
+        }
+    }
+
+    /// Returns `semantic_extra_wait_ms` safely clamped to `0..=6000`.
+    pub fn effective_semantic_extra_wait_ms(&self) -> u64 {
+        self.semantic_extra_wait_ms.min(MAX_SEMANTIC_EXTRA_WAIT_MS)
+    }
+
+    /// Returns `semantic_max_extensions` safely clamped to `0..=4`.
+    pub fn effective_semantic_max_extensions(&self) -> u8 {
+        self.semantic_max_extensions
+            .min(MAX_SEMANTIC_EXTENSIONS_CAP)
     }
 
     /// Returns `barge_in_vad_threshold` clamped strictly to `0.50..=0.99` (defaulting on NaN/inf).

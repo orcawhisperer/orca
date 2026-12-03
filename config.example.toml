@@ -110,7 +110,7 @@ wake_model = "hey_orca.onnx"        # Custom "Hey Orca" openWakeWord ONNX model
 # fallback_wake_model = "hey_jarvis_v0.1.onnx"  # Unset (None) by default; no silent fallback unless explicitly configured
 threshold = 0.90                    # Calibrated threshold for custom hey_orca.onnx (0 false wakes / 10.7 h DiPCo)
 vad_threshold = 0.5
-trailing_silence_ms = 550           # End-of-speech silence window after wake command
+trailing_silence_ms = 950           # Adaptive base end-of-speech silence window after wake command (stretches up to 1600 ms on pauses)
 pre_buffer_ms = 1000                # Rolling buffer for one-breath commands ("Hey Orca, mute")
 max_command_ms = 10000
 
@@ -177,16 +177,19 @@ screenshot_on_high_risk = true      # Capture low-res screenshot ONLY on high-ri
 auto_followup_on_question = true    # Auto-listen briefly whenever Orca asks a direct non-tainted question
 conversation_mode_default = false   # Start with hands-free continuous Conversation Mode off (toggle via voice, drawer, or `orca-ctl duplex toggle`)
 followup_listen_timeout_ms = 8000   # Max silence window waiting for speech onset during follow-up listening
-speech_end_silence_ms = 750         # Continuous silence to endpoint a spoken follow-up or barge-in utterance
+speech_end_silence_ms = 1050        # Adaptive base silence to endpoint a follow-up or barge-in utterance (stretches up to 1600 ms on pauses)
+semantic_endpointing_enabled = true # Keep live mic open after soft endpoint when utterance looks mid-sentence/mid-dictation (0 ms added on complete turns)
+semantic_extra_wait_ms = 2200       # Extra grace wait (ms, clamped 0..=6000) for incomplete clauses/fillers/codes
+semantic_max_extensions = 2         # Maximum semantic continuation extensions per spoken utterance (clamped 0..=4)
 post_tts_decay_ms = 350             # Acoustic decay wait after TTS ends before opening follow-up capture (always applied, even with AEC)
 barge_in_enabled = true             # Allow live speaking-time voice barge-in while Kokoro TTS is speaking
 barge_in_require_aec = true         # Require active PipeWire WebRTC AEC (`orca_aec_source`) before arming speaking-time barge-in
-barge_in_headset_only = true        # Pause speaking-time voice barge-in on built-in laptop speakers to prevent self-echo (PTT/Esc & post-TTS follow-up stay active)
-barge_in_min_speech_ms = 380        # Minimum continuous speech duration during TTS to trigger voice barge-in
+barge_in_headset_only = false       # Allow hardened speaker+AEC3 barge-in when live AEC3 is active (headsets auto-use crisp 180ms/224ms/0.72/0.015 profile; set true to disable speaker barge-in)
+barge_in_min_speech_ms = 288        # Minimum sustained speech (ms, 9 frames + 1-frame plosive hangover) for speaker+AEC3 barge-in (headsets use 224 ms + 2-frame hangover)
 barge_in_pre_roll_ms = 500          # Rolling pre-roll PCM buffer retained so interrupting speech never loses its first syllable
-barge_in_vad_threshold = 0.85       # Stricter speaking-time Silero VAD threshold (clamped 0.50..=0.99) to reject residual speaker echo
-barge_in_min_rms = 0.045            # Near-end PCM RMS energy floor (clamped 0.0..=0.5) required alongside VAD during speaking-time barge-in
-barge_in_aec_warmup_ms = 650        # Grace period after TTS playback starts so PipeWire WebRTC AEC3 converges before arming barge-in
+barge_in_vad_threshold = 0.85       # Speaking-time Silero VAD threshold (clamped 0.50..=0.99) for speaker+AEC3 (headsets use 0.72)
+barge_in_min_rms = 0.045            # Near-end PCM RMS energy floor (clamped 0.0..=0.5) for speaker+AEC3 (headsets use 0.015)
+barge_in_aec_warmup_ms = 450        # AEC3 convergence warmup (ms) on built-in speakers after TTS starts (headsets use 180 ms)
 vad_threshold = 0.55                # Silero VAD speech probability threshold (0.0..=1.0) for post-TTS follow-up listening
 max_continuous_turns = 12           # Hard safety cap on consecutive hands-free follow-up turns per burst
 

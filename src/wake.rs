@@ -32,6 +32,7 @@ use crate::audio::{
     write_wav_i16, AudioRingBuffer, CaptureStream, CAPTURE_SAMPLE_RATE_HZ, OWW_FRAME_SAMPLES,
     VAD_FRAME_SAMPLES,
 };
+use crate::endpointing::AdaptiveSilenceBudget;
 use crate::fs_safe;
 #[cfg(test)]
 use crate::ort_runtime::resolve_ort_candidates_with_env;
@@ -1454,6 +1455,7 @@ pub struct WakeCommandCapture {
     wake_score: f64,
     silence_frames: usize,
     trailing_silence_frames_limit: usize,
+    silence_budget: AdaptiveSilenceBudget,
     max_post_samples: usize,
     heard_speech_after_wake: bool,
     min_post_wake_frames: usize,
@@ -1487,6 +1489,7 @@ impl WakeCommandCapture {
             wake_score,
             silence_frames: 0,
             trailing_silence_frames_limit,
+            silence_budget: AdaptiveSilenceBudget::new(config.trailing_silence_ms),
             max_post_samples,
             heard_speech_after_wake: false,
             min_post_wake_frames,
@@ -1508,7 +1511,9 @@ impl WakeCommandCapture {
         self.post_wake_samples.extend_from_slice(frame);
         self.post_wake_frames += 1;
 
-        if vad_prob >= vad_threshold {
+        let was_hearing_command = self.heard_speech_after_wake;
+        let is_voiced = vad_prob >= vad_threshold;
+        if is_voiced {
             self.silence_frames = 0;
             if self.post_wake_frames <= CONTINUOUS_GRACE_FRAMES {
                 self.grace_voiced_frames += 1;
@@ -1541,13 +1546,39 @@ impl WakeCommandCapture {
             }
         }
 
+        if self.heard_speech_after_wake {
+            if !was_hearing_command {
+                // Seed adaptive budget with initial command speech frames (excluding pre-command wait).
+                let seed_frames = if self.continuous_from_trigger {
+                    self.grace_voiced_frames
+                        .saturating_add(self.post_grace_voiced_frames)
+                } else {
+                    self.voiced_after_192ms
+                }
+                .max(1);
+                for _ in 0..seed_frames {
+                    self.silence_budget.observe_frame(true);
+                }
+            } else {
+                self.silence_budget.observe_frame(is_voiced);
+            }
+        }
+
         if self.post_wake_samples.len() >= self.max_post_samples {
             return true;
         }
 
-        let ready_to_endpoint =
-            self.heard_speech_after_wake || self.post_wake_frames >= self.min_post_wake_frames;
-        ready_to_endpoint && self.silence_frames >= self.trailing_silence_frames_limit
+        if self.heard_speech_after_wake {
+            self.silence_budget.should_endpoint()
+        } else {
+            self.post_wake_frames >= self.min_post_wake_frames
+                && self.silence_frames >= self.trailing_silence_frames_limit
+        }
+    }
+
+    /// Returns the active adaptive silence threshold (ms) currently applied to command speech.
+    pub fn required_silence_ms(&self) -> u64 {
+        self.silence_budget.required_silence_ms()
     }
 
     /// Returns `true` when post-wake speech was detected (either continuous one-breath speech
@@ -3415,7 +3446,7 @@ mod tests {
         for _ in 0..5 {
             assert!(!cap.push_frame(&[200i16; VAD_FRAME_SAMPLES], 0.9, 0.5));
         }
-        // 550 ms / 32 ms = 17 trailing silence frames.
+        // 550 ms ceiling (18 frames) + 2-frame VAD hangover = 20 trailing silence frames.
         let mut ended_at = None;
         for i in 1..=25 {
             if cap.push_frame(&[0i16; VAD_FRAME_SAMPLES], 0.05, 0.5) {
@@ -3423,12 +3454,12 @@ mod tests {
                 break;
             }
         }
-        assert_eq!(ended_at, Some(17));
+        assert_eq!(ended_at, Some(20));
         assert!(cap.has_post_wake_speech());
         let (samples, score) = cap.into_command_samples_and_score();
-        // Trimmed audio starts at frame 1 (6 grace pad + 5 speech + 17 trailing silence = 28 frames),
+        // Trimmed audio starts at frame 1 (6 grace pad + 5 speech + 20 trailing silence = 31 frames),
         // completely excluding the 16,000-sample (1,000 ms) "Hey Orca" pre-buffer!
-        assert_eq!(samples.len(), (6 + 5 + 17) * VAD_FRAME_SAMPLES);
+        assert_eq!(samples.len(), (6 + 5 + 20) * VAD_FRAME_SAMPLES);
         assert!(samples.len() < 16_000);
         assert_eq!(samples[0], 10);
         assert!(!samples.contains(&42));
@@ -3452,13 +3483,13 @@ mod tests {
                 break;
             }
         }
-        assert_eq!(ended_fast, Some(17));
+        assert_eq!(ended_fast, Some(20));
         assert!(cap_fast.has_post_wake_speech());
         assert!(cap_fast.is_continuous_from_trigger());
         let (fast_samples, _) = cap_fast.into_command_samples_and_score();
         assert_eq!(
             fast_samples.len(),
-            16_000 + (6 + 5 + 17) * VAD_FRAME_SAMPLES
+            16_000 + (6 + 5 + 20) * VAD_FRAME_SAMPLES
         );
         assert_eq!(
             fast_samples.iter().take_while(|&&s| s == 42).count(),
@@ -3501,13 +3532,13 @@ mod tests {
                 break;
             }
         }
-        assert_eq!(ended_at, Some(17));
+        assert_eq!(ended_at, Some(20));
         assert!(cap.has_post_wake_speech());
 
         let (samples, score) = cap.into_command_samples_and_score();
-        // Trimmed to 192 ms (6 frames) pre-speech pad + 5 speech + 17 silence = 28 frames.
+        // Trimmed to 192 ms (6 frames) pre-speech pad + 5 speech + 20 silence = 31 frames.
         // Both the 1,000 ms pre-buffer (42) AND the trailing "Orca" vowel frames (77) are stripped!
-        assert_eq!(samples.len(), (6 + 5 + 17) * VAD_FRAME_SAMPLES);
+        assert_eq!(samples.len(), (6 + 5 + 20) * VAD_FRAME_SAMPLES);
         assert!(!samples.contains(&42));
         assert!(!samples.contains(&77));
         assert_eq!(samples[0], 5);
@@ -3534,7 +3565,7 @@ mod tests {
                 "3.5s silent wait after wake must not endpoint early"
             );
         }
-        // User speaks 5 voiced frames, then pauses 550 ms (17 trailing silence frames).
+        // User speaks 5 voiced frames, then pauses 550 ms (18 ceiling + 2 hangover = 20 frames).
         for _ in 0..5 {
             assert!(!cap.push_frame(&[320i16; VAD_FRAME_SAMPLES], 0.94, 0.5));
         }
@@ -3545,12 +3576,12 @@ mod tests {
                 break;
             }
         }
-        assert_eq!(ended_at, Some(17));
+        assert_eq!(ended_at, Some(20));
         assert!(cap.has_post_wake_speech());
         let (samples, score) = cap.into_command_samples_and_score();
-        // Trimmed to ONLY 192 ms pre-speech pad + 5 speech + 17 trailing silence = 28 frames;
+        // Trimmed to ONLY 192 ms pre-speech pad + 5 speech + 20 trailing silence = 31 frames;
         // the entire 3.5s dead air, wake tail (77), and 1s pre-buffer (42) are stripped!
-        assert_eq!(samples.len(), (6 + 5 + 17) * VAD_FRAME_SAMPLES);
+        assert_eq!(samples.len(), (6 + 5 + 20) * VAD_FRAME_SAMPLES);
         assert!(!samples.contains(&42));
         assert!(!samples.contains(&77));
         assert_eq!(samples[0], 5);
@@ -3579,9 +3610,9 @@ mod tests {
                 "full 2s command after 4.5s wait must not hit max_samples early (frame {frame_idx})"
             );
         }
-        // Ends cleanly on trailing silence (or max_samples cap right after).
+        // Ends cleanly on adaptive trailing silence (or max_samples cap right after).
         let mut ended_late = false;
-        for _ in 0..20 {
+        for _ in 0..40 {
             if cap_late.push_frame(&[0i16; VAD_FRAME_SAMPLES], 0.03, 0.5) {
                 ended_late = true;
                 break;
@@ -4073,9 +4104,9 @@ mod tests {
                 break;
             }
         }
-        assert_eq!(ended_at, Some(17));
+        assert_eq!(ended_at, Some(20));
         let (samples, score) = cap.into_command_samples_and_score();
-        assert_eq!(samples.len(), 16_000 + (8 + 17) * VAD_FRAME_SAMPLES);
+        assert_eq!(samples.len(), 16_000 + (8 + 20) * VAD_FRAME_SAMPLES);
         assert_eq!(&samples[..16_000], &[42i16; 16_000]);
         assert_eq!(samples[16_000], 220);
         assert!((score - 0.94).abs() < 1e-6);
@@ -4096,12 +4127,12 @@ mod tests {
         assert!(cap_dip.is_continuous_from_trigger());
         for i in 1..=25 {
             if cap_dip.push_frame(&[0i16; VAD_FRAME_SAMPLES], 0.04, 0.5) {
-                assert_eq!(i, 17);
+                assert_eq!(i, 20);
                 break;
             }
         }
         let (dip_samples, _) = cap_dip.into_command_samples_and_score();
-        assert_eq!(dip_samples.len(), 16_000 + (8 + 17) * VAD_FRAME_SAMPLES);
+        assert_eq!(dip_samples.len(), 16_000 + (8 + 20) * VAD_FRAME_SAMPLES);
 
         // 3. Bare `"Hey Orca"` decaying in 3 frames (<= 96 ms) + 4 frames silence + 2-frame cough
         //    MUST NOT trigger continuous mode and MUST remain BareWake after 5 s silence!
@@ -4182,8 +4213,8 @@ mod tests {
         for _ in 0..8 {
             assert!(!cap.push_frame(&[220i16; VAD_FRAME_SAMPLES], 0.92, 0.5));
         }
-        // Push 16 of 17 trailing silence frames (one frame away from endpointing).
-        for _ in 0..16 {
+        // Push 19 of 20 trailing silence frames (one frame away from endpointing).
+        for _ in 0..19 {
             assert!(!cap.push_frame(&[0i16; VAD_FRAME_SAMPLES], 0.03, 0.5));
         }
         let mut active_capture = Some((cap, 7u64));
@@ -4258,7 +4289,7 @@ mod tests {
         for _ in 0..8 {
             assert!(!cap_ok.push_frame(&[220i16; VAD_FRAME_SAMPLES], 0.92, 0.5));
         }
-        for _ in 0..16 {
+        for _ in 0..19 {
             assert!(!cap_ok.push_frame(&[0i16; VAD_FRAME_SAMPLES], 0.03, 0.5));
         }
         let mut active_ok = Some((cap_ok, epoch_c));
@@ -4831,5 +4862,42 @@ mod tests {
             max_diff < 1e-3,
             "backfilled score diverged from always-on score by {max_diff}"
         );
+    }
+
+    #[test]
+    fn wake_command_capture_adaptive_silence_stretches_on_mid_sentence_pause() {
+        let cfg = WakeConfig::default();
+        assert_eq!(cfg.trailing_silence_ms, 950);
+
+        let mut cap = WakeCommandCapture::start(vec![42i16; 16_000], 0.93, &cfg);
+        for _ in 0..WAKE_TAIL_GRACE_FRAMES {
+            assert!(!cap.push_frame(&[0i16; VAD_FRAME_SAMPLES], 0.05, 0.5));
+        }
+        // User speaks first clause (10 frames = 320 ms).
+        for _ in 0..10 {
+            assert!(!cap.push_frame(&[300i16; VAD_FRAME_SAMPLES], 0.92, 0.5));
+        }
+        assert!(cap.has_post_wake_speech());
+        assert_eq!(cap.required_silence_ms(), 950);
+
+        // User pauses 320 ms (10 silent frames >= 250 ms) mid-sentence to think, then resumes!
+        for _ in 0..10 {
+            assert!(!cap.push_frame(&[0i16; VAD_FRAME_SAMPLES], 0.04, 0.5));
+        }
+        for _ in 0..6 {
+            assert!(!cap.push_frame(&[320i16; VAD_FRAME_SAMPLES], 0.94, 0.5));
+        }
+        // Adaptive silence patience MUST stretch from 950 ms -> 1400 ms (+450 ms)!
+        assert_eq!(cap.required_silence_ms(), 1_400);
+
+        // 1400 ms ceiling (44 frames) + 2 hangover frames = 46 silent frames to endpoint!
+        let mut ended_at = None;
+        for i in 1..=55 {
+            if cap.push_frame(&[0i16; VAD_FRAME_SAMPLES], 0.04, 0.5) {
+                ended_at = Some(i);
+                break;
+            }
+        }
+        assert_eq!(ended_at, Some(46));
     }
 }

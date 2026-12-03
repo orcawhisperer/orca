@@ -12,6 +12,7 @@ pub mod decisions;
 pub mod discourse;
 pub mod duplex;
 pub mod embed;
+pub mod endpointing;
 pub mod events;
 pub mod files;
 pub mod fs_safe;

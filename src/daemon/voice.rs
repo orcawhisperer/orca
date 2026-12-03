@@ -1,8 +1,10 @@
 //! Voice runtime: PTT, wake-word, bare-wake, duplex follow-ups, speaking-time barge-in, and speaker cache.
 
+use std::collections::HashMap;
 use std::future::Future;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use chrono::Utc;
@@ -11,12 +13,19 @@ use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 use uuid::Uuid;
 
-use orca::audio::{AudioDuckLease, ChimeKind, PttRecording};
+use orca::asr::AsrError;
+use orca::audio::{
+    write_wav_i16_0600, AudioDuckLease, ChimeKind, PttRecording, CAPTURE_SAMPLE_RATE_HZ,
+};
 use orca::duplex::{
-    advance_barge_in_circuit_breaker, capture_followup_utterance, is_conversation_exit_phrase,
+    advance_barge_in_circuit_breaker, capture_followup_session, is_conversation_exit_phrase,
     is_explicit_disable_conversation_mode_phrase, is_probable_self_echo, next_duplex_wav_path,
-    probe_live_aec_active, BargeInMonitorConfig, BargeInOutcome, FollowupCapture,
-    SpeakingBargeInMonitor,
+    probe_live_aec_active, BargeInMonitorConfig, BargeInSessionOutcome, ContinuationOutcome,
+    FollowupSessionCapture, LiveMicContinuation, SpeakingBargeInMonitor, SpeechCapture,
+};
+use orca::endpointing::{
+    merge_transcript_segments, HeuristicTurnCompleteness, TurnCompleteness,
+    TurnCompletenessEvaluator,
 };
 use orca::ipc::IpcResponse;
 use orca::os_tools::detect_builtin_speaker_output_for_target;
@@ -55,7 +64,109 @@ impl Drop for WakeDuplexPauseGuard {
 pub(crate) struct ActiveBargeIn {
     pub(crate) monitor: SpeakingBargeInMonitor,
     pub(crate) triggered_ui_gen: Arc<AtomicU64>,
-    pub(crate) _wake_pause: WakeDuplexPauseGuard,
+    pub(crate) wake_pause: WakeDuplexPauseGuard,
+}
+
+struct StashedBargeInContinuation {
+    pcm: Vec<i16>,
+    speech_duration_ms: u64,
+    continuation: LiveMicContinuation,
+    _wake_pause: WakeDuplexPauseGuard,
+}
+
+fn barge_in_continuation_stash() -> &'static Mutex<HashMap<PathBuf, StashedBargeInContinuation>> {
+    static STASH: OnceLock<Mutex<HashMap<PathBuf, StashedBargeInContinuation>>> = OnceLock::new();
+    STASH.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+async fn stash_barge_in_continuation(wav_path: PathBuf, stashed: StashedBargeInContinuation) {
+    let superseded: Vec<StashedBargeInContinuation> = {
+        let mut map = barge_in_continuation_stash()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let old: Vec<_> = map.drain().map(|(_, v)| v).collect();
+        map.insert(wav_path, stashed);
+        old
+    };
+    for StashedBargeInContinuation {
+        continuation,
+        _wake_pause,
+        ..
+    } in superseded
+    {
+        continuation.close().await;
+        drop(_wake_pause);
+    }
+}
+
+fn take_stashed_barge_in_continuation(wav_path: &Path) -> Option<StashedBargeInContinuation> {
+    barge_in_continuation_stash()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(wav_path)
+}
+
+async fn close_stashed_barge_in_continuation(wav_path: &Path) {
+    if let Some(StashedBargeInContinuation {
+        continuation,
+        _wake_pause,
+        ..
+    }) = take_stashed_barge_in_continuation(wav_path)
+    {
+        continuation.close().await;
+        drop(_wake_pause);
+    }
+}
+
+async fn close_all_stashed_barge_in_continuations() {
+    let items: Vec<StashedBargeInContinuation> = {
+        let mut map = barge_in_continuation_stash()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        map.drain().map(|(_, v)| v).collect()
+    };
+    for StashedBargeInContinuation {
+        continuation,
+        _wake_pause,
+        ..
+    } in items
+    {
+        continuation.close().await;
+        drop(_wake_pause);
+    }
+}
+
+struct LiveTranscriptResolveReq<'a> {
+    ui_trigger: UiTriggerMode,
+    capture_ui_gen: u64,
+    initial_wav: PathBuf,
+    initial_duration_ms: i64,
+    initial_speech_ms: u64,
+    initial_pcm: Vec<i16>,
+    continuation: Option<LiveMicContinuation>,
+    initial_extensions_used: u8,
+    transcript_prefix: Option<&'a str>,
+    cancel: &'a CancellationToken,
+    extra_abort: &'a (dyn Fn() -> bool + Send + Sync),
+}
+
+enum LiveTranscriptOutcome {
+    Transcript {
+        transcript: String,
+        latency_asr_ms: i64,
+        audio_duration_ms: Option<i64>,
+        transcribing_gen: u64,
+    },
+    EmptyOrNoSpeech {
+        last_ui_gen: u64,
+    },
+    Cancelled {
+        last_ui_gen: u64,
+    },
+    Error {
+        err: AsrError,
+        last_ui_gen: u64,
+    },
 }
 
 /// Delay before re-probing PipeWire's default playback sink after a Bluetooth `connect` or
@@ -300,17 +411,22 @@ impl DaemonState {
             }
             return None;
         };
-        if cfg.duplex.barge_in_require_aec && !self.voice.aec_active.load(Ordering::SeqCst) {
+        // Refresh stale (>10s) speaker state in parallel with Gemini/TTS (0 ms turn-start delay)
+        // so both the dual headset/speaker DSP profile and fail-closed speaker AEC policy stay fresh.
+        self.spawn_builtin_speaker_refresh_if_stale(false);
+        let aec_active = self.voice.aec_active.load(Ordering::SeqCst);
+        let builtin_speaker_active = self.voice.builtin_speaker_active.load(Ordering::SeqCst);
+        if !cfg
+            .duplex
+            .should_arm_barge_in(true, aec_active, builtin_speaker_active)
+        {
+            debug!(
+                aec_active,
+                builtin_speaker_active,
+                headset_only = cfg.duplex.barge_in_headset_only,
+                "Speaking-time voice barge-in skipped by duplex policy"
+            );
             return None;
-        }
-        let headset_only = cfg.duplex.barge_in_headset_only;
-        if headset_only {
-            // Refresh stale (>10s) speaker state in parallel with Gemini/TTS (0 ms turn-start delay).
-            self.spawn_builtin_speaker_refresh_if_stale(false);
-            if self.voice.builtin_speaker_active.load(Ordering::SeqCst) {
-                debug!("Speaking-time voice barge-in skipped on built-in laptop speakers (barge_in_headset_only=true)");
-                return None;
-            }
         }
 
         let wake_pause = WakeDuplexPauseGuard::new(self);
@@ -319,9 +435,14 @@ impl DaemonState {
         let triggered_ui_gen_cb = Arc::clone(&triggered_ui_gen);
         let surfaces_for_block = Arc::clone(&self.ui.registry);
         let speaker_for_block = Arc::clone(&self.voice.builtin_speaker_active);
+        // If armed with the crisp headset profile (`!builtin_speaker_active`) or if speaker
+        // barge-in is disallowed (`barge_in_headset_only || !aec_active`), immediately disarm if
+        // output switches to built-in speakers mid-utterance so headset thresholds never run on speakers.
+        let block_on_builtin_speaker =
+            cfg.duplex.barge_in_headset_only || !aec_active || !builtin_speaker_active;
         let is_blocked = Arc::new(move || {
             surfaces_for_block.snapshot().0.is_some()
-                || (headset_only && speaker_for_block.load(Ordering::SeqCst))
+                || (block_on_builtin_speaker && speaker_for_block.load(Ordering::SeqCst))
         });
         let wav_path = next_duplex_wav_path(&cfg.audio, "bargein");
         match SpeakingBargeInMonitor::spawn(
@@ -329,6 +450,7 @@ impl DaemonState {
             Arc::clone(vad),
             BargeInMonitorConfig {
                 duplex_cfg: cfg.duplex.clone(),
+                builtin_speaker_active,
                 speaking_flag: self.voice.audio.speaking_flag(),
                 is_blocked,
                 level_path: self.voice.audio.level_path().to_path_buf(),
@@ -344,7 +466,7 @@ impl DaemonState {
             Ok(monitor) => Some(ActiveBargeIn {
                 monitor,
                 triggered_ui_gen,
-                _wake_pause: wake_pause,
+                wake_pause,
             }),
             Err(err) => {
                 warn!(error = %err, "Failed to arm speaking-time voice barge-in monitor");
@@ -361,18 +483,38 @@ impl DaemonState {
         let ActiveBargeIn {
             monitor,
             triggered_ui_gen,
-            _wake_pause,
+            wake_pause,
         } = active;
-        match monitor.finish().await {
-            Ok(BargeInOutcome::Interrupted {
+        match monitor.finish_session().await {
+            Ok(BargeInSessionOutcome::Interrupted(SpeechCapture {
                 wav_path,
                 duration_ms,
-            }) => Some(BargeInCapture {
-                wav_path,
-                duration_ms,
-                ui_gen: triggered_ui_gen.load(Ordering::SeqCst),
-            }),
-            Ok(BargeInOutcome::CompletedNormally | BargeInOutcome::Cancelled) => {
+                speech_duration_ms,
+                pcm,
+                continuation,
+            })) => {
+                if let Some(cont) = continuation {
+                    stash_barge_in_continuation(
+                        wav_path.clone(),
+                        StashedBargeInContinuation {
+                            pcm,
+                            speech_duration_ms,
+                            continuation: cont,
+                            _wake_pause: wake_pause,
+                        },
+                    )
+                    .await;
+                } else {
+                    drop(wake_pause);
+                }
+                Some(BargeInCapture {
+                    wav_path,
+                    duration_ms,
+                    ui_gen: triggered_ui_gen.load(Ordering::SeqCst),
+                })
+            }
+            Ok(BargeInSessionOutcome::CompletedNormally | BargeInSessionOutcome::Cancelled) => {
+                drop(wake_pause);
                 // If `on_triggered()` already flipped UI to `Listening` before Phase 2 ended on
                 // EOF/cancel/stall, cleanly restore `Idle` iff no newer PTT/Cancel took over!
                 let gen = triggered_ui_gen.load(Ordering::SeqCst);
@@ -382,6 +524,7 @@ impl DaemonState {
                 None
             }
             Err(err) => {
+                drop(wake_pause);
                 warn!(error = %err, "Speaking-time voice barge-in monitor error");
                 let gen = triggered_ui_gen.load(Ordering::SeqCst);
                 if gen != 0 {
@@ -429,6 +572,7 @@ impl DaemonState {
         }
         let aborted_wake = self.voice.wake_hold.release_returning_was_active().await;
         let interrupted_turn = self.cancel_active_turn();
+        close_all_stashed_barge_in_continuations().await;
         let cancelled_browser = self.cancel_active_browser_ops();
         let dismissed_overlay = self.dismiss_active_overlay();
         self.voice.audio.reset_audio_level();
@@ -899,7 +1043,7 @@ impl DaemonState {
         awaiting_guard.set_ui_gen(followup_gen);
 
         let wav_path = next_duplex_wav_path(&cfg.audio, "bare_wake");
-        let capture_res = capture_followup_utterance(
+        let capture_res = capture_followup_session(
             &cfg.audio,
             &cfg.duplex,
             self.voice.vad_session.clone(),
@@ -909,77 +1053,51 @@ impl DaemonState {
         )
         .await;
 
-        followup_submap.release().await;
-
         match capture_res {
-            Ok(FollowupCapture::Speech {
-                wav_path,
-                duration_ms,
-            }) => {
-                if bare_cancel.is_cancelled()
-                    || self.shutdown.is_cancelled()
-                    || self.voice.ptt.is_active()
-                    || self.voice.wake.current_cancel_epoch() != cancel_epoch
-                    || self.ui.registry.snapshot().0.is_some()
-                {
-                    let _ = std::fs::remove_file(&wav_path);
-                    drop(awaiting_guard);
-                    drop(wake_pause);
-                    drop(duck_lease);
-                    return;
-                }
-                awaiting_guard.disarm_idle_on_drop();
-                drop(awaiting_guard);
-
-                let transcribing_gen = self.ui.publisher.set_transcribing(UiTriggerMode::Wake);
-                let asr_res = tokio::select! {
-                    biased;
-                    _ = bare_cancel.cancelled() => None,
-                    _ = self.shutdown.cancelled() => None,
-                    res = self.voice.asr.transcribe(&wav_path) => Some(res),
+            Ok(FollowupSessionCapture::Speech(cap)) => {
+                let extra_abort = || {
+                    self.voice.ptt.is_active()
+                        || self.voice.wake.current_cancel_epoch() != cancel_epoch
                 };
-                let _ = std::fs::remove_file(&wav_path);
+                let resolved = self
+                    .resolve_live_capture_transcript(LiveTranscriptResolveReq {
+                        ui_trigger: UiTriggerMode::Wake,
+                        capture_ui_gen: followup_gen,
+                        initial_wav: cap.wav_path,
+                        initial_duration_ms: cap.duration_ms,
+                        initial_speech_ms: cap.speech_duration_ms,
+                        initial_pcm: cap.pcm,
+                        continuation: cap.continuation,
+                        initial_extensions_used: 0,
+                        transcript_prefix: None,
+                        cancel: &bare_cancel,
+                        extra_abort: &extra_abort,
+                    })
+                    .await;
 
-                let Some(asr_res) = asr_res else {
-                    drop(wake_pause);
-                    drop(duck_lease);
-                    self.ui
-                        .publisher
-                        .transition_to_idle_if_gen(transcribing_gen);
-                    return;
-                };
+                followup_submap.release().await;
 
-                if bare_cancel.is_cancelled()
-                    || self.shutdown.is_cancelled()
-                    || self.voice.ptt.is_active()
-                    || self.voice.wake.current_cancel_epoch() != cancel_epoch
-                    || self.ui.registry.snapshot().0.is_some()
-                {
-                    drop(wake_pause);
-                    drop(duck_lease);
-                    self.ui
-                        .publisher
-                        .transition_to_idle_if_gen(transcribing_gen);
-                    return;
-                }
-
-                match asr_res {
-                    Ok(asr)
-                        if !asr.transcript_raw.trim().is_empty()
-                            && !is_bare_wake_transcript(&asr.transcript_raw) =>
-                    {
-                        let audio_dur = asr.audio_duration_ms.or(Some(duration_ms));
+                match resolved {
+                    LiveTranscriptOutcome::Transcript {
+                        transcript,
+                        latency_asr_ms,
+                        audio_duration_ms,
+                        transcribing_gen,
+                    } if !transcript.trim().is_empty() && !is_bare_wake_transcript(&transcript) => {
+                        awaiting_guard.disarm_idle_on_drop();
+                        drop(awaiting_guard);
                         drop(wake_pause);
                         drop(active_turn_guard);
                         drop(gate);
+                        let _ = transcribing_gen;
                         self.run_turn_and_duplex_followups(
                             TurnInput {
                                 trigger_mode: TriggerMode::WakeWord,
                                 ui_trigger: UiTriggerMode::Wake,
                                 wake_score: Some(wake_score),
-                                transcript_raw: asr.transcript_raw,
-                                latency_asr_ms: Some(asr.latency_asr_ms),
-                                audio_duration_ms: audio_dur,
+                                transcript_raw: transcript,
+                                latency_asr_ms: Some(latency_asr_ms),
+                                audio_duration_ms,
                                 speak: true,
                                 duplex_enabled: true,
                             },
@@ -988,49 +1106,526 @@ impl DaemonState {
                         )
                         .await;
                     }
-                    Ok(_) => {
+                    LiveTranscriptOutcome::Transcript {
+                        transcribing_gen, ..
+                    } => {
                         debug!("Bare-wake follow-up produced empty or bare-wake transcript; returning to Idle");
+                        awaiting_guard.disarm_idle_on_drop();
+                        drop(awaiting_guard);
                         drop(wake_pause);
                         drop(duck_lease);
                         self.ui
                             .publisher
                             .transition_to_idle_if_gen(transcribing_gen);
                     }
-                    Err(err) if err.is_no_speech() => {
-                        debug!(error = %err, "Bare-wake follow-up audio had no speech; returning to Idle");
+                    LiveTranscriptOutcome::EmptyOrNoSpeech { last_ui_gen } => {
+                        debug!("Bare-wake follow-up audio had no speech; returning to Idle");
+                        awaiting_guard.disarm_idle_on_drop();
+                        drop(awaiting_guard);
                         drop(wake_pause);
                         drop(duck_lease);
-                        self.ui
-                            .publisher
-                            .transition_to_idle_if_gen(transcribing_gen);
+                        if last_ui_gen != 0 {
+                            self.ui.publisher.transition_to_idle_if_gen(last_ui_gen);
+                        }
                     }
-                    Err(err) => {
+                    LiveTranscriptOutcome::Cancelled { last_ui_gen } => {
+                        awaiting_guard.disarm_idle_on_drop();
+                        drop(awaiting_guard);
+                        drop(wake_pause);
+                        drop(duck_lease);
+                        if last_ui_gen != 0 {
+                            self.ui.publisher.transition_to_idle_if_gen(last_ui_gen);
+                        }
+                    }
+                    LiveTranscriptOutcome::Error { err, last_ui_gen } => {
                         warn!(error = %err, "Bare-wake follow-up ASR failed");
+                        awaiting_guard.disarm_idle_on_drop();
+                        drop(awaiting_guard);
                         drop(wake_pause);
                         drop(duck_lease);
-                        self.ui
-                            .publisher
-                            .transition_to_idle_if_gen(transcribing_gen);
+                        if last_ui_gen != 0 {
+                            self.ui.publisher.transition_to_idle_if_gen(last_ui_gen);
+                        }
                     }
                 }
             }
-            Ok(FollowupCapture::TimedOut) => {
+            Ok(FollowupSessionCapture::TimedOut) => {
+                followup_submap.release().await;
                 debug!("Bare-wake follow-up listening timed out; returning to Idle");
                 drop(awaiting_guard);
                 drop(wake_pause);
                 drop(duck_lease);
             }
-            Ok(FollowupCapture::Cancelled) => {
+            Ok(FollowupSessionCapture::Cancelled) => {
+                followup_submap.release().await;
                 debug!("Bare-wake follow-up listening cancelled");
                 drop(awaiting_guard);
                 drop(wake_pause);
                 drop(duck_lease);
             }
             Err(err) => {
+                followup_submap.release().await;
                 warn!(error = %err, "Bare-wake follow-up audio capture failed");
                 drop(awaiting_guard);
                 drop(wake_pause);
                 drop(duck_lease);
+            }
+        }
+    }
+
+    /// Runs ASR on a soft-endpointed capture while keeping `LiveMicContinuation` open so:
+    /// - **Case A:** If the user already resumed speaking during ASR, zero syllables are lost;
+    ///   recording completes to the next acoustic endpoint and re-transcribes combined PCM.
+    /// - **Case B:** If the transcript is semantically incomplete (`HeuristicTurnCompleteness`),
+    ///   UI stays in `Listening` while waiting up to `extra_wait_ms` on the already-open mic stream.
+    /// - **Case C:** If complete and user is silent, the live mic closes immediately (`0 ms` added latency).
+    async fn resolve_live_capture_transcript(
+        &self,
+        req: LiveTranscriptResolveReq<'_>,
+    ) -> LiveTranscriptOutcome {
+        let cfg = self.config_snapshot();
+        let semantic_enabled = cfg.duplex.semantic_endpointing_enabled;
+        let max_extensions = cfg.duplex.effective_semantic_max_extensions();
+        let evaluator = HeuristicTurnCompleteness::with_limits(
+            cfg.duplex.effective_semantic_extra_wait_ms(),
+            max_extensions,
+        );
+
+        let mut combined_pcm = req.initial_pcm;
+        let mut total_speech_ms = req.initial_speech_ms;
+        let mut current_wav = req.initial_wav;
+        let mut current_dur_ms = req.initial_duration_ms;
+        let mut continuation = req.continuation;
+        let mut extensions_used = req.initial_extensions_used;
+        let mut last_valid_asr: Option<(String, i64, Option<i64>)> = None;
+        let mut transcribing_gen: u64 = 0;
+
+        let is_aborted = || {
+            req.cancel.is_cancelled()
+                || self.shutdown.is_cancelled()
+                || (req.extra_abort)()
+                || self.ui.registry.snapshot().0.is_some()
+        };
+
+        loop {
+            if is_aborted() {
+                let _ = std::fs::remove_file(&current_wav);
+                if let Some(cont) = continuation.take() {
+                    cont.close().await;
+                }
+                return LiveTranscriptOutcome::Cancelled {
+                    last_ui_gen: if transcribing_gen != 0 {
+                        transcribing_gen
+                    } else {
+                        req.capture_ui_gen
+                    },
+                };
+            }
+
+            if continuation.is_none() && transcribing_gen == 0 {
+                transcribing_gen = self.ui.publisher.set_transcribing(req.ui_trigger);
+            }
+
+            let asr_res = tokio::select! {
+                biased;
+                _ = req.cancel.cancelled() => None,
+                _ = self.shutdown.cancelled() => None,
+                res = self.voice.asr.transcribe(&current_wav) => Some(res),
+            };
+            let _ = std::fs::remove_file(&current_wav);
+
+            let Some(asr_res) = asr_res else {
+                if let Some(cont) = continuation.take() {
+                    cont.close().await;
+                }
+                return LiveTranscriptOutcome::Cancelled {
+                    last_ui_gen: if transcribing_gen != 0 {
+                        transcribing_gen
+                    } else {
+                        req.capture_ui_gen
+                    },
+                };
+            };
+
+            if is_aborted() {
+                if let Some(cont) = continuation.take() {
+                    cont.close().await;
+                }
+                return LiveTranscriptOutcome::Cancelled {
+                    last_ui_gen: if transcribing_gen != 0 {
+                        transcribing_gen
+                    } else {
+                        req.capture_ui_gen
+                    },
+                };
+            }
+
+            match asr_res {
+                Ok(AsrResult {
+                    transcript_raw,
+                    latency_asr_ms,
+                    audio_duration_ms,
+                }) if !transcript_raw.trim().is_empty() => {
+                    let dur = audio_duration_ms.or(Some(current_dur_ms));
+                    last_valid_asr = Some((transcript_raw, latency_asr_ms, dur));
+                }
+                Ok(_) => {
+                    if last_valid_asr.is_some() {
+                        if let Some(cont) = continuation.take() {
+                            cont.close().await;
+                        }
+                        break;
+                    }
+                    let already_resumed = continuation
+                        .as_ref()
+                        .is_some_and(LiveMicContinuation::has_resumed_speech);
+                    if !(semantic_enabled && already_resumed && extensions_used < max_extensions) {
+                        if let Some(cont) = continuation.take() {
+                            cont.close().await;
+                        }
+                        return LiveTranscriptOutcome::EmptyOrNoSpeech {
+                            last_ui_gen: if transcribing_gen != 0 {
+                                transcribing_gen
+                            } else {
+                                req.capture_ui_gen
+                            },
+                        };
+                    }
+                }
+                Err(err) if err.is_no_speech() => {
+                    if last_valid_asr.is_some() {
+                        if let Some(cont) = continuation.take() {
+                            cont.close().await;
+                        }
+                        break;
+                    }
+                    let already_resumed = continuation
+                        .as_ref()
+                        .is_some_and(LiveMicContinuation::has_resumed_speech);
+                    if !(semantic_enabled && already_resumed && extensions_used < max_extensions) {
+                        if let Some(cont) = continuation.take() {
+                            cont.close().await;
+                        }
+                        return LiveTranscriptOutcome::EmptyOrNoSpeech {
+                            last_ui_gen: if transcribing_gen != 0 {
+                                transcribing_gen
+                            } else {
+                                req.capture_ui_gen
+                            },
+                        };
+                    }
+                }
+                Err(err) => {
+                    if last_valid_asr.is_some() {
+                        if let Some(cont) = continuation.take() {
+                            cont.close().await;
+                        }
+                        break;
+                    }
+                    if let Some(cont) = continuation.take() {
+                        cont.close().await;
+                    }
+                    return LiveTranscriptOutcome::Error {
+                        err,
+                        last_ui_gen: if transcribing_gen != 0 {
+                            transcribing_gen
+                        } else {
+                            req.capture_ui_gen
+                        },
+                    };
+                }
+            }
+
+            let Some(mut cont) = continuation.take() else {
+                break;
+            };
+
+            if !semantic_enabled || extensions_used >= max_extensions {
+                cont.close().await;
+                break;
+            }
+
+            let already_resumed = cont.has_resumed_speech();
+            let current_text = last_valid_asr.as_ref().map_or("", |(t, _, _)| t.as_str());
+            let eval_text_owned;
+            let eval_text = match (req.transcript_prefix, current_text.is_empty()) {
+                (Some(prefix), false) => {
+                    eval_text_owned = merge_transcript_segments(prefix, current_text);
+                    eval_text_owned.as_str()
+                }
+                (Some(prefix), true) => prefix,
+                (None, _) => current_text,
+            };
+            let completeness = if eval_text.is_empty() {
+                TurnCompleteness::Complete
+            } else {
+                evaluator.evaluate(eval_text, total_speech_ms, extensions_used)
+            };
+
+            let wait_ms = if already_resumed {
+                debug!(
+                    extensions_used,
+                    "Speaker already resumed during ASR; seamlessly extending utterance"
+                );
+                0
+            } else {
+                match completeness {
+                    TurnCompleteness::Complete => {
+                        // Case C: Complete & silent -> drop live mic immediately (0 ms added latency).
+                        cont.close().await;
+                        break;
+                    }
+                    TurnCompleteness::Incomplete {
+                        extra_wait_ms,
+                        reason,
+                    } => {
+                        debug!(
+                            extensions_used,
+                            extra_wait_ms,
+                            reason,
+                            transcript_chars = current_text.chars().count(),
+                            "Semantic end-of-turn held mic open for incomplete utterance"
+                        );
+                        extra_wait_ms
+                    }
+                }
+            };
+
+            match cont.wait_or_finish(wait_ms).await {
+                ContinuationOutcome::Resumed {
+                    new_pcm,
+                    extra_speech_ms,
+                    can_continue_more,
+                } => {
+                    extensions_used = extensions_used.saturating_add(1);
+                    combined_pcm.extend_from_slice(&new_pcm);
+                    total_speech_ms = total_speech_ms.saturating_add(extra_speech_ms);
+                    let next_wav = next_duplex_wav_path(&cfg.audio, "cont");
+                    match write_wav_i16_0600(&next_wav, &combined_pcm, CAPTURE_SAMPLE_RATE_HZ) {
+                        Ok(next_dur) => {
+                            current_wav = next_wav;
+                            current_dur_ms = next_dur;
+                            if can_continue_more && extensions_used < max_extensions {
+                                continuation = Some(cont);
+                            } else {
+                                cont.close().await;
+                            }
+                        }
+                        Err(err) => {
+                            warn!(error = %err, "Failed to write merged semantic continuation WAV; committing initial transcript");
+                            cont.close().await;
+                            break;
+                        }
+                    }
+                }
+                ContinuationOutcome::NoContinuation => {
+                    cont.close().await;
+                    break;
+                }
+                ContinuationOutcome::Cancelled => {
+                    cont.close().await;
+                    return LiveTranscriptOutcome::Cancelled {
+                        last_ui_gen: if transcribing_gen != 0 {
+                            transcribing_gen
+                        } else {
+                            req.capture_ui_gen
+                        },
+                    };
+                }
+            }
+        }
+
+        match last_valid_asr {
+            Some((transcript, latency_asr_ms, audio_duration_ms)) => {
+                if transcribing_gen == 0 {
+                    transcribing_gen = self.ui.publisher.set_transcribing(req.ui_trigger);
+                }
+                LiveTranscriptOutcome::Transcript {
+                    transcript,
+                    latency_asr_ms,
+                    audio_duration_ms,
+                    transcribing_gen,
+                }
+            }
+            None => LiveTranscriptOutcome::EmptyOrNoSpeech {
+                last_ui_gen: if transcribing_gen != 0 {
+                    transcribing_gen
+                } else {
+                    req.capture_ui_gen
+                },
+            },
+        }
+    }
+
+    /// Opens a seamless post-wake continuation window when an initial wake-word transcript looks
+    /// semantically incomplete (e.g. dangling clause or partial code dictation), merging any
+    /// resumed speech before dispatching to the Brain. Returns `None` only if explicitly cancelled.
+    async fn maybe_extend_wake_transcript(
+        self: &Arc<Self>,
+        initial_transcript: String,
+        initial_asr_ms: i64,
+        initial_dur_ms: Option<i64>,
+        cancel_epoch: u64,
+    ) -> Option<(String, i64, Option<i64>)> {
+        let cfg = self.config_snapshot();
+        if !cfg.duplex.semantic_endpointing_enabled {
+            return Some((initial_transcript, initial_asr_ms, initial_dur_ms));
+        }
+        let max_extensions = cfg.duplex.effective_semantic_max_extensions();
+        let evaluator = HeuristicTurnCompleteness::with_limits(
+            cfg.duplex.effective_semantic_extra_wait_ms(),
+            max_extensions,
+        );
+        let speech_ms = initial_dur_ms.unwrap_or(0).max(0) as u64;
+        let TurnCompleteness::Incomplete {
+            extra_wait_ms,
+            reason,
+        } = evaluator.evaluate(&initial_transcript, speech_ms, 0)
+        else {
+            return Some((initial_transcript, initial_asr_ms, initial_dur_ms));
+        };
+
+        if self.should_abort_bare_wake(cancel_epoch) {
+            return None;
+        }
+
+        // Serialize mic ownership against any winding-down cancelled turn before opening
+        // a continuation PipeWire capture stream (mirroring `handle_bare_wake_with_lease`).
+        self.cancel_active_turn();
+        let gate = self.brain.turn_mutex.lock().await;
+        if self.should_abort_bare_wake(cancel_epoch) {
+            drop(gate);
+            return None;
+        }
+
+        debug!(
+            extra_wait_ms,
+            reason,
+            transcript_chars = initial_transcript.chars().count(),
+            "Wake command looks semantically incomplete; opening continuation listening window"
+        );
+
+        let (seq, cont_cancel) = self.install_turn_cancel();
+        let active_turn_guard = ActiveTurnGuard {
+            state: Arc::clone(self),
+            id: seq,
+        };
+        let wake_pause = WakeDuplexPauseGuard::new(self);
+        let awaiting_guard = AwaitingFollowupGuard::new(
+            &self.voice.awaiting_followup,
+            Arc::clone(&self.ui.publisher),
+        );
+        let cont_submap = self.voice.submap.enter().await;
+
+        if cont_cancel.is_cancelled() || self.should_abort_bare_wake(cancel_epoch) {
+            cont_submap.release().await;
+            drop(awaiting_guard);
+            drop(wake_pause);
+            drop(active_turn_guard);
+            drop(gate);
+            return None;
+        }
+
+        let cont_gen = self
+            .ui
+            .publisher
+            .set_followup_listening(UiTriggerMode::Wake);
+        awaiting_guard.set_ui_gen(cont_gen);
+
+        let mut cont_duplex = cfg.duplex.clone();
+        cont_duplex.followup_listen_timeout_ms = extra_wait_ms;
+        let wav_path = next_duplex_wav_path(&cfg.audio, "wake_cont");
+        let capture_res = capture_followup_session(
+            &cfg.audio,
+            &cont_duplex,
+            self.voice.vad_session.clone(),
+            self.voice.audio.level_path().to_path_buf(),
+            wav_path,
+            cont_cancel.clone(),
+        )
+        .await;
+
+        match capture_res {
+            Ok(FollowupSessionCapture::Speech(cap)) => {
+                let extra_abort = || self.should_abort_bare_wake(cancel_epoch);
+                let resolved = self
+                    .resolve_live_capture_transcript(LiveTranscriptResolveReq {
+                        ui_trigger: UiTriggerMode::Wake,
+                        capture_ui_gen: cont_gen,
+                        initial_wav: cap.wav_path,
+                        initial_duration_ms: cap.duration_ms,
+                        initial_speech_ms: cap.speech_duration_ms,
+                        initial_pcm: cap.pcm,
+                        continuation: cap.continuation,
+                        initial_extensions_used: 1,
+                        transcript_prefix: Some(&initial_transcript),
+                        cancel: &cont_cancel,
+                        extra_abort: &extra_abort,
+                    })
+                    .await;
+                cont_submap.release().await;
+                awaiting_guard.disarm_idle_on_drop();
+                drop(awaiting_guard);
+                drop(wake_pause);
+                drop(active_turn_guard);
+                drop(gate);
+
+                match resolved {
+                    LiveTranscriptOutcome::Transcript {
+                        transcript,
+                        latency_asr_ms,
+                        audio_duration_ms,
+                        ..
+                    } => {
+                        let merged = merge_transcript_segments(&initial_transcript, &transcript);
+                        let merged_dur = match (initial_dur_ms, audio_duration_ms) {
+                            (Some(a), Some(b)) => Some(a.saturating_add(b)),
+                            (a, b) => a.or(b),
+                        };
+                        Some((
+                            merged,
+                            initial_asr_ms.saturating_add(latency_asr_ms),
+                            merged_dur,
+                        ))
+                    }
+                    LiveTranscriptOutcome::Cancelled { last_ui_gen } => {
+                        if last_ui_gen != 0 {
+                            self.ui.publisher.transition_to_idle_if_gen(last_ui_gen);
+                        }
+                        None
+                    }
+                    LiveTranscriptOutcome::EmptyOrNoSpeech { .. }
+                    | LiveTranscriptOutcome::Error { .. } => {
+                        Some((initial_transcript, initial_asr_ms, initial_dur_ms))
+                    }
+                }
+            }
+            Ok(FollowupSessionCapture::TimedOut) => {
+                cont_submap.release().await;
+                awaiting_guard.disarm_idle_on_drop();
+                drop(awaiting_guard);
+                drop(wake_pause);
+                drop(active_turn_guard);
+                drop(gate);
+                Some((initial_transcript, initial_asr_ms, initial_dur_ms))
+            }
+            Ok(FollowupSessionCapture::Cancelled) => {
+                cont_submap.release().await;
+                drop(awaiting_guard);
+                drop(wake_pause);
+                drop(active_turn_guard);
+                drop(gate);
+                None
+            }
+            Err(err) => {
+                cont_submap.release().await;
+                awaiting_guard.disarm_idle_on_drop();
+                drop(awaiting_guard);
+                drop(wake_pause);
+                drop(active_turn_guard);
+                drop(gate);
+                warn!(error = %err, "Wake semantic continuation capture failed; committing initial transcript");
+                Some((initial_transcript, initial_asr_ms, initial_dur_ms))
             }
         }
     }
@@ -1066,11 +1661,11 @@ impl DaemonState {
         self.notify_status("Transcribing...");
 
         let asr_res = self.voice.asr.transcribe(&event.wav_path).await;
+        let _ = std::fs::remove_file(&event.wav_path);
         if self.voice.ptt.is_active()
             || self.shutdown.is_cancelled()
             || self.voice.wake.current_cancel_epoch() != cancel_epoch
         {
-            let _ = std::fs::remove_file(&event.wav_path);
             drop(duck_lease);
             if !self.voice.ptt.is_active() {
                 self.voice.audio.reset_audio_level();
@@ -1099,14 +1694,26 @@ impl DaemonState {
                     )
                     .await;
                 } else if !transcript_raw.trim().is_empty() {
+                    let Some((final_transcript, final_asr_ms, final_dur)) = self
+                        .maybe_extend_wake_transcript(
+                            transcript_raw,
+                            latency_asr_ms,
+                            dur,
+                            cancel_epoch,
+                        )
+                        .await
+                    else {
+                        drop(duck_lease);
+                        return;
+                    };
                     self.run_turn_and_duplex_followups(
                         TurnInput {
                             trigger_mode: TriggerMode::WakeWord,
                             ui_trigger: UiTriggerMode::Wake,
                             wake_score: Some(event.wake_score),
-                            transcript_raw,
-                            latency_asr_ms: Some(latency_asr_ms),
-                            audio_duration_ms: dur,
+                            transcript_raw: final_transcript,
+                            latency_asr_ms: Some(final_asr_ms),
+                            audio_duration_ms: final_dur,
                             speak: true,
                             duplex_enabled: true,
                         },
@@ -1225,6 +1832,10 @@ impl DaemonState {
         }
 
         if !duplex_enabled || !speak {
+            if let Some(cap) = last_exec.barge_in_capture.take() {
+                close_stashed_barge_in_continuation(&cap.wav_path).await;
+                let _ = std::fs::remove_file(&cap.wav_path);
+            }
             return;
         }
 
@@ -1236,6 +1847,7 @@ impl DaemonState {
         loop {
             if burst_cancel.is_cancelled() || self.shutdown.is_cancelled() {
                 if let Some(cap) = last_exec.barge_in_capture.take() {
+                    close_stashed_barge_in_continuation(&cap.wav_path).await;
                     let _ = std::fs::remove_file(&cap.wav_path);
                     if cap.ui_gen != 0 {
                         self.ui.publisher.transition_to_idle_if_gen(cap.ui_gen);
@@ -1245,11 +1857,13 @@ impl DaemonState {
             }
 
             // Priority 1: Live speaking-time voice barge-in already captured the user's
-            // interrupting sentence directly from the live `CaptureStream`!
+            // interrupting sentence directly from the live `CaptureStream` (and kept the live mic
+            // open in `StashedBargeInContinuation` when semantic endpointing is enabled)!
             // NEVER dispatch a hands-free turn over an active modal `ApprovalOverlay`.
-            let (next_wav, next_dur_ms, capture_ui_gen, is_from_barge_in) =
+            let (resolved_outcome, is_from_barge_in) =
                 if let Some(cap) = last_exec.barge_in_capture.take() {
                     if turn_streak >= max_turns || self.ui.registry.snapshot().0.is_some() {
+                        close_stashed_barge_in_continuation(&cap.wav_path).await;
                         let _ = std::fs::remove_file(&cap.wav_path);
                         if cap.ui_gen != 0 {
                             self.ui.publisher.transition_to_idle_if_gen(cap.ui_gen);
@@ -1262,7 +1876,35 @@ impl DaemonState {
                     if !duck_lease.as_ref().is_some_and(AudioDuckLease::is_live) {
                         duck_lease = Some(self.voice.ducker.acquire());
                     }
-                    (cap.wav_path, cap.duration_ms, cap.ui_gen, true)
+                    let stashed = take_stashed_barge_in_continuation(&cap.wav_path);
+                    let (initial_pcm, initial_speech_ms, continuation, _barge_in_wake_pause) =
+                        match stashed {
+                            Some(s) => (
+                                s.pcm,
+                                s.speech_duration_ms,
+                                Some(s.continuation),
+                                Some(s._wake_pause),
+                            ),
+                            None => (Vec::new(), cap.duration_ms.max(0) as u64, None, None),
+                        };
+                    let no_extra_abort = || false;
+                    let resolved = self
+                        .resolve_live_capture_transcript(LiveTranscriptResolveReq {
+                            ui_trigger,
+                            capture_ui_gen: cap.ui_gen,
+                            initial_wav: cap.wav_path,
+                            initial_duration_ms: cap.duration_ms,
+                            initial_speech_ms,
+                            initial_pcm,
+                            continuation,
+                            initial_extensions_used: 0,
+                            transcript_prefix: None,
+                            cancel: &burst_cancel,
+                            extra_abort: &no_extra_abort,
+                        })
+                        .await;
+                    drop(_barge_in_wake_pause);
+                    (resolved, true)
                 } else {
                     // Priority 2: Post-TTS hands-free follow-up listening (Layer 1).
                     let overlay_active = self.ui.registry.snapshot().0.is_some();
@@ -1329,7 +1971,7 @@ impl DaemonState {
                     awaiting_guard.set_ui_gen(followup_gen);
 
                     let wav_path = next_duplex_wav_path(&cfg.audio, "followup");
-                    let capture_res = capture_followup_utterance(
+                    let capture_res = capture_followup_session(
                         &cfg.audio,
                         &cfg.duplex,
                         self.voice.vad_session.clone(),
@@ -1339,33 +1981,41 @@ impl DaemonState {
                     )
                     .await;
 
-                    followup_submap.release().await;
-                    drop(wake_pause);
-
                     match capture_res {
-                        Ok(FollowupCapture::Speech {
-                            wav_path,
-                            duration_ms,
-                        }) => {
-                            if burst_cancel.is_cancelled()
-                                || self.shutdown.is_cancelled()
-                                || self.ui.registry.snapshot().0.is_some()
-                            {
-                                let _ = std::fs::remove_file(&wav_path);
-                                drop(awaiting_guard);
-                                break;
-                            }
+                        Ok(FollowupSessionCapture::Speech(cap)) => {
+                            let no_extra_abort = || false;
+                            let resolved = self
+                                .resolve_live_capture_transcript(LiveTranscriptResolveReq {
+                                    ui_trigger,
+                                    capture_ui_gen: followup_gen,
+                                    initial_wav: cap.wav_path,
+                                    initial_duration_ms: cap.duration_ms,
+                                    initial_speech_ms: cap.speech_duration_ms,
+                                    initial_pcm: cap.pcm,
+                                    continuation: cap.continuation,
+                                    initial_extensions_used: 0,
+                                    transcript_prefix: None,
+                                    cancel: &burst_cancel,
+                                    extra_abort: &no_extra_abort,
+                                })
+                                .await;
+                            followup_submap.release().await;
                             awaiting_guard.disarm_idle_on_drop();
                             drop(awaiting_guard);
-                            (wav_path, duration_ms, followup_gen, false)
+                            drop(wake_pause);
+                            (resolved, false)
                         }
-                        Ok(FollowupCapture::TimedOut) => {
+                        Ok(FollowupSessionCapture::TimedOut) => {
+                            followup_submap.release().await;
+                            drop(wake_pause);
                             // `awaiting_guard` transitions Listening -> Idle iff generation still matches `followup_gen`
                             // (never clobbering a newer PTT/Toggle/Cancel pill!).
                             drop(awaiting_guard);
                             break;
                         }
-                        Ok(FollowupCapture::Cancelled) => {
+                        Ok(FollowupSessionCapture::Cancelled) => {
+                            followup_submap.release().await;
+                            drop(wake_pause);
                             // Also cleanly transitions `Listening` -> `Idle` when `duplex off`/`toggle`
                             // cancelled follow-up without bumping UI generation, while preserving any
                             // newer PTT/Cancel pill whose generation already advanced!
@@ -1373,6 +2023,8 @@ impl DaemonState {
                             break;
                         }
                         Err(err) => {
+                            followup_submap.release().await;
+                            drop(wake_pause);
                             warn!(error = %err, "Follow-up audio capture failed");
                             drop(awaiting_guard);
                             break;
@@ -1380,73 +2032,36 @@ impl DaemonState {
                     }
                 };
 
-            if burst_cancel.is_cancelled()
-                || self.shutdown.is_cancelled()
-                || self.ui.registry.snapshot().0.is_some()
-            {
-                let _ = std::fs::remove_file(&next_wav);
-                if capture_ui_gen != 0 {
-                    self.ui.publisher.transition_to_idle_if_gen(capture_ui_gen);
-                }
-                break;
-            }
-
-            let transcribing_gen = self.ui.publisher.set_transcribing(ui_trigger);
-            let asr_res = tokio::select! {
-                biased;
-                _ = burst_cancel.cancelled() => None,
-                _ = self.shutdown.cancelled() => None,
-                res = self.voice.asr.transcribe(&next_wav) => Some(res),
-            };
-            let _ = std::fs::remove_file(&next_wav);
-
-            let Some(asr_res) = asr_res else {
-                self.ui
-                    .publisher
-                    .transition_to_idle_if_gen(transcribing_gen);
-                break;
-            };
-
-            if burst_cancel.is_cancelled()
-                || self.shutdown.is_cancelled()
-                || self.ui.registry.snapshot().0.is_some()
-            {
-                self.ui
-                    .publisher
-                    .transition_to_idle_if_gen(transcribing_gen);
-                break;
-            }
-
-            let (transcript, latency_asr_ms, audio_dur) = match asr_res {
-                Ok(AsrResult {
-                    transcript_raw,
+            let (transcript, latency_asr_ms, audio_dur, transcribing_gen) = match resolved_outcome {
+                LiveTranscriptOutcome::Transcript {
+                    transcript,
                     latency_asr_ms,
                     audio_duration_ms,
-                }) => {
-                    if transcript_raw.trim().is_empty() {
-                        self.ui
-                            .publisher
-                            .transition_to_idle_if_gen(transcribing_gen);
-                        break;
+                    transcribing_gen,
+                } => (
+                    transcript,
+                    latency_asr_ms,
+                    audio_duration_ms,
+                    transcribing_gen,
+                ),
+                LiveTranscriptOutcome::EmptyOrNoSpeech { last_ui_gen } => {
+                    debug!("Hands-free follow-up audio had no speech");
+                    if last_ui_gen != 0 {
+                        self.ui.publisher.transition_to_idle_if_gen(last_ui_gen);
                     }
-                    (
-                        transcript_raw,
-                        latency_asr_ms,
-                        audio_duration_ms.or(Some(next_dur_ms)),
-                    )
-                }
-                Err(err) if err.is_no_speech() => {
-                    debug!(error = %err, "Hands-free follow-up audio had no speech");
-                    self.ui
-                        .publisher
-                        .transition_to_idle_if_gen(transcribing_gen);
                     break;
                 }
-                Err(err) => {
+                LiveTranscriptOutcome::Cancelled { last_ui_gen } => {
+                    if last_ui_gen != 0 {
+                        self.ui.publisher.transition_to_idle_if_gen(last_ui_gen);
+                    }
+                    break;
+                }
+                LiveTranscriptOutcome::Error { err, last_ui_gen } => {
                     warn!(error = %err, "Hands-free follow-up ASR failed");
-                    self.ui
-                        .publisher
-                        .transition_to_idle_if_gen(transcribing_gen);
+                    if last_ui_gen != 0 {
+                        self.ui.publisher.transition_to_idle_if_gen(last_ui_gen);
+                    }
                     break;
                 }
             };

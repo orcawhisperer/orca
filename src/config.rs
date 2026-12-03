@@ -193,6 +193,9 @@ const KNOWN_CONFIG_SECTIONS: &[(&str, &[&str])] = &[
             "conversation_mode_default",
             "followup_listen_timeout_ms",
             "speech_end_silence_ms",
+            "semantic_endpointing_enabled",
+            "semantic_extra_wait_ms",
+            "semantic_max_extensions",
             "post_tts_decay_ms",
             "barge_in_enabled",
             "barge_in_require_aec",
@@ -1582,18 +1585,21 @@ models_dir = "~/custom-models"
         assert!(cfg.duplex.auto_followup_on_question);
         assert!(!cfg.duplex.conversation_mode_default);
         assert_eq!(cfg.duplex.followup_listen_timeout_ms, 8_000);
-        assert_eq!(cfg.duplex.speech_end_silence_ms, 750);
+        assert_eq!(cfg.duplex.speech_end_silence_ms, 1_050);
+        assert!(cfg.duplex.semantic_endpointing_enabled);
+        assert_eq!(cfg.duplex.semantic_extra_wait_ms, 2_200);
+        assert_eq!(cfg.duplex.semantic_max_extensions, 2);
         assert_eq!(cfg.duplex.post_tts_decay_ms, 350);
         assert!(cfg.duplex.barge_in_enabled);
         assert!(cfg.duplex.barge_in_require_aec);
-        assert!(cfg.duplex.barge_in_headset_only);
-        assert_eq!(cfg.duplex.barge_in_min_speech_ms, 380);
+        assert!(!cfg.duplex.barge_in_headset_only);
+        assert_eq!(cfg.duplex.barge_in_min_speech_ms, 288);
         assert_eq!(cfg.duplex.barge_in_pre_roll_ms, 500);
         assert!((cfg.duplex.barge_in_vad_threshold - 0.85).abs() < 1e-6);
         assert!((cfg.duplex.effective_barge_in_vad_threshold() - 0.85).abs() < 1e-6);
         assert!((cfg.duplex.barge_in_min_rms - 0.045).abs() < 1e-6);
         assert!((cfg.duplex.effective_barge_in_min_rms() - 0.045).abs() < 1e-6);
-        assert_eq!(cfg.duplex.barge_in_aec_warmup_ms, 650);
+        assert_eq!(cfg.duplex.barge_in_aec_warmup_ms, 450);
         assert!((cfg.duplex.vad_threshold - 0.55).abs() < 1e-6);
         assert_eq!(cfg.duplex.max_continuous_turns, 12);
         assert!(cfg.files.enabled);
@@ -1724,18 +1730,21 @@ models_dir = "~/custom-models"
         assert!(cfg.duplex.auto_followup_on_question);
         assert!(!cfg.duplex.conversation_mode_default);
         assert_eq!(cfg.duplex.followup_listen_timeout_ms, 8_000);
-        assert_eq!(cfg.duplex.speech_end_silence_ms, 750);
+        assert_eq!(cfg.duplex.speech_end_silence_ms, 1_050);
+        assert!(cfg.duplex.semantic_endpointing_enabled);
+        assert_eq!(cfg.duplex.semantic_extra_wait_ms, 2_200);
+        assert_eq!(cfg.duplex.semantic_max_extensions, 2);
         assert_eq!(cfg.duplex.post_tts_decay_ms, 350);
         assert!(cfg.duplex.barge_in_enabled);
         assert!(cfg.duplex.barge_in_require_aec);
-        assert!(cfg.duplex.barge_in_headset_only);
-        assert_eq!(cfg.duplex.barge_in_min_speech_ms, 380);
+        assert!(!cfg.duplex.barge_in_headset_only);
+        assert_eq!(cfg.duplex.barge_in_min_speech_ms, 288);
         assert_eq!(cfg.duplex.barge_in_pre_roll_ms, 500);
         assert!((cfg.duplex.barge_in_vad_threshold - 0.85).abs() < 1e-6);
         assert!((cfg.duplex.effective_barge_in_vad_threshold() - 0.85).abs() < 1e-6);
         assert!((cfg.duplex.barge_in_min_rms - 0.045).abs() < 1e-6);
         assert!((cfg.duplex.effective_barge_in_min_rms() - 0.045).abs() < 1e-6);
-        assert_eq!(cfg.duplex.barge_in_aec_warmup_ms, 650);
+        assert_eq!(cfg.duplex.barge_in_aec_warmup_ms, 450);
         assert!((cfg.duplex.vad_threshold - 0.55).abs() < 1e-6);
         assert_eq!(cfg.duplex.max_continuous_turns, 12);
         assert_eq!(cfg.jobs.allowed_workdirs.len(), 1);
@@ -1991,50 +2000,87 @@ isolate_worker_loopback = false
         let dir = std::env::temp_dir().join(format!("orca-cfg-bargein-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
 
-        // Backward-compatible partial `[duplex]` omits new anti-echo fields -> defaults apply.
+        // Backward-compatible partial `[duplex]` omits new semantic/barge-in fields -> defaults apply.
         let p_partial = dir.join("partial.toml");
         std::fs::write(&p_partial, "[duplex]\nbarge_in_enabled = true\n").unwrap();
         let cfg_partial = load_config_read_only(Some(&p_partial)).unwrap();
+        assert_eq!(cfg_partial.duplex.speech_end_silence_ms, 1_050);
+        assert!(cfg_partial.duplex.semantic_endpointing_enabled);
+        assert_eq!(cfg_partial.duplex.semantic_extra_wait_ms, 2_200);
+        assert_eq!(cfg_partial.duplex.semantic_max_extensions, 2);
         assert_eq!(cfg_partial.duplex.post_tts_decay_ms, 350);
-        assert!(cfg_partial.duplex.barge_in_headset_only);
-        assert_eq!(cfg_partial.duplex.barge_in_min_speech_ms, 380);
+        assert!(!cfg_partial.duplex.barge_in_headset_only);
+        assert_eq!(cfg_partial.duplex.barge_in_min_speech_ms, 288);
         assert!((cfg_partial.duplex.effective_barge_in_vad_threshold() - 0.85).abs() < 1e-6);
         assert!((cfg_partial.duplex.effective_barge_in_min_rms() - 0.045).abs() < 1e-6);
-        assert_eq!(cfg_partial.duplex.barge_in_aec_warmup_ms, 650);
+        assert_eq!(cfg_partial.duplex.barge_in_aec_warmup_ms, 450);
 
-        // Explicit `barge_in_headset_only = false` & `post_tts_decay_ms` override cleanly.
+        // Explicit `barge_in_headset_only = true`, `post_tts_decay_ms`, and semantic overrides work cleanly.
         let p_override = dir.join("override.toml");
         std::fs::write(
             &p_override,
-            "[duplex]\nbarge_in_headset_only = false\npost_tts_decay_ms = 400\n",
+            "[duplex]\nbarge_in_headset_only = true\npost_tts_decay_ms = 400\nsemantic_endpointing_enabled = false\nsemantic_extra_wait_ms = 9000\nsemantic_max_extensions = 9\n",
         )
         .unwrap();
         let cfg_override = load_config_read_only(Some(&p_override)).unwrap();
-        assert!(!cfg_override.duplex.barge_in_headset_only);
+        assert!(cfg_override.duplex.barge_in_headset_only);
         assert_eq!(cfg_override.duplex.post_tts_decay_ms, 400);
+        assert!(!cfg_override.duplex.semantic_endpointing_enabled);
+        assert_eq!(
+            cfg_override.duplex.effective_semantic_extra_wait_ms(),
+            6_000
+        );
+        assert_eq!(cfg_override.duplex.effective_semantic_max_extensions(), 4);
 
         // Verify truth table for `DuplexConfig::should_arm_barge_in` and
-        // `is_barge_in_paused_for_builtin_speaker` (Finding #16: gated on vad_loaded + AEC).
-        assert!(!cfg_partial.duplex.should_arm_barge_in(true, true, true));
+        // `is_barge_in_paused_for_builtin_speaker`:
+        // - Default (`barge_in_headset_only = false`): arms on built-in speakers ONLY when AEC is active!
+        assert!(cfg_partial.duplex.should_arm_barge_in(true, true, true));
         assert!(cfg_partial.duplex.should_arm_barge_in(true, true, false));
-        assert!(cfg_partial
+        assert!(!cfg_partial.duplex.should_arm_barge_in(true, false, true));
+        assert!(!cfg_partial.duplex.should_arm_barge_in(false, true, true));
+        assert!(!cfg_partial
             .duplex
             .is_barge_in_paused_for_builtin_speaker(true, true, true));
-        assert!(!cfg_partial
+
+        // Even with `barge_in_require_aec = false`, built-in speakers fail closed without live AEC!
+        let mut no_aec_req = cfg_partial.duplex.clone();
+        no_aec_req.barge_in_require_aec = false;
+        assert!(!no_aec_req.should_arm_barge_in(true, false, true));
+        assert!(no_aec_req.should_arm_barge_in(true, false, false));
+
+        // Explicit `barge_in_headset_only = true` pauses on built-in speakers while keeping headset armed.
+        assert!(!cfg_override.duplex.should_arm_barge_in(true, true, true));
+        assert!(cfg_override.duplex.should_arm_barge_in(true, true, false));
+        assert!(cfg_override
             .duplex
-            .is_barge_in_paused_for_builtin_speaker(true, true, false));
-        assert!(!cfg_partial
-            .duplex
-            .is_barge_in_paused_for_builtin_speaker(false, true, true));
-        assert!(!cfg_partial
-            .duplex
-            .is_barge_in_paused_for_builtin_speaker(true, false, true));
-        assert!(cfg_override.duplex.should_arm_barge_in(true, true, true));
+            .is_barge_in_paused_for_builtin_speaker(true, true, true));
         assert!(!cfg_override
             .duplex
-            .is_barge_in_paused_for_builtin_speaker(true, true, true));
-        assert!(!cfg_override.duplex.should_arm_barge_in(false, true, false));
-        assert!(!cfg_override.duplex.should_arm_barge_in(true, false, false));
+            .is_barge_in_paused_for_builtin_speaker(true, true, false));
+        assert!(!cfg_override
+            .duplex
+            .is_barge_in_paused_for_builtin_speaker(false, true, true));
+        assert!(!cfg_override
+            .duplex
+            .is_barge_in_paused_for_builtin_speaker(true, false, true));
+
+        // Dual profile resolves crisp headset vs hardened speaker+AEC thresholds.
+        let headset = cfg_partial.duplex.effective_barge_in_profile(false);
+        assert!(!headset.is_builtin_speaker);
+        assert_eq!(headset.aec_warmup_ms, 180);
+        assert_eq!(headset.min_speech_ms, 224);
+        assert_eq!(headset.hangover_frames, 2);
+        assert!((headset.vad_threshold - 0.72).abs() < 1e-6);
+        assert!((headset.min_rms - 0.015).abs() < 1e-6);
+
+        let speaker = cfg_partial.duplex.effective_barge_in_profile(true);
+        assert!(speaker.is_builtin_speaker);
+        assert_eq!(speaker.aec_warmup_ms, 450);
+        assert_eq!(speaker.min_speech_ms, 288);
+        assert_eq!(speaker.hangover_frames, 1);
+        assert!((speaker.vad_threshold - 0.85).abs() < 1e-6);
+        assert!((speaker.min_rms - 0.045).abs() < 1e-6);
 
         // Out-of-range low values clamp safely.
         let p_low = dir.join("low.toml");

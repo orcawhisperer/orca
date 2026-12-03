@@ -1017,6 +1017,7 @@ impl DaemonState {
     /// `malloc_trim(0)` never stall a Tokio async worker thread.
     pub(crate) fn run_idle_reap_cycle(&self) {
         let _ = self.voice.tts.unload_if_idle();
+        let _ = self.voice.asr.unload_if_idle();
         let _ = self.storage.embedder_onnx.unload_if_idle();
         if let Some(ref vad) = self.voice.vad_session {
             let vad_unloaded = if let Ok(mut guard) = vad.try_lock() {
@@ -1607,6 +1608,7 @@ impl DaemonState {
         .await
         .unwrap_or((0, 0));
         let brain_provider = self.current_brain_provider();
+        let asr_status = self.voice.asr.backend_status();
         DaemonStatus {
             protocol_version: IPC_PROTOCOL_VERSION,
             running: true,
@@ -1644,6 +1646,9 @@ impl DaemonState {
             embeddings_loaded,
             embeddings_vectors_total,
             runtime_mode: self.config_snapshot().runtime.mode,
+            asr_backend: Some(asr_status.active_backend.to_string()),
+            asr_onnx_installed: asr_status.onnx_installed,
+            asr_onnx_loaded: asr_status.onnx_loaded,
         }
     }
 }

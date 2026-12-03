@@ -220,7 +220,7 @@ enum Command {
         )]
         all: bool,
     },
-    /// List or download optional local ONNX models (wake word, Kokoro/Piper TTS, semantic embeddings)
+    /// List or download optional local ONNX models (wake word, Kokoro/Piper TTS, semantic embeddings, local ASR)
     DownloadModels {
         /// Only print model URLs and destination paths without downloading
         #[arg(long)]
@@ -237,6 +237,9 @@ enum Command {
         /// Download optional local semantic embedding model (bge-small-en-v1.5 INT8 ONNX, ~33 MB, 0 MiB idle RAM)
         #[arg(long)]
         embed: bool,
+        /// Download optional resident local ASR model (Moonshine Base INT8 ONNX, ~76 MB, 0 MiB idle RAM)
+        #[arg(long)]
+        asr: bool,
     },
     /// List active and recent background delegated jobs
     Jobs {
@@ -658,9 +661,21 @@ async fn main() -> ExitCode {
         kokoro,
         piper,
         embed,
+        asr,
     } = &cli.command
     {
-        return handle_download_models(&cfg, *list, *wake, *kokoro, *piper, *embed).await;
+        return handle_download_models(
+            &cfg,
+            DownloadModelsOpts {
+                list_only: *list,
+                wake: *wake,
+                kokoro: *kokoro,
+                piper: *piper,
+                embed: *embed,
+                asr: *asr,
+            },
+        )
+        .await;
     }
 
     if let Command::Audio { command } = &cli.command {
@@ -2125,6 +2140,26 @@ fn offline_ledger_fallback_with_privacy(
     }
 }
 
+fn format_asr_status_line(s: &DaemonStatus) -> String {
+    match s.asr_backend.as_deref() {
+        Some("superwhisper") => {
+            if s.asr_onnx_installed {
+                "ASR: superwhisper CLI (forced; local ONNX installed)".to_string()
+            } else {
+                "ASR: superwhisper CLI (tip: orca-ctl download-models --asr)".to_string()
+            }
+        }
+        Some("onnx") if !s.asr_onnx_installed => {
+            "ASR: local ONNX not installed (run: orca-ctl download-models --asr)".to_string()
+        }
+        _ if s.asr_onnx_installed => {
+            let state = if s.asr_onnx_loaded { "loaded" } else { "idle" };
+            format!("ASR: local ONNX (moonshine-base, {state})")
+        }
+        _ => "ASR: superwhisper CLI (tip: orca-ctl download-models --asr)".to_string(),
+    }
+}
+
 fn format_embeddings_status_line(s: &DaemonStatus) -> String {
     if s.embeddings_available {
         let state = if s.embeddings_loaded {
@@ -2176,6 +2211,7 @@ fn print_status(s: &DaemonStatus) {
             .unwrap_or_default()
     );
     println!("  tts_engine: {}", s.tts_engine);
+    println!("  {}", format_asr_status_line(s));
     println!("  runtime_mode: {}", s.runtime_mode.as_str());
     println!("  {}", format_brain_status_line(s));
     println!("  turns_this_session: {}", s.turns_this_session);
@@ -2517,21 +2553,25 @@ fn fmt_opt(v: Option<i64>) -> String {
     v.map(|n| n.to_string()).unwrap_or_else(|| "-".to_string())
 }
 
-async fn handle_download_models(
-    cfg: &orca::types::Config,
+#[derive(Debug, Clone, Copy, Default)]
+struct DownloadModelsOpts {
     list_only: bool,
     wake: bool,
     kokoro: bool,
     piper: bool,
     embed: bool,
-) -> ExitCode {
-    let default_all = !wake && !kokoro && !piper && !embed;
-    let do_wake = default_all || wake;
-    let do_kokoro = default_all || kokoro;
-    let do_piper = default_all || piper;
-    let do_embed = embed;
+    asr: bool,
+}
 
-    if list_only {
+async fn handle_download_models(cfg: &orca::types::Config, opts: DownloadModelsOpts) -> ExitCode {
+    let default_all = !opts.wake && !opts.kokoro && !opts.piper && !opts.embed && !opts.asr;
+    let do_wake = default_all || opts.wake;
+    let do_kokoro = default_all || opts.kokoro;
+    let do_piper = default_all || opts.piper;
+    let do_embed = opts.embed;
+    let do_asr = opts.asr;
+
+    if opts.list_only {
         println!("Models directory: {}", cfg.wake.models_dir.display());
         if do_wake {
             println!("\nWake-word models (Silero VAD + openWakeWord):");
@@ -2562,6 +2602,18 @@ async fn handle_download_models(
                 cfg.embeddings.models_dir.display()
             );
             for spec in orca::embed::embed_model_specs() {
+                println!(
+                    "  {} -> {}\n    {}",
+                    spec.filename, spec.url, spec.description
+                );
+            }
+        }
+        if default_all || do_asr {
+            println!(
+                "\n[Optional Resident Local ASR (--asr)] ({}):",
+                cfg.asr.models_dir.display()
+            );
+            for spec in orca::asr::asr_model_specs() {
                 println!(
                     "  {} -> {}\n    {}",
                     spec.filename, spec.url, spec.description
@@ -2629,6 +2681,27 @@ async fn handle_download_models(
             }
             Err(err) => {
                 eprintln!("error downloading embedding models: {err}");
+                return ExitCode::FAILURE;
+            }
+        }
+    }
+
+    if do_asr {
+        println!(
+            "Downloading optional resident local ASR ONNX models (Moonshine Base) into {}...",
+            cfg.asr.models_dir.display()
+        );
+        match orca::asr::download_asr_models(&cfg.asr.models_dir).await {
+            Ok(paths) => {
+                for p in paths {
+                    println!("  ready: {}", p.display());
+                }
+                println!(
+                    "Next step: restart `orcad` (`systemctl --user restart orcad.service`) to enable warm resident local ONNX STT (default [asr].backend = \"auto\")."
+                );
+            }
+            Err(err) => {
+                eprintln!("error downloading ASR models: {err}");
                 return ExitCode::FAILURE;
             }
         }
@@ -4857,6 +4930,7 @@ mod tests {
                 kokoro: false,
                 piper: false,
                 embed: true,
+                asr: false,
             }
         ));
 
@@ -4870,6 +4944,35 @@ mod tests {
                 kokoro: false,
                 piper: false,
                 embed: true,
+                asr: false,
+            }
+        ));
+
+        let asr_only = Cli::try_parse_from(["orca-ctl", "download-models", "--asr"])
+            .expect("parse download-models --asr");
+        assert!(matches!(
+            asr_only.command,
+            Command::DownloadModels {
+                list: false,
+                wake: false,
+                kokoro: false,
+                piper: false,
+                embed: false,
+                asr: true,
+            }
+        ));
+
+        let list_asr = Cli::try_parse_from(["orca-ctl", "download-models", "--list", "--asr"])
+            .expect("parse download-models --list --asr");
+        assert!(matches!(
+            list_asr.command,
+            Command::DownloadModels {
+                list: true,
+                wake: false,
+                kokoro: false,
+                piper: false,
+                embed: false,
+                asr: true,
             }
         ));
 
@@ -4908,13 +5011,54 @@ mod tests {
             "Embeddings: ready (idle / 0 MiB RAM, 142 vectors)"
         );
 
-        let mut loaded_status = legacy_status;
+        let mut loaded_status = legacy_status.clone();
         loaded_status.embeddings_available = true;
         loaded_status.embeddings_loaded = true;
         loaded_status.embeddings_vectors_total = 1;
         assert_eq!(
             format_embeddings_status_line(&loaded_status),
             "Embeddings: ready (loaded, 1 vector)"
+        );
+
+        // Legacy DaemonStatus JSON defaults ASR fields cleanly without breaking deserialization.
+        assert_eq!(legacy_status.asr_backend, None);
+        assert!(!legacy_status.asr_onnx_installed);
+        assert!(!legacy_status.asr_onnx_loaded);
+        assert_eq!(
+            format_asr_status_line(&legacy_status),
+            "ASR: superwhisper CLI (tip: orca-ctl download-models --asr)"
+        );
+
+        let mut asr_idle = legacy_status.clone();
+        asr_idle.asr_backend = Some("onnx".to_string());
+        asr_idle.asr_onnx_installed = true;
+        asr_idle.asr_onnx_loaded = false;
+        assert_eq!(
+            format_asr_status_line(&asr_idle),
+            "ASR: local ONNX (moonshine-base, idle)"
+        );
+
+        let mut asr_loaded = asr_idle.clone();
+        asr_loaded.asr_onnx_loaded = true;
+        assert_eq!(
+            format_asr_status_line(&asr_loaded),
+            "ASR: local ONNX (moonshine-base, loaded)"
+        );
+
+        let mut asr_missing = legacy_status.clone();
+        asr_missing.asr_backend = Some("onnx".to_string());
+        asr_missing.asr_onnx_installed = false;
+        assert_eq!(
+            format_asr_status_line(&asr_missing),
+            "ASR: local ONNX not installed (run: orca-ctl download-models --asr)"
+        );
+
+        let mut asr_forced_sw = legacy_status;
+        asr_forced_sw.asr_backend = Some("superwhisper".to_string());
+        asr_forced_sw.asr_onnx_installed = true;
+        assert_eq!(
+            format_asr_status_line(&asr_forced_sw),
+            "ASR: superwhisper CLI (forced; local ONNX installed)"
         );
     }
 

@@ -786,9 +786,83 @@ impl AudioConfig {
     }
 }
 
+/// ASR transcription backend selection under `[asr]`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AsrBackendKind {
+    /// Prefer local resident ONNX Moonshine STT when model files are installed, falling back
+    /// transparently to the `superwhisper` CLI when models are absent or ONNX runtime fails.
+    #[default]
+    Auto,
+    /// Strictly use local resident ONNX Moonshine STT (fails cleanly with download hint if absent).
+    Onnx,
+    /// Strictly use the external `superwhisper` CLI (never invokes `--insert`).
+    Superwhisper,
+}
+
+impl AsrBackendKind {
+    /// Canonical lowercase `snake_case` wire/config name (`"auto"`, `"onnx"`, or `"superwhisper"`).
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Onnx => "onnx",
+            Self::Superwhisper => "superwhisper",
+        }
+    }
+}
+
+impl fmt::Display for AsrBackendKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for AsrBackendKind {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "auto" => Ok(Self::Auto),
+            "onnx" => Ok(Self::Onnx),
+            "superwhisper" => Ok(Self::Superwhisper),
+            other => Err(format!(
+                "invalid asr backend '{other}' (expected 'auto', 'onnx', or 'superwhisper')"
+            )),
+        }
+    }
+}
+
+/// Default idle timeout (seconds) before unloading local ONNX ASR sessions to reclaim RAM
+/// (`300` = 5 minutes; `0` keeps sessions permanently loaded).
+pub const DEFAULT_ASR_IDLE_UNLOAD_SECS: u64 = 300;
+/// Minimum non-zero clamped idle timeout (seconds) for local ONNX ASR sessions.
+pub const MIN_ASR_IDLE_UNLOAD_SECS: u64 = 30;
+/// Maximum clamped idle timeout (seconds) for local ONNX ASR sessions.
+pub const MAX_ASR_IDLE_UNLOAD_SECS: u64 = 3600;
+/// Default ONNX Runtime intra-op CPU thread count for local ASR inference.
+pub const DEFAULT_ASR_INTRA_THREADS: usize = 4;
+/// Minimum clamped ONNX Runtime intra-op thread count for local ASR inference.
+pub const MIN_ASR_INTRA_THREADS: usize = 1;
+/// Maximum clamped ONNX Runtime intra-op thread count for local ASR inference.
+pub const MAX_ASR_INTRA_THREADS: usize = 16;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AsrConfig {
+    /// Transcription backend selection: `"auto"` (default), `"onnx"`, or `"superwhisper"`.
+    pub backend: AsrBackendKind,
+    /// Directory containing local Moonshine ONNX ASR artifacts (`encoder_model_quantized.onnx`,
+    /// `decoder_model_merged_quantized.onnx`, `tokenizer.json`; defaults to `~/.local/share/orca/models/asr`).
+    pub models_dir: PathBuf,
+    /// Optional explicit path to `libonnxruntime.so` for `ort` dynamic loading.
+    /// When empty (default), auto-discovers `ORT_DYLIB_PATH`, `/usr/lib/libonnxruntime.so`,
+    /// `~/.local/share/orca/lib/libonnxruntime.so`, then `/opt/superwhisper/lib/libonnxruntime.so`.
+    pub ort_dylib_path: PathBuf,
+    /// Idle timeout in seconds before unloading local ONNX ASR sessions back to `0 MiB` RAM
+    /// (default: `300` = 5 minutes; `0` keeps sessions resident; non-zero clamped `30..=3600`).
+    pub idle_unload_secs: u64,
+    /// ONNX Runtime intra-op CPU thread count for local ASR inference (default: `4`, clamped `1..=16`).
+    pub intra_threads: usize,
     pub superwhisper_bin: String,
     pub timeout_secs: u64,
 }
@@ -796,9 +870,33 @@ pub struct AsrConfig {
 impl Default for AsrConfig {
     fn default() -> Self {
         Self {
+            backend: AsrBackendKind::Auto,
+            models_dir: default_asr_models_dir(),
+            ort_dylib_path: default_ort_dylib_path(),
+            idle_unload_secs: DEFAULT_ASR_IDLE_UNLOAD_SECS,
+            intra_threads: DEFAULT_ASR_INTRA_THREADS,
             superwhisper_bin: "superwhisper".to_string(),
             timeout_secs: 15,
         }
+    }
+}
+
+impl AsrConfig {
+    /// Returns `idle_unload_secs` preserving `0` (never unload) and clamping non-zero values
+    /// strictly to `30..=3600`.
+    pub fn effective_idle_unload_secs(&self) -> u64 {
+        if self.idle_unload_secs == 0 {
+            0
+        } else {
+            self.idle_unload_secs
+                .clamp(MIN_ASR_IDLE_UNLOAD_SECS, MAX_ASR_IDLE_UNLOAD_SECS)
+        }
+    }
+
+    /// Returns `intra_threads` clamped strictly to `1..=16`.
+    pub fn effective_intra_threads(&self) -> usize {
+        self.intra_threads
+            .clamp(MIN_ASR_INTRA_THREADS, MAX_ASR_INTRA_THREADS)
     }
 }
 
@@ -1795,6 +1893,12 @@ pub fn default_models_dir() -> PathBuf {
         .join("share")
         .join("orca")
         .join("models")
+}
+
+/// Default directory containing optional resident local ONNX ASR models
+/// (`~/.local/share/orca/models/asr` or `$XDG_DATA_HOME/orca/models/asr`).
+pub fn default_asr_models_dir() -> PathBuf {
+    default_models_dir().join("asr")
 }
 
 /// Default `ort_dylib_path` (empty `PathBuf`), letting ONNX Runtime initialization

@@ -109,6 +109,11 @@ duck_volume_pct = 18                # Target playback volume % while ducked (cla
 glow_mode = "pill"                  # Visual presence indicator: "pill" (floating pill) | "edge" (screen-edge glow) | "off"
 
 [asr]
+backend = "auto"                    # "auto" (prefer resident local ONNX Moonshine when installed, else superwhisper) | "onnx" | "superwhisper"
+models_dir = "~/.local/share/orca/models/asr"
+# ort_dylib_path = ""               # Auto-discovers: ORT_DYLIB_PATH -> /usr/lib/libonnxruntime.so -> ~/.local/share/orca/lib/libonnxruntime.so -> /opt/superwhisper/lib/libonnxruntime.so
+idle_unload_secs = 300              # Auto-unload Moonshine ONNX sessions after 5 min idle to reclaim RAM (0 = stay loaded; non-zero clamped 30..=3600)
+intra_threads = 4                   # ONNX Runtime intra-op CPU threads for local ASR (clamped 1..=16)
 superwhisper_bin = "superwhisper"   # Always invoked WITHOUT --insert (zero auto-paste)
 timeout_secs = 15
 

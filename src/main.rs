@@ -97,6 +97,7 @@ struct Cli {
 
 struct BackgroundWorkers {
     idle_reaper: JoinHandle<()>,
+    asr_idle_reaper: JoinHandle<()>,
     file_reconcile: Option<JoinHandle<()>>,
     file_embed_watcher: Option<JoinHandle<()>>,
     file_watcher: Option<JoinHandle<()>>,
@@ -570,12 +571,15 @@ async fn main() -> ExitCode {
     // deletes an active daemon's live session staging directories.
     orca::harness::sandbox::cleanup_stale_session_staging();
 
+    let asr_status = asr.backend_status();
     let session_id = Uuid::new_v4().to_string();
     info!(
         session = %session_id,
         socket = %cfg.ipc.socket_path.display(),
         ledger = %cfg.ledger.db_path.display(),
         tts = tts.name(),
+        asr_backend = asr_status.active_backend,
+        asr_onnx_installed = asr_status.onnx_installed,
         wake_enabled = wake.is_enabled(),
         wake_available = wake.is_available(),
         runtime_mode = cfg.runtime.mode.as_str(),
@@ -787,6 +791,8 @@ fn spawn_background_workers(
             }
         })
     };
+
+    let asr_idle_reaper = state.voice.asr.spawn_idle_reaper(shutdown.clone());
 
     // Spawn non-blocking startup file-index reconciliation, scoped `inotify` watcher,
     // incremental watcher dirty-generation embed poller, and deterministic OS graph sync.
@@ -1303,6 +1309,7 @@ fn spawn_background_workers(
 
     BackgroundWorkers {
         idle_reaper,
+        asr_idle_reaper,
         file_reconcile,
         file_embed_watcher,
         file_watcher,
@@ -1368,6 +1375,7 @@ async fn shutdown_daemon(
     let _ = workers.job_event.await;
     let _ = workers.ann_worker.await;
     let _ = workers.idle_reaper.await;
+    let _ = workers.asr_idle_reaper.await;
     state.voice.audio.reset_audio_level();
     state.ui.publisher.set_idle();
     let ui = state.ui.publisher.clone();

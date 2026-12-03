@@ -365,6 +365,12 @@ pub struct DaemonStatus {
     pub embeddings_vectors_total: usize,
     #[serde(default)]
     pub runtime_mode: RuntimeMode,
+    #[serde(default)]
+    pub asr_backend: Option<String>,
+    #[serde(default)]
+    pub asr_onnx_installed: bool,
+    #[serde(default)]
+    pub asr_onnx_loaded: bool,
 }
 
 impl DaemonStatus {
@@ -960,6 +966,9 @@ mod tests {
             embeddings_loaded: false,
             embeddings_vectors_total: 128,
             runtime_mode: RuntimeMode::Hybrid,
+            asr_backend: Some("onnx".to_string()),
+            asr_onnx_installed: true,
+            asr_onnx_loaded: false,
         }
     }
 

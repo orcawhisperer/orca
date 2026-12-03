@@ -1,25 +1,36 @@
-//! Superwhisper ASR integration (`superwhisper transcribe <wav_path>`, strictly without `--insert`).
+//! Local ASR integration combining a warm resident Moonshine ONNX STT engine
+//! (`onnx-community/moonshine-base-ONNX`) with seamless fallback to the external
+//! `superwhisper` CLI (`superwhisper transcribe <wav_path>`, strictly without `--insert`).
 //!
-//! Verified against `/opt/superwhisper/bin/superwhisper`:
-//! - `superwhisper transcribe <wav>` enqueues transcription asynchronously and prints JSON such as
-//!   `{"ok": true, "session_id": <n>}` (or `{"state": "queued", "session_id": <n>}` /
-//!   `{"state": "skipped", "reason": "worker queue busy"}`), while direct-text responses are also
-//!   supported.
-//! - For queued jobs, `AsrEngine` captures a pre-submit baseline from `superwhisper status`, polls
-//!   `superwhisper status` until a strictly fresh `last` dictation appears (fetching the full text
-//!   via `superwhisper read` if `status` reports `truncated: true`), and NEVER returns a stale
-//!   previous dictation if the job produces silence or fails.
+//! Routing modes (`[asr].backend`):
+//! - `auto` (default): uses local ONNX Moonshine when all 3 model artifacts are installed;
+//!   falls back seamlessly to `superwhisper` CLI on missing models or ONNX runtime errors
+//!   (never re-running Superwhisper on pure silence / `EmptyTranscript`).
+//! - `onnx`: strictly uses local ONNX Moonshine (returns an actionable `orca-ctl download-models --asr`
+//!   error if model files are not installed).
+//! - `superwhisper`: strictly uses the external `superwhisper` CLI even when local ONNX models exist.
+
+pub mod onnx;
+pub mod tokenizer;
 
 use std::ffi::OsString;
 use std::path::Path;
 use std::process::Stdio;
+use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use thiserror::Error;
+use tokio_util::sync::CancellationToken;
 use tracing::{debug, warn};
 
 use crate::audio::read_wav_duration_ms;
-use crate::types::{AsrConfig, AsrResult};
+use crate::types::{AsrBackendKind, AsrConfig, AsrResult};
+
+pub use onnx::{
+    asr_model_specs, download_asr_models, OnnxAsrEngine, MOONSHINE_DECODER_FILENAME,
+    MOONSHINE_ENCODER_FILENAME, MOONSHINE_TOKENIZER_FILENAME,
+};
+pub use tokenizer::HfTokenizer;
 
 /// Default polling interval while waiting for an asynchronous Superwhisper transcription job.
 const DEFAULT_POLL_INTERVAL: Duration = Duration::from_millis(50);
@@ -39,19 +50,35 @@ pub enum AsrError {
         #[source]
         source: std::io::Error,
     },
-    #[error("superwhisper transcribe timed out after {0}s")]
+    #[error("ASR transcribe timed out after {0}s")]
     Timeout(u64),
     #[error("superwhisper transcribe failed (status {code:?}): {stderr}")]
     CommandFailed { code: Option<i32>, stderr: String },
     #[error("superwhisper returned error: {0}")]
     RemoteError(String),
-    #[error("superwhisper produced an empty transcript")]
+    #[error("ASR produced an empty transcript")]
     EmptyTranscript,
+    #[error("local ONNX ASR model unavailable: {0}")]
+    MissingModel(String),
+    #[error("symlink rejected: {0}")]
+    SymlinkRejected(String),
+    #[error("invalid ASR tokenizer: {0}")]
+    InvalidTokenizer(String),
+    #[error("ONNX Runtime initialization failed: {0}")]
+    OrtInit(String),
+    #[error("local ONNX ASR inference failed: {0}")]
+    Inference(String),
+    #[error("invalid audio WAV: {0}")]
+    InvalidAudio(String),
+    #[error("ASR I/O error: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("ASR model download error: {0}")]
+    Http(String),
 }
 
 impl AsrError {
     /// Returns `true` when transcription produced no speech/silence rather than a real
-    /// Superwhisper failure (missing binary, daemon crash, timeout, or busy queue).
+    /// ASR failure (missing binary/model, daemon crash, timeout, or busy queue).
     pub fn is_no_speech(&self) -> bool {
         match self {
             Self::EmptyTranscript => true,
@@ -65,6 +92,17 @@ impl AsrError {
             _ => false,
         }
     }
+}
+
+/// Snapshot of the active ASR backend and resident local ONNX engine readiness.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AsrBackendStatus {
+    /// Effective active backend (`"onnx"` or `"superwhisper"`).
+    pub active_backend: &'static str,
+    /// Whether all 3 Moonshine ONNX artifacts are installed on disk.
+    pub onnx_installed: bool,
+    /// Whether Moonshine ONNX encoder/decoder sessions are currently resident in RAM.
+    pub onnx_loaded: bool,
 }
 
 /// Parsed transcript fields extracted from `superwhisper transcribe` / `status` / `read`.
@@ -136,18 +174,27 @@ pub fn build_read_args() -> Vec<OsString> {
     vec![OsString::from("read")]
 }
 
-/// Superwhisper CLI ASR engine wrapper.
+/// Unified ASR engine routing between warm resident local Moonshine ONNX STT and the
+/// external `superwhisper` CLI (never `--insert`).
 #[derive(Debug, Clone)]
 pub struct AsrEngine {
     config: AsrConfig,
+    onnx: Arc<OnnxAsrEngine>,
     poll_interval: Duration,
     idle_grace: Duration,
 }
 
 impl AsrEngine {
     pub fn new(config: AsrConfig) -> Self {
+        let onnx = Arc::new(OnnxAsrEngine::new(
+            config.models_dir.clone(),
+            config.ort_dylib_path.clone(),
+            config.effective_idle_unload_secs(),
+            config.effective_intra_threads(),
+        ));
         Self {
             config,
+            onnx,
             poll_interval: DEFAULT_POLL_INTERVAL,
             idle_grace: DEFAULT_IDLE_GRACE,
         }
@@ -155,8 +202,15 @@ impl AsrEngine {
 
     #[cfg(test)]
     fn with_poll_timings(config: AsrConfig, poll_interval: Duration, idle_grace: Duration) -> Self {
+        let onnx = Arc::new(OnnxAsrEngine::new(
+            config.models_dir.clone(),
+            config.ort_dylib_path.clone(),
+            config.effective_idle_unload_secs(),
+            config.effective_intra_threads(),
+        ));
         Self {
             config,
+            onnx,
             poll_interval,
             idle_grace,
         }
@@ -166,15 +220,115 @@ impl AsrEngine {
         &self.config
     }
 
-    /// Transcribes `wav_path` via `superwhisper transcribe <wav_path>` (never `--insert`).
-    /// Supports both direct synchronous transcript responses and Superwhisper's real async
-    /// queued-job protocol (`{"ok": true, "session_id": N}` + `status`/`read` polling without ever
-    /// returning a stale previous dictation).
+    /// Returns a live snapshot of active ASR backend routing and local ONNX session state.
+    pub fn backend_status(&self) -> AsrBackendStatus {
+        let onnx_installed = self.onnx.is_installed();
+        let onnx_loaded = self.onnx.is_loaded();
+        let active_backend = match self.config.backend {
+            AsrBackendKind::Onnx => "onnx",
+            AsrBackendKind::Superwhisper => "superwhisper",
+            AsrBackendKind::Auto => {
+                if onnx_installed {
+                    "onnx"
+                } else {
+                    "superwhisper"
+                }
+            }
+        };
+        AsrBackendStatus {
+            active_backend,
+            onnx_installed,
+            onnx_loaded,
+        }
+    }
+
+    /// Spawns a background idle reaper polling every 30 seconds to unload idle ONNX ASR sessions
+    /// and trim glibc heap pages back to the OS until `shutdown` is cancelled.
+    pub fn spawn_idle_reaper(&self, shutdown: CancellationToken) -> tokio::task::JoinHandle<()> {
+        self.onnx.spawn_idle_reaper(shutdown)
+    }
+
+    /// Unloads idle local ONNX ASR sessions immediately if the configured idle timeout has
+    /// elapsed. Safe, non-blocking (`try_lock`), and idempotent.
+    pub fn unload_if_idle(&self) -> bool {
+        self.onnx.unload_if_idle()
+    }
+
+    /// Transcribes `wav_path` according to `[asr].backend`:
+    /// - `Auto`: uses local Moonshine ONNX when installed; returns `EmptyTranscript` directly on
+    ///   silence without wasting time on Superwhisper, and falls back seamlessly to `superwhisper`
+    ///   CLI on runtime/load errors or when local ONNX models are not installed.
+    /// - `Onnx`: strictly uses local Moonshine ONNX (returns an actionable download hint if
+    ///   model artifacts are missing).
+    /// - `Superwhisper`: strictly uses `superwhisper transcribe <wav_path>` (never `--insert`).
     pub async fn transcribe(&self, wav_path: &Path) -> Result<AsrResult, AsrError> {
         if !wav_path.is_file() {
             return Err(AsrError::MissingAudioFile(wav_path.display().to_string()));
         }
 
+        match self.config.backend {
+            AsrBackendKind::Superwhisper => self.transcribe_superwhisper(wav_path).await,
+            AsrBackendKind::Onnx => {
+                if !self.onnx.is_installed() {
+                    return Err(AsrError::MissingModel(format!(
+                        "Moonshine ONNX ASR models not found in '{}' (run: orca-ctl download-models --asr)",
+                        self.config.models_dir.display()
+                    )));
+                }
+                self.transcribe_onnx(wav_path).await
+            }
+            AsrBackendKind::Auto => {
+                if self.onnx.is_installed() {
+                    match self.transcribe_onnx(wav_path).await {
+                        Ok(res) => Ok(res),
+                        Err(AsrError::EmptyTranscript) => Err(AsrError::EmptyTranscript),
+                        Err(AsrError::SymlinkRejected(msg)) => Err(AsrError::SymlinkRejected(msg)),
+                        Err(err) => {
+                            warn!(
+                                error = %err,
+                                wav = %wav_path.display(),
+                                "local ONNX ASR failed; falling back to superwhisper CLI"
+                            );
+                            self.transcribe_superwhisper(wav_path).await
+                        }
+                    }
+                } else {
+                    self.transcribe_superwhisper(wav_path).await
+                }
+            }
+        }
+    }
+
+    async fn transcribe_onnx(&self, wav_path: &Path) -> Result<AsrResult, AsrError> {
+        let onnx = Arc::clone(&self.onnx);
+        let wav_owned = wav_path.to_path_buf();
+        let timeout_secs = self.config.timeout_secs.max(1);
+        let deadline = Instant::now() + Duration::from_secs(timeout_secs);
+
+        let handle = tokio::task::spawn_blocking(move || {
+            onnx.transcribe_blocking_with_deadline(&wav_owned, deadline, timeout_secs)
+        });
+        match tokio::time::timeout(Duration::from_secs(timeout_secs), handle).await {
+            Ok(Ok(res)) => res,
+            Ok(Err(join_err)) => Err(AsrError::Inference(format!(
+                "local ONNX ASR worker task panicked: {join_err}"
+            ))),
+            Err(_) => {
+                warn!(
+                    timeout_secs,
+                    wav = %wav_path.display(),
+                    "local ONNX ASR timed out"
+                );
+                Err(AsrError::Timeout(timeout_secs))
+            }
+        }
+    }
+
+    /// Transcribes `wav_path` via `superwhisper transcribe <wav_path>` (never `--insert`).
+    /// Supports both direct synchronous transcript responses and Superwhisper's real async
+    /// queued-job protocol (`{"ok": true, "session_id": N}` + `status`/`read` polling without ever
+    /// returning a stale previous dictation).
+    async fn transcribe_superwhisper(&self, wav_path: &Path) -> Result<AsrResult, AsrError> {
         let header_duration_ms = read_wav_duration_ms(wav_path);
         let args = build_transcribe_args(wav_path);
         debug_assert!(
@@ -946,7 +1100,8 @@ fn extract_audio_duration_ms(map: &serde_json::Map<String, serde_json::Value>) -
     None
 }
 
-/// Normalizes ASR transcript whitespace and filters known non-speech Whisper/Parakeet artifacts.
+/// Normalizes ASR transcript whitespace and filters known non-speech Whisper/Parakeet/Moonshine
+/// artifacts.
 pub fn clean_transcript(raw: &str) -> String {
     // Strip zero-width characters and normalize internal whitespace.
     let collapsed: String = raw
@@ -1012,6 +1167,25 @@ mod tests {
         let wav_path = dir.join("test.wav");
         write_wav_i16(&wav_path, &vec![0i16; 1600], 16_000).unwrap();
         wav_path
+    }
+
+    fn install_dummy_onnx_files(models_dir: &Path) {
+        std::fs::create_dir_all(models_dir).unwrap();
+        std::fs::write(
+            models_dir.join(MOONSHINE_ENCODER_FILENAME),
+            b"not-a-real-onnx",
+        )
+        .unwrap();
+        std::fs::write(
+            models_dir.join(MOONSHINE_DECODER_FILENAME),
+            b"not-a-real-onnx",
+        )
+        .unwrap();
+        std::fs::write(
+            models_dir.join(MOONSHINE_TOKENIZER_FILENAME),
+            b"invalid-json",
+        )
+        .unwrap();
     }
 
     #[test]
@@ -1183,8 +1357,10 @@ mod tests {
 
         let engine = AsrEngine::with_poll_timings(
             AsrConfig {
+                models_dir: tmp.join("empty-models"),
                 superwhisper_bin: script.to_string_lossy().into_owned(),
                 timeout_secs: 5,
+                ..AsrConfig::default()
             },
             Duration::from_millis(10),
             Duration::from_millis(400),
@@ -1242,8 +1418,10 @@ esac
 
         let engine = AsrEngine::with_poll_timings(
             AsrConfig {
+                models_dir: tmp.join("empty-models"),
                 superwhisper_bin: script.to_string_lossy().into_owned(),
                 timeout_secs: 5,
+                ..AsrConfig::default()
             },
             Duration::from_millis(10),
             Duration::from_millis(400),
@@ -1295,8 +1473,10 @@ esac
 
         let engine = AsrEngine::with_poll_timings(
             AsrConfig {
+                models_dir: tmp.join("empty-models"),
                 superwhisper_bin: script.to_string_lossy().into_owned(),
                 timeout_secs: 5,
+                ..AsrConfig::default()
             },
             Duration::from_millis(10),
             Duration::from_millis(400),
@@ -1350,8 +1530,10 @@ esac
 
         let engine = AsrEngine::with_poll_timings(
             AsrConfig {
+                models_dir: tmp.join("empty-models"),
                 superwhisper_bin: script.to_string_lossy().into_owned(),
                 timeout_secs: 5,
+                ..AsrConfig::default()
             },
             Duration::from_millis(10),
             Duration::from_millis(400),
@@ -1376,8 +1558,10 @@ esac
 
         let engine = AsrEngine::with_poll_timings(
             AsrConfig {
+                models_dir: tmp.join("empty-models"),
                 superwhisper_bin: script.to_string_lossy().into_owned(),
                 timeout_secs: 5,
+                ..AsrConfig::default()
             },
             Duration::from_millis(10),
             Duration::from_millis(400),
@@ -1401,10 +1585,168 @@ esac
         assert!(!AsrError::RemoteError("model failed to load".into()).is_no_speech());
         assert!(!AsrError::Timeout(15).is_no_speech());
         assert!(!AsrError::MissingAudioFile("/tmp/missing.wav".into()).is_no_speech());
+        assert!(!AsrError::MissingModel("not found".into()).is_no_speech());
+        assert!(!AsrError::OrtInit("dylib missing".into()).is_no_speech());
         assert!(!AsrError::CommandFailed {
             code: Some(1),
             stderr: "daemon crashed".into(),
         }
         .is_no_speech());
+    }
+
+    #[tokio::test]
+    async fn routing_auto_onnx_and_superwhisper_backends_behave_accurately() {
+        let tmp = make_temp_dir("orca-asr-routing");
+        let wav = write_dummy_wav(&tmp);
+        let short_wav = tmp.join("short.wav");
+        write_wav_i16(&short_wav, &[0i16; 80], 16_000).unwrap();
+
+        let sw_calls = tmp.join("sw_calls.log");
+        let script = write_mock_script(
+            &tmp,
+            &format!(
+                "#!/bin/sh\necho \"$@\" >> \"{}\"\nif [ \"$1\" = \"status\" ]; then exit 1; fi\necho '{{\"text\":\"from superwhisper fallback\"}}'\n",
+                sw_calls.display()
+            ),
+        );
+
+        let empty_models = tmp.join("no-models");
+        let populated_models = tmp.join("with-models");
+        install_dummy_onnx_files(&populated_models);
+
+        // 1. Auto without models -> goes directly to Superwhisper CLI.
+        let auto_no_models = AsrEngine::with_poll_timings(
+            AsrConfig {
+                backend: AsrBackendKind::Auto,
+                models_dir: empty_models.clone(),
+                superwhisper_bin: script.to_string_lossy().into_owned(),
+                timeout_secs: 5,
+                ..AsrConfig::default()
+            },
+            Duration::from_millis(10),
+            Duration::from_millis(100),
+        );
+        assert_eq!(
+            auto_no_models.backend_status(),
+            AsrBackendStatus {
+                active_backend: "superwhisper",
+                onnx_installed: false,
+                onnx_loaded: false,
+            }
+        );
+        let res = auto_no_models.transcribe(&wav).await.unwrap();
+        assert_eq!(res.transcript_raw, "from superwhisper fallback");
+
+        // 2. Onnx without models -> actionable `orca-ctl download-models --asr` error.
+        let onnx_missing = AsrEngine::new(AsrConfig {
+            backend: AsrBackendKind::Onnx,
+            models_dir: empty_models,
+            superwhisper_bin: script.to_string_lossy().into_owned(),
+            timeout_secs: 5,
+            ..AsrConfig::default()
+        });
+        assert_eq!(
+            onnx_missing.backend_status(),
+            AsrBackendStatus {
+                active_backend: "onnx",
+                onnx_installed: false,
+                onnx_loaded: false,
+            }
+        );
+        let err = onnx_missing.transcribe(&wav).await.unwrap_err();
+        assert!(
+            matches!(err, AsrError::MissingModel(ref msg) if msg.contains("orca-ctl download-models --asr")),
+            "expected actionable MissingModel hint, got {err:?}"
+        );
+
+        // 3. Superwhisper forces CLI even when local ONNX model files exist.
+        let sw_forced = AsrEngine::with_poll_timings(
+            AsrConfig {
+                backend: AsrBackendKind::Superwhisper,
+                models_dir: populated_models.clone(),
+                superwhisper_bin: script.to_string_lossy().into_owned(),
+                timeout_secs: 5,
+                ..AsrConfig::default()
+            },
+            Duration::from_millis(10),
+            Duration::from_millis(100),
+        );
+        assert_eq!(
+            sw_forced.backend_status(),
+            AsrBackendStatus {
+                active_backend: "superwhisper",
+                onnx_installed: true,
+                onnx_loaded: false,
+            }
+        );
+        let res_forced = sw_forced.transcribe(&wav).await.unwrap();
+        assert_eq!(res_forced.transcript_raw, "from superwhisper fallback");
+
+        // 4. Auto with models present:
+        //    a) pure short silence (<10ms) returns EmptyTranscript WITHOUT calling Superwhisper!
+        let _ = std::fs::remove_file(&sw_calls);
+        let auto_with_models = AsrEngine::with_poll_timings(
+            AsrConfig {
+                backend: AsrBackendKind::Auto,
+                models_dir: populated_models,
+                superwhisper_bin: script.to_string_lossy().into_owned(),
+                timeout_secs: 5,
+                ..AsrConfig::default()
+            },
+            Duration::from_millis(10),
+            Duration::from_millis(100),
+        );
+        assert_eq!(
+            auto_with_models.backend_status(),
+            AsrBackendStatus {
+                active_backend: "onnx",
+                onnx_installed: true,
+                onnx_loaded: false,
+            }
+        );
+        let err_short = auto_with_models.transcribe(&short_wav).await.unwrap_err();
+        assert!(matches!(err_short, AsrError::EmptyTranscript));
+        assert!(
+            !sw_calls.exists(),
+            "Auto mode must not fall back to superwhisper on EmptyTranscript"
+        );
+
+        //    b) ONNX load/runtime failure falls back seamlessly to Superwhisper CLI.
+        let res_fallback = auto_with_models.transcribe(&wav).await.unwrap();
+        assert_eq!(res_fallback.transcript_raw, "from superwhisper fallback");
+        assert!(sw_calls.exists());
+
+        // 5. AsrEngine::unload_if_idle delegates cleanly to OnnxAsrEngine.
+        assert!(!auto_with_models.unload_if_idle());
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn asr_config_defaults_and_bounds_clamping() {
+        let default_cfg = AsrConfig::default();
+        assert_eq!(default_cfg.backend, AsrBackendKind::Auto);
+        assert_eq!(default_cfg.idle_unload_secs, 300);
+        assert_eq!(default_cfg.effective_idle_unload_secs(), 300);
+        assert_eq!(default_cfg.intra_threads, 4);
+        assert_eq!(default_cfg.effective_intra_threads(), 4);
+        assert_eq!(default_cfg.superwhisper_bin, "superwhisper");
+        assert_eq!(default_cfg.timeout_secs, 15);
+        assert!(default_cfg.ort_dylib_path.as_os_str().is_empty());
+        assert!(default_cfg
+            .models_dir
+            .ends_with(Path::new("orca").join("models").join("asr")));
+
+        let mut cfg = default_cfg;
+        cfg.idle_unload_secs = 0;
+        assert_eq!(cfg.effective_idle_unload_secs(), 0);
+        cfg.idle_unload_secs = 5;
+        assert_eq!(cfg.effective_idle_unload_secs(), 30);
+        cfg.idle_unload_secs = 99_999;
+        assert_eq!(cfg.effective_idle_unload_secs(), 3600);
+        cfg.intra_threads = 0;
+        assert_eq!(cfg.effective_intra_threads(), 1);
+        cfg.intra_threads = 99;
+        assert_eq!(cfg.effective_intra_threads(), 16);
     }
 }

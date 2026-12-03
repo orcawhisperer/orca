@@ -123,7 +123,18 @@ const KNOWN_CONFIG_SECTIONS: &[(&str, &[&str])] = &[
             "duck_volume_pct",
         ],
     ),
-    ("asr", &["superwhisper_bin", "timeout_secs"]),
+    (
+        "asr",
+        &[
+            "backend",
+            "models_dir",
+            "ort_dylib_path",
+            "idle_unload_secs",
+            "intra_threads",
+            "superwhisper_bin",
+            "timeout_secs",
+        ],
+    ),
     (
         "wake",
         &[
@@ -401,6 +412,8 @@ fn load_config_inner(
 
 fn normalize_config_values(cfg: &mut Config) {
     cfg.audio.chime_volume = cfg.audio.effective_chime_volume();
+    cfg.asr.idle_unload_secs = cfg.asr.effective_idle_unload_secs();
+    cfg.asr.intra_threads = cfg.asr.effective_intra_threads();
     cfg.runtime.live_idle_timeout_secs = cfg.runtime.effective_live_idle_timeout_secs();
 }
 
@@ -661,12 +674,14 @@ where
     }
     if let Some(models) = get_env("ORCA_MODELS_DIR").filter(|v| !v.trim().is_empty()) {
         let p = PathBuf::from(models.trim());
+        cfg.asr.models_dir = p.join("asr");
         cfg.wake.models_dir = p.clone();
         cfg.tts.models_dir = p.clone();
         cfg.embeddings.models_dir = p;
     }
     if let Some(ort) = get_env("ORT_DYLIB_PATH").filter(|v| !v.trim().is_empty()) {
         let p = PathBuf::from(ort.trim());
+        cfg.asr.ort_dylib_path = p.clone();
         cfg.wake.ort_dylib_path = p.clone();
         cfg.tts.ort_dylib_path = p.clone();
         cfg.embeddings.ort_dylib_path = p;
@@ -756,6 +771,8 @@ fn expand_config_paths(cfg: &mut Config) {
     if let Some(ref p) = cfg.audio.ptt_wav_path {
         cfg.audio.ptt_wav_path = Some(expand_tilde(p));
     }
+    cfg.asr.models_dir = expand_tilde(&cfg.asr.models_dir);
+    cfg.asr.ort_dylib_path = expand_tilde(&cfg.asr.ort_dylib_path);
     cfg.wake.models_dir = expand_tilde(&cfg.wake.models_dir);
     cfg.wake.ort_dylib_path = expand_tilde(&cfg.wake.ort_dylib_path);
     cfg.tts.models_dir = expand_tilde(&cfg.tts.models_dir);
@@ -1807,6 +1824,17 @@ models_dir = "~/custom-models"
         assert!((cfg.decisions.reflex_choice_confidence - 0.78).abs() < 1e-6);
         assert!((cfg.decisions.discourse_confidence - 0.80).abs() < 1e-6);
         assert!((cfg.decisions.edit_veto_threshold - 0.20).abs() < 1e-6);
+        assert_eq!(cfg.asr.backend, crate::types::AsrBackendKind::Auto);
+        assert!(cfg
+            .asr
+            .models_dir
+            .ends_with(Path::new("orca").join("models").join("asr")));
+        assert!(!cfg.asr.models_dir.to_string_lossy().starts_with("~/"));
+        assert!(cfg.asr.ort_dylib_path.as_os_str().is_empty());
+        assert_eq!(cfg.asr.idle_unload_secs, 300);
+        assert_eq!(cfg.asr.intra_threads, 4);
+        assert_eq!(cfg.asr.superwhisper_bin, "superwhisper");
+        assert_eq!(cfg.asr.timeout_secs, 15);
         assert!(!cfg.wake.enabled);
         assert_eq!(cfg.wake.wake_model, "hey_orca.onnx");
         assert_eq!(cfg.wake.fallback_wake_model, None);
@@ -1932,6 +1960,17 @@ models_dir = "~/custom-models"
         assert!((cfg.decisions.reflex_choice_confidence - 0.78).abs() < 1e-6);
         assert!((cfg.decisions.discourse_confidence - 0.80).abs() < 1e-6);
         assert!((cfg.decisions.edit_veto_threshold - 0.20).abs() < 1e-6);
+        assert_eq!(cfg.asr.backend, crate::types::AsrBackendKind::Auto);
+        assert!(cfg
+            .asr
+            .models_dir
+            .ends_with(Path::new("orca").join("models").join("asr")));
+        assert!(!cfg.asr.models_dir.to_string_lossy().starts_with("~/"));
+        assert!(cfg.asr.ort_dylib_path.as_os_str().is_empty());
+        assert_eq!(cfg.asr.idle_unload_secs, 300);
+        assert_eq!(cfg.asr.intra_threads, 4);
+        assert_eq!(cfg.asr.superwhisper_bin, "superwhisper");
+        assert_eq!(cfg.asr.timeout_secs, 15);
         assert!(!cfg.wake.enabled);
         assert_eq!(cfg.wake.wake_model, "hey_orca.onnx");
         assert_eq!(cfg.wake.fallback_wake_model, None);
@@ -3974,6 +4013,133 @@ live_proactive_screen = true
             );
             assert!(!real_parent.join("config.toml").exists());
         }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn asr_config_defaults_parsing_clamping_tilde_expansion_and_env_overrides() {
+        use crate::types::AsrBackendKind;
+        use std::str::FromStr;
+
+        // 1. AsrBackendKind canonical Display / as_str / FromStr / serde.
+        for (kind, wire) in [
+            (AsrBackendKind::Auto, "auto"),
+            (AsrBackendKind::Onnx, "onnx"),
+            (AsrBackendKind::Superwhisper, "superwhisper"),
+        ] {
+            assert_eq!(kind.as_str(), wire);
+            assert_eq!(kind.to_string(), wire);
+            assert_eq!(AsrBackendKind::from_str(wire).unwrap(), kind);
+            assert_eq!(
+                AsrBackendKind::from_str(&format!(" {} ", wire.to_ascii_uppercase())).unwrap(),
+                kind
+            );
+            let encoded = serde_json::to_string(&kind).unwrap();
+            assert_eq!(encoded, format!("\"{wire}\""));
+            let decoded: AsrBackendKind = serde_json::from_str(&encoded).unwrap();
+            assert_eq!(decoded, kind);
+        }
+        assert!(AsrBackendKind::from_str("whisper").is_err());
+
+        // 2. Legacy `[asr]` with only superwhisper_bin/timeout_secs stays 100% backward-compatible.
+        let dir = std::env::temp_dir().join(format!("orca-cfg-asr-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let legacy_path = dir.join("legacy.toml");
+        std::fs::write(
+            &legacy_path,
+            "[asr]\nsuperwhisper_bin = \"/opt/sw\"\ntimeout_secs = 22\n",
+        )
+        .unwrap();
+        let legacy_cfg = load_config_read_only(Some(&legacy_path)).unwrap();
+        assert_eq!(legacy_cfg.asr.backend, AsrBackendKind::Auto);
+        assert_eq!(legacy_cfg.asr.superwhisper_bin, "/opt/sw");
+        assert_eq!(legacy_cfg.asr.timeout_secs, 22);
+        assert_eq!(legacy_cfg.asr.idle_unload_secs, 300);
+        assert_eq!(legacy_cfg.asr.intra_threads, 4);
+        assert!(legacy_cfg
+            .asr
+            .models_dir
+            .ends_with(Path::new("orca").join("models").join("asr")));
+        assert!(!legacy_cfg
+            .asr
+            .models_dir
+            .to_string_lossy()
+            .starts_with("~/"));
+        assert!(legacy_cfg.asr.ort_dylib_path.as_os_str().is_empty());
+
+        // 3. Explicit new `[asr]` keys parse, expand `~/`, clamp bounds, and emit 0 unknown keys.
+        let custom_raw = r#"
+[asr]
+backend = "onnx"
+models_dir = "~/custom-asr-models"
+ort_dylib_path = "~/custom-ort/libonnxruntime.so"
+idle_unload_secs = 10
+intra_threads = 64
+superwhisper_bin = "superwhisper"
+timeout_secs = 12
+"#;
+        assert!(find_unknown_config_keys(custom_raw).is_empty());
+        let custom_path = dir.join("custom.toml");
+        std::fs::write(&custom_path, custom_raw).unwrap();
+        let custom_cfg = load_config_read_only(Some(&custom_path)).unwrap();
+        assert_eq!(custom_cfg.asr.backend, AsrBackendKind::Onnx);
+        assert!(custom_cfg.asr.models_dir.ends_with("custom-asr-models"));
+        assert!(!custom_cfg
+            .asr
+            .models_dir
+            .to_string_lossy()
+            .starts_with("~/"));
+        assert!(custom_cfg
+            .asr
+            .ort_dylib_path
+            .ends_with(Path::new("custom-ort").join("libonnxruntime.so")));
+        assert!(!custom_cfg
+            .asr
+            .ort_dylib_path
+            .to_string_lossy()
+            .starts_with("~/"));
+        assert_eq!(custom_cfg.asr.idle_unload_secs, 30); // clamped up from 10
+        assert_eq!(custom_cfg.asr.intra_threads, 16); // clamped down from 64
+
+        // 4. `idle_unload_secs = 0` stays `0` (never unload); upper bound clamps to `3600`; threads min `1`.
+        let bounds_path = dir.join("bounds.toml");
+        std::fs::write(
+            &bounds_path,
+            "[asr]\nbackend = \"superwhisper\"\nidle_unload_secs = 0\nintra_threads = 0\n",
+        )
+        .unwrap();
+        let zero_cfg = load_config_read_only(Some(&bounds_path)).unwrap();
+        assert_eq!(zero_cfg.asr.backend, AsrBackendKind::Superwhisper);
+        assert_eq!(zero_cfg.asr.idle_unload_secs, 0);
+        assert_eq!(zero_cfg.asr.intra_threads, 1);
+
+        let high_path = dir.join("high.toml");
+        std::fs::write(&high_path, "[asr]\nidle_unload_secs = 99999\n").unwrap();
+        let high_cfg = load_config_read_only(Some(&high_path)).unwrap();
+        assert_eq!(high_cfg.asr.idle_unload_secs, 3600);
+
+        // 5. Env overrides (`ORCA_MODELS_DIR` and `ORT_DYLIB_PATH`) propagate to `[asr]`.
+        let mut env_cfg = Config::default();
+        let env = HashMap::from([
+            ("ORCA_MODELS_DIR", "~/env-root-models".to_string()),
+            ("ORT_DYLIB_PATH", "~/env-ort/libonnxruntime.so".to_string()),
+        ]);
+        apply_env_overrides(&mut env_cfg, |k| env.get(k).cloned());
+        assert_eq!(
+            env_cfg.asr.models_dir,
+            PathBuf::from("~/env-root-models").join("asr")
+        );
+        assert_eq!(
+            env_cfg.asr.ort_dylib_path,
+            PathBuf::from("~/env-ort/libonnxruntime.so")
+        );
+        expand_config_paths(&mut env_cfg);
+        assert!(env_cfg
+            .asr
+            .models_dir
+            .ends_with(Path::new("env-root-models").join("asr")));
+        assert!(!env_cfg.asr.models_dir.to_string_lossy().starts_with("~/"));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

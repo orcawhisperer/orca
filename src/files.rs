@@ -1174,6 +1174,22 @@ fn now_unix_secs() -> i64 {
         .unwrap_or(0)
 }
 
+struct SubtreeWalkAcc<'a> {
+    visited_real_dirs: &'a mut HashSet<PathBuf>,
+    pruned_prefixes: &'a mut Vec<PathBuf>,
+    rows: &'a mut Vec<IndexRow>,
+    dirs: &'a mut Vec<DirRecord>,
+}
+
+struct ScanBatch<'a> {
+    rows: &'a [IndexRow],
+    snippets: &'a HashMap<String, String>,
+    dirs: &'a [DirRecord],
+    seen_paths: &'a HashSet<String>,
+    seen_dirs: &'a HashSet<String>,
+    indexed_at: i64,
+}
+
 #[derive(Debug, Clone)]
 struct IndexRow {
     path: String,
@@ -1619,10 +1635,12 @@ impl FileIndex {
                 root,
                 0,
                 cancel,
-                &mut visited_real_dirs,
-                &mut pruned_prefixes,
-                &mut collected_rows,
-                &mut collected_dirs,
+                &mut SubtreeWalkAcc {
+                    visited_real_dirs: &mut visited_real_dirs,
+                    pruned_prefixes: &mut pruned_prefixes,
+                    rows: &mut collected_rows,
+                    dirs: &mut collected_dirs,
+                },
             );
             if cancel.load(Ordering::Relaxed) {
                 return Err(FileError::Cancelled);
@@ -1649,13 +1667,15 @@ impl FileIndex {
 
         let indexed_at = now_unix_secs();
         self.apply_full_scan(
-            &collected_rows,
-            &snippets,
-            &collected_dirs,
-            &seen_paths,
-            &seen_dirs,
+            &ScanBatch {
+                rows: &collected_rows,
+                snippets: &snippets,
+                dirs: &collected_dirs,
+                seen_paths: &seen_paths,
+                seen_dirs: &seen_dirs,
+                indexed_at,
+            },
             scan_started_at,
-            indexed_at,
         )?;
         self.finish_scan_and_notify(state_guard, on_progress)
     }
@@ -1837,10 +1857,12 @@ impl FileIndex {
                                 &anc_path,
                                 anc_depth,
                                 cancel,
-                                &mut visited,
-                                &mut pruned_prefixes,
-                                &mut rows,
-                                &mut dirs,
+                                &mut SubtreeWalkAcc {
+                                    visited_real_dirs: &mut visited,
+                                    pruned_prefixes: &mut pruned_prefixes,
+                                    rows: &mut rows,
+                                    dirs: &mut dirs,
+                                },
                             );
                         }
                     }
@@ -1853,10 +1875,12 @@ impl FileIndex {
                         &dir_path,
                         depth,
                         cancel,
-                        &mut visited,
-                        &mut pruned_prefixes,
-                        &mut rows,
-                        &mut dirs,
+                        &mut SubtreeWalkAcc {
+                            visited_real_dirs: &mut visited,
+                            pruned_prefixes: &mut pruned_prefixes,
+                            rows: &mut rows,
+                            dirs: &mut dirs,
+                        },
                     );
                 }
             }
@@ -1955,12 +1979,14 @@ impl FileIndex {
             let seen_dirs: HashSet<String> = dirs.iter().map(|d| d.path.clone()).collect();
             self.apply_scoped_update(
                 &scopes,
-                &rows,
-                &snippets,
-                &dirs,
-                &seen_paths,
-                &seen_dirs,
-                indexed_at,
+                &ScanBatch {
+                    rows: &rows,
+                    snippets: &snippets,
+                    dirs: &dirs,
+                    seen_paths: &seen_paths,
+                    seen_dirs: &seen_dirs,
+                    indexed_at,
+                },
             )?;
         }
 
@@ -2179,18 +2205,18 @@ impl FileIndex {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn walk_root_subtree(
         &self,
         root: &Path,
         start_dir: &Path,
         start_depth: usize,
         cancel: &AtomicBool,
-        visited_real_dirs: &mut HashSet<PathBuf>,
-        pruned_prefixes: &mut Vec<PathBuf>,
-        rows: &mut Vec<IndexRow>,
-        dirs: &mut Vec<DirRecord>,
+        acc: &mut SubtreeWalkAcc<'_>,
     ) {
+        let visited_real_dirs = &mut *acc.visited_real_dirs;
+        let pruned_prefixes = &mut *acc.pruned_prefixes;
+        let rows = &mut *acc.rows;
+        let dirs = &mut *acc.dirs;
         let work_root = is_work_root(root);
         let text_allowed = self.config.index_document_text
             && root_allows_text_extraction(root, &self.allowed_roots);
@@ -2343,17 +2369,19 @@ impl FileIndex {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn apply_full_scan(
         &self,
-        rows: &[IndexRow],
-        snippets: &HashMap<String, String>,
-        dirs: &[DirRecord],
-        seen_paths: &HashSet<String>,
-        seen_dirs: &HashSet<String>,
+        batch: &ScanBatch<'_>,
         scan_started_at: i64,
-        indexed_at: i64,
     ) -> Result<(), FileError> {
+        let ScanBatch {
+            rows,
+            snippets,
+            dirs,
+            seen_paths,
+            seen_dirs,
+            indexed_at,
+        } = *batch;
         let mut conn = self.writer.lock().map_err(|_| FileError::LockPoisoned)?;
 
         // Load existing (mtime_ns, size_bytes, dev, ino, is_dir) to skip unchanged FTS rewrites.
@@ -2496,17 +2524,19 @@ impl FileIndex {
         Ok(())
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn apply_scoped_update(
         &self,
         scopes: &[String],
-        rows: &[IndexRow],
-        snippets: &HashMap<String, String>,
-        dirs: &[DirRecord],
-        seen_paths: &HashSet<String>,
-        seen_dirs: &HashSet<String>,
-        indexed_at: i64,
+        batch: &ScanBatch<'_>,
     ) -> Result<(), FileError> {
+        let ScanBatch {
+            rows,
+            snippets,
+            dirs,
+            seen_paths,
+            seen_dirs,
+            indexed_at,
+        } = *batch;
         let mut conn = self.writer.lock().map_err(|_| FileError::LockPoisoned)?;
 
         for chunk in rows.chunks(SCAN_TX_CHUNK_SIZE) {
@@ -2673,10 +2703,12 @@ impl FileIndex {
                 &canon,
                 depth,
                 &never_cancel,
-                &mut visited,
-                &mut pruned_prefixes,
-                &mut rows,
-                &mut dirs,
+                &mut SubtreeWalkAcc {
+                    visited_real_dirs: &mut visited,
+                    pruned_prefixes: &mut pruned_prefixes,
+                    rows: &mut rows,
+                    dirs: &mut dirs,
+                },
             );
             let snippets = self.extract_needed_snippets(&rows)?;
             let indexed_at = now_unix_secs();
@@ -2685,12 +2717,14 @@ impl FileIndex {
             let scope = vec![canon.to_string_lossy().to_string()];
             return self.apply_scoped_update(
                 &scope,
-                &rows,
-                &snippets,
-                &dirs,
-                &seen_paths,
-                &seen_dirs,
-                indexed_at,
+                &ScanBatch {
+                    rows: &rows,
+                    snippets: &snippets,
+                    dirs: &dirs,
+                    seen_paths: &seen_paths,
+                    seen_dirs: &seen_dirs,
+                    indexed_at,
+                },
             );
         }
 

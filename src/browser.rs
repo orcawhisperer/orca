@@ -34,7 +34,9 @@ use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 use url::Url;
 
-use crate::brain::orchestrator::generate_browser_field_text_with_provider;
+use crate::brain::orchestrator::{
+    generate_browser_field_text_with_provider, BrowserFieldTextRequest,
+};
 use crate::brain::{BrainError, BrainJsonRequest, BrainProvider};
 pub use crate::codec::sha256_hex;
 use crate::config::ensure_private_dir;
@@ -1688,6 +1690,23 @@ impl Drop for PendingRpcDropGuard {
     }
 }
 
+/// In-page active-control indicator state sent via [`BrowserManager::set_indicator`].
+#[derive(Debug, Clone, Default)]
+pub struct BrowserIndicatorState {
+    pub tab_id: Option<i64>,
+    pub active: bool,
+    pub label: Option<String>,
+    pub step: Option<usize>,
+    pub max_steps: Option<usize>,
+    pub highlight_node_id: Option<i64>,
+}
+
+struct BrowserGoalDeps<'a> {
+    decision_gate: &'a dyn AuxiliaryDecisionGate,
+    brain: &'a dyn BrainProvider,
+    approval_requester: &'a dyn BrowserApprovalRequester,
+}
+
 /// RAII drop guard ensuring live browser activity (`ui_state.json`) AND the in-page
 /// extension indicator overlay (`set_indicator(active: false)`) are ALWAYS torn down on
 /// normal exit, early return, error, cancellation, or future abort/drop!
@@ -2686,27 +2705,21 @@ impl BrowserManager {
     }
 
     /// Sends a live in-page active-control indicator RPC (`set_indicator`) with a short timeout.
-    #[allow(clippy::too_many_arguments)]
     pub async fn set_indicator(
         &self,
-        tab_id: Option<i64>,
-        active: bool,
-        label: Option<String>,
-        step: Option<usize>,
-        max_steps: Option<usize>,
-        highlight_node_id: Option<i64>,
+        state: BrowserIndicatorState,
         cancel: &CancellationToken,
     ) -> Result<SetIndicatorResult, BrowserError> {
         let timeout_ms = self.config.rpc_timeout_ms.min(INDICATOR_RPC_TIMEOUT_MS);
         let val = self
             .send_rpc_with_timeout(
                 RpcRequestPayload::SetIndicator {
-                    tab_id,
-                    active,
-                    label,
-                    step,
-                    max_steps,
-                    highlight_node_id,
+                    tab_id: state.tab_id,
+                    active: state.active,
+                    label: state.label,
+                    step: state.step,
+                    max_steps: state.max_steps,
+                    highlight_node_id: state.highlight_node_id,
                 },
                 timeout_ms,
                 cancel,
@@ -2733,12 +2746,14 @@ impl BrowserManager {
         let fresh_cancel = CancellationToken::new();
         if let Err(err) = self
             .set_indicator(
-                tab_id,
-                active,
-                label,
-                step,
-                max_steps,
-                highlight_node_id,
+                BrowserIndicatorState {
+                    tab_id,
+                    active,
+                    label,
+                    step,
+                    max_steps,
+                    highlight_node_id,
+                },
                 &fresh_cancel,
             )
             .await
@@ -3338,9 +3353,11 @@ impl BrowserManager {
             .run_goal_inner(
                 goal,
                 options,
-                decision_gate,
-                brain,
-                approval_requester,
+                BrowserGoalDeps {
+                    decision_gate,
+                    brain,
+                    approval_requester,
+                },
                 cancel,
                 &mut indicator,
             )
@@ -3349,17 +3366,19 @@ impl BrowserManager {
         outcome
     }
 
-    #[allow(clippy::too_many_arguments)]
     async fn run_goal_inner(
         &self,
         goal: &str,
         options: BrowserGoalOptions,
-        decision_gate: &dyn AuxiliaryDecisionGate,
-        brain: &dyn BrainProvider,
-        approval_requester: &dyn BrowserApprovalRequester,
+        deps: BrowserGoalDeps<'_>,
         cancel: &CancellationToken,
         indicator: &mut BrowserIndicatorGuard,
     ) -> Result<BrowserGoalOutcome, BrowserError> {
+        let BrowserGoalDeps {
+            decision_gate,
+            brain,
+            approval_requester,
+        } = deps;
         let max_steps = self.config.effective_max_steps();
         let max_decisions = max_steps.saturating_mul(2);
 
@@ -4121,12 +4140,14 @@ impl BrowserManager {
                 } else {
                     let generated = match generate_browser_field_text_with_provider(
                         brain,
-                        goal,
-                        &snap.title,
-                        &snap.origin,
-                        &chosen.label,
-                        role,
-                        cur_val,
+                        BrowserFieldTextRequest {
+                            goal,
+                            page_title: &snap.title,
+                            page_origin: &snap.origin,
+                            field_label: &chosen.label,
+                            field_role: role,
+                            current_value: cur_val,
+                        },
                         cancel,
                     )
                     .await

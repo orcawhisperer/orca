@@ -219,11 +219,8 @@ fn verify_safe_agy_argv(argv: &[String]) -> Result<(), HarnessError> {
 /// `agy --sandbox --mode <plan|accept-edits> --resume <id>` via `uwsm-app -- xdg-terminal-exec`
 /// (or direct `xdg-terminal-exec` / `$TERMINAL`), optionally wrapping via
 /// `orca-ctl exec-session --harness agy --`.
-#[allow(clippy::too_many_arguments)]
 pub fn build_terminal_launch_command_with_ctl(
-    uwsm_app_bin: Option<&Path>,
-    xdg_terminal_exec_bin: Option<&Path>,
-    terminal_env: Option<&str>,
+    launcher: super::TerminalLauncherEnv<'_>,
     agy_bin: &Path,
     conversation_id: &str,
     workdir: Option<&Path>,
@@ -245,9 +242,7 @@ pub fn build_terminal_launch_command_with_ctl(
     verify_safe_agy_argv(&agy_flags)?;
 
     build_terminal_wrapper_command_with_ctl(
-        uwsm_app_bin,
-        xdg_terminal_exec_bin,
-        terminal_env,
+        launcher,
         agy_bin,
         &agy_flags,
         workdir,
@@ -269,9 +264,11 @@ pub fn build_terminal_launch_command(
     mode: JobMode,
 ) -> Result<(PathBuf, Vec<String>), HarnessError> {
     build_terminal_launch_command_with_ctl(
-        uwsm_app_bin,
-        xdg_terminal_exec_bin,
-        terminal_env,
+        super::TerminalLauncherEnv {
+            uwsm_app_bin,
+            xdg_terminal_exec_bin,
+            terminal_env,
+        },
         agy_bin,
         conversation_id,
         workdir,
@@ -591,9 +588,11 @@ impl HarnessAdapter for AgyAdapter {
         let terminal_env = std::env::var("TERMINAL").ok();
 
         let (program, args) = build_terminal_launch_command_with_ctl(
-            uwsm_bin.as_deref(),
-            xte_bin.as_deref(),
-            terminal_env.as_deref(),
+            super::TerminalLauncherEnv {
+                uwsm_app_bin: uwsm_bin.as_deref(),
+                xdg_terminal_exec_bin: xte_bin.as_deref(),
+                terminal_env: terminal_env.as_deref(),
+            },
             &agy_bin,
             valid_id,
             workdir,

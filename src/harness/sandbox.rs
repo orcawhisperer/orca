@@ -88,15 +88,12 @@
 
 use std::collections::{HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
-use std::fmt;
 use std::fs;
 use std::io::{self, Read, Write};
 use std::path::{Component, Path, PathBuf};
-use std::str::FromStr;
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
-use serde::{Deserialize, Serialize};
 use tracing::{debug, info, warn};
 
 use crate::fs_safe::{self, resolve_true_bin};
@@ -104,69 +101,8 @@ pub use crate::fs_safe::{probe_bwrap_available, probe_bwrap_binary, resolve_bwra
 use crate::harness::{
     find_in_path, is_executable_file, validate_conversation_id, HarnessError, HarnessProgress,
 };
+pub use crate::types::WorkerSandboxMode;
 use crate::types::{is_valid_env_var_name, JobMode, JobsConfig};
-
-/// Kernel-enforced worker sandbox mode for delegated harness subprocesses.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum WorkerSandboxMode {
-    /// Auto-probe `bwrap` once; use `bwrap` when available. When unavailable, `JobMode::Execute`
-    /// fails closed with [`HarnessError::SandboxUnavailable`], while read-only `JobMode::Plan`
-    /// logs a warning and falls back to direct execution with full env scrubbing.
-    #[default]
-    Auto,
-    /// Require unprivileged `bwrap` sandboxing; fail closed if `bwrap` is unavailable.
-    Bwrap,
-    /// Disable `bwrap` wrapper (mandatory environment scrubbing still applies!).
-    Off,
-}
-
-impl WorkerSandboxMode {
-    pub fn as_str(&self) -> &'static str {
-        match self {
-            Self::Auto => "auto",
-            Self::Bwrap => "bwrap",
-            Self::Off => "off",
-        }
-    }
-
-    pub(crate) fn to_u8(self) -> u8 {
-        match self {
-            Self::Auto => 0,
-            Self::Bwrap => 1,
-            Self::Off => 2,
-        }
-    }
-
-    pub(crate) fn from_u8(raw: u8) -> Self {
-        match raw {
-            1 => Self::Bwrap,
-            2 => Self::Off,
-            _ => Self::Auto,
-        }
-    }
-}
-
-impl fmt::Display for WorkerSandboxMode {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
-    }
-}
-
-impl FromStr for WorkerSandboxMode {
-    type Err = String;
-
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        match s.trim().to_ascii_lowercase().as_str() {
-            "auto" => Ok(Self::Auto),
-            "bwrap" => Ok(Self::Bwrap),
-            "off" | "none" | "disabled" => Ok(Self::Off),
-            other => Err(format!(
-                "invalid worker_sandbox mode '{other}' (expected 'auto', 'bwrap', or 'off')"
-            )),
-        }
-    }
-}
 
 /// Identifies which agency harness adapter is being sandboxed for cross-harness state isolation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1613,6 +1549,30 @@ fn resolve_sandbox_launch_plan(
     }
 }
 
+/// Standard I/O configuration passed to [`spawn_sandboxed_child_with_home`].
+pub struct ChildStdio {
+    pub stdin: std::process::Stdio,
+    pub stdout: std::process::Stdio,
+    pub stderr: std::process::Stdio,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct BwrapBuildOptions<'a> {
+    home_override: Option<&'a Path>,
+    pasta_active: bool,
+    pasta_handshake_fds: Option<(i32, i32)>,
+    use_tmp_overlay: bool,
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Debug, Clone, Copy)]
+struct PastaBwrapSpawn<'a> {
+    bwrap_bin: &'a Path,
+    pasta_bin: &'a Path,
+    home_override: Option<&'a Path>,
+    use_tmp_overlay: bool,
+}
+
 /// Spawns a hardened sandboxed worker subprocess for `program` + `args` according to `spec`.
 ///
 /// Configures `stdin`/`stdout`/`stderr`, `kill_on_drop(true)`, a fresh POSIX process group
@@ -1630,21 +1590,34 @@ pub async fn spawn_sandboxed_child<S: AsRef<OsStr>>(
     stdout: std::process::Stdio,
     stderr: std::process::Stdio,
 ) -> Result<SpawnedSandboxedChild, HarnessError> {
-    spawn_sandboxed_child_with_home(program, args, spec, None, stdin, stdout, stderr).await
+    spawn_sandboxed_child_with_home(
+        program,
+        args,
+        spec,
+        None,
+        ChildStdio {
+            stdin,
+            stdout,
+            stderr,
+        },
+    )
+    .await
 }
 
 /// Deterministic variant of [`spawn_sandboxed_child`] accepting an explicit `home_override`
 /// (used by unit and live `bwrap` penetration tests with an isolated fake `$HOME`).
-#[allow(clippy::too_many_arguments)]
 pub async fn spawn_sandboxed_child_with_home<S: AsRef<OsStr>>(
     program: &Path,
     args: &[S],
     spec: &SandboxSpec,
     home_override: Option<&Path>,
-    stdin: std::process::Stdio,
-    stdout: std::process::Stdio,
-    stderr: std::process::Stdio,
+    stdio: ChildStdio,
 ) -> Result<SpawnedSandboxedChild, HarnessError> {
+    let ChildStdio {
+        stdin,
+        stdout,
+        stderr,
+    } = stdio;
     let plan = resolve_sandbox_launch_plan(spec, true)?;
 
     match plan {
@@ -1688,10 +1661,12 @@ pub async fn spawn_sandboxed_child_with_home<S: AsRef<OsStr>>(
                 program,
                 args,
                 spec,
-                home_override,
-                false,
-                None,
-                use_tmp_overlay,
+                BwrapBuildOptions {
+                    home_override,
+                    pasta_active: false,
+                    pasta_handshake_fds: None,
+                    use_tmp_overlay,
+                },
             )?;
             #[cfg(not(test))]
             if let Some(systemd_run_bin) = probe_systemd_scope_available() {
@@ -1723,16 +1698,20 @@ pub async fn spawn_sandboxed_child_with_home<S: AsRef<OsStr>>(
             #[cfg(target_os = "linux")]
             {
                 spawn_bwrap_with_pasta_attach(
-                    &bwrap_bin,
-                    &pasta_bin,
                     program,
                     args,
                     spec,
-                    home_override,
-                    use_tmp_overlay,
-                    stdin,
-                    stdout,
-                    stderr,
+                    PastaBwrapSpawn {
+                        bwrap_bin: &bwrap_bin,
+                        pasta_bin: &pasta_bin,
+                        home_override,
+                        use_tmp_overlay,
+                    },
+                    ChildStdio {
+                        stdin,
+                        stdout,
+                        stderr,
+                    },
                 )
                 .await
             }
@@ -1744,10 +1723,12 @@ pub async fn spawn_sandboxed_child_with_home<S: AsRef<OsStr>>(
                     program,
                     args,
                     spec,
-                    home_override,
-                    false,
-                    None,
-                    use_tmp_overlay,
+                    BwrapBuildOptions {
+                        home_override,
+                        pasta_active: false,
+                        pasta_handshake_fds: None,
+                        use_tmp_overlay,
+                    },
                 )?;
                 cmd.stdin(stdin)
                     .stdout(stdout)
@@ -1792,21 +1773,27 @@ async fn child_exited_briefly(child: &mut tokio::process::Child, max_wait: Durat
 }
 
 #[cfg(target_os = "linux")]
-#[allow(clippy::too_many_arguments)]
 async fn spawn_bwrap_with_pasta_attach<S: AsRef<OsStr>>(
-    bwrap_bin: &Path,
-    pasta_bin: &Path,
     program: &Path,
     args: &[S],
     spec: &SandboxSpec,
-    home_override: Option<&Path>,
-    use_tmp_overlay: bool,
-    stdin: std::process::Stdio,
-    stdout: std::process::Stdio,
-    stderr: std::process::Stdio,
+    attach: PastaBwrapSpawn<'_>,
+    stdio: ChildStdio,
 ) -> Result<SpawnedSandboxedChild, HarnessError> {
     use std::os::fd::AsRawFd;
     use std::os::unix::process::CommandExt;
+
+    let PastaBwrapSpawn {
+        bwrap_bin,
+        pasta_bin,
+        home_override,
+        use_tmp_overlay,
+    } = attach;
+    let ChildStdio {
+        stdin,
+        stdout,
+        stderr,
+    } = stdio;
 
     let (info_r, info_w) = create_cloexec_pipe()?;
     let (blk_r, blk_w) = create_cloexec_pipe()?;
@@ -1818,10 +1805,12 @@ async fn spawn_bwrap_with_pasta_attach<S: AsRef<OsStr>>(
         program,
         args,
         spec,
-        home_override,
-        true,
-        Some((info_w_raw, blk_r_raw)),
-        use_tmp_overlay,
+        BwrapBuildOptions {
+            home_override,
+            pasta_active: true,
+            pasta_handshake_fds: Some((info_w_raw, blk_r_raw)),
+            use_tmp_overlay,
+        },
     )?;
 
     #[cfg(not(test))]
@@ -2141,10 +2130,12 @@ pub(crate) fn build_sandboxed_command_with_home_meta<S: AsRef<OsStr>>(
             program,
             args,
             spec,
-            home_override,
-            false,
-            None,
-            use_tmp_overlay,
+            BwrapBuildOptions {
+                home_override,
+                pasta_active: false,
+                pasta_handshake_fds: None,
+                use_tmp_overlay,
+            },
         )?,
     };
 
@@ -2714,11 +2705,13 @@ impl SessionStaging {
                     &src_conv_dir,
                     &dst_conv_dir,
                     0,
-                    MAX_CLAUDE_SEED_DIR_DEPTH,
-                    &mut remaining_dir_files,
-                    &mut remaining_dir_bytes,
-                    false,
-                    &mut stats,
+                    &mut CopyTreeBudget {
+                        max_depth: MAX_CLAUDE_SEED_DIR_DEPTH,
+                        remaining_files: &mut remaining_dir_files,
+                        remaining_bytes: &mut remaining_dir_bytes,
+                        allow_overwrite: false,
+                        stats: &mut stats,
+                    },
                 ) {
                     warn!(
                         path = %src_conv_dir.display(),
@@ -2813,11 +2806,13 @@ impl SessionStaging {
                             &src_conv_dir,
                             &dst_conv_dir,
                             0,
-                            MAX_SESSION_COPY_DEPTH,
-                            &mut remaining_files,
-                            &mut remaining_bytes,
-                            false,
-                            &mut stats,
+                            &mut CopyTreeBudget {
+                                max_depth: MAX_SESSION_COPY_DEPTH,
+                                remaining_files: &mut remaining_files,
+                                remaining_bytes: &mut remaining_bytes,
+                                allow_overwrite: false,
+                                stats: &mut stats,
+                            },
                         ) {
                             warn!(
                                 path = %src_conv_dir.display(),
@@ -3256,11 +3251,13 @@ impl SessionStaging {
                         src_conv_dir,
                         &host_conv_dir,
                         0,
-                        MAX_SESSION_COPY_DEPTH,
-                        &mut remaining_files,
-                        &mut remaining_bytes,
-                        false,
-                        &mut stats,
+                        &mut CopyTreeBudget {
+                            max_depth: MAX_SESSION_COPY_DEPTH,
+                            remaining_files: &mut remaining_files,
+                            remaining_bytes: &mut remaining_bytes,
+                            allow_overwrite: false,
+                            stats: &mut stats,
+                        },
                     )?;
                 }
             } else {
@@ -3286,11 +3283,13 @@ impl SessionStaging {
                         src_conv_dir,
                         &host_conv_dir,
                         0,
-                        MAX_SESSION_COPY_DEPTH,
-                        &mut remaining_files,
-                        &mut remaining_bytes,
-                        true,
-                        &mut stats,
+                        &mut CopyTreeBudget {
+                            max_depth: MAX_SESSION_COPY_DEPTH,
+                            remaining_files: &mut remaining_files,
+                            remaining_bytes: &mut remaining_bytes,
+                            allow_overwrite: true,
+                            stats: &mut stats,
+                        },
                     )?;
                 }
             }
@@ -3504,11 +3503,13 @@ impl SessionStaging {
                     src_brain_dir,
                     &host_conv_dir,
                     0,
-                    MAX_SESSION_COPY_DEPTH,
-                    &mut remaining_files,
-                    &mut remaining_bytes,
-                    false,
-                    &mut stats,
+                    &mut CopyTreeBudget {
+                        max_depth: MAX_SESSION_COPY_DEPTH,
+                        remaining_files: &mut remaining_files,
+                        remaining_bytes: &mut remaining_bytes,
+                        allow_overwrite: false,
+                        stats: &mut stats,
+                    },
                 )?;
             } else {
                 ensure_existing_or_create_non_symlink_dir(&host_conv_dir)?;
@@ -3516,11 +3517,13 @@ impl SessionStaging {
                     src_brain_dir,
                     &host_conv_dir,
                     0,
-                    MAX_SESSION_COPY_DEPTH,
-                    &mut remaining_files,
-                    &mut remaining_bytes,
-                    true,
-                    &mut stats,
+                    &mut CopyTreeBudget {
+                        max_depth: MAX_SESSION_COPY_DEPTH,
+                        remaining_files: &mut remaining_files,
+                        remaining_bytes: &mut remaining_bytes,
+                        allow_overwrite: true,
+                        stats: &mut stats,
+                    },
                 )?;
             }
         }
@@ -4112,34 +4115,37 @@ fn copy_file_bounded_atomic_overwrite(
     Ok(written)
 }
 
-#[allow(clippy::too_many_arguments)]
+struct CopyTreeBudget<'a> {
+    max_depth: usize,
+    remaining_files: &'a mut usize,
+    remaining_bytes: &'a mut u64,
+    allow_overwrite: bool,
+    stats: &'a mut SessionCommitStats,
+}
+
 fn copy_tree_bounded(
     src_dir: &Path,
     dst_dir: &Path,
     depth: usize,
-    max_depth: usize,
-    remaining_files: &mut usize,
-    remaining_bytes: &mut u64,
-    allow_overwrite: bool,
-    stats: &mut SessionCommitStats,
+    budget: &mut CopyTreeBudget<'_>,
 ) -> Result<(), HarnessError> {
     let entries = fs::read_dir(src_dir)?;
     for entry_res in entries {
         let entry = entry_res?;
         let name_os = entry.file_name();
         let Some(name) = name_os.to_str() else {
-            stats.skipped_entries += 1;
+            budget.stats.skipped_entries += 1;
             continue;
         };
         if !is_safe_subtree_entry_name(name) {
-            stats.skipped_entries += 1;
+            budget.stats.skipped_entries += 1;
             continue;
         }
         let src_path = entry.path();
         let meta = match fs::symlink_metadata(&src_path) {
             Ok(m) => m,
             Err(_) => {
-                stats.skipped_entries += 1;
+                budget.stats.skipped_entries += 1;
                 continue;
             }
         };
@@ -4149,17 +4155,18 @@ fn copy_tree_bounded(
                 path = %src_path.display(),
                 "skipping symlink inside session staging tree"
             );
-            stats.skipped_entries += 1;
+            budget.stats.skipped_entries += 1;
             continue;
         }
         if ft.is_dir() {
-            if depth >= max_depth {
+            if depth >= budget.max_depth {
                 return Err(HarnessError::InvalidInput(format!(
-                    "session directory tree exceeded max depth {max_depth}"
+                    "session directory tree exceeded max depth {}",
+                    budget.max_depth
                 )));
             }
             let next_dst = dst_dir.join(name);
-            if allow_overwrite {
+            if budget.allow_overwrite {
                 ensure_existing_or_create_non_symlink_dir(&next_dst)?;
             } else {
                 create_private_dir(&next_dst).map_err(|e| {
@@ -4173,37 +4180,28 @@ fn copy_tree_bounded(
                     }
                 })?;
             }
-            copy_tree_bounded(
-                &src_path,
-                &next_dst,
-                depth + 1,
-                max_depth,
-                remaining_files,
-                remaining_bytes,
-                allow_overwrite,
-                stats,
-            )?;
+            copy_tree_bounded(&src_path, &next_dst, depth + 1, budget)?;
         } else if ft.is_file() {
-            if *remaining_files == 0 {
+            if *budget.remaining_files == 0 {
                 return Err(HarnessError::InvalidInput(format!(
                     "session copy exceeded {MAX_SESSION_COPY_FILES} file limit"
                 )));
             }
             let dst_file = dst_dir.join(name);
-            let n = if allow_overwrite {
-                copy_file_bounded_atomic_overwrite(&src_path, &dst_file, remaining_bytes)?
+            let n = if budget.allow_overwrite {
+                copy_file_bounded_atomic_overwrite(&src_path, &dst_file, budget.remaining_bytes)?
             } else {
-                copy_file_bounded_create_new(&src_path, &dst_file, remaining_bytes)?
+                copy_file_bounded_create_new(&src_path, &dst_file, budget.remaining_bytes)?
             };
-            *remaining_files -= 1;
-            stats.files_copied += 1;
-            stats.bytes_copied += n;
+            *budget.remaining_files -= 1;
+            budget.stats.files_copied += 1;
+            budget.stats.bytes_copied += n;
         } else {
             warn!(
                 path = %src_path.display(),
                 "skipping non-regular entry (FIFO/socket/device) inside session staging tree"
             );
-            stats.skipped_entries += 1;
+            budget.stats.skipped_entries += 1;
         }
     }
     Ok(())
@@ -5700,26 +5698,30 @@ fn build_bwrap_argv_with_tmp_overlay<S: AsRef<OsStr>>(
         program,
         args,
         spec,
-        home_override,
         &env_plan,
-        false,
-        None,
-        use_tmp_overlay,
+        BwrapBuildOptions {
+            home_override,
+            pasta_active: false,
+            pasta_handshake_fds: None,
+            use_tmp_overlay,
+        },
     )?;
     Ok(argv)
 }
 
-#[allow(clippy::too_many_arguments)]
 fn build_bwrap_argv_inner<S: AsRef<OsStr>>(
     program: &Path,
     args: &[S],
     spec: &SandboxSpec,
-    home_override: Option<&Path>,
     env_plan: &HarnessEnvPlan,
-    pasta_active: bool,
-    pasta_handshake_fds: Option<(i32, i32)>,
-    use_tmp_overlay: bool,
+    opts: BwrapBuildOptions<'_>,
 ) -> Result<(Vec<OsString>, bool), HarnessError> {
+    let BwrapBuildOptions {
+        home_override,
+        pasta_active,
+        pasta_handshake_fds,
+        use_tmp_overlay,
+    } = opts;
     let home = resolve_effective_home(home_override)?;
 
     let mut bwrap_args: Vec<OsString> = Vec::with_capacity(128);
@@ -6249,37 +6251,27 @@ fn build_bwrap_command<S: AsRef<OsStr>>(
         program,
         args,
         spec,
-        home_override,
-        pasta_active,
-        None,
-        bwrap_supports_tmp_overlay(),
+        BwrapBuildOptions {
+            home_override,
+            pasta_active,
+            pasta_handshake_fds: None,
+            use_tmp_overlay: bwrap_supports_tmp_overlay(),
+        },
     )?;
     Ok(cmd)
 }
 
-#[allow(clippy::too_many_arguments)]
 fn build_bwrap_command_with_overlay<S: AsRef<OsStr>>(
     bwrap_bin: &Path,
     program: &Path,
     args: &[S],
     spec: &SandboxSpec,
-    home_override: Option<&Path>,
-    pasta_active: bool,
-    pasta_handshake_fds: Option<(i32, i32)>,
-    use_tmp_overlay: bool,
+    opts: BwrapBuildOptions<'_>,
 ) -> Result<(tokio::process::Command, bool), HarnessError> {
     spec.config.validate()?;
     let env_plan = resolve_harness_env_plan(Some(spec.harness), &spec.config);
-    let (bwrap_args, staging_mounted) = build_bwrap_argv_inner(
-        program,
-        args,
-        spec,
-        home_override,
-        &env_plan,
-        pasta_active,
-        pasta_handshake_fds,
-        use_tmp_overlay,
-    )?;
+    let (bwrap_args, staging_mounted) =
+        build_bwrap_argv_inner(program, args, spec, &env_plan, opts)?;
     let mut cmd = tokio::process::Command::new(bwrap_bin);
     cmd.args(bwrap_args).current_dir(&spec.exec_workdir);
     apply_harness_env_plan(&mut cmd, &env_plan);
@@ -8560,9 +8552,11 @@ mod tests {
             &["-c", &connect_py],
             &isolated_spec,
             Some(&fake_home),
-            Stdio::null(),
-            Stdio::piped(),
-            Stdio::piped(),
+            ChildStdio {
+                stdin: Stdio::null(),
+                stdout: Stdio::piped(),
+                stderr: Stdio::piped(),
+            },
         )
         .await
         .unwrap()
@@ -8598,9 +8592,11 @@ mod tests {
             &["-c", &connect_py],
             &shared_spec,
             Some(&fake_home),
-            Stdio::null(),
-            Stdio::piped(),
-            Stdio::piped(),
+            ChildStdio {
+                stdin: Stdio::null(),
+                stdout: Stdio::piped(),
+                stderr: Stdio::piped(),
+            },
         )
         .await
         .unwrap()
@@ -14304,11 +14300,13 @@ mod tests {
             Path::new("/usr/bin/true"),
             &[] as &[&str],
             &spec,
-            Some(&fake_home),
             &env_plan,
-            true,
-            Some((17, 19)),
-            true,
+            BwrapBuildOptions {
+                home_override: Some(&fake_home),
+                pasta_active: true,
+                pasta_handshake_fds: Some((17, 19)),
+                use_tmp_overlay: true,
+            },
         )
         .unwrap();
         let argv_strs: Vec<String> = argv
@@ -14651,9 +14649,11 @@ with open({attached:?}, "w") as f:
             &[] as &[&str],
             &happy_spec,
             Some(&fake_home),
-            Stdio::null(),
-            Stdio::piped(),
-            Stdio::piped(),
+            ChildStdio {
+                stdin: Stdio::null(),
+                stdout: Stdio::piped(),
+                stderr: Stdio::piped(),
+            },
         )
         .await
         .unwrap();
@@ -14703,9 +14703,11 @@ sys.exit(1)
             &[] as &[&str],
             &fail_pasta_spec,
             Some(&fake_home),
-            Stdio::null(),
-            Stdio::piped(),
-            Stdio::piped(),
+            ChildStdio {
+                stdin: Stdio::null(),
+                stdout: Stdio::piped(),
+                stderr: Stdio::piped(),
+            },
         )
         .await
         .unwrap_err();
@@ -14747,9 +14749,11 @@ sys.exit(1)
             &[] as &[&str],
             &early_err_spec,
             Some(&fake_home),
-            Stdio::null(),
-            Stdio::piped(),
-            Stdio::piped(),
+            ChildStdio {
+                stdin: Stdio::null(),
+                stdout: Stdio::piped(),
+                stderr: Stdio::piped(),
+            },
         )
         .await
         .unwrap();
@@ -14925,9 +14929,11 @@ print("NNP_PASTA_OVERLAY_OK")
             &["-c", &verify_py],
             &spec,
             Some(&fake_home),
-            Stdio::null(),
-            Stdio::piped(),
-            Stdio::piped(),
+            ChildStdio {
+                stdin: Stdio::null(),
+                stdout: Stdio::piped(),
+                stderr: Stdio::piped(),
+            },
         )
         .await
         .expect(

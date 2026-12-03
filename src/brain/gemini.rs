@@ -17,13 +17,14 @@ use tokio_util::sync::CancellationToken;
 use tracing::warn;
 
 use crate::brain::orchestrator::{
-    resolve_system_prompt, BrainOrchestrator, OrchestratorConfig, SseParser,
+    resolve_system_prompt, BrainOrchestrator, BrowserFieldTextRequest, OrchestratorConfig,
+    SseParser, TurnExecutionInput,
 };
 use crate::brain::types::{
     BrainCapabilities, BrainError, BrainJsonOutput, BrainJsonRequest, BrainRoundMessage,
     BrainRoundOutput, BrainRoundRequest, BrainStopReason, BrainTextOutput, BrainToolCall,
     BrainToolDeclaration, BrainUsage, BrainVisionOutput, BrainVisionRequest, BrainWebSearchOutput,
-    BrainWebSearchRequest, BrainWebSource, CachingMode, ModelInfo, TurnOutput, TurnPromptContext,
+    BrainWebSearchRequest, BrainWebSource, CachingMode, ModelInfo, TurnOutput,
 };
 use crate::brain::{
     build_provider_http_client, extract_api_error_message, read_bounded_response_text,
@@ -310,19 +311,21 @@ impl GeminiProvider {
         Ok(parsed.into())
     }
 
-    #[allow(clippy::too_many_arguments)]
     async fn send_generate_content_with_fallback(
         &self,
-        api_key: &HeaderValue,
-        model_id: &str,
-        system_prompt: &str,
-        contents: &[Value],
-        tools: Option<Value>,
-        response_mime_type: Option<&str>,
-        temperature: Option<f64>,
-        max_output_tokens: Option<u32>,
+        req: GenerateContentRequest<'_>,
         cancel: &CancellationToken,
     ) -> Result<(Value, Option<String>), BrainError> {
+        let GenerateContentRequest {
+            api_key,
+            model_id,
+            system_prompt,
+            contents,
+            tools,
+            response_mime_type,
+            temperature,
+            max_output_tokens,
+        } = req;
         let url = self.generate_endpoint_url_for(model_id);
         let timeout = self.request_timeout();
         let deadline = tokio::time::Instant::now() + timeout;
@@ -642,14 +645,16 @@ impl BrainProvider for GeminiProvider {
 
         let (resp_json, thinking_label) = self
             .send_generate_content_with_fallback(
-                &api_key,
-                &self.normalized_model,
-                &effective_sys,
-                &contents,
-                None,
-                None,
-                None,
-                max_output_tokens,
+                GenerateContentRequest {
+                    api_key: &api_key,
+                    model_id: &self.normalized_model,
+                    system_prompt: &effective_sys,
+                    contents: &contents,
+                    tools: None,
+                    response_mime_type: None,
+                    temperature: None,
+                    max_output_tokens,
+                },
                 cancel,
             )
             .await?;
@@ -680,14 +685,16 @@ impl BrainProvider for GeminiProvider {
         let contents = vec![user_content(req.prompt.clone())];
         let (resp_json, thinking_label) = self
             .send_generate_content_with_fallback(
-                &api_key,
-                &self.normalized_model,
-                &req.system_prompt,
-                &contents,
-                None,
-                Some("application/json"),
-                Some(req.temperature.unwrap_or(0.0)),
-                Some(req.max_output_tokens.unwrap_or(512)),
+                GenerateContentRequest {
+                    api_key: &api_key,
+                    model_id: &self.normalized_model,
+                    system_prompt: &req.system_prompt,
+                    contents: &contents,
+                    tools: None,
+                    response_mime_type: Some("application/json"),
+                    temperature: Some(req.temperature.unwrap_or(0.0)),
+                    max_output_tokens: Some(req.max_output_tokens.unwrap_or(512)),
+                },
                 cancel,
             )
             .await?;
@@ -730,14 +737,16 @@ impl BrainProvider for GeminiProvider {
 
         let (resp_json, _) = self
             .send_generate_content_with_fallback(
-                &api_key,
-                &model_id,
-                &req.system_prompt,
-                &contents,
-                None,
-                None,
-                Some(req.temperature.unwrap_or(0.1)),
-                Some(req.max_output_tokens.unwrap_or(512)),
+                GenerateContentRequest {
+                    api_key: &api_key,
+                    model_id: &model_id,
+                    system_prompt: &req.system_prompt,
+                    contents: &contents,
+                    tools: None,
+                    response_mime_type: None,
+                    temperature: Some(req.temperature.unwrap_or(0.1)),
+                    max_output_tokens: Some(req.max_output_tokens.unwrap_or(512)),
+                },
                 cancel,
             )
             .await?;
@@ -773,14 +782,16 @@ impl BrainProvider for GeminiProvider {
 
         let (resp_json, _) = self
             .send_generate_content_with_fallback(
-                &api_key,
-                &model_id,
-                &req.system_prompt,
-                &contents,
-                Some(tools),
-                None,
-                Some(req.temperature.unwrap_or(0.2)),
-                Some(req.max_output_tokens.unwrap_or(512)),
+                GenerateContentRequest {
+                    api_key: &api_key,
+                    model_id: &model_id,
+                    system_prompt: &req.system_prompt,
+                    contents: &contents,
+                    tools: Some(tools),
+                    response_mime_type: None,
+                    temperature: Some(req.temperature.unwrap_or(0.2)),
+                    max_output_tokens: Some(req.max_output_tokens.unwrap_or(512)),
+                },
                 cancel,
             )
             .await?;
@@ -1065,27 +1076,13 @@ impl GeminiClient {
     }
 
     /// Cancellable variant of [`Self::generate_browser_field_text`] wired to turn barge-in.
-    #[allow(clippy::too_many_arguments)]
     pub async fn generate_browser_field_text_cancellable(
         &self,
-        goal: &str,
-        page_title: &str,
-        page_origin: &str,
-        field_label: &str,
-        field_role: &str,
-        current_value: &str,
+        req: BrowserFieldTextRequest<'_>,
         cancel: &CancellationToken,
     ) -> Result<Option<String>, BrainError> {
         self.orchestrator
-            .generate_browser_field_text_cancellable(
-                goal,
-                page_title,
-                page_origin,
-                field_label,
-                field_role,
-                current_value,
-                cancel,
-            )
+            .generate_browser_field_text_cancellable(req, cancel)
             .await
     }
 
@@ -1116,13 +1113,9 @@ impl GeminiClient {
     }
 
     /// Runs a full streaming Gemini Flash voice turn with optional prompt extras.
-    #[allow(clippy::too_many_arguments)]
     pub async fn run_turn_with_context<F, Fut>(
         &self,
-        user_text: &str,
-        desktop_context: &DesktopContext,
-        prompt_extras: &TurnPromptContext,
-        tools: &[ToolSpec],
+        input: TurnExecutionInput<'_>,
         sentence_tx: Option<mpsc::Sender<String>>,
         cancel: CancellationToken,
         tool_executor: F,
@@ -1132,26 +1125,14 @@ impl GeminiClient {
         Fut: Future<Output = ToolResult> + Send,
     {
         self.orchestrator
-            .run_turn_with_context(
-                user_text,
-                desktop_context,
-                prompt_extras,
-                tools,
-                sentence_tx,
-                cancel,
-                tool_executor,
-            )
+            .run_turn_with_context(input, sentence_tx, cancel, tool_executor)
             .await
     }
 
     /// Runs a full streaming Gemini Flash voice turn using a caller-supplied [`LlmTurnPolicy`].
-    #[allow(clippy::too_many_arguments)]
     pub async fn run_turn_with_policy<F, Fut>(
         &self,
-        user_text: &str,
-        desktop_context: &DesktopContext,
-        prompt_extras: &TurnPromptContext,
-        tools: &[ToolSpec],
+        input: TurnExecutionInput<'_>,
         turn_policy: &LlmTurnPolicy,
         sentence_tx: Option<mpsc::Sender<String>>,
         cancel: CancellationToken,
@@ -1162,18 +1143,20 @@ impl GeminiClient {
         Fut: Future<Output = ToolResult> + Send,
     {
         self.orchestrator
-            .run_turn_with_policy(
-                user_text,
-                desktop_context,
-                prompt_extras,
-                tools,
-                turn_policy,
-                sentence_tx,
-                cancel,
-                tool_executor,
-            )
+            .run_turn_with_policy(input, turn_policy, sentence_tx, cancel, tool_executor)
             .await
     }
+}
+
+struct GenerateContentRequest<'a> {
+    api_key: &'a HeaderValue,
+    model_id: &'a str,
+    system_prompt: &'a str,
+    contents: &'a [Value],
+    tools: Option<Value>,
+    response_mime_type: Option<&'a str>,
+    temperature: Option<f64>,
+    max_output_tokens: Option<u32>,
 }
 
 /// Converts Orca `ToolSpec` declarations into Gemini `tools` JSON (`functionDeclarations`).
@@ -1709,6 +1692,7 @@ mod tests {
         reply_claims_approval_overlay, watch_to_cancel_token, ConversationHistory, HistoryTurn,
         SentenceSplitter, SseParser, DEFAULT_SYSTEM_PROMPT,
     };
+    use crate::brain::types::TurnPromptContext;
     use crate::types::{RiskClass, ToolOrigin};
     use chrono::Local;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -3664,18 +3648,22 @@ mod tests {
 
         let tools = crate::actions::gemini_tool_declarations();
         let (tx, mut rx) = mpsc::channel(8);
+        let desktop_ctx = DesktopContext::default();
+        let prompt_extras = TurnPromptContext {
+            workdirs_hint: Some("~/Work (projects: orca, test)".to_string()),
+            prior_context_hint: None,
+            user_thread_transcripts: Vec::new(),
+            active_browser_origin: None,
+            user_memory: None,
+        };
         let out = client
             .run_turn_with_context(
-                "compile the code in ~/definitely_missing_dir_xyz",
-                &DesktopContext::default(),
-                &TurnPromptContext {
-                    workdirs_hint: Some("~/Work (projects: orca, test)".to_string()),
-                    prior_context_hint: None,
-                    user_thread_transcripts: Vec::new(),
-                    active_browser_origin: None,
-                    user_memory: None,
+                TurnExecutionInput {
+                    user_text: "compile the code in ~/definitely_missing_dir_xyz",
+                    desktop_context: &desktop_ctx,
+                    prompt_extras: &prompt_extras,
+                    tools: &tools,
                 },
-                &tools,
                 Some(tx),
                 CancellationToken::new(),
                 |call| async move {
@@ -4100,12 +4088,16 @@ mod tests {
         let tools = crate::actions::gemini_tool_declarations();
         let (tx, mut rx) = mpsc::channel::<String>(16);
 
+        let desktop_ctx = DesktopContext::default();
+        let prompt_extras = TurnPromptContext::default();
         let out = client
             .run_turn_with_context(
-                "play Shape of You on YouTube in a new tab",
-                &DesktopContext::default(),
-                &TurnPromptContext::default(),
-                &tools,
+                TurnExecutionInput {
+                    user_text: "play Shape of You on YouTube in a new tab",
+                    desktop_context: &desktop_ctx,
+                    prompt_extras: &prompt_extras,
+                    tools: &tools,
+                },
                 Some(tx),
                 CancellationToken::new(),
                 |call| async move {
@@ -5342,12 +5334,16 @@ mod tests {
 
         // Turn A: explicit ordinal allows `file_open` for hits[0].
         let ex_a = Arc::clone(&executed);
+        let desktop_ctx = DesktopContext::default();
+        let prompt_extras = TurnPromptContext::default();
         let out_a = client
             .run_turn_with_context(
-                "Can you play the first one?",
-                &DesktopContext::default(),
-                &TurnPromptContext::default(),
-                &tools,
+                TurnExecutionInput {
+                    user_text: "Can you play the first one?",
+                    desktop_context: &desktop_ctx,
+                    prompt_extras: &prompt_extras,
+                    tools: &tools,
+                },
                 None,
                 CancellationToken::new(),
                 move |call| {
@@ -5404,10 +5400,12 @@ mod tests {
         let ex_b = Arc::clone(&executed);
         let out_b = client
             .run_turn_with_context(
-                "open my resume",
-                &DesktopContext::default(),
-                &TurnPromptContext::default(),
-                &tools,
+                TurnExecutionInput {
+                    user_text: "open my resume",
+                    desktop_context: &desktop_ctx,
+                    prompt_extras: &prompt_extras,
+                    tools: &tools,
+                },
                 Some(tx),
                 CancellationToken::new(),
                 move |call| {
@@ -5464,10 +5462,12 @@ mod tests {
         let ex_c = Arc::clone(&executed);
         let out_c = client
             .run_turn_with_context(
-                "open my resume",
-                &DesktopContext::default(),
-                &TurnPromptContext::default(),
-                &tools,
+                TurnExecutionInput {
+                    user_text: "open my resume",
+                    desktop_context: &desktop_ctx,
+                    prompt_extras: &prompt_extras,
+                    tools: &tools,
+                },
                 Some(tx_c),
                 CancellationToken::new(),
                 move |call| {
@@ -6454,12 +6454,16 @@ mod tests {
         let shared_policy_1 = Arc::new(LlmTurnPolicy::new("find and open my resume", vec![]));
         let exec1 = exec.clone();
         let pol1_exec = Arc::clone(&shared_policy_1);
+        let desktop_ctx = DesktopContext::default();
+        let prompt_extras = TurnPromptContext::default();
         let out1 = client
             .run_turn_with_policy(
-                "find and open my resume",
-                &DesktopContext::default(),
-                &TurnPromptContext::default(),
-                &tools,
+                TurnExecutionInput {
+                    user_text: "find and open my resume",
+                    desktop_context: &desktop_ctx,
+                    prompt_extras: &prompt_extras,
+                    tools: &tools,
+                },
                 &shared_policy_1,
                 None,
                 CancellationToken::new(),
@@ -6497,10 +6501,12 @@ mod tests {
         let pol2_exec = Arc::clone(&shared_policy_2);
         let out2 = client
             .run_turn_with_policy(
-                "find and open my resume",
-                &DesktopContext::default(),
-                &TurnPromptContext::default(),
-                &tools,
+                TurnExecutionInput {
+                    user_text: "find and open my resume",
+                    desktop_context: &desktop_ctx,
+                    prompt_extras: &prompt_extras,
+                    tools: &tools,
+                },
                 &shared_policy_2,
                 None,
                 CancellationToken::new(),
@@ -6730,12 +6736,15 @@ mod tests {
             open_apps: vec!["Alacritty".to_string(), "brave-browser".to_string()],
         };
         let policy = LlmTurnPolicy::new("move me over to workspace two", vec![]);
+        let prompt_extras = TurnPromptContext::default();
         let orch_out = client
             .run_turn_with_policy(
-                "move me over to workspace two",
-                &ctx,
-                &TurnPromptContext::default(),
-                &all_55_specs,
+                TurnExecutionInput {
+                    user_text: "move me over to workspace two",
+                    desktop_context: &ctx,
+                    prompt_extras: &prompt_extras,
+                    tools: &all_55_specs,
+                },
                 &policy,
                 None,
                 CancellationToken::new(),
@@ -6768,12 +6777,14 @@ mod tests {
         // 3: Browser structured JSON field generation (generate_browser_field_text_cancellable).
         let field_out = client
             .generate_browser_field_text_cancellable(
-                "draft a tweet saying Hello world",
-                "Home / X",
-                "https://x.com",
-                "Post text",
-                "textbox",
-                "",
+                BrowserFieldTextRequest {
+                    goal: "draft a tweet saying Hello world",
+                    page_title: "Home / X",
+                    page_origin: "https://x.com",
+                    field_label: "Post text",
+                    field_role: "textbox",
+                    current_value: "",
+                },
                 &cancel,
             )
             .await

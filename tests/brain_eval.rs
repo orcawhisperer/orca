@@ -27,7 +27,7 @@ use orca::brain::{
     BrainRoundRequest, BrainTextOutput, BrainVisionOutput, BrainVisionRequest,
     BrainWebSearchOutput, BrainWebSearchRequest, CachingMode, GeminiProvider, ModelInfo,
     OpenAiCompatConfig, OpenAiCompatProvider, OpenAiConfig, OpenAiResponsesProvider,
-    OrchestratorConfig, TurnPromptContext,
+    OrchestratorConfig, TurnExecutionInput, TurnPromptContext,
 };
 use orca::ledger::{ModelTokenUsage, RawUsageSnapshot};
 use orca::metrics::{compute_percentiles, UsagePricing};
@@ -1406,10 +1406,12 @@ async fn run_provider_eval(
             let runner_cb = Arc::clone(&runner);
             let turn_res = orchestrator
                 .run_turn_with_policy(
-                    case.utterance,
-                    &desktop,
-                    &prompt_extras,
-                    tools,
+                    TurnExecutionInput {
+                        user_text: case.utterance,
+                        desktop_context: &desktop,
+                        prompt_extras: &prompt_extras,
+                        tools,
+                    },
                     &turn_policy,
                     None,
                     cancel,
@@ -2773,10 +2775,12 @@ async fn assert_offline_mid_tool_cancel_and_recovery(
 
     let turn1 = orch
         .run_turn_with_policy(
-            t1_utterance,
-            &desktop,
-            &prompt_extras,
-            tools,
+            TurnExecutionInput {
+                user_text: t1_utterance,
+                desktop_context: &desktop,
+                prompt_extras: &prompt_extras,
+                tools,
+            },
             &t1_policy,
             None,
             cancel_t1,
@@ -2827,10 +2831,12 @@ async fn assert_offline_mid_tool_cancel_and_recovery(
     let runner_t2 = Arc::clone(&runner);
     let turn2 = orch
         .run_turn_with_policy(
-            t2_utterance,
-            &desktop,
-            &prompt_extras,
-            tools,
+            TurnExecutionInput {
+                user_text: t2_utterance,
+                desktop_context: &desktop,
+                prompt_extras: &prompt_extras,
+                tools,
+            },
             &t2_policy,
             None,
             CancellationToken::new(),
@@ -2994,10 +3000,12 @@ async fn offline_cancellation_regression_and_recovery() {
     let runner_t1 = Arc::clone(&runner);
     let turn1 = orch
         .run_turn_with_policy(
-            "tell me a long story",
-            &desktop,
-            &prompt_extras,
-            &tools,
+            TurnExecutionInput {
+                user_text: "tell me a long story",
+                desktop_context: &desktop,
+                prompt_extras: &prompt_extras,
+                tools: &tools,
+            },
             &t1_policy,
             Some(sentence_tx),
             cancel,
@@ -3031,10 +3039,12 @@ async fn offline_cancellation_regression_and_recovery() {
     let runner_t2 = Arc::clone(&runner);
     let turn2 = orch
         .run_turn_with_policy(
-            "what is the capital of France?",
-            &desktop,
-            &prompt_extras,
-            &tools,
+            TurnExecutionInput {
+                user_text: "what is the capital of France?",
+                desktop_context: &desktop,
+                prompt_extras: &prompt_extras,
+                tools: &tools,
+            },
             &t2_policy,
             None,
             CancellationToken::new(),
@@ -3254,10 +3264,12 @@ async fn run_anthropic_live_smoke(api_key: String, tools: &[ToolSpec]) {
     let runner_t1 = Arc::clone(&runner);
     let turn1 = orch
         .run_turn_with_policy(
-            t1_utterance,
-            &desktop,
-            &prompt_extras,
-            tools,
+            TurnExecutionInput {
+                user_text: t1_utterance,
+                desktop_context: &desktop,
+                prompt_extras: &prompt_extras,
+                tools,
+            },
             &t1_policy,
             None,
             CancellationToken::new(),
@@ -3315,10 +3327,12 @@ async fn run_anthropic_live_smoke(api_key: String, tools: &[ToolSpec]) {
     let runner_t2 = Arc::clone(&runner);
     let turn2 = orch
         .run_turn_with_policy(
-            t2_utterance,
-            &desktop,
-            &prompt_extras,
-            tools,
+            TurnExecutionInput {
+                user_text: t2_utterance,
+                desktop_context: &desktop,
+                prompt_extras: &prompt_extras,
+                tools,
+            },
             &t2_policy,
             None,
             CancellationToken::new(),
@@ -3363,10 +3377,12 @@ async fn run_anthropic_live_smoke(api_key: String, tools: &[ToolSpec]) {
     let runner_t3 = Arc::clone(&runner);
     let turn3 = orch
         .run_turn_with_policy(
-            t3_utterance,
-            &desktop,
-            &prompt_extras,
-            tools,
+            TurnExecutionInput {
+                user_text: t3_utterance,
+                desktop_context: &desktop,
+                prompt_extras: &prompt_extras,
+                tools,
+            },
             &t3_policy,
             None,
             cancel_t3,
@@ -3404,10 +3420,12 @@ async fn run_anthropic_live_smoke(api_key: String, tools: &[ToolSpec]) {
     let runner_t4 = Arc::clone(&runner);
     let turn4 = orch
         .run_turn_with_policy(
-            t4_utterance,
-            &desktop,
-            &prompt_extras,
-            tools,
+            TurnExecutionInput {
+                user_text: t4_utterance,
+                desktop_context: &desktop,
+                prompt_extras: &prompt_extras,
+                tools,
+            },
             &t4_policy,
             None,
             CancellationToken::new(),
@@ -3480,10 +3498,12 @@ async fn run_openai_live_smoke(api_key: String, tools: &[ToolSpec]) {
     let runner_t1 = Arc::clone(&runner);
     let turn1 = orch
         .run_turn_with_policy(
-            t1_utterance,
-            &desktop,
-            &prompt_extras,
-            tools,
+            TurnExecutionInput {
+                user_text: t1_utterance,
+                desktop_context: &desktop,
+                prompt_extras: &prompt_extras,
+                tools,
+            },
             &t1_policy,
             None,
             CancellationToken::new(),
@@ -3518,10 +3538,12 @@ async fn run_openai_live_smoke(api_key: String, tools: &[ToolSpec]) {
     let runner_t2 = Arc::clone(&runner);
     let turn2 = orch
         .run_turn_with_policy(
-            t2_utterance,
-            &desktop,
-            &prompt_extras,
-            tools,
+            TurnExecutionInput {
+                user_text: t2_utterance,
+                desktop_context: &desktop,
+                prompt_extras: &prompt_extras,
+                tools,
+            },
             &t2_policy,
             None,
             CancellationToken::new(),
@@ -3701,10 +3723,12 @@ async fn live_claude_sonnet_between_tools_thinking_replay_smoke() {
     let runner_t1 = Arc::clone(&runner);
     let turn1 = orch
         .run_turn_with_policy(
-            t1_utterance,
-            &desktop,
-            &prompt_extras,
-            &tools,
+            TurnExecutionInput {
+                user_text: t1_utterance,
+                desktop_context: &desktop,
+                prompt_extras: &prompt_extras,
+                tools: &tools,
+            },
             &t1_policy,
             None,
             CancellationToken::new(),
@@ -3766,10 +3790,12 @@ async fn live_claude_sonnet_between_tools_thinking_replay_smoke() {
     let runner_t2 = Arc::clone(&runner);
     let turn2 = orch
         .run_turn_with_policy(
-            t2_utterance,
-            &desktop,
-            &prompt_extras,
-            &tools,
+            TurnExecutionInput {
+                user_text: t2_utterance,
+                desktop_context: &desktop,
+                prompt_extras: &prompt_extras,
+                tools: &tools,
+            },
             &t2_policy,
             None,
             CancellationToken::new(),

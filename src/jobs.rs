@@ -339,14 +339,16 @@ impl JobManager {
 
         Self::from_connection(
             conn,
-            Some(db_path.to_path_buf()),
-            cfg,
-            retention_days,
-            adapters,
-            None,
-            None,
-            recover_orphans,
-            CANCEL_WAIT_TIMEOUT,
+            JobManagerOptions {
+                db_path: Some(db_path.to_path_buf()),
+                cfg,
+                retention_days,
+                adapters,
+                home_dir_override: None,
+                worktrees_root_override: None,
+                recover_orphans,
+                cancel_wait_timeout: CANCEL_WAIT_TIMEOUT,
+            },
         )
     }
 
@@ -359,14 +361,16 @@ impl JobManager {
         configure_and_migrate(&mut conn, false)?;
         Self::from_connection(
             conn,
-            None,
-            cfg,
-            0,
-            adapters,
-            None,
-            None,
-            true,
-            CANCEL_WAIT_TIMEOUT,
+            JobManagerOptions {
+                db_path: None,
+                cfg,
+                retention_days: 0,
+                adapters,
+                home_dir_override: None,
+                worktrees_root_override: None,
+                recover_orphans: true,
+                cancel_wait_timeout: CANCEL_WAIT_TIMEOUT,
+            },
         )
     }
 
@@ -381,14 +385,16 @@ impl JobManager {
         configure_and_migrate(&mut conn, false)?;
         Self::from_connection(
             conn,
-            None,
-            cfg,
-            0,
-            adapters,
-            Some(home_dir),
-            None,
-            true,
-            CANCEL_WAIT_TIMEOUT,
+            JobManagerOptions {
+                db_path: None,
+                cfg,
+                retention_days: 0,
+                adapters,
+                home_dir_override: Some(home_dir),
+                worktrees_root_override: None,
+                recover_orphans: true,
+                cancel_wait_timeout: CANCEL_WAIT_TIMEOUT,
+            },
         )
     }
 
@@ -404,29 +410,33 @@ impl JobManager {
         configure_and_migrate(&mut conn, false)?;
         Self::from_connection(
             conn,
-            None,
-            cfg,
-            0,
-            adapters,
-            Some(home_dir),
-            Some(worktrees_root),
-            true,
-            CANCEL_WAIT_TIMEOUT,
+            JobManagerOptions {
+                db_path: None,
+                cfg,
+                retention_days: 0,
+                adapters,
+                home_dir_override: Some(home_dir),
+                worktrees_root_override: Some(worktrees_root),
+                recover_orphans: true,
+                cancel_wait_timeout: CANCEL_WAIT_TIMEOUT,
+            },
         )
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn from_connection(
         conn: Connection,
-        db_path: Option<PathBuf>,
-        cfg: JobsConfig,
-        retention_days: u32,
-        adapters: Vec<Arc<dyn HarnessAdapter>>,
-        home_dir_override: Option<PathBuf>,
-        worktrees_root_override: Option<PathBuf>,
-        recover_orphans: bool,
-        cancel_wait_timeout: Duration,
+        opts: JobManagerOptions,
     ) -> Result<(Self, mpsc::Receiver<JobEvent>), JobError> {
+        let JobManagerOptions {
+            db_path,
+            cfg,
+            retention_days,
+            adapters,
+            home_dir_override,
+            worktrees_root_override,
+            recover_orphans,
+            cancel_wait_timeout,
+        } = opts;
         if recover_orphans {
             let wt_root = worktrees_root_override
                 .clone()
@@ -582,17 +592,17 @@ impl JobManager {
         )?;
 
         let title = derive_job_title(goal);
-        self.start_job_execution(
+        self.start_job_execution(JobExecutionSpec {
             adapter,
             title,
-            goal.to_string(),
+            goal: goal.to_string(),
             workdir,
-            req.mode,
-            req.effort,
-            None,
+            mode: req.mode,
+            effort: req.effort,
+            resume_conversation_id: None,
             fallback_note,
-            None,
-        )
+            parent_worktree_transfer: None,
+        })
         .await
     }
 
@@ -684,33 +694,32 @@ impl JobManager {
         };
 
         let title = derive_followup_title(&target.job.title, msg);
-        self.start_job_execution(
+        self.start_job_execution(JobExecutionSpec {
             adapter,
             title,
-            msg.to_string(),
+            goal: msg.to_string(),
             workdir,
-            target.job.mode,
-            target.job.effort,
-            Some(valid_conv_id),
-            None,
-            parent_wt_transfer,
-        )
+            mode: target.job.mode,
+            effort: target.job.effort,
+            resume_conversation_id: Some(valid_conv_id),
+            fallback_note: None,
+            parent_worktree_transfer: parent_wt_transfer,
+        })
         .await
     }
 
-    #[allow(clippy::too_many_arguments)]
-    async fn start_job_execution(
-        &self,
-        adapter: Arc<dyn HarnessAdapter>,
-        title: String,
-        goal: String,
-        workdir: PathBuf,
-        mode: JobMode,
-        effort: JobEffort,
-        resume_conversation_id: Option<String>,
-        fallback_note: Option<String>,
-        parent_worktree_transfer: Option<ParentWorktreeTransfer>,
-    ) -> Result<JobSummary, JobError> {
+    async fn start_job_execution(&self, spec: JobExecutionSpec) -> Result<JobSummary, JobError> {
+        let JobExecutionSpec {
+            adapter,
+            title,
+            goal,
+            workdir,
+            mode,
+            effort,
+            resume_conversation_id,
+            fallback_note,
+            parent_worktree_transfer,
+        } = spec;
         let max_concurrent = self.inner.cfg.max_concurrent.max(1);
         let job_id = uuid::Uuid::new_v4().to_string();
         let cancel = CancellationToken::new();
@@ -1041,15 +1050,17 @@ impl JobManager {
                     Ok(wt_outcome) => {
                         let detail_res = self.finalize_job_row(
                             &job_id,
-                            JobStatus::Completed,
-                            conv_id.as_deref(),
-                            &steps,
-                            Some(&summary_text),
-                            Some(&full_resp),
-                            None,
-                            &finished_utc,
-                            duration_ms,
-                            &wt_outcome,
+                            JobFinalization {
+                                status: JobStatus::Completed,
+                                conversation_id: conv_id.as_deref(),
+                                steps: &steps,
+                                summary: Some(&summary_text),
+                                full_response: Some(&full_resp),
+                                error_text: None,
+                                finished_at_utc: &finished_utc,
+                                duration_ms,
+                                wt: &wt_outcome,
+                            },
                         );
                         guard.release_now();
                         if let Ok(detail) = detail_res {
@@ -1059,17 +1070,20 @@ impl JobManager {
                     }
                     Err(tamper_err) => {
                         let err_text = truncate_chars(&tamper_err, 512);
+                        let wt_none = WorktreeFinalization::none(true);
                         let detail_res = self.finalize_job_row(
                             &job_id,
-                            JobStatus::Failed,
-                            conv_id.as_deref(),
-                            &steps,
-                            None,
-                            None,
-                            Some(&err_text),
-                            &finished_utc,
-                            duration_ms,
-                            &WorktreeFinalization::none(true),
+                            JobFinalization {
+                                status: JobStatus::Failed,
+                                conversation_id: conv_id.as_deref(),
+                                steps: &steps,
+                                summary: None,
+                                full_response: None,
+                                error_text: Some(&err_text),
+                                finished_at_utc: &finished_utc,
+                                duration_ms,
+                                wt: &wt_none,
+                            },
                         );
                         guard.release_now();
                         if let Ok(detail) = detail_res {
@@ -1095,15 +1109,17 @@ impl JobManager {
 
                 let detail_res = self.finalize_job_row(
                     &job_id,
-                    JobStatus::Cancelled,
-                    streamed_conv_id.as_deref(),
-                    &streamed_steps,
-                    None,
-                    None,
-                    Some("Cancelled by user"),
-                    &finished_utc,
-                    elapsed_ms,
-                    &wt_outcome,
+                    JobFinalization {
+                        status: JobStatus::Cancelled,
+                        conversation_id: streamed_conv_id.as_deref(),
+                        steps: &streamed_steps,
+                        summary: None,
+                        full_response: None,
+                        error_text: Some("Cancelled by user"),
+                        finished_at_utc: &finished_utc,
+                        duration_ms: elapsed_ms,
+                        wt: &wt_outcome,
+                    },
                 );
                 guard.release_now();
                 if let Ok(detail) = detail_res {
@@ -1129,15 +1145,17 @@ impl JobManager {
                 let err_text = truncate_chars(&extra_err.unwrap_or_else(|| err.to_string()), 512);
                 let detail_res = self.finalize_job_row(
                     &job_id,
-                    JobStatus::Failed,
-                    streamed_conv_id.as_deref(),
-                    &streamed_steps,
-                    None,
-                    None,
-                    Some(&err_text),
-                    &finished_utc,
-                    elapsed_ms,
-                    &wt_outcome,
+                    JobFinalization {
+                        status: JobStatus::Failed,
+                        conversation_id: streamed_conv_id.as_deref(),
+                        steps: &streamed_steps,
+                        summary: None,
+                        full_response: None,
+                        error_text: Some(&err_text),
+                        finished_at_utc: &finished_utc,
+                        duration_ms: elapsed_ms,
+                        wt: &wt_outcome,
+                    },
                 );
                 guard.release_now();
                 if let Ok(detail) = detail_res {
@@ -2241,20 +2259,22 @@ impl JobManager {
         query_job_summary(&conn, job_id)
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn finalize_job_row(
         &self,
         job_id: &str,
-        status: JobStatus,
-        conversation_id: Option<&str>,
-        steps: &[JobStep],
-        summary: Option<&str>,
-        full_response: Option<&str>,
-        error_text: Option<&str>,
-        finished_at_utc: &str,
-        duration_ms: i64,
-        wt: &WorktreeFinalization,
+        fin: JobFinalization<'_>,
     ) -> Result<JobDetail, JobError> {
+        let JobFinalization {
+            status,
+            conversation_id,
+            steps,
+            summary,
+            full_response,
+            error_text,
+            finished_at_utc,
+            duration_ms,
+            wt,
+        } = fin;
         let steps_json = serde_json::to_string(steps)?;
         let conn = self.inner.conn.lock().map_err(|_| JobError::LockPoisoned)?;
         if wt.clear_worktree_refs {
@@ -2337,6 +2357,41 @@ impl JobManager {
 struct ParentWorktreeTransfer {
     parent_job_id: String,
     handle: WorktreeHandle,
+}
+
+struct JobManagerOptions {
+    db_path: Option<PathBuf>,
+    cfg: JobsConfig,
+    retention_days: u32,
+    adapters: Vec<Arc<dyn HarnessAdapter>>,
+    home_dir_override: Option<PathBuf>,
+    worktrees_root_override: Option<PathBuf>,
+    recover_orphans: bool,
+    cancel_wait_timeout: Duration,
+}
+
+struct JobExecutionSpec {
+    adapter: Arc<dyn HarnessAdapter>,
+    title: String,
+    goal: String,
+    workdir: PathBuf,
+    mode: JobMode,
+    effort: JobEffort,
+    resume_conversation_id: Option<String>,
+    fallback_note: Option<String>,
+    parent_worktree_transfer: Option<ParentWorktreeTransfer>,
+}
+
+struct JobFinalization<'a> {
+    status: JobStatus,
+    conversation_id: Option<&'a str>,
+    steps: &'a [JobStep],
+    summary: Option<&'a str>,
+    full_response: Option<&'a str>,
+    error_text: Option<&'a str>,
+    finished_at_utc: &'a str,
+    duration_ms: i64,
+    wt: &'a WorktreeFinalization,
 }
 
 struct WorktreeFinalization {
@@ -4059,14 +4114,16 @@ mod tests {
         configure_and_migrate(&mut conn, false).unwrap();
         let (mgr, _rx) = JobManager::from_connection(
             conn,
-            None,
-            cfg_for_home(&home),
-            0,
-            vec![adapter],
-            Some(home.clone()),
-            None,
-            true,
-            Duration::from_millis(120),
+            JobManagerOptions {
+                db_path: None,
+                cfg: cfg_for_home(&home),
+                retention_days: 0,
+                adapters: vec![adapter],
+                home_dir_override: Some(home.clone()),
+                worktrees_root_override: None,
+                recover_orphans: true,
+                cancel_wait_timeout: Duration::from_millis(120),
+            },
         )
         .unwrap();
 
@@ -5629,14 +5686,16 @@ mod tests {
         configure_and_migrate(&mut conn, true).unwrap();
         let (mgr, _rx) = JobManager::from_connection(
             conn,
-            Some(db_path.clone()),
-            cfg,
-            0,
-            vec![Arc::new(MockAdapter::new("conv-restart"))],
-            Some(home.clone()),
-            Some(wt_root.clone()),
-            true,
-            CANCEL_WAIT_TIMEOUT,
+            JobManagerOptions {
+                db_path: Some(db_path.clone()),
+                cfg,
+                retention_days: 0,
+                adapters: vec![Arc::new(MockAdapter::new("conv-restart"))],
+                home_dir_override: Some(home.clone()),
+                worktrees_root_override: Some(wt_root.clone()),
+                recover_orphans: true,
+                cancel_wait_timeout: CANCEL_WAIT_TIMEOUT,
+            },
         )
         .unwrap();
 

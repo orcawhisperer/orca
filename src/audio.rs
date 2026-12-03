@@ -1997,33 +1997,47 @@ pub fn inspect_aec_readiness(
     let pactl_sources_out =
         run_pactl_with_timeout(&["list", "short", "sources"], Duration::from_secs(2));
 
-    build_aec_readiness_report(
+    build_aec_readiness_report(AecReadinessInputs {
         echo_cancel_module_installed,
         webrtc_aec_spa_installed,
         opt_in_config_path,
         opt_in_config_present,
-        pactl_info_out.as_deref(),
-        pactl_sources_out.as_deref(),
+        pactl_info_stdout: pactl_info_out.as_deref(),
+        pactl_sources_stdout: pactl_sources_out.as_deref(),
         capture_target,
         models_dir,
         wake_model_name,
-    )
+    })
+}
+
+/// Inputs to [`build_aec_readiness_report`] for deterministic PipeWire AEC readiness evaluation.
+#[derive(Debug, Clone)]
+pub struct AecReadinessInputs<'a> {
+    pub echo_cancel_module_installed: bool,
+    pub webrtc_aec_spa_installed: bool,
+    pub opt_in_config_path: PathBuf,
+    pub opt_in_config_present: bool,
+    pub pactl_info_stdout: Option<&'a str>,
+    pub pactl_sources_stdout: Option<&'a str>,
+    pub capture_target: Option<&'a str>,
+    pub models_dir: &'a Path,
+    pub wake_model_name: Option<&'a str>,
 }
 
 /// Pure, deterministic builder for [`AecReadinessReport`] (used by [`inspect_aec_readiness`] and
 /// unit tests without touching `~/.config/` or spawning `pactl`).
-#[allow(clippy::too_many_arguments)]
-pub fn build_aec_readiness_report(
-    echo_cancel_module_installed: bool,
-    webrtc_aec_spa_installed: bool,
-    opt_in_config_path: PathBuf,
-    opt_in_config_present: bool,
-    pactl_info_stdout: Option<&str>,
-    pactl_sources_stdout: Option<&str>,
-    capture_target: Option<&str>,
-    models_dir: &Path,
-    wake_model_name: Option<&str>,
-) -> AecReadinessReport {
+pub fn build_aec_readiness_report(inputs: AecReadinessInputs<'_>) -> AecReadinessReport {
+    let AecReadinessInputs {
+        echo_cancel_module_installed,
+        webrtc_aec_spa_installed,
+        opt_in_config_path,
+        opt_in_config_present,
+        pactl_info_stdout,
+        pactl_sources_stdout,
+        capture_target,
+        models_dir,
+        wake_model_name,
+    } = inputs;
     let pactl_available = pactl_info_stdout.is_some() || pactl_sources_stdout.is_some();
     let (default_sink, default_source) = pactl_info_stdout
         .map(parse_pactl_info)
@@ -3965,17 +3979,19 @@ Default Source: omarchy_asahi_mic
         std::fs::write(models_dir.join("embedding_model.onnx"), b"stub").unwrap();
         std::fs::write(models_dir.join("hey_orca.onnx"), b"stub").unwrap();
 
-        let ready = build_aec_readiness_report(
-            true,
-            true,
-            PathBuf::from("/home/orca/.config/pipewire/pipewire.conf.d/60-orca-aec.conf"),
-            true,
-            Some(info),
-            Some(sources_raw),
-            Some("orca_aec_source"),
-            &models_dir,
-            Some("hey_orca.onnx"),
-        );
+        let ready = build_aec_readiness_report(AecReadinessInputs {
+            echo_cancel_module_installed: true,
+            webrtc_aec_spa_installed: true,
+            opt_in_config_path: PathBuf::from(
+                "/home/orca/.config/pipewire/pipewire.conf.d/60-orca-aec.conf",
+            ),
+            opt_in_config_present: true,
+            pactl_info_stdout: Some(info),
+            pactl_sources_stdout: Some(sources_raw),
+            capture_target: Some("orca_aec_source"),
+            models_dir: &models_dir,
+            wake_model_name: Some("hey_orca.onnx"),
+        });
         assert!(ready.pactl_available);
         assert!(ready.asahi_convolver_detected);
         assert!(ready.aec_source_active);
@@ -3992,17 +4008,19 @@ Default Source: omarchy_asahi_mic
 
         // Missing config + missing capture_target + missing wake model yields actionable steps.
         std::fs::remove_file(models_dir.join("hey_orca.onnx")).unwrap();
-        let not_ready = build_aec_readiness_report(
-            true,
-            true,
-            PathBuf::from("/home/orca/.config/pipewire/pipewire.conf.d/60-orca-aec.conf"),
-            false,
-            Some(info),
-            Some("55\taudio_effect.j316-convolver.monitor\tPipeWire\tfloat32le 6ch 48000Hz\tSUSPENDED\n61\tomarchy_asahi_mic\tPipeWire\tfloat32le 2ch 48000Hz\tRUNNING\n"),
-            None,
-            &models_dir,
-            None,
-        );
+        let not_ready = build_aec_readiness_report(AecReadinessInputs {
+            echo_cancel_module_installed: true,
+            webrtc_aec_spa_installed: true,
+            opt_in_config_path: PathBuf::from(
+                "/home/orca/.config/pipewire/pipewire.conf.d/60-orca-aec.conf",
+            ),
+            opt_in_config_present: false,
+            pactl_info_stdout: Some(info),
+            pactl_sources_stdout: Some("55\taudio_effect.j316-convolver.monitor\tPipeWire\tfloat32le 6ch 48000Hz\tSUSPENDED\n61\tomarchy_asahi_mic\tPipeWire\tfloat32le 2ch 48000Hz\tRUNNING\n"),
+            capture_target: None,
+            models_dir: &models_dir,
+            wake_model_name: None,
+        });
         assert!(not_ready.asahi_convolver_detected);
         assert!(!not_ready.aec_source_active);
         assert!(!not_ready.capture_target_uses_aec);
@@ -4031,17 +4049,21 @@ Default Source: omarchy_asahi_mic
 
         // Mismatched capture_target containing "aec" MUST NOT mark ready_for_aec_capture = true
         // when detected_aec_sources contains a different source name!
-        let mismatch = build_aec_readiness_report(
-            true,
-            true,
-            PathBuf::from("/home/orca/.config/pipewire/pipewire.conf.d/60-orca-aec.conf"),
-            true,
-            Some(info),
-            Some("72\tother_aec_source\tPipeWire\tfloat32le 1ch 48000Hz\tIDLE\n"),
-            Some("orca_aec_source"),
-            &models_dir,
-            Some("hey_orca.onnx"),
-        );
+        let mismatch = build_aec_readiness_report(AecReadinessInputs {
+            echo_cancel_module_installed: true,
+            webrtc_aec_spa_installed: true,
+            opt_in_config_path: PathBuf::from(
+                "/home/orca/.config/pipewire/pipewire.conf.d/60-orca-aec.conf",
+            ),
+            opt_in_config_present: true,
+            pactl_info_stdout: Some(info),
+            pactl_sources_stdout: Some(
+                "72\tother_aec_source\tPipeWire\tfloat32le 1ch 48000Hz\tIDLE\n",
+            ),
+            capture_target: Some("orca_aec_source"),
+            models_dir: &models_dir,
+            wake_model_name: Some("hey_orca.onnx"),
+        });
         assert!(mismatch.aec_source_active);
         assert_eq!(mismatch.detected_aec_sources, vec!["other_aec_source"]);
         assert!(!mismatch.capture_target_uses_aec);
@@ -4052,17 +4074,19 @@ Default Source: omarchy_asahi_mic
             .any(|s| s.contains("other_aec_source")));
 
         // Case-insensitive exact match against a detected AEC source succeeds.
-        let case_match = build_aec_readiness_report(
-            true,
-            true,
-            PathBuf::from("/home/orca/.config/pipewire/pipewire.conf.d/60-orca-aec.conf"),
-            true,
-            Some(info),
-            Some(sources_raw),
-            Some("ORCA_AEC_SOURCE"),
-            &models_dir,
-            Some("hey_orca.onnx"),
-        );
+        let case_match = build_aec_readiness_report(AecReadinessInputs {
+            echo_cancel_module_installed: true,
+            webrtc_aec_spa_installed: true,
+            opt_in_config_path: PathBuf::from(
+                "/home/orca/.config/pipewire/pipewire.conf.d/60-orca-aec.conf",
+            ),
+            opt_in_config_present: true,
+            pactl_info_stdout: Some(info),
+            pactl_sources_stdout: Some(sources_raw),
+            capture_target: Some("ORCA_AEC_SOURCE"),
+            models_dir: &models_dir,
+            wake_model_name: Some("hey_orca.onnx"),
+        });
         assert!(case_match.capture_target_uses_aec);
         assert!(case_match.ready_for_aec_capture);
 

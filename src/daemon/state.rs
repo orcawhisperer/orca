@@ -74,6 +74,7 @@ use orca::events::CrashTriageTracker;
 use orca::files::FileIndex;
 use orca::harness::sandbox::scrub_child_env_for_harness;
 use orca::harness::SandboxConfig;
+use orca::ipc::{DaemonStatus, IpcResponse, IPC_PROTOCOL_VERSION};
 use orca::jobs::JobManager;
 use orca::ledger::Ledger;
 use orca::memory::{RoutineStore, TimerManager};
@@ -82,14 +83,15 @@ use orca::metrics::{
 };
 use orca::proc::{register_extra_scrubbed_env_var, tokio_command};
 use orca::types::{
-    BrainConfig, BrainProviderKind, Config, DaemonStatus, GeminiConfig, GlowMode, IpcResponse,
-    JobDetail, JobSummary, ToolSpec, TtsEngine, IPC_PROTOCOL_VERSION,
+    BrainConfig, BrainProviderKind, Config, GeminiConfig, GlowMode, JobDetail, JobSummary,
+    ToolSpec, TtsEngine,
 };
 use orca::ui_state::{UiBrainOption, UiStatePublisher, MAX_RECENT_JOBS};
 use orca::wake::{SileroVadSession, WakeController};
 
 use super::bridges::{
-    spawn_background_embed_sync, DaemonBrowserApprovalRequester, PendingBrowserApprovals,
+    spawn_background_embed_sync, DaemonBrowserApprovalRequester, EmbedSyncRequest,
+    PendingBrowserApprovals,
 };
 use super::file_surfaces::RecentFileSearchContext;
 use super::input::{ActiveTurn, PttSessionManager, SubmapController, WakeHoldState};
@@ -336,18 +338,21 @@ pub(crate) fn reset_in_memory_thread_state(
     ui.update_thread_state(0, None);
 }
 
-#[allow(clippy::too_many_arguments)]
+pub(crate) struct SwapBrainLiveCtx<'a> {
+    pub(crate) brain_runtime: &'a Arc<RwLock<BrainRuntime>>,
+    pub(crate) live_config: &'a Arc<RwLock<Arc<Config>>>,
+    pub(crate) startup_brain_cfg: &'a BrainConfig,
+    pub(crate) startup_gemini_api_key: Option<&'a str>,
+    pub(crate) custom_startup_brain: Option<&'a (BrainProviderKind, String)>,
+    pub(crate) config_path: &'a Path,
+    pub(crate) thread_expiry_cancel: &'a Arc<Mutex<Option<CancellationToken>>>,
+    pub(crate) session: &'a Arc<Mutex<SessionService>>,
+    pub(crate) last_file_results: &'a Arc<Mutex<Option<RecentFileSearchContext>>>,
+    pub(crate) ui: &'a Arc<UiStatePublisher>,
+}
+
 pub(crate) async fn swap_brain_live_with_env<F>(
-    brain_runtime: &Arc<RwLock<BrainRuntime>>,
-    live_config: &Arc<RwLock<Arc<Config>>>,
-    startup_brain_cfg: &BrainConfig,
-    startup_gemini_api_key: Option<&str>,
-    custom_startup_brain: Option<&(BrainProviderKind, String)>,
-    config_path: &Path,
-    thread_expiry_cancel: &Arc<Mutex<Option<CancellationToken>>>,
-    session: &Arc<Mutex<SessionService>>,
-    last_file_results: &Arc<Mutex<Option<RecentFileSearchContext>>>,
-    ui: &Arc<UiStatePublisher>,
+    ctx: SwapBrainLiveCtx<'_>,
     provider_raw: &str,
     model_raw: &str,
     get_env: F,
@@ -355,6 +360,18 @@ pub(crate) async fn swap_brain_live_with_env<F>(
 where
     F: Fn(&str) -> Option<String>,
 {
+    let SwapBrainLiveCtx {
+        brain_runtime,
+        live_config,
+        startup_brain_cfg,
+        startup_gemini_api_key,
+        custom_startup_brain,
+        config_path,
+        thread_expiry_cancel,
+        session,
+        last_file_results,
+        ui,
+    } = ctx;
     let provider_kind = match BrainProviderKind::from_str(provider_raw) {
         Ok(kind) => kind,
         Err(err) => return IpcResponse::Error { message: err },
@@ -698,17 +715,19 @@ impl DaemonState {
         }
         let cfg = self.config_snapshot();
         let _ = spawn_background_embed_sync(
-            Arc::clone(&self.storage.embedder),
             Arc::clone(&self.storage.embed_sync_busy),
-            self.shutdown.clone(),
-            Arc::clone(&self.shutdown_cancel),
-            Some(Arc::clone(file_index)),
-            cfg.embeddings.max_embedded_files,
-            batch_limit,
-            None,
-            0,
-            0,
-            log_unchanged_as_info,
+            EmbedSyncRequest {
+                embedder: Arc::clone(&self.storage.embedder),
+                shutdown: self.shutdown.clone(),
+                shutdown_cancel: Arc::clone(&self.shutdown_cancel),
+                file_index: Some(Arc::clone(file_index)),
+                max_embedded_files: cfg.embeddings.max_embedded_files,
+                file_batch_limit: batch_limit,
+                ledger: None,
+                max_embedded_memories: 0,
+                ledger_batch_limit: 0,
+                log_unchanged_as_info,
+            },
         );
     }
 
@@ -718,17 +737,19 @@ impl DaemonState {
         }
         let cfg = self.config_snapshot();
         let _ = spawn_background_embed_sync(
-            Arc::clone(&self.storage.embedder),
             Arc::clone(&self.storage.embed_sync_busy),
-            self.shutdown.clone(),
-            Arc::clone(&self.shutdown_cancel),
-            None,
-            0,
-            0,
-            Some(self.storage.ledger.clone()),
-            cfg.embeddings.max_embedded_memories,
-            batch_limit,
-            log_unchanged_as_info,
+            EmbedSyncRequest {
+                embedder: Arc::clone(&self.storage.embedder),
+                shutdown: self.shutdown.clone(),
+                shutdown_cancel: Arc::clone(&self.shutdown_cancel),
+                file_index: None,
+                max_embedded_files: 0,
+                file_batch_limit: 0,
+                ledger: Some(self.storage.ledger.clone()),
+                max_embedded_memories: cfg.embeddings.max_embedded_memories,
+                ledger_batch_limit: batch_limit,
+                log_unchanged_as_info,
+            },
         );
     }
 
@@ -1155,16 +1176,18 @@ impl DaemonState {
     ) -> IpcResponse {
         let _swap_guard = self.config_swap_lock.lock().await;
         swap_brain_live_with_env(
-            &self.brain.brain_runtime,
-            &self.live_config,
-            &self.brain.startup_brain_cfg,
-            self.brain.startup_gemini_api_key.as_deref(),
-            self.brain.custom_startup_brain.as_ref(),
-            &self.active_config_path,
-            &self.brain.thread_expiry_cancel,
-            &self.brain.session,
-            &self.brain.last_file_results,
-            &self.ui.publisher,
+            SwapBrainLiveCtx {
+                brain_runtime: &self.brain.brain_runtime,
+                live_config: &self.live_config,
+                startup_brain_cfg: &self.brain.startup_brain_cfg,
+                startup_gemini_api_key: self.brain.startup_gemini_api_key.as_deref(),
+                custom_startup_brain: self.brain.custom_startup_brain.as_ref(),
+                config_path: &self.active_config_path,
+                thread_expiry_cancel: &self.brain.thread_expiry_cancel,
+                session: &self.brain.session,
+                last_file_results: &self.brain.last_file_results,
+                ui: &self.ui.publisher,
+            },
             provider.as_str(),
             &model,
             |k| std::env::var(k).ok(),

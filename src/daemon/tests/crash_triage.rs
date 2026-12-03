@@ -114,15 +114,20 @@ async fn crash_triage_decision_scoring_suppresses_noise_surfaces_high_severity_a
 
     // Self-process gate spends 0 API calls.
     let (self_resp, _) = ingest_crash_notification_with_fetcher(
-        &tracker,
-        &noise_client,
-        &surfaces,
-        &ui,
-        &shutdown,
-        100,
-        "orcad",
-        "/usr/bin/orcad",
-        "SIGSEGV",
+        CrashTriageEnv {
+            crash_triage: &tracker,
+            aux_decisions: &noise_client,
+            surfaces: &surfaces,
+            ui: &ui,
+            shutdown: &shutdown,
+            ledger: None,
+        },
+        CrashNoticeInput {
+            pid: 100,
+            comm: "orcad",
+            exe: "/usr/bin/orcad",
+            signal: "SIGSEGV",
+        },
         |_| async { panic!("gated self-process must not fetch coredump excerpt") },
     )
     .await;
@@ -130,15 +135,20 @@ async fn crash_triage_decision_scoring_suppresses_noise_surfaces_high_severity_a
     assert_eq!(noise_hits.load(Ordering::SeqCst), 0);
 
     let (resp_noise, deferred_noise) = ingest_crash_notification_with_fetcher(
-        &tracker,
-        &noise_client,
-        &surfaces,
-        &ui,
-        &shutdown,
-        4242,
-        "bg-helper",
-        "/usr/lib/bg-helper",
-        "SIGTERM",
+        CrashTriageEnv {
+            crash_triage: &tracker,
+            aux_decisions: &noise_client,
+            surfaces: &surfaces,
+            ui: &ui,
+            shutdown: &shutdown,
+            ledger: None,
+        },
+        CrashNoticeInput {
+            pid: 4242,
+            comm: "bg-helper",
+            exe: "/usr/lib/bg-helper",
+            signal: "SIGTERM",
+        },
         |_| async { "PID: 4242 (bg-helper) normal shutdown".to_string() },
     )
     .await;
@@ -156,15 +166,20 @@ async fn crash_triage_decision_scoring_suppresses_noise_surfaces_high_severity_a
 
     // Repeat crash for same noisy binary hits cooldown -> 0 additional API calls!
     let (resp_cd, _) = ingest_crash_notification_with_fetcher(
-        &tracker,
-        &noise_client,
-        &surfaces,
-        &ui,
-        &shutdown,
-        4243,
-        "bg-helper",
-        "/usr/lib/bg-helper",
-        "SIGTERM",
+        CrashTriageEnv {
+            crash_triage: &tracker,
+            aux_decisions: &noise_client,
+            surfaces: &surfaces,
+            ui: &ui,
+            shutdown: &shutdown,
+            ledger: None,
+        },
+        CrashNoticeInput {
+            pid: 4243,
+            comm: "bg-helper",
+            exe: "/usr/lib/bg-helper",
+            signal: "SIGTERM",
+        },
         |_| async { panic!("cooldown-gated crash must not fetch excerpt or call API") },
     )
     .await;
@@ -201,15 +216,20 @@ async fn crash_triage_decision_scoring_suppresses_noise_surfaces_high_severity_a
     .unwrap();
 
     let (resp_high, deferred_high) = ingest_crash_notification_with_fetcher(
-        &tracker,
-        &high_client,
-        &surfaces,
-        &ui,
-        &shutdown,
-        5150,
-        "Hyprland",
-        "/usr/bin/Hyprland",
-        "SIGSEGV",
+        CrashTriageEnv {
+            crash_triage: &tracker,
+            aux_decisions: &high_client,
+            surfaces: &surfaces,
+            ui: &ui,
+            shutdown: &shutdown,
+            ledger: None,
+        },
+        CrashNoticeInput {
+            pid: 5150,
+            comm: "Hyprland",
+            exe: "/usr/bin/Hyprland",
+            signal: "SIGSEGV",
+        },
         |_| async { "#0 drm_atomic_commit() in libdrm.so".to_string() },
     )
     .await;
@@ -251,15 +271,20 @@ async fn crash_triage_decision_scoring_suppresses_noise_surfaces_high_severity_a
     .unwrap();
 
     let (resp_err, deferred_err) = ingest_crash_notification_with_fetcher(
-        &tracker,
-        &err_client,
-        &surfaces,
-        &ui,
-        &shutdown,
-        6262,
-        "foot",
-        "/usr/bin/foot",
-        "SIGABRT",
+        CrashTriageEnv {
+            crash_triage: &tracker,
+            aux_decisions: &err_client,
+            surfaces: &surfaces,
+            ui: &ui,
+            shutdown: &shutdown,
+            ledger: None,
+        },
+        CrashNoticeInput {
+            pid: 6262,
+            comm: "foot",
+            exe: "/usr/bin/foot",
+            signal: "SIGABRT",
+        },
         |_| async { "assertion failed".to_string() },
     )
     .await;
@@ -350,15 +375,20 @@ async fn crash_triage_concurrent_in_flight_cap_and_drawer_full_rollback() {
     let tracker = Arc::new(CrashTriageTracker::with_limits(true, 300, 2));
 
     let (_resp_sat, deferred_sat) = ingest_crash_notification_with_fetcher(
-        &tracker,
-        &client,
-        &surfaces,
-        &ui,
-        &shutdown,
-        7001,
-        "sat-app",
-        "/usr/bin/sat-app",
-        "SIGSEGV",
+        CrashTriageEnv {
+            crash_triage: &tracker,
+            aux_decisions: &client,
+            surfaces: &surfaces,
+            ui: &ui,
+            shutdown: &shutdown,
+            ledger: None,
+        },
+        CrashNoticeInput {
+            pid: 7001,
+            comm: "sat-app",
+            exe: "/usr/bin/sat-app",
+            signal: "SIGSEGV",
+        },
         |_| async { panic!("drawer-saturated crash must spend 0 excerpt/API calls") },
     )
     .await;
@@ -371,15 +401,20 @@ async fn crash_triage_concurrent_in_flight_cap_and_drawer_full_rollback() {
     assert!(surfaces.remove_by_dedup_key("job_diff:job-0"));
     let surfaces_for_race = Arc::clone(&surfaces);
     let (resp_race, deferred_race) = ingest_crash_notification_with_fetcher(
-        &tracker,
-        &client,
-        &surfaces,
-        &ui,
-        &shutdown,
-        7001,
-        "sat-app",
-        "/usr/bin/sat-app",
-        "SIGSEGV",
+        CrashTriageEnv {
+            crash_triage: &tracker,
+            aux_decisions: &client,
+            surfaces: &surfaces,
+            ui: &ui,
+            shutdown: &shutdown,
+            ledger: None,
+        },
+        CrashNoticeInput {
+            pid: 7001,
+            comm: "sat-app",
+            exe: "/usr/bin/sat-app",
+            signal: "SIGSEGV",
+        },
         move |_| {
             let s = Arc::clone(&surfaces_for_race);
             async move {
@@ -413,15 +448,20 @@ async fn crash_triage_concurrent_in_flight_cap_and_drawer_full_rollback() {
     // restored cooldown on DrawerFull, it MUST NOT hit CooldownActive and MUST surface cleanly!
     assert!(surfaces.remove_by_dedup_key("job_diff:job-0-readded"));
     let (resp_retry, deferred_retry) = ingest_crash_notification_with_fetcher(
-        &tracker,
-        &client,
-        &surfaces,
-        &ui,
-        &shutdown,
-        7001,
-        "sat-app",
-        "/usr/bin/sat-app",
-        "SIGSEGV",
+        CrashTriageEnv {
+            crash_triage: &tracker,
+            aux_decisions: &client,
+            surfaces: &surfaces,
+            ui: &ui,
+            shutdown: &shutdown,
+            ledger: None,
+        },
+        CrashNoticeInput {
+            pid: 7001,
+            comm: "sat-app",
+            exe: "/usr/bin/sat-app",
+            signal: "SIGSEGV",
+        },
         |_| async { "stack trace".to_string() },
     )
     .await;
@@ -448,15 +488,20 @@ async fn crash_triage_concurrent_in_flight_cap_and_drawer_full_rollback() {
     let r1 = Arc::clone(&release);
     let h1 = tokio::spawn(async move {
         ingest_crash_notification_with_fetcher(
-            &t1,
-            &c1,
-            &s1,
-            &u1,
-            &sd1,
-            8001,
-            "conc-a",
-            "/usr/bin/conc-a",
-            "SIGSEGV",
+            CrashTriageEnv {
+                crash_triage: &t1,
+                aux_decisions: &c1,
+                surfaces: &s1,
+                ui: &u1,
+                shutdown: &sd1,
+                ledger: None,
+            },
+            CrashNoticeInput {
+                pid: 8001,
+                comm: "conc-a",
+                exe: "/usr/bin/conc-a",
+                signal: "SIGSEGV",
+            },
             move |_| async move {
                 e1.fetch_add(1, Ordering::SeqCst);
                 r1.notified().await;
@@ -475,15 +520,20 @@ async fn crash_triage_concurrent_in_flight_cap_and_drawer_full_rollback() {
     let r2 = Arc::clone(&release);
     let h2 = tokio::spawn(async move {
         ingest_crash_notification_with_fetcher(
-            &t2,
-            &c2,
-            &s2,
-            &u2,
-            &sd2,
-            8002,
-            "conc-b",
-            "/usr/bin/conc-b",
-            "SIGABRT",
+            CrashTriageEnv {
+                crash_triage: &t2,
+                aux_decisions: &c2,
+                surfaces: &s2,
+                ui: &u2,
+                shutdown: &sd2,
+                ledger: None,
+            },
+            CrashNoticeInput {
+                pid: 8002,
+                comm: "conc-b",
+                exe: "/usr/bin/conc-b",
+                signal: "SIGABRT",
+            },
             move |_| async move {
                 e2.fetch_add(1, Ordering::SeqCst);
                 r2.notified().await;
@@ -504,15 +554,20 @@ async fn crash_triage_concurrent_in_flight_cap_and_drawer_full_rollback() {
 
     // 3rd concurrent crash MUST be gated immediately without calling fetch_excerpt or Decisions API!
     let (_resp3, deferred3) = ingest_crash_notification_with_fetcher(
-        &tracker2,
-        &client,
-        &surfaces2,
-        &ui,
-        &shutdown,
-        8003,
-        "conc-c",
-        "/usr/bin/conc-c",
-        "SIGSEGV",
+        CrashTriageEnv {
+            crash_triage: &tracker2,
+            aux_decisions: &client,
+            surfaces: &surfaces2,
+            ui: &ui,
+            shutdown: &shutdown,
+            ledger: None,
+        },
+        CrashNoticeInput {
+            pid: 8003,
+            comm: "conc-c",
+            exe: "/usr/bin/conc-c",
+            signal: "SIGSEGV",
+        },
         |_| async { panic!("3rd concurrent crash beyond max_pending must not run") },
     )
     .await;
@@ -534,15 +589,20 @@ async fn crash_triage_concurrent_in_flight_cap_and_drawer_full_rollback() {
     let sd_cancel = CancellationToken::new();
     let sd_bg = sd_cancel.clone();
     let (_resp_sd, deferred_sd) = ingest_crash_notification_with_fetcher(
-        &tracker2,
-        &client,
-        &surfaces2,
-        &ui,
-        &sd_cancel,
-        8004,
-        "conc-d",
-        "/usr/bin/conc-d",
-        "SIGSEGV",
+        CrashTriageEnv {
+            crash_triage: &tracker2,
+            aux_decisions: &client,
+            surfaces: &surfaces2,
+            ui: &ui,
+            shutdown: &sd_cancel,
+            ledger: None,
+        },
+        CrashNoticeInput {
+            pid: 8004,
+            comm: "conc-d",
+            exe: "/usr/bin/conc-d",
+            signal: "SIGSEGV",
+        },
         move |_| async move {
             sd_bg.cancel();
             tokio::time::sleep(Duration::from_millis(50)).await;

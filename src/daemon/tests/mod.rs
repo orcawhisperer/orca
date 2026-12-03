@@ -35,6 +35,7 @@ pub(super) use orca::events::CrashTriageTracker;
 pub(super) use orca::files::{
     FileError, FileHit, FileIndex, FileIndexConfig, FileKind, FileSearchQuery,
 };
+pub(super) use orca::ipc::IpcResponse;
 pub(super) use orca::jobs::JobManager;
 pub(super) use orca::ledger::{validate_export_path, Ledger, MemoryItem};
 pub(super) use orca::memory::{
@@ -45,11 +46,13 @@ pub(super) use orca::metrics::{build_usage_report_with_privacy, UsagePricing};
 pub(super) use orca::router_t0::{is_bare_wake_transcript, route_with_context, strip_wake_prefix};
 pub(super) use orca::tts::SpeakOutcome;
 pub(super) use orca::types::{
-    BrainProviderKind, Config, EmbeddingsConfig, GlowMode, IpcResponse, JobEffort, JobMode,
-    JobStatus, JobsConfig, RiskClass, RouteKind, RouterDecision, SubmitJobRequest, ToolCall,
-    ToolOrigin, ToolResult, TriggerMode, TurnCacheUsage, TurnRecord,
+    BrainProviderKind, Config, EmbeddingsConfig, GlowMode, JobEffort, JobMode, JobStatus,
+    JobsConfig, RiskClass, RouteKind, RouterDecision, SubmitJobRequest, ToolCall, ToolOrigin,
+    ToolResult, TriggerMode, TurnCacheUsage, TurnRecord,
 };
-pub(super) use orca::ui_state::{UiStatePublisher, UiTriggerMode, PRIVACY_REDACTED_REPLY};
+pub(super) use orca::ui_state::{
+    UiPublisherInit, UiStatePublisher, UiTriggerMode, PRIVACY_REDACTED_REPLY,
+};
 pub(super) use orca::wake::WakeController;
 
 pub(super) use crate::daemon::bridges::*;

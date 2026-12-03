@@ -9,11 +9,12 @@ use tracing::warn;
 use orca::browser::{DEFAULT_MAX_ELEMENTS, DEFAULT_MAX_TEXT_CHARS};
 use orca::config::expand_tilde;
 use orca::files::{expand_tilde_path, format_size_label, FileKind, FileSearchQuery};
+use orca::ipc::{IpcRequest, IpcResponse};
 use orca::ledger::{validate_export_path, ExportDatasetOptions, ExportFormat};
 use orca::memory::normalize_routine_phrase;
 use orca::types::{
-    BrainProviderKind, BrowserBadgesAction, GlowMode, IpcRequest, IpcResponse, JobEffort, JobMode,
-    SubmitJobRequest, TriggerMode, UsageTimeframe, WakeAction,
+    BrainProviderKind, BrowserBadgesAction, GlowMode, JobEffort, JobMode, SubmitJobRequest,
+    TriggerMode, UsageTimeframe, WakeAction,
 };
 use orca::ui_state::UiTriggerMode;
 
@@ -27,6 +28,7 @@ use super::state::DaemonState;
 use super::surfaces::{
     execute_validated_routine, is_cancel_all_timers_target, propagate_routine_privacy_and_taint,
 };
+use super::turn::TurnInput;
 
 enum StatusAndVoiceReq {
     PttStart,
@@ -496,14 +498,16 @@ impl DaemonState {
                 }
                 let turn = self
                     .run_turn_and_duplex_followups_returning_first(
-                        TriggerMode::CliText,
-                        UiTriggerMode::Cli,
-                        None,
-                        trimmed.to_string(),
-                        None,
-                        None,
-                        speak,
-                        speak,
+                        TurnInput {
+                            trigger_mode: TriggerMode::CliText,
+                            ui_trigger: UiTriggerMode::Cli,
+                            wake_score: None,
+                            transcript_raw: trimmed.to_string(),
+                            latency_asr_ms: None,
+                            audio_duration_ms: None,
+                            speak,
+                            duplex_enabled: speak,
+                        },
                         None,
                     )
                     .await;

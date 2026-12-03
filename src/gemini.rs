@@ -11,7 +11,8 @@ pub use crate::brain::orchestrator::{
     guard_failed_file_open_reply, guard_unminted_approval_reply, has_only_failed_browser_act,
     has_only_failed_file_open, inject_history_context_into_prompt, join_heard_sentences,
     parse_browser_field_text_json, reply_admits_failure, reply_claims_approval_overlay,
-    synthesize_fallback_reply, watch_to_cancel_token, ConversationHistory, HistoryTurn,
-    PendingInterruptionContext, SentenceSplitter, SseParser, DEFAULT_SYSTEM_PROMPT,
+    synthesize_fallback_reply, watch_to_cancel_token, BrowserFieldTextRequest, ConversationHistory,
+    HistoryTurn, PendingInterruptionContext, SentenceSplitter, SseParser, TurnExecutionInput,
+    DEFAULT_SYSTEM_PROMPT,
 };
 pub use crate::brain::types::{BrainError, GeminiError, ModelInfo, TurnPromptContext};

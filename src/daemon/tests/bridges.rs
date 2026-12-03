@@ -582,14 +582,18 @@ async fn m7a_file_results_and_file_preview_ui_action_resolution_and_cards() {
         .expect("preview_0 must consume cleanly");
     // Under privacy_mode == true, `execute_file_ui_action` MUST suppress FilePreview card writes!
     let priv_preview_resp = execute_file_ui_action(
-        &consumed.payload,
-        &consumed.action_id,
-        Some(&consumed.surface),
-        true,
+        FileUiActionInput {
+            payload: &consumed.payload,
+            action_id: &consumed.action_id,
+            consumed_surface: Some(&consumed.surface),
+            was_glance: true,
+        },
         Some(&index),
-        &surfaces,
-        &glance_cancel,
-        &ui,
+        FileSurfaceUiCtx {
+            surfaces: &surfaces,
+            glance_expiry_cancel: &glance_cancel,
+            ui: &ui,
+        },
         true,
     )
     .await;
@@ -598,14 +602,18 @@ async fn m7a_file_results_and_file_preview_ui_action_resolution_and_cards() {
         "privacy_mode MUST suppress FilePreview ui-action card write, got {priv_preview_resp:?}"
     );
     let preview_resp = execute_file_ui_action(
-        &consumed.payload,
-        &consumed.action_id,
-        Some(&consumed.surface),
-        true,
+        FileUiActionInput {
+            payload: &consumed.payload,
+            action_id: &consumed.action_id,
+            consumed_surface: Some(&consumed.surface),
+            was_glance: true,
+        },
         Some(&index),
-        &surfaces,
-        &glance_cancel,
-        &ui,
+        FileSurfaceUiCtx {
+            surfaces: &surfaces,
+            glance_expiry_cancel: &glance_cancel,
+            ui: &ui,
+        },
         false,
     )
     .await;
@@ -837,9 +845,11 @@ async fn m7b_file_index_status_card_reindex_ui_action_and_files_stats_ipc() {
     let reindex_resp = execute_file_index_status_reindex_ui_action(
         Some(&index),
         &reindex_in_flight,
-        &surfaces,
-        &glance_cancel,
-        &ui,
+        FileSurfaceUiCtx {
+            surfaces: &surfaces,
+            glance_expiry_cancel: &glance_cancel,
+            ui: &ui,
+        },
         true,
         None,
     );
@@ -1582,18 +1592,18 @@ async fn r2_secondary_ansi_sanitization_embed_drain_and_file_results_preservatio
     let mock_emb: Arc<dyn EmbeddingBackend> = Arc::new(orca::embed::HashMockEmbedder::new(32));
     let shutdown = CancellationToken::new();
     let shutdown_cancel = Arc::new(AtomicBool::new(false));
-    let (files_embedded, _) = drain_background_embeddings(
-        Arc::clone(&mock_emb),
-        shutdown.clone(),
-        Arc::clone(&shutdown_cancel),
-        Some(Arc::clone(&index)),
-        100,
-        2, // force 3 batches to drain all 5 markdown docs!
-        None,
-        0,
-        0,
-        false,
-    )
+    let (files_embedded, _) = drain_background_embeddings(EmbedSyncRequest {
+        embedder: Arc::clone(&mock_emb),
+        shutdown: shutdown.clone(),
+        shutdown_cancel: Arc::clone(&shutdown_cancel),
+        file_index: Some(Arc::clone(&index)),
+        max_embedded_files: 100,
+        file_batch_limit: 2, // force 3 batches to drain all 5 markdown docs!
+        ledger: None,
+        max_embedded_memories: 0,
+        ledger_batch_limit: 0,
+        log_unchanged_as_info: false,
+    })
     .await;
     assert_eq!(
         files_embedded, 5,
@@ -1611,18 +1621,18 @@ async fn r2_secondary_ansi_sanitization_embed_drain_and_file_results_preservatio
     std::fs::write(docs.join("doc_6.md"), "# Doc 6\nNewly indexed doc.\n").unwrap();
     index.reindex().expect("reindex with doc_6");
     assert!(index.embeddings_dirty_generation() > gen_before);
-    let (added_embedded, _) = drain_background_embeddings(
-        Arc::clone(&mock_emb),
-        shutdown.clone(),
-        Arc::clone(&shutdown_cancel),
-        Some(Arc::clone(&index)),
-        100,
-        2,
-        None,
-        0,
-        0,
-        false,
-    )
+    let (added_embedded, _) = drain_background_embeddings(EmbedSyncRequest {
+        embedder: Arc::clone(&mock_emb),
+        shutdown: shutdown.clone(),
+        shutdown_cancel: Arc::clone(&shutdown_cancel),
+        file_index: Some(Arc::clone(&index)),
+        max_embedded_files: 100,
+        file_batch_limit: 2,
+        ledger: None,
+        max_embedded_memories: 0,
+        ledger_batch_limit: 0,
+        log_unchanged_as_info: false,
+    })
     .await;
     assert_eq!(added_embedded, 1);
 
@@ -1634,18 +1644,18 @@ async fn r2_secondary_ansi_sanitization_embed_drain_and_file_results_preservatio
     .unwrap();
     index.reindex().expect("reindex with doc_7");
     shutdown_cancel.store(true, Ordering::SeqCst);
-    let (cancelled_embedded, _) = drain_background_embeddings(
-        Arc::clone(&mock_emb),
-        shutdown.clone(),
-        Arc::clone(&shutdown_cancel),
-        Some(Arc::clone(&index)),
-        100,
-        2,
-        None,
-        0,
-        0,
-        false,
-    )
+    let (cancelled_embedded, _) = drain_background_embeddings(EmbedSyncRequest {
+        embedder: Arc::clone(&mock_emb),
+        shutdown: shutdown.clone(),
+        shutdown_cancel: Arc::clone(&shutdown_cancel),
+        file_index: Some(Arc::clone(&index)),
+        max_embedded_files: 100,
+        file_batch_limit: 2,
+        ledger: None,
+        max_embedded_memories: 0,
+        ledger_batch_limit: 0,
+        log_unchanged_as_info: false,
+    })
     .await;
     assert_eq!(cancelled_embedded, 0);
     assert!(matches!(
@@ -1691,14 +1701,18 @@ async fn r2_secondary_ansi_sanitization_embed_drain_and_file_results_preservatio
         .consume_action(&orig_card.surface_id, "open_0", &orig_card.nonce)
         .expect("consume open_0");
     let err_resp = execute_file_ui_action(
-        &consumed.payload,
-        &consumed.action_id,
-        Some(&consumed.surface),
-        true,
+        FileUiActionInput {
+            payload: &consumed.payload,
+            action_id: &consumed.action_id,
+            consumed_surface: Some(&consumed.surface),
+            was_glance: true,
+        },
         Some(&index),
-        &surfaces,
-        &glance_cancel,
-        &ui,
+        FileSurfaceUiCtx {
+            surfaces: &surfaces,
+            glance_expiry_cancel: &glance_cancel,
+            ui: &ui,
+        },
         false,
     )
     .await;

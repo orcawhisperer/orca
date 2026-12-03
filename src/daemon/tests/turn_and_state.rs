@@ -110,11 +110,13 @@ async fn r2_finding_20_t0_file_find_followup_continuity_and_ordinal_pinning() {
     let policy_first = LlmTurnPolicy::new("play the first one", vec![]);
     assert!(apply_recent_file_search_context_for_llm_turn(
         cache.as_ref(),
-        &prepared.thread_id,
-        prepared.mode,
-        "play the first one",
-        120,
-        t1_now,
+        RecentFileFollowupInput {
+            prepared_thread_id: &prepared.thread_id,
+            prepared_mode: prepared.mode,
+            transcript_raw: "play the first one",
+            thread_idle_secs: 120,
+            now: t1_now,
+        },
         &mut prior_hint,
         &policy_first,
     ));
@@ -156,11 +158,13 @@ async fn r2_finding_20_t0_file_find_followup_continuity_and_ordinal_pinning() {
     let policy_last = LlmTurnPolicy::new("open the last one", vec![]);
     assert!(apply_recent_file_search_context_for_llm_turn(
         cache.as_ref(),
-        &prepared.thread_id,
-        DiscourseMode::ContinueThread,
-        "open the last one",
-        120,
-        t1_now,
+        RecentFileFollowupInput {
+            prepared_thread_id: &prepared.thread_id,
+            prepared_mode: DiscourseMode::ContinueThread,
+            transcript_raw: "open the last one",
+            thread_idle_secs: 120,
+            now: t1_now,
+        },
         &mut prior_hint_last,
         &policy_last,
     ));
@@ -773,13 +777,15 @@ async fn live_brain_and_glow_swap_updates_runtime_proxy_ui_state_and_config_atom
     let snapshot_before_swap = Arc::clone(&*live_config.read().unwrap());
     let ui = UiStatePublisher::new_with_glow_mode(
         ui_path.clone(),
-        Some("gemini-3.5-flash-lite"),
-        "noop",
-        false,
-        false,
-        false,
+        UiPublisherInit {
+            default_model_id: Some("gemini-3.5-flash-lite"),
+            tts_engine: "noop",
+            wake_enabled: false,
+            wake_available: false,
+            privacy_mode: false,
+            glow_mode: GlowMode::Pill,
+        },
         None,
-        GlowMode::Pill,
     );
     let expiry_token = CancellationToken::new();
     let thread_expiry_cancel = Arc::new(Mutex::new(Some(expiry_token.clone())));
@@ -815,16 +821,18 @@ async fn live_brain_and_glow_swap_updates_runtime_proxy_ui_state_and_config_atom
 
     // 0. Failed swap MUST leave existing session thread, file results, and UI thread state untouched.
     let pre_err = swap_brain_live_with_env(
-        &brain_runtime,
-        &live_config,
-        &startup_brain_cfg,
-        None,
-        None,
-        &config_path,
-        &thread_expiry_cancel,
-        &session,
-        &last_file_results,
-        &ui,
+        SwapBrainLiveCtx {
+            brain_runtime: &brain_runtime,
+            live_config: &live_config,
+            startup_brain_cfg: &startup_brain_cfg,
+            startup_gemini_api_key: None,
+            custom_startup_brain: None,
+            config_path: &config_path,
+            thread_expiry_cancel: &thread_expiry_cancel,
+            session: &session,
+            last_file_results: &last_file_results,
+            ui: &ui,
+        },
         "openai",
         "gpt-6-luna",
         |k| env.get(k).cloned(),
@@ -840,16 +848,18 @@ async fn live_brain_and_glow_swap_updates_runtime_proxy_ui_state_and_config_atom
     //    brain_runtime lock (observed live by RuntimeBrainProviderProxy), clears cross-provider
     //    effort, and resets in-memory thread/session state.
     let resp = swap_brain_live_with_env(
-        &brain_runtime,
-        &live_config,
-        &startup_brain_cfg,
-        None,
-        None,
-        &config_path,
-        &thread_expiry_cancel,
-        &session,
-        &last_file_results,
-        &ui,
+        SwapBrainLiveCtx {
+            brain_runtime: &brain_runtime,
+            live_config: &live_config,
+            startup_brain_cfg: &startup_brain_cfg,
+            startup_gemini_api_key: None,
+            custom_startup_brain: None,
+            config_path: &config_path,
+            thread_expiry_cancel: &thread_expiry_cancel,
+            session: &session,
+            last_file_results: &last_file_results,
+            ui: &ui,
+        },
         "anthropic",
         "claude-haiku-5-5",
         |k| env.get(k).cloned(),
@@ -931,16 +941,18 @@ async fn live_brain_and_glow_swap_updates_runtime_proxy_ui_state_and_config_atom
 
     // 2. Switching to OpenAI (missing OPENAI_API_KEY) returns clean Error WITHOUT mutating active brain!
     let err_resp = swap_brain_live_with_env(
-        &brain_runtime,
-        &live_config,
-        &startup_brain_cfg,
-        None,
-        None,
-        &config_path,
-        &thread_expiry_cancel,
-        &session,
-        &last_file_results,
-        &ui,
+        SwapBrainLiveCtx {
+            brain_runtime: &brain_runtime,
+            live_config: &live_config,
+            startup_brain_cfg: &startup_brain_cfg,
+            startup_gemini_api_key: None,
+            custom_startup_brain: None,
+            config_path: &config_path,
+            thread_expiry_cancel: &thread_expiry_cancel,
+            session: &session,
+            last_file_results: &last_file_results,
+            ui: &ui,
+        },
         "openai",
         "gpt-6-luna",
         |k| env.get(k).cloned(),
@@ -964,16 +976,18 @@ async fn live_brain_and_glow_swap_updates_runtime_proxy_ui_state_and_config_atom
 
     // 3. Invalid provider / unsafe model fail closed.
     let bad_prov = swap_brain_live_with_env(
-        &brain_runtime,
-        &live_config,
-        &startup_brain_cfg,
-        None,
-        None,
-        &config_path,
-        &thread_expiry_cancel,
-        &session,
-        &last_file_results,
-        &ui,
+        SwapBrainLiveCtx {
+            brain_runtime: &brain_runtime,
+            live_config: &live_config,
+            startup_brain_cfg: &startup_brain_cfg,
+            startup_gemini_api_key: None,
+            custom_startup_brain: None,
+            config_path: &config_path,
+            thread_expiry_cancel: &thread_expiry_cancel,
+            session: &session,
+            last_file_results: &last_file_results,
+            ui: &ui,
+        },
         "bad_provider",
         "claude-haiku-5-5",
         |k| env.get(k).cloned(),
@@ -982,16 +996,18 @@ async fn live_brain_and_glow_swap_updates_runtime_proxy_ui_state_and_config_atom
     assert!(matches!(bad_prov, IpcResponse::Error { .. }));
 
     let bad_model = swap_brain_live_with_env(
-        &brain_runtime,
-        &live_config,
-        &startup_brain_cfg,
-        None,
-        None,
-        &config_path,
-        &thread_expiry_cancel,
-        &session,
-        &last_file_results,
-        &ui,
+        SwapBrainLiveCtx {
+            brain_runtime: &brain_runtime,
+            live_config: &live_config,
+            startup_brain_cfg: &startup_brain_cfg,
+            startup_gemini_api_key: None,
+            custom_startup_brain: None,
+            config_path: &config_path,
+            thread_expiry_cancel: &thread_expiry_cancel,
+            session: &session,
+            last_file_results: &last_file_results,
+            ui: &ui,
+        },
         "anthropic",
         "bad model\nname",
         |k| env.get(k).cloned(),

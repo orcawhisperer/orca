@@ -16,14 +16,18 @@ use orca::a2ui::{
 use orca::audio::ChimeKind;
 use orca::events::build_crash_diagnose_goal;
 use orca::harness::open_plain_terminal_with_config;
+use orca::ipc::IpcResponse;
 use orca::memory::TimerCompletion;
 use orca::metrics::UsageReport;
 use orca::os_tools::{exec_audio_device, exec_monitor_control};
-use orca::types::{IpcResponse, JobDetail, JobEffort, JobMode, SubmitJobRequest, ToolResult};
+use orca::types::{JobDetail, JobEffort, JobMode, SubmitJobRequest, ToolResult};
 use orca::ui_state::MAX_RECENT_JOBS;
 
 use super::bridges::deny_all_pending_browser_approvals;
-use super::file_surfaces::{execute_file_index_status_reindex_ui_action, execute_file_ui_action};
+use super::file_surfaces::{
+    execute_file_index_status_reindex_ui_action, execute_file_ui_action, FileSurfaceUiCtx,
+    FileUiActionInput,
+};
 use super::state::DaemonState;
 use super::surfaces::{
     active_timers_to_surface_rows, build_a2ui_card_for_tool_result,
@@ -625,14 +629,18 @@ impl DaemonState {
                 act,
             ) => {
                 execute_file_ui_action(
-                    &payload,
-                    act,
-                    Some(surface),
-                    was_glance,
+                    FileUiActionInput {
+                        payload: &payload,
+                        action_id: act,
+                        consumed_surface: Some(surface),
+                        was_glance,
+                    },
                     self.storage.file_index.as_ref(),
-                    &self.ui.registry,
-                    &self.ui.glance_expiry_cancel,
-                    &self.ui.publisher,
+                    FileSurfaceUiCtx {
+                        surfaces: &self.ui.registry,
+                        glance_expiry_cancel: &self.ui.glance_expiry_cancel,
+                        ui: &self.ui.publisher,
+                    },
                     self.config_snapshot().ledger.privacy_mode,
                 )
                 .await
@@ -651,9 +659,11 @@ impl DaemonState {
                 execute_file_index_status_reindex_ui_action(
                     self.storage.file_index.as_ref(),
                     &self.storage.reindex_in_flight,
-                    &self.ui.registry,
-                    &self.ui.glance_expiry_cancel,
-                    &self.ui.publisher,
+                    FileSurfaceUiCtx {
+                        surfaces: &self.ui.registry,
+                        glance_expiry_cancel: &self.ui.glance_expiry_cancel,
+                        ui: &self.ui.publisher,
+                    },
                     was_glance,
                     embed_on_complete,
                 )

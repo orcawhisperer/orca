@@ -42,13 +42,13 @@ use orca::tts::create_tts_engine;
 use orca::types::{
     default_config_path, default_ui_state_path, BrainConfig, BrainProviderKind, Config, JobEvent,
 };
-use orca::ui_state::UiStatePublisher;
+use orca::ui_state::{UiPublisherInit, UiStatePublisher};
 use orca::wake::{try_load_silero_vad, WakeController, WakeNotification};
 
 use daemon::bridges::{
     build_onnx_embedder_config, format_browser_activity_for_ui, spawn_background_embed_sync,
     DaemonAssistantBridge, DaemonBrowserApprovalRequester, DaemonBrowserBridge, DaemonFileBridge,
-    DaemonJobBridge, PendingBrowserApprovals,
+    DaemonJobBridge, EmbedSyncRequest, PendingBrowserApprovals,
 };
 use daemon::file_surfaces::{
     build_file_index_config, refresh_file_index_status_surface_if_active, to_ui_file_index_summary,
@@ -328,13 +328,15 @@ async fn main() -> ExitCode {
     audio.reset_audio_level();
     let ui = UiStatePublisher::new_with_glow_mode(
         default_ui_state_path(),
-        Some(brain.model_id()),
-        tts.name(),
-        wake.is_enabled(),
-        wake.is_available(),
-        cfg.ledger.privacy_mode,
+        UiPublisherInit {
+            default_model_id: Some(brain.model_id()),
+            tts_engine: tts.name(),
+            wake_enabled: wake.is_enabled(),
+            wake_available: wake.is_available(),
+            privacy_mode: cfg.ledger.privacy_mode,
+            glow_mode: cfg.ui.glow_mode,
+        },
         Some(&ledger),
-        cfg.ui.glow_mode,
     );
     {
         let initial_provider_id = brain_provider.provider_id();
@@ -674,9 +676,11 @@ async fn main() -> ExitCode {
     let workers = spawn_background_workers(
         &state,
         file_index.as_ref(),
-        timer_fire_rx,
-        job_rx,
-        browser_server_handle,
+        BackgroundWorkerChannels {
+            timer_fire_rx,
+            job_rx,
+            browser_server_handle,
+        },
         cli.validate_model,
         &shutdown,
         &shutdown_cancel,
@@ -714,17 +718,25 @@ async fn main() -> ExitCode {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+struct BackgroundWorkerChannels {
+    timer_fire_rx: mpsc::Receiver<TimerCompletion>,
+    job_rx: mpsc::Receiver<JobEvent>,
+    browser_server_handle: Option<JoinHandle<()>>,
+}
+
 fn spawn_background_workers(
     state: &Arc<DaemonState>,
     file_index: Option<&Arc<FileIndex>>,
-    mut timer_fire_rx: mpsc::Receiver<TimerCompletion>,
-    mut job_rx: mpsc::Receiver<JobEvent>,
-    browser_server_handle: Option<JoinHandle<()>>,
+    channels: BackgroundWorkerChannels,
     cli_validate_model: bool,
     shutdown: &CancellationToken,
     shutdown_cancel: &Arc<AtomicBool>,
 ) -> BackgroundWorkers {
+    let BackgroundWorkerChannels {
+        mut timer_fire_rx,
+        mut job_rx,
+        browser_server_handle,
+    } = channels;
     let cfg = state.config_snapshot();
 
     // Unified lightweight idle-session reaper: ticks every 60s and offloads idle Kokoro TTS,
@@ -824,17 +836,19 @@ fn spawn_background_workers(
             {
                 let cur_gen = reconcile_idx.embeddings_dirty_generation();
                 if spawn_background_embed_sync(
-                    startup_embedder,
                     startup_busy,
-                    startup_shutdown,
-                    startup_shutdown_cancel,
-                    Some(reconcile_idx),
-                    max_embedded_files,
-                    200,
-                    Some(startup_ledger),
-                    max_embedded_memories,
-                    200,
-                    true,
+                    EmbedSyncRequest {
+                        embedder: startup_embedder,
+                        shutdown: startup_shutdown,
+                        shutdown_cancel: startup_shutdown_cancel,
+                        file_index: Some(reconcile_idx),
+                        max_embedded_files,
+                        file_batch_limit: 200,
+                        ledger: Some(startup_ledger),
+                        max_embedded_memories,
+                        ledger_batch_limit: 200,
+                        log_unchanged_as_info: true,
+                    },
                 ) {
                     startup_synced_gen.store(cur_gen, Ordering::Release);
                 }
@@ -887,17 +901,19 @@ fn spawn_background_workers(
                             }
                             if needs_sync
                                 && spawn_background_embed_sync(
-                                    Arc::clone(&watch_embedder),
                                     Arc::clone(&watch_busy),
-                                    watch_shutdown.clone(),
-                                    Arc::clone(&watch_shutdown_cancel),
-                                    Some(Arc::clone(&watch_idx)),
-                                    max_embedded_files,
-                                    200,
-                                    None,
-                                    0,
-                                    0,
-                                    false,
+                                    EmbedSyncRequest {
+                                        embedder: Arc::clone(&watch_embedder),
+                                        shutdown: watch_shutdown.clone(),
+                                        shutdown_cancel: Arc::clone(&watch_shutdown_cancel),
+                                        file_index: Some(Arc::clone(&watch_idx)),
+                                        max_embedded_files,
+                                        file_batch_limit: 200,
+                                        ledger: None,
+                                        max_embedded_memories: 0,
+                                        ledger_batch_limit: 0,
+                                        log_unchanged_as_info: false,
+                                    },
                                 )
                             {
                                 watch_synced_gen.store(cur_gen, Ordering::Release);

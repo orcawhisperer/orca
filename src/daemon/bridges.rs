@@ -63,7 +63,7 @@ use orca::ui_state::UiStatePublisher;
 use super::file_surfaces::{
     format_file_index_status_spoken, format_file_open_spoken,
     publish_file_index_status_surface_shared, publish_file_preview_surface_shared,
-    publish_file_results_surface_shared_with_total, sanitize_file_spoken_label,
+    publish_file_results_surface_shared_with_total, sanitize_file_spoken_label, FileSurfaceUiCtx,
 };
 use super::input::ActiveTurn;
 use super::state::BrainRuntime;
@@ -114,19 +114,32 @@ impl Drop for EmbedSyncBusyGuard {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(crate) async fn drain_background_embeddings(
-    embedder: Arc<dyn EmbeddingBackend>,
-    shutdown: CancellationToken,
-    shutdown_cancel: Arc<AtomicBool>,
-    file_index: Option<Arc<FileIndex>>,
-    max_embedded_files: usize,
-    file_batch_limit: usize,
-    ledger: Option<Ledger>,
-    max_embedded_memories: usize,
-    ledger_batch_limit: usize,
-    log_unchanged_as_info: bool,
-) -> (usize, usize) {
+pub(crate) struct EmbedSyncRequest {
+    pub(crate) embedder: Arc<dyn EmbeddingBackend>,
+    pub(crate) shutdown: CancellationToken,
+    pub(crate) shutdown_cancel: Arc<AtomicBool>,
+    pub(crate) file_index: Option<Arc<FileIndex>>,
+    pub(crate) max_embedded_files: usize,
+    pub(crate) file_batch_limit: usize,
+    pub(crate) ledger: Option<Ledger>,
+    pub(crate) max_embedded_memories: usize,
+    pub(crate) ledger_batch_limit: usize,
+    pub(crate) log_unchanged_as_info: bool,
+}
+
+pub(crate) async fn drain_background_embeddings(req: EmbedSyncRequest) -> (usize, usize) {
+    let EmbedSyncRequest {
+        embedder,
+        shutdown,
+        shutdown_cancel,
+        file_index,
+        max_embedded_files,
+        file_batch_limit,
+        ledger,
+        max_embedded_memories,
+        ledger_batch_limit,
+        log_unchanged_as_info,
+    } = req;
     let mut total_files_embedded = 0usize;
     let mut total_ledger_embedded = 0usize;
 
@@ -282,23 +295,13 @@ pub(crate) async fn drain_background_embeddings(
     (total_files_embedded, total_ledger_embedded)
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn spawn_background_embed_sync(
-    embedder: Arc<dyn EmbeddingBackend>,
     busy_flag: Arc<AtomicBool>,
-    shutdown: CancellationToken,
-    shutdown_cancel: Arc<AtomicBool>,
-    file_index: Option<Arc<FileIndex>>,
-    max_embedded_files: usize,
-    file_batch_limit: usize,
-    ledger: Option<Ledger>,
-    max_embedded_memories: usize,
-    ledger_batch_limit: usize,
-    log_unchanged_as_info: bool,
+    req: EmbedSyncRequest,
 ) -> bool {
-    if shutdown.is_cancelled()
-        || shutdown_cancel.load(Ordering::Acquire)
-        || !embedder.is_available()
+    if req.shutdown.is_cancelled()
+        || req.shutdown_cancel.load(Ordering::Acquire)
+        || !req.embedder.is_available()
     {
         return false;
     }
@@ -308,19 +311,7 @@ pub(crate) fn spawn_background_embed_sync(
     };
     tokio::spawn(async move {
         let _guard = busy_guard;
-        let _ = drain_background_embeddings(
-            embedder,
-            shutdown,
-            shutdown_cancel,
-            file_index,
-            max_embedded_files,
-            file_batch_limit,
-            ledger,
-            max_embedded_memories,
-            ledger_batch_limit,
-            log_unchanged_as_info,
-        )
-        .await;
+        let _ = drain_background_embeddings(req).await;
     });
     true
 }
@@ -389,17 +380,19 @@ impl AssistantMoatBackend for DaemonAssistantBridge {
         .map_err(|e| e.to_string())?;
         if self.embedder.is_available() {
             let _ = spawn_background_embed_sync(
-                Arc::clone(&self.embedder),
                 Arc::clone(&self.embed_sync_busy),
-                self.shutdown.clone(),
-                Arc::clone(&self.shutdown_cancel),
-                None,
-                0,
-                0,
-                Some(self.ledger.clone()),
-                self.max_embedded_memories,
-                8,
-                false,
+                EmbedSyncRequest {
+                    embedder: Arc::clone(&self.embedder),
+                    shutdown: self.shutdown.clone(),
+                    shutdown_cancel: Arc::clone(&self.shutdown_cancel),
+                    file_index: None,
+                    max_embedded_files: 0,
+                    file_batch_limit: 0,
+                    ledger: Some(self.ledger.clone()),
+                    max_embedded_memories: self.max_embedded_memories,
+                    ledger_batch_limit: 8,
+                    log_unchanged_as_info: false,
+                },
             );
         }
         Ok(item)
@@ -874,9 +867,11 @@ impl FileToolBackend for DaemonFileBridge {
         // is active so sensitive filenames/paths never persist to disk.
         if !self.privacy_mode {
             if let Err(err) = publish_file_results_surface_shared_with_total(
-                &self.surfaces,
-                &self.glance_expiry_cancel,
-                &self.ui,
+                FileSurfaceUiCtx {
+                    surfaces: &self.surfaces,
+                    glance_expiry_cancel: &self.glance_expiry_cancel,
+                    ui: &self.ui,
+                },
                 query,
                 visible_hits,
                 total_count,

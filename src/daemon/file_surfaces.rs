@@ -27,11 +27,12 @@ use orca::files::{
     expand_tilde_path, format_modified_label, format_size_label, sanitize_text_output, FileHit,
     FileIndex, FileIndexConfig, FileIndexStatus, FilePreview,
 };
+use orca::ipc::IpcResponse;
 use orca::router_t0::strip_wake_prefix;
-use orca::types::{FilesConfig, IpcResponse, RouterDecision, ToolCall, ToolResult};
+use orca::types::{FilesConfig, RouterDecision, ToolCall, ToolResult};
 use orca::ui_state::{UiFileIndexSummary, UiStatePublisher};
 
-use super::bridges::spawn_background_embed_sync;
+use super::bridges::{spawn_background_embed_sync, EmbedSyncRequest};
 use super::surfaces::{schedule_glance_expiry, sync_surfaces_to_ui};
 
 pub(crate) fn to_ui_file_index_summary(st: &FileIndexStatus) -> UiFileIndexSummary {
@@ -303,6 +304,29 @@ pub(crate) fn file_hits_to_card_items(
         .collect()
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct FileSurfaceUiCtx<'a> {
+    pub(crate) surfaces: &'a Arc<SurfaceRegistry>,
+    pub(crate) glance_expiry_cancel: &'a Arc<Mutex<Option<CancellationToken>>>,
+    pub(crate) ui: &'a Arc<UiStatePublisher>,
+}
+
+pub(crate) struct FileUiActionInput<'a> {
+    pub(crate) payload: &'a SurfacePayload,
+    pub(crate) action_id: &'a str,
+    pub(crate) consumed_surface: Option<&'a A2UiSurface>,
+    pub(crate) was_glance: bool,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct RecentFileFollowupInput<'a> {
+    pub(crate) prepared_thread_id: &'a str,
+    pub(crate) prepared_mode: DiscourseMode,
+    pub(crate) transcript_raw: &'a str,
+    pub(crate) thread_idle_secs: u64,
+    pub(crate) now: Instant,
+}
+
 pub(crate) fn publish_file_results_surface_shared(
     surfaces: &Arc<SurfaceRegistry>,
     glance_expiry_cancel: &Arc<Mutex<Option<CancellationToken>>>,
@@ -313,9 +337,11 @@ pub(crate) fn publish_file_results_surface_shared(
     show_glance: bool,
 ) -> Result<(), String> {
     publish_file_results_surface_shared_with_total(
-        surfaces,
-        glance_expiry_cancel,
-        ui,
+        FileSurfaceUiCtx {
+            surfaces,
+            glance_expiry_cancel,
+            ui,
+        },
         query,
         hits,
         hits.len(),
@@ -324,17 +350,19 @@ pub(crate) fn publish_file_results_surface_shared(
     )
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn publish_file_results_surface_shared_with_total(
-    surfaces: &Arc<SurfaceRegistry>,
-    glance_expiry_cancel: &Arc<Mutex<Option<CancellationToken>>>,
-    ui: &Arc<UiStatePublisher>,
+    ui_ctx: FileSurfaceUiCtx<'_>,
     query: &str,
     hits: &[FileHit],
     total_count: usize,
     privacy_mode: bool,
     show_glance: bool,
 ) -> Result<(), String> {
+    let FileSurfaceUiCtx {
+        surfaces,
+        glance_expiry_cancel,
+        ui,
+    } = ui_ctx;
     let items = file_hits_to_card_items(hits, privacy_mode);
     let nonce = generate_nonce();
     let surface =
@@ -576,16 +604,18 @@ pub(crate) type ReindexEmbedOnComplete = (
 /// (`"reindex"`) asynchronously so IPC returns immediately (well within Quickshell's 8s
 /// `uiActionProcess` timeout) while `ui_state.json` updates live and any active
 /// `FileIndexStatus` card refreshes with final stats upon completion.
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn execute_file_index_status_reindex_ui_action(
     file_index: Option<&Arc<FileIndex>>,
     reindex_in_flight: &Arc<AtomicBool>,
-    surfaces: &Arc<SurfaceRegistry>,
-    glance_expiry_cancel: &Arc<Mutex<Option<CancellationToken>>>,
-    ui: &Arc<UiStatePublisher>,
+    ui_ctx: FileSurfaceUiCtx<'_>,
     show_glance: bool,
     embed_on_complete: Option<ReindexEmbedOnComplete>,
 ) -> IpcResponse {
+    let FileSurfaceUiCtx {
+        surfaces,
+        glance_expiry_cancel,
+        ui,
+    } = ui_ctx;
     let Some(index) = file_index else {
         return IpcResponse::Error {
             message: "Local file index is disabled or unavailable.".to_string(),
@@ -654,17 +684,19 @@ pub(crate) fn execute_file_index_status_reindex_ui_action(
                 {
                     if embedder.is_available() {
                         let _ = spawn_background_embed_sync(
-                            embedder,
                             busy,
-                            shutdown,
-                            shutdown_cancel,
-                            Some(Arc::clone(&idx)),
-                            max_embedded_files,
-                            200,
-                            None,
-                            0,
-                            0,
-                            true,
+                            EmbedSyncRequest {
+                                embedder,
+                                shutdown,
+                                shutdown_cancel,
+                                file_index: Some(Arc::clone(&idx)),
+                                max_embedded_files,
+                                file_batch_limit: 200,
+                                ledger: None,
+                                max_embedded_memories: 0,
+                                ledger_batch_limit: 0,
+                                log_unchanged_as_info: true,
+                            },
                         );
                     }
                 }
@@ -745,18 +777,23 @@ pub(crate) fn preserve_file_results_card_if_applicable(
 ///
 /// Preserves the `FileResults` card (re-minted with a fresh single-use nonce) on `preview_N`,
 /// `reveal_N`, and whenever `open_N` fails (e.g. blocked archive or executable).
-#[allow(clippy::too_many_arguments)]
 pub(crate) async fn execute_file_ui_action(
-    payload: &SurfacePayload,
-    action_id: &str,
-    consumed_surface: Option<&A2UiSurface>,
-    was_glance: bool,
+    action: FileUiActionInput<'_>,
     file_index: Option<&Arc<FileIndex>>,
-    surfaces: &Arc<SurfaceRegistry>,
-    glance_expiry_cancel: &Arc<Mutex<Option<CancellationToken>>>,
-    ui: &Arc<UiStatePublisher>,
+    ui_ctx: FileSurfaceUiCtx<'_>,
     privacy_mode: bool,
 ) -> IpcResponse {
+    let FileUiActionInput {
+        payload,
+        action_id,
+        consumed_surface,
+        was_glance,
+    } = action;
+    let FileSurfaceUiCtx {
+        surfaces,
+        glance_expiry_cancel,
+        ui,
+    } = ui_ctx;
     let Some(index) = file_index else {
         preserve_file_results_card_if_applicable(
             payload,
@@ -1328,17 +1365,19 @@ pub(crate) fn format_recent_file_search_prompt_hint(ctx: &RecentFileSearchContex
 /// merges a compact sanitized `<recent_file_search>` block into `prior_context_hint` and seeds
 /// `turn_policy.observe_tool_result` so `LlmTurnPolicy` enforces metadata taint & deterministic
 /// ordinal pinning against the exact `<= 5` visible results.
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn apply_recent_file_search_context_for_llm_turn(
     recent: Option<&RecentFileSearchContext>,
-    prepared_thread_id: &str,
-    prepared_mode: DiscourseMode,
-    transcript_raw: &str,
-    thread_idle_secs: u64,
-    now: Instant,
+    input: RecentFileFollowupInput<'_>,
     prior_context_hint: &mut Option<String>,
     turn_policy: &LlmTurnPolicy,
 ) -> bool {
+    let RecentFileFollowupInput {
+        prepared_thread_id,
+        prepared_mode,
+        transcript_raw,
+        thread_idle_secs,
+        now,
+    } = input;
     if prepared_mode != DiscourseMode::ContinueThread {
         return false;
     }

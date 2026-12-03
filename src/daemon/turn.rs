@@ -20,7 +20,7 @@ use orca::audio::ChimeKind;
 use orca::brain::{
     guard_failed_browser_act_reply, guard_failed_file_open_reply, guard_unminted_approval_reply,
     join_heard_sentences, synthesize_fallback_reply, BrainError, BrainOrchestrator, BrainProvider,
-    TurnOutput, TurnPromptContext,
+    TurnExecutionInput, TurnOutput, TurnPromptContext,
 };
 use orca::context::read_desktop_context;
 use orca::decisions::{
@@ -40,13 +40,13 @@ use orca::types::{
     Config, DesktopContext, RiskClass, RouteKind, RouterDecision, ToolOrigin, ToolResult,
     TriggerMode, TurnCacheUsage, TurnRecord,
 };
-use orca::ui_state::{UiRoute, UiTriggerMode, PRIVACY_REDACTED_REPLY};
+use orca::ui_state::{SpeakingUpdate, UiRoute, UiTriggerMode, PRIVACY_REDACTED_REPLY};
 
 use super::bridges::build_hybrid_user_memory_prompt;
 use super::file_surfaces::{
     apply_recent_file_search_context_for_llm_turn, build_recent_file_search_context_at,
     gate_t0_file_decision, record_t0_file_find_context_at,
-    transcript_looks_like_file_results_followup,
+    transcript_looks_like_file_results_followup, RecentFileFollowupInput,
 };
 use super::input::{BargeInCapture, SubmapGuard};
 use super::state::{brain_provider_display_name, BrainRuntime, DaemonState};
@@ -164,6 +164,50 @@ struct StreamingTtsSetup {
     tts_handle: Option<JoinHandle<Result<SpeakOutcome, orca::tts::TtsError>>>,
 }
 
+pub(crate) struct TurnInput {
+    pub(crate) trigger_mode: TriggerMode,
+    pub(crate) ui_trigger: UiTriggerMode,
+    pub(crate) wake_score: Option<f64>,
+    pub(crate) transcript_raw: String,
+    pub(crate) latency_asr_ms: Option<i64>,
+    pub(crate) audio_duration_ms: Option<i64>,
+    pub(crate) speak: bool,
+    pub(crate) duplex_enabled: bool,
+}
+
+#[derive(Clone, Copy)]
+struct SpokenReplyMeta<'a> {
+    route: UiRoute,
+    model_id: Option<&'a str>,
+    tool_name: Option<&'a str>,
+    redact_reply: bool,
+}
+
+struct BrainRaceCtx<'a> {
+    turn_brain: &'a Arc<BrainOrchestrator>,
+    configured_model: &'a str,
+    desktop_ctx: &'a DesktopContext,
+    prompt_extras: &'a TurnPromptContext,
+    turn_tools: &'a [orca::types::ToolSpec],
+    turn_policy: &'a Arc<LlmTurnPolicy>,
+    sentence_tx: Option<mpsc::Sender<String>>,
+    flash_cancel: &'a CancellationToken,
+    race_gate: Option<&'a Arc<SpeculativeRaceGate>>,
+    saw_sensitive_tool: &'a Arc<AtomicBool>,
+}
+
+struct BrainFinalizeCtx<'a> {
+    turn_brain_provider: &'a Arc<dyn BrainProvider>,
+    turn_brain: &'a Arc<BrainOrchestrator>,
+    prepared: &'a orca::discourse::PreparedTurn,
+    turn_policy: &'a LlmTurnPolicy,
+    saw_sensitive_tool: &'a AtomicBool,
+    streamed_reply: &'a Mutex<String>,
+    direct_web_search_calls: &'a AtomicU32,
+    overlay_before: Option<&'a str>,
+    tts_outcome: Option<&'a SpeakOutcome>,
+}
+
 struct BrainRaceOutcome {
     gemini_res: Option<Result<TurnOutput, BrainError>>,
     winning_reflex: Option<(TurnGateVerdict, OsReflexAction)>,
@@ -172,20 +216,22 @@ struct BrainRaceOutcome {
 }
 
 impl DaemonState {
-    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn process_single_turn_locked(
         self: &Arc<Self>,
-        trigger_mode: TriggerMode,
-        ui_trigger: UiTriggerMode,
-        wake_score: Option<f64>,
-        transcript_raw: String,
-        latency_asr_ms: Option<i64>,
-        audio_duration_ms: Option<i64>,
-        speak: bool,
-        duplex_enabled: bool,
+        input: TurnInput,
         turn_cancel: &CancellationToken,
         prev_interrupted: bool,
     ) -> SingleTurnExecution {
+        let TurnInput {
+            trigger_mode,
+            ui_trigger,
+            wake_score,
+            transcript_raw,
+            latency_asr_ms,
+            audio_duration_ms,
+            speak,
+            duplex_enabled,
+        } = input;
         let cfg = self.config_snapshot();
         let turn_start = Instant::now();
         let turn_gen = self.ui.publisher.begin_turn(ui_trigger, &transcript_raw);
@@ -298,25 +344,29 @@ impl DaemonState {
             .cloned()
     }
 
-    #[allow(clippy::too_many_arguments)]
     async fn speak_turn_reply_with_barge_in(
         self: &Arc<Self>,
         ctx: &TurnRunContext<'_>,
         spoken: &str,
-        route: UiRoute,
-        model_id: Option<&str>,
-        tool_name: Option<&str>,
-        redact_reply: bool,
+        meta: SpokenReplyMeta<'_>,
         record: &mut TurnRecord,
     ) -> Option<BargeInCapture> {
-        self.ui.publisher.set_speaking(
-            ctx.turn_gen,
-            Some(spoken),
-            Some(route),
+        let SpokenReplyMeta {
+            route,
             model_id,
             tool_name,
-            None,
             redact_reply,
+        } = meta;
+        self.ui.publisher.set_speaking(
+            ctx.turn_gen,
+            SpeakingUpdate {
+                reply: Some(spoken),
+                route: Some(route),
+                model_id,
+                tool_name,
+                ttfa_ms: None,
+                redact_reply,
+            },
         );
         self.install_first_audio_hook(
             ctx.turn_gen,
@@ -406,10 +456,12 @@ impl DaemonState {
                         .speak_turn_reply_with_barge_in(
                             ctx,
                             &spoken,
-                            UiRoute::T0Fixed,
-                            None,
-                            Some(&routine_tool_label),
-                            redact_reply,
+                            SpokenReplyMeta {
+                                route: UiRoute::T0Fixed,
+                                model_id: None,
+                                tool_name: Some(&routine_tool_label),
+                                redact_reply,
+                            },
                             &mut state.record,
                         )
                         .await;
@@ -457,10 +509,12 @@ impl DaemonState {
                         .speak_turn_reply_with_barge_in(
                             ctx,
                             &reply,
-                            UiRoute::T0Fixed,
-                            None,
-                            None,
-                            false,
+                            SpokenReplyMeta {
+                                route: UiRoute::T0Fixed,
+                                model_id: None,
+                                tool_name: None,
+                                redact_reply: false,
+                            },
                             &mut state.record,
                         )
                         .await;
@@ -490,10 +544,12 @@ impl DaemonState {
                         .speak_turn_reply_with_barge_in(
                             ctx,
                             &reply,
-                            UiRoute::T0Fixed,
-                            None,
-                            None,
-                            false,
+                            SpokenReplyMeta {
+                                route: UiRoute::T0Fixed,
+                                model_id: None,
+                                tool_name: None,
+                                redact_reply: false,
+                            },
                             &mut state.record,
                         )
                         .await;
@@ -520,10 +576,12 @@ impl DaemonState {
                         .speak_turn_reply_with_barge_in(
                             ctx,
                             &reply,
-                            UiRoute::T0Fixed,
-                            None,
-                            None,
-                            false,
+                            SpokenReplyMeta {
+                                route: UiRoute::T0Fixed,
+                                model_id: None,
+                                tool_name: None,
+                                redact_reply: false,
+                            },
                             &mut state.record,
                         )
                         .await;
@@ -623,10 +681,12 @@ impl DaemonState {
                         .speak_turn_reply_with_barge_in(
                             ctx,
                             &spoken,
-                            UiRoute::T0Fixed,
-                            None,
-                            Some(&tool_call.name),
-                            redact_reply,
+                            SpokenReplyMeta {
+                                route: UiRoute::T0Fixed,
+                                model_id: None,
+                                tool_name: Some(&tool_call.name),
+                                redact_reply,
+                            },
                             &mut state.record,
                         )
                         .await;
@@ -809,11 +869,13 @@ impl DaemonState {
         }
         if apply_recent_file_search_context_for_llm_turn(
             recent_file_snapshot.as_ref(),
-            &prepared.thread_id,
-            prepared.mode,
-            ctx.transcript_raw,
-            ctx.cfg.gemini.thread_idle_secs,
-            now_turn,
+            RecentFileFollowupInput {
+                prepared_thread_id: &prepared.thread_id,
+                prepared_mode: prepared.mode,
+                transcript_raw: ctx.transcript_raw,
+                thread_idle_secs: ctx.cfg.gemini.thread_idle_secs,
+                now: now_turn,
+            },
             &mut prior_context_hint,
             &turn_policy,
         ) {
@@ -835,16 +897,18 @@ impl DaemonState {
         let race_outcome = self
             .execute_brain_or_parallel_race(
                 ctx,
-                &turn_brain,
-                &configured_model,
-                desktop_ctx,
-                &prompt_extras,
-                &turn_tools,
-                &turn_policy,
-                tts_setup.sentence_tx,
-                &flash_cancel,
-                race_gate.as_ref(),
-                &tts_setup.saw_sensitive_tool,
+                BrainRaceCtx {
+                    turn_brain: &turn_brain,
+                    configured_model: &configured_model,
+                    desktop_ctx,
+                    prompt_extras: &prompt_extras,
+                    turn_tools: &turn_tools,
+                    turn_policy: &turn_policy,
+                    sentence_tx: tts_setup.sentence_tx,
+                    flash_cancel: &flash_cancel,
+                    race_gate: race_gate.as_ref(),
+                    saw_sensitive_tool: &tts_setup.saw_sensitive_tool,
+                },
             )
             .await;
 
@@ -906,52 +970,33 @@ impl DaemonState {
             state.barge_in_capture = stream_barge;
         }
 
+        let finalize_ctx = BrainFinalizeCtx {
+            turn_brain_provider: &turn_brain_provider,
+            turn_brain: &turn_brain,
+            prepared: &prepared,
+            turn_policy: &turn_policy,
+            saw_sensitive_tool: &tts_setup.saw_sensitive_tool,
+            streamed_reply: &tts_setup.streamed_reply,
+            direct_web_search_calls: &race_outcome.direct_web_search_calls,
+            overlay_before: overlay_before.as_deref(),
+            tts_outcome: tts_outcome.as_ref(),
+        };
+
         match race_outcome
             .gemini_res
             .unwrap_or(Err(BrainError::Cancelled))
         {
             Ok(out) => {
-                self.finalize_brain_turn_ok(
-                    ctx,
-                    &turn_brain,
-                    &prepared,
-                    &turn_policy,
-                    &tts_setup.saw_sensitive_tool,
-                    &tts_setup.streamed_reply,
-                    &race_outcome.direct_web_search_calls,
-                    overlay_before.as_deref(),
-                    tts_outcome.as_ref(),
-                    out,
-                    state,
-                )
-                .await;
+                self.finalize_brain_turn_ok(ctx, &finalize_ctx, out, state)
+                    .await;
             }
             Err(BrainError::Cancelled) => {
-                self.finalize_brain_turn_cancelled(
-                    ctx,
-                    &turn_brain,
-                    &prepared,
-                    &turn_policy,
-                    &tts_setup.saw_sensitive_tool,
-                    &tts_setup.streamed_reply,
-                    &race_outcome.direct_web_search_calls,
-                    tts_outcome.as_ref(),
-                    state,
-                )
-                .await;
+                self.finalize_brain_turn_cancelled(ctx, &finalize_ctx, state)
+                    .await;
             }
             Err(err) => {
-                self.finalize_brain_turn_error(
-                    ctx,
-                    &turn_brain_provider,
-                    &turn_brain,
-                    &turn_policy,
-                    &tts_setup.saw_sensitive_tool,
-                    &race_outcome.direct_web_search_calls,
-                    err,
-                    state,
-                )
-                .await;
+                self.finalize_brain_turn_error(ctx, &finalize_ctx, err, state)
+                    .await;
             }
         }
 
@@ -991,12 +1036,10 @@ impl DaemonState {
         if ctx.speak {
             self.ui.publisher.set_speaking(
                 ctx.turn_gen,
-                Some(&short_spoken),
-                None,
-                None,
-                None,
-                None,
-                false,
+                SpeakingUpdate {
+                    reply: Some(&short_spoken),
+                    ..Default::default()
+                },
             );
             self.install_first_audio_hook(ctx.turn_gen, ctx.turn_start, Some(short_spoken.clone()));
             let speaking_guard = self.voice.submap.enter().await;
@@ -1147,12 +1190,13 @@ impl DaemonState {
                     let redact = privacy_mode && sensitive_tee.load(Ordering::Relaxed);
                     ui_tee.set_speaking(
                         turn_gen,
-                        Some(&preview),
-                        Some(UiRoute::Brain),
-                        Some(&model_tee),
-                        None,
-                        None,
-                        redact,
+                        SpeakingUpdate {
+                            reply: Some(&preview),
+                            route: Some(UiRoute::Brain),
+                            model_id: Some(&model_tee),
+                            redact_reply: redact,
+                            ..Default::default()
+                        },
                     );
                     if tts_tx.send(sentence).await.is_err() {
                         break;
@@ -1202,21 +1246,23 @@ impl DaemonState {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     async fn execute_brain_or_parallel_race(
         self: &Arc<Self>,
         ctx: &TurnRunContext<'_>,
-        turn_brain: &Arc<BrainOrchestrator>,
-        configured_model: &str,
-        desktop_ctx: &DesktopContext,
-        prompt_extras: &TurnPromptContext,
-        turn_tools: &[orca::types::ToolSpec],
-        turn_policy: &Arc<LlmTurnPolicy>,
-        sentence_tx: Option<mpsc::Sender<String>>,
-        flash_cancel: &CancellationToken,
-        race_gate: Option<&Arc<SpeculativeRaceGate>>,
-        saw_sensitive_tool: &Arc<AtomicBool>,
+        race: BrainRaceCtx<'_>,
     ) -> BrainRaceOutcome {
+        let BrainRaceCtx {
+            turn_brain,
+            configured_model,
+            desktop_ctx,
+            prompt_extras,
+            turn_tools,
+            turn_policy,
+            sentence_tx,
+            flash_cancel,
+            race_gate,
+            saw_sensitive_tool,
+        } = race;
         let executor = self.brain.actions.clone();
         let policy_for_exec = Arc::clone(turn_policy);
         let ui_tool = Arc::clone(&self.ui.publisher);
@@ -1230,10 +1276,12 @@ impl DaemonState {
         let turn_gen = ctx.turn_gen;
 
         let flash_fut = turn_brain.run_turn_with_policy(
-            ctx.transcript_raw,
-            desktop_ctx,
-            prompt_extras,
-            turn_tools,
+            TurnExecutionInput {
+                user_text: ctx.transcript_raw,
+                desktop_context: desktop_ctx,
+                prompt_extras,
+                tools: turn_tools,
+            },
             turn_policy,
             sentence_tx,
             flash_cancel.clone(),
@@ -1417,21 +1465,24 @@ impl DaemonState {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     async fn finalize_brain_turn_ok(
         self: &Arc<Self>,
         ctx: &TurnRunContext<'_>,
-        turn_brain: &Arc<BrainOrchestrator>,
-        prepared: &orca::discourse::PreparedTurn,
-        turn_policy: &LlmTurnPolicy,
-        saw_sensitive_tool: &AtomicBool,
-        streamed_reply: &Mutex<String>,
-        direct_web_search_calls: &AtomicU32,
-        overlay_before: Option<&str>,
-        tts_outcome: Option<&SpeakOutcome>,
+        fin: &BrainFinalizeCtx<'_>,
         mut out: TurnOutput,
         state: &mut TurnMutableState,
     ) {
+        let BrainFinalizeCtx {
+            turn_brain,
+            prepared,
+            turn_policy,
+            saw_sensitive_tool,
+            streamed_reply,
+            direct_web_search_calls,
+            overlay_before,
+            tts_outcome,
+            ..
+        } = *fin;
         let gemini_recorded_history = !out.cancelled && !out.reply_text.is_empty();
         let mut overrode_by_safety_guard = false;
         let overlay_after = self.ui.registry.snapshot().0.map(|s| s.surface_id);
@@ -1532,12 +1583,14 @@ impl DaemonState {
             if ctx.speak && !ctx.turn_cancel.is_cancelled() && state.barge_in_capture.is_none() {
                 self.ui.publisher.set_speaking(
                     ctx.turn_gen,
-                    Some(&fallback),
-                    Some(UiRoute::Brain),
-                    Some(&out.model_id),
-                    last_tool.as_deref(),
-                    state.record.latency_ttfa_ms,
-                    redact_sensitive_reply,
+                    SpeakingUpdate {
+                        reply: Some(&fallback),
+                        route: Some(UiRoute::Brain),
+                        model_id: Some(&out.model_id),
+                        tool_name: last_tool.as_deref(),
+                        ttfa_ms: state.record.latency_ttfa_ms,
+                        redact_reply: redact_sensitive_reply,
+                    },
                 );
                 self.install_first_audio_hook(
                     ctx.turn_gen,
@@ -1711,19 +1764,22 @@ impl DaemonState {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     async fn finalize_brain_turn_cancelled(
         &self,
         ctx: &TurnRunContext<'_>,
-        turn_brain: &Arc<BrainOrchestrator>,
-        prepared: &orca::discourse::PreparedTurn,
-        turn_policy: &LlmTurnPolicy,
-        saw_sensitive_tool: &AtomicBool,
-        streamed_reply: &Mutex<String>,
-        direct_web_search_calls: &AtomicU32,
-        tts_outcome: Option<&SpeakOutcome>,
+        fin: &BrainFinalizeCtx<'_>,
         state: &mut TurnMutableState,
     ) {
+        let BrainFinalizeCtx {
+            turn_brain,
+            prepared,
+            turn_policy,
+            saw_sensitive_tool,
+            streamed_reply,
+            direct_web_search_calls,
+            tts_outcome,
+            ..
+        } = *fin;
         state.record.route = RouteKind::Cancelled;
         state.record.model_id = Some(turn_brain.model_id().to_string());
         let direct_ws = direct_web_search_calls.load(Ordering::Relaxed);
@@ -1775,18 +1831,21 @@ impl DaemonState {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     async fn finalize_brain_turn_error(
         &self,
         ctx: &TurnRunContext<'_>,
-        turn_brain_provider: &Arc<dyn BrainProvider>,
-        turn_brain: &Arc<BrainOrchestrator>,
-        turn_policy: &LlmTurnPolicy,
-        saw_sensitive_tool: &AtomicBool,
-        direct_web_search_calls: &AtomicU32,
+        fin: &BrainFinalizeCtx<'_>,
         err: BrainError,
         state: &mut TurnMutableState,
     ) {
+        let BrainFinalizeCtx {
+            turn_brain_provider,
+            turn_brain,
+            turn_policy,
+            saw_sensitive_tool,
+            direct_web_search_calls,
+            ..
+        } = *fin;
         let err_msg = err.to_string();
         warn!(
             provider = turn_brain_provider.provider_id(),
@@ -1819,12 +1878,12 @@ impl DaemonState {
         if ctx.speak && !ctx.turn_cancel.is_cancelled() {
             self.ui.publisher.set_speaking(
                 ctx.turn_gen,
-                Some(&spoken),
-                None,
-                Some(turn_brain.model_id()),
-                None,
-                None,
-                redact_sensitive,
+                SpeakingUpdate {
+                    reply: Some(&spoken),
+                    model_id: Some(turn_brain.model_id()),
+                    redact_reply: redact_sensitive,
+                    ..Default::default()
+                },
             );
             self.install_first_audio_hook(
                 ctx.turn_gen,
@@ -1916,10 +1975,12 @@ impl DaemonState {
             self.speak_turn_reply_with_barge_in(
                 ctx,
                 &spoken,
-                UiRoute::Brain,
-                Some(&verdict.model),
-                Some(&tool_call.name),
-                redact_reply,
+                SpokenReplyMeta {
+                    route: UiRoute::Brain,
+                    model_id: Some(&verdict.model),
+                    tool_name: Some(&tool_call.name),
+                    redact_reply,
+                },
                 record,
             )
             .await

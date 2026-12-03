@@ -665,6 +665,14 @@ fn build_terminal_command(
     Ok((resolved_term, args))
 }
 
+/// Resolved desktop terminal launcher binaries and `$TERMINAL` override.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct TerminalLauncherEnv<'a> {
+    pub uwsm_app_bin: Option<&'a Path>,
+    pub xdg_terminal_exec_bin: Option<&'a Path>,
+    pub terminal_env: Option<&'a str>,
+}
+
 /// Wraps a harness executable + validated args inside `uwsm-app -t service -- xdg-terminal-exec`
 /// (preferred), direct `xdg-terminal-exec` when `uwsm-app` is unavailable, or `$TERMINAL -e`.
 ///
@@ -674,11 +682,8 @@ fn build_terminal_command(
 /// (never on argv) and keep the terminal open on non-zero exit so errors remain readable.
 ///
 /// Strictly argv-only (never `sh -c`) and never invokes `omarchy-launch-terminal`.
-#[allow(clippy::too_many_arguments)]
 pub fn build_terminal_wrapper_command_with_ctl(
-    uwsm_app_bin: Option<&Path>,
-    xdg_terminal_exec_bin: Option<&Path>,
-    terminal_env: Option<&str>,
+    launcher: TerminalLauncherEnv<'_>,
     harness_bin: &Path,
     harness_args: &[String],
     workdir: Option<&Path>,
@@ -694,18 +699,18 @@ pub fn build_terminal_wrapper_command_with_ctl(
         wrapped_args.push(harness_bin.to_string_lossy().to_string());
         wrapped_args.extend(harness_args.iter().cloned());
         return build_terminal_command(
-            uwsm_app_bin,
-            xdg_terminal_exec_bin,
-            terminal_env,
+            launcher.uwsm_app_bin,
+            launcher.xdg_terminal_exec_bin,
+            launcher.terminal_env,
             Some((ctl_bin, &wrapped_args)),
             workdir,
         );
     }
 
     build_terminal_command(
-        uwsm_app_bin,
-        xdg_terminal_exec_bin,
-        terminal_env,
+        launcher.uwsm_app_bin,
+        launcher.xdg_terminal_exec_bin,
+        launcher.terminal_env,
         Some((harness_bin, harness_args)),
         workdir,
     )
@@ -724,9 +729,11 @@ pub fn build_terminal_wrapper_command(
     workdir: Option<&Path>,
 ) -> Result<(PathBuf, Vec<String>), HarnessError> {
     build_terminal_wrapper_command_with_ctl(
-        uwsm_app_bin,
-        xdg_terminal_exec_bin,
-        terminal_env,
+        TerminalLauncherEnv {
+            uwsm_app_bin,
+            xdg_terminal_exec_bin,
+            terminal_env,
+        },
         harness_bin,
         harness_args,
         workdir,
@@ -1668,9 +1675,11 @@ mod tests {
 
         // 1. uwsm-app -t service + xdg-terminal-exec + orca-ctl exec-session for agy.
         let (prog, args) = build_terminal_wrapper_command_with_ctl(
-            Some(Path::new("/usr/bin/uwsm-app")),
-            Some(Path::new("/usr/bin/xdg-terminal-exec")),
-            Some("foot"),
+            TerminalLauncherEnv {
+                uwsm_app_bin: Some(Path::new("/usr/bin/uwsm-app")),
+                xdg_terminal_exec_bin: Some(Path::new("/usr/bin/xdg-terminal-exec")),
+                terminal_env: Some("foot"),
+            },
             Path::new("/usr/local/bin/agy"),
             &flags,
             Some(Path::new("/home/orca/Work/orca")),
@@ -1708,9 +1717,11 @@ mod tests {
 
         // 2. Direct xdg-terminal-exec + orca-ctl exec-session for claude.
         let (prog_c, args_c) = build_terminal_wrapper_command_with_ctl(
-            None,
-            Some(Path::new("/usr/bin/xdg-terminal-exec")),
-            None,
+            TerminalLauncherEnv {
+                uwsm_app_bin: None,
+                xdg_terminal_exec_bin: Some(Path::new("/usr/bin/xdg-terminal-exec")),
+                terminal_env: None,
+            },
             Path::new("/usr/local/bin/claude"),
             &["--resume".to_string(), "sess-5678".to_string()],
             Some(Path::new("/tmp/ws")),
@@ -1737,9 +1748,11 @@ mod tests {
 
         // 3. $TERMINAL fallback + orca-ctl exec-session for codex.
         let (prog_x, args_x) = build_terminal_wrapper_command_with_ctl(
-            None,
-            None,
-            Some("/usr/bin/true"),
+            TerminalLauncherEnv {
+                uwsm_app_bin: None,
+                xdg_terminal_exec_bin: None,
+                terminal_env: Some("/usr/bin/true"),
+            },
             Path::new("/usr/local/bin/codex"),
             &[
                 "resume".to_string(),
@@ -1770,9 +1783,11 @@ mod tests {
 
         // 4. When orca_ctl_bin is None, gracefully invokes the harness binary directly.
         let (prog_direct, args_direct) = build_terminal_wrapper_command_with_ctl(
-            Some(Path::new("/usr/bin/uwsm-app")),
-            Some(Path::new("/usr/bin/xdg-terminal-exec")),
-            None,
+            TerminalLauncherEnv {
+                uwsm_app_bin: Some(Path::new("/usr/bin/uwsm-app")),
+                xdg_terminal_exec_bin: Some(Path::new("/usr/bin/xdg-terminal-exec")),
+                terminal_env: None,
+            },
             Path::new("/usr/local/bin/agy"),
             &flags,
             Some(Path::new("/home/orca/Work/orca")),

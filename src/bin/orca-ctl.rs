@@ -21,7 +21,7 @@ use orca::harness::sandbox::{
     bwrap_supports_tmp_overlay, probe_bwrap_binary, probe_pasta_binary, resolve_bwrap_bin,
     resolve_pasta_bin, HarnessKind, SandboxConfig,
 };
-use orca::ipc::{IpcClient, IpcError};
+use orca::ipc::{DaemonStatus, IpcClient, IpcError, IpcRequest, IpcResponse};
 use orca::jobs::JobManager;
 use orca::ledger::{validate_export_path, ExportDatasetOptions, ExportFormat, Ledger, MemoryItem};
 use orca::memory::{format_timer_mmss, ActiveTimer, RoutineStore, VoiceRoutine};
@@ -30,9 +30,9 @@ use orca::metrics::{
     window_label_for_days, window_since_utc, UsagePricing,
 };
 use orca::types::{
-    default_config_path, BrainProviderKind, BrowserBadgesAction, Config, DaemonStatus, GlowMode,
-    IpcRequest, IpcResponse, JobDetail, JobEffort, JobMode, JobSummary, JobsConfig, LedgerStats,
-    TurnRecord, UsageTimeframe, WakeAction,
+    default_config_path, BrainProviderKind, BrowserBadgesAction, Config, GlowMode, JobDetail,
+    JobEffort, JobMode, JobSummary, JobsConfig, LedgerStats, TurnRecord, UsageTimeframe,
+    WakeAction,
 };
 use orca::ui_state::UiBrainOption;
 
@@ -4977,7 +4977,7 @@ mod tests {
             }"#,
         )
         .expect("legacy DaemonStatus JSON must deserialize");
-        assert_eq!(legacy.protocol_version, orca::types::IPC_PROTOCOL_VERSION);
+        assert_eq!(legacy.protocol_version, orca::ipc::IPC_PROTOCOL_VERSION);
         assert!(legacy.brain_provider.is_none());
         assert_eq!(
             format_brain_status_line(&legacy),

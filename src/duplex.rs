@@ -737,22 +737,26 @@ pub struct SpeakingBargeInMonitor {
 /// Optional predicate blocking speaking-time barge-in (e.g. while an A2UI `ApprovalOverlay` is visible).
 pub type BargeInBlockCheck = Arc<dyn Fn() -> bool + Send + Sync>;
 
+/// Configuration and synchronization handles for [`SpeakingBargeInMonitor`].
+pub struct BargeInMonitorConfig {
+    pub duplex_cfg: DuplexConfig,
+    pub speaking_flag: Arc<AtomicBool>,
+    pub is_blocked: BargeInBlockCheck,
+    pub level_path: PathBuf,
+    pub wav_path: PathBuf,
+    pub tts_cancel: CancellationToken,
+    pub outer_cancel: CancellationToken,
+}
+
 impl SpeakingBargeInMonitor {
     /// Spawns a live PipeWire speaking-time barge-in monitor backed by a loaded [`SileroVadSession`].
     ///
     /// Uses [`VadDetector::silero_only`] (`allow_rms_fallback = false`) so ONNX errors fail quiet
     /// (`0.0`) rather than falling back to RMS while speakers are playing.
-    #[allow(clippy::too_many_arguments)]
     pub fn spawn<F>(
         audio_cfg: &AudioConfig,
-        duplex_cfg: &DuplexConfig,
         vad_session: Arc<Mutex<SileroVadSession>>,
-        speaking_flag: Arc<AtomicBool>,
-        is_blocked: BargeInBlockCheck,
-        level_path: PathBuf,
-        wav_path: PathBuf,
-        tts_cancel: CancellationToken,
-        outer_cancel: CancellationToken,
+        cfg: BargeInMonitorConfig,
         on_triggered: F,
     ) -> Result<Self, AudioError>
     where
@@ -767,29 +771,16 @@ impl SpeakingBargeInMonitor {
         Ok(Self::spawn_with_source(
             Box::new(stream),
             detector,
-            duplex_cfg.clone(),
-            speaking_flag,
-            is_blocked,
-            level_path,
-            wav_path,
-            tts_cancel,
-            outer_cancel,
+            cfg,
             on_triggered,
         ))
     }
 
     /// Testable constructor accepting any [`FrameSource`] and [`VadDetector`].
-    #[allow(clippy::too_many_arguments)]
     pub fn spawn_with_source<F>(
         stream: Box<dyn FrameSource>,
         detector: VadDetector,
-        duplex_cfg: DuplexConfig,
-        speaking_flag: Arc<AtomicBool>,
-        is_blocked: BargeInBlockCheck,
-        level_path: PathBuf,
-        wav_path: PathBuf,
-        tts_cancel: CancellationToken,
-        outer_cancel: CancellationToken,
+        cfg: BargeInMonitorConfig,
         on_triggered: F,
     ) -> Self
     where
@@ -799,20 +790,7 @@ impl SpeakingBargeInMonitor {
         let stop_for_task = monitor_stop.clone();
 
         let task = tokio::spawn(async move {
-            run_speaking_barge_in_loop(
-                stream,
-                detector,
-                duplex_cfg,
-                speaking_flag,
-                is_blocked,
-                level_path,
-                wav_path,
-                tts_cancel,
-                stop_for_task,
-                outer_cancel,
-                on_triggered,
-            )
-            .await
+            run_speaking_barge_in_loop(stream, detector, cfg, stop_for_task, on_triggered).await
         });
 
         Self {
@@ -846,23 +824,25 @@ impl Drop for SpeakingBargeInMonitor {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn run_speaking_barge_in_loop<F>(
     mut stream: Box<dyn FrameSource>,
     mut detector: VadDetector,
-    duplex_cfg: DuplexConfig,
-    speaking_flag: Arc<AtomicBool>,
-    is_blocked: BargeInBlockCheck,
-    level_path: PathBuf,
-    wav_path: PathBuf,
-    tts_cancel: CancellationToken,
+    cfg: BargeInMonitorConfig,
     monitor_stop: CancellationToken,
-    outer_cancel: CancellationToken,
     on_triggered: F,
 ) -> Result<BargeInOutcome, AudioError>
 where
     F: FnOnce() + Send + 'static,
 {
+    let BargeInMonitorConfig {
+        duplex_cfg,
+        speaking_flag,
+        is_blocked,
+        level_path,
+        wav_path,
+        tts_cancel,
+        outer_cancel,
+    } = cfg;
     detector.reset();
     let mut trigger = BargeInTriggerMachine::with_echo_guards(
         duplex_cfg.effective_barge_in_vad_threshold(),
@@ -1863,13 +1843,15 @@ mod tests {
                 Arc::clone(&stopped),
             )),
             VadDetector::rms_fallback(),
-            duplex_cfg,
-            speaking_flag,
-            Arc::new(|| false),
-            level_path.clone(),
-            wav_path.clone(),
-            tts_cancel.clone(),
-            outer_cancel,
+            BargeInMonitorConfig {
+                duplex_cfg,
+                speaking_flag,
+                is_blocked: Arc::new(|| false),
+                level_path: level_path.clone(),
+                wav_path: wav_path.clone(),
+                tts_cancel: tts_cancel.clone(),
+                outer_cancel,
+            },
             move || {
                 triggered_cb_clone.store(true, Ordering::SeqCst);
             },
@@ -1921,13 +1903,15 @@ mod tests {
                 Arc::clone(&stopped_norm),
             )),
             VadDetector::rms_fallback(),
-            DuplexConfig::default(),
-            Arc::new(AtomicBool::new(true)),
-            Arc::new(|| false),
-            level_path.clone(),
-            root.join("norm.wav"),
-            tts_cancel_norm.clone(),
-            CancellationToken::new(),
+            BargeInMonitorConfig {
+                duplex_cfg: DuplexConfig::default(),
+                speaking_flag: Arc::new(AtomicBool::new(true)),
+                is_blocked: Arc::new(|| false),
+                level_path: level_path.clone(),
+                wav_path: root.join("norm.wav"),
+                tts_cancel: tts_cancel_norm.clone(),
+                outer_cancel: CancellationToken::new(),
+            },
             || panic!("short cough must NOT trigger barge-in"),
         );
 
@@ -1965,13 +1949,15 @@ mod tests {
                 Arc::clone(&stopped),
             )),
             VadDetector::rms_fallback(),
-            DuplexConfig::default(),
-            Arc::new(AtomicBool::new(true)),
-            Arc::new(move || overlay_check.load(Ordering::SeqCst)),
-            level_path.clone(),
-            root.join("blocked.wav"),
-            tts_cancel.clone(),
-            CancellationToken::new(),
+            BargeInMonitorConfig {
+                duplex_cfg: DuplexConfig::default(),
+                speaking_flag: Arc::new(AtomicBool::new(true)),
+                is_blocked: Arc::new(move || overlay_check.load(Ordering::SeqCst)),
+                level_path: level_path.clone(),
+                wav_path: root.join("blocked.wav"),
+                tts_cancel: tts_cancel.clone(),
+                outer_cancel: CancellationToken::new(),
+            },
             || panic!("barge-in MUST NOT fire while ApprovalOverlay is active"),
         );
 
@@ -2177,13 +2163,15 @@ mod tests {
                 Arc::clone(&stopped_echo),
             )),
             VadDetector::rms_fallback(),
-            DuplexConfig::default(),
-            Arc::new(AtomicBool::new(true)),
-            Arc::new(|| false),
-            level_path.clone(),
-            root.join("echo.wav"),
-            tts_cancel_echo.clone(),
-            CancellationToken::new(),
+            BargeInMonitorConfig {
+                duplex_cfg: DuplexConfig::default(),
+                speaking_flag: Arc::new(AtomicBool::new(true)),
+                is_blocked: Arc::new(|| false),
+                level_path: level_path.clone(),
+                wav_path: root.join("echo.wav"),
+                tts_cancel: tts_cancel_echo.clone(),
+                outer_cancel: CancellationToken::new(),
+            },
             || panic!("warmup + low-RMS residual echo MUST NOT trigger barge-in"),
         );
         tokio::time::sleep(Duration::from_millis(80)).await;
@@ -2213,13 +2201,15 @@ mod tests {
                 Arc::clone(&stopped_real),
             )),
             VadDetector::rms_fallback(),
-            cfg_real,
-            Arc::new(AtomicBool::new(true)),
-            Arc::new(|| false),
-            level_path.clone(),
-            wav_real.clone(),
-            tts_cancel_real.clone(),
-            CancellationToken::new(),
+            BargeInMonitorConfig {
+                duplex_cfg: cfg_real,
+                speaking_flag: Arc::new(AtomicBool::new(true)),
+                is_blocked: Arc::new(|| false),
+                level_path: level_path.clone(),
+                wav_path: wav_real.clone(),
+                tts_cancel: tts_cancel_real.clone(),
+                outer_cancel: CancellationToken::new(),
+            },
             || {},
         );
         tokio::time::timeout(Duration::from_secs(2), tts_cancel_real.cancelled())

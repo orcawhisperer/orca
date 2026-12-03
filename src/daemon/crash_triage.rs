@@ -20,9 +20,9 @@ use orca::events::{
     CrashTriageBeginOutcome, CrashTriageTracker,
 };
 use orca::harness::sandbox::scrub_child_env_for_harness;
+use orca::ipc::IpcResponse;
 use orca::ledger::{Ledger, API_USAGE_KIND_CRASH_TRIAGE};
 use orca::proc::tokio_command;
-use orca::types::IpcResponse;
 use orca::ui_state::UiStatePublisher;
 
 use super::state::DaemonState;
@@ -48,16 +48,20 @@ impl DaemonState {
         signal: &str,
     ) -> (IpcResponse, bool) {
         ingest_crash_notification_inner(
-            &self.ui.crash_triage,
-            self.brain.aux_decisions.as_ref(),
-            &self.ui.registry,
-            &self.ui.publisher,
-            &self.shutdown,
-            Some(&self.storage.ledger),
-            pid,
-            comm,
-            exe,
-            signal,
+            CrashTriageEnv {
+                crash_triage: &self.ui.crash_triage,
+                aux_decisions: self.brain.aux_decisions.as_ref(),
+                surfaces: &self.ui.registry,
+                ui: &self.ui.publisher,
+                shutdown: &self.shutdown,
+                ledger: Some(&self.storage.ledger),
+            },
+            CrashNoticeInput {
+                pid,
+                comm,
+                exe,
+                signal,
+            },
             fetch_coredump_excerpt,
         )
         .await
@@ -137,6 +141,23 @@ impl DaemonState {
     }
 }
 
+pub(crate) struct CrashTriageEnv<'a> {
+    pub(crate) crash_triage: &'a CrashTriageTracker,
+    pub(crate) aux_decisions: &'a dyn AuxiliaryDecisionGate,
+    pub(crate) surfaces: &'a SurfaceRegistry,
+    pub(crate) ui: &'a UiStatePublisher,
+    pub(crate) shutdown: &'a CancellationToken,
+    pub(crate) ledger: Option<&'a Ledger>,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct CrashNoticeInput<'a> {
+    pub(crate) pid: u32,
+    pub(crate) comm: &'a str,
+    pub(crate) exe: &'a str,
+    pub(crate) signal: &'a str,
+}
+
 /// Async crash triage ingestion shared by `IpcRequest::NotifyCrash` and `coredump_poll_handle`.
 ///
 /// Order of operations:
@@ -149,57 +170,41 @@ impl DaemonState {
 ///    succeeds; roll back the permit (restoring prior cooldown & releasing the in-flight slot) on
 ///    `DrawerFull` or daemon shutdown cancellation so unsurfaced crashes are never permanently dropped.
 #[cfg(test)]
-#[allow(clippy::too_many_arguments)]
 pub(crate) async fn ingest_crash_notification_with_fetcher<F, Fut>(
-    crash_triage: &CrashTriageTracker,
-    aux_decisions: &dyn AuxiliaryDecisionGate,
-    surfaces: &SurfaceRegistry,
-    ui: &UiStatePublisher,
-    shutdown: &CancellationToken,
-    pid: u32,
-    comm: &str,
-    exe: &str,
-    signal: &str,
+    env: CrashTriageEnv<'_>,
+    notice: CrashNoticeInput<'_>,
     fetch_excerpt: F,
 ) -> (IpcResponse, bool)
 where
     F: FnOnce(u32) -> Fut,
     Fut: Future<Output = String>,
 {
-    ingest_crash_notification_inner(
+    ingest_crash_notification_inner(env, notice, fetch_excerpt).await
+}
+
+pub(crate) async fn ingest_crash_notification_inner<F, Fut>(
+    env: CrashTriageEnv<'_>,
+    notice: CrashNoticeInput<'_>,
+    fetch_excerpt: F,
+) -> (IpcResponse, bool)
+where
+    F: FnOnce(u32) -> Fut,
+    Fut: Future<Output = String>,
+{
+    let CrashTriageEnv {
         crash_triage,
         aux_decisions,
         surfaces,
         ui,
         shutdown,
-        None,
+        ledger,
+    } = env;
+    let CrashNoticeInput {
         pid,
         comm,
         exe,
         signal,
-        fetch_excerpt,
-    )
-    .await
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(crate) async fn ingest_crash_notification_inner<F, Fut>(
-    crash_triage: &CrashTriageTracker,
-    aux_decisions: &dyn AuxiliaryDecisionGate,
-    surfaces: &SurfaceRegistry,
-    ui: &UiStatePublisher,
-    shutdown: &CancellationToken,
-    ledger: Option<&Ledger>,
-    pid: u32,
-    comm: &str,
-    exe: &str,
-    signal: &str,
-    fetch_excerpt: F,
-) -> (IpcResponse, bool)
-where
-    F: FnOnce(u32) -> Fut,
-    Fut: Future<Output = String>,
-{
+    } = notice;
     let event = match sanitize_crash_event(pid, comm, exe, signal) {
         Ok(ev) => ev,
         Err(message) => return (IpcResponse::Error { message }, false),

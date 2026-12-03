@@ -6,7 +6,7 @@
 //! - Rich structured [`UsageReport`] and compact [`UiUsageSummary`] for `ui_state.json`
 //! - Spoken TTS summaries (`format_usage_spoken_summary`) and aligned terminal tables (`format_usage_cli_table`)
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::HashSet;
 use std::sync::{Mutex, OnceLock};
 
 use chrono::{DateTime, Duration, TimeZone, Utc};
@@ -22,77 +22,7 @@ pub const MAX_REPORT_TOP_TOOLS: usize = 8;
 /// Maximum number of reflex promotion candidates retained in [`UsageReport::reflex_candidates`].
 pub const MAX_REPORT_REFLEX_CANDIDATES: usize = 6;
 
-/// Per-model USD pricing rates (per 1,000,000 tokens and per native web search call).
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct ModelPricing {
-    /// USD per 1,000,000 uncached input/prompt tokens.
-    pub input_per_1m: f64,
-    /// USD per 1,000,000 output/completion tokens.
-    pub output_per_1m: f64,
-    /// USD per 1,000,000 prompt cache read tokens.
-    pub cache_read_per_1m: f64,
-    /// USD per 1,000,000 prompt cache creation/write tokens.
-    pub cache_write_per_1m: f64,
-    /// USD surcharge per native web search request billed by this model.
-    pub web_search_per_call_usd: f64,
-    /// When `true` (Anthropic), `prompt_tokens` is strictly uncached input tokens.
-    /// When `false` (Gemini & OpenAI), `prompt_tokens` includes cached tokens so uncached input
-    /// is computed as `(prompt_tokens - cache_read_tokens - cache_creation_tokens).max(0)`.
-    pub input_excludes_cache: bool,
-}
-
-/// Configurable USD pricing model for Orca's cloud and local API usage estimation.
-///
-/// Rates are deterministic, pure, and default to sensible Gemini, Anthropic Claude 5.5, OpenAI
-/// GPT-6, local model ($0), Search Grounding, and multimodal vision estimates, with per-model
-/// `[usage.pricing_overrides]` support.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct UsagePricing {
-    /// USD per 1,000,000 prompt tokens for Gemini Flash-Lite models (`*lite*`).
-    #[serde(alias = "flash_lite_prompt_per_1m")]
-    pub gemini_flash_lite_prompt_per_1m: f64,
-    /// USD per 1,000,000 completion tokens for Gemini Flash-Lite models (`*lite*`).
-    #[serde(alias = "flash_lite_completion_per_1m")]
-    pub gemini_flash_lite_completion_per_1m: f64,
-    /// USD per 1,000,000 prompt tokens for standard Gemini Flash models (fallback).
-    #[serde(alias = "flash_prompt_per_1m")]
-    pub gemini_flash_prompt_per_1m: f64,
-    /// USD per 1,000,000 completion tokens for standard Gemini Flash models (fallback).
-    #[serde(alias = "flash_completion_per_1m")]
-    pub gemini_flash_completion_per_1m: f64,
-    /// USD per 1,000,000 prompt tokens for Gemini Decisions models (`*decision*`).
-    pub decision_prompt_per_1m: f64,
-    /// USD per 1,000,000 completion tokens for Gemini Decisions models (`*decision*`).
-    pub decision_completion_per_1m: f64,
-    /// Fallback per-call USD estimate for Decisions API calls when token counts are absent.
-    pub decision_per_call_fallback_usd: f64,
-    /// Estimated USD surcharge per `web_search` call (Search Grounding).
-    pub web_search_per_call_usd: f64,
-    /// Estimated USD per-call cost for `screen_inspect` vision calls when tokens are absent.
-    pub screen_inspect_per_call_usd: f64,
-    /// Optional per-model pricing overrides keyed by exact model ID (matched case-insensitively).
-    #[serde(default)]
-    pub pricing_overrides: BTreeMap<String, ModelPricing>,
-}
-
-impl Default for UsagePricing {
-    fn default() -> Self {
-        Self {
-            gemini_flash_lite_prompt_per_1m: 0.10,
-            gemini_flash_lite_completion_per_1m: 0.40,
-            gemini_flash_prompt_per_1m: 0.30,
-            gemini_flash_completion_per_1m: 2.50,
-            decision_prompt_per_1m: 0.10,
-            decision_completion_per_1m: 0.40,
-            decision_per_call_fallback_usd: 0.00005,
-            web_search_per_call_usd: 0.0035,
-            screen_inspect_per_call_usd: 0.0004,
-            pricing_overrides: BTreeMap::new(),
-        }
-    }
-}
+pub use crate::types::{ModelPricing, UsagePricing};
 
 fn strip_provider_prefix(model_lower: &str) -> &str {
     model_lower

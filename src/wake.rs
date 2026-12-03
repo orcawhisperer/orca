@@ -2375,7 +2375,7 @@ impl WakeController {
         let notify = Arc::clone(&self.state_notify);
 
         Some(tokio::spawn(async move {
-            run_wake_loop(
+            run_wake_loop(WakeLoopParams {
                 engine,
                 wake_cfg,
                 audio_cfg,
@@ -2386,7 +2386,7 @@ impl WakeController {
                 notify,
                 notifications_tx,
                 shutdown,
-            )
+            })
             .await;
         }))
     }
@@ -2478,25 +2478,40 @@ async fn abort_cancelled_capture_if_needed(
     false
 }
 
+struct CommandCaptureVadCtx<'a> {
+    active_capture: &'a mut Option<(WakeCommandCapture, u64)>,
+    frame: &'a [i16],
+    vad_prob: f32,
+    vad_threshold: f32,
+    model_used: String,
+    wake_wav_path: &'a Path,
+    cancel_epoch: &'a AtomicU64,
+    pre_buffer: &'a mut AudioRingBuffer,
+    notifications_tx: &'a mpsc::Sender<WakeNotification>,
+    shutdown: &'a CancellationToken,
+}
+
 /// Processes one Silero VAD frame during an active post-wake capture, enforcing immediate
 /// `cancel_epoch` checks before processing, before WAV write, and right before emitting
 /// `BareWake` or `SegmentReady` so an Escape cancellation NEVER emits a stale segment or bare wake.
 ///
 /// Returns `false` only if `notifications_tx` was closed or `shutdown` fired while sending.
-#[allow(clippy::too_many_arguments)]
 async fn handle_command_capture_vad_frame(
-    active_capture: &mut Option<(WakeCommandCapture, u64)>,
-    frame: &[i16],
-    vad_prob: f32,
-    vad_threshold: f32,
-    model_used: String,
-    wake_wav_path: &Path,
-    cancel_epoch: &AtomicU64,
-    pre_buffer: &mut AudioRingBuffer,
+    ctx: CommandCaptureVadCtx<'_>,
     on_finished: impl FnOnce(),
-    notifications_tx: &mpsc::Sender<WakeNotification>,
-    shutdown: &CancellationToken,
 ) -> bool {
+    let CommandCaptureVadCtx {
+        active_capture,
+        frame,
+        vad_prob,
+        vad_threshold,
+        model_used,
+        wake_wav_path,
+        cancel_epoch,
+        pre_buffer,
+        notifications_tx,
+        shutdown,
+    } = ctx;
     let Some((mut capture, capture_epoch)) = active_capture.take() else {
         return true;
     };
@@ -2796,8 +2811,7 @@ impl Drop for WakeInferWorker {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn run_wake_loop(
+struct WakeLoopParams {
     engine: Arc<Mutex<LoadedWakeEngine>>,
     wake_cfg: WakeConfig,
     audio_cfg: AudioConfig,
@@ -2808,7 +2822,21 @@ async fn run_wake_loop(
     notify: Arc<Notify>,
     notifications_tx: mpsc::Sender<WakeNotification>,
     shutdown: CancellationToken,
-) {
+}
+
+async fn run_wake_loop(params: WakeLoopParams) {
+    let WakeLoopParams {
+        engine,
+        wake_cfg,
+        audio_cfg,
+        enabled,
+        paused,
+        duplex_paused,
+        cancel_epoch,
+        notify,
+        notifications_tx,
+        shutdown,
+    } = params;
     let wake_wav_path = wake_wav_output_path(&audio_cfg);
     let mut pre_buffer =
         AudioRingBuffer::for_duration_ms(wake_cfg.pre_buffer_ms, CAPTURE_SAMPLE_RATE_HZ);
@@ -3011,17 +3039,19 @@ async fn run_wake_loop(
                     model_used,
                 } => {
                     let keep_going = handle_command_capture_vad_frame(
-                        &mut active_capture,
-                        &frame,
-                        vad_prob,
-                        wake_cfg.vad_threshold,
-                        model_used,
-                        &wake_wav_path,
-                        &cancel_epoch,
-                        &mut pre_buffer,
+                        CommandCaptureVadCtx {
+                            active_capture: &mut active_capture,
+                            frame: &frame,
+                            vad_prob,
+                            vad_threshold: wake_cfg.vad_threshold,
+                            model_used,
+                            wake_wav_path: &wake_wav_path,
+                            cancel_epoch: &cancel_epoch,
+                            pre_buffer: &mut pre_buffer,
+                            notifications_tx: &notifications_tx,
+                            shutdown: &shutdown,
+                        },
                         || infer_worker.on_command_capture_finished(),
-                        &notifications_tx,
-                        &shutdown,
                     )
                     .await;
                     if !keep_going {
@@ -4161,17 +4191,19 @@ mod tests {
         cancel_epoch.fetch_add(1, Ordering::SeqCst);
         let mut finished_called = false;
         let keep_going = handle_command_capture_vad_frame(
-            &mut active_capture,
-            &[0i16; VAD_FRAME_SAMPLES],
-            0.03,
-            0.5,
-            "hey_orca.onnx".to_string(),
-            &wav_path,
-            &cancel_epoch,
-            &mut pre_buf,
+            CommandCaptureVadCtx {
+                active_capture: &mut active_capture,
+                frame: &[0i16; VAD_FRAME_SAMPLES],
+                vad_prob: 0.03,
+                vad_threshold: 0.5,
+                model_used: "hey_orca.onnx".to_string(),
+                wake_wav_path: &wav_path,
+                cancel_epoch: &cancel_epoch,
+                pre_buffer: &mut pre_buf,
+                notifications_tx: &tx,
+                shutdown: &shutdown,
+            },
             || finished_called = true,
-            &tx,
-            &shutdown,
         )
         .await;
         assert!(keep_going);
@@ -4233,17 +4265,19 @@ mod tests {
         let mut finished_c = false;
         assert!(
             handle_command_capture_vad_frame(
-                &mut active_ok,
-                &[0i16; VAD_FRAME_SAMPLES],
-                0.03,
-                0.5,
-                "hey_orca.onnx".to_string(),
-                &wav_path,
-                &cancel_epoch,
-                &mut pre_buf,
+                CommandCaptureVadCtx {
+                    active_capture: &mut active_ok,
+                    frame: &[0i16; VAD_FRAME_SAMPLES],
+                    vad_prob: 0.03,
+                    vad_threshold: 0.5,
+                    model_used: "hey_orca.onnx".to_string(),
+                    wake_wav_path: &wav_path,
+                    cancel_epoch: &cancel_epoch,
+                    pre_buffer: &mut pre_buf,
+                    notifications_tx: &tx,
+                    shutdown: &shutdown,
+                },
                 || finished_c = true,
-                &tx,
-                &shutdown,
             )
             .await
         );

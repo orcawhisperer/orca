@@ -713,6 +713,28 @@ pub struct UiStatePublisher {
     async_writer: OnceLock<AsyncWriter>,
 }
 
+/// Initialization parameters for [`UiStatePublisher::new_with_glow_mode`].
+#[derive(Debug, Clone, Copy)]
+pub struct UiPublisherInit<'a> {
+    pub default_model_id: Option<&'a str>,
+    pub tts_engine: &'a str,
+    pub wake_enabled: bool,
+    pub wake_available: bool,
+    pub privacy_mode: bool,
+    pub glow_mode: GlowMode,
+}
+
+/// Metadata describing an active speaking transition for [`UiStatePublisher::set_speaking`].
+#[derive(Debug, Clone, Copy, Default)]
+pub struct SpeakingUpdate<'a> {
+    pub reply: Option<&'a str>,
+    pub route: Option<UiRoute>,
+    pub model_id: Option<&'a str>,
+    pub tool_name: Option<&'a str>,
+    pub ttfa_ms: Option<i64>,
+    pub redact_reply: bool,
+}
+
 impl UiStatePublisher {
     /// Creates a new publisher initialized to `Idle` with `GlowMode::Pill` and immediately
     /// persists `ui_state.json`.
@@ -727,29 +749,33 @@ impl UiStatePublisher {
     ) -> Arc<Self> {
         Self::new_with_glow_mode(
             path,
-            default_model_id,
-            tts_engine,
-            wake_enabled,
-            wake_available,
-            privacy_mode,
+            UiPublisherInit {
+                default_model_id,
+                tts_engine,
+                wake_enabled,
+                wake_available,
+                privacy_mode,
+                glow_mode: GlowMode::Pill,
+            },
             ledger,
-            GlowMode::Pill,
         )
     }
 
     /// Creates a new publisher initialized to `Idle` with the configured [`GlowMode`] and
     /// immediately persists `ui_state.json`.
-    #[allow(clippy::too_many_arguments)]
     pub fn new_with_glow_mode(
         path: PathBuf,
-        default_model_id: Option<&str>,
-        tts_engine: &str,
-        wake_enabled: bool,
-        wake_available: bool,
-        privacy_mode: bool,
+        init: UiPublisherInit<'_>,
         ledger: Option<&Ledger>,
-        glow_mode: GlowMode,
     ) -> Arc<Self> {
+        let UiPublisherInit {
+            default_model_id,
+            tts_engine,
+            wake_enabled,
+            wake_available,
+            privacy_mode,
+            glow_mode,
+        } = init;
         let clean_model = sanitize_optional(default_model_id, MAX_LABEL_CHARS);
         let clean_tts = sanitize_bounded(tts_engine, MAX_LABEL_CHARS);
         let (stats, recent_turns) = match ledger {
@@ -1113,17 +1139,15 @@ impl UiStatePublisher {
     }
 
     /// Transitions to (or updates) `Speaking` if `turn_gen` still owns the live UI state.
-    #[allow(clippy::too_many_arguments)]
-    pub fn set_speaking(
-        &self,
-        turn_gen: u64,
-        reply: Option<&str>,
-        route: Option<UiRoute>,
-        model_id: Option<&str>,
-        tool_name: Option<&str>,
-        ttfa_ms: Option<i64>,
-        redact_reply: bool,
-    ) {
+    pub fn set_speaking(&self, turn_gen: u64, update: SpeakingUpdate<'_>) {
+        let SpeakingUpdate {
+            reply,
+            route,
+            model_id,
+            tool_name,
+            ttfa_ms,
+            redact_reply,
+        } = update;
         let snapshot = {
             let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             if inner.generation != turn_gen {
@@ -1999,12 +2023,11 @@ mod tests {
 
         pub_arc.set_speaking(
             turn_gen,
-            Some("It's 11:50 PM."),
-            Some(UiRoute::T0Fixed),
-            None,
-            None,
-            None,
-            false,
+            SpeakingUpdate {
+                reply: Some("It's 11:50 PM."),
+                route: Some(UiRoute::T0Fixed),
+                ..Default::default()
+            },
         );
         pub_arc.record_first_audio(turn_gen, 240, None);
         assert_eq!(pub_arc.snapshot().ttfa_ms, Some(240));
@@ -2591,13 +2614,15 @@ mod tests {
         let path_off = root.join("orca").join("ui_state_off.json");
         let pub_off = UiStatePublisher::new_with_glow_mode(
             path_off.clone(),
-            Some("gemini-3.5-flash-lite"),
-            "noop",
-            false,
-            false,
-            false,
+            UiPublisherInit {
+                default_model_id: Some("gemini-3.5-flash-lite"),
+                tts_engine: "noop",
+                wake_enabled: false,
+                wake_available: false,
+                privacy_mode: false,
+                glow_mode: GlowMode::Off,
+            },
             None,
-            GlowMode::Off,
         );
         assert_eq!(pub_off.snapshot().glow_mode, GlowMode::Off);
         let raw_off: serde_json::Value =
@@ -2852,13 +2877,15 @@ mod tests {
 
         let publisher = UiStatePublisher::new_with_glow_mode(
             path.clone(),
-            Some("gemini-3.5-flash-lite"),
-            "kokoro",
-            false,
-            false,
-            false,
+            UiPublisherInit {
+                default_model_id: Some("gemini-3.5-flash-lite"),
+                tts_engine: "kokoro",
+                wake_enabled: false,
+                wake_available: false,
+                privacy_mode: false,
+                glow_mode: GlowMode::Pill,
+            },
             None,
-            GlowMode::Pill,
         );
         let init = publisher.snapshot();
         assert_eq!(init.brain_provider, None);

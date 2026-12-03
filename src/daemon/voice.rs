@@ -15,13 +15,15 @@ use orca::audio::{AudioDuckLease, ChimeKind, PttRecording};
 use orca::duplex::{
     advance_barge_in_circuit_breaker, capture_followup_utterance, is_conversation_exit_phrase,
     is_explicit_disable_conversation_mode_phrase, is_probable_self_echo, next_duplex_wav_path,
-    probe_live_aec_active, BargeInOutcome, FollowupCapture, SpeakingBargeInMonitor,
+    probe_live_aec_active, BargeInMonitorConfig, BargeInOutcome, FollowupCapture,
+    SpeakingBargeInMonitor,
 };
+use orca::ipc::IpcResponse;
 use orca::os_tools::detect_builtin_speaker_output_for_target;
 use orca::router_t0::is_bare_wake_transcript;
 use orca::tts::{speak_text, SpeakOutcome};
-use orca::types::{AsrResult, IpcResponse, RouteKind, ToolResult, TriggerMode, TurnRecord};
-use orca::ui_state::{UiRoute, UiStatePublisher, UiTriggerMode};
+use orca::types::{AsrResult, RouteKind, ToolResult, TriggerMode, TurnRecord};
+use orca::ui_state::{SpeakingUpdate, UiRoute, UiStatePublisher, UiTriggerMode};
 use orca::wake::WakeEvent;
 
 use super::input::{
@@ -29,6 +31,7 @@ use super::input::{
     BARE_WAKE_PROMPT,
 };
 use super::state::{ActiveTurnGuard, DaemonState};
+use super::turn::TurnInput;
 
 pub(crate) struct WakeDuplexPauseGuard {
     state: Arc<DaemonState>,
@@ -323,14 +326,16 @@ impl DaemonState {
         let wav_path = next_duplex_wav_path(&cfg.audio, "bargein");
         match SpeakingBargeInMonitor::spawn(
             &cfg.audio,
-            &cfg.duplex,
             Arc::clone(vad),
-            self.voice.audio.speaking_flag(),
-            is_blocked,
-            self.voice.audio.level_path().to_path_buf(),
-            wav_path,
-            tts_cancel,
-            outer_cancel,
+            BargeInMonitorConfig {
+                duplex_cfg: cfg.duplex.clone(),
+                speaking_flag: self.voice.audio.speaking_flag(),
+                is_blocked,
+                level_path: self.voice.audio.level_path().to_path_buf(),
+                wav_path,
+                tts_cancel,
+                outer_cancel,
+            },
             move || {
                 let gen = ui.set_listening(ui_trigger);
                 triggered_ui_gen_cb.store(gen, Ordering::SeqCst);
@@ -631,14 +636,16 @@ impl DaemonState {
                 }
                 let turn = self
                     .run_turn_and_duplex_followups_returning_first(
-                        TriggerMode::Ptt,
-                        ui_trigger,
-                        None,
-                        transcript_raw,
-                        Some(latency_asr_ms),
-                        dur,
-                        true,
-                        true,
+                        TurnInput {
+                            trigger_mode: TriggerMode::Ptt,
+                            ui_trigger,
+                            wake_score: None,
+                            transcript_raw,
+                            latency_asr_ms: Some(latency_asr_ms),
+                            audio_duration_ms: dur,
+                            speak: true,
+                            duplex_enabled: true,
+                        },
                         duck_lease,
                     )
                     .await;
@@ -822,12 +829,12 @@ impl DaemonState {
 
         self.ui.publisher.set_speaking(
             prompt_gen,
-            Some(BARE_WAKE_PROMPT),
-            Some(UiRoute::T0Fixed),
-            None,
-            Some("bare_wake"),
-            None,
-            false,
+            SpeakingUpdate {
+                reply: Some(BARE_WAKE_PROMPT),
+                route: Some(UiRoute::T0Fixed),
+                tool_name: Some("bare_wake"),
+                ..Default::default()
+            },
         );
         self.notify_status(BARE_WAKE_PROMPT);
         let _ = speak_text(
@@ -966,14 +973,16 @@ impl DaemonState {
                         drop(active_turn_guard);
                         drop(gate);
                         self.run_turn_and_duplex_followups(
-                            TriggerMode::WakeWord,
-                            UiTriggerMode::Wake,
-                            Some(wake_score),
-                            asr.transcript_raw,
-                            Some(asr.latency_asr_ms),
-                            audio_dur,
-                            true,
-                            true,
+                            TurnInput {
+                                trigger_mode: TriggerMode::WakeWord,
+                                ui_trigger: UiTriggerMode::Wake,
+                                wake_score: Some(wake_score),
+                                transcript_raw: asr.transcript_raw,
+                                latency_asr_ms: Some(asr.latency_asr_ms),
+                                audio_duration_ms: audio_dur,
+                                speak: true,
+                                duplex_enabled: true,
+                            },
                             None,
                             duck_lease,
                         )
@@ -1091,14 +1100,16 @@ impl DaemonState {
                     .await;
                 } else if !transcript_raw.trim().is_empty() {
                     self.run_turn_and_duplex_followups(
-                        TriggerMode::WakeWord,
-                        UiTriggerMode::Wake,
-                        Some(event.wake_score),
-                        transcript_raw,
-                        Some(latency_asr_ms),
-                        dur,
-                        true,
-                        true,
+                        TurnInput {
+                            trigger_mode: TriggerMode::WakeWord,
+                            ui_trigger: UiTriggerMode::Wake,
+                            wake_score: Some(event.wake_score),
+                            transcript_raw,
+                            latency_asr_ms: Some(latency_asr_ms),
+                            audio_duration_ms: dur,
+                            speak: true,
+                            duplex_enabled: true,
+                        },
                         None,
                         duck_lease,
                     )
@@ -1125,53 +1136,28 @@ impl DaemonState {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn run_turn_and_duplex_followups_returning_first(
         self: &Arc<Self>,
-        trigger_mode: TriggerMode,
-        ui_trigger: UiTriggerMode,
-        wake_score: Option<f64>,
-        transcript_raw: String,
-        latency_asr_ms: Option<i64>,
-        audio_duration_ms: Option<i64>,
-        speak: bool,
-        duplex_enabled: bool,
+        input: TurnInput,
         duck_lease: Option<AudioDuckLease>,
     ) -> TurnRecord {
-        if !duplex_enabled {
+        if !input.duplex_enabled {
             let (tx, rx) = oneshot::channel();
-            self.run_turn_and_duplex_followups(
-                trigger_mode,
-                ui_trigger,
-                wake_score,
-                transcript_raw,
-                latency_asr_ms,
-                audio_duration_ms,
-                speak,
-                false,
-                Some(tx),
-                duck_lease,
-            )
-            .await;
+            self.run_turn_and_duplex_followups(input, Some(tx), duck_lease)
+                .await;
             return rx.await.expect("single-shot turn must deliver TurnRecord");
         }
+
+        let trigger_mode = input.trigger_mode;
+        let wake_score = input.wake_score;
+        let latency_asr_ms = input.latency_asr_ms;
+        let audio_duration_ms = input.audio_duration_ms;
 
         let (tx, rx) = oneshot::channel();
         let state = Arc::clone(self);
         tokio::spawn(async move {
             state
-                .run_turn_and_duplex_followups(
-                    trigger_mode,
-                    ui_trigger,
-                    wake_score,
-                    transcript_raw,
-                    latency_asr_ms,
-                    audio_duration_ms,
-                    speak,
-                    true,
-                    Some(tx),
-                    duck_lease,
-                )
+                .run_turn_and_duplex_followups(input, Some(tx), duck_lease)
                 .await;
         });
 
@@ -1211,20 +1197,17 @@ impl DaemonState {
         })
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn run_turn_and_duplex_followups(
         self: &Arc<Self>,
-        trigger_mode: TriggerMode,
-        ui_trigger: UiTriggerMode,
-        wake_score: Option<f64>,
-        transcript_raw: String,
-        latency_asr_ms: Option<i64>,
-        audio_duration_ms: Option<i64>,
-        speak: bool,
-        duplex_enabled: bool,
+        input: TurnInput,
         first_turn_tx: Option<oneshot::Sender<TurnRecord>>,
         mut duck_lease: Option<AudioDuckLease>,
     ) {
+        let trigger_mode = input.trigger_mode;
+        let ui_trigger = input.ui_trigger;
+        let speak = input.speak;
+        let duplex_enabled = input.duplex_enabled;
+
         let prev_interrupted = self.cancel_active_turn();
         let _gate = self.brain.turn_mutex.lock().await;
         let (burst_seq, burst_cancel) = self.install_turn_cancel();
@@ -1234,18 +1217,7 @@ impl DaemonState {
         };
 
         let mut last_exec = self
-            .process_single_turn_locked(
-                trigger_mode,
-                ui_trigger,
-                wake_score,
-                transcript_raw,
-                latency_asr_ms,
-                audio_duration_ms,
-                speak,
-                duplex_enabled,
-                &burst_cancel,
-                prev_interrupted,
-            )
+            .process_single_turn_locked(input, &burst_cancel, prev_interrupted)
             .await;
 
         if let Some(tx) = first_turn_tx {
@@ -1535,14 +1507,16 @@ impl DaemonState {
             barge_in_streak = next_barge_in_streak;
             last_exec = self
                 .process_single_turn_locked(
-                    followup_trigger,
-                    ui_trigger,
-                    None,
-                    transcript,
-                    Some(latency_asr_ms),
-                    audio_dur,
-                    true,
-                    arm_barge_in_next,
+                    TurnInput {
+                        trigger_mode: followup_trigger,
+                        ui_trigger,
+                        wake_score: None,
+                        transcript_raw: transcript,
+                        latency_asr_ms: Some(latency_asr_ms),
+                        audio_duration_ms: audio_dur,
+                        speak: true,
+                        duplex_enabled: arm_barge_in_next,
+                    },
                     &burst_cancel,
                     false,
                 )

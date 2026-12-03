@@ -1,9 +1,11 @@
 use std::future::Future;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+use std::str::FromStr;
 use std::sync::Arc;
 use std::time::Duration;
 
+use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
@@ -12,8 +14,476 @@ use tokio::time::timeout;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, warn};
 
-pub use crate::types::IPC_PROTOCOL_VERSION;
-use crate::types::{IpcRequest, IpcResponse};
+use crate::types::{
+    BrainProviderKind, BrowserBadgesAction, GlowMode, JobDetail, JobEffort, JobMode, JobSummary,
+    LedgerStats, TurnRecord, UsageTimeframe, WakeAction,
+};
+
+/// Current wire protocol version for Unix-socket IPC between `orca-ctl` and `orcad`.
+pub const IPC_PROTOCOL_VERSION: u32 = 1;
+
+fn default_ipc_protocol_version() -> u32 {
+    IPC_PROTOCOL_VERSION
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_tail_limit() -> usize {
+    10
+}
+
+fn default_jobs_limit() -> usize {
+    20
+}
+
+fn default_memory_limit() -> usize {
+    50
+}
+
+fn deserialize_browser_badges_action<'de, D>(
+    deserializer: D,
+) -> Result<BrowserBadgesAction, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let raw = String::deserialize(deserializer)?;
+    BrowserBadgesAction::from_str(&raw).map_err(serde::de::Error::custom)
+}
+
+fn deserialize_brain_provider_kind<'de, D>(deserializer: D) -> Result<BrainProviderKind, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let raw = String::deserialize(deserializer)?;
+    BrainProviderKind::from_str(&raw).map_err(serde::de::Error::custom)
+}
+
+fn deserialize_optional_file_kind<'de, D>(
+    deserializer: D,
+) -> Result<Option<crate::files::FileKind>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let opt = Option::<String>::deserialize(deserializer)?;
+    let Some(raw) = opt else {
+        return Ok(None);
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    crate::files::FileKind::parse_str(trimmed)
+        .map(Some)
+        .ok_or_else(|| {
+            serde::de::Error::custom(format!(
+                "Invalid file kind '{trimmed}': expected document, video, audio, image, archive, or folder."
+            ))
+        })
+}
+
+/// Unix domain socket request protocol (`orca-ctl` -> `orcad`).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "cmd", rename_all = "snake_case")]
+pub enum IpcRequest {
+    PttStart,
+    PttStop,
+    PttToggle,
+    Wake {
+        action: WakeAction,
+    },
+    Ask {
+        text: String,
+        #[serde(default = "default_true")]
+        speak: bool,
+    },
+    Cancel,
+    Status,
+    Stats,
+    Tail {
+        #[serde(default = "default_tail_limit")]
+        limit: usize,
+    },
+    MarkBad {
+        id: String,
+        reason: String,
+    },
+    ExportDataset {
+        out_path: PathBuf,
+        #[serde(default)]
+        format: crate::ledger::ExportFormat,
+        #[serde(default)]
+        since_days: Option<u32>,
+        #[serde(default)]
+        only_with_decisions: bool,
+        #[serde(default)]
+        exclude_errors: bool,
+    },
+    Purge {
+        /// Delete turns & jobs older than this many days; `None` deletes all rows.
+        older_than_days: Option<u32>,
+    },
+    JobList {
+        #[serde(default = "default_jobs_limit")]
+        limit: usize,
+    },
+    JobRun {
+        goal: String,
+        #[serde(default)]
+        workdir: Option<PathBuf>,
+        #[serde(default)]
+        mode: JobMode,
+        #[serde(default)]
+        effort: JobEffort,
+        #[serde(default)]
+        harness: Option<String>,
+    },
+    JobShow {
+        #[serde(default)]
+        job_id: Option<String>,
+    },
+    JobCancel {
+        #[serde(default)]
+        job_id: Option<String>,
+    },
+    JobOpen {
+        #[serde(default)]
+        job_id: Option<String>,
+    },
+    JobFollowup {
+        #[serde(default)]
+        job_id: Option<String>,
+        message: String,
+    },
+    /// Execute a single-use nonce-authenticated A2UI surface button action.
+    UiAction {
+        surface_id: String,
+        action_id: String,
+        nonce: String,
+    },
+    /// Apply pending isolated git worktree changes from a completed `execute` job.
+    JobApply {
+        #[serde(default)]
+        job_id: Option<String>,
+    },
+    /// Discard pending isolated git worktree changes from a completed `execute` job.
+    JobDiscard {
+        #[serde(default)]
+        job_id: Option<String>,
+    },
+    /// Surface a non-intrusive A2UI crash triage drawer card (never auto-spends tokens).
+    NotifyCrash {
+        pid: u32,
+        comm: String,
+        exe: String,
+        signal: String,
+    },
+    /// Explicitly reset the active discourse thread and clear short-term conversation history.
+    ResetThread,
+    /// Return live browser bridge connection status and capabilities.
+    BrowserStatus,
+    /// List open tabs from the connected browser extension.
+    BrowserTabs,
+    /// Capture a sanitized interactive DOM snapshot of the active browser tab.
+    BrowserSnapshot,
+    /// Run a `jev-ultrafast` autonomous browser goal in the active tab.
+    BrowserRun {
+        goal: String,
+    },
+    /// Show, hide, or click numbered voice badges in the active browser tab.
+    BrowserBadges {
+        #[serde(deserialize_with = "deserialize_browser_badges_action")]
+        action: BrowserBadgesAction,
+        #[serde(default)]
+        num: Option<u32>,
+    },
+    /// Enable, disable, or toggle Full-Duplex Conversation Mode (`None` = toggle).
+    SetConversationMode {
+        #[serde(default)]
+        enabled: Option<bool>,
+    },
+    /// Query live Full-Duplex Conversation Mode, AEC, and Silero VAD readiness without toggling.
+    DuplexStatus,
+    /// Query usage & cost metrics over `window_days` (`Some(1|7|30)` or `None` for all-time)
+    /// and/or typed [`UsageTimeframe`], optionally publishing a fresh interactive
+    /// `UsageMetrics` A2UI card to the drawer.
+    Usage {
+        #[serde(default)]
+        window_days: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        timeframe: Option<UsageTimeframe>,
+        #[serde(default)]
+        publish_card: bool,
+    },
+    /// List or search private personal memories stored in `ledger.db`.
+    MemoryList {
+        #[serde(default)]
+        query: Option<String>,
+        #[serde(default = "default_memory_limit")]
+        limit: usize,
+    },
+    /// Save or update a private personal memory.
+    MemoryAdd {
+        content: String,
+        #[serde(default)]
+        category: Option<String>,
+        #[serde(default)]
+        pinned: bool,
+    },
+    /// Forget a personal memory by ID prefix or substring query.
+    MemoryForget {
+        id_or_query: String,
+    },
+    /// Run hybrid recall across saved personal memories and optionally past turns (`orca-ctl memory recall`).
+    MemoryRecall {
+        query: String,
+        #[serde(default)]
+        include_turns: bool,
+        #[serde(default)]
+        limit: Option<usize>,
+    },
+    /// Query the local OS entity graph (`orca-ctl memory graph`).
+    MemoryGraph {
+        #[serde(default)]
+        query: Option<String>,
+        #[serde(default)]
+        limit: Option<usize>,
+    },
+    /// List loaded validated local voice routines from `~/.config/orca/routines.toml`.
+    RoutineList,
+    /// Execute a named validated voice routine locally at $0.
+    RoutineRun {
+        name: String,
+    },
+    /// List currently running countdown timers.
+    TimerList,
+    /// Cancel a specific timer (by ID/label), `"all"`, or the soonest active timer (`None`).
+    TimerCancel {
+        #[serde(default)]
+        target: Option<String>,
+    },
+    /// Search the local allowlist-first file & document index (`orca-ctl files find`).
+    FilesFind {
+        query: String,
+        #[serde(default, deserialize_with = "deserialize_optional_file_kind")]
+        kind: Option<crate::files::FileKind>,
+        #[serde(default)]
+        folder: Option<String>,
+        #[serde(default)]
+        search_content: bool,
+        #[serde(default)]
+        limit: Option<usize>,
+        #[serde(default)]
+        card: bool,
+    },
+    /// Open a local file or reveal its parent directory in the file manager (`orca-ctl files open`).
+    FilesOpen {
+        path: String,
+        #[serde(default)]
+        reveal: bool,
+    },
+    /// Preview metadata and bounded extracted text for a local file (`orca-ctl files preview`).
+    FilesPreview {
+        path: String,
+        #[serde(default)]
+        card: bool,
+    },
+    /// Trigger an incremental rescan of configured file index roots (`orca-ctl files reindex`).
+    FilesReindex,
+    /// Query local file index counts, watched directory totals, and database stats (`orca-ctl files stats`),
+    /// optionally publishing a summary A2UI card to the drawer.
+    FilesStats {
+        #[serde(default)]
+        card: bool,
+    },
+    /// Query active LLM brain provider, model, label, configured state, and selectable presets (`orca-ctl brain status|list`).
+    BrainStatus,
+    /// Swap the active LLM brain live without restarting `orcad` and persist to `config.toml` (`orca-ctl brain set`).
+    SetBrain {
+        #[serde(deserialize_with = "deserialize_brain_provider_kind")]
+        provider: BrainProviderKind,
+        model: String,
+    },
+    /// Query the live presence glow mode (`pill`, `edge`, or `off`) (`orca-ctl glow status`).
+    GlowStatus,
+    /// Update the live presence glow mode without restarting `orcad` and persist to `config.toml` (`orca-ctl glow set|cycle`).
+    SetGlowMode {
+        mode: GlowMode,
+    },
+}
+
+/// Snapshot of live `orcad` state returned by `orca-ctl status`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DaemonStatus {
+    #[serde(default = "default_ipc_protocol_version")]
+    pub protocol_version: u32,
+    pub running: bool,
+    pub pid: u32,
+    pub uptime_secs: u64,
+    pub session_id: String,
+    pub ptt_active: bool,
+    pub speaking: bool,
+    pub wake_enabled: bool,
+    pub wake_available: bool,
+    pub wake_status_note: Option<String>,
+    pub tts_engine: String,
+    #[serde(default)]
+    pub brain_provider: Option<String>,
+    #[serde(default)]
+    pub brain_model: Option<String>,
+    #[serde(default)]
+    pub brain_configured: Option<bool>,
+    #[serde(default)]
+    pub gemini_model: String,
+    #[serde(default)]
+    pub gemini_configured: bool,
+    pub turns_this_session: u64,
+    #[serde(default)]
+    pub active_jobs: usize,
+    #[serde(default)]
+    pub active_thread_turns: usize,
+    #[serde(default)]
+    pub browser_connected: bool,
+    #[serde(default)]
+    pub conversation_mode: bool,
+    #[serde(default)]
+    pub duplex_barge_in_armed: bool,
+    #[serde(default)]
+    pub awaiting_followup: bool,
+    #[serde(default)]
+    pub embeddings_available: bool,
+    #[serde(default)]
+    pub embeddings_loaded: bool,
+    #[serde(default)]
+    pub embeddings_vectors_total: usize,
+}
+
+impl DaemonStatus {
+    /// Returns the active brain model identifier, preferring `brain_model` and falling back
+    /// to legacy `gemini_model` for older daemons.
+    pub fn effective_brain_model(&self) -> &str {
+        self.brain_model
+            .as_deref()
+            .map(str::trim)
+            .filter(|m| !m.is_empty())
+            .unwrap_or(&self.gemini_model)
+    }
+
+    /// Returns whether the active brain provider is configured, preferring `brain_configured`
+    /// and falling back to legacy `gemini_configured` for older daemons.
+    pub fn effective_brain_configured(&self) -> bool {
+        self.brain_configured.unwrap_or(self.gemini_configured)
+    }
+}
+
+/// Unix domain socket response protocol (`orcad` -> `orca-ctl`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum IpcResponse {
+    Ok {
+        message: String,
+    },
+    Error {
+        message: String,
+    },
+    Status(DaemonStatus),
+    Turn(Box<TurnRecord>),
+    Stats(LedgerStats),
+    Tail {
+        turns: Vec<TurnRecord>,
+    },
+    Exported {
+        path: PathBuf,
+        count: usize,
+        #[serde(default)]
+        rows_skipped: usize,
+        #[serde(default)]
+        redactions_applied: usize,
+        #[serde(default)]
+        format: crate::ledger::ExportFormat,
+    },
+    Purged {
+        deleted: usize,
+        #[serde(default)]
+        deleted_jobs: usize,
+    },
+    Jobs {
+        active: Vec<JobSummary>,
+        recent: Vec<JobSummary>,
+    },
+    JobSubmitted(Box<JobSummary>),
+    JobDetail(Box<JobDetail>),
+    BrowserStatus {
+        enabled: bool,
+        connected: bool,
+        socket_path: String,
+        #[serde(default)]
+        extension_id: Option<String>,
+        #[serde(default)]
+        extension_version: Option<String>,
+        #[serde(default)]
+        browser_user_agent: Option<String>,
+        #[serde(default)]
+        capabilities: Vec<String>,
+        #[serde(default)]
+        cached_badges_count: usize,
+    },
+    BrowserTabs {
+        tabs: Vec<serde_json::Value>,
+    },
+    BrowserSnapshot {
+        snapshot: serde_json::Value,
+    },
+    BrowserRun {
+        status: String,
+        summary: String,
+        steps: usize,
+        #[serde(default)]
+        final_url: Option<String>,
+        #[serde(default)]
+        approval_requested: bool,
+        #[serde(default)]
+        aborted_injection: bool,
+    },
+    BrowserBadges {
+        message: String,
+        #[serde(default)]
+        data: serde_json::Value,
+    },
+    ConversationMode {
+        conversation_mode: bool,
+        duplex_barge_in_armed: bool,
+        aec_active: bool,
+        vad_loaded: bool,
+        #[serde(default)]
+        builtin_speaker_active: bool,
+        #[serde(default)]
+        barge_in_paused_builtin_speaker: bool,
+    },
+    Usage(Box<crate::metrics::UsageReport>),
+    Memories {
+        items: Vec<crate::ledger::MemoryItem>,
+    },
+    MemoryItem(crate::ledger::MemoryItem),
+    Routines {
+        routines: Vec<crate::memory::VoiceRoutine>,
+    },
+    Timers {
+        timers: Vec<crate::memory::ActiveTimer>,
+    },
+    BrainStatus {
+        provider: String,
+        model: String,
+        label: String,
+        configured: bool,
+        #[serde(default)]
+        options: Vec<crate::ui_state::UiBrainOption>,
+    },
+    GlowStatus {
+        mode: GlowMode,
+    },
+}
 
 /// Maximum single IPC frame size (4 MiB) to defend against unbounded reads.
 const MAX_LINE_BYTES: usize = 4 * 1024 * 1024;
@@ -434,8 +904,8 @@ mod tests {
     use crate::ledger::{HarnessUsageRow, ModelTokenUsage, ReflexCandidate};
     use crate::metrics::{StagePercentiles, UsageReport};
     use crate::types::{
-        BrainProviderKind, BrowserBadgesAction, DaemonStatus, JobEffort, JobMode, JobStatus,
-        JobSummary, UsageTimeframe, WakeAction,
+        BrainProviderKind, BrowserBadgesAction, JobEffort, JobMode, JobStatus, JobSummary,
+        UsageTimeframe, WakeAction,
     };
     use std::io::Cursor;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -2547,5 +3017,231 @@ mod tests {
         }
         assert_eq!(semaphore.available_permits(), 2);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ipc_request_files_variants_json_roundtrip() {
+        let cases = [
+            IpcRequest::FilesFind {
+                query: "tax return 2025".to_string(),
+                kind: Some(crate::files::FileKind::Document),
+                folder: Some("Documents".to_string()),
+                search_content: true,
+                limit: Some(15),
+                card: true,
+            },
+            IpcRequest::FilesOpen {
+                path: "/tmp/demo.pdf".to_string(),
+                reveal: true,
+            },
+            IpcRequest::FilesPreview {
+                path: "/tmp/notes.md".to_string(),
+                card: true,
+            },
+            IpcRequest::FilesReindex,
+            IpcRequest::FilesStats { card: false },
+            IpcRequest::FilesStats { card: true },
+        ];
+
+        for req in cases {
+            let encoded = serde_json::to_string(&req).expect("serialize IpcRequest");
+            let decoded: IpcRequest =
+                serde_json::from_str(&encoded).expect("deserialize IpcRequest");
+            assert_eq!(decoded, req);
+        }
+
+        // Verify serde(default) optional fields deserialize cleanly when omitted.
+        let minimal_find: IpcRequest =
+            serde_json::from_str(r#"{"cmd":"files_find","query":"invoice"}"#)
+                .expect("minimal files_find should deserialize");
+        assert_eq!(
+            minimal_find,
+            IpcRequest::FilesFind {
+                query: "invoice".to_string(),
+                kind: None,
+                folder: None,
+                search_content: false,
+                limit: None,
+                card: false,
+            }
+        );
+
+        let minimal_open: IpcRequest =
+            serde_json::from_str(r#"{"cmd":"files_open","path":"/tmp/a.pdf"}"#)
+                .expect("minimal files_open should deserialize");
+        assert_eq!(
+            minimal_open,
+            IpcRequest::FilesOpen {
+                path: "/tmp/a.pdf".to_string(),
+                reveal: false,
+            }
+        );
+
+        let minimal_preview: IpcRequest =
+            serde_json::from_str(r#"{"cmd":"files_preview","path":"/tmp/a.pdf"}"#)
+                .expect("minimal files_preview should deserialize");
+        assert_eq!(
+            minimal_preview,
+            IpcRequest::FilesPreview {
+                path: "/tmp/a.pdf".to_string(),
+                card: false,
+            }
+        );
+
+        let reindex: IpcRequest =
+            serde_json::from_str(r#"{"cmd":"files_reindex"}"#).expect("files_reindex");
+        assert_eq!(reindex, IpcRequest::FilesReindex);
+
+        let stats_default: IpcRequest =
+            serde_json::from_str(r#"{"cmd":"files_stats"}"#).expect("legacy files_stats");
+        assert_eq!(stats_default, IpcRequest::FilesStats { card: false });
+
+        let stats_card: IpcRequest = serde_json::from_str(r#"{"cmd":"files_stats","card":true}"#)
+            .expect("files_stats with card");
+        assert_eq!(stats_card, IpcRequest::FilesStats { card: true });
+    }
+
+    #[test]
+    fn ipc_request_memory_recall_and_graph_json_roundtrip() {
+        let cases = [
+            IpcRequest::MemoryRecall {
+                query: "pipewire echo cancellation".to_string(),
+                include_turns: true,
+                limit: Some(12),
+            },
+            IpcRequest::MemoryRecall {
+                query: "tax return".to_string(),
+                include_turns: false,
+                limit: None,
+            },
+            IpcRequest::MemoryGraph {
+                query: Some("orca".to_string()),
+                limit: Some(25),
+            },
+            IpcRequest::MemoryGraph {
+                query: None,
+                limit: None,
+            },
+        ];
+
+        for req in cases {
+            let encoded = serde_json::to_string(&req).expect("serialize memory IpcRequest");
+            let decoded: IpcRequest =
+                serde_json::from_str(&encoded).expect("deserialize memory IpcRequest");
+            assert_eq!(decoded, req);
+        }
+
+        // Verify serde(default) fields default cleanly when omitted.
+        let minimal_recall: IpcRequest =
+            serde_json::from_str(r#"{"cmd":"memory_recall","query":"hyprland"}"#)
+                .expect("minimal memory_recall should deserialize");
+        assert_eq!(
+            minimal_recall,
+            IpcRequest::MemoryRecall {
+                query: "hyprland".to_string(),
+                include_turns: false,
+                limit: None,
+            }
+        );
+
+        let minimal_graph: IpcRequest = serde_json::from_str(r#"{"cmd":"memory_graph"}"#)
+            .expect("minimal memory_graph should deserialize");
+        assert_eq!(
+            minimal_graph,
+            IpcRequest::MemoryGraph {
+                query: None,
+                limit: None,
+            }
+        );
+    }
+
+    #[test]
+    fn ipc_request_wire_deserializers_and_protocol_version() {
+        assert_eq!(IPC_PROTOCOL_VERSION, 1);
+
+        // BrowserBadgesAction case-insensitive IPC decode.
+        for act in [
+            BrowserBadgesAction::Show,
+            BrowserBadgesAction::Hide,
+            BrowserBadgesAction::Click,
+        ] {
+            let req = IpcRequest::BrowserBadges {
+                action: act,
+                num: (act == BrowserBadgesAction::Click).then_some(4),
+            };
+            let json = serde_json::to_string(&req).unwrap();
+            let decoded: IpcRequest = serde_json::from_str(&json).unwrap();
+            assert_eq!(decoded, req);
+        }
+        let upper_badges: IpcRequest =
+            serde_json::from_str(r#"{"cmd":"browser_badges","action":" SHOW "}"#).unwrap();
+        assert_eq!(
+            upper_badges,
+            IpcRequest::BrowserBadges {
+                action: BrowserBadgesAction::Show,
+                num: None,
+            }
+        );
+        let bad_badges =
+            serde_json::from_str::<IpcRequest>(r#"{"cmd":"browser_badges","action":"hover"}"#);
+        assert!(bad_badges
+            .unwrap_err()
+            .to_string()
+            .contains("unknown badges action 'hover'"));
+
+        // SetBrain uses typed BrainProviderKind while preserving exact wire JSON & friendly error.
+        let set_brain: IpcRequest = serde_json::from_str(
+            r#"{"cmd":"set_brain","provider":" ANTHROPIC ","model":"claude-haiku-5-5"}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            set_brain,
+            IpcRequest::SetBrain {
+                provider: BrainProviderKind::Anthropic,
+                model: "claude-haiku-5-5".to_string(),
+            }
+        );
+        let bad_brain = serde_json::from_str::<IpcRequest>(
+            r#"{"cmd":"set_brain","provider":"bogus","model":"x"}"#,
+        );
+        assert!(bad_brain
+            .unwrap_err()
+            .to_string()
+            .contains("invalid brain provider 'bogus'"));
+
+        // FilesFind kind accepts canonical names, aliases, blank -> None, and rejects invalid values cleanly.
+        let alias_find: IpcRequest =
+            serde_json::from_str(r#"{"cmd":"files_find","query":"q","kind":"docs"}"#).unwrap();
+        assert_eq!(
+            alias_find,
+            IpcRequest::FilesFind {
+                query: "q".to_string(),
+                kind: Some(crate::files::FileKind::Document),
+                folder: None,
+                search_content: false,
+                limit: None,
+                card: false,
+            }
+        );
+        let blank_find: IpcRequest =
+            serde_json::from_str(r#"{"cmd":"files_find","query":"q","kind":"   "}"#).unwrap();
+        assert_eq!(
+            blank_find,
+            IpcRequest::FilesFind {
+                query: "q".to_string(),
+                kind: None,
+                folder: None,
+                search_content: false,
+                limit: None,
+                card: false,
+            }
+        );
+        let bad_find = serde_json::from_str::<IpcRequest>(
+            r#"{"cmd":"files_find","query":"q","kind":"spreadsheet"}"#,
+        );
+        assert!(bad_find
+            .unwrap_err()
+            .to_string()
+            .contains("Invalid file kind 'spreadsheet'"));
     }
 }

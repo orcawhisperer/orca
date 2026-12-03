@@ -180,8 +180,8 @@ jobs:
       - name: Check version parity across manifests and docs
         run: ./scripts/check-versions.sh
 
-      - name: Enforce Rust module DAG ratchet
-        run: python3 scripts/check-module-dag.py --report --max-scc-size 9
+      - name: Enforce strict Rust module DAG (zero cyclic SCCs)
+        run: python3 scripts/check-module-dag.py --report --strict --max-scc-size 0
 
       - name: Check shell script syntax
         run: |

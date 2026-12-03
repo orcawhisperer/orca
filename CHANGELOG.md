@@ -4,6 +4,38 @@ All notable changes to **Orca** are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.0] - 2026-12-03
+
+### Added
+
+- **Interactive Polkit `ApprovalOverlay` for Unmentioned URLs & Post-Read Browser Actions:** Unmentioned URL navigations (`open_url`, `browser_navigate`) and same-origin post-read `browser_act` requests now surface a keyboard-first Polkit-style `ApprovalOverlay` (`Allow` / `Deny`) backed by single-use 128-bit nonces instead of failing silently. Approved hosts are remembered within the active discourse thread, paired with expanded everyday and travel brand-to-domain mapping.
+- **Adaptive Acoustic & Live-Mic Semantic End-of-Turn (`src/endpointing.rs`):** Added a zero-dependency Layer-0/1 end-of-turn engine (`TurnCompletenessEvaluator`, `HeuristicTurnCompleteness`, and `AdaptiveSilenceBudget`) that commits complete utterances with `0 ms` added latency while keeping the live microphone open across natural pauses for incomplete clauses, hesitation fillers, and dictated codes or numbers (configurable via `[duplex].semantic_endpointing_enabled`, `semantic_extra_wait_ms`, and `semantic_max_extensions`).
+- **Responsive Dual-Profile Speaking-Time Barge-In (`src/duplex.rs`):** Upgraded live speaking-time voice barge-in with plosive-dip hangover and automatic acoustic profile selection — a crisp headset profile (`180 ms` AEC warmup, `224 ms` speech confirmation, `0.72` VAD, `0.015` RMS) alongside an AEC3-hardened built-in speaker profile (`450 ms` AEC warmup, `288 ms` speech confirmation, `0.85` VAD, `0.045` RMS) when live PipeWire WebRTC AEC is active (with `[duplex].barge_in_headset_only = true` available for strict headset-only lockout).
+- **Packaging, Ops & CI Quality Gates:**
+  - Added Arch Linux `packaging/orca.install` post-install/upgrade hooks and `uninstall.sh --remove-browser-host` cleanup support.
+  - Added cross-language Rust ↔ `shell-plugin/orca.presence/Model.js` ↔ MV3 `protocol.js` golden schema contract tests (`tests/contract_golden.rs`, `tests/fixtures/contracts/`, `scripts/check-contracts.mjs`) and an adversarial TCB input corpus.
+  - Added CI gates for `rustfmt` (with `.git-blame-ignore-revs`), `cargo doc --workspace --no-deps` (`-D warnings`), `shellcheck`, 14-target version parity (`scripts/check-versions.sh`), strict zero-cycle module DAG enforcement (`scripts/check-module-dag.py --report --strict --max-scc-size 0`), Dependabot (`.github/dependabot.yml`), and GitHub PR/Issue templates.
+
+### Changed
+
+- **3-Crate Cargo Workspace & ThinLTO Release Profile (`Cargo.toml`, `crates/`):**
+  - Split the project into a 3-crate Cargo workspace: compiler-enforced Layer-0 `crates/orca-tcb/` (`orca-tcb`, depending strictly on `std` + `libc` for safe POSIX/filesystem wrappers, pure-Rust SHA-256/Base64/sanitization codecs, and socket paths), standalone slim `crates/orca-browser-host/` (`orca-browser-host`, cutting its dependency graph by `80.5%`), and root crate `orca` (`orcad` + `orca-ctl`).
+  - Narrowed `tokio` feature sets and enabled `lto = "thin"`, `codegen-units = 1`, and `strip = "symbols"` in `[profile.release]` (reducing release binary sizes by `36–45%`), and formatted the entire Rust codebase under a shared `rustfmt.toml` baseline.
+- **Zero-Cycle 37-Module DAG & Full Subsystem Modularization:**
+  - Extracted Layer-0 leaves (`src/fs_safe.rs`, `src/codec.rs`, `src/ort_runtime.rs`, `src/audio_level.rs`, `src/endpointing.rs`) and eliminated every circular module dependency (`37` acyclic library modules, `0` cyclic SCCs), all raw `extern "C"` blocks outside TCB wrappers, and all `too_many_arguments` allows across the workspace.
+  - Extracted the pure zero-I/O Sans-IO `GoalMachine` (`src/browser/goal_machine.rs`) from the async browser runner (`src/browser/goal_runner.rs`).
+  - Modularized the worker sandbox TCB (`src/harness/sandbox/{bwrap,pasta,staging,cgroup,env}.rs`) and factored shared `src/harness/runner.rs`, split `src/actions/`, `src/os_tools/`, `src/ledger/`, and `src/files/` into cohesive submodules, and decomposed `shell-plugin/orca.presence/Panel.qml` into `NowTab.qml`, `ActivityTab.qml`, `SystemTab.qml`, and a shared single-flight `OrcaCtlRunner.qml` helper.
+- **Storage, Concurrency & Daemon Hardening (`src/ledger/`, `src/ipc.rs`, `src/daemon/`, `src/jobs.rs`):**
+  - Unified `ledger.db` WAL pragma bootstrap and transactional `PRAGMA user_version` migrations with a dedicated concurrent `PRAGMA query_only = ON` WAL reader so read queries never contend with writes.
+  - Hardened `IpcServer` with a `64`-connection concurrency semaphore, strict read/write deadlines, and graceful shutdown cancellation; unified `DaemonState` around a single `RwLock<Arc<Config>>` and `BrainRuntime`; offloaded blocking SQLite calls onto `tokio::task::spawn_blocking`; and bounded `JobEvent` channels to `256` slots (zero unbounded daemon channels).
+
+### Security
+
+- **Layer-1 `tool_policy.rs` & Canonical Denning `TaintFlags` Join-Semilattice:** Extracted all pure tool policy, `TOOL_REGISTRY`, and `LlmTurnPolicy` into Layer-1 `src/tool_policy.rs` backed by an algebraic Denning `TaintFlags` bitmask join-semilattice with exhaustive 256-state non-interference and homomorphism proofs closing cross-sink taint drift across clipboard, browser, vision, web search, local content, and delegated job outputs.
+- **Hardened `systemd/orcad.service` (`6.1 MEDIUM` Exposure):** Tightened the systemd user service unit with `UMask=0077`, `NoNewPrivileges=true`, `KeyringMode=private`, `LockPersonality=true`, `RestrictRealtime=true`, `PrivateUsers=true`, `ProtectSystem=full`, `ProtectClock=true`, `ProtectKernelModules=true`, `RestrictNamespaces=user pid net uts mnt ipc`, `SystemCallArchitectures=native`, `RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK`, and `SystemCallFilter` restrictions — verified live alongside `bwrap`, `/usr/bin/pasta`, PipeWire, Wayland/Hyprland, ONNX Runtime, and transient user `.scope` cgroups.
+
+---
+
 ## [0.4.0] - 2026-12-03
 
 ### Changed
@@ -237,3 +269,13 @@ Initial open-source release of **Orca** under the Apache License, Version 2.0.
 - Enforced `SO_PEERCRED` UID authentication on `0600` Unix sockets (`orca.sock`, `browser.sock`) and single-use 128-bit cryptographic nonces on interactive A2UI surfaces.
 - Enforced `RiskClass` separation (`window_close_active`, `system_lock`, `system_suspend` excluded from LLM) and bidirectional `LlmTurnPolicy` untrusted-data taint propagation blocking memory poisoning/exfiltration, routine triggers, and cross-tool exfiltration.
 - Enforced `O_NOFOLLOW` + full-ancestor symlink validation on `routines.toml` and dataset exports, owner-only `0700`/`0600` state permissions, and `[ledger].privacy_mode` redaction/suppression controls.
+
+[0.5.0]: https://github.com/orcawhisperer/orca/compare/v0.4.0...v0.5.0
+[0.4.0]: https://github.com/orcawhisperer/orca/compare/v0.3.3...v0.4.0
+[0.3.3]: https://github.com/orcawhisperer/orca/compare/v0.3.2...v0.3.3
+[0.3.2]: https://github.com/orcawhisperer/orca/compare/v0.3.1...v0.3.2
+[0.3.1]: https://github.com/orcawhisperer/orca/compare/v0.3.0...v0.3.1
+[0.3.0]: https://github.com/orcawhisperer/orca/compare/v0.2.1...v0.3.0
+[0.2.1]: https://github.com/orcawhisperer/orca/compare/v0.2.0...v0.2.1
+[0.2.0]: https://github.com/orcawhisperer/orca/compare/v0.1.0...v0.2.0
+[0.1.0]: https://github.com/orcawhisperer/orca/releases/tag/v0.1.0

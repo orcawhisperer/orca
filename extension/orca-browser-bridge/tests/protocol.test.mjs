@@ -38,7 +38,7 @@ test("manifest.json structure and deterministic extension ID", () => {
   const manifest = JSON.parse(readFileSync(manifestPath, "utf8"));
   assert.equal(manifest.manifest_version, 3);
   assert.equal(manifest.name, "Orca Browser Bridge");
-  assert.equal(manifest.version, "0.4.0");
+  assert.equal(manifest.version, "0.5.0");
   assert.deepEqual(manifest.permissions, [
     "tabs",
     "activeTab",

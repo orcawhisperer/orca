@@ -236,7 +236,7 @@ assert.deepEqual(Array.from(CAPABILITIES), bridgeFixture.capabilities);
 assert.deepEqual(Object.values(ERROR_CODES).sort(), bridgeFixture.error_codes);
 
 assert.deepEqual(
-  makeHello(EXPECTED_EXTENSION_ID, "0.4.0", "Brave/158", CAPABILITIES),
+  makeHello(EXPECTED_EXTENSION_ID, "0.5.0", "Brave/158", CAPABILITIES),
   bridgeFixture.envelopes.hello,
   "makeHello must match golden hello envelope",
 );

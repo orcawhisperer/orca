@@ -505,7 +505,7 @@ fn golden_browser_bridge_envelopes_match_rust_protocol_types_and_constants() {
     let hello = IncomingBridgeMessage::Hello {
         v: PROTOCOL_VERSION,
         extension_id: ORCA_EXPECTED_EXTENSION_ID.to_string(),
-        extension_version: "0.4.0".to_string(),
+        extension_version: "0.5.0".to_string(),
         browser_user_agent: "Brave/158".to_string(),
         capabilities,
     };

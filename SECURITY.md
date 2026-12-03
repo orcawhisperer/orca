@@ -8,9 +8,9 @@ Orca is a local-first desktop voice assistant with access to window management, 
 
 | Version | Supported |
 | --- | --- |
-| `0.4.x` | Yes |
-| `0.3.x` | Security fixes |
-| `< 0.3.0` | No |
+| `0.5.x` | Yes |
+| `0.4.x` | Security fixes |
+| `< 0.4.0` | No |
 
 ---
 

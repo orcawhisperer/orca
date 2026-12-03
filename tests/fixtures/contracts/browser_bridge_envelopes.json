@@ -35,7 +35,7 @@
       "v": 1,
       "type": "hello",
       "extension_id": "impkpchfibifmcehmadlbcgchiaccean",
-      "extension_version": "0.4.0",
+      "extension_version": "0.5.0",
       "browser_user_agent": "Brave/158",
       "capabilities": [
         "tabs",

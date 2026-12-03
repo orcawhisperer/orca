@@ -239,6 +239,18 @@ struct PendingActContext {
     used_scoped_confirmation: bool,
 }
 
+struct ExecuteActParams {
+    snap: BrowserSnapshot,
+    fp: String,
+    op: String,
+    chosen: SnapshotAction,
+    text_to_type: Option<String>,
+    is_high_risk: bool,
+    action_category: HighRiskCategory,
+    freshly_approved_click: bool,
+    used_scoped_confirmation: bool,
+}
+
 #[derive(Debug, Clone)]
 enum GoalPhase {
     Initial,
@@ -1066,17 +1078,17 @@ impl GoalMachine {
             return self.emit_approval_request(pending);
         }
 
-        self.emit_execute_act(
+        self.emit_execute_act(ExecuteActParams {
             snap,
             fp,
             op,
             chosen,
             text_to_type,
-            assessment.is_high_risk,
-            assessment.action_category,
-            false,
+            is_high_risk: assessment.is_high_risk,
+            action_category: assessment.action_category,
+            freshly_approved_click: false,
             used_scoped_confirmation,
-        )
+        })
     }
 
     fn handle_high_risk_snapshot(
@@ -1182,34 +1194,33 @@ impl GoalMachine {
             ),
             Ok(true) => {
                 let freshly_approved_click = pending.op == "click";
-                self.emit_execute_act(
-                    pending.snap,
-                    pending.fp,
-                    pending.op,
-                    pending.chosen,
-                    pending.text_to_type,
-                    true,
-                    pending.action_category,
+                self.emit_execute_act(ExecuteActParams {
+                    snap: pending.snap,
+                    fp: pending.fp,
+                    op: pending.op,
+                    chosen: pending.chosen,
+                    text_to_type: pending.text_to_type,
+                    is_high_risk: true,
+                    action_category: pending.action_category,
                     freshly_approved_click,
-                    false,
-                )
+                    used_scoped_confirmation: false,
+                })
             }
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn emit_execute_act(
-        &mut self,
-        snap: BrowserSnapshot,
-        fp: String,
-        op: String,
-        chosen: SnapshotAction,
-        text_to_type: Option<String>,
-        is_high_risk: bool,
-        action_category: HighRiskCategory,
-        freshly_approved_click: bool,
-        used_scoped_confirmation: bool,
-    ) -> GoalTransition {
+    fn emit_execute_act(&mut self, params: ExecuteActParams) -> GoalTransition {
+        let ExecuteActParams {
+            snap,
+            fp,
+            op,
+            chosen,
+            text_to_type,
+            is_high_risk,
+            action_category,
+            freshly_approved_click,
+            used_scoped_confirmation,
+        } = params;
         let indicator_label = format_step_activity_label(&op, &chosen);
         let highlight_node_id = chosen.node_id.and_then(|n| i64::try_from(n).ok());
         let node_guard = chosen

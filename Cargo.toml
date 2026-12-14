@@ -68,7 +68,7 @@ futures-util = "0.3"
 hound = "3.5"
 libc = "0.2"
 orca-tcb = { path = "crates/orca-tcb" }
-ort = { version = "=2.0.0-rc.13", default-features = false, features = ["std", "load-dynamic", "api-24"] }
+ort = { version = "=2.0.0-rc.15", default-features = false, features = ["std", "load-dynamic", "api-24"] }
 regex = "1"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "http2", "stream", "json", "charset"] }
 rusqlite = { version = "0.43", features = ["bundled"] }

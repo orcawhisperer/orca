@@ -85,6 +85,17 @@ fn format_browser_media_summary(res: &BrowserMediaResult, safe_origin: &str) -> 
     let site = friendly_media_site_label(safe_origin);
     let mute_str = if res.muted { "muted" } else { "unmuted" };
     match res.action.trim().to_ascii_lowercase().as_str() {
+        "fullscreen" | "exit_fullscreen" | "toggle_fullscreen" => {
+            if res.expanded {
+                format!(
+                    "Expanded the {site} player to fill the tab. Press F for native fullscreen."
+                )
+            } else if res.fullscreen == Some(true) {
+                format!("The {site} video is fullscreen.")
+            } else {
+                format!("The {site} video is back to normal size.")
+            }
+        }
         "volume_set" | "volume_adjust" => {
             format!(
                 "Set {site} player volume to {}% ({mute_str}).",
@@ -268,6 +279,19 @@ pub(super) async fn exec_browser_tool(
         "browser_copy_page" => exec_browser_copy_page(backend, tab_id).await,
         "browser_switch_tab" => {
             exec_browser_switch_tab(&call.args, backend, tab_id, origin, llm_policy).await
+        }
+        "browser_media"
+            if origin == ToolOrigin::Llm
+                && call
+                    .args
+                    .get("action")
+                    .and_then(Value::as_str)
+                    .is_some_and(|action| {
+                        action.trim().eq_ignore_ascii_case("toggle_fullscreen")
+                    })
+                && llm_policy.is_some_and(|policy| !policy.begin_player_toggle()) =>
+        {
+            Err("The video toggle was already requested this turn. Use the first result.".into())
         }
         "browser_media" => exec_browser_media(&call.args, backend, tab_id).await,
         "browser_tab_control" => exec_browser_tab_control(&call.args, backend, tab_id).await,
@@ -520,6 +544,41 @@ async fn exec_browser_act(
                 data: None,
             };
         }
+    };
+
+    let effective_tab_id = if goal == crate::tool_policy::PLAY_FIRST_YOUTUBE_VIDEO {
+        let tabs = backend.list_tabs().await.unwrap_or_default();
+        let mut candidates = tabs.iter().filter(|t| {
+            t.active
+                && t.tab_id > 0
+                && Url::parse(&t.url).ok().is_some_and(|url| {
+                    url.scheme() == "https"
+                        && matches!(
+                            url.host_str(),
+                            Some("youtube.com" | "www.youtube.com" | "m.youtube.com")
+                        )
+                })
+        });
+        let selected = candidates.next().filter(|t| {
+            candidates.next().is_none()
+                && effective_tab_id.is_none_or(|id| id == t.tab_id)
+                && start_url.is_none()
+                && !new_tab
+        });
+        let Some(tab) = selected else {
+            return ToolResult {
+                name: call.name.clone(),
+                args: call.args.clone(),
+                risk,
+                ok: false,
+                exec_ms: start.elapsed().as_millis() as i64,
+                summary: "Focus the YouTube results first.".into(),
+                data: None,
+            };
+        };
+        Some(tab.tab_id)
+    } else {
+        effective_tab_id
     };
 
     match backend
@@ -850,6 +909,19 @@ async fn exec_browser_media(
     let mut res = backend
         .media_control(tab_id, tab_query, canon_action, clean_value)
         .await?;
+    if matches!(
+        canon_action,
+        "fullscreen" | "exit_fullscreen" | "toggle_fullscreen"
+    ) {
+        let verified = match (res.fullscreen, res.expanded) {
+            (Some(true), false) | (Some(false), true) => canon_action != "exit_fullscreen",
+            (Some(false), false) => canon_action != "fullscreen",
+            _ => false,
+        };
+        if !verified || res.action != canon_action {
+            return Err("I couldn't verify the video player's fullscreen state.".into());
+        }
+    }
     res.action = canon_action.to_string();
     res.volume_pct = res.volume_pct.min(100);
     res.playback_rate = if res.playback_rate.is_finite() {
@@ -871,9 +943,42 @@ async fn exec_browser_media(
             "playback_rate": res.playback_rate,
             "current_time_secs": res.current_time_secs,
             "duration_secs": res.duration_secs,
+            "fullscreen": res.fullscreen,
+            "expanded": res.expanded,
             "used_youtube_api": res.used_youtube_api
         })),
     ))
+}
+
+/// The extension rechecks the visible player and focus after page inspection.
+/// Never fall back to closing an unverified tab, window, or background match.
+pub(super) async fn close_focused_video(
+    backend: Option<&dyn BrowserToolBackend>,
+    youtube: bool,
+) -> ActionOutcome {
+    let backend = backend.ok_or("Connect the Orca Browser Bridge first.")?;
+    let action = if youtube {
+        "close_youtube_video"
+    } else {
+        "close_video"
+    };
+    let closed = backend
+        .tab_control(action, None, None, false, false)
+        .await
+        .map_err(|reason| {
+            if reason.contains("unsupported_action")
+                || reason.contains("invalid_request")
+                || reason.contains("Reload the Orca")
+            {
+                "Reload the Orca Browser Bridge extension for video controls."
+            } else {
+                "I couldn't verify the close. Check the active video tab and any pending prompt."
+            }
+        })?;
+    if closed.action != action || closed.tab_id <= 0 || closed.closed_origin.is_none() {
+        return Err("I couldn't verify the video tab closed.".into());
+    }
+    Ok(("Closed the video tab.".into(), None))
 }
 
 async fn exec_browser_tab_control(

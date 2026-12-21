@@ -77,6 +77,7 @@ const KNOWN_CONFIG_SECTIONS: &[(&str, &[&str])] = &[
             "live_thinking_level",
             "live_idle_timeout_secs",
             "live_proactive_screen",
+            "duplex_preview",
         ],
     ),
     (
@@ -185,6 +186,7 @@ const KNOWN_CONFIG_SECTIONS: &[(&str, &[&str])] = &[
             "announce_on_complete",
             "default_workdir",
             "allowed_workdirs",
+            "project_aliases",
             "job_timeout_secs",
             "idle_timeout_secs",
             "require_execute_approval",
@@ -210,6 +212,7 @@ const KNOWN_CONFIG_SECTIONS: &[(&str, &[&str])] = &[
             "approval_threshold",
             "injection_threshold",
             "screenshot_on_high_risk",
+            "voice_post_review",
         ],
     ),
     (
@@ -421,6 +424,13 @@ fn normalize_config_values(cfg: &mut Config) {
 /// `[runtime]` loopback, model, voice, and thinking-level invariants).
 pub fn validate_config(cfg: &mut Config) -> Result<(), String> {
     normalize_config_values(cfg);
+    if cfg.jobs.project_aliases.len() > 64
+        || cfg.jobs.project_aliases.iter().any(|(alias, project)| {
+            !crate::projects::valid_name(alias) || !crate::projects::valid_name(project)
+        })
+    {
+        return Err("jobs.project_aliases accepts up to 64 spoken names mapped to simple project folder names".into());
+    }
     validate_brain_config(cfg)?;
     validate_runtime_config(cfg)
 }
@@ -477,6 +487,12 @@ pub fn normalize_live_thinking_level(raw: &str) -> Result<String, String> {
 /// characters without traversal or query injection.
 pub fn validate_runtime_live_model_id(raw: &str) -> Result<String, String> {
     let clean = validate_brain_model_id(raw.trim())?;
+    if clean == "gemini-live-duplex-1" {
+        return Err(
+            "For Live Duplex 1, leave live_model unchanged and set runtime.duplex_preview = true"
+                .into(),
+        );
+    }
     if clean.contains("..") || clean.contains('/') || clean.contains('?') || clean.contains('#') {
         return Err(format!(
             "invalid runtime.live_model '{clean}' (cannot contain '..', '/', '?', or '#')"
@@ -847,6 +863,7 @@ pub const CURATED_BRAIN_PRESETS: &[(&str, &str, &str, &str)] = &[
         "Sonnet 5.5",
     ),
     ("openai", "gpt-6-luna", "GPT-6 Luna", "GPT-6 Luna"),
+    ("gemini", "gemini-helium", "Gemini Helium", "Helium"),
 ];
 
 /// Validates a brain model identifier (`1..=128` bytes, ASCII printable, no whitespace,
@@ -3768,7 +3785,7 @@ glow_mode = "edge"
             |k| env.get(k).cloned(),
         );
 
-        assert_eq!(opts.len(), 5);
+        assert_eq!(opts.len(), 6);
         assert_eq!(opts[0].provider, "gemini");
         assert_eq!(opts[0].model, "gemini-3.5-flash-lite");
         assert_eq!(opts[0].label, "Gemini 3.5 Flash-Lite");
@@ -3792,11 +3809,13 @@ glow_mode = "edge"
             "OpenAI key is unset so must be unavailable"
         );
 
-        assert_eq!(opts[4].provider, "openai_compatible");
-        assert_eq!(opts[4].model, "ollama/qwen3:8b");
-        assert_eq!(opts[4].short_label, "qwen3:8b");
+        assert_eq!(opts[4].model, "gemini-helium");
+        assert!(opts[4].available);
+        assert_eq!(opts[5].provider, "openai_compatible");
+        assert_eq!(opts[5].model, "ollama/qwen3:8b");
+        assert_eq!(opts[5].short_label, "qwen3:8b");
         assert!(
-            opts[4].available,
+            opts[5].available,
             "local loopback Ollama should be available"
         );
 

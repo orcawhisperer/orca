@@ -157,6 +157,16 @@ impl UsagePricing {
         }
 
         let bare = strip_provider_prefix(&model_lower);
+        if bare == "gemini-helium" {
+            return Some(ModelPricing {
+                input_per_1m: 1.50,
+                output_per_1m: 7.50,
+                cache_read_per_1m: 0.075,
+                cache_write_per_1m: 0.0,
+                web_search_per_call_usd: sanitize_rate(self.web_search_per_call_usd),
+                input_excludes_cache: false,
+            });
+        }
         if bare.starts_with("gemini-") {
             let (input_rate, output_rate) = if bare.contains("decision") {
                 (self.decision_prompt_per_1m, self.decision_completion_per_1m)
@@ -712,11 +722,11 @@ pub fn format_usage_cli_table(report: &UsageReport) -> String {
     ));
     out.push_str(&format!(
         "{:<22} {:>10}   {:<20} {:>8}\n",
-        "Local (T0):", report.local_turns, "Decisions (T0.5):", report.decision_turns
+        "Local:", report.local_turns, "Decisions (T0.5):", report.decision_turns
     ));
     out.push_str(&format!(
         "{:<22} {:>10}   {:<20} {:>8}\n",
-        "Cloud (Gemini):",
+        "Cloud:",
         report.cloud_turns,
         "Errors / Bad:",
         format!("{}/{}", report.error_turns, report.bad_feedback_turns)
@@ -1445,6 +1455,13 @@ mod tests {
     #[test]
     fn pricing_overrides_and_local_zero_cost_models() {
         let mut pricing = UsagePricing::default();
+
+        let helium = pricing
+            .try_pricing_for_model("models/gemini-helium")
+            .unwrap();
+        assert_eq!(helium.input_per_1m, 1.5);
+        assert_eq!(helium.output_per_1m, 7.5);
+        assert_eq!(helium.cache_read_per_1m, 0.075);
 
         // Local & Ollama models must always bill $0.00 (even if name contains "sol" or "lite"!).
         for local_model in ["local/llama-3.3-8b", "ollama/qwen3:8b", "ollama/solar-lite"] {

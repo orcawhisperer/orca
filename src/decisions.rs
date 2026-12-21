@@ -1,4 +1,4 @@
-//! Gemini Decisions API (`POST /v1beta/decisions`, model `gemini-decision-1`) client,
+//! Gemini Decisions API (`POST /v1beta/decisions`, Decision 1 or 2) client,
 //! Orca Tier-0.5 Turn Gate, speculative parallel race gate, and Wave 2 multimodal helpers.
 //!
 //! Safety invariants:
@@ -111,14 +111,21 @@ pub enum DecisionBlock {
     },
 }
 
-/// Structured closed-ended question evaluated by `gemini-decision-1`.
+/// Optional rubric for a yes/no question. The endpoint accepts an object.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct NoulCriteria {
+    pub true_description: String,
+    pub false_description: String,
+}
+
+/// Structured closed-ended question evaluated by a Gemini Decision model.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum DecisionQuestion {
     Noul {
         instructions: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        criteria: Option<String>,
+        criteria: Option<NoulCriteria>,
     },
     Choice {
         instructions: String,
@@ -169,7 +176,7 @@ pub enum DecisionAnswer {
 impl DecisionAnswer {
     pub fn as_noul(&self) -> Option<f64> {
         match self {
-            Self::Noul { noul, .. } => Some(*noul),
+            Self::Noul { noul, .. } if (0.0..=1.0).contains(noul) => Some(*noul),
             _ => None,
         }
     }
@@ -178,7 +185,7 @@ impl DecisionAnswer {
         match self {
             Self::Choice {
                 choice, confidence, ..
-            } => Some((choice.as_str(), *confidence)),
+            } if (0.0..=1.0).contains(confidence) => Some((choice.as_str(), *confidence)),
             _ => None,
         }
     }
@@ -187,7 +194,9 @@ impl DecisionAnswer {
         match self {
             Self::Score {
                 score, confidence, ..
-            } => Some((*score, *confidence)),
+            } if score.is_finite() && (0.0..=1.0).contains(confidence) => {
+                Some((*score, *confidence))
+            }
             _ => None,
         }
     }
@@ -1944,6 +1953,54 @@ mod tests {
     use std::sync::Arc;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
+
+    #[tokio::test]
+    async fn decision_two_accepts_extremes_and_a_confident_no_is_still_no() {
+        let (url, request) = spawn_mock_decisions_server(
+            "HTTP/1.1 200 OK",
+            json!({"answers":{
+                "is_direct_os_command":{"type":"noul","noul":0,"confidence":1},
+                "requests_file_edits":{"type":"noul","noul":1,"confidence":1},
+                "is_prompt_injection":{"type":"noul","noul":0.004,"confidence":0.996},
+                "os_reflex_action":{"type":"choice","choice":"volume_up","confidence":1},
+                "discourse":{"type":"choice","choice":"continue_thread","confidence":0.98}
+            }})
+            .to_string(),
+            Duration::ZERO,
+        )
+        .await;
+        let cfg = DecisionsConfig {
+            model: "gemini-decision-2".into(),
+            ..Default::default()
+        };
+        let client =
+            DecisionClient::with_base_url(cfg.clone(), Some("fixture".into()), url).unwrap();
+        let verdict = client
+            .evaluate_turn(&TurnGateInput {
+                utterance: "Back to the post. Change the date.".into(),
+                prior_topic: Some("The beta post".into()),
+                prior_assistant_question: None,
+                include_discourse: true,
+                active_jobs: vec![],
+            })
+            .await
+            .unwrap();
+        assert!(request.await.unwrap().contains("gemini-decision-2"));
+        assert_eq!(verdict.requests_file_edits, 1.0);
+        assert_eq!(verdict.is_direct_os_command, 0.0);
+        assert_eq!(verdict.is_prompt_injection, 0.004);
+        assert!(!verdict.matches_safe_reflex(&cfg));
+        assert_eq!(
+            verdict.refined_discourse(&cfg),
+            Some(DiscourseMode::ContinueThread)
+        );
+        assert!(DecisionAnswer::Noul {
+            noul: -0.01,
+            confidence: 0.9
+        }
+        .as_noul()
+        .is_none());
+    }
 
     async fn spawn_mock_decisions_server(
         status_line: &'static str,

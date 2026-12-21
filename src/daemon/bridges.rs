@@ -15,8 +15,8 @@ use uuid::Uuid;
 
 use orca::a2ui::{
     build_browser_approval_surface, build_execute_approval_surface,
-    build_execute_followup_approval_surface, build_url_approval_surface, A2UiSurface,
-    SurfacePayload, SurfaceRegistry, UrlApprovalSurfaceKind, A2UI_APPROVAL_TTL_MS,
+    build_execute_followup_approval_surface, build_post_review_surface, build_url_approval_surface,
+    A2UiSurface, SurfacePayload, SurfaceRegistry, UrlApprovalSurfaceKind, A2UI_APPROVAL_TTL_MS,
 };
 use orca::actions::{
     origin_from_url, resolve_focus_app_alias, validate_app_name, wrap_untrusted_file_content,
@@ -903,30 +903,20 @@ impl FileToolBackend for DaemonFileBridge {
                 sanitize_file_spoken_label(&visible_hits[0].parent_display)
             )
         } else {
-            let top_names: Vec<String> = visible_hits
+            let names = visible_hits
                 .iter()
-                .take(3)
-                .map(|h| sanitize_file_spoken_label(&h.name))
-                .collect();
-            if self.privacy_mode {
-                format!(
-                    "Found {} matching files: {}. Tell me which file name or number you'd like to open.",
-                    total_count,
-                    top_names.join(", ")
-                )
-            } else if total_count > shown_count {
-                format!(
-                    "Found {} matching files (showing top {} on screen): {} — pick one from the card on screen.",
-                    total_count,
-                    shown_count,
-                    top_names.join(", ")
-                )
+                .map(|hit| sanitize_file_spoken_label(&hit.name))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let found = if total_count > shown_count {
+                format!("I found {total_count} matches. The first {shown_count} are {names}.")
             } else {
-                format!(
-                    "Found {} matching files: {} — pick one from the card on screen.",
-                    total_count,
-                    top_names.join(", ")
-                )
+                format!("I found {total_count} matches. {names}.")
+            };
+            if !search_content && visible_hits.iter().all(|hit| !hit.is_dir) {
+                format!("{found} Which one should I open?")
+            } else {
+                found
             }
         };
 
@@ -1170,6 +1160,7 @@ impl DaemonBrowserApprovalRequester {
         pending_id: String,
         surface: A2UiSurface,
         payload: SurfacePayload,
+        listener: Option<orca::live::PostListener>,
         cancel: &CancellationToken,
     ) -> Result<bool, String> {
         if cancel.is_cancelled() {
@@ -1178,6 +1169,7 @@ impl DaemonBrowserApprovalRequester {
 
         let (tx, rx) = oneshot::channel::<bool>();
         let surface_id = surface.surface_id.clone();
+        let nonce = surface.nonce.clone();
         let expires_at_ms = surface.expires_at_ms.unwrap_or_else(|| {
             Utc::now()
                 .timestamp_millis()
@@ -1218,15 +1210,48 @@ impl DaemonBrowserApprovalRequester {
             expires_at_ms,
         );
 
+        // Voice and clicks compete for exactly the same registered nonce.
+        // If the listener times out, the keyboard and pointer remain available.
+        // The overlay owns local mic isolation even after a failed answer.
+        let mut listener = listener;
+        let answer = async {
+            if let Some(listener) = listener.as_mut() {
+                if let Some(allow) = listener.listen().await {
+                    let action = if allow { "approve_browser" } else { "deny" };
+                    if self
+                        .surfaces
+                        .consume_action(&drop_guard.surface_id, action, &nonce)
+                        .is_ok()
+                    {
+                        sync_surfaces_to_ui(&self.surfaces, &self.ui);
+                        if let Some(tx) = self
+                            .pending
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .remove(&drop_guard.pending_id)
+                        {
+                            let _ = tx.send(allow && !cancel.is_cancelled());
+                        }
+                    }
+                } else if self
+                    .surfaces
+                    .end_post_voice_review(&drop_guard.surface_id, &nonce)
+                {
+                    sync_surfaces_to_ui(&self.surfaces, &self.ui);
+                }
+            }
+            std::future::pending::<()>().await
+        };
         let wait_ms = (A2UI_APPROVAL_TTL_MS.max(1_000) as u64) + 250;
         let decision = tokio::select! {
             biased;
             _ = cancel.cancelled() => false,
             _ = tokio::time::sleep(Duration::from_millis(wait_ms)) => false,
+            _ = answer => unreachable!(),
             res = rx => {
                 if let Ok(approved) = res {
                     drop_guard.disarm();
-                    approved
+                    approved && !cancel.is_cancelled()
                 } else {
                     false
                 }
@@ -1250,12 +1275,38 @@ impl BrowserApprovalRequester for DaemonBrowserApprovalRequester {
 
         let pending_id = Uuid::new_v4().to_string();
         let now_ms = Utc::now().timestamp_millis();
-        let surface = build_browser_approval_surface(
-            &req.origin,
-            &req.action_summary,
-            &req.risk_reason,
-            now_ms,
-        );
+        let (surface, listener) = if let Some(post) = &req.post_review {
+            if !matches!(
+                req.origin.as_str(),
+                "https://x.com"
+                    | "https://www.x.com"
+                    | "https://twitter.com"
+                    | "https://www.twitter.com"
+            ) || post.account.trim().is_empty()
+                || post.text.trim().is_empty()
+            {
+                return Ok(false);
+            }
+            let listener = post
+                .audience
+                .as_deref()
+                .filter(|v| !v.trim().is_empty())
+                .and_then(|_| orca::live::PostListener::begin());
+            (
+                build_post_review_surface(post, listener.is_some(), now_ms),
+                listener,
+            )
+        } else {
+            (
+                build_browser_approval_surface(
+                    &req.origin,
+                    &req.action_summary,
+                    &req.risk_reason,
+                    now_ms,
+                ),
+                None,
+            )
+        };
         let payload = SurfacePayload::BrowserActionApproval {
             pending_id: pending_id.clone(),
             tab_id: req.tab_id,
@@ -1263,7 +1314,7 @@ impl BrowserApprovalRequester for DaemonBrowserApprovalRequester {
             action_summary: req.action_summary,
             risk_reason: req.risk_reason,
         };
-        self.await_registered_overlay(pending_id, surface, payload, cancel)
+        self.await_registered_overlay(pending_id, surface, payload, listener, cancel)
             .await
     }
 }
@@ -1350,7 +1401,7 @@ impl UrlApprovalRequester for DaemonBrowserApprovalRequester {
             action_summary,
             risk_reason,
         };
-        self.await_registered_overlay(pending_id, surface, payload, cancel)
+        self.await_registered_overlay(pending_id, surface, payload, None, cancel)
             .await
     }
 }
@@ -1644,6 +1695,9 @@ impl DaemonJobBridge {
 #[async_trait]
 impl JobToolBackend for DaemonJobBridge {
     async fn submit_job(&self, mut req: SubmitJobRequest) -> Result<SubmitJobOutcome, String> {
+        self.jobs
+            .check_delegation_mode()
+            .map_err(|err| err.to_string())?;
         if req.mode == JobMode::Execute && self.jobs_cfg.require_execute_approval {
             // Smartly resolve `~`, `~/`, `<project>`, `~/<project>` against `allowed_workdirs`,
             // then validate and canonicalize BEFORE minting an approval overlay so missing or
@@ -1799,6 +1853,9 @@ impl JobToolBackend for DaemonJobBridge {
         message: &str,
         allow_execute: bool,
     ) -> Result<SubmitJobOutcome, String> {
+        self.jobs
+            .check_delegation_mode()
+            .map_err(|err| err.to_string())?;
         let target = self.get_job(job_id).await?;
 
         // H1: Follow-ups targeting a write-enabled `JobMode::Execute` job MUST honor both the

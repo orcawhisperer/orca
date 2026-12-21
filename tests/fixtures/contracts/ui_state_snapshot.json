@@ -319,6 +319,7 @@
   "browser_activity": "Clicking 'Merge'...",
   "conversation_mode": true,
   "duplex_barge_in_armed": true,
+  "live_mic_open": false,
   "awaiting_followup": false,
   "glow_mode": "edge",
   "brain_provider": "gemini",

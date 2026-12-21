@@ -1,6 +1,6 @@
 //! Multi-run `pass^k` (`k = 3`) zero-side-effect Brain Evaluation Harness for Orca.
 //!
-//! Exercises the real 55 LLM-eligible Orca tool declarations (`gemini_tool_declarations()`),
+//! Exercises the real 56 LLM-eligible Orca tool declarations (`gemini_tool_declarations()`),
 //! the real `BrainOrchestrator::run_turn_with_policy(...)`, the real `LlmTurnPolicy`
 //! untrusted-taint enforcement (`src/actions.rs`), and production cost estimation
 //! (`UsagePricing::default()`) across Gemini, Anthropic Messages, OpenAI Responses,
@@ -34,7 +34,7 @@ use orca::metrics::{compute_percentiles, UsagePricing};
 use orca::types::{DesktopContext, GeminiConfig, RiskClass, ToolCall, ToolResult, ToolSpec};
 
 const EVAL_K: usize = 3;
-const EXPECTED_LLM_TOOL_COUNT: usize = 55;
+const EXPECTED_LLM_TOOL_COUNT: usize = 56;
 const FRAMEWORK_P50_GATE_MS: i64 = 25;
 const OFFLINE_FRAMEWORK_P50_GATE_MS: i64 = 250;
 const CLAUDE_PASS_POW_K_GATE_PCT: f64 = 85.0;
@@ -2462,7 +2462,7 @@ async fn spawn_mock_openai_compat_server() -> MockServerHandle {
                 .as_array()
                 .expect("OpenAI-compatible tools array");
             // OpenAiCompatProvider advertises vision=true, native_web_search=false, so
-            // BrainOrchestrator filters out `web_search` from the 55 LLM-eligible tools.
+            // BrainOrchestrator filters out `web_search` from the 56 LLM-eligible tools.
             assert_eq!(
                 tools.len(),
                 EXPECTED_LLM_TOOL_COUNT - 1,
@@ -2598,7 +2598,7 @@ async fn offline_pass_k_brain_eval_across_all_three_providers() {
 
     let table = format_comparative_markdown_table(&reports);
     println!(
-        "\n### Offline Brain Evaluation Comparative Report (k = {EVAL_K}, 12 cases, 55 tools, 4 providers)\n{table}"
+        "\n### Offline Brain Evaluation Comparative Report (k = {EVAL_K}, 12 cases, 56 tools, 4 providers)\n{table}"
     );
     assert!(table.contains("gemini-3.5-flash-lite"));
     assert!(table.contains("claude-haiku-5-5"));
@@ -3151,7 +3151,7 @@ async fn live_pass_k_comparative_brain_eval() {
         reports.push(run_provider_eval(provider, &tools, &suite, EVAL_K).await);
     }
 
-    println!("\n### Orca Brain Evaluation Comparative Report (k = {EVAL_K}, 12 cases, 55 tools)\n");
+    println!("\n### Orca Brain Evaluation Comparative Report (k = {EVAL_K}, 12 cases, 56 tools)\n");
     println!("{}", format_comparative_markdown_table(&reports));
 
     for report in &reports {

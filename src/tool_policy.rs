@@ -673,7 +673,7 @@ macro_rules! registry_entry {
     };
 }
 
-/// Single declarative source of truth for all 58 verified Orca tools.
+/// Single declarative source of truth for all 61 verified Orca tools.
 pub const TOOL_REGISTRY: &[ToolRegistryEntry] = &[
     registry_entry! {
         name: "workspace_switch",
@@ -775,6 +775,40 @@ pub const TOOL_REGISTRY: &[ToolRegistryEntry] = &[
         dry_run_msg: "Dry-run: closed the active window.",
     },
     registry_entry! {
+        name: "window_press_escape",
+        risk: RiskClass::ExplicitOnly,
+        llm_eligible: false,
+        omit_in_privacy_mode: false,
+        privacy_sensitive: false,
+        backend: ToolBackend::Desktop,
+        tainting: false,
+        taint_rule: ToolTaintRule::None,
+        batch_isolation: BatchIsolation::Standard,
+        browser_content: false,
+        allowed_under_browser_taint: false,
+        allowed_under_job_output_taint: false,
+        description: "Send a single Escape to the focused app.",
+        schema: empty_params,
+        dry_run_msg: "Dry-run: pressed Escape.",
+    },
+    registry_entry! {
+        name: "close_video_player",
+        risk: RiskClass::ReversibleWarn,
+        llm_eligible: false,
+        omit_in_privacy_mode: false,
+        privacy_sensitive: false,
+        backend: ToolBackend::Desktop,
+        tainting: false,
+        taint_rule: ToolTaintRule::None,
+        batch_isolation: BatchIsolation::Standard,
+        browser_content: false,
+        allowed_under_browser_taint: false,
+        allowed_under_job_output_taint: false,
+        description: "Close a foreground video player or a verified active video tab.",
+        schema: || json!({"type":"object", "properties":{"youtube":{"type":"boolean"},"tab":{"type":"boolean"}}, "required":[]}),
+        validate: validate_close_video,
+    },
+    registry_entry! {
         name: "window_toggle_fullscreen",
         risk: RiskClass::Safe,
         llm_eligible: true,
@@ -787,7 +821,7 @@ pub const TOOL_REGISTRY: &[ToolRegistryEntry] = &[
         browser_content: false,
         allowed_under_browser_taint: false,
         allowed_under_job_output_taint: false,
-        description: "Toggle, enter ('set'), or exit ('unset') active window fullscreen (mode='fullscreen', Super+F), maximized/full-width (mode='maximized', Super+Alt+F), or tiled fake-fullscreen (mode='tiled', Super+Ctrl+F). Defaults to mode='fullscreen', action='toggle'.",
+        description: "Toggle, enter ('set'), or exit ('unset') active desktop window fullscreen (mode='fullscreen', Super+F), maximized/full-width (mode='maximized', Super+Alt+F), or tiled fake-fullscreen (mode='tiled', Super+Ctrl+F). Defaults to mode='fullscreen', action='toggle'. For a video or YouTube player use browser_media directly. This only changes the surrounding window.",
         schema: || json!({
             "type": "object",
             "properties": {
@@ -1112,6 +1146,23 @@ pub const TOOL_REGISTRY: &[ToolRegistryEntry] = &[
             "required": ["app"]
         }),
         validate: validate_launch_app_dry_run,
+    },
+    registry_entry! {
+        name: "project_open",
+        risk: RiskClass::Safe,
+        llm_eligible: true,
+        omit_in_privacy_mode: false,
+        privacy_sensitive: false,
+        backend: ToolBackend::Desktop,
+        tainting: false,
+        taint_rule: ToolTaintRule::None,
+        batch_isolation: BatchIsolation::Standard,
+        browser_content: false,
+        allowed_under_browser_taint: false,
+        allowed_under_job_output_taint: false,
+        description: "Open a named local project folder. Pass the spoken name, including any spelled letters. Orca resolves configured aliases locally.",
+        schema: || json!({"type":"object","properties":{"name":{"type":"string"}},"required":["name"]}),
+        validate: validate_project_open_dry_run,
     },
     registry_entry! {
         name: "open_url",
@@ -1523,7 +1574,7 @@ pub const TOOL_REGISTRY: &[ToolRegistryEntry] = &[
         browser_content: true,
         allowed_under_browser_taint: false,
         allowed_under_job_output_taint: false,
-        description: "Control an in-browser video or audio player (YouTube, Spotify Web, Twitch, HTML5 video/audio): set/adjust player volume, mute/unmute, play/pause, seek forward/back, set playback speed, or check status. Use this for web player volume/controls instead of system volume_adjust.",
+        description: "Control an in-browser video or audio player. For YouTube or video fullscreen use action='fullscreen', 'exit_fullscreen' or 'toggle_fullscreen' directly without a status probe, browser_act or window_toggle_fullscreen. Set tab_query='youtube' for YouTube. Also handles player volume, mute, play, pause, seek, speed and status.",
         schema: || json!({
             "type": "object",
             "properties": {
@@ -1538,6 +1589,9 @@ pub const TOOL_REGISTRY: &[ToolRegistryEntry] = &[
                         "play",
                         "pause",
                         "toggle_play",
+                        "fullscreen",
+                        "exit_fullscreen",
+                        "toggle_fullscreen",
                         "seek_relative",
                         "speed",
                         "status"
@@ -2414,7 +2468,7 @@ pub fn lookup_tool(name: &str) -> Option<&'static ToolRegistryEntry> {
     TOOL_REGISTRY.iter().find(|entry| entry.name == name)
 }
 
-/// Returns all 58 verified Orca tool declarations built directly from [`TOOL_REGISTRY`].
+/// Returns all 61 verified Orca tool declarations built directly from [`TOOL_REGISTRY`].
 pub fn tool_declarations() -> Vec<ToolSpec> {
     TOOL_REGISTRY
         .iter()
@@ -2476,11 +2530,11 @@ pub fn gemini_tool_declarations_for_privacy_mode(privacy_mode: bool) -> Vec<Tool
 /// Returns `true` for tools whose execution requires outbound cloud API calls and are therefore
 /// hard-blocked in [`RuntimeMode::Local`].
 pub fn is_cloud_only_tool_name(name: &str) -> bool {
-    matches!(name, "web_search" | "screen_inspect")
+    matches!(name, "web_search" | "screen_inspect" | "delegate_task")
 }
 
 /// Filters a list of tool declarations for the active [`RuntimeMode`], stripping cloud-only
-/// tools (`web_search`, `screen_inspect`) when `mode == RuntimeMode::Local` so a local LLM never
+/// tools (`web_search`, `screen_inspect`, `delegate_task`) when `mode == RuntimeMode::Local` so a local LLM never
 /// wastes a round on guaranteed-blocked cloud calls.
 pub fn filter_tools_for_runtime_mode(tools: Vec<ToolSpec>, mode: RuntimeMode) -> Vec<ToolSpec> {
     if mode != RuntimeMode::Local {
@@ -2917,6 +2971,8 @@ const MAX_TURN_APPROVED_URL_HOSTS: usize = 16;
 #[derive(Debug)]
 pub struct LlmTurnPolicy {
     user_transcript: String,
+    bound_x_review: bool,
+    x_review_started: AtomicBool,
     user_thread_transcripts: Vec<String>,
     allowed_url_hosts: Vec<String>,
     approved_url_hosts: std::sync::Mutex<Vec<String>>,
@@ -2929,6 +2985,7 @@ pub struct LlmTurnPolicy {
     browser_content_context: std::sync::Mutex<Option<BrowserContentContext>>,
     saw_non_read_browser_content: AtomicBool,
     post_content_browser_approval_used: AtomicBool,
+    player_toggle_started: AtomicBool,
     prior_turn_refused_pinned_tab: AtomicBool,
     saw_pinned_tab_refusal: AtomicBool,
     parallel_batch_depth: AtomicUsize,
@@ -3133,10 +3190,322 @@ impl ParallelBatchPolicy {
     }
 }
 
+/// Requests that describe a command or explicitly withhold permission are
+/// never a tool invocation. Check both the fast path and model-proposed calls.
+pub fn withholds_action(transcript: &str) -> bool {
+    let lower = transcript
+        .trim_end_matches(['!', '?', '.', '…', ' '])
+        .to_ascii_lowercase()
+        .replace('’', "'")
+        .replace([',', ':', ';', '…', '—', '–'], " ")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    let mut text = lower.as_str();
+    // Both the Live model and the local router may see filler words, repeated
+    // wake names and punctuation before the actual command or correction.
+    while let Some(rest) = [
+        "hey orca ",
+        "hey arca ",
+        "hey orka ",
+        "hey jarvis ",
+        "orca ",
+        "jarvis ",
+        "could you ",
+        "would you ",
+        "can you ",
+        "please ",
+        "actually ",
+        "wait ",
+        "no ",
+    ]
+    .iter()
+    .find_map(|prefix| text.strip_prefix(prefix))
+    {
+        text = rest;
+    }
+    if text.starts_with(['"', '“', '‘', '\''])
+        || [
+            "what happens if i say ",
+            "what would happen if i said ",
+            "what would happen if i say ",
+            "what happens when i say ",
+            "what would you do if i said ",
+            "what if i said ",
+            "what if i say ",
+            "what does the command ",
+        ]
+        .iter()
+        .any(|prefix| text.starts_with(prefix))
+    {
+        return true;
+    }
+    // A withdrawal can arrive after an otherwise complete command. In
+    // particular, never let the timer parser swallow it as part of a label.
+    if [
+        " never mind",
+        " nevermind",
+        " scratch that",
+        " cancel that",
+        " actually don't",
+        " actually dont",
+        " no don't",
+        " no dont",
+    ]
+    .iter()
+    .any(|suffix| text.ends_with(suffix))
+    {
+        return true;
+    }
+    [
+        "don't ",
+        "do not ",
+        "dont ",
+        "never ",
+        "not ",
+        "avoid ",
+        "i don't want you to ",
+        "i don't want to ",
+    ]
+    .iter()
+    .filter_map(|prefix| text.strip_prefix(prefix))
+    .any(|rest| {
+        matches!(
+            rest.split_whitespace().next(),
+            Some(
+                "open"
+                    | "close"
+                    | "start"
+                    | "set"
+                    | "launch"
+                    | "run"
+                    | "delete"
+                    | "send"
+                    | "submit"
+                    | "turn"
+                    | "switch"
+                    | "play"
+                    | "stop"
+                    | "change"
+                    | "cancel"
+                    | "mute"
+                    | "unmute"
+                    | "post"
+                    | "publish"
+                    | "tweet"
+                    | "draft"
+                    | "write"
+                    | "click"
+                    | "press"
+                    | "type"
+                    | "raise"
+                    | "lower"
+                    | "increase"
+                    | "decrease"
+                    | "adjust"
+                    | "make"
+                    | "create"
+                    | "add"
+                    | "find"
+                    | "search"
+                    | "read"
+                    | "share"
+                    | "save"
+                    | "remove"
+                    | "clear"
+            )
+        )
+    })
+}
+
+/// A narrow, local grammar shared by Tier 0 and the model correction path.
+/// Previous user input may resolve "it" but never supplies the current action.
+pub(crate) fn player_fullscreen_call(
+    utterance: &str,
+    youtube_active: bool,
+    previous_user: Option<&str>,
+) -> Option<ToolCall> {
+    if !utterance.to_ascii_lowercase().contains("full") || withholds_action(utterance) {
+        return None;
+    }
+    let normalized = utterance
+        .to_ascii_lowercase()
+        .replace([',', '.', '?', '!', '-'], " ")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .replace("you tube", "youtube")
+        .replace("full screen", "fullscreen")
+        .replace("un fullscreen", "unfullscreen");
+    let mut command = normalized.trim();
+    for prefix in [
+        "hey orca ",
+        "orca ",
+        "yeah ",
+        "yes ",
+        "ok ",
+        "okay ",
+        "please ",
+        "can you ",
+        "could you ",
+        "would you ",
+        "i want you to ",
+        "i want you ",
+        "please ",
+    ] {
+        command = command.strip_prefix(prefix).unwrap_or(command);
+    }
+    for suffix in [
+        " please",
+        " not the whole window",
+        " not the browser window",
+        " not the window",
+        " not the browser",
+        " only the video",
+        " just the video",
+    ] {
+        command = command.strip_suffix(suffix).unwrap_or(command);
+    }
+    for prefix in [
+        "go to youtube and ",
+        "switch to youtube and ",
+        "open youtube and ",
+    ] {
+        if let Some(rest) = command.strip_prefix(prefix) {
+            command = rest;
+            break;
+        }
+    }
+    // Allow only one operation. Negative replies, questions about the UI,
+    // app/window names and additional requests stay out of the fast path.
+    const COMMANDS: &[&str] = &[
+        "make", "put", "play", "show", "set", "go", "enter", "leave", "exit", "toggle", "turn",
+        "take", "get", "switch",
+    ];
+    const OBJECTS: &[&str] = &["fullscreen", "unfullscreen", "youtube", "video", "player"];
+    const MODIFIERS: &[&str] = &[
+        "the", "this", "that", "it", "current", "my", "in", "into", "to", "on", "of", "out", "off",
+        "mode", "only", "just", "now", "for",
+    ];
+    let words: Vec<_> = command.split_ascii_whitespace().collect();
+    let first = words.first()?;
+    if (!COMMANDS.contains(first) && !OBJECTS.contains(first))
+        || !words[1..]
+            .iter()
+            .all(|w| OBJECTS.contains(w) || MODIFIERS.contains(w))
+        || words
+            .iter()
+            .filter(|w| matches!(**w, "fullscreen" | "unfullscreen"))
+            .count()
+            != 1
+    {
+        return None;
+    }
+    let youtube = normalized.split_ascii_whitespace().any(|w| w == "youtube");
+    let explicit = youtube || words.contains(&"video") || words.contains(&"player");
+    let mut query_youtube = youtube;
+    if !explicit {
+        let prior = previous_user
+            .unwrap_or_default()
+            .to_ascii_lowercase()
+            .replace("you tube", "youtube");
+        let mentions = |token: &str| {
+            prior
+                .split(|c: char| !c.is_ascii_alphanumeric())
+                .any(|w| w == token)
+        };
+        if !youtube_active && !mentions("youtube") && !mentions("video") && !mentions("player") {
+            return None;
+        }
+        query_youtube = youtube_active || mentions("youtube");
+    }
+    let action = if words
+        .iter()
+        .any(|w| matches!(*w, "exit" | "leave" | "off" | "out" | "unfullscreen"))
+    {
+        "exit_fullscreen"
+    } else if words.contains(&"toggle") || command == "fullscreen" {
+        "toggle_fullscreen"
+    } else {
+        "fullscreen"
+    };
+    let mut args = json!({ "action": action });
+    if query_youtube {
+        args["tab_query"] = json!("youtube");
+    }
+    Some(ToolCall {
+        name: "browser_media".into(),
+        args,
+    })
+}
+
+pub(crate) const PLAY_FIRST_YOUTUBE_VIDEO: &str =
+    "Play the first video on this YouTube page. Skip ads and sponsored results.";
+
+pub(crate) fn x_review_call() -> ToolCall {
+    ToolCall {
+        name: "browser_act".into(),
+        args: json!({"goal":"Publish the agreed X draft after final review", "start_url":"https://x.com/compose/post", "new_tab":true}),
+    }
+}
+
+impl LlmTurnPolicy {
+    /// A replay or parallel retry of a toggle would undo the first call.
+    pub(crate) fn begin_player_toggle(&self) -> bool {
+        !self.player_toggle_started.swap(true, Ordering::SeqCst)
+    }
+
+    /// The destination is resolved by the local draft owner for one turn.
+    /// This never adds x.com to the session's approved hosts.
+    pub(crate) fn with_x_review(mut self, bound: bool) -> Self {
+        self.bound_x_review = bound;
+        self
+    }
+
+    pub(crate) fn begin_x_review(&self) -> bool {
+        self.bound_x_review && !self.x_review_started.swap(true, Ordering::SeqCst)
+    }
+
+    pub(crate) fn requested_player_fullscreen(&self) -> Option<ToolCall> {
+        let youtube_active = self
+            .active_browser_origin()
+            .and_then(|s| Url::parse(s).ok())
+            .is_some_and(|url| {
+                matches!(
+                    url.host_str(),
+                    Some("youtube.com" | "www.youtube.com" | "m.youtube.com" | "music.youtube.com")
+                )
+            });
+        player_fullscreen_call(
+            &self.user_transcript,
+            youtube_active,
+            self.user_thread_transcripts.last().map(String::as_str),
+        )
+    }
+
+    /// Correct the *proposed* tool before allowlist, batch and dispatch checks.
+    /// The target is reconstructed from speech, never from page or model data.
+    pub fn player_fullscreen_override(&self, call: &ToolCall) -> Option<ToolCall> {
+        match call.name.as_str() {
+            "window_toggle_fullscreen" | "browser_act" => {}
+            "browser_media"
+                if matches!(
+                    call.args.get("action").and_then(Value::as_str),
+                    Some("status" | "fullscreen" | "exit_fullscreen" | "toggle_fullscreen")
+                ) => {}
+            _ => return None,
+        }
+        self.requested_player_fullscreen()
+            .filter(|expected| call != expected)
+    }
+}
+
 impl LlmTurnPolicy {
     pub fn new(user_transcript: impl Into<String>, allowed_url_hosts: Vec<String>) -> Self {
         Self {
             user_transcript: user_transcript.into(),
+            bound_x_review: false,
+            x_review_started: AtomicBool::new(false),
             user_thread_transcripts: Vec::new(),
             allowed_url_hosts,
             approved_url_hosts: std::sync::Mutex::new(Vec::new()),
@@ -3149,6 +3518,7 @@ impl LlmTurnPolicy {
             browser_content_context: std::sync::Mutex::new(None),
             saw_non_read_browser_content: AtomicBool::new(false),
             post_content_browser_approval_used: AtomicBool::new(false),
+            player_toggle_started: AtomicBool::new(false),
             prior_turn_refused_pinned_tab: AtomicBool::new(false),
             saw_pinned_tab_refusal: AtomicBool::new(false),
             parallel_batch_depth: AtomicUsize::new(0),
@@ -3725,6 +4095,11 @@ impl LlmTurnPolicy {
         &self,
         call: &ToolCall,
     ) -> Option<InteractivePolicyChallenge> {
+        // An explicit refusal is final for this request. A host challenge or
+        // post-read approval may resolve only its own missing permission.
+        if withholds_action(&self.user_transcript) {
+            return None;
+        }
         let known_risk = tool_risk(&call.name)?;
         if !is_risk_allowed_for_origin(known_risk, ToolOrigin::Llm) {
             return None;
@@ -3937,6 +4312,12 @@ impl LlmTurnPolicy {
     /// Enforces a strict monotone lattice homomorphism (`a ⊑ b => Allowed(b) ⊆ Allowed(a)`):
     /// every taint guard only rejects and never early-returns `Ok(())` past subsequent guards.
     pub fn check_tool_call(&self, call: &ToolCall) -> Result<(), String> {
+        if withholds_action(&self.user_transcript) {
+            return Err("This request describes or declines an action. Do not perform it.".into());
+        }
+        if self.player_fullscreen_override(call).is_some() {
+            return Err("The user asked for the video player. Use browser_media directly with the requested fullscreen action.".into());
+        }
         // Fail closed on unknown tool names or non-LLM risk classes: an unrecognized
         // tool name is NEVER treated as Safe.
         let Some(known_risk) = tool_risk(&call.name) else {
@@ -4025,7 +4406,11 @@ impl LlmTurnPolicy {
             let allow_post_nav_badge_click = call.name == "browser_badges"
                 && browser_badges_action(&call.args).as_deref() == Some("click")
                 && !taint.contains(TaintFlags::BROWSER_CONTENT);
-            if !allow_post_nav_act && !allow_post_nav_badge_click {
+            // Only the exact action and fixed target reconstructed from speech.
+            // Model-specified tab IDs, free-form queries or extra fields never qualify.
+            let direct_player_action = call.name == "browser_media"
+                && self.requested_player_fullscreen().as_ref() == Some(call);
+            if !allow_post_nav_act && !allow_post_nav_badge_click && !direct_player_action {
                 warn!(
                     tool = %call.name,
                     "Blocked LLM tool call after untrusted browser content was read in the same turn"
@@ -4171,6 +4556,20 @@ impl LlmTurnPolicy {
             }
         }
 
+        // A correction such as “No, I meant on YouTube” is not a request
+        // to close anything. A video close has its own foreground checks.
+        if call.name == "browser_tab_control"
+            && call.args["action"]
+                .as_str()
+                .is_some_and(|a| a.trim().eq_ignore_ascii_case("close_tab"))
+            && !(call.args["force_pinned"] == true && self.allows_force_pinned_tab())
+            && !requests_tab_close(&self.user_transcript)
+        {
+            return Err(
+                "Keep the tab open. Only close a tab on an explicit request to close it.".into(),
+            );
+        }
+
         // 3b. Pinned-tab confirmation guard: LLM cannot bypass pinned-tab protection via
         //     `force_pinned=true` unless the user's transcript explicitly confirmed closing it.
         if call.name == "browser_tab_control"
@@ -4259,7 +4658,8 @@ impl LlmTurnPolicy {
                     self.active_browser_origin.as_deref().is_some_and(|active| {
                         !active.is_empty() && origin_from_url(&safe_url) == active
                     });
-                if !matches_active_origin {
+                let reviewing = self.bound_x_review && *call == x_review_call();
+                if !matches_active_origin && !reviewing {
                     let approved = self.approved_url_hosts();
                     validate_llm_open_url_host_with_thread_and_approved(
                         raw_start_url,
@@ -4708,7 +5108,7 @@ fn unwrap_untrusted_file_metadata_path(raw: &str) -> Option<String> {
     }
 }
 
-fn resolve_ordinal_pinned_path(transcript: &str, data: &Value) -> Option<String> {
+pub fn resolve_ordinal_pinned_path(transcript: &str, data: &Value) -> Option<String> {
     let pick = parse_explicit_file_ordinal_pick(transcript)?;
     let hits = data.get("hits").and_then(Value::as_array)?;
     let max_visible = data
@@ -4833,6 +5233,43 @@ pub fn transcript_confirms_close_pinned_tab(transcript: &str) -> bool {
             || (w[0] == "do" && w[1] == "it")
             || (w[0] == "close" && w[1] == "it")
     })
+}
+
+fn requests_tab_close(transcript: &str) -> bool {
+    let tokens = normalize_pinned_tab_tokens(transcript);
+    let mut words = tokens.as_slice();
+    while let [first, rest @ ..] = words {
+        if !matches!(
+            first.as_str(),
+            "hey"
+                | "orca"
+                | "arca"
+                | "okay"
+                | "ok"
+                | "now"
+                | "please"
+                | "can"
+                | "could"
+                | "would"
+                | "you"
+                | "yes"
+                | "yeah"
+                | "just"
+                | "go"
+                | "ahead"
+                | "and"
+                | "lets"
+                | "i"
+                | "want"
+                | "to"
+        ) {
+            break;
+        }
+        words = rest;
+    }
+    matches!(words, [verb, target @ ..] if matches!(verb.as_str(), "close" | "shut")
+        && !target.is_empty()
+        && !target.iter().any(|w| matches!(w.as_str(), "video" | "player" | "movie" | "window" | "app" | "unless" | "if" | "without")))
 }
 
 fn transcript_explicitly_names_closing_pinned_tab(transcript: &str) -> bool {
@@ -5923,6 +6360,9 @@ pub fn validate_browser_media_args(
         "play" => Ok(("play", None)),
         "pause" => Ok(("pause", None)),
         "toggle_play" => Ok(("toggle_play", None)),
+        "fullscreen" => Ok(("fullscreen", None)),
+        "exit_fullscreen" => Ok(("exit_fullscreen", None)),
+        "toggle_fullscreen" => Ok(("toggle_fullscreen", None)),
         "seek_relative" => Ok((
             "seek_relative",
             Some(require_finite("seek_relative")?.clamp(-86_400.0, 86_400.0)),
@@ -5930,7 +6370,7 @@ pub fn validate_browser_media_args(
         "speed" => Ok(("speed", Some(require_finite("speed")?.clamp(0.25, 4.0)))),
         "status" => Ok(("status", None)),
         other => Err(format!(
-            "invalid browser_media action '{other}': expected one of volume_set, volume_adjust, mute, unmute, toggle_mute, play, pause, toggle_play, seek_relative, speed, status"
+            "invalid browser_media action '{other}': expected one of volume_set, volume_adjust, mute, unmute, toggle_mute, play, pause, toggle_play, fullscreen, exit_fullscreen, toggle_fullscreen, seek_relative, speed, status"
         )),
     }
 }
@@ -7003,6 +7443,14 @@ fn validate_screenshot_take_dry_run(args: &Value) -> Result<String, String> {
         .map(|m| format!("Dry-run: saved {m} screenshot."))
 }
 
+fn validate_project_open_dry_run(args: &Value) -> Result<String, String> {
+    let name = required_str(args, "name")?;
+    if !crate::projects::valid_name(name) {
+        return Err("Provide only the spoken project name.".into());
+    }
+    Ok(format!("Dry-run: open project {name}."))
+}
+
 fn validate_launch_app_dry_run(args: &Value) -> Result<String, String> {
     required_str(args, "app")
         .and_then(validate_launch_app)
@@ -7129,6 +7577,16 @@ fn validate_browser_media_dry_run(args: &Value) -> Result<String, String> {
         .map(|(act, _)| format!("Dry-run: executed browser_media action '{act}'."))
 }
 
+fn validate_close_video(args: &Value) -> Result<String, String> {
+    if args.as_object().is_some_and(|obj| {
+        obj.iter()
+            .any(|(key, val)| !matches!(key.as_str(), "youtube" | "tab") || !val.is_boolean())
+    }) {
+        return Err("Invalid video target.".into());
+    }
+    Ok("Dry-run: closed the focused video.".to_string())
+}
+
 fn validate_browser_tab_control_dry_run(args: &Value) -> Result<String, String> {
     required_str(args, "action")
         .and_then(validate_browser_tab_control_action)
@@ -7194,6 +7652,62 @@ fn validate_file_preview_dry_run(args: &Value) -> Result<String, String> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn player_request_corrects_the_model_before_batch_and_preserves_taint() {
+        let transcript =
+            "I want you make the YouTube video full screen, only the video, not the whole window.";
+        let policy = LlmTurnPolicy::new(transcript, vec![]);
+        let window = ToolCall {
+            name: "window_toggle_fullscreen".into(),
+            args: json!({"action":"set"}),
+        };
+        let probe = ToolCall {
+            name: "browser_media".into(),
+            args: json!({"action":"status"}),
+        };
+        let player = policy.player_fullscreen_override(&window).unwrap();
+        assert_eq!(player.name, "browser_media");
+        assert_eq!(
+            player.args,
+            json!({"action":"fullscreen","tab_query":"youtube"})
+        );
+        assert_eq!(
+            policy.player_fullscreen_override(&probe),
+            Some(player.clone())
+        );
+        assert!(policy.check_tool_call(&window).is_err());
+        assert!(policy.check_tool_call(&probe).is_err());
+        policy.mark_browser_content_read();
+        assert!(policy.check_tool_call(&player).is_ok());
+        for args in [
+            json!({"action":"fullscreen","tab_query":"youtube","tab_id":8}),
+            json!({"action":"fullscreen","tab_query":"example.com"}),
+            json!({"action":"toggle_fullscreen","tab_query":"youtube"}),
+            json!({"action":"pause","tab_query":"youtube"}),
+        ] {
+            assert!(policy
+                .check_tool_call(&ToolCall {
+                    name: "browser_media".into(),
+                    args
+                })
+                .is_err());
+        }
+        policy.mark_clipboard_read();
+        assert!(policy.check_tool_call(&player).is_err());
+        let followup = LlmTurnPolicy::new("Yeah, toggle full screen.", vec![])
+            .with_user_thread_transcripts(vec![transcript.into()]);
+        assert_eq!(
+            followup.player_fullscreen_override(&window).unwrap().args,
+            json!({"action":"toggle_fullscreen","tab_query":"youtube"})
+        );
+        let unrelated = LlmTurnPolicy::new("Make the window fullscreen", vec![])
+            .with_active_browser_origin(Some("https://www.youtube.com".into()));
+        assert!(unrelated.player_fullscreen_override(&window).is_none());
+        let no_context = LlmTurnPolicy::new("toggle fullscreen", vec![])
+            .with_active_browser_origin(Some("https://youtube.com.example.org".into()));
+        assert!(no_context.player_fullscreen_override(&window).is_none());
+    }
+
     /// Deterministic xorshift64* PRNG for reproducible property/fuzz tests (zero external deps).
     struct SeededRng(u64);
 
@@ -7227,6 +7741,7 @@ mod tests {
             "reminder_set" => json!({ "minutes": 5, "message": "stretch" }),
             "screenshot_take" => json!({ "mode": "fullscreen" }),
             "launch_app" => json!({ "app": "terminal" }),
+            "project_open" => json!({ "name": "sample" }),
             "open_url" | "browser_navigate" => json!({ "url": "https://github.com/orca" }),
             "delegate_task" => json!({ "goal": "inspect workspace", "mode": "plan" }),
             "control_job" => json!({ "action": "cancel" }),

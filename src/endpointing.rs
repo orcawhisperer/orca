@@ -155,6 +155,21 @@ impl TurnCompletenessEvaluator for HeuristicTurnCompleteness {
             None
         };
 
+        // A bare timer number has no unit yet. Keep the current stream
+        // available for "…actually, five minutes" within the usual budget.
+        if let Some(index) = norm_words
+            .windows(2)
+            .position(|pair| pair == ["timer", "for"])
+        {
+            let tail = &norm_words[index + 2..];
+            if (1..=2).contains(&tail.len()) && tail.iter().all(|word| is_timer_number_word(word)) {
+                return TurnCompleteness::Incomplete {
+                    extra_wait_ms: self.base_extra_wait_ms,
+                    reason: "timer_missing_unit",
+                };
+            }
+        }
+
         // 1. Hesitation / filler tails (always checked, even if ASR appended '?').
         if is_hesitation_tail(prev2, prev, last, has_question_mark) {
             return TurnCompleteness::Incomplete {
@@ -664,6 +679,40 @@ fn is_complete_phrasal_tail(words: &[&str]) -> bool {
     false
 }
 
+fn is_timer_number_word(word: &str) -> bool {
+    const NUMBERS: &[&str] = &[
+        "one",
+        "two",
+        "three",
+        "four",
+        "five",
+        "six",
+        "seven",
+        "eight",
+        "nine",
+        "ten",
+        "eleven",
+        "twelve",
+        "thirteen",
+        "fourteen",
+        "fifteen",
+        "sixteen",
+        "seventeen",
+        "eighteen",
+        "nineteen",
+        "twenty",
+        "thirty",
+        "forty",
+        "fifty",
+        "sixty",
+        "seventy",
+        "eighty",
+        "ninety",
+        "hundred",
+    ];
+    word.bytes().all(|b| b.is_ascii_digit()) || NUMBERS.contains(&word)
+}
+
 fn detect_dangling_ending(words: &[&str]) -> Option<&'static str> {
     let n = words.len();
     if n == 0 {
@@ -1020,6 +1069,9 @@ mod tests {
             "Yeah, go and check my booking status. I will give you the",
             "Open Google Flights and",
             "Set a timer for",
+            "Set a timer for ten",
+            "Timer for 10.",
+            "Start a timer for twenty five",
             "Check the status of",
             "Book a flight to",
             "I think I'm going to",

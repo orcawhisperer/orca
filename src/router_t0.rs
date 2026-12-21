@@ -4,7 +4,7 @@ use chrono::{DateTime, Local};
 use regex::Regex;
 use serde_json::json;
 
-use crate::tool_policy::validate_app_name;
+use crate::tool_policy::{player_fullscreen_call, validate_app_name, withholds_action};
 use crate::types::{DesktopContext, RouterDecision, RuntimeMode, ToolCall};
 
 struct CompiledPatterns {
@@ -36,11 +36,11 @@ fn patterns() -> &'static CompiledPatterns {
         focus_app: Regex::new(r"^(?:focus(?:\s+on)?(?:\s+app)?|focus\s+window)\s+(.+)$")
             .expect("valid focus_app regex"),
         volume_relative: Regex::new(
-            r"^(?:(?:turn|raise|increase|lower|decrease)\s+(?:the\s+)?)?volume\s+(up|down)(?:\s+by)?\s+([a-z0-9%\s-]+)$",
+            r"^(?:(?:(?:turn|bump) )?(?:(?:the|my) )?(?:(?:speaker|system) )?volume (up|down)|(?:turn |bump )?(up|down|raise|increase|lower|decrease) (?:(?:the|my) )?(?:(?:speaker|system) )?volume)(?: (.+))?$",
         )
         .expect("valid volume_relative regex"),
         volume_set: Regex::new(
-            r"^(?:(?:set|change)\s+(?:the\s+)?)?volume(?:\s+to)?\s+([a-z0-9%\s-]+)$",
+            r"^(?:(?:set|change|put) (?:(?:the|my) )?)?(?:(?:speaker|system) )?volume(?: to| at)? ([a-z0-9% -]+)$",
         )
         .expect("valid volume_set regex"),
         brightness_set: Regex::new(
@@ -56,11 +56,11 @@ fn patterns() -> &'static CompiledPatterns {
         )
         .expect("valid reminder_bare regex"),
         timer_set_prefix: Regex::new(
-            r"^(?:set|start|create|add)\s+(?:a\s+|an\s+)?([a-z0-9-]+(?:\s+[a-z0-9-]+)?)\s+(second|seconds|sec|secs|minute|minutes|min|mins|hour|hours|hr|hrs)\s+timer(?:\s+(?:for|called|named)\s+(.+))?$",
+            r"^(?:set|start|create|add) (?:me )?(.+?) timer(?: (?:for|called|named) (.+))?$",
         )
         .expect("valid timer_set_prefix regex"),
         timer_set_for: Regex::new(
-            r"^(?:(?:set|start|create|add)\s+(?:a\s+|an\s+)?)?timer\s+(?:for|of)\s+([a-z0-9-]+(?:\s+[a-z0-9-]+)?)\s+(second|seconds|sec|secs|minute|minutes|min|mins|hour|hours|hr|hrs)(?:\s+(?:for|called|named)\s+(.+))?$",
+            r"^(?:(?:set|start|create|add) (?:me )?(?:a |an )?)?timer (?:for|of) (.+?)(?: (?:for|called|named) (.+))?$",
         )
         .expect("valid timer_set_for regex"),
         timer_cancel_named: Regex::new(
@@ -85,6 +85,25 @@ fn has_class_token(lower: &str, token: &str) -> bool {
     lower
         .split(|c: char| !c.is_ascii_alphanumeric())
         .any(|seg| seg == token)
+}
+
+/// Match application IDs exactly. A browser title, file path or unrelated
+/// class containing the word "video" must never authorize a window close.
+pub fn is_native_video_player(class: &str) -> bool {
+    matches!(
+        class.to_ascii_lowercase().as_str(),
+        "omaview"
+            | "mpv"
+            | "io.mpv.mpv"
+            | "vlc"
+            | "org.videolan.vlc"
+            | "celluloid"
+            | "io.github.celluloid_player.celluloid"
+            | "totem"
+            | "org.gnome.totem"
+            | "clapper"
+            | "com.github.rafostar.clapper"
+    )
 }
 
 /// Returns `true` when a Hyprland window class belongs to a Chromium-family browser
@@ -131,7 +150,28 @@ pub fn is_browser_window_class(window_class: Option<&str>) -> bool {
 /// LLM instead of mutating Brave in the background.
 pub fn route_with_context(transcript: &str, ctx: &DesktopContext) -> RouterDecision {
     let base = route(transcript);
-    if base != RouterDecision::EscalateToLlm {
+    // A title is only a hint to inspect the active tab. It cannot choose a
+    // background tab, an arbitrary destination, or an action by itself.
+    if ctx
+        .active_window_class
+        .as_deref()
+        .is_some_and(is_bridged_browser_window_class)
+        && ctx.active_window_title.as_deref().is_some_and(|title| {
+            title
+                .split(" - ")
+                .any(|part| part.trim().eq_ignore_ascii_case("youtube"))
+        })
+        && (matches!(&base, RouterDecision::EscalateToLlm)
+            || matches!(&base, RouterDecision::Action { tool_call, .. } if tool_call.name == "window_toggle_fullscreen"))
+    {
+        if let Some(mut call) = player_fullscreen_call(strip_wake_prefix(transcript), true, None) {
+            if let Some(args) = call.args.as_object_mut() {
+                args.remove("tab_query");
+            }
+            return action("player_fullscreen_active", &call.name, call.args);
+        }
+    }
+    if base != RouterDecision::EscalateToLlm || withholds_action(strip_wake_prefix(transcript)) {
         return base;
     }
 
@@ -226,6 +266,9 @@ pub fn route_with_context(transcript: &str, ctx: &DesktopContext) -> RouterDecis
 /// Deterministic router parameterized by local time (for reproducible unit tests).
 pub fn route_at(transcript: &str, now: DateTime<Local>) -> RouterDecision {
     let raw_stripped = strip_wake_prefix(transcript);
+    if withholds_action(raw_stripped) {
+        return RouterDecision::EscalateToLlm;
+    }
     let cleaned_original = trim_outer_punctuation(raw_stripped);
     if cleaned_original.is_empty() {
         return RouterDecision::EscalateToLlm;
@@ -236,8 +279,11 @@ pub fn route_at(transcript: &str, now: DateTime<Local>) -> RouterDecision {
         return RouterDecision::EscalateToLlm;
     }
 
+    // Limit polite forms to this small set of everyday requests. In particular,
+    // do not turn a question about a destructive action into permission to run it.
+    let request = polite_request(&norm);
     // 1. Playback / barge-in cancellation
-    if let Some(rule_id) = match_cancel(&norm) {
+    if let Some(rule_id) = match_cancel(request) {
         return RouterDecision::Cancel {
             rule_id: rule_id.to_string(),
         };
@@ -266,10 +312,33 @@ pub fn route_at(transcript: &str, now: DateTime<Local>) -> RouterDecision {
         };
     }
 
+    // A barge-in and a clock question can share one transcription. Only
+    // consume the interruption marker for read-only clock/date replies.
+    let clock = ["stop. ", "stop, ", "stop ", "wait, ", "wait "]
+        .iter()
+        .find_map(|prefix| request.strip_prefix(prefix))
+        .unwrap_or(request);
     // 2. Local clock & date (instant DirectReply without external subprocess)
     if matches!(
-        norm.as_str(),
+        clock
+            .strip_suffix(" right now")
+            .or_else(|| clock.strip_suffix(" now"))
+            .or_else(|| clock.strip_suffix(" here"))
+            .unwrap_or(clock),
         "what time is it"
+            | "tell me what time it is"
+            | "do you know what time it is"
+            | "do you know the time"
+            | "what's the current time"
+            | "whats the current time"
+            | "what is the current time"
+            | "what's the local time"
+            | "what is the local time"
+            | "tell me the current time"
+            | "give me the time"
+            | "give me the current time"
+            | "what time do you have"
+            | "do you have the time"
             | "what's the time"
             | "whats the time"
             | "what is the time"
@@ -284,15 +353,27 @@ pub fn route_at(transcript: &str, now: DateTime<Local>) -> RouterDecision {
     }
 
     if matches!(
-        norm.as_str(),
+        clock,
         "what day is it"
+            | "what day is it today"
             | "what day is today"
             | "what day today"
+            | "what's the current date"
+            | "what is the current date"
+            | "what's the date today"
+            | "what is the date today"
+            | "what's the date for today"
+            | "what is the date for today"
+            | "give me the date"
+            | "tell me what day it is"
+            | "do you know what day it is"
+            | "what weekday is it"
             | "what's the day"
             | "whats the day"
             | "what is the day"
             | "what day of the week is it"
             | "what day of the week is today"
+            | "what day of the week is it today"
             | "what's the date"
             | "whats the date"
             | "what is the date"
@@ -304,6 +385,7 @@ pub fn route_at(transcript: &str, now: DateTime<Local>) -> RouterDecision {
             | "what is todays date"
             | "what date is it"
             | "what date is today"
+            | "what date is it today"
             | "what date today"
             | "today's date"
             | "todays date"
@@ -320,7 +402,7 @@ pub fn route_at(transcript: &str, now: DateTime<Local>) -> RouterDecision {
 
     // 3. Battery status (read-only desktop grounding focused on battery)
     if matches!(
-        norm.as_str(),
+        request,
         "battery"
             | "battery status"
             | "battery level"
@@ -344,10 +426,24 @@ pub fn route_at(transcript: &str, now: DateTime<Local>) -> RouterDecision {
     }
 
     // 4. Exact-match fixed commands (fast path)
+    if let Some(call) = focused_control(transcript) {
+        return action(&call.name, &call.name, call.args);
+    }
+    if let Some(call) = player_fullscreen_call(request, false, None) {
+        return action("player_fullscreen", &call.name, call.args);
+    }
     if let Some(decision) = match_exact_actions(&norm) {
         return decision;
     }
 
+    if request != norm {
+        if let Some(action) = match_exact_actions(request) {
+            if matches!(&action, RouterDecision::Action { tool_call, .. } if matches!(tool_call.name.as_str(), "volume_adjust" | "volume_mute_toggle"))
+            {
+                return action;
+            }
+        }
+    }
     let p = patterns();
 
     // 5. Move window to workspace 1..=10 (check BEFORE workspace_switch!)
@@ -377,10 +473,28 @@ pub fn route_at(transcript: &str, now: DateTime<Local>) -> RouterDecision {
     // 7. Volume relative by N ("volume up 10", "turn volume down 15 percent")
     //    Never intercept in-browser/web media player commands (e.g. "YouTube", "video", "player").
     if !mentions_web_media_player(&norm) {
-        if let Some(caps) = p.volume_relative.captures(&norm) {
-            if let Some(n) = parse_percent_phrase(&caps[2]) {
+        if let Some(caps) = p.volume_relative.captures(request) {
+            let Some(direction) = caps.get(1).or_else(|| caps.get(2)) else {
+                return RouterDecision::EscalateToLlm;
+            };
+            let up = matches!(direction.as_str(), "up" | "raise" | "increase");
+            let amount = caps.get(3).map_or("", |m| m.as_str());
+            if matches!(
+                amount,
+                "" | "a little"
+                    | "a little bit"
+                    | "a bit"
+                    | "a touch"
+                    | "a notch"
+                    | "one notch"
+                    | "one step"
+                    | "by one step"
+            ) {
+                return volume_step(up);
+            }
+            if let Some(n) = parse_percent_phrase(amount.strip_prefix("by ").unwrap_or(amount)) {
                 if (1..=100).contains(&n) {
-                    let (rule, delta) = if &caps[1] == "up" {
+                    let (rule, delta) = if up {
                         ("volume_up_delta", format!("+{n}"))
                     } else {
                         ("volume_down_delta", format!("-{n}"))
@@ -392,7 +506,7 @@ pub fn route_at(transcript: &str, now: DateTime<Local>) -> RouterDecision {
         }
 
         // 8. Set volume to N% ("set volume 50", "volume fifty percent")
-        if let Some(caps) = p.volume_set.captures(&norm) {
+        if let Some(caps) = p.volume_set.captures(request) {
             if let Some(n) = parse_percent_phrase(&caps[1]) {
                 if n <= 100 {
                     return action(
@@ -407,7 +521,7 @@ pub fn route_at(transcript: &str, now: DateTime<Local>) -> RouterDecision {
     }
 
     // 9. Set brightness to N% ("brightness 70 percent", "set brightness to fifty")
-    if let Some(caps) = p.brightness_set.captures(&norm) {
+    if let Some(caps) = p.brightness_set.captures(request) {
         if let Some(n) = parse_percent_phrase(&caps[1]) {
             if n <= 100 {
                 return action(
@@ -448,21 +562,66 @@ pub fn route_at(transcript: &str, now: DateTime<Local>) -> RouterDecision {
         return RouterDecision::EscalateToLlm;
     }
 
+    if matches!(
+        request,
+        "set a timer"
+            | "start a timer"
+            | "set me a timer"
+            | "start me a timer"
+            | "set timer"
+            | "start timer"
+    ) {
+        return timer_clarify();
+    }
+
     // 11b. Countdown timers ("set a 5 minute timer [for pasta]", "start a 30 second timer")
-    if let Some(caps) = p
-        .timer_set_prefix
-        .captures(&norm)
-        .or_else(|| p.timer_set_for.captures(&norm))
+    if let Some((caps, amount_first)) = p
+        .timer_set_for
+        .captures(request)
+        .map(|m| (m, false))
+        .or_else(|| p.timer_set_prefix.captures(request).map(|m| (m, true)))
     {
-        if let Some(duration_secs) = parse_timer_duration_secs(&caps[1], &caps[2]) {
+        let raw_duration = &caps[1];
+        if let Some(corrected) = timer_correction(raw_duration) {
+            // An edit cannot silently lose a named timer's label.
+            return if caps.get(2).is_some() {
+                timer_clarify()
+            } else {
+                corrected
+            };
+        }
+        if let Some(duration_secs) = parse_duration(raw_duration).or_else(|| {
+            // "Set a five-minute timer" has an article preceding the duration.
+            // Only strip it in the prefix form, never in a duration-only reply.
+            if amount_first {
+                parse_duration(
+                    raw_duration
+                        .strip_prefix("a ")
+                        .or_else(|| raw_duration.strip_prefix("an "))?,
+                )
+            } else {
+                None
+            }
+        }) {
             let mut args = serde_json::Map::new();
             args.insert("duration_secs".to_string(), json!(duration_secs));
-            if let Some(m) = caps.get(3) {
+            if let Some(m) = caps.get(2) {
+                // A repair after a label must never schedule the original
+                // duration under a label such as "tea, actually 15 minutes".
+                let label = m.as_str().replace([',', '…', '.'], " ");
+                if [" actually ", " make that ", " i mean ", " sorry "]
+                    .iter()
+                    .any(|marker| label.contains(marker))
+                {
+                    return timer_clarify();
+                }
                 let raw_label = extract_original_reminder_tail(cleaned_original, m.as_str());
                 let trimmed = raw_label.trim();
                 if !trimmed.is_empty() && !trimmed.starts_with('-') && trimmed.chars().count() <= 64
                 {
                     args.insert("label".to_string(), json!(trimmed));
+                } else {
+                    return RouterDecision::EscalateToLlm;
                 }
             }
             return action("timer_set", "timer_set", serde_json::Value::Object(args));
@@ -524,7 +683,10 @@ pub fn route_at(transcript: &str, now: DateTime<Local>) -> RouterDecision {
     }
 
     // 14. Local file lookup ("where is my resume", "find movie interstellar", "find pdf kubernetes")
-    if let Some(decision) = match_local_file_find(&norm) {
+    if let Some(name) = crate::projects::open_request(&norm) {
+        return action("project_open", "project_open", json!({"name": name}));
+    }
+    if let Some(decision) = match_local_file_find(request) {
         return decision;
     }
 
@@ -542,12 +704,38 @@ fn action(rule_id: &str, tool_name: &str, args: serde_json::Value) -> RouterDeci
     }
 }
 
+fn volume_step(up: bool) -> RouterDecision {
+    let (rule, delta) = if up {
+        ("volume_up", "raise")
+    } else {
+        ("volume_down", "lower")
+    };
+    action(rule, "volume_adjust", json!({ "delta": delta }))
+}
+
 fn match_cancel(norm: &str) -> Option<&'static str> {
     match norm {
-        "stop" | "stop talking" | "stop speaking" => Some("cancel_stop"),
+        "stop" | "stop talking" | "stop speaking" | "stop listening" | "stop now"
+        | "stop answering" | "wait, stop" | "wait stop" | "stop there" | "stop for a second"
+        | "that's enough" | "that is enough" => Some("cancel_stop"),
         "shut up" | "be quiet" | "quiet" => Some("cancel_shut_up"),
-        "cancel" | "cancel that" | "abort" => Some("cancel_cancel"),
-        "never mind" | "nevermind" => Some("cancel_never_mind"),
+        "cancel"
+        | "cancel that"
+        | "cancel this"
+        | "cancel it"
+        | "cancel that request"
+        | "cancel the request"
+        | "no, cancel"
+        | "no cancel"
+        | "abort" => Some("cancel_cancel"),
+        "never mind"
+        | "nevermind"
+        | "actually never mind"
+        | "actually, never mind"
+        | "actually nevermind"
+        | "no, never mind"
+        | "no never mind"
+        | "actually, nevermind" => Some("cancel_never_mind"),
         _ => None,
     }
 }
@@ -710,18 +898,6 @@ fn match_exact_actions(norm: &str) -> Option<RouterDecision> {
         )),
 
         // Windows & Layout
-        "close window"
-        | "close this window"
-        | "close the window"
-        | "close active window"
-        | "close current window"
-        | "kill window"
-        | "kill active window" => Some(action(
-            "window_close_active",
-            "window_close_active",
-            json!({}),
-        )),
-
         "fullscreen" | "full screen" | "toggle fullscreen" | "toggle full screen" => Some(action(
             "window_toggle_fullscreen",
             "window_toggle_fullscreen",
@@ -771,37 +947,35 @@ fn match_exact_actions(norm: &str) -> Option<RouterDecision> {
             json!({}),
         )),
 
-        // Speaker Volume
-        "volume up"
-        | "turn volume up"
-        | "turn the volume up"
-        | "turn up volume"
-        | "turn up the volume"
-        | "raise volume"
-        | "raise the volume"
-        | "increase volume"
-        | "increase the volume"
-        | "louder" => Some(action(
-            "volume_up",
-            "volume_adjust",
-            json!({ "delta": "raise" }),
-        )),
+        // Implicit volume requests. With an active browser, the daemon
+        // asks which sound source to change instead of choosing one.
+        "make it louder"
+        | "make it a little louder"
+        | "make it a bit louder"
+        | "make it a little bit louder"
+        | "a little louder"
+        | "a bit louder"
+        | "a little bit louder"
+        | "turn it up"
+        | "turn it up a bit"
+        | "turn it up a little"
+        | "turn it up a notch"
+        | "louder" => Some(volume_step(true)),
 
-        "volume down"
-        | "turn volume down"
-        | "turn the volume down"
-        | "turn down volume"
-        | "turn down the volume"
-        | "lower volume"
-        | "lower the volume"
-        | "decrease volume"
-        | "decrease the volume"
+        "make it quieter"
+        | "make it softer"
+        | "make it a little quieter"
+        | "make it a bit quieter"
+        | "make it a little bit quieter"
+        | "a little quieter"
+        | "a bit quieter"
+        | "a little bit quieter"
+        | "turn it down"
+        | "turn it down a bit"
+        | "turn it down a little"
+        | "turn it down a notch"
         | "quieter"
-        | "softer" => Some(action(
-            "volume_down",
-            "volume_adjust",
-            json!({ "delta": "lower" }),
-        )),
+        | "softer" => Some(volume_step(false)),
 
         "mute" | "mute audio" | "mute sound" | "mute volume" | "mute speakers"
         | "mute the audio" | "mute the sound" | "mute the volume" => Some(action(
@@ -1378,6 +1552,165 @@ fn trim_outer_punctuation(s: &str) -> &str {
     })
 }
 
+/// A closed set shared by the local router and Live speech. The target and
+/// operation come from this utterance only, never a tool argument or history.
+pub(crate) fn focused_control(transcript: &str) -> Option<ToolCall> {
+    let raw = strip_wake_prefix(transcript);
+    if withholds_action(raw) {
+        return None;
+    }
+    let normalized = normalize_command(raw).replace("you tube", "youtube");
+    let mut request = normalized.as_str();
+    for prefix in [
+        "okay, ",
+        "okay ",
+        "ok, ",
+        "now ",
+        "please ",
+        "go ahead and ",
+    ] {
+        request = request.strip_prefix(prefix).unwrap_or(request);
+    }
+    let request = polite_request(request);
+    let mut args = json!({});
+    let name = match request {
+        "close window"
+        | "close this window"
+        | "close the window"
+        | "close active window"
+        | "close the active window"
+        | "close current window"
+        | "close the current window"
+        | "close this app"
+        | "close the current app"
+        | "close the active app"
+        | "kill window"
+        | "kill active window"
+        | "press super q"
+        | "press super plus q"
+        | "press super+q"
+        | "super plus q"
+        | "super+q" => "window_close_active",
+        "press escape"
+        | "press esc"
+        | "hit escape"
+        | "hit esc"
+        | "press the escape key"
+        | "send escape"
+        | "press the esc key" => "window_press_escape",
+        "close video"
+        | "close this video"
+        | "close the video"
+        | "close that video"
+        | "close the current video"
+        | "close the video player"
+        | "close video player"
+        | "close the movie"
+        | "close this movie"
+        | "close the media player"
+        | "close this video player" => "close_video_player",
+        "close the video tab" | "close this video tab" => {
+            args["tab"] = json!(true);
+            "close_video_player"
+        }
+        "close the youtube video"
+        | "close this youtube video"
+        | "close youtube video"
+        | "close the video on youtube"
+        | "close the youtube player" => {
+            args["youtube"] = json!(true);
+            "close_video_player"
+        }
+        _ => return None,
+    };
+    Some(ToolCall {
+        name: name.into(),
+        args,
+    })
+}
+
+fn polite_request(norm: &str) -> &str {
+    for prefix in ["could you ", "would you ", "can you "] {
+        if let Some(rest) = norm.strip_prefix(prefix) {
+            return rest.strip_prefix("please ").unwrap_or(rest);
+        }
+    }
+    norm
+}
+
+pub fn is_more_request(transcript: &str) -> bool {
+    let raw = strip_wake_prefix(transcript);
+    !withholds_action(raw)
+        && matches!(
+            normalize_command(raw).as_str(),
+            "a little more"
+                | "a bit more"
+                | "a little bit more"
+                | "just a bit more"
+                | "just a little more"
+                | "one more notch"
+        )
+}
+
+/// Match only a complete answer to "Which one should I open?".
+/// This parser does not authorize opening anything by itself.
+pub fn file_ordinal_reply(transcript: &str) -> Option<String> {
+    let raw = strip_wake_prefix(transcript);
+    if withholds_action(raw) {
+        return None;
+    }
+    let text = normalize_command(raw);
+    if !(text.ends_with(" one")
+        || text.ends_with(" file")
+        || text.starts_with("number ")
+        || text.starts_with("the "))
+    {
+        return None;
+    }
+    is_direct_file_pick(&format!("open {text}")).then_some(text)
+}
+
+/// Only a whole, explicit selection can open an item directly from a recent list.
+pub fn is_direct_file_pick(transcript: &str) -> bool {
+    let raw = strip_wake_prefix(transcript);
+    if withholds_action(raw) {
+        return false;
+    }
+    let norm = normalize_command(raw);
+    let request = polite_request(&norm);
+    let Some(target) = request
+        .strip_prefix("open ")
+        .or_else(|| request.strip_prefix("play "))
+    else {
+        return false;
+    };
+    let target = target.strip_prefix("the ").unwrap_or(target);
+    if let Some(number) = target.strip_prefix("number ") {
+        return matches!(
+            number,
+            "one" | "two" | "three" | "four" | "five" | "1" | "2" | "3" | "4" | "5"
+        );
+    }
+    let ordinal = target
+        .strip_suffix(" one")
+        .or_else(|| target.strip_suffix(" file"))
+        .unwrap_or(target);
+    matches!(
+        ordinal,
+        "first"
+            | "second"
+            | "third"
+            | "fourth"
+            | "fifth"
+            | "last"
+            | "1st"
+            | "2nd"
+            | "3rd"
+            | "4th"
+            | "5th"
+    )
+}
+
 fn normalize_command(input: &str) -> String {
     let lowered: String = input
         .chars()
@@ -1391,7 +1724,10 @@ fn normalize_command(input: &str) -> String {
     let collapsed = lowered.split_whitespace().collect::<Vec<_>>().join(" ");
 
     let stripped = trim_outer_punctuation(&collapsed);
-    let stripped = stripped.strip_prefix("please ").unwrap_or(stripped);
+    let stripped = stripped
+        .strip_prefix("please ")
+        .or_else(|| stripped.strip_prefix("please, "))
+        .unwrap_or(stripped);
     let stripped = stripped.strip_suffix(" please").unwrap_or(stripped);
 
     trim_outer_punctuation(stripped).to_string()
@@ -1414,7 +1750,7 @@ fn parse_workspace_token(token: &str) -> Option<u8> {
 fn parse_duration_minutes(num_token: &str, unit: &str) -> Option<u32> {
     let amount = match num_token {
         "a" | "an" => 1,
-        other => parse_spoken_number(other)?,
+        other => u32::try_from(cardinal(other)?).ok()?,
     };
     let minutes = match unit {
         "minute" | "minutes" | "min" | "mins" => amount,
@@ -1428,24 +1764,166 @@ fn parse_duration_minutes(num_token: &str, unit: &str) -> Option<u32> {
     }
 }
 
-fn parse_timer_duration_secs(num_token: &str, unit: &str) -> Option<u64> {
-    let amount: u64 = match num_token {
-        "a" | "an" => 1,
-        other => u64::from(parse_spoken_number(other)?),
-    };
-    let secs = match unit {
-        "second" | "seconds" | "sec" | "secs" => amount,
-        "minute" | "minutes" | "min" | "mins" => amount.checked_mul(60)?,
-        "hour" | "hours" | "hr" | "hrs" => amount.checked_mul(3600)?,
-        _ => return None,
-    };
-    if (crate::tool_policy::MIN_TIMER_DURATION_SECS..=crate::tool_policy::MAX_TIMER_DURATION_SECS)
-        .contains(&secs)
-    {
-        Some(secs)
-    } else {
-        None
+fn timer_clarify() -> RouterDecision {
+    RouterDecision::DirectReply {
+        rule_id: "timer_clarify".into(),
+        reply: "How long should I set the timer for?".into(),
     }
+}
+
+fn timer_unit_secs(unit: &str) -> Option<u64> {
+    match unit {
+        "second" | "seconds" | "sec" | "secs" => Some(1),
+        "minute" | "minutes" | "min" | "mins" => Some(60),
+        "hour" | "hours" | "hr" | "hrs" => Some(3600),
+        _ => None,
+    }
+}
+
+fn valid_timer_secs(total: u64) -> Option<u64> {
+    (crate::tool_policy::MIN_TIMER_DURATION_SECS..=crate::tool_policy::MAX_TIMER_DURATION_SECS)
+        .contains(&total)
+        .then_some(total)
+}
+
+// parse_spoken_number also accepts ordinals, needed for workspaces and file
+// picks. Do not interpret “second” as 2 on a duration clarification.
+fn cardinal(input: &str) -> Option<u64> {
+    if input.is_empty() || input.starts_with('-') || input.ends_with('-') || input.contains("--") {
+        return None;
+    }
+    if input.bytes().all(|c| c.is_ascii_digit()) {
+        return input.parse().ok();
+    }
+    if input.split([' ', '-']).any(|word| {
+        word.is_empty()
+            || !word.bytes().all(|c| c.is_ascii_alphabetic())
+            || matches!(word, "first" | "second" | "third")
+            || word.ends_with("th")
+    }) {
+        return None;
+    }
+    parse_spoken_number(input).map(u64::from)
+}
+
+/// Only a whole number from an unfinished timer request may be carried
+/// forward. Never remember a number from a label, a compound task or an edit.
+pub fn timer_prompt_number(transcript: &str) -> Option<u64> {
+    let raw = strip_wake_prefix(transcript);
+    if withholds_action(raw) {
+        return None;
+    }
+    let norm = normalize_command(raw);
+    let parts = patterns().timer_set_for.captures(polite_request(&norm))?;
+    if parts.get(2).is_some() {
+        return None;
+    }
+    cardinal(&parts[1]).filter(|n| (1..=crate::tool_policy::MAX_TIMER_DURATION_SECS).contains(n))
+}
+
+/// Parse only an answer to an active, single-use timer question. A complete
+/// duration replaces the earlier amount. A lone unit requires that amount.
+pub fn timer_duration_reply(transcript: &str, prompt_number: Option<u64>) -> Option<u64> {
+    let raw = strip_wake_prefix(transcript);
+    if withholds_action(raw) {
+        return None;
+    }
+    let norm = normalize_command(raw);
+    if let Some(factor) = timer_unit_secs(&norm) {
+        return valid_timer_secs(prompt_number?.checked_mul(factor)?);
+    }
+    parse_duration(&norm)
+}
+
+/// Match the entire duration, including common mixed units. Require strictly
+/// descending components, so two conflicting lengths never become one timer.
+fn parse_duration(raw: &str) -> Option<u64> {
+    if raw.len() > 128
+        || raw.starts_with('-')
+        || raw.ends_with('-')
+        || raw.contains("--")
+        || raw.contains(" -")
+        || raw.contains("- ")
+    {
+        return None;
+    }
+    let normalized = raw.replace('-', " ").replace(", ", " ");
+    match normalized.as_str() {
+        "half a minute" => return Some(30),
+        "half an hour" | "half hour" => return Some(1800),
+        "a quarter of an hour" | "a quarter hour" => return Some(900),
+        "a minute and a half"
+        | "one minute and a half"
+        | "one and a half minutes"
+        | "1 and a half minutes" => return Some(90),
+        "an hour and a half"
+        | "one hour and a half"
+        | "one and a half hours"
+        | "1 and a half hours" => return Some(5400),
+        _ => {}
+    }
+
+    let mut total = 0u64;
+    let mut previous = u64::MAX;
+    let mut rest = normalized.as_str();
+    loop {
+        let (unit, factor) = rest
+            .split(' ')
+            .find_map(|s| timer_unit_secs(s).map(|v| (s, v)))?;
+        if factor >= previous {
+            return None;
+        }
+        // Match a whole token. The abbreviation "hr" also occurs in "three".
+        let (amount, tail) = rest.split_once(&format!(" {unit}"))?;
+        let n = match amount {
+            "a" | "an" => 1,
+            _ => cardinal(amount)?,
+        };
+        if n == 0 || (total > 0 && n >= 60) {
+            return None;
+        }
+        total = total.checked_add(n.checked_mul(factor)?)?;
+        if tail.is_empty() {
+            return valid_timer_secs(total);
+        }
+        previous = factor;
+        let tail = tail.strip_prefix(' ')?;
+        rest = tail.strip_prefix("and ").unwrap_or(tail);
+    }
+}
+
+/// Parse a single self-correction inside a countdown request. Never take a
+/// number from a label, a negation or an unrelated second instruction.
+fn timer_correction(rest: &str) -> Option<RouterDecision> {
+    let trim_break = |s: &str| s.trim_end_matches([' ', ',', '.', '…', '-']).to_string();
+    if cardinal(&trim_break(rest)).is_some() {
+        return Some(timer_clarify());
+    }
+    for phrase in ["actually", "make that", "i mean", "sorry"] {
+        let Some((before, after)) = rest.split_once(phrase) else {
+            continue;
+        };
+        if !before.ends_with([' ', ',', '.', '…', '-'])
+            || (!after.is_empty() && !after.starts_with([' ', ',']))
+        {
+            continue;
+        }
+        let previous = trim_break(before);
+        if cardinal(&previous).is_none() && parse_duration(&previous).is_none() {
+            continue;
+        }
+        let revised = after.trim_start_matches([' ', ',']);
+        let revised = revised.strip_prefix("make it ").unwrap_or(revised);
+        return Some(match parse_duration(revised) {
+            Some(duration_secs) => action(
+                "timer_set",
+                "timer_set",
+                json!({"duration_secs": duration_secs}),
+            ),
+            None => timer_clarify(),
+        });
+    }
+    None
 }
 
 fn extract_original_timer_target(cleaned_original: &str, normalized_target: &str) -> String {
@@ -1465,7 +1943,7 @@ fn extract_original_timer_target(cleaned_original: &str, normalized_target: &str
 fn extract_original_reminder_tail(cleaned_original: &str, normalized_tail: &str) -> String {
     let orig_lower = cleaned_original.to_ascii_lowercase();
     if let Some(idx) = orig_lower.rfind(normalized_tail) {
-        let slice = &cleaned_original[idx..];
+        let slice = &cleaned_original[idx..idx + normalized_tail.len()];
         let trimmed = trim_outer_punctuation(slice).trim();
         if !trimmed.is_empty() {
             return trimmed.to_string();
@@ -1904,6 +2382,9 @@ fn contains_human_artifact_noun(query: &str) -> bool {
     const ARTIFACT_NOUNS: &[&str] = &[
         "resume",
         "resumes",
+        "résumé",
+        "résumés",
+        "resumé",
         "cv",
         "pdf",
         "pdfs",
@@ -1952,13 +2433,13 @@ fn contains_human_artifact_noun(query: &str) -> bool {
         "downloads",
     ];
     query
-        .split(|c: char| !c.is_ascii_alphanumeric())
+        .split(|c: char| !c.is_alphanumeric())
         .any(|tok| ARTIFACT_NOUNS.contains(&tok))
 }
 
 fn infer_local_file_kind(query: &str) -> Option<&'static str> {
     let tokens: Vec<&str> = query
-        .split(|c: char| !c.is_ascii_alphanumeric())
+        .split(|c: char| !c.is_alphanumeric())
         .filter(|t| !t.is_empty())
         .collect();
 
@@ -2020,6 +2501,9 @@ fn infer_local_file_kind(query: &str) -> Option<&'static str> {
                 | "pdfs"
                 | "resume"
                 | "resumes"
+                | "résumé"
+                | "résumés"
+                | "resumé"
                 | "cv"
                 | "doc"
                 | "docs"
@@ -2070,7 +2554,7 @@ fn parse_percent_phrase(raw: &str) -> Option<u32> {
     } else {
         trimmed
     };
-    parse_spoken_number(stripped)
+    cardinal(stripped)?.try_into().ok()
 }
 
 fn parse_badge_number(input: &str) -> Option<u32> {
@@ -2303,6 +2787,108 @@ mod tests {
     }
 
     #[test]
+    fn timer_repairs_replace_only_a_duration() {
+        for phrase in [
+            "Set a timer for ten… actually, five minutes.",
+            "Timer for 10, actually 5 minutes",
+            "Could you start a timer for ten minutes — make that five minutes?",
+            "Set a timer for ten. I mean five minutes.",
+            "Start a timer for 10 seconds actually 5 minutes",
+        ] {
+            assert_action(phrase, "timer_set", json!({"duration_secs":300}));
+        }
+        for phrase in [
+            "set a timer for ten",
+            "start a timer for 10 minutes, actually",
+            "timer for ten… actually, five minutes and close the tab",
+            "timer for ten actually five minutes actually two minutes",
+            "timer for ten actually -5 minutes",
+            "timer for ten actually zero seconds",
+        ] {
+            assert!(
+                matches!(route(phrase),RouterDecision::DirectReply { rule_id,.. } if rule_id == "timer_clarify"),
+                "{phrase}"
+            );
+        }
+        assert_action(
+            "timer for five minutes called actually cooking",
+            "timer_set",
+            json!({"duration_secs":300, "label":"actually cooking"}),
+        );
+        assert_action(
+            "make it a little quieter",
+            "volume_adjust",
+            json!({"delta":"lower"}),
+        );
+    }
+
+    #[test]
+    fn natural_requests_are_local_and_bounded() {
+        for phrase in [
+            "Could you tell me the time?",
+            "What’s the time right now?",
+            "Hey Orca, can you please tell me what time it is?",
+        ] {
+            assert!(
+                matches!(route(phrase), RouterDecision::DirectReply { rule_id, .. } if rule_id == "time_now")
+            );
+        }
+        for phrase in [
+            "Set a five-minute timer",
+            "Could you start a 5-minute timer, please?",
+            "Timer for five minutes",
+        ] {
+            assert_action(phrase, "timer_set", json!({"duration_secs":300}));
+        }
+        assert_action(
+            "Would you turn the volume down?",
+            "volume_adjust",
+            json!({"delta":"lower"}),
+        );
+        assert_action("A little louder", "volume_adjust", json!({"delta":"raise"}));
+        assert_action(
+            "Can you set the volume to fifty percent?",
+            "volume_adjust",
+            json!({"delta":"50%"}),
+        );
+        for phrase in [
+            "don't set a five-minute timer",
+            "could you not set a timer for five minutes",
+            "“set a five-minute timer”",
+            "can you close this window if the file is saved",
+            "tell me what time it is in Tokyo",
+            "turn the video volume down",
+        ] {
+            assert!(
+                matches!(route(phrase), RouterDecision::EscalateToLlm),
+                "{phrase}"
+            );
+        }
+    }
+
+    #[test]
+    fn explicit_file_selection_is_not_a_substring_match() {
+        for phrase in [
+            "Open the first one",
+            "Play the last one.",
+            "Could you please open the second file?",
+            "open number three",
+        ] {
+            assert!(is_direct_file_pick(phrase), "{phrase}");
+        }
+        for phrase in [
+            "don't open the first one",
+            "open the first or second one",
+            "open the first one on YouTube",
+            "“open the first one”",
+            "first one",
+            "open the first one then delete it",
+        ] {
+            assert!(!is_direct_file_pick(phrase), "{phrase}");
+        }
+    }
+
+    #[test]
     fn matches_cancel_commands() {
         for phrase in [
             "stop",
@@ -2311,6 +2897,8 @@ mod tests {
             "shut up",
             "Cancel",
             "never mind",
+            "actually, never mind",
+            "stop listening",
             "nevermind",
             "Hey Jarvis, cancel that.",
         ] {
@@ -3328,6 +3916,20 @@ mod tests {
     }
 
     #[test]
+    fn open_project_by_voice() {
+        assert_action(
+            "Hey Orca, open my project B E L",
+            "project_open",
+            json!({"name":"b e l"}),
+        );
+        assert_action(
+            "open my whale project",
+            "project_open",
+            json!({"name":"whale"}),
+        );
+    }
+
+    #[test]
     fn m7a_local_file_find_t0_positive_and_zero_false_positive_guards() {
         // Positive local file lookups (possessive human-artifact nouns + explicit file/media verbs)
         assert_action(
@@ -3796,6 +4398,105 @@ mod tests {
                     panic!("expected browser_tab_control({expected_action}) for '{phrase}', got {other:?}")
                 }
             }
+        }
+    }
+
+    #[test]
+    fn foreground_actions_need_a_complete_standalone_request() {
+        for text in [
+            "Can you close this window?",
+            "close the current window",
+            "Can you close the active window?",
+            "Press Super plus Q",
+            "Super+Q",
+        ] {
+            assert_action(text, "window_close_active", json!({}));
+        }
+        for text in [
+            "Press escape",
+            "Hey Orca, hit Esc.",
+            "Please press the Escape key",
+        ] {
+            assert_action(text, "window_press_escape", json!({}));
+        }
+        for text in [
+            "Close the video player.",
+            "Close this video",
+            "Could you close the video?",
+        ] {
+            assert_action(text, "close_video_player", json!({}));
+        }
+        assert_action(
+            "Close the YouTube video.",
+            "close_video_player",
+            json!({"youtube":true}),
+        );
+        assert_action(
+            "Close the video tab",
+            "close_video_player",
+            json!({"tab": true}),
+        );
+        for text in [
+            "close it",
+            "don't close this window",
+            "Close the video if it's over",
+            "Exit fullscreen",
+            "what if I say close this window?",
+            "Escape",
+            "Press escape and delete",
+            "press ctrl+q",
+            "no I mean in the YouTube",
+        ] {
+            assert!(focused_control(text).is_none(), "{text}");
+        }
+    }
+
+    #[test]
+    fn video_fullscreen_belongs_to_the_player() {
+        for phrase in [
+            "Hey Orca, can you please make the YouTube video full screen?",
+            "Go to You Tube and make the video full-screen",
+            "I want you make the YouTube video full screen, only the video, not the whole window.",
+            "Put this video on YouTube in fullscreen mode",
+        ] {
+            assert_action(
+                phrase,
+                "browser_media",
+                json!({"action":"fullscreen","tab_query":"youtube"}),
+            );
+        }
+        assert_action(
+            "take this video out of full screen",
+            "browser_media",
+            json!({"action":"exit_fullscreen"}),
+        );
+        assert_action(
+            "toggle fullscreen on the player",
+            "browser_media",
+            json!({"action":"toggle_fullscreen"}),
+        );
+        let yt = DesktopContext {
+            active_window_class: Some("brave-browser".into()),
+            active_window_title: Some("My talk - YouTube - Brave".into()),
+            ..DesktopContext::default()
+        };
+        for phrase in ["Yeah, toggle full screen.", "fullscreen"] {
+            assert!(
+                matches!(route_with_context(phrase, &yt), RouterDecision::Action { tool_call, .. }
+                if tool_call.name == "browser_media" && tool_call.args == json!({"action":"toggle_fullscreen"}))
+            );
+        }
+        for phrase in [
+            "don't make the YouTube video fullscreen",
+            "is this video fullscreen",
+            "make the browser window fullscreen",
+            "make the video fullscreen and close this tab",
+        ] {
+            assert!(
+                !matches!(route_with_context(phrase, &yt), RouterDecision::Action { tool_call, .. }
+                if tool_call.name == "browser_media"),
+                "{phrase}"
+            );
         }
     }
 

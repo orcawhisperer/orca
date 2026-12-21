@@ -115,11 +115,12 @@ impl CaptureBackend for MockCaptureBackend {
         if self.min_duration_ms > 0 && (dur.max(0) as u64) < self.min_duration_ms {
             return Ok(PttStopResult::TooShort { duration_ms: dur });
         }
-        Ok(PttStopResult::Recorded(PttRecording {
-            wav_path: PathBuf::from("/tmp/mock-ptt.wav"),
-            duration_ms: dur,
-            sample_count: ((dur.max(0) as usize) * 16).max(1),
-        }))
+        let samples = vec![0; ((dur.max(0) as usize) * 16).max(1)];
+        Ok(PttStopResult::Recorded(PttRecording::write(
+            &std::env::temp_dir().join("mock-ptt.wav"),
+            &samples,
+            16000,
+        )?))
     }
 
     async fn abort(&self) {

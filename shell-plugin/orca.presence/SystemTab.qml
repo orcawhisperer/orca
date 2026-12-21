@@ -89,8 +89,9 @@ Item {
   // Tab-scoped keyboard cursor rows (-2 = absent).
   readonly property int systemModeRow: 0
   readonly property int systemVoiceRow: 1
-  readonly property int systemBrainRow: hasAvailableBrainOption ? 2 : -2
-  readonly property int systemGlowRow: hasAvailableBrainOption ? 3 : 2
+  readonly property int systemCheckRow: 2
+  readonly property int systemBrainRow: hasAvailableBrainOption ? 3 : -2
+  readonly property int systemGlowRow: hasAvailableBrainOption ? 4 : 3
   readonly property int systemFileIndexRow: hasFileIndexSummary ? (systemGlowRow + 1) : -2
   readonly property int systemUsageRow: hasUsageSummary ? (systemFileIndexRow >= 0 ? systemFileIndexRow + 1 : systemGlowRow + 1) : -2
   readonly property int systemMaxRow: systemUsageRow >= 0
@@ -251,7 +252,7 @@ Item {
   }
 
   function cycleRuntimeMode() {
-    triggerModeSet(Model.nextRuntimeMode(runtimeMode))
+    triggerModeSet(Model.nextRuntimeMode(runtimeMode, localAvailable, cloudLiveAvailable))
   }
 
   function triggerWakeToggle() {
@@ -270,10 +271,22 @@ Item {
     Util.execArgv(["orca-ctl", "brain", "set", opt.provider, opt.model])
   }
 
+  property string pendingGlowPreview: ""
   function triggerGlowSet(mode) {
     if (!Model.isSafeGlowMode(mode)) return
-    if (mode === glowMode) return
+    pendingGlowPreview = ""
+    if (mode === glowMode) {
+      if (mode !== "off" && store) store.previewRequested()
+      return
+    }
+    if (mode !== "off") pendingGlowPreview = mode
     Util.execArgv(["orca-ctl", "glow", "set", mode])
+  }
+
+  // Only preview after the daemon confirms the selected mode.
+  onGlowModeChanged: {
+    if (pendingGlowPreview === glowMode && tabActive && store) store.previewRequested()
+    pendingGlowPreview = ""
   }
 
   function cycleGlowMode() {
@@ -294,7 +307,7 @@ Item {
 
   function rowMaxCol(row) {
     if (row === systemModeRow) return 2
-    if (row === systemVoiceRow) return 1
+    if (row === systemVoiceRow || row === systemCheckRow) return 1
     if (systemBrainRow >= 0 && row === systemBrainRow) return Math.max(0, brainOptions.length - 1)
     if (row === systemGlowRow) return 2
     return 0
@@ -317,7 +330,7 @@ Item {
     if (row === systemModeRow) {
       return Math.max(0, Math.min(2, col + dx))
     }
-    if (row === systemVoiceRow) {
+    if (row === systemVoiceRow || row === systemCheckRow) {
       return Math.max(0, Math.min(1, col + dx))
     }
     if (systemBrainRow >= 0 && row === systemBrainRow) {
@@ -333,6 +346,10 @@ Item {
     if (row === systemModeRow) {
       var targetMode = Model.runtimeModeAt(col)
       if (targetMode !== "") triggerModeSet(targetMode)
+      return
+    }
+    if (row === systemCheckRow) {
+      setup.activate(col)
       return
     }
     if (row === systemVoiceRow) {
@@ -807,10 +824,24 @@ Item {
             }
           }
 
+          SetupChecks {
+            id: setup
+            width: parent.width
+            strings: root.strings
+            fontFamily: root.fontFamily
+            foreground: root.foregroundColor
+            muted: root.dimColor
+            warning: root.urgentColor
+            active: root.panelOpen && root.tabActive
+            cursor: root.cursorActive && root.cursorRow === root.systemCheckRow ? root.cursorCol : -1
+            canSpeak: !!root.store && root.store.state === "idle" && !root.store.activeOverlay
+            onFocusColumn: function(col) { root.cursorFocused(root.systemCheckRow, col) }
+          }
+
           // Full-duplex AEC armed badge
           Rectangle {
             id: duplexAecBadge
-            visible: root.duplexBargeInArmed
+            visible: root.duplexBargeInArmed && root.conversationMode && !setup.showing
             radius: Style.cornerRadius > 0 ? Math.min(Style.cornerRadius, Style.space(4)) : 0
             color: Util.alpha(Commons.Color.accent, 0.14)
             border.width: 1

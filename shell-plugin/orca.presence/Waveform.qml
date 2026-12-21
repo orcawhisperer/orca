@@ -23,19 +23,17 @@ Row {
   spacing: Style.space(3)
   height: maxBarHeight
 
-  readonly property var shapeWeights: [0.55, 0.84, 1.0, 0.84, 0.55]
 
   function barHeightFor(index) {
     var clampedLevel = Math.max(0.0, Math.min(1.0, Number(root.level) || 0.0))
-    var weight = index < shapeWeights.length ? shapeWeights[index] : 0.7
+    var weight = 0.44 + 0.56 * Math.sin(Math.PI * (index + 0.5) / Math.max(1, root.barCount))
 
     if (!root.active) {
       return root.minBarHeight
     }
 
     if (Style.reduceMotion) {
-      var staticEnergy = Math.max(0.32, Math.sqrt(clampedLevel))
-      return Math.round(root.minBarHeight + (root.maxBarHeight - root.minBarHeight) * staticEnergy * weight)
+      return Math.round(root.minBarHeight + (root.maxBarHeight - root.minBarHeight) * 0.65 * weight)
     }
 
     // Blend live RMS level with a subtle traveling wave so quiet moments still
@@ -70,6 +68,7 @@ Row {
       anchors.verticalCenter: parent.verticalCenter
 
       Behavior on height {
+        enabled: !Style.reduceMotion && root.active
         NumberAnimation {
           duration: Style.duration(85)
           easing.type: Easing.OutCubic

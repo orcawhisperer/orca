@@ -1,3 +1,6 @@
+#[path = "orca-ctl/live_checks.rs"]
+mod live_checks;
+
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::str::FromStr;
@@ -164,10 +167,18 @@ enum Command {
     /// Start a new conversation topic (resets active discourse thread and history)
     #[command(visible_alias = "reset-thread")]
     NewTopic,
+    /// Inspect the current Cloud conversation and its temporary post draft
+    Thread,
+    /// Play the current time locally, without a microphone, model call or follow-up
+    TestVoice,
     /// Show live daemon status
     Status,
     /// Run read-only configuration and `~/.config/orca/env` diagnostics without printing secrets
-    Doctor,
+    Doctor {
+        /// Inspect the running desktop, voice devices and bridge instead of static configuration
+        #[arg(long)]
+        live: bool,
+    },
     /// Print p50/p95 latencies, T0 hit rate, and token totals from ledger
     Stats,
     /// Show recent turns from the telemetry ledger
@@ -619,7 +630,10 @@ async fn main() -> ExitCode {
 
     // 100% client-side, strictly read-only configuration & `~/.config/orca/env` diagnostics:
     // never connects to `orcad`, never creates `~/.config/orca`, and never prints secret values.
-    if matches!(&cli.command, Command::Doctor) {
+    if let Command::Doctor { live } = &cli.command {
+        if *live {
+            return live_checks::run(&cli).await;
+        }
         return handle_doctor(cli.config.as_deref(), cli.json);
     }
 
@@ -782,6 +796,8 @@ async fn main() -> ExitCode {
             Duration::from_secs(60),
         ),
         Command::Cancel => (IpcRequest::Cancel, Duration::from_secs(2)),
+        Command::TestVoice => (IpcRequest::TestVoice, Duration::from_secs(15)),
+        Command::Thread => (IpcRequest::Thread, Duration::from_secs(2)),
         Command::NewTopic => (IpcRequest::ResetThread, Duration::from_secs(2)),
         Command::Status => (IpcRequest::Status, Duration::from_secs(2)),
         Command::Stats => (IpcRequest::Stats, Duration::from_secs(5)),
@@ -1150,7 +1166,7 @@ async fn main() -> ExitCode {
         },
         Command::DownloadModels { .. }
         | Command::Audio { .. }
-        | Command::Doctor
+        | Command::Doctor { .. }
         | Command::ExecSession { .. } => {
             unreachable!("handled above")
         }
@@ -1213,6 +1229,25 @@ async fn main() -> ExitCode {
         IpcResponse::Error { message } => {
             eprintln!("error: {message}");
             ExitCode::FAILURE
+        }
+        IpcResponse::Thread {
+            turns,
+            remaining_ms,
+            post_draft,
+        } => {
+            if remaining_ms == 0 {
+                println!("No temporary Cloud conversation.");
+            } else {
+                println!(
+                    "{} remembered requests · {}s remaining",
+                    turns,
+                    remaining_ms.div_ceil(1000)
+                );
+                if let Some(text) = post_draft {
+                    println!("X draft\n{text}");
+                }
+            }
+            ExitCode::SUCCESS
         }
         IpcResponse::Status(status) => {
             print_status(&status);
@@ -1480,11 +1515,16 @@ async fn main() -> ExitCode {
 
 async fn handle_mode_cycle(socket_path: &Path, as_json: bool) -> ExitCode {
     let client = IpcClient::new(socket_path);
-    let current = match client
+    let next_mode = match client
         .send_with_timeout(&IpcRequest::ModeStatus, Duration::from_secs(3))
         .await
     {
-        Ok(IpcResponse::ModeStatus { mode, .. }) => mode,
+        Ok(IpcResponse::ModeStatus {
+            mode,
+            local_available,
+            cloud_live_available,
+            ..
+        }) => mode.next_configured(local_available, cloud_live_available),
         Ok(IpcResponse::Error { message }) => {
             eprintln!("error: {message}");
             return ExitCode::FAILURE;
@@ -1499,7 +1539,6 @@ async fn handle_mode_cycle(socket_path: &Path, as_json: bool) -> ExitCode {
         }
     };
 
-    let next_mode = current.cycle();
     let resp = match client
         .send_with_timeout(
             &IpcRequest::SetMode { mode: next_mode },
@@ -2492,8 +2531,13 @@ fn print_turn(t: &TurnRecord) {
 
 fn print_stats(s: &LedgerStats) {
     println!(
-        "Turns: {} total (t0={} gemini={} cancelled={} error={})",
-        s.total_turns, s.t0_turns, s.gemini_turns, s.cancelled_turns, s.error_turns
+        "Turns: {} total (t0={} local_model={} cloud={} cancelled={} error={})",
+        s.total_turns,
+        s.t0_turns,
+        s.local_brain_turns,
+        s.gemini_turns,
+        s.cancelled_turns,
+        s.error_turns
     );
     println!("T0 hit rate: {:.1}%", s.t0_hit_rate * 100.0);
     println!(
@@ -3543,6 +3587,10 @@ fn handle_doctor(config_arg: Option<&Path>, as_json: bool) -> ExitCode {
     let env_path = default_orca_env_path();
 
     let report = run_doctor(&active_config_path, explicit_config, &env_path);
+    print_doctor(report, as_json)
+}
+
+fn print_doctor(report: DoctorReport, as_json: bool) -> ExitCode {
     if as_json {
         match serde_json::to_string_pretty(&report) {
             Ok(s) => println!("{s}"),
@@ -5420,12 +5468,15 @@ mod tests {
         // 0. CLI parsing for `orca-ctl doctor` and `orca-ctl doctor --json`.
         let parsed = Cli::try_parse_from(["orca-ctl", "doctor"]).expect("parse doctor");
         assert!(!parsed.json);
-        assert!(matches!(parsed.command, Command::Doctor));
+        assert!(matches!(parsed.command, Command::Doctor { live: false }));
 
         let parsed_json =
             Cli::try_parse_from(["orca-ctl", "doctor", "--json"]).expect("parse doctor --json");
         assert!(parsed_json.json);
-        assert!(matches!(parsed_json.command, Command::Doctor));
+        assert!(matches!(
+            parsed_json.command,
+            Command::Doctor { live: false }
+        ));
 
         let dir = std::env::temp_dir().join(format!("orca-ctl-doctor-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -6251,7 +6302,7 @@ mod tests {
                 assert_eq!(provider, "anthropic");
                 assert_eq!(model, "claude-sonnet-5-5");
                 assert_eq!(label, "Claude Sonnet 5.5");
-                assert_eq!(options.len(), 4);
+                assert_eq!(options.len(), 5);
                 let rendered =
                     format_brain_status_report(&provider, &model, &label, true, &options);
                 assert!(rendered.contains("Claude Sonnet 5.5"));

@@ -239,7 +239,7 @@ pub fn create_tts_engine(config: &TtsConfig) -> (Arc<dyn TtsEngine>, Option<Stri
                     }
                     Err(piper_err) => {
                         let note = format!(
-                            "TTS running in noop/log mode (Kokoro: {kokoro_err}; Piper: {piper_err}). Download Kokoro/Piper models into {}.",
+                            "Speech output unavailable (Kokoro: {kokoro_err}; Piper: {piper_err}). Download Kokoro/Piper models into {}.",
                             config.models_dir.display()
                         );
                         warn!("{note}");
@@ -709,6 +709,10 @@ where
                     outcome.interrupted = playback_token.is_cancelled();
                     if outcome.interrupted {
                         interrupted_ms.get_or_insert_with(&mut now_ms);
+                    } else {
+                        fatal_err = Some(TtsError::SynthesisFailed(format!(
+                            "audio write failed: {err}"
+                        )));
                     }
                     break;
                 }
@@ -730,11 +734,19 @@ where
             if fatal_err.is_none() {
                 outcome.interrupted = true;
             }
-        } else if let Ok(completed) = p.finish().await {
-            if !completed {
-                interrupted_ms.get_or_insert_with(&mut now_ms);
-                outcome.interrupted = true;
-                playback_token.cancel();
+        } else {
+            match p.finish().await {
+                Ok(true) => {}
+                Ok(false) => {
+                    interrupted_ms.get_or_insert_with(&mut now_ms);
+                    outcome.interrupted = true;
+                    playback_token.cancel();
+                }
+                Err(err) => {
+                    fatal_err = Some(TtsError::SynthesisFailed(format!(
+                        "audio playback failed: {err}"
+                    )))
+                }
             }
         }
     }
@@ -873,6 +885,44 @@ mod tests {
 
         async fn kill_now(&mut self) {
             self.killed.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    #[tokio::test]
+    async fn playback_failures_do_not_report_a_spoken_answer() {
+        struct FailingPlayer(bool);
+        #[async_trait]
+        impl PlaybackSink for FailingPlayer {
+            async fn write_pcm(&mut self, _: &[i16]) -> Result<bool, AudioError> {
+                if self.0 {
+                    Err(AudioError::ProcessFailed("write".into()))
+                } else {
+                    Ok(true)
+                }
+            }
+            async fn finish(self: Box<Self>) -> Result<bool, AudioError> {
+                Err(AudioError::ProcessFailed("drain".into()))
+            }
+            async fn kill_now(&mut self) {}
+        }
+        for fail_write in [true, false] {
+            let (tx, rx) = mpsc::channel(1);
+            tx.send("Test.".to_string()).await.unwrap();
+            drop(tx);
+            let engine = Arc::new(MockFastTtsEngine {
+                synthesized: Arc::default(),
+                reached_four: Arc::default(),
+                delay: Duration::ZERO,
+            });
+            let result = speak_stream_with_sink_factory(
+                engine,
+                Arc::new(AudioManager::new(AudioConfig::default())),
+                rx,
+                CancellationToken::new(),
+                move |_, _| Ok(Box::new(FailingPlayer(fail_write))),
+            )
+            .await;
+            assert!(matches!(result, Err(TtsError::SynthesisFailed(_))));
         }
     }
 

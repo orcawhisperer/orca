@@ -1410,6 +1410,29 @@ fn memories_save_dedup_order_search_forget_and_enforce_limits() {
 }
 
 #[test]
+fn local_model_turns_round_trip_without_counting_as_cloud_or_fixed_commands() {
+    let ledger = Ledger::open_in_memory().unwrap();
+    let mut turn = sample_turn(
+        "offline",
+        "2026-12-01T10:00:00Z",
+        RouteKind::LocalBrain,
+        450,
+        Some(48),
+    );
+    turn.model_id = Some("loopback".into());
+    ledger.insert_turn(&turn).unwrap();
+    assert_eq!(ledger.tail(1).unwrap()[0].route, RouteKind::LocalBrain);
+    let snapshot = ledger.query_usage_snapshot(None).unwrap();
+    assert_eq!((snapshot.local_turns, snapshot.cloud_turns), (1, 0));
+    assert_eq!(snapshot.tokens_by_model[0].model_id, "local/loopback");
+    let stats = ledger.stats().unwrap();
+    assert_eq!(
+        (stats.local_brain_turns, stats.t0_turns, stats.gemini_turns),
+        (1, 0, 0)
+    );
+}
+
+#[test]
 fn query_usage_snapshot_aggregates_turns_api_jobs_no_double_count_and_privacy_reflex() {
     let ledger = Ledger::open_in_memory().unwrap();
 

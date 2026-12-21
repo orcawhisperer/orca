@@ -52,7 +52,7 @@ Item {
   readonly property color bgColor: Commons.Color.polkit.background
   readonly property color fgColor: Commons.Color.polkit.text
   readonly property color errColor: Commons.Color.polkit.textError
-  readonly property color mutedColor: Qt.darker(fgColor, 1.38)
+  readonly property color mutedColor: Util.alpha(fgColor, 0.8)
   readonly property color scrimColor: Commons.Color.polkit.scrim
   readonly property color mediumRiskColor: Qt.rgba(
     (accentColor.r + errColor.r) * 0.5,
@@ -62,6 +62,15 @@ Item {
   )
 
   readonly property string currentRisk: displayOverlay ? displayOverlay.risk : ""
+  readonly property bool browserReview: Model.surfaceHasAction(displayOverlay, "approve_browser")
+  readonly property int reviewBottom: {
+    var bar = shell && shell.bar
+    var gap = Style.gapsOut + Style.space(25)
+    if (!bar || bar.barHidden || bar.position !== "bottom") return gap
+    var name = overlay.targetScreen ? String(overlay.targetScreen.name || "") : ""
+    var size = Number(typeof bar.barSizeFor === "function" ? bar.barSizeFor(name) : bar.barSize)
+    return gap + (isFinite(size) && size > 0 ? Math.round(size) : Style.bar.sizeHorizontal)
+  }
   readonly property bool isHighRisk: currentRisk === "high"
   readonly property color riskColor: currentRisk === "high"
     ? errColor
@@ -142,6 +151,7 @@ Item {
     confirmArmTimer.stop()
     confirmArmed = false
     displayOverlay = nextOverlay
+    if (cardScroll.contentItem) cardScroll.contentItem.contentY = 0
     if (overlay.contentRevealed) {
       armConfirmation()
       Qt.callLater(root.refocus)
@@ -243,12 +253,12 @@ Item {
       }
     }
 
-    // Scrim backdrop matching PolkitAgent.qml
+    // Keep the browser visible for comparison with the pending action.
     Rectangle {
       id: scrimRect
       anchors.fill: parent
       color: root.scrimColor
-      opacity: root.visualRevealed ? 1.0 : 0.0
+      opacity: root.visualRevealed ? (root.browserReview ? 0.48 : 1.0) : 0.0
 
       Behavior on opacity {
         NumberAnimation {
@@ -270,25 +280,31 @@ Item {
       readonly property int hostWidth: overlay.width > 0 ? overlay.width : (overlay.targetScreen ? overlay.targetScreen.width : 1920)
       readonly property int hostHeight: overlay.height > 0 ? overlay.height : (overlay.targetScreen ? overlay.targetScreen.height : 1080)
       readonly property int maxCardWidth: Math.min(
-        Style.space(520),
-        Math.max(Style.space(320), hostWidth - Style.gapsOut * 2 - Style.space(24))
+        Style.space(root.browserReview ? 536 : 520),
+        Math.max(1, hostWidth - Style.gapsOut * 2 - Style.space(24))
       )
       readonly property int maxCardHeight: Math.max(
-        Style.space(180),
-        hostHeight - Style.gapsOut * 2 - Style.space(24)
+        1,
+        hostHeight - Style.gapsOut * 2 - Style.space(24) - (root.browserReview ? root.reviewBottom : 0)
       )
       readonly property int contentNaturalHeight: Math.ceil(
         cardColumn.implicitHeight + contentTopInset + contentBottomInset
       )
+      readonly property bool scrollable: contentNaturalHeight > maxCardHeight
 
       width: maxCardWidth
       height: Math.min(maxCardHeight, contentNaturalHeight)
-      anchors.centerIn: parent
-      radius: Style.cornerRadius
+      anchors.horizontalCenter: parent.horizontalCenter
+      anchors.verticalCenter: root.browserReview ? undefined : parent.verticalCenter
+      anchors.bottom: root.browserReview ? parent.bottom : undefined
+      anchors.bottomMargin: root.reviewBottom
+      radius: root.browserReview ? Style.space(21) : Style.cornerRadius
       color: root.bgColor
-      borderSpec: root.cardBorderSpec
+      borderSpec: root.browserReview ? Border.flat(Util.alpha(root.riskColor, 0.56), Math.max(1, Style.space(1))) : root.cardBorderSpec
       padding: Style.spacing.panelPadding
       clip: true
+      Accessible.role: Accessible.Dialog
+      Accessible.name: root.displayOverlay ? root.displayOverlay.title : ""
 
       opacity: root.visualRevealed ? 1.0 : 0.0
       scale: root.visualRevealed ? 1.0 : 0.97
@@ -322,6 +338,8 @@ Item {
         Keys.priority: Keys.BeforeItem
         Keys.onPressed: function(event) {
           if (!root.overlayActive) return
+          if (event.modifiers & (Qt.ControlModifier | Qt.AltModifier | Qt.MetaModifier)
+              && event.key !== Qt.Key_Escape) return
           if (event.isAutoRepeat) {
             event.accepted = true
             return
@@ -336,6 +354,11 @@ Item {
             if (root.handleHotkey("2")) event.accepted = true
           } else if (event.key === Qt.Key_3) {
             if (root.handleHotkey("3")) event.accepted = true
+          } else if (event.key === Qt.Key_PageDown || event.key === Qt.Key_PageUp) {
+            var view = cardScroll.contentItem
+            var dy = (event.key === Qt.Key_PageDown ? 1 : -1) * view.height * 0.8
+            view.contentY = Math.max(0, Math.min(view.contentHeight - view.height, view.contentY + dy))
+            event.accepted = true
           }
         }
       }
@@ -345,28 +368,31 @@ Item {
         anchors.fill: parent
         anchors.topMargin: card.contentTopInset
         anchors.rightMargin: card.contentRightInset
-        anchors.bottomMargin: card.contentBottomInset
+        anchors.bottomMargin: card.contentBottomInset + (card.scrollable ? scrollCue.height + Style.space(8) : 0)
         anchors.leftMargin: card.contentLeftInset
         clip: true
         ScrollBar.horizontal.policy: ScrollBar.AlwaysOff
-        ScrollBar.vertical.policy: cardColumn.implicitHeight > height ? ScrollBar.AsNeeded : ScrollBar.AlwaysOff
+        ScrollBar.vertical.policy: card.scrollable ? ScrollBar.AlwaysOn : ScrollBar.AlwaysOff
 
         Column {
           id: cardColumn
-          width: cardScroll.availableWidth
+          // Some Qt styles overlay their scrollbar on top of the content.
+          width: Math.max(1, cardScroll.availableWidth - (card.scrollable ? Style.space(12) : 0))
           spacing: Style.space(12)
 
           // ---------- Overlay Header: emblem + title/subtitle + risk & TTL badges ----------
           Item {
             id: headerRow
             width: parent.width
+            readonly property bool stackBadges: width < Style.space(392)
             implicitHeight: Math.max(headerBadgeRow.implicitHeight, headerTextCol.implicitHeight, shieldIcon.height)
+              + (stackBadges ? headerBadgeRow.implicitHeight + Style.space(8) : 0)
 
             Rectangle {
               id: shieldIcon
               width: Style.space(32)
               height: Style.space(32)
-              radius: Style.cornerRadius > 0 ? Math.min(Style.cornerRadius, Style.space(6)) : 0
+              radius: root.browserReview ? Style.space(10) : Math.min(Style.cornerRadius, Style.space(6))
               anchors.left: parent.left
               anchors.top: parent.top
               color: Util.alpha(root.riskColor, 0.16)
@@ -386,9 +412,9 @@ Item {
               id: headerTextCol
               anchors.left: shieldIcon.right
               anchors.leftMargin: Style.space(10)
-              anchors.right: headerBadgeRow.left
+              anchors.right: headerRow.stackBadges ? parent.right : headerBadgeRow.left
               anchors.rightMargin: Style.space(8)
-              anchors.verticalCenter: parent.verticalCenter
+              anchors.top: parent.top
               spacing: Style.space(2)
 
               PlainText {
@@ -396,36 +422,37 @@ Item {
                 text: root.displayOverlay ? root.displayOverlay.title : ""
                 color: root.fgColor
                 font.family: root.fontFamily
-                font.pixelSize: Style.font.title
+                font.pixelSize: root.browserReview ? Style.font.heading : Style.font.title
                 font.bold: true
-                wrapMode: Text.WordWrap
-                maximumLineCount: 2
-                elide: Text.ElideRight
+                wrapMode: Text.Wrap
               }
 
               PlainText {
                 visible: !!root.displayOverlay && root.displayOverlay.subtitle !== ""
                 width: parent.width
-                text: root.displayOverlay ? root.displayOverlay.subtitle : ""
+                // Voice review may end before the keyboard review. Updating its
+                // hint must not re-arm Enter or reset the scroll position.
+                text: root.store && Model.isSameSurface(root.displayOverlay, root.store.snapshot.active_overlay)
+                  && root.displayOverlay ? root.store.snapshot.active_overlay.subtitle
+                  : (root.displayOverlay ? root.displayOverlay.subtitle : "")
                 color: root.mutedColor
                 font.family: root.fontFamily
-                font.pixelSize: Style.font.bodySmall
-                wrapMode: Text.WordWrap
-                maximumLineCount: 2
-                elide: Text.ElideRight
+                font.pixelSize: root.browserReview ? Style.font.body : Style.font.bodySmall
+                wrapMode: Text.Wrap
               }
             }
 
             Row {
               id: headerBadgeRow
               anchors.right: parent.right
-              anchors.top: parent.top
+              anchors.top: headerRow.stackBadges ? undefined : parent.top
+              anchors.bottom: headerRow.stackBadges ? parent.bottom : undefined
               spacing: Style.space(6)
 
               // Risk level badge (low / medium / high)
               Rectangle {
                 visible: root.riskLabelKey !== ""
-                radius: Style.cornerRadius > 0 ? Math.min(Style.cornerRadius, Style.space(4)) : 0
+                radius: root.browserReview ? Style.space(6) : Math.min(Style.cornerRadius, Style.space(4))
                 color: Util.alpha(root.riskColor, 0.16)
                 border.width: 1
                 border.color: Util.alpha(root.riskColor, 0.50)
@@ -446,7 +473,7 @@ Item {
               // TTL countdown badge when expires_at_ms is set
               Rectangle {
                 visible: root.remainingSeconds >= 0
-                radius: Style.cornerRadius > 0 ? Math.min(Style.cornerRadius, Style.space(4)) : 0
+                radius: root.browserReview ? Style.space(6) : Math.min(Style.cornerRadius, Style.space(4))
                 color: Util.alpha(root.fgColor, 0.08)
                 border.width: 1
                 border.color: Util.alpha(root.fgColor, 0.22)
@@ -457,7 +484,7 @@ Item {
                   id: ttlText
                   anchors.centerIn: parent
                   text: root.remainingSeconds >= 0
-                    ? root.strings.t("a2ui.overlay.expiresIn").arg(Commons.I18n.formatNumber(root.remainingSeconds))
+                    ? root.strings.t(root.browserReview ? "a2ui.overlay.reviewTime" : "a2ui.overlay.expiresIn").arg(Commons.I18n.formatNumber(root.remainingSeconds))
                     : ""
                   color: root.remainingSeconds <= 15 ? root.errColor : root.mutedColor
                   font.family: root.fontFamily
@@ -479,6 +506,8 @@ Item {
             id: surfaceRenderer
             width: parent.width
             surface: root.displayOverlay
+            reviewKeys: keyCatcher
+            browserReview: root.browserReview
             compact: false
             interactive: root.overlayActive
             foregroundColor: root.fgColor
@@ -500,6 +529,19 @@ Item {
             }
           }
         }
+      }
+
+      PlainText {
+        id: scrollCue
+        visible: card.scrollable
+        anchors.horizontalCenter: parent.horizontalCenter
+        anchors.bottom: parent.bottom
+        anchors.bottomMargin: card.contentBottomInset
+        text: root.strings.t(cardScroll.contentItem && cardScroll.contentItem.atYEnd
+          ? "a2ui.overlay.scrollUp" : "a2ui.overlay.scrollDown")
+        color: root.mutedColor
+        font.family: root.fontFamily
+        font.pixelSize: Style.font.caption
       }
     }
   }

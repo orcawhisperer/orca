@@ -61,6 +61,7 @@ hyprland_escape_submap = "orca_active"
 # # api_key_env = "OPENROUTER_API_KEY"  # Specify a dedicated env var for hosted gateways (OpenRouter, Groq, etc.)
 
 [runtime]
+duplex_preview = false              # Optional audio-only, billed Live Duplex 1 for manual PTT with Conversation on
 mode = "hybrid"                     # Live-switchable mode: "local" (hard zero-cloud) | "hybrid" (default) | "cloud" (Gemini Live)
 local_base_url = "http://127.0.0.1:11434/v1"  # Strictly loopback host (127.0.0.1 / ::1 / localhost) used in "local" mode
 local_model = "ollama/qwen3:8b"     # Local OpenAI-compatible model identifier used in "local" mode
@@ -100,7 +101,7 @@ sample_rate_hz = 16000
 # playback_target = ""              # Optional PipeWire playback sink node name
 chimes_enabled = true               # Synthesized start/stop cues (zero external audio files)
 chime_volume = 0.65                 # Synthesized chime gain multiplier (0.0..=1.0; <=0.001 mutes chimes)
-# ptt_wav_path = ""                 # Defaults to $XDG_RUNTIME_DIR/orca/ptt.wav
+# ptt_wav_path = ""                 # Temporary WAV base, defaults to $XDG_RUNTIME_DIR/orca/ptt-<id>.wav
 min_ptt_duration_ms = 120           # Silently discard tiny accidental Super_R taps (<120ms)
 duck_on_listen = true               # Automatically duck loud external PipeWire playback streams during voice turns
 duck_volume_pct = 18                # Target playback volume % while ducked (clamped 5..=80; original volume always restored)
@@ -162,6 +163,9 @@ default_harness = "agy"             # Primary execution harness ("agy", "claude"
 max_concurrent = 2                  # Maximum concurrently running background jobs (safe for 16 GiB RAM)
 announce_on_complete = true         # Speak a concise TTS announcement when a background job finishes
 # default_workdir = "~/Work"        # Optional default working directory when omitted
+# Voice aliases apply only to project opening. Live includes configured names
+# as pronunciation hints unless ledger privacy mode is enabled.
+# project_aliases = { "rain bow" = "rainbow", "ray n bow" = "rainbow" }
 allowed_workdirs = ["~/Work"]       # Allowlisted root directories permitted for `execute` mode jobs
 job_timeout_secs = 900              # Hard per-job wall-clock timeout (15 minutes)
 idle_timeout_secs = 120             # Stdout idle watchdog timeout before failing a stalled harness process
@@ -180,6 +184,7 @@ crash_triage_enabled = true         # Surface non-intrusive A2UI crash triage ca
 crash_cooldown_secs = 300           # Per-binary cooldown in seconds before showing another crash card
 
 [browser]
+voice_post_review = false           # Local Moonshine confirmation during an active Cloud conversation. See README.
 enabled = true                      # Enable native browser control bridge ($XDG_RUNTIME_DIR/orca/browser.sock)
 # socket_path = ""                  # Defaults to $XDG_RUNTIME_DIR/orca/browser.sock (0600, SO_PEERCRED UID checked)
 rpc_timeout_ms = 10000              # Per-RPC timeout waiting for browser extension responses
@@ -190,7 +195,7 @@ injection_threshold = 0.60          # Minimum is_prompt_injection probability to
 screenshot_on_high_risk = true      # Capture low-res screenshot ONLY on high-risk actions for visual safety check
 
 [duplex]
-auto_followup_on_question = true    # Auto-listen briefly whenever Orca asks a direct non-tainted question
+auto_followup_on_question = true    # Allow a short reply to a question or collaborative task, including Cloud wake requests
 conversation_mode_default = false   # Start with hands-free continuous Conversation Mode off (toggle via voice, drawer, or `orca-ctl duplex toggle`)
 followup_listen_timeout_ms = 8000   # Max silence window waiting for speech onset during follow-up listening
 speech_end_silence_ms = 1050        # Adaptive base silence to endpoint a follow-up or barge-in utterance (stretches up to 1600 ms on pauses)
@@ -198,7 +203,7 @@ semantic_endpointing_enabled = true # Keep live mic open after soft endpoint whe
 semantic_extra_wait_ms = 2200       # Extra grace wait (ms, clamped 0..=6000) for incomplete clauses/fillers/codes
 semantic_max_extensions = 2         # Maximum semantic continuation extensions per spoken utterance (clamped 0..=4)
 post_tts_decay_ms = 350             # Acoustic decay wait after TTS ends before opening follow-up capture (always applied, even with AEC)
-barge_in_enabled = true             # Allow live speaking-time voice barge-in while Kokoro TTS is speaking
+barge_in_enabled = true             # Detect interruptions during local speech and Cloud conversations
 barge_in_require_aec = true         # Require active PipeWire WebRTC AEC (`orca_aec_source`) before arming speaking-time barge-in
 barge_in_headset_only = false       # Allow hardened speaker+AEC3 barge-in when live AEC3 is active (headsets auto-use crisp 180ms/224ms/0.72/0.015 profile; set true to disable speaker barge-in)
 barge_in_min_speech_ms = 288        # Minimum sustained speech (ms, 9 frames + 1-frame plosive hangover) for speaker+AEC3 barge-in (headsets use 224 ms + 2-frame hangover)

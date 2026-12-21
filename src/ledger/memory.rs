@@ -382,7 +382,7 @@ impl Ledger {
                 FROM turns_fts
                 JOIN turns t ON t.id = turns_fts.id
                 WHERE turns_fts MATCH ?1
-                  AND t.route IN ('brain', 'gemini_flash')
+                  AND t.route IN ('brain', 'local_brain', 'gemini_flash')
                   AND COALESCE(t.fts_excluded, 0) = 0
                 ORDER BY rank ASC, t.ts_utc DESC
                 LIMIT ?2

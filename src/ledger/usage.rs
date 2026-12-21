@@ -295,7 +295,7 @@ fn aggregate_turns_usage(
         snap.total_turns += 1;
         let route: String = row.get(1)?;
         let is_t0_5_decision = route.starts_with("t0_5_decision");
-        if route.starts_with("t0_fixed") {
+        if route.starts_with("t0_fixed") || route == "local_brain" {
             snap.local_turns += 1;
         } else if is_t0_5_decision {
             snap.decision_turns += 1;
@@ -326,6 +326,16 @@ fn aggregate_turns_usage(
                 .map(|m| sanitize_ledger_text(m, 128))
                 .filter(|m| !m.is_empty())
                 .unwrap_or_else(|| default_model.to_string());
+            // Keep loopback tokens visible without charging them at a cloud rate,
+            // even when both providers use the same model identifier.
+            let model_key = if route == "local_brain"
+                && !model_key.starts_with("local/")
+                && !model_key.starts_with("ollama/")
+            {
+                format!("local/{model_key}")
+            } else {
+                model_key
+            };
             let target_map = if is_t0_5_decision {
                 &mut acc.turns_decision_tokens
             } else {

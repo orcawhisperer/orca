@@ -1,4 +1,5 @@
 import QtQuick
+import Quickshell
 import qs.Commons
 import qs.Commons as Commons
 import qs.Ui as Ui
@@ -41,7 +42,23 @@ Item {
   readonly property var drawerSurfaces: store ? store.drawerSurfaces : []
   readonly property bool hasDrawerSurfaces: drawerSurfaces.length > 0
   readonly property int activeThreadTurns: store ? store.activeThreadTurns : 0
-  readonly property bool hasActiveThread: activeThreadTurns > 0
+  readonly property bool liveAvailable: !!store && store.stateLoaded && store.runtimeMode === "cloud"
+  readonly property int liveSeconds: liveReader.item ? liveReader.item.seconds : 0
+  readonly property string draft: liveReader.item ? liveReader.item.draft : ""
+  readonly property bool hasActiveThread: liveSeconds > 0 || activeThreadTurns > 0
+  onDraftChanged: copied.stop()
+
+  Loader {
+    id: liveReader
+    active: root.liveAvailable && root.panelOpen && root.tabActive && !root.resettingTopic
+    sourceComponent: LiveThread { phase: root.currentState }
+  }
+  Timer { id: copied; interval: 1800 }
+  function copyDraft() {
+    if (!liveReader.item || !liveReader.item.view || !draft || Date.now() >= liveReader.item.view.until) return
+    Quickshell.clipboardText = draft
+    copied.restart()
+  }
   readonly property var discourseMode: store ? store.discourseMode : null
   readonly property bool resettingTopic: newTopicRunner.busy
 
@@ -82,8 +99,9 @@ Item {
 
   // Tab-scoped keyboard cursor rows (-2 = absent; -1 = header fallback).
   readonly property int threadRow: hasActiveThread ? 0 : -2
-  readonly property int jobsGlanceRow: hasActiveJobs ? (hasActiveThread ? 1 : 0) : -2
-  readonly property int maxRow: jobsGlanceRow >= 0 ? jobsGlanceRow : (threadRow >= 0 ? threadRow : -1)
+  readonly property int draftRow: draft !== "" ? 1 : -2
+  readonly property int jobsGlanceRow: hasActiveJobs ? (draftRow >= 0 ? 2 : (hasActiveThread ? 1 : 0)) : -2
+  readonly property int maxRow: Math.max(-1, threadRow, draftRow, jobsGlanceRow)
 
   implicitHeight: nowTabColumn.implicitHeight
   height: implicitHeight
@@ -164,6 +182,10 @@ Item {
   function activateRow(row) {
     if (threadRow >= 0 && row === threadRow) {
       triggerNewTopic()
+      return
+    }
+    if (draftRow >= 0 && row === draftRow) {
+      copyDraft()
       return
     }
     if (jobsGlanceRow >= 0 && row === jobsGlanceRow) {
@@ -248,7 +270,7 @@ Item {
 
           PlainText {
             visible: !root.isJobDone && !!root.store && root.store.toolName !== ""
-            text: root.store ? ("· " + root.store.toolName) : ""
+            text: root.store ? ("· " + root.strings.t(Model.voiceActionKey(root.store.toolName))) : ""
             color: root.foregroundColor
             font.family: root.fontFamily
             font.pixelSize: Style.font.caption
@@ -541,8 +563,10 @@ Item {
           }
 
           PlainText {
-            text: root.strings.tn("thread.activeTurns", root.activeThreadTurns)
-              .arg(Commons.I18n.formatNumber(root.activeThreadTurns))
+            text: root.liveSeconds > 0
+              ? root.strings.t("thread.remaining").arg(Model.formatThreadTime(root.liveSeconds))
+              : root.strings.tn("thread.activeTurns", root.activeThreadTurns)
+                .arg(Commons.I18n.formatNumber(root.activeThreadTurns))
             color: root.foregroundColor
             font.family: root.fontFamily
             font.pixelSize: Style.font.caption
@@ -551,7 +575,7 @@ Item {
           }
 
           Rectangle {
-            visible: root.discourseModeLabel !== ""
+            visible: root.liveSeconds <= 0 && root.discourseModeLabel !== ""
             radius: Style.cornerRadius > 0 ? Math.min(Style.cornerRadius, Style.space(4)) : 0
             color: Util.alpha(Commons.Color.accent, 0.14)
             border.width: 1
@@ -595,6 +619,81 @@ Item {
             }
           }
           onClicked: root.triggerNewTopic()
+        }
+      }
+    }
+
+    Ui.BorderSurface {
+      id: draftCard
+      width: parent.width
+      visible: root.draft !== ""
+      implicitHeight: draftContent.implicitHeight + Style.space(26)
+      color: Util.alpha(Commons.Color.accent, 0.06)
+      borderSpec: Border.flat(Util.alpha(Commons.Color.accent, 0.34), 1)
+      radius: Style.cornerRadius
+
+      Column {
+        id: draftContent
+        anchors.centerIn: parent
+        width: parent.width - Style.space(28)
+        spacing: Style.space(10)
+
+        Item {
+          width: parent.width
+          implicitHeight: Math.max(draftHeader.implicitHeight, copyButton.implicitHeight)
+          PlainText {
+            id: draftHeader
+            text: root.strings.t("thread.postDraft")
+            font.family: root.fontFamily
+            font.pixelSize: Style.font.subtitle
+            font.bold: true
+            color: Commons.Color.accent
+            anchors.left: parent.left
+            anchors.right: copyButton.left
+            anchors.verticalCenter: parent.verticalCenter
+            elide: Text.ElideRight
+          }
+          Ui.Button {
+            id: copyButton
+            anchors.right: parent.right
+            anchors.verticalCenter: parent.verticalCenter
+            bordered: true
+            enabled: root.draft !== ""
+            hasCursor: root.tabActive && root.cursorActive && root.cursorRow === root.draftRow
+            horizontalPadding: Style.space(8)
+            verticalPadding: Style.space(3)
+            fontFamily: root.fontFamily
+            fontSize: Style.font.caption
+            foreground: root.foregroundColor
+            accent: Commons.Color.accent
+            text: root.strings.t(copied.running ? "thread.copied" : "thread.copy")
+            onClicked: root.copyDraft()
+            onHovered: function(on) {
+              if (on && root.tabActive && root.draftRow >= 0) root.cursorFocused(root.draftRow, 0)
+            }
+          }
+        }
+        PlainText {
+          width: parent.width
+          text: root.draft
+          color: root.foregroundColor
+          font.family: root.fontFamily
+          font.pixelSize: Style.font.body
+          lineHeight: 1.15
+          wrapMode: Text.Wrap
+        }
+        Rectangle {
+          width: parent.width
+          height: 1
+          color: Util.alpha(root.foregroundColor, 0.14)
+        }
+        PlainText {
+          width: parent.width
+          text: root.strings.t("thread.postHint")
+          color: root.dimColor
+          font.family: root.fontFamily
+          font.pixelSize: Style.font.caption
+          wrapMode: Text.Wrap
         }
       }
     }
@@ -749,7 +848,7 @@ Item {
 
           PlainText {
             width: parent.width
-            text: root.strings.t("empty.recentTurns")
+            text: root.strings.t(root.wakeEnabled && root.wakeAvailable ? "empty.wake" : "empty.recentTurns")
             color: root.foregroundColor
             font.family: root.fontFamily
             font.pixelSize: Style.font.bodySmall

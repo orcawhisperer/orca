@@ -350,6 +350,7 @@ async fn browser_approval_requester_mints_overlay_and_resolves_approve_deny_and_
         req_clone
             .request_approval(
                 BrowserApprovalRequest {
+                    post_review: None,
                     tab_id: 9,
                     origin: "https://shop.example.com".to_string(),
                     action_summary: "Click 'Buy Now'".to_string(),
@@ -388,6 +389,7 @@ async fn browser_approval_requester_mints_overlay_and_resolves_approve_deny_and_
         req_clone2
             .request_approval(
                 BrowserApprovalRequest {
+                    post_review: None,
                     tab_id: 9,
                     origin: "https://shop.example.com".to_string(),
                     action_summary: "Click 'Delete'".to_string(),
@@ -411,6 +413,7 @@ async fn browser_approval_requester_mints_overlay_and_resolves_approve_deny_and_
         req_clone3
             .request_approval(
                 BrowserApprovalRequest {
+                    post_review: None,
                     tab_id: 9,
                     origin: "https://shop.example.com".to_string(),
                     action_summary: "Click 'Transfer'".to_string(),
@@ -1406,8 +1409,9 @@ async fn r2_finding_4_untruncated_ambiguity_5_item_card_cap_and_privacy_prompt()
         .file_find("quarterly_report", None, None, false, 1)
         .await
         .expect("file_find with limit=1");
-    assert!(summary.contains("Found 7 matching files"));
-    assert!(summary.contains("showing top 5"));
+    assert!(summary.contains("7 matches"));
+    assert!(summary.contains("first 5"));
+    assert!(summary.ends_with("Which one should I open?"));
     let data = data_opt.unwrap();
     assert_eq!(data["total_count"], 7);
     assert_eq!(data["shown_count"], MAX_VISIBLE_FILE_RESULTS_CARD_ITEMS);
@@ -1477,7 +1481,16 @@ async fn r2_finding_4_untruncated_ambiguity_5_item_card_cap_and_privacy_prompt()
         .file_find("quarterly_report", None, None, false, 5)
         .await
         .expect("privacy file_find");
-    assert!(priv_summary.contains("Found 7 matching files"));
+    assert!(priv_summary.contains("7 matches"));
+    assert!(priv_summary.ends_with("Which one should I open?"));
+    let mut remaining = priv_summary.as_str();
+    for hit in data["hits"].as_array().unwrap() {
+        let name = unwrap_file_metadata_tag(hit["name"].as_str().unwrap());
+        remaining = remaining
+            .split_once(name)
+            .expect("speak every visible result in order")
+            .1;
+    }
     assert!(
         !priv_summary.to_ascii_lowercase().contains("card"),
         "privacy_mode spoken summary must not mention on-screen card: {priv_summary}"

@@ -984,6 +984,7 @@ pub(crate) struct RecentFileSearchEntry {
 /// `"open the last one"` retain thread context and deterministic `LlmTurnPolicy` ordinal pinning.
 #[derive(Debug, Clone)]
 pub(crate) struct RecentFileSearchContext {
+    pub(crate) offer: Option<FileOffer>,
     pub(crate) thread_id: String,
     pub(crate) query: String,
     pub(crate) kind: Option<String>,
@@ -1014,6 +1015,9 @@ pub(crate) fn build_recent_file_search_context_at(
         return None;
     }
     let data = result.data.as_ref()?;
+    if data["has_snippets"] == true || tool_args["search_content"] == true {
+        return None;
+    }
     let raw_hits = data.get("hits").and_then(serde_json::Value::as_array)?;
     if raw_hits.is_empty() {
         return None;
@@ -1131,6 +1135,7 @@ pub(crate) fn build_recent_file_search_context_at(
     };
 
     Some(RecentFileSearchContext {
+        offer: None,
         thread_id,
         query,
         kind,
@@ -1151,9 +1156,10 @@ pub(crate) fn record_t0_file_find_context_at(
     result: &ToolResult,
     now: Instant,
 ) -> Option<usize> {
-    if tool_call.name != "file_find" || !result.ok {
+    if tool_call.name != "file_find" {
         return None;
     }
+    *cache = None;
     let thread_id = Uuid::new_v4().to_string();
     let ctx = build_recent_file_search_context_at(thread_id.clone(), &tool_call.args, result, now)?;
 
@@ -1188,6 +1194,121 @@ pub(crate) fn record_t0_file_find_context_at(
     *cache = Some(ctx);
 
     Some(active_turns)
+}
+
+/// A bare ordinal is only meaningful in response to the preceding local
+/// question. Keep identities in memory and outside the model's tool arguments.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct FileOffer {
+    card_nonce: Option<String>,
+    identities: Vec<(u64, u64, i64, i64)>,
+}
+
+impl FileOffer {
+    pub(crate) fn capture(
+        entries: &[RecentFileSearchEntry],
+        index: &FileIndex,
+        card_nonce: Option<String>,
+    ) -> Option<Self> {
+        use std::os::unix::fs::MetadataExt;
+        if entries.len() < 2 {
+            return None;
+        }
+        let mut identities = Vec::new();
+        for entry in entries {
+            let path = expand_tilde_path(&entry.display_path);
+            if entry.is_dir || index.validate_open_path(&path).ok()? != path {
+                return None;
+            }
+            let m = std::fs::symlink_metadata(path).ok()?;
+            if !m.is_file() {
+                return None;
+            }
+            identities.push((m.dev(), m.ino(), m.ctime(), m.ctime_nsec()));
+        }
+        Some(Self {
+            card_nonce,
+            identities,
+        })
+    }
+
+    pub(crate) fn still_current(
+        &self,
+        recent: &RecentFileSearchContext,
+        index: &FileIndex,
+        embedder: Option<&Arc<dyn EmbeddingBackend>>,
+        card_nonce: Option<String>,
+    ) -> bool {
+        use orca::files::{FileKind, FileSearchQuery};
+        let kind = match recent.kind.as_deref() {
+            None => None,
+            Some(raw) => match FileKind::parse_str(raw) {
+                Some(kind) => Some(kind),
+                None => return false,
+            },
+        };
+        let query = FileSearchQuery {
+            query: recent.query.clone(),
+            kind,
+            limit: 20,
+            ..Default::default()
+        };
+        let Ok(hits) = index.search_hybrid(&query, embedder) else {
+            return false;
+        };
+        hits.len() == recent.total_count
+            && hits.iter().zip(&recent.entries).all(|(hit, entry)| {
+                !hit.is_dir && hit.path == expand_tilde_path(&entry.display_path)
+            })
+            && Self::capture(&recent.entries, index, card_nonce).as_ref() == Some(self)
+    }
+}
+
+/// Resolve only against the same short-lived list the user has just seen or
+/// heard. Never give a model an opportunity to guess an expired or missing path.
+pub(crate) fn take_file_pick_at(
+    session: &SessionService,
+    cache: &mut Option<RecentFileSearchContext>,
+    transcript: &str,
+    now: Instant,
+) -> Option<RouterDecision> {
+    let recent = cache.as_ref()?;
+    if !orca::router_t0::is_direct_file_pick(transcript) {
+        return None;
+    }
+    let current = session
+        .active_thread_at(now)
+        .is_some_and(|thread| thread.thread_id == recent.thread_id);
+    let age = now.checked_duration_since(recent.recorded_at);
+    if !current
+        || !age.is_some_and(|elapsed| elapsed.as_millis() <= A2UI_FILE_RESULTS_TTL_MS as u128)
+    {
+        *cache = None;
+        return Some(RouterDecision::DirectReply {
+            rule_id: "file_pick_expired".into(),
+            reply: "That file list has expired. What should I search for again?".into(),
+        });
+    }
+    let path = recent
+        .tool_result
+        .data
+        .as_ref()
+        .and_then(|data| orca::tool_policy::resolve_ordinal_pinned_path(transcript, data));
+    let Some(path) = path else {
+        return Some(RouterDecision::DirectReply {
+            rule_id: "file_pick_unavailable".into(),
+            reply: "I can’t open that selection. Which file from the list do you want?".into(),
+        });
+    };
+    *cache = None;
+    Some(RouterDecision::Action {
+        rule_id: "file_pick".into(),
+        tool_call: ToolCall {
+            name: "file_open".into(),
+            args: serde_json::json!({"path": path}),
+        },
+        reply_override: None,
+    })
 }
 
 pub(crate) fn transcript_looks_like_file_results_followup(transcript: &str) -> bool {

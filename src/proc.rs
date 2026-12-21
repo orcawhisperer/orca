@@ -117,6 +117,15 @@ pub fn tokio_command(program: impl AsRef<OsStr>) -> tokio::process::Command {
     cmd
 }
 
+/// Audio children must also die on an ungraceful daemon exit. Tokio's
+/// kill_on_drop alone cannot run after SIGKILL.
+pub(crate) fn audio_command(program: impl AsRef<OsStr>) -> tokio::process::Command {
+    let mut cmd = tokio_command(program);
+    #[cfg(target_os = "linux")]
+    crate::fs_safe::attach_pdeathsig_sigkill(&mut cmd);
+    cmd
+}
+
 /// Constructs a [`std::process::Command`] for `program` with Orca's secret environment
 /// variables immediately scrubbed via [`scrub_orca_env_std`].
 pub fn std_command(program: impl AsRef<OsStr>) -> std::process::Command {

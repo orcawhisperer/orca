@@ -991,6 +991,28 @@ impl OnnxAsrEngine {
         let started = Instant::now();
         check_deadline(deadline)?;
         let loaded_audio = load_wav_16k_mono(wav_path)?;
+        self.transcribe_samples(loaded_audio, started, deadline)
+    }
+
+    /// Decode a short, locally captured answer without writing audio or invoking external ASR.
+    pub fn transcribe_review(&self, pcm: &[i16]) -> Result<AsrResult, AsrError> {
+        if !(MIN_AUDIO_SAMPLES..=4 * TARGET_SAMPLE_RATE_HZ as usize).contains(&pcm.len()) {
+            return Err(AsrError::EmptyTranscript);
+        }
+        let started = Instant::now();
+        let audio = LoadedWavAudio {
+            samples: pcm.iter().map(|&sample| sample as f32 / 32768.0).collect(),
+            audio_duration_ms: Some((pcm.len() / 16) as i64),
+        };
+        self.transcribe_samples(audio, started, Some((started + Duration::from_secs(3), 3)))
+    }
+
+    fn transcribe_samples(
+        &self,
+        loaded_audio: LoadedWavAudio,
+        started: Instant,
+        deadline: Option<(Instant, u64)>,
+    ) -> Result<AsrResult, AsrError> {
         check_deadline(deadline)?;
 
         let mut guard = self

@@ -378,7 +378,7 @@ impl Ledger {
                    t.error_text, t.tool_calls_json, COALESCE(t.fts_excluded, 0)
             FROM turns t
             WHERE t.id = ?1
-              AND t.route IN ('brain', 'gemini_flash')
+              AND t.route IN ('brain', 'local_brain', 'gemini_flash')
               AND (t.error_text IS NULL OR TRIM(t.error_text) = '')
               AND COALESCE(t.fts_excluded, 0) = 0
             "#,
@@ -448,7 +448,7 @@ fn prune_orphan_and_tainted_turn_embeddings(conn: &mut Connection) -> Result<usi
                 SELECT f.id
                 FROM turns_fts f
                 JOIN turns t ON t.id = f.id
-                WHERE t.route IN ('brain', 'gemini_flash')
+                WHERE t.route IN ('brain', 'local_brain', 'gemini_flash')
                   AND (t.error_text IS NULL OR TRIM(t.error_text) = '')
                   AND COALESCE(t.fts_excluded, 0) = 0
            ))
@@ -557,7 +557,7 @@ fn collect_eligible_embed_items(
                    t.error_text, t.tool_calls_json, COALESCE(t.fts_excluded, 0)
             FROM turns_fts f
             JOIN turns t ON t.id = f.id
-            WHERE t.route IN ('brain', 'gemini_flash')
+            WHERE t.route IN ('brain', 'local_brain', 'gemini_flash')
               AND (t.error_text IS NULL OR TRIM(t.error_text) = '')
               AND COALESCE(t.fts_excluded, 0) = 0
             ORDER BY t.ts_utc DESC, t.rowid DESC
@@ -806,7 +806,7 @@ fn persist_computed_embeddings(
                 FROM turns_fts f
                 JOIN turns t ON t.id = f.id
                 WHERE f.id = ?1
-                  AND t.route IN ('brain', 'gemini_flash')
+                  AND t.route IN ('brain', 'local_brain', 'gemini_flash')
                   AND (t.error_text IS NULL OR TRIM(t.error_text) = '')
                   AND COALESCE(t.fts_excluded, 0) = 0
             )

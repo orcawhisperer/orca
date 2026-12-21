@@ -31,7 +31,9 @@ const MAX_TAB_URL_CHARS = 2048;
 const MAX_TAB_TITLE_CHARS = 500;
 const UTF8_ENCODER = new TextEncoder();
 
+const VIDEO_DISPLAY_ACTIONS = new Set(["fullscreen", "exit_fullscreen", "toggle_fullscreen"]);
 const MEDIA_ACTIONS = new Set([
+  ...VIDEO_DISPLAY_ACTIONS,
   "volume_set",
   "volume_adjust",
   "mute",
@@ -53,7 +55,7 @@ const MEDIA_VALUE_REQUIRED_ACTIONS = new Set([
 ]);
 
 const TAB_CONTROL_ACTIONS = new Set([
-  "close_tab",
+  "close_tab", "close_video", "close_youtube_video",
   "go_back",
   "go_forward",
   "reload_tab",
@@ -602,7 +604,7 @@ export function createRpcDispatcher(chromeApi, options = {}) {
     return results[0].result;
   }
 
-  async function isStillActiveAllowedTab(targetTab) {
+  async function isStillActiveAllowedTab(targetTab, sameUrl = false) {
     let activeTabs;
     try {
       activeTabs = await chromeApi.tabs.query({
@@ -617,6 +619,7 @@ export function createRpcDispatcher(chromeApi, options = {}) {
       activeTab &&
         activeTab.id === targetTab.id &&
         activeTab.active === true &&
+        (!sameUrl || activeTab.url === targetTab.url) &&
         isAllowedHttpUrl(activeTab.url || ""),
     );
   }
@@ -1240,7 +1243,11 @@ export function createRpcDispatcher(chromeApi, options = {}) {
           const pageData = await runInTab(tab, "snapshot", {
             max_elements: msg.max_elements ?? 200,
             max_text_chars: msg.max_text_chars ?? 6000,
+            ...(msg.watch_job ? { watch_job: msg.watch_job } : {}),
           });
+          if (pageData?.user_takeover) {
+            return makeErrResponse(id, ERROR_CODES.user_takeover, "You took over the tab.");
+          }
           let screenshotB64 = null;
           if (msg.include_screenshot === true) {
             screenshotB64 = await captureSafeScreenshot(tab);
@@ -1447,10 +1454,30 @@ export function createRpcDispatcher(chromeApi, options = {}) {
           const parsedTabUrl = new URL(tabUrl);
           const tabOrigin = parsedTabUrl.origin;
           const isYoutube = YOUTUBE_HOSTNAMES.has(parsedTabUrl.hostname.toLowerCase());
+          const videoDisplay = VIDEO_DISPLAY_ACTIONS.has(action);
+          if (videoDisplay) {
+            // Fullscreen applies to the foreground document. Never set window state.
+            if (!tab.active) {
+              // Skip background homepages or article tabs without moving focus.
+              const check = await runInTab(tab, "media_control", {
+                action, expected_url: tabUrl, check_only: true,
+              });
+              if (!check?.ok || check.result?.origin !== tabOrigin || check.result.ready !== true) {
+                return makeErrResponse(id, ERROR_CODES.target_not_found, "No visible video player found on this tab.", false);
+              }
+              await chromeApi.tabs.update(tab.id, { active: true });
+            }
+            if (typeof chromeApi.windows?.update === "function") {
+              await chromeApi.windows.update(tab.windowId, { focused: true });
+            }
+            if (!(await isStillActiveAllowedTab(tab, true))) {
+              throw new RpcError(ERROR_CODES.stale_snapshot, "The video tab changed.");
+            }
+          }
 
           let out = null;
           let fromMainWorld = false;
-          if (isYoutube) {
+          if (isYoutube && !videoDisplay) {
             let mainResults = null;
             try {
               mainResults = await chromeApi.scripting.executeScript({
@@ -1487,6 +1514,7 @@ export function createRpcDispatcher(chromeApi, options = {}) {
             out = await runInTab(tab, "media_control", {
               action,
               value: safeValue,
+              ...(videoDisplay ? { expected_url: tabUrl } : {}),
             });
           }
 
@@ -1499,6 +1527,17 @@ export function createRpcDispatcher(chromeApi, options = {}) {
               typeof out.error.code === "string"
                 ? out.error.code
                 : null;
+            if (videoDisplay && rawErrCode === ERROR_CODES.permission_denied) {
+              return makeErrResponse(id, ERROR_CODES.permission_denied,
+                isYoutube ? "The browser blocked video fullscreen. Press F in the YouTube player."
+                  : "The browser blocked video fullscreen. Use the player's fullscreen button.", false);
+            }
+            if (videoDisplay && rawErrCode === ERROR_CODES.stale_snapshot) {
+              return makeErrResponse(id, ERROR_CODES.stale_snapshot, "The video tab changed.", true);
+            }
+            if (videoDisplay && rawErrCode === ERROR_CODES.target_not_found) {
+              return makeErrResponse(id, ERROR_CODES.target_not_found, "No visible video player found on this tab.", false);
+            }
             const mappedErr = mapTrustedMediaError(rawErrCode);
             return makeErrResponse(id, mappedErr.code, mappedErr.message, false);
           }
@@ -1507,6 +1546,16 @@ export function createRpcDispatcher(chromeApi, options = {}) {
             typeof out.result === "object" && out.result !== null
               ? out.result
               : {};
+          if (videoDisplay && (
+            r.origin !== tabOrigin || r.action !== action ||
+            typeof r.fullscreen !== "boolean" || typeof r.expanded !== "boolean" ||
+            (r.expanded && (!isYoutube || r.fullscreen)) ||
+            (action === "fullscreen" && !(r.fullscreen || r.expanded)) ||
+            (action === "exit_fullscreen" && (r.fullscreen || r.expanded)) ||
+            !(await isStillActiveAllowedTab(tab, true))
+          )) {
+            throw new RpcError(ERROR_CODES.stale_snapshot, "Could not verify video fullscreen.");
+          }
           const volumePct =
             typeof r.volume_pct === "number" && Number.isFinite(r.volume_pct)
               ? Math.min(100, Math.max(0, Math.round(r.volume_pct)))
@@ -1546,6 +1595,7 @@ export function createRpcDispatcher(chromeApi, options = {}) {
             current_time_secs: currentTimeSecs,
             duration_secs: durationSecs,
             used_youtube_api: fromMainWorld,
+            ...(videoDisplay ? { fullscreen: r.fullscreen, expanded: r.expanded } : {}),
           });
         }
 
@@ -1562,7 +1612,37 @@ export function createRpcDispatcher(chromeApi, options = {}) {
           const tabUrl = String(tab.url || "");
 
           switch (action) {
+            case "close_video":
+            case "close_youtube_video":
             case "close_tab": {
+              // Only the foreground player can satisfy a spoken video close.
+              // A site title or background media session is never enough.
+              if (action !== "close_tab") {
+                if (msg.tab_id != null || msg.force_pinned || tab.pinned || tab.pendingUrl || !tab.active) {
+                  return makeErrResponse(id, ERROR_CODES.target_disabled, "Focus an unpinned video first.");
+                }
+                assertAllowedUrl(tabUrl, "video tab URL");
+                const url = new URL(tabUrl);
+                const youtube = YOUTUBE_HOSTNAMES.has(url.hostname);
+                if ((action === "close_youtube_video" && !youtube) ||
+                    (youtube && !((url.pathname === "/watch" && url.searchParams.get("v")) ||
+                      /^\/(shorts|live|embed)\/[^/]+/.test(url.pathname)))) {
+                  return makeErrResponse(id, ERROR_CODES.target_not_found, "Focus the video you want to close.");
+                }
+                const check = await runInTab(tab, "media_control", {
+                  action: "fullscreen", check_only: true, closing_video: true, expected_url: tabUrl,
+                });
+                if (!check?.ok || check.result?.origin !== url.origin || check.result.ready !== true) {
+                  return makeErrResponse(id, ERROR_CODES.target_not_found, "No visible video player here.");
+                }
+                // Re-read focus, URL and pin state after awaiting the page.
+                const win = await chromeApi.windows.getLastFocused({ populate: true });
+                const active = win?.tabs?.find(t => t.active);
+                if (!win?.focused || win.id !== tab.windowId || active?.id !== tab.id ||
+                    active.url !== tabUrl || active.pinned || active.pendingUrl) {
+                  return makeErrResponse(id, ERROR_CODES.stale_snapshot, "The video tab changed.");
+                }
+              }
               const effectiveUrl = tabUrl || String(tab.pendingUrl || "");
               assertClosableTabUrl(effectiveUrl, "tab URL");
               if (
@@ -1587,12 +1667,18 @@ export function createRpcDispatcher(chromeApi, options = {}) {
                 const remaining = await chromeApi.tabs.query({
                   windowId: tab.windowId,
                 });
+                if (remaining?.some(current => current.id === tab.id)) {
+                  return makeErrResponse(id, ERROR_CODES.target_disabled, "The tab is still open. Check for a prompt.");
+                }
                 remainingTabs = (remaining || []).filter(hasValidTabId).length;
               } catch {
+                if (action !== "close_tab") {
+                  return makeErrResponse(id, ERROR_CODES.stale_snapshot, "Couldn't verify the video closed.");
+                }
                 remainingTabs = 0;
               }
               return makeOkResponse(id, {
-                action: "close_tab",
+                action,
                 tab_id: Number(tab.id),
                 closed_origin: closedOrigin,
                 remaining_tabs: remainingTabs,
@@ -1606,6 +1692,12 @@ export function createRpcDispatcher(chromeApi, options = {}) {
                 assertAllowedUrl(tab.pendingUrl, "pending tab URL");
               }
               const apiName = action === "go_back" ? "goBack" : "goForward";
+              if (msg.watch_job) {
+                const check = await runInTab(tab, "check_takeover", { watch_job: msg.watch_job });
+                if (check?.user_takeover !== false) {
+                  return makeErrResponse(id, ERROR_CODES.user_takeover, "You took over the tab.");
+                }
+              }
               if (typeof chromeApi.tabs?.[apiName] !== "function") {
                 throw new RpcError(
                   ERROR_CODES.internal_error,

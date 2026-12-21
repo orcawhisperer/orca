@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::future::Future;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -30,9 +30,14 @@ use orca::endpointing::{
     TurnCompletenessEvaluator,
 };
 use orca::ipc::IpcResponse;
-use orca::live::{run_cloud_live_session, LiveBridgeParams, LiveSessionOutcome};
+use orca::live::{
+    connect_and_setup_live_session, run_cloud_live_session, LiveBridgeParams, LivePrewarmParams,
+    LiveSessionOutcome, LiveThinkingLevel, PrewarmedLiveSession, DEFAULT_PREWARM_MAX_AGE,
+    DEFAULT_SETUP_TIMEOUT,
+};
 use orca::os_tools::detect_builtin_speaker_output_for_target;
 use orca::router_t0::is_bare_wake_transcript;
+use orca::timing::{Stage, TurnTiming};
 use orca::tts::{speak_text, SpeakOutcome};
 use orca::types::{
     AsrResult, BrainProviderKind, Config, RouteKind, RuntimeMode, ToolResult, TriggerMode,
@@ -43,10 +48,82 @@ use orca::wake::WakeEvent;
 
 use super::input::{
     AwaitingFollowupGuard, BargeInCapture, PttStartOutcome, PttStopAction, PttToggleAction,
-    BARE_WAKE_PROMPT,
+    SubmapGuard, BARE_WAKE_PROMPT,
 };
-use super::state::{ActiveTurnGuard, DaemonState};
+use super::state::{ActiveTurnGuard, ConversationCapture, DaemonState, PrewarmedLiveSlot};
 use super::turn::TurnInput;
+
+/// Held from before Live setup or local reply capture until the recorder
+/// and any semantic continuation have been stopped. The off switch can wait
+/// concurrently with another off request without consuming its completion.
+pub(crate) struct ConversationGuard<'a> {
+    slot: &'a Mutex<Option<Arc<ConversationCapture>>>,
+    current: Arc<ConversationCapture>,
+}
+
+impl<'a> ConversationGuard<'a> {
+    pub(crate) fn register(
+        slot: &'a Mutex<Option<Arc<ConversationCapture>>>,
+        cancel: &CancellationToken,
+        requires_mode: Option<&AtomicBool>,
+    ) -> Option<Self> {
+        let mut owner = slot.lock().unwrap_or_else(|e| e.into_inner());
+        if owner.is_some()
+            || cancel.is_cancelled()
+            || requires_mode.is_some_and(|enabled| !enabled.load(Ordering::SeqCst))
+        {
+            return None;
+        }
+        let current = Arc::new(ConversationCapture {
+            cancel: cancel.clone(),
+            closed: CancellationToken::new(),
+        });
+        *owner = Some(Arc::clone(&current));
+        Some(Self { slot, current })
+    }
+}
+
+impl Drop for ConversationGuard<'_> {
+    fn drop(&mut self) {
+        let mut owner = self.slot.lock().unwrap_or_else(|e| e.into_inner());
+        if owner
+            .as_ref()
+            .is_some_and(|c| Arc::ptr_eq(c, &self.current))
+        {
+            owner.take();
+        }
+        drop(owner);
+        self.current.closed.cancel();
+    }
+}
+
+impl ConversationCapture {
+    pub(crate) async fn stop(&self, budget: Duration) -> bool {
+        self.cancel.cancel();
+        tokio::time::timeout(budget, self.closed.cancelled())
+            .await
+            .is_ok()
+    }
+}
+
+/// Wait for residual echo while the cancellation owner is already
+/// registered. Only publish "Your turn" after this wait and the submap ack.
+pub(crate) async fn followup_after_decay(
+    decay: Duration,
+    cancel: &CancellationToken,
+    shutdown: &CancellationToken,
+    eligible: impl Fn() -> bool,
+) -> bool {
+    if !decay.is_zero() {
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return false,
+            _ = shutdown.cancelled() => return false,
+            _ = tokio::time::sleep(decay) => {}
+        }
+    }
+    !cancel.is_cancelled() && !shutdown.is_cancelled() && eligible()
+}
 
 pub(crate) struct WakeDuplexPauseGuard {
     state: Arc<DaemonState>,
@@ -143,6 +220,7 @@ async fn close_all_stashed_barge_in_continuations() {
 }
 
 struct LiveTranscriptResolveReq<'a> {
+    timing: TurnTiming,
     ui_trigger: UiTriggerMode,
     capture_ui_gen: u64,
     initial_wav: PathBuf,
@@ -291,7 +369,17 @@ fn read_wav_pcm_16k_bounded(path: &Path) -> Vec<i16> {
     out
 }
 
+/// Keep one cancellation identity from key release through Live, ASR fallback,
+/// and follow-ups. A late completion must never install a fresh turn token.
+pub(crate) struct VoiceTurn {
+    timing: TurnTiming,
+    cancel: CancellationToken,
+    guard: ActiveTurnGuard,
+    _submap: Option<SubmapGuard>,
+}
+
 struct CloudLiveLaunchReq {
+    pending: Option<Arc<VoiceTurn>>,
     trigger_mode: TriggerMode,
     ui_trigger: UiTriggerMode,
     wake_score: Option<f64>,
@@ -307,6 +395,23 @@ enum CloudLiveAttempt {
 }
 
 impl DaemonState {
+    fn begin_voice_turn(
+        self: &Arc<Self>,
+        submap: Option<SubmapGuard>,
+        timing: TurnTiming,
+    ) -> Arc<VoiceTurn> {
+        let (id, cancel) = self.install_timed_turn(timing);
+        Arc::new(VoiceTurn {
+            timing,
+            cancel,
+            guard: ActiveTurnGuard {
+                state: Arc::clone(self),
+                id,
+            },
+            _submap: submap,
+        })
+    }
+
     /// Resolves the Gemini API key used for `RuntimeMode::Cloud` live audio sessions following
     /// the exact same precedence as [`orca::config::is_cloud_live_configured_with_env`].
     pub(crate) fn resolve_cloud_live_api_key(&self, cfg: &Config) -> Option<String> {
@@ -347,6 +452,167 @@ impl DaemonState {
         None
     }
 
+    /// Pre-warms a `gemini-4-live` WebSocket (`connect` + `BidiSetup` + `setupComplete`, zero
+    /// audio bytes sent) in the background while the user speaks after `"Hey Orca"` or PTT press,
+    /// eliminating ~500–800 ms of connection/setup latency on the critical path.
+    pub(crate) fn spawn_live_prewarm(self: &Arc<Self>) {
+        let cfg = self.config_snapshot();
+        if cfg.runtime.mode != RuntimeMode::Cloud || cfg.runtime.duplex_preview {
+            return;
+        }
+        let Some(api_key) = self.resolve_cloud_live_api_key(&cfg) else {
+            return;
+        };
+        let Ok(thinking_level) = LiveThinkingLevel::parse(&cfg.runtime.live_thinking_level) else {
+            return;
+        };
+        let live_model = cfg.runtime.live_model.trim().to_string();
+        let live_voice = cfg.runtime.live_voice.trim().to_string();
+        let privacy_mode = cfg.ledger.privacy_mode;
+
+        {
+            let guard = self
+                .voice
+                .prewarmed_live
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some(existing) = guard.as_ref() {
+                let fresh = existing.created_at.elapsed()
+                    < DEFAULT_PREWARM_MAX_AGE.saturating_sub(Duration::from_secs(3));
+                if fresh
+                    && !existing.cancel.is_cancelled()
+                    && existing.live_model == live_model
+                    && existing.live_voice == live_voice
+                    && existing.thinking_level == thinking_level
+                    && existing.privacy_mode == privacy_mode
+                {
+                    return;
+                }
+            }
+        }
+
+        let prewarm_cancel = self.shutdown.child_token();
+        let (ready_tx, ready_rx) = tokio::sync::watch::channel(false);
+        let result_holder = Arc::new(tokio::sync::Mutex::new(None));
+        let slot = PrewarmedLiveSlot {
+            cancel: prewarm_cancel.clone(),
+            live_model,
+            live_voice,
+            thinking_level,
+            privacy_mode,
+            created_at: Instant::now(),
+            ready_rx,
+            result: Arc::clone(&result_holder),
+        };
+        if let Some(prev) = self
+            .voice
+            .prewarmed_live
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .replace(slot)
+        {
+            prev.cancel.cancel();
+        }
+
+        let tools = orca::live::bridge::with_voice_controls(filter_tools_for_runtime_mode(
+            filter_tools_for_privacy_mode(self.brain.tools.clone(), privacy_mode),
+            RuntimeMode::Cloud,
+        ));
+        let runtime_mode_gate = Arc::clone(&self.runtime_mode);
+        let shutdown = self.shutdown.clone();
+
+        tokio::spawn(async move {
+            let res = connect_and_setup_live_session(LivePrewarmParams {
+                config: cfg,
+                runtime_mode_gate: Some(runtime_mode_gate),
+                api_key,
+                tools,
+                cancel: prewarm_cancel.clone(),
+                shutdown: shutdown.clone(),
+            })
+            .await;
+
+            let established_ok = res.is_ok();
+            if let Err(ref err) = res {
+                debug!(error = %err, "Background Gemini 4 Live prewarm did not complete");
+            }
+            {
+                let mut guard = result_holder.lock().await;
+                *guard = Some(res);
+            }
+            let _ = ready_tx.send(true);
+
+            if !established_ok {
+                return;
+            }
+
+            // Hold unclaimed socket up to DEFAULT_PREWARM_MAX_AGE (zero audio sent -> $0/min),
+            // closing cleanly on cancel, shutdown, or expiry so no WebSocket can ever leak.
+            tokio::select! {
+                biased;
+                _ = prewarm_cancel.cancelled() => {}
+                _ = shutdown.cancelled() => {}
+                _ = tokio::time::sleep(DEFAULT_PREWARM_MAX_AGE) => {}
+            }
+            if let Some(Ok(unclaimed)) = result_holder.lock().await.take() {
+                unclaimed.close_cleanly("prewarm expired").await;
+            }
+        });
+    }
+
+    async fn take_matching_live_prewarm(
+        &self,
+        cfg: &Config,
+        cancel: &CancellationToken,
+    ) -> Option<PrewarmedLiveSession> {
+        let slot = self
+            .voice
+            .prewarmed_live
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()?;
+
+        let Ok(thinking_level) = LiveThinkingLevel::parse(&cfg.runtime.live_thinking_level) else {
+            slot.cancel.cancel();
+            return None;
+        };
+        let live_model = cfg.runtime.live_model.trim();
+        let live_voice = cfg.runtime.live_voice.trim();
+        let privacy_mode = cfg.ledger.privacy_mode;
+        if slot.created_at.elapsed() >= DEFAULT_PREWARM_MAX_AGE
+            || slot.live_model != live_model
+            || slot.live_voice != live_voice
+            || slot.thinking_level != thinking_level
+            || slot.privacy_mode != privacy_mode
+        {
+            slot.cancel.cancel();
+            return None;
+        }
+
+        if let Some(res) = slot.result.lock().await.take() {
+            slot.cancel.cancel();
+            return res.ok();
+        }
+
+        let mut ready_rx = slot.ready_rx;
+        let wait_ok = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => false,
+            _ = self.shutdown.cancelled() => false,
+            res = tokio::time::timeout(
+                DEFAULT_SETUP_TIMEOUT,
+                ready_rx.wait_for(|done| *done),
+            ) => res.is_ok_and(|inner| inner.is_ok()),
+        };
+        let claimed = if wait_ok {
+            slot.result.lock().await.take().and_then(Result::ok)
+        } else {
+            None
+        };
+        slot.cancel.cancel();
+        claimed
+    }
+
     async fn try_run_cloud_live_session(
         self: &Arc<Self>,
         req: CloudLiveLaunchReq,
@@ -361,7 +627,9 @@ impl DaemonState {
             return CloudLiveAttempt::Fallback;
         }
 
-        self.cancel_active_turn();
+        if req.pending.is_none() {
+            self.cancel_active_turn();
+        }
         let gate = self.brain.turn_mutex.lock().await;
         // Re-snapshot live config after acquiring turn_mutex so a racing `orca-ctl mode set`
         // cannot start a Cloud Live session after leaving RuntimeMode::Cloud.
@@ -390,12 +658,40 @@ impl DaemonState {
             });
         }
 
-        let (turn_seq, turn_cancel) = self.install_turn_cancel();
-        let active_turn_guard = ActiveTurnGuard {
-            state: Arc::clone(self),
-            id: turn_seq,
-        };
+        let active_turn_guard = req
+            .pending
+            .unwrap_or_else(|| self.begin_voice_turn(None, TurnTiming::default()));
+        let turn_cancel = active_turn_guard.cancel.clone();
         let wake_pause = WakeDuplexPauseGuard::new(self);
+        let capture_gen = self.ui.publisher.current_generation();
+        if turn_cancel.is_cancelled() {
+            return CloudLiveAttempt::Handled(LiveSessionOutcome::UserCancelled {
+                turns_completed: 0,
+            });
+        }
+
+        // Register before waiting for a warm connection or any desktop IPC.
+        // Downgrading an old Conversation to a single bare wake would still
+        // open the mic after the user switched Conversation off.
+        let allow_wake_followup = req.single_turn
+            && req.trigger_mode == TriggerMode::WakeWord
+            && cfg.duplex.auto_followup_on_question;
+        let bare_wake = req.trigger_mode == TriggerMode::WakeWord && req.initial_pcm.is_empty();
+        let capture = if !req.single_turn || allow_wake_followup || bare_wake {
+            let Some(guard) = ConversationGuard::register(
+                &self.voice.live_conversation,
+                &turn_cancel,
+                (!req.single_turn).then_some(&self.voice.conversation_mode),
+            ) else {
+                self.ui.publisher.transition_to_idle_if_gen(capture_gen);
+                return CloudLiveAttempt::Handled(LiveSessionOutcome::UserCancelled {
+                    turns_completed: 0,
+                });
+            };
+            Some(guard)
+        } else {
+            None
+        };
 
         if !duck_lease.as_ref().is_some_and(AudioDuckLease::is_live) {
             *duck_lease = Some(self.voice.ducker.acquire());
@@ -409,6 +705,8 @@ impl DaemonState {
                 .is_some_and(|epoch| self.should_abort_bare_wake(epoch))
         {
             submap_guard.release().await;
+            self.ui.publisher.transition_to_idle_if_gen(capture_gen);
+            drop(capture);
             drop(wake_pause);
             drop(active_turn_guard);
             drop(gate);
@@ -417,6 +715,24 @@ impl DaemonState {
             });
         }
 
+        self.clear_local_offers();
+        let setup_started = Instant::now();
+        active_turn_guard.timing.mark(Stage::LiveSetupStart);
+        let launch_generation = self.ui.publisher.set_transcribing(req.ui_trigger);
+        let prewarmed = self.take_matching_live_prewarm(&cfg, &turn_cancel).await;
+        if turn_cancel.is_cancelled()
+            || self.shutdown.is_cancelled()
+            || req
+                .cancel_epoch
+                .is_some_and(|epoch| self.should_abort_bare_wake(epoch))
+        {
+            self.ui
+                .publisher
+                .transition_to_idle_if_gen(launch_generation);
+            return CloudLiveAttempt::Handled(LiveSessionOutcome::UserCancelled {
+                turns_completed: 0,
+            });
+        }
         let desktop_context = read_desktop_context().await;
         let active_browser_origin = if let Some(ref browser) = self.delegation.browser {
             browser
@@ -425,12 +741,26 @@ impl DaemonState {
         } else {
             None
         };
-        let tools = filter_tools_for_runtime_mode(
+        let tools = orca::live::bridge::with_voice_controls(filter_tools_for_runtime_mode(
             filter_tools_for_privacy_mode(self.brain.tools.clone(), cfg.ledger.privacy_mode),
             RuntimeMode::Cloud,
-        );
+        ));
 
+        if req
+            .cancel_epoch
+            .is_some_and(|epoch| self.should_abort_bare_wake(epoch))
+        {
+            self.ui
+                .publisher
+                .transition_to_idle_if_gen(launch_generation);
+            return CloudLiveAttempt::Handled(LiveSessionOutcome::UserCancelled {
+                turns_completed: 0,
+            });
+        }
         let res = run_cloud_live_session(LiveBridgeParams {
+            continuity: self.voice.live_continuity.clone(),
+            timing: active_turn_guard.timing,
+            setup_started,
             config: Arc::clone(&cfg),
             runtime_mode_gate: Some(Arc::clone(&self.runtime_mode)),
             api_key,
@@ -439,6 +769,7 @@ impl DaemonState {
             wake_score: req.wake_score,
             session_id: self.session_id.clone(),
             single_turn: req.single_turn,
+            allow_wake_followup,
             initial_pcm: req.initial_pcm,
             tools,
             actions: self.brain.actions.clone(),
@@ -451,26 +782,46 @@ impl DaemonState {
             wake_enabled: self.voice.wake.is_enabled(),
             wake_available: self.voice.wake.is_available(),
             aec_active: self.voice.aec_active.load(Ordering::SeqCst),
+            builtin_speaker: Arc::clone(&self.voice.builtin_speaker_active),
+            vad: self.voice.vad_session.clone(),
+            awaiting_followup: Arc::clone(&self.voice.awaiting_followup),
             cancel: turn_cancel.clone(),
             shutdown: self.shutdown.clone(),
             on_setup_complete: req.on_setup_complete,
+            prewarmed,
         })
         .await;
 
+        if turn_cancel.is_cancelled() {
+            self.ui
+                .publisher
+                .transition_to_idle_if_gen(launch_generation);
+        }
+        drop(capture);
         submap_guard.release().await;
         drop(wake_pause);
         drop(active_turn_guard);
         drop(gate);
 
+        if turn_cancel.is_cancelled() || self.shutdown.is_cancelled() {
+            return CloudLiveAttempt::Handled(LiveSessionOutcome::UserCancelled {
+                turns_completed: 0,
+            });
+        }
         match res {
             Ok(outcome) => {
+                if matches!(outcome, LiveSessionOutcome::ConversationDisabled { .. }) {
+                    self.voice.conversation_mode.store(false, Ordering::SeqCst);
+                    self.ui
+                        .publisher
+                        .update_duplex_state(false, self.is_duplex_barge_in_armed());
+                    self.notify_status("Conversation mode off");
+                }
                 if let LiveSessionOutcome::ModeSwitch { target_mode, .. } = outcome {
                     let resp = self.handle_set_mode(target_mode).await;
                     let spoken = match resp {
                         IpcResponse::ModeStatus { mode: active, .. } => match active {
-                            RuntimeMode::Local => {
-                                "Switched to Local mode — zero cloud traffic.".to_string()
-                            }
+                            RuntimeMode::Local => "Switched to Local mode.".to_string(),
                             RuntimeMode::Hybrid => "Switched to Hybrid mode.".to_string(),
                             RuntimeMode::Cloud => "Switched to Cloud mode.".to_string(),
                         },
@@ -512,15 +863,17 @@ impl DaemonState {
         &self,
         turn_gen: u64,
         turn_start: Instant,
+        timing: TurnTiming,
         fallback_reply: Option<String>,
     ) {
         let ui = Arc::clone(&self.ui.publisher);
-        self.voice
-            .audio
-            .set_playback_start_hook(Some(Arc::new(move || {
+        self.voice.audio.set_timed_playback_hook(
+            timing,
+            Arc::new(move || {
                 let ttfa_ms = turn_start.elapsed().as_millis() as i64;
                 ui.record_first_audio(turn_gen, ttfa_ms, fallback_reply.as_deref());
-            })));
+            }),
+        );
     }
 
     pub(crate) fn is_conversation_mode(&self) -> bool {
@@ -824,7 +1177,9 @@ impl DaemonState {
             self.voice.wake.set_paused(false);
         }
         let aborted_wake = self.voice.wake_hold.release_returning_was_active().await;
+        self.clear_live_prewarm();
         let interrupted_turn = self.cancel_active_turn();
+        self.clear_local_offers();
         close_all_stashed_barge_in_continuations().await;
         let cancelled_browser = self.cancel_active_browser_ops();
         let dismissed_overlay = self.dismiss_active_overlay();
@@ -875,6 +1230,9 @@ impl DaemonState {
                 },
                 |paused| self.voice.wake.set_paused(paused),
                 move || {
+                    if notify_state.config_snapshot().runtime.mode == RuntimeMode::Cloud {
+                        notify_state.spawn_live_prewarm();
+                    }
                     notify_state.voice.audio.set_capture_level_armed(true);
                     notify_state.ui.publisher.set_listening(UiTriggerMode::Ptt);
                     notify_state.notify_status("Listening...");
@@ -884,7 +1242,11 @@ impl DaemonState {
 
         match res {
             Ok(PttStartOutcome::StartedImmediate) => {
-                self.spawn_tts_prewarm();
+                if self.config_snapshot().runtime.mode == RuntimeMode::Cloud {
+                    self.spawn_live_prewarm();
+                } else {
+                    self.spawn_tts_prewarm();
+                }
                 // Release any lingering wake submap + duck lease AFTER PTT acquired its own duck
                 // lease so ref-count transitions 1 -> 2 -> 1 (zero flapping, zero leaked ref-count).
                 self.release_wake_submap().await;
@@ -896,7 +1258,9 @@ impl DaemonState {
                 }
             }
             Ok(PttStartOutcome::StartedDeferred) => {
-                self.spawn_tts_prewarm();
+                if self.config_snapshot().runtime.mode != RuntimeMode::Cloud {
+                    self.spawn_tts_prewarm();
+                }
                 self.release_wake_submap().await;
                 IpcResponse::Ok {
                     message: "Push-to-talk started.".to_string(),
@@ -918,7 +1282,14 @@ impl DaemonState {
     }
 
     pub(crate) async fn handle_ptt_stop(self: Arc<Self>) -> IpcResponse {
-        match self.voice.ptt.stop_hold(self.voice.audio.as_ref()).await {
+        match self
+            .voice
+            .ptt
+            .stop_hold(self.voice.audio.as_ref(), |guard, timing| {
+                self.begin_voice_turn(guard.take(), timing)
+            })
+            .await
+        {
             Ok(PttStopAction::NotActive) => IpcResponse::Ok {
                 message: "Push-to-talk is not active.".to_string(),
             },
@@ -926,6 +1297,7 @@ impl DaemonState {
                 message: "Ignored ptt-stop during toggle-listen session.".to_string(),
             },
             Ok(PttStopAction::TooShort { duration_ms }) => {
+                self.clear_live_prewarm();
                 self.voice.wake.set_paused(false);
                 self.ui.publisher.set_idle_if_active();
                 debug!(
@@ -937,11 +1309,12 @@ impl DaemonState {
                     message: format!("Discarded short capture ({duration_ms}ms)."),
                 }
             }
-            Ok(PttStopAction::Recorded(recording, duck_lease)) => {
-                self.transcribe_and_run_ptt(recording, UiTriggerMode::Ptt, duck_lease)
+            Ok(PttStopAction::Recorded(recording, duck_lease, pending)) => {
+                self.transcribe_and_run_ptt(pending, recording, UiTriggerMode::Ptt, duck_lease)
                     .await
             }
             Err(err) => {
+                self.clear_live_prewarm();
                 self.voice.wake.set_paused(false);
                 self.ui.publisher.set_idle_if_active();
                 IpcResponse::Error {
@@ -961,11 +1334,16 @@ impl DaemonState {
                     self.cancel_active_turn();
                 },
                 |paused| self.voice.wake.set_paused(paused),
+                |guard, timing| self.begin_voice_turn(guard.take(), timing),
             )
             .await
         {
             Ok(PttToggleAction::Started) => {
-                self.spawn_tts_prewarm();
+                if self.config_snapshot().runtime.mode == RuntimeMode::Cloud {
+                    self.spawn_live_prewarm();
+                } else {
+                    self.spawn_tts_prewarm();
+                }
                 // Release any lingering wake submap + duck lease AFTER Toggle acquired its own
                 // duck lease so ref-count transitions 1 -> 2 -> 1 (zero flapping, zero leak).
                 self.release_wake_submap().await;
@@ -977,6 +1355,7 @@ impl DaemonState {
                 }
             }
             Ok(PttToggleAction::TooShort { duration_ms }) => {
+                self.clear_live_prewarm();
                 self.release_wake_submap().await;
                 self.voice.wake.set_paused(false);
                 self.ui.publisher.set_idle_if_active();
@@ -989,12 +1368,13 @@ impl DaemonState {
                     message: format!("Discarded short capture ({duration_ms}ms)."),
                 }
             }
-            Ok(PttToggleAction::Recorded(recording, duck_lease)) => {
+            Ok(PttToggleAction::Recorded(recording, duck_lease, pending)) => {
                 self.release_wake_submap().await;
-                self.transcribe_and_run_ptt(recording, UiTriggerMode::Toggle, duck_lease)
+                self.transcribe_and_run_ptt(pending, recording, UiTriggerMode::Toggle, duck_lease)
                     .await
             }
             Err(err) => {
+                self.clear_live_prewarm();
                 self.release_wake_submap().await;
                 self.voice.wake.set_paused(false);
                 self.ui.publisher.set_idle_if_active();
@@ -1005,24 +1385,40 @@ impl DaemonState {
         }
     }
 
-    pub(crate) async fn transcribe_and_run_ptt(
+    async fn transcribe_and_run_ptt(
         self: Arc<Self>,
+        pending: Arc<VoiceTurn>,
         recording: PttRecording,
         ui_trigger: UiTriggerMode,
         mut duck_lease: Option<AudioDuckLease>,
     ) -> IpcResponse {
         if self.config_snapshot().runtime.mode == RuntimeMode::Cloud {
-            let wav_for_pcm = recording.wav_path.clone();
+            let wav_for_pcm = recording.wav_path().to_owned();
             let initial_pcm =
                 tokio::task::spawn_blocking(move || read_wav_pcm_16k_bounded(&wav_for_pcm))
                     .await
                     .unwrap_or_default();
+            if !self.voice.ptt.is_active() {
+                self.voice.wake.set_paused(false);
+            }
+            if pending.cancel.is_cancelled() || self.shutdown.is_cancelled() {
+                return IpcResponse::Ok {
+                    message: "Cancelled.".into(),
+                };
+            }
+            if initial_pcm.is_empty() {
+                self.clear_live_prewarm();
+                self.ui.publisher.set_idle_if_active();
+                return IpcResponse::Ok {
+                    message: "No audio captured.".into(),
+                };
+            }
             let single_turn = !self.is_conversation_mode();
-            self.voice.wake.set_paused(false);
             if single_turn {
                 if let CloudLiveAttempt::Handled(outcome) = self
                     .try_run_cloud_live_session(
                         CloudLiveLaunchReq {
+                            pending: Some(Arc::clone(&pending)),
                             trigger_mode: TriggerMode::Ptt,
                             ui_trigger,
                             wake_score: None,
@@ -1045,10 +1441,12 @@ impl DaemonState {
                 let (fallback_tx, fallback_rx) = oneshot::channel::<Option<AudioDuckLease>>();
                 let state_bg = Arc::clone(&self);
                 let mut lease_bg = duck_lease.take();
+                let pending_bg = Arc::clone(&pending);
                 tokio::spawn(async move {
                     let attempt = state_bg
                         .try_run_cloud_live_session(
                             CloudLiveLaunchReq {
+                                pending: Some(pending_bg),
                                 trigger_mode: TriggerMode::Ptt,
                                 ui_trigger,
                                 wake_score: None,
@@ -1083,10 +1481,34 @@ impl DaemonState {
             }
         }
 
+        if pending.cancel.is_cancelled() || self.shutdown.is_cancelled() {
+            if !self.voice.ptt.is_active() {
+                self.voice.wake.set_paused(false);
+            }
+            return IpcResponse::Ok {
+                message: "Cancelled.".into(),
+            };
+        }
         self.ui.publisher.set_transcribing(ui_trigger);
         self.notify_status("Transcribing...");
-        let asr_res = self.voice.asr.transcribe(&recording.wav_path).await;
-        self.voice.wake.set_paused(false);
+        pending.timing.mark(Stage::AsrStart);
+        let asr_res = tokio::select! {
+            biased;
+            _ = pending.cancel.cancelled() => None,
+            _ = self.shutdown.cancelled() => None,
+            result = self.voice.asr.transcribe(recording.wav_path()) => Some(result),
+        };
+        pending.timing.mark(Stage::AsrEnd);
+        let duration_ms = recording.duration_ms;
+        drop(recording);
+        if !self.voice.ptt.is_active() {
+            self.voice.wake.set_paused(false);
+        }
+        let Some(asr_res) = asr_res.filter(|_| !pending.cancel.is_cancelled()) else {
+            return IpcResponse::Ok {
+                message: "Cancelled.".into(),
+            };
+        };
 
         match asr_res {
             Ok(AsrResult {
@@ -1094,7 +1516,7 @@ impl DaemonState {
                 latency_asr_ms,
                 audio_duration_ms,
             }) => {
-                let dur = audio_duration_ms.or(Some(recording.duration_ms));
+                let dur = audio_duration_ms.or(Some(duration_ms));
                 if transcript_raw.trim().is_empty() {
                     drop(duck_lease);
                     self.ui.publisher.set_idle_if_active();
@@ -1116,6 +1538,7 @@ impl DaemonState {
                             duplex_enabled: true,
                         },
                         duck_lease,
+                        Some(pending),
                     )
                     .await;
                 IpcResponse::Turn(Box::new(turn))
@@ -1187,8 +1610,12 @@ impl DaemonState {
             );
             return;
         }
-        self.spawn_tts_prewarm();
         let interrupted = self.cancel_active_turn();
+        if self.config_snapshot().runtime.mode == RuntimeMode::Cloud {
+            self.spawn_live_prewarm();
+        } else {
+            self.spawn_tts_prewarm();
+        }
         info!(
             score = wake_score,
             model = %model_used,
@@ -1257,11 +1684,12 @@ impl DaemonState {
             if let CloudLiveAttempt::Handled(_) = self
                 .try_run_cloud_live_session(
                     CloudLiveLaunchReq {
+                        pending: None,
                         trigger_mode: TriggerMode::WakeWord,
                         ui_trigger: UiTriggerMode::Wake,
                         wake_score: Some(wake_score),
                         initial_pcm: Vec::new(),
-                        single_turn: false,
+                        single_turn: !self.is_conversation_mode(),
                         cancel_epoch: Some(cancel_epoch),
                         on_setup_complete: None,
                     },
@@ -1286,10 +1714,12 @@ impl DaemonState {
             return;
         }
 
-        let (bare_seq, bare_cancel) = self.install_turn_cancel();
-        let active_turn_guard = ActiveTurnGuard {
-            state: Arc::clone(&self),
-            id: bare_seq,
+        let active_turn_guard = self.begin_voice_turn(None, TurnTiming::default());
+        let bare_cancel = active_turn_guard.cancel.clone();
+        let Some(capture) =
+            ConversationGuard::register(&self.voice.live_conversation, &bare_cancel, None)
+        else {
+            return;
         };
         let wake_pause = WakeDuplexPauseGuard::new(&self);
 
@@ -1387,6 +1817,7 @@ impl DaemonState {
             .set_followup_listening(UiTriggerMode::Wake);
         awaiting_guard.set_ui_gen(followup_gen);
 
+        active_turn_guard.timing.mark(Stage::CaptureStart);
         let wav_path = next_duplex_wav_path(&cfg.audio, "bare_wake");
         let capture_res = capture_followup_session(
             &cfg.audio,
@@ -1398,6 +1829,9 @@ impl DaemonState {
         )
         .await;
 
+        if !matches!(capture_res, Ok(FollowupSessionCapture::Speech(_))) {
+            active_turn_guard.timing.mark(Stage::CaptureStopped);
+        }
         match capture_res {
             Ok(FollowupSessionCapture::Speech(cap)) => {
                 let extra_abort = || {
@@ -1406,6 +1840,7 @@ impl DaemonState {
                 };
                 let resolved = self
                     .resolve_live_capture_transcript(LiveTranscriptResolveReq {
+                        timing: active_turn_guard.timing,
                         ui_trigger: UiTriggerMode::Wake,
                         capture_ui_gen: followup_gen,
                         initial_wav: cap.wav_path,
@@ -1432,7 +1867,7 @@ impl DaemonState {
                         awaiting_guard.disarm_idle_on_drop();
                         drop(awaiting_guard);
                         drop(wake_pause);
-                        drop(active_turn_guard);
+                        drop(capture);
                         drop(gate);
                         let _ = transcribing_gen;
                         self.run_turn_and_duplex_followups(
@@ -1448,6 +1883,7 @@ impl DaemonState {
                             },
                             None,
                             duck_lease,
+                            Some(active_turn_guard),
                         )
                         .await;
                     }
@@ -1528,6 +1964,22 @@ impl DaemonState {
         &self,
         req: LiveTranscriptResolveReq<'_>,
     ) -> LiveTranscriptOutcome {
+        let timing = req.timing;
+        let live = req.continuation.is_some();
+        if !live {
+            timing.mark(Stage::CaptureStopped);
+        }
+        let result = self.resolve_transcript_with_continuation(req).await;
+        if live {
+            timing.mark(Stage::CaptureStopped);
+        }
+        result
+    }
+
+    async fn resolve_transcript_with_continuation(
+        &self,
+        req: LiveTranscriptResolveReq<'_>,
+    ) -> LiveTranscriptOutcome {
         let cfg = self.config_snapshot();
         let semantic_enabled = cfg.duplex.semantic_endpointing_enabled;
         let max_extensions = cfg.duplex.effective_semantic_max_extensions();
@@ -1571,12 +2023,14 @@ impl DaemonState {
                 transcribing_gen = self.ui.publisher.set_transcribing(req.ui_trigger);
             }
 
+            req.timing.mark(Stage::AsrStart);
             let asr_res = tokio::select! {
                 biased;
                 _ = req.cancel.cancelled() => None,
                 _ = self.shutdown.cancelled() => None,
                 res = self.voice.asr.transcribe(&current_wav) => Some(res),
             };
+            req.timing.mark(Stage::AsrEnd);
             let _ = std::fs::remove_file(&current_wav);
 
             let Some(asr_res) = asr_res else {
@@ -1807,6 +2261,7 @@ impl DaemonState {
     /// resumed speech before dispatching to the Brain. Returns `None` only if explicitly cancelled.
     async fn maybe_extend_wake_transcript(
         self: &Arc<Self>,
+        pending: &VoiceTurn,
         initial_transcript: String,
         initial_asr_ms: i64,
         initial_dur_ms: Option<i64>,
@@ -1830,15 +2285,14 @@ impl DaemonState {
             return Some((initial_transcript, initial_asr_ms, initial_dur_ms));
         };
 
-        if self.should_abort_bare_wake(cancel_epoch) {
+        if pending.cancel.is_cancelled() || self.should_abort_bare_wake(cancel_epoch) {
             return None;
         }
 
         // Serialize mic ownership against any winding-down cancelled turn before opening
         // a continuation PipeWire capture stream (mirroring `handle_bare_wake_with_lease`).
-        self.cancel_active_turn();
         let gate = self.brain.turn_mutex.lock().await;
-        if self.should_abort_bare_wake(cancel_epoch) {
+        if pending.cancel.is_cancelled() || self.should_abort_bare_wake(cancel_epoch) {
             drop(gate);
             return None;
         }
@@ -1850,11 +2304,9 @@ impl DaemonState {
             "Wake command looks semantically incomplete; opening continuation listening window"
         );
 
-        let (seq, cont_cancel) = self.install_turn_cancel();
-        let active_turn_guard = ActiveTurnGuard {
-            state: Arc::clone(self),
-            id: seq,
-        };
+        let cont_cancel = pending.cancel.clone();
+        let _capture =
+            ConversationGuard::register(&self.voice.live_conversation, &cont_cancel, None)?;
         let wake_pause = WakeDuplexPauseGuard::new(self);
         let awaiting_guard = AwaitingFollowupGuard::new(
             &self.voice.awaiting_followup,
@@ -1866,8 +2318,6 @@ impl DaemonState {
             cont_submap.release().await;
             drop(awaiting_guard);
             drop(wake_pause);
-            drop(active_turn_guard);
-            drop(gate);
             return None;
         }
 
@@ -1879,6 +2329,7 @@ impl DaemonState {
 
         let mut cont_duplex = cfg.duplex.clone();
         cont_duplex.followup_listen_timeout_ms = extra_wait_ms;
+        pending.timing.mark(Stage::CaptureStart);
         let wav_path = next_duplex_wav_path(&cfg.audio, "wake_cont");
         let capture_res = capture_followup_session(
             &cfg.audio,
@@ -1890,11 +2341,15 @@ impl DaemonState {
         )
         .await;
 
+        if !matches!(capture_res, Ok(FollowupSessionCapture::Speech(_))) {
+            pending.timing.mark(Stage::CaptureStopped);
+        }
         match capture_res {
             Ok(FollowupSessionCapture::Speech(cap)) => {
                 let extra_abort = || self.should_abort_bare_wake(cancel_epoch);
                 let resolved = self
                     .resolve_live_capture_transcript(LiveTranscriptResolveReq {
+                        timing: pending.timing,
                         ui_trigger: UiTriggerMode::Wake,
                         capture_ui_gen: cont_gen,
                         initial_wav: cap.wav_path,
@@ -1912,8 +2367,6 @@ impl DaemonState {
                 awaiting_guard.disarm_idle_on_drop();
                 drop(awaiting_guard);
                 drop(wake_pause);
-                drop(active_turn_guard);
-                drop(gate);
 
                 match resolved {
                     LiveTranscriptOutcome::Transcript {
@@ -1950,16 +2403,12 @@ impl DaemonState {
                 awaiting_guard.disarm_idle_on_drop();
                 drop(awaiting_guard);
                 drop(wake_pause);
-                drop(active_turn_guard);
-                drop(gate);
                 Some((initial_transcript, initial_asr_ms, initial_dur_ms))
             }
             Ok(FollowupSessionCapture::Cancelled) => {
                 cont_submap.release().await;
                 drop(awaiting_guard);
                 drop(wake_pause);
-                drop(active_turn_guard);
-                drop(gate);
                 None
             }
             Err(err) => {
@@ -1967,8 +2416,6 @@ impl DaemonState {
                 awaiting_guard.disarm_idle_on_drop();
                 drop(awaiting_guard);
                 drop(wake_pause);
-                drop(active_turn_guard);
-                drop(gate);
                 warn!(error = %err, "Wake semantic continuation capture failed; committing initial transcript");
                 Some((initial_transcript, initial_asr_ms, initial_dur_ms))
             }
@@ -2001,20 +2448,32 @@ impl DaemonState {
             model = %event.model_used,
             "Wake command segment ready"
         );
+        if self.should_abort_bare_wake(cancel_epoch) {
+            let _ = std::fs::remove_file(&event.wav_path);
+            return;
+        }
+        let pending = self.begin_voice_turn(None, TurnTiming::default());
+        pending.timing.mark(Stage::WakeSegmentReady);
         if self.config_snapshot().runtime.mode == RuntimeMode::Cloud {
             let wav_for_pcm = event.wav_path.clone();
             let initial_pcm =
                 tokio::task::spawn_blocking(move || read_wav_pcm_16k_bounded(&wav_for_pcm))
                     .await
                     .unwrap_or_default();
+            if initial_pcm.is_empty() {
+                let _ = std::fs::remove_file(&event.wav_path);
+                self.ui.publisher.set_idle_if_active();
+                return;
+            }
             if let CloudLiveAttempt::Handled(_) = self
                 .try_run_cloud_live_session(
                     CloudLiveLaunchReq {
+                        pending: Some(Arc::clone(&pending)),
                         trigger_mode: TriggerMode::WakeWord,
                         ui_trigger: UiTriggerMode::Wake,
                         wake_score: Some(event.wake_score),
                         initial_pcm,
-                        single_turn: false,
+                        single_turn: !self.is_conversation_mode(),
                         cancel_epoch: Some(cancel_epoch),
                         on_setup_complete: None,
                     },
@@ -2027,11 +2486,21 @@ impl DaemonState {
                 return;
             }
         }
-        self.cancel_active_turn();
+        if pending.cancel.is_cancelled() || self.should_abort_bare_wake(cancel_epoch) {
+            let _ = std::fs::remove_file(&event.wav_path);
+            return;
+        }
         self.ui.publisher.set_transcribing(UiTriggerMode::Wake);
         self.notify_status("Transcribing...");
 
-        let asr_res = self.voice.asr.transcribe(&event.wav_path).await;
+        pending.timing.mark(Stage::AsrStart);
+        let asr_res = tokio::select! {
+            biased;
+            _ = pending.cancel.cancelled() => None,
+            _ = self.shutdown.cancelled() => None,
+            result = self.voice.asr.transcribe(&event.wav_path) => Some(result),
+        };
+        pending.timing.mark(Stage::AsrEnd);
         let _ = std::fs::remove_file(&event.wav_path);
         if self.voice.ptt.is_active()
             || self.shutdown.is_cancelled()
@@ -2044,6 +2513,9 @@ impl DaemonState {
             }
             return;
         }
+        let Some(asr_res) = asr_res.filter(|_| !pending.cancel.is_cancelled()) else {
+            return;
+        };
         match asr_res {
             Ok(AsrResult {
                 transcript_raw,
@@ -2057,6 +2529,7 @@ impl DaemonState {
                         model = %event.model_used,
                         "Wake ASR transcribed bare wake phrase; routing to local bare-wake prompt"
                     );
+                    drop(pending);
                     self.handle_bare_wake_with_lease(
                         event.wake_score,
                         event.model_used,
@@ -2067,6 +2540,7 @@ impl DaemonState {
                 } else if !transcript_raw.trim().is_empty() {
                     let Some((final_transcript, final_asr_ms, final_dur)) = self
                         .maybe_extend_wake_transcript(
+                            &pending,
                             transcript_raw,
                             latency_asr_ms,
                             dur,
@@ -2090,6 +2564,7 @@ impl DaemonState {
                         },
                         None,
                         duck_lease,
+                        Some(pending),
                     )
                     .await;
                 } else {
@@ -2118,14 +2593,16 @@ impl DaemonState {
         self: &Arc<Self>,
         input: TurnInput,
         duck_lease: Option<AudioDuckLease>,
+        pending: Option<Arc<VoiceTurn>>,
     ) -> TurnRecord {
         if !input.duplex_enabled {
             let (tx, rx) = oneshot::channel();
-            self.run_turn_and_duplex_followups(input, Some(tx), duck_lease)
+            self.run_turn_and_duplex_followups(input, Some(tx), duck_lease, pending)
                 .await;
             return rx.await.expect("single-shot turn must deliver TurnRecord");
         }
 
+        let cancellation = pending.as_ref().map(|turn| turn.cancel.clone());
         let trigger_mode = input.trigger_mode;
         let wake_score = input.wake_score;
         let latency_asr_ms = input.latency_asr_ms;
@@ -2135,7 +2612,7 @@ impl DaemonState {
         let state = Arc::clone(self);
         tokio::spawn(async move {
             state
-                .run_turn_and_duplex_followups(input, Some(tx), duck_lease)
+                .run_turn_and_duplex_followups(input, Some(tx), duck_lease, pending)
                 .await;
         });
 
@@ -2159,7 +2636,8 @@ impl DaemonState {
             completion_tokens: None,
             tool_calls: Vec::new(),
             reply_text: None,
-            error_text: Some("turn task terminated unexpectedly".to_string()),
+            error_text: (!cancellation.is_some_and(|token| token.is_cancelled()))
+                .then(|| "turn task terminated unexpectedly".to_string()),
             latency_asr_ms,
             latency_route_ms: None,
             latency_exec_ms: None,
@@ -2180,22 +2658,27 @@ impl DaemonState {
         input: TurnInput,
         first_turn_tx: Option<oneshot::Sender<TurnRecord>>,
         mut duck_lease: Option<AudioDuckLease>,
+        pending: Option<Arc<VoiceTurn>>,
     ) {
         let trigger_mode = input.trigger_mode;
         let ui_trigger = input.ui_trigger;
         let speak = input.speak;
         let duplex_enabled = input.duplex_enabled;
 
-        let prev_interrupted = self.cancel_active_turn();
+        let prev_interrupted = pending.is_none() && self.cancel_active_turn();
         let _gate = self.brain.turn_mutex.lock().await;
-        let (burst_seq, burst_cancel) = self.install_turn_cancel();
-        let _active_turn_guard = ActiveTurnGuard {
-            state: Arc::clone(self),
-            id: burst_seq,
-        };
+        if pending
+            .as_ref()
+            .is_some_and(|turn| turn.cancel.is_cancelled())
+        {
+            return;
+        }
+        let active = pending.unwrap_or_else(|| self.begin_voice_turn(None, TurnTiming::default()));
+        let burst_cancel = active.cancel.clone();
+        let mut began_in_conversation = self.is_conversation_mode();
 
         let mut last_exec = self
-            .process_single_turn_locked(input, &burst_cancel, prev_interrupted)
+            .process_single_turn_locked(input, &burst_cancel, prev_interrupted, active.timing)
             .await;
 
         if let Some(tx) = first_turn_tx {
@@ -2231,6 +2714,7 @@ impl DaemonState {
             // interrupting sentence directly from the live `CaptureStream` (and kept the live mic
             // open in `StashedBargeInContinuation` when semantic endpointing is enabled)!
             // NEVER dispatch a hands-free turn over an active modal `ApprovalOverlay`.
+            let timing = TurnTiming::default();
             let (resolved_outcome, is_from_barge_in) =
                 if let Some(cap) = last_exec.barge_in_capture.take() {
                     if turn_streak >= max_turns || self.ui.registry.snapshot().0.is_some() {
@@ -2247,6 +2731,7 @@ impl DaemonState {
                     if !duck_lease.as_ref().is_some_and(AudioDuckLease::is_live) {
                         duck_lease = Some(self.voice.ducker.acquire());
                     }
+                    active.guard.set_timing(timing);
                     let stashed = take_stashed_barge_in_continuation(&cap.wav_path);
                     let (initial_pcm, initial_speech_ms, continuation, _barge_in_wake_pause) =
                         match stashed {
@@ -2261,6 +2746,7 @@ impl DaemonState {
                     let no_extra_abort = || false;
                     let resolved = self
                         .resolve_live_capture_transcript(LiveTranscriptResolveReq {
+                            timing,
                             ui_trigger,
                             capture_ui_gen: cap.ui_gen,
                             initial_wav: cap.wav_path,
@@ -2278,40 +2764,44 @@ impl DaemonState {
                     (resolved, true)
                 } else {
                     // Priority 2: Post-TTS hands-free follow-up listening (Layer 1).
-                    let overlay_active = self.ui.registry.snapshot().0.is_some();
-                    let should_followup = last_exec.allow_followup
-                        && !overlay_active
-                        && turn_streak < max_turns
-                        && (last_exec.force_followup
-                            || self.is_conversation_mode()
-                            || (cfg.duplex.auto_followup_on_question
-                                && last_exec.reply_asks_question
-                                && !last_exec.turn_tainted));
-
-                    if !should_followup {
+                    if !last_exec.allow_followup || turn_streak >= max_turns {
                         break;
                     }
 
-                    // Always enforce `post_tts_decay_ms` after TTS finishes before opening
-                    // follow-up capture so PipeWire playback buffers and room reverb drain
-                    // even when PipeWire WebRTC AEC is active.
-                    let decay_ms = cfg.duplex.post_tts_decay_ms;
-                    if decay_ms > 0 {
-                        tokio::select! {
-                            biased;
-                            _ = burst_cancel.cancelled() => break,
-                            _ = self.shutdown.cancelled() => break,
-                            _ = tokio::time::sleep(Duration::from_millis(decay_ms)) => {}
-                        }
+                    // A short answer to a question has its own setting.
+                    // Never convert an interrupted Conversation into that path
+                    // or let a stale "turn conversation on" override a newer off.
+                    let question = !began_in_conversation
+                        && !self.is_conversation_mode()
+                        && !last_exec.force_followup
+                        && last_exec.reply_asks_question
+                        && !last_exec.turn_tainted;
+                    let eligible = || {
+                        self.ui.registry.snapshot().0.is_none()
+                            && (self.is_conversation_mode()
+                                || (question
+                                    && self.config_snapshot().duplex.auto_followup_on_question))
+                    };
+                    if !eligible() {
+                        break;
                     }
-
-                    if burst_cancel.is_cancelled()
-                        || self.shutdown.is_cancelled()
-                        || self.ui.registry.snapshot().0.is_some()
+                    let Some(_capture) = ConversationGuard::register(
+                        &self.voice.live_conversation,
+                        &burst_cancel,
+                        (!question).then_some(&self.voice.conversation_mode),
+                    ) else {
+                        break;
+                    };
+                    if !followup_after_decay(
+                        Duration::from_millis(cfg.duplex.post_tts_decay_ms),
+                        &burst_cancel,
+                        &self.shutdown,
+                        eligible,
+                    )
+                    .await
                     {
                         break;
                     }
-
                     let wake_pause = WakeDuplexPauseGuard::new(self);
                     let awaiting_guard = AwaitingFollowupGuard::new(
                         &self.voice.awaiting_followup,
@@ -2321,10 +2811,7 @@ impl DaemonState {
 
                     // Re-check cancellation & overlay right AFTER `submap.enter().await` so an
                     // Escape/Cancel arriving mid-submap-ack is NEVER overwritten by `Listening`!
-                    if burst_cancel.is_cancelled()
-                        || self.shutdown.is_cancelled()
-                        || self.ui.registry.snapshot().0.is_some()
-                    {
+                    if burst_cancel.is_cancelled() || self.shutdown.is_cancelled() || !eligible() {
                         followup_submap.release().await;
                         drop(awaiting_guard);
                         drop(wake_pause);
@@ -2342,6 +2829,8 @@ impl DaemonState {
                     awaiting_guard.set_ui_gen(followup_gen);
 
                     let wav_path = next_duplex_wav_path(&cfg.audio, "followup");
+                    active.guard.set_timing(timing);
+                    timing.mark(Stage::CaptureStart);
                     let capture_res = capture_followup_session(
                         &cfg.audio,
                         &cfg.duplex,
@@ -2352,11 +2841,15 @@ impl DaemonState {
                     )
                     .await;
 
+                    if !matches!(capture_res, Ok(FollowupSessionCapture::Speech(_))) {
+                        timing.mark(Stage::CaptureStopped);
+                    }
                     match capture_res {
                         Ok(FollowupSessionCapture::Speech(cap)) => {
                             let no_extra_abort = || false;
                             let resolved = self
                                 .resolve_live_capture_transcript(LiveTranscriptResolveReq {
+                                    timing,
                                     ui_trigger,
                                     capture_ui_gen: followup_gen,
                                     initial_wav: cap.wav_path,
@@ -2491,6 +2984,7 @@ impl DaemonState {
                 barge_in_streak,
             );
             barge_in_streak = next_barge_in_streak;
+            began_in_conversation = self.is_conversation_mode();
             last_exec = self
                 .process_single_turn_locked(
                     TurnInput {
@@ -2505,8 +2999,87 @@ impl DaemonState {
                     },
                     &burst_cancel,
                     false,
+                    timing,
                 )
                 .await;
+        }
+    }
+
+    /// A user-initiated sound check must never start a conversation, consume
+    /// a clarification, or interrupt existing work. Claim an idle slot only.
+    pub(crate) async fn test_local_voice(self: &Arc<Self>) -> IpcResponse {
+        let busy = || IpcResponse::Error {
+            message: "Finish the current request first.".into(),
+        };
+        let Ok(_gate) = self.brain.turn_mutex.try_lock() else {
+            return busy();
+        };
+        if self.voice.tts.name() == "noop" {
+            return IpcResponse::Error {
+                message: "Local voice output is unavailable.".into(),
+            };
+        }
+        let cancel = self.shutdown.child_token();
+        let _active = {
+            let Ok(mut slot) = self.brain.active_turn.lock() else {
+                return busy();
+            };
+            if slot.is_some()
+                || self.voice.ptt.is_active()
+                || self.voice.audio.is_speaking()
+                || self.ui.registry.snapshot().0.is_some()
+                || self.ui.publisher.current_state() != orca::ui_state::UiPresenceState::Idle
+            {
+                return busy();
+            }
+            let id = self.brain.next_turn_seq.fetch_add(1, Ordering::Relaxed) + 1;
+            *slot = Some(super::input::ActiveTurn {
+                id,
+                cancel: cancel.clone(),
+                timing: TurnTiming::default(),
+            });
+            ActiveTurnGuard {
+                state: Arc::clone(self),
+                id,
+            }
+        };
+        let _pause = WakeDuplexPauseGuard::new(self);
+        let submap = self.voice.submap.enter().await;
+        if cancel.is_cancelled() || self.voice.ptt.is_active() {
+            submap.release().await;
+            return busy();
+        }
+        let reply = format!("It's {}.", chrono::Local::now().format("%-I:%M %p"));
+        let gen = self.ui.publisher.begin_turn(UiTriggerMode::Cli, "");
+        self.ui.publisher.set_speaking(
+            gen,
+            SpeakingUpdate {
+                route: Some(UiRoute::T0Fixed),
+                reply: Some(&reply),
+                ..Default::default()
+            },
+        );
+        // Give the normal playback cancellation path time to reap even if
+        // a device stalls. The CLI deadline is longer than this guard.
+        let watchdog = cancel.clone();
+        let timeout = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(10)).await;
+            watchdog.cancel();
+        });
+        let result = self.speak_single(&reply, cancel.clone()).await;
+        timeout.abort();
+        submap.release().await;
+        self.ui.publisher.transition_to_idle_if_gen(gen);
+        if cancel.is_cancelled() {
+            IpcResponse::Error {
+                message: "Voice check cancelled.".into(),
+            }
+        } else if result.is_some_and(|r| !r.interrupted && r.sentences_spoken > 0) {
+            IpcResponse::Ok { message: reply }
+        } else {
+            IpcResponse::Error {
+                message: "No local speech played. Check your voice and audio output.".into(),
+            }
         }
     }
 

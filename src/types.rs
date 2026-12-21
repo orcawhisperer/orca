@@ -739,7 +739,7 @@ pub struct AudioConfig {
     /// values `<= 0.001` skip chime playback completely).
     #[serde(default = "default_chime_volume")]
     pub chime_volume: f32,
-    /// Override path for Push-to-Talk WAV capture (defaults to `$XDG_RUNTIME_DIR/orca/ptt.wav`).
+    /// Base path for temporary Push-to-Talk audio. Each capture adds a unique suffix.
     pub ptt_wav_path: Option<PathBuf>,
     /// Minimum Push-to-Talk capture duration (ms) before transcribing.
     /// Captures shorter than this (e.g. accidental `Super_R` taps) are silently discarded.
@@ -1103,6 +1103,8 @@ pub struct JobsConfig {
     /// Allowlisted root directories permitted for `execute` mode jobs (and explicit overrides
     /// for dotdirs). Defaults to `["~/Work"]`.
     pub allowed_workdirs: Vec<PathBuf>,
+    /// Spoken name to immediate project folder for opening folders only.
+    pub project_aliases: std::collections::BTreeMap<String, String>,
     /// Per-job execution wall-clock timeout in seconds (default: `900` = 15 minutes).
     pub job_timeout_secs: u64,
     /// Stdout idle watchdog timeout in seconds before failing a stalled harness process (default: `120`).
@@ -1159,6 +1161,7 @@ impl Default for JobsConfig {
             announce_on_complete: true,
             default_workdir: None,
             allowed_workdirs: vec![home_dir().join("Work")],
+            project_aliases: Default::default(),
             job_timeout_secs: 900,
             idle_timeout_secs: 120,
             require_execute_approval: true,
@@ -1247,6 +1250,8 @@ pub struct BrowserConfig {
     pub injection_threshold: f64,
     /// Take a low-res screenshot ONLY when an action is flagged high-risk for multimodal safety verification (default: `true`).
     pub screenshot_on_high_risk: bool,
+    /// Allow a local, single-use spoken answer on a verified X post during Cloud conversation.
+    pub voice_post_review: bool,
 }
 
 impl Default for BrowserConfig {
@@ -1260,6 +1265,7 @@ impl Default for BrowserConfig {
             approval_threshold: 0.50,
             injection_threshold: 0.60,
             screenshot_on_high_risk: true,
+            voice_post_review: false,
         }
     }
 }
@@ -1670,6 +1676,17 @@ impl RuntimeMode {
         }
     }
 
+    /// Skip modes that cannot be selected with the current configuration.
+    pub fn next_configured(self, local_available: bool, cloud_live_available: bool) -> Self {
+        let mut next = self.cycle();
+        while (next == Self::Cloud && !cloud_live_available)
+            || (next == Self::Local && !local_available)
+        {
+            next = next.cycle();
+        }
+        next
+    }
+
     /// Compact atomic encoding for lock-free cross-subsystem runtime mode checks.
     pub fn to_u8(self) -> u8 {
         match self {
@@ -1753,6 +1770,8 @@ pub struct RuntimeConfig {
     pub live_idle_timeout_secs: u64,
     /// Opt-in proactive screen context sharing in [`RuntimeMode::Cloud`] (default: `false`).
     pub live_proactive_screen: bool,
+    /// Opt-in audio-only Live Interactions preview on manual conversation starts.
+    pub duplex_preview: bool,
 }
 
 impl Default for RuntimeConfig {
@@ -1766,6 +1785,7 @@ impl Default for RuntimeConfig {
             live_thinking_level: DEFAULT_RUNTIME_LIVE_THINKING_LEVEL.to_string(),
             live_idle_timeout_secs: DEFAULT_RUNTIME_LIVE_IDLE_TIMEOUT_SECS,
             live_proactive_screen: false,
+            duplex_preview: false,
         }
     }
 }
@@ -2043,6 +2063,7 @@ pub enum RouteKind {
     /// Instant Tier-0.5 Gemini Decisions API safe desktop reflex (`"t0_5_decision:<action>"`).
     T05Decision(String),
     Brain,
+    LocalBrain,
     Cancelled,
     Error,
 }
@@ -2053,6 +2074,7 @@ impl RouteKind {
             Self::T0Fixed => std::borrow::Cow::Borrowed("t0_fixed"),
             Self::T05Decision(action) => std::borrow::Cow::Owned(format!("t0_5_decision:{action}")),
             Self::Brain => std::borrow::Cow::Borrowed("brain"),
+            Self::LocalBrain => std::borrow::Cow::Borrowed("local_brain"),
             Self::Cancelled => std::borrow::Cow::Borrowed("cancelled"),
             Self::Error => std::borrow::Cow::Borrowed("error"),
         }
@@ -2069,6 +2091,7 @@ impl fmt::Display for RouteKind {
             Self::T0Fixed => f.write_str("t0_fixed"),
             Self::T05Decision(action) => write!(f, "t0_5_decision:{action}"),
             Self::Brain => f.write_str("brain"),
+            Self::LocalBrain => f.write_str("local_brain"),
             Self::Cancelled => f.write_str("cancelled"),
             Self::Error => f.write_str("error"),
         }
@@ -2082,6 +2105,7 @@ impl FromStr for RouteKind {
         match s {
             "t0_fixed" => Ok(Self::T0Fixed),
             "brain" | "gemini_flash" => Ok(Self::Brain),
+            "local_brain" => Ok(Self::LocalBrain),
             "cancelled" => Ok(Self::Cancelled),
             "error" => Ok(Self::Error),
             other => {
@@ -2395,6 +2419,14 @@ impl FromStr for WakeAction {
             )),
         }
     }
+}
+
+/// Exact plain-text X composer contents. Never derive this from a planner prediction.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PostReview {
+    pub account: String,
+    pub audience: Option<String>,
+    pub text: String,
 }
 
 /// Action for numbered voice badges in the active browser tab (`IpcRequest::BrowserBadges`).
@@ -2778,6 +2810,8 @@ pub struct LedgerStats {
     pub total_turns: u64,
     pub t0_turns: u64,
     pub gemini_turns: u64,
+    #[serde(default)]
+    pub local_brain_turns: u64,
     pub cancelled_turns: u64,
     pub error_turns: u64,
     pub t0_hit_rate: f64,
@@ -3227,6 +3261,18 @@ mod tests {
             assert_eq!(decoded, mode);
         }
 
+        assert_eq!(
+            RuntimeMode::Hybrid.next_configured(true, false),
+            RuntimeMode::Local
+        );
+        assert_eq!(
+            RuntimeMode::Hybrid.next_configured(false, false),
+            RuntimeMode::Hybrid
+        );
+        assert_eq!(
+            RuntimeMode::Cloud.next_configured(false, true),
+            RuntimeMode::Hybrid
+        );
         assert!(RuntimeMode::from_str("offline").is_err());
         assert!(serde_json::from_str::<RuntimeMode>("\"offline\"").is_err());
 

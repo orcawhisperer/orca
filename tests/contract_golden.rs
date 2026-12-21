@@ -390,6 +390,7 @@ fn build_golden_ui_state_snapshot() -> UiStateSnapshot {
         browser_activity: Some("Clicking 'Merge'...".to_string()),
         conversation_mode: true,
         duplex_barge_in_armed: true,
+        live_mic_open: false,
         awaiting_followup: false,
         glow_mode: GlowMode::Edge,
         brain_provider: Some("gemini".to_string()),
@@ -504,7 +505,11 @@ fn golden_browser_bridge_envelopes_match_rust_protocol_types_and_constants() {
 
     let capabilities: Vec<String> = serde_json::from_value(fixture["capabilities"].clone())
         .expect("capabilities array in fixture");
-    assert_eq!(capabilities.len(), 12);
+    assert_eq!(capabilities.len(), 14);
+    assert!(capabilities.iter().any(|c| c == "focused_video_close"));
+    assert!(capabilities
+        .iter()
+        .any(|c| c == "youtube_player_fullscreen"));
 
     let hello = IncomingBridgeMessage::Hello {
         v: PROTOCOL_VERSION,

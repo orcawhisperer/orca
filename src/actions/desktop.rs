@@ -6,8 +6,14 @@ use std::time::Duration;
 
 use serde_json::{json, Value};
 use tokio::time::timeout;
+use tokio_util::sync::CancellationToken;
 
-use crate::context::{hyprland_dispatch, hyprland_request, read_desktop_context};
+use crate::context::{
+    hyprland_dispatch, hyprland_request, hyprland_request_on_path, hyprland_socket_path,
+    read_desktop_context, DEFAULT_DISPATCH_TIMEOUT,
+};
+use crate::os_tools::{is_valid_window_address, parse_active_window_json, parse_hypr_clients_json};
+use crate::router_t0::is_native_video_player;
 use crate::tool_policy::{
     cap_utf8_bytes, required_i64, required_str, resolve_focus_app_alias, validate_app_name,
     validate_brightness_value, validate_fullscreen_action, validate_fullscreen_mode,
@@ -166,9 +172,130 @@ pub(super) async fn exec_window_focus_app(args: &Value) -> ActionOutcome {
     ))
 }
 
-pub(super) async fn exec_window_close_active() -> ActionOutcome {
-    hyprland_dispatch("killactive", None).await?;
-    Ok(("Closed the active window.".to_string(), None))
+pub(super) async fn exec_window_close_active(cancel: &CancellationToken) -> ActionOutcome {
+    WindowCommand::Close.execute(cancel).await
+}
+
+pub(super) async fn exec_close_video_player(cancel: &CancellationToken) -> ActionOutcome {
+    WindowCommand::CloseVideo.execute(cancel).await
+}
+
+pub(super) async fn exec_window_press_escape(cancel: &CancellationToken) -> ActionOutcome {
+    WindowCommand::Escape.execute(cancel).await
+}
+
+/// The only key sent directly to an application is an unmodified Escape.
+/// Close uses the same graceful request as Omarchy's Super+Q binding.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum WindowCommand {
+    Close,
+    CloseVideo,
+    Escape,
+}
+
+impl WindowCommand {
+    async fn execute(self, cancel: &CancellationToken) -> ActionOutcome {
+        let socket = hyprland_socket_path().ok_or("I couldn't connect to the desktop.")?;
+        self.execute_on(&socket, cancel).await
+    }
+
+    pub(super) async fn execute_on(
+        self,
+        socket: &Path,
+        cancel: &CancellationToken,
+    ) -> ActionOutcome {
+        let raw = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return Err("Cancelled.".into()),
+            reply = hyprland_request_on_path(socket, "j/activewindow", DEFAULT_DISPATCH_TIMEOUT) =>
+                reply.map_err(|_| "I couldn't check the focused window.")?,
+        };
+        let window = parse_active_window_json(&raw)?;
+        if !window.mapped || window.hidden || window.address[2..].bytes().all(|b| b == b'0') {
+            return Err("No visible window is focused.".into());
+        }
+        if self == Self::CloseVideo {
+            // Omaview also opens photos and music. A title can veto a close,
+            // but it can never identify an unrecognized app as a player.
+            let title = window.title.trim().trim_end_matches(" — Omaview");
+            let non_video = Path::new(title)
+                .extension()
+                .and_then(|ext| ext.to_str())
+                .and_then(crate::files::classify_extension)
+                .is_some_and(|kind| kind != crate::files::FileKind::Video);
+            if !is_native_video_player(&window.class) || non_video {
+                return Err("Focus the video player first.".into());
+            }
+        }
+
+        // The strict hex address comes from the compositor. Never target by
+        // title, feed a transcript into Lua, or retry against a new focus.
+        let target = format!("address:{}", window.address);
+        let (lua, legacy) = match self {
+            Self::Close | Self::CloseVideo => (
+                format!(r#"dispatch hl.dsp.window.close({{ window = "{target}" }})"#),
+                format!("dispatch closewindow {target}"),
+            ),
+            Self::Escape => (
+                format!(
+                    r#"dispatch hl.dsp.send_shortcut({{ mods = "", key = "Escape", window = "{target}" }})"#
+                ),
+                format!("dispatch sendshortcut ,Escape,{target}"),
+            ),
+        };
+        for command in [&lua, &legacy] {
+            if cancel.is_cancelled() {
+                return Err("Cancelled.".into());
+            }
+            let response = hyprland_request_on_path(socket, command, DEFAULT_DISPATCH_TIMEOUT)
+                .await
+                .map_err(|_| "I couldn't verify the window command.")?;
+            let reply = response.trim().to_ascii_lowercase();
+            if reply == "ok" {
+                break;
+            }
+            // Only a known pre-dispatch rejection permits a legacy retry.
+            // A lost reply can mean the first action already took effect.
+            if command == &lua
+                && (reply.starts_with("invalid dispatcher")
+                    || reply.starts_with("unknown dispatcher"))
+            {
+                continue;
+            }
+            return Err("I couldn't verify the window command.".into());
+        }
+        if self == Self::Escape {
+            return Ok(("Sent Escape.".into(), None));
+        }
+
+        // A successful dispatch only asks the client to close. An editor
+        // can still show a save prompt, and focus moving is not proof.
+        for delay in [20, 60, 120, 200] {
+            tokio::select! {
+                _ = cancel.cancelled() => return Err("Cancelled.".into()),
+                _ = tokio::time::sleep(Duration::from_millis(delay)) => {}
+            }
+            let Ok(raw) =
+                hyprland_request_on_path(socket, "j/clients", DEFAULT_DISPATCH_TIMEOUT).await
+            else {
+                break;
+            };
+            let Ok(clients) = parse_hypr_clients_json(&raw) else {
+                break;
+            };
+            if clients.iter().all(|c| {
+                is_valid_window_address(&c.address)
+                    && !c.address.eq_ignore_ascii_case(&window.address)
+            }) {
+                let message = match self {
+                    Self::CloseVideo => "Closed the video player.",
+                    _ => "Closed the window.",
+                };
+                return Ok((message.into(), None));
+            }
+        }
+        Err("I asked the window to close. Check for a prompt.".into())
+    }
 }
 
 /// Parsed Hyprland fullscreen bitmasks from `hyprctl activewindow -j`.
@@ -553,23 +680,24 @@ pub(super) async fn exec_volume_adjust(args: &Value) -> ActionOutcome {
     }
 }
 
-async fn read_current_volume_percent() -> Option<u8> {
-    let sink_out = run_argv(
+/// Same output selector used by Omarchy volume actions. Treat missing,
+/// ambiguous and failed probes as unknown rather than guessing a device.
+pub async fn current_output_sink() -> Option<String> {
+    let out = run_argv(
         "omarchy",
         &["audio", "output", "sink"],
         Duration::from_secs(2),
     )
     .await
     .ok()?;
-    if !sink_out.success {
-        return None;
-    }
-    let sink = sink_out.stdout.trim();
-    if sink.is_empty() {
-        return None;
-    }
+    let sink = out.stdout.trim();
+    (out.success && !sink.is_empty() && !sink.contains(['\r', '\n'])).then(|| sink.to_owned())
+}
 
-    let vol_out = run_argv("pactl", &["get-sink-volume", sink], Duration::from_secs(2))
+async fn read_current_volume_percent() -> Option<u8> {
+    let sink = current_output_sink().await?;
+
+    let vol_out = run_argv("pactl", &["get-sink-volume", &sink], Duration::from_secs(2))
         .await
         .ok()?;
     if !vol_out.success {
@@ -587,21 +715,8 @@ async fn read_current_volume_percent() -> Option<u8> {
 }
 
 async fn read_sink_muted() -> Option<bool> {
-    let sink_out = run_argv(
-        "omarchy",
-        &["audio", "output", "sink"],
-        Duration::from_secs(2),
-    )
-    .await
-    .ok()?;
-    if !sink_out.success {
-        return None;
-    }
-    let sink = sink_out.stdout.trim();
-    if sink.is_empty() {
-        return None;
-    }
-    let mute_out = run_argv("pactl", &["get-sink-mute", sink], Duration::from_secs(2))
+    let sink = current_output_sink().await?;
+    let mute_out = run_argv("pactl", &["get-sink-mute", &sink], Duration::from_secs(2))
         .await
         .ok()?;
     if !mute_out.success {
@@ -1049,6 +1164,32 @@ pub(super) async fn exec_screenshot_take(args: &Value) -> ActionOutcome {
         format!("Saved {mode} screenshot."),
         Some(json!({ "mode": mode })),
     ))
+}
+
+pub(super) async fn exec_project_open(
+    args: &Value,
+    cfg: Option<&crate::types::JobsConfig>,
+) -> ActionOutcome {
+    let cfg = cfg.ok_or("No project folders configured.")?;
+    let name = required_str(args, "name")?.to_owned();
+    let home = std::env::var_os("HOME").ok_or("No home directory available.")?;
+    let cfg = cfg.clone();
+    let path = tokio::task::spawn_blocking(move || {
+        crate::jobs::resolve_project_folder(&name, &cfg, Path::new(&home))
+    })
+    .await
+    .map_err(|_| "Could not look up that project.")??;
+    let folder = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .ok_or("Invalid project folder.")?;
+    spawn_detached(
+        "xdg-open",
+        &[path.to_str().ok_or("Invalid project path.")?],
+        DETACHED_STARTUP_CHECK,
+    )
+    .await?;
+    Ok((format!("Opened the {folder} project folder."), None))
 }
 
 pub(super) async fn exec_launch_app(args: &Value) -> ActionOutcome {

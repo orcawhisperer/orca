@@ -562,6 +562,9 @@ function createMockDom({
     removeEventListener(type, fn) {
       docListeners.get(type)?.delete(fn);
     },
+    dispatchEvent(event) {
+      for (const fn of Array.from(docListeners.get(event.type) || [])) fn(event);
+    },
   };
 
   let parsedUrl = new URL(url);
@@ -3338,6 +3341,391 @@ test("R2 Secondary: large editable table and large <select> NEVER starve page to
       snapDlg.actions.some((a) => a.kind === "click" && a.label === "Cancel" && a.in_dialog === true),
       "Dialog Cancel button MUST NOT be evicted by 250-option <select> inside same dialog",
     );
+  } finally {
+    dom.unmount();
+  }
+});
+
+function mockXComposer(url = "https://x.com/home") {
+  const dom = createMockDom({ url });
+  const rect = (x) => ({ rect: { x, y: 80, width: 80, height: 30 } });
+  const opener = dom.el("a", {
+    "data-testid": "SideNav_NewTweet_Button", href: "/compose/post",
+  }, rect(100), ["Post"]);
+  const menu = dom.el("div", { "data-testid": "SideNav_AccountSwitcher_Button" },
+    rect(200), ["@river_demo"]);
+  const editor = dom.el("div", {
+    "data-testid": "tweetTextarea_0", role: "textbox", "aria-label": "alias",
+    contenteditable: "true", placeholder: "What's happening?",
+  }, rect(300));
+  const audience = dom.el("span", { "data-testid": "tweetAudience" }, rect(400), ["Everyone"]);
+  const submit = dom.el("button", { "data-testid": "tweetButtonInline" }, rect(500), ["Post"]);
+  const composer = dom.el("div", {}, {}, [editor, audience, submit]);
+  for (const node of [menu, opener, composer]) dom.body.appendChild(node);
+  return { ...dom, opener, menu, composer, editor, submit, audience };
+}
+
+function guardedAction(snap, action) {
+  return {
+    snapshot_epoch: snap.snapshot_epoch, origin: snap.origin, kind: action.kind,
+    node_id: action.node_id, page_key: snap.page_key,
+    node_guard: snap.guards[String(action.node_id)], marker: snap.marker,
+  };
+}
+
+test("X distinguishes an opener from submit, preserves multiline draft text and verifies a new receipt", async () => {
+  const dom = mockXComposer();
+  dom.mount();
+  try {
+    const snap = await snapshotPage();
+    const open = snap.actions.find((a) => a.role === "link");
+    const field = snap.actions.find((a) => a.kind === "type_text");
+    assert.equal(open.label, "Post");
+    assert.deepEqual(snap.guards[open.node_id][14], ["x-compose-v1", "open"]);
+    assert.equal(field.label, "Post text");
+    assert.equal(field.current_value, "");
+    const text = "Hello & नमस्ते ✨\nBeta  launch!";
+    const res = await actInPage({ ...guardedAction(snap, field), text });
+    assert.equal(res.ok, true, JSON.stringify(res));
+    assert.equal(dom.editor.textContent, text);
+    const typed = await snapshotPage();
+    assert.equal(typed.actions.find((a) => a.kind === "type_text").current_value, text);
+    const button = typed.actions.find((a) => a.role === "button");
+    const req = guardedAction(typed, button);
+    assert.deepEqual(req.node_guard[14],
+      ["x-compose-v1", "submit", "@river_demo", "Everyone", text, field.node_id]);
+    dom.submit.click = () => {
+      dom.submit.clickedCount++;
+      const toast = dom.el("div", { "data-testid": "toast" }, {}, [
+        dom.el("a", { href: "/river_demo/status/12345" }, {}, ["View"]),
+      ]);
+      dom.body.appendChild(toast);
+    };
+    const submitted = await actInPage(req);
+    assert.equal(submitted.ok, true, JSON.stringify(submitted));
+    assert.equal(submitted.result.post_url, "https://x.com/river_demo/status/12345");
+    assert.equal(dom.submit.clickedCount, 1);
+  } finally {
+    dom.unmount();
+  }
+});
+
+test("X rejects changed account, field, audience and attachments after review", async () => {
+  const dom = mockXComposer();
+  dom.mount();
+  try {
+    dom.editor.textContent = "Approved";
+    const snap = await snapshotPage();
+    const req = guardedAction(snap, snap.actions.find((a) => a.role === "button"));
+    for (const node of [dom.menu, dom.editor, dom.audience]) {
+      const saved = node.textContent;
+      node.textContent = node === dom.menu ? "@other" : "Changed";
+      assert.equal((await checkFreshInPage(req)).reason, "node_guard_changed");
+      assert.equal((await actInPage(req)).ok, false);
+      node.textContent = saved;
+    }
+    dom.composer.appendChild(dom.el("div", { "data-testid": "attachments" }));
+    assert.equal((await checkFreshInPage(req)).reason, "node_guard_changed");
+    assert.equal(dom.submit.clickedCount, 0);
+  } finally {
+    dom.unmount();
+  }
+});
+
+test("X fails a field write if a controlled editor rejects it or is replaced", async () => {
+  for (const removed of [false, true]) {
+    const dom = mockXComposer();
+    dom.mount();
+    try {
+      const snap = await snapshotPage();
+      const req = guardedAction(snap, snap.actions.find((a) => a.kind === "type_text"));
+      dom.editor.dispatchEvent = () => {
+        if (removed) dom.editor.remove();
+        else dom.editor.textContent = "alias";
+      };
+      const result = await actInPage({ ...req, text: "Keep this draft" });
+      assert.equal(result.ok, false);
+      assert.equal(result.error.stale, false);
+      assert.equal(dom.submit.clickedCount, 0);
+    } finally {
+      dom.unmount();
+    }
+  }
+});
+
+test("X composer signals are ignored on other origins, unusual destinations and mismatched accounts", async () => {
+  for (const url of ["https://x.com.example.org/home", "https://x.com/home"]) {
+    const dom = mockXComposer(url);
+    dom.mount();
+    try {
+      dom.editor.textContent = "Draft";
+      dom.opener.setAttribute("href", "/compose/post?text=injected");
+      dom.body.appendChild(dom.el("a", { "data-testid": "AppTabBar_Profile_Link", href: "/other" }));
+      const snap = await snapshotPage();
+      assert.ok(Object.values(snap.guards).every((g) => !["open", "submit"].includes(g[14]?.[1])));
+      if (url.includes("example.org")) {
+        assert.ok(Object.values(snap.guards).every((g) => !g[14]));
+      }
+    } finally {
+      dom.unmount();
+    }
+  }
+});
+
+test("A trusted gesture releases the tab even if the DOM stays unchanged. A fresh job can resume", async () => {
+  const dom = mockXComposer();
+  dom.mount();
+  try {
+    dom.editor.textContent = "Approved";
+    for (const type of ["pointerdown", "keydown", "wheel"]) {
+      const watch_job = "job_" + type;
+      const snap = await snapshotPage({ watch_job });
+      const req = guardedAction(snap, snap.actions.find((a) => a.role === "button"));
+      dom.win.dispatchEvent({ type, isTrusted: false });
+      assert.equal((await checkFreshInPage(req)).fresh, true);
+      dom.win.dispatchEvent({ type, isTrusted: true });
+      assert.equal((await actInPage(req)).error.code, "user_takeover");
+      assert.equal((await snapshotPage({ watch_job })).user_takeover, true);
+      assert.equal((await executeOrcaPageCommand("check_takeover", { watch_job })).user_takeover, true);
+      assert.equal(dom.submit.clickedCount, 0);
+    }
+    const fresh = await snapshotPage({ watch_job: "last" });
+    assert.equal(fresh.user_takeover, undefined);
+    await setIndicator({ active: false });
+    const req = guardedAction(fresh, fresh.actions.find((a) => a.role === "button"));
+    assert.equal((await actInPage(req)).error.code, "user_takeover");
+  } finally {
+    await setIndicator({ active: false });
+    dom.unmount();
+  }
+});
+
+test("100 reviewed X drafts stay unsent after a change between review and click", async () => {
+  const content = ["No hashtags", "First line\n\nSecond line", "ಹಲೋ ✨", "<sample> & a link", "📣".repeat(120)];
+  const changes = [
+    dom => { dom.editor.textContent += "!"; },
+    dom => { dom.menu.textContent = "@river_other"; },
+    dom => { dom.audience.textContent = "Only subscribers"; },
+    dom => dom.composer.appendChild(dom.el("div", { "data-testid": "attachments" })),
+  ];
+  let attempts = 0;
+  for (const body of content) {
+    for (const revision of [1, 2, 3, 4, 5]) {
+      for (const change of changes) {
+        const dom = mockXComposer(revision % 2 ? "https://x.com/compose/post" : "https://x.com/home");
+        if (revision % 2) {
+          dom.composer.setAttribute("role", "dialog");
+          dom.submit.setAttribute("data-testid", "tweetButton");
+        }
+        dom.mount();
+        try {
+          dom.editor.textContent = body + " " + revision;
+          const snap = await snapshotPage();
+          const req = guardedAction(snap, snap.actions.find(a => a.role === "button"));
+          assert.equal(req.node_guard[14][1], "submit");
+          assert.equal(req.node_guard[14][4], dom.editor.textContent);
+          assert.equal((await checkFreshInPage(req)).fresh, true);
+          change(dom);
+          assert.equal((await actInPage(req)).ok, false);
+          assert.equal(dom.submit.clickedCount, 0);
+          attempts++;
+        } finally {
+          dom.unmount();
+        }
+      }
+    }
+  }
+  assert.equal(attempts, 100);
+});
+
+test("Serialized player fullscreen targets YouTube over playing previews and never toggles on a repeated set", async () => {
+  const dom = createMockDom({ url: "https://www.youtube.com/watch?v=fullscreen" });
+  dom.mount();
+  try {
+    const run = vm.runInThisContext("(" + executeOrcaPageCommand.toString() + ")");
+    const call = (action) => run("media_control", { action, expected_url: dom.loc.href });
+    const player = dom.el("div", { id: "movie_player" });
+    const video = createMockMediaElement(dom, "video", { paused: true });
+    player.appendChild(video);
+    dom.body.appendChild(player);
+    dom.body.appendChild(createMockMediaElement(dom, "audio"));
+    dom.body.appendChild(createMockMediaElement(dom, "video"));
+    let enters = 0;
+    let exits = 0;
+    player.requestFullscreen = async () => { enters++; dom.doc.fullscreenElement = player; };
+    dom.doc.exitFullscreen = async () => { exits++; dom.doc.fullscreenElement = null; };
+    assert.equal((await run("media_control", { action: "fullscreen", check_only: true })).result.ready, true);
+    assert.equal(enters, 0);
+    assert.equal((await call("fullscreen")).result.fullscreen, true);
+    assert.equal((await call("fullscreen")).result.fullscreen, true);
+    assert.equal(enters, 1);
+    assert.equal(video.paused, true);
+    assert.equal((await call("toggle_fullscreen")).result.fullscreen, false);
+    assert.equal((await call("exit_fullscreen")).result.fullscreen, false);
+    assert.equal(exits, 1);
+    dom.doc.fullscreenElement = dom.el("div");
+    assert.equal((await call("exit_fullscreen")).ok, false);
+    assert.equal(exits, 1);
+    assert.equal((await run("media_control", {
+      action: "fullscreen", expected_url: "https://example.com/",
+    })).error.code, "stale_snapshot");
+  } finally {
+    dom.unmount();
+  }
+});
+
+test("Gesture denial yields a verified reversible YouTube tab expansion or a clear failure", async () => {
+  const dom = createMockDom({ url: "https://www.youtube.com/watch?v=blocked" });
+  dom.mount();
+  try {
+    const call = (action) => executeMediaControlInPage(dom.doc, { action });
+    const player = dom.el("div", { id: "movie_player" });
+    const video = createMockMediaElement(dom);
+    player.appendChild(video);
+    dom.body.appendChild(player);
+    dom.win.navigator = { userActivation: { isActive: false } };
+    let nativeRequests = 0;
+    player.requestFullscreen = async () => {
+      nativeRequests++;
+      if (!dom.win.navigator.userActivation.isActive) throw new Error("Gesture required");
+      dom.doc.fullscreenElement = player;
+    };
+    player.style.setProperty("position", "relative");
+    // No popover support, a page-owned popover or unverifiable layout
+    // must each leave the original player alone.
+    assert.equal((await call("fullscreen")).error.code, "permission_denied");
+    const existing = {};
+    dom.doc.adoptedStyleSheets = [existing];
+    dom.win.CSSStyleSheet = class { replaceSync() {} };
+    player.showPopover = () => {};
+    const matches = player.matches.bind(player);
+    player.matches = selector => selector === ":popover-open" ? player.hasAttribute("popover") : matches(selector);
+    player.setAttribute("popover", "auto");
+    assert.equal((await call("fullscreen")).error.code, "permission_denied");
+    assert.equal(player.getAttribute("popover"), "auto");
+    player.removeAttribute("popover");
+    assert.equal((await call("fullscreen")).error.code, "permission_denied");
+    assert.equal(player.hasAttribute("popover"), false);
+    assert.deepEqual(dom.doc.adoptedStyleSheets, [existing]);
+    for (const node of [player, video]) {
+      const original = node.getBoundingClientRect.bind(node);
+      node.getBoundingClientRect = () => player.matches(":popover-open")
+        ? { x: 0, y: 0, width: dom.win.innerWidth, height: dom.win.innerHeight }
+        : original();
+    }
+    dom.setElementFromPoint(x => x > dom.win.innerWidth * .75 ? dom.body : video);
+    assert.equal((await call("fullscreen")).error.code, "permission_denied");
+    assert.equal(player.hasAttribute("popover"), false);
+    assert.deepEqual(dom.doc.adoptedStyleSheets, [existing]);
+    dom.setElementFromPoint(() => video);
+    const fallback = await call("fullscreen");
+    assert.equal(fallback.result.fullscreen, false);
+    assert.equal(fallback.result.expanded, true);
+    assert.equal((await call("fullscreen")).result.expanded, true);
+    assert.equal(dom.doc.adoptedStyleSheets.length, 2);
+    assert.equal((await call("exit_fullscreen")).result.expanded, false);
+    assert.equal(player.style.position, "relative");
+    assert.equal(player.hasAttribute("popover"), false);
+    assert.deepEqual(dom.doc.adoptedStyleSheets, [existing]);
+    assert.equal((await call("fullscreen")).result.expanded, true);
+    dom.setElementFromPoint(() => dom.body);
+    assert.equal((await call("fullscreen")).error.code, "permission_denied");
+    assert.equal(player.hasAttribute("popover"), false);
+    dom.setElementFromPoint(() => video);
+    for (const event of [{ type: "keydown", key: "Escape" }, { type: "yt-navigate-start" }]) {
+      assert.equal((await call("fullscreen")).result.expanded, true);
+      dom.doc.dispatchEvent(event);
+      assert.equal(player.style.position, "relative");
+      assert.equal(player.hasAttribute("popover"), false);
+      assert.deepEqual(dom.doc.adoptedStyleSheets, [existing]);
+      assert.equal(dom.win.__orcaFast.videoExpansion, null);
+    }
+    assert.equal(nativeRequests, 1, "do not spam the denied fullscreen API");
+    dom.win.navigator.userActivation.isActive = true;
+    assert.equal((await call("fullscreen")).result.fullscreen, true);
+    assert.equal(nativeRequests, 2, "a fresh gesture should allow native fullscreen");
+    assert.equal(player.hasAttribute("popover"), false);
+  } finally {
+    dom.unmount();
+  }
+});
+
+test("A close-video probe requires a real visible player on a dedicated page and cannot change display", async () => {
+  const dom = createMockDom({ url: "https://www.youtube.com/watch?v=example" });
+  dom.mount();
+  try {
+    const run = vm.runInThisContext("(" + executeOrcaPageCommand.toString() + ")");
+    const check = (extra = {}) => run("media_control", {
+      action: "fullscreen", check_only: true, closing_video: true, expected_url: dom.loc.href, ...extra,
+    });
+    const player = dom.el("div", { id: "movie_player" });
+    dom.body.appendChild(player);
+    player.appendChild(createMockMediaElement(dom, "audio"));
+    assert.equal((await check()).ok, false);
+    const video = createMockMediaElement(dom, "video", { paused: true });
+    player.appendChild(video);
+    let nativeRequests = 0;
+    player.requestFullscreen = async () => nativeRequests++;
+    assert.equal((await check()).ok, false, "poster without video metadata");
+    video.videoWidth = 640;
+    video.videoHeight = 360;
+    assert.equal((await check()).result.ready, true);
+    assert.equal((await check({ check_only: false })).ok, false);
+    assert.equal((await check({ expected_url: "https://www.youtube.com/" })).error.code, "stale_snapshot");
+    assert.equal(nativeRequests, 0);
+    assert.equal(video.playCalls + video.pauseCalls, 0);
+    const full = video._rect;
+    for (const rect of [
+      { ...full, width: 120, height: 80 }, { ...full, x: 1600 }, { ...full, y: 900 },
+    ]) {
+      video._rect = rect;
+      assert.equal((await check()).ok, false);
+    }
+    video._rect = full;
+    video.style.display = "none";
+    assert.equal((await check()).ok, false);
+    video.style.display = "block";
+    dom.setElementFromPoint(() => dom.body);
+    assert.equal((await check()).ok, false);
+    dom.setElementFromPoint(() => video);
+    for (const path of ["/", "/watch", "/watch?v=", "/results?search_query=demo", "/shorts/"]) {
+      dom.loc.setHref("https://www.youtube.com" + path);
+      assert.equal((await check()).ok, false, path);
+    }
+    for (const path of ["/shorts/demo", "/embed/demo", "/live/demo"]) {
+      dom.loc.setHref("https://www.youtube.com" + path);
+      assert.equal((await check()).result.ready, true, path);
+    }
+    dom.loc.setHref("https://example.org/article");
+    assert.equal((await check()).ok, false);
+    dom.doc.fullscreenElement = video;
+    assert.equal((await check()).result.ready, true);
+    dom.doc.fullscreenElement = null;
+    dom.doc.contentType = "video/mp4";
+    dom.loc.setHref("https://example.org/movie.mp4");
+    video.currentSrc = dom.loc.href;
+    assert.equal((await check()).result.ready, true);
+    video.currentSrc = "https://example.org/preview.mp4";
+    assert.equal((await check()).ok, false);
+  } finally {
+    dom.unmount();
+  }
+});
+
+test("Video display refuses audio, hidden players and fullscreen promises with unchanged state", async () => {
+  const dom = createMockDom();
+  dom.mount();
+  try {
+    dom.body.appendChild(createMockMediaElement(dom, "audio"));
+    dom.body.appendChild(createMockMediaElement(dom, "video", { visible: false }));
+    const call = () => executeMediaControlInPage(dom.doc, { action: "fullscreen" });
+    assert.equal((await call()).error.code, "target_not_found");
+    const video = createMockMediaElement(dom);
+    dom.body.appendChild(video);
+    video.requestFullscreen = async () => {};
+    assert.equal((await call()).ok, false);
+    video.requestFullscreen = async () => { dom.doc.fullscreenElement = video; };
+    assert.equal((await call()).result.fullscreen, true);
   } finally {
     dom.unmount();
   }

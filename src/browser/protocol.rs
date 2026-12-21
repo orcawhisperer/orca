@@ -20,6 +20,7 @@ use crate::decisions::DecisionError;
 pub use crate::tool_policy::{
     is_allowed_http_url, validate_browser_media_args, validate_browser_tab_control_action,
 };
+pub use crate::types::PostReview;
 
 /// Wire protocol schema version (`"v": 1`).
 pub const PROTOCOL_VERSION: u32 = 1;
@@ -247,6 +248,8 @@ pub enum RpcRequestPayload {
         max_elements: usize,
         max_text_chars: usize,
         include_screenshot: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        watch_job: Option<String>,
     },
     CheckFresh {
         tab_id: i64,
@@ -315,6 +318,8 @@ pub enum RpcRequestPayload {
         tab_id: Option<i64>,
         force_pinned: bool,
         bypass_cache: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        watch_job: Option<String>,
     },
 }
 
@@ -551,6 +556,9 @@ pub struct ActResult {
     pub title: String,
     #[serde(default)]
     pub settled_ms: u64,
+    /// New, matching X status receipt observed after this dispatch. Missing means unknown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub post_url: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -685,6 +693,11 @@ pub struct BrowserMediaResult {
     pub duration_secs: Option<f64>,
     #[serde(default)]
     pub used_youtube_api: bool,
+    /// Native fullscreen and an in-tab expansion are distinct outcomes.
+    #[serde(default)]
+    pub fullscreen: Option<bool>,
+    #[serde(default)]
+    pub expanded: bool,
 }
 
 /// Structured state returned by the MV3 extension's `"tab_control"` RPC.
@@ -734,6 +747,8 @@ pub struct BrowserApprovalRequest {
     pub origin: String,
     pub action_summary: String,
     pub risk_reason: String,
+    /// Only present for a verified, original plain-text post on X.
+    pub post_review: Option<PostReview>,
 }
 
 /// Async approval gate implemented by `orcad` (minting `ApprovalOverlay` + awaiting

@@ -949,7 +949,7 @@ fn is_substantive_indexable_turn(
     reply_text: Option<&str>,
 ) -> bool {
     let route_trimmed = route.trim();
-    if route_trimmed != "brain" && route_trimmed != "gemini_flash" {
+    if !matches!(route_trimmed, "brain" | "local_brain" | "gemini_flash") {
         return false;
     }
     if transcript_raw.trim().is_empty() {

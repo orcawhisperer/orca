@@ -21,10 +21,10 @@
  * - "extract_text"  -> { url, origin, title, text, char_count, truncated }
  * - "media_control" -> { ok: true, result } | { ok: false, error }
  */
-export async function executeOrcaPageCommand(command, payload = {}) {
-  const win = globalThis.window ?? globalThis;
-  const doc = win.document ?? globalThis.document;
-  const loc = win.location ?? globalThis.location;
+export async function executeOrcaPageCommand(command, payload = {}, targetDocument) {
+  const win = targetDocument?.defaultView ?? globalThis.window ?? globalThis;
+  const doc = targetDocument ?? win.document ?? globalThis.document;
+  const loc = doc?.location ?? win.location ?? globalThis.location;
   const perf = win.performance ?? globalThis.performance ?? {
     timeOrigin: 0,
     now: () => Date.now(),
@@ -195,6 +195,33 @@ export async function executeOrcaPageCommand(command, payload = {}) {
   if (typeof state.next !== "number" || !Number.isFinite(state.next)) state.next = 1;
   if (typeof state.epoch !== "number" || !Number.isFinite(state.epoch)) state.epoch = 0;
   if (!("indicator" in state)) state.indicator = null;
+
+  // A job-local latch, never a keystroke log. Synthetic Orca and page events do
+  // not count. The first trusted gesture wins even if the DOM returns to its
+  // original state before an outstanding approval or model response arrives.
+  function watchAutomation(id) {
+    if (typeof id !== "string" || !id || id.length > 64) return;
+    if (state.watch?.id === id && state.watch.taken) return;
+    state.watch?.stop();
+    const types = ["pointerdown", "keydown", "wheel"];
+    const watch = { id, taken: false, stop };
+    state.watch = watch;
+    const timer = setTimeout(takeover, 120000);
+    function stop() {
+      clearTimeout(timer);
+      for (const type of types) win.removeEventListener?.(type, gesture, true);
+    }
+    function takeover() {
+      watch.taken = true;
+      stop();
+    }
+    function gesture(event) {
+      if (event.isTrusted) takeover();
+    }
+    for (const type of types) {
+      win.addEventListener?.(type, gesture, { capture: true, passive: true });
+    }
+  }
 
   // Pure-JS synchronous FIPS 180-4 SHA-256 (works on both http:// and https://).
   const SHA256_K = [
@@ -1175,9 +1202,106 @@ export async function executeOrcaPageCommand(command, payload = {}) {
       return capStr(String(e.value ?? ""), MAX_VALUE_CHARS);
     }
     if (isContentEditableEl(e)) {
+      if (isXEditor(e)) return capStr(editorText(e), MAX_VALUE_CHARS);
       return capStr(normWs(e.textContent ?? ""), MAX_VALUE_CHARS);
     }
     return "";
+  }
+
+  // A label like “Post” or a placeholder like “Alias” cannot identify a composer.
+  // Keep the evidence in the node guard so it is recomputed in the isolated world
+  // at dispatch, including the exact text, account and audience seen at review.
+  const isX = ["https://x.com", "https://twitter.com", "https://www.x.com", "https://www.twitter.com"].includes(loc?.origin);
+  const xEditorSelector = '[data-testid="tweetTextarea_0"]';
+  function isXEditor(e) {
+    return isX && isContentEditableEl(e) && getRole(e) === "textbox" &&
+      Boolean(closestDeep(e, xEditorSelector));
+  }
+
+  function editorText(e) {
+    // Draft.js uses one block per line. textContent alone loses the line breaks.
+    const blocks = Array.from(e.querySelectorAll('[data-block="true"]'));
+    const value = blocks.length
+      ? blocks.map((block) => block.textContent ?? "").join("\n")
+      : e.innerText ?? e.textContent ?? "";
+    return value.replace(/\r\n?/g, "\n");
+  }
+
+  function xAccount() {
+    const profile = doc.querySelector('[data-testid="AppTabBar_Profile_Link"]');
+    const href = getAttr(profile, "href") ?? "";
+    const handle = /^\/([a-zA-Z0-9_]{1,15})\/?$/.exec(href)?.[1];
+    const menu = doc.querySelector('[data-testid="SideNav_AccountSwitcher_Button"]');
+    const handles = (menu?.innerText ?? menu?.textContent ?? "").match(/@[A-Za-z0-9_]+/g) ?? [];
+    if (handles.length > 1 || (menu && handles.length !== 1)) return null;
+    if (handle && handles.length && handles[0].slice(1).toLowerCase() !== handle.toLowerCase()) {
+      return null;
+    }
+    return handles[0] ?? (handle ? "@" + handle : null);
+  }
+
+  function xComposerGuard(e) {
+    if (!isX) return null;
+    const testId = getAttr(e, "data-testid");
+    if (testId === "SideNav_NewTweet_Button" && tagOf(e) === "A" &&
+        getRole(e) === "link" && getAttr(e, "href") === "/compose/post" &&
+        !closestDeep(e, 'form,dialog,[role="dialog"]') && !hasAttr(e, "download") &&
+        !hasAttr(e, "target")) {
+      return ["x-compose-v1", "open"];
+    }
+    if (isXEditor(e) && safe(e)) {
+      const text = editorText(e);
+      return text.length <= 1024 ? ["x-compose-v1", "edit", text] : ["x-compose-v1", "unsupported"];
+    }
+    if (testId !== "tweetButton" && testId !== "tweetButtonInline") return null;
+    const unsupported = ["x-compose-v1", "unsupported"];
+    const path = new URL(loc.href).pathname;
+    const dialog = closestDeep(e, 'dialog,[role="dialog"]');
+    if (getRole(e) !== "button" ||
+        (testId === "tweetButton" ? !dialog || path !== "/compose/post"
+          : dialog || path !== "/home")) return unsupported;
+    let root = dialog ?? e.parentElement;
+    while (root && root !== doc.body && !root.querySelector(xEditorSelector)) {
+      if (dialog) return unsupported;
+      root = root.parentElement;
+    }
+    if (!root || root === doc.body || root === doc.documentElement) return unsupported;
+    const editors = Array.from(root.querySelectorAll('[role="textbox"]')).filter(isXEditor);
+    if (editors.length !== 1 || !isVisibleElement(editors[0]) || !safe(editors[0]) ||
+        root.querySelector('article,[data-testid="tweetTextarea_1"],[data-testid="attachments"],' +
+          '[data-testid="tweetPhoto"],[data-testid="videoPlayer"],[data-testid="pollOption_0"],' +
+          '[data-testid="quoteTweet"],[data-testid="replyingTo"],[data-testid="scheduledTweetIndicator"]')) {
+      return unsupported;
+    }
+    const text = editorText(editors[0]);
+    const account = xAccount();
+    const audienceButton = root.querySelector('[data-testid="tweetAudience"]');
+    const audience = audienceButton ? normWs(audienceButton.innerText ?? audienceButton.textContent) : null;
+    if (!account || !text.trim() || text.length > 1024 ||
+        (audienceButton && (!audience || audience.length > 80))) return unsupported;
+    return ["x-compose-v1", "submit", account, audience, text, getOrAssignNodeId(editors[0], true)];
+  }
+
+  function xReceiptLinks(review) {
+    const urls = new Set();
+    const handle = review[2].slice(1).toLowerCase();
+    function collect(root, timeline = false) {
+      for (const link of root.querySelectorAll("a[href]")) {
+        // A URL mentioned in the body can point to an older post.
+        if (timeline && !link.querySelector("time")) continue;
+        const href = getAttr(link, "href");
+        const match = /^\/([a-zA-Z0-9_]{1,15})\/status\/(\d{1,20})$/.exec(href);
+        if (match && match[1].toLowerCase() === handle && isVisibleElement(link)) {
+          urls.add(loc.origin + href);
+        }
+      }
+    }
+    for (const toast of doc.querySelectorAll('[data-testid="toast"]')) collect(toast);
+    for (const article of doc.querySelectorAll('article[data-testid="tweet"]')) {
+      const text = article.querySelector('[data-testid="tweetText"]');
+      if (text && editorText(text) === review[4]) collect(article, true);
+    }
+    return urls;
   }
 
   // Digests all connected safe form values (including inside open Shadow DOMs) into
@@ -1248,7 +1372,7 @@ export async function executeOrcaPageCommand(command, payload = {}) {
     const rawContainerText = container
       ? String(container.innerText ?? container.textContent ?? "")
       : "";
-    return [
+    const guard = [
       nodeId,
       role,
       name,
@@ -1264,6 +1388,9 @@ export async function executeOrcaPageCommand(command, payload = {}) {
       href,
       compactDigestField(rawContainerText, GUARD_INLINE_TEXT_MAX, GUARD_CONTAINER_TEXT_LIMIT),
     ];
+    const composer = xComposerGuard(e);
+    if (composer) guard.push(composer);
+    return guard;
   }
 
   function collectVisibleText(maxTextChars, vpOverride = null) {
@@ -1527,6 +1654,9 @@ export async function executeOrcaPageCommand(command, payload = {}) {
       seenElements.add(e);
 
       if (!safe(e)) continue;
+      // Descendants of a rich-text editor inherit isContentEditable. They are
+      // text runs, not independent fields, even when they have accessible names.
+      if (isContentEditableEl(e) && isContentEditableEl(e.parentElement)) continue;
       const role = getRole(e);
       if (!role || !INTERACTIVE_ROLES.has(role)) continue;
       if (!isVisibleElement(e)) continue;
@@ -1903,7 +2033,7 @@ export async function executeOrcaPageCommand(command, payload = {}) {
             kind: "type_text",
             node_id: nodeId,
             role,
-            label: name,
+            label: isXEditor(e) ? "Post text" : name,
             context,
             ...dialogMeta,
             ...focusMeta,
@@ -1929,7 +2059,7 @@ export async function executeOrcaPageCommand(command, payload = {}) {
             kind: "click",
             node_id: nodeId,
             role,
-            label: capStr(`Open ${name}`, MAX_LABEL_CHARS),
+            label: isXEditor(e) ? "Focus post editor" : capStr(`Open ${name}`, MAX_LABEL_CHARS),
             context,
             ...dialogMeta,
             ...focusMeta,
@@ -2227,6 +2357,12 @@ export async function executeOrcaPageCommand(command, payload = {}) {
   }
 
   function verifyActionRequest(req) {
+    if (state.watch?.taken && state.watch.epoch === req?.snapshot_epoch) {
+      return {
+        ok: false, code: "user_takeover", reason: "user_takeover",
+        message: "You took over the tab.", stale: false,
+      };
+    }
     const kind = req?.kind;
     if (
       kind !== "click" &&
@@ -2534,6 +2670,18 @@ export async function executeOrcaPageCommand(command, payload = {}) {
       e.focus?.();
     }
     if (isContentEditableEl(e)) {
+      // Give controlled rich-text editors a native editing transaction. Assigning
+      // textContent directly can leave the rendered field detached from app state.
+      if (isXEditor(e) && typeof doc.execCommand === "function") {
+        if (!e.isConnected || !e.matches(":focus")) return;
+        const selection = win.getSelection();
+        const range = doc.createRange();
+        range.selectNodeContents(e);
+        selection.removeAllRanges();
+        selection.addRange(range);
+        doc.execCommand("insertText", false, text);
+        return;
+      }
       e.textContent = text;
     } else {
       const tag = tagOf(e);
@@ -2778,6 +2926,8 @@ export async function executeOrcaPageCommand(command, payload = {}) {
 
   function setIndicatorInternal(req = {}) {
     if (!req?.active) {
+      state.watch?.stop();
+      if (state.watch) state.watch.taken = true;
       return removeIndicatorInternal();
     }
 
@@ -3488,8 +3638,194 @@ export async function executeOrcaPageCommand(command, payload = {}) {
     };
   }
 
+  // A fixed player, even with maximum z-index, stays under YouTube's other
+  // stacking contexts. Use the browser top layer without moving the playing
+  // node, replacing its controls or changing the page's inline layout.
+  function expandYoutubePlayer(player, video) {
+    if (player.hasAttribute("popover") || !player.showPopover ||
+        !win.CSSStyleSheet || !doc.adoptedStyleSheets) return false;
+    const sheet = new win.CSSStyleSheet();
+    let observer;
+    let disposed = false;
+    const onKey = (event) => {
+      if (event.key === "Escape" ||
+          ((event.key === "f" || event.key === "F") && !event.ctrlKey && !event.metaKey &&
+            !event.altKey && !event.target?.isContentEditable &&
+            !closestDeep(event.target, "input,textarea"))) restore();
+    };
+    // Release the popover before the real player's fullscreen gesture.
+    const onClick = (event) => {
+      if (player.contains(event.target) && closestDeep(event.target, ".ytp-fullscreen-button")) restore();
+    };
+    const onToggle = (event) => {
+      if (event.target === player && !player.matches(":popover-open")) restore();
+    };
+    function restore() {
+      if (disposed) return;
+      disposed = true;
+      observer?.disconnect();
+      doc.removeEventListener("keydown", onKey, true);
+      doc.removeEventListener("click", onClick, true);
+      doc.removeEventListener("toggle", onToggle, true);
+      doc.removeEventListener("yt-navigate-start", restore, true);
+      doc.removeEventListener("fullscreenchange", restore, true);
+      win.removeEventListener("pagehide", restore);
+      win.removeEventListener("popstate", restore);
+      const i = doc.adoptedStyleSheets.indexOf(sheet);
+      if (i >= 0) doc.adoptedStyleSheets.splice(i, 1);
+      if (player.getAttribute("popover") === "manual") player.removeAttribute("popover");
+      state.videoExpansion = null;
+    }
+    function verified() {
+      if (!player.matches(":popover-open") || !player.contains(video)) return false;
+      for (const el of [player, video]) {
+        const r = getRectMetrics(el);
+        if (!r || Math.abs(r.x) > 2 || Math.abs(r.y) > 2 ||
+            Math.abs(r.w - win.innerWidth) > 2 || Math.abs(r.h - win.innerHeight) > 2) return false;
+      }
+      // Bounds alone can describe a covered video. The hit must be the
+      // player or a descendant (captions, controls, the video itself).
+      for (const x of [0.08, 0.5, 0.92]) {
+        for (const y of [0.05, 0.5, 0.95]) {
+          if (!player.contains(doc.elementFromPoint(x * win.innerWidth, y * win.innerHeight))) return false;
+        }
+      }
+      return true;
+    }
+    try {
+      sheet.replaceSync(`
+        #movie_player:popover-open,
+        #movie_player:popover-open .html5-video-container,
+        #movie_player:popover-open video {
+          position: absolute !important;
+          inset: 0 !important;
+          width: 100vw !important;
+          height: 100vh !important;
+          max-width: none !important;
+          max-height: none !important;
+          margin: 0 !important;
+          padding: 0 !important;
+          border: 0 !important;
+          border-radius: 0 !important;
+          object-fit: contain !important;
+        }
+        #movie_player:popover-open {
+          position: fixed !important;
+          background: black !important;
+          color: white !important;
+          overflow: hidden !important;
+          overscroll-behavior: contain !important;
+        }`);
+      doc.adoptedStyleSheets.push(sheet);
+      player.setAttribute("popover", "manual");
+      player.showPopover();
+      if (!verified()) {
+        restore();
+        return false;
+      }
+      doc.addEventListener("keydown", onKey, true);
+      doc.addEventListener("click", onClick, true);
+      doc.addEventListener("toggle", onToggle, true);
+      doc.addEventListener("yt-navigate-start", restore, true);
+      doc.addEventListener("fullscreenchange", restore, true);
+      win.addEventListener("pagehide", restore);
+      win.addEventListener("popstate", restore);
+      // A SPA can swap the playing video or detach its whole column without
+      // navigating. Watch direct child changes only along the player path.
+      if (win.MutationObserver) {
+        observer = new win.MutationObserver(() => {
+          if (!player.isConnected || !player.contains(video) || !player.matches(":popover-open")) restore();
+        });
+        for (let parent = video.parentElement; parent; parent = parent.parentElement) {
+          observer.observe(parent, { childList: true });
+        }
+      }
+      state.videoExpansion = { player, video, verified, restore };
+      return true;
+    } catch {
+      restore();
+      return false;
+    }
+  }
+
+  async function setVideoDisplay(action, video, youtube) {
+    const player = (youtube && closestDeep(video, "#movie_player")) || video;
+    const failed = { ok: false, error: { code: "permission_denied", stale: false } };
+    const fullscreen = () => doc.fullscreenElement === video ||
+      doc.fullscreenElement === player ||
+      (youtube && doc.fullscreenElement?.contains?.(player) === true &&
+        player.classList?.contains("ytp-fullscreen") === true);
+    if (doc.fullscreenElement && !fullscreen()) return failed;
+    const prior = state.videoExpansion;
+    if (prior && (prior.player !== player || prior.video !== video)) prior.restore();
+
+    const on = fullscreen() || Boolean(state.videoExpansion);
+    const enter = action === "fullscreen" || (action === "toggle_fullscreen" && !on);
+    if (enter && state.videoExpansion && !state.videoExpansion.verified()) {
+      state.videoExpansion.restore();
+      return failed;
+    }
+    if (enter && !on) {
+      const url = loc.href;
+      // Chromium can throttle repeated no-gesture failures. After one denial
+      // on this player, retry native fullscreen only with fresh activation.
+      const blocked = (state.gesturePlayers ??= new WeakSet());
+      let denied = blocked.has(player) && win.navigator?.userActivation?.isActive === false;
+      if (!denied) {
+        try {
+          await player.requestFullscreen();
+          blocked.delete(player);
+        } catch {
+          denied = true;
+          if (youtube && player !== video) blocked.add(player);
+        }
+      }
+      if (denied) {
+        if (loc.href !== url || video.isConnected === false || !player.contains(video) ||
+            !youtube || player === video || doc.fullscreenElement ||
+            !expandYoutubePlayer(player, video)) return failed;
+      }
+    } else if (!enter && on) {
+      state.videoExpansion?.restore();
+      if (fullscreen()) {
+        try { await doc.exitFullscreen(); } catch { return failed; }
+      }
+    }
+    const expanded = Boolean(state.videoExpansion);
+    if (video.isConnected === false || (fullscreen() || expanded) !== enter) return failed;
+    return { fullscreen: fullscreen(), expanded };
+  }
+
+  // Closing a video can discard an entire tab. An article with an embedded
+  // teaser or a YouTube homepage preview is never enough evidence.
+  function canCloseVideo(video, url, youtube) {
+    if (!(video.readyState >= 1 && video.videoWidth > 0 && video.videoHeight > 0) ||
+        !isVisibleElement(video)) return false;
+    const r = getRectMetrics(video);
+    if (!r || r.w < 240 || r.h < 135 || r.cx < 0 || r.cx >= win.innerWidth ||
+        r.cy < 0 || r.cy >= win.innerHeight) return false;
+    const hit = doc.elementFromPoint(r.cx, r.cy);
+    const full = doc.fullscreenElement;
+    if (!youtube) {
+      // No guessing based on a generic site's path, title or active audio.
+      if (full?.contains(video) && full !== doc.body && full !== doc.documentElement) {
+        return full.contains(hit);
+      }
+      return doc.contentType?.startsWith("video/") === true && video.currentSrc === url.href &&
+        video.contains(hit);
+    }
+    const shorts = /^\/shorts\/[^/]+\/?$/.test(url.pathname);
+    if (!(shorts || (url.pathname === "/watch" && url.searchParams.get("v")?.trim()) ||
+          /^\/(live|embed)\/[^/]+\/?$/.test(url.pathname))) return false;
+    const player = closestDeep(video, "#movie_player") ||
+      (shorts && closestDeep(video, "ytd-reel-video-renderer"));
+    return Boolean(player && player.contains(hit));
+  }
+
   async function mediaControlInternal(req = {}) {
+    const displayActions = ["fullscreen", "exit_fullscreen", "toggle_fullscreen"];
     const VALID_ACTIONS = new Set([
+      ...displayActions,
       "volume_set",
       "volume_adjust",
       "mute",
@@ -3536,10 +3872,24 @@ export async function executeOrcaPageCommand(command, payload = {}) {
       numVal = req.value;
     }
 
-    const allEls = collectElements(doc, MAX_SHADOW_DEPTH);
+    const display = displayActions.includes(action);
+    if (req.closing_video && (action !== "fullscreen" || req.check_only !== true || !req.expected_url)) {
+      return { ok: false, error: { code: "invalid_request", stale: false } };
+    }
+    if (display && (!loc?.href || (req.expected_url && req.expected_url !== loc.href))) {
+      return { ok: false, error: { code: "stale_snapshot", stale: true } };
+    }
+    const pageUrl = display ? new URL(loc.href) : null;
+    const youtube = display && ["youtube.com", "www.youtube.com", "m.youtube.com", "music.youtube.com"]
+      .includes(pageUrl.hostname);
+    // YouTube's background previews can be playing while the main video is paused.
+    const allEls = youtube ? doc.querySelectorAll("video") : collectElements(doc, MAX_SHADOW_DEPTH);
     const mediaEls = [];
     for (const el of allEls) {
       if (el && (el.tagName === "VIDEO" || el.tagName === "AUDIO")) {
+        if (display && el.tagName !== "VIDEO") continue;
+        if (youtube && !closestDeep(el, "#movie_player") &&
+            !pageUrl.pathname.startsWith("/shorts/")) continue;
         mediaEls.push(el);
       }
     }
@@ -3568,6 +3918,7 @@ export async function executeOrcaPageCommand(command, payload = {}) {
           area = metrics.w * metrics.h;
         }
       }
+      if (display && area === 0) continue;
       const ready = Number(el.readyState ?? 0) > 0 ? 1 : 0;
       if (
         target === null ||
@@ -3582,7 +3933,15 @@ export async function executeOrcaPageCommand(command, payload = {}) {
       }
     }
 
-    if (action === "volume_set") {
+    let displayState;
+    if (display) {
+      if (!target || (req.closing_video && !canCloseVideo(target, pageUrl, youtube))) {
+        return { ok: false, error: { code: "target_not_found", stale: false } };
+      }
+      if (req.check_only) return { ok: true, result: { origin: loc.origin, ready: true } };
+      displayState = await setVideoDisplay(action, target, youtube);
+      if (displayState.ok === false) return displayState;
+    } else if (action === "volume_set") {
       const clamped = Math.min(100, Math.max(0, numVal));
       const pct = Math.round(clamped);
       target.volume = pct / 100;
@@ -3670,6 +4029,7 @@ export async function executeOrcaPageCommand(command, payload = {}) {
         current_time_secs: currentTimeSecs,
         duration_secs: durationSecs,
         used_youtube_api: false,
+        ...displayState,
       },
     };
   }
@@ -3677,13 +4037,22 @@ export async function executeOrcaPageCommand(command, payload = {}) {
   // ---- Command Dispatch ----
 
   if (command === "snapshot") {
+    if (payload?.watch_job) {
+      watchAutomation(payload.watch_job);
+      if (state.watch?.taken) return { user_takeover: true };
+    }
     const snap = collectSnapshot({
       maxElements: payload?.max_elements ?? MAX_ACTIONS_HARD_CAP,
       maxTextChars: payload?.max_text_chars ?? DEFAULT_MAX_TEXT_CHARS,
       mutateState: true,
     });
+    if (payload?.watch_job && state.watch) state.watch.epoch = snap.snapshot_epoch;
     delete snap._badgeCandidates;
     return snap;
+  }
+
+  if (command === "check_takeover") {
+    return { user_takeover: state.watch?.id !== payload.watch_job || state.watch?.taken !== false };
   }
 
   if (command === "check_fresh") {
@@ -3704,8 +4073,18 @@ export async function executeOrcaPageCommand(command, payload = {}) {
 
     const t0 = perf.now();
     let scrollTarget = null;
+    const composer = payload?.node_guard?.[14];
+    const posting = v.kind === "click" && composer?.[0] === "x-compose-v1" &&
+      composer[1] === "submit";
+    let previousReceipts = null;
     if (v.kind === "click") {
-      dispatchPointerClick(v.node, v.metrics);
+      if (posting) {
+        previousReceipts = xReceiptLinks(composer);
+        // No focus, pointer handlers or asynchronous gap between validation and click.
+        v.node.click();
+      } else {
+        dispatchPointerClick(v.node, v.metrics);
+      }
     } else if (v.kind === "type_text") {
       if (typeof payload?.text !== "string") {
         return {
@@ -3755,10 +4134,36 @@ export async function executeOrcaPageCommand(command, payload = {}) {
 
     await settleAfterAction(v.kind, v.role, scrollTarget);
 
+    if (v.kind === "type_text" && composer?.[0] === "x-compose-v1" &&
+        composer[1] === "edit" && (!v.node.isConnected || !isXEditor(v.node) ||
+          !isVisibleElement(v.node) || editorText(v.node) !== payload.text)) {
+      return {
+        ok: false,
+        error: {
+          code: "invalid_request",
+          message: "The X editor changed or did not keep the exact draft. Check the text before continuing.",
+          stale: false,
+        },
+      };
+    }
+    let postUrl = null;
+    if (posting) {
+      for (let attempt = 0; attempt < 16; attempt++) {
+        if (state.watch?.taken) break;
+        const fresh = Array.from(xReceiptLinks(composer)).filter((url) => !previousReceipts.has(url));
+        if (fresh.length) {
+          if (fresh.length === 1) postUrl = fresh[0];
+          break;
+        }
+        await sleepMs(125);
+      }
+    }
+
     return {
       ok: true,
       result: {
         executed_kind: v.kind,
+        ...(postUrl ? { post_url: postUrl } : {}),
         node_id: v.nodeId ?? null,
         url: capStr(String(loc?.href ?? ""), MAX_URL_CHARS),
         title: capStr(String(doc.title ?? ""), MAX_TITLE_CHARS),
@@ -4300,6 +4705,9 @@ export function executeYoutubeMediaControlMain(action, value) {
  * `<video>` / `<audio>` fallback).
  */
 export async function executeMediaControlInPage(doc, req = {}) {
+  if (["fullscreen", "exit_fullscreen", "toggle_fullscreen"].includes(req?.action)) {
+    return executeOrcaPageCommand("media_control", req, doc);
+  }
   const VALID_ACTIONS = new Set([
     "volume_set",
     "volume_adjust",

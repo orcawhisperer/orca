@@ -74,8 +74,9 @@ test("protocol constants and envelope constructors match wire spec", () => {
     "target_disabled",
     "target_not_found",
     "target_occluded",
+    "user_takeover",
   ]);
-  assert.equal(CAPABILITIES.length, 12);
+  assert.equal(CAPABILITIES.length, 14);
   assert.deepEqual(CAPABILITIES, [
     "tabs",
     "navigate",
@@ -88,6 +89,8 @@ test("protocol constants and envelope constructors match wire spec", () => {
     "indicator",
     "extract_text",
     "media",
+    "youtube_player_fullscreen",
+    "focused_video_close",
     "tab_ops",
   ]);
 
@@ -3041,4 +3044,51 @@ test("M4 review K19: go_back and go_forward wait for onUpdated and report naviga
     Date.now() - t0 < 500,
     "failed goBack must reject immediately without waiting for navigation timeout",
   );
+});
+
+test("Video fullscreen focuses the selected tab, isolates player controls and verifies state", async () => {
+  const url = "https://www.youtube.com/watch?v=focus";
+  const chromeApi = createMockChrome([
+    { id: 1, windowId: 1, active: true, url: "https://example.org/" },
+    { id: 2, windowId: 1, active: false, url },
+  ]);
+  const { handleRequest } = createRpcDispatcher(chromeApi);
+  const requests = [];
+  const request = (action) => handleRequest({
+    v: 1, id: "video", type: "media_control", tab_id: 2, action,
+  });
+  chromeApi._mediaControlBehavior = () => ({ ok: false, error: { code: "target_not_found" } });
+  assert.equal((await request("fullscreen")).error.code, "target_not_found");
+  assert.equal((await chromeApi.tabs.get(2)).active, false);
+  chromeApi._mediaControlBehavior = (payload, tab) => {
+    requests.push({ payload, active: tab.active });
+    if (payload.check_only) return { ok: true, result: { origin: new URL(tab.url).origin, ready: true } };
+    return { ok: true, result: {
+      origin: new URL(tab.url).origin, action: payload.action,
+      fullscreen: payload.action === "fullscreen", expanded: false,
+    } };
+  };
+  const result = await request("fullscreen");
+  assert.equal(result.ok, true, JSON.stringify(result));
+  assert.equal(result.result.fullscreen, true);
+  assert.equal(result.result.expanded, false);
+  assert.equal(chromeApi.executeCalls[0].world === "MAIN", false);
+  assert.equal(requests[0].active, false);
+  assert.equal(requests[0].payload.check_only, true);
+  assert.equal(requests[1].active, true);
+  assert.equal(requests[0].payload.expected_url, url);
+  const exit = await request("exit_fullscreen");
+  assert.equal(exit.result.fullscreen, false);
+
+  chromeApi._mediaControlBehavior = () => ({ ok: true, result: {
+    origin: new URL(url).origin, action: "fullscreen", fullscreen: false, expanded: false,
+  } });
+  assert.equal((await request("fullscreen")).ok, false);
+  chromeApi._mediaControlBehavior = () => ({
+    ok: false, error: { code: "permission_denied", message: "UNTRUSTED" },
+  });
+  const blocked = await request("fullscreen");
+  assert.equal(blocked.ok, false);
+  assert.match(blocked.error.message, /Press F/);
+  assert.doesNotMatch(blocked.error.message, /UNTRUSTED/);
 });

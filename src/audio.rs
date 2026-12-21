@@ -19,6 +19,7 @@ use tracing::{debug, info, trace, warn};
 
 use crate::audio_level::{write_zero_audio_level, AudioLevelWriter};
 use crate::fs_safe;
+use crate::timing::{Stage, TurnTiming};
 use crate::types::{
     default_audio_level_path, default_ptt_wav_path, AudioConfig, MAX_DUCK_VOLUME_PCT,
     MIN_DUCK_VOLUME_PCT,
@@ -160,16 +161,11 @@ impl AudioRingBuffer {
     }
 }
 
-/// Completed Push-to-Talk recording written to disk.
-#[derive(Debug, Clone)]
-pub struct PttRecording {
-    pub wav_path: PathBuf,
-    pub duration_ms: i64,
-    pub sample_count: usize,
-}
+mod recording;
+pub use recording::PttRecording;
 
 /// Outcome of stopping an active Push-to-Talk capture.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub enum PttStopResult {
     /// Recording met the minimum duration threshold and was written to disk.
     Recorded(PttRecording),
@@ -563,7 +559,7 @@ impl CaptureStream {
         let frame_samples = frame_samples.max(1);
         let args = build_pw_record_args(sample_rate_hz, capture_target);
         debug!(?args, "spawning pw-record capture stream");
-        let mut child = crate::proc::tokio_command("pw-record")
+        let mut child = crate::proc::audio_command("pw-record")
             .args(&args)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -642,9 +638,10 @@ struct PlaybackSlotCleanup {
 }
 
 impl PlaybackSlotCleanup {
-    fn clear(self) {
+    fn clear_if_current(self, reset: impl FnOnce()) {
         if let Ok(mut guard) = self.slot.lock() {
             if guard.as_ref().is_some_and(|slot| slot.id == self.id) {
+                reset();
                 *guard = None;
             }
         }
@@ -660,6 +657,8 @@ pub struct StreamingPlayer {
     level_meter: AudioLevelWriter,
     playback_cleanup: Option<PlaybackSlotCleanup>,
     finished: bool,
+    start_hook: Option<PlaybackStartHook>,
+    timing: Option<TurnTiming>,
 }
 
 impl StreamingPlayer {
@@ -712,7 +711,7 @@ impl StreamingPlayer {
                 "cancelled before playback".into(),
             ));
         }
-        let mut child = crate::proc::tokio_command(program)
+        let mut child = crate::proc::audio_command(program)
             .args(args)
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
@@ -725,7 +724,17 @@ impl StreamingPlayer {
             .take()
             .ok_or_else(|| AudioError::ProcessFailed(format!("{program} stdin unavailable")))?;
 
-        speaking_flag.store(true, Ordering::SeqCst);
+        // A new turn may have replaced this token while the process was
+        // spawning. An obsolete child must never arm a newer turn's mic.
+        if let Some(owner) = &playback_cleanup {
+            let slot = owner.slot.lock().unwrap_or_else(|e| e.into_inner());
+            if cancel.is_cancelled() || slot.as_ref().is_none_or(|s| s.id != owner.id) {
+                return Err(AudioError::ProcessFailed("playback superseded".into()));
+            }
+            speaking_flag.store(true, Ordering::SeqCst);
+        } else {
+            speaking_flag.store(true, Ordering::SeqCst);
+        }
 
         Ok(Self {
             child,
@@ -734,13 +743,23 @@ impl StreamingPlayer {
             speaking_flag,
             level_meter: AudioLevelWriter::new(level_path),
             playback_cleanup,
+            start_hook: None,
+            timing: None,
             finished: false,
         })
     }
 
-    fn clear_playback_slot(&mut self) {
+    fn release_playback(&mut self) {
+        // Teardown can run after the next player starts. Only the owner of
+        // the current slot can disarm barge-in and blank the shared waveform.
+        let mut reset = || {
+            self.speaking_flag.store(false, Ordering::SeqCst);
+            self.level_meter.reset();
+        };
         if let Some(cleanup) = self.playback_cleanup.take() {
-            cleanup.clear();
+            cleanup.clear_if_current(reset);
+        } else {
+            reset();
         }
     }
 
@@ -779,6 +798,12 @@ impl StreamingPlayer {
                         self.kill_now().await;
                         return Err(AudioError::Io(err));
                     }
+                    if let Some(cb) = self.start_hook.take() {
+                        if let Some(timing) = self.timing {
+                            timing.mark(Stage::FirstAudio);
+                        }
+                        cb();
+                    }
                 }
             }
         }
@@ -804,10 +829,14 @@ impl StreamingPlayer {
             }
             status = self.child.wait() => {
                 self.finished = true;
-                self.speaking_flag.store(false, Ordering::SeqCst);
-                self.level_meter.reset();
-                self.clear_playback_slot();
-                let _ = status?;
+                self.release_playback();
+                let status = status?;
+                if let Some(timing) = self.timing {
+                    timing.mark(Stage::PlaybackStopped);
+                }
+                if !status.success() {
+                    return Err(AudioError::ProcessFailed(format!("audio player exited with {status}")));
+                }
                 Ok(true)
             }
         }
@@ -815,14 +844,20 @@ impl StreamingPlayer {
 
     /// Immediately terminates `pw-play` (<2ms), clears the speaking flag, and resets audio level.
     pub async fn kill_now(&mut self) {
+        if self.finished {
+            return;
+        }
         self.stdin.take();
         let _ = self.child.start_kill();
         // Bound wait so teardown never stalls.
-        let _ = tokio::time::timeout(Duration::from_millis(25), self.child.wait()).await;
+        if let Ok(Ok(_)) = tokio::time::timeout(Duration::from_millis(25), self.child.wait()).await
+        {
+            if let Some(timing) = self.timing {
+                timing.mark(Stage::PlaybackStopped);
+            }
+        }
         self.finished = true;
-        self.speaking_flag.store(false, Ordering::SeqCst);
-        self.level_meter.reset();
-        self.clear_playback_slot();
+        self.release_playback();
     }
 }
 
@@ -831,10 +866,8 @@ impl Drop for StreamingPlayer {
         if !self.finished {
             self.stdin.take();
             let _ = self.child.start_kill();
-            self.speaking_flag.store(false, Ordering::SeqCst);
-            self.level_meter.reset();
+            self.release_playback();
         }
-        self.clear_playback_slot();
     }
 }
 
@@ -849,7 +882,7 @@ pub struct AudioManager {
     config: AudioConfig,
     level_path: PathBuf,
     capture_level_armed: Arc<AtomicBool>,
-    playback_start_hook: Mutex<Option<PlaybackStartHook>>,
+    playback_start_hook: Mutex<Option<(PlaybackStartHook, Option<TurnTiming>)>>,
     ptt_state: AsyncMutex<Option<PttCapture>>,
     ptt_active: Arc<AtomicBool>,
     speaking: Arc<AtomicBool>,
@@ -898,11 +931,17 @@ impl AudioManager {
         }
     }
 
-    /// Registers a one-shot callback invoked the moment `StreamingPlayer` spawns `pw-play`
-    /// (first audio), used by `orcad` to report live `ttfa_ms` in `ui_state.json`.
+    /// Fires once after the first successful non-empty PCM write. A spawned
+    /// process alone gives no evidence that the player accepted any samples.
     pub fn set_playback_start_hook(&self, hook: Option<PlaybackStartHook>) {
         if let Ok(mut guard) = self.playback_start_hook.lock() {
-            *guard = hook;
+            *guard = hook.map(|cb| (cb, None));
+        }
+    }
+
+    pub fn set_timed_playback_hook(&self, timing: TurnTiming, hook: PlaybackStartHook) {
+        if let Ok(mut guard) = self.playback_start_hook.lock() {
+            *guard = Some((hook, Some(timing)));
         }
     }
 
@@ -953,38 +992,32 @@ impl AudioManager {
     /// Immediately cancels any active TTS playback (<2ms) and any active chime via `CancellationToken`.
     /// Returns `true` if a playback session was actively registered and cancelled.
     pub fn cancel_playback(&self) -> bool {
-        self.cancel_playback_internal(true)
+        self.replace_playback(None)
     }
 
-    fn cancel_playback_internal(&self, clear_hook: bool) -> bool {
+    fn replace_playback(&self, next: Option<ActivePlaybackSlot>) -> bool {
         self.cancel_chime();
-        if clear_hook {
+        if next.is_none() {
             self.set_playback_start_hook(None);
         }
-        let slot = self
+        let mut current = self
             .active_playback_cancel
             .lock()
-            .ok()
-            .and_then(|mut guard| guard.take());
-        let was_speaking = self.speaking.swap(false, Ordering::SeqCst);
-        if let Some(slot) = slot {
-            let was_live = !slot.token.is_cancelled();
+            .unwrap_or_else(|err| err.into_inner());
+        let slot = std::mem::replace(&mut *current, next);
+        let was_live = slot.is_some_and(|slot| {
+            let live = !slot.token.is_cancelled();
             slot.token.cancel();
-            if was_speaking {
-                write_zero_audio_level(&self.level_path);
-            }
-            if was_live || was_speaking {
-                trace!("cancelled active TTS playback");
-                true
-            } else {
-                false
-            }
-        } else {
-            if was_speaking {
-                write_zero_audio_level(&self.level_path);
-            }
-            was_speaking
+            live
+        });
+        let was_speaking = self.speaking.swap(false, Ordering::SeqCst);
+        if was_speaking {
+            write_zero_audio_level(&self.level_path);
         }
+        if was_live || was_speaking {
+            trace!("cancelled active TTS playback");
+        }
+        was_live || was_speaking
     }
 
     /// Registers a child cancellation token tied to the AudioManager's active playback slot.
@@ -992,15 +1025,12 @@ impl AudioManager {
     pub fn begin_playback_token(&self, parent: &CancellationToken) -> CancellationToken {
         // Cancel any previously active playback before starting a new one, preserving any
         // `playback_start_hook` just installed by the caller for this upcoming playback.
-        self.cancel_playback_internal(false);
         let id = self.next_playback_id.fetch_add(1, Ordering::Relaxed) + 1;
         let child = parent.child_token();
-        if let Ok(mut guard) = self.active_playback_cancel.lock() {
-            *guard = Some(ActivePlaybackSlot {
-                id,
-                token: child.clone(),
-            });
-        }
+        self.replace_playback(Some(ActivePlaybackSlot {
+            id,
+            token: child.clone(),
+        }));
         child
     }
 
@@ -1037,11 +1067,16 @@ impl AudioManager {
                 guard.as_ref().map(|slot| slot.id)
             }
         });
+        if token.is_cancelled() {
+            return Err(AudioError::ProcessFailed(
+                "cancelled before playback".into(),
+            ));
+        }
         let playback_cleanup = active_slot_id.map(|id| PlaybackSlotCleanup {
             slot: Arc::clone(&self.active_playback_cancel),
             id,
         });
-        let player = match StreamingPlayer::spawn_command_with_level_path(
+        let mut player = match StreamingPlayer::spawn_command_with_level_path(
             program,
             args,
             token,
@@ -1056,7 +1091,7 @@ impl AudioManager {
                         slot: Arc::clone(&self.active_playback_cancel),
                         id,
                     }
-                    .clear();
+                    .clear_if_current(|| {});
                 }
                 return Err(err);
             }
@@ -1068,8 +1103,9 @@ impl AudioManager {
             .lock()
             .ok()
             .and_then(|mut guard| guard.take());
-        if let Some(cb) = hook {
-            cb();
+        if let Some((cb, timing)) = hook {
+            player.start_hook = Some(cb);
+            player.timing = timing;
         }
         Ok(player)
     }
@@ -1218,7 +1254,7 @@ impl AudioManager {
     }
 
     /// Stops an active Push-to-Talk capture session and writes a 16 kHz mono WAV file
-    /// to `$XDG_RUNTIME_DIR/orca/ptt.wav` (or `config.ptt_wav_path`), unless the capture
+    /// to a private temporary file alongside the configured base path, unless the capture
     /// was shorter than `config.min_ptt_duration_ms` (in which case it silently discards
     /// without writing a WAV file or playing the stop chime).
     pub async fn ptt_stop(&self) -> Result<PttStopResult, AudioError> {
@@ -1256,7 +1292,9 @@ impl AudioManager {
 
         let sample_rate = self.config.sample_rate_hz.max(8_000);
         let pcm_ms = pcm_duration_ms(samples.len(), sample_rate);
-        if is_below_min_ptt_duration(pcm_ms, wall_ms, self.config.min_ptt_duration_ms) {
+        if samples.is_empty()
+            || is_below_min_ptt_duration(pcm_ms, wall_ms, self.config.min_ptt_duration_ms)
+        {
             let effective_ms = pcm_ms.max(wall_ms).max(0);
             debug!(
                 pcm_ms,
@@ -1274,21 +1312,14 @@ impl AudioManager {
         // so the user hears instant tactile confirmation while WAV write + ASR + Gemini run.
         self.spawn_chime(ChimeKind::PttStop);
 
-        let wav_path = self.ptt_wav_path();
-        let duration_ms = write_wav_i16(&wav_path, &samples, sample_rate)?;
+        let recording = PttRecording::write(&self.ptt_wav_path(), &samples, sample_rate)?;
         debug!(
-            wav = %wav_path.display(),
-            duration_ms,
+            duration_ms = recording.duration_ms,
             samples = samples.len(),
             wall_ms,
             "wrote PTT WAV capture"
         );
-
-        Ok(PttStopResult::Recorded(PttRecording {
-            wav_path,
-            duration_ms,
-            sample_count: samples.len(),
-        }))
+        Ok(PttStopResult::Recorded(recording))
     }
 
     /// Aborts any active Push-to-Talk capture without writing a WAV file.
@@ -1325,7 +1356,7 @@ async fn play_chime_with_token(
         return;
     };
     let args = build_pw_play_chime_args(CHIME_SAMPLE_RATE_HZ, playback_target.as_deref());
-    let mut child = match crate::proc::tokio_command("pw-play")
+    let mut child = match crate::proc::audio_command("pw-play")
         .args(&args)
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
@@ -5681,6 +5712,70 @@ Sink Input #99
             .recv_timeout(Duration::from_secs(2))
             .expect("AudioDucker::drop must tear down active heal watcher without deadlocking");
         assert!(backend.watcher_dropped.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn first_write_fires_once_and_stalled_player_yields_to_cancel() {
+        let root = std::env::temp_dir().join(format!("orca-stall-{}", uuid::Uuid::new_v4()));
+        let mgr = AudioManager::new(AudioConfig::default()).with_level_path(root.join("level"));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let count = Arc::clone(&calls);
+        let first = Arc::new(tokio::sync::Notify::new());
+        let signal = Arc::clone(&first);
+        mgr.set_playback_start_hook(Some(Arc::new(move || {
+            count.fetch_add(1, Ordering::SeqCst);
+            signal.notify_one();
+        })));
+        let token = mgr.begin_playback_token(&CancellationToken::new());
+        let mut player = mgr
+            .spawn_player_command_with_token("sleep", &["30".into()], token)
+            .unwrap();
+        assert!(player.write_pcm(&[]).await.unwrap());
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        let write = tokio::spawn(async move { player.write_pcm(&vec![100; 2_000_000]).await });
+        tokio::time::timeout(Duration::from_secs(2), first.notified())
+            .await
+            .unwrap();
+        assert!(mgr.cancel_playback());
+        assert!(!tokio::time::timeout(Duration::from_secs(2), write)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap());
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert!(!mgr.is_speaking());
+        assert!(!mgr.cancel_playback());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn retiring_player_cannot_disarm_a_new_reply_or_erase_its_meter() {
+        let dir = std::env::temp_dir().join(format!("orca-overlap-{}", uuid::Uuid::new_v4()));
+        let path = dir.join("level");
+        let mgr = AudioManager::new(AudioConfig::default()).with_level_path(path.clone());
+        let root = CancellationToken::new();
+        for drop_only in [true, false] {
+            let mut old = mgr
+                .spawn_player_command_with_token("cat", &[], mgr.begin_playback_token(&root))
+                .unwrap();
+            let mut next = mgr
+                .spawn_player_command_with_token("cat", &[], mgr.begin_playback_token(&root))
+                .unwrap();
+            assert!(next.write_pcm(&[16_000; 512]).await.unwrap());
+            let level = std::fs::read_to_string(&path).unwrap();
+            assert_ne!(level, "0.00\n");
+            if !drop_only {
+                old.kill_now().await;
+                old.kill_now().await;
+            }
+            drop(old);
+            assert!(mgr.is_speaking());
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), level);
+            assert!(next.finish().await.unwrap());
+            assert!(!mgr.is_speaking());
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), "0.00\n");
+        }
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[tokio::test]

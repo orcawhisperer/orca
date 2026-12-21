@@ -11,7 +11,7 @@ omarchy-shell presence plugin, and the systemd user service.
 
 Options:
   --skip-build          Skip `cargo build --release` and install existing binaries
-  --no-enable           Install systemd unit without enabling or starting it
+  --no-enable           Skip service activation and desktop refresh
   --with-browser-host   Register Brave/Chromium Native Messaging host manifests
   -h, --help            Show this help message and exit
 
@@ -171,16 +171,6 @@ for bin in orcad orca-ctl orca-browser-host; do
   fi
 done
 
-printf '==> Installing binaries to %s...\n' "$BIN_DIR"
-install -dm755 "$BIN_DIR"
-for bin in orcad orca-ctl orca-browser-host; do
-  src_bin="$SCRIPT_DIR/target/release/$bin"
-  TMP_BIN="$(mktemp "$BIN_DIR/.${bin}.staging.XXXXXX")"
-  install -m755 "$src_bin" "$TMP_BIN"
-  mv -f -- "$TMP_BIN" "$BIN_DIR/$bin"
-  TMP_BIN=""
-done
-
 if [[ ! -f "$PLUGIN_SRC/manifest.json" ]]; then
   printf 'Error: shell plugin source missing at %s.\n' "$PLUGIN_SRC" >&2
   exit 1
@@ -193,10 +183,18 @@ fi
 printf '==> Syncing omarchy-shell plugin to %s...\n' "$PLUGIN_DST"
 install -dm755 "$PLUGIN_PARENT"
 TMP_PLUGIN="$(mktemp -d "$PLUGIN_PARENT/.orca.presence.staging.XXXXXX")"
-cp -a -- "$PLUGIN_SRC/." "$TMP_PLUGIN/"
-rm -rf -- "$TMP_PLUGIN/tests"
-chmod 755 "$TMP_PLUGIN"
-chmod -R u=rwX,go=rX "$TMP_PLUGIN"
+bash "$SCRIPT_DIR/scripts/package-presence.sh" "$TMP_PLUGIN"
+
+printf '==> Installing binaries to %s...\n' "$BIN_DIR"
+install -dm755 "$BIN_DIR"
+for bin in orcad orca-ctl orca-browser-host; do
+  src_bin="$SCRIPT_DIR/target/release/$bin"
+  TMP_BIN="$(mktemp "$BIN_DIR/.${bin}.staging.XXXXXX")"
+  install -m755 "$src_bin" "$TMP_BIN"
+  mv -f -- "$TMP_BIN" "$BIN_DIR/$bin"
+  TMP_BIN=""
+done
+
 if [[ -e "$PLUGIN_DST" ]]; then
   OLD_PLUGIN_DIR="$(mktemp -d "$PLUGIN_PARENT/.orca.presence.previous.XXXXXX")"
   mv -- "$PLUGIN_DST" "$OLD_PLUGIN_DIR/orca.presence"
@@ -266,12 +264,35 @@ if [[ "$WITH_BROWSER_HOST" -eq 1 ]]; then
   "$BIN_DIR/orca-ctl" browser install-host --host-bin "$BIN_DIR/orca-browser-host"
 fi
 
+# Omarchy normally picks up the new files itself. A restart of orcad alone
+# cannot refresh a cached QML service in the separate desktop process.
+check_presence() {
+  local attempt bundle
+  if [[ -z "${HYPRLAND_INSTANCE_SIGNATURE:-}" ]] || ! command -v omarchy-shell >/dev/null; then
+    return 0
+  fi
+  bundle="$(jq -er '.entryPoints.service | split("/")[0]' "$PLUGIN_DST/manifest.json")"
+  for attempt in {1..8}; do
+    if timeout 0.6s omarchy-shell orca.voice status 2>/dev/null |
+      jq -e --arg bundle "$bundle" '.loaded == true and .bundle == $bundle' >/dev/null 2>&1; then
+      printf '==> Desktop is running the installed Orca UI (%s).\n' "$bundle"
+      return 0
+    fi
+    if [[ "$attempt" -eq 1 ]]; then
+      timeout 3s omarchy-shell shell reloadPlugins >/dev/null 2>&1 || break
+    fi
+    sleep 0.25
+  done
+  printf 'Note: Could not verify the new UI. Enable Orca in the Omarchy bar and run orca-ctl doctor --live.\n' >&2
+}
+
 if [[ "$NO_ENABLE" -eq 0 ]]; then
   if command -v systemctl >/dev/null 2>&1; then
     if systemctl --user daemon-reload 2>/dev/null; then
       printf '==> Enabling and (re)starting orcad.service...\n'
       systemctl --user enable orcad.service
       systemctl --user restart orcad.service
+      check_presence
     else
       printf 'Note: systemd --user bus unavailable in this session.\n'
       printf '      Run: systemctl --user daemon-reload && systemctl --user enable --now orcad.service\n'
@@ -283,27 +304,18 @@ fi
 
 cat <<EOF
 
-Orca installation complete!
+Orca files installed.
 
-Next steps:
-  1. Configure your brain API key(s) in "$ORCA_CONFIG_DIR/env" (plain KEY=value lines,
-     no 'export' prefix, owner-only 0600 permissions; use '>>' to preserve existing keys):
-       printf 'GEMINI_API_KEY=your-key-here\n' >> "$ORCA_CONFIG_DIR/env"
-       # Optional: append a workspace-scoped ANTHROPIC_API_KEY or OPENAI_API_KEY with '>>'
-       chmod 600 "$ORCA_CONFIG_DIR/env"
-       orca-ctl doctor
-       systemctl --user restart orcad.service
+Once orcad is running, open Orca → System → Check setup or run orca-ctl doctor --live.
+Use Hear the time to try speech without a microphone or cloud key.
 
-  2. Add Hyprland voice keybindings manually (install.sh never edits bindings.lua):
-       Append "$SCRIPT_DIR/hypr/bindings.snippet.lua" to "$CONFIG_HOME/hypr/bindings.lua"
-       Then validate with:
-         hyprctl reload && hyprctl configerrors
+For first use, enable Orca in the Omarchy bar. Add any missing shortcuts from
+"$SCRIPT_DIR/hypr/bindings.snippet.lua" to "$CONFIG_HOME/hypr/bindings.lua".
+Validate changes with hyprctl reload && hyprctl configerrors.
 
-  3. Verify the daemon and explore optional add-ons:
-       orca-ctl doctor
-       orca-ctl status
-       orca-ctl usage --card
-       orca-ctl download-models --list
+For cloud features, put one KEY=value per line in "$ORCA_CONFIG_DIR/env"
+(e.g. GEMINI_API_KEY, no export prefix). Set permissions to 0600 and restart
+orcad.service with systemctl --user restart orcad.service.
 EOF
 
 if [[ "$WITH_BROWSER_HOST" -eq 0 ]]; then

@@ -1628,19 +1628,34 @@ async fn m7c_ordinal_file_find_pinning_and_security_invariants() {
         "open my resume",
     ] {
         let p = LlmTurnPolicy::new(utterance, vec![]);
-        assert!(
-            exec_two
-                .execute_with_policy(
-                    &ToolCall {
-                        name: "file_find".into(),
-                        args: json!({ "query": "*" })
-                    },
-                    ToolOrigin::Llm,
-                    Some(&p),
-                )
-                .await
-                .ok
-        );
+        let find = ToolCall {
+            name: "file_find".into(),
+            args: json!({"query": "*"}),
+        };
+        let result = exec_two
+            .execute_with_policy(&find, ToolOrigin::Llm, Some(&p))
+            .await;
+        if utterance == "don't open the first one" {
+            assert!(
+                !result.ok,
+                "a declined request cannot initiate a model search"
+            );
+            // Even a result already in flight must never pin a file.
+            p.observe_tool_result(
+                &find,
+                &ToolResult {
+                    name: find.name.clone(),
+                    args: find.args.clone(),
+                    risk: RiskClass::ReadOnly,
+                    ok: true,
+                    exec_ms: 1,
+                    summary: "Two files.".into(),
+                    data: Some(two_hits_data.clone()),
+                },
+            );
+        } else {
+            assert!(result.ok);
+        }
         assert!(
             p.single_safe_file_find_path().is_none(),
             "utterance '{utterance}' MUST NOT pin a file"
@@ -2598,6 +2613,7 @@ async fn local_runtime_mode_hard_blocks_web_search_and_screen_inspect_with_zero_
     assert!(all_tools.iter().any(|t| t.name == "screen_inspect"));
 
     let local_tools = filter_tools_for_runtime_mode(all_tools.clone(), RuntimeMode::Local);
+    assert!(!local_tools.iter().any(|t| t.name == "delegate_task"));
     assert!(!local_tools.iter().any(|t| t.name == "web_search"));
     assert!(!local_tools.iter().any(|t| t.name == "screen_inspect"));
     assert!(local_tools.iter().any(|t| t.name == "volume_adjust"));

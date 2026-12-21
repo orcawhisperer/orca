@@ -286,7 +286,11 @@ async fn main() -> ExitCode {
         cfg.ledger.retention_days,
         harness_adapters,
     ) {
-        Ok((jm, rx)) => (jm.with_worker_sandbox(cfg.jobs.worker_sandbox), rx),
+        Ok((jm, rx)) => (
+            jm.with_worker_sandbox(cfg.jobs.worker_sandbox)
+                .with_shared_runtime_mode(Arc::clone(&runtime_mode_atomic)),
+            rx,
+        ),
         Err(err) => {
             error!(
                 path = %cfg.ledger.db_path.display(),
@@ -299,6 +303,11 @@ async fn main() -> ExitCode {
     let last_announced_job_id: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
 
     let audio = Arc::new(AudioManager::new(cfg.audio.clone()));
+    match orca::audio::PttRecording::cleanup_abandoned(&audio.ptt_wav_path()) {
+        Ok(0) => {}
+        Ok(count) => info!(count, "Removed abandoned push-to-talk recordings"),
+        Err(err) => warn!(error = %err, "Could not check for abandoned push-to-talk recordings"),
+    }
     let asr = AsrEngine::new(cfg.asr.clone());
     let wake = WakeController::new(cfg.wake.clone(), cfg.audio.clone());
     let (tts, tts_status_note) = create_tts_engine(&cfg.tts);
@@ -637,6 +646,8 @@ async fn main() -> ExitCode {
             ptt,
             wake_hold: Arc::new(WakeHoldState::new()),
             conversation_mode: AtomicBool::new(initial_conv_mode),
+            live_conversation: Mutex::new(None),
+            live_continuity: orca::live::LiveContinuity::default(),
             awaiting_followup: Arc::new(AtomicBool::new(false)),
             aec_active: AtomicBool::new(initial_aec_active),
             builtin_speaker_active: Arc::new(AtomicBool::new(initial_builtin_speaker)),
@@ -644,6 +655,7 @@ async fn main() -> ExitCode {
             bluetooth_speaker_reprobe_cancel: Mutex::new(None),
             vad_session,
             barge_in_missing_vad_logged: AtomicBool::new(false),
+            prewarmed_live: Mutex::new(None),
         },
         brain: BrainState {
             startup_brain_cfg,
@@ -657,6 +669,8 @@ async fn main() -> ExitCode {
             session,
             thread_expiry_cancel,
             last_file_results: Arc::new(Mutex::new(None)),
+            last_volume: Mutex::new(None),
+            timer_prompt: Mutex::new(None),
             turns_this_session: AtomicU64::new(0),
             next_turn_seq: AtomicU64::new(0),
             active_turn,

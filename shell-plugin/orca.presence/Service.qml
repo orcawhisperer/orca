@@ -1,4 +1,5 @@
 import QtQuick
+import Quickshell.Io
 import qs.Commons as Commons
 
 // Service entry point for orca.presence.
@@ -12,37 +13,50 @@ Item {
   property var manifest: null
   property string omarchyPath: ""
 
-  readonly property alias stateStore: store
+  readonly property alias stateStore: presenceStore
 
   Commons.Translations {
-    id: strings
+    id: translations
     directory: Qt.resolvedUrl("i18n")
   }
 
   StateStore {
-    id: store
+    id: presenceStore
+    onPreviewRequested: pill.preview()
+  }
+
+  // Separate from the bar widget's per-monitor "orca.presence" panel IPC.
+  // No text, surfaces or user actions are accepted or returned.
+  IpcHandler {
+    target: "orca.voice"
+    function preview(): string { return pill.preview() }
+    function status(): string {
+      return JSON.stringify({
+        loaded: presenceStore.stateLoaded, seq: presenceStore.seq,
+        bundle: String(Qt.resolvedUrl(".")).split("/").slice(-2, -1).join(""),
+        mode: presenceStore.glowMode, preview: pill.previewing,
+        visible: pill.visualShown, screen: pill.activeScreenName,
+        glowWidth: pill.glowWidth, glowHeight: pill.glowHeight
+      })
+    }
   }
 
   OverlayPill {
-    store: store
-    strings: strings
-    shell: root.shell
-  }
-
-  AmbientGlow {
-    store: store
+    id: pill
+    store: presenceStore
+    strings: translations
     shell: root.shell
   }
 
   ApprovalOverlay {
-    store: store
-    strings: strings
+    store: presenceStore
+    strings: translations
     shell: root.shell
   }
 
   GlanceCard {
-    store: store
-    strings: strings
+    store: presenceStore
+    strings: translations
     shell: root.shell
   }
 }

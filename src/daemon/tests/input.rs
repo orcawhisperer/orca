@@ -52,6 +52,52 @@ async fn submap_raii_ref_counting_enter_nested_drop_and_disabled() {
 }
 
 #[tokio::test]
+async fn escape_and_private_wav_live_until_transcription_ends() {
+    use std::os::unix::fs::PermissionsExt;
+    let (submap, _) = recording_submap(Some("orca_active"));
+    let ptt = PttSessionManager::new(Arc::clone(&submap), 0);
+    let backend = MockCaptureBackend::new(600, 0);
+    ptt.start_hold(&backend, || {}, |_| {}, || {})
+        .await
+        .unwrap();
+    let PttStopAction::Recorded(first, _, Some(escape)) = ptt
+        .stop_hold(&backend, |guard, _| guard.take())
+        .await
+        .unwrap()
+    else {
+        panic!("missing recording or Escape guard");
+    };
+    assert_eq!(submap.active_count(), 1);
+    let first_path = first.wav_path().to_owned();
+    assert_eq!(
+        std::fs::metadata(&first_path).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+
+    ptt.toggle(&backend, || {}, |_| {}, |guard, _| guard.take())
+        .await
+        .unwrap();
+    let PttToggleAction::Recorded(second, _, Some(second_escape)) = ptt
+        .toggle(&backend, || {}, |_| {}, |guard, _| guard.take())
+        .await
+        .unwrap()
+    else {
+        panic!("missing recording or Escape guard");
+    };
+    let second_path = second.wav_path().to_owned();
+    assert_ne!(first_path, second_path);
+    drop(first);
+    escape.release().await;
+    assert!(!first_path.exists());
+    assert!(second_path.exists());
+    assert_eq!(submap.active_count(), 1);
+    drop(second);
+    second_escape.release().await;
+    assert!(!second_path.exists());
+    assert_eq!(submap.active_count(), 0);
+}
+
+#[tokio::test]
 async fn ptt_toggle_state_machine_and_hold_isolation() {
     let (submap, events) = recording_submap(Some("orca_active"));
     let ptt = PttSessionManager::new(Arc::clone(&submap), 250);
@@ -67,6 +113,7 @@ async fn ptt_toggle_state_machine_and_hold_isolation() {
                 barge_ins.fetch_add(1, Ordering::SeqCst);
             },
             |p| wake_paused.store(p, Ordering::SeqCst),
+            |_, _| {},
         )
         .await
         .unwrap();
@@ -81,16 +128,19 @@ async fn ptt_toggle_state_machine_and_hold_isolation() {
     );
 
     // 2. `ptt-stop` MUST NOT stop an active Toggle session!
-    let ignored = ptt.stop_hold(&backend).await.unwrap();
+    let ignored = ptt.stop_hold(&backend, |_, _| {}).await.unwrap();
     assert!(matches!(ignored, PttStopAction::IgnoredToggleActive));
     assert!(backend.is_active());
     assert_eq!(backend.stops.load(Ordering::SeqCst), 0);
     assert_eq!(submap.active_count(), 1);
 
     // 3. Second `ptt-toggle` stops recording, releases submap, and returns Recorded for ASR.
-    let stopped = ptt.toggle(&backend, || {}, |_| {}).await.unwrap();
+    let stopped = ptt
+        .toggle(&backend, || {}, |_| {}, |_, _| {})
+        .await
+        .unwrap();
     match stopped {
-        PttToggleAction::Recorded(rec, _) => assert_eq!(rec.duration_ms, 600),
+        PttToggleAction::Recorded(rec, _, _) => assert_eq!(rec.duration_ms, 600),
         other => panic!(
             "expected Recorded, got {:?}",
             std::mem::discriminant(&other)
@@ -120,8 +170,8 @@ async fn ptt_toggle_state_machine_and_hold_isolation() {
     // Speaking finishes while Hold is active: submap MUST remain active without resetting!
     speaking_guard.release().await;
     assert_eq!(submap.active_count(), 1);
-    let hold_stop = ptt.stop_hold(&backend).await.unwrap();
-    assert!(matches!(hold_stop, PttStopAction::Recorded(ref r, _) if r.duration_ms == 600));
+    let hold_stop = ptt.stop_hold(&backend, |_, _| {}).await.unwrap();
+    assert!(matches!(hold_stop, PttStopAction::Recorded(ref r, _, _) if r.duration_ms == 600));
     assert_eq!(submap.active_count(), 0);
 }
 
@@ -192,7 +242,7 @@ async fn idle_hold_defers_submap_by_min_ptt_duration_to_preserve_ctrl_alt_chords
     assert!(events.lock().unwrap().is_empty());
 
     tokio::time::sleep(Duration::from_millis(15)).await;
-    let stop1 = ptt.stop_hold(&backend).await.unwrap();
+    let stop1 = ptt.stop_hold(&backend, |_, _| {}).await.unwrap();
     assert!(matches!(stop1, PttStopAction::TooShort { duration_ms: 20 }));
 
     // Wait past the 60ms threshold to verify the cancelled timer NEVER fires late.
@@ -230,8 +280,8 @@ async fn idle_hold_defers_submap_by_min_ptt_duration_to_preserve_ctrl_alt_chords
         vec![SubmapCommand::Enter("orca_active".into())]
     );
 
-    let stop2 = ptt.stop_hold(&backend).await.unwrap();
-    assert!(matches!(stop2, PttStopAction::Recorded(ref r, _) if r.duration_ms == 120));
+    let stop2 = ptt.stop_hold(&backend, |_, _| {}).await.unwrap();
+    assert!(matches!(stop2, PttStopAction::Recorded(ref r, _, _) if r.duration_ms == 120));
     assert_eq!(submap.active_count(), 0);
     assert_eq!(
         *events.lock().unwrap(),
@@ -249,7 +299,10 @@ async fn cancel_aborts_active_recording_without_asr_and_resets_submap() {
     let backend = MockCaptureBackend::new(900, 250);
     let asr_calls = AtomicUsize::new(0);
 
-    let started = ptt.toggle(&backend, || {}, |_| {}).await.unwrap();
+    let started = ptt
+        .toggle(&backend, || {}, |_| {}, |_, _| {})
+        .await
+        .unwrap();
     assert!(matches!(started, PttToggleAction::Started));
     assert!(backend.is_active());
     assert_eq!(submap.active_count(), 1);
@@ -283,10 +336,10 @@ async fn min_ptt_duration_silently_discards_short_accidental_taps() {
         .start_hold(&backend, || {}, |_| {}, || {})
         .await
         .unwrap();
-    let res = ptt.stop_hold(&backend).await.unwrap();
+    let res = ptt.stop_hold(&backend, |_, _| {}).await.unwrap();
     match res {
         PttStopAction::TooShort { duration_ms } => assert_eq!(duration_ms, 120),
-        PttStopAction::Recorded(_, _) => {
+        PttStopAction::Recorded(_, _, _) => {
             asr_calls.fetch_add(1, Ordering::SeqCst);
             panic!("120ms tap should not proceed to ASR");
         }
@@ -302,8 +355,8 @@ async fn min_ptt_duration_silently_discards_short_accidental_taps() {
         .start_hold(&backend, || {}, |_| {}, || {})
         .await
         .unwrap();
-    match ptt.stop_hold(&backend).await.unwrap() {
-        PttStopAction::Recorded(rec, _) => {
+    match ptt.stop_hold(&backend, |_, _| {}).await.unwrap() {
+        PttStopAction::Recorded(rec, _, _) => {
             asr_calls.fetch_add(1, Ordering::SeqCst);
             assert_eq!(rec.duration_ms, 300);
         }
@@ -351,8 +404,8 @@ async fn m27_ptt_session_transfers_duck_lease_without_flapping_and_restores_on_d
     assert_eq!(ducker.active_count(), 1);
     assert_eq!(*mock.calls.lock().unwrap(), vec![(1408, 18)]);
 
-    let duck_lease = match ptt.stop_hold(&backend).await.unwrap() {
-        PttStopAction::Recorded(rec, lease) => {
+    let duck_lease = match ptt.stop_hold(&backend, |_, _| {}).await.unwrap() {
+        PttStopAction::Recorded(rec, lease, _) => {
             assert_eq!(rec.duration_ms, 400);
             lease.expect("Recorded must carry active AudioDuckLease")
         }
@@ -377,7 +430,7 @@ async fn m27_ptt_session_transfers_duck_lease_without_flapping_and_restores_on_d
         .unwrap();
     ducker.flush_sync();
     assert!(matches!(
-        ptt.stop_hold(&backend).await.unwrap(),
+        ptt.stop_hold(&backend, |_, _| {}).await.unwrap(),
         PttStopAction::TooShort { .. }
     ));
     ducker.flush_sync();
@@ -386,6 +439,91 @@ async fn m27_ptt_session_transfers_duck_lease_without_flapping_and_restores_on_d
         *mock.calls.lock().unwrap(),
         vec![(1408, 18), (1408, 100), (1408, 18), (1408, 100)]
     );
+}
+
+#[tokio::test]
+async fn conversation_off_before_or_during_echo_decay_prevents_followup_capture() {
+    let slot = Mutex::new(None);
+    let mode = AtomicBool::new(false);
+    let cancel = CancellationToken::new();
+    let shutdown = CancellationToken::new();
+    // An old conversation request may not downgrade to a bare wake after
+    // the mode switch wins the race to registration.
+    assert!(ConversationGuard::register(&slot, &cancel, Some(&mode)).is_none());
+    assert!(slot.lock().unwrap().is_none());
+
+    mode.store(true, Ordering::SeqCst);
+    let waiting = async {
+        let _guard = ConversationGuard::register(&slot, &cancel, Some(&mode)).unwrap();
+        followup_after_decay(Duration::from_secs(30), &cancel, &shutdown, || {
+            mode.load(Ordering::SeqCst)
+        })
+        .await
+    };
+    let off = async {
+        let current = slot.lock().unwrap().clone().unwrap();
+        mode.store(false, Ordering::SeqCst);
+        current.stop(Duration::from_secs(1)).await
+    };
+    let (can_listen, closed) = tokio::join!(biased; waiting, off);
+    assert!(!can_listen);
+    assert!(closed);
+    assert!(slot.lock().unwrap().is_none());
+
+    let fresh = CancellationToken::new();
+    let _clarification = ConversationGuard::register(&slot, &fresh, None).unwrap();
+    assert!(followup_after_decay(Duration::ZERO, &fresh, &shutdown, || true).await);
+    assert!(!followup_after_decay(Duration::ZERO, &fresh, &shutdown, || false).await);
+    shutdown.cancel();
+    assert!(!followup_after_decay(Duration::ZERO, &fresh, &shutdown, || true).await);
+}
+
+#[tokio::test]
+async fn both_off_requests_wait_for_the_same_recorder_and_aborts_release_waiters() {
+    let slot = Arc::new(Mutex::new(None));
+    let started = Arc::new(Notify::new());
+    let task = {
+        let slot = slot.clone();
+        let started = started.clone();
+        tokio::spawn(async move {
+            let cancel = CancellationToken::new();
+            let _guard = ConversationGuard::register(&slot, &cancel, None).unwrap();
+            started.notify_one();
+            // Simulate a stuck recorder during teardown.
+            std::future::pending::<()>().await;
+        })
+    };
+    started.notified().await;
+    let current = slot.lock().unwrap().clone().unwrap();
+    assert!(!current.stop(Duration::ZERO).await);
+    assert!(current.cancel.is_cancelled());
+    let timeout = Duration::from_secs(1);
+    let (one, two, ()) = tokio::join!(biased;
+        current.stop(timeout), current.stop(timeout),
+        async {
+            assert!(!current.closed.is_cancelled());
+            assert!(slot.try_lock().unwrap().is_some());
+            task.abort();
+            assert!(task.await.unwrap_err().is_cancelled());
+        }
+    );
+    assert!(one && two);
+    assert!(slot.lock().unwrap().is_none());
+}
+
+#[tokio::test]
+async fn delayed_off_or_stale_guard_never_cancels_the_next_capture() {
+    let slot = Mutex::new(None);
+    let old = ConversationGuard::register(&slot, &CancellationToken::new(), None).unwrap();
+    let delayed = slot.lock().unwrap().take().unwrap();
+    let next = CancellationToken::new();
+    let new_guard = ConversationGuard::register(&slot, &next, None).unwrap();
+    drop(old);
+    assert!(delayed.stop(Duration::ZERO).await);
+    assert!(!next.is_cancelled());
+    assert!(slot.lock().unwrap().is_some());
+    drop(new_guard);
+    assert!(slot.lock().unwrap().is_none());
 }
 
 #[tokio::test]
@@ -509,7 +647,7 @@ async fn m7a_wake_duck_lease_never_leaks_across_wake_ptt_cancel_and_timeout() {
         "wake -> PTT handoff must not flap volume"
     );
 
-    let _ = ptt.stop_hold(&backend).await.unwrap();
+    let _ = ptt.stop_hold(&backend, |_, _| {}).await.unwrap();
     ducker.flush_sync();
     assert_eq!(ducker.active_count(), 0);
     assert_eq!(submap.active_count(), 0);
@@ -526,7 +664,10 @@ async fn m7a_wake_duck_lease_never_leaks_across_wake_ptt_cancel_and_timeout() {
     ducker.flush_sync();
     assert_eq!(ducker.active_count(), 1);
 
-    let started = ptt.toggle(&backend, || {}, |_| {}).await.unwrap();
+    let started = ptt
+        .toggle(&backend, || {}, |_| {}, |_, _| {})
+        .await
+        .unwrap();
     assert!(matches!(started, PttToggleAction::Started));
     assert_eq!(ducker.active_count(), 2);
     wake_hold.release().await;
@@ -534,7 +675,10 @@ async fn m7a_wake_duck_lease_never_leaks_across_wake_ptt_cancel_and_timeout() {
     assert_eq!(ducker.active_count(), 1);
     assert_eq!(*mock.calls.lock().unwrap(), vec![(1408, 18)]);
 
-    let stopped = ptt.toggle(&backend, || {}, |_| {}).await.unwrap();
+    let stopped = ptt
+        .toggle(&backend, || {}, |_| {}, |_, _| {})
+        .await
+        .unwrap();
     assert!(matches!(stopped, PttToggleAction::TooShort { .. }));
     ducker.flush_sync();
     assert_eq!(ducker.active_count(), 0);

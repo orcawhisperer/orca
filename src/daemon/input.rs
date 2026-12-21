@@ -15,11 +15,13 @@ use orca::audio::{
     AudioDuckLease, AudioDucker, AudioError, AudioManager, PttRecording, PttStopResult,
 };
 use orca::context::{hyprland_reset_submap, hyprland_set_submap};
+use orca::timing::{Stage, TurnTiming};
 use orca::ui_state::UiStatePublisher;
 
 pub(crate) const BARE_WAKE_PROMPT: &str = "Okay, I'm listening — what should I do?";
 
 pub(crate) struct ActiveTurn {
+    pub(crate) timing: TurnTiming,
     pub(crate) id: u64,
     pub(crate) cancel: CancellationToken,
 }
@@ -248,6 +250,7 @@ pub(crate) enum PttSource {
 }
 
 pub(crate) struct ActivePttSession {
+    timing: TurnTiming,
     id: u64,
     source: PttSource,
     submap_guard: Option<SubmapGuard>,
@@ -292,17 +295,17 @@ pub(crate) enum PttStartOutcome {
     AlreadyActive,
 }
 
-pub(crate) enum PttStopAction {
+pub(crate) enum PttStopAction<T> {
     NotActive,
     IgnoredToggleActive,
     TooShort { duration_ms: i64 },
-    Recorded(PttRecording, Option<AudioDuckLease>),
+    Recorded(PttRecording, Option<AudioDuckLease>, T),
 }
 
-pub(crate) enum PttToggleAction {
+pub(crate) enum PttToggleAction<T> {
     Started,
     TooShort { duration_ms: i64 },
-    Recorded(PttRecording, Option<AudioDuckLease>),
+    Recorded(PttRecording, Option<AudioDuckLease>, T),
 }
 
 /// Coordinates Push-to-Talk hold (`PttStart`/`PttStop`), Toggle-Listen (`PttToggle`),
@@ -378,6 +381,8 @@ impl PttSessionManager {
         on_barge_in();
         on_wake_pause(true);
 
+        let timing = TurnTiming::default();
+        timing.mark(Stage::CaptureStart);
         match backend.start().await {
             Ok(()) => {
                 self.active_flag.store(true, Ordering::SeqCst);
@@ -390,6 +395,7 @@ impl PttSessionManager {
                     let task_cancel = cancel.clone();
 
                     *guard = Some(ActivePttSession {
+                        timing,
                         id: session_id,
                         source: PttSource::Hold,
                         submap_guard: None,
@@ -442,6 +448,7 @@ impl PttSessionManager {
                     Ok(PttStartOutcome::StartedDeferred)
                 } else {
                     *guard = Some(ActivePttSession {
+                        timing,
                         id: session_id,
                         source: PttSource::Hold,
                         submap_guard,
@@ -463,132 +470,115 @@ impl PttSessionManager {
         }
     }
 
-    pub(crate) async fn stop_hold<B>(&self, backend: &B) -> Result<PttStopAction, AudioError>
-    where
-        B: CaptureBackend + ?Sized,
-    {
-        let (mut active, stop_res) = {
-            let mut guard = self.session.lock().await;
-            match guard.as_ref() {
-                None => return Ok(PttStopAction::NotActive),
-                Some(active) if active.source == PttSource::Toggle => {
-                    return Ok(PttStopAction::IgnoredToggleActive);
-                }
-                Some(_) => {
-                    let mut active = guard.take().expect("checked Some above");
-                    self.active_flag.store(false, Ordering::SeqCst);
-                    if let Some(cancel) = active.deferred_submap_cancel.take() {
-                        cancel.cancel();
-                    }
-                    let res = backend.stop().await;
-                    (active, res)
-                }
+    // Transfer cancellation ownership before releasing the session lock. A new press
+    // or Escape can then interrupt recognition even while the stop IPC is pending.
+    async fn finish_capture<B: CaptureBackend + ?Sized, T>(
+        &self,
+        backend: &B,
+        mut active: ActivePttSession,
+        on_recorded: impl FnOnce(&mut Option<SubmapGuard>, TurnTiming) -> T,
+    ) -> Result<PttToggleAction<T>, AudioError> {
+        self.active_flag.store(false, Ordering::SeqCst);
+        if let Some(cancel) = active.deferred_submap_cancel.take() {
+            cancel.cancel();
+        }
+        active.timing.mark(Stage::Release);
+        let stopped = backend.stop().await;
+        active.timing.mark(Stage::CaptureStopped);
+        let result = match stopped {
+            Ok(PttStopResult::Recorded(rec))
+                if rec.duration_ms.max(0) as u64 >= self.min_ptt_duration_ms =>
+            {
+                let turn = on_recorded(&mut active.submap_guard, active.timing);
+                Ok(PttToggleAction::Recorded(
+                    rec,
+                    active.duck_lease.take(),
+                    turn,
+                ))
             }
+            Ok(PttStopResult::Recorded(rec)) => Ok(PttToggleAction::TooShort {
+                duration_ms: rec.duration_ms,
+            }),
+            Ok(PttStopResult::TooShort { duration_ms }) => {
+                Ok(PttToggleAction::TooShort { duration_ms })
+            }
+            Err(err) => Err(err),
         };
-
         if let Some(sg) = active.submap_guard.take() {
             sg.release().await;
         }
+        result
+    }
 
-        match stop_res {
-            Ok(PttStopResult::TooShort { duration_ms }) => {
-                drop(active.duck_lease);
+    pub(crate) async fn stop_hold<B: CaptureBackend + ?Sized, T>(
+        &self,
+        backend: &B,
+        on_recorded: impl FnOnce(&mut Option<SubmapGuard>, TurnTiming) -> T,
+    ) -> Result<PttStopAction<T>, AudioError> {
+        let mut guard = self.session.lock().await;
+        if guard
+            .as_ref()
+            .is_some_and(|active| active.source == PttSource::Toggle)
+        {
+            return Ok(PttStopAction::IgnoredToggleActive);
+        }
+        let Some(active) = guard.take() else {
+            return Ok(PttStopAction::NotActive);
+        };
+        match self.finish_capture(backend, active, on_recorded).await? {
+            PttToggleAction::Recorded(rec, lease, turn) => {
+                Ok(PttStopAction::Recorded(rec, lease, turn))
+            }
+            PttToggleAction::TooShort { duration_ms } => {
                 Ok(PttStopAction::TooShort { duration_ms })
             }
-            Ok(PttStopResult::Recorded(rec)) => {
-                if self.min_ptt_duration_ms > 0
-                    && (rec.duration_ms.max(0) as u64) < self.min_ptt_duration_ms
-                {
-                    drop(active.duck_lease);
-                    Ok(PttStopAction::TooShort {
-                        duration_ms: rec.duration_ms,
-                    })
-                } else {
-                    Ok(PttStopAction::Recorded(rec, active.duck_lease.take()))
-                }
-            }
-            Err(err) => {
-                drop(active.duck_lease);
-                Err(err)
-            }
+            PttToggleAction::Started => unreachable!("finish_capture cannot start a session"),
         }
     }
 
-    pub(crate) async fn toggle<B, F1, F2>(
+    pub(crate) async fn toggle<B, F1, F2, T>(
         &self,
         backend: &B,
         on_barge_in: F1,
         on_wake_pause: F2,
-    ) -> Result<PttToggleAction, AudioError>
+        on_recorded: impl FnOnce(&mut Option<SubmapGuard>, TurnTiming) -> T,
+    ) -> Result<PttToggleAction<T>, AudioError>
     where
         B: CaptureBackend + ?Sized,
         F1: FnOnce(),
         F2: Fn(bool),
     {
-        let maybe_stopped = {
-            let mut guard = self.session.lock().await;
-            if let Some(mut active) = guard.take() {
-                self.active_flag.store(false, Ordering::SeqCst);
-                if let Some(cancel) = active.deferred_submap_cancel.take() {
-                    cancel.cancel();
-                }
-                let res = backend.stop().await;
-                Some((active, res))
-            } else {
-                // Idle (or currently speaking): enter Listening immediately (0ms) with <2ms barge-in cancel.
-                let submap_guard = self.submap.enter().await;
-                let duck_lease = self.ducker.acquire();
-                on_barge_in();
-                on_wake_pause(true);
-
-                match backend.start().await {
-                    Ok(()) => {
-                        self.active_flag.store(true, Ordering::SeqCst);
-                        let session_id = self.next_session_id.fetch_add(1, Ordering::Relaxed) + 1;
-                        *guard = Some(ActivePttSession {
-                            id: session_id,
-                            source: PttSource::Toggle,
-                            submap_guard: Some(submap_guard),
-                            duck_lease: Some(duck_lease),
-                            deferred_submap_cancel: None,
-                        });
-                        return Ok(PttToggleAction::Started);
-                    }
-                    Err(err) => {
-                        drop(duck_lease);
-                        on_wake_pause(false);
-                        drop(guard);
-                        submap_guard.release().await;
-                        return Err(err);
-                    }
-                }
-            }
-        };
-
-        let (mut active, stop_res) = maybe_stopped.expect("handled None above");
-        if let Some(sg) = active.submap_guard.take() {
-            sg.release().await;
+        let mut guard = self.session.lock().await;
+        if let Some(active) = guard.take() {
+            return self.finish_capture(backend, active, on_recorded).await;
         }
+        // Idle (or currently speaking): enter Listening immediately (0ms) with <2ms barge-in cancel.
+        let submap_guard = self.submap.enter().await;
+        let duck_lease = self.ducker.acquire();
+        on_barge_in();
+        on_wake_pause(true);
 
-        match stop_res {
-            Ok(PttStopResult::TooShort { duration_ms }) => {
-                drop(active.duck_lease);
-                Ok(PttToggleAction::TooShort { duration_ms })
-            }
-            Ok(PttStopResult::Recorded(rec)) => {
-                if self.min_ptt_duration_ms > 0
-                    && (rec.duration_ms.max(0) as u64) < self.min_ptt_duration_ms
-                {
-                    drop(active.duck_lease);
-                    Ok(PttToggleAction::TooShort {
-                        duration_ms: rec.duration_ms,
-                    })
-                } else {
-                    Ok(PttToggleAction::Recorded(rec, active.duck_lease.take()))
-                }
+        let timing = TurnTiming::default();
+        timing.mark(Stage::CaptureStart);
+        match backend.start().await {
+            Ok(()) => {
+                self.active_flag.store(true, Ordering::SeqCst);
+                let session_id = self.next_session_id.fetch_add(1, Ordering::Relaxed) + 1;
+                *guard = Some(ActivePttSession {
+                    timing,
+                    id: session_id,
+                    source: PttSource::Toggle,
+                    submap_guard: Some(submap_guard),
+                    duck_lease: Some(duck_lease),
+                    deferred_submap_cancel: None,
+                });
+                Ok(PttToggleAction::Started)
             }
             Err(err) => {
-                drop(active.duck_lease);
+                drop(duck_lease);
+                on_wake_pause(false);
+                drop(guard);
+                submap_guard.release().await;
                 Err(err)
             }
         }
@@ -606,6 +596,7 @@ impl PttSessionManager {
             let mut active = guard.take();
             self.active_flag.store(false, Ordering::SeqCst);
             if let Some(ref mut sess) = active {
+                sess.timing.mark(Stage::Cancel);
                 if let Some(cancel) = sess.deferred_submap_cancel.take() {
                     cancel.cancel();
                 }
@@ -618,6 +609,7 @@ impl PttSessionManager {
         };
 
         if let Some(active) = active {
+            active.timing.mark(Stage::CaptureStopped);
             if let Some(sg) = active.submap_guard {
                 sg.release().await;
             }

@@ -421,7 +421,7 @@ impl AsrEngine {
             return Err(AsrError::Timeout(timeout_secs));
         };
 
-        let mut cmd = crate::proc::tokio_command(&self.config.superwhisper_bin);
+        let mut cmd = crate::proc::audio_command(&self.config.superwhisper_bin);
         cmd.args(args)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -452,7 +452,7 @@ impl AsrEngine {
             return None;
         }
         let args = build_status_args();
-        let mut cmd = crate::proc::tokio_command(&self.config.superwhisper_bin);
+        let mut cmd = crate::proc::audio_command(&self.config.superwhisper_bin);
         cmd.args(&args)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -477,7 +477,7 @@ impl AsrEngine {
             return None;
         }
         let args = build_read_args();
-        let mut cmd = crate::proc::tokio_command(&self.config.superwhisper_bin);
+        let mut cmd = crate::proc::audio_command(&self.config.superwhisper_bin);
         cmd.args(&args)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())

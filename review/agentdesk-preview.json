@@ -1,0 +1,22 @@
+{
+  "label": "Orca",
+  "width": 1280,
+  "height": 800,
+  "accent": "#78e1d5",
+  "isolate_dbus": true,
+  "browser_keyring": false,
+  "share_clipboard": false,
+  "start_hidden": false,
+  "preview": false,
+  "idle_stop_minutes": 3,
+  "stop_on_exit": true,
+  "default_role": "inactive",
+  "agents": { "orca-observer": "observe" },
+  "roles": {
+    "inactive": { "allow": [] },
+    "observe": {
+      "description": "Inspect a dedicated test desktop and request a human handover.",
+      "allow": ["screen", "desktop.handover"]
+    }
+  }
+}

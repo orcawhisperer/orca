@@ -20,12 +20,13 @@ use crate::types::{GeminiConfig, RiskClass, RuntimeMode, ToolCall, ToolOrigin, T
 
 use super::browser_exec::{exec_browser_tool, BrowserExecContext};
 use super::desktop::{
-    exec_brightness_adjust, exec_dnd_toggle, exec_get_desktop_status, exec_launch_app,
-    exec_media_control, exec_mic_mute_toggle, exec_nightlight_toggle, exec_open_url,
-    exec_read_clipboard, exec_reminder_list, exec_reminder_set, exec_screenshot_take,
-    exec_system_lock, exec_theme_set, exec_volume_adjust, exec_volume_mute_toggle,
-    exec_window_close_active, exec_window_focus_app, exec_window_move_workspace,
-    exec_window_toggle_fullscreen, exec_workspace_layout_toggle, exec_workspace_switch,
+    exec_brightness_adjust, exec_close_video_player, exec_dnd_toggle, exec_get_desktop_status,
+    exec_launch_app, exec_media_control, exec_mic_mute_toggle, exec_nightlight_toggle,
+    exec_open_url, exec_read_clipboard, exec_reminder_list, exec_reminder_set,
+    exec_screenshot_take, exec_system_lock, exec_theme_set, exec_volume_adjust,
+    exec_volume_mute_toggle, exec_window_close_active, exec_window_focus_app,
+    exec_window_move_workspace, exec_window_press_escape, exec_window_toggle_fullscreen,
+    exec_workspace_layout_toggle, exec_workspace_switch,
 };
 use super::moat_exec::{
     exec_assistant_moat_tool, exec_file_tool, exec_job_tool, exec_screen_inspect_tool,
@@ -41,6 +42,8 @@ pub(super) struct DesktopStatusPrivacy {
 }
 
 struct DesktopExecCtx<'a> {
+    browser: Option<&'a dyn super::BrowserToolBackend>,
+    jobs: Option<&'a crate::types::JobsConfig>,
     privacy_mode: bool,
     screen_inspect_privacy_mode: bool,
     runtime_mode: RuntimeMode,
@@ -104,6 +107,18 @@ impl ActionExecutor {
             };
         };
         let risk = entry.risk;
+        let cancelled = || ToolResult {
+            name: call.name.clone(),
+            args: call.args.clone(),
+            risk,
+            ok: false,
+            exec_ms: 0,
+            summary: "Cancelled.".into(),
+            data: None,
+        };
+        if cancel.is_cancelled() {
+            return cancelled();
+        }
 
         if !is_risk_allowed_for_origin(risk, origin) {
             warn!(
@@ -285,6 +300,10 @@ impl ActionExecutor {
             }
         }
 
+        // Approval can arrive after Escape, a new request or a mode switch.
+        if cancel.is_cancelled() {
+            return cancelled();
+        }
         let res = if self.dry_run {
             execute_tool_dry_run(call, entry)
         } else {
@@ -347,6 +366,8 @@ impl ActionExecutor {
                         .map(|lock| Arc::clone(&*lock.read().unwrap_or_else(|e| e.into_inner())));
 
                     let exec_ctx = DesktopExecCtx {
+                        browser: self.browser_backend.as_deref(),
+                        jobs: self.jobs_cfg.as_ref(),
                         privacy_mode: self.privacy_mode,
                         screen_inspect_privacy_mode: self.screen_inspect_privacy_mode,
                         runtime_mode: self.current_runtime_mode(),
@@ -400,6 +421,8 @@ pub async fn execute_tool(call: &ToolCall) -> ToolResult {
 pub async fn execute_tool_with_privacy(call: &ToolCall, privacy_mode: bool) -> ToolResult {
     let cancel = CancellationToken::new();
     let exec_ctx = DesktopExecCtx {
+        browser: None,
+        jobs: None,
         privacy_mode,
         screen_inspect_privacy_mode: privacy_mode,
         runtime_mode: RuntimeMode::Hybrid,
@@ -448,7 +471,26 @@ async fn execute_tool_internal(
         "workspace_switch" => exec_workspace_switch(&call.args).await,
         "window_move_workspace" => exec_window_move_workspace(&call.args).await,
         "window_focus_app" => exec_window_focus_app(&call.args).await,
-        "window_close_active" => exec_window_close_active().await,
+        "window_close_active" => exec_window_close_active(cancel).await,
+        "window_press_escape" => exec_window_press_escape(cancel).await,
+        "close_video_player" => {
+            let focused = crate::context::read_desktop_context().await;
+            let class = focused.active_window_class.as_deref().unwrap_or_default();
+            let youtube = call
+                .args
+                .get("youtube")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            if cancel.is_cancelled() {
+                Err("Cancelled.".into())
+            } else if crate::router_t0::is_bridged_browser_window_class(class) {
+                super::browser_exec::close_focused_video(ctx.browser, youtube).await
+            } else if youtube || call.args["tab"] == true {
+                Err("Bring the video tab to the front first.".into())
+            } else {
+                exec_close_video_player(cancel).await
+            }
+        }
         "window_toggle_fullscreen" => exec_window_toggle_fullscreen(&call.args).await,
         "workspace_layout_toggle" => exec_workspace_layout_toggle().await,
         "volume_adjust" => exec_volume_adjust(&call.args).await,
@@ -463,6 +505,7 @@ async fn execute_tool_internal(
         "reminder_list" => exec_reminder_list().await,
         "screenshot_take" => exec_screenshot_take(&call.args).await,
         "launch_app" => exec_launch_app(&call.args).await,
+        "project_open" => super::desktop::exec_project_open(&call.args, ctx.jobs).await,
         "open_url" => exec_open_url(&call.args).await,
         "system_lock" => exec_system_lock().await,
         "get_desktop_status" => exec_get_desktop_status(&call.args, ctx.ctx_privacy).await,

@@ -13,6 +13,8 @@
 //!   optional low-res screenshot safety verification, and Polkit-style A2UI `ApprovalOverlay` gating.
 
 pub mod bridge;
+mod composer;
+pub(crate) use composer::{with_post_context, PostOutcome};
 pub mod goal_machine;
 pub mod goal_runner;
 pub mod guard;
@@ -61,11 +63,11 @@ pub use protocol::{
     BrowserTabControlResult, CheckFreshRequest, CheckFreshResult, ClickBadgeResult, CloseTabResult,
     CopyPageResult, ExtractTextResult, FocusTabResult, HideBadgesResult, IncomingBridgeMessage,
     InspectBadgeResult, InstallNativeHostReport, ListTabsResult, NavigateResult,
-    OutgoingRpcEnvelope, RpcErrorPayload, RpcRequestPayload, SetIndicatorResult, ShowBadgesResult,
-    SingleTabResult, SnapshotAction, SwitchTabResult, ViewportInfo, CANONICAL_EXTENSION_ID,
-    DEFAULT_EXTRACT_TEXT_MAX_CHARS, DEFAULT_MAX_ELEMENTS, DEFAULT_MAX_TEXT_CHARS,
-    DEFAULT_NAVIGATE_WAIT_MS, MAX_SOCKET_LINE_BYTES, NATIVE_HOST_NAME, ORCA_EXPECTED_EXTENSION_ID,
-    PROTOCOL_VERSION,
+    OutgoingRpcEnvelope, PostReview, RpcErrorPayload, RpcRequestPayload, SetIndicatorResult,
+    ShowBadgesResult, SingleTabResult, SnapshotAction, SwitchTabResult, ViewportInfo,
+    CANONICAL_EXTENSION_ID, DEFAULT_EXTRACT_TEXT_MAX_CHARS, DEFAULT_MAX_ELEMENTS,
+    DEFAULT_MAX_TEXT_CHARS, DEFAULT_NAVIGATE_WAIT_MS, MAX_SOCKET_LINE_BYTES, NATIVE_HOST_NAME,
+    ORCA_EXPECTED_EXTENSION_ID, PROTOCOL_VERSION,
 };
 
 use bridge::{BrowserStateInner, StatusCallback};
@@ -170,6 +172,7 @@ pub struct BrowserManager {
     on_status_change: Option<StatusCallback>,
     on_activity_change: Arc<Mutex<Option<ActivityCallback>>>,
     privacy_mode: Arc<AtomicBool>,
+    post_attempts: composer::PostAttempts,
 }
 
 impl BrowserManager {
@@ -195,6 +198,7 @@ impl BrowserManager {
             on_status_change,
             on_activity_change: Arc::new(Mutex::new(None)),
             privacy_mode: Arc::new(AtomicBool::new(false)),
+            post_attempts: composer::PostAttempts::default(),
         }
     }
 
@@ -434,9 +438,30 @@ impl BrowserManager {
         include_screenshot: bool,
         cancel: &CancellationToken,
     ) -> Result<BrowserSnapshot, BrowserError> {
+        self.snapshot_for_job(
+            tab_id,
+            max_elements,
+            max_text_chars,
+            include_screenshot,
+            None,
+            cancel,
+        )
+        .await
+    }
+
+    async fn snapshot_for_job(
+        &self,
+        tab_id: Option<i64>,
+        max_elements: usize,
+        max_text_chars: usize,
+        include_screenshot: bool,
+        watch_job: Option<&str>,
+        cancel: &CancellationToken,
+    ) -> Result<BrowserSnapshot, BrowserError> {
         let val = self
             .send_rpc(
                 RpcRequestPayload::Snapshot {
+                    watch_job: watch_job.map(str::to_owned),
                     tab_id,
                     max_elements: max_elements.clamp(1, 200),
                     max_text_chars: max_text_chars.min(20_000),
@@ -614,6 +639,7 @@ impl BrowserManager {
                 ))
             })?;
             let req = BrowserApprovalRequest {
+                post_review: None,
                 tab_id: inspected.tab_id,
                 origin: inspected.origin.clone(),
                 action_summary: format!("Click badge #{num}: {}", inspected.label.trim()),
@@ -954,6 +980,24 @@ impl BrowserManager {
                 stale: false,
             })?;
 
+        let video_display = matches!(
+            canon_action,
+            "fullscreen" | "exit_fullscreen" | "toggle_fullscreen"
+        );
+        if video_display
+            && self.status().hello.is_some_and(|hello| {
+                !hello
+                    .capabilities
+                    .iter()
+                    .any(|name| name == "youtube_player_fullscreen")
+            })
+        {
+            return Err(BrowserError::Rpc {
+                code: "unsupported_action".into(),
+                message: "Reload the Orca Browser Bridge extension on your browser's extensions page to enable video fullscreen.".into(),
+                stale: false,
+            });
+        }
         if let Some(tid) = tab_id {
             return self
                 .send_media_control_rpc(Some(tid), canon_action, clean_value, cancel)
@@ -971,9 +1015,17 @@ impl BrowserManager {
                 }
                 let match_score = tab_query_match_score(&tab, &needle, extra_hosts);
 
+                // A title or URL mentioning a video site must never steal focus.
+                if video_display && !extra_hosts.is_empty() && match_score != 4 {
+                    continue;
+                }
                 if match_score > 0 {
                     // Rank strictly by match_score first; break ties by audible, then active.
-                    let rank = (match_score, tab.audible, tab.active);
+                    let rank = if video_display {
+                        (match_score, tab.active, tab.audible)
+                    } else {
+                        (match_score, tab.audible, tab.active)
+                    };
                     candidates.push((rank, tab));
                 }
             }
@@ -1006,6 +1058,12 @@ impl BrowserManager {
             }));
         }
 
+        // Don't switch to an arbitrary audible tab for "make this video fullscreen".
+        if video_display {
+            return self
+                .send_media_control_rpc(None, canon_action, clean_value, cancel)
+                .await;
+        }
         // Neither `tab_id` nor `tab_query` supplied: try active tab first, falling back cleanly
         // to any open audible HTTP(S) tab if the active tab has no media (`target_not_found`) or
         // is a restricted internal browser page.
@@ -1063,6 +1121,32 @@ impl BrowserManager {
         bypass_cache: bool,
         cancel: &CancellationToken,
     ) -> Result<BrowserTabControlResult, BrowserError> {
+        // Internal only. Normal browser_tab_control validation never accepts
+        // this operation or a model-supplied target for it.
+        if matches!(action, "close_video" | "close_youtube_video") {
+            if tab_id.is_some() || tab_query.is_some() || force_pinned || bypass_cache {
+                return Err(BrowserError::Rpc {
+                    code: "invalid_request".into(),
+                    message: "Only the focused video can be closed.".into(),
+                    stale: false,
+                });
+            }
+            if !self.status().hello.is_some_and(|hello| {
+                hello
+                    .capabilities
+                    .iter()
+                    .any(|name| name == "focused_video_close")
+            }) {
+                return Err(BrowserError::Rpc {
+                    code: "unsupported_action".into(),
+                    message: "Reload the Orca Browser Bridge extension for video controls.".into(),
+                    stale: false,
+                });
+            }
+            return self
+                .tab_control_resolved(action, None, false, false, None, cancel)
+                .await;
+        }
         let canon_action =
             validate_browser_tab_control_action(action).map_err(|message| BrowserError::Rpc {
                 code: "invalid_request".to_string(),
@@ -1118,9 +1202,30 @@ impl BrowserManager {
             None
         };
 
+        self.tab_control_resolved(
+            canon_action,
+            resolved_tab_id,
+            force_pinned,
+            bypass_cache,
+            None,
+            cancel,
+        )
+        .await
+    }
+
+    async fn tab_control_resolved(
+        &self,
+        canon_action: &str,
+        resolved_tab_id: Option<i64>,
+        force_pinned: bool,
+        bypass_cache: bool,
+        watch_job: Option<&str>,
+        cancel: &CancellationToken,
+    ) -> Result<BrowserTabControlResult, BrowserError> {
         let val = self
             .send_rpc(
                 RpcRequestPayload::TabControl {
+                    watch_job: watch_job.map(str::to_owned),
                     action: canon_action.to_string(),
                     tab_id: resolved_tab_id,
                     force_pinned,
@@ -1152,7 +1257,12 @@ impl BrowserManager {
         }
         if matches!(
             canon_action,
-            "close_tab" | "go_back" | "go_forward" | "reload_tab"
+            "close_video"
+                | "close_youtube_video"
+                | "close_tab"
+                | "go_back"
+                | "go_forward"
+                | "reload_tab"
         ) {
             self.inner
                 .lock()

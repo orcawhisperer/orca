@@ -37,7 +37,11 @@ cargo fmt --all -- --check
 cargo clippy --all-targets -- -D warnings
 RUSTDOCFLAGS="-D warnings" cargo doc --no-deps
 ORCA_REQUIRE_BWRAP_TESTS=1 cargo test --all-targets
+cargo build --locked --bins
+python3 review/replay.py
 ```
+
+The [Linux replay](review/replay.py) uses temporary homes, loopback sockets, synthetic recordings and stub launchers. It terminates only the daemons it starts. Run the optional [software benchmark](review/benchmark.py) with `python3 -B review/benchmark.py` on a machine with Kokoro, ONNX Runtime and espeak-ng installed. It writes PCM to a test process and never opens an audio device.
 
 > **Note for restricted container environments:** `src/harness/sandbox.rs` contains **46** sandbox tests, including **15** `bwrap_*` tests (covering live `bubblewrap` namespace isolation, ephemeral `--tmp-overlay` config protection, per-job `SessionStaging` quarantine, and `NoNewPrivileges`-safe `/usr/bin/pasta` loopback isolation). On a standard Linux host with `bubblewrap >= 0.9` and `passt` installed, set `ORCA_REQUIRE_BWRAP_TESTS=1` so namespace tests fail loudly instead of silently skipping. If you are running inside a container or CI runner that restricts unprivileged user namespaces, run `cargo test --all-targets -- --skip harness::sandbox::tests::bwrap_` (all argv-construction, fail-closed, cross-harness isolation, and env-scrub unit tests still execute).
 

@@ -97,6 +97,61 @@ async fn r2_finding_20_t0_file_find_followup_continuity_and_ordinal_pinning() {
     assert_eq!(cached.shown_count, MAX_VISIBLE_FILE_RESULTS_CARD_ITEMS);
     assert_eq!(cached.entries.len(), MAX_VISIBLE_FILE_RESULTS_CARD_ITEMS);
 
+    // Direct selections consume only the current visible list. No model required.
+    for (phrase, index) in [
+        ("open the first one", 0),
+        ("could you open the second file?", 1),
+        ("open number three", 2),
+        ("play the last one", 4),
+    ] {
+        let mut selections = cache.clone();
+        let pick = take_file_pick_at(&session, &mut selections, phrase, t0_now);
+        let Some(RouterDecision::Action {
+            tool_call: pick, ..
+        }) = pick
+        else {
+            panic!("no direct selection for {phrase}");
+        };
+        assert_eq!(pick.name, "file_open");
+        assert_eq!(pick.args["path"], cached.entries[index].display_path);
+        assert!(take_file_pick_at(&session, &mut selections, phrase, t0_now).is_none());
+    }
+    let mut selections = cache.clone();
+    for phrase in [
+        "don't open the first one",
+        "open the first one or the second one",
+    ] {
+        assert!(take_file_pick_at(&session, &mut selections, phrase, t0_now).is_none());
+        assert!(selections.is_some());
+    }
+    let expired = t0_now + Duration::from_secs(21);
+    assert!(matches!(
+        take_file_pick_at(&session, &mut selections, "open the last one", expired),
+        Some(RouterDecision::DirectReply { .. })
+    ));
+    assert!(selections.is_none());
+    let mut stale = cache.clone();
+    stale.as_mut().unwrap().thread_id = "old".into();
+    assert!(matches!(
+        take_file_pick_at(&session, &mut stale, "open the last one", t0_now),
+        Some(RouterDecision::DirectReply { .. })
+    ));
+    assert!(stale.is_none());
+
+    let mut replaced = cache.clone();
+    let mut no_results = tool_result.clone();
+    no_results.data = Some(serde_json::json!({"hits": []}));
+    assert!(record_t0_file_find_context_at(
+        &mut session,
+        &mut replaced,
+        "find a different file",
+        &tool_call,
+        &no_results,
+        t0_now
+    )
+    .is_none());
+    assert!(replaced.is_none());
+
     // Turn 2: Immediate follow-up "play the first one" MUST continue thread (NOT NewTopic!),
     // inject sanitized `<recent_file_search>` context, and pin #1 in `LlmTurnPolicy`!
     let t1_now = t0_now + Duration::from_secs(3);
@@ -796,6 +851,7 @@ async fn live_brain_and_glow_swap_updates_runtime_proxy_ui_state_and_config_atom
         .commit_llm_turn("thread-before-swap", "hello", "hi there");
     assert_eq!(session.lock().unwrap().active_thread_turns(), 1);
     let last_file_results = Arc::new(Mutex::new(Some(RecentFileSearchContext {
+        offer: None,
         thread_id: "thread-before-swap".to_string(),
         query: "notes".to_string(),
         kind: None,
@@ -877,7 +933,7 @@ async fn live_brain_and_glow_swap_updates_runtime_proxy_ui_state_and_config_atom
             assert_eq!(model, "claude-haiku-5-5");
             assert_eq!(label, "Claude Haiku 5.5");
             assert!(configured);
-            assert_eq!(options.len(), 4);
+            assert_eq!(options.len(), 5);
             assert!(options[0].available); // Gemini
             assert!(options[1].available); // Haiku
             assert!(options[2].available); // Sonnet
@@ -918,7 +974,7 @@ async fn live_brain_and_glow_swap_updates_runtime_proxy_ui_state_and_config_atom
     assert_eq!(snap.brain_label.as_deref(), Some("Claude Haiku 5.5"));
     assert_eq!(snap.runtime_mode_label, "Hybrid · Claude Haiku 5.5");
     assert_eq!(snap.model_id.as_deref(), Some("claude-haiku-5-5"));
-    assert_eq!(snap.brain_options.len(), 4);
+    assert_eq!(snap.brain_options.len(), 5);
     assert_eq!(snap.active_thread_turns, 0);
     assert_eq!(snap.discourse_mode, None);
 
@@ -1034,9 +1090,9 @@ async fn live_brain_and_glow_swap_updates_runtime_proxy_ui_state_and_config_atom
         GlowMode::Edge
     );
 
-    // 5. `build_brain_options` exposes all 4 curated presets in stable order.
+    // 5. `build_brain_options` exposes all 5 curated presets in stable order.
     let default_opts = build_brain_options(&Config::default());
-    assert_eq!(default_opts.len(), 4);
+    assert_eq!(default_opts.len(), 5);
     assert_eq!(
         default_opts
             .iter()
@@ -1047,6 +1103,7 @@ async fn live_brain_and_glow_swap_updates_runtime_proxy_ui_state_and_config_atom
             ("anthropic", "claude-haiku-5-5"),
             ("anthropic", "claude-sonnet-5-5"),
             ("openai", "gpt-6-luna"),
+            ("gemini", "gemini-helium"),
         ]
     );
 
@@ -1135,6 +1192,7 @@ async fn live_runtime_mode_swap_enforces_zero_cloud_in_local_mode_and_persists_a
     //    and updates ui_state.json cleanly.
     let local_resp = swap_runtime_mode_live_with_env(
         SwapRuntimeModeLiveCtx {
+            on_change: &|| {},
             brain_runtime: &brain_runtime,
             live_config: &live_config,
             runtime_mode: &runtime_mode_atomic,
@@ -1273,6 +1331,7 @@ async fn live_runtime_mode_swap_enforces_zero_cloud_in_local_mode_and_persists_a
     }
     let cloud_err = swap_runtime_mode_live_with_env(
         SwapRuntimeModeLiveCtx {
+            on_change: &|| {},
             brain_runtime: &brain_runtime,
             live_config: &live_config,
             runtime_mode: &runtime_mode_atomic,
@@ -1297,6 +1356,7 @@ async fn live_runtime_mode_swap_enforces_zero_cloud_in_local_mode_and_persists_a
     // 3. Switch Local -> Hybrid restores configured Anthropic brain and re-enables DecisionGate!
     let hybrid_resp = swap_runtime_mode_live_with_env(
         SwapRuntimeModeLiveCtx {
+            on_change: &|| {},
             brain_runtime: &brain_runtime,
             live_config: &live_config,
             runtime_mode: &runtime_mode_atomic,
@@ -1335,6 +1395,7 @@ async fn live_runtime_mode_swap_enforces_zero_cloud_in_local_mode_and_persists_a
         .commit_llm_turn("thread-keep", "hi", "hello");
     let cloud_resp = swap_runtime_mode_live_with_env(
         SwapRuntimeModeLiveCtx {
+            on_change: &|| {},
             brain_runtime: &brain_runtime,
             live_config: &live_config,
             runtime_mode: &runtime_mode_atomic,

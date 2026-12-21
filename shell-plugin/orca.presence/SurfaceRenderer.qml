@@ -13,7 +13,7 @@ import "Model.js" as Model
 //   card, column, row, text, badge, key_value, code_block, divider, button,
 //   progress_bar, metric_tile, list_row, copy_button.
 // - Strictly static declarative QML components with zero dynamic QML
-//   evaluation and 100% PlainText.qml for all displayed text.
+//   evaluation. Only plain text, including selectable review fields.
 // - Unknown component types are safely ignored.
 // - Recursion depth (<= 6) and total component count (<= 64) are enforced in
 //   Model.js before rendering and guarded again here.
@@ -37,6 +37,9 @@ Item {
   property string copiedLabel: "Copied!"
   property bool compact: false
   property bool interactive: true
+  property Item reviewKeys: null
+  property bool browserReview: false
+  readonly property bool reviewing: !!surface && surface.placement === "overlay"
   // Optional external dispatcher (e.g. Panel.qml runtimeHelpers Process) so
   // Repeater teardown when a card is consumed mid-flight never kills orca-ctl.
   property var externalDispatcher: null
@@ -226,9 +229,10 @@ Item {
       width: hostWidth
       implicitWidth: hostWidth
       implicitHeight: cardInnerCol.implicitHeight + padY * 2 + borderTop + borderBottom
-      radius: Style.cornerRadius
+      radius: root.browserReview ? Style.space(13) : Style.cornerRadius
       color: Style.normalFillFor(root.foregroundColor, root.accentColor)
-      borderSpec: Border.controlSpec("normal", root.foregroundColor, root.accentColor)
+      borderSpec: root.browserReview ? Border.flat(Util.alpha(root.foregroundColor, 0.16), 1)
+        : Border.controlSpec("normal", root.foregroundColor, root.accentColor)
 
       Column {
         id: cardInnerCol
@@ -392,8 +396,22 @@ Item {
   }
 
   // ------------------------------------------------------------------
-  // 4. text (strictly PlainText.qml)
+  // 4. Read-only plain text. Selection in the review window must leave
+  // Escape and the armed action hotkeys with the approval handler.
   // ------------------------------------------------------------------
+  component ReviewText: TextEdit {
+    textFormat: TextEdit.PlainText
+    readOnly: true
+    selectByMouse: root.reviewing
+    activeFocusOnPress: root.reviewing
+    activeFocusOnTab: false
+    persistentSelection: true
+    wrapMode: TextEdit.Wrap
+    selectionColor: Util.alpha(root.accentColor, 0.35)
+    selectedTextColor: root.foregroundColor
+    Keys.forwardTo: root.reviewKeys ? [root.reviewKeys] : []
+  }
+
   Component {
     id: textComp
 
@@ -402,11 +420,12 @@ Item {
       readonly property var node: parent ? parent.nodeData : null
       readonly property bool inRow: parent ? parent.inFlowRow === true : false
       readonly property real hostWidth: parent ? parent.availableWidth : 0
+      readonly property int textSize: root.browserReview ? Style.font.title : (root.compact ? Style.font.bodySmall : Style.font.body)
 
       TextMetrics {
         id: textMetrics
         font.family: root.fontFamily
-        font.pixelSize: root.compact ? Style.font.bodySmall : Style.font.body
+        font.pixelSize: textWrap.textSize
         font.bold: !!textWrap.node && textWrap.node.weight === "bold"
         text: textWrap.node ? textWrap.node.text : ""
       }
@@ -419,15 +438,14 @@ Item {
       implicitWidth: targetW
       implicitHeight: labelText.implicitHeight
 
-      PlainText {
+      ReviewText {
         id: labelText
         width: textWrap.targetW
         text: textWrap.node ? textWrap.node.text : ""
         color: root.toneColor(textWrap.node ? textWrap.node.tone : "default")
         font.family: root.fontFamily
-        font.pixelSize: root.compact ? Style.font.bodySmall : Style.font.body
+        font.pixelSize: textWrap.textSize
         font.bold: !!textWrap.node && textWrap.node.weight === "bold"
-        wrapMode: Text.WordWrap
       }
     }
   }
@@ -515,20 +533,18 @@ Item {
           font.family: root.fontFamily
           font.pixelSize: root.compact ? Style.font.caption : Style.font.bodySmall
           font.bold: true
-          elide: Text.ElideRight
-          maximumLineCount: 1
+          wrapMode: Text.Wrap
+          maximumLineCount: root.reviewing ? 12 : 1
+          elide: root.reviewing ? Text.ElideNone : Text.ElideRight
         }
 
-        PlainText {
+        ReviewText {
           id: kvVal
           width: kvWrap.valW
           text: kvWrap.node ? kvWrap.node.value : ""
           color: root.foregroundColor
           font.family: root.fontFamily
-          font.pixelSize: root.compact ? Style.font.caption : Style.font.bodySmall
-          wrapMode: Text.WordWrap
-          maximumLineCount: 3
-          elide: Text.ElideRight
+          font.pixelSize: root.reviewing ? Style.font.body : (root.compact ? Style.font.caption : Style.font.bodySmall)
         }
       }
     }
@@ -634,16 +650,17 @@ Item {
       readonly property bool isPendingThis: root.effectiveBusy && root.effectivePendingActionId === actionId
       readonly property bool isEnabled: root.interactive && !root.effectiveBusy && actionId !== ""
 
-      readonly property color fgColor: isPrimary
+      readonly property bool solid: isPrimary && root.browserReview
+      readonly property color fgColor: solid ? root.backgroundColor : isPrimary
         ? root.accentColor
         : (isDanger ? root.urgentColor : root.foregroundColor)
-      readonly property color idleFill: isPrimary
+      readonly property color idleFill: solid ? root.accentColor : isPrimary
         ? Util.alpha(root.accentColor, 0.18)
         : (isDanger ? Util.alpha(root.urgentColor, 0.15) : (isGhost ? "transparent" : Style.normalFillFor(root.foregroundColor, root.accentColor)))
-      readonly property color hoverFill: isPrimary
+      readonly property color hoverFill: solid ? Util.mix(root.accentColor, root.foregroundColor, 0.22) : isPrimary
         ? Util.alpha(root.accentColor, 0.28)
         : (isDanger ? Util.alpha(root.urgentColor, 0.25) : Style.hoverFillFor(root.foregroundColor, root.accentColor))
-      readonly property color pressFill: isPrimary
+      readonly property color pressFill: solid ? Util.mix(root.accentColor, root.backgroundColor, 0.16) : isPrimary
         ? Util.alpha(root.accentColor, 0.36)
         : (isDanger ? Util.alpha(root.urgentColor, 0.34) : Style.pressedFillFor(root.foregroundColor, root.accentColor))
       readonly property var btnBorder: isPrimary
@@ -655,7 +672,8 @@ Item {
             : Border.controlSpec(btnMouse.containsMouse ? "hover-cursor" : "normal", root.foregroundColor, root.accentColor)))
 
       readonly property real padX: root.compact ? Style.space(9) : Style.space(12)
-      readonly property real padY: root.compact ? Style.space(5) : Style.space(7)
+      readonly property real padY: root.browserReview ? Style.space(10) : (root.compact ? Style.space(5) : Style.space(7))
+      readonly property int labelSize: root.browserReview ? Style.font.body : (root.compact ? Style.font.caption : Style.font.bodySmall)
       readonly property real keycapReserve: hotkeyText !== "" ? (hotkeyMetrics.advanceWidth + Style.space(16)) : 0
       readonly property real maxLabelW: Math.max(Style.space(28), hostWidth - padX * 2 - keycapReserve - Style.space(4))
       readonly property real desiredLabelW: Math.min(Math.ceil(btnLabelMetrics.advanceWidth) + 2, maxLabelW)
@@ -663,7 +681,7 @@ Item {
       TextMetrics {
         id: btnLabelMetrics
         font.family: root.fontFamily
-        font.pixelSize: root.compact ? Style.font.caption : Style.font.bodySmall
+        font.pixelSize: btnWrap.labelSize
         font.bold: btnWrap.isPrimary || btnWrap.isDanger
         text: btnWrap.node ? btnWrap.node.label : ""
       }
@@ -680,12 +698,16 @@ Item {
 
       Ui.BorderSurface {
         id: btnSurface
+        Accessible.role: Accessible.Button
+        Accessible.name: btnLabel.text
+        Accessible.description: btnWrap.hotkeyText
+        Accessible.onPressAction: if (btnWrap.isEnabled) root.triggerAction(btnWrap.actionId)
         anchors.left: parent.left
         anchors.verticalCenter: parent.verticalCenter
         width: btnWrap.implicitWidth
         implicitWidth: Math.ceil(btnRow.implicitWidth + btnWrap.padX * 2 + borderLeft + borderRight)
         implicitHeight: Math.ceil(btnRow.implicitHeight + btnWrap.padY * 2 + borderTop + borderBottom)
-        radius: Style.cornerRadius
+        radius: root.browserReview ? Style.space(11) : Style.cornerRadius
         opacity: btnWrap.isEnabled ? 1.0 : (btnWrap.isPendingThis ? 0.72 : 0.45)
         color: !btnWrap.isEnabled
           ? btnWrap.idleFill
@@ -717,7 +739,7 @@ Item {
             text: btnWrap.node ? btnWrap.node.label : ""
             color: btnWrap.fgColor
             font.family: root.fontFamily
-            font.pixelSize: root.compact ? Style.font.caption : Style.font.bodySmall
+            font.pixelSize: btnWrap.labelSize
             font.bold: btnWrap.isPrimary || btnWrap.isDanger
             elide: Text.ElideRight
             maximumLineCount: 1

@@ -350,7 +350,7 @@ async fn write_and_flush(stdin: &mut ChildStdin, bytes: &[u8]) -> Result<(), std
     stdin.flush().await
 }
 
-/// Safe no-op / log-only TTS engine used when no local neural TTS model is downloaded yet.
+/// Silent TTS engine used when no local neural TTS model is downloaded yet.
 /// Ensures `orcad` and `orca-ctl ask` stay completely functional out of the box.
 #[derive(Debug, Default, Clone)]
 pub struct NoopTtsEngine;
@@ -371,11 +371,8 @@ impl TtsEngine for NoopTtsEngine {
         PIPER_DEFAULT_SAMPLE_RATE_HZ
     }
 
-    async fn synthesize(&self, text: &str) -> Result<TtsAudio, TtsError> {
-        let trimmed = text.trim();
-        if !trimmed.is_empty() {
-            info!(reply = %trimmed, "TTS [noop]: spoken reply logged");
-        }
+    async fn synthesize(&self, _text: &str) -> Result<TtsAudio, TtsError> {
+        // Speech may contain private data already redacted from the UI and ledger.
         Ok(TtsAudio {
             pcm_i16: Vec::new(),
             sample_rate_hz: PIPER_DEFAULT_SAMPLE_RATE_HZ,

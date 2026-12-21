@@ -191,11 +191,16 @@ impl BidiSetup {
 
         setup.insert("inputAudioTranscription".to_string(), json!({}));
         setup.insert("outputAudioTranscription".to_string(), json!({}));
+        // Retain short, quiet lead-ins and tolerate a pause between clauses.
+        // Explicit PTT audioStreamEnd still flushes without waiting for silence.
         setup.insert(
             "realtimeInputConfig".to_string(),
             json!({
                 "automaticActivityDetection": {
-                    "disabled": false
+                    "disabled": false,
+                    "prefixPaddingMs": 300,
+                    "endOfSpeechSensitivity": "END_SENSITIVITY_LOW",
+                    "silenceDurationMs": 900
                 }
             }),
         );
@@ -400,9 +405,23 @@ impl BidiFunctionResponse {
     ) -> Self {
         let mut payload = Map::new();
         payload.insert("ok".to_string(), Value::Bool(result.ok));
-        payload.insert("output".to_string(), Value::String(result.summary.clone()));
-        if let Some(ref data) = result.data {
-            payload.insert("data".to_string(), data.clone());
+        let field_failed = result.name == "browser_act" && !result.ok
+            && result.data.as_ref().is_some_and(|data|
+                data["status"] == "blocked" && data["steps"] == 0
+                && data["aborted_injection"] == false && data["approval_requested"] == false
+                && data["summary"].as_str().is_some_and(|s|
+                    s.contains("Stopped: rejected invalid browser step (type_text target")
+                    || s.contains("Stopped: rejected invalid browser step (conflicting 'type_text_target'")));
+        if field_failed {
+            // No valid target, no action and no permission decision. Keep raw
+            // page content out of the conversation in this case.
+            payload.insert("output".into(), Value::String(
+                "I couldn't identify the text field. Nothing was typed or submitted. Ask the user to open the composer and try again.".into()));
+        } else {
+            payload.insert("output".to_string(), Value::String(result.summary.clone()));
+            if let Some(ref data) = result.data {
+                payload.insert("data".to_string(), data.clone());
+            }
         }
         let effective_scheduling = if thinking_level.is_deeper_thinking() {
             None
@@ -901,8 +920,13 @@ mod tests {
         assert_eq!(min_json["setup"]["inputAudioTranscription"], json!({}));
         assert_eq!(min_json["setup"]["outputAudioTranscription"], json!({}));
         assert_eq!(
-            min_json["setup"]["realtimeInputConfig"]["automaticActivityDetection"]["disabled"],
-            false
+            min_json["setup"]["realtimeInputConfig"]["automaticActivityDetection"],
+            json!({
+                "disabled": false,
+                "prefixPaddingMs": 300,
+                "endOfSpeechSensitivity": "END_SENSITIVITY_LOW",
+                "silenceDurationMs": 900
+            })
         );
 
         let decls = min_json["setup"]["tools"][0]["functionDeclarations"]
@@ -1014,6 +1038,32 @@ mod tests {
                 "scheduling leaked in {level:?} mode"
             );
         }
+    }
+
+    #[test]
+    fn invalid_composer_reports_no_action_without_exposing_the_page() {
+        let mut result = ToolResult {
+            name: "browser_act".into(),
+            args: json!({}),
+            risk: RiskClass::Safe,
+            ok: false,
+            exec_ms: 2,
+            summary: "blocked".into(),
+            data: Some(json!({"status":"blocked", "steps":0,
+                "approval_requested":false,"aborted_injection":false,"final_title":"private title",
+                "summary":"Stopped: rejected invalid browser step (type_text target '25' is not in current snapshot allowlist)."})),
+        };
+        let response = |r: &ToolResult| {
+            BidiFunctionResponse::from_tool_result("call", r, LiveThinkingLevel::Minimal, None)
+                .response
+        };
+        assert!(response(&result)["output"]
+            .as_str()
+            .unwrap()
+            .contains("Nothing was typed"));
+        assert!(response(&result).get("data").is_none());
+        result.data.as_mut().unwrap()["approval_requested"] = json!(true);
+        assert_eq!(response(&result)["output"], "blocked");
     }
 
     #[test]

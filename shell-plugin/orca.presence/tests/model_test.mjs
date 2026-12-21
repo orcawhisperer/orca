@@ -11,6 +11,25 @@ const modelSrc = fs
 const ctx = vm.createContext({});
 vm.runInContext(modelSrc, ctx);
 
+const draft = "Beta on Friday 👋\nTwo lines, one draft.";
+const threadWire = (post_draft, remaining_ms = 60000) =>
+  JSON.stringify({kind: "thread", post_draft, remaining_ms, turns: 2});
+assert.equal(ctx.readLiveThread(threadWire(draft), 1000, 1250).draft, draft);
+assert.equal(ctx.readLiveThread(threadWire(draft), 1000, 1250).until, 61000);
+assert.equal(ctx.readLiveThread(threadWire(null), 1000, 1250).draft, "");
+for (const bad of ["{", threadWire(draft, 0), threadWire("a".repeat(1201)), threadWire("bad\u202etext"),
+    threadWire("two\rparts"), threadWire(["unexpected"]), threadWire(draft, 150)]) {
+  assert.equal(ctx.readLiveThread(bad, 1000, 1250), null);
+}
+assert.equal(ctx.formatThreadTime(301), "5:01");
+assert.equal(ctx.formatThreadTime(6), "0:06");
+const check = (name, status) => ({name, status, summary: name, issues: []});
+const checks = ctx.parseSetupChecks(JSON.stringify({checks: [
+  check("OK", "pass"), check("Outdated", "warn"), check("Disconnected", "fail")
+]}));
+assert.equal(checks.map(row => row.label).join(","), "Disconnected,Outdated,OK");
+assert.equal(ctx.parseSetupChecks('{"checks":[{"status":"unknown"}]}').length, 0);
+assert.equal(ctx.parseSetupChecks("not json").length, 0);
 // 1. Markup neutralization for shared Omarchy components & tooltips
 const malicious = '<img src="https://example.invalid/x"><b>bold</b>';
 const sanitized = ctx.sanitizeForSharedUi(malicious, 180);
@@ -327,6 +346,23 @@ const badgeNode = cardNode.children[2];
 assert.equal(badgeNode.type, "badge");
 assert.equal(badgeNode.label.length, 32, "badge label caps at 32 chars");
 assert.equal(badgeNode.label.includes("<img src="), true);
+
+// A browser approval shows the actual payload, including literal markup,
+// line breaks, emoji, long unbroken words and mixed scripts.
+const reviewPayload = "Beta & <b>news</b> 🌊\r\nनमस्ते\n" + "x".repeat(274);
+const parsedReview = ctx.parseA2UiSurface({
+  ...approvalOverlayPayload,
+  components: [
+    { type: "text", text: reviewPayload + "\u202e\x00" },
+    { type: "text", text: "🚀".repeat(320) },
+    { type: "text", text: "🚀".repeat(321) },
+    { type: "key_value", key: "Account", value: "@" + "🍃".repeat(239) }
+  ],
+}, "overlay");
+assert.equal(parsedReview.components[0].text, reviewPayload.replace("\r\n", "\n"));
+assert.equal(parsedReview.components[1].text, "🚀".repeat(320));
+assert.equal(parsedReview.components[2].text, "🚀".repeat(319) + "…");
+assert.equal(parsedReview.components[3].value, "@" + "🍃".repeat(239));
 
 const codeNode = rootCol.children[1];
 assert.equal(codeNode.type, "code_block");
@@ -967,6 +1003,31 @@ assert.equal(ctx.pillVisible({ state: "speaking", browser_activity: "" }), true)
 assert.equal(ctx.pillVisible({ state: "transcribing", browser_activity: "" }), true);
 assert.equal(ctx.pillVisible({ state: "bogus", browser_activity: "" }), false);
 
+assert.equal(ctx.voiceCaption(null), "");
+assert.equal(ctx.voiceCaption(" Hello   there. "), "Hello there.");
+const longReply = "Something worth saying. ".repeat(12) + "The final idea.";
+assert.match(ctx.voiceCaption(longReply), /^….*The final idea\.$/);
+assert.ok(ctx.voiceCaption(longReply).length <= 85);
+assert.equal(ctx.voiceActionKey("project_open"), "pill.project");
+assert.equal(ctx.voiceActionKey("browser_media"), "pill.player");
+assert.equal(ctx.voiceActionKey("close_video_player"), "pill.player");
+assert.equal(ctx.voiceActionKey("focused_control"), "pill.focusedControl");
+assert.equal(ctx.voiceActionKey("browser_act"), "pill.browser");
+for (const [activity, key] of [
+  ["Typing in 'alias'…", "pill.typing"], ["Clicking 'Publish now'…", "pill.browser"],
+  ["Selecting 'alias'…", "pill.selecting"], ["Opening example.com…", "pill.opening"],
+  ["Opening the X composer…", "pill.composer"], ["Writing your draft on X…", "pill.drafting"],
+  ["Posting from @demo…", "pill.posting"],
+  ["Scrolling up…", "pill.scrolling"], ["alias", "pill.browser"], [null, "pill.browser"]
+]) {
+  assert.equal(ctx.voiceBrowserKey(activity), key);
+}
+
+assert.equal(ctx.voiceActionKey("system_inspect"), "pill.inspect");
+assert.equal(ctx.voiceActionKey("window_focus_app"), "pill.desktop");
+assert.equal(ctx.voiceActionKey("file_find"), "pill.files");
+assert.equal(ctx.voiceActionKey("other"), "state.toolRunning");
+
 // 7c. Full-duplex conversation mode fields (absent / false / true / non-boolean) + pillVisible
 const duplexAbsent = ctx.parseUiState(JSON.stringify({ version: 1, state: "idle" }));
 assert.equal(duplexAbsent.conversation_mode, false, "absent conversation_mode defaults to false");
@@ -1077,7 +1138,7 @@ for (const key of [
   "browser.activity",
   "tooltip.barBrowserActive",
   "pill.awaitingFollowup",
-  "pill.duplexListening",
+  "pill.interruptible",
   "hint.followupListening",
   "action.conversationOn",
   "action.conversationOff",
@@ -1102,11 +1163,11 @@ for (const key of [
 ]) {
   assert.ok(key in enCatalog, `i18n/en.json missing required key: ${key}`);
 }
-assert.equal(enCatalog["pill.awaitingFollowup"], "Listening for reply…");
-assert.equal(enCatalog["pill.duplexListening"], "Full-duplex · listening…");
+assert.equal(enCatalog["pill.awaitingFollowup"], "Your turn");
+assert.equal(enCatalog["pill.interruptible"], "Speak to interrupt");
 assert.equal(enCatalog["action.conversationOn"], "Conversation: On");
 assert.equal(enCatalog["action.conversationOff"], "Conversation: Off");
-assert.equal(enCatalog["badge.fullDuplexAec"], "Full-duplex AEC");
+assert.equal(enCatalog["badge.fullDuplexAec"], "Voice interruption ready");
 assert.equal(enCatalog["action.usage"], "Usage");
 assert.equal(enCatalog["a2ui.copy.copied"], "Copied!");
 
@@ -1157,6 +1218,10 @@ assert.equal(
   true,
   "SurfaceRenderer copy_button must invoke client-side wl-copy with -- separator",
 );
+assert.match(rendererSrc, /component ReviewText: TextEdit\s*\{\s*textFormat: TextEdit.PlainText\s*readOnly: true/);
+assert.match(rendererSrc, /selectByMouse: root.reviewing/);
+assert.match(rendererSrc, /Keys.forwardTo: root.reviewKeys/, "selection keeps hotkeys and Escape active");
+assert.match(rendererSrc, /ReviewText\s*\{\s*id: kvVal/, "review details must be readable without elision");
 assert.equal(rendererSrc.includes("interval: 1800"), true, "SurfaceRenderer copy_button must show Copied! for 1.8s");
 
 // Ensure GlanceCard.qml is strictly non-blocking (WlrKeyboardFocus.None), never steals focus,
@@ -1216,6 +1281,19 @@ assert.equal(approvalSrc.includes("Qt.Key_1"), true, "ApprovalOverlay must bind 
 assert.equal(approvalSrc.includes("Qt.Key_2"), true, "ApprovalOverlay must bind hotkey 2");
 assert.equal(approvalSrc.includes("Qt.Key_3"), true, "ApprovalOverlay must bind hotkey 3");
 assert.equal(approvalSrc.includes("SurfaceRenderer"), true, "ApprovalOverlay must render via SurfaceRenderer");
+assert.match(approvalSrc, /Model.surfaceHasAction\(displayOverlay, "approve_browser"\)/);
+assert.match(approvalSrc, /reviewKeys: keyCatcher/);
+assert.match(approvalSrc, /Qt.Key_PageDown/);
+assert.match(approvalSrc, /card.scrollable \? ScrollBar.AlwaysOn/);
+assert.match(approvalSrc, /root.browserReview \? parent.bottom : undefined/);
+assert.match(approvalSrc, /bar.position !== "bottom"/);
+for (const key of [
+  "pill.composer", "pill.drafting", "pill.posting", "pill.project", "pill.player",
+  "pill.escape", "pill.hold", "pill.toggle", "pill.followup", "pill.opening", "pill.typing",
+  "pill.scrolling", "pill.selecting", "a2ui.overlay.reviewTime", "a2ui.overlay.scrollUp", "a2ui.overlay.scrollDown"
+]) {
+  assert.ok(enCatalog[key], `Missing native overlay translation ${key}`);
+}
 
 // Ensure StateStore.qml preserves surface identity across unrelated ui_state.json snapshots (M1)
 // and exposes activeGlance, usageSummary, panelOpen, activeThreadTurns + discourseMode.
@@ -1322,16 +1400,20 @@ assert.equal(systemTabSrc.includes("id: usageSummaryStrip"), true, "SystemTab.qm
 assert.equal(systemTabSrc.includes("id: usageCardButton"), true, "SystemTab.qml must render compact Usage button");
 assert.equal(systemTabSrc.includes("id: activeTimersPill"), true, "SystemTab.qml must render optional activeTimersPill");
 
-// Ensure OverlayPill.qml preserves WlrKeyboardFocus.None and empty mask, and wires browser activity
+// Only the enabled stop button can receive clicks. All other overlay pixels pass through.
 const pillSrc = fs.readFileSync(path.join(pluginDir, "OverlayPill.qml"), "utf8");
 assert.equal(pillSrc.includes("WlrKeyboardFocus.None"), true, "OverlayPill.qml must never steal focus");
-assert.equal(pillSrc.includes("mask: Region {}"), true, "OverlayPill.qml must keep click-through mask");
+assert.match(pillSrc, /mask: Region \{ item: cancelButton.enabled \? cancelButton : null \}/);
+assert.match(pillSrc, /enabled: root.visualShown && root.canCancel && pillCard.opacity > 0.9/);
+assert.match(pillSrc, /Util.execArgv\(\["orca-ctl", "cancel"\]\)/);
+assert.match(pillSrc, /!store.activeOverlay/, "Approvals replace the pill");
+assert.match(pillSrc, /anchors.bottomMargin: root.bottomInset/, "Both glow and card clear a bottom bar");
 assert.equal(pillSrc.includes("store.pillVisible"), true, "OverlayPill.qml must drive pillActive via store.pillVisible");
-assert.equal(pillSrc.includes("store.awaitingFollowup"), true, "OverlayPill.qml must track store.awaitingFollowup");
-assert.equal(pillSrc.includes("store.duplexBargeInArmed"), true, "OverlayPill.qml must track store.duplexBargeInArmed");
+assert.equal(pillSrc.includes("display.awaiting_followup"), true, "OverlayPill.qml must track store.awaitingFollowup");
+assert.equal(pillSrc.includes("display.duplex_barge_in_armed"), true, "OverlayPill.qml must track store.duplexBargeInArmed");
 assert.equal(pillSrc.includes("pill.awaitingFollowup"), true, "OverlayPill.qml must display pill.awaitingFollowup");
-assert.equal(pillSrc.includes("pill.duplexListening"), true, "OverlayPill.qml must display pill.duplexListening");
-assert.equal(pillSrc.includes("browserActivityLine"), true, "OverlayPill.qml must render browserActivityLine");
+assert.equal(pillSrc.includes("pill.interruptible"), true, "OverlayPill.qml must display pill.interruptible");
+assert.match(pillSrc, /Model.voiceBrowserKey\(display.browser_activity\)/, "Use the friendly browser action, never the DOM alias");
 assert.equal(pillSrc.includes("elide: Text.ElideRight"), true, "OverlayPill.qml must elide long browser activity text");
 
 // Ensure BarWidget.qml reflects browser activity accent state & sanitizes browser tooltip
@@ -1953,7 +2035,6 @@ assert.equal(ctx.pillGlowActive({ state: "listening" }), true, "pillGlowActive a
 assert.equal(ctx.edgeGlowActive(null), false);
 assert.equal(ctx.edgeGlowActive(undefined), false);
 
-const edgeActiveStates = new Set(["listening", "transcribing", "thinking", "tool_running"]);
 for (const st of allValidStates) {
   const edgeSnap = ctx.parseUiState(JSON.stringify({ version: 1, state: st, glow_mode: "edge" }));
   const pillSnap = ctx.parseUiState(JSON.stringify({ version: 1, state: st, glow_mode: "pill" }));
@@ -1965,7 +2046,7 @@ for (const st of allValidStates) {
     active_overlay: approvalOverlayPayload,
   }));
 
-  const expectedEdge = edgeActiveStates.has(st);
+  const expectedEdge = st !== "idle";
   assert.equal(ctx.edgeGlowActive(edgeSnap), expectedEdge, `edgeGlowActive(edge, ${st}, no overlay) must be ${expectedEdge}`);
   assert.equal(ctx.edgeGlowActive(pillSnap), false, `edgeGlowActive(pill, ${st}) must always be false`);
   assert.equal(ctx.edgeGlowActive(offSnap), false, `edgeGlowActive(off, ${st}) must always be false`);
@@ -1995,8 +2076,8 @@ assert.equal(
 );
 assert.equal(
   ctx.edgeGlowActive(ctx.parseUiState(JSON.stringify({ version: 1, state: "idle", browser_activity: "Scrolling…", glow_mode: "edge" }))),
-  false,
-  "edgeGlowActive must be false on browser-only idle state",
+  true,
+  "Browser activity keeps the edge glow visible between utterances",
 );
 assert.equal(
   ctx.edgeGlowActive({ glow_mode: "edge", state: "bogus", active_overlay: null, awaiting_followup: false }),
@@ -2011,7 +2092,8 @@ assert.equal(storeSrc.includes("readonly property string glowMode:"), true, "Sta
 assert.equal(storeSrc.includes("readonly property bool pillGlowActive: Model.pillGlowActive(snapshot)"), true, "StateStore must expose pillGlowActive");
 assert.equal(storeSrc.includes("readonly property bool edgeGlowActive: Model.edgeGlowActive(snapshot)"), true, "StateStore must expose edgeGlowActive");
 
-assert.equal(serviceSrc.includes("AmbientGlow"), true, "Service.qml must mount AmbientGlow");
+assert.equal(serviceSrc.includes("AmbientGlow {"), false, "Glow shares the card's monitor and buffer");
+assert.equal(pillSrc.includes("AmbientGlow {"), true, "OverlayPill mounts AmbientGlow");
 
 assert.equal(pillSrc.includes("import QtQuick.Effects"), true, "OverlayPill must import QtQuick.Effects");
 assert.equal(pillSrc.includes("Qt5Compat.GraphicalEffects"), false, "OverlayPill must NOT use Qt5Compat.GraphicalEffects");
@@ -2029,24 +2111,25 @@ assert.equal(/#[0-9A-Fa-f]{3,8}\b/.test(pillSrc), false, "OverlayPill.qml must c
 const glowSrc = fs.readFileSync(path.join(pluginDir, "AmbientGlow.qml"), "utf8");
 assert.equal(glowSrc.includes("import QtQuick.Shapes"), true, "AmbientGlow must import QtQuick.Shapes");
 assert.equal(glowSrc.includes("Qt5Compat.GraphicalEffects"), false, "AmbientGlow must NOT use Qt5Compat.GraphicalEffects");
-assert.equal(glowSrc.includes("Ui.OverlayWindow"), true, "AmbientGlow must use Ui.OverlayWindow");
-assert.equal(/\bPanelWindow\s*\{/.test(glowSrc), false, "AmbientGlow must NOT use bare PanelWindow");
-assert.equal(glowSrc.includes("shown: root.glowActive || glowRoot.opacity > 0.005"), true, "AmbientGlow must unmap whenever inactive");
-assert.equal(glowSrc.includes("shownLayer: WlrLayer.Overlay"), true, "AmbientGlow must render on WlrLayer.Overlay");
-assert.equal(glowSrc.includes("shownKeyboardFocus: WlrKeyboardFocus.None"), true, "AmbientGlow MUST use WlrKeyboardFocus.None");
-assert.equal(glowSrc.includes("WlrKeyboardFocus.Exclusive"), false, "AmbientGlow MUST NEVER claim Exclusive keyboard focus");
-assert.equal(glowSrc.includes('WlrLayershell.namespace: "orca-presence-glow"'), true, "AmbientGlow must set namespace orca-presence-glow");
-assert.equal(glowSrc.includes("mask: Region {}"), true, "AmbientGlow must keep 100% click-through empty mask");
-assert.equal(glowSrc.includes("store.edgeGlowActive"), true, "AmbientGlow must drive glowActive from store.edgeGlowActive");
-assert.equal(glowSrc.includes("ShapePath"), true, "AmbientGlow must draw perimeter aura via ShapePath");
-assert.equal(glowSrc.includes("LinearGradient"), true, "AmbientGlow must use LinearGradient");
-assert.equal(glowSrc.includes("Commons.Color.accent"), true, "AmbientGlow must tint strictly with Commons.Color.accent");
-assert.equal(glowSrc.includes("Style.reduceMotion"), true, "AmbientGlow must support Style.reduceMotion");
-assert.equal(glowSrc.includes("Style.duration(180)"), true, "AmbientGlow must use Style.duration(180) fade-in/out");
-assert.equal(glowSrc.includes("readonly property bool isListeningGlow: glowActive &&"), true, "AmbientGlow must gate isListeningGlow on glowActive");
-assert.equal(glowSrc.includes("readonly property real audioLevel: isListeningGlow &&"), true, "AmbientGlow must gate audioLevel on isListeningGlow");
-assert.equal(glowSrc.includes("if (!glowActive) {\n      return 0.10"), true, "AmbientGlow auraTargetOpacity must return static 0.10 when !glowActive");
-assert.equal(glowSrc.includes("enabled: !Style.reduceMotion && overlay.shown"), true, "AmbientGlow perimeterAura Behavior on opacity must disable when !overlay.shown");
+assert.equal(/\b(OverlayWindow|PanelWindow|MouseArea|TapHandler)\s*\{/.test(glowSrc), false, "Glow cannot create its own window or intercept clicks");
+assert.match(pillSrc, /shown: root.pillActive \|\| pillCard.opacity > 0.005 \|\| glow.opacity > 0.005/, "Window unmaps after both fades");
+assert.match(pillSrc, /WlrLayershell.layer: WlrLayer.Overlay/);
+assert.match(pillSrc, /anchors \{ left: true; right: true; bottom: true \}/, "Only allocate a bottom strip");
+assert.match(pillSrc, /implicitHeight: Math.ceil\(root.bottomInset \+ Math.max\(Style.space\(192\), glow.height,\s+pillCard.height/);
+assert.match(pillSrc, /canCancel: !display.preview/, "Preview is click-through");
+assert.match(pillSrc, /if \(store.glowMode === "off"\) return "off"/);
+assert.match(pillSrc, /if \(visible \|\| next.active_overlay \|\| next.active_glance \|\| next.glow_mode === "off"\) previewTimer.stop\(\)/, "Active work preempts preview");
+assert.match(serviceSrc, /target: "orca.voice"/);
+assert.match(serviceSrc, /function preview\(\): string \{ return pill.preview\(\) \}/);
+assert.equal(pillSrc.includes("WlrKeyboardFocus.Exclusive"), false);
+assert.match(glowSrc, /store.edgeGlowActive/);
+assert.match(glowSrc, /store.glowMode === "pill" && \(store.pillGlowActive \|\| previewing\)/);
+assert.doesNotMatch(glowSrc, /visible: !Style.reduceMotion/, "Reduce motion should keep a static glow");
+assert.match(glowSrc, /RadialGradient/);
+assert.match(glowSrc, /Commons.Color.accent/);
+assert.match(glowSrc, /animated: glowActive && !Style.reduceMotion && !waiting/);
+assert.match(glowSrc, /running: root.animated/);
+assert.match(glowSrc, /audioLevel: isListeningGlow && !Style.reduceMotion/);
 assert.equal(/\bTimer\s*\{/.test(glowSrc), false, "AmbientGlow must have zero Timers");
 assert.equal(/\bCanvas\s*\{/.test(glowSrc), false, "AmbientGlow must have zero Canvas items");
 assert.equal(/#[0-9A-Fa-f]{3,8}\b/.test(glowSrc), false, "AmbientGlow.qml must contain zero hardcoded hex colors");
@@ -2539,6 +2622,9 @@ assert.equal(ctx.runtimeModeAt(3), "");
 assert.equal(ctx.nextRuntimeMode("local"), "hybrid");
 assert.equal(ctx.nextRuntimeMode("hybrid"), "cloud");
 assert.equal(ctx.nextRuntimeMode("cloud"), "local");
+assert.equal(ctx.nextRuntimeMode("hybrid", true, false), "local");
+assert.equal(ctx.nextRuntimeMode("hybrid", false, false), "hybrid");
+assert.equal(ctx.nextRuntimeMode("cloud", false, true), "hybrid");
 assert.equal(ctx.runtimeModeLabelKey("local"), "mode.local");
 assert.equal(ctx.runtimeModeLabelKey("hybrid"), "mode.hybrid");
 assert.equal(ctx.runtimeModeLabelKey("cloud"), "mode.cloud");

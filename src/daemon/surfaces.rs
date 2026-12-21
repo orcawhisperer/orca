@@ -372,6 +372,14 @@ pub(crate) async fn execute_validated_routine(
     routine: &VoiceRoutine,
     actions: &ActionExecutor,
 ) -> Result<(String, Vec<ToolResult>), String> {
+    execute_routine_cancellable(routine, actions, &CancellationToken::new()).await
+}
+
+pub(crate) async fn execute_routine_cancellable(
+    routine: &VoiceRoutine,
+    actions: &ActionExecutor,
+    cancel: &CancellationToken,
+) -> Result<(String, Vec<ToolResult>), String> {
     validate_routine(routine).map_err(|e| e.to_string())?;
 
     // Atomically pre-validate ALL step tools & arguments before executing any step so a malformed
@@ -404,7 +412,12 @@ pub(crate) async fn execute_validated_routine(
 
     let mut results = Vec::with_capacity(validated_calls.len());
     for call in &validated_calls {
-        let res = actions.execute_with_origin(call, ToolOrigin::T0Exact).await;
+        if cancel.is_cancelled() {
+            return Ok(("Cancelled.".into(), results));
+        }
+        let res = actions
+            .execute_with_policy_cancellable(call, ToolOrigin::T0Exact, None, cancel)
+            .await;
         results.push(res);
     }
 

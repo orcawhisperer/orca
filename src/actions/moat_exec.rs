@@ -330,9 +330,9 @@ async fn exec_timer_set_tool(args: &Value, backend: &dyn AssistantMoatBackend) -
     let timer = backend.timer_set(duration_secs, label.as_deref()).await?;
     let dur_text = format_timer_duration_spoken(timer.duration_secs);
     let summary = if timer.label.eq_ignore_ascii_case("Timer") {
-        format!("Started a {dur_text} timer.")
+        format!("Timer set for {dur_text}.")
     } else {
-        format!("Started a {dur_text} timer for {}.", timer.label)
+        format!("{} timer set for {dur_text}.", timer.label)
     };
     Ok((summary, Some(json!({ "timer": timer }))))
 }

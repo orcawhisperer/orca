@@ -13,6 +13,7 @@ use std::collections::{BTreeMap, HashMap};
 
 use crate::decisions::{BrowserStepDecisionInput, BrowserStepVerdict};
 
+use super::composer::{self, Composer};
 use super::guard::{
     best_compose_text_target, evaluate_approval_policy, field_context_hash,
     goal_is_compose_or_draft, goal_requests_search_results, goal_requires_scroll_edge,
@@ -23,7 +24,7 @@ use super::guard::{
 };
 use super::protocol::{
     format_preview_text, ActRequest, ActResult, BrowserApprovalRequest, BrowserGoalOutcome,
-    BrowserSnapshot, SnapshotAction,
+    BrowserSnapshot, PostReview, SnapshotAction,
 };
 
 /// Maximum consecutive stale-snapshot retries before aborting as `blocked`.
@@ -126,6 +127,10 @@ pub enum GoalEvent {
     ActSucceeded(ActResult),
     /// Extension `act(...)` RPC rejected the action due to a stale snapshot or occluded target.
     ActStale,
+    /// An attempted publication lost its acknowledgement. Never replay the click.
+    PostUnverified,
+    /// A real gesture in the tab hands control to the user.
+    UserTakeover,
     /// Extension `tab_control("go_back")` succeeded.
     GoBackSucceeded {
         url: Option<String>,
@@ -242,6 +247,7 @@ struct PendingApprovalContext {
     action_summary: String,
     reasons: Vec<String>,
     action_category: HighRiskCategory,
+    post_review: Option<PostReview>,
 }
 
 #[derive(Debug, Clone)]
@@ -253,6 +259,7 @@ struct PendingActContext {
     action_category: HighRiskCategory,
     freshly_approved_click: bool,
     used_scoped_confirmation: bool,
+    composer: Option<Composer>,
 }
 
 struct ExecuteActParams {
@@ -309,6 +316,13 @@ pub struct GoalMachine {
     vision_stall_hints_emitted: usize,
     clicked_primary_search_button: bool,
     premature_done_guard_fired: bool,
+    retried_text_target: bool,
+    /// The exact text we inserted is kept in memory only, never in action logs.
+    x_draft: Option<(i64, u64, String)>,
+    opened_x_composer: bool,
+    pinned_post: Option<String>,
+    verified_copy: Option<String>,
+    post_dispatched: bool,
     final_url: Option<String>,
     final_title: Option<String>,
     active_tab_id: Option<i64>,
@@ -348,6 +362,12 @@ impl GoalMachine {
             vision_stall_hints_emitted: 0,
             clicked_primary_search_button: false,
             premature_done_guard_fired: false,
+            retried_text_target: false,
+            x_draft: None,
+            opened_x_composer: false,
+            pinned_post: None,
+            verified_copy: None,
+            post_dispatched: false,
             final_url: None,
             final_title: None,
             active_tab_id,
@@ -355,6 +375,20 @@ impl GoalMachine {
     }
 
     /// Returns `true` once the machine has reached a terminal [`BrowserGoalOutcome`].
+    pub(super) fn pin_post(&mut self, copy: Option<String>) {
+        self.pinned_post = copy;
+    }
+
+    pub(super) fn post_outcome(&mut self) -> Option<composer::PostOutcome> {
+        if self.post_dispatched {
+            Some(composer::PostOutcome::Submitted)
+        } else {
+            self.verified_copy
+                .take()
+                .map(composer::PostOutcome::Prepared)
+        }
+    }
+
     pub fn is_finished(&self) -> bool {
         matches!(self.phase, GoalPhase::Finished(_))
     }
@@ -369,6 +403,16 @@ impl GoalMachine {
 
     pub fn consecutive_stale_retries(&self) -> usize {
         self.consecutive_stale_retries
+    }
+
+    pub(super) fn pending_post(&self) -> Option<&PostReview> {
+        match &self.phase {
+            GoalPhase::AwaitingAct(pending) => match &pending.composer {
+                Some(Composer::Submit(review, _)) => Some(review),
+                _ => None,
+            },
+            _ => None,
+        }
     }
 
     pub fn unchanged_non_wait_streak(&self) -> usize {
@@ -405,6 +449,13 @@ impl GoalMachine {
                 false,
             );
         }
+        if matches!(event, GoalEvent::UserTakeover) {
+            return self.finish(
+                "cancelled",
+                "You took over the tab. I stopped the browser task.".into(),
+                false,
+            );
+        }
 
         if let GoalEvent::SnapshotRestricted(reason) = event {
             return self.finish(
@@ -437,8 +488,22 @@ impl GoalMachine {
                     used_json_fallback,
                 },
             ) => self.handle_decision_ready(*active, *verdict, fallback_reason, used_json_fallback),
-            (GoalPhase::AwaitingDecision(_), GoalEvent::DecisionRejected(reason)) => {
+            (GoalPhase::AwaitingDecision(active), GoalEvent::DecisionRejected(reason)) => {
                 self.decisions_made += 1;
+                // The planner sometimes copies a click ID for a text field. Re-plan once
+                // against the same pinned snapshot. Never guess, type or replay a click.
+                if !self.retried_text_target
+                    && self.decisions_made < self.config.max_decisions
+                    && !active.type_map.is_empty()
+                    && (reason.starts_with("conflicting 'type_text_target'")
+                        || reason.starts_with("type_text target '"))
+                {
+                    self.retried_text_target = true;
+                    let mut keys: Vec<_> = active.type_map.keys().cloned().collect();
+                    keys.sort();
+                    return self.emit_decide_next_step(active.snap, active.fp, false,
+                        Some(format!("The last text field ID was invalid. For type_text choose exactly one target_id from [{}] by its label. If the composer is missing, open it first. Never submit as a substitute.", keys.join(", "))));
+                }
                 self.finish(
                     "blocked",
                     format!("Stopped: rejected invalid browser step ({reason})."),
@@ -462,6 +527,12 @@ impl GoalMachine {
             (GoalPhase::AwaitingAct(pending), GoalEvent::ActSucceeded(act_res)) => {
                 self.handle_act_succeeded(*pending, act_res)
             }
+            (GoalPhase::AwaitingAct(pending), GoalEvent::ActStale)
+                if matches!(pending.composer, Some(Composer::Submit(..))) =>
+            {
+                self.finish("blocked", "The X page changed after review. I stopped before posting. Check the draft before trying again.".into(), false)
+            }
+            (GoalPhase::AwaitingAct(_), GoalEvent::PostUnverified) => self.post_unverified(),
             (GoalPhase::AwaitingAct(_), GoalEvent::ActStale) => self.handle_act_stale(),
             (GoalPhase::AwaitingGoBack { fp }, GoalEvent::GoBackSucceeded { url, title }) => {
                 self.handle_go_back_succeeded(fp, url, title)
@@ -562,6 +633,37 @@ impl GoalMachine {
         self.final_url = Some(snap.url.clone());
         self.final_title = Some(snap.title.clone());
 
+        if let Some((tab, editor, expected)) = &self.x_draft {
+            let matches = snap.tab_id == *tab && snap.actions.iter().any(|action| {
+                action.node_id == Some(*editor) && action.kind == "type_text"
+                    && matches!(composer::identify(&snap, action), Some(Composer::Edit(text)) if &text == expected)
+            });
+            if !matches {
+                return self.finish(
+                    "blocked",
+                    "The X editor or draft changed. I stopped before posting.".into(),
+                    false,
+                );
+            }
+            self.verified_copy = Some(expected.clone());
+            if !composer::publish_requested(&self.config.goal) {
+                return self.finish(
+                    "done",
+                    "I checked the draft in the X editor. It hasn't been published.".into(),
+                    false,
+                );
+            }
+            if self.steps_executed >= self.config.max_steps
+                || self.decisions_made >= self.config.max_decisions
+            {
+                return self.finish(
+                    "blocked",
+                    "I checked the draft in X and reached the task limit before publishing.".into(),
+                    false,
+                );
+            }
+        }
+
         let fp = snapshot_fingerprint(&snap);
 
         // Immediately invalidate any scoped follow-up confirmation if origin changed.
@@ -636,7 +738,89 @@ impl GoalMachine {
             false
         };
 
+        if let Some(copy) = self.pinned_post.clone() {
+            return self.drive_pinned_post(snap, fp, copy);
+        }
         self.emit_decide_next_step(snap, fp, attach_screenshot_hint, None)
+    }
+
+    // The copy is data. Never ask the page planner to rephrase it, choose a
+    // textbox by its label, or decide whether this is a new post or a reply.
+    fn drive_pinned_post(
+        &mut self,
+        snap: BrowserSnapshot,
+        fp: String,
+        copy: String,
+    ) -> GoalTransition {
+        if !composer::on_x(&snap.origin)
+            || !url::Url::parse(&snap.url).is_ok_and(|u| {
+                u.origin().ascii_serialization() == snap.origin
+                    && matches!(u.path(), "/home" | "/compose/post")
+            })
+        {
+            return self.finish(
+                "blocked",
+                "Open the X composer and sign in first. I kept your draft.".into(),
+                false,
+            );
+        }
+        let mut editors = snap
+            .actions
+            .iter()
+            .filter_map(|a| match composer::identify(&snap, a) {
+                Some(Composer::Edit(text)) if a.kind == "type_text" => Some((a.clone(), text)),
+                _ => None,
+            });
+        let Some((editor, content)) = editors.next() else {
+            return self.wait_for_x(
+                "I couldn't find a verified X editor. Check that the Orca extension is up to date.",
+            );
+        };
+        if editors.next().is_some() || (!content.is_empty() && content != copy) {
+            return self.finish(
+                "blocked",
+                "X has a different draft or more than one editor. I left it untouched.".into(),
+                false,
+            );
+        }
+        if content.is_empty() && self.x_draft.is_none() {
+            return self.evaluate_and_dispatch_action(
+                snap,
+                fp,
+                "type_text".into(),
+                editor,
+                Some(copy),
+                0.0,
+            );
+        }
+        let mut buttons = snap.actions.iter().filter(|action| {
+            matches!(composer::identify(&snap,action), Some(Composer::Submit(review, id))
+                if Some(id) == editor.node_id && review.text == copy)
+        });
+        let Some(button) = buttons.next().cloned() else {
+            return self.wait_for_x(
+                "The draft is ready. Check the X account and Post button before trying again.",
+            );
+        };
+        if buttons.next().is_some() {
+            return self.finish(
+                "blocked",
+                "I found two Post buttons. I left the draft in place.".into(),
+                false,
+            );
+        }
+        self.evaluate_and_dispatch_action(snap, fp, "click".into(), button, None, 1.0)
+    }
+
+    fn wait_for_x(&mut self, reason: &str) -> GoalTransition {
+        if self.compose_guard_defer_waits >= MAX_COMPOSE_GUARD_DEFERS {
+            return self.finish("blocked", reason.into(), false);
+        }
+        self.compose_guard_defer_waits += 1;
+        self.phase = GoalPhase::AwaitingPostActionSettle;
+        GoalTransition::Sleep {
+            duration_ms: COMPOSER_CLICK_SETTLE_MS,
+        }
     }
 
     fn emit_decide_next_step(
@@ -665,16 +849,27 @@ impl GoalMachine {
         let mut type_idx = 0usize;
         let mut select_elem_indices: HashMap<u64, (usize, usize)> = HashMap::new();
         let mut next_select_elem = 0usize;
-        let is_compose_goal = goal_is_compose_or_draft(&self.config.goal);
+        let is_compose_goal = goal_is_compose_or_draft(&self.config.goal)
+            || (composer::on_x(&snap.origin) && composer::publish_requested(&self.config.goal));
         let has_compose_text_target =
             is_compose_goal && has_active_compose_text_target(&self.config.goal, &snap.actions);
 
         for action in &snap.actions {
+            let composer_hint = match composer::identify(&snap, action) {
+                Some(Composer::Open) => " (opens a new X composer, does not publish)",
+                Some(Composer::Edit(_)) => " (X post editor)",
+                Some(Composer::Submit(..)) => " (publishes the current X draft)",
+                Some(Composer::Unsupported) => continue,
+                None => "",
+            };
             match action.kind.as_str() {
                 "click" => {
                     click_idx += 1;
                     let key = click_idx.to_string();
-                    let line = format_action_summary_line(&key, action);
+                    let line = format!(
+                        "{}{composer_hint}",
+                        format_action_summary_line(&key, action)
+                    );
                     elements.push(line.clone());
                     click_targets.insert(key.clone(), line);
                     click_map.insert(key, action.clone());
@@ -685,7 +880,10 @@ impl GoalMachine {
                     }
                     type_idx += 1;
                     let key = type_idx.to_string();
-                    let line = format_action_summary_line(&key, action);
+                    let line = format!(
+                        "{}{composer_hint}",
+                        format_action_summary_line(&key, action)
+                    );
                     elements.push(format!("fill {line}"));
                     type_text_targets.insert(key.clone(), line);
                     type_map.insert(key, action.clone());
@@ -803,13 +1001,18 @@ impl GoalMachine {
         }
 
         if op == "done"
-            && !self.premature_done_guard_fired
-            && self.decisions_made < self.config.max_decisions
             && !self.clicked_primary_search_button
             && goal_requests_search_results(&self.config.goal)
             && !url_looks_like_search_results(&active.snap.url)
             && has_safe_primary_search_button(&active.snap)
         {
+            if self.premature_done_guard_fired || self.decisions_made >= self.config.max_decisions {
+                return self.finish(
+                    "blocked",
+                    "I couldn't verify that the search returned results.".to_string(),
+                    false,
+                );
+            }
             self.premature_done_guard_fired = true;
             return self.emit_decide_next_step(
                 active.snap,
@@ -820,6 +1023,26 @@ impl GoalMachine {
         }
 
         match op.as_str() {
+            "done" if self.x_draft.is_some() => {
+                return self.finish(
+                    "blocked",
+                    "Your draft is in the X editor. I couldn't verify publication.".into(),
+                    false,
+                );
+            }
+            "done" if self.opened_x_composer && composer::publish_requested(&self.config.goal) => {
+                return self.finish(
+                    "blocked",
+                    "The X composer is open. What should the post say?".into(),
+                    false,
+                );
+            }
+            "done"
+                if composer::on_x(&active.snap.origin)
+                    && composer::publish_requested(&self.config.goal) =>
+            {
+                return self.post_unverified();
+            }
             "done" => {
                 let title_desc = if active.snap.title.trim().is_empty() {
                     active.snap.origin.clone()
@@ -1002,6 +1225,24 @@ impl GoalMachine {
         };
 
         if op == "type_text" {
+            if composer::on_x(&active.snap.origin)
+                && active.is_compose_goal
+                && is_search_or_ai_bar(&chosen)
+            {
+                return self.finish(
+                    "blocked",
+                    "I found the X search field, but I couldn't identify the post editor.".into(),
+                    false,
+                );
+            }
+            if self.x_draft.is_some() {
+                return self.finish(
+                    "blocked",
+                    "The draft is already in X. I left it in place instead of typing it twice."
+                        .into(),
+                    false,
+                );
+            }
             let nid = chosen.node_id.unwrap_or(0);
             let role = chosen.role.as_deref().unwrap_or("textbox").to_string();
             let cur_val = chosen
@@ -1063,6 +1304,32 @@ impl GoalMachine {
         pending: PendingFieldTextContext,
         generated: Option<String>,
     ) -> GoalTransition {
+        if matches!(
+            composer::identify(&pending.snap, &pending.chosen),
+            Some(Composer::Edit(_))
+        ) {
+            let exact_copy = generated.as_deref().map(str::trim).unwrap_or("");
+            if exact_copy.is_empty()
+                || (matches!(
+                    exact_copy.to_ascii_lowercase().as_str(),
+                    "alias"
+                        | "post text"
+                        | "tweet text"
+                        | "what's happening?"
+                        | "what is happening?!"
+                ) && !self
+                    .config
+                    .goal
+                    .to_lowercase()
+                    .contains(&exact_copy.to_lowercase()))
+            {
+                return self.finish(
+                    "blocked",
+                    "What would you like the post to say?".into(),
+                    false,
+                );
+            }
+        }
         match generated {
             Some(text) => {
                 self.type_text_cache.insert(pending.ctx_hash, text.clone());
@@ -1095,13 +1362,56 @@ impl GoalMachine {
         text_to_type: Option<String>,
         model_approval_prob: f64,
     ) -> GoalTransition {
-        let assessment = evaluate_approval_policy(
+        let mut assessment = evaluate_approval_policy(
             &op,
             &chosen,
             &snap.url,
             model_approval_prob,
             self.config.approval_threshold,
         );
+        let mut post_review = None;
+        match composer::identify(&snap, &chosen) {
+            Some(Composer::Open | Composer::Edit(_)) => {
+                // Only the isolated-world guard can establish these reversible controls.
+                // Keep credential, payment and sensitive-page gates.
+                if matches!(assessment.keyword_hit, None | Some("post" | "tweet"))
+                    && !matches!(
+                        assessment.action_category,
+                        HighRiskCategory::Auth
+                            | HighRiskCategory::Purchase
+                            | HighRiskCategory::Delete
+                    )
+                {
+                    assessment.is_high_risk = false;
+                }
+            }
+            Some(Composer::Submit(review, editor_id)) => {
+                if !composer::publish_requested(&self.config.goal) {
+                    return self.finish(
+                        "blocked",
+                        "I kept this as a draft. Publishing needs an explicit request.".into(),
+                        false,
+                    );
+                }
+                if let Some((tab, editor, expected)) = &self.x_draft {
+                    if snap.tab_id != *tab || *editor != editor_id || *expected != review.text {
+                        return self.finish(
+                            "blocked",
+                            "The X draft changed. I stopped before posting.".into(),
+                            false,
+                        );
+                    }
+                }
+                post_review = Some(review);
+                assessment.is_high_risk = true;
+                assessment.action_category = HighRiskCategory::Publish;
+                self.approved_destructive_scope = None;
+            }
+            Some(Composer::Unsupported) => {
+                return self.finish("blocked", "I couldn't verify the X account and plain-text draft. Please check the composer.".into(), false);
+            }
+            None => {}
+        }
 
         let mut used_scoped_confirmation = false;
         if assessment.is_high_risk {
@@ -1139,6 +1449,7 @@ impl GoalMachine {
             }
 
             let action_summary = match op.as_str() {
+                "click" if post_review.is_some() => "Publish this post on X".to_string(),
                 "click" => format!("Click '{}'", chosen.label.trim()),
                 "type_text" => {
                     let preview = format_preview_text(text_to_type.as_deref().unwrap_or(""), 80);
@@ -1153,6 +1464,7 @@ impl GoalMachine {
             };
 
             let pending = PendingApprovalContext {
+                post_review,
                 snap,
                 fp,
                 op,
@@ -1194,7 +1506,8 @@ impl GoalMachine {
             return self.emit_approval_request(pending);
         };
 
-        let origin_unchanged = ss_snap.origin == pending.snap.origin;
+        let origin_unchanged =
+            ss_snap.origin == pending.snap.origin && ss_snap.tab_id == pending.snap.tab_id;
         let reanchored = ss_snap
             .actions
             .iter()
@@ -1214,6 +1527,19 @@ impl GoalMachine {
                 .as_ref()
                 .is_some_and(|u| u.label == pending.chosen.label);
 
+        if let Some(review) = &pending.post_review {
+            let unchanged = target_unchanged && reanchored.as_ref().is_some_and(|action| {
+                matches!(composer::identify(&ss_snap, action), Some(Composer::Submit(current, _)) if &current == review)
+            });
+            if !unchanged {
+                return self.finish(
+                    "blocked",
+                    "The account, page or post changed while checking X. I stopped before posting."
+                        .into(),
+                    false,
+                );
+            }
+        }
         if !target_unchanged {
             self.consecutive_stale_retries += 1;
             if self.consecutive_stale_retries >= MAX_STALE_RETRIES {
@@ -1258,6 +1584,7 @@ impl GoalMachine {
     fn emit_approval_request(&mut self, pending: PendingApprovalContext) -> GoalTransition {
         self.approval_requested = true;
         let req = BrowserApprovalRequest {
+            post_review: pending.post_review.clone(),
             tab_id: pending.snap.tab_id,
             origin: pending.snap.origin.clone(),
             action_summary: pending.action_summary.clone(),
@@ -1315,7 +1642,19 @@ impl GoalMachine {
             freshly_approved_click,
             used_scoped_confirmation,
         } = params;
-        let indicator_label = format_step_activity_label(&op, &chosen);
+        let composer = composer::identify(&snap, &chosen);
+        let indicator_label = match &composer {
+            Some(Composer::Open) => "Opening the X composer…".to_string(),
+            Some(Composer::Edit(_)) if op == "type_text" => "Writing your draft on X…".to_string(),
+            Some(Composer::Edit(_)) => "Focusing the X editor…".to_string(),
+            Some(Composer::Submit(review, _)) => format!("Posting from {}…", review.account),
+            _ => format_step_activity_label(&op, &chosen),
+        };
+        if op == "type_text" && matches!(composer, Some(Composer::Edit(_))) {
+            if let (Some(node), Some(text)) = (chosen.node_id, text_to_type.as_ref()) {
+                self.x_draft = Some((snap.tab_id, node, text.clone()));
+            }
+        }
         let highlight_node_id = chosen.node_id.and_then(|n| i64::try_from(n).ok());
         let node_guard = chosen
             .node_id
@@ -1353,6 +1692,7 @@ impl GoalMachine {
         };
         let tab_id = snap.tab_id;
         self.phase = GoalPhase::AwaitingAct(Box::new(PendingActContext {
+            composer,
             snap_origin: snap.origin,
             fp,
             op,
@@ -1378,7 +1718,26 @@ impl GoalMachine {
     ) -> GoalTransition {
         self.consecutive_stale_retries = 0;
         self.type_text_cache.clear();
-        if pending.freshly_approved_click {
+        if let Some(Composer::Submit(review, _)) = &pending.composer {
+            self.post_dispatched = true;
+            self.steps_executed += 1;
+            self.recent_actions
+                .push("Dispatched one reviewed X post".into());
+            if let Some(receipt) = act_res.post_url.filter(|s| {
+                composer::receipt_matches(&pending.snap_origin, review, s)
+                    && act_res.executed_kind == "click"
+                    && act_res.node_id == pending.chosen.node_id
+            }) {
+                self.final_url = Some(receipt.clone());
+                return self.finish(
+                    "done",
+                    format!("Published from {}. {receipt}", review.account),
+                    false,
+                );
+            }
+            return self.post_unverified();
+        }
+        if pending.freshly_approved_click && pending.action_category != HighRiskCategory::Publish {
             self.approved_destructive_scope = Some(ApprovedActionScope::new(
                 pending.snap_origin,
                 pending.action_category,
@@ -1445,8 +1804,10 @@ impl GoalMachine {
             self.last_action_target_key = None;
             self.same_target_streak = 0;
         }
+        let opened_x = matches!(pending.composer, Some(Composer::Open));
+        self.opened_x_composer |= opened_x;
         let opened_composer =
-            pending.op == "click" && is_composer_opener_label(&pending.chosen.label);
+            pending.op == "click" && (opened_x || is_composer_opener_label(&pending.chosen.label));
         self.last_step_opened_composer = opened_composer;
         self.compose_guard_defer_waits = 0;
 
@@ -1456,10 +1817,29 @@ impl GoalMachine {
                 duration_ms: COMPOSER_CLICK_SETTLE_MS,
             };
         }
+        if pending.op == "type_text" && self.x_draft.is_some() {
+            // A final read-back is required even if typing used the last action.
+            self.phase = GoalPhase::AwaitingSnapshot;
+            return GoalTransition::TakeSnapshot {
+                tab_id: self.active_tab_id,
+            };
+        }
         self.next_snapshot_or_budget_exhausted()
     }
 
+    fn post_unverified(&mut self) -> GoalTransition {
+        self.post_dispatched = true;
+        self.finish("blocked", "I can't confirm the X post was published. Check your profile before retrying. I won't click Post again.".into(), false)
+    }
+
     fn handle_act_stale(&mut self) -> GoalTransition {
+        if self.x_draft.is_some() {
+            return self.finish(
+                "blocked",
+                "The X editor changed. Please check the draft before retrying.".into(),
+                false,
+            );
+        }
         self.consecutive_stale_retries += 1;
         if self.consecutive_stale_retries >= MAX_STALE_RETRIES {
             return self.finish(
@@ -1752,11 +2132,211 @@ mod tests {
 
     fn make_act_result(kind: &str, url: &str, title: &str) -> ActResult {
         ActResult {
+            post_url: None,
             executed_kind: kind.to_string(),
             node_id: Some(1),
             url: url.to_string(),
             title: title.to_string(),
             settled_ms: 15,
+        }
+    }
+
+    fn x_snapshot(text: &str) -> BrowserSnapshot {
+        let mut s = make_snapshot(
+            "https://x.com",
+            "https://x.com/home",
+            "X",
+            "Composer",
+            1,
+            vec![
+                make_action("edit", "type_text", Some(2), Some("textbox"), "Post text"),
+                make_action("open", "click", Some(3), Some("link"), "Post"),
+                make_action("submit", "click", Some(1), Some("button"), "Post"),
+            ],
+        );
+        for (id, evidence) in [
+            (
+                "1",
+                json!(["x-compose-v1", "submit", "@river_demo", "Everyone", text, 2]),
+            ),
+            ("2", json!(["x-compose-v1", "edit", text])),
+            ("3", json!(["x-compose-v1", "open"])),
+        ] {
+            let guard = s.guards.get_mut(id).unwrap().as_array_mut().unwrap();
+            guard.resize(14, serde_json::Value::Null);
+            if id == "3" {
+                guard[12] = json!("/compose/post");
+            }
+            guard.push(evidence);
+        }
+        s
+    }
+
+    fn x_machine(goal: &str, snap: BrowserSnapshot) -> GoalMachine {
+        let mut config = GoalMachineConfig::new(goal, 6);
+        config.screenshot_on_high_risk = false;
+        let mut machine = GoalMachine::new(config);
+        machine.step(GoalEvent::Start);
+        machine.step(GoalEvent::SnapshotCaptured(Box::new(snap)));
+        machine
+    }
+
+    fn x_decide(op: &str, target: &str) -> GoalEvent {
+        let mut v = make_verdict(op);
+        v.requires_user_approval = if target == "2" { 0. } else { 1. };
+        if op == "click" {
+            v.click_target = Some(target.into());
+        } else {
+            v.type_text_target = Some(target.into());
+        }
+        GoalEvent::DecisionReady {
+            verdict: Box::new(v),
+            fallback_reason: None,
+            used_json_fallback: false,
+        }
+    }
+
+    #[test]
+    fn pinned_post_skips_the_planner_preserves_copy_and_still_requires_review() {
+        let mut cfg = GoalMachineConfig::new("Publish the agreed X draft after final review", 6);
+        cfg.screenshot_on_high_risk = false;
+        let mut m = GoalMachine::new(cfg);
+        let copy = "Do not edit: #Trees\n🌲";
+        m.pin_post(Some(copy.into()));
+        m.step(GoalEvent::Start);
+        let GoalTransition::ExecuteAct { request, .. } =
+            m.step(GoalEvent::SnapshotCaptured(Box::new(x_snapshot(""))))
+        else {
+            panic!("must type into the verified editor")
+        };
+        assert_eq!(request.text.as_deref(), Some(copy));
+        assert_eq!(request.node_id, Some(2));
+        m.step(GoalEvent::ActSucceeded(make_act_result(
+            "type_text",
+            "https://x.com/home",
+            "X",
+        )));
+        let GoalTransition::RequestApproval(review) =
+            m.step(GoalEvent::SnapshotCaptured(Box::new(x_snapshot(copy))))
+        else {
+            panic!("missing final review")
+        };
+        assert_eq!(review.post_review.unwrap().text, copy);
+        assert_eq!(m.decisions_made(), 0);
+        assert!(matches!(
+            m.step(GoalEvent::ApprovalResolved(Err("cancelled".into()))),
+            GoalTransition::Finish(_)
+        ));
+        assert!(matches!(m.post_outcome(), Some(composer::PostOutcome::Prepared(v)) if v == copy));
+    }
+
+    #[test]
+    fn pinned_post_never_overwrites_or_acts_on_a_different_host() {
+        for mut snap in [x_snapshot("someone else's draft"), x_snapshot("")] {
+            if snap.guards["2"][14][2] == "" {
+                snap.origin = "https://www.youtube.com".to_owned();
+            }
+            let mut m = GoalMachine::new(GoalMachineConfig::new("Publish the draft", 6));
+            m.pin_post(Some("my draft".into()));
+            m.step(GoalEvent::Start);
+            assert!(
+                matches!(m.step(GoalEvent::SnapshotCaptured(Box::new(snap))),GoalTransition::Finish(out) if out.status=="blocked" && out.steps==0)
+            );
+            assert!(m.post_outcome().is_none());
+        }
+    }
+
+    #[test]
+    fn x_opener_and_editor_are_reversible_but_the_label_alone_is_insufficient() {
+        let mut machine = x_machine("Post a tweet", x_snapshot("Hi"));
+        let GoalTransition::ExecuteAct { request, .. } = machine.step(x_decide("click", "1"))
+        else {
+            panic!("known opener must skip approval");
+        };
+        assert_eq!(request.node_id, Some(3));
+        let mut unsigned = x_snapshot("Hi");
+        unsigned.guards.remove("3");
+        let mut machine = x_machine("Post a tweet", unsigned);
+        assert!(
+            matches!(machine.step(x_decide("click", "1")), GoalTransition::RequestApproval(req) if req.post_review.is_none())
+        );
+        let mut draft = x_machine("Write a tweet", x_snapshot("Hi"));
+        assert!(
+            matches!(draft.step(x_decide("click", "2")), GoalTransition::Finish(out) if out.status == "blocked" && !out.approval_requested)
+        );
+    }
+
+    #[test]
+    fn x_editor_checks_readback_before_claiming_a_draft_or_submitting() {
+        for (text, expected_status) in [("Hello & hi\n✨", "done"), ("alias", "blocked")] {
+            let mut machine = x_machine("Write a tweet", x_snapshot(""));
+            assert!(matches!(
+                machine.step(x_decide("type_text", "1")),
+                GoalTransition::GenerateFieldText { .. }
+            ));
+            assert!(matches!(
+                machine.step(GoalEvent::FieldTextGenerated(Some("Hello & hi\n✨".into()))),
+                GoalTransition::ExecuteAct { .. }
+            ));
+            machine.step(GoalEvent::ActSucceeded(make_act_result(
+                "type_text",
+                "https://x.com/home",
+                "X",
+            )));
+            assert!(
+                matches!(machine.step(GoalEvent::SnapshotCaptured(Box::new(x_snapshot(text)))), GoalTransition::Finish(out) if out.status == expected_status && !out.approval_requested)
+            );
+        }
+    }
+
+    #[test]
+    fn x_approval_is_single_use_and_only_a_matching_receipt_succeeds() {
+        for (url, expected) in [
+            (Some("https://x.com/river_demo/status/12345"), "done"),
+            (Some("https://x.com/other/status/12345"), "blocked"),
+            (
+                Some("https://x.com.invalid/river_demo/status/12345"),
+                "blocked",
+            ),
+            (None, "blocked"),
+        ] {
+            let mut machine = x_machine("Post the tweet", x_snapshot("Hello\n✨"));
+            let GoalTransition::RequestApproval(req) = machine.step(x_decide("click", "2")) else {
+                panic!("submission must require approval");
+            };
+            let review = req.post_review.unwrap();
+            assert_eq!(review.text, "Hello\n✨");
+            assert_eq!(review.account, "@river_demo");
+            assert_eq!(review.audience.as_deref(), Some("Everyone"));
+            assert!(matches!(
+                machine.step(GoalEvent::ApprovalResolved(Ok(true))),
+                GoalTransition::ExecuteAct { .. }
+            ));
+            let mut result = make_act_result("click", "https://x.com/home", "X");
+            result.post_url = url.map(str::to_owned);
+            assert!(
+                matches!(machine.step(GoalEvent::ActSucceeded(result)), GoalTransition::Finish(out) if out.status == expected)
+            );
+            assert!(matches!(
+                machine.step(GoalEvent::ApprovalResolved(Ok(true))),
+                GoalTransition::Finish(_)
+            ));
+        }
+    }
+
+    #[test]
+    fn x_takeover_and_stale_approval_cannot_trigger_a_retry() {
+        for event in [
+            GoalEvent::UserTakeover,
+            GoalEvent::ActStale,
+            GoalEvent::PostUnverified,
+        ] {
+            let mut machine = x_machine("Post this", x_snapshot("Text"));
+            machine.step(x_decide("click", "2"));
+            machine.step(GoalEvent::ApprovalResolved(Ok(true)));
+            assert!(
+                matches!(machine.step(event), GoalTransition::Finish(out) if out.status != "done")
+            );
         }
     }
 
@@ -2515,6 +3095,45 @@ mod tests {
     }
 
     #[test]
+    fn invalid_composer_id_gets_one_bounded_replan_without_side_effects() {
+        for reason in [
+            "conflicting 'type_text_target' and 'target_id'",
+            "type_text target '25' is not in current snapshot allowlist",
+        ] {
+            let mut m = GoalMachine::new(GoalMachineConfig::new("Draft a post", 10));
+            let _ = m.step(GoalEvent::Start);
+            let snap = make_snapshot(
+                "https://example.com",
+                "https://example.com/new",
+                "Post",
+                "",
+                1,
+                vec![make_action(
+                    "t25",
+                    "type_text",
+                    Some(25),
+                    Some("textbox"),
+                    "Post text",
+                )],
+            );
+            let _ = m.step(GoalEvent::SnapshotCaptured(Box::new(snap)));
+            let GoalTransition::DecideNextStep {
+                corrective_hint: Some(hint),
+                ..
+            } = m.step(GoalEvent::DecisionRejected(reason.into()))
+            else {
+                panic!("expected replan")
+            };
+            assert!(hint.contains("[1]"));
+            assert!(!hint.contains("25"));
+            let _ = m.step(GoalEvent::DecisionRejected(reason.into()));
+            assert_eq!(m.decisions_made(), 2);
+            assert_eq!(m.steps_executed, 0);
+            assert!(m.retried_text_target);
+        }
+    }
+
+    #[test]
     fn sansio_premature_done_guard_rejects_once_on_unclicked_search_and_never_forces_high_risk() {
         // 1. Search goal on form page with visible unclicked "Search" button rejects premature
         //    `done` ONCE with corrective hint, then accepts a 2nd `done` (zero infinite loops!).
@@ -2567,7 +3186,7 @@ mod tests {
             .any(|a| a.contains(PREMATURE_DONE_SEARCH_HINT)));
         assert!(m.premature_done_guard_fired());
 
-        // 2nd `done` MUST be accepted immediately (at most once — zero infinite loops!).
+        // Repeating a verdict without evidence must end the loop without claiming success.
         let GoalTransition::Finish(out) = m.step(GoalEvent::DecisionReady {
             verdict: Box::new(make_verdict("done")),
             fallback_reason: None,
@@ -2575,7 +3194,7 @@ mod tests {
         }) else {
             panic!("second done must finish immediately without looping");
         };
-        assert_eq!(out.status, "done");
+        assert_eq!(out.status, "blocked");
         assert!(
             out.action_log
                 .iter()

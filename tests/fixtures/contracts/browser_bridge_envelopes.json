@@ -14,6 +14,8 @@
     "indicator",
     "extract_text",
     "media",
+    "youtube_player_fullscreen",
+    "focused_video_close",
     "tab_ops"
   ],
   "error_codes": [
@@ -28,7 +30,8 @@
     "stale_snapshot",
     "target_disabled",
     "target_not_found",
-    "target_occluded"
+    "target_occluded",
+    "user_takeover"
   ],
   "envelopes": {
     "hello": {
@@ -49,6 +52,8 @@
         "indicator",
         "extract_text",
         "media",
+        "youtube_player_fullscreen",
+        "focused_video_close",
         "tab_ops"
       ]
     },

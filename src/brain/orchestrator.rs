@@ -56,7 +56,7 @@ BROWSER & MEDIA RULES: Use browser_tab_control for close_tab, go_back, go_forwar
 For multi-step web requests ('go to X and draft...', 'open YouTube and search...', 'click the copy button next to...'), call browser_act(start_url=..., goal=...) (or browser_switch_tab followed by browser_act) — NEVER just call open_url and tell the user to finish manually. \
 When acting on the currently open browser tab, OMIT start_url and pass only goal. When the user explicitly asks to open or do something 'in a new tab', pass new_tab=true alongside start_url. When the user wants to click, type, fill forms, search, navigate within a site, or look up status on a webpage, call browser_act DIRECTLY without calling browser_read_page or browser_badges(show) first — NEVER call browser_badges(show) unless the user explicitly asks for numbered badges (browser_act reads and interacts with the page directly inside its injection-guarded loop). Use browser_read_page ONLY for pure read-only summarization or reading text on the current page. \
 For 'copy this page' or 'copy this document', call browser_copy_page — NEVER call read_clipboard when the user wants to copy a webpage. \
-Use browser_media for in-browser video/audio player controls ('max the YouTube player volume', 'turn down the video', 'mute YouTube', 'skip forward 10 seconds', 'set playback speed to 1.5x'), passing tab_query (e.g. tab_query='youtube' or tab_query='spotify') whenever the user names a specific web player. \
+For a video or YouTube fullscreen request call browser_media directly with fullscreen, exit_fullscreen or toggle_fullscreen. Skip status checks and window commands. Use browser_media for in-browser video/audio player controls ('max the YouTube player volume', 'turn down the video', 'mute YouTube', 'skip forward 10 seconds', 'set playback speed to 1.5x'), passing tab_query (e.g. tab_query='youtube' or tab_query='spotify') whenever the user names a specific web player. \
 Use volume_adjust and volume_mute_toggle ONLY for overall system speaker volume/mute — NEVER for a web video or website player. \
 When the user names a specific native desktop media app ('play on Spotify'), ALWAYS pass player (e.g. player='spotify') to media_control; if that app is open as a web app in the browser rather than a native MPRIS player, use browser_media, browser_switch_tab, or browser_act instead. \
 DELEGATION & APPROVAL RULES: Use delegate_task for coding, debugging, file edits, Omarchy customization/skills, multi-step research, or long tasks (mode 'plan' for read-only checks/investigations; mode 'execute' only when explicitly asked to edit, fix, build, or change files; harness defaults to 'auto' or explicit 'agy'/'claude'/'codex'). \
@@ -2790,7 +2790,7 @@ mod tests {
 
     #[tokio::test]
     async fn brain_orchestrator_runs_provider_agnostically_with_lossless_replay() {
-        assert_eq!(tool_declarations().len(), 55);
+        assert_eq!(tool_declarations().len(), 56);
 
         let mock = Arc::new(MockBrainProvider::new());
         let orch = BrainOrchestrator::with_provider(

@@ -30,7 +30,7 @@ var VALID_ROUTES = {
 
 function normalizeRoute(raw) {
   if (typeof raw !== "string") return ""
-  if (raw === "gemini_flash") return "brain"
+  if (raw === "gemini_flash" || raw === "local_brain") return "brain"
   return VALID_ROUTES[raw] ? raw : ""
 }
 
@@ -275,6 +275,17 @@ function boundedString(value, maxLen) {
   return clean
 }
 
+// Approval text may be an exact multiline draft. Keep line breaks and count
+// Unicode scalar values like the daemon, so an emoji never splits in half.
+function reviewText(value, maxLen) {
+  if (typeof value !== "string") return ""
+  var clean = value.replace(/\r\n?/g, "\n")
+    .replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f\u061C\u200E\u200F\u202A-\u202E\u2066-\u2069]/g, "")
+  if (clean.length <= maxLen) return clean
+  var chars = Array.from(clean.slice(0, maxLen * 2 + 1))
+  return chars.length > maxLen ? chars.slice(0, maxLen - 1).join("") + "…" : clean
+}
+
 // Sanitize untrusted display text: strips control/bidi characters, neutralizes
 // HTML/Qt-RichText angle brackets, trims, and enforces a character cap.
 function cleanText(value, maxLen) {
@@ -366,10 +377,10 @@ function runtimeModeAt(index) {
   return RUNTIME_MODES[idx]
 }
 
-function nextRuntimeMode(mode) {
+function nextRuntimeMode(mode, localAvailable, cloudAvailable) {
   if (mode === "local") return "hybrid"
-  if (mode === "hybrid") return "cloud"
-  return "local"
+  if (mode === "hybrid" && cloudAvailable !== false) return "cloud"
+  return localAvailable === false ? "hybrid" : "local"
 }
 
 function runtimeModeLabelKey(mode) {
@@ -940,6 +951,7 @@ function defaultState() {
     browser_activity: "",
     conversation_mode: false,
     duplex_barge_in_armed: false,
+    live_mic_open: false,
     awaiting_followup: false,
     brain_provider: "",
     brain_model: "",
@@ -1117,7 +1129,7 @@ function normalizeA2UiComponent(raw, depth, budget) {
     var weight = typeof raw.weight === "string" && VALID_A2UI_TEXT_WEIGHTS[raw.weight] ? raw.weight : "normal"
     return {
       type: "text",
-      text: boundedString(raw.text, MAX_A2UI_TEXT),
+      text: budget.review ? reviewText(raw.text, MAX_A2UI_TEXT) : boundedString(raw.text, MAX_A2UI_TEXT),
       tone: tone,
       weight: weight
     }
@@ -1142,7 +1154,7 @@ function normalizeA2UiComponent(raw, depth, budget) {
     return {
       type: "key_value",
       key: kvKey,
-      value: boundedString(raw.value, MAX_A2UI_KV_VALUE)
+      value: budget.review ? reviewText(raw.value, MAX_A2UI_KV_VALUE) : boundedString(raw.value, MAX_A2UI_KV_VALUE)
     }
   }
 
@@ -1270,6 +1282,7 @@ function parseA2UiSurface(raw, expectedPlacement) {
   var risk = typeof raw.risk === "string" && VALID_A2UI_RISKS[raw.risk] ? raw.risk : ""
 
   var budget = {
+    review: placement === "overlay",
     remaining: A2UI_MAX_COMPONENTS,
     seenActions: {},
     seenHotkeys: {}
@@ -1537,6 +1550,7 @@ function parseUiState(rawText) {
     browser_activity: boundedString(obj.browser_activity, MAX_BROWSER_ACTIVITY),
     conversation_mode: obj.conversation_mode === true,
     duplex_barge_in_armed: obj.duplex_barge_in_armed === true,
+    live_mic_open: obj.live_mic_open === true,
     awaiting_followup: obj.awaiting_followup === true,
     brain_provider: parseBrainProviderField(obj.brain_provider),
     brain_model: parseBrainModelField(obj.brain_model),
@@ -1600,11 +1614,21 @@ function edgeGlowActive(snapshot) {
   if (!snapshot || typeof snapshot !== "object") return false
   if (snapshot.glow_mode !== "edge") return false
   if (snapshot.active_overlay !== null && snapshot.active_overlay !== undefined) return false
-  return snapshot.state === "listening"
-    || snapshot.state === "transcribing"
-    || snapshot.state === "thinking"
-    || snapshot.state === "tool_running"
-    || snapshot.awaiting_followup === true
+  return pillVisible(snapshot)
+}
+
+// Browser element names can be placeholders, aliases or page-authored text.
+// Show the operation here. The approval view has the exact, separate payload.
+function voiceBrowserKey(activity) {
+  if (typeof activity !== "string") return "pill.browser"
+  if (/^(Opening the X composer|Focusing the X editor)/.test(activity)) return "pill.composer"
+  if (/^Writing your draft on X/.test(activity)) return "pill.drafting"
+  if (/^Posting from @/.test(activity)) return "pill.posting"
+  if (/^Opening /.test(activity)) return "pill.opening"
+  if (/^Typing /.test(activity)) return "pill.typing"
+  if (/^Scrolling /.test(activity)) return "pill.scrolling"
+  if (/^Selecting /.test(activity)) return "pill.selecting"
+  return "pill.browser"
 }
 
 function isJobActiveStatus(status) {
@@ -1631,6 +1655,28 @@ function combineJobs(activeJobs, recentJobs) {
     out.push(item)
   }
   return out
+}
+
+// Leave a stable reading window while a long spoken transcript streams in.
+function voiceCaption(reply) {
+  if (typeof reply !== "string") return ""
+  var text = reply.replace(/\s+/g, " ").trim()
+  if (text.length <= 88) return text
+  var tail = Array.from(text).slice(-84).join("")
+  var start = tail.indexOf(" ")
+  return "…" + (start >= 0 && start < 22 ? tail.slice(start) : tail)
+}
+
+function voiceActionKey(tool) {
+  if (typeof tool !== "string") return "state.toolRunning"
+  if (tool === "project_open") return "pill.project"
+  if (tool === "browser_media" || tool === "close_video_player") return "pill.player"
+  if (tool === "focused_control") return "pill.focusedControl"
+  if (tool.indexOf("browser_") === 0 || tool === "open_url") return "pill.browser"
+  if (tool.indexOf("file_") === 0) return "pill.files"
+  if (tool.indexOf("window_") === 0 || tool.indexOf("workspace_") === 0) return "pill.desktop"
+  if (tool === "system_inspect") return "pill.inspect"
+  return "state.toolRunning"
 }
 
 function stateLabelKey(state) {
@@ -1835,4 +1881,45 @@ function formatTurnTime(tsUtc, locale) {
   var hh = String(parsed.getHours())
   var mm = String(parsed.getMinutes())
   return (hh.length < 2 ? "0" + hh : hh) + ":" + (mm.length < 2 ? "0" + mm : mm)
+}
+
+// Reject a malformed or truncated draft as a unit. Copy preserves the same
+// Unicode and line breaks the user sees, including non-BMP characters.
+function readLiveThread(data, started, now) {
+  if (typeof data !== "string" || data.length > 8192) return null
+  var parsed
+  try { parsed = JSON.parse(data) } catch (e) { return null }
+  if (!parsed || parsed.kind !== "thread") return null
+  var ms = parsed.remaining_ms
+  if (typeof ms !== "number" || !isFinite(ms) || ms <= 0 || ms > 86400000
+      || started + ms <= now || now < started) return null
+  var draft = parsed.post_draft
+  if (draft !== null && (typeof draft !== "string" || draft.length > 1200
+      || /[\u0000-\u0009\u000b-\u001f\u007f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/.test(draft))) return null
+  return { draft: draft || "", until: started + ms }
+}
+
+function formatThreadTime(seconds) {
+  var mins = Math.floor(seconds / 60)
+  return mins + ":" + ("0" + (seconds % 60)).slice(-2)
+}
+
+function parseSetupChecks(data) {
+  if (typeof data !== "string" || data.length > 16384) return []
+  var result
+  try { result = JSON.parse(data) } catch (e) { return [] }
+  if (!result || !Array.isArray(result.checks) || result.checks.length > 16) return []
+  var list = []
+  for (var i = 0; i < result.checks.length; i++) {
+    var item = result.checks[i]
+    if (!item || !/^(pass|info|warn|fail)$/.test(item.status)
+        || typeof item.name !== "string" || typeof item.summary !== "string") return []
+    var tip = Array.isArray(item.issues) ? item.issues[0] : ""
+    list.push({ label: boundedString(item.name, 48), summary: boundedString(item.summary, 128),
+      issue: boundedString(tip, 180), index: i, failed: item.status === "fail", warning: item.status === "warn" || item.status === "fail" })
+  }
+  // Put problems first so fixes are visible even when the drawer scrolls.
+  return list.sort(function(a, b) {
+    return Number(b.failed) - Number(a.failed) || Number(b.warning) - Number(a.warning) || a.index - b.index
+  })
 }

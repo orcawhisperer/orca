@@ -21,6 +21,7 @@ Item {
   property string timeoutMessage: ""
 
   // Observable state
+  readonly property string output: _stdoutBuf || String(stdoutCollector.text || "")
   readonly property bool running: proc.running
   readonly property bool busy: proc.running
   property string activeKey: ""

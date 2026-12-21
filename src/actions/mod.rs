@@ -31,8 +31,8 @@ mod moat_exec;
 mod tests;
 
 pub use desktop::{
-    parse_active_window_fullscreen_state, plan_fullscreen_ops, select_mpris_player,
-    ActiveWindowFullscreenState, FullscreenOp, MprisPlayerInfo,
+    current_output_sink, parse_active_window_fullscreen_state, plan_fullscreen_ops,
+    select_mpris_player, ActiveWindowFullscreenState, FullscreenOp, MprisPlayerInfo,
 };
 pub use dispatch::{execute_tool, execute_tool_with_privacy, redact_tool_result_for_ledger};
 pub use moat_exec::is_assistant_moat_tool_name;

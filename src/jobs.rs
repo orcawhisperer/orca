@@ -29,7 +29,7 @@ use crate::harness::{
 use crate::quota;
 use crate::types::{
     default_agent_usage_dir, default_worktrees_dir, JobDetail, JobEffort, JobEvent, JobMode,
-    JobStatus, JobStep, JobSummary, JobsConfig, SubmitJobRequest,
+    JobStatus, JobStep, JobSummary, JobsConfig, RuntimeMode, SubmitJobRequest,
 };
 use crate::worktree::{self, WorktreeError, WorktreeHandle};
 
@@ -284,10 +284,27 @@ fn open_plain_terminal_with_sandbox_config(
 /// Thread-safe, cloneable async background job manager.
 #[derive(Clone)]
 pub struct JobManager {
+    runtime_mode: Option<Arc<AtomicU8>>,
     inner: Arc<JobManagerInner>,
 }
 
 impl JobManager {
+    pub fn with_shared_runtime_mode(mut self, mode: Arc<AtomicU8>) -> Self {
+        self.runtime_mode = Some(mode);
+        self
+    }
+
+    /// Current harnesses can contact remote providers. Keep status and cancellation
+    /// available in Local, but do not start new runs or resume conversations.
+    pub fn check_delegation_mode(&self) -> Result<(), JobError> {
+        if self.runtime_mode.as_ref().is_some_and(|mode| {
+            RuntimeMode::from_u8(mode.load(Ordering::Acquire)) == RuntimeMode::Local
+        }) {
+            return Err(JobError::InvalidRequest("Background agents may use remote models. Switch to Hybrid or Cloud to start a job.".into()));
+        }
+        Ok(())
+    }
+
     /// Opens (or creates) the SQLite WAL `jobs` table at `db_path` with [`AgyAdapter`],
     /// [`ClaudeAdapter`], and [`CodexAdapter`] registered, recovering any stale
     /// `queued`/`running` rows from prior daemon runs.
@@ -456,6 +473,7 @@ impl JobManager {
         let initial_sandbox = cfg.worker_sandbox;
         let (event_tx, event_rx) = mpsc::channel(JOB_EVENT_CHANNEL_CAPACITY);
         let manager = Self {
+            runtime_mode: None,
             inner: Arc::new(JobManagerInner {
                 conn: Mutex::new(conn),
                 db_path,
@@ -561,6 +579,7 @@ impl JobManager {
     /// Submits a new async delegated job, persists it in SQLite, spawns the harness worker,
     /// and returns its initial [`JobSummary`] immediately (`<50ms`).
     pub async fn submit_job(&self, req: SubmitJobRequest) -> Result<JobSummary, JobError> {
+        self.check_delegation_mode()?;
         if !self.inner.cfg.enabled {
             return Err(JobError::Disabled);
         }
@@ -620,6 +639,7 @@ impl JobManager {
         job_id: Option<&str>,
         message: &str,
     ) -> Result<JobSummary, JobError> {
+        self.check_delegation_mode()?;
         if !self.inner.cfg.enabled {
             return Err(JobError::Disabled);
         }
@@ -1016,7 +1036,12 @@ impl JobManager {
             (steps, latest_conv_id)
         });
 
-        let run_result = adapter.run_job(req, progress_tx, cancel).await;
+        let run_result = if let Err(err) = self.check_delegation_mode() {
+            drop(progress_tx);
+            Err(HarnessError::SpawnFailed(err.to_string()))
+        } else {
+            adapter.run_job(req, progress_tx, cancel).await
+        };
 
         // Wait for the progress task to finish draining all queued progress updates BEFORE writing
         // the terminal row and emitting the terminal event (prevents stale `Updated` after `Completed`).
@@ -2437,6 +2462,73 @@ impl WorktreeRow {
             ))
         })?;
         Ok((PathBuf::from(repo), PathBuf::from(wt), branch.to_string()))
+    }
+}
+
+pub fn resolve_project_folder(
+    name: &str,
+    cfg: &JobsConfig,
+    home: &Path,
+) -> Result<PathBuf, String> {
+    use crate::projects::{key, valid_name};
+    if !valid_name(name) {
+        return Err("Please give just the project name.".into());
+    }
+    let needle = key(name);
+    let aliases: Vec<_> = cfg
+        .project_aliases
+        .iter()
+        .filter(|(spoken, _)| valid_name(spoken) && key(spoken) == needle)
+        .map(|(_, target)| target)
+        .collect();
+    let mut matches = Vec::new();
+    for root in &cfg.allowed_workdirs {
+        let Ok(root) = validate_workdir_with_home(
+            Some(root),
+            None,
+            &cfg.allowed_workdirs,
+            JobMode::Execute,
+            home,
+        ) else {
+            continue;
+        };
+        let Ok(entries) = std::fs::read_dir(&root) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let Ok(folder) = entry.file_name().into_string() else {
+                continue;
+            };
+            if !valid_name(&folder)
+                || (key(&folder) != needle
+                    && !aliases.iter().any(|a| a.eq_ignore_ascii_case(&folder)))
+            {
+                continue;
+            }
+            if !entry.file_type().is_ok_and(|ty| ty.is_dir()) {
+                continue;
+            }
+            if let Ok(canonical) = validate_workdir_with_home(
+                Some(&entry.path()),
+                None,
+                &cfg.allowed_workdirs,
+                JobMode::Execute,
+                home,
+            ) {
+                if canonical.parent() == Some(root.as_path()) && !matches.contains(&canonical) {
+                    matches.push(canonical);
+                }
+            }
+        }
+    }
+    match matches.len() {
+        0 => Err(format!(
+            "I couldn't find a project called {name} in your work folders. Can you spell it?"
+        )),
+        1 => Ok(matches.remove(0)),
+        _ => Err(format!(
+            "More than one project matches {name}. Which folder do you mean?"
+        )),
     }
 }
 
@@ -3928,6 +4020,39 @@ mod tests {
         assert!(hint.contains("test"));
         assert!(!hint.contains(".hidden_proj"));
 
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    #[tokio::test]
+    async fn local_mode_blocks_new_jobs_and_followups_without_calling_the_harness() {
+        let home = make_fake_home();
+        let adapter = Arc::new(MockAdapter::new("offline"));
+        let observed = adapter.observed_requests.clone();
+        let (mgr, _rx) =
+            JobManager::open_in_memory_with_home(cfg_for_home(&home), vec![adapter], home.clone())
+                .unwrap();
+        let mode = Arc::new(AtomicU8::new(RuntimeMode::Hybrid.to_u8()));
+        let mgr = mgr.with_shared_runtime_mode(Arc::clone(&mode));
+        assert!(mgr.check_delegation_mode().is_ok());
+        mode.store(RuntimeMode::Local.to_u8(), Ordering::Release);
+        let result = mgr
+            .submit_job(SubmitJobRequest {
+                goal: "Review the code".into(),
+                workdir: Some(home.join("Work/orca")),
+                mode: JobMode::Plan,
+                effort: JobEffort::Low,
+                harness: None,
+            })
+            .await;
+        assert!(matches!(result, Err(JobError::InvalidRequest(_))));
+        assert!(matches!(
+            mgr.submit_followup(None, "keep going").await,
+            Err(JobError::InvalidRequest(_))
+        ));
+        assert!(mgr.active_jobs().unwrap().is_empty());
+        assert!(observed.lock().unwrap().is_empty());
+        mode.store(RuntimeMode::Cloud.to_u8(), Ordering::Release);
+        assert!(mgr.check_delegation_mode().is_ok());
         let _ = fs::remove_dir_all(&home);
     }
 

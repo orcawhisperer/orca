@@ -15,7 +15,7 @@ use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
 use crate::audio_level::pcm_rms_level;
-use crate::duplex::is_conversation_exit_phrase;
+use crate::duplex::{is_conversation_exit_phrase, is_explicit_disable_conversation_mode_phrase};
 use crate::types::{RuntimeMode, ToolResult};
 
 use super::protocol::{
@@ -38,6 +38,7 @@ pub enum LiveSessionState {
 pub enum LiveCloseReason {
     IdleTimeout,
     ExitPhrase,
+    ConversationDisabled,
     SingleTurnComplete,
     ModeSwitch(RuntimeMode),
     UserCancelled,
@@ -49,6 +50,7 @@ pub enum LiveCloseReason {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LiveUiEvent {
     Listening,
+    Followup,
     Thinking,
     UserTranscript(String),
     AssistantTranscript(String),
@@ -74,8 +76,12 @@ pub enum LiveEffect {
     DispatchToolCall(LiveFunctionCall),
     CancelToolCalls(Vec<String>),
     UpdateUi(LiveUiEvent),
+    /// The server finished hearing the user, but has not answered yet.
+    InputBoundary,
     CommitTurn(CompletedLiveTurn),
-    CloseSession { reason: LiveCloseReason },
+    CloseSession {
+        reason: LiveCloseReason,
+    },
 }
 
 /// Configuration parameters for [`LiveSessionMachine`].
@@ -111,9 +117,22 @@ pub struct LiveSessionMachine {
     state: LiveSessionState,
     pending_blocking_calls: HashSet<String>,
     in_flight_calls: HashMap<String, String>,
+    dispatched_ids: HashSet<String>,
     model_speaking: bool,
+    local_cut: bool,
+    interrupted_turn: bool,
+    /// Only automatic wake sessions may briefly extend single-turn capture.
+    wake_followup: Option<(Duration, u32)>,
+    awaiting_since: Option<Instant>,
+    pending_request: String,
+    pending_turn: Option<CompletedLiveTurn>,
+    draft_context: super::continuity::DraftContext,
+    used_tool: bool,
     interaction_status: Option<String>,
     user_transcript_buf: String,
+    // Input can precede the interrupted reply's trailing turnComplete.
+    // Keep the correction out of the earlier, partial transcript.
+    interrupting_input: String,
     assistant_transcript_buf: String,
     model_text_fallback_buf: String,
     tools_used_this_turn: Vec<ToolResult>,
@@ -132,9 +151,19 @@ impl LiveSessionMachine {
             state: LiveSessionState::WaitingSetup,
             pending_blocking_calls: HashSet::new(),
             in_flight_calls: HashMap::new(),
+            dispatched_ids: HashSet::new(),
             model_speaking: false,
+            local_cut: false,
+            interrupted_turn: false,
+            wake_followup: None,
+            awaiting_since: None,
+            pending_request: String::new(),
+            pending_turn: None,
+            draft_context: super::continuity::DraftContext::default(),
+            used_tool: false,
             interaction_status: None,
             user_transcript_buf: String::new(),
+            interrupting_input: String::new(),
             assistant_transcript_buf: String::new(),
             model_text_fallback_buf: String::new(),
             tools_used_this_turn: Vec::new(),
@@ -144,6 +173,38 @@ impl LiveSessionMachine {
             last_context_summary: None,
             turns_completed: 0,
         }
+    }
+
+    pub(super) fn enable_wake_followup(&mut self, timeout: Duration, limit: u32) {
+        self.wake_followup = Some((timeout, limit));
+    }
+
+    pub(super) fn resume_draft(&mut self, context: super::continuity::DraftContext) {
+        self.draft_context = context;
+    }
+
+    pub(super) fn awaiting_followup(&self) -> bool {
+        self.awaiting_since.is_some()
+    }
+
+    pub(super) fn followup_ready(&mut self, now: Instant) {
+        if self.awaiting_followup() {
+            self.awaiting_since = Some(now);
+        }
+    }
+
+    /// Cut the current response locally without muting mic frames or cancelling
+    /// the session. Ignore buffered output until the provider acknowledges the cut.
+    pub(super) fn interrupt_playback(&mut self) -> Vec<LiveEffect> {
+        if self.state != LiveSessionState::Active || self.has_pending_blocking_calls() {
+            return Vec::new();
+        }
+        self.local_cut = self.model_speaking;
+        self.model_speaking = false;
+        vec![
+            LiveEffect::StopPlaybackImmediate,
+            LiveEffect::UpdateUi(LiveUiEvent::Listening),
+        ]
     }
 
     pub fn state(&self) -> LiveSessionState {
@@ -159,7 +220,13 @@ impl LiveSessionMachine {
     }
 
     pub fn current_user_transcript(&self) -> &str {
-        self.user_transcript_buf.trim()
+        if !self.interrupting_input.trim().is_empty() {
+            self.interrupting_input.trim()
+        } else if self.user_transcript_buf.trim().is_empty() {
+            self.pending_request.trim()
+        } else {
+            self.user_transcript_buf.trim()
+        }
     }
 
     pub fn current_assistant_transcript(&self) -> &str {
@@ -220,13 +287,19 @@ impl LiveSessionMachine {
                 }
                 self.last_activity_at = now;
                 let mut effects = Vec::with_capacity(calls.len() + 1);
-                if !calls.is_empty() {
-                    effects.push(LiveEffect::UpdateUi(LiveUiEvent::Thinking));
-                }
                 for call in calls {
+                    // A delayed duplicate must never repeat a side effect, even
+                    // after the original call completed or was cancelled.
+                    if !self.dispatched_ids.insert(call.id.clone()) {
+                        continue;
+                    }
+                    if effects.is_empty() {
+                        effects.push(LiveEffect::UpdateUi(LiveUiEvent::Thinking));
+                    }
                     if self.is_blocking_tool(&call.name) {
                         self.pending_blocking_calls.insert(call.id.clone());
                     }
+                    self.used_tool = true;
                     self.in_flight_calls
                         .insert(call.id.clone(), call.name.clone());
                     effects.push(LiveEffect::DispatchToolCall(call));
@@ -276,27 +349,32 @@ impl LiveSessionMachine {
             self.interaction_status = Some(status);
         }
 
+        // The provider can acknowledge an interruption before turnComplete.
+        // A partial reply must never be committed as finished copy.
+        self.interrupted_turn |= content.interrupted || self.local_cut;
+        let interrupted = self.interrupted_turn;
         if content.interrupted {
+            self.local_cut = false;
             self.model_speaking = false;
             effects.push(LiveEffect::StopPlaybackImmediate);
             effects.push(LiveEffect::UpdateUi(LiveUiEvent::Listening));
         }
 
         if let Some(input_chunk) = content.input_transcription {
-            append_transcript_chunk(&mut self.user_transcript_buf, &input_chunk);
-            let current = self.user_transcript_buf.trim().to_string();
+            let buf = if interrupted {
+                &mut self.interrupting_input
+            } else {
+                &mut self.user_transcript_buf
+            };
+            append_transcript_chunk(buf, &input_chunk);
+            let current = buf.trim().to_string();
             if !current.is_empty() {
+                self.awaiting_since = None;
                 effects.push(LiveEffect::UpdateUi(LiveUiEvent::UserTranscript(
                     current.clone(),
                 )));
-                if let Some(target_mode) = parse_mode_switch_command(&current) {
-                    if target_mode != RuntimeMode::Cloud {
-                        effects.extend(
-                            self.begin_close(LiveCloseReason::ModeSwitch(target_mode), true),
-                        );
-                        return effects;
-                    }
-                }
+                // A partial "local mode" can still become "local mode is great".
+                // Only interruption is safe to act on before turn completion.
                 if is_immediate_live_exit_phrase(&current) {
                     effects.extend(self.begin_close(LiveCloseReason::ExitPhrase, true));
                     return effects;
@@ -304,7 +382,7 @@ impl LiveSessionMachine {
             }
         }
 
-        if let Some(output_chunk) = content.output_transcription {
+        if let Some(output_chunk) = content.output_transcription.filter(|_| !interrupted) {
             append_transcript_chunk(&mut self.assistant_transcript_buf, &output_chunk);
             let current = self.assistant_transcript_buf.trim().to_string();
             if !current.is_empty() {
@@ -314,11 +392,10 @@ impl LiveSessionMachine {
             }
         }
 
-        for text in content.text_parts {
-            append_transcript_chunk(&mut self.model_text_fallback_buf, &text);
-        }
-
-        if !content.interrupted {
+        if !interrupted {
+            for text in content.text_parts {
+                append_transcript_chunk(&mut self.model_text_fallback_buf, &text);
+            }
             for audio_chunk in content.audio_chunks {
                 if !audio_chunk.is_empty() {
                     self.model_speaking = true;
@@ -328,10 +405,16 @@ impl LiveSessionMachine {
         }
 
         if content.turn_complete {
+            let interrupted = std::mem::take(&mut self.interrupted_turn);
+            let had_audio = self.model_speaking;
             self.model_speaking = false;
-            let user_transcript = std::mem::take(&mut self.user_transcript_buf)
+            self.local_cut = false;
+            let mut user_transcript = std::mem::take(&mut self.user_transcript_buf)
                 .trim()
                 .to_string();
+            if interrupted {
+                self.user_transcript_buf = std::mem::take(&mut self.interrupting_input);
+            }
             let output_tx = std::mem::take(&mut self.assistant_transcript_buf)
                 .trim()
                 .to_string();
@@ -343,43 +426,111 @@ impl LiveSessionMachine {
             } else {
                 fallback_tx
             };
-            let tool_results = std::mem::take(&mut self.tools_used_this_turn);
-            let prompt_tokens = self.turn_prompt_tokens.take();
-            let completion_tokens = self.turn_completion_tokens.take();
+            let mut tool_results = std::mem::take(&mut self.tools_used_this_turn);
+            let mut prompt_tokens = self.turn_prompt_tokens.take();
+            let mut completion_tokens = self.turn_completion_tokens.take();
 
+            // Live may report input, tool completions and the spoken answer
+            // in separate turnComplete messages. Never close on the input alone.
+            if let Some(mut previous) = self.pending_turn.take() {
+                if !user_transcript.is_empty()
+                    && !previous.user_transcript.is_empty()
+                    && user_transcript != previous.user_transcript
+                {
+                    previous.interrupted = true;
+                    self.turns_completed = self.turns_completed.saturating_add(1);
+                    effects.push(LiveEffect::CommitTurn(previous));
+                } else {
+                    if user_transcript.is_empty() {
+                        user_transcript = previous.user_transcript;
+                    }
+                    previous.tool_results.append(&mut tool_results);
+                    tool_results = previous.tool_results;
+                    prompt_tokens = prompt_tokens.or(previous.prompt_tokens);
+                    completion_tokens = completion_tokens.or(previous.completion_tokens);
+                }
+            }
+            if !user_transcript.is_empty() {
+                self.pending_request.clone_from(&user_transcript);
+            }
+            let answered = had_audio || !assistant_transcript.is_empty();
+            let offer_followup = self.config.single_turn
+                && !self.used_tool
+                && !interrupted
+                && self
+                    .wake_followup
+                    .is_some_and(|(_, limit)| self.turns_completed + 1 < limit)
+                && (self
+                    .draft_context
+                    .offer_followup(&self.pending_request, &assistant_transcript)
+                    || crate::duplex::invites_dialogue(
+                        &self.pending_request,
+                        &assistant_transcript,
+                    ));
             let has_turn_content = !user_transcript.is_empty()
                 || !assistant_transcript.is_empty()
                 || !tool_results.is_empty();
+            let switch = parse_mode_switch_command(&user_transcript).filter(|_| !interrupted);
+            let disable = !interrupted
+                && is_explicit_disable_conversation_mode_phrase(&normalize_voice_command(
+                    &user_transcript,
+                ));
+            let exit = !interrupted && is_conversation_exit_phrase(&user_transcript);
             if has_turn_content {
-                self.turns_completed = self.turns_completed.saturating_add(1);
-                effects.push(LiveEffect::CommitTurn(CompletedLiveTurn {
+                let snapshot = CompletedLiveTurn {
                     user_transcript: user_transcript.clone(),
                     assistant_transcript,
                     tool_results,
                     prompt_tokens,
                     completion_tokens,
-                    interrupted: content.interrupted,
-                }));
+                    interrupted,
+                };
+                if !answered && !interrupted && switch.is_none() && !disable && !exit {
+                    self.pending_turn = Some(snapshot);
+                    effects.push(LiveEffect::InputBoundary);
+                    return effects;
+                }
+                self.turns_completed = self.turns_completed.saturating_add(1);
+                effects.push(LiveEffect::CommitTurn(snapshot));
             }
 
-            if let Some(target_mode) = parse_mode_switch_command(&user_transcript) {
+            if let Some(target_mode) = switch {
                 if target_mode != RuntimeMode::Cloud {
                     effects
                         .extend(self.begin_close(LiveCloseReason::ModeSwitch(target_mode), true));
                     return effects;
                 }
             }
-            if is_conversation_exit_phrase(&user_transcript) {
+            if disable {
+                effects.extend(self.begin_close(LiveCloseReason::ConversationDisabled, true));
+                return effects;
+            }
+            if exit {
                 // Graceful turnComplete close: allow buffered audio to finish draining cleanly.
                 effects.extend(self.begin_close(LiveCloseReason::ExitPhrase, false));
                 return effects;
             }
-            if self.config.single_turn && self.in_flight_calls.is_empty() {
-                // Graceful single-turn close: allow final reply syllables to drain cleanly.
-                effects.extend(self.begin_close(LiveCloseReason::SingleTurnComplete, false));
-                return effects;
+            if interrupted {
+                self.pending_request.clear();
+                self.used_tool = !self.in_flight_calls.is_empty();
             }
-            effects.push(LiveEffect::UpdateUi(LiveUiEvent::Listening));
+            if answered && self.in_flight_calls.is_empty() && !interrupted {
+                self.pending_request.clear();
+                self.used_tool = false;
+                if self.config.single_turn {
+                    if offer_followup {
+                        self.awaiting_since = Some(now);
+                        effects.push(LiveEffect::UpdateUi(LiveUiEvent::Followup));
+                    } else {
+                        effects
+                            .extend(self.begin_close(LiveCloseReason::SingleTurnComplete, false));
+                    }
+                    return effects;
+                }
+            }
+            if !self.config.single_turn || interrupted {
+                effects.push(LiveEffect::UpdateUi(LiveUiEvent::Listening));
+            }
         }
 
         effects
@@ -460,6 +611,12 @@ impl LiveSessionMachine {
         if self.state != LiveSessionState::Active {
             return Vec::new();
         }
+        if let (Some(start), Some((timeout, _))) = (self.awaiting_since, self.wake_followup) {
+            // The reply window is bounded even when room noise keeps the RMS gate open.
+            if now.saturating_duration_since(start) >= timeout {
+                return self.begin_close(LiveCloseReason::IdleTimeout, true);
+            }
+        }
         if self.model_speaking
             || !self.in_flight_calls.is_empty()
             || !self.pending_blocking_calls.is_empty()
@@ -530,6 +687,11 @@ impl LiveSessionMachine {
         if stop_playback_immediate {
             effects.push(LiveEffect::StopPlaybackImmediate);
         }
+        if let Some(mut partial) = self.pending_turn.take() {
+            partial.interrupted = true;
+            self.turns_completed = self.turns_completed.saturating_add(1);
+            effects.push(LiveEffect::CommitTurn(partial));
+        }
         if !self.in_flight_calls.is_empty() {
             let mut ids: Vec<String> = self.in_flight_calls.keys().cloned().collect();
             ids.sort();
@@ -588,40 +750,13 @@ pub fn parse_mode_switch_command(text: &str) -> Option<RuntimeMode> {
     }
 }
 
-/// Returns `true` when `text` is an unambiguous stop/exit phrase safe to act on immediately from
-/// streaming `inputTranscription` without waiting for `turnComplete` (either an explicit
-/// stop-listening phrase OR a sentence-terminated exit phrase like `"That's all."`).
+/// The ASR may punctuate "Thanks." before "...now show me the flights."
+/// Only stop capture immediately for an explicit request to stop listening.
 fn is_immediate_live_exit_phrase(text: &str) -> bool {
-    let trimmed = text.trim();
-    if trimmed.is_empty() {
-        return false;
-    }
-    let norm = normalize_voice_command(trimmed);
-    let explicit_stop = matches!(
-        norm.as_str(),
-        "stop listening"
-            | "stop listening orca"
-            | "end conversation"
-            | "end conversation mode"
-            | "end the conversation"
-            | "exit conversation mode"
-            | "stop conversation mode"
-            | "disable conversation mode"
-            | "turn off conversation mode"
-            | "leave conversation mode"
-            | "exit duplex mode"
-            | "stop duplex mode"
-            | "disable duplex mode"
-            | "turn off duplex mode"
-    );
-    if explicit_stop {
-        return true;
-    }
-    // Short polite exit phrases (e.g. "Thanks.", "That's all.") only trigger mid-turn when
-    // sentence punctuation confirms a clean boundary; otherwise we wait for `turnComplete` so
-    // `"thanks, now open YouTube"` never falsely closes mid-sentence.
-    let has_terminal_punct = trimmed.ends_with('.') || trimmed.ends_with('!');
-    has_terminal_punct && is_conversation_exit_phrase(trimmed)
+    matches!(
+        normalize_voice_command(text).as_str(),
+        "stop listening" | "stop listening orca"
+    )
 }
 
 fn normalize_voice_command(text: &str) -> String {
@@ -684,6 +819,468 @@ mod tests {
         (0..320)
             .map(|i| ((i as f32 * 0.2).sin() * 20_000.0) as i16)
             .collect()
+    }
+
+    #[test]
+    fn wake_draft_followup_continues_after_details_and_a_reconnection() {
+        use crate::live::LiveContinuity;
+        use tokio_util::sync::CancellationToken;
+        let now = Instant::now();
+        let continuity = LiveContinuity::default();
+        let mut thread = continuity.begin(&Default::default(), &CancellationToken::new(), now);
+        for (request, answer, followup, expected) in [
+            ("Let's draft a tweet.", "What should I say?", true, None),
+            (
+                "The beta is live.",
+                "Here’s one: “Beta is live!”",
+                true,
+                Some("Beta is live!"),
+            ),
+            ("Could you make it shorter?", "“Live!”", true, Some("Live!")),
+            ("Back to the tweet.", "Live!", true, Some("Live!")),
+            (
+                "Can you show me what we have?",
+                "Here it is. Live!",
+                true,
+                Some("Live!"),
+            ),
+            (
+                "Back to that draft. Mention Friday.",
+                "“Live on Friday!”",
+                true,
+                Some("Live on Friday!"),
+            ),
+            (
+                "Let's post it.",
+                "Ready for review.",
+                false,
+                Some("Live on Friday!"),
+            ),
+        ] {
+            let mut m = LiveSessionMachine::new(
+                LiveMachineConfig {
+                    single_turn: true,
+                    ..Default::default()
+                },
+                now,
+            );
+            m.enable_wake_followup(Duration::from_secs(8), 12);
+            m.resume_draft(thread.draft_context());
+            m.on_server_message(BidiServerMessage::SetupComplete, now);
+            let input = m.handle_server_content(
+                BidiServerContent {
+                    input_transcription: Some(request.into()),
+                    turn_complete: true,
+                    ..Default::default()
+                },
+                now,
+            );
+            assert!(input.contains(&LiveEffect::InputBoundary));
+            let reply = m.handle_server_content(
+                BidiServerContent {
+                    output_transcription: Some(answer.into()),
+                    turn_complete: true,
+                    ..Default::default()
+                },
+                now,
+            );
+            let turn = reply
+                .iter()
+                .find_map(|effect| match effect {
+                    LiveEffect::CommitTurn(turn) => Some(turn),
+                    _ => None,
+                })
+                .unwrap();
+            assert_eq!(turn.user_transcript, request);
+            assert_eq!(turn.assistant_transcript, answer);
+            assert!(!turn.interrupted);
+            assert_eq!(m.awaiting_followup(), followup, "{request}");
+            thread.observe(
+                &turn.user_transcript,
+                true,
+                Some(&turn.assistant_transcript),
+                now,
+            );
+            assert_eq!(thread.active_post_draft(), expected, "{request}");
+        }
+    }
+
+    #[test]
+    fn interruption_prefix_stays_with_the_correction_across_the_server_boundary() {
+        for same_frame in [false, true] {
+            let now = Instant::now();
+            let mut machine = LiveSessionMachine::new(Default::default(), now);
+            machine.on_server_message(BidiServerMessage::SetupComplete, now);
+            machine.handle_server_content(
+                BidiServerContent {
+                    input_transcription: Some("Tell me about Boston".into()),
+                    output_transcription: Some("The city".into()),
+                    audio_chunks: vec![vec![1, 2]],
+                    ..Default::default()
+                },
+                now,
+            );
+            machine.handle_server_content(
+                BidiServerContent {
+                    interrupted: true,
+                    input_transcription: same_frame.then(|| "Make the video".into()),
+                    ..Default::default()
+                },
+                now,
+            );
+            let events = machine.handle_server_content(
+                BidiServerContent {
+                    input_transcription: (!same_frame).then(|| "Make the video".into()),
+                    output_transcription: Some(" stale ending".into()),
+                    audio_chunks: vec![vec![1, 2]],
+                    turn_complete: true,
+                    ..Default::default()
+                },
+                now,
+            );
+            assert!(events
+                .iter()
+                .all(|e| !matches!(e, LiveEffect::PlayAudioPcm24k(_))));
+            assert!(events.iter().any(|e| matches!(e,
+                LiveEffect::CommitTurn(turn) if turn.interrupted
+                    && turn.user_transcript == "Tell me about Boston"
+                    && turn.assistant_transcript == "The city"
+            )));
+            assert_eq!(machine.current_user_transcript(), "Make the video");
+            let events = machine.handle_server_content(
+                BidiServerContent {
+                    input_transcription: Some(" full screen.".into()),
+                    output_transcription: Some("Done.".into()),
+                    turn_complete: true,
+                    ..Default::default()
+                },
+                now,
+            );
+            assert!(events.iter().any(|e| matches!(e,
+                LiveEffect::CommitTurn(turn) if !turn.interrupted
+                    && turn.user_transcript == "Make the video full screen."
+            )));
+        }
+    }
+
+    #[test]
+    fn punctuation_alone_does_not_end_live_capture_mid_request() {
+        let now = Instant::now();
+        let mut machine = LiveSessionMachine::new(Default::default(), now);
+        machine.on_server_message(BidiServerMessage::SetupComplete, now);
+        for text in ["Thanks.", " Now show me the flights."] {
+            machine.handle_server_content(
+                BidiServerContent {
+                    input_transcription: Some(text.into()),
+                    ..Default::default()
+                },
+                now,
+            );
+            assert_eq!(machine.state(), LiveSessionState::Active);
+        }
+        assert_eq!(
+            machine.current_user_transcript(),
+            "Thanks. Now show me the flights."
+        );
+    }
+
+    #[test]
+    fn interrupted_then_completed_is_still_partial_and_the_next_turn_is_clean() {
+        let now = Instant::now();
+        let mut m = LiveSessionMachine::new(Default::default(), now);
+        m.on_server_message(BidiServerMessage::SetupComplete, now);
+        m.handle_server_content(
+            BidiServerContent {
+                input_transcription: Some("Draft a tweet".into()),
+                output_transcription: Some("Today we are".into()),
+                ..Default::default()
+            },
+            now,
+        );
+        m.handle_server_content(
+            BidiServerContent {
+                interrupted: true,
+                ..Default::default()
+            },
+            now,
+        );
+        let partial = m.handle_server_content(
+            BidiServerContent {
+                turn_complete: true,
+                ..Default::default()
+            },
+            now,
+        );
+        assert!(partial
+            .iter()
+            .any(|effect| matches!(effect, LiveEffect::CommitTurn(turn) if turn.interrupted)));
+        let clean = m.handle_server_content(
+            BidiServerContent {
+                input_transcription: Some("Draft another tweet".into()),
+                output_transcription: Some("Launch time!".into()),
+                turn_complete: true,
+                ..Default::default()
+            },
+            now,
+        );
+        assert!(clean
+            .iter()
+            .any(|effect| matches!(effect, LiveEffect::CommitTurn(turn) if !turn.interrupted)));
+    }
+
+    #[test]
+    fn wake_followup_distinguishes_simple_requests_and_separate_input_boundaries() {
+        let now = Instant::now();
+        for (request, reply, offer) in [
+            ("Turn the volume up", "Done.", false),
+            (
+                "Can you draft a post about the launch?",
+                "The beta is open.",
+                true,
+            ),
+            ("Please post that now.", "Done.", false),
+            ("What's the time?", "It's noon. Anything else?", false),
+            ("What is a lighthouse?", "A tower with a light.", false),
+            (
+                "Can you help me plan a trip?",
+                "Let's start with travel dates.",
+                true,
+            ),
+            ("I need a gift", "What's your budget?", true),
+            ("Help me plan a trip", "Here's an option.", true),
+            ("Can you help me plan a trip?", "", false),
+        ] {
+            let mut m = LiveSessionMachine::new(
+                LiveMachineConfig {
+                    single_turn: true,
+                    ..Default::default()
+                },
+                now,
+            );
+            m.enable_wake_followup(Duration::from_secs(8), 12);
+            m.on_server_message(BidiServerMessage::SetupComplete, now);
+            m.handle_server_content(
+                BidiServerContent {
+                    input_transcription: Some(request.into()),
+                    turn_complete: true,
+                    ..Default::default()
+                },
+                now,
+            );
+            assert_eq!(m.state(), LiveSessionState::Active);
+            let fx = m.handle_server_content(
+                BidiServerContent {
+                    output_transcription: Some(reply.into()),
+                    turn_complete: true,
+                    ..Default::default()
+                },
+                now,
+            );
+            assert_eq!(m.awaiting_followup(), offer, "{request} {reply}");
+            assert_eq!(
+                fx.contains(&LiveEffect::UpdateUi(LiveUiEvent::Followup)),
+                offer
+            );
+            if offer {
+                m.followup_ready(now + Duration::from_secs(3));
+                assert!(m.on_tick(now + Duration::from_secs(10)).is_empty());
+                m.on_mic_pcm(&loud_pcm_chunk(), now + Duration::from_secs(10));
+                assert!(!m.on_tick(now + Duration::from_secs(11)).is_empty());
+            } else if !reply.is_empty() {
+                assert_eq!(m.state(), LiveSessionState::Closing);
+            }
+        }
+    }
+
+    #[test]
+    fn wake_reply_can_continue_once_then_finish_and_escape_always_wins() {
+        let now = Instant::now();
+        for cancel in [false, true] {
+            let mut m = LiveSessionMachine::new(
+                LiveMachineConfig {
+                    single_turn: true,
+                    ..Default::default()
+                },
+                now,
+            );
+            m.enable_wake_followup(Duration::from_secs(8), 2);
+            m.on_server_message(BidiServerMessage::SetupComplete, now);
+            m.handle_server_content(
+                BidiServerContent {
+                    input_transcription: Some("Help me choose a monitor".into()),
+                    output_transcription: Some("What's your budget?".into()),
+                    turn_complete: true,
+                    ..Default::default()
+                },
+                now,
+            );
+            assert!(m.awaiting_followup());
+            if cancel {
+                m.on_user_cancel();
+                assert!(m.on_mic_pcm(&loud_pcm_chunk(), now).is_empty());
+            } else {
+                m.handle_server_content(
+                    BidiServerContent {
+                        input_transcription: Some("Under 300".into()),
+                        ..Default::default()
+                    },
+                    now,
+                );
+                assert!(!m.awaiting_followup());
+                m.handle_server_content(
+                    BidiServerContent {
+                        output_transcription: Some("Do you play games?".into()),
+                        turn_complete: true,
+                        ..Default::default()
+                    },
+                    now,
+                );
+            }
+            assert_eq!(m.state(), LiveSessionState::Closing);
+        }
+    }
+
+    #[test]
+    fn local_speech_stops_buffered_audio_without_losing_mic_or_next_reply() {
+        let now = Instant::now();
+        let mut m = LiveSessionMachine::new(Default::default(), now);
+        m.on_server_message(BidiServerMessage::SetupComplete, now);
+        let audio = || BidiServerContent {
+            audio_chunks: vec![vec![1, 2]],
+            ..Default::default()
+        };
+        m.handle_server_content(audio(), now);
+        assert!(m
+            .interrupt_playback()
+            .contains(&LiveEffect::StopPlaybackImmediate));
+        assert!(m.handle_server_content(audio(), now).is_empty());
+        assert!(matches!(
+            m.on_mic_pcm(&loud_pcm_chunk(), now).as_slice(),
+            [LiveEffect::SendClientMessage(_)]
+        ));
+        m.handle_server_content(
+            BidiServerContent {
+                interrupted: true,
+                turn_complete: true,
+                ..Default::default()
+            },
+            now,
+        );
+        assert!(m
+            .handle_server_content(audio(), now)
+            .contains(&LiveEffect::PlayAudioPcm24k(vec![1, 2])));
+    }
+
+    #[test]
+    fn randomized_live_events_never_replay_a_call_or_resume_after_close() {
+        // Fixed seeds make any failure reproducible without a scheduler or a network.
+        for seed in 1..=1000_u64 {
+            let mut random = seed;
+            let mut next = || {
+                random = random.wrapping_mul(6364136223846793005).wrapping_add(1);
+                random >> 32
+            };
+            let start = Instant::now();
+            let mut machine = LiveSessionMachine::new(
+                LiveMachineConfig {
+                    blocking_tool_names: HashSet::from(["blocking".into()]),
+                    ..Default::default()
+                },
+                start,
+            );
+            let mut dispatched = HashSet::new();
+            let mut pending = HashSet::new();
+            let mut ready = false;
+            let stop_at = next() % 32;
+            for step in 0..48 {
+                let now = start + Duration::from_millis(step);
+                let id = format!("call-{}", next() % 6);
+                let event = next() % 9;
+                let effects = if step == stop_at {
+                    ready = false;
+                    pending.clear();
+                    if seed % 2 == 0 {
+                        machine.on_user_cancel()
+                    } else {
+                        machine.on_remote_close(None, String::new())
+                    }
+                } else {
+                    match event {
+                        0 => {
+                            ready = step < stop_at;
+                            machine.on_server_message(BidiServerMessage::SetupComplete, now)
+                        }
+                        1 | 2 => {
+                            let effects = machine.on_server_message(
+                                BidiServerMessage::ToolCall(vec![LiveFunctionCall {
+                                    id: id.clone(),
+                                    name: "blocking".into(),
+                                    args: json!({}),
+                                }]),
+                                now,
+                            );
+                            let first = ready && dispatched.insert(id.clone());
+                            assert_eq!(
+                                effects
+                                    .iter()
+                                    .filter(|e| matches!(e, LiveEffect::DispatchToolCall(_)))
+                                    .count(),
+                                usize::from(first),
+                                "seed {seed}, step {step}"
+                            );
+                            if first {
+                                pending.insert(id);
+                            }
+                            effects
+                        }
+                        3 => {
+                            pending.remove(&id);
+                            machine.on_server_message(
+                                BidiServerMessage::ToolCallCancellation(vec![id]),
+                                now,
+                            )
+                        }
+                        4 => {
+                            let expected = pending.remove(&id);
+                            let effects = machine.on_tool_result(
+                                &id,
+                                sample_tool_result("blocking", true, "ok"),
+                                None,
+                                now,
+                            );
+                            assert_eq!(!effects.is_empty(), expected, "seed {seed}, step {step}");
+                            effects
+                        }
+                        5 => machine.on_tick(now),
+                        _ => {
+                            let effects = match event {
+                                6 => machine.on_mic_pcm(&[12; 320], now),
+                                7 => machine.on_audio_stream_end(),
+                                _ => machine.on_context_update(&step.to_string(), now),
+                            };
+                            assert_eq!(
+                                !effects.is_empty(),
+                                ready && pending.is_empty(),
+                                "seed {seed}, step {step}"
+                            );
+                            effects
+                        }
+                    }
+                };
+                if step > stop_at {
+                    assert!(effects.is_empty(), "seed {seed}, step {step}: {effects:?}");
+                }
+                assert_eq!(
+                    machine.in_flight_call_count(),
+                    pending.len(),
+                    "seed {seed}, step {step}"
+                );
+                assert_eq!(machine.has_pending_blocking_calls(), !pending.is_empty());
+                if step == stop_at + 3 {
+                    machine.mark_closed();
+                }
+            }
+        }
     }
 
     #[test]
@@ -993,7 +1590,7 @@ mod tests {
             t0 + Duration::from_secs(1),
         );
         assert_eq!(m.state(), LiveSessionState::Active);
-        assert!(fx2.iter().any(|e| matches!(e, LiveEffect::CommitTurn(_))));
+        assert!(fx2.contains(&LiveEffect::InputBoundary));
 
         // Clean turnComplete on "thanks" exits smoothly
         let fx3 = m.on_server_message(
@@ -1018,6 +1615,7 @@ mod tests {
         let fx_switch = m2.on_server_message(
             BidiServerMessage::ServerContent(BidiServerContent {
                 input_transcription: Some("Hey Orca, switch to hybrid mode".to_string()),
+                turn_complete: true,
                 ..Default::default()
             }),
             t0 + Duration::from_secs(1),
@@ -1029,6 +1627,93 @@ mod tests {
                 reason: LiveCloseReason::ModeSwitch(RuntimeMode::Hybrid)
             }
         )));
+    }
+
+    #[test]
+    fn mode_description_does_not_switch_at_any_pair_of_chunk_boundaries() {
+        let text = "Local mode is useful.";
+        let now = Instant::now();
+        for a in 0..=text.len() {
+            for b in a..=text.len() {
+                let mut machine = LiveSessionMachine::new(LiveMachineConfig::default(), now);
+                machine.on_server_message(BidiServerMessage::SetupComplete, now);
+                for (i, chunk) in [&text[..a], &text[a..b], &text[b..]]
+                    .into_iter()
+                    .enumerate()
+                {
+                    let events = machine.on_server_message(
+                        BidiServerMessage::ServerContent(BidiServerContent {
+                            input_transcription: Some(chunk.into()),
+                            turn_complete: i == 2,
+                            ..Default::default()
+                        }),
+                        now,
+                    );
+                    assert!(
+                        !events
+                            .iter()
+                            .any(|fx| matches!(fx, LiveEffect::CloseSession { .. })),
+                        "{a},{b}"
+                    );
+                    assert_eq!(machine.state(), LiveSessionState::Active);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn persistent_mode_changes_require_a_complete_utterance() {
+        let now = Instant::now();
+        for (tail, switch) in [(" is great", false), ("", true)] {
+            let mut machine = LiveSessionMachine::new(LiveMachineConfig::default(), now);
+            machine.on_server_message(BidiServerMessage::SetupComplete, now);
+            for (text, complete) in [("local mode", false), (tail, true)] {
+                let effects = machine.on_server_message(
+                    BidiServerMessage::ServerContent(BidiServerContent {
+                        input_transcription: Some(text.to_string()),
+                        turn_complete: complete,
+                        ..Default::default()
+                    }),
+                    now,
+                );
+                assert_eq!(
+                    effects.iter().any(|fx| matches!(
+                        fx,
+                        LiveEffect::CloseSession {
+                            reason: LiveCloseReason::ModeSwitch(RuntimeMode::Local)
+                        }
+                    )),
+                    switch && complete
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn explicit_disable_differs_from_ending_this_conversation() {
+        let now = Instant::now();
+        let mut machine = LiveSessionMachine::new(LiveMachineConfig::default(), now);
+        machine.on_server_message(BidiServerMessage::SetupComplete, now);
+        for complete in [false, true] {
+            let effects = machine.on_server_message(
+                BidiServerMessage::ServerContent(BidiServerContent {
+                    input_transcription: (!complete)
+                        .then(|| "turn off conversation mode".to_string()),
+                    turn_complete: complete,
+                    ..Default::default()
+                }),
+                now,
+            );
+            assert_eq!(
+                effects.iter().any(|fx| matches!(
+                    fx,
+                    LiveEffect::CloseSession {
+                        reason: LiveCloseReason::ConversationDisabled
+                    }
+                )),
+                complete
+            );
+        }
     }
 
     #[test]

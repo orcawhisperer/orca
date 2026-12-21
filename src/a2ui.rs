@@ -939,6 +939,25 @@ impl SurfaceRegistry {
         prune_expired_locked(&mut inner, now_ms)
     }
 
+    /// Retire just the voice prompt. Keep the same nonce, expiry, reviewed
+    /// text and actions so a racing click can still resolve the one review.
+    pub fn end_post_voice_review(&self, id: &str, nonce: &str) -> bool {
+        let Ok(mut inner) = self.inner.lock() else {
+            return false;
+        };
+        let Some(entry) = inner.active_overlay.as_mut() else {
+            return false;
+        };
+        if entry.surface.surface_id != id
+            || !constant_time_eq(entry.surface.nonce.as_bytes(), nonce.as_bytes())
+            || entry.surface.subtitle.as_deref() != Some(POST_VOICE_PROMPT)
+        {
+            return false;
+        }
+        entry.surface.subtitle = Some("Voice review ended. Enter publishes, Esc cancels.".into());
+        true
+    }
+
     /// Removes the active overlay unconditionally (e.g. on shutdown). Returns `true` if one existed.
     pub fn clear_overlay(&self) -> bool {
         let Ok(mut inner) = self.inner.lock() else {
@@ -1553,7 +1572,16 @@ fn validate_component(
             }
         }
         A2UiComponent::Text { text, tone, weight } => {
-            validate_single_line_field("text.text", text, MAX_TEXT_CHARS, false)?;
+            // Plain text can contain literal line feeds (e.g. reviewed posts).
+            // Count the line feeds and continue rejecting bidi and other controls.
+            if text.chars().count() > MAX_TEXT_CHARS
+                || text.split('\n').any(has_disallowed_single_line_chars)
+            {
+                return Err(A2UiError::InvalidField {
+                    field: "text.text",
+                    reason: "text too long or contains disallowed controls".to_string(),
+                });
+            }
             if let Some(ref t) = tone {
                 if !VALID_TEXT_TONES.contains(&t.as_str()) {
                     return Err(A2UiError::InvalidField {
@@ -1992,6 +2020,78 @@ pub fn build_execute_followup_approval_surface(
         created_at_ms: now_ms,
         expires_at_ms: Some(now_ms.saturating_add(A2UI_APPROVAL_TTL_MS)),
     }
+}
+
+const POST_VOICE_PROMPT: &str =
+    "After the chime, say “Yes, publish” or “Cancel” within 8 seconds. Enter and Esc also work.";
+
+/// Display the exact verified composer contents. Never truncate or sanitize a
+/// payload into a different-looking post. Invalid surfaces cannot be registered.
+pub fn build_post_review_surface(
+    post: &crate::types::PostReview,
+    voice: bool,
+    now_ms: i64,
+) -> A2UiSurface {
+    use A2UiComponent::*;
+    let mut surface =
+        build_browser_approval_surface("https://x.com", "Publish", "Public post", now_ms);
+    surface.title = "Publish on X?".into();
+    surface.subtitle = Some(
+        if voice {
+            POST_VOICE_PROMPT
+        } else {
+            "Check the draft and account. Enter publishes, Esc cancels."
+        }
+        .into(),
+    );
+    surface.components = vec![Column {
+        spacing: Some(10),
+        children: vec![
+            KeyValue {
+                key: "Account".into(),
+                value: post.account.clone(),
+            },
+            KeyValue {
+                key: "Audience".into(),
+                value: post
+                    .audience
+                    .clone()
+                    .unwrap_or_else(|| "Check the audience in X".into()),
+            },
+            Card {
+                title: Some("Post".into()),
+                children: post
+                    .text
+                    .chars()
+                    .collect::<Vec<_>>()
+                    .chunks(MAX_TEXT_CHARS)
+                    .map(|part| Text {
+                        text: part.iter().collect(),
+                        tone: None,
+                        weight: None,
+                    })
+                    .collect(),
+            },
+            Row {
+                spacing: Some(8),
+                children: vec![
+                    Button {
+                        action_id: "approve_browser".into(),
+                        label: "Publish".into(),
+                        style: Some("primary".into()),
+                        hotkey: Some("enter".into()),
+                    },
+                    Button {
+                        action_id: "deny".into(),
+                        label: "Cancel".into(),
+                        style: Some("danger".into()),
+                        hotkey: Some("escape".into()),
+                    },
+                ],
+            },
+        ],
+    }];
+    surface
 }
 
 /// Builds a Polkit-style A2UI `ApprovalOverlay` gating a high-risk native browser action
@@ -4771,6 +4871,64 @@ pub fn build_file_index_status_surface(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn post_review_preserves_lines_and_rejects_misleading_payloads() {
+        let mut post = crate::types::PostReview {
+            account: "@river_demo".into(),
+            audience: Some("Everyone".into()),
+            text: "Hello 👋\n\nA link <https://example.org>".into(),
+        };
+        let card = build_post_review_surface(&post, true, 100);
+        let buttons = validate_surface(&card).unwrap();
+        assert!(buttons.contains("approve_browser"));
+        let registry = SurfaceRegistry::default();
+        registry
+            .register_at(
+                card.clone(),
+                SurfacePayload::BrowserActionApproval {
+                    pending_id: "review".into(),
+                    tab_id: 1,
+                    origin: "https://x.com".into(),
+                    action_summary: "Publish".into(),
+                    risk_reason: "Public post".into(),
+                },
+                None,
+                100,
+            )
+            .unwrap();
+        assert!(!registry.end_post_voice_review(&card.surface_id, "wrong"));
+        assert!(registry.end_post_voice_review(&card.surface_id, &card.nonce));
+        assert!(!registry.end_post_voice_review(&card.surface_id, &card.nonce));
+        let updated = registry.snapshot_at(101).0.unwrap();
+        assert!(updated
+            .subtitle
+            .as_ref()
+            .unwrap()
+            .contains("Voice review ended"));
+        assert_eq!(updated.nonce, card.nonce);
+        assert_eq!(updated.components, card.components);
+        let wire = serde_json::to_value(card).unwrap();
+        assert_eq!(
+            wire["components"][0]["children"][2]["children"][0]["text"],
+            post.text
+        );
+        post.text = "📣".repeat(1024);
+        let long = build_post_review_surface(&post, false, 0);
+        validate_surface(&long).unwrap();
+        let wire = serde_json::to_value(long).unwrap();
+        let reconstructed = wire["components"][0]["children"][2]["children"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["text"].as_str().unwrap())
+            .collect::<String>();
+        assert_eq!(reconstructed, post.text);
+        for invalid in ["a\rdenied", "hello\u{202e}txt"] {
+            post.text = invalid.to_owned();
+            assert!(validate_surface(&build_post_review_surface(&post, false, 0)).is_err());
+        }
+    }
+
     use super::*;
     use crate::types::JobMode;
     use std::path::PathBuf;

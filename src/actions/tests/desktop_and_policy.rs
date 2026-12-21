@@ -1,12 +1,13 @@
 use super::*;
+use crate::actions::desktop::WindowCommand;
 
 #[test]
-fn schema_declares_all_58_tools_with_expected_risks() {
+fn schema_declares_all_61_tools_with_expected_risks() {
     let specs = tool_declarations();
     assert_eq!(
         specs.len(),
-        58,
-        "expected 20 actions + 2 grounding + 3 delegation + 9 browser + 10 M4 everyday/vision/search + 9 M5 assistant-moat + 3 M7A local file + 2 M7B tools (memory_recall, file_index_status)"
+        61,
+        "expected 23 actions + 2 grounding + 3 delegation + 9 browser + 10 M4 everyday/vision/search + 9 M5 assistant-moat + 3 M7A local file + 2 M7B tools (memory_recall, file_index_status)"
     );
 
     let expected: Vec<(&str, RiskClass)> = vec![
@@ -14,6 +15,8 @@ fn schema_declares_all_58_tools_with_expected_risks() {
         ("window_move_workspace", RiskClass::Safe),
         ("window_focus_app", RiskClass::Safe),
         ("window_close_active", RiskClass::ReversibleWarn),
+        ("close_video_player", RiskClass::ReversibleWarn),
+        ("window_press_escape", RiskClass::ExplicitOnly),
         ("window_toggle_fullscreen", RiskClass::Safe),
         ("workspace_layout_toggle", RiskClass::Safe),
         ("volume_adjust", RiskClass::Safe),
@@ -28,6 +31,7 @@ fn schema_declares_all_58_tools_with_expected_risks() {
         ("reminder_list", RiskClass::ReadOnly),
         ("screenshot_take", RiskClass::Safe),
         ("launch_app", RiskClass::Safe),
+        ("project_open", RiskClass::Safe),
         ("open_url", RiskClass::Safe),
         ("system_lock", RiskClass::ExplicitOnly),
         ("system_suspend", RiskClass::ExplicitOnly),
@@ -84,7 +88,7 @@ fn schema_declares_all_58_tools_with_expected_risks() {
         assert!(spec.parameters["required"].is_array());
         assert!(seen.insert(name));
     }
-    assert_eq!(seen.len(), 58);
+    assert_eq!(seen.len(), 61);
 }
 
 #[test]
@@ -429,11 +433,13 @@ fn parses_omarchy_battery_shell_output_for_clean_tts() {
 fn gemini_tool_declarations_exclude_destructive_and_explicit_only_tools() {
     let all = tool_declarations();
     let gemini = gemini_tool_declarations();
-    assert_eq!(all.len(), 58);
-    assert_eq!(gemini.len(), 55);
+    assert_eq!(all.len(), 61);
+    assert_eq!(gemini.len(), 56);
 
     let names: HashSet<&str> = gemini.iter().map(|s| s.name.as_str()).collect();
     assert!(!names.contains("window_close_active"));
+    assert!(!names.contains("close_video_player"));
+    assert!(!names.contains("window_press_escape"));
     assert!(!names.contains("system_lock"));
     assert!(!names.contains("system_suspend"));
     assert!(names.contains("delegate_task"));
@@ -527,6 +533,25 @@ async fn runtime_origin_policy_rejects_destructive_tools_from_llm_but_allows_t0(
     );
     assert_eq!(t0_close.risk, RiskClass::ReversibleWarn);
 
+    for name in ["close_video_player", "window_press_escape"] {
+        let call = ToolCall {
+            name: name.into(),
+            args: json!({}),
+        };
+        assert!(
+            !dry_exec
+                .execute_with_origin(&call, ToolOrigin::Llm)
+                .await
+                .ok
+        );
+        assert!(
+            dry_exec
+                .execute_with_origin(&call, ToolOrigin::T0Exact)
+                .await
+                .ok
+        );
+    }
+
     let t0_lock = dry_exec
         .execute_with_origin(&lock_call, ToolOrigin::T0Exact)
         .await;
@@ -550,6 +575,124 @@ async fn runtime_origin_policy_rejects_destructive_tools_from_llm_but_allows_t0(
             .await
             .ok
     );
+}
+
+// All commands, including negative cases, go through a private test socket.
+// An unsolicited retry or request for a new window fails the replay.
+async fn window_replay(
+    command: WindowCommand,
+    exchanges: &[(&str, &str)],
+    cancel_on_focus: bool,
+) -> ActionOutcome {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::UnixListener;
+
+    let path = std::env::temp_dir().join(format!("orca-window-{}.sock", uuid::Uuid::new_v4()));
+    let listener = UnixListener::bind(&path).unwrap();
+    let cancel = CancellationToken::new();
+    let mut exchanges = exchanges.iter();
+    let result = tokio::select! {
+        outcome = command.execute_on(&path, &cancel) => outcome,
+        _ = async {
+            loop {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut request = String::new();
+                stream.read_to_string(&mut request).await.unwrap();
+                let (expected, reply) = exchanges.next().expect("unexpected desktop command");
+                assert_eq!(request, *expected);
+                stream.write_all(reply.as_bytes()).await.unwrap();
+                if cancel_on_focus && request == "j/activewindow" {
+                    cancel.cancel();
+                }
+            }
+        } => unreachable!(),
+    };
+    fs::remove_file(&path).unwrap();
+    assert_eq!(exchanges.len(), 0, "desktop command missing");
+    result
+}
+
+const VIDEO_WINDOW: &str = r#"{"address":"0x1f","class":"omaview","mapped":true}"#;
+const CLOSE_WINDOW: &str = r#"dispatch hl.dsp.window.close({ window = "address:0x1f" })"#;
+
+#[tokio::test]
+async fn native_video_close_pins_the_player_and_verifies_disappearance() {
+    let exchanges = [
+        ("j/activewindow", VIDEO_WINDOW),
+        (CLOSE_WINDOW, "ok"),
+        ("j/clients", r#"[{"address":"0x1f"},{"address":"0x20"}]"#),
+        ("j/clients", r#"[{"address":"0x20"}]"#),
+    ];
+    let (reply, _) = window_replay(WindowCommand::CloseVideo, &exchanges, false)
+        .await
+        .unwrap();
+    assert_eq!(reply, "Closed the video player.");
+    for class in [
+        "mpv",
+        "VLC",
+        "org.videolan.VLC",
+        "io.github.celluloid_player.Celluloid",
+    ] {
+        assert!(crate::router_t0::is_native_video_player(class));
+    }
+}
+
+#[tokio::test]
+async fn native_video_close_rechecks_the_focused_application_before_dispatch() {
+    for raw in [
+        "{}",
+        r#"{"address":"0x2","mapped":true,"class":"brave","title":"mpv"}"#,
+        r#"{"address":"0x2","mapped":true,"class":"mpv-editor"}"#,
+        r#"{"address":"0x2","mapped":true,"class":"omaview","title":"photo.jpg — Omaview"}"#,
+        r#"{"address":"0x2","mapped":true,"hidden":true,"class":"omaview"}"#,
+        r#"{"address":"0xa;exec","mapped":true,"class":"mpv"}"#,
+        r#"{"address":"0x0","mapped":true,"class":"mpv"}"#,
+    ] {
+        assert!(
+            window_replay(WindowCommand::CloseVideo, &[("j/activewindow", raw)], false)
+                .await
+                .is_err()
+        );
+    }
+    let cancelled = window_replay(
+        WindowCommand::Close,
+        &[("j/activewindow", VIDEO_WINDOW)],
+        true,
+    )
+    .await;
+    assert_eq!(cancelled.unwrap_err(), "Cancelled.");
+}
+
+#[tokio::test]
+async fn a_pending_save_prompt_or_lost_reply_never_causes_a_second_close() {
+    let mut exchanges = vec![("j/activewindow", VIDEO_WINDOW), (CLOSE_WINDOW, "ok")];
+    exchanges.extend([("j/clients", r#"[{"address":"0x1f"}]"#); 4]);
+    let err = window_replay(WindowCommand::Close, &exchanges, false)
+        .await
+        .unwrap_err();
+    assert!(err.contains("prompt"));
+    let lost = [("j/activewindow", VIDEO_WINDOW), (CLOSE_WINDOW, "")];
+    assert!(window_replay(WindowCommand::Close, &lost, false)
+        .await
+        .is_err());
+}
+
+#[tokio::test]
+async fn explicit_escape_sends_exactly_one_unmodified_key_to_the_window() {
+    let lua =
+        r#"dispatch hl.dsp.send_shortcut({ mods = "", key = "Escape", window = "address:0x1f" })"#;
+    let current = [("j/activewindow", VIDEO_WINDOW), (lua, "ok")];
+    assert!(window_replay(WindowCommand::Escape, &current, false)
+        .await
+        .is_ok());
+    let legacy = [
+        ("j/activewindow", VIDEO_WINDOW),
+        (lua, "Invalid dispatcher"),
+        ("dispatch sendshortcut ,Escape,address:0x1f", "ok"),
+    ];
+    assert!(window_replay(WindowCommand::Escape, &legacy, false)
+        .await
+        .is_ok());
 }
 
 #[tokio::test]
@@ -1170,6 +1313,7 @@ async fn m4_k9_k11_clipboard_default_deny_blocks_all_side_effects_and_device_too
         ("timer_cancel", json!({ "target": "all" })),
         ("theme_set", json!({ "theme_name": "nord" })),
         ("launch_app", json!({ "app": "terminal" })),
+        ("project_open", json!({ "name": "example" })),
         ("screenshot_take", json!({ "mode": "fullscreen" })),
         ("write_clipboard", json!({ "text": "exfil" })),
         ("open_url", json!({ "url": "https://example.com" })),
@@ -1991,6 +2135,24 @@ async fn unknown_tool_is_hard_blocked_by_llm_policy_and_executor() {
 }
 
 #[tokio::test]
+async fn cancelled_turn_cannot_dispatch_a_local_action() {
+    let exec = ActionExecutor::new(false).with_dry_run(true);
+    let cancel = CancellationToken::new();
+    cancel.cancel();
+    for origin in [ToolOrigin::T0Exact, ToolOrigin::Llm] {
+        let call = ToolCall {
+            name: "timer_set".into(),
+            args: json!({"duration_secs": 300}),
+        };
+        let result = exec
+            .execute_with_policy_cancellable(&call, origin, None, &cancel)
+            .await;
+        assert!(!result.ok);
+        assert_eq!(result.summary, "Cancelled.");
+    }
+}
+
+#[tokio::test]
 async fn execute_with_policy_cancellable_cancels_slow_web_search_promptly() {
     use crate::brain::{
         BrainCapabilities, BrainError, BrainJsonOutput, BrainJsonRequest, BrainRoundOutput,
@@ -2262,7 +2424,7 @@ async fn action_executor_shared_brain_provider_swaps_live_without_rebuilding_exe
 #[tokio::test]
 async fn tool_registry_has_unique_names_and_exact_parity_with_declarations_risk_and_privacy() {
     let registry = tool_registry();
-    assert_eq!(registry.len(), 58, "expected 58 registered tools");
+    assert_eq!(registry.len(), 61, "expected 61 registered tools");
 
     // 1. Zero duplicate names, valid schema objects, and exact lookup_tool / tool_risk parity.
     let mut seen = HashSet::new();
@@ -2342,9 +2504,9 @@ async fn tool_registry_has_unique_names_and_exact_parity_with_declarations_risk_
         );
     }
 
-    // 2. Exact declaration parity: 58 total, 55 LLM-eligible, 54 in privacy mode omitting screen_inspect.
+    // 2. Exact declaration parity: 61 total, 56 LLM-eligible, 55 in privacy mode omitting screen_inspect.
     let all_decls = tool_declarations();
-    assert_eq!(all_decls.len(), 58);
+    assert_eq!(all_decls.len(), 61);
     for (entry, spec) in registry.iter().zip(all_decls.iter()) {
         assert_eq!(*spec, entry.to_tool_spec());
     }
@@ -2353,7 +2515,7 @@ async fn tool_registry_has_unique_names_and_exact_parity_with_declarations_risk_
     let gemini_decls = gemini_tool_declarations();
     let brain_non_priv = brain_tool_declarations_for_privacy_mode(false);
     let gemini_non_priv = gemini_tool_declarations_for_privacy_mode(false);
-    assert_eq!(brain_decls.len(), 55);
+    assert_eq!(brain_decls.len(), 56);
     assert_eq!(brain_decls, gemini_decls);
     assert_eq!(brain_decls, brain_non_priv);
     assert_eq!(brain_decls, gemini_non_priv);
@@ -2361,14 +2523,20 @@ async fn tool_registry_has_unique_names_and_exact_parity_with_declarations_risk_
     let brain_priv = brain_tool_declarations_for_privacy_mode(true);
     let gemini_priv = gemini_tool_declarations_for_privacy_mode(true);
     let filtered_priv = filter_tools_for_privacy_mode(brain_decls.clone(), true);
-    assert_eq!(brain_priv.len(), 54);
+    assert_eq!(brain_priv.len(), 55);
     assert_eq!(brain_priv, gemini_priv);
     assert_eq!(brain_priv, filtered_priv);
     assert!(brain_decls.iter().any(|s| s.name == "screen_inspect"));
     assert!(!brain_priv.iter().any(|s| s.name == "screen_inspect"));
 
     // ExplicitOnly and ReversibleWarn tools are excluded from LLM declarations.
-    for excluded in ["window_close_active", "system_lock", "system_suspend"] {
+    for excluded in [
+        "window_close_active",
+        "close_video_player",
+        "window_press_escape",
+        "system_lock",
+        "system_suspend",
+    ] {
         let entry = lookup_tool(excluded).unwrap();
         assert!(!entry.llm_eligible);
         assert!(matches!(
@@ -2432,6 +2600,8 @@ async fn tool_registry_has_unique_names_and_exact_parity_with_declarations_risk_
             json!({ "app_name": "bad; rm -rf /" }),
         ),
         ("window_close_active", json!({}), json!("not-an-object")),
+        ("close_video_player", json!({}), json!("not-an-object")),
+        ("window_press_escape", json!({}), json!("not-an-object")),
         (
             "window_toggle_fullscreen",
             json!({ "mode": "maximized", "action": "set" }),
@@ -2476,6 +2646,11 @@ async fn tool_registry_has_unique_names_and_exact_parity_with_declarations_risk_
             "screenshot_take",
             json!({ "mode": "fullscreen" }),
             json!({ "mode": "invalid" }),
+        ),
+        (
+            "project_open",
+            json!({"name":"B E L"}),
+            json!({"name":"../escape"}),
         ),
         (
             "launch_app",

@@ -222,6 +222,15 @@ impl DaemonState {
                 self.handle_ipc_status_and_voice(StatusAndVoiceReq::Status)
                     .await
             }
+            IpcRequest::TestVoice => self.test_local_voice().await,
+            IpcRequest::Thread => {
+                let view = self.live_thread_view();
+                IpcResponse::Thread {
+                    turns: view.as_ref().map_or(0, |v| v.turns),
+                    remaining_ms: view.as_ref().map_or(0, |v| v.remaining_ms),
+                    post_draft: view.and_then(|v| v.post_draft),
+                }
+            }
             IpcRequest::ResetThread => {
                 self.handle_ipc_status_and_voice(StatusAndVoiceReq::ResetThread)
                     .await
@@ -521,6 +530,7 @@ impl DaemonState {
                             duplex_enabled: speak,
                         },
                         None,
+                        None,
                     )
                     .await;
                 IpcResponse::Turn(Box::new(turn))
@@ -537,18 +547,35 @@ impl DaemonState {
                 }
             }
             StatusAndVoiceReq::SetConversationMode { enabled } => {
-                let new_mode = match enabled {
-                    Some(v) => {
-                        self.voice.conversation_mode.store(v, Ordering::SeqCst);
-                        v
-                    }
-                    None => !self
+                // Select the owner atomically with the switch. Never cancel
+                // a new PTT or conversation that started after this request.
+                let (new_mode, closing) = {
+                    let live = self
                         .voice
-                        .conversation_mode
-                        .fetch_xor(true, Ordering::SeqCst),
+                        .live_conversation
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    let mode = &self.voice.conversation_mode;
+                    let new_mode = match enabled {
+                        Some(value) => {
+                            mode.store(value, Ordering::SeqCst);
+                            value
+                        }
+                        None => !mode.fetch_xor(true, Ordering::SeqCst),
+                    };
+                    (new_mode, if new_mode { None } else { live.clone() })
                 };
-                if !new_mode && self.is_awaiting_followup() {
-                    self.cancel_active_turn();
+                if let Some(capture) = closing {
+                    if !capture.stop(std::time::Duration::from_secs(2)).await {
+                        self.ui.publisher.update_duplex_state(
+                            self.is_conversation_mode(),
+                            self.is_duplex_barge_in_armed(),
+                        );
+                        return IpcResponse::Error {
+                            message: "Conversation off. Microphone shutdown is still pending."
+                                .into(),
+                        };
+                    }
                 }
                 let (aec_active, builtin_speaker_active) = self.refresh_duplex_status().await;
                 let vad_loaded = self.voice.vad_session.is_some();

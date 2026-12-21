@@ -6,11 +6,11 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use chrono::Utc;
+use orca::timing::{Stage, TurnTiming};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use tracing::{error, warn};
-use uuid::Uuid;
 
 use orca::actions::{
     filter_tools_for_privacy_mode, filter_tools_for_runtime_mode, is_privacy_sensitive_tool_name,
@@ -46,13 +46,13 @@ use orca::ui_state::{SpeakingUpdate, UiRoute, UiTriggerMode, PRIVACY_REDACTED_RE
 use super::bridges::build_hybrid_user_memory_prompt;
 use super::file_surfaces::{
     apply_recent_file_search_context_for_llm_turn, build_recent_file_search_context_at,
-    gate_t0_file_decision, record_t0_file_find_context_at,
-    transcript_looks_like_file_results_followup, RecentFileFollowupInput,
+    gate_t0_file_decision, record_t0_file_find_context_at, take_file_pick_at,
+    transcript_looks_like_file_results_followup, FileOffer, RecentFileFollowupInput,
 };
 use super::input::{BargeInCapture, SubmapGuard};
 use super::state::{brain_provider_display_name, BrainRuntime, DaemonState};
 use super::surfaces::{
-    execute_validated_routine, refresh_usage_summary_for, tool_result_is_tainting,
+    execute_routine_cancellable, refresh_usage_summary_for, tool_result_is_tainting,
 };
 use super::voice::ActiveBargeIn;
 
@@ -129,6 +129,7 @@ pub(crate) fn spoken_brain_error(err: &BrainError, provider_id: &str) -> String 
 }
 
 struct TurnRunContext<'a> {
+    timing: TurnTiming,
     cfg: &'a Config,
     turn_gen: u64,
     turn_start: Instant,
@@ -216,12 +217,30 @@ struct BrainRaceOutcome {
     direct_web_search_calls: Arc<AtomicU32>,
 }
 
+async fn probe_volume_target() -> Option<String> {
+    tokio::time::timeout(
+        Duration::from_millis(250),
+        orca::actions::current_output_sink(),
+    )
+    .await
+    .ok()
+    .flatten()
+}
+
+fn clarify_volume() -> RouterDecision {
+    RouterDecision::DirectReply {
+        rule_id: "volume_clarify".into(),
+        reply: "Which volume should I change, and in which direction?".into(),
+    }
+}
+
 impl DaemonState {
     pub(crate) async fn process_single_turn_locked(
         self: &Arc<Self>,
         input: TurnInput,
         turn_cancel: &CancellationToken,
         prev_interrupted: bool,
+        timing: TurnTiming,
     ) -> SingleTurnExecution {
         let TurnInput {
             trigger_mode,
@@ -236,25 +255,130 @@ impl DaemonState {
         let cfg = self.config_snapshot();
         let turn_start = Instant::now();
         let turn_gen = self.ui.publisher.begin_turn(ui_trigger, &transcript_raw);
+        timing.mark(Stage::ContextStart);
         let desktop_ctx = read_desktop_context().await;
 
+        timing.mark(Stage::RouteStart);
         let t0_start = Instant::now();
-        // Local <20 ms, $0 voice routine fast-path (checked BEFORE Tier-0 & Gemini).
-        let matched_routine = self.match_local_routine(&transcript_raw);
-        let decision = if matched_routine.is_some() {
+        // Any intervening turn consumes a previous invitation, including a
+        // routine, a negation or an unrelated local command.
+        let offered = self
+            .brain
+            .last_file_results
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_mut()
+            .and_then(|recent| recent.offer.take());
+        let ordinal = orca::router_t0::file_ordinal_reply(&transcript_raw);
+        let volume = self
+            .brain
+            .last_volume
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        let more = orca::router_t0::is_more_request(&transcript_raw);
+        let browser =
+            orca::router_t0::is_browser_window_class(desktop_ctx.active_window_class.as_deref());
+        let withheld = orca::tool_policy::withholds_action(strip_wake_prefix(&transcript_raw));
+        let timer_duration = self
+            .brain
+            .timer_prompt
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+            .filter(|prompt| prompt.recorded_at.elapsed() <= Duration::from_secs(20))
+            .and_then(|prompt| {
+                orca::router_t0::timer_duration_reply(&transcript_raw, prompt.number)
+            });
+        let matched_routine = if withheld || more || ordinal.is_some() || timer_duration.is_some() {
+            None
+        } else {
+            self.match_local_routine(&transcript_raw)
+        };
+        let mut decision = if withheld {
+            let reply = if transcript_raw
+                .to_ascii_lowercase()
+                .contains("close the tab")
+            {
+                "That command would close the active tab in a connected browser."
+            } else {
+                "Okay, I won’t do that."
+            };
+            RouterDecision::DirectReply {
+                rule_id: "no_action".into(),
+                reply: reply.into(),
+            }
+        } else if let Some(seconds) = timer_duration {
+            RouterDecision::Action {
+                rule_id: "timer_set".into(),
+                tool_call: orca::types::ToolCall {
+                    name: "timer_set".into(),
+                    args: serde_json::json!({ "duration_secs": seconds }),
+                },
+                reply_override: None,
+            }
+        } else if more {
+            if let Some(previous) = volume.as_ref().filter(|p| {
+                !browser
+                    && p.recorded_at.elapsed() <= Duration::from_secs(20)
+                    && p.window_class == desktop_ctx.active_window_class
+            }) {
+                orca::router_t0::route(if previous.louder {
+                    "volume up"
+                } else {
+                    "volume down"
+                })
+            } else {
+                clarify_volume()
+            }
+        } else if let Some(text) = ordinal {
+            let pick = self
+                .pick_offered_file(&text, offered, cfg.ledger.privacy_mode)
+                .await;
+            gate_t0_file_decision(pick, cfg.files.enabled, self.storage.file_index.is_some())
+        } else if matched_routine.is_some() {
             RouterDecision::EscalateToLlm
         } else {
-            gate_t0_file_decision(
-                route_with_context(&transcript_raw, &desktop_ctx),
-                cfg.files.enabled,
-                self.storage.file_index.is_some(),
-            )
+            let mut route = route_with_context(&transcript_raw, &desktop_ctx);
+            if matches!(route, RouterDecision::EscalateToLlm) && !turn_cancel.is_cancelled() {
+                let session = self.brain.session.lock().unwrap_or_else(|e| e.into_inner());
+                let mut cache = self
+                    .brain
+                    .last_file_results
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                if let Some(selection) =
+                    take_file_pick_at(&session, &mut cache, &transcript_raw, Instant::now())
+                {
+                    route = selection;
+                }
+            }
+            gate_t0_file_decision(route, cfg.files.enabled, self.storage.file_index.is_some())
         };
+        let mut volume_target = None;
+        if let RouterDecision::Action { tool_call, .. } = &decision {
+            if tool_call.name == "volume_adjust"
+                && matches!(tool_call.args["delta"].as_str(), Some("raise" | "lower"))
+            {
+                if browser && !transcript_raw.to_ascii_lowercase().contains("volume") {
+                    decision = clarify_volume();
+                } else if !browser && !turn_cancel.is_cancelled() {
+                    let louder = tool_call.args["delta"] == "raise";
+                    let sink = probe_volume_target().await;
+                    if more && sink.as_ref() != volume.as_ref().map(|p| &p.sink) {
+                        decision = clarify_volume();
+                    } else {
+                        volume_target = sink.map(|s| (s, louder));
+                    }
+                }
+            }
+        }
         let t0_route_ms = t0_start.elapsed().as_millis() as i64;
+        timing.mark(Stage::RouteEnd);
 
         let mut turn_state = TurnMutableState {
             record: TurnRecord {
-                id: Uuid::new_v4().to_string(),
+                id: timing.id().to_string(),
                 ts_utc: Utc::now().to_rfc3339(),
                 session_id: self.session_id.clone(),
                 trigger_mode,
@@ -296,6 +420,7 @@ impl DaemonState {
         };
 
         let ctx = TurnRunContext {
+            timing,
             cfg: cfg.as_ref(),
             turn_gen,
             turn_start,
@@ -308,7 +433,10 @@ impl DaemonState {
             prev_interrupted,
         };
 
-        if let Some(routine) = matched_routine {
+        if turn_cancel.is_cancelled() || self.shutdown.is_cancelled() {
+            turn_state.record.route = RouteKind::Cancelled;
+            turn_state.allow_followup = false;
+        } else if let Some(routine) = matched_routine {
             self.run_routine_turn(&ctx, &routine, &mut turn_state).await;
         } else {
             match decision {
@@ -322,9 +450,32 @@ impl DaemonState {
             }
         }
 
+        if let Some((sink, louder)) = volume_target {
+            if turn_state.record.route == RouteKind::T0Fixed
+                && turn_state
+                    .record
+                    .tool_calls
+                    .iter()
+                    .any(|r| r.name == "volume_adjust" && r.ok)
+                && !turn_cancel.is_cancelled()
+            {
+                *self
+                    .brain
+                    .last_volume
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()) = Some(super::state::VolumeFollowup {
+                    sink,
+                    louder,
+                    window_class: desktop_ctx.active_window_class,
+                    recorded_at: Instant::now(),
+                });
+            }
+        }
+
         self.persist_completed_turn(&ctx, latency_asr_ms, &mut turn_state)
             .await;
 
+        timing.mark(Stage::Complete);
         SingleTurnExecution {
             record: turn_state.record,
             barge_in_capture: turn_state.barge_in_capture,
@@ -333,6 +484,88 @@ impl DaemonState {
             allow_followup: turn_state.allow_followup,
             force_followup: turn_state.force_followup,
         }
+    }
+
+    fn current_file_card_nonce(&self) -> Option<String> {
+        self.ui
+            .registry
+            .snapshot()
+            .1
+            .into_iter()
+            .find(|card| card.surface_id.starts_with("file_results"))
+            .map(|card| card.nonce)
+    }
+
+    async fn prepare_file_offer(&self, private: bool) -> Option<(String, FileOffer)> {
+        let (thread, entries) = {
+            let cache = self
+                .brain
+                .last_file_results
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let recent = cache.as_ref()?;
+            (recent.thread_id.clone(), recent.entries.clone())
+        };
+        let nonce = if private {
+            None
+        } else {
+            Some(self.current_file_card_nonce()?)
+        };
+        let index = self.storage.file_index.clone()?;
+        let offer =
+            tokio::task::spawn_blocking(move || FileOffer::capture(&entries, &index, nonce))
+                .await
+                .ok()??;
+        Some((thread, offer))
+    }
+
+    async fn pick_offered_file(
+        &self,
+        text: &str,
+        offer: Option<FileOffer>,
+        private: bool,
+    ) -> RouterDecision {
+        let retry = || RouterDecision::DirectReply {
+            rule_id: "file_pick_unavailable".into(),
+            reply: "I need a current file list. What should I look for?".into(),
+        };
+        let (Some(offer), Some(index)) = (offer, self.storage.file_index.clone()) else {
+            return retry();
+        };
+        let Some(recent) = self
+            .brain
+            .last_file_results
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        else {
+            return retry();
+        };
+        let nonce = if private {
+            None
+        } else {
+            self.current_file_card_nonce()
+        };
+        let embedder = self.active_embedder().cloned();
+        let checked = tokio::task::spawn_blocking(move || {
+            offer
+                .still_current(&recent, &index, embedder.as_ref(), nonce)
+                .then_some(recent)
+        })
+        .await;
+        let Ok(Some(recent)) = checked else {
+            return retry();
+        };
+        // Only this explicitly invited, revalidated reply may supply the verb.
+        // The model's independent ordinal policy still requires an explicit verb.
+        let session = self.brain.session.lock().unwrap_or_else(|e| e.into_inner());
+        take_file_pick_at(
+            &session,
+            &mut Some(recent),
+            &format!("open {text}"),
+            Instant::now(),
+        )
+        .unwrap_or_else(retry)
     }
 
     fn match_local_routine(&self, transcript_raw: &str) -> Option<VoiceRoutine> {
@@ -372,6 +605,7 @@ impl DaemonState {
         self.install_first_audio_hook(
             ctx.turn_gen,
             ctx.turn_start,
+            ctx.timing,
             if redact_reply {
                 None
             } else {
@@ -423,7 +657,7 @@ impl DaemonState {
             None,
         );
         let exec_started = Instant::now();
-        match execute_validated_routine(routine, &self.brain.actions).await {
+        match execute_routine_cancellable(routine, &self.brain.actions, ctx.turn_cancel).await {
             Ok((spoken, results)) => {
                 state.record.latency_exec_ms = Some(exec_started.elapsed().as_millis() as i64);
                 self.handle_speaker_cache_refresh_for_results(&results);
@@ -439,12 +673,19 @@ impl DaemonState {
                         failed.summary.clone()
                     });
                 }
-                self.publish_cards_for_turn_tools(&results, &spoken).await;
+                if !ctx.turn_cancel.is_cancelled() {
+                    self.publish_cards_for_turn_tools(&results, &spoken).await;
+                }
                 state.record.tool_calls = if ctx.privacy_mode {
                     results.iter().map(redact_tool_result_for_ledger).collect()
                 } else {
                     results
                 };
+                if ctx.turn_cancel.is_cancelled() {
+                    state.record.route = RouteKind::Cancelled;
+                    state.allow_followup = false;
+                    return;
+                }
                 if redact_reply {
                     state.record.reply_text = Some(PRIVACY_REDACTED_REPLY.to_string());
                     self.notify_status(PRIVACY_REDACTED_REPLY);
@@ -558,7 +799,7 @@ impl DaemonState {
             }
             RouterDecision::SetRuntimeMode { rule_id, mode } => {
                 let exec_started = Instant::now();
-                let resp = self.handle_set_mode(mode).await;
+                let resp = self.switch_mode(mode, false).await;
                 state.record.latency_exec_ms = Some(exec_started.elapsed().as_millis() as i64);
                 state.record.matched_rule = Some(rule_id);
                 state.record.discourse_mode = Some(DiscourseMode::EphemeralT0.as_str().to_string());
@@ -566,7 +807,7 @@ impl DaemonState {
                     IpcResponse::ModeStatus { mode: active, .. } => {
                         state.record.route = RouteKind::T0Fixed;
                         let spoken = match active {
-                            RuntimeMode::Local => "Switched to Local mode — zero cloud traffic.",
+                            RuntimeMode::Local => "Switched to Local mode.",
                             RuntimeMode::Hybrid => "Switched to Hybrid mode.",
                             RuntimeMode::Cloud => "Switched to Cloud mode.",
                         };
@@ -602,6 +843,22 @@ impl DaemonState {
                 }
             }
             RouterDecision::DirectReply { rule_id, reply } => {
+                // Store only the missing slot, never the transcript. Arm before
+                // speaking so Escape or a mode change can invalidate the offer.
+                if rule_id == "timer_clarify" {
+                    let mut pending = self
+                        .brain
+                        .timer_prompt
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    if !ctx.turn_cancel.is_cancelled() {
+                        *pending = Some(super::state::TimerPrompt {
+                            number: orca::router_t0::timer_prompt_number(ctx.transcript_raw),
+                            recorded_at: Instant::now(),
+                        });
+                        state.reply_asks_question = true;
+                    }
+                }
                 state.record.route = RouteKind::T0Fixed;
                 state.record.matched_rule = Some(rule_id);
                 state.record.discourse_mode = Some(DiscourseMode::EphemeralT0.as_str().to_string());
@@ -656,13 +913,30 @@ impl DaemonState {
                     Some(UiRoute::T0Fixed),
                     None,
                 );
+                ctx.timing.mark(Stage::ToolStart);
                 let result = self
                     .brain
                     .actions
-                    .execute_with_origin(&tool_call, ToolOrigin::T0Exact)
+                    .execute_with_policy_cancellable(
+                        &tool_call,
+                        ToolOrigin::T0Exact,
+                        None,
+                        ctx.turn_cancel,
+                    )
                     .await;
+                ctx.timing.mark(Stage::ToolEnd);
                 self.handle_speaker_cache_refresh_for_results(std::slice::from_ref(&result));
                 state.record.latency_exec_ms = Some(result.exec_ms);
+                if ctx.turn_cancel.is_cancelled() {
+                    state.record.route = RouteKind::Cancelled;
+                    state.allow_followup = false;
+                    state.record.tool_calls.push(if ctx.privacy_mode {
+                        redact_tool_result_for_ledger(&result)
+                    } else {
+                        result
+                    });
+                    return;
+                }
 
                 let spoken = if result.ok {
                     reply_override.unwrap_or_else(|| result.summary.clone())
@@ -680,7 +954,7 @@ impl DaemonState {
                 if result.ok && tool_result_is_tainting(&result) {
                     state.turn_tainted = true;
                 }
-                if tool_call.name == "file_find" && result.ok {
+                if tool_call.name == "file_find" {
                     let recorded_turns = {
                         let mut session_guard =
                             self.brain.session.lock().unwrap_or_else(|e| e.into_inner());
@@ -699,6 +973,7 @@ impl DaemonState {
                         )
                     };
                     if let Some(turns) = recorded_turns {
+                        state.reply_asks_question = spoken.ends_with('?');
                         self.current_brain_orchestrator().clear_history().await;
                         self.ui
                             .publisher
@@ -706,6 +981,14 @@ impl DaemonState {
                         self.schedule_thread_expiry();
                     }
                 }
+                let offer = if tool_call.name == "file_find"
+                    && result.ok
+                    && spoken.ends_with("Which one should I open?")
+                {
+                    self.prepare_file_offer(ctx.privacy_mode).await
+                } else {
+                    None
+                };
                 self.publish_cards_for_turn_tools(std::slice::from_ref(&result), &spoken)
                     .await;
                 let ledger_res = if ctx.privacy_mode {
@@ -736,6 +1019,21 @@ impl DaemonState {
                             &mut state.record,
                         )
                         .await;
+                }
+                if let Some((thread, offer)) = offer {
+                    let delivered = (!redact_reply && ctx.ui_trigger == UiTriggerMode::Cli)
+                        || (state.record.latency_ttfa_ms.is_some()
+                            && !state.record.barge_in_interrupted);
+                    if delivered && !ctx.turn_cancel.is_cancelled() {
+                        let mut cache = self
+                            .brain
+                            .last_file_results
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
+                        if let Some(recent) = cache.as_mut().filter(|c| c.thread_id == thread) {
+                            recent.offer = Some(offer);
+                        }
+                    }
                 }
             }
             RouterDecision::EscalateToLlm => {}
@@ -1069,7 +1367,7 @@ impl DaemonState {
     ) {
         let provider_label = brain_provider_display_name(turn_brain_provider.provider_id());
         let env_hint = ctx.cfg.effective_brain_api_key_env();
-        let short_spoken = format!("{provider_label} API key is not configured.");
+        let short_spoken = format!("I need an API key for {provider_label} to answer that. Timers and other local commands still work.");
         let msg = if turn_brain_provider.provider_id() == "gemini" {
             let env_name = env_hint.as_deref().unwrap_or("GEMINI_API_KEY");
             format!(
@@ -1097,7 +1395,12 @@ impl DaemonState {
                     ..Default::default()
                 },
             );
-            self.install_first_audio_hook(ctx.turn_gen, ctx.turn_start, Some(short_spoken.clone()));
+            self.install_first_audio_hook(
+                ctx.turn_gen,
+                ctx.turn_start,
+                ctx.timing,
+                Some(short_spoken.clone()),
+            );
             let speaking_guard = self.voice.submap.enter().await;
             if let Some(outcome) = self
                 .speak_single(&short_spoken, ctx.turn_cancel.clone())
@@ -1264,9 +1567,9 @@ impl DaemonState {
             let reply_buf_hook = Arc::clone(&streamed_reply);
             let sensitive_hook = Arc::clone(&saw_sensitive_tool);
             let turn_start = ctx.turn_start;
-            self.voice
-                .audio
-                .set_playback_start_hook(Some(Arc::new(move || {
+            self.voice.audio.set_timed_playback_hook(
+                ctx.timing,
+                Arc::new(move || {
                     let ttfa_ms = turn_start.elapsed().as_millis() as i64;
                     let redact = privacy_mode && sensitive_hook.load(Ordering::Relaxed);
                     let preview = if redact {
@@ -1280,7 +1583,8 @@ impl DaemonState {
                         }
                     };
                     ui_hook.record_first_audio(turn_gen, ttfa_ms, preview.as_deref());
-                })));
+                }),
+            );
 
             let engine = Arc::clone(&self.voice.tts);
             let audio = Arc::clone(&self.voice.audio);
@@ -1331,6 +1635,7 @@ impl DaemonState {
         let cancel_for_tools = flash_cancel.clone();
         let turn_gen = ctx.turn_gen;
 
+        let timing = ctx.timing;
         let flash_fut = turn_brain.run_turn_with_policy(
             TurnExecutionInput {
                 user_text: ctx.transcript_raw,
@@ -1370,6 +1675,7 @@ impl DaemonState {
                         sensitive.store(true, Ordering::Relaxed);
                     }
                     ui.set_tool_running(turn_gen, &call.name, Some(UiRoute::Brain), Some(&model));
+                    timing.mark(Stage::ToolStart);
                     let res = exec
                         .execute_with_policy_cancellable(
                             &call,
@@ -1378,6 +1684,7 @@ impl DaemonState {
                             &tool_cancel,
                         )
                         .await;
+                    timing.mark(Stage::ToolEnd);
                     if is_privacy_sensitive_tool_result(&res) {
                         sensitive.store(true, Ordering::Relaxed);
                     }
@@ -1577,6 +1884,8 @@ impl DaemonState {
 
         state.record.route = if out.cancelled {
             RouteKind::Cancelled
+        } else if fin.turn_brain_provider.capabilities().is_local {
+            RouteKind::LocalBrain
         } else {
             RouteKind::Brain
         };
@@ -1651,6 +1960,7 @@ impl DaemonState {
                 self.install_first_audio_hook(
                     ctx.turn_gen,
                     ctx.turn_start,
+                    ctx.timing,
                     if redact_sensitive_reply {
                         None
                     } else {
@@ -1760,24 +2070,29 @@ impl DaemonState {
         }
 
         if !out.cancelled {
-            if let Some(recent_ctx) = out.tool_results.iter().rev().find_map(|tr| {
-                build_recent_file_search_context_at(
+            if let Some(tr) = out
+                .tool_results
+                .iter()
+                .rev()
+                .find(|tr| tr.name == "file_find")
+            {
+                let recent_ctx = build_recent_file_search_context_at(
                     prepared.thread_id.clone(),
                     &tr.args,
                     tr,
                     Instant::now(),
-                )
-            }) {
+                );
                 *self
                     .brain
                     .last_file_results
                     .lock()
-                    .unwrap_or_else(|e| e.into_inner()) = Some(recent_ctx);
+                    .unwrap_or_else(|e| e.into_inner()) = recent_ctx;
             }
             let committed_reply = state.record.reply_text.as_deref().unwrap_or("");
             state.reply_asks_question = !omit_sensitive
                 && (extract_assistant_question(committed_reply).is_some()
-                    || reply_ends_with_question(committed_reply));
+                    || reply_ends_with_question(committed_reply)
+                    || orca::duplex::invites_dialogue(ctx.transcript_raw, committed_reply));
             let approved_hosts = turn_policy.approved_url_hosts();
             let active_turns = {
                 let mut session = self.brain.session.lock().unwrap_or_else(|e| e.into_inner());
@@ -1947,6 +2262,7 @@ impl DaemonState {
             self.install_first_audio_hook(
                 ctx.turn_gen,
                 ctx.turn_start,
+                ctx.timing,
                 if redact_sensitive {
                     None
                 } else {
@@ -2000,11 +2316,13 @@ impl DaemonState {
             Some(&verdict.model),
         );
 
+        ctx.timing.mark(Stage::ToolStart);
         let result = self
             .brain
             .actions
-            .execute_with_origin(&tool_call, ToolOrigin::Llm)
+            .execute_with_policy_cancellable(&tool_call, ToolOrigin::Llm, None, ctx.turn_cancel)
             .await;
+        ctx.timing.mark(Stage::ToolEnd);
         record.latency_exec_ms = Some(result.exec_ms);
 
         let spoken = action.spoken_confirmation(&result);
@@ -2105,7 +2423,7 @@ impl DaemonState {
             Ok(Ok(())) => {
                 if !privacy_mode
                     && index_in_fts
-                    && state.record.route == RouteKind::Brain
+                    && matches!(state.record.route, RouteKind::Brain | RouteKind::LocalBrain)
                     && state.record.error_text.is_none()
                 {
                     self.spawn_ledger_embed_sync(8, false);

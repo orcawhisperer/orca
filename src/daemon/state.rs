@@ -24,7 +24,8 @@
 //!   - **Strict pair order (`2a -> 2b`):** [`BrainState::session`] (`2a`) MUST always be acquired
 //!     before [`BrainState::last_file_results`] (`2b`) whenever both are held together.
 //!   - **Non-nested leaf daemon mutexes** (never held simultaneously with each other or `2a`/`2b`):
-//!     - [`BrainState::thread_expiry_cancel`], [`BrainState::active_turn`]
+//!     - [`BrainState::thread_expiry_cancel`], [`BrainState::active_turn`], [`BrainState::last_volume`], [`BrainState::timer_prompt`]
+//!     - [`VoiceState::live_conversation`], [`VoiceState::prewarmed_live`]
 //!     - [`VoiceState::submap`] (`SubmapController::inner`), [`VoiceState::builtin_speaker_checked_at`],
 //!       [`VoiceState::bluetooth_speaker_reprobe_cancel`], [`VoiceState::vad_session`] (blocking/capture
 //!       threads or `try_lock` in `run_idle_reap_cycle` only)
@@ -87,11 +88,13 @@ use orca::harness::SandboxConfig;
 use orca::ipc::{DaemonStatus, IpcResponse, IPC_PROTOCOL_VERSION};
 use orca::jobs::JobManager;
 use orca::ledger::Ledger;
+use orca::live::{LiveError, LiveThinkingLevel, PrewarmedLiveSession};
 use orca::memory::{RoutineStore, TimerManager};
 use orca::metrics::{
     build_usage_report_with_privacy, window_label_for_days, window_since_utc, UsageReport,
 };
 use orca::proc::{register_extra_scrubbed_env_var, tokio_command};
+use orca::timing::{Stage, TurnTiming};
 use orca::types::{
     BrainConfig, BrainProviderKind, Config, GeminiConfig, GlowMode, JobDetail, JobSummary,
     RuntimeMode, ToolSpec, TtsEngine,
@@ -124,6 +127,20 @@ impl Drop for IpcBrowserCancelGuard {
 pub(crate) struct ActiveTurnGuard {
     pub(crate) state: Arc<DaemonState>,
     pub(crate) id: u64,
+}
+
+impl ActiveTurnGuard {
+    pub(crate) fn set_timing(&self, timing: TurnTiming) {
+        let mut slot = self
+            .state
+            .brain
+            .active_turn
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(active) = slot.as_mut().filter(|a| a.id == self.id) {
+            active.timing = timing;
+        }
+    }
 }
 
 impl Drop for ActiveTurnGuard {
@@ -683,6 +700,7 @@ pub(crate) async fn swap_glow_mode_live(
 }
 
 pub(crate) struct SwapRuntimeModeLiveCtx<'a> {
+    pub(crate) on_change: &'a (dyn Fn() + Sync),
     pub(crate) brain_runtime: &'a Arc<RwLock<BrainRuntime>>,
     pub(crate) live_config: &'a Arc<RwLock<Arc<Config>>>,
     pub(crate) runtime_mode: &'a Arc<AtomicU8>,
@@ -705,6 +723,7 @@ where
     F: Fn(&str) -> Option<String>,
 {
     let SwapRuntimeModeLiveCtx {
+        on_change,
         brain_runtime,
         live_config,
         runtime_mode,
@@ -805,6 +824,11 @@ where
     if target_mode != RuntimeMode::Local {
         runtime_mode.store(target_mode.to_u8(), Ordering::Release);
     }
+    // Revoke captured providers before publishing success. Failed and no-op
+    // changes leave the current conversation intact.
+    if base_cfg.runtime.mode != target_mode {
+        on_change();
+    }
     if brain_changed {
         reset_in_memory_thread_state(thread_expiry_cancel, session, last_file_results, ui);
     }
@@ -881,6 +905,25 @@ pub(crate) fn build_daemon_gemini_tools(
         .collect()
 }
 
+/// Bounded single-slot handle for a background pre-warmed `gemini-4-live` WebSocket session
+/// established while the user speaks after `"Hey Orca"` or PTT press.
+pub(crate) struct PrewarmedLiveSlot {
+    pub(crate) cancel: CancellationToken,
+    pub(crate) live_model: String,
+    pub(crate) live_voice: String,
+    pub(crate) thinking_level: LiveThinkingLevel,
+    pub(crate) privacy_mode: bool,
+    pub(crate) created_at: Instant,
+    pub(crate) ready_rx: tokio::sync::watch::Receiver<bool>,
+    pub(crate) result: Arc<AsyncMutex<Option<Result<PrewarmedLiveSession, LiveError>>>>,
+}
+
+/// Cancellation and shared completion for one conversation or reply window.
+pub(crate) struct ConversationCapture {
+    pub(crate) cancel: CancellationToken,
+    pub(crate) closed: CancellationToken,
+}
+
 /// Voice capture, wake-word, TTS, Hyprland submap, and duplex/barge-in runtime state.
 pub(crate) struct VoiceState {
     pub(crate) audio: Arc<AudioManager>,
@@ -893,6 +936,8 @@ pub(crate) struct VoiceState {
     pub(crate) ptt: PttSessionManager,
     pub(crate) wake_hold: Arc<WakeHoldState>,
     pub(crate) conversation_mode: AtomicBool,
+    pub(crate) live_continuity: orca::live::LiveContinuity,
+    pub(crate) live_conversation: Mutex<Option<Arc<ConversationCapture>>>,
     pub(crate) awaiting_followup: Arc<AtomicBool>,
     pub(crate) aec_active: AtomicBool,
     pub(crate) builtin_speaker_active: Arc<AtomicBool>,
@@ -900,6 +945,21 @@ pub(crate) struct VoiceState {
     pub(crate) bluetooth_speaker_reprobe_cancel: Mutex<Option<CancellationToken>>,
     pub(crate) vad_session: Option<Arc<Mutex<SileroVadSession>>>,
     pub(crate) barge_in_missing_vad_logged: AtomicBool,
+    pub(crate) prewarmed_live: Mutex<Option<PrewarmedLiveSlot>>,
+}
+
+/// A local timer clarification belongs only to the very next turn.
+pub(crate) struct TimerPrompt {
+    pub(crate) number: Option<u64>,
+    pub(crate) recorded_at: Instant,
+}
+
+/// Only a successful, local, relative speaker adjustment may be continued.
+pub(crate) struct VolumeFollowup {
+    pub(crate) sink: String,
+    pub(crate) louder: bool,
+    pub(crate) window_class: Option<String>,
+    pub(crate) recorded_at: Instant,
 }
 
 /// Active LLM brain provider/orchestrator, Decisions gates, tool executor, and discourse thread state.
@@ -915,6 +975,8 @@ pub(crate) struct BrainState {
     pub(crate) session: Arc<Mutex<SessionService>>,
     pub(crate) thread_expiry_cancel: Arc<Mutex<Option<CancellationToken>>>,
     pub(crate) last_file_results: Arc<Mutex<Option<RecentFileSearchContext>>>,
+    pub(crate) last_volume: Mutex<Option<VolumeFollowup>>,
+    pub(crate) timer_prompt: Mutex<Option<TimerPrompt>>,
     pub(crate) turns_this_session: AtomicU64,
     pub(crate) next_turn_seq: AtomicU64,
     pub(crate) active_turn: Arc<Mutex<Option<ActiveTurn>>>,
@@ -1121,26 +1183,57 @@ impl DaemonState {
     }
     /// Instantly cancels any active TTS playback and any in-flight LLM/synthesis turn (<2ms).
     pub(crate) fn cancel_active_turn(&self) -> bool {
-        let mut interrupted = self.voice.audio.cancel_playback();
+        let mut interrupted = false;
         if let Ok(mut guard) = self.brain.active_turn.lock() {
             if let Some(active) = guard.take() {
                 if !active.cancel.is_cancelled() {
+                    active.timing.mark(Stage::Cancel);
                     active.cancel.cancel();
                     interrupted = true;
                 }
             }
         }
-        interrupted
+        // Signal the turn before stopping its player so the cancellation
+        // timestamp always precedes any observed child exit.
+        self.voice.audio.cancel_playback() || interrupted
+    }
+
+    pub(crate) fn clear_local_offers(&self) {
+        self.brain
+            .timer_prompt
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        self.brain
+            .last_volume
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        if let Some(recent) = self
+            .brain
+            .last_file_results
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_mut()
+        {
+            recent.offer = None;
+        }
     }
 
     pub(crate) fn install_turn_cancel(&self) -> (u64, CancellationToken) {
+        self.install_timed_turn(TurnTiming::default())
+    }
+
+    pub(crate) fn install_timed_turn(&self, timing: TurnTiming) -> (u64, CancellationToken) {
         let id = self.brain.next_turn_seq.fetch_add(1, Ordering::Relaxed) + 1;
         let cancel = CancellationToken::new();
         if let Ok(mut guard) = self.brain.active_turn.lock() {
             if let Some(prev) = guard.replace(ActiveTurn {
+                timing,
                 id,
                 cancel: cancel.clone(),
             }) {
+                prev.timing.mark(Stage::Cancel);
                 prev.cancel.cancel();
             }
         }
@@ -1427,6 +1520,8 @@ impl DaemonState {
     }
 
     pub(crate) async fn reset_conversation_thread(&self) {
+        self.clear_local_offers();
+        self.voice.live_continuity.reset();
         self.cancel_thread_expiry_timer();
         self.brain
             .session
@@ -1502,7 +1597,7 @@ impl DaemonState {
         model: String,
     ) -> IpcResponse {
         let _swap_guard = self.config_swap_lock.lock().await;
-        swap_brain_live_with_env(
+        let response = swap_brain_live_with_env(
             SwapBrainLiveCtx {
                 brain_runtime: &self.brain.brain_runtime,
                 live_config: &self.live_config,
@@ -1519,7 +1614,12 @@ impl DaemonState {
             &model,
             |k| std::env::var(k).ok(),
         )
-        .await
+        .await;
+        if matches!(response, IpcResponse::BrainStatus { .. }) {
+            self.clear_local_offers();
+            self.voice.live_continuity.reset();
+        }
+        response
     }
 
     pub(crate) fn handle_glow_status(&self) -> IpcResponse {
@@ -1558,10 +1658,36 @@ impl DaemonState {
         }
     }
 
+    pub(crate) fn clear_live_prewarm(&self) {
+        if let Some(slot) = self
+            .voice
+            .prewarmed_live
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
+            slot.cancel.cancel();
+        }
+    }
+
     pub(crate) async fn handle_set_mode(&self, mode: RuntimeMode) -> IpcResponse {
+        self.switch_mode(mode, true).await
+    }
+
+    pub(crate) async fn switch_mode(&self, mode: RuntimeMode, interrupt_turn: bool) -> IpcResponse {
         let _swap_guard = self.config_swap_lock.lock().await;
         swap_runtime_mode_live_with_env(
             SwapRuntimeModeLiveCtx {
+                on_change: &|| {
+                    self.voice.live_continuity.reset();
+                    self.clear_live_prewarm();
+                    self.clear_local_offers();
+                    self.cancel_active_browser_ops();
+                    // A spoken mode command already owns the serialized turn.
+                    if interrupt_turn && self.cancel_active_turn() {
+                        self.ui.publisher.set_idle_if_active();
+                    }
+                },
                 brain_runtime: &self.brain.brain_runtime,
                 live_config: &self.live_config,
                 runtime_mode: &self.runtime_mode,
@@ -1578,6 +1704,14 @@ impl DaemonState {
             |k| std::env::var(k).ok(),
         )
         .await
+    }
+
+    pub(crate) fn live_thread_view(&self) -> Option<orca::live::LiveThreadView> {
+        let cfg = self.config_snapshot();
+        if cfg.runtime.mode != RuntimeMode::Cloud || cfg.ledger.privacy_mode {
+            return None;
+        }
+        self.voice.live_continuity.view()
     }
 
     pub(crate) async fn status_async(&self) -> DaemonStatus {
@@ -1628,12 +1762,16 @@ impl DaemonState {
             gemini_configured: brain_provider.is_configured(),
             turns_this_session: self.brain.turns_this_session.load(Ordering::Relaxed),
             active_jobs,
-            active_thread_turns: self
-                .brain
-                .session
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .active_thread_turns(),
+            active_thread_turns: self.live_thread_view().map_or_else(
+                || {
+                    self.brain
+                        .session
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .active_thread_turns()
+                },
+                |view| view.turns,
+            ),
             browser_connected: self
                 .delegation
                 .browser

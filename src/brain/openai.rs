@@ -4333,10 +4333,10 @@ mod tests {
             json!({ "type": "json_object" })
         );
 
-        // Verify all 55 Orca tools convert cleanly to Responses flat format!
+        // Verify all 56 Orca tools convert cleanly to Responses flat format!
         let all_tools = tool_decls_to_responses_tools(&tool_declarations()).unwrap();
         let arr = all_tools.as_array().unwrap();
-        assert_eq!(arr.len(), 55);
+        assert_eq!(arr.len(), 56);
         for t in arr {
             assert_eq!(t["type"], "function");
             assert_eq!(t["parameters"]["type"], "object");
@@ -4834,10 +4834,10 @@ mod tests {
         let j1_body: Value = serde_json::from_str(&caps[1].1).unwrap();
         assert_eq!(j1_body["response_format"], json!({ "type": "json_object" }));
 
-        // Verify all 55 Orca tools convert cleanly to nested Chat Completions tools format!
+        // Verify all 56 Orca tools convert cleanly to nested Chat Completions tools format!
         let all_tools = tool_decls_to_chat_tools(&tool_declarations()).unwrap();
         let arr = all_tools.as_array().unwrap();
-        assert_eq!(arr.len(), 55);
+        assert_eq!(arr.len(), 56);
         for t in arr {
             assert_eq!(t["type"], "function");
             assert_eq!(t["function"]["parameters"]["type"], "object");

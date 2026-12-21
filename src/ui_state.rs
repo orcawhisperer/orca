@@ -129,8 +129,26 @@ impl UiRoute {
     pub fn from_route_kind(kind: &RouteKind) -> Option<Self> {
         match kind {
             RouteKind::T0Fixed => Some(Self::T0Fixed),
-            RouteKind::T05Decision(_) | RouteKind::Brain => Some(Self::Brain),
+            RouteKind::T05Decision(_) | RouteKind::LocalBrain | RouteKind::Brain => {
+                Some(Self::Brain)
+            }
             RouteKind::Cancelled | RouteKind::Error => None,
+        }
+    }
+
+    fn recorded_locality(kind: &RouteKind) -> Option<UiLocality> {
+        if matches!(kind, RouteKind::LocalBrain) {
+            Some(UiLocality::Local)
+        } else {
+            Self::from_route_kind(kind).map(Self::locality)
+        }
+    }
+
+    fn active_locality(self, mode: RuntimeMode) -> UiLocality {
+        if mode == RuntimeMode::Local {
+            UiLocality::Local
+        } else {
+            self.locality()
         }
     }
 
@@ -142,7 +160,7 @@ impl UiRoute {
     }
 }
 
-/// Locality badge distinguishing 100% on-device T0 handling from Gemini cloud calls.
+/// Location of the primary route used for this turn.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum UiLocality {
@@ -283,6 +301,10 @@ pub struct UiStateSnapshot {
     pub conversation_mode: bool,
     #[serde(default)]
     pub duplex_barge_in_armed: bool,
+    /// This listening or speaking state is backed by a live Cloud input stream.
+    /// The original trigger alone cannot tell us whether the PTT key is still held.
+    #[serde(default)]
+    pub live_mic_open: bool,
     #[serde(default)]
     pub awaiting_followup: bool,
     #[serde(default)]
@@ -388,7 +410,7 @@ pub fn turn_uses_sensitive_grounding(turn: &TurnRecord) -> bool {
 /// Converts a `TurnRecord` into a bounded, privacy-aware `UiRecentTurn` containing zero
 /// secrets or raw tool payloads.
 pub fn recent_turn_from_record(turn: &TurnRecord, privacy_mode: bool) -> UiRecentTurn {
-    let locality = UiRoute::from_route_kind(&turn.route).map(UiRoute::locality);
+    let locality = UiRoute::recorded_locality(&turn.route);
     let sensitive = turn_uses_sensitive_grounding(turn);
     let reply = if privacy_mode && sensitive {
         Some(PRIVACY_REDACTED_REPLY.to_string())
@@ -831,6 +853,7 @@ impl UiStatePublisher {
             browser_activity: None,
             conversation_mode: false,
             duplex_barge_in_armed: false,
+            live_mic_open: false,
             awaiting_followup: false,
             glow_mode,
             brain_provider: None,
@@ -1067,14 +1090,49 @@ impl UiStatePublisher {
             .generation
     }
 
+    /// Update just the rolling captions. The microphone remains active even
+    /// while speaking. An old connection may never reclaim a newer generation.
+    pub fn duplex_caption(&self, generation: u64, model: &str, user: bool, text: &str) {
+        let snapshot = {
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if inner.generation != generation {
+                return;
+            }
+            let s = &mut inner.snapshot;
+            s.live_mic_open = true;
+            s.route = Some(UiRoute::Brain);
+            s.locality = Some(UiRoute::Brain.active_locality(s.runtime_mode));
+            s.model_id = sanitize_optional(Some(model), MAX_LABEL_CHARS);
+            if user {
+                s.state = UiPresenceState::Listening;
+                s.transcript = sanitize_optional(Some(text), MAX_TRANSCRIPT_CHARS);
+            } else {
+                s.state = UiPresenceState::Speaking;
+                s.reply = sanitize_optional(Some(text), MAX_TRANSCRIPT_CHARS);
+            }
+            commit_snapshot(&mut inner)
+        };
+        self.dispatch_persist(snapshot);
+    }
+
     /// Transitions to `Listening` and claims a new generation.
     pub fn set_listening(&self, trigger_mode: UiTriggerMode) -> u64 {
+        self.listen(trigger_mode, None, false)
+    }
+
+    pub(crate) fn live_listening(&self, trigger_mode: UiTriggerMode, receipt: Option<&str>) -> u64 {
+        self.listen(trigger_mode, receipt, true)
+    }
+
+    fn listen(&self, trigger_mode: UiTriggerMode, receipt: Option<&str>, live: bool) -> u64 {
         let (gen, snapshot) = {
             let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             cancel_idle_timer(&mut inner);
             inner.generation += 1;
             clear_transient_fields(&mut inner);
             inner.snapshot.state = UiPresenceState::Listening;
+            inner.snapshot.live_mic_open = live;
+            inner.snapshot.reply = sanitize_optional(receipt, MAX_TRANSCRIPT_CHARS);
             inner.snapshot.trigger_mode = Some(trigger_mode);
             let gen = inner.generation;
             (gen, commit_snapshot(&mut inner))
@@ -1140,7 +1198,7 @@ impl UiStatePublisher {
             cancel_idle_timer(&mut inner);
             inner.snapshot.state = UiPresenceState::Thinking;
             inner.snapshot.route = route;
-            inner.snapshot.locality = route.map(UiRoute::locality);
+            inner.snapshot.locality = route.map(|r| r.active_locality(inner.snapshot.runtime_mode));
             inner.snapshot.tool_name = None;
             inner.snapshot.error_message = None;
             if let Some(m) = sanitize_optional(model_id, MAX_LABEL_CHARS) {
@@ -1169,7 +1227,8 @@ impl UiStatePublisher {
             inner.snapshot.tool_name = sanitize_optional(Some(tool_name), MAX_LABEL_CHARS);
             if route.is_some() {
                 inner.snapshot.route = route;
-                inner.snapshot.locality = route.map(UiRoute::locality);
+                inner.snapshot.locality =
+                    route.map(|r| r.active_locality(inner.snapshot.runtime_mode));
             }
             if let Some(m) = sanitize_optional(model_id, MAX_LABEL_CHARS) {
                 inner.snapshot.model_id = Some(m);
@@ -1181,6 +1240,15 @@ impl UiStatePublisher {
 
     /// Transitions to (or updates) `Speaking` if `turn_gen` still owns the live UI state.
     pub fn set_speaking(&self, turn_gen: u64, update: SpeakingUpdate<'_>) {
+        self.speaking_with_input(turn_gen, update, false);
+    }
+
+    pub(crate) fn speaking_with_input(
+        &self,
+        turn_gen: u64,
+        update: SpeakingUpdate<'_>,
+        live_mic: bool,
+    ) {
         let SpeakingUpdate {
             reply,
             route,
@@ -1196,6 +1264,7 @@ impl UiStatePublisher {
             }
             cancel_idle_timer(&mut inner);
             inner.snapshot.state = UiPresenceState::Speaking;
+            inner.snapshot.live_mic_open = live_mic;
             if redact_reply && self.privacy_mode {
                 inner.snapshot.reply = Some(PRIVACY_REDACTED_REPLY.to_string());
             } else if let Some(clean) = sanitize_optional(reply, MAX_REPLY_CHARS) {
@@ -1203,7 +1272,8 @@ impl UiStatePublisher {
             }
             if route.is_some() {
                 inner.snapshot.route = route;
-                inner.snapshot.locality = route.map(UiRoute::locality);
+                inner.snapshot.locality =
+                    route.map(|r| r.active_locality(inner.snapshot.runtime_mode));
             }
             if let Some(m) = sanitize_optional(model_id, MAX_LABEL_CHARS) {
                 inner.snapshot.model_id = Some(m);
@@ -1278,7 +1348,10 @@ impl UiStatePublisher {
                 let final_state = match record.route {
                     RouteKind::Cancelled => UiPresenceState::Cancelled,
                     RouteKind::Error => UiPresenceState::Error,
-                    RouteKind::T0Fixed | RouteKind::T05Decision(_) | RouteKind::Brain => {
+                    RouteKind::T0Fixed
+                    | RouteKind::T05Decision(_)
+                    | RouteKind::LocalBrain
+                    | RouteKind::Brain => {
                         if record.error_text.is_some() {
                             UiPresenceState::Error
                         } else {
@@ -1297,7 +1370,7 @@ impl UiStatePublisher {
                 };
                 let ui_route = UiRoute::from_route_kind(&record.route);
                 inner.snapshot.route = ui_route;
-                inner.snapshot.locality = ui_route.map(UiRoute::locality);
+                inner.snapshot.locality = UiRoute::recorded_locality(&record.route);
                 inner.snapshot.model_id = sanitize_optional(
                     record
                         .model_id
@@ -1716,6 +1789,12 @@ impl UiStatePublisher {
 }
 
 fn commit_snapshot(inner: &mut UiStateInner) -> UiStateSnapshot {
+    if !matches!(
+        inner.snapshot.state,
+        UiPresenceState::Listening | UiPresenceState::Speaking
+    ) {
+        inner.snapshot.live_mic_open = false;
+    }
     inner.snapshot.updated_at_ms = Utc::now().timestamp_millis();
     inner.snapshot.seq = inner.snapshot.seq.saturating_add(1);
     inner.snapshot.clone()
@@ -1731,6 +1810,7 @@ fn clear_transient_fields(inner: &mut UiStateInner) {
     let default_model = inner.default_model_id.clone();
     let snapshot = &mut inner.snapshot;
     snapshot.trigger_mode = None;
+    snapshot.live_mic_open = false;
     snapshot.transcript = None;
     snapshot.reply = None;
     snapshot.route = None;
@@ -2046,6 +2126,17 @@ mod tests {
         assert_eq!(recent[0]["locality"], "cloud");
         assert_eq!(recent[1]["id"], "turn-08");
         assert_eq!(recent[1]["locality"], "local");
+
+        // A PTT-started Live conversation keeps recording hands-free after release.
+        let live = pub_arc.live_listening(UiTriggerMode::Ptt, None);
+        assert!(pub_arc.snapshot().live_mic_open);
+        pub_arc.speaking_with_input(live, SpeakingUpdate::default(), true);
+        assert!(pub_arc.snapshot().live_mic_open);
+        pub_arc.speaking_with_input(live, SpeakingUpdate::default(), false);
+        assert!(!pub_arc.snapshot().live_mic_open);
+        pub_arc.set_listening(UiTriggerMode::Ptt);
+        pub_arc.speaking_with_input(live, SpeakingUpdate::default(), true);
+        assert!(!pub_arc.snapshot().live_mic_open);
 
         // Turn lifecycle + barge-in generation protection.
         let turn_gen = pub_arc.begin_turn(UiTriggerMode::Cli, "what time is it");

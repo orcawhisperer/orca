@@ -504,6 +504,13 @@ args = { value = "70%" }
     let dry = ActionExecutor::new(false).with_dry_run(true);
     let (reply, results) = execute_validated_routine(matched, &dry).await.unwrap();
     assert_eq!(reply, "Focus mode ready.");
+    let cancel = CancellationToken::new();
+    cancel.cancel();
+    let (cancelled, steps) = execute_routine_cancellable(matched, &dry, &cancel)
+        .await
+        .unwrap();
+    assert!(steps.is_empty());
+    assert_eq!(cancelled, "Cancelled.");
     assert_eq!(results.len(), 2);
     assert!(results.iter().all(|r| r.ok));
 

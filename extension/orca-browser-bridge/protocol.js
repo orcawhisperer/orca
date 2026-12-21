@@ -20,6 +20,8 @@ export const CAPABILITIES = Object.freeze([
   "indicator",
   "extract_text",
   "media",
+  "youtube_player_fullscreen",
+  "focused_video_close",
   "tab_ops",
 ]);
 
@@ -30,6 +32,7 @@ export const ERROR_CODES = Object.freeze({
   target_occluded: "target_occluded",
   target_disabled: "target_disabled",
   target_not_found: "target_not_found",
+  user_takeover: "user_takeover",
   invalid_option: "invalid_option",
   navigation_timeout: "navigation_timeout",
   permission_denied: "permission_denied",

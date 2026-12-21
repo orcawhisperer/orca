@@ -355,6 +355,7 @@ impl Ledger {
             let route: String = row.get(0)?;
             match route.as_str() {
                 "t0_fixed" => stats.t0_turns += 1,
+                "local_brain" => stats.local_brain_turns += 1,
                 "brain" | "gemini_flash" => stats.gemini_turns += 1,
                 s if s.starts_with("t0_5_decision:") => stats.gemini_turns += 1,
                 "cancelled" => stats.cancelled_turns += 1,

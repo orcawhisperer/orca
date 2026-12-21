@@ -346,6 +346,8 @@ async fn c1_all_browser_tools_taint_wrap_untrusted_strings_and_redact_in_privacy
                 current_time_secs: 10.0,
                 duration_secs: Some(100.0),
                 used_youtube_api: false,
+                fullscreen: None,
+                expanded: false,
             })
         }
 
@@ -1241,6 +1243,41 @@ async fn m27_browser_media_tool_dispatch_summary_validation_and_taint_invariants
     assert_eq!(redacted.data.as_ref().unwrap()["redacted"], true);
     assert!(!redacted.summary.contains("YouTube"));
 
+    for (action, enabled, summary) in [
+        ("fullscreen", true, "The YouTube video is fullscreen."),
+        (
+            "exit_fullscreen",
+            false,
+            "The YouTube video is back to normal size.",
+        ),
+    ] {
+        let display = exec
+            .execute(&ToolCall {
+                name: "browser_media".into(),
+                args: json!({"action":action, "tab_query":"youtube"}),
+            })
+            .await;
+        assert!(display.ok, "{}", display.summary);
+        assert_eq!(display.summary, summary);
+        assert_eq!(display.data.unwrap()["fullscreen"], enabled);
+    }
+
+    let policy = LlmTurnPolicy::new("toggle fullscreen on YouTube", vec![]);
+    let toggle = ToolCall {
+        name: "browser_media".into(),
+        args: json!({"action":"toggle_fullscreen", "tab_query":"youtube"}),
+    };
+    assert!(
+        exec.execute_with_policy(&toggle, ToolOrigin::Llm, Some(&policy))
+            .await
+            .ok
+    );
+    let duplicate = exec
+        .execute_with_policy(&toggle, ToolOrigin::Llm, Some(&policy))
+        .await;
+    assert!(!duplicate.ok);
+    assert!(duplicate.summary.contains("already requested"));
+
     // 2. Speed & seek_relative format cleanly.
     let speed_res = exec
         .execute(&ToolCall {
@@ -1327,6 +1364,30 @@ async fn m27_browser_media_tool_dispatch_summary_validation_and_taint_invariants
     assert_eq!(format_playback_rate(f64::NAN), "1");
     assert_eq!(format_playback_rate(0.0), "0.06");
     assert_eq!(format_playback_rate(1.5), "1.5");
+}
+
+#[test]
+fn a_youtube_correction_or_video_request_cannot_authorize_a_generic_tab_close() {
+    let close = ToolCall {
+        name: "browser_tab_control".into(),
+        args: json!({"action":"close_tab","tab_query":"youtube"}),
+    };
+    for speech in [
+        "No, I mean in the YouTube.",
+        "play the first video",
+        "close the video player",
+        "what happens if I say close tab",
+        "exit fullscreen",
+        "close the current window",
+        "",
+    ] {
+        let policy = LlmTurnPolicy::new(speech, vec![]);
+        assert!(policy.check_tool_call(&close).is_err(), "{speech}");
+    }
+    let policy = LlmTurnPolicy::new("Can you close the YouTube tab?", vec![]);
+    assert!(policy.check_tool_call(&close).is_ok());
+    assert!(validate_browser_tab_control_action("close_video").is_err());
+    assert!(validate_tool_args("close_video_player", &json!({"youtube": "yes"})).is_err());
 }
 
 #[tokio::test]

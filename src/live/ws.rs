@@ -38,7 +38,7 @@ pub const MAX_HTTP_HEADER_BYTES: usize = 16 * 1024;
 pub const MAX_WS_MESSAGE_BYTES: usize = 4 * 1024 * 1024;
 
 /// Default timeout covering TCP connect, TLS handshake, and HTTP/1.1 WebSocket upgrade.
-pub const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+pub const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Maximum payload length for RFC 6455 control frames (Close, Ping, Pong).
 const MAX_CONTROL_FRAME_BYTES: usize = 125;
@@ -897,6 +897,24 @@ impl LiveWsClient {
         Self::connect_parsed(parsed, api_key, connect_timeout).await
     }
 
+    /// Connected test pair after the upgrade. The server side receives real masked frames.
+    #[cfg(test)]
+    pub(crate) async fn test_pair() -> (Self, TcpStream) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (client, server) = tokio::join!(
+            TcpStream::connect(listener.local_addr().unwrap()),
+            listener.accept()
+        );
+        let (reader, writer) = tokio::io::split(WsStream::Plain(client.unwrap()));
+        (
+            Self {
+                reader: LiveWsReader::new(reader, Vec::new()),
+                writer: LiveWsWriter::new(writer),
+            },
+            server.unwrap().0,
+        )
+    }
+
     /// Test-only helper allowing plaintext `ws://127.0.0.1:<port>/...` or `ws://[::1]:<port>/...`
     /// connections against an in-process mock WebSocket server.
     #[cfg(test)]
@@ -1252,6 +1270,24 @@ mod tests {
         assert!(build_tls_client_config().is_ok());
     }
 
+    async fn read_next_client_frame(
+        sock: &mut TcpStream,
+        in_buf: &mut Vec<u8>,
+        in_pos: &mut usize,
+    ) -> RawFrame {
+        loop {
+            if let Some(frame) =
+                try_decode_frame(in_buf, in_pos, MAX_WS_MESSAGE_BYTES, true).unwrap()
+            {
+                return frame;
+            }
+            let mut b = [0u8; 4096];
+            let n = sock.read(&mut b).await.unwrap();
+            assert!(n > 0, "unexpected client EOF");
+            in_buf.extend_from_slice(&b[..n]);
+        }
+    }
+
     #[tokio::test]
     async fn loopback_mock_ws_server_full_bidi_protocol_handshake_and_framing() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1300,24 +1336,6 @@ mod tests {
 
             let mut in_buf = req_buf[header_end + 4..].to_vec();
             let mut in_pos = 0usize;
-
-            async fn read_next_client_frame(
-                sock: &mut TcpStream,
-                in_buf: &mut Vec<u8>,
-                in_pos: &mut usize,
-            ) -> RawFrame {
-                loop {
-                    if let Some(frame) =
-                        try_decode_frame(in_buf, in_pos, MAX_WS_MESSAGE_BYTES, true).unwrap()
-                    {
-                        return frame;
-                    }
-                    let mut b = [0u8; 4096];
-                    let n = sock.read(&mut b).await.unwrap();
-                    assert!(n > 0, "unexpected client EOF");
-                    in_buf.extend_from_slice(&b[..n]);
-                }
-            }
 
             // 1. Receive BidiSetup text frame
             let f1 = read_next_client_frame(&mut sock, &mut in_buf, &mut in_pos).await;
@@ -1428,6 +1446,95 @@ mod tests {
 
         let m3 = client.recv_message().await.unwrap().unwrap();
         assert!(matches!(m3, WsMessage::Text(ref s) if s.contains("\"interrupted\":true")));
+
+        client.send_close(1000, "done").await.unwrap();
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn loopback_mock_websocket_server_handles_fragmented_binary_json_envelopes() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut req_buf = Vec::new();
+            let mut tmp = [0u8; 1024];
+            let end = loop {
+                let n = sock.read(&mut tmp).await.unwrap();
+                assert!(n > 0);
+                req_buf.extend_from_slice(&tmp[..n]);
+                if let Some(idx) = find_header_end(&req_buf) {
+                    break idx;
+                }
+            };
+            let req_text = std::str::from_utf8(&req_buf[..end]).unwrap();
+            let ws_key = req_text
+                .lines()
+                .find_map(|l| {
+                    let (k, v) = l.split_once(':')?;
+                    k.trim()
+                        .eq_ignore_ascii_case("sec-websocket-key")
+                        .then(|| v.trim().to_string())
+                })
+                .unwrap();
+            let accept = compute_websocket_accept(&ws_key);
+            let resp = format!(
+                "HTTP/1.1 101 Switching Protocols\r\n\
+                 Upgrade: websocket\r\n\
+                 Connection: Upgrade\r\n\
+                 Sec-WebSocket-Accept: {accept}\r\n\r\n"
+            );
+            sock.write_all(resp.as_bytes()).await.unwrap();
+
+            let mut in_buf = req_buf[end + 4..].to_vec();
+            let mut in_pos = 0usize;
+            let _setup = read_next_client_frame(&mut sock, &mut in_buf, &mut in_pos).await;
+
+            // Real Gemini Live servers deliver UTF-8 JSON inside Binary frames (opcode 2).
+            sock.write_all(&encode_server_frame(false, OPCODE_BINARY, b"{\"setup"))
+                .await
+                .unwrap();
+            sock.write_all(&encode_server_frame(
+                true,
+                OPCODE_CONTINUATION,
+                b"Complete\":{}}",
+            ))
+            .await
+            .unwrap();
+            sock.write_all(&encode_server_frame(
+                true,
+                OPCODE_BINARY,
+                br#"{"serverContent":{"turnComplete":true}}"#,
+            ))
+            .await
+            .unwrap();
+
+            let close = read_next_client_frame(&mut sock, &mut in_buf, &mut in_pos).await;
+            assert_eq!(close.opcode, OPCODE_CLOSE);
+        });
+
+        let url = format!("ws://{addr}/ws/live");
+        let mut client = LiveWsClient::connect_loopback_for_test(
+            &url,
+            "test-secret-token-bin",
+            Duration::from_secs(5),
+        )
+        .await
+        .unwrap();
+
+        client
+            .send_text(r#"{"setup":{"model":"models/gemini-4-live"}}"#)
+            .await
+            .unwrap();
+
+        let m1 = client.recv_message().await.unwrap().unwrap();
+        assert_eq!(m1, WsMessage::Binary(br#"{"setupComplete":{}}"#.to_vec()));
+        let m2 = client.recv_message().await.unwrap().unwrap();
+        assert_eq!(
+            m2,
+            WsMessage::Binary(br#"{"serverContent":{"turnComplete":true}}"#.to_vec())
+        );
 
         client.send_close(1000, "done").await.unwrap();
         server.await.unwrap();

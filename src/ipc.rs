@@ -181,6 +181,10 @@ pub enum IpcRequest {
     },
     /// Explicitly reset the active discourse thread and clear short-term conversation history.
     ResetThread,
+    /// On-demand view of the temporary Cloud conversation. Never part of Status or Tail.
+    Thread,
+    /// Play the local time once without capturing a user turn.
+    TestVoice,
     /// Return live browser bridge connection status and capabilities.
     BrowserStatus,
     /// List open tabs from the connected browser extension.
@@ -402,6 +406,11 @@ pub enum IpcResponse {
         message: String,
     },
     Status(DaemonStatus),
+    Thread {
+        turns: usize,
+        remaining_ms: u64,
+        post_draft: Option<String>,
+    },
     Turn(Box<TurnRecord>),
     Stats(LedgerStats),
     Tail {

@@ -8,7 +8,7 @@ arch=('aarch64' 'x86_64')
 url='https://github.com/orcawhisperer/orca'
 license=('Apache-2.0')
 depends=('pipewire' 'pipewire-audio' 'wireplumber' 'libpulse' 'bubblewrap' 'passt')
-makedepends=('cargo')
+makedepends=('cargo' 'jq')
 optdepends=(
   'superwhisper: local automatic speech recognition (ASR) CLI for voice transcription'
   'espeak-ng: phonemization support for Kokoro-82M neural TTS'
@@ -61,15 +61,7 @@ package() {
     > "$pkgdir/usr/lib/systemd/user/orcad.service"
   chmod 644 "$pkgdir/usr/lib/systemd/user/orcad.service"
 
-  # Native omarchy-shell presence plugin (runtime assets only: exclude tests)
-  while IFS= read -r -d '' file; do
-    rel="${file#shell-plugin/orca.presence/}"
-    install -Dm644 "$file" "$pkgdir/usr/share/orca/shell-plugin/orca.presence/$rel"
-  done < <(
-    find shell-plugin/orca.presence \
-      -path 'shell-plugin/orca.presence/tests' -prune \
-      -o -type f -print0
-  )
+  bash scripts/package-presence.sh "$pkgdir/usr/share/orca/shell-plugin/orca.presence"
 
   # MV3 Brave/Chromium browser bridge extension (runtime assets only: exclude tests, scripts, README)
   while IFS= read -r -d '' file; do

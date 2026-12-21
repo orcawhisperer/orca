@@ -16,7 +16,11 @@
 //! consumes this subsystem.
 
 pub mod bridge;
+mod continuity;
+mod interactions;
 pub mod protocol;
+mod review;
+pub use review::PostListener;
 pub mod session;
 pub mod ws;
 
@@ -26,7 +30,11 @@ use thiserror::Error;
 
 use crate::types::RuntimeMode;
 
-pub use bridge::{run_cloud_live_session, LiveBridgeParams};
+pub use bridge::{
+    connect_and_setup_live_session, run_cloud_live_session, LiveBridgeParams, LivePrewarmParams,
+    PrewarmedLiveSession, DEFAULT_PREWARM_MAX_AGE, DEFAULT_SETUP_TIMEOUT,
+};
+pub use continuity::{LiveContinuity, LiveThreadView};
 pub use protocol::{
     BidiClientMessage, BidiServerMessage, BidiSetup, LiveThinkingLevel, DEFAULT_LIVE_WS_ENDPOINT,
 };
@@ -102,7 +110,7 @@ impl Default for LiveSessionConfig {
             thinking_level: LiveThinkingLevel::Minimal,
             idle_timeout: Duration::from_secs(45),
             connect_timeout: ws::DEFAULT_CONNECT_TIMEOUT,
-            setup_timeout: Duration::from_secs(12),
+            setup_timeout: Duration::from_secs(5),
             single_turn: false,
         }
     }
@@ -115,6 +123,9 @@ pub enum LiveSessionOutcome {
         turns_completed: u32,
     },
     ExitPhrase {
+        turns_completed: u32,
+    },
+    ConversationDisabled {
         turns_completed: u32,
     },
     SingleTurnComplete {
@@ -143,6 +154,7 @@ impl LiveSessionOutcome {
         match reason {
             LiveCloseReason::IdleTimeout => Self::IdleTimeout { turns_completed },
             LiveCloseReason::ExitPhrase => Self::ExitPhrase { turns_completed },
+            LiveCloseReason::ConversationDisabled => Self::ConversationDisabled { turns_completed },
             LiveCloseReason::SingleTurnComplete => Self::SingleTurnComplete { turns_completed },
             LiveCloseReason::ModeSwitch(target_mode) => Self::ModeSwitch {
                 target_mode,

@@ -3242,6 +3242,19 @@ async fn m27_media_control_roundtrip_tab_query_audible_preference_and_active_fal
         .await
         .unwrap_err();
     assert!(matches!(missing_val, BrowserError::Rpc { ref code, .. } if code == "invalid_request"));
+    // Older workers still support volume and playback. Tell the user exactly
+    // how to enable fullscreen without sending them an unsupported action.
+    let stale = mgr
+        .media_control(
+            None,
+            Some("youtube"),
+            "fullscreen",
+            None,
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap_err();
+    assert!(stale.to_string().contains("Reload the Orca Browser Bridge"));
     assert_eq!(recorded_media_rpcs.lock().unwrap().len(), 3);
 
     shutdown.cancel();
@@ -5634,7 +5647,11 @@ async fn run_goal_json_fallback_succeeds_end_to_end_with_disabled_decision_gate(
     {
         let reqs = brain.captured_requests.lock().unwrap();
         assert_eq!(reqs.len(), 2);
-        assert!(reqs[0].json_schema.is_some());
+        let fields = &reqs[0].json_schema.as_ref().unwrap()["properties"];
+        assert!(fields.get("target_id").is_some());
+        for alias in ["click_target", "type_text_target", "select_target"] {
+            assert!(fields.get(alias).is_none());
+        }
         assert!(reqs[0]
             .prompt
             .contains(r#"<untrusted_page origin="https://docs.example.com">"#));

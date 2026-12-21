@@ -1653,6 +1653,7 @@ where
         if outer_cancel.is_cancelled() || monitor_stop.is_cancelled() {
             break;
         }
+        let blocked_at_start = is_blocked();
         let frame = match stream.next_frame(&pre_trigger_cancel).await {
             Ok(Some(f)) => f,
             Ok(None) => break,
@@ -1662,13 +1663,28 @@ where
             }
         };
 
-        let armed = speaking_flag.load(Ordering::SeqCst) && !is_blocked();
+        // Disarmed frames normally populate the pre-roll so we don't clip
+        // speech onset. Audio from an approval or unsafe route must never
+        // enter a subsequent utterance, even if a frame straddles dismissal.
+        if blocked_at_start || is_blocked() {
+            if trigger.armed_frames() > 0 {
+                detector.reset();
+            }
+            trigger.reset();
+            continue;
+        }
+        let armed = speaking_flag.load(Ordering::SeqCst);
         let vad_prob = if armed {
             detector.score_frame(frame.clone()).await
         } else {
             0.0
         };
 
+        if is_blocked() {
+            detector.reset();
+            trigger.reset();
+            continue;
+        }
         if let Some(pre_roll_samples) = trigger.push_frame(&frame, vad_prob, armed) {
             if outer_cancel.is_cancelled() || monitor_stop.is_cancelled() || is_blocked() {
                 break;
@@ -1820,6 +1836,60 @@ fn normalize_exit_phrase(raw: &str) -> String {
     lowered.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
+/// Explicit requests for collaboration merit a brief reply window even when
+/// the assistant ends its first suggestion with a statement. A quoted command,
+/// a routine adjustment or a generic offer of further help does not.
+pub fn invites_dialogue(request: &str, reply: &str) -> bool {
+    let utterance = normalize_exit_phrase(request);
+    if utterance.is_empty() || reply.trim().is_empty() || is_conversation_exit_phrase(request) {
+        return false;
+    }
+    let answer = normalize_exit_phrase(reply);
+    let generic = [
+        "anything else",
+        "can i help with anything else",
+        "is there anything else",
+        "what else can i help you with",
+    ]
+    .iter()
+    .any(|suffix| answer.ends_with(suffix));
+    if crate::discourse::reply_ends_with_question(reply) && !generic {
+        return true;
+    }
+    let mut start = utterance.as_str();
+    for prefix in ["please ", "can you ", "could you ", "would you ", "please "] {
+        start = start.strip_prefix(prefix).unwrap_or(start);
+    }
+    [
+        "help me plan",
+        "help me choose",
+        "help me decide",
+        "help me figure out",
+        "help me work through",
+        "help me design",
+        "help me troubleshoot",
+        "help me debug",
+        "talk me through",
+        "walk me through",
+        "let's plan",
+        "let's discuss",
+        "let's talk",
+        "let's figure out",
+        "let's work through",
+        "let's brainstorm",
+        "brainstorm",
+        "i need help with",
+        "i'm trying to decide",
+        "what do you think about",
+    ]
+    .iter()
+    .any(|prefix| {
+        start
+            .strip_prefix(prefix)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with(' '))
+    })
+}
+
 /// Returns `true` when `text` is a short (`<= 5` words) polite wrap-up / exit phrase that should
 /// end the current hands-free follow-up loop without sending another cloud turn.
 ///
@@ -1898,6 +1968,7 @@ pub fn is_conversation_exit_phrase(text: &str) -> bool {
             | "exit duplex mode"
             | "stop duplex mode"
             | "disable duplex mode"
+            | "turn off duplex mode"
             | "goodbye"
             | "bye"
             | "bye orca"
@@ -1922,6 +1993,7 @@ pub fn is_explicit_disable_conversation_mode_phrase(text: &str) -> bool {
             | "exit duplex mode"
             | "stop duplex mode"
             | "disable duplex mode"
+            | "turn off duplex mode"
     )
 }
 
@@ -2738,6 +2810,72 @@ mod tests {
         assert!(stopped_norm.load(Ordering::SeqCst));
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn approval_frames_never_enter_the_next_barge_in_pre_roll() {
+        struct ReviewSource {
+            blocked: Arc<AtomicBool>,
+            index: usize,
+        }
+        #[async_trait]
+        impl FrameSource for ReviewSource {
+            async fn next_frame(
+                &mut self,
+                _: &CancellationToken,
+            ) -> Result<Option<Vec<i16>>, AudioError> {
+                self.index += 1;
+                self.blocked.store(self.index < 4, Ordering::SeqCst);
+                Ok(match self.index {
+                    // Frame 4 began while blocked and ended after dismissal.
+                    1..=4 => Some(tagged_frame(22_222)),
+                    5 => Some(tagged_frame(2)),
+                    6..=11 => Some(tagged_frame(12_000)),
+                    12..=27 => Some(silent_frame()),
+                    _ => None,
+                })
+            }
+            async fn stop(self: Box<Self>) {}
+        }
+        let blocked = Arc::new(AtomicBool::new(true));
+        let root = std::env::temp_dir().join(format!("orca-review-boundary-{}", Uuid::new_v4()));
+        let result = run_speaking_barge_in_loop(
+            Box::new(ReviewSource {
+                blocked: blocked.clone(),
+                index: 0,
+            }),
+            VadDetector::rms_fallback(),
+            BargeInMonitorConfig {
+                duplex_cfg: DuplexConfig {
+                    barge_in_aec_warmup_ms: 0,
+                    barge_in_min_speech_ms: 128,
+                    speech_end_silence_ms: 160,
+                    semantic_endpointing_enabled: false,
+                    ..Default::default()
+                },
+                builtin_speaker_active: true,
+                speaking_flag: Arc::new(AtomicBool::new(true)),
+                is_blocked: Arc::new(move || blocked.load(Ordering::SeqCst)),
+                level_path: root.join("level"),
+                wav_path: root.join("reply.wav"),
+                tts_cancel: CancellationToken::new(),
+                outer_cancel: CancellationToken::new(),
+            },
+            CancellationToken::new(),
+            || {},
+        )
+        .await
+        .unwrap();
+        let BargeInSessionOutcome::Interrupted(capture) = result else {
+            panic!("expected speech after dismissal");
+        };
+        assert!(!capture.pcm.contains(&22_222));
+        assert_eq!(capture.pcm[0], 2);
+        assert_eq!(
+            capture.pcm.iter().filter(|&&v| v == 12_000).count(),
+            6 * VAD_FRAME_SAMPLES
+        );
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[tokio::test]

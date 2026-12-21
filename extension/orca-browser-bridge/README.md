@@ -31,10 +31,22 @@ Append `<path-to-orca>/extension/orca-browser-bridge` to `--load-extension=...` 
 
 ### 3. Verify Connectivity
 
+After pulling updated files, reload the unpacked extension on the Extensions page. A live native connection alone does not establish that a previously loaded service worker has picked up new scripts.
+
+During an automated job, a trusted pointer press, keypress or wheel event in the tab marks the page as taken over. The extension records a flag without retaining keys or locations. Starting a new job establishes a new watch. For a recognized X composer, Orca compares the reviewed account, text, editor and audience before clicking. A new same-account status link in a confirmation toast provides evidence of submission. A missing receipt leaves the result unverified.
+
 ```bash
 orca-ctl browser status
 orca-ctl browser tabs
 ```
+
+### 4. Check video controls
+
+Check for both `youtube_player_fullscreen` and `focused_video_close` with `orca-ctl browser status`. Reload Orca Browser Bridge on the browser’s extensions page after an upgrade. Refresh any player left expanded by the earlier version once.
+
+With a YouTube video open, say “Make the YouTube video full screen” and then “Exit video full screen.” Orca targets the player and leaves the desktop window controls alone. If the browser [requires a recent user gesture](https://developer.mozilla.org/en-US/docs/Web/API/Element/requestFullscreen#security), Orca tries to fill the tab with the YouTube player and says when it has done so. Press **F** in the player for native fullscreen. **Escape** or navigating to a new video restores the usual layout.
+
+When native fullscreen is unavailable, the YouTube fallback places the existing player in the browser’s top layer. It checks whether the player is visible at nine points and restores the prior layout on exit, navigation or failure. “Close the video” checks for an actual visible player before closing the current tab. An ordinary article with an embedded preview, a YouTube results page, a pinned tab or a changed target should stay open.
 
 ## Security Invariants
 

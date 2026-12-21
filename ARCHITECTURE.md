@@ -29,7 +29,7 @@ flowchart TD
     T0 -- "Match (<2 ms, $0)" --> T0_EXEC["Direct Typed Action (ToolOrigin::T0Exact incl. ExplicitOnly)"]
     T0 -- "Miss" --> T05{"Optional Tier-0.5 TurnGate (src/decisions.rs)"}
     T05 -- "Direct OS Reflex (high conf.)" --> REFLEX["Instant Safe OS Action"]
-    T05 -- "Complex / Conversational / Unavailable" --> BRAIN["BrainOrchestrator + 55 LLM-Eligible Tools (src/brain/)"]
+    T05 -- "Complex / Conversational / Unavailable" --> BRAIN["BrainOrchestrator + 56 LLM-Eligible Tools (src/brain/)"]
     BRAIN --> POLICY["Layer-1 LlmTurnPolicy + TaintFlags Semilattice & Ordinal Pinning (src/tool_policy.rs)"]
     POLICY -- "ReadOnly / Safe Tool" --> TOOLS["Desktop / Multi-Monitor / Files / Hybrid Memory / Browser / Vision / Timers (src/actions/)"]
     POLICY -- "delegate_task (plan/execute)" --> GATE{"Execute Mode? (Intent + Edit-Veto + ApprovalOverlay)"}
@@ -45,9 +45,19 @@ flowchart TD
 
 Configured under `[runtime]` in `config.toml` and switchable live without restarting `orcad` via voice (`"local mode"`, `"hybrid mode"`, `"cloud mode"`), IPC (`mode_status`, `set_mode`), CLI (`orca-ctl mode status|set|cycle`), or the Drawer's **System** tab 3-way selector (persisted atomically with `0600` permissions):
 
-- **`Local` (Hard Zero-Cloud):** Constrains `BrainProvider` strictly to loopback OpenAI-compatible inference (`[runtime].local_base_url` limited to `127.0.0.1` / `::1` / `localhost`, `[runtime].local_model`), bypasses cloud decision/vision/web-search calls, and keeps 100% of audio, STT, TTS, and LLM traffic on-device.
+- **Local** constrains `BrainProvider` to the configured loopback endpoint and skips cloud decision, vision and web search calls. The daemon also blocks new agent jobs and follow-ups. Existing background jobs remain independent.
 - **`Hybrid` (Default):** Runs the local-first cascade (warm Moonshine ONNX or `superwhisper` STT, Routines, Tier-0, local Kokoro/Piper TTS) and escalates misses to the configured plug-in `BrainProvider`.
 - **`Cloud` (`src/live/` — Native `gemini-4-live` Voice Engine):** Streams full-duplex 16 kHz / 24 kHz PipeWire PCM audio over a zero-new-crate, zero-`unsafe` RFC 6455 client-only WebSocket (`src/live/ws.rs`, `tokio-rustls` + `rustls` `ring` + `webpki-roots`, `wss://` enforced in production, `GEMINI_API_KEY` sent strictly via `x-goog-api-key` header) driven by a pure Sans-IO `LiveSessionMachine` (`src/live/session.rs`) enforcing `1008`-safe blocking-tool mic gating, barge-in, tool cancellation, voice mode-switch/exit detection, and idle teardown. All tool calls still execute locally through `LlmTurnPolicy` + `ActionExecutor`, and pre-setup connection failures fall back seamlessly to the Hybrid pipeline.
+
+The capture manager transfers the Escape binding and registers the turn cancellation token before releasing the session lock. Recognition, Live setup and any fallback share that token. Each temporary push-to-talk WAV has an independent owner and is removed on drop. The owner holds an exclusive lock and stores a private device and inode marker for [restart cleanup](src/audio/recording.rs). External mode changes revoke the active turn and browser operations after persistence succeeds and before confirmation. Spoken mode switches keep the turn lock through acknowledgement.
+
+Live setup has a shared five-second budget for claiming a warm connection and performing a fresh handshake. Live records time to first audio after a successful playback write. The initial seeded turn starts timing at foreground setup. Follow-ups start at their first transcript, which excludes idle time and may omit part of speech recognition.
+
+Enable `RUST_LOG=orca::timing=debug` to collect [request events](src/timing.rs). Each event carries a random request UUID, a fixed stage name and microseconds since that request began. Only compare offsets inside one request. The stage events contain no speech, titles, file names, prompts or tool arguments. The desktop ledger has separate retention and privacy settings. A first audio event means a PCM write succeeded. Speaker buffering and room acoustics require a separate measurement.
+
+Local file selection uses a single-use offer tied to the current list and conversation. Only a delivered question enables a bare ordinal. The next request consumes the offer. Orca verifies the current list, card identity when displayed, file identities and allowed roots before opening. An explicit ordinal remains a separate path. Local relative speaker adjustments may continue on the next request within 20 seconds when the output probe and window class still match.
+
+The ledger stores successful loopback model turns as `local_brain`. Activity preserves that location after mode changes. Usage counts them as local, tracks fixed commands separately in stats and groups local token counts under `local/` or `ollama/`. Legacy `brain` rows keep their original interpretation because they lack provider location.
 
 ### Warm Resident Local Moonshine ONNX STT (`src/asr/`)
 
@@ -81,7 +91,8 @@ Decision gating is split into two orthogonal traits implemented by `DecisionClie
 
 ### Cascade Guarantees
 
-- **Layer-1 `tool_policy.rs` & Declarative `TOOL_REGISTRY` — 58 Declared Tools (55 LLM-Eligible, 3 Explicit-Only Excluded):** `src/tool_policy.rs` (re-exported by `src/actions/`) isolates all pure tool policy into Layer 1 with zero execution dependencies: the unified 58-tool `TOOL_REGISTRY` (`ToolRegistryEntry` with name, `RiskClass`, LLM eligibility, privacy sensitivity, JSON schema builder, argument validator, and backend/taint metadata), the monotonic Denning `TaintFlags` join-semilattice (`LlmTurnPolicy`), parallel-batch isolation checks, and fail-closed unknown tool blocking. `window_close_active`, `system_lock`, and `system_suspend` are excluded from all LLM schemas and permitted strictly via `ToolOrigin::T0Exact`.
+- [Tool registry](src/tool_policy.rs) defines 61 local operations, their validation, execution backend and rules for combining calls. The standard model can request 56. Five require exact local commands. For Cloud Live, a parameterless `focused_control` request lets the client check the user's latest transcription against the same short list of window, Escape and video commands. See the [execution rules](SECURITY.md).
+- When the Live socket refreshes after a web or screen result, the daemon retains eligible user speech captured before the result. It sends the current desktop context and those inactive user notes before any audio buffered during setup. The new connection starts with no inherited approvals or web content. Reconnection audio is bounded to six seconds and dropped on cancellation or setup failure.
 - **Hot-reloaded Local `$0` Routines (`src/memory.rs`):** Watched by file mtime with `O_NOFOLLOW` and full-ancestor symlink validation. Every step is validated against `ROUTINE_ALLOWED_TOOLS` (`<= 6` steps, `<= 64` routines, `<= 128 KiB`).
 - **Strict Tier-0 Isolation:** Ephemeral T0 utterances (e.g., `"what time is it"`, `"mute"`, `"brightness 50%"`) execute locally in `<2 ms`, emit `DiscourseMode::EphemeralT0`, and never disturb the active conversation thread.
 - **Deterministic Ordinal `file_open` Pinning & Failed-Open Guard (`src/tool_policy.rs`, `src/actions/`, `src/brain/orchestrator.rs`):** On metadata-only `file_find` results, Rust deterministically parses explicit single ordinals (`"first"`, `"second"`, `"last"`) from `user_transcript` (rejecting temporal phrases like `"last week"`, negations, directories, and multi-ordinals) and pins at-most-once open permission to that exact `display_path`. Snippet-tainted results stay strictly blocked. `guard_failed_file_open_reply` prevents optimistic `"Opening..."` hallucinations whenever `file_open` is denied or fails.
@@ -89,7 +100,9 @@ Decision gating is split into two orthogonal traits implemented by `DecisionClie
 
 ---
 
-## 2. A2UI v1.1 Declarative Surface Protocol, Presence Glow & 3-Tab Drawer
+## 2. Orca desktop surfaces, presence glow and drawer
+
+The v1.1 label in Orca refers to its own local catalog. See [the A2UI comparison and next steps](review/A2UI.md) for protocol differences and the proposed chart support.
 
 Orca renders rich desktop overlays, ambient presence cues, and cards using a **"Data, Not Code"** declarative surface engine (`src/a2ui.rs` <-> `shell-plugin/orca.presence/Model.js`, `Panel.qml`, `NowTab.qml`, `ActivityTab.qml`, `SystemTab.qml`, `OrcaCtlRunner.qml`, `SurfaceRenderer.qml`). No LLM output or web content ever mints UI code or markup directly.
 
@@ -113,9 +126,10 @@ flowchart LR
 
 Configured via `[ui].glow_mode = "pill" | "edge" | "off"` (`"pill"` default), synchronized through `ui_state.json`, and switchable live without restart via `glow_status`/`set_glow_mode` IPC, `orca-ctl glow status|set <mode>|cycle`, or the Drawer's **System** tab 3-way selector (with atomic `0600` surgical config persistence):
 
-- **`"pill"` (Default):** Renders a subtle Omarchy-accent halo behind `OverlayPill.qml` that tracks active audio levels while listening or speaking and uses a static opacity when `Style.reduceMotion` is enabled.
-- **`"edge"` (Opt-In):** Mounts `AmbientGlow.qml` as a click-through `WlrLayer.Overlay` window (`WlrKeyboardFocus.None`, empty `Region {}` input mask) rendering four non-overlapping mitered trapezoid perimeter gradients tinted with `Commons.Color.accent`, degrading to a static `2 px` top accent hairline under `Style.reduceMotion`.
-- **Zero Idle Cost:** Both surfaces stay completely unmapped whenever Orca is idle (`0%` idle GPU/CPU).
+- **Pill** shows a bottom-centered glow and a compact status card on the active display.
+- **Edge** expands the glow along the bottom of that monitor. **Off** hides the glow while keeping status and cancellation available.
+- The idle layer unmaps. `scripts/package-presence.sh` gives both QML entry points a content-derived path so plugin reloads pick up component edits.
+- `omarchy-shell orca.voice status` reports the live state and dimensions. `omarchy-shell orca.voice preview` exercises the layer locally for three seconds without starting a turn.
 
 ### Modular 3-Tab `omarchy-shell` Drawer (`Panel.qml` + `NowTab.qml` / `ActivityTab.qml` / `SystemTab.qml` + `OrcaCtlRunner.qml`)
 
@@ -236,7 +250,7 @@ flowchart LR
 - **SQLite WAL Telemetry Ledger (`src/ledger/`):** Stored at `~/.local/state/orca/ledger.db` (`0700` dir / `0600` file, `PRAGMA secure_delete = ON`, transactional `PRAGMA user_version` migrations, and a dedicated concurrent WAL reader connection with `PRAGMA query_only = ON` so read queries never stall behind writes or embedding syncs). Modularized across `mod.rs`, `schema.rs`, `turns.rs`, `memory.rs`, `embeddings.rs`, `usage.rs`, and `tests/mod.rs`. Persists `turns` (including `RouteKind::Brain` aggregating both `'brain'` and legacy `'gemini_flash'` rows, plus `cache_read_tokens`, `cache_creation_tokens`, and `web_search_requests`) + `turns_fts`, `api_usage`, `memories` + `memories_fts`, temporal `entities`/`edges`, optional `f16` vector embeddings, and `jobs`, with end-of-turn ledger/usage writes offloaded via `spawn_blocking`.
 - **Per-Model Cache-Aware Pricing & Telemetry (`src/metrics.rs`):** Exact nearest-rank `p50`/`p95` stage percentiles, deduplicated T0.5/brain token accounting, exact model-family cache-aware USD estimation (handling Anthropic's uncached `input_tokens` separately from Gemini/OpenAI inclusive `prompt_tokens`, `$0` local `ollama/*`/`local/*`, native web search surcharges, explicit `gemini_flash_*` pricing fields with legacy `flash_*` serde aliases, and configurable `[usage.pricing_overrides]`), top tools, and reflex promotion candidates.
 - **Diagnostics (`orca-ctl doctor`):** Read-only CLI check (`orca-ctl doctor [--json]`) validating `config.toml` (including `[brain].effort` compatibility and non-fatal unknown key warnings), `~/.config/orca/env` syntax (`export`-line rejection by line number and variable name only) and `0600` permissions without ever logging or printing secret values, and `bwrap` (including `--tmp-overlay`) / `pasta` sandbox availability.
-- **Multi-Run Brain Evaluation & Contract Gates (`tests/brain_eval.rs`, `tests/contract_golden.rs`, `scripts/`):** Zero-side-effect `pass^3` simulated-tool evaluation and prompt-injection taint verification exercising all 55 LLM-eligible tools, real `BrainOrchestrator`, real Layer-1 `LlmTurnPolicy`, and production `UsagePricing` across all 4 providers (Gemini, Claude 5.5, OpenAI Responses, `OpenAiCompatProvider`), paired with Rust <-> JS golden contract tests (`tests/contract_golden.rs` + `scripts/check-contracts.mjs`), strict 0-SCC module DAG enforcement (`scripts/check-module-dag.py`), and 14-target version parity verification (`scripts/check-versions.sh`).
+- **Multi-Run Brain Evaluation & Contract Gates (`tests/brain_eval.rs`, `tests/contract_golden.rs`, `scripts/`):** Zero-side-effect `pass^3` simulated-tool evaluation and prompt-injection taint verification exercising all 56 LLM-eligible tools, real `BrainOrchestrator`, real Layer-1 `LlmTurnPolicy`, and production `UsagePricing` across all 4 providers (Gemini, Claude 5.5, OpenAI Responses, `OpenAiCompatProvider`), paired with Rust <-> JS golden contract tests (`tests/contract_golden.rs` + `scripts/check-contracts.mjs`), strict 0-SCC module DAG enforcement (`scripts/check-module-dag.py`), and 14-target version parity verification (`scripts/check-versions.sh`).
 
 ---
 
@@ -248,7 +262,7 @@ flowchart LR
 | `crates/orca-browser-host/` | Standalone lean `orca-browser-host` binary crate (`src/main.rs`): Chrome/Brave Native Messaging stdio (`<= 512 KiB`) <-> `browser.sock` (`<= 4 MiB` NDJSON, `SO_PEERCRED`, exponential backoff) |
 | `src/fs_safe.rs` / `src/codec.rs` / `src/ort_runtime.rs` / `src/audio_level.rs` / `src/proc.rs` | Layer-0 leaf modules: `orca-tcb` re-exports plus `scrub_text_for_training` PII/credential scrubber (`src/codec.rs`), ONNX Runtime dynamic library loader, tmpfs audio-level publisher, and centralized scrubbed `tokio`/`std` subprocess constructors (`ORCA_SCRUBBED_ENV_KEYS`, `ORCA_*`, custom `[brain].api_key_env`) |
 | `src/types.rs` / `src/ipc.rs` / `src/config.rs` | Canonical domain/config types (`RuntimeMode`, `AsrBackendKind`, `BrowserPlannerMode`, `RouteKind::Brain` with `"gemini_flash"` serde alias, `TurnCacheUsage`, `GlowMode`, `BrainProviderKind`), versioned Unix-socket IPC (`IPC_PROTOCOL_VERSION = 1`, `mode_status`/`set_mode`, hard read/write deadlines & frame caps), and atomic `0600` TOML config loader/writer |
-| `src/tool_policy.rs` | Layer-1 pure security policy (depends only on `fs_safe` + `types`): unified 58-tool `TOOL_REGISTRY` (55 LLM-eligible, 3 explicit-only excluded), monotonic Denning `TaintFlags` join-semilattice, `LlmTurnPolicy`, parallel-batch isolation guard, post-read same-origin `browser_badges` approval gating, deterministic ordinal `file_open` pinning, and strict argument validators |
+| `src/tool_policy.rs` | Layer-1 pure security policy (validates tools before execution): unified 59-tool `TOOL_REGISTRY` (56 LLM-eligible, 3 explicit-only excluded), monotonic Denning `TaintFlags` join-semilattice, `LlmTurnPolicy`, parallel-batch isolation guard, post-read same-origin `browser_badges` approval gating, deterministic ordinal `file_open` pinning, and strict argument validators |
 | `src/main.rs` | Thin `orcad` entry point: CLI parsing, startup initialization, event loop, Hyprland `orca_active` submap lifecycle, and graceful shutdown wiring delegating into `src/daemon/` |
 | `src/daemon/` | Modular `orcad` daemon internals: `state.rs` (`DaemonState` grouped into `VoiceState`, `BrainState`, `UiSurfaceState`, `StorageState`, `DelegationState`), `ipc_handler.rs` (live `mode_status`/`set_mode`/`brain_status`/`set_brain`/`glow_status`/`set_glow_mode`), `turn.rs` (named turn pipeline stages), `input.rs`, `voice.rs` (Cloud `gemini-4-live` dispatch + Hybrid fallback), `surfaces.rs`, `ui_actions.rs`, `file_surfaces.rs`, `bridges.rs`, `crash_triage.rs`, and `src/daemon/tests/*` |
 | `src/bin/orca-ctl.rs` | `<2 ms` Unix socket CLI controller (including `mode`, `brain`, `glow`, and `download-models --asr` controls), offline SQLite fallback, read-only `orca-ctl doctor` verifier, and internal argv-only `exec-session` terminal handoff wrapper |

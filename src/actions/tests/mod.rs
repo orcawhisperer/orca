@@ -346,6 +346,12 @@ impl BrowserToolBackend for MockBrowserBackend {
             current_time_secs,
             duration_secs: Some(240.0),
             used_youtube_api: origin.contains("youtube.com"),
+            fullscreen: match action {
+                "fullscreen" | "toggle_fullscreen" => Some(true),
+                "exit_fullscreen" => Some(false),
+                _ => None,
+            },
+            expanded: false,
         })
     }
 

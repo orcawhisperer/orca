@@ -52,6 +52,20 @@ impl Ledger {
         index_in_fts: bool,
         cache: TurnCacheUsage,
     ) -> Result<(), LedgerError> {
+        self.insert_turn_with_usage(rec, index_in_fts, cache, None)
+    }
+
+    pub(crate) fn insert_turn_with_usage(
+        &self,
+        rec: &TurnRecord,
+        index_in_fts: bool,
+        cache: TurnCacheUsage,
+        breakdown: Option<crate::types::LiveTokenBreakdown>,
+    ) -> Result<(), LedgerError> {
+        let live_counts = breakdown
+            .filter(|b| b.input_count() > 0 || b.output_count() > 0)
+            .map(|b| serde_json::to_string(&b))
+            .transpose()?;
         let open_apps_json = serde_json::to_string(&rec.open_apps)?;
         let tool_calls_json = serde_json::to_string(&rec.tool_calls)?;
         let route_str = rec.route.as_str();
@@ -81,7 +95,7 @@ impl Ledger {
                 latency_asr_ms, latency_route_ms, latency_exec_ms, latency_ttfa_ms, latency_total_ms,
                 barge_in_interrupted, user_feedback, correction_note,
                 thread_id, discourse_mode, decision_json, decision_ms, fts_excluded,
-                cache_read_tokens, cache_creation_tokens, web_search_requests
+                cache_read_tokens, cache_creation_tokens, web_search_requests, live_token_counts
             ) VALUES (
                 ?1, ?2, ?3,
                 ?4, ?5, ?6, ?7,
@@ -91,7 +105,7 @@ impl Ledger {
                 ?21, ?22, ?23, ?24, ?25,
                 ?26, ?27, ?28,
                 ?29, ?30, ?31, ?32, ?33,
-                ?34, ?35, ?36
+                ?34, ?35, ?36, ?37
             )
             "#,
             params![
@@ -131,6 +145,7 @@ impl Ledger {
                 cache_read_tokens,
                 cache_creation_tokens,
                 web_search_requests,
+                live_counts,
             ],
         )?;
         if should_index {

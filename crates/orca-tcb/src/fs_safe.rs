@@ -325,13 +325,18 @@ fn write_atomic_0600_inner(path: &Path, bytes: &[u8], sync_file: bool) -> io::Re
     file.write_all(bytes)?;
     file.flush()?;
     if sync_file {
-        let _ = file.sync_all();
+        file.sync_all()?;
     }
     drop(file);
 
     reject_symlink_path(path)?;
     fs::rename(&tmp_path, path)?;
     guard.disarm();
+    if sync_file {
+        // The rename has committed. Sync the directory where supported,
+        // without reporting a rollback after the file became visible.
+        let _ = fs::File::open(parent.unwrap_or(Path::new("."))).and_then(|d| d.sync_all());
+    }
     Ok(())
 }
 

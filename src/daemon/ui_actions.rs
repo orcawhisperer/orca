@@ -9,9 +9,8 @@ use tracing::warn;
 
 use orca::a2ui::{
     audio_quick_control_payload, build_audio_devices_surface, build_job_diff_surface,
-    build_memory_list_surface, build_monitor_control_surface, build_timers_surface,
-    build_usage_metrics_surface, memory_list_payload, timer_list_payload, A2UiPlacement,
-    A2UiSurface, SurfacePayload, A2UI_GLANCE_TTL_MS,
+    build_monitor_control_surface, build_timers_surface, build_usage_metrics_surface,
+    timer_list_payload, A2UiPlacement, A2UiSurface, SurfacePayload, A2UI_GLANCE_TTL_MS,
 };
 use orca::audio::ChimeKind;
 use orca::events::build_crash_diagnose_goal;
@@ -32,9 +31,9 @@ use super::state::DaemonState;
 use super::surfaces::{
     active_timers_to_surface_rows, build_a2ui_card_for_tool_result,
     build_timer_done_surface_with_remaining, cancel_overlay_expiry, display_path_with_tilde,
-    host_home_dir, memories_to_surface_rows, parse_audio_sink_surface_rows,
-    parse_monitor_surface_rows, schedule_glance_expiry, set_audio_output_sink_direct,
-    usage_report_to_surface_input, validate_open_workdir_path, CoalescedAnnouncement,
+    host_home_dir, parse_audio_sink_surface_rows, parse_monitor_surface_rows,
+    schedule_glance_expiry, set_audio_output_sink_direct, usage_report_to_surface_input,
+    validate_open_workdir_path, CoalescedAnnouncement,
 };
 use super::voice::WakeDuplexPauseGuard;
 
@@ -128,29 +127,13 @@ impl DaemonState {
         Ok(())
     }
 
-    pub(crate) async fn publish_memories_card(&self, show_glance: bool) -> Result<(), String> {
-        if self.config_snapshot().ledger.privacy_mode {
-            return Ok(());
-        }
-        let ledger = self.storage.ledger.clone();
-        let items = tokio::task::spawn_blocking(move || ledger.list_memories(50))
-            .await
-            .map_err(|e| format!("publish_memories_card task failed: {e}"))?
-            .map_err(|e| e.to_string())?;
-        let rows = memories_to_surface_rows(&items);
-        let surface = build_memory_list_surface(&rows).map_err(|e| e.to_string())?;
-        let payload = memory_list_payload(&rows);
-        self.publish_response_card(
-            surface,
-            payload,
-            Some("category:memory".to_string()),
-            show_glance,
-        );
-        Ok(())
-    }
-
     pub(crate) fn publish_timers_card(&self, show_glance: bool) {
-        let timers = self.ui.timers.list_timers();
+        let mut timers = self.ui.timers.list_timers();
+        if self.config_snapshot().ledger.privacy_mode {
+            for timer in &mut timers {
+                timer.label = "Timer".into();
+            }
+        }
         let rows = active_timers_to_surface_rows(&timers);
         if let Ok(surface) = build_timers_surface(&rows) {
             let payload = timer_list_payload(&rows);
@@ -220,12 +203,9 @@ impl DaemonState {
         };
 
         match tool_res.name.as_str() {
-            "memory_list" | "memory_save" | "memory_forget" => {
-                if !privacy_mode {
-                    let _ = self.publish_memories_card(true).await;
-                }
-                return;
-            }
+            // The persistent drawer and glance file are not private memory surfaces.
+            // The editor fetches facts only on demand over the local socket.
+            "memory_list" | "memory_save" | "memory_forget" => return,
             "timer_set" | "timer_list" => {
                 self.publish_timers_card(true);
                 self.refresh_usage_summary().await;
@@ -271,7 +251,13 @@ impl DaemonState {
     }
 
     pub(crate) async fn deliver_timer_completion(self: &Arc<Self>, done: TimerCompletion) {
-        let msg = format!("Timer done: {}.", done.label);
+        let private = self.config_snapshot().ledger.privacy_mode;
+        let label = if private { "Timer" } else { &done.label };
+        let msg = if private {
+            "Timer done.".into()
+        } else {
+            format!("Timer done: {label}.")
+        };
         self.notify_status(&msg);
         self.refresh_usage_summary().await;
         let remaining_active = self.ui.timers.active_count();
@@ -286,7 +272,7 @@ impl DaemonState {
         // Always update the Drawer with a concise "Timer Done" cue (including remaining count when
         // 2+ timers were running). When a modal ApprovalOverlay is active, defer the GlanceCard
         // pop-up until the quiet slot so it never competes with the overlay.
-        self.publish_timer_done_card(&done.label, remaining_active, !overlay_active);
+        self.publish_timer_done_card(label, remaining_active, !overlay_active);
 
         // Wait for a quiet slot (never chime or speak over active PTT recording, open wake-word
         // capture, follow-up listening, an active turn, or a modal ApprovalOverlay) and retry on
@@ -328,7 +314,7 @@ impl DaemonState {
             }
 
             if overlay_active {
-                self.publish_timer_done_card(&done.label, self.ui.timers.active_count(), true);
+                self.publish_timer_done_card(label, self.ui.timers.active_count(), true);
             }
 
             let (turn_seq, turn_cancel) = self.install_turn_cancel();
@@ -393,10 +379,25 @@ impl DaemonState {
         cancel_overlay_expiry(&self.ui.overlay_expiry_cancel);
         deny_all_pending_browser_approvals(&self.delegation.pending_browser_approvals);
         let cleared = self.ui.registry.clear_overlay();
+        let stopped = self.ui.registry.cancel_starting_jobs();
         if cleared {
             self.sync_ui_surfaces();
         }
-        cleared
+        cleared || stopped
+    }
+
+    pub(crate) async fn refresh_job_review(&self, id: String) -> Result<JobDetail, String> {
+        let jobs = self.delegation.jobs.clone();
+        let detail = tokio::task::spawn_blocking(move || jobs.refresh_job_review(&id))
+            .await
+            .map_err(|e| format!("Review task failed: {e}"))?
+            .map_err(|e| e.to_string())?;
+        self.ui
+            .registry
+            .remove_by_dedup_key(&format!("job_diff:{}", detail.job.id));
+        self.attach_job_diff_surface(&detail, None);
+        self.refresh_ui_jobs_async().await;
+        Ok(detail)
     }
 
     pub(crate) fn attach_job_diff_surface(&self, detail: &JobDetail, conflict_note: Option<&str>) {
@@ -413,7 +414,10 @@ impl DaemonState {
             &detail.job.title,
             &detail.job.harness,
             diff_stat,
-            detail.diff_preview.as_deref(),
+            detail
+                .review_id
+                .as_ref()
+                .map(|_| detail.diff_preview.as_deref().unwrap_or_default()),
             conflict_note,
             Utc::now().timestamp_millis(),
         );
@@ -421,6 +425,7 @@ impl DaemonState {
         if let Err(err) = self.ui.registry.register(
             surface,
             SurfacePayload::JobDiff {
+                review_id: detail.review_id.clone().unwrap_or_default(),
                 job_id: detail.job.id.clone(),
             },
             Some(dedup_key),
@@ -458,7 +463,7 @@ impl DaemonState {
         // Phase 1: Snapshot JobDiff IDs under a brief registry lock (no SQLite under lock).
         let mut candidate_job_ids: Vec<String> = Vec::new();
         let _ = self.ui.registry.retain_drawer(|_, payload| {
-            if let SurfacePayload::JobDiff { job_id } = payload {
+            if let SurfacePayload::JobDiff { job_id, .. } = payload {
                 candidate_job_ids.push(job_id.clone());
             }
             true
@@ -485,7 +490,7 @@ impl DaemonState {
         }
         // Phase 3: Remove only confirmed-stale IDs (preserving any concurrently-added fresh card).
         let removed = self.ui.registry.retain_drawer(|_, payload| match payload {
-            SurfacePayload::JobDiff { job_id } => !stale_job_ids.contains(job_id),
+            SurfacePayload::JobDiff { job_id, .. } => !stale_job_ids.contains(job_id),
             _ => true,
         });
         if removed {
@@ -553,17 +558,26 @@ impl DaemonState {
         was_glance: bool,
     ) -> IpcResponse {
         match (payload, action_id) {
-            (SurfacePayload::ExecuteApproval { request }, "approve_execute") => {
-                self.handle_ui_execute_approval(request, false).await
+            (SurfacePayload::ExecuteApproval { request, workspace }, "approve_execute") => {
+                self.handle_ui_execute_approval(request, workspace, false)
+                    .await
             }
-            (SurfacePayload::ExecuteApproval { request }, "run_plan_only") => {
-                self.handle_ui_execute_approval(request, true).await
+            (SurfacePayload::ExecuteApproval { request, workspace }, "run_plan_only") => {
+                self.handle_ui_execute_approval(request, workspace, true)
+                    .await
             }
             (SurfacePayload::ExecuteApproval { .. }, "deny") => IpcResponse::Ok {
                 message: "Denied background execute request.".to_string(),
             },
-            (SurfacePayload::ExecuteFollowupApproval { job_id, message }, "approve_execute") => {
-                self.handle_ui_execute_followup_approval(&job_id, &message)
+            (
+                SurfacePayload::ExecuteFollowupApproval {
+                    job_id,
+                    message,
+                    workspace,
+                },
+                "approve_execute",
+            ) => {
+                self.handle_ui_execute_followup_approval(&job_id, &message, workspace)
                     .await
             }
             (SurfacePayload::ExecuteFollowupApproval { .. }, "deny") => IpcResponse::Ok {
@@ -576,8 +590,9 @@ impl DaemonState {
             (SurfacePayload::BrowserActionApproval { pending_id, .. }, "deny") => {
                 self.resolve_browser_approval(&pending_id, false)
             }
-            (SurfacePayload::JobDiff { job_id }, act) => {
-                self.handle_ui_job_diff_action(&job_id, act).await
+            (SurfacePayload::JobDiff { job_id, review_id }, act) => {
+                self.handle_ui_job_diff_action(&job_id, act, review_id)
+                    .await
             }
             (
                 SurfacePayload::CrashTriage {
@@ -614,10 +629,9 @@ impl DaemonState {
             (SurfacePayload::AudioQuickControl { sinks }, act) => {
                 self.handle_ui_audio_action(&sinks, act, was_glance).await
             }
-            (SurfacePayload::MemoryList { memory_ids }, act) => {
-                self.handle_ui_memory_action(&memory_ids, act, was_glance)
-                    .await
-            }
+            (SurfacePayload::MemoryList { .. }, _) => IpcResponse::Error {
+                message: "Open Memories and review the current version before deleting.".into(),
+            },
             (SurfacePayload::TimerList { timer_ids }, act) => {
                 self.handle_ui_timer_action(&timer_ids, act, was_glance)
                     .await
@@ -651,7 +665,7 @@ impl DaemonState {
                 let embed_on_complete = self.storage.embedder.is_available().then(|| {
                     (
                         Arc::clone(&self.storage.embedder),
-                        Arc::clone(&self.storage.embed_sync_busy),
+                        Arc::clone(&self.storage.embed_sync_queue),
                         self.shutdown.clone(),
                         Arc::clone(&self.shutdown_cancel),
                         max_embedded_files,
@@ -678,6 +692,7 @@ impl DaemonState {
     async fn handle_ui_execute_approval(
         &self,
         mut request: SubmitJobRequest,
+        workspace: Arc<orca::worktree::ReviewedWorkspace>,
         plan_only: bool,
     ) -> IpcResponse {
         if !self.config_snapshot().jobs.enabled {
@@ -688,7 +703,12 @@ impl DaemonState {
         if plan_only {
             request.mode = JobMode::Plan;
         }
-        match self.delegation.jobs.submit_job(request).await {
+        match self
+            .delegation
+            .jobs
+            .submit_reviewed_job(request, Some(workspace))
+            .await
+        {
             Ok(job) => {
                 self.refresh_ui_jobs_async().await;
                 IpcResponse::JobSubmitted(Box::new(job))
@@ -703,6 +723,7 @@ impl DaemonState {
         &self,
         job_id: &str,
         message: &str,
+        workspace: Arc<orca::worktree::ReviewedWorkspace>,
     ) -> IpcResponse {
         if !self.config_snapshot().jobs.enabled {
             return IpcResponse::Error {
@@ -712,7 +733,7 @@ impl DaemonState {
         match self
             .delegation
             .jobs
-            .submit_followup(Some(job_id), message)
+            .submit_reviewed_followup(Some(job_id), message, Some(workspace))
             .await
         {
             Ok(job) => {
@@ -744,9 +765,23 @@ impl DaemonState {
         }
     }
 
-    async fn handle_ui_job_diff_action(&self, job_id: &str, action_id: &str) -> IpcResponse {
+    async fn handle_ui_job_diff_action(
+        &self,
+        job_id: &str,
+        action_id: &str,
+        review_id: String,
+    ) -> IpcResponse {
         match action_id {
-            "apply_changes" => match self.apply_worktree_job(Some(job_id)).await {
+            "refresh_review" => match self.refresh_job_review(job_id.to_owned()).await {
+                Ok(_) => IpcResponse::Ok { message: "Review refreshed. No changes applied.".to_string() },
+                Err(message) => {
+                    if let Ok(detail) = self.get_job_async(Some(job_id.to_string())).await {
+                        self.attach_job_diff_surface(&detail, Some(&message));
+                    }
+                    IpcResponse::Error { message }
+                }
+            },
+            "apply_changes" => match self.apply_worktree_job(Some(job_id), Some(review_id)).await {
                 Ok(job) => {
                     self.refresh_ui_jobs_async().await;
                     IpcResponse::Ok {
@@ -791,7 +826,7 @@ impl DaemonState {
                     },
                 }
             }
-            "discard_worktree" => match self.discard_worktree_job(Some(job_id)).await {
+            "discard_worktree" => match self.discard_worktree_job(Some(job_id), Some(review_id)).await {
                 Ok(job) => {
                     self.refresh_ui_jobs_async().await;
                     IpcResponse::Ok {
@@ -925,44 +960,6 @@ impl DaemonState {
         } else {
             IpcResponse::Error {
                 message: format!("Unsupported audio action '{act}'."),
-            }
-        }
-    }
-
-    async fn handle_ui_memory_action(
-        &self,
-        memory_ids: &[String],
-        act: &str,
-        was_glance: bool,
-    ) -> IpcResponse {
-        if let Some(idx) =
-            SurfacePayload::parse_indexed_action(act, "forget_", memory_ids.len().min(8))
-        {
-            let target_id = memory_ids[idx].clone();
-            let ledger = self.storage.ledger.clone();
-            match tokio::task::spawn_blocking(move || ledger.forget_memory(&target_id)).await {
-                Ok(Ok(Some(_))) => {
-                    let _ = self.publish_memories_card(was_glance).await;
-                    IpcResponse::Ok {
-                        message: "Forgot personal memory.".to_string(),
-                    }
-                }
-                Ok(Ok(None)) => {
-                    let _ = self.publish_memories_card(was_glance).await;
-                    IpcResponse::Error {
-                        message: "Memory already removed.".to_string(),
-                    }
-                }
-                Ok(Err(err)) => IpcResponse::Error {
-                    message: err.to_string(),
-                },
-                Err(err) => IpcResponse::Error {
-                    message: format!("memory forget task failed: {err}"),
-                },
-            }
-        } else {
-            IpcResponse::Error {
-                message: format!("Unsupported memory action '{act}'."),
             }
         }
     }

@@ -228,7 +228,12 @@ Item {
     var summary = root.usageSummary || Model.defaultUsageSummary()
     var turns = summary.today_turns || 0
     var localPct = summary.today_local_pct || 0
-    var costText = Model.formatUsdCost(summary.today_est_cost_usd)
+    var costText = strings.t("usage.estimated").arg(Model.formatUsdCost(summary.today_est_cost_usd))
+    if (summary.cost_note === "partial") {
+      costText = summary.today_est_cost_usd > 0 ? strings.t("usage.partial").arg(costText) : strings.t("usage.unknown")
+    } else if (summary.cost_note === "live_audio_rate") {
+      costText = strings.t("usage.audioRate").arg(costText)
+    }
     return strings.tn("usage.todaySummary", turns)
       .arg(Commons.I18n.formatNumber(turns))
       .arg(Commons.I18n.formatNumber(localPct))
@@ -588,6 +593,16 @@ Item {
         }
 
         PlainText {
+          visible: root.runtimeMode === "local" && !!root.store && root.store.activeJobs.length > 0
+          width: parent.width
+          text: root.strings.t("mode.continuing")
+          color: root.foregroundColor
+          font.family: root.fontFamily
+          font.pixelSize: Style.font.caption
+          wrapMode: Text.WordWrap
+        }
+
+        PlainText {
           id: runtimeModeSetupHintText
           visible: (!root.cloudLiveAvailable && root.runtimeMode === "cloud")
             || (!root.localAvailable && root.runtimeMode === "local")
@@ -784,9 +799,9 @@ Item {
               accent: Commons.Color.accent
               fontFamily: root.fontFamily
               iconText: root.wakeEnabled ? "󰂞" : "󰂛"
-              text: root.wakeEnabled ? root.strings.t("action.wakeOn") : root.strings.t("action.wakeOff")
+              text: root.wakeEnabled ? root.strings.t(root.store.wakeFullAssistant ? "action.wakeFull" : "action.wakeClock") : root.strings.t("action.wakeOff")
               tooltipText: Model.sanitizeForSharedUi(
-                root.wakeAvailable ? root.strings.t("tooltip.wakeToggle") : root.strings.t("tooltip.wakeUnavailable"),
+                root.wakeAvailable ? root.strings.t(root.store.wakeFullAssistant ? "tooltip.wakeFull" : "tooltip.wakeToggle") : root.strings.t("tooltip.wakeUnavailable"),
                 140
               )
               onHovered: function(on) {

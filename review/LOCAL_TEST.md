@@ -40,7 +40,7 @@ Run `orca-ctl browser status`. Look for a connected bridge with both `youtube_pl
 ## Retest the reported issues first
 
 1. **Speaking over Orca.** In Cloud, switch Conversation on. Ask for a story. While it speaks, say “Wait, what’s six times seven?” at normal volume without pressing a key. Listen for a quick stop and a clear answer. Repeat twice and check for false stops when you say nothing. Compare speakers and headphones if available. Press Escape to end.
-2. **One command or a discussion.** Turn Conversation off. Say “Hey Orca, turn the volume up.” Expect one adjustment and a return to idle. Restore your original volume. Say “Hey Orca, help me plan a weekend trip.” Look for **Your turn** and answer without a wake word. Repeat and stay quiet. Listening should end after about eight seconds. Repeat and use Escape.
+2. **One command or a discussion.** Turn Conversation off. Ask for a small volume increase by push-to-talk. Expect one adjustment and a return to idle. Restore your original volume. For the optional wake follow-up, use a private room and [full wake access](../README.md#optional-hands-free-listening). Enable `[duplex].auto_followup_on_question` and restart when idle. Use your configured phrase and ask for help planning a weekend trip. Look for **Your turn** and answer. Repeat and stay quiet. Listening should end after the configured timeout, eight seconds by default. Repeat and use Escape. Restore the original settings.
 3. **Browser recovery.** Turn Conversation back on. With a non-sensitive browser tab, ask Orca to read its title. Let the answer finish, then ask it to focus a terminal without a new wake word in Conversation mode. A previous page must not block the new command. The remote session may forget the page when it refreshes.
 4. **Optional X draft.** If comfortable using a signed-in account, ask “Draft the words Testing Orca in the X composer. Leave it unsent.” Verify the actual text. Decline any publish request and discard the draft manually. Never confirm a public action for this test. If the editor cannot be found, note the exact response and try focusing the terminal again.
 
@@ -48,10 +48,10 @@ Return Conversation and runtime mode to your preferred settings afterward.
 
 ## Cloud · natural speech
 
-Keep Conversation off and wake detection on for these checks. Use non-sensitive prompts.
+Keep Conversation off and use non-sensitive prompts. Use push-to-talk except for the optional wake check. Cloud mode sends audio to Gemini for push-to-talk and full-access wake requests. The clock-only wake path stays local.
 
 - [ ] **First words.** Hold the shortcut and immediately ask “What’s the difference between fog and mist?” Listen for a complete answer. Note the pause after release, any clipped words and whether the listening indicator clears.
-- [ ] **Wake.** Say “Hey Orca, what’s two plus three?” in one breath. Expect one answer and a return to idle. Watch for an accidental second activation from Orca’s own voice.
+- [ ] **Wake.** In a private room, enable the [wake listener](../README.md#optional-hands-free-listening). Use the phrase in **System** and ask “What time is it?” in one breath. Check the return to idle. With clock access, try asking for a five-minute timer. Expect a local explanation and no new timer in `orca-ctl timers list`. With full access, use “What’s two plus three?” and check for one answer. On both settings, watch for a second activation from playback. Turn off listening.
 - [ ] **Interrupt.** Ask “Tell me a short story about a lighthouse.” Mid-sentence, hold the shortcut and ask “What’s six times seven?” The story should stop, the answer should be 42 and the story should stay stopped. Repeat with **Esc** instead of a new question. Check for a late reply.
 - [ ] **Mode wording.** Say “Local mode is useful.” Check that **System** still shows Cloud. Then start a fresh story and select **Local** in **System** while the story plays. After the switch is confirmed, the old reply should stay stopped. Ask “What time is it?” to verify the next turn works.
 
@@ -67,6 +67,17 @@ Confirm **System → Local** before proceeding. These commands use built-in rule
 - [ ] **Optional file choice.** Use two harmless indexed files with a common name, such as `lighthouse-alpha.txt` and `lighthouse-bravo.txt` in Documents. Say “Find my file lighthouse.” When Orca asks which to open, say “The second one.” Only the second listed file should open. Repeat the answer without a new search. Nothing should reopen. Search again, say “Don’t open it,” then “The second one.” Nothing should open. Remove any samples you created.
 
 Restore your original mode when finished. If possible, repeat wake and interruption on both speakers and headphones. Then try a few requests in your own words, including pauses and corrections.
+
+## Optional developer replay without a microphone
+
+Use a directory containing only the downloaded wake models and ASR, with no custom classifier. Pass the actual path to the ONNX Runtime library. The replay runs a disposable profile, synthesizes clips locally and connects only to a fixture on loopback. Run each setting independently. A missed speech case is a test result to investigate.
+
+```sh
+python3 -B review/assistant_wake.py --models "$models" --ort "$ort" --faults --distractors --busy --strict
+python3 -B review/assistant_wake.py --models "$models" --ort "$ort" --full-assistant --faults --distractors --busy --strict
+```
+
+The two `--busy` cases deliberately hold one typed request open across wake activity. The only expected timer is the seven-minute one from that typed task. Hardware timing, false triggers in a real room, acoustic echo and device changes still require physical testing.
 
 ## What to send back
 

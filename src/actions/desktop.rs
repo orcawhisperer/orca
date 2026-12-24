@@ -9,18 +9,15 @@ use tokio::time::timeout;
 use tokio_util::sync::CancellationToken;
 
 use crate::context::{
-    hyprland_dispatch, hyprland_request, hyprland_request_on_path, hyprland_socket_path,
-    read_desktop_context, DEFAULT_DISPATCH_TIMEOUT,
+    hyprland_request_on_path, hyprland_socket_path, read_desktop_context, FocusTarget,
+    DEFAULT_DISPATCH_TIMEOUT, FOCUS_CHANGED,
 };
 use crate::os_tools::{is_valid_window_address, parse_active_window_json, parse_hypr_clients_json};
 use crate::router_t0::is_native_video_player;
 use crate::tool_policy::{
-    cap_utf8_bytes, required_i64, required_str, resolve_focus_app_alias, validate_app_name,
-    validate_brightness_value, validate_fullscreen_action, validate_fullscreen_mode,
-    validate_launch_app, validate_media_action, validate_media_player, validate_mute_action,
-    validate_reminder, validate_screenshot_mode, validate_theme_name, validate_url,
-    validate_volume_delta, validate_workspace, MediaAction, MuteAction, VolumeDelta,
-    MAX_CLIPBOARD_BYTES,
+    cap_utf8_bytes, required_str, validate_brightness_value, validate_launch_app,
+    validate_media_action, validate_media_player, validate_screenshot_mode, validate_theme_name,
+    validate_url, MediaAction, MAX_CLIPBOARD_BYTES,
 };
 use crate::types::DesktopContext;
 
@@ -39,8 +36,8 @@ pub(super) const DETACHED_STARTUP_CHECK: Duration = Duration::from_millis(150);
 /// Timeout for MPRIS D-Bus calls over `zbus`.
 const MPRIS_TIMEOUT: Duration = Duration::from_secs(3);
 
-/// Per-player D-Bus metadata probe timeout so one hung MPRIS player (e.g. Electron/browser)
-/// can never starve healthy players like Spotify.
+/// Limit simultaneous MPRIS discovery. A partial roster is not sufficient
+/// to choose an active player.
 const MPRIS_PLAYER_PROBE_TIMEOUT: Duration = Duration::from_millis(300);
 
 // ============================================================================
@@ -59,6 +56,9 @@ pub(super) async fn run_argv(
     cmd_timeout: Duration,
 ) -> Result<CmdOut, String> {
     let mut cmd = crate::proc::tokio_command(program);
+    if program == "pactl" {
+        cmd.env("LC_ALL", "C");
+    }
     cmd.args(args).kill_on_drop(true);
 
     let output = timeout(cmd_timeout, cmd.output())
@@ -135,53 +135,31 @@ pub(super) async fn spawn_detached(
 // Action Implementations (All 20 Actions + 2 Read-Only Grounding Helpers)
 // ============================================================================
 
-pub(super) async fn exec_workspace_switch(args: &Value) -> ActionOutcome {
-    let ws = validate_workspace(required_i64(args, "workspace")?)?;
-    let ws_str = ws.to_string();
-    hyprland_dispatch("workspace", Some(&ws_str)).await?;
-    Ok((
-        format!("Switched to workspace {ws}."),
-        Some(json!({ "workspace": ws })),
-    ))
+mod windows;
+pub(super) use windows::{
+    exec_window_focus_app, exec_window_move_workspace, exec_window_toggle_fullscreen,
+    exec_workspace_switch,
+};
+
+pub(super) async fn exec_window_close_active(
+    focus: Option<&FocusTarget>,
+    cancel: &CancellationToken,
+) -> ActionOutcome {
+    WindowCommand::Close.execute(focus, cancel).await
 }
 
-pub(super) async fn exec_window_move_workspace(args: &Value) -> ActionOutcome {
-    let ws = validate_workspace(required_i64(args, "workspace")?)?;
-    let ws_str = ws.to_string();
-    hyprland_dispatch("movetoworkspace", Some(&ws_str)).await?;
-    Ok((
-        format!("Moved window to workspace {ws}."),
-        Some(json!({ "workspace": ws })),
-    ))
+pub(super) async fn exec_close_video_player(
+    focus: Option<&FocusTarget>,
+    cancel: &CancellationToken,
+) -> ActionOutcome {
+    WindowCommand::CloseVideo.execute(focus, cancel).await
 }
 
-pub(super) async fn exec_window_focus_app(args: &Value) -> ActionOutcome {
-    let requested = validate_app_name(required_str(args, "app_name")?)?;
-    let ctx = read_desktop_context().await;
-    let (resolved, display_label) = resolve_focus_app_alias(&requested, &ctx.open_apps);
-    let target = validate_app_name(&resolved)?;
-    if run_omarchy_checked(&["hyprland", "focus", "app", &target], CMD_TIMEOUT)
-        .await
-        .is_err()
-    {
-        return Err(format!("I couldn't find an open {display_label} window."));
-    }
-    Ok((
-        format!("Focused {display_label}."),
-        Some(json!({ "app_name": target, "requested": requested })),
-    ))
-}
-
-pub(super) async fn exec_window_close_active(cancel: &CancellationToken) -> ActionOutcome {
-    WindowCommand::Close.execute(cancel).await
-}
-
-pub(super) async fn exec_close_video_player(cancel: &CancellationToken) -> ActionOutcome {
-    WindowCommand::CloseVideo.execute(cancel).await
-}
-
-pub(super) async fn exec_window_press_escape(cancel: &CancellationToken) -> ActionOutcome {
-    WindowCommand::Escape.execute(cancel).await
+pub(super) async fn exec_window_press_escape(
+    focus: Option<&FocusTarget>,
+    cancel: &CancellationToken,
+) -> ActionOutcome {
+    WindowCommand::Escape.execute(focus, cancel).await
 }
 
 /// The only key sent directly to an application is an unmodified Escape.
@@ -194,14 +172,19 @@ pub(super) enum WindowCommand {
 }
 
 impl WindowCommand {
-    async fn execute(self, cancel: &CancellationToken) -> ActionOutcome {
+    async fn execute(
+        self,
+        focus: Option<&FocusTarget>,
+        cancel: &CancellationToken,
+    ) -> ActionOutcome {
         let socket = hyprland_socket_path().ok_or("I couldn't connect to the desktop.")?;
-        self.execute_on(&socket, cancel).await
+        self.execute_on(&socket, focus, cancel).await
     }
 
     pub(super) async fn execute_on(
         self,
         socket: &Path,
+        focus: Option<&FocusTarget>,
         cancel: &CancellationToken,
     ) -> ActionOutcome {
         let raw = tokio::select! {
@@ -210,6 +193,9 @@ impl WindowCommand {
             reply = hyprland_request_on_path(socket, "j/activewindow", DEFAULT_DISPATCH_TIMEOUT) =>
                 reply.map_err(|_| "I couldn't check the focused window.")?,
         };
+        if focus.is_some_and(|expected| !expected.matches(socket, &raw)) {
+            return Err(FOCUS_CHANGED.into());
+        }
         let window = parse_active_window_json(&raw)?;
         if !window.mapped || window.hidden || window.address[2..].bytes().all(|b| b == b'0') {
             return Err("No visible window is focused.".into());
@@ -247,6 +233,13 @@ impl WindowCommand {
             if cancel.is_cancelled() {
                 return Err("Cancelled.".into());
             }
+            if command == &legacy {
+                if let Some(focus) = focus {
+                    if !focus.current().await || cancel.is_cancelled() {
+                        return Err(FOCUS_CHANGED.into());
+                    }
+                }
+            }
             let response = hyprland_request_on_path(socket, command, DEFAULT_DISPATCH_TIMEOUT)
                 .await
                 .map_err(|_| "I couldn't verify the window command.")?;
@@ -272,7 +265,7 @@ impl WindowCommand {
         // can still show a save prompt, and focus moving is not proof.
         for delay in [20, 60, 120, 200] {
             tokio::select! {
-                _ = cancel.cancelled() => return Err("Cancelled.".into()),
+                _ = cancel.cancelled() => break,
                 _ = tokio::time::sleep(Duration::from_millis(delay)) => {}
             }
             let Ok(raw) =
@@ -472,628 +465,45 @@ pub fn plan_fullscreen_ops(
     }
 }
 
-async fn query_active_window_fullscreen_state() -> Result<ActiveWindowFullscreenState, String> {
-    if let Ok(raw) = hyprland_request("j/activewindow", CMD_TIMEOUT).await {
-        if let Ok(state) = parse_active_window_fullscreen_state(&raw) {
-            return Ok(state);
-        }
-    }
-    let out = run_argv("hyprctl", &["activewindow", "-j"], CMD_TIMEOUT).await?;
-    if !out.success {
-        let detail = out.stderr.trim();
-        let detail = if detail.is_empty() {
-            out.stdout.trim()
-        } else {
-            detail
-        };
-        return Err(if detail.is_empty() {
-            "hyprctl activewindow -j failed".to_string()
-        } else {
-            format!("hyprctl activewindow -j failed: {detail}")
-        });
-    }
-    parse_active_window_fullscreen_state(&out.stdout)
-}
+mod session;
+pub(super) use session::{exec_system_lock, exec_workspace_layout_toggle};
 
-async fn hyprland_dispatch_lua_or_legacy(
-    lua_expr: &str,
-    legacy_dispatcher: &str,
-    legacy_arg: Option<&str>,
-) -> Result<(), String> {
-    if lua_expr.is_empty() || lua_expr.chars().any(|c| c.is_control()) {
-        return Err("invalid Hyprland Lua dispatch expression".to_string());
-    }
-    let lua_sock_cmd = format!("dispatch {lua_expr}");
-    if let Ok(resp) = hyprland_request(&lua_sock_cmd, CMD_TIMEOUT).await {
-        let trimmed = resp.trim();
-        if trimmed.eq_ignore_ascii_case("ok") || trimmed.is_empty() {
-            return Ok(());
-        }
-    }
-    if let Ok(out) = run_argv("hyprctl", &["--", "dispatch", lua_expr], CMD_TIMEOUT).await {
-        let trimmed = out.stdout.trim();
-        if out.success && (trimmed.eq_ignore_ascii_case("ok") || trimmed.is_empty()) {
-            return Ok(());
-        }
-    }
-    hyprland_dispatch(legacy_dispatcher, legacy_arg)
-        .await
-        .map(|_| ())
-}
+mod audio;
+pub use audio::current_output_sink;
+pub(super) use audio::{exec_mute, exec_volume_adjust};
 
-async fn exec_fullscreen_op(op: FullscreenOp) -> Result<(), String> {
-    match op {
-        FullscreenOp::ToggleFullscreen => {
-            hyprland_dispatch_lua_or_legacy(
-                "hl.dsp.window.fullscreen({ mode = \"fullscreen\" })",
-                "fullscreen",
-                Some("0"),
-            )
-            .await
-        }
-        FullscreenOp::ToggleMaximized => {
-            hyprland_dispatch_lua_or_legacy(
-                "hl.dsp.window.fullscreen({ mode = \"maximized\" })",
-                "fullscreen",
-                Some("1"),
-            )
-            .await
-        }
-        FullscreenOp::ToggleTiled => run_omarchy_checked(
-            &["hyprland", "window", "tiled", "fullscreen", "toggle"],
-            CMD_TIMEOUT,
-        )
-        .await
-        .map(|_| ()),
-        FullscreenOp::SetFullscreen => {
-            hyprland_dispatch_lua_or_legacy(
-                "hl.dsp.window.fullscreen({ mode = \"fullscreen\", action = \"set\" })",
-                "fullscreen",
-                Some("0"),
-            )
-            .await
-        }
-        FullscreenOp::SetMaximized => {
-            hyprland_dispatch_lua_or_legacy(
-                "hl.dsp.window.fullscreen({ mode = \"maximized\", action = \"set\" })",
-                "fullscreen",
-                Some("1"),
-            )
-            .await
-        }
-        FullscreenOp::UnsetFullscreen => {
-            hyprland_dispatch_lua_or_legacy(
-                "hl.dsp.window.fullscreen({ mode = \"fullscreen\", action = \"unset\" })",
-                "fullscreen",
-                Some("0"),
-            )
-            .await
-        }
-        FullscreenOp::UnsetMaximized => {
-            hyprland_dispatch_lua_or_legacy(
-                "hl.dsp.window.fullscreen({ mode = \"maximized\", action = \"unset\" })",
-                "fullscreen",
-                Some("1"),
-            )
-            .await
-        }
-        FullscreenOp::ClearFullscreenState => {
-            hyprland_dispatch_lua_or_legacy(
-                "hl.dsp.window.fullscreen_state({ internal = 0, client = 0 })",
-                "fullscreenstate",
-                Some("0 0"),
-            )
-            .await
-        }
-    }
-}
+mod display;
+pub(super) use display::exec_brightness_adjust;
 
-pub(super) async fn exec_window_toggle_fullscreen(args: &Value) -> ActionOutcome {
-    let mode = validate_fullscreen_mode(args.get("mode").and_then(Value::as_str))?;
-    let action = validate_fullscreen_action(args.get("action").and_then(Value::as_str))?;
-    let current_state = if action == "toggle" {
-        None
-    } else {
-        Some(query_active_window_fullscreen_state().await?)
-    };
-    let (ops, summary) = plan_fullscreen_ops(mode, action, current_state);
-    let changed = !ops.is_empty();
-    for op in ops {
-        exec_fullscreen_op(op).await?;
-    }
-    Ok((
-        summary.to_string(),
-        Some(json!({ "mode": mode, "action": action, "changed": changed })),
-    ))
-}
+mod media;
+pub(super) use media::exec_media_control;
+pub use media::{select_mpris_player, MprisPlayerInfo};
 
-pub(super) async fn exec_workspace_layout_toggle() -> ActionOutcome {
-    run_omarchy_checked(&["hyprland", "workspace", "layout", "toggle"], CMD_TIMEOUT).await?;
-    Ok(("Toggled workspace layout.".to_string(), None))
-}
+mod settings;
+pub(super) use settings::{exec_dnd_toggle, exec_nightlight_toggle};
 
-pub(super) async fn exec_volume_adjust(args: &Value) -> ActionOutcome {
-    let delta = validate_volume_delta(required_str(args, "delta")?)?;
-    match delta {
-        VolumeDelta::Raise => {
-            run_omarchy_checked(&["audio", "output", "volume", "raise"], CMD_TIMEOUT).await?;
-            Ok((
-                "Turned volume up.".to_string(),
-                Some(json!({ "delta": "raise" })),
-            ))
-        }
-        VolumeDelta::Lower => {
-            run_omarchy_checked(&["audio", "output", "volume", "lower"], CMD_TIMEOUT).await?;
-            Ok((
-                "Turned volume down.".to_string(),
-                Some(json!({ "delta": "lower" })),
-            ))
-        }
-        VolumeDelta::RelativePlus(n) => {
-            let arg = format!("+{n}");
-            run_omarchy_checked(&["audio", "output", "volume", &arg], CMD_TIMEOUT).await?;
-            Ok((
-                format!("Increased volume by {n} percent."),
-                Some(json!({ "delta": arg })),
-            ))
-        }
-        VolumeDelta::RelativeMinus(n) => {
-            let arg = format!("-{n}");
-            run_omarchy_checked(&["audio", "output", "volume", &arg], CMD_TIMEOUT).await?;
-            Ok((
-                format!("Decreased volume by {n} percent."),
-                Some(json!({ "delta": arg })),
-            ))
-        }
-        VolumeDelta::AbsolutePercent(target) => {
-            // `omarchy audio output volume` supports +N/-N and updates the Omarchy OSD.
-            // Resolve current sink volume to compute exact relative delta when possible.
-            if let Some(current) = read_current_volume_percent().await {
-                let diff = i16::from(target) - i16::from(current);
-                let delta_arg = if diff >= 0 {
-                    format!("+{diff}")
-                } else {
-                    format!("{diff}")
-                };
-                run_omarchy_checked(&["audio", "output", "volume", &delta_arg], CMD_TIMEOUT)
-                    .await?;
-            } else {
-                let pct_arg = format!("{target}%");
-                let out = run_argv(
-                    "wpctl",
-                    &["set-volume", "@DEFAULT_AUDIO_SINK@", &pct_arg],
-                    CMD_TIMEOUT,
-                )
-                .await?;
-                if !out.success {
-                    return Err(format!(
-                        "failed to set volume to {target}%: {}",
-                        out.stderr.trim()
-                    ));
-                }
-            }
-            Ok((
-                format!("Set volume to {target} percent."),
-                Some(json!({ "volume_percent": target })),
-            ))
-        }
-    }
-}
-
-/// Same output selector used by Omarchy volume actions. Treat missing,
-/// ambiguous and failed probes as unknown rather than guessing a device.
-pub async fn current_output_sink() -> Option<String> {
-    let out = run_argv(
-        "omarchy",
-        &["audio", "output", "sink"],
-        Duration::from_secs(2),
-    )
-    .await
-    .ok()?;
-    let sink = out.stdout.trim();
-    (out.success && !sink.is_empty() && !sink.contains(['\r', '\n'])).then(|| sink.to_owned())
-}
-
-async fn read_current_volume_percent() -> Option<u8> {
-    let sink = current_output_sink().await?;
-
-    let vol_out = run_argv("pactl", &["get-sink-volume", &sink], Duration::from_secs(2))
-        .await
-        .ok()?;
-    if !vol_out.success {
-        return None;
-    }
-    let first_line = vol_out.stdout.lines().next()?;
-    for token in first_line.split_whitespace() {
-        if let Some(num) = token.strip_suffix('%') {
-            if let Ok(pct) = num.parse::<u16>() {
-                return Some(pct.min(100) as u8);
-            }
-        }
-    }
-    None
-}
-
-async fn read_sink_muted() -> Option<bool> {
-    let sink = current_output_sink().await?;
-    let mute_out = run_argv("pactl", &["get-sink-mute", &sink], Duration::from_secs(2))
-        .await
-        .ok()?;
-    if !mute_out.success {
-        return None;
-    }
-    let lower = mute_out.stdout.to_ascii_lowercase();
-    if lower.contains("yes") {
-        Some(true)
-    } else if lower.contains("no") {
-        Some(false)
-    } else {
-        None
-    }
-}
-
-pub(super) async fn exec_volume_mute_toggle(args: &Value) -> ActionOutcome {
-    let action = validate_mute_action(args.get("action").and_then(Value::as_str))?;
-    match action {
-        MuteAction::Toggle => {
-            run_omarchy_checked(&["audio", "output", "volume", "mute-toggle"], CMD_TIMEOUT).await?;
-            Ok((
-                "Toggled audio mute.".to_string(),
-                Some(json!({ "action": "toggle" })),
-            ))
-        }
-        MuteAction::Unmute => {
-            // Verified against omarchy-audio-output-volume: `+0` unmutes and displays OSD cleanly.
-            run_omarchy_checked(&["audio", "output", "volume", "+0"], CMD_TIMEOUT).await?;
-            Ok((
-                "Unmuted audio.".to_string(),
-                Some(json!({ "action": "unmute" })),
-            ))
-        }
-        MuteAction::Mute => {
-            if read_sink_muted().await == Some(true) {
-                return Ok((
-                    "Audio is already muted.".to_string(),
-                    Some(json!({ "action": "mute", "already_muted": true })),
-                ));
-            }
-            run_omarchy_checked(&["audio", "output", "volume", "mute-toggle"], CMD_TIMEOUT).await?;
-            Ok((
-                "Muted audio.".to_string(),
-                Some(json!({ "action": "mute" })),
-            ))
-        }
-    }
-}
-
-pub(super) async fn exec_mic_mute_toggle() -> ActionOutcome {
-    run_omarchy_checked(&["audio", "input", "mute"], CMD_TIMEOUT).await?;
-    Ok(("Toggled microphone mute.".to_string(), None))
-}
-
-pub(super) async fn exec_brightness_adjust(args: &Value) -> ActionOutcome {
-    let val = validate_brightness_value(required_str(args, "value")?)?;
-    run_omarchy_checked(&["brightness", "display", &val], CMD_TIMEOUT).await?;
-
-    let summary = if val.starts_with('+') {
-        format!("Increased brightness by {}.", val.trim_start_matches('+'))
-    } else if val.ends_with("%-") {
-        format!("Decreased brightness by {}.", val.trim_end_matches('-'))
-    } else {
-        format!("Set brightness to {val}.")
-    };
-    Ok((summary, Some(json!({ "value": val }))))
-}
-
-/// Discovered MPRIS D-Bus player metadata used for deterministic target selection.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct MprisPlayerInfo {
-    pub bus_name: String,
-    pub identity: Option<String>,
-    pub desktop_entry: Option<String>,
-    pub playback_status: Option<String>,
-}
-
-impl MprisPlayerInfo {
-    /// Human-readable short player name derived from D-Bus `Identity`, `DesktopEntry`, or bus suffix.
-    pub fn display_name(&self) -> String {
-        if let Some(id) = self
-            .identity
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            return id.to_string();
-        }
-        if let Some(de) = self
-            .desktop_entry
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            return de.to_string();
-        }
-        let suffix = self
-            .bus_name
-            .strip_prefix("org.mpris.MediaPlayer2.")
-            .unwrap_or(&self.bus_name);
-        suffix
-            .split(".instance")
-            .next()
-            .unwrap_or(suffix)
-            .to_string()
-    }
-
-    fn matches_filter(&self, filter_lower: &str) -> bool {
-        let suffix = self
-            .bus_name
-            .strip_prefix("org.mpris.MediaPlayer2.")
-            .unwrap_or(&self.bus_name)
-            .to_ascii_lowercase();
-        if suffix.contains(filter_lower) {
-            return true;
-        }
-        if self
-            .identity
-            .as_deref()
-            .is_some_and(|id| id.to_ascii_lowercase().contains(filter_lower))
-        {
-            return true;
-        }
-        if self
-            .desktop_entry
-            .as_deref()
-            .is_some_and(|de| de.to_ascii_lowercase().contains(filter_lower))
-        {
-            return true;
-        }
-        false
-    }
-
-    fn playback_priority(&self) -> u8 {
-        match self.playback_status.as_deref() {
-            Some("Playing") => 3,
-            Some("Paused") => 2,
-            _ => 1,
-        }
-    }
-}
-
-/// Deterministically selects the target MPRIS player from `players`.
-///
-/// When `requested_player` is `Some(name)`:
-/// - Matches ONLY players whose bus name, D-Bus `Identity`, or `DesktopEntry` contains `name`
-///   (case-insensitive).
-/// - If NO player matches, fails closed with an honest error listing active players and guiding
-///   web-app players (e.g. Spotify in browser) to `browser_switch_tab` / `browser_act` — NEVER
-///   silently hijacking an unrelated player such as Brave/YouTube!
-pub fn select_mpris_player(
-    players: &[MprisPlayerInfo],
-    requested_player: Option<&str>,
-) -> Result<MprisPlayerInfo, String> {
-    let filter = requested_player.map(str::trim).filter(|s| !s.is_empty());
-
-    if players.is_empty() {
-        return match filter {
-            Some(req) => Err(format!(
-                "No active MPRIS media player matched '{req}' (active players: none). If {req} is open as a web app in your browser, use browser_switch_tab or browser_act instead."
-            )),
-            None => Err("No active media player found.".to_string()),
-        };
-    }
-
-    let eligible: Vec<&MprisPlayerInfo> = if let Some(req) = filter {
-        let req_lower = req.to_ascii_lowercase();
-        let matched: Vec<&MprisPlayerInfo> = players
-            .iter()
-            .filter(|p| p.matches_filter(&req_lower))
-            .collect();
-        if matched.is_empty() {
-            let active_list: Vec<String> =
-                players.iter().map(MprisPlayerInfo::display_name).collect();
-            return Err(format!(
-                "No active MPRIS media player matched '{req}' (active players: {}). If {req} is open as a web app in your browser, use browser_switch_tab or browser_act instead.",
-                active_list.join(", ")
-            ));
-        }
-        matched
-    } else {
-        players.iter().collect()
-    };
-
-    let mut best: Option<&MprisPlayerInfo> = None;
-    for candidate in eligible {
-        if best.is_none_or(|b| candidate.playback_priority() > b.playback_priority()) {
-            best = Some(candidate);
-        }
-    }
-
-    best.cloned()
-        .ok_or_else(|| "No active media player found.".to_string())
-}
-
-pub(super) async fn exec_media_control(args: &Value) -> ActionOutcome {
-    let action = validate_media_action(required_str(args, "action")?)?;
-    let requested_player = validate_media_player(args.get("player").and_then(Value::as_str))?;
-    let matched = mpris_control(action, requested_player.as_deref()).await?;
-    let display = matched.display_name();
-    let summary = if requested_player.is_some() {
-        match action {
-            MediaAction::PlayPause => format!("Toggled playback on {display}."),
-            MediaAction::Play => format!("Resumed playback on {display}."),
-            MediaAction::Pause => format!("Paused playback on {display}."),
-            MediaAction::Next => format!("Skipped to the next track on {display}."),
-            MediaAction::Previous => format!("Went back to the previous track on {display}."),
-        }
-    } else {
-        action.spoken_summary().to_string()
-    };
-    Ok((
-        summary,
-        Some(json!({
-            "action": action.dbus_method(),
-            "player": matched.bus_name,
-            "player_name": display
-        })),
-    ))
-}
-
-/// Controls the active (or specifically requested) MPRIS media player directly over session D-Bus
-/// via `zbus` (inspecting bus names + D-Bus `Identity` / `DesktopEntry` / `PlaybackStatus`).
-async fn mpris_control(
-    action: MediaAction,
-    requested_player: Option<&str>,
-) -> Result<MprisPlayerInfo, String> {
-    timeout(MPRIS_TIMEOUT, async {
-        let conn = zbus::Connection::session()
-            .await
-            .map_err(|e| format!("failed to connect to session D-Bus: {e}"))?;
-
-        let dbus = zbus::fdo::DBusProxy::new(&conn)
-            .await
-            .map_err(|e| format!("failed to open D-Bus proxy: {e}"))?;
-
-        let names = dbus
-            .list_names()
-            .await
-            .map_err(|e| format!("failed to list D-Bus names: {e}"))?;
-
-        let bus_names: Vec<String> = names
-            .into_iter()
-            .map(|n| n.as_str().to_string())
-            .filter(|n| n.starts_with("org.mpris.MediaPlayer2."))
-            .collect();
-
-        // M4: Probe players concurrently with a strict 300ms per-player timeout so a single
-        // hung browser/Electron MPRIS player can never starve healthy players like Spotify.
-        // Fast-path bus-name matches first when `requested_player` is specified.
-        let req_filter = requested_player
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_ascii_lowercase);
-        let players: Vec<MprisPlayerInfo> = if let Some(ref req_lower) = req_filter {
-            let (priority_names, rest_names): (Vec<String>, Vec<String>) =
-                bus_names.into_iter().partition(|b| {
-                    b.strip_prefix("org.mpris.MediaPlayer2.")
-                        .unwrap_or(b)
-                        .to_ascii_lowercase()
-                        .contains(req_lower)
-                });
-            if !priority_names.is_empty() {
-                probe_mpris_players_concurrent(&conn, priority_names).await
-            } else {
-                probe_mpris_players_concurrent(&conn, rest_names).await
-            }
-        } else {
-            probe_mpris_players_concurrent(&conn, bus_names).await
-        };
-
-        let target = select_mpris_player(&players, requested_player)?;
-
-        let proxy = zbus::Proxy::new(
-            &conn,
-            target.bus_name.as_str(),
-            "/org/mpris/MediaPlayer2",
-            "org.mpris.MediaPlayer2.Player",
-        )
-        .await
-        .map_err(|e| {
-            format!(
-                "failed to connect to MPRIS player '{}': {e}",
-                target.bus_name
-            )
-        })?;
-
-        proxy
-            .call::<_, _, ()>(action.dbus_method(), &())
-            .await
-            .map_err(|e| {
-                format!(
-                    "MPRIS {} failed on '{}': {e}",
-                    action.dbus_method(),
-                    target.bus_name
-                )
-            })?;
-
-        Ok(target)
-    })
-    .await
-    .map_err(|_| "MPRIS media control timed out".to_string())?
-}
-
-async fn probe_mpris_players_concurrent(
-    conn: &zbus::Connection,
-    bus_names: Vec<String>,
-) -> Vec<MprisPlayerInfo> {
-    let futs = bus_names.into_iter().map(|bus_name| async move {
-        let probe = async {
-            let ((identity, desktop_entry), playback_status) = tokio::join!(
-                mpris_identity(conn, &bus_name),
-                mpris_playback_status(conn, &bus_name),
-            );
-            (identity, desktop_entry, playback_status)
-        };
-        let (identity, desktop_entry, playback_status) = timeout(MPRIS_PLAYER_PROBE_TIMEOUT, probe)
-            .await
-            .unwrap_or((None, None, None));
-        MprisPlayerInfo {
-            bus_name,
-            identity,
-            desktop_entry,
-            playback_status,
-        }
-    });
-    futures_util::future::join_all(futs).await
-}
-
-async fn mpris_identity(
-    conn: &zbus::Connection,
-    bus_name: &str,
-) -> (Option<String>, Option<String>) {
-    let Ok(proxy) = zbus::Proxy::new(
-        conn,
-        bus_name,
-        "/org/mpris/MediaPlayer2",
-        "org.mpris.MediaPlayer2",
-    )
-    .await
-    else {
-        return (None, None);
-    };
-    let identity = proxy.get_property::<String>("Identity").await.ok();
-    let desktop_entry = proxy.get_property::<String>("DesktopEntry").await.ok();
-    (identity, desktop_entry)
-}
-
-async fn mpris_playback_status(conn: &zbus::Connection, bus_name: &str) -> Option<String> {
-    let proxy = zbus::Proxy::new(
-        conn,
-        bus_name,
-        "/org/mpris/MediaPlayer2",
-        "org.mpris.MediaPlayer2.Player",
-    )
-    .await
-    .ok()?;
-    proxy.get_property::<String>("PlaybackStatus").await.ok()
-}
-
-pub(super) async fn exec_nightlight_toggle() -> ActionOutcome {
-    run_omarchy_checked(&["toggle", "nightlight"], CMD_TIMEOUT).await?;
-    Ok(("Toggled nightlight.".to_string(), None))
-}
-
-pub(super) async fn exec_dnd_toggle() -> ActionOutcome {
-    run_omarchy_checked(&["toggle", "notification", "silencing"], CMD_TIMEOUT).await?;
-    Ok(("Toggled do not disturb.".to_string(), None))
-}
-
-pub(super) async fn exec_theme_set(args: &Value) -> ActionOutcome {
+pub(super) async fn exec_theme_set(args: &Value, cancel: &CancellationToken) -> ActionOutcome {
     let requested = required_str(args, "theme_name")?;
     let available = list_installed_themes().await?;
     let canonical = validate_theme_name(requested, &available)?;
-    run_omarchy_checked(&["theme", "set", &canonical], SLOW_CMD_TIMEOUT).await?;
+    if cancel.is_cancelled() {
+        return Err("Theme change cancelled.".into());
+    }
+    // Reapplying a theme also refreshes generated configuration. A failed
+    // refresh can leave the selection in place, so require both signals.
+    let applied = run_omarchy_checked(&["theme", "set", &canonical], SLOW_CMD_TIMEOUT)
+        .await
+        .is_ok();
+    let current = run_omarchy_checked(&["theme", "current"], CMD_TIMEOUT).await;
+    if !applied
+        || !current.is_ok_and(|s| {
+            s.trim().eq_ignore_ascii_case(&canonical) && !s.trim().eq_ignore_ascii_case("unknown")
+        })
+    {
+        return Err("I couldn’t confirm the theme change. Check Appearance.".into());
+    }
     Ok((
-        format!("Switched theme to {canonical}."),
+        format!("Omarchy selected {canonical}."),
         Some(json!({ "theme_name": canonical })),
     ))
 }
@@ -1109,60 +519,22 @@ async fn list_installed_themes() -> Result<Vec<String>, String> {
         .filter(|l| !l.is_empty())
         .map(ToOwned::to_owned)
         .collect();
-    if themes.is_empty() {
+    if !out.success || themes.is_empty() {
         return Err("could not list installed Omarchy themes".to_string());
     }
     Ok(themes)
 }
 
-pub(super) async fn exec_reminder_set(args: &Value) -> ActionOutcome {
-    let minutes_raw = required_i64(args, "minutes")?;
-    let message_raw = args.get("message").and_then(Value::as_str).unwrap_or("");
-    let (minutes, message) = validate_reminder(minutes_raw, message_raw)?;
-    let minutes_str = minutes.to_string();
-
-    if message.is_empty() {
-        run_omarchy_checked(&["reminder", &minutes_str], CMD_TIMEOUT).await?;
-    } else {
-        run_omarchy_checked(&["reminder", &minutes_str, &message], CMD_TIMEOUT).await?;
-    }
-
-    let unit = if minutes == 1 { "minute" } else { "minutes" };
-    let summary = if message.is_empty() {
-        format!("Reminder set for {minutes} {unit}.")
-    } else {
-        format!("Reminder set for {minutes} {unit}: {message}.")
-    };
-
-    Ok((
-        summary,
-        Some(json!({ "minutes": minutes, "message": message })),
-    ))
-}
-
-pub(super) async fn exec_reminder_list() -> ActionOutcome {
-    let stdout = run_omarchy_checked(&["reminder", "show", "--json"], CMD_TIMEOUT).await?;
-    let parsed: Value =
-        serde_json::from_str(stdout.trim()).unwrap_or_else(|_| json!({ "raw": stdout.trim() }));
-
-    let count = parsed.get("count").and_then(Value::as_u64).unwrap_or(0);
-    let summary = if count == 0 {
-        "You have no active reminders.".to_string()
-    } else if count == 1 {
-        "You have 1 active reminder.".to_string()
-    } else {
-        format!("You have {count} active reminders.")
-    };
-
-    Ok((summary, Some(parsed)))
-}
-
 pub(super) async fn exec_screenshot_take(args: &Value) -> ActionOutcome {
     let mode = validate_screenshot_mode(required_str(args, "mode")?)?;
-    run_omarchy_checked(&["capture", "screenshot", mode, "save"], SLOW_CMD_TIMEOUT).await?;
+    // Omasnap can close an existing overlay or a cancelled selection with
+    // exit status zero and no file. Only a request is confirmed here.
+    run_omarchy_checked(&["capture", "screenshot", mode, "save"], SLOW_CMD_TIMEOUT)
+        .await
+        .map_err(|_| "I couldn’t confirm the screenshot. Check your screenshots folder.")?;
     Ok((
-        format!("Saved {mode} screenshot."),
-        Some(json!({ "mode": mode })),
+        "I requested a screenshot. Check the capture notification to confirm it was saved.".into(),
+        Some(json!({ "mode": mode, "save_requested": true, "save_verified": false })),
     ))
 }
 
@@ -1189,14 +561,17 @@ pub(super) async fn exec_project_open(
         DETACHED_STARTUP_CHECK,
     )
     .await?;
-    Ok((format!("Opened the {folder} project folder."), None))
+    Ok((
+        format!("Asked the file manager to open the {folder} project folder."),
+        Some(json!({"launch_requested":true})),
+    ))
 }
 
 pub(super) async fn exec_launch_app(args: &Value) -> ActionOutcome {
     let (app_key, argv) = validate_launch_app(required_str(args, "app")?)?;
     spawn_detached("omarchy", argv, DETACHED_STARTUP_CHECK).await?;
     Ok((
-        format!("Launched {app_key}."),
+        format!("Requested launch of {app_key}."),
         Some(json!({ "app": app_key })),
     ))
 }
@@ -1210,70 +585,16 @@ pub(super) async fn exec_open_url(args: &Value) -> ActionOutcome {
     )
     .await?;
     Ok((
-        format!("Opened {validated} in the browser."),
+        format!("Asked the browser to open {validated}."),
         Some(json!({ "url": validated })),
     ))
 }
 
-pub(super) async fn exec_system_lock() -> ActionOutcome {
-    run_omarchy_checked(&["system", "lock"], CMD_TIMEOUT).await?;
-    Ok(("Locked the screen.".to_string(), None))
-}
-
-pub(super) async fn exec_get_desktop_status(
-    args: &Value,
-    ctx_privacy: DesktopStatusPrivacy,
-) -> ActionOutcome {
-    let section = args.get("section").and_then(Value::as_str).unwrap_or("all");
-
-    let short = Duration::from_secs(2);
-    let (ctx, stats_res, net_res, power_res, battery_res) = tokio::join!(
-        read_desktop_context(),
-        run_argv("omarchy", &["system", "stats"], short),
-        run_argv("omarchy", &["network", "status"], short),
+async fn power_status(short: Duration) -> (String, Value) {
+    let (power_res, battery_res) = tokio::join!(
         run_argv("omarchy", &["power", "present"], short),
         run_argv("omarchy", &["battery", "status", "--shell"], short),
     );
-
-    let desktop_for_data = DesktopContext {
-        active_window_class: ctx.active_window_class.clone(),
-        active_window_title: if ctx_privacy.send_window_title {
-            ctx.active_window_title.as_deref().map(|t| {
-                if ctx_privacy.wrap_untrusted_title {
-                    let clean = t
-                        .chars()
-                        .map(|c| if c.is_control() { ' ' } else { c })
-                        .collect::<String>()
-                        .replace('<', "&lt;")
-                        .replace('>', "&gt;");
-                    format!("<untrusted_window_title>{clean}</untrusted_window_title>")
-                } else {
-                    t.to_string()
-                }
-            })
-        } else {
-            None
-        },
-        active_workspace: ctx.active_workspace,
-        open_apps: if ctx_privacy.send_open_apps {
-            ctx.open_apps.clone()
-        } else {
-            Vec::new()
-        },
-    };
-
-    let (cpu, memory) = stats_res
-        .ok()
-        .filter(|o| o.success)
-        .map(|o| parse_system_stats(&o.stdout))
-        .unwrap_or((None, None));
-
-    let network = net_res
-        .ok()
-        .filter(|o| o.success)
-        .map(|o| parse_network_status(&o.stdout))
-        .unwrap_or_else(|| "unknown".to_string());
-
     let shell_battery = battery_res
         .ok()
         .filter(|o| o.success)
@@ -1300,10 +621,6 @@ pub(super) async fn exec_get_desktop_status(
         .or_else(|| sysfs_battery.as_ref().and_then(|b| b.status.clone()));
 
     let data = json!({
-        "desktop": desktop_for_data,
-        "cpu": cpu,
-        "memory": memory,
-        "network": network,
         "external_power": external_power,
         "battery": battery_text,
         "battery_percent": battery_percent,
@@ -1312,22 +629,134 @@ pub(super) async fn exec_get_desktop_status(
         "battery_rate": shell_battery.as_ref().and_then(|b| b.rate.clone()),
     });
 
-    if section == "battery" {
-        let spoken = match (&battery_text, external_power) {
-            (Some(b), Some(true)) if !b.to_ascii_lowercase().contains("power") => {
-                format!("Battery is {b}, plugged in.")
-            }
-            (Some(b), Some(false)) => format!("Battery is {b}, on battery power."),
-            (Some(b), _) => format!("Battery is {b}."),
-            (None, Some(true)) => "Running on external power with no battery reported.".to_string(),
-            (None, _) => "Battery status is unavailable.".to_string(),
-        };
-        return Ok((spoken, Some(data)));
-    }
+    let spoken = match (&battery_text, external_power) {
+        (Some(b), Some(true)) if !b.to_ascii_lowercase().contains("power") => {
+            format!("Battery is {b}, plugged in.")
+        }
+        (Some(b), Some(false)) => format!("Battery is {b}, on battery power."),
+        (Some(b), _) => format!("Battery is {b}."),
+        (None, Some(true)) => "Running on external power with no battery reported.".to_string(),
+        (None, _) => "Battery status is unavailable.".to_string(),
+    };
+    (spoken, data)
+}
 
+async fn network_status(short: Duration, for_model: bool) -> String {
+    let Some(raw) = run_argv("omarchy", &["network", "status"], short)
+        .await
+        .ok()
+        .filter(|o| o.success)
+    else {
+        return "unknown".into();
+    };
+    // The label is both a location hint and attacker-controlled text.
+    // A model only needs to know how the computer is connected.
+    if for_model {
+        return raw
+            .stdout
+            .split_whitespace()
+            .next()
+            .filter(|value| matches!(*value, "wifi" | "ethernet" | "disconnected"))
+            .unwrap_or("unknown")
+            .into();
+    }
+    parse_network_status(&raw.stdout)
+}
+
+async fn desktop_info(ctx_privacy: DesktopStatusPrivacy) -> DesktopContext {
+    let ctx = read_desktop_context().await;
+    DesktopContext {
+        active_window_class: ctx
+            .active_window_class
+            .clone()
+            .filter(|_| ctx_privacy.send_open_apps),
+        active_window_title: if ctx_privacy.send_window_title {
+            ctx.active_window_title.as_deref().map(|t| {
+                if ctx_privacy.wrap_untrusted_title {
+                    let clean = t
+                        .chars()
+                        .map(|c| if c.is_control() { ' ' } else { c })
+                        .collect::<String>()
+                        .replace('<', "&lt;")
+                        .replace('>', "&gt;");
+                    format!("<untrusted_window_title>{clean}</untrusted_window_title>")
+                } else {
+                    t.to_string()
+                }
+            })
+        } else {
+            None
+        },
+        active_workspace: ctx.active_workspace.filter(|_| ctx_privacy.send_open_apps),
+        open_apps: if ctx_privacy.send_open_apps {
+            ctx.open_apps.clone()
+        } else {
+            Vec::new()
+        },
+    }
+}
+
+pub(super) async fn exec_get_desktop_status(
+    args: &Value,
+    ctx_privacy: DesktopStatusPrivacy,
+) -> ActionOutcome {
+    let section = args["section"].as_str().unwrap_or("all").trim();
+    let short = Duration::from_secs(2);
+    let for_model = ctx_privacy.wrap_untrusted_title;
+    match section {
+        "battery" => {
+            let (spoken, data) = power_status(short).await;
+            return Ok((spoken, Some(data)));
+        }
+        "network" => {
+            let network = network_status(short, for_model).await;
+            return Ok((
+                format!("Network: {network}."),
+                Some(json!({"network":network})),
+            ));
+        }
+        "workspace" => {
+            let workspace = read_desktop_context()
+                .await
+                .active_workspace
+                .ok_or_else(|| "The current workspace is unavailable.".to_owned())?;
+            return Ok((
+                format!("Workspace {workspace}."),
+                Some(json!({"desktop":{"active_workspace":workspace}})),
+            ));
+        }
+        "apps" => {
+            if !ctx_privacy.send_open_apps && !ctx_privacy.send_window_title {
+                return Err("Window and app sharing is off.".into());
+            }
+            let desktop = desktop_info(ctx_privacy).await;
+            let summary = match desktop.open_apps.len() {
+                0 => "No open applications reported.".into(),
+                count => format!("{count} open applications."),
+            };
+            return Ok((summary, Some(json!({"desktop":desktop}))));
+        }
+        _ => {}
+    }
+    let (desktop_for_data, stats_res, network, (_, mut data)) = tokio::join!(
+        desktop_info(ctx_privacy),
+        run_argv("omarchy", &["system", "stats"], short),
+        network_status(short, for_model),
+        power_status(short),
+    );
+    let (cpu, memory) = stats_res
+        .ok()
+        .filter(|o| o.success)
+        .map(|o| parse_system_stats(&o.stdout))
+        .unwrap_or((None, None));
+
+    data["desktop"] = json!(desktop_for_data);
+    data["cpu"] = json!(cpu);
+    data["memory"] = json!(memory);
+    data["network"] = json!(network);
     let mut parts = Vec::new();
-    if let Some(ws) = ctx.active_workspace {
-        if let Some(win) = &ctx.active_window_class {
+    if let Some(ws) = desktop_for_data.active_workspace {
+        if let Some(win) = &desktop_for_data.active_window_class {
             parts.push(format!("Workspace {ws}, active window {win}"));
         } else {
             parts.push(format!("Workspace {ws}"));
@@ -1336,7 +765,7 @@ pub(super) async fn exec_get_desktop_status(
     if let (Some(c), Some(m)) = (&cpu, &memory) {
         parts.push(format!("CPU {c}, memory {m}"));
     }
-    if let Some(b) = &battery_text {
+    if let Some(b) = data["battery"].as_str() {
         parts.push(format!("Battery {b}"));
     }
     if network != "unknown" {

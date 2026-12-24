@@ -132,6 +132,8 @@ impl FunctionBehavior {
 /// Session setup configuration sent as the first message on a `BidiGenerateContent` WebSocket.
 #[derive(Debug, Clone, PartialEq)]
 pub struct BidiSetup {
+    /// Only true for a recording with explicit start and release.
+    pub manual_activity: bool,
     pub model: String,
     pub voice: Option<String>,
     pub thinking_level: LiveThinkingLevel,
@@ -191,18 +193,21 @@ impl BidiSetup {
 
         setup.insert("inputAudioTranscription".to_string(), json!({}));
         setup.insert("outputAudioTranscription".to_string(), json!({}));
-        // Retain short, quiet lead-ins and tolerate a pause between clauses.
-        // Explicit PTT audioStreamEnd still flushes without waiting for silence.
+        // A key release already marks the end of a complete recording.
+        // Server VAD can otherwise ignore a short command or split a pause.
+        let detection = if self.manual_activity {
+            json!({"disabled":true})
+        } else {
+            json!({
+                "disabled": false,
+                "prefixPaddingMs": 300,
+                "endOfSpeechSensitivity": "END_SENSITIVITY_LOW",
+                "silenceDurationMs": 900
+            })
+        };
         setup.insert(
             "realtimeInputConfig".to_string(),
-            json!({
-                "automaticActivityDetection": {
-                    "disabled": false,
-                    "prefixPaddingMs": 300,
-                    "endOfSpeechSensitivity": "END_SENSITIVITY_LOW",
-                    "silenceDurationMs": 900
-                }
-            }),
+            json!({"automaticActivityDetection":detection}),
         );
 
         json!({ "setup": Value::Object(setup) })
@@ -508,6 +513,8 @@ impl BidiContextUpdate {
 pub enum BidiClientMessage {
     Setup(Box<BidiSetup>),
     RealtimeInput(BidiRealtimeInput),
+    ActivityStart,
+    ActivityEnd,
     ClientContent(BidiClientContent),
     ToolResponse(BidiToolResponse),
     ContextUpdate(BidiContextUpdate),
@@ -519,6 +526,8 @@ impl BidiClientMessage {
         match self {
             Self::Setup(setup) => setup.to_wire_json(),
             Self::RealtimeInput(input) => input.to_wire_json(),
+            Self::ActivityStart => json!({"realtimeInput":{"activityStart":{}}}),
+            Self::ActivityEnd => json!({"realtimeInput":{"activityEnd":{}}}),
             Self::ClientContent(content) => content.to_wire_json(),
             Self::ToolResponse(resp) => resp.to_wire_json(),
             Self::ContextUpdate(update) => update.to_wire_json(),
@@ -560,6 +569,43 @@ pub struct LiveUsageMetadata {
     pub completion_tokens: Option<i64>,
     pub total_tokens: Option<i64>,
     pub cached_tokens: Option<i64>,
+    pub breakdown: crate::types::LiveTokenBreakdown,
+}
+
+impl LiveUsageMetadata {
+    /// Metadata frames can report input and output separately. A newer
+    /// cumulative count replaces the previous value for that side only.
+    pub(super) fn update(&mut self, latest: Self) {
+        if latest.prompt_tokens.is_some() {
+            self.prompt_tokens = latest.prompt_tokens;
+            self.breakdown.input_text = latest.breakdown.input_text;
+            self.breakdown.input_visual = latest.breakdown.input_visual;
+            self.breakdown.input_audio = latest.breakdown.input_audio;
+        }
+        if latest.completion_tokens.is_some() {
+            self.completion_tokens = latest.completion_tokens;
+            self.breakdown.output_text = latest.breakdown.output_text;
+            self.breakdown.output_audio = latest.breakdown.output_audio;
+        }
+        self.cached_tokens = latest.cached_tokens.or(self.cached_tokens);
+        self.total_tokens = latest.total_tokens.or(self.total_tokens);
+    }
+
+    /// Separate completed generations (for example, a tool request followed by
+    /// a reply) can belong to one user turn. Each has its own context and usage.
+    pub(super) fn include_generation(&mut self, next: Self) {
+        fn sum(a: Option<i64>, b: Option<i64>) -> Option<i64> {
+            match (a, b) {
+                (Some(a), Some(b)) => Some(a.saturating_add(b)),
+                _ => a.or(b),
+            }
+        }
+        self.prompt_tokens = sum(self.prompt_tokens, next.prompt_tokens);
+        self.completion_tokens = sum(self.completion_tokens, next.completion_tokens);
+        self.total_tokens = sum(self.total_tokens, next.total_tokens);
+        self.cached_tokens = sum(self.cached_tokens, next.cached_tokens);
+        self.breakdown.accumulate(next.breakdown);
+    }
 }
 
 /// Inbound `BidiGenerateContent` server message.
@@ -762,29 +808,83 @@ fn parse_tool_calls(tc: &Value) -> Vec<LiveFunctionCall> {
 }
 
 fn parse_usage_metadata(usage: &Value) -> LiveUsageMetadata {
-    let prompt_tokens = usage
-        .get("promptTokenCount")
-        .or_else(|| usage.get("prompt_token_count"))
-        .and_then(Value::as_i64);
-    let completion_tokens = usage
-        .get("responseTokenCount")
-        .or_else(|| usage.get("response_token_count"))
-        .or_else(|| usage.get("candidatesTokenCount"))
-        .or_else(|| usage.get("candidates_token_count"))
-        .and_then(Value::as_i64);
-    let total_tokens = usage
-        .get("totalTokenCount")
-        .or_else(|| usage.get("total_token_count"))
-        .and_then(Value::as_i64);
-    let cached_tokens = usage
-        .get("cachedContentTokenCount")
-        .or_else(|| usage.get("cached_content_token_count"))
-        .and_then(Value::as_i64);
+    let field = |camel: &str, snake: &str| usage.get(camel).or_else(|| usage.get(snake));
+    let count = |camel, snake| {
+        field(camel, snake)
+            .and_then(Value::as_i64)
+            .filter(|&n| n >= 0)
+    };
+    let prompt_tokens = count("promptTokenCount", "prompt_token_count");
+    let response = count("responseTokenCount", "response_token_count")
+        .or_else(|| count("candidatesTokenCount", "candidates_token_count"));
+    let thoughts = count("thoughtsTokenCount", "thoughts_token_count");
+    let total_tokens = count("totalTokenCount", "total_token_count");
+    let cached_tokens = count("cachedContentTokenCount", "cached_content_token_count");
+    let billed_thoughts = match (total_tokens, prompt_tokens) {
+        (Some(total), Some(prompt)) => thoughts.unwrap_or(0).min(
+            total
+                .saturating_sub(prompt)
+                .saturating_sub(response.unwrap_or(0))
+                .max(0),
+        ),
+        _ => thoughts.unwrap_or(0),
+    };
+    let completion_tokens = response
+        .or(thoughts)
+        .map(|_| response.unwrap_or(0).saturating_add(billed_thoughts));
+
+    // https://aistudio.google.com/api-reference/live#LiveUsageMetadata
+    let details = |camel, snake| {
+        let mut counts = [0_u64; 3];
+        for row in field(camel, snake)
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+        {
+            let Some(n) = row
+                .get("tokenCount")
+                .or_else(|| row.get("token_count"))
+                .and_then(Value::as_u64)
+            else {
+                continue;
+            };
+            let slot = match row.get("modality").and_then(Value::as_str) {
+                Some("TEXT" | "text") => 0,
+                Some("AUDIO" | "audio") => 1,
+                Some("IMAGE" | "VIDEO" | "image" | "video") => 2,
+                _ => continue,
+            };
+            counts[slot] = counts[slot].saturating_add(n);
+        }
+        counts
+    };
+    let [input_text, input_audio, input_visual] =
+        details("promptTokensDetails", "prompt_tokens_details");
+    let [text, output_audio, _] = details("responseTokensDetails", "response_tokens_details");
+    let mut breakdown = crate::types::LiveTokenBreakdown {
+        input_text,
+        input_audio,
+        input_visual,
+        output_text: text.saturating_add(billed_thoughts as u64),
+        output_audio,
+    };
+    // Inconsistent details must not inflate an otherwise valid total.
+    if breakdown.input_count() > prompt_tokens.unwrap_or(0) as u64 {
+        (
+            breakdown.input_text,
+            breakdown.input_audio,
+            breakdown.input_visual,
+        ) = (0, 0, 0);
+    }
+    if breakdown.output_count() > completion_tokens.unwrap_or(0) as u64 {
+        (breakdown.output_text, breakdown.output_audio) = (0, 0);
+    }
     LiveUsageMetadata {
         prompt_tokens,
         completion_tokens,
         total_tokens,
         cached_tokens,
+        breakdown,
     }
 }
 
@@ -851,6 +951,44 @@ mod tests {
     use crate::types::RiskClass;
 
     #[test]
+    fn live_cost_metadata_keeps_modality_counts_and_limits_inconsistent_details() {
+        let mut usage = parse_usage_metadata(&serde_json::json!({
+            "promptTokenCount": 120,
+            "promptTokensDetails": [
+                {"modality":"TEXT","tokenCount":80},
+                {"modality":"AUDIO","tokenCount":20},
+                {"modality":"IMAGE","tokenCount":15},
+                {"modality":"VIDEO","tokenCount":5}
+            ]
+        }));
+        usage.update(parse_usage_metadata(&serde_json::json!({
+            "response_token_count": 14, "thoughts_token_count": 8,
+            "response_tokens_details": [
+                {"modality":"audio","token_count":10},
+                {"modality":"text","token_count":4}
+            ]
+        })));
+        assert_eq!(usage.prompt_tokens, Some(120));
+        assert_eq!(usage.completion_tokens, Some(22));
+        assert_eq!(
+            usage.breakdown,
+            crate::types::LiveTokenBreakdown {
+                input_text: 80,
+                input_audio: 20,
+                input_visual: 20,
+                output_audio: 10,
+                output_text: 12,
+            }
+        );
+        let inconsistent = parse_usage_metadata(&serde_json::json!({
+            "promptTokenCount": 100, "responseTokenCount": 12, "totalTokenCount": 112,
+            "thoughtsTokenCount": 6, "promptTokensDetails": [{"modality":"TEXT","tokenCount":1000}]
+        }));
+        assert_eq!(inconsistent.completion_tokens, Some(12));
+        assert_eq!(inconsistent.breakdown.input_count(), 0);
+    }
+
+    #[test]
     fn normalize_model_and_thinking_level_rules() {
         assert_eq!(
             normalize_live_model("gemini-4-live"),
@@ -893,6 +1031,7 @@ mod tests {
         // 1. MINIMAL mode: omits thinkingConfig, uses prebuiltVoiceConfig for preset names,
         //    sets behavior=NON_BLOCKING on every function declaration, no thinkingBudget.
         let minimal = BidiSetup {
+            manual_activity: false,
             model: "gemini-4-live".to_string(),
             voice: Some("Aoede".to_string()),
             thinking_level: LiveThinkingLevel::Minimal,
@@ -901,6 +1040,12 @@ mod tests {
             function_behavior: FunctionBehavior::NonBlocking,
         };
         let min_json = minimal.to_wire_json();
+        let mut manual = minimal.clone();
+        manual.manual_activity = true;
+        assert_eq!(
+            manual.to_wire_json()["setup"]["realtimeInputConfig"],
+            json!({"automaticActivityDetection":{"disabled":true}})
+        );
         let min_str = serde_json::to_string(&min_json).unwrap();
         assert!(!min_str.contains("thinkingBudget"));
         assert!(!min_str.contains("XHIGH"));
@@ -944,6 +1089,7 @@ mod tests {
         // 2. Deeper thinking mode (MEDIUM) + custom voice ID (`voice_...` & `voicekey_...`),
         //    verifying defense-in-depth forces behavior=NON_BLOCKING even if Blocking was passed.
         let med = BidiSetup {
+            manual_activity: false,
             model: "models/gemini-4-live".to_string(),
             voice: Some("voice_abc123".to_string()),
             thinking_level: LiveThinkingLevel::Medium,
@@ -966,6 +1112,7 @@ mod tests {
         );
 
         let empty_tools_setup = BidiSetup {
+            manual_activity: false,
             model: "models/gemini-4-live".to_string(),
             voice: None,
             thinking_level: LiveThinkingLevel::Low,
@@ -1125,6 +1272,7 @@ mod tests {
                 completion_tokens: Some(19),
                 total_tokens: Some(61),
                 cached_tokens: None,
+                breakdown: Default::default(),
             })
         );
 

@@ -30,6 +30,7 @@ use super::BrowserManager;
 pub(super) const HELLO_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 
 pub(super) struct ActiveBridgeConn {
+    connected_ms: i64,
     pub(super) conn_id: u64,
     pub(super) outbound_tx: mpsc::Sender<String>,
     pub(super) hello: Option<BrowserHello>,
@@ -320,6 +321,7 @@ impl BrowserManager {
         {
             let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(old) = guard.active_conn.replace(ActiveBridgeConn {
+                connected_ms: chrono::Utc::now().timestamp_millis(),
                 conn_id,
                 outbound_tx,
                 hello: Some(hello_msg),
@@ -558,8 +560,25 @@ impl BrowserManager {
 
         let req_seq = self.next_req_id.fetch_add(1, Ordering::Relaxed);
         let id = format!("req-{}-{req_seq}", self.req_prefix);
+        // A takeover is terminal. Never turn it into a fresh snapshot,
+        // navigation fallback or a retry against a different surface.
+        let anchor = self.active_input.as_ref().filter(|_| {
+            !matches!(
+                &payload,
+                RpcRequestPayload::Ping { .. }
+                    | RpcRequestPayload::ListTabs { .. }
+                    | RpcRequestPayload::ClearGuide { .. }
+                    | RpcRequestPayload::SetIndicator { active: false, .. }
+            )
+        });
+        let may_navigate = matches!(
+            &payload,
+            RpcRequestPayload::Navigate { .. } | RpcRequestPayload::Act { .. }
+        );
         let envelope = OutgoingRpcEnvelope {
             v: PROTOCOL_VERSION,
+            active_since_ms: anchor.map(|a| a.started_ms),
+            page_since_ms: anchor.map(|a| a.page_since_ms.load(Ordering::Acquire)),
             id: id.clone(),
             payload,
         };
@@ -571,6 +590,24 @@ impl BrowserManager {
             let Some(ref conn) = guard.active_conn else {
                 return Err(BrowserError::NotConnected);
             };
+            if let Some(anchor) = anchor {
+                let supported = conn
+                    .hello
+                    .as_ref()
+                    .is_some_and(|h| h.capabilities.iter().any(|c| c == "active_input"));
+                if !supported || conn.connected_ms >= anchor.started_ms {
+                    return Err(BrowserError::Rpc {
+                        code: "user_takeover".into(),
+                        message: if supported {
+                            "The browser reconnected. Focus the intended tab and ask again."
+                        } else {
+                            "Update and reload the Orca browser extension to verify the active tab."
+                        }
+                        .into(),
+                        stale: false,
+                    });
+                }
+            }
             let conn_id = conn.conn_id;
             let outbound = conn.outbound_tx.clone();
             guard.pending.insert(id.clone(), PendingRpc { conn_id, tx });
@@ -583,8 +620,10 @@ impl BrowserManager {
             armed: true,
         };
 
-        if outbound_tx.send(wire).await.is_err() {
-            return Err(BrowserError::Disconnected);
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return Err(BrowserError::Cancelled),
+            res = outbound_tx.send(wire) => res.map_err(|_| BrowserError::Disconnected)?,
         }
 
         let rpc_timeout_ms = rpc_timeout_ms.max(100);
@@ -603,6 +642,15 @@ impl BrowserManager {
             }
         };
 
+        // A confirmed action can navigate in place. Only advance the page
+        // boundary, never the tab activation boundary.
+        if may_navigate && outcome.is_ok() {
+            if let Some(anchor) = anchor {
+                anchor
+                    .page_since_ms
+                    .fetch_max(chrono::Utc::now().timestamp_millis(), Ordering::Release);
+            }
+        }
         outcome
     }
 }

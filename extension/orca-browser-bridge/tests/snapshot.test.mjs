@@ -3477,7 +3477,7 @@ test("A trusted gesture releases the tab even if the DOM stays unchanged. A fres
   dom.mount();
   try {
     dom.editor.textContent = "Approved";
-    for (const type of ["pointerdown", "keydown", "wheel"]) {
+    for (const type of ["pointermove", "pointerdown", "keydown", "wheel"]) {
       const watch_job = "job_" + type;
       const snap = await snapshotPage({ watch_job });
       const req = guardedAction(snap, snap.actions.find((a) => a.role === "button"));

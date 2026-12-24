@@ -11,10 +11,9 @@ use tracing::warn;
 
 use orca::a2ui::{
     audio_quick_control_payload, build_audio_devices_surface, build_code_snippet_surface,
-    build_grounded_answer_surface, build_memory_list_surface, build_monitor_control_surface,
-    build_system_inspect_surface, build_timers_surface, build_usage_metrics_surface,
-    build_weather_status_surface, memory_list_payload, timer_list_payload, A2UiSurface, A2UiTone,
-    ApprovalIsolation, AudioSinkSurfaceRow, ListRowInput, MemorySurfaceRow, MetricTileInput,
+    build_grounded_answer_surface, build_monitor_control_surface, build_system_inspect_surface,
+    build_timers_surface, build_usage_metrics_surface, build_weather_status_surface,
+    timer_list_payload, A2UiSurface, A2UiTone, AudioSinkSurfaceRow, ListRowInput, MetricTileInput,
     MonitorSurfaceRow, ProgressBarInput, SurfacePayload, SurfaceRegistry, TimerSurfaceRow,
     UsageSurfaceInput,
 };
@@ -22,7 +21,7 @@ use orca::actions::{redact_tool_result_for_ledger, ActionExecutor};
 use orca::harness::sandbox::scrub_child_env_for_harness;
 use orca::harness::SandboxConfig;
 use orca::jobs::validate_workdir_with_home;
-use orca::ledger::{Ledger, MemoryItem};
+use orca::ledger::Ledger;
 use orca::memory::{
     validate_routine, ActiveTimer, RoutineError, RoutineStore, TimerManager, VoiceRoutine,
 };
@@ -31,7 +30,7 @@ use orca::metrics::{
     window_since_utc, UiUsageSummary, UsagePricing, UsageReport,
 };
 use orca::os_tools::is_safe_pipewire_name;
-use orca::proc::{std_command, tokio_command};
+use orca::proc::tokio_command;
 use orca::tool_policy::{
     classify_tool_call_taint, is_privacy_sensitive_tool_result, is_routine_tool_allowed,
     validate_tool_call,
@@ -184,59 +183,19 @@ pub(crate) fn format_coalesced_announcement(
     })
 }
 
-/// Inspects whether `dir` is inside a git repository WITH a valid `HEAD` commit (so
-/// `create_worktree` can actually isolate edits) vs. an unborn git repo (no `HEAD`) or non-git
-/// directory. Runs synchronously inside `spawn_blocking` with hooks/fsmonitor disabled.
-pub(crate) async fn inspect_approval_isolation(
+/// Capture exactly the same workspace and isolation that the job runner
+/// will verify. Filesystem and git probes never block the IPC executor.
+pub(crate) async fn review_workspace(
     dir: PathBuf,
-    isolate_git_worktree: bool,
-) -> ApprovalIsolation {
-    if !isolate_git_worktree {
-        return ApprovalIsolation::DirectWorkspace;
-    }
+    isolate: bool,
+    pending: Option<PathBuf>,
+) -> Result<Arc<orca::worktree::ReviewedWorkspace>, String> {
     tokio::task::spawn_blocking(move || {
-        let in_wt = std_command("git")
-            .args([
-                "-c",
-                "core.fsmonitor=false",
-                "-c",
-                "core.hooksPath=/dev/null",
-                "-C",
-            ])
-            .arg(&dir)
-            .args(["rev-parse", "--is-inside-work-tree"])
-            .stdin(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .output();
-        let Ok(out) = in_wt else {
-            return ApprovalIsolation::DirectWorkspace;
-        };
-        if !out.status.success() || String::from_utf8_lossy(&out.stdout).trim() != "true" {
-            return ApprovalIsolation::DirectWorkspace;
-        }
-        let has_head = std_command("git")
-            .args([
-                "-c",
-                "core.fsmonitor=false",
-                "-c",
-                "core.hooksPath=/dev/null",
-                "-C",
-            ])
-            .arg(&dir)
-            .args(["rev-parse", "--verify", "HEAD"])
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status()
-            .is_ok_and(|s| s.success());
-        if has_head {
-            ApprovalIsolation::GitWorktree
-        } else {
-            ApprovalIsolation::DirectUnbornRepo
-        }
+        orca::worktree::ReviewedWorkspace::capture(&dir, isolate, pending.as_deref())
     })
     .await
-    .unwrap_or(ApprovalIsolation::DirectWorkspace)
+    .map_err(|_| "Could not inspect the project for approval.".to_string())?
+    .map_err(|err| err.to_string())
 }
 
 pub(crate) fn shorten_home_for_display(
@@ -418,13 +377,25 @@ pub(crate) async fn execute_routine_cancellable(
         let res = actions
             .execute_with_policy_cancellable(call, ToolOrigin::T0Exact, None, cancel)
             .await;
+        // Later steps may depend on this one (e.g. route sound to
+        // headphones before resuming playback). No automatic retries
+        // or rollback. Keep receipts for the steps already attempted.
+        let failed = !res.ok;
         results.push(res);
+        if failed {
+            break;
+        }
     }
 
-    if let Some(failed) = results.iter().find(|r| !r.ok) {
+    if let Some(failed) = results.last().filter(|r| !r.ok) {
         let clean = failed.summary.trim().trim_end_matches('.');
         Ok((
-            format!("Ran {}, but {} failed: {clean}.", routine.name, failed.name),
+            format!(
+                "I stopped {} at step {} of {}. {clean}.",
+                routine.name,
+                results.len(),
+                validated_calls.len()
+            ),
             results,
         ))
     } else if let Some(reply) = routine
@@ -569,6 +540,7 @@ pub(crate) fn usage_report_to_surface_input(report: &UsageReport) -> UsageSurfac
             .prompt_tokens
             .saturating_add(report.completion_tokens),
         est_cost_usd: report.est_cost_usd,
+        cost_note: report.cost_note,
         p50_ttfa_ms: report.stage_ttfa.p50_ms,
         stage_latencies,
         top_tools: report.top_tools.iter().take(4).cloned().collect(),
@@ -608,22 +580,6 @@ pub(crate) fn active_timers_to_surface_rows(timers: &[ActiveTimer]) -> Vec<Timer
                 progress_pct,
                 total_text: Some(format!("Total {}", format_timer_mmss(t.duration_secs))),
             }
-        })
-        .collect()
-}
-
-pub(crate) fn memories_to_surface_rows(items: &[MemoryItem]) -> Vec<MemorySurfaceRow> {
-    items
-        .iter()
-        .map(|m| MemorySurfaceRow {
-            id: m.id.clone(),
-            category: if m.pinned {
-                format!("{} ★", m.category)
-            } else {
-                m.category.clone()
-            },
-            content: m.content.clone(),
-            created_label: m.updated_ts_utc.get(..10).map(str::to_string),
         })
         .collect()
 }
@@ -860,7 +816,7 @@ pub(crate) fn validated_work_rel_path(raw: &str) -> Option<PathBuf> {
 
 /// Pure A2UI v1.1 auto-card builder for everyday Orca tool results.
 /// Strictly honors `privacy_mode`: never returns private `system_inspect`, `web_search`,
-/// `screen_inspect`, `browser_read_page`, `write_clipboard`, or `memory_*` cards when
+/// `screen_inspect`, `browser_read_page`, `write_clipboard`, cards when
 /// `privacy_mode == true`.
 pub(crate) fn build_a2ui_card_for_tool_result(
     tool_result: &ToolResult,
@@ -1343,18 +1299,7 @@ pub(crate) fn build_a2ui_card_for_tool_result(
                 "m5:clipboard".to_string(),
             ))
         }
-        "memory_list" | "memory_save" | "memory_forget" => {
-            if privacy_mode {
-                return None;
-            }
-            let items: Vec<MemoryItem> = data
-                .and_then(|d| d.get("items"))
-                .and_then(|v| serde_json::from_value(v.clone()).ok())?;
-            let rows = memories_to_surface_rows(&items);
-            let surface = build_memory_list_surface(&rows).ok()?;
-            let payload = memory_list_payload(&rows);
-            Some((surface, payload, "category:memory".to_string()))
-        }
+        "memory_list" | "memory_save" | "memory_forget" | "memory_recall" => None,
         "timer_set" | "timer_list" | "timer_cancel" => {
             let timers: Vec<ActiveTimer> = data
                 .and_then(|d| d.get("timers"))

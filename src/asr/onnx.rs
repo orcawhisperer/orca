@@ -7,8 +7,7 @@
 
 use std::borrow::Cow;
 use std::fmt;
-use std::fs::File;
-use std::io::{BufReader, Read, Write};
+use std::io::{BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, TryLockError};
@@ -20,7 +19,7 @@ use ort::value::{DynValue, Tensor, TensorElementType, ValueType};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 
-use crate::asr::tokenizer::{HfTokenizer, MAX_TOKENIZER_FILE_BYTES};
+use crate::asr::tokenizer::HfTokenizer;
 use crate::asr::{clean_transcript, AsrError};
 use crate::fs_safe;
 use crate::ort_runtime::{ensure_ort_initialized, trim_glibc_heap, ModelDownloadSpec};
@@ -40,11 +39,28 @@ pub const MOONSHINE_TOKENIZER_FILENAME: &str = "tokenizer.json";
 pub const TARGET_SAMPLE_RATE_HZ: u32 = 16_000;
 /// Minimum audio clip length in 16 kHz samples (`10 ms`). Shorter clips return `EmptyTranscript`.
 pub const MIN_AUDIO_SAMPLES: usize = 160;
-/// Maximum audio clip length in 16 kHz samples (`30 s`). Longer clips are bounded cleanly.
-pub const MAX_AUDIO_SAMPLES: usize = 480_000;
+/// Reject longer recordings whole. A clipped final word can reverse the request.
+pub const MAX_AUDIO_SECONDS: u32 = 30;
+pub const MAX_AUDIO_SAMPLES: usize = (MAX_AUDIO_SECONDS * TARGET_SAMPLE_RATE_HZ) as usize;
 
-/// Maximum accepted download size per ONNX ASR artifact (`250 MiB`).
-const MAX_ASR_MODEL_DOWNLOAD_BYTES: u64 = 250 * 1024 * 1024;
+/// Give short commands room for the onset of the first word. This pads
+/// the local encoder input in memory, never the recording or the reported
+/// duration. Never discard a tail (which can contain a withdrawal). The
+/// separate short approval recognizer does not use this preprocessing.
+fn prepare_command(samples: &mut Vec<f32>) {
+    const LEAD: usize = 160 * (TARGET_SAMPLE_RATE_HZ as usize / 1000);
+    // At 2.5 seconds + 160 ms, the decoder still has the same minimum
+    // 16-token budget. Keep longer commands (including repairs) unchanged.
+    const SHORT: usize = 2500 * (TARGET_SAMPLE_RATE_HZ as usize / 1000);
+    if samples.len() > SHORT || samples.iter().take(LEAD).all(|s| *s == 0.0) {
+        return;
+    }
+    let original = samples.len();
+    samples.resize(original + LEAD, 0.0);
+    samples.copy_within(0..original, LEAD);
+    samples[..LEAD].fill(0.0);
+}
+
 /// Hard cap on WAV input file size read into memory (`128 MiB`).
 const MAX_WAV_FILE_BYTES: u64 = 128 * 1024 * 1024;
 /// Polling cadence for [`OnnxAsrEngine::spawn_idle_reaper`].
@@ -61,18 +77,24 @@ const DEFAULT_MOONSHINE_HEAD_DIM: usize = 52;
 static ASR_MODEL_SPECS: [ModelDownloadSpec; 3] = [
     ModelDownloadSpec {
         filename: MOONSHINE_ENCODER_FILENAME,
-        url: "https://huggingface.co/onnx-community/moonshine-base-ONNX/resolve/main/onnx/encoder_model_quantized.onnx",
-        description: "Moonshine Base INT8 quantized ONNX audio encoder (~29 MB)",
+            bytes: 20_513_063,
+            sha256: "1dd9ab0a7f987113d30affcba5a068d11c8f90fa0223caa3e491ade431ad9751",
+            url: "https://huggingface.co/onnx-community/moonshine-base-ONNX/resolve/b1e9b6aae3c3c7298f10c3798393fdf38e8fbbad/onnx/encoder_model_quantized.onnx",
+        description: "Moonshine Base INT8 quantized ONNX audio encoder (~21 MB)",
     },
     ModelDownloadSpec {
         filename: MOONSHINE_DECODER_FILENAME,
-        url: "https://huggingface.co/onnx-community/moonshine-base-ONNX/resolve/main/onnx/decoder_model_merged_quantized.onnx",
-        description: "Moonshine Base INT8 quantized merged KV-cache ONNX decoder (~45 MB)",
+            bytes: 42_498_870,
+            sha256: "cc9f3cd6698a369c6008b41aa60aa3fb3322e7f03c9bdf19d8e6b7200afca4f3",
+            url: "https://huggingface.co/onnx-community/moonshine-base-ONNX/resolve/b1e9b6aae3c3c7298f10c3798393fdf38e8fbbad/onnx/decoder_model_merged_quantized.onnx",
+        description: "Moonshine Base INT8 quantized merged KV-cache ONNX decoder (~42 MB)",
     },
     ModelDownloadSpec {
         filename: MOONSHINE_TOKENIZER_FILENAME,
-        url: "https://huggingface.co/onnx-community/moonshine-base-ONNX/resolve/main/tokenizer.json",
-        description: "Moonshine Base HuggingFace tokenizer.json (~1.8 MB)",
+            bytes: 3_761_754,
+            sha256: "7b913404bdd039af4756783218af4440bc07fb7d6d8258d677e34f95b3ec416f",
+            url: "https://huggingface.co/onnx-community/moonshine-base-ONNX/resolve/b1e9b6aae3c3c7298f10c3798393fdf38e8fbbad/tokenizer.json",
+        description: "Moonshine Base HuggingFace tokenizer.json (~3.8 MB)",
     },
 ];
 
@@ -140,182 +162,14 @@ fn validate_model_file_path(path: &Path, label: &str) -> Result<(), AsrError> {
     }
 }
 
-struct TempFileGuard {
-    path: PathBuf,
-    armed: bool,
-}
-
-impl TempFileGuard {
-    fn new(path: PathBuf) -> Self {
-        Self { path, armed: true }
-    }
-
-    fn disarm(&mut self) {
-        self.armed = false;
-    }
-}
-
-impl Drop for TempFileGuard {
-    fn drop(&mut self) {
-        if self.armed {
-            let _ = std::fs::remove_file(&self.path);
-        }
-    }
-}
-
-fn create_secure_temp_file(dir: &Path, stem: &str) -> Result<(PathBuf, File), AsrError> {
-    reject_symlink_ancestors_and_leaf(dir)?;
-    let safe_stem: String = stem
-        .chars()
-        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_' || *c == '.')
-        .collect();
-    let tmp_name = format!(
-        ".{safe_stem}.tmp.{}.{}",
-        std::process::id(),
-        uuid::Uuid::new_v4().simple()
-    );
-    let tmp_path = dir.join(tmp_name);
-    let file = fs_safe::create_new_file_0600_nofollow(&tmp_path)?;
-    Ok((tmp_path, file))
-}
-
-fn finalize_temp_file_0644(
-    tmp_path: &Path,
-    mut tmp_file: File,
-    dest: &Path,
-) -> Result<(), AsrError> {
-    tmp_file.flush()?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        tmp_file.set_permissions(std::fs::Permissions::from_mode(0o644))?;
-    }
-    tmp_file.sync_all()?;
-    drop(tmp_file);
-    reject_symlink_ancestors_and_leaf(dest)?;
-    std::fs::rename(tmp_path, dest)?;
-    Ok(())
-}
-
-fn max_download_bytes_for_spec(spec: &ModelDownloadSpec) -> u64 {
-    if spec.filename == MOONSHINE_TOKENIZER_FILENAME {
-        MAX_TOKENIZER_FILE_BYTES
-    } else {
-        MAX_ASR_MODEL_DOWNLOAD_BYTES
-    }
-}
-
-async fn download_single_artifact(
-    client: &reqwest::Client,
-    models_dir: &Path,
-    spec: &ModelDownloadSpec,
-) -> Result<PathBuf, AsrError> {
-    let dest = models_dir.join(spec.filename);
-    reject_symlink_ancestors_and_leaf(&dest)?;
-
-    if let Ok(meta) = std::fs::symlink_metadata(&dest) {
-        if meta.file_type().is_symlink() {
-            return Err(AsrError::SymlinkRejected(format!(
-                "refusing symlink destination '{}'",
-                dest.display()
-            )));
-        }
-        if !meta.is_file() {
-            return Err(AsrError::Io(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                format!(
-                    "destination '{}' exists and is not a regular file",
-                    dest.display()
-                ),
-            )));
-        }
-        if meta.len() > 0 {
-            debug!(path = %dest.display(), "ASR artifact already present; skipping");
-            return Ok(dest);
-        }
-    }
-
-    let max_bytes = max_download_bytes_for_spec(spec);
-    info!(
-        file = spec.filename,
-        url = spec.url,
-        "downloading ASR model artifact"
-    );
-    let mut resp = client
-        .get(spec.url)
-        .send()
-        .await
-        .map_err(|e| AsrError::Http(format!("{}: {e}", spec.filename)))?
-        .error_for_status()
-        .map_err(|e| AsrError::Http(format!("{}: {e}", spec.filename)))?;
-
-    if let Some(len) = resp.content_length() {
-        if len > max_bytes {
-            return Err(AsrError::Http(format!(
-                "{}: Content-Length {len} exceeds hard cap of {max_bytes} bytes",
-                spec.filename
-            )));
-        }
-    }
-
-    let (tmp_path, mut tmp_file) = create_secure_temp_file(models_dir, spec.filename)?;
-    let mut tmp_guard = TempFileGuard::new(tmp_path.clone());
-    let mut total_bytes: u64 = 0;
-
-    while let Some(chunk) = resp
-        .chunk()
-        .await
-        .map_err(|e| AsrError::Http(format!("{}: {e}", spec.filename)))?
-    {
-        total_bytes = total_bytes.saturating_add(chunk.len() as u64);
-        if total_bytes > max_bytes {
-            return Err(AsrError::Http(format!(
-                "{}: download exceeded hard cap of {max_bytes} bytes",
-                spec.filename
-            )));
-        }
-        tmp_file.write_all(&chunk)?;
-    }
-
-    if total_bytes == 0 {
-        return Err(AsrError::Http(format!(
-            "{}: downloaded file was empty",
-            spec.filename
-        )));
-    }
-
-    finalize_temp_file_0644(&tmp_path, tmp_file, &dest)?;
-    tmp_guard.disarm();
-    Ok(dest)
-}
-
-/// Downloads missing resident Moonshine Base ONNX ASR artifacts into `models_dir` on explicit
-/// user request (`orca-ctl download-models --asr`).
-///
-/// Security & reliability guarantees:
-/// - Rejects symlinks across `models_dir` ancestors and destination files.
-/// - Enforces HTTPS-only requests/redirects and hard per-artifact byte caps (`<= 250 MiB` ONNX,
-///   `<= 16 MiB` tokenizer).
-/// - Streams into an exclusive temp file with RAII cleanup on error, sets `0644`, and atomically
-///   renames into place.
-/// - Skips files already present as non-empty regular non-symlink files.
+/// Verify cached models, then fetch any missing files over HTTPS. Reject
+/// mismatched files without replacing them. All new files are private.
 pub async fn download_asr_models(models_dir: &Path) -> Result<Vec<PathBuf>, AsrError> {
     reject_symlink_ancestors_and_leaf(models_dir)?;
-    tokio::fs::create_dir_all(models_dir).await?;
-    reject_symlink_ancestors_and_leaf(models_dir)?;
-
-    let client = reqwest::Client::builder()
-        .https_only(true)
-        .timeout(Duration::from_secs(300))
-        .build()
-        .map_err(|e| AsrError::Http(e.to_string()))?;
-
-    let mut paths = Vec::with_capacity(ASR_MODEL_SPECS.len());
     for spec in asr_model_specs() {
-        let dest = download_single_artifact(&client, models_dir, spec).await?;
-        paths.push(dest);
+        reject_symlink_ancestors_and_leaf(&models_dir.join(spec.filename))?;
     }
-    Ok(paths)
+    Ok(crate::ort_runtime::download::install(models_dir, asr_model_specs()).await?)
 }
 
 // ============================================================================
@@ -331,8 +185,8 @@ pub struct LoadedWavAudio {
 
 /// Reads a WAV file (`i16`, `i24`, `i32`, `f32`, mono or multi-channel), mixes down to mono
 /// `f32` in `[-1.0, 1.0]`, linear-resamples to `16 kHz` when needed, rejects `< 160` samples
-/// (`10 ms`) as [`AsrError::EmptyTranscript`], and bounds maximum length to `30 s` (`480_000`
-/// samples).
+/// (`10 ms`) as [`AsrError::EmptyTranscript`] and rejects audio beyond `30 s`
+/// before resampling. A command must never be transcribed from a prefix.
 pub fn load_wav_16k_mono(wav_path: &Path) -> Result<LoadedWavAudio, AsrError> {
     let file = match fs_safe::open_file_nofollow(wav_path) {
         Ok(f) => f,
@@ -386,13 +240,14 @@ pub fn load_wav_16k_mono(wav_path: &Path) -> Result<LoadedWavAudio, AsrError> {
         None
     };
 
-    // Bound total frames decoded from disk to slightly above 30 s so very long WAV files
-    // cannot exhaust memory before clamping to `MAX_AUDIO_SAMPLES`.
-    let max_src_frames = ((MAX_AUDIO_SAMPLES as u128 * u128::from(spec.sample_rate))
-        / u128::from(TARGET_SAMPLE_RATE_HZ))
-    .saturating_add(u128::from(spec.sample_rate))
-    .min(usize::MAX as u128) as usize;
-    let max_interleaved = max_src_frames.saturating_mul(channels);
+    // Use the original sample count so a partial millisecond over the
+    // limit cannot disappear through duration rounding or resampling.
+    let max_src_frames = (MAX_AUDIO_SAMPLES as u128 * u128::from(spec.sample_rate))
+        / u128::from(TARGET_SAMPLE_RATE_HZ);
+    if u128::from(header_frames) > max_src_frames {
+        return Err(AsrError::RecordingTooLong);
+    }
+    let max_interleaved = (header_frames as usize).saturating_mul(channels);
 
     let mono = match spec.sample_format {
         hound::SampleFormat::Float => {
@@ -787,7 +642,7 @@ impl LoadedAsrSlot {
 /// Lazy-loading, zero-RAM-when-idle resident local Moonshine ONNX STT engine.
 ///
 /// Consumes `0 MiB` of model RAM at startup: [`OnnxAsrEngine::new`] never initializes ORT or
-/// reads `tokenizer.json`. Encoder/decoder sessions load on the first transcription and are
+/// reads `tokenizer.json`. Encoder/decoder sessions load on first capture or transcription and are
 /// automatically unloaded by [`OnnxAsrEngine::unload_if_idle`] after `idle_unload_secs`.
 pub struct OnnxAsrEngine {
     models_dir: PathBuf,
@@ -795,9 +650,44 @@ pub struct OnnxAsrEngine {
     idle_unload_secs: u64,
     intra_threads: usize,
     loaded: AtomicBool,
+    basic_decoder: AtomicBool,
     state: Mutex<Option<LoadedAsrSlot>>,
     load_failure: Mutex<Option<(Instant, String)>>,
     load_failure_cooldown: Duration,
+}
+
+fn pcm_audio(pcm: &[i16]) -> LoadedWavAudio {
+    LoadedWavAudio {
+        samples: pcm.iter().map(|&sample| sample as f32 / 32768.0).collect(),
+        audio_duration_ms: Some(crate::audio::pcm_duration_ms(
+            pcm.len(),
+            TARGET_SAMPLE_RATE_HZ,
+        )),
+    }
+}
+
+// ORT 1.25.1 and 1.26.0 can reject Moonshine's quantized decoder in an
+// extended graph rewrite. Avoid the pass only on this specific failure and
+// remember a successful fallback across idle unloads of this engine.
+fn load_moonshine_decoder<T>(
+    basic: &AtomicBool,
+    mut load: impl FnMut(GraphOptimizationLevel) -> Result<T, AsrError>,
+) -> Result<T, AsrError> {
+    if basic.load(Ordering::Relaxed) {
+        return load(GraphOptimizationLevel::Level1);
+    }
+    match load(GraphOptimizationLevel::Level3) {
+        Err(AsrError::OrtInit(message))
+            if message.contains("TransposeDQWeightsForMatMulNBits")
+                && message.contains("Missing required scale") =>
+        {
+            warn!("ONNX Runtime rejected the Moonshine int8 graph rewrite, retrying the decoder with basic optimization");
+            let decoder = load(GraphOptimizationLevel::Level1)?;
+            basic.store(true, Ordering::Relaxed);
+            Ok(decoder)
+        }
+        result => result,
+    }
 }
 
 impl fmt::Debug for OnnxAsrEngine {
@@ -832,6 +722,7 @@ impl OnnxAsrEngine {
             idle_unload_secs: effective_idle,
             intra_threads: effective_threads,
             loaded: AtomicBool::new(false),
+            basic_decoder: AtomicBool::new(false),
             state: Mutex::new(None),
             load_failure: Mutex::new(None),
             load_failure_cooldown: LOAD_FAILURE_COOLDOWN,
@@ -925,23 +816,25 @@ impl OnnxAsrEngine {
                 ))
             })?;
 
-        let decoder = Session::builder()
-            .map_err(|e| AsrError::OrtInit(e.to_string()))?
-            .with_optimization_level(GraphOptimizationLevel::Level3)
-            .map_err(|e| AsrError::OrtInit(e.to_string()))?
-            .with_intra_threads(threads)
-            .map_err(|e| AsrError::OrtInit(e.to_string()))?
-            .with_inter_threads(1)
-            .map_err(|e| AsrError::OrtInit(e.to_string()))?
-            .with_parallel_execution(false)
-            .map_err(|e| AsrError::OrtInit(e.to_string()))?
-            .commit_from_file(&decoder_path)
-            .map_err(|e| {
-                AsrError::OrtInit(format!(
-                    "failed to load Moonshine decoder {}: {e}",
-                    decoder_path.display()
-                ))
-            })?;
+        let decoder = load_moonshine_decoder(&self.basic_decoder, |level| {
+            Session::builder()
+                .map_err(|e| AsrError::OrtInit(e.to_string()))?
+                .with_optimization_level(level)
+                .map_err(|e| AsrError::OrtInit(e.to_string()))?
+                .with_intra_threads(threads)
+                .map_err(|e| AsrError::OrtInit(e.to_string()))?
+                .with_inter_threads(1)
+                .map_err(|e| AsrError::OrtInit(e.to_string()))?
+                .with_parallel_execution(false)
+                .map_err(|e| AsrError::OrtInit(e.to_string()))?
+                .commit_from_file(&decoder_path)
+                .map_err(|e| {
+                    AsrError::OrtInit(format!(
+                        "failed to load Moonshine decoder {}: {e}",
+                        decoder_path.display()
+                    ))
+                })
+        })?;
 
         let encoder_schema = inspect_encoder_io(&encoder)?;
         let decoder_schema = inspect_decoder_io(&decoder)?;
@@ -968,7 +861,7 @@ impl OnnxAsrEngine {
 
     /// Runs blocking local ONNX transcription on `wav_path` (intended for `spawn_blocking`).
     pub fn transcribe_blocking(&self, wav_path: &Path) -> Result<AsrResult, AsrError> {
-        self.transcribe_blocking_inner(wav_path, None)
+        self.transcribe_blocking_inner(wav_path, None, &Default::default())
     }
 
     /// Runs blocking local ONNX transcription on `wav_path` with a cooperative `deadline`
@@ -980,48 +873,67 @@ impl OnnxAsrEngine {
         deadline: Instant,
         timeout_secs: u64,
     ) -> Result<AsrResult, AsrError> {
-        self.transcribe_blocking_inner(wav_path, Some((deadline, timeout_secs)))
+        self.transcribe_blocking_inner(
+            wav_path,
+            Some((deadline, timeout_secs)),
+            &Default::default(),
+        )
     }
 
-    fn transcribe_blocking_inner(
+    pub(super) fn transcribe_blocking_inner(
         &self,
         wav_path: &Path,
         deadline: Option<(Instant, u64)>,
+        run: &crate::ort_runtime::InferenceRun,
     ) -> Result<AsrResult, AsrError> {
         let started = Instant::now();
         check_deadline(deadline)?;
-        let loaded_audio = load_wav_16k_mono(wav_path)?;
-        self.transcribe_samples(loaded_audio, started, deadline)
+        let mut loaded_audio = load_wav_16k_mono(wav_path)?;
+        prepare_command(&mut loaded_audio.samples);
+        self.transcribe_samples(loaded_audio, started, deadline, run)
+    }
+
+    pub(super) fn transcribe_command_samples(
+        &self,
+        pcm: &[i16],
+        deadline: (Instant, u64),
+        run: &crate::ort_runtime::InferenceRun,
+    ) -> Result<AsrResult, AsrError> {
+        let started = Instant::now();
+        check_deadline(Some(deadline))?;
+        if pcm.len() > MAX_AUDIO_SAMPLES {
+            return Err(AsrError::RecordingTooLong);
+        }
+        let mut audio = pcm_audio(pcm);
+        prepare_command(&mut audio.samples);
+        self.transcribe_samples(audio, started, Some(deadline), run)
     }
 
     /// Decode a short, locally captured answer without writing audio or invoking external ASR.
     pub fn transcribe_review(&self, pcm: &[i16]) -> Result<AsrResult, AsrError> {
+        self.transcribe_short_local(pcm, &Default::default())
+    }
+
+    pub(crate) fn transcribe_short_local(
+        &self,
+        pcm: &[i16],
+        run: &crate::ort_runtime::InferenceRun,
+    ) -> Result<AsrResult, AsrError> {
         if !(MIN_AUDIO_SAMPLES..=4 * TARGET_SAMPLE_RATE_HZ as usize).contains(&pcm.len()) {
             return Err(AsrError::EmptyTranscript);
         }
         let started = Instant::now();
-        let audio = LoadedWavAudio {
-            samples: pcm.iter().map(|&sample| sample as f32 / 32768.0).collect(),
-            audio_duration_ms: Some((pcm.len() / 16) as i64),
-        };
-        self.transcribe_samples(audio, started, Some((started + Duration::from_secs(3), 3)))
+        let audio = pcm_audio(pcm);
+        self.transcribe_samples(
+            audio,
+            started,
+            Some((started + Duration::from_secs(3), 3)),
+            run,
+        )
     }
 
-    fn transcribe_samples(
-        &self,
-        loaded_audio: LoadedWavAudio,
-        started: Instant,
-        deadline: Option<(Instant, u64)>,
-    ) -> Result<AsrResult, AsrError> {
-        check_deadline(deadline)?;
-
-        let mut guard = self
-            .state
-            .lock()
-            .map_err(|_| AsrError::Inference("ONNX ASR session mutex poisoned".into()))?;
-        check_deadline(deadline)?;
-
-        if guard.is_none() {
+    fn ensure_loaded(&self, slot: &mut Option<LoadedAsrSlot>) -> Result<(), AsrError> {
+        if slot.is_none() {
             if let Some(reason) = self.is_in_load_failure_backoff(Instant::now()) {
                 return Err(AsrError::OrtInit(format!(
                     "ONNX ASR session load paused during failure cooldown: {reason}"
@@ -1043,17 +955,53 @@ impl OnnxAsrEngine {
                     return Err(err);
                 }
             };
-            *guard = Some(LoadedAsrSlot::Moonshine(Box::new(loaded_state)));
+            *slot = Some(LoadedAsrSlot::Moonshine(Box::new(loaded_state)));
             self.loaded.store(true, Ordering::Release);
         }
 
+        Ok(())
+    }
+
+    /// Warm the recognizer without capturing audio, waiting on a running
+    /// decode, or invoking a fallback. Real recognition retains its deadline.
+    pub(super) fn prewarm(&self) -> Result<(), AsrError> {
+        let Ok(mut slot) = self.state.try_lock() else {
+            return Ok(());
+        };
+        match slot.as_mut() {
+            Some(LoadedAsrSlot::Moonshine(state)) => state.last_used = Instant::now(),
+            #[cfg(test)]
+            Some(LoadedAsrSlot::MockLoaded { last_used }) => *last_used = Instant::now(),
+            None if self.is_installed() => self.ensure_loaded(&mut slot)?,
+            None => {}
+        }
+        Ok(())
+    }
+
+    fn transcribe_samples(
+        &self,
+        loaded_audio: LoadedWavAudio,
+        started: Instant,
+        deadline: Option<(Instant, u64)>,
+        run: &crate::ort_runtime::InferenceRun,
+    ) -> Result<AsrResult, AsrError> {
+        check_deadline(deadline)?;
+
+        let mut guard = self
+            .state
+            .lock()
+            .map_err(|_| AsrError::Inference("ONNX ASR session mutex poisoned".into()))?;
+        check_deadline(deadline)?;
+
+        self.ensure_loaded(&mut guard)?;
         let Some(LoadedAsrSlot::Moonshine(loaded)) = guard.as_mut() else {
             return Err(AsrError::Inference(
                 "ONNX ASR session unexpectedly unavailable after load".into(),
             ));
         };
 
-        let transcript = run_moonshine_inference(loaded, &loaded_audio.samples, deadline)?;
+        let options = run.options().map_err(AsrError::Inference)?;
+        let transcript = run_moonshine_inference(loaded, loaded_audio.samples, deadline, &options)?;
         loaded.last_used = Instant::now();
 
         let cleaned = clean_transcript(&transcript);
@@ -1183,8 +1131,9 @@ pub(crate) fn apply_kv_cache_updates<V, F>(
 
 fn run_moonshine_inference(
     loaded: &mut LoadedMoonshineState,
-    samples_16k: &[f32],
+    samples_16k: Vec<f32>,
     deadline: Option<(Instant, u64)>,
+    options: &ort::session::RunOptions,
 ) -> Result<String, AsrError> {
     check_deadline(deadline)?;
     let num_samples = samples_16k.len();
@@ -1192,7 +1141,7 @@ fn run_moonshine_inference(
     let max_tokens = compute_max_tokens(audio_secs);
 
     // 1. Run audio encoder -> `encoder_hidden_states`.
-    let input_values = Tensor::from_array(([1usize, num_samples], samples_16k.to_vec()))
+    let input_values = Tensor::from_array(([1usize, num_samples], samples_16k))
         .map_err(|e| AsrError::Inference(format!("failed to build encoder input tensor: {e}")))?;
 
     let enc_attn_mask = match loaded.encoder_schema.attention_mask_ty {
@@ -1215,7 +1164,7 @@ fn run_moonshine_inference(
     let encoder_hidden_states = {
         let mut enc_outputs = loaded
             .encoder
-            .run(enc_inputs)
+            .run_with_options(enc_inputs, options)
             .map_err(|e| AsrError::Inference(format!("Moonshine encoder run failed: {e}")))?;
         enc_outputs
             .remove(loaded.encoder_schema.output_name.as_str())
@@ -1315,9 +1264,12 @@ fn run_moonshine_inference(
             ));
         }
 
-        let mut dec_outputs = loaded.decoder.run(dec_inputs).map_err(|e| {
-            AsrError::Inference(format!("Moonshine decoder step {step} failed: {e}"))
-        })?;
+        let mut dec_outputs = loaded
+            .decoder
+            .run_with_options(dec_inputs, options)
+            .map_err(|e| {
+                AsrError::Inference(format!("Moonshine decoder step {step} failed: {e}"))
+            })?;
 
         let next_token = if let Some(logits_val) =
             dec_outputs.get(loaded.decoder_schema.logits_output_name.as_str())
@@ -1338,7 +1290,7 @@ fn run_moonshine_inference(
         };
 
         if next_token == eos_token_id {
-            break;
+            return Ok(loaded.tokenizer.decode(&generated_tokens));
         }
 
         generated_tokens.push(next_token);
@@ -1346,9 +1298,9 @@ fn run_moonshine_inference(
             debug!(
                 step,
                 tokens = generated_tokens.len(),
-                "stopping Moonshine decode early due to repetition guard"
+                "discarding incomplete Moonshine decode due to repetition guard"
             );
-            break;
+            return Err(AsrError::IncompleteTranscript);
         }
 
         // Step 0 caches BOTH decoder self-attention AND encoder cross-attention KV states.
@@ -1363,7 +1315,9 @@ fn run_moonshine_inference(
         current_token = next_token;
     }
 
-    Ok(loaded.tokenizer.decode(&generated_tokens))
+    // Exhaustion is not an end-of-speech token. The missing tail could
+    // contain a correction or a withdrawal.
+    Err(AsrError::IncompleteTranscript)
 }
 
 #[inline]
@@ -1375,6 +1329,61 @@ fn is_idle_expired(last_used: Instant, idle_unload_secs: u64, now: Instant) -> b
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn decoder_reuses_only_a_successful_graph_rewrite_fallback() {
+        let basic = AtomicBool::new(false);
+        let rewrite_error = || {
+            AsrError::OrtInit(
+                "qdq_actions.cc:136 TransposeDQWeightsForMatMulNBits Missing required scale".into(),
+            )
+        };
+        let mut calls = 0;
+        let result: Result<(), _> = load_moonshine_decoder(&basic, |level| {
+            calls += 1;
+            if matches!(level, GraphOptimizationLevel::Level3) {
+                Err(rewrite_error())
+            } else {
+                Err(AsrError::OrtInit("broken file".into()))
+            }
+        });
+        assert!(matches!(result, Err(AsrError::OrtInit(s)) if s=="broken file"));
+        assert_eq!(calls, 2);
+        assert!(!basic.load(Ordering::Relaxed));
+        for expected_calls in [2, 1] {
+            let mut attempts = 0;
+            load_moonshine_decoder(&basic, |level| {
+                attempts += 1;
+                match level {
+                    GraphOptimizationLevel::Level3 => Err(rewrite_error()),
+                    GraphOptimizationLevel::Level1 => Ok(()),
+                    _ => panic!("unexpected optimization level"),
+                }
+            })
+            .unwrap();
+            assert_eq!(attempts, expected_calls);
+        }
+    }
+
+    #[test]
+    fn decoder_does_not_downgrade_on_unrelated_errors() {
+        let basic = AtomicBool::new(false);
+        for message in [
+            "invalid model",
+            "Missing required scale",
+            "TransposeDQWeightsForMatMulNBits",
+        ] {
+            let mut attempts = 0;
+            let result: Result<(), _> = load_moonshine_decoder(&basic, |level| {
+                attempts += 1;
+                assert!(matches!(level, GraphOptimizationLevel::Level3));
+                Err(AsrError::OrtInit(message.into()))
+            });
+            assert!(matches!(result, Err(AsrError::OrtInit(s)) if s==message));
+            assert_eq!(attempts, 1);
+            assert!(!basic.load(Ordering::Relaxed));
+        }
+    }
 
     fn make_temp_dir(prefix: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("{prefix}-{}", uuid::Uuid::new_v4()));
@@ -1408,6 +1417,21 @@ mod tests {
             writer.write_sample(s).unwrap();
         }
         writer.finalize().unwrap();
+    }
+
+    #[test]
+    fn capture_prewarm_refreshes_idle_time_without_blocking_a_busy_engine() {
+        let engine = OnnxAsrEngine::new(PathBuf::from("/unused"), PathBuf::new(), 60, 2);
+        let now = Instant::now();
+        let stale = now.checked_sub(Duration::from_secs(1)).unwrap();
+        engine.install_mock_loaded_for_test(stale);
+        let busy = engine.state.lock().unwrap();
+        engine.prewarm().unwrap();
+        assert_eq!(busy.as_ref().unwrap().last_used(), stale);
+        drop(busy);
+        engine.prewarm().unwrap();
+        assert!(engine.state.lock().unwrap().as_ref().unwrap().last_used() >= now);
+        assert!(engine.unload_if_idle_at(Instant::now() + Duration::from_secs(61)));
     }
 
     #[test]
@@ -1461,7 +1485,7 @@ mod tests {
     }
 
     #[test]
-    fn wav_loader_rejects_short_clips_and_clamps_over_30_seconds() {
+    fn wav_loader_rejects_short_clips_and_incomplete_commands_over_30_seconds() {
         let dir = make_temp_dir("orca-asr-wav-bounds");
 
         // 1. < 10 ms (< 160 samples @ 16 kHz) -> EmptyTranscript
@@ -1470,12 +1494,22 @@ mod tests {
         let err = load_wav_16k_mono(&short_wav).unwrap_err();
         assert!(matches!(err, AsrError::EmptyTranscript));
 
-        // 2. > 30 s (32 s = 512_000 samples @ 16 kHz) -> clamped to 480_000 samples
+        // 2. Exactly 30 seconds fits the graph. Even one more frame
+        // must not be silently dropped, including before resampling.
         let long_wav = dir.join("long.wav");
-        write_wav_i16_channels(&long_wav, &vec![2048i16; 512_000], 16_000, 1);
-        let loaded = load_wav_16k_mono(&long_wav).expect("load >30s WAV");
-        assert_eq!(loaded.samples.len(), MAX_AUDIO_SAMPLES);
-        assert_eq!(loaded.audio_duration_ms, Some(32_000));
+        for rate in [16_000u32, 44_100, 48_000] {
+            let mut pcm = vec![2048i16; 30 * rate as usize];
+            write_wav_i16_channels(&long_wav, &pcm, rate, 1);
+            let loaded = load_wav_16k_mono(&long_wav).unwrap();
+            assert_eq!(loaded.samples.len(), MAX_AUDIO_SAMPLES);
+            assert_eq!(loaded.audio_duration_ms, Some(30_000));
+            pcm.push(2048);
+            write_wav_i16_channels(&long_wav, &pcm, rate, 1);
+            assert!(matches!(
+                load_wav_16k_mono(&long_wav),
+                Err(AsrError::RecordingTooLong)
+            ));
+        }
 
         // 3. Linear resampler also clamps > 30 s directly
         let big_48k = vec![0.25_f32; 48_000 * 35];
@@ -1483,6 +1517,28 @@ mod tests {
         assert_eq!(clamped.len(), MAX_AUDIO_SAMPLES);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn leading_silence_keeps_all_speech_and_leaves_long_or_padded_input_intact() {
+        let mut short = vec![0.25; 16_000];
+        short[15_999] = -0.5;
+        let raw = short.clone();
+        prepare_command(&mut short);
+        assert_eq!(&short[..2560], &[0.0; 2560]);
+        assert_eq!(&short[2560..], raw);
+        let padded = short.clone();
+        prepare_command(&mut short);
+        assert_eq!(short, padded);
+        for mut original in [
+            vec![0.0; 1600],
+            vec![0.25; 40_001],
+            vec![-0.1; MAX_AUDIO_SAMPLES],
+        ] {
+            let before = original.clone();
+            prepare_command(&mut original);
+            assert_eq!(original, before);
+        }
     }
 
     #[test]
@@ -1645,21 +1701,10 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn symlink_rejection_and_atomic_0644_finalize() {
-        use std::os::unix::fs::{symlink, PermissionsExt};
-
+    fn symlink_rejection_for_installed_models_and_wav_input() {
+        use std::os::unix::fs::symlink;
         let dir = make_temp_dir("orca-asr-sec");
 
-        // 1. Atomic finalize sets 0644 via fd before sync/rename cleanly.
-        let (tmp_path, mut tmp_file) = create_secure_temp_file(&dir, "model.onnx").unwrap();
-        tmp_file.write_all(b"model-bytes").unwrap();
-        let dest = dir.join("model.onnx");
-        finalize_temp_file_0644(&tmp_path, tmp_file, &dest).unwrap();
-        let mode = std::fs::metadata(&dest).unwrap().permissions().mode() & 0o777;
-        assert_eq!(mode, 0o644);
-        assert_eq!(std::fs::read(&dest).unwrap(), b"model-bytes");
-
-        // 2. Symlinked artifact causes `is_installed()` to return false.
         let models_dir = dir.join("models");
         std::fs::create_dir_all(&models_dir).unwrap();
         std::fs::write(models_dir.join(MOONSHINE_ENCODER_FILENAME), b"enc").unwrap();
@@ -1691,20 +1736,18 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn download_asr_models_rejects_symlinks_non_files_and_skips_present_offline() {
+    async fn download_asr_models_rejects_symlinks_non_files_and_mismatched_files_offline() {
         let dir = make_temp_dir("orca-asr-dl-offline");
 
-        // 1. All 3 artifacts already present as non-empty regular files -> skips cleanly offline.
+        // 1. Corrupt or custom files are left in place and never called verified.
         let ready_dir = dir.join("ready");
         std::fs::create_dir_all(&ready_dir).unwrap();
         std::fs::write(ready_dir.join(MOONSHINE_ENCODER_FILENAME), b"enc-v1").unwrap();
         std::fs::write(ready_dir.join(MOONSHINE_DECODER_FILENAME), b"dec-v1").unwrap();
         std::fs::write(ready_dir.join(MOONSHINE_TOKENIZER_FILENAME), b"tok-v1").unwrap();
 
-        let paths = download_asr_models(&ready_dir)
-            .await
-            .expect("existing non-empty regular files must skip cleanly offline");
-        assert_eq!(paths.len(), 3);
+        let err = download_asr_models(&ready_dir).await.unwrap_err();
+        assert!(matches!(err, AsrError::Io(ref e) if e.kind()==std::io::ErrorKind::InvalidData));
         assert_eq!(
             std::fs::read(ready_dir.join(MOONSHINE_ENCODER_FILENAME)).unwrap(),
             b"enc-v1"

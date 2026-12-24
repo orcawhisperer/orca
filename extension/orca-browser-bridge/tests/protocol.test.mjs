@@ -76,7 +76,7 @@ test("protocol constants and envelope constructors match wire spec", () => {
     "target_occluded",
     "user_takeover",
   ]);
-  assert.equal(CAPABILITIES.length, 14);
+  assert.equal(CAPABILITIES.length, 16);
   assert.deepEqual(CAPABILITIES, [
     "tabs",
     "navigate",
@@ -87,11 +87,13 @@ test("protocol constants and envelope constructors match wire spec", () => {
     "badges",
     "inspect_badge",
     "indicator",
+    "guide_control",
     "extract_text",
     "media",
     "youtube_player_fullscreen",
     "focused_video_close",
     "tab_ops",
+    "active_input",
   ]);
 
   const hello = makeHello(EXPECTED_EXTENSION_ID, "0.2.0", "Brave/158");
@@ -3091,4 +3093,84 @@ test("Video fullscreen focuses the selected tab, isolates player controls and ve
   assert.equal(blocked.ok, false);
   assert.match(blocked.error.message, /Press F/);
   assert.doesNotMatch(blocked.error.message, /UNTRUSTED/);
+});
+
+function tabContinuityFixture() {
+  let now = 10;
+  let onLookup;
+  const events = {};
+  const event = (kind) => ({ addListener: (fn) => { events[kind] = fn; } });
+  const tab = { id: 12, active: true, windowId: 1, url: "https://example.com/" };
+  const reloaded = [];
+  const api = {
+    tabs: {
+      onActivated: event("activate"), onReplaced: event("replace"), onUpdated: event("update"),
+      onAttached: event("attach"), reload: async (id) => { reloaded.push(id); },
+    },
+    windows: {
+      onFocusChanged: event("focus"),
+      async getLastFocused() {
+        onLookup?.();
+        return { id: 1, type: "normal", tabs: [tab] };
+      },
+    },
+  };
+  const dispatcher = createRpcDispatcher(api, { clock: () => now });
+  now = 20;
+  return {
+    events, tab, reloaded,
+    tick: () => ++now,
+    onLookup(fn) { onLookup = fn; },
+    run(extra = {}) {
+      return dispatcher.handleRequest({
+        v: PROTOCOL_VERSION, id: "reload", type: "tab_control",
+        action: "reload_tab", active_since_ms: 15, ...extra,
+      });
+    },
+  };
+}
+
+test("a tab change or worker restart invalidates an earlier input, even after switching back", async () => {
+  for (const change of [
+    ({ events }) => { events.activate({ tabId: 55 }); events.activate({ tabId: 12 }); },
+    ({ events }) => events.replace(12, 11),
+    ({ events }) => events.attach(12),
+    ({ events }) => { events.focus(2); events.focus(1); },
+    ({ events, tab }) => events.update(12, { status: "loading" }, tab),
+    ({ events, tab }) => events.update(12, { url: tab.url + "#next" }, tab),
+    ({ onLookup, events }) => onLookup(() => events.activate({ tabId: 99 })),
+  ]) {
+    const f = tabContinuityFixture();
+    change(f);
+    const out = await f.run();
+    assert.equal(out.error?.code, "user_takeover");
+    assert.equal(Boolean(out.error.stale), false);
+    assert.deepEqual(f.reloaded, []);
+    f.onLookup(null);
+    assert.equal((await f.run({ active_since_ms: f.tick() })).ok, true);
+    assert.deepEqual(f.reloaded, [12]);
+  }
+});
+
+test("current-tab actions reject a stale, invalid, pending or mismatched target", async () => {
+  const f = tabContinuityFixture();
+  for (const active_since_ms of [0, 10, 21, -25, 15.5, "15", null]) {
+    assert.equal((await f.run({ active_since_ms })).error?.code, "user_takeover");
+  }
+  assert.equal((await f.run({ tab_id: 14 })).error?.code, "user_takeover");
+  assert.equal((await f.run({ page_since_ms: 11 })).error?.code, "user_takeover");
+  f.tab.pendingUrl = "https://example.org/";
+  assert.equal((await f.run()).error?.code, "user_takeover");
+  assert.deepEqual(f.reloaded, []);
+});
+
+test("background loads do not cancel input and an in-tab navigation cannot rebase activation", async () => {
+  const f = tabContinuityFixture();
+  f.events.update(77, { status: "loading" }, { active: false });
+  assert.equal((await f.run()).ok, true);
+  f.events.update(12, { status: "loading" }, f.tab);
+  assert.equal((await f.run({ page_since_ms: f.tick() })).ok, true);
+  f.events.activate({ tabId: 77 });
+  assert.equal((await f.run({ page_since_ms: f.tick() })).error?.code, "user_takeover");
+  assert.deepEqual(f.reloaded, [12, 12]);
 });

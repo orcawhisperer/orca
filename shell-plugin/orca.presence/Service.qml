@@ -35,7 +35,7 @@ Item {
         loaded: presenceStore.stateLoaded, seq: presenceStore.seq,
         bundle: String(Qt.resolvedUrl(".")).split("/").slice(-2, -1).join(""),
         mode: presenceStore.glowMode, preview: pill.previewing,
-        visible: pill.visualShown, screen: pill.activeScreenName,
+        visible: pill.visualShown, screen: pill.activeScreenName, guideVisible: guide.shown,
         glowWidth: pill.glowWidth, glowHeight: pill.glowHeight
       })
     }
@@ -47,6 +47,8 @@ Item {
     strings: translations
     shell: root.shell
   }
+
+  ControlGuide { id: guide; store: presenceStore }
 
   ApprovalOverlay {
     store: presenceStore

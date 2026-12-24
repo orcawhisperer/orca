@@ -7,6 +7,23 @@ use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+pub(crate) fn strip_provider_prefix(model_lower: &str) -> &str {
+    model_lower
+        .strip_prefix("anthropic/")
+        .or_else(|| model_lower.strip_prefix("openai/"))
+        .or_else(|| model_lower.strip_prefix("google/"))
+        .or_else(|| model_lower.strip_prefix("models/"))
+        .unwrap_or(model_lower)
+}
+
+/// https://aistudio.google.com/docs/pricing#gemini-3.8-flash
+/// Match the date of the recorded request in UTC. Reports may span both rates.
+pub(crate) fn discounted_flash_rate(model: &str, ts: &str) -> bool {
+    use chrono::{DateTime, Datelike, Utc};
+    strip_provider_prefix(&model.trim().to_ascii_lowercase()) == "gemini-3.8-flash"
+        && DateTime::parse_from_rfc3339(ts).is_ok_and(|date| date.with_timezone(&Utc).year() < 2027)
+}
+
 /// Per-model USD pricing rates (per 1,000,000 tokens and per native web search call).
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -35,21 +52,21 @@ pub struct ModelPricing {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct UsagePricing {
-    /// USD per 1,000,000 prompt tokens for Gemini Flash-Lite models (`*lite*`).
+    /// USD per 1,000,000 prompt tokens for Gemini 3.5 Flash-Lite.
     #[serde(alias = "flash_lite_prompt_per_1m")]
     pub gemini_flash_lite_prompt_per_1m: f64,
-    /// USD per 1,000,000 completion tokens for Gemini Flash-Lite models (`*lite*`).
+    /// USD per 1,000,000 completion tokens for Gemini 3.5 Flash-Lite.
     #[serde(alias = "flash_lite_completion_per_1m")]
     pub gemini_flash_lite_completion_per_1m: f64,
-    /// USD per 1,000,000 prompt tokens for standard Gemini Flash models (fallback).
+    /// USD per 1,000,000 prompt tokens for Gemini 3.8 Flash at the standard rate.
     #[serde(alias = "flash_prompt_per_1m")]
     pub gemini_flash_prompt_per_1m: f64,
-    /// USD per 1,000,000 completion tokens for standard Gemini Flash models (fallback).
+    /// USD per 1,000,000 completion tokens for Gemini 3.8 Flash at the standard rate.
     #[serde(alias = "flash_completion_per_1m")]
     pub gemini_flash_completion_per_1m: f64,
-    /// USD per 1,000,000 prompt tokens for Gemini Decisions models (`*decision*`).
+    /// USD per 1,000,000 prompt tokens for Gemini Decisions models.
     pub decision_prompt_per_1m: f64,
-    /// USD per 1,000,000 completion tokens for Gemini Decisions models (`*decision*`).
+    /// USD per 1,000,000 completion tokens for Gemini Decisions models.
     pub decision_completion_per_1m: f64,
     /// Fallback per-call USD estimate for Decisions API calls when token counts are absent.
     pub decision_per_call_fallback_usd: f64,
@@ -65,14 +82,19 @@ pub struct UsagePricing {
 impl Default for UsagePricing {
     fn default() -> Self {
         Self {
-            gemini_flash_lite_prompt_per_1m: 0.10,
-            gemini_flash_lite_completion_per_1m: 0.40,
-            gemini_flash_prompt_per_1m: 0.30,
-            gemini_flash_completion_per_1m: 2.50,
+            // Standard Gemini 3.5 Flash-Lite token rates, 24 Dec 2026.
+            // https://aistudio.google.com/docs/pricing#gemini-3.5-flash-lite
+            gemini_flash_lite_prompt_per_1m: 0.30,
+            gemini_flash_lite_completion_per_1m: 2.50,
+            // 3.8 Flash has a temporary half-price rate. The ledger uses the
+            // request timestamp to preserve past estimates across Jan 1, 2027.
+            gemini_flash_prompt_per_1m: 1.50,
+            gemini_flash_completion_per_1m: 7.50,
             decision_prompt_per_1m: 0.10,
-            decision_completion_per_1m: 0.40,
+            decision_completion_per_1m: 0.0,
             decision_per_call_fallback_usd: 0.00005,
-            web_search_per_call_usd: 0.0035,
+            // Per Google Search request beyond the shared free allowance.
+            web_search_per_call_usd: 0.014,
             screen_inspect_per_call_usd: 0.0004,
             pricing_overrides: BTreeMap::new(),
         }
@@ -86,9 +108,9 @@ pub enum WorkerSandboxMode {
     /// Auto-probe `bwrap` once; use `bwrap` when available. When unavailable, `JobMode::Execute`
     /// fails closed with `HarnessError::SandboxUnavailable`, while read-only `JobMode::Plan`
     /// logs a warning and falls back to direct execution with full env scrubbing.
-    #[default]
     Auto,
     /// Require unprivileged `bwrap` sandboxing; fail closed if `bwrap` is unavailable.
+    #[default]
     Bwrap,
     /// Disable `bwrap` wrapper (mandatory environment scrubbing still applies!).
     Off,
@@ -223,41 +245,38 @@ impl Config {
         self.brain.provider.unwrap_or_default()
     }
 
-    /// Returns `true` when `[brain].base_url` is unset/empty or points to `https://api.openai.com`
-    /// (without embedded credentials), meaning `OPENAI_API_KEY` is safe to auto-inherit for
-    /// `openai_compatible` when `[brain].api_key_env` is omitted.
-    pub fn brain_base_url_allows_default_openai_key(&self) -> bool {
-        let Some(raw) = self
-            .brain
+    fn selected_base_url(&self) -> Option<&str> {
+        self.brain
             .base_url
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
-        else {
-            return true;
-        };
-        url::Url::parse(raw).ok().is_some_and(|u| {
-            u.scheme().eq_ignore_ascii_case("https")
-                && u.username().is_empty()
-                && u.password().is_none()
-                && matches!(
-                    u.host(),
-                    Some(url::Host::Domain(domain))
-                        if domain.eq_ignore_ascii_case("api.openai.com")
-                )
-        })
     }
 
-    /// Returns the validated environment variable name to resolve the active brain API key from.
-    ///
-    /// Uses `[brain].api_key_env` when configured and valid; otherwise falls back to the active
-    /// provider's default environment variable (`GEMINI_API_KEY`, `ANTHROPIC_API_KEY`, or
-    /// `OPENAI_API_KEY`). For [`BrainProviderKind::OpenaiCompatible`] without an explicit
-    /// `[brain].api_key_env`, `OPENAI_API_KEY` is ONLY returned when `[brain].base_url` is
-    /// unset/empty or points to `https://api.openai.com` (never loopback or third-party hosts).
-    /// Returns `None` if an explicit non-empty `brain.api_key_env` fails strict ASCII
-    /// `[A-Z0-9_]+` validation or if `openai_compatible` targets a loopback/third-party host
-    /// without an explicit `api_key_env`.
+    /// Only provider-owned HTTPS origins may implicitly inherit a login key.
+    /// A custom gateway can explicitly opt into its own `brain.api_key_env`.
+    pub fn brain_base_url_allows_default_key(&self) -> bool {
+        match self.effective_brain_provider() {
+            BrainProviderKind::Gemini => self.selected_base_url().map_or_else(
+                || self.gemini.targets_google(),
+                |url| official_api(url, GOOGLE_API_HOST),
+            ),
+            BrainProviderKind::Anthropic => self
+                .selected_base_url()
+                .is_none_or(|url| official_api(url, "api.anthropic.com")),
+            BrainProviderKind::Openai | BrainProviderKind::OpenaiCompatible => {
+                self.brain_base_url_allows_default_openai_key()
+            }
+        }
+    }
+
+    pub fn brain_base_url_allows_default_openai_key(&self) -> bool {
+        self.selected_base_url()
+            .is_none_or(|url| official_api(url, "api.openai.com"))
+    }
+
+    /// An explicitly selected variable wins. Default environment variables
+    /// are reserved for the corresponding provider's own HTTPS origin.
     pub fn effective_brain_api_key_env(&self) -> Option<String> {
         if let Some(raw) = self.brain.api_key_env.as_deref() {
             let trimmed = raw.trim();
@@ -266,9 +285,7 @@ impl Config {
             }
         }
         let provider = self.effective_brain_provider();
-        if provider == BrainProviderKind::OpenaiCompatible
-            && !self.brain_base_url_allows_default_openai_key()
-        {
+        if !self.brain_base_url_allows_default_key() {
             return None;
         }
         Some(provider.default_api_key_env().to_string())
@@ -306,7 +323,20 @@ impl Config {
         {
             return Some(key.to_string());
         }
-        if self.effective_brain_provider() == BrainProviderKind::Gemini {
+        // Do not send a legacy key (including a resolved key file) to a
+        // new gateway, or silently bill another account if a named key is absent.
+        let same_gemini_endpoint = self.selected_base_url().is_none_or(|url| {
+            url.trim_end_matches('/') == self.gemini.api_base_url.trim().trim_end_matches('/')
+                || (self.gemini.targets_google() && official_api(url, GOOGLE_API_HOST))
+        });
+        if self.effective_brain_provider() == BrainProviderKind::Gemini
+            && self
+                .brain
+                .api_key_env
+                .as_deref()
+                .is_none_or(|name| name.trim().is_empty())
+            && same_gemini_endpoint
+        {
             return self
                 .gemini
                 .api_key
@@ -527,6 +557,7 @@ pub struct BrainConfig {
     pub model: Option<String>,
     /// Optional explicit API key (NEVER logged; when empty, resolved from `api_key_env` or the
     /// active provider's default env var).
+    #[serde(skip_serializing)]
     pub api_key: Option<String>,
     /// Optional custom environment variable name (strictly ASCII `[A-Z0-9_]+`, `<= 128` bytes)
     /// from which to read the brain API key when `api_key` is empty.
@@ -596,11 +627,15 @@ impl fmt::Debug for BrainConfig {
 #[serde(default)]
 pub struct GeminiConfig {
     /// Gemini API key (env `GEMINI_API_KEY` overrides config file; NEVER logged).
+    #[serde(skip_serializing)]
     pub api_key: Option<String>,
+    /// Explicit, owner-only, single-line key file for Google's own endpoint.
+    /// Read once at startup. Never exported into the process environment.
+    pub api_key_file: Option<PathBuf>,
     /// Gemini model identifier (validated against `/v1beta/models` at startup).
     pub model: String,
     /// Thinking level sent in `thinkingConfig` (default: `"MINIMAL"` for `gemini-3.5-flash-lite`;
-    /// use `"BUDGET_0"` for `gemini-3.8-flash` or `"NONE"` to omit `thinkingConfig`).
+    /// mapped to `"LOW"` for `gemini-3.8-flash`). Use `"NONE"` to omit `thinkingConfig`.
     pub thinking_level: String,
     /// Sliding short-term history window (number of user/assistant turn pairs).
     pub max_history_turns: usize,
@@ -619,17 +654,38 @@ pub struct GeminiConfig {
     /// Whether to include the active window title in prompts sent to Gemini (default: `false`).
     /// When `true`, titles are wrapped in `<untrusted_window_title>...</untrusted_window_title>`.
     pub send_window_title: bool,
-    /// Whether to include open app class names (no window titles) in prompts sent to Gemini (default: `true`).
+    /// Share workspace and active/open app classes for desktop tasks and Live setup (default: `false`).
     pub send_open_apps: bool,
     /// Optional allowlist of host/domain suffixes (e.g. `["github.com", "docs.rs"]`) that Gemini
     /// is permitted to open via `open_url` even if not explicitly spoken in the transcript.
     pub allowed_url_hosts: Vec<String>,
 }
 
+const GOOGLE_API_HOST: &str = "generativelanguage.googleapis.com";
+
+fn official_api(raw: &str, host: &str) -> bool {
+    url::Url::parse(raw.trim()).ok().is_some_and(|url| {
+        url.scheme() == "https"
+            && url.username().is_empty()
+            && url.password().is_none()
+            && url.host_str() == Some(host)
+            && url.port_or_known_default() == Some(443)
+            && url.query().is_none()
+            && url.fragment().is_none()
+    })
+}
+
+impl GeminiConfig {
+    pub fn targets_google(&self) -> bool {
+        official_api(&self.api_base_url, GOOGLE_API_HOST)
+    }
+}
+
 impl Default for GeminiConfig {
     fn default() -> Self {
         Self {
             api_key: None,
+            api_key_file: None,
             model: "gemini-3.5-flash-lite".to_string(),
             thinking_level: "MINIMAL".to_string(),
             max_history_turns: 6,
@@ -640,7 +696,7 @@ impl Default for GeminiConfig {
             api_base_url: "https://generativelanguage.googleapis.com".to_string(),
             system_prompt: None,
             send_window_title: false,
-            send_open_apps: true,
+            send_open_apps: false,
             allowed_url_hosts: Vec::new(),
         }
     }
@@ -671,7 +727,8 @@ impl fmt::Debug for GeminiConfig {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct DecisionsConfig {
-    /// Enable the Gemini Decisions API Tier-0.5 fast reflex, discourse refinement, and edit-veto gate.
+    /// Opt in to a separate Gemini endpoint for classification, even when
+    /// another provider handles ordinary conversation. Off by default.
     pub enabled: bool,
     /// Decisions API model identifier (default: `"gemini-decision-1"`).
     pub model: String,
@@ -691,7 +748,7 @@ pub struct DecisionsConfig {
 impl Default for DecisionsConfig {
     fn default() -> Self {
         Self {
-            enabled: true,
+            enabled: false,
             model: "gemini-decision-1".to_string(),
             timeout_ms: 1200,
             reflex_noul_threshold: 0.70,
@@ -907,6 +964,10 @@ pub struct WakeConfig {
     /// Defaults to `false` (push-to-talk only until a custom `hey_orca.onnx` exists
     /// and PipeWire echo-cancellation is configured).
     pub enabled: bool,
+    /// A voice or recording nearby can trigger the listener. Without this
+    /// separate opt-in, wake turns use on-device recognition and only answer
+    /// time and date questions. PTT and typing use the normal assistant.
+    pub full_assistant: bool,
     /// Directory containing ONNX models (`silero_vad.onnx`, `melspectrogram.onnx`, `embedding_model.onnx`, `hey_orca.onnx`).
     pub models_dir: PathBuf,
     /// Optional explicit path to `libonnxruntime.so` for `ort` dynamic loading.
@@ -934,6 +995,7 @@ impl Default for WakeConfig {
     fn default() -> Self {
         Self {
             enabled: false,
+            full_assistant: false,
             models_dir: default_models_dir(),
             ort_dylib_path: PathBuf::new(),
             wake_model: "hey_orca.onnx".to_string(),
@@ -951,6 +1013,10 @@ impl Default for WakeConfig {
 /// Set to `0` to keep the session permanently loaded in memory.
 pub const DEFAULT_TTS_IDLE_UNLOAD_SECS: u64 = 300;
 
+/// Four synthesis workers avoided contention on the x86-64 voice benchmark.
+/// Keep the original setting for Apple Silicon and other platforms.
+pub const DEFAULT_TTS_INTRA_THREADS: usize = if cfg!(target_arch = "x86_64") { 4 } else { 8 };
+
 fn default_tts_idle_unload_secs() -> u64 {
     DEFAULT_TTS_IDLE_UNLOAD_SECS
 }
@@ -958,7 +1024,7 @@ fn default_tts_idle_unload_secs() -> u64 {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct TtsConfig {
-    /// Preferred TTS engine: `"kokoro"`, `"piper"`, or `"noop"`.
+    /// Preferred TTS engine: `"kokoro"`, `"piper"`, `"espeak-ng"` or `"noop"`.
     pub engine: String,
     /// Directory containing TTS ONNX / voice model files.
     pub models_dir: PathBuf,
@@ -973,7 +1039,7 @@ pub struct TtsConfig {
     pub voice: String,
     /// Speaking rate multiplier (default: `1.05`).
     pub speed: f32,
-    /// ONNX intra-op thread count (8 tuned for Apple M1 Pro 8 Firestorm performance cores).
+    /// Kokoro ONNX intra-op workers (4 on x86-64, 8 elsewhere, bounded to 1..=16).
     pub intra_threads: usize,
     /// Idle timeout in seconds before unloading the Kokoro ONNX session to reclaim RAM
     /// (default: `300` = 5 minutes; `0` keeps the session permanently loaded).
@@ -983,6 +1049,12 @@ pub struct TtsConfig {
     pub piper_bin: String,
     /// Piper ONNX model filename inside `models_dir`.
     pub piper_model: String,
+}
+
+impl TtsConfig {
+    pub fn effective_intra_threads(&self) -> usize {
+        self.intra_threads.clamp(1, 16)
+    }
 }
 
 impl Default for TtsConfig {
@@ -995,7 +1067,7 @@ impl Default for TtsConfig {
             kokoro_voices: "voices-v1.0.bin".to_string(),
             voice: "af_heart".to_string(),
             speed: 1.05,
-            intra_threads: 8,
+            intra_threads: DEFAULT_TTS_INTRA_THREADS,
             idle_unload_secs: default_tts_idle_unload_secs(),
             piper_bin: "piper".to_string(),
             piper_model: "en_US-lessac-medium.onnx".to_string(),
@@ -1021,7 +1093,10 @@ impl Default for IpcConfig {
 #[serde(default)]
 pub struct LedgerConfig {
     pub db_path: PathBuf,
-    /// When true, sensitive grounding payloads (such as clipboard reads) are redacted from logs/ledger.
+    /// Store request and reply text in the turn ledger. This is independent
+    /// of explicitly saved memories or documents created by a tool.
+    pub save_turn_text: bool,
+    /// Stronger redaction and tool restrictions. Overrides save_turn_text.
     pub privacy_mode: bool,
     /// Automatic ledger retention window in days (default `30`; `0` = keep forever).
     pub retention_days: u32,
@@ -1031,6 +1106,7 @@ impl Default for LedgerConfig {
     fn default() -> Self {
         Self {
             db_path: default_ledger_db_path(),
+            save_turn_text: false,
             privacy_mode: false,
             retention_days: 30,
         }
@@ -1119,7 +1195,7 @@ pub struct JobsConfig {
     /// `~/.local/state/omarchy/agents/usage`).
     pub usage_dir: Option<PathBuf>,
     /// Kernel-enforced worker sandbox mode for delegated harnesses (`"auto"`, `"bwrap"`, or `"off"`).
-    /// Defaults to `"auto"` (uses `bwrap` when available; scrubs secrets unconditionally).
+    /// Defaults to `"bwrap"`. Planning also requires isolation unless explicitly configured otherwise.
     #[serde(default)]
     pub worker_sandbox: WorkerSandboxMode,
     /// Explicitly pass `orcad`'s `GEMINI_API_KEY` through to `agy` workers (default: `false`).
@@ -1167,7 +1243,7 @@ impl Default for JobsConfig {
             require_execute_approval: true,
             isolate_git_worktree: true,
             usage_dir: None,
-            worker_sandbox: WorkerSandboxMode::Auto,
+            worker_sandbox: WorkerSandboxMode::Bwrap,
             agy_pass_gemini_api_key: false,
             agy_gemini_api_key_env: None,
             claude_pass_anthropic_api_key: false,
@@ -1192,7 +1268,8 @@ impl JobsConfig {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct EventsConfig {
-    /// Enable non-intrusive crash triage A2UI drawer cards (never auto-runs paid jobs).
+    /// Opt into crash triage cards. With Decisions enabled, sanitized
+    /// crash metadata may be sent to Gemini for scoring.
     pub crash_triage_enabled: bool,
     /// Per-binary cooldown in seconds before showing another crash triage card (default: `300`).
     pub crash_cooldown_secs: u64,
@@ -1201,7 +1278,7 @@ pub struct EventsConfig {
 impl Default for EventsConfig {
     fn default() -> Self {
         Self {
-            crash_triage_enabled: true,
+            crash_triage_enabled: false,
             crash_cooldown_secs: 300,
         }
     }
@@ -1409,7 +1486,7 @@ pub struct DuplexConfig {
 impl Default for DuplexConfig {
     fn default() -> Self {
         Self {
-            auto_followup_on_question: true,
+            auto_followup_on_question: false,
             conversation_mode_default: false,
             followup_listen_timeout_ms: 8_000,
             speech_end_silence_ms: DEFAULT_SPEECH_END_SILENCE_MS,
@@ -1746,6 +1823,40 @@ pub const MIN_RUNTIME_LIVE_IDLE_TIMEOUT_SECS: u64 = 10;
 /// Maximum clamped idle teardown timeout (seconds) for a live cloud session.
 pub const MAX_RUNTIME_LIVE_IDLE_TIMEOUT_SECS: u64 = 300;
 
+/// Automatic context allowed for a tool-free, on-device answer in Local mode.
+/// Explicit lookups and one-use reviews have separate controls.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LocalMemoryScope {
+    /// No automatic context.
+    Off,
+    /// Only facts the user has pinned.
+    #[default]
+    Pinned,
+    /// Pinned facts and matching saved facts or project details.
+    Relevant,
+}
+
+impl LocalMemoryScope {
+    /// Maximum scope for ordinary chat under the current configuration.
+    /// Tool calls and chat-only questions can further restrict this.
+    pub fn effective(cfg: &Config, local_provider: bool) -> Self {
+        if !cfg.ledger.privacy_mode && cfg.runtime.mode == RuntimeMode::Local && local_provider {
+            cfg.runtime.local_memory
+        } else {
+            Self::Off
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Pinned => "pinned",
+            Self::Relevant => "relevant",
+        }
+    }
+}
+
 /// Live-switchable runtime mode and local/cloud-live settings under `[runtime]`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -1758,6 +1869,11 @@ pub struct RuntimeConfig {
     /// Local OpenAI-compatible model identifier used in [`RuntimeMode::Local`]
     /// (default: `"ollama/qwen3:8b"`).
     pub local_model: String,
+    /// Skip Ollama's optional thinking pass for ordinary, tool-free chat with
+    /// `ollama/qwen3:8b` in Local mode. Disable to use the server's default.
+    pub local_fast_answers: bool,
+    /// Saved facts automatically included in tool-free Local chat (default pinned only).
+    pub local_memory: LocalMemoryScope,
     /// Live-audio model identifier targeted in [`RuntimeMode::Cloud`]
     /// (default: `"gemini-4-live"`).
     pub live_model: String,
@@ -1780,6 +1896,8 @@ impl Default for RuntimeConfig {
             mode: RuntimeMode::Hybrid,
             local_base_url: DEFAULT_RUNTIME_LOCAL_BASE_URL.to_string(),
             local_model: DEFAULT_RUNTIME_LOCAL_MODEL.to_string(),
+            local_fast_answers: true,
+            local_memory: LocalMemoryScope::default(),
             live_model: DEFAULT_RUNTIME_LIVE_MODEL.to_string(),
             live_voice: DEFAULT_RUNTIME_LIVE_VOICE.to_string(),
             live_thinking_level: DEFAULT_RUNTIME_LIVE_THINKING_LEVEL.to_string(),
@@ -2250,6 +2368,18 @@ pub enum RouterDecision {
     EscalateToLlm,
 }
 
+/// Construct one exact operation for the deterministic router.
+pub(crate) fn action(rule_id: &str, tool_name: &str, args: serde_json::Value) -> RouterDecision {
+    RouterDecision::Action {
+        rule_id: rule_id.to_string(),
+        tool_call: ToolCall {
+            name: tool_name.to_string(),
+            args,
+        },
+        reply_override: None,
+    }
+}
+
 /// Output of Superwhisper ASR (`src/asr.rs`).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct AsrResult {
@@ -2291,10 +2421,10 @@ pub enum TtsError {
     Io(#[from] std::io::Error),
 }
 
-/// Local neural TTS abstraction (`Kokoro-82M`, `Piper`, or `Noop` fallback).
+/// Local speech output engine.
 #[async_trait]
 pub trait TtsEngine: Send + Sync {
-    /// Engine identifier (`"kokoro"`, `"piper"`, `"noop"`).
+    /// Engine identifier (`"kokoro"`, `"piper"`, `"espeak-ng"`, `"noop"`).
     fn name(&self) -> &'static str;
     /// Output PCM sample rate in Hz (e.g. 24000 for Kokoro, 22050 for Piper).
     fn sample_rate_hz(&self) -> u32;
@@ -2370,6 +2500,83 @@ pub struct TurnRecord {
     pub decision_json: Option<String>,
     #[serde(default)]
     pub decision_ms: Option<i64>,
+}
+
+impl TurnRecord {
+    /// Retain route, usage, timing and outcomes without a second searchable
+    /// copy of the user's personal data. Shared by text, voice and Live.
+    pub fn omit_private_content(&mut self) {
+        self.user_feedback = None;
+        self.correction_note = None;
+        // Keep a receipt (time, route, tool, outcome, usage), not a second
+        // copy of the preference or a way to recall it after deletion.
+        self.transcript_raw = "[private request]".to_owned();
+        self.reply_text = None;
+        self.active_window_title = None;
+        self.active_window_class = None;
+        self.active_workspace = None;
+        self.open_apps.clear();
+        self.decision_json = None;
+        if self.error_text.is_some() {
+            self.error_text = Some("Private request failed.".to_owned());
+        }
+        for result in &mut self.tool_calls {
+            result.args = serde_json::json!({"redacted": true});
+            result.summary = if result.ok { "Completed." } else { "Failed." }.to_owned();
+            result.data = None;
+        }
+    }
+}
+
+/// Reasons a usage estimate needs more context than a currency amount.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CostNote {
+    Partial,
+    LiveAudioRate,
+}
+
+impl CostNote {
+    pub fn explanation(self) -> &'static str {
+        match self {
+            Self::Partial => "The estimate is incomplete because some usage or rates are missing.",
+            Self::LiveAudioRate => {
+                "The estimate uses audio rates for Live tokens without a media type."
+            }
+        }
+    }
+}
+
+/// Counts supplied by Live, never message text, transcripts or media.
+/// Missing modalities stay unclassified instead of becoming text tokens.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LiveTokenBreakdown {
+    pub input_text: u64,
+    pub input_audio: u64,
+    pub input_visual: u64,
+    pub output_text: u64,
+    pub output_audio: u64,
+}
+
+impl LiveTokenBreakdown {
+    pub fn input_count(self) -> u64 {
+        self.input_text
+            .saturating_add(self.input_audio)
+            .saturating_add(self.input_visual)
+    }
+
+    pub fn output_count(self) -> u64 {
+        self.output_text.saturating_add(self.output_audio)
+    }
+
+    pub(crate) fn accumulate(&mut self, other: Self) {
+        self.input_text = self.input_text.saturating_add(other.input_text);
+        self.input_audio = self.input_audio.saturating_add(other.input_audio);
+        self.input_visual = self.input_visual.saturating_add(other.input_visual);
+        self.output_text = self.output_text.saturating_add(other.output_text);
+        self.output_audio = self.output_audio.saturating_add(other.output_audio);
+    }
 }
 
 /// Optional prompt-caching and native web-search billing telemetry persisted alongside a turn.
@@ -2759,6 +2966,9 @@ pub struct JobDetail {
     /// Bounded unified diff preview (`<= 8 KB`) for isolated git worktree review cards.
     #[serde(default)]
     pub diff_preview: Option<String>,
+    /// The reviewed checkout and repository revision, absent on legacy or failed inspections.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review_id: Option<String>,
     /// Isolated temporary worktree directory (strictly under `~/.local/state/orca/worktrees/`).
     #[serde(default)]
     pub worktree_path: Option<String>,
@@ -2951,6 +3161,22 @@ mod tests {
         assert!(!is_valid_env_var_name("BAD=VALUE"));
         assert!(!is_valid_env_var_name("BAD SPACE"));
         assert!(!is_valid_env_var_name(&"A".repeat(129)));
+    }
+
+    #[test]
+    fn tts_threads_are_bounded_without_overwriting_explicit_values() {
+        #[cfg(target_arch = "x86_64")]
+        assert_eq!(TtsConfig::default().intra_threads, 4);
+        #[cfg(not(target_arch = "x86_64"))]
+        assert_eq!(TtsConfig::default().intra_threads, 8);
+        for (n, want) in [(0, 1), (3, 3), (8, 8), (16, 16), (usize::MAX, 16)] {
+            let cfg = TtsConfig {
+                intra_threads: n,
+                ..TtsConfig::default()
+            };
+            assert_eq!(cfg.effective_intra_threads(), want);
+            assert_eq!(cfg.intra_threads, n);
+        }
     }
 
     #[test]

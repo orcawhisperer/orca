@@ -18,11 +18,13 @@ export const CAPABILITIES = Object.freeze([
   "badges",
   "inspect_badge",
   "indicator",
+  "guide_control",
   "extract_text",
   "media",
   "youtube_player_fullscreen",
   "focused_video_close",
   "tab_ops",
+  "active_input",
 ]);
 
 export const ERROR_CODES = Object.freeze({

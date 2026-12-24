@@ -33,6 +33,9 @@ use tracing::warn;
 
 use crate::harness::truncate_utf8_bytes;
 
+mod approval;
+pub use approval::{ApprovalIsolation, ReviewedWorkspace};
+
 /// Maximum unified diff preview size stored/displayed for review cards (8 KiB).
 pub const MAX_DIFF_PREVIEW_BYTES: usize = 8 * 1024;
 
@@ -108,6 +111,8 @@ pub struct WorktreeDiff {
     pub has_changes: bool,
     /// Immutable `git write-tree` SHA captured at review time (empty when `!has_changes`).
     pub diff_tree_sha: String,
+    /// Identifies the checkout, destination and exact Git objects under review.
+    pub review_id: String,
 }
 
 /// RAII cleanup guard for temporary `GIT_INDEX_FILE` snapshots.
@@ -420,6 +425,7 @@ pub fn compute_worktree_diff(
     let trusted_admin_dir = resolve_trusted_worktree_git_dir(repo_root, &canon_wt)?;
     let base_commit = resolve_base_commit(repo_root, &trusted_admin_dir, branch)?;
     let (tmp_idx, tree_sha) = build_snapshot_index_and_tree(&trusted_admin_dir, &canon_wt)?;
+    let review_id = review_identity(repo_root, &canon_wt, &base_commit, &tree_sha)?;
 
     let numstat_out = git_cmd_with_worktree_index(
         &trusted_admin_dir,
@@ -475,6 +481,7 @@ pub fn compute_worktree_diff(
             diff_preview: String::new(),
             has_changes: false,
             diff_tree_sha: String::new(),
+            review_id,
         });
     }
 
@@ -545,6 +552,7 @@ pub fn compute_worktree_diff(
         diff_preview,
         has_changes: true,
         diff_tree_sha: tree_sha,
+        review_id,
     })
 }
 
@@ -595,6 +603,96 @@ pub fn apply_worktree_tree_in_root(
     expected_tree_sha: Option<&str>,
     worktrees_root: &Path,
 ) -> Result<(), WorktreeError> {
+    apply_snapshot(
+        repo_root,
+        worktree_path,
+        branch,
+        expected_tree_sha,
+        worktrees_root,
+        None,
+    )
+}
+
+// A tree alone is insufficient. A moved checkout or a change in the
+// destination HEAD or diff base changes what the same patch would mean.
+fn review_identity(
+    repo: &Path,
+    wt: &Path,
+    base: &str,
+    tree: &str,
+) -> Result<String, WorktreeError> {
+    use std::os::unix::fs::MetadataExt;
+    let dst = fs::metadata(repo)?;
+    let src = fs::metadata(wt)?;
+    let head = git_cmd_in_repo(repo, &["rev-parse", "--verify", "HEAD"])?;
+    let commit = String::from_utf8_lossy(&head.stdout);
+    if !head.status.success() || !is_valid_git_sha(commit.trim()) {
+        return Err(WorktreeError::NoHeadCommit);
+    }
+    let input = format!(
+        "v1:{}:{}:{}:{}:{}:{base}:{tree}",
+        dst.dev(),
+        dst.ino(),
+        src.dev(),
+        src.ino(),
+        commit.trim()
+    );
+    Ok(crate::codec::sha256_hex(input.as_bytes()))
+}
+
+pub(crate) fn verify_pending_review(
+    repo: &Path,
+    wt: &Path,
+    branch: &str,
+    root: &Path,
+    expected: &str,
+) -> Result<(), WorktreeError> {
+    let path = verify_worktree_path_confined(wt, root)?;
+    validate_worktree_branch(branch)?;
+    let admin = resolve_trusted_worktree_git_dir(repo, &path)?;
+    let base = resolve_base_commit(repo, &admin, branch)?;
+    check_review(repo, &path, &admin, &base, None, expected)
+}
+
+fn check_review(
+    repo: &Path,
+    wt: &Path,
+    admin: &Path,
+    base: &str,
+    tree: Option<&str>,
+    expected: &str,
+) -> Result<(), WorktreeError> {
+    let (_index, live) = build_snapshot_index_and_tree(admin, wt)?;
+    if tree.is_some_and(|sha| live != sha) || review_identity(repo, wt, base, &live)? != expected {
+        return Err(WorktreeError::ApplyConflict(
+            "The checkout or destination changed after review. Refresh the review before continuing.".into(),
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) fn apply_reviewed_job(
+    repo: &Path,
+    wt: &Path,
+    branch: &str,
+    root: &Path,
+    tree: &str,
+    review: &str,
+) -> Result<(), WorktreeError> {
+    if !matches!(tree.len(), 40 | 64) || !is_valid_git_sha(tree) {
+        return Err(WorktreeError::UnsafePath("Missing reviewed tree.".into()));
+    }
+    apply_snapshot(repo, wt, branch, Some(tree), root, Some(review))
+}
+
+fn apply_snapshot(
+    repo_root: &Path,
+    worktree_path: &Path,
+    branch: &str,
+    expected_tree_sha: Option<&str>,
+    worktrees_root: &Path,
+    expected_review: Option<&str>,
+) -> Result<(), WorktreeError> {
     let canon_wt = verify_worktree_path_confined(worktree_path, worktrees_root)?;
     validate_worktree_branch(branch)?;
     if !canon_wt.is_dir() {
@@ -611,7 +709,19 @@ pub fn apply_worktree_tree_in_root(
     let trusted_admin_dir = resolve_trusted_worktree_git_dir(repo_root, &canon_wt)?;
     let base_commit = resolve_base_commit(repo_root, &trusted_admin_dir, branch)?;
 
-    // Prefer the exact persisted review tree SHA (zero review->apply TOCTOU).
+    // The job path must never fall back to mutable branch config or a live tree.
+    if let Some(review) = expected_review {
+        check_review(
+            repo_root,
+            &canon_wt,
+            &trusted_admin_dir,
+            &base_commit,
+            expected_tree_sha,
+            review,
+        )?;
+    }
+
+    // Prefer the exact persisted review tree SHA.
     let persisted_tree = expected_tree_sha
         .map(str::trim)
         .filter(|s| is_valid_git_sha(s))
@@ -645,6 +755,11 @@ pub fn apply_worktree_tree_in_root(
     }
 
     let patch_bytes = patch_out.stdout;
+    if expected_review.is_some() && patch_bytes.is_empty() {
+        return Err(WorktreeError::ApplyConflict(
+            "The reviewed patch is empty.".into(),
+        ));
+    }
 
     if patch_bytes.is_empty() {
         // Nothing changed — simply clean up the temporary worktree.

@@ -102,6 +102,7 @@ async fn job_output_taint_blocks_mutating_tools_and_second_order_delegation() {
             "x".repeat(6000)
         )),
         diff_preview: None,
+        review_id: None,
         worktree_path: None,
         worktree_branch: None,
     };
@@ -183,6 +184,7 @@ async fn delegate_task_downgrades_execute_without_edit_intent_and_control_job_wi
         steps: vec![],
         full_response: Some("All clear.".to_string()),
         diff_preview: None,
+        review_id: None,
         worktree_path: None,
         worktree_branch: None,
     };

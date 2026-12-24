@@ -413,9 +413,14 @@ fn resolve_sandbox_launch_plan(
                         "bwrap worker sandbox is unavailable on this host and execute-mode jobs fail closed under worker_sandbox='auto'; install bubblewrap (`bwrap`) or explicitly opt into `[jobs] worker_sandbox = \"off\"` in ~/.config/orca/config.toml"
                             .to_string(),
                     )),
+                    JobMode::Plan if !crate::proc::protected_files().is_empty() => {
+                        Err(HarnessError::SandboxUnavailable(
+                            "A configured provider key file requires Bubblewrap for background jobs. Install bwrap and try again.".into()
+                        ))
+                    }
                     JobMode::Plan => {
                         warn!(
-                            "bwrap worker sandbox unavailable on this host; falling back to direct read-only plan execution with full env scrubbing"
+                            "bwrap worker sandbox unavailable on this host; falling back to a direct plan without filesystem isolation, with environment scrubbing"
                         );
                         Ok(SandboxLaunchPlan::Direct)
                     }

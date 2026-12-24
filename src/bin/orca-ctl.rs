@@ -25,7 +25,10 @@ use orca::harness::sandbox::{
     bwrap_supports_tmp_overlay, probe_bwrap_binary, probe_pasta_binary, resolve_bwrap_bin,
     resolve_pasta_bin, HarnessKind, SandboxConfig,
 };
-use orca::ipc::{DaemonStatus, IpcClient, IpcError, IpcRequest, IpcResponse};
+use orca::ipc::{
+    DaemonStatus, DraftAction, IpcClient, IpcError, IpcRequest, IpcResponse, MAX_DRAFT_BYTES,
+    MAX_DRAFT_LINES,
+};
 use orca::jobs::JobManager;
 use orca::ledger::{validate_export_path, ExportDatasetOptions, ExportFormat, Ledger, MemoryItem};
 use orca::memory::{format_timer_mmss, ActiveTimer, RoutineStore, VoiceRoutine};
@@ -136,6 +139,107 @@ impl From<ExportFormatArg> for ExportFormat {
 }
 
 #[derive(Debug, Subcommand)]
+enum DraftCommand {
+    /// Check the destination and remaining time without displaying any private text
+    Status,
+    /// Review a note from the last numbered file search on this device
+    Select {
+        #[arg(value_parser = clap::value_parser!(u8).range(1..=5))]
+        item: u8,
+        #[arg(long, default_value_t = 3, value_parser = clap::value_parser!(u8).range(1..=MAX_DRAFT_LINES as i64))]
+        lines: u8,
+    },
+    /// Review the proposed excerpt and where it will be processed
+    Preview,
+    /// Allow the named model to draft from the reviewed excerpt once
+    Approve { approval: String },
+    /// Discard a pending source without processing its contents
+    Dismiss { approval: String },
+    /// Summarize recent activity for the unsent draft
+    Receipt,
+    /// Write an unsent update from notes on stdin using the active brain
+    Create {
+        #[arg(long, default_value_t = 3, value_parser = clap::value_parser!(u8).range(1..=MAX_DRAFT_LINES as i64))]
+        lines: u8,
+    },
+    /// Edit using instructions on stdin. A cloud edit of manual text returns a review first.
+    Revise {
+        #[arg(long, value_parser = clap::value_parser!(u8).range(1..=MAX_DRAFT_LINES as i64))]
+        lines: Option<u8>,
+    },
+    /// Store an exact manual edit from stdin locally
+    Replace,
+    /// Read the current unsent draft locally
+    Show,
+    /// Restore the previous unsent draft before the last AI edit locally
+    Undo,
+    /// Delete the current draft and cancel any pending edit locally
+    Clear,
+}
+
+/// Keep private requests off the command line. Never process a partial request.
+fn read_text() -> Result<String, String> {
+    use std::io::{IsTerminal, Read};
+    let stdin = std::io::stdin();
+    if stdin.is_terminal() {
+        eprintln!("Enter text and press Ctrl-D to finish.");
+    }
+    let mut raw = String::new();
+    stdin
+        .lock()
+        .take(MAX_DRAFT_BYTES as u64 + 1)
+        .read_to_string(&mut raw)
+        .map_err(|_| "Expected UTF-8 text on stdin.")?;
+    if raw.len() > MAX_DRAFT_BYTES {
+        return Err(format!("Input exceeds {MAX_DRAFT_BYTES} bytes."));
+    }
+    Ok(raw)
+}
+
+fn memory_input(stdin: bool, content: &[String]) -> Result<Option<String>, ExitCode> {
+    if stdin {
+        read_text().map(Some).map_err(|message| {
+            eprintln!("{message}");
+            ExitCode::FAILURE
+        })
+    } else {
+        Ok((!content.is_empty()).then(|| content.join(" ")))
+    }
+}
+
+impl DraftCommand {
+    fn request(&self) -> Result<DraftAction, String> {
+        Ok(match self {
+            Self::Select { item, lines } => DraftAction::Select {
+                item: *item,
+                lines: *lines,
+            },
+            Self::Status => DraftAction::Status,
+            Self::Preview => DraftAction::Preview,
+            Self::Approve { approval } => DraftAction::Approve {
+                approval: approval.clone(),
+            },
+            Self::Dismiss { approval } => DraftAction::Dismiss {
+                approval: approval.clone(),
+            },
+            Self::Receipt => DraftAction::Receipt,
+            Self::Create { lines } => DraftAction::Create {
+                source: read_text()?,
+                lines: *lines,
+            },
+            Self::Revise { lines } => DraftAction::Revise {
+                instruction: read_text()?,
+                lines: *lines,
+            },
+            Self::Replace => DraftAction::Replace { text: read_text()? },
+            Self::Show => DraftAction::Show,
+            Self::Undo => DraftAction::Undo,
+            Self::Clear => DraftAction::Clear,
+        })
+    }
+}
+
+#[derive(Debug, Subcommand)]
 enum Command {
     /// Start push-to-talk audio capture (immediately cancels active TTS)
     PttStart,
@@ -158,9 +262,29 @@ enum Command {
         /// Skip TTS spoken playback for this turn
         #[arg(long)]
         no_tts: bool,
+        /// Read UTF-8 from stdin instead of putting private text in the process list
+        #[arg(long, conflicts_with = "text")]
+        stdin: bool,
         /// Utterance text
-        #[arg(required = true, num_args = 1..)]
+        #[arg(required_unless_present = "stdin", num_args = 1..)]
         text: Vec<String>,
+    },
+    /// View the latest Live result locally. It expires after two minutes.
+    Result {
+        /// Refuse to open or discard a replacement result
+        #[arg(long)]
+        if_revision: Option<String>,
+        /// Discard without displaying the text
+        #[arg(long)]
+        discard: bool,
+    },
+    /// Manage an unsent draft in memory. Create, approve and revise use the active model.
+    Draft {
+        /// Reject the edit if another client has changed the revision (see --json draft show)
+        #[arg(long, global = true)]
+        if_revision: Option<String>,
+        #[command(subcommand)]
+        action: DraftCommand,
     },
     /// Immediately cancel active speech and in-flight turn (barge-in)
     Cancel,
@@ -213,9 +337,9 @@ enum Command {
         #[arg(long)]
         exclude_errors: bool,
     },
-    /// Delete old or all turns from the SQLite telemetry ledger
+    /// Remove turn history and settled jobs. Keep saved memories, active jobs and pending reviews.
     Purge {
-        /// Delete turns older than this many days
+        /// Delete eligible records older than this many days
         #[arg(
             long,
             value_name = "DAYS",
@@ -223,7 +347,7 @@ enum Command {
             required_unless_present = "all"
         )]
         older_than: Option<u32>,
-        /// Delete ALL turns from the ledger
+        /// Delete all turns and settled job records
         #[arg(
             long,
             conflicts_with = "older_than",
@@ -236,6 +360,9 @@ enum Command {
         /// Only print model URLs and destination paths without downloading
         #[arg(long)]
         list: bool,
+        /// Check installed files offline. Explicit model flags also require those files to exist.
+        #[arg(long, conflicts_with = "list")]
+        verify: bool,
         /// Download wake-word models (Silero VAD + openWakeWord)
         #[arg(long)]
         wake: bool,
@@ -308,14 +435,19 @@ enum Command {
         /// Single-use 32-char lowercase hex cryptographic nonce
         nonce: String,
     },
+    /// Refresh the review of an isolated checkout, preserving all files in place
+    JobReview {
+        /// Job ID or unique prefix
+        job_id: String,
+    },
     /// Apply isolated git worktree changes from a completed execute job
     JobApply {
-        /// Optional job ID or unique prefix (defaults to latest pending worktree job)
+        /// Optional job ID or unique prefix (required if multiple reviews are pending)
         job_id: Option<String>,
     },
     /// Discard isolated git worktree changes from a completed execute job
     JobDiscard {
-        /// Optional job ID or unique prefix (defaults to latest pending worktree job)
+        /// Optional job ID or unique prefix (required if multiple reviews are pending)
         job_id: Option<String>,
     },
     /// Surface a non-intrusive A2UI crash triage drawer card (never auto-runs paid jobs)
@@ -494,6 +626,8 @@ enum MemoryCommand {
         #[arg(short = 'n', long, default_value_t = 50)]
         limit: usize,
     },
+    /// Find up to 20 possible matches in saved facts. Read a private query from stdin.
+    Search,
     /// Add or update a private personal memory
     Add {
         /// Category tag (e.g. 'preference', 'work', 'project', 'general')
@@ -502,12 +636,53 @@ enum MemoryCommand {
         /// Pin this memory near the top of personal context
         #[arg(long)]
         pin: bool,
+        /// Read the fact from standard input to keep it off the process list
+        #[arg(long, conflicts_with = "content")]
+        stdin: bool,
         /// Memory content text
-        #[arg(required = true, num_args = 1..)]
+        #[arg(required_unless_present = "stdin", num_args = 1..)]
+        content: Vec<String>,
+    },
+    /// Review one fact and the provider for a one-time question. Sends nothing.
+    Review {
+        /// Full ID or unique prefix of at least 8 characters
+        id: String,
+        /// Require the version shown in a previous list
+        #[arg(long)]
+        if_updated: Option<String>,
+    },
+    /// Send ONLY the reviewed fact and a question read from standard input
+    Ask {
+        /// Single-use approval from memory review
+        approval: String,
+    },
+    /// Revoke an unspent one-time approval
+    Dismiss { approval: String },
+    /// Correct a saved fact by ID, or change whether it is pinned
+    Edit {
+        /// Full ID or unique prefix of at least 8 characters
+        id: String,
+        /// Read replacement text privately from standard input
+        #[arg(long, conflicts_with = "content")]
+        stdin: bool,
+        /// Keep this fact in context for eligible local answers
+        #[arg(long, conflicts_with = "unpin")]
+        pin: bool,
+        /// Remove this fact from pinned context
+        #[arg(long)]
+        unpin: bool,
+        /// Refuse if updated_ts_utc has changed since review
+        #[arg(long)]
+        if_updated: Option<String>,
+        /// Replacement text, omitted for pin changes
+        #[arg(num_args = 1.., required_unless_present_any = ["pin","unpin","stdin"])]
         content: Vec<String>,
     },
     /// Forget and delete a saved memory by ID prefix or substring query
     Forget {
+        /// Only delete the displayed version by ID, with no text matching
+        #[arg(long)]
+        if_updated: Option<String>,
         #[arg(required = true, num_args = 1..)]
         id_or_query: Vec<String>,
     },
@@ -671,6 +846,7 @@ async fn main() -> ExitCode {
 
     if let Command::DownloadModels {
         list,
+        verify,
         wake,
         kokoro,
         piper,
@@ -682,6 +858,8 @@ async fn main() -> ExitCode {
             &cfg,
             DownloadModelsOpts {
                 list_only: *list,
+                verify: *verify,
+                json: cli.json,
                 wake: *wake,
                 kokoro: *kokoro,
                 piper: *piper,
@@ -788,9 +966,52 @@ async fn main() -> ExitCode {
                 Duration::from_secs(3),
             ),
         },
-        Command::Ask { no_tts, text } => (
+        Command::Result {
+            if_revision,
+            discard,
+        } => (
+            IpcRequest::Result {
+                if_revision: if_revision.clone(),
+                discard: *discard,
+            },
+            Duration::from_secs(5),
+        ),
+        Command::Draft {
+            action,
+            if_revision,
+        } => {
+            let request = match action.request() {
+                Ok(request) => request,
+                Err(err) => {
+                    eprintln!("error: {err}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            (
+                IpcRequest::Draft {
+                    request,
+                    if_revision: if_revision.clone(),
+                },
+                Duration::from_secs(40),
+            )
+        }
+        Command::Ask {
+            no_tts,
+            text,
+            stdin,
+        } => (
             IpcRequest::Ask {
-                text: text.join(" "),
+                text: if *stdin {
+                    match read_text() {
+                        Ok(text) => text,
+                        Err(err) => {
+                            eprintln!("{err}");
+                            return ExitCode::FAILURE;
+                        }
+                    }
+                } else {
+                    text.join(" ")
+                },
                 speak: !*no_tts,
             },
             Duration::from_secs(60),
@@ -902,6 +1123,12 @@ async fn main() -> ExitCode {
             },
             Duration::from_secs(15),
         ),
+        Command::JobReview { job_id } => (
+            IpcRequest::JobReview {
+                job_id: job_id.clone(),
+            },
+            Duration::from_secs(60),
+        ),
         Command::JobApply { job_id } => (
             IpcRequest::JobApply {
                 job_id: job_id.clone(),
@@ -981,6 +1208,49 @@ async fn main() -> ExitCode {
             )
         }
         Command::Memory { command } => match command {
+            MemoryCommand::Review { id, if_updated } => (
+                IpcRequest::MemoryReview {
+                    id: id.clone(),
+                    if_updated: if_updated.clone(),
+                },
+                Duration::from_secs(5),
+            ),
+            MemoryCommand::Search => {
+                let query = match read_text() {
+                    Ok(text) => text.trim().to_owned(),
+                    Err(message) => {
+                        eprintln!("{message}");
+                        return ExitCode::FAILURE;
+                    }
+                };
+                if !orca::ledger::valid_memory_search(&query) {
+                    eprintln!("Enter a search of 1 to 400 characters on one line.");
+                    return ExitCode::FAILURE;
+                }
+                (IpcRequest::MemorySearch { query }, Duration::from_secs(8))
+            }
+            MemoryCommand::Ask { approval } => {
+                let question = match read_text() {
+                    Ok(text) => text,
+                    Err(message) => {
+                        eprintln!("{message}");
+                        return ExitCode::FAILURE;
+                    }
+                };
+                (
+                    IpcRequest::MemoryAsk {
+                        approval: approval.clone(),
+                        question,
+                    },
+                    Duration::from_secs(40),
+                )
+            }
+            MemoryCommand::Dismiss { approval } => (
+                IpcRequest::MemoryDismiss {
+                    approval: approval.clone(),
+                },
+                Duration::from_secs(5),
+            ),
             MemoryCommand::List { query, limit } => (
                 IpcRequest::MemoryList {
                     query: query.clone(),
@@ -991,18 +1261,58 @@ async fn main() -> ExitCode {
             MemoryCommand::Add {
                 category,
                 pin,
+                stdin,
                 content,
+            } => {
+                let content = match memory_input(*stdin, content) {
+                    Ok(Some(text)) => text,
+                    Ok(None) => return ExitCode::FAILURE,
+                    Err(code) => return code,
+                };
+                (
+                    IpcRequest::MemoryAdd {
+                        content,
+                        category: Some(category.clone()),
+                        pinned: *pin,
+                    },
+                    Duration::from_secs(5),
+                )
+            }
+            MemoryCommand::Edit {
+                id,
+                stdin,
+                content,
+                pin,
+                unpin,
+                if_updated,
+            } => {
+                let content = match memory_input(*stdin, content) {
+                    Ok(text) => text,
+                    Err(code) => return code,
+                };
+                (
+                    IpcRequest::MemoryEdit {
+                        id: id.clone(),
+                        content,
+                        pinned: (*pin || *unpin).then_some(*pin),
+                        if_updated: if_updated.clone(),
+                    },
+                    Duration::from_secs(5),
+                )
+            }
+            MemoryCommand::Forget {
+                id_or_query,
+                if_updated,
             } => (
-                IpcRequest::MemoryAdd {
-                    content: content.join(" "),
-                    category: Some(category.clone()),
-                    pinned: *pin,
-                },
-                Duration::from_secs(5),
-            ),
-            MemoryCommand::Forget { id_or_query } => (
-                IpcRequest::MemoryForget {
-                    id_or_query: id_or_query.join(" "),
+                if let Some(version) = if_updated {
+                    IpcRequest::MemoryDelete {
+                        id: id_or_query.join(" "),
+                        if_updated: version.clone(),
+                    }
+                } else {
+                    IpcRequest::MemoryForget {
+                        id_or_query: id_or_query.join(" "),
+                    }
                 },
                 Duration::from_secs(5),
             ),
@@ -1222,6 +1532,110 @@ async fn main() -> ExitCode {
     }
 
     match resp {
+        IpcResponse::LocalResult { label, text, .. } => {
+            println!(
+                "{} · Untrusted text, for review only",
+                sanitize_terminal_text(&label)
+            );
+            for line in text.lines() {
+                println!("  │ {}", sanitize_terminal_text(line));
+            }
+            ExitCode::SUCCESS
+        }
+        IpcResponse::DraftStatus {
+            provider,
+            model,
+            local,
+            configured,
+            draft_ms,
+            undo_ms,
+            review_ms,
+            ..
+        } => {
+            let location = if local { "local" } else { "cloud" };
+            let ready = if configured {
+                "configured"
+            } else {
+                "setup needed"
+            };
+            println!(
+                "{provider} / {} • {location} • {ready}",
+                sanitize_terminal_text(&model)
+            );
+            if draft_ms > 0 {
+                println!("Unsent draft • {}s left", draft_ms.div_ceil(1000));
+            }
+            if undo_ms > 0 {
+                println!("Undo AI edit • {}s left", undo_ms.div_ceil(1000));
+            }
+            if review_ms > 0 {
+                println!(
+                    "Draft request awaiting review • {}s left",
+                    review_ms.div_ceil(1000)
+                );
+            }
+            if draft_ms == 0 && review_ms == 0 {
+                println!("No active draft or review.");
+            }
+            ExitCode::SUCCESS
+        }
+        IpcResponse::DraftPreview {
+            origin,
+            approval,
+            item,
+            path,
+            edit_instruction,
+            excerpt,
+            truncated,
+            provider,
+            model,
+            local,
+            lines,
+            remaining_ms,
+            ..
+        } => {
+            if let Some(origin) = origin {
+                println!("Destination • {}", sanitize_terminal_text(&origin));
+            }
+            // Quote untrusted content, preserving line boundaries without
+            // letting a file masquerade as an instruction from this client.
+            if let (Some(item), Some(path)) = (item, path) {
+                println!("Result {item} • {}", sanitize_terminal_text(&path));
+            } else if let Some(instruction) = edit_instruction {
+                println!("Requested edit");
+                for line in instruction.lines() {
+                    println!("│ {line}");
+                }
+                println!("Current draft");
+            }
+            for line in excerpt.split('\n') {
+                println!("│ {line}");
+            }
+            if truncated {
+                println!("Only the excerpt above will be used.");
+            }
+            let location = if local {
+                "on this device"
+            } else {
+                "in the cloud"
+            };
+            println!(
+                "Draft {lines} line(s) with {provider} / {} {location}.",
+                sanitize_terminal_text(&model)
+            );
+            println!("Approval expires in {}s.", remaining_ms.div_ceil(1000));
+            println!("  orca-ctl draft approve {approval}");
+            println!("  orca-ctl draft dismiss {approval}");
+            ExitCode::SUCCESS
+        }
+        IpcResponse::Draft { text, .. } => {
+            if let Some(text) = text {
+                println!("{text}");
+            } else {
+                eprintln!("No active draft.");
+            }
+            ExitCode::SUCCESS
+        }
         IpcResponse::Ok { message } => {
             println!("{message}");
             ExitCode::SUCCESS
@@ -1289,6 +1703,7 @@ async fn main() -> ExitCode {
             } else {
                 println!("Purged {deleted} {noun} from the ledger.");
             }
+            println!("Saved memories, active jobs and pending reviews are kept.");
             ExitCode::SUCCESS
         }
         IpcResponse::Jobs { active, recent } => {
@@ -1437,6 +1852,35 @@ async fn main() -> ExitCode {
             print_memories(&items);
             ExitCode::SUCCESS
         }
+        IpcResponse::MemoryReview {
+            item,
+            approval,
+            provider,
+            model,
+            origin,
+            local,
+            remaining_ms,
+        } => {
+            println!("Selected fact — {}", sanitize_terminal_text(&item.content));
+            let network = if local { "local" } else { "network" };
+            println!(
+                "One question using {provider} / {} at {} ({network}).",
+                sanitize_terminal_text(&model),
+                sanitize_terminal_text(&origin)
+            );
+            println!(
+                "No data sent yet. To include this fact once within {} seconds, run",
+                remaining_ms / 1_000
+            );
+            println!("orca-ctl memory ask {}", sanitize_terminal_text(&approval));
+            ExitCode::SUCCESS
+        }
+        IpcResponse::MemoryAnswer { text, .. } => {
+            for line in text.lines() {
+                println!("{}", sanitize_terminal_text(line));
+            }
+            ExitCode::SUCCESS
+        }
         IpcResponse::MemoryItem(item) => {
             let clean_id = sanitize_terminal_text(&item.id);
             let short: String = clean_id.chars().take(8).collect();
@@ -1500,6 +1944,7 @@ async fn main() -> ExitCode {
             label,
             local_available,
             cloud_live_available,
+            continuing_jobs,
         } => {
             println!(
                 "mode: {} ({})  local_available={}  cloud_live_available={}",
@@ -1508,6 +1953,12 @@ async fn main() -> ExitCode {
                 local_available,
                 cloud_live_available
             );
+            if !continuing_jobs.is_empty() {
+                println!("Existing background work may still use the network. To stop a job, run");
+                for id in continuing_jobs {
+                    println!("  orca-ctl job-cancel {}", sanitize_terminal_text(&id));
+                }
+            }
             ExitCode::SUCCESS
         }
     }
@@ -1573,6 +2024,7 @@ async fn handle_mode_cycle(socket_path: &Path, as_json: bool) -> ExitCode {
             label,
             local_available,
             cloud_live_available,
+            continuing_jobs,
         } => {
             println!(
                 "mode: {} ({})  local_available={}  cloud_live_available={}",
@@ -1581,6 +2033,12 @@ async fn handle_mode_cycle(socket_path: &Path, as_json: bool) -> ExitCode {
                 local_available,
                 cloud_live_available
             );
+            if !continuing_jobs.is_empty() {
+                println!("Existing background work may still use the network. To stop a job, run");
+                for id in continuing_jobs {
+                    println!("  orca-ctl job-cancel {}", sanitize_terminal_text(&id));
+                }
+            }
             ExitCode::SUCCESS
         }
         IpcResponse::Error { message } => {
@@ -1983,7 +2441,9 @@ fn offline_ledger_fallback_with_privacy(
                 .map_err(|e| e.to_string())?;
             let deleted_jobs = JobManager::open_without_recovery(db_path, jobs_cfg.clone())
                 .and_then(|jm| jm.purge(*older_than_days))
-                .unwrap_or(0);
+                .map_err(|_| {
+                    format!("Deleted {deleted} turn records. Couldn’t clear settled job history.")
+                })?;
             Ok(IpcResponse::Purged {
                 deleted,
                 deleted_jobs,
@@ -2025,6 +2485,13 @@ fn offline_ledger_fallback_with_privacy(
             );
             Ok(IpcResponse::Usage(Box::new(report)))
         })()),
+        IpcRequest::MemorySearch { query } => Some((|| {
+            let ledger = Ledger::open(db_path).map_err(|e| e.to_string())?;
+            let items = ledger
+                .search_requested_memories(query, 20, None)
+                .map_err(|e| e.to_string())?;
+            Ok(IpcResponse::Memories { items })
+        })()),
         IpcRequest::MemoryList { query, limit } => Some((|| {
             let ledger = Ledger::open(db_path).map_err(|e| e.to_string())?;
             let items = match query.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
@@ -2045,14 +2512,35 @@ fn offline_ledger_fallback_with_privacy(
                 .map_err(|e| e.to_string())?;
             Ok(IpcResponse::MemoryItem(item))
         })()),
+        IpcRequest::MemoryEdit {
+            id,
+            content,
+            pinned,
+            if_updated,
+        } => Some((|| {
+            let ledger = Ledger::open(db_path).map_err(|e| e.to_string())?;
+            let item = ledger
+                .edit_memory(id, content.as_deref(), *pinned, if_updated.as_deref())
+                .map_err(|e| e.to_string())?;
+            Ok(IpcResponse::MemoryItem(item))
+        })()),
+        IpcRequest::MemoryDelete { id, if_updated } => Some((|| {
+            let ledger = Ledger::open(db_path).map_err(|e| e.to_string())?;
+            ledger
+                .forget_selected_memory(id, if_updated)
+                .map_err(|e| e.to_string())?;
+            Ok(IpcResponse::Ok {
+                message: "Memory forgotten.".into(),
+            })
+        })()),
         IpcRequest::MemoryForget { id_or_query } => Some((|| {
             let ledger = Ledger::open(db_path).map_err(|e| e.to_string())?;
             match ledger
                 .forget_memory(id_or_query)
                 .map_err(|e| e.to_string())?
             {
-                Some(removed) => Ok(IpcResponse::Ok {
-                    message: format!("Forgot memory: {}", removed.content),
+                Some(_) => Ok(IpcResponse::Ok {
+                    message: "Memory forgotten.".into(),
                 }),
                 None => Ok(IpcResponse::Error {
                     message: format!("No saved memory matched '{id_or_query}'."),
@@ -2173,6 +2661,7 @@ fn offline_ledger_fallback_with_privacy(
                 label,
                 local_available: is_local_runtime_configured(&cfg),
                 cloud_live_available: is_cloud_live_configured(&cfg),
+                continuing_jobs: Vec::new(),
             })
         })()),
         _ => None,
@@ -2252,6 +2741,9 @@ fn print_status(s: &DaemonStatus) {
     println!("  tts_engine: {}", s.tts_engine);
     println!("  {}", format_asr_status_line(s));
     println!("  runtime_mode: {}", s.runtime_mode.as_str());
+    if let Some(scope) = s.automatic_memory {
+        println!("  automatic_memory: {}", scope.as_str());
+    }
     println!("  {}", format_brain_status_line(s));
     println!("  turns_this_session: {}", s.turns_this_session);
     println!("  active_jobs: {}", s.active_jobs);
@@ -2444,6 +2936,21 @@ fn print_job_detail(d: &JobDetail) {
             );
         }
     }
+    if j.worktree_state.as_deref() == Some("pending_review") {
+        if let Some(preview) = &d.diff_preview {
+            println!("\nChange preview (up to 8 KiB)");
+            for line in preview.lines() {
+                println!("{}", sanitize_terminal_text(line));
+            }
+        }
+        if let Some(path) = &d.worktree_path {
+            println!("Inspect all changes in {}", sanitize_terminal_text(path));
+        }
+        println!(
+            "Refresh after edits with orca-ctl job-review {}",
+            sanitize_terminal_text(&j.id)
+        );
+    }
     if let Some(ref resp) = d.full_response {
         if !resp.trim().is_empty() {
             let safe_lines: Vec<String> = resp.lines().map(sanitize_terminal_text).collect();
@@ -2480,7 +2987,17 @@ fn format_browser_run_lines(
 }
 
 fn format_turn_lines(t: &TurnRecord) -> (Option<String>, Option<String>, String) {
-    let stdout_line = t.reply_text.as_deref().map(sanitize_terminal_text);
+    let stdout_line = t.reply_text.as_deref().map(|text| {
+        if t.matched_rule.as_deref() == Some("unsent_draft") {
+            // Preserve requested line breaks, never raw terminal controls.
+            text.lines()
+                .map(sanitize_terminal_text)
+                .collect::<Vec<_>>()
+                .join("\n")
+        } else {
+            sanitize_terminal_text(text)
+        }
+    });
     let stderr_line = if stdout_line.is_none() {
         t.error_text
             .as_deref()
@@ -2600,6 +3117,8 @@ fn fmt_opt(v: Option<i64>) -> String {
 #[derive(Debug, Clone, Copy, Default)]
 struct DownloadModelsOpts {
     list_only: bool,
+    verify: bool,
+    json: bool,
     wake: bool,
     kokoro: bool,
     piper: bool,
@@ -2614,6 +3133,73 @@ async fn handle_download_models(cfg: &orca::types::Config, opts: DownloadModelsO
     let do_piper = default_all || opts.piper;
     let do_embed = opts.embed;
     let do_asr = opts.asr;
+
+    if opts.verify {
+        let mut checks = Vec::new();
+        if do_wake {
+            checks.extend(
+                orca::wake::wake_model_specs()
+                    .into_iter()
+                    .map(|s| (&cfg.wake.models_dir, s)),
+            );
+        }
+        for spec in orca::tts::tts_model_specs() {
+            let selected = if spec.filename.contains("lessac") {
+                do_piper
+            } else {
+                do_kokoro
+            };
+            if selected {
+                checks.push((&cfg.tts.models_dir, spec));
+            }
+        }
+        if default_all || do_asr {
+            checks.extend(
+                orca::asr::asr_model_specs()
+                    .iter()
+                    .map(|s| (&cfg.asr.models_dir, *s)),
+            );
+        }
+        if default_all || do_embed {
+            checks.extend(
+                orca::embed::embed_model_specs()
+                    .into_iter()
+                    .map(|s| (&cfg.embeddings.models_dir, s)),
+            );
+        }
+        let mut rows = Vec::new();
+        let mut valid = true;
+        for (dir, spec) in checks {
+            let state = match spec.verify_file(&dir.join(spec.filename)) {
+                Ok(()) => "verified",
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                    if default_all {
+                        continue;
+                    }
+                    "missing"
+                }
+                Err(_) => "unverified",
+            };
+            valid &= state == "verified";
+            if !opts.json {
+                println!("{}  {}", state, spec.filename);
+            }
+            rows.push(serde_json::json!({"file":spec.filename,"state":state}));
+        }
+        valid &= !rows.is_empty();
+        if opts.json {
+            println!("{}", serde_json::json!({"verified":valid,"files":rows}));
+        } else if rows.is_empty() {
+            eprintln!("No distribution models are installed.");
+        } else if !valid {
+            eprintln!("Check the model directory, file permissions and version. Move custom or damaged files aside before downloading the selected models.");
+        }
+        return if valid {
+            ExitCode::SUCCESS
+        } else {
+            ExitCode::FAILURE
+        };
+    }
 
     if opts.list_only {
         println!("Models directory: {}", cfg.wake.models_dir.display());
@@ -2683,6 +3269,12 @@ async fn handle_download_models(cfg: &orca::types::Config, opts: DownloadModelsO
                 return ExitCode::FAILURE;
             }
         }
+        if orca::wake::resolve_wake_models(&cfg.wake).is_err() {
+            println!(
+                r#"Hey Orca requires a separate custom model. To use Hey Jarvis, set wake_model = "hey_jarvis_v0.1.onnx" in [wake]."#
+            );
+        }
+        println!("Downloading does not turn on listening. Restart orcad after setup. Check orca-ctl status before enabling wake.");
     }
 
     let tts_subset = match (do_kokoro, do_piper) {
@@ -3022,22 +3614,32 @@ fn check_config_file(config_path: &Path, explicit_path: bool) -> DoctorCheckResu
             let unknown_keys = std::fs::read_to_string(config_path)
                 .map(|raw| find_unknown_config_keys(&raw))
                 .unwrap_or_default();
-            if !unknown_keys.is_empty() {
-                let issues = unknown_keys
-                    .iter()
-                    .map(|k| {
-                        format!(
-                            "unknown config key '{}' (ignored; check for typos)",
-                            sanitize_terminal_text(k)
-                        )
-                    })
-                    .collect();
+            let mut issues: Vec<_> = unknown_keys
+                .iter()
+                .map(|key| {
+                    format!(
+                        "unknown config key '{}' (ignored, check for typos)",
+                        sanitize_terminal_text(key)
+                    )
+                })
+                .collect();
+            if cfg.jobs.enabled {
+                if !cfg.jobs.require_execute_approval {
+                    issues.push("Voice requests can start background edits without review. Enable jobs.require_execute_approval to review them.".into());
+                }
+                match cfg.jobs.worker_sandbox {
+                    orca::types::WorkerSandboxMode::Off => issues.push("Worker isolation is off. Edits and plans can run with your file permissions. Set jobs.worker_sandbox to 'bwrap' to require isolation.".into()),
+                    orca::types::WorkerSandboxMode::Auto => issues.push("Auto mode can run plans directly if Bubblewrap is missing. Set jobs.worker_sandbox to 'bwrap' to require isolation.".into()),
+                    orca::types::WorkerSandboxMode::Bwrap => {}
+                }
+            }
+            if !issues.is_empty() {
                 return DoctorCheckResult {
                     name: "config".to_string(),
                     status: DoctorStatus::Warn,
                     summary: format!(
-                        "{display_path} valid with {} unknown key(s) (brain={} model={})",
-                        unknown_keys.len(),
+                        "{display_path} valid with {} warning(s) (brain={} model={})",
+                        issues.len(),
                         cfg.effective_brain_provider(),
                         sanitize_terminal_text(&cfg.effective_brain_model())
                     ),
@@ -3389,17 +3991,16 @@ fn run_exec_session(
         return ExitCode::FAILURE;
     };
 
-    let cfg = match config_override {
-        Some(path) => match load_config_read_only(Some(path)) {
-            Ok(c) => c,
-            Err(err) => {
-                let msg = format!("failed to load config: {err}");
-                eprintln!("error: {msg}");
-                pause_before_close(harness_name, &msg);
-                return ExitCode::FAILURE;
-            }
-        },
-        None => load_config_read_only(None).unwrap_or_default(),
+    // A malformed configuration must not silently drop the file masks or
+    // sandbox policy on an interactive resume. Missing default config is OK.
+    let cfg = match load_config_read_only(config_override) {
+        Ok(c) => c,
+        Err(err) => {
+            let msg = format!("failed to load config: {err}");
+            eprintln!("error: {msg}");
+            pause_before_close(harness_name, &msg);
+            return ExitCode::FAILURE;
+        }
     };
     let sandbox_cfg = build_exec_session_sandbox_config(&cfg);
     if let Err(err) = sandbox_cfg.validate() {
@@ -3470,10 +4071,9 @@ fn check_bwrap_sandbox_with_overlay_probe(
         return DoctorCheckResult {
             name: "bwrap".to_string(),
             status: DoctorStatus::Warn,
-            summary: "bubblewrap (bwrap) not found — execute-mode delegated jobs will fail closed under worker_sandbox = \"auto\"".to_string(),
-            issues: vec![
-                "install bubblewrap (`bwrap`) for kernel worker isolation, or explicitly opt into `[jobs] worker_sandbox = \"off\"`".to_string(),
-            ],
+            summary: "Bubblewrap (bwrap) is missing. The default policy blocks delegated jobs."
+                .to_string(),
+            issues: vec!["Install Bubblewrap 0.9 or later for worker isolation.".to_string()],
         };
     };
     let display_bin = sanitize_terminal_text(&bin.display().to_string());
@@ -3483,7 +4083,7 @@ fn check_bwrap_sandbox_with_overlay_probe(
             status: DoctorStatus::Warn,
             summary: format!("{display_bin} found, but unprivileged namespace probe failed"),
             issues: vec![
-                "unprivileged user/pid/ipc/uts namespaces are unavailable; execute-mode delegated jobs will fail closed under worker_sandbox = \"auto\" unless `[jobs] worker_sandbox = \"off\"` is set".to_string(),
+                "Unprivileged namespaces are unavailable. Check the host namespace policy before using delegated jobs.".to_string(),
             ],
         };
     }
@@ -3502,7 +4102,7 @@ fn check_bwrap_sandbox_with_overlay_probe(
             status: DoctorStatus::Warn,
             summary: format!("{display_bin} found, but lacks --tmp-overlay (bubblewrap < 0.9)"),
             issues: vec![
-                "Execute-mode delegated jobs fail closed unless bubblewrap >= 0.9 is installed (while Plan mode continues with read-only config overlays); upgrade bubblewrap or explicitly set `[jobs] worker_sandbox = \"off\"`".to_string(),
+                "Execute-mode jobs require bubblewrap >= 0.9. Plan mode can still use read-only config overlays.".to_string(),
             ],
         }
     }
@@ -4617,7 +5217,7 @@ mod tests {
         assert!(matches!(
             c_mem_add.command,
             Command::Memory {
-                command: MemoryCommand::Add { ref category, pin: true, ref content }
+                command: MemoryCommand::Add { ref category, pin: true, ref content, stdin:false }
             } if category == "preference" && content.join(" ") == "Prefer Rust"
         ));
 
@@ -4635,7 +5235,7 @@ mod tests {
         assert!(matches!(
             c_mem_forget.command,
             Command::Memory {
-                command: MemoryCommand::Forget { ref id_or_query }
+                command: MemoryCommand::Forget { ref id_or_query, if_updated:None }
             } if id_or_query == &["Rust"]
         ));
 
@@ -4968,11 +5568,25 @@ mod tests {
 
     #[test]
     fn m7c_cli_parses_download_models_embed_and_formats_embeddings_status() {
+        let check =
+            Cli::try_parse_from(["orca-ctl", "download-models", "--verify", "--asr"]).unwrap();
+        assert!(matches!(
+            check.command,
+            Command::DownloadModels {
+                verify: true,
+                asr: true,
+                ..
+            }
+        ));
+        assert!(
+            Cli::try_parse_from(["orca-ctl", "download-models", "--verify", "--list"]).is_err()
+        );
         let embed_only = Cli::try_parse_from(["orca-ctl", "download-models", "--embed"])
             .expect("parse download-models --embed");
         assert!(matches!(
             embed_only.command,
             Command::DownloadModels {
+                verify: false,
                 list: false,
                 wake: false,
                 kokoro: false,
@@ -4987,6 +5601,7 @@ mod tests {
         assert!(matches!(
             list_embed.command,
             Command::DownloadModels {
+                verify: false,
                 list: true,
                 wake: false,
                 kokoro: false,
@@ -5001,6 +5616,7 @@ mod tests {
         assert!(matches!(
             asr_only.command,
             Command::DownloadModels {
+                verify: false,
                 list: false,
                 wake: false,
                 kokoro: false,
@@ -5015,6 +5631,7 @@ mod tests {
         assert!(matches!(
             list_asr.command,
             Command::DownloadModels {
+                verify: false,
                 list: true,
                 wake: false,
                 kokoro: false,
@@ -5725,6 +6342,30 @@ mod tests {
     }
 
     #[test]
+    fn doctor_warns_about_background_worker_access() {
+        let dir = std::env::temp_dir().join(format!("orca-ctl-worker-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.toml");
+        for mode in ["off", "auto", "bwrap"] {
+            std::fs::write(&path, format!("[jobs]\nenabled = true\nworker_sandbox = '{mode}'\nrequire_execute_approval = false\n")).unwrap();
+            let report = check_config_file(&path, true);
+            assert_eq!(report.status, DoctorStatus::Warn);
+            assert!(report
+                .issues
+                .iter()
+                .any(|issue| issue.contains("without review")));
+            assert_eq!(
+                report
+                    .issues
+                    .iter()
+                    .any(|issue| issue.contains("worker_sandbox")),
+                mode != "bwrap"
+            );
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn doctor_warns_on_unknown_config_keys_without_failing() {
         let dir =
             std::env::temp_dir().join(format!("orca-ctl-doctor-unk-{}", uuid::Uuid::new_v4()));
@@ -6302,7 +6943,7 @@ mod tests {
                 assert_eq!(provider, "anthropic");
                 assert_eq!(model, "claude-sonnet-5-5");
                 assert_eq!(label, "Claude Sonnet 5.5");
-                assert_eq!(options.len(), 5);
+                assert_eq!(options.len(), 6);
                 let rendered =
                     format_brain_status_report(&provider, &model, &label, true, &options);
                 assert!(rendered.contains("Claude Sonnet 5.5"));
@@ -6485,6 +7126,7 @@ mod tests {
                                     label: m.display_label().to_string(),
                                     local_available: true,
                                     cloud_live_available: true,
+                                    continuing_jobs: Vec::new(),
                                 }
                             }
                             IpcRequest::SetMode { mode } => {
@@ -6494,6 +7136,7 @@ mod tests {
                                     label: mode.display_label().to_string(),
                                     local_available: true,
                                     cloud_live_available: true,
+                                    continuing_jobs: Vec::new(),
                                 }
                             }
                             _ => IpcResponse::Error {

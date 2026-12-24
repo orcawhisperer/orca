@@ -1,3 +1,6 @@
+mod focus;
+pub use focus::{FocusTarget, BROWSER_CHANGED, FOCUS_CHANGED};
+
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -244,6 +247,42 @@ pub fn is_valid_submap_name(name: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
 }
 
+/// Never replace another app's submap, even on shutdown or when the
+/// dispatcher falls back to legacy syntax. Use the same socket for both
+/// requests. The non-JSON submap reply is stable across Hyprland versions.
+pub async fn hyprland_escape_submap(name: &str, enter: bool) -> Result<(), String> {
+    let path = hyprland_socket_path().ok_or_else(|| "No Hyprland socket".to_owned())?;
+    update_escape_submap(&path, name, enter).await
+}
+
+async fn update_escape_submap(path: &Path, name: &str, enter: bool) -> Result<(), String> {
+    if !is_valid_submap_name(name) || matches!(name, "default" | "reset") {
+        return Err("Invalid escape submap name".into());
+    }
+    let expected = if enter { "default" } else { name };
+    let target = if enter { name } else { "reset" };
+    let lua = hyprland_lua_dispatch_expr("submap", Some(target))
+        .ok_or_else(|| "Invalid escape submap".to_owned())?;
+    let mut error = "Submap unavailable".to_string();
+    for command in [
+        format!("dispatch {lua}"),
+        format!("dispatch submap {target}"),
+    ] {
+        let current = hyprland_request_on_path(path, "submap", Duration::from_millis(110)).await?;
+        if current.trim() != expected {
+            return Ok(());
+        }
+        match hyprland_request_on_path(path, &command, Duration::from_millis(145))
+            .await
+            .and_then(|resp| interpret_dispatch_response(&resp))
+        {
+            Ok(_) => return Ok(()),
+            Err(e) => error = e,
+        }
+    }
+    Err(error)
+}
+
 /// Switches Hyprland into a named submap (e.g. `"orca_active"`).
 pub async fn hyprland_set_submap(name: &str) -> Result<String, String> {
     let trimmed = name.trim();
@@ -456,6 +495,48 @@ mod tests {
             parse_clients_open_apps_json(clients),
             vec!["Alacritty".to_string(), "chromium".to_string()]
         );
+    }
+
+    #[tokio::test]
+    async fn escape_submap_preserves_user_key_modes_and_rechecks_on_fallback() {
+        let path = std::env::temp_dir().join(format!("orca-submap-{}.sock", uuid::Uuid::new_v4()));
+        let listener = UnixListener::bind(&path).unwrap();
+        let cases = [
+            ("submap", "resize\n"),  // don't enter
+            ("submap", "resize\n"),  // don't reset
+            ("submap", "default\n"), // idle cancel
+            ("submap", "default\n"),
+            (r#"dispatch hl.dsp.submap("orca_active")"#, "ok"),
+            ("submap", "orca_active\n"),
+            (r#"dispatch hl.dsp.submap("reset")"#, "unknown"),
+            ("submap", "user_map\n"), // changed before retry
+            ("submap", "orca_active\n"),
+            (r#"dispatch hl.dsp.submap("reset")"#, "unknown"),
+            ("submap", "orca_active\n"),
+            ("dispatch submap reset", "ok"),
+        ];
+        let server = tokio::spawn(async move {
+            for (expected, response) in cases {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut query = String::new();
+                stream.read_to_string(&mut query).await.unwrap();
+                assert_eq!(query, expected);
+                stream.write_all(response.as_bytes()).await.unwrap();
+            }
+        });
+        for name in ["default", "reset", "bad name"] {
+            assert!(update_escape_submap(&path, name, true).await.is_err());
+        }
+        for enter in [true, false, false, true, false, false] {
+            update_escape_submap(&path, "orca_active", enter)
+                .await
+                .unwrap();
+        }
+        timeout(Duration::from_secs(1), server)
+            .await
+            .unwrap()
+            .unwrap();
+        let _ = std::fs::remove_file(path);
     }
 
     #[tokio::test]

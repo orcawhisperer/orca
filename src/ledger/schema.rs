@@ -77,7 +77,8 @@ CREATE TABLE IF NOT EXISTS turns (
   -- Multi-provider prompt caching & native web search billing telemetry
   cache_read_tokens      INTEGER,
   cache_creation_tokens  INTEGER,
-  web_search_requests    INTEGER
+  web_search_requests    INTEGER,
+  live_token_counts      TEXT
 );
 
 CREATE INDEX IF NOT EXISTS idx_turns_ts_utc ON turns(ts_utc);
@@ -198,6 +199,10 @@ pub(super) const MIGRATION_COLUMNS: &[(&str, &str)] = &[
     (
         "web_search_requests",
         "ALTER TABLE turns ADD COLUMN web_search_requests INTEGER",
+    ),
+    (
+        "live_token_counts",
+        "ALTER TABLE turns ADD COLUMN live_token_counts TEXT",
     ),
 ];
 
@@ -488,7 +493,8 @@ pub(super) fn configure_and_migrate(
     // automatically on error), re-checking `user_version` inside the write lock so concurrent
     // openers never race on `ALTER TABLE` or backfill.
     let mut tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    if read_user_version(&tx)? < LEDGER_SCHEMA_VERSION {
+    let previous = read_user_version(&tx)?;
+    if previous < LEDGER_SCHEMA_VERSION {
         tx.execute_batch(SCHEMA_SQL)?;
         tx.execute_batch(
             "INSERT INTO memories_fts(memories_fts, rank) VALUES('secure-delete', 1);\
@@ -496,7 +502,11 @@ pub(super) fn configure_and_migrate(
         )?;
         ensure_discourse_columns(&tx)?;
         tx.execute_batch("CREATE INDEX IF NOT EXISTS idx_turns_thread_id ON turns(thread_id);")?;
-        backfill_fts_indexes(&mut tx)?;
+        // v2 adds only nullable numeric metadata. Avoid rewriting any
+        // existing v1 text or its search index during this upgrade.
+        if previous == 0 {
+            backfill_fts_indexes(&mut tx)?;
+        }
         tx.pragma_update(None, "user_version", LEDGER_SCHEMA_VERSION)?;
     } else if !ledger_schema_is_current(&tx)? {
         tx.execute_batch(SCHEMA_SQL)?;

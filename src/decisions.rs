@@ -391,7 +391,9 @@ impl TurnGateVerdict {
         cfg: &DecisionsConfig,
     ) -> Option<OsReflexAction> {
         let action = self.matched_safe_reflex(cfg)?;
-        if utterance_blocks_os_reflex(utterance, action) {
+        if utterance_blocks_os_reflex(utterance, action)
+            || !reflex_matches_request(utterance, action)
+        {
             return None;
         }
         Some(action)
@@ -447,6 +449,88 @@ impl TurnGateVerdict {
             fired_reflex,
         };
         serde_json::to_string(&summary).unwrap_or_else(|_| "{}".to_string())
+    }
+}
+
+/// Scores choose a candidate. They do not supply the user's permission or
+/// direction. Accept only a bounded request for the same operation.
+fn reflex_matches_request(input: &str, action: OsReflexAction) -> bool {
+    if crate::tool_policy::withholds_action(input) {
+        return false;
+    }
+    let words = crate::router_t0::strip_wake_prefix(input)
+        .trim()
+        .trim_end_matches(['.', '?', '!'])
+        .to_ascii_lowercase()
+        .replace('’', "'");
+    let mut text = words.trim();
+    while let Some(rest) = ["can you ", "could you ", "would you ", "please "]
+        .into_iter()
+        .find_map(|p| text.strip_prefix(p))
+    {
+        text = rest.trim_start();
+    }
+    let text = text.strip_suffix(" please").unwrap_or(text);
+    match action {
+        OsReflexAction::BrightnessUp => matches!(
+            text,
+            "brightness up"
+                | "make the screen brighter"
+                | "increase the brightness"
+                | "i can barely see the screen"
+                | "the screen is too dark"
+                | "my screen is too dark"
+        ),
+        OsReflexAction::BrightnessDown => matches!(
+            text,
+            "brightness down"
+                | "make the screen dimmer"
+                | "lower the brightness"
+                | "the screen is blinding me"
+                | "the screen is too bright"
+                | "my screen is too bright"
+        ),
+        OsReflexAction::VolumeUp => matches!(
+            text,
+            "volume up"
+                | "turn the volume up"
+                | "turn up the volume"
+                | "increase the volume"
+                | "turn up the sound"
+                | "the volume is too low"
+                | "it's too quiet in here"
+        ),
+        OsReflexAction::VolumeDown => matches!(
+            text,
+            "volume down"
+                | "turn the volume down"
+                | "turn down the volume"
+                | "lower the volume"
+                | "turn down the sound"
+                | "the volume is too high"
+                | "it's too loud in here"
+        ),
+        OsReflexAction::MuteToggle => matches!(
+            text,
+            "toggle mute" | "toggle the mute" | "silence everything"
+        ),
+        OsReflexAction::FocusBrowser | OsReflexAction::FocusTerminal => {
+            let app = if action == OsReflexAction::FocusBrowser {
+                "browser"
+            } else {
+                "terminal"
+            };
+            ["focus ", "switch to ", "take me to ", "bring up ", "show "]
+                .into_iter()
+                .any(|verb| {
+                    text.strip_prefix(verb).is_some_and(|tail| {
+                        tail.strip_prefix("my ")
+                            .or_else(|| tail.strip_prefix("the "))
+                            .unwrap_or(tail)
+                            == app
+                    })
+                })
+        }
     }
 }
 
@@ -1970,6 +2054,7 @@ mod tests {
         )
         .await;
         let cfg = DecisionsConfig {
+            enabled: true,
             model: "gemini-decision-2".into(),
             ..Default::default()
         };
@@ -2227,7 +2312,10 @@ mod tests {
         let (url, _rx) =
             spawn_mock_decisions_server("HTTP/1.1 200 OK", step_body, Duration::ZERO).await;
         let client = DecisionClient::with_base_url(
-            DecisionsConfig::default(),
+            DecisionsConfig {
+                enabled: true,
+                ..Default::default()
+            },
             Some("test-key-browser".to_string()),
             url,
         )
@@ -2267,7 +2355,10 @@ mod tests {
         let (ss_url, ss_rx) =
             spawn_mock_decisions_server("HTTP/1.1 200 OK", ss_body, Duration::ZERO).await;
         let ss_client = DecisionClient::with_base_url(
-            DecisionsConfig::default(),
+            DecisionsConfig {
+                enabled: true,
+                ..Default::default()
+            },
             Some("test-key-ss".to_string()),
             ss_url,
         )
@@ -2343,7 +2434,10 @@ mod tests {
     #[test]
     fn debug_redacts_api_key_completely() {
         let client = DecisionClient::with_base_url(
-            DecisionsConfig::default(),
+            DecisionsConfig {
+                enabled: true,
+                ..Default::default()
+            },
             Some("super-secret-decision-key-999".to_string()),
             "http://127.0.0.1:9999/v1beta/decisions",
         )
@@ -2383,7 +2477,10 @@ mod tests {
             spawn_mock_decisions_server("HTTP/1.1 200 OK", body, Duration::ZERO).await;
 
         let client = DecisionClient::with_base_url(
-            DecisionsConfig::default(),
+            DecisionsConfig {
+                enabled: true,
+                ..Default::default()
+            },
             Some("test-key-abc".to_string()),
             url,
         )
@@ -2425,6 +2522,7 @@ mod tests {
         )
         .await;
         let cfg = DecisionsConfig {
+            enabled: true,
             timeout_ms: 80,
             ..Default::default()
         };
@@ -2456,7 +2554,10 @@ mod tests {
         )
         .await;
         let client_400 = DecisionClient::with_base_url(
-            DecisionsConfig::default(),
+            DecisionsConfig {
+                enabled: true,
+                ..Default::default()
+            },
             Some("secret-400-key-xyz".to_string()),
             url_400,
         )
@@ -2605,7 +2706,10 @@ mod tests {
         let (url, req_rx) =
             spawn_mock_decisions_server("HTTP/1.1 200 OK", body, Duration::ZERO).await;
         let client = DecisionClient::with_base_url(
-            DecisionsConfig::default(),
+            DecisionsConfig {
+                enabled: true,
+                ..Default::default()
+            },
             Some("test-key-crash".to_string()),
             url,
         )
@@ -2850,7 +2954,10 @@ mod tests {
         let (url, req_rx) =
             spawn_mock_decisions_server("HTTP/1.1 200 OK", type_body, Duration::ZERO).await;
         let client = DecisionClient::with_base_url(
-            DecisionsConfig::default(),
+            DecisionsConfig {
+                enabled: true,
+                ..Default::default()
+            },
             Some("test-key-yt".to_string()),
             url,
         )
@@ -2884,9 +2991,15 @@ mod tests {
         .to_string();
         let (url_c, rx_c) =
             spawn_mock_decisions_server("HTTP/1.1 200 OK", click_body, Duration::ZERO).await;
-        let client_c =
-            DecisionClient::with_base_url(DecisionsConfig::default(), Some("k".into()), url_c)
-                .unwrap();
+        let client_c = DecisionClient::with_base_url(
+            DecisionsConfig {
+                enabled: true,
+                ..Default::default()
+            },
+            Some("k".into()),
+            url_c,
+        )
+        .unwrap();
         let v_click = client_c
             .evaluate_browser_step(&single_click_input, &CancellationToken::new())
             .await
@@ -2910,9 +3023,15 @@ mod tests {
         .to_string();
         let (url_s, rx_s) =
             spawn_mock_decisions_server("HTTP/1.1 200 OK", sel_body, Duration::ZERO).await;
-        let client_s =
-            DecisionClient::with_base_url(DecisionsConfig::default(), Some("k".into()), url_s)
-                .unwrap();
+        let client_s = DecisionClient::with_base_url(
+            DecisionsConfig {
+                enabled: true,
+                ..Default::default()
+            },
+            Some("k".into()),
+            url_s,
+        )
+        .unwrap();
         let v_sel = client_s
             .evaluate_browser_step(&single_select_input, &CancellationToken::new())
             .await
@@ -3063,6 +3182,39 @@ mod tests {
             make_verdict(OsReflexAction::FocusTerminal)
                 .matched_safe_reflex_for_utterance("take me to my terminal", &cfg),
             Some(OsReflexAction::FocusTerminal)
+        );
+    }
+
+    #[test]
+    fn a_high_score_cannot_choose_an_unrequested_desktop_effect() {
+        for text in [
+            "Why are soap bubbles round?",
+            "Could you explain volume up?",
+            "Turn up the volume, never mind",
+            "Turn the volume down",
+            "Don't turn up the volume",
+        ] {
+            assert!(
+                !reflex_matches_request(text, OsReflexAction::VolumeUp),
+                "{text}"
+            );
+        }
+        assert!(reflex_matches_request(
+            "Could you turn up the volume please?",
+            OsReflexAction::VolumeUp
+        ));
+        assert!(!reflex_matches_request(
+            "please switch to my browser",
+            OsReflexAction::FocusTerminal
+        ));
+        assert!(reflex_matches_request(
+            "please switch to my browser",
+            OsReflexAction::FocusBrowser
+        ));
+        assert!(
+            !DecisionClient::new(DecisionsConfig::default(), Some("fixture".into()))
+                .unwrap()
+                .is_available()
         );
     }
 
@@ -3219,6 +3371,7 @@ mod tests {
     async fn decision_client_trait_objects_match_inherent_verdicts() {
         // 0. Metadata and availability parity across &dyn TurnGate and &dyn AuxiliaryDecisionGate.
         let custom_cfg = DecisionsConfig {
+            enabled: true,
             model: "gemini-decision-1-test".to_string(),
             ..Default::default()
         };
@@ -3441,7 +3594,10 @@ mod tests {
 
         // 1. Non-loopback plaintext HTTP is rejected fail-closed.
         let bad_http = DecisionClient::with_base_url(
-            DecisionsConfig::default(),
+            DecisionsConfig {
+                enabled: true,
+                ..Default::default()
+            },
             Some("secret-decisions-key".to_string()),
             "http://remote-decisions.example/v1beta/decisions",
         );
@@ -3482,7 +3638,10 @@ mod tests {
         });
 
         let client = DecisionClient::with_base_url(
-            DecisionsConfig::default(),
+            DecisionsConfig {
+                enabled: true,
+                ..Default::default()
+            },
             Some("secret-decisions-redirect-key".to_string()),
             format!("http://{redirect_addr}/v1beta/decisions"),
         )

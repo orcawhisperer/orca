@@ -46,7 +46,7 @@ use orca::wake::{try_load_silero_vad, WakeController, WakeNotification};
 use daemon::bridges::{
     build_onnx_embedder_config, format_browser_activity_for_ui, spawn_background_embed_sync,
     DaemonAssistantBridge, DaemonBrowserApprovalRequester, DaemonBrowserBridge, DaemonFileBridge,
-    DaemonJobBridge, EmbedSyncRequest, PendingBrowserApprovals,
+    DaemonJobBridge, EmbedSyncQueue, EmbedSyncRequest, PendingBrowserApprovals,
 };
 use daemon::file_surfaces::{
     build_file_index_config, refresh_file_index_status_surface_if_active, to_ui_file_index_summary,
@@ -96,6 +96,7 @@ struct Cli {
 }
 
 struct BackgroundWorkers {
+    ptt_monitor: JoinHandle<()>,
     idle_reaper: JoinHandle<()>,
     asr_idle_reaper: JoinHandle<()>,
     file_reconcile: Option<JoinHandle<()>>,
@@ -111,8 +112,45 @@ struct BackgroundWorkers {
     browser_server: Option<JoinHandle<()>>,
 }
 
+fn main() -> ExitCode {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    configure_model_allocations();
+    run()
+}
+
+/// Repeated speech-model loads can raise glibc's adaptive mmap threshold,
+/// leaving large buffers in fragmented arenas even after the idle reaper
+/// unloads both sessions. Allow glibc to unmap them on release. Limit the
+/// setting to orcad and respect administrator/user allocator tuning.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+fn configure_model_allocations() {
+    // MALLOC_ARENA_MAX=2 in the systemd unit caps arena count only.
+    // glibc disables dynamic threshold adjustment for these four knobs.
+    if [
+        "MALLOC_MMAP_THRESHOLD_",
+        "MALLOC_MMAP_MAX_",
+        "MALLOC_TOP_PAD_",
+        "MALLOC_TRIM_THRESHOLD_",
+    ]
+    .iter()
+    .any(|name| std::env::var_os(name).is_some())
+        || std::env::var_os("GLIBC_TUNABLES").is_some_and(|s| {
+            s.to_string_lossy()
+                .split(':')
+                .any(|field| field.starts_with("glibc.malloc."))
+        })
+    {
+        return;
+    }
+    // SAFETY: Called before starting Tokio or any worker thread. Both
+    // arguments are integers. Failure preserves the system allocator policy.
+    unsafe {
+        libc::mallopt(libc::M_MMAP_THRESHOLD, 512 * 1024);
+    }
+}
+
 #[tokio::main]
-async fn main() -> ExitCode {
+async fn run() -> ExitCode {
     tracing_subscriber::fmt()
         .with_env_filter(
             EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("orca=info")),
@@ -216,7 +254,13 @@ async fn main() -> ExitCode {
     let runtime_mode_atomic = Arc::new(AtomicU8::new(cfg.runtime.mode.to_u8()));
 
     let decision_client = Arc::new(
-        match DecisionClient::new(cfg.decisions.clone(), cfg.gemini.api_key.clone()) {
+        match DecisionClient::new(
+            cfg.decisions.clone(),
+            cfg.gemini
+                .api_key
+                .clone()
+                .filter(|_| cfg.gemini.targets_google()),
+        ) {
             Ok(d) => d,
             Err(err) => {
                 warn!(error = %err, "Failed to initialize Decisions API client; running fail-open without Decisions");
@@ -309,7 +353,7 @@ async fn main() -> ExitCode {
         Err(err) => warn!(error = %err, "Could not check for abandoned push-to-talk recordings"),
     }
     let asr = AsrEngine::new(cfg.asr.clone());
-    let wake = WakeController::new(cfg.wake.clone(), cfg.audio.clone());
+    let wake = WakeController::new_with_asr(cfg.wake.clone(), cfg.audio.clone(), &asr);
     let (tts, tts_status_note) = create_tts_engine(&cfg.tts);
 
     let vad_session = try_load_silero_vad(&cfg.wake.models_dir, &cfg.wake.ort_dylib_path)
@@ -352,6 +396,7 @@ async fn main() -> ExitCode {
         },
         Some(&ledger),
     );
+    ui.set_wake_access(wake.active_model_name(), wake.full_assistant());
     {
         let initial_provider_id = brain_provider.provider_id();
         let initial_model_id = brain_provider.model_id();
@@ -428,7 +473,7 @@ async fn main() -> ExitCode {
     )));
     let embedder: Arc<dyn EmbeddingBackend> =
         Arc::clone(&embedder_onnx) as Arc<dyn EmbeddingBackend>;
-    let embed_sync_busy = Arc::new(AtomicBool::new(false));
+    let embed_sync_queue = Arc::new(EmbedSyncQueue::default());
 
     // Initialize local allowlist-first FileIndex (`~/.local/state/orca/file_index.db`, 0600);
     // fail-open with a warning if disabled or unavailable.
@@ -517,7 +562,7 @@ async fn main() -> ExitCode {
         ui: Arc::clone(&ui),
         embedder: Arc::clone(&embedder),
         max_embedded_memories: cfg.embeddings.max_embedded_memories,
-        embed_sync_busy: Arc::clone(&embed_sync_busy),
+        embed_sync_queue: Arc::clone(&embed_sync_queue),
         shutdown: shutdown.clone(),
         shutdown_cancel: Arc::clone(&shutdown_cancel),
     }));
@@ -534,6 +579,7 @@ async fn main() -> ExitCode {
     }
     if let Some(ref browser_mgr) = browser {
         actions = actions.with_browser_backend(Arc::new(DaemonBrowserBridge {
+            input_cancel: None,
             browser: browser_mgr.clone(),
             aux_decisions: Arc::clone(&aux_decisions),
             brain_runtime: Arc::clone(&brain_runtime),
@@ -574,6 +620,26 @@ async fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+
+    // Only the socket owner may restore and schedule timers.
+    let mut path = cfg.ledger.db_path.as_os_str().to_owned();
+    path.push(".timers.json");
+    let timer_file = PathBuf::from(path);
+    let private = cfg.ledger.privacy_mode;
+    let resume = timers.clone();
+    let fire = timer_fire_tx.clone();
+    match tokio::task::spawn_blocking(move || resume.resume(timer_file, private, fire)).await {
+        Ok(Ok(count)) if count > 0 => info!(count, "Resumed countdown timers"),
+        Ok(Ok(_)) => {}
+        Ok(Err(reason)) => {
+            timers.suspend();
+            warn!(%reason, "Timer recovery unavailable. Timer controls are suspended to protect saved countdowns.")
+        }
+        Err(_) => {
+            timers.suspend();
+            warn!("Timer recovery interrupted. Timer controls are suspended.");
+        }
+    }
 
     // Sweep any stale per-job session staging directories left behind after a prior SIGKILL,
     // strictly after `IpcServer::bind` succeeds so an accidental second `orcad` launch never
@@ -646,7 +712,8 @@ async fn main() -> ExitCode {
             ptt,
             wake_hold: Arc::new(WakeHoldState::new()),
             conversation_mode: AtomicBool::new(initial_conv_mode),
-            live_conversation: Mutex::new(None),
+            live_conversation: Arc::new(Mutex::new(None)),
+            conversation_off_epoch: AtomicU64::new(0),
             live_continuity: orca::live::LiveContinuity::default(),
             awaiting_followup: Arc::new(AtomicBool::new(false)),
             aec_active: AtomicBool::new(initial_aec_active),
@@ -658,6 +725,9 @@ async fn main() -> ExitCode {
             prewarmed_live: Mutex::new(None),
         },
         brain: BrainState {
+            draft: Default::default(),
+            memory_review: Default::default(),
+            chat_note: Default::default(),
             startup_brain_cfg,
             startup_gemini_api_key,
             custom_startup_brain,
@@ -669,6 +739,7 @@ async fn main() -> ExitCode {
             session,
             thread_expiry_cancel,
             last_file_results: Arc::new(Mutex::new(None)),
+            calculation: Mutex::new(None),
             last_volume: Mutex::new(None),
             timer_prompt: Mutex::new(None),
             turns_this_session: AtomicU64::new(0),
@@ -692,7 +763,7 @@ async fn main() -> ExitCode {
             reindex_in_flight: Arc::new(AtomicBool::new(false)),
             embedder_onnx,
             embedder,
-            embed_sync_busy,
+            embed_sync_queue,
         },
         delegation: DelegationState {
             jobs,
@@ -713,6 +784,9 @@ async fn main() -> ExitCode {
     state.refresh_ui_jobs_async().await;
     state.rehydrate_pending_worktree_diff_cards_async().await;
     state.refresh_usage_summary().await;
+    if state.ui.timers.active_count() > 0 {
+        state.publish_timers_card(false);
+    }
 
     let workers = spawn_background_workers(
         &state,
@@ -780,6 +854,20 @@ fn spawn_background_workers(
     } = channels;
     let cfg = state.config_snapshot();
 
+    let ptt_monitor = {
+        let state = Arc::clone(state);
+        let shutdown = shutdown.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = shutdown.cancelled() => break,
+                    _ = state.voice.audio.wait_for_ptt_failure() => state.handle_ptt_failure().await,
+                }
+            }
+        })
+    };
+
     // Unified lightweight idle-session reaper: ticks every 60s and offloads idle Kokoro TTS,
     // BGE embedding, and duplex Silero VAD ONNX session teardown + glibc heap trimming onto a
     // blocking thread so Tokio async workers are never stalled.
@@ -817,7 +905,7 @@ fn spawn_background_workers(
         let reconcile_surfaces = Arc::clone(&state.ui.registry);
         let reconcile_glance_cancel = Arc::clone(&state.ui.glance_expiry_cancel);
         let startup_embedder = Arc::clone(&state.storage.embedder);
-        let startup_busy = Arc::clone(&state.storage.embed_sync_busy);
+        let startup_busy = Arc::clone(&state.storage.embed_sync_queue);
         let startup_shutdown = shutdown.clone();
         let startup_shutdown_cancel = Arc::clone(shutdown_cancel);
         let startup_synced_gen = Arc::clone(&file_embed_synced_gen);
@@ -908,7 +996,7 @@ fn spawn_background_workers(
         if cfg.embeddings.enabled {
             let watch_idx = Arc::clone(idx);
             let watch_embedder = Arc::clone(&state.storage.embedder);
-            let watch_busy = Arc::clone(&state.storage.embed_sync_busy);
+            let watch_busy = Arc::clone(&state.storage.embed_sync_queue);
             let watch_shutdown = shutdown.clone();
             let watch_shutdown_cancel = Arc::clone(shutdown_cancel);
             let watch_synced_gen = Arc::clone(&file_embed_synced_gen);
@@ -923,7 +1011,7 @@ fn spawn_background_workers(
                         _ = interval.tick() => {
                             if watch_shutdown_cancel.load(Ordering::Acquire)
                                 || !watch_embedder.is_available()
-                                || watch_busy.load(Ordering::Acquire)
+                                || watch_busy.is_busy()
                             {
                                 continue;
                             }
@@ -1253,49 +1341,52 @@ fn spawn_background_workers(
         let wake_consumer_state = Arc::clone(state);
         let wake_consumer_shutdown = shutdown.clone();
         tokio::spawn(async move {
-            let mut detected_cancel_epoch = wake_consumer_state.voice.wake.current_cancel_epoch();
+            let mut preview = None;
+            let mut detection = None;
             loop {
                 tokio::select! {
                     _ = wake_consumer_shutdown.cancelled() => break,
                     maybe_notif = wake_rx.recv() => {
                         match maybe_notif {
-                            Some(WakeNotification::Detected { wake_score, model_used }) => {
-                                detected_cancel_epoch =
-                                    wake_consumer_state.voice.wake.current_cancel_epoch();
-                                wake_consumer_state
-                                    .handle_wake_detected(
-                                        wake_score,
-                                        &model_used,
-                                        detected_cancel_epoch,
-                                    )
-                                    .await;
+                            Some(WakeNotification::Detected { wake_score, model_used, capture_epoch }) => {
+                                preview = None;
+                                detection = wake_consumer_state
+                                    .handle_wake_detected(wake_score, &model_used, capture_epoch)
+                                    .await
+                                    .then_some(capture_epoch);
+                            }
+                            Some(WakeNotification::Pause(pause)) => {
+                                preview = detection.and_then(|epoch|
+                                    wake_consumer_state.prepare_wake_reply(pause, epoch)
+                                );
                             }
                             Some(WakeNotification::SegmentReady(ev)) => {
-                                let epoch = detected_cancel_epoch;
+                                let prepared = preview.take();
+                                let Some(epoch) = detection.take() else { continue };
                                 if wake_consumer_state.voice.wake.current_cancel_epoch() != epoch {
-                                    let _ = std::fs::remove_file(&ev.wav_path);
                                     wake_consumer_state.release_wake_submap().await;
                                     if !wake_consumer_state.voice.ptt.is_active() {
                                         wake_consumer_state.voice.audio.reset_audio_level();
-                                        wake_consumer_state.ui.publisher.set_idle_if_active();
+                                        wake_consumer_state.ui.publisher.clear_wake_capture();
                                     }
                                     continue;
                                 }
                                 let st = Arc::clone(&wake_consumer_state);
                                 tokio::spawn(async move {
-                                    st.handle_wake_event(ev, epoch).await;
+                                    orca::tts::SpeechPreview::during(prepared, st.handle_wake_event(ev, epoch)).await;
                                 });
                             }
                             Some(WakeNotification::BareWake {
                                 wake_score,
                                 model_used,
                             }) => {
-                                let epoch = detected_cancel_epoch;
+                                preview = None;
+                                let Some(epoch) = detection.take() else { continue };
                                 if wake_consumer_state.voice.wake.current_cancel_epoch() != epoch {
                                     wake_consumer_state.release_wake_submap().await;
                                     if !wake_consumer_state.voice.ptt.is_active() {
                                         wake_consumer_state.voice.audio.reset_audio_level();
-                                        wake_consumer_state.ui.publisher.set_idle_if_active();
+                                        wake_consumer_state.ui.publisher.clear_wake_capture();
                                     }
                                     continue;
                                 }
@@ -1305,10 +1396,12 @@ fn spawn_background_workers(
                                 });
                             }
                             Some(WakeNotification::CaptureAborted) => {
+                                preview = None;
+                                if detection.take().is_none() { continue; }
                                 wake_consumer_state.release_wake_submap().await;
                                 if !wake_consumer_state.voice.ptt.is_active() {
                                     wake_consumer_state.voice.audio.reset_audio_level();
-                                    wake_consumer_state.ui.publisher.set_idle_if_active();
+                                    wake_consumer_state.ui.publisher.clear_wake_capture();
                                 }
                             }
                             None => break,
@@ -1322,6 +1415,7 @@ fn spawn_background_workers(
     let coredump_poll = state.spawn_coredump_poller(shutdown.clone());
 
     BackgroundWorkers {
+        ptt_monitor,
         idle_reaper,
         asr_idle_reaper,
         file_reconcile,
@@ -1350,16 +1444,12 @@ async fn shutdown_daemon(
     shutdown_cancel.store(true, Ordering::SeqCst);
     shutdown.cancel();
     state.voice.wake.cancel_active_capture();
-    let _ = state
-        .voice
-        .ptt
-        .abort_for_cancel(state.voice.audio.as_ref())
-        .await;
+    let _ = state.voice.ptt.abort_for_cancel(state.as_ref()).await;
     state.release_wake_submap().await;
     state.cancel_active_turn();
     state.cancel_thread_expiry_timer();
     cancel_glance_expiry(&state.ui.glance_expiry_cancel);
-    let _ = state.ui.timers.cancel_all_timers();
+    state.ui.timers.suspend();
     state.dismiss_active_overlay();
     state.delegation.jobs.shutdown().await;
     if let Some(h) = workers.wake_listener {
@@ -1386,6 +1476,7 @@ async fn shutdown_daemon(
     }
     let _ = workers.timer_worker.await;
     let _ = workers.wake_consumer.await;
+    let _ = workers.ptt_monitor.await;
     let _ = workers.job_event.await;
     let _ = workers.ann_worker.await;
     let _ = workers.idle_reaper.await;

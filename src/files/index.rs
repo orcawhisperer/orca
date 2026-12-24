@@ -130,6 +130,9 @@ pub fn is_sensitive_filename(name: &str) -> bool {
         || lower.contains("credential")
         || lower.contains("password")
         || lower.contains("api_key")
+        || lower.contains("api key")
+        || lower.contains("api-key")
+        || lower.contains("apikey")
         || lower.contains("private_key")
         || lower.contains("privkey")
         || lower.contains("kubeconfig")
@@ -2338,6 +2341,9 @@ impl FileIndex {
 }
 
 pub(super) fn has_hidden_or_sensitive_relative(canon: &Path, root: &Path) -> bool {
+    if crate::proc::is_provider_file(canon) {
+        return true;
+    }
     let Ok(rel) = canon.strip_prefix(root) else {
         return true;
     };
@@ -2386,7 +2392,7 @@ fn build_file_row(path: &Path, name: &str, root: &Path, text_allowed: bool) -> O
         return None;
     }
     let canon = fs::canonicalize(path).ok()?;
-    if !canon.starts_with(root) {
+    if !canon.starts_with(root) || crate::proc::is_provider_file(&canon) {
         return None;
     }
     let ext = path_ext_lowercase(&canon);

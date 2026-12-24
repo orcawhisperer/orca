@@ -180,6 +180,13 @@ impl TurnCompletenessEvaluator for HeuristicTurnCompleteness {
             };
         }
 
+        // Give a hesitation such as "hold on" its normal continuation
+        // window. If nothing follows, final dispatch still disarms the
+        // preceding request. Explicit withdrawals need no extra wait.
+        if final_withdrawal(&joined) {
+            return TurnCompleteness::Complete;
+        }
+
         if has_trailing_ellipsis {
             return TurnCompleteness::Incomplete {
                 extra_wait_ms: self
@@ -293,6 +300,22 @@ fn strip_leading_wake_tokens(tokens: &[Token]) -> &[Token] {
         return &tokens[1..];
     }
     tokens
+}
+
+/// A revoked request must not open a new microphone window. The permission
+/// check still runs independently on the final, complete transcript.
+pub fn ends_in_withdrawal(transcript: &str) -> bool {
+    let words = extract_tokens(transcript);
+    let norm = words
+        .iter()
+        .map(|t| t.norm.as_str())
+        .collect::<Vec<_>>()
+        .join(" ");
+    final_withdrawal(&norm)
+}
+
+fn final_withdrawal(norm: &str) -> bool {
+    crate::utterance::withdrawal_suffix(norm, true)
 }
 
 fn is_fast_complete_phrase(norm: &str) -> bool {
@@ -1109,6 +1132,8 @@ mod tests {
             "Open um",
             "Wait",
             "Hold on",
+            "Set a timer for two minutes, hold on.",
+            "Remember that I prefer red, wait a second.",
             "One second",
             "Just a second",
             "Let's see",
@@ -1186,6 +1211,31 @@ mod tests {
                 ),
                 "expected Incomplete for unfinished imperative {text:?}"
             );
+        }
+    }
+
+    #[test]
+    fn explicit_withdrawal_does_not_reopen_capture_for_a_dangling_that() {
+        let eval = HeuristicTurnCompleteness::new();
+        for phrase in [
+            "What time is it? Never mind, don’t do that.",
+            "Set a timer for ten minutes. No, cancel that.",
+            "Turn it up, actually don't.",
+            "Scratch that, please.",
+        ] {
+            assert!(ends_in_withdrawal(phrase));
+            assert_eq!(eval.evaluate(phrase, 2200, 0), TurnCompleteness::Complete);
+        }
+        for phrase in [
+            "Set a timer for ten, actually",
+            "I read that",
+            "Don't do that until",
+            "cancel a timer",
+            "Do not set a timer for five minutes.",
+            "Cancel the timer.",
+            "Where is the bus stop?",
+        ] {
+            assert!(!ends_in_withdrawal(phrase));
         }
     }
 

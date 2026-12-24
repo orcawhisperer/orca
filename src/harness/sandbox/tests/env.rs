@@ -12,7 +12,7 @@ use super::EnvVarGuard;
 
 #[test]
 fn worker_sandbox_mode_serde_and_from_str() {
-    assert_eq!(WorkerSandboxMode::default(), WorkerSandboxMode::Auto);
+    assert_eq!(WorkerSandboxMode::default(), WorkerSandboxMode::Bwrap);
     assert_eq!(
         serde_json::to_string(&WorkerSandboxMode::Auto).unwrap(),
         "\"auto\""

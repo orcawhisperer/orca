@@ -4,16 +4,14 @@
 # systemd EnvironmentFile rejects 'export' lines and writes the rejected line,
 # including the key, to the system journal).
 #
-# PRIVACY NOTE (Gemini Free Tier vs Paid Tier):
-#   - Tier-0 exact commands run 100% locally and never contact Gemini.
-#   - On Tier-0 misses, Orca sends your spoken transcript, recent conversation
-#     turns, and minimal Hyprland metadata (active workspace, active window class,
-#     and open app class names — never window titles by default) to the Gemini API.
-#   - Google AI Studio FREE TIER: prompts/responses may be logged and reviewed
-#     by humans to improve Google products and models.
-#   - Google Cloud / Gemini API PAID TIER (billing enabled): prompts/responses
-#     are NOT used to train Google models under Paid Services terms.
-#   - Strongly prefer a Paid Tier key for desktop voice assistant use.
+# The default Hybrid mode recognizes speech locally. It can send text, recent
+# conversation, limited desktop context and authorized tool results to your
+# provider. Cloud sends voice to Gemini Live, except clock-only wake commands.
+# Local mode uses a local model. Network tools, previously started jobs and
+# other programs may still use the network. Check README.md before enabling
+# optional services, screen access, or automatic follow-up recording.
+# Confirm provider data terms and billing before using private information.
+# Gemini terms https://ai.google.dev/gemini-api/terms
 
 # Dynamic Hyprland submap activated ONLY while Orca is listening or speaking so
 # Escape cancels Orca without interfering with Escape in apps when idle.
@@ -62,9 +60,11 @@ hyprland_escape_submap = "orca_active"
 
 [runtime]
 duplex_preview = false              # Optional audio-only, billed Live Duplex 1 for manual PTT with Conversation on
-mode = "hybrid"                     # Live-switchable mode: "local" (hard zero-cloud) | "hybrid" (default) | "cloud" (Gemini Live)
+mode = "hybrid"                     # Live-switchable mode: "local" (local model) | "hybrid" (default) | "cloud" (Gemini Live)
 local_base_url = "http://127.0.0.1:11434/v1"  # Strictly loopback host (127.0.0.1 / ::1 / localhost) used in "local" mode
 local_model = "ollama/qwen3:8b"     # Local OpenAI-compatible model identifier used in "local" mode
+local_fast_answers = true            # Local ollama/qwen3:8b only. Use faster simple replies. Set false for server defaults.
+local_memory = "pinned"              # Automatic Local-mode context: "off", "pinned", or "relevant" (also matched facts and project details).
 live_model = "gemini-4-live"        # Cloud live-audio model targeted in "cloud" mode
 live_voice = "Aoede"                # Cloud live-audio voice preset (<= 64 safe ASCII chars)
 live_thinking_level = "MINIMAL"     # Cloud live thinking level: "MINIMAL" | "LOW" | "MEDIUM" | "HIGH"
@@ -72,9 +72,11 @@ live_idle_timeout_secs = 45         # Idle teardown timeout (seconds, clamped 10
 live_proactive_screen = false       # Opt-in proactive screen context sharing in "cloud" mode
 
 [gemini]
-# api_key = ""                      # Optional fallback; GEMINI_API_KEY env var takes precedence
-model = "gemini-3.5-flash-lite"     # Fastest tool-capable Flash (~530-555ms TTFT vs ~2027ms on gemini-3.8-flash)
-thinking_level = "MINIMAL"          # Native to gemini-3.5-flash-lite (zero 400 retry; use "BUDGET_0" for gemini-3.8-flash)
+# api_key_file = "~/.config/orca/gemini.key"  # Optional. Single key on one line, owner only (0600 or 0400), no symlinks.
+# GEMINI_API_KEY takes precedence over this file. Restart orcad after rotating it.
+# For a custom gateway set [brain].api_key_env to the name of a dedicated variable.
+model = "gemini-3.5-flash-lite"     # Low-latency default. Choose gemini-3.8-flash for longer writing tasks.
+thinking_level = "MINIMAL"          # The 3.8 Flash preset uses LOW, its minimum supported level.
 max_history_turns = 6               # Sliding short-term conversation window
 history_idle_reset_secs = 300       # Legacy short-term history fallback timeout
 thread_idle_secs = 120              # Auto-expire active discourse thread to NewTopic after 2 minutes idle
@@ -83,11 +85,13 @@ timeout_secs = 20
 api_base_url = "https://generativelanguage.googleapis.com"
 # system_prompt = "..."             # Optional override for Orca's spoken system instruction
 send_window_title = false           # Opt-in: wraps title in <untrusted_window_title> delimiters when true
-send_open_apps = true               # Sends open app class names only (no window titles) so app focus never guesses
+send_open_apps = false              # Opt in to app classes and workspace context on desktop tasks and Live setup
 allowed_url_hosts = []              # Optional extra domain allowlist for LLM URLs (built-in spoken brand aliases are also recognized)
 
 [decisions]
-enabled = true                      # Tier-0.5 Gemini Decisions API fast reflex, discourse refinement & edit-veto gate
+# A separate Gemini service can receive the request and short conversation
+# context even when another provider answers. Set true to opt in.
+enabled = false
 model = "gemini-decision-1"         # Zero-output-token calibrated decision model (~230ms warm)
 timeout_ms = 1200                   # Fail open immediately if Decisions API exceeds timeout
 reflex_noul_threshold = 0.70        # Minimum is_direct_os_command probability for instant OS reflex
@@ -111,7 +115,7 @@ glow_mode = "pill"                  # Visual presence indicator: "pill" (floatin
 
 [asr]
 backend = "auto"                    # "auto" (prefer resident local ONNX Moonshine when installed, else superwhisper) | "onnx" | "superwhisper"
-models_dir = "~/.local/share/orca/models/asr"
+# models_dir = "~/.local/share/orca/models/asr"
 # ort_dylib_path = ""               # Auto-discovers: ORT_DYLIB_PATH -> /usr/lib/libonnxruntime.so -> ~/.local/share/orca/lib/libonnxruntime.so -> /opt/superwhisper/lib/libonnxruntime.so
 idle_unload_secs = 300              # Auto-unload Moonshine ONNX sessions after 5 min idle to reclaim RAM (0 = stay loaded; non-zero clamped 30..=3600)
 intra_threads = 4                   # ONNX Runtime intra-op CPU threads for local ASR (clamped 1..=16)
@@ -119,26 +123,35 @@ superwhisper_bin = "superwhisper"   # Always invoked WITHOUT --insert (zero auto
 timeout_secs = 15
 
 [wake]
-enabled = false                     # Push-to-talk only by default; enable after hey_orca.onnx + PipeWire AEC setup
-models_dir = "~/.local/share/orca/models"
+# A wake phrase cannot identify the speaker. By default only the local
+# clock answers. With full_assistant = true, nearby speech and recordings
+# can send requests (including audio in Cloud mode) and authorize actions.
+# This setting takes effect on daemon restart. Push-to-talk is independent.
+full_assistant = false
+enabled = false                     # Off by default. Test with orca-ctl wake on and check the microphone first.
+# models_dir = "~/.local/share/orca/models"
 # ort_dylib_path = ""               # Auto-discovers: ORT_DYLIB_PATH -> /usr/lib/libonnxruntime.so -> ~/.local/share/orca/lib/libonnxruntime.so -> /opt/superwhisper/lib/libonnxruntime.so
-wake_model = "hey_orca.onnx"        # Custom "Hey Orca" openWakeWord ONNX model
-# fallback_wake_model = "hey_jarvis_v0.1.onnx"  # Unset (None) by default; no silent fallback unless explicitly configured
-threshold = 0.90                    # Calibrated threshold for custom hey_orca.onnx (0 false wakes / 10.7 h DiPCo)
+# Supply a custom "Hey Orca" classifier or change wake_model below to
+# "hey_jarvis_v0.1.onnx" after orca-ctl download-models --wake --asr.
+# Jarvis uses local Moonshine to confirm the phrase. Start at threshold 0.50.
+# A near match may still trigger a listening chime. This is not authentication.
+wake_model = "hey_orca.onnx"
+# fallback_wake_model = "hey_jarvis_v0.1.onnx"  # Optional when the primary is absent
+threshold = 0.90                    # Example for a custom Hey Orca model. Tune per classifier and room.
 vad_threshold = 0.5
 trailing_silence_ms = 950           # Adaptive base end-of-speech silence window after wake command (stretches up to 1600 ms on pauses)
-pre_buffer_ms = 1000                # Rolling buffer for one-breath commands ("Hey Orca, mute")
+pre_buffer_ms = 1000                # Rolling buffer for one-breath commands ("Hey Orca, what time is it?")
 max_command_ms = 10000
 
 [tts]
-engine = "kokoro"                   # "kokoro" (ONNX) | "piper" (fallback) | "noop"
-models_dir = "~/.local/share/orca/models"
+engine = "kokoro"                   # "kokoro" (ONNX) | "piper" | "espeak-ng" (basic voice) | "noop" (mute)
+# models_dir = "~/.local/share/orca/models"
 # ort_dylib_path = ""               # Auto-discovers system/user ORT paths before /opt/superwhisper/lib/libonnxruntime.so
 kokoro_model = "kokoro-v1.0.onnx"   # FP32 is ~4x faster than INT8 on Apple M1 Pro (~254ms short / ~563ms medium)
 kokoro_voices = "voices-v1.0.bin"
 voice = "af_heart"
 speed = 1.05
-intra_threads = 8                   # Tuned for Apple M1 Pro 8 Firestorm performance cores
+# intra_threads = 4                 # Kokoro workers (4 on x86-64, 8 elsewhere, clamped to 1..=16)
 idle_unload_secs = 300              # Auto-unload Kokoro ONNX session after 5 min idle to reclaim RAM (0 = stay loaded)
 piper_bin = "piper"
 piper_model = "en_US-lessac-medium.onnx"
@@ -148,8 +161,9 @@ piper_model = "en_US-lessac-medium.onnx"
 # socket_path = "/run/user/1000/orca.sock"
 
 [ledger]
-db_path = "~/.local/state/orca/ledger.db"  # Created with 0700 dir / 0600 DB permissions
-privacy_mode = false                # When true, clipboard contents are redacted before writing to ledger
+# db_path = "~/.local/state/orca/ledger.db"  # Created with 0700 dir / 0600 DB permissions
+save_turn_text = false              # Opt in to turn text in Activity, SQLite, and history search. Saved memories are independent.
+privacy_mode = false                # Stronger redaction, blocks screen_inspect and automatic memory context. Overrides save_turn_text.
 retention_days = 30                 # Auto-prune turns older than N days on startup & periodically (0 = keep forever)
 
 [notifications]
@@ -171,7 +185,7 @@ job_timeout_secs = 900              # Hard per-job wall-clock timeout (15 minute
 idle_timeout_secs = 120             # Stdout idle watchdog timeout before failing a stalled harness process
 require_execute_approval = true     # Gate voice-triggered `execute` jobs behind a Polkit-style A2UI ApprovalOverlay
 isolate_git_worktree = true         # Isolate `execute` jobs in ~/.local/state/orca/worktrees/<id> with 1-click Apply/Discard
-worker_sandbox = "auto"             # Kernel worker sandbox: "auto" (bwrap if available) | "bwrap" (fail-closed) | "off" (env-scrub only)
+worker_sandbox = "bwrap"            # Require Bubblewrap. "auto" allows direct plans if missing. "off" permits direct edits too.
 # agy_pass_gemini_api_key = false   # Opt-in: pass orcad's GEMINI_API_KEY to `agy` workers (scrubbed by default)
 # agy_gemini_api_key_env = "ORCA_AGY_GEMINI_API_KEY"  # Optional dedicated env var injected as GEMINI_API_KEY into `agy` only
 claude_pass_anthropic_api_key = false  # Opt-in: pass ANTHROPIC_API_KEY to `claude` workers (default false keeps `claude` on user subscription)
@@ -180,7 +194,7 @@ codex_pass_openai_api_key = false      # Opt-in: pass OPENAI_API_KEY to `codex` 
 # usage_dir = "~/.local/state/omarchy/agents/usage"  # Quota telemetry dir used for `harness = "auto"`
 
 [events]
-crash_triage_enabled = true         # Surface non-intrusive A2UI crash triage cards (never auto-runs paid jobs)
+crash_triage_enabled = false        # Opt in to crash cards. When Decisions is enabled, Gemini can score sanitized crash metadata.
 crash_cooldown_secs = 300           # Per-binary cooldown in seconds before showing another crash card
 
 [browser]
@@ -195,7 +209,7 @@ injection_threshold = 0.60          # Minimum is_prompt_injection probability to
 screenshot_on_high_risk = true      # Capture low-res screenshot ONLY on high-risk actions for visual safety check
 
 [duplex]
-auto_followup_on_question = true    # Allow a short reply to a question or collaborative task, including Cloud wake requests
+auto_followup_on_question = false   # Opt in to a brief listening window after a question even with Conversation off (includes Cloud wake requests)
 conversation_mode_default = false   # Start with hands-free continuous Conversation Mode off (toggle via voice, drawer, or `orca-ctl duplex toggle`)
 followup_listen_timeout_ms = 8000   # Max silence window waiting for speech onset during follow-up listening
 speech_end_silence_ms = 1050        # Adaptive base silence to endpoint a follow-up or barge-in utterance (stretches up to 1600 ms on pauses)
@@ -203,7 +217,7 @@ semantic_endpointing_enabled = true # Keep live mic open after soft endpoint whe
 semantic_extra_wait_ms = 2200       # Extra grace wait (ms, clamped 0..=6000) for incomplete clauses/fillers/codes
 semantic_max_extensions = 2         # Maximum semantic continuation extensions per spoken utterance (clamped 0..=4)
 post_tts_decay_ms = 350             # Acoustic decay wait after TTS ends before opening follow-up capture (always applied, even with AEC)
-barge_in_enabled = true             # Detect interruptions during local speech and Cloud conversations
+barge_in_enabled = true             # With Conversation on, listen for interruptions during local speech or Cloud conversations
 barge_in_require_aec = true         # Require active PipeWire WebRTC AEC (`orca_aec_source`) before arming speaking-time barge-in
 barge_in_headset_only = false       # Allow hardened speaker+AEC3 barge-in when live AEC3 is active (headsets auto-use crisp 180ms/224ms/0.72/0.015 profile; set true to disable speaker barge-in)
 barge_in_min_speech_ms = 288        # Minimum sustained speech (ms, 9 frames + 1-frame plosive hangover) for speaker+AEC3 barge-in (headsets use 224 ms + 2-frame hangover)
@@ -220,7 +234,7 @@ max_continuous_turns = 12           # Hard safety cap on consecutive hands-free 
 # skips bulky SDK/repo trees (e.g. google-cloud-sdk, node_modules, target, .git) and
 # respects per-directory `.orcaignore` opt-out files.
 enabled = true                      # Enable local file/document indexing and file lookup tools
-db_path = "~/.local/state/orca/file_index.db"  # SQLite FTS5 file index (0700 dir / 0600 DB; override via ORCA_FILE_INDEX_DB)
+# db_path = "~/.local/state/orca/file_index.db"  # SQLite FTS5 file index (0700 dir / 0600 DB; override via ORCA_FILE_INDEX_DB)
 roots = ["~/Documents", "~/Downloads", "~/Desktop", "~/Videos", "~/Music", "~/Pictures", "~/Work"]
 index_document_text = true          # Extract bounded PDF/text content into FTS5 via bwrap-sandboxed `pdftotext`
 watch_enabled = true                # Keep index live via scoped `inotify` directory watches
@@ -230,18 +244,18 @@ max_text_preview_chars = 3800       # Max extracted characters stored/returned f
 
 [embeddings]
 # Optional local dense semantic embeddings (`bge-small-en-v1.5` INT8 ONNX) for hybrid
-# semantic + FTS5 recall over indexed files and personal memories. Consumes 0 MiB RAM
-# until model files are downloaded (`orca-ctl download-models --embed`), loads lazily
+# semantic + FTS5 recall over indexed files and personal memories. After
+# `orca-ctl download-models --embed`, the session loads lazily
 # on first query/indexing pass, and unloads automatically after 5 minutes idle. Falls
 # back gracefully to pure SQLite FTS5 whenever model files are absent or disabled.
-enabled = true                      # 0 MiB RAM until model files exist; set false to force pure FTS5
-models_dir = "~/.local/share/orca/models"  # Override via ORCA_MODELS_DIR
+enabled = true                      # Set false to use only FTS5
+# models_dir = "~/.local/share/orca/models"  # Override via ORCA_MODELS_DIR
 # ort_dylib_path = ""               # Auto-discovers: ORT_DYLIB_PATH -> /usr/lib/libonnxruntime.so -> ~/.local/share/orca/lib/libonnxruntime.so -> /opt/superwhisper/lib/libonnxruntime.so
 model_filename = "bge-small-en-v1.5-int8.onnx"
 vocab_filename = "bge-small-en-v1.5-vocab.txt"
 intra_threads = 4                   # ONNX Runtime intra-op CPU threads for embedding inference
 max_seq_len = 256                   # Maximum WordPiece token length per embedded text
-idle_unload_secs = 300              # Auto-unload ONNX session back to 0 MiB RAM after 5 min idle (0 = stay loaded)
+idle_unload_secs = 300              # Unload the ONNX session after 5 min idle (0 = stay loaded)
 max_embedded_files = 15000          # Hard cap on f16 file vectors stored in file_index.db
 max_embedded_memories = 10000       # Hard cap on f16 memory/turn vectors stored in ledger.db
 
@@ -252,7 +266,11 @@ max_embedded_memories = 10000       # Hard cap on f16 memory/turn vectors stored
 # Exact (case-insensitive) entries in `[usage.pricing_overrides]` take precedence:
 #
 # [usage]
-# web_search_per_call_usd = 0.0035  # Fallback Gemini Search Grounding surcharge per call
+# Estimates use standard Gemini prices. Flash 3.8's launch discount applies to
+# requests before Jan 1, 2027 UTC with the built-in tariff. Unknown IDs show
+# as incomplete. Live tokens without a modality use the higher audio rate.
+# They exclude credits, free allowances, cache storage and plan discounts.
+# web_search_per_call_usd = 0.014   # Google Search beyond the monthly allowance
 #
 # [usage.pricing_overrides."my-custom-model"]
 # input_per_1m = 0.50               # USD per 1M uncached input tokens
@@ -277,7 +295,7 @@ max_embedded_memories = 10000       # Hard cap on f16 memory/turn vectors stored
 #
 #   [[routines.steps]]
 #   tool = "dnd_toggle"
-#   args = {}
+#   args = { state = "on" }
 #
 #   [[routines.steps]]
 #   tool = "brightness_adjust"

@@ -5,6 +5,11 @@
 //! `crate::types`) and NEVER imports `actions`, `brain`, `browser`, `files`, `jobs`, `ledger`,
 //! `memory`, `os_tools`, or `vision`.
 
+pub(crate) mod outcomes;
+mod scope;
+pub(crate) use scope::quoted_request;
+pub use scope::RequestScope;
+
 use std::fmt;
 use std::net::IpAddr;
 use std::ops::{BitAnd, BitAndAssign, BitOr, BitOrAssign};
@@ -79,7 +84,7 @@ pub const MAX_WINDOW_RESIZE_PX: i64 = 600;
 
 /// Strict allowlist of safe, non-destructive local desktop tools permitted inside voice routines.
 ///
-/// Explicitly EXCLUDES: `delegate_task`, `control_job`, `system_suspend`, `system_lock`,
+/// Explicitly EXCLUDES: `mic_mute_toggle`, `delegate_task`, `control_job`, `system_suspend`, `system_lock`,
 /// `window_close_active`, `write_clipboard`, `read_clipboard`, `open_url`, `screen_inspect`,
 /// `web_search`, `browser_*`, and `memory_*`.
 pub const ROUTINE_ALLOWED_TOOLS: &[&str] = &[
@@ -91,7 +96,6 @@ pub const ROUTINE_ALLOWED_TOOLS: &[&str] = &[
     "monitor_control",
     "volume_adjust",
     "volume_mute_toggle",
-    "mic_mute_toggle",
     "brightness_adjust",
     "media_control",
     "audio_device",
@@ -401,10 +405,84 @@ impl MediaAction {
             Self::PlayPause => "Toggled media playback.",
             Self::Play => "Resumed media playback.",
             Self::Pause => "Paused media playback.",
-            Self::Next => "Skipped to the next track.",
-            Self::Previous => "Went back to the previous track.",
+            Self::Next => "I requested the next track.",
+            Self::Previous => "I requested the previous track.",
         }
     }
+}
+
+/// Permission comes from this utterance, never from tool arguments, prior
+/// conversation, window titles or retrieved content. A monitor is opt-in.
+pub fn requested_screen_target(transcript: &str) -> Option<ScreenTarget> {
+    if withholds_action(transcript) {
+        return None;
+    }
+    let lower = crate::utterance::strip_wake_prefix(transcript)
+        .trim()
+        .to_ascii_lowercase()
+        .replace('’', "'");
+    if [
+        "don't", "do not", "never ", "instead", "except ", "without ", "cancel", "not ",
+    ]
+    .iter()
+    .any(|negation| lower.contains(negation))
+    {
+        return None;
+    }
+    let mut text = lower.as_str();
+    while let Some(rest) = ["can you ", "could you ", "would you ", "please "]
+        .iter()
+        .find_map(|prefix| text.strip_prefix(prefix))
+    {
+        text = rest;
+    }
+    let rest = [
+        "inspect ",
+        "describe ",
+        "read ",
+        "look at ",
+        "analyze ",
+        "analyse ",
+        "examine ",
+        "what is on ",
+        "what's on ",
+        "what do you see on ",
+    ]
+    .iter()
+    .find_map(|prefix| text.strip_prefix(prefix))?;
+    let rest = rest.strip_prefix("only ").unwrap_or(rest);
+    let rest = ["my ", "the "]
+        .iter()
+        .find_map(|p| rest.strip_prefix(p))
+        .unwrap_or(rest);
+    let matches_scope = |s: &str| {
+        rest.strip_prefix(s).is_some_and(|tail| {
+            tail.is_empty()
+                || tail.starts_with(['.', '?', '!', ',', ':'])
+                || tail.starts_with(" and ")
+                || tail.starts_with(" for ")
+                || tail.starts_with(" please")
+        })
+    };
+    if [
+        "active window",
+        "current window",
+        "focused window",
+        "this window",
+    ]
+    .iter()
+    .any(|scope| matches_scope(scope))
+    {
+        return Some(ScreenTarget::ActiveWindow);
+    }
+    if ["entire", "whole", "full"].iter().any(|size| {
+        ["monitor", "screen", "display"]
+            .iter()
+            .any(|surface| matches_scope(&format!("{size} {surface}")))
+    }) {
+        return Some(ScreenTarget::Monitor);
+    }
+    None
 }
 
 /// Target scope for `screen_inspect`.
@@ -912,8 +990,8 @@ pub const TOOL_REGISTRY: &[ToolRegistryEntry] = &[
     },
     registry_entry! {
         name: "mic_mute_toggle",
-        risk: RiskClass::Safe,
-        llm_eligible: true,
+        risk: RiskClass::ExplicitOnly,
+        llm_eligible: false,
         omit_in_privacy_mode: false,
         privacy_sensitive: false,
         backend: ToolBackend::Desktop,
@@ -923,9 +1001,13 @@ pub const TOOL_REGISTRY: &[ToolRegistryEntry] = &[
         browser_content: false,
         allowed_under_browser_taint: false,
         allowed_under_job_output_taint: false,
-        description: "Toggle mic mute.",
-        schema: empty_params,
-        dry_run_msg: "Dry-run: toggled microphone mute.",
+        description: "Mute, unmute or explicitly toggle the default microphone.",
+        schema: || json!({
+            "type":"object",
+            "properties": {"action":{"type":"string","enum":["mute","unmute","toggle"]}},
+            "required":["action"]
+        }),
+        validate: validate_mic_mute_dry_run,
     },
     registry_entry! {
         name: "brightness_adjust",
@@ -997,9 +1079,9 @@ pub const TOOL_REGISTRY: &[ToolRegistryEntry] = &[
         browser_content: false,
         allowed_under_browser_taint: false,
         allowed_under_job_output_taint: false,
-        description: "Toggle nightlight.",
-        schema: empty_params,
-        dry_run_msg: "Dry-run: toggled nightlight.",
+        description: "Set nightlight on or off. Toggle only if explicitly requested.",
+        schema: setting_params,
+        validate: validate_setting_dry_run,
     },
     registry_entry! {
         name: "dnd_toggle",
@@ -1014,9 +1096,9 @@ pub const TOOL_REGISTRY: &[ToolRegistryEntry] = &[
         browser_content: false,
         allowed_under_browser_taint: false,
         allowed_under_job_output_taint: false,
-        description: "Toggle Do Not Disturb.",
-        schema: empty_params,
-        dry_run_msg: "Dry-run: toggled do not disturb.",
+        description: "Set Do Not Disturb on or off. Toggle only if explicitly requested.",
+        schema: setting_params,
+        validate: validate_setting_dry_run,
     },
     registry_entry! {
         name: "theme_set",
@@ -2106,7 +2188,7 @@ pub const TOOL_REGISTRY: &[ToolRegistryEntry] = &[
         browser_content: false,
         allowed_under_browser_taint: false,
         allowed_under_job_output_taint: false,
-        description: "Save a private personal preference or fact to local encrypted-permission SQLite memory when explicitly asked by the user (blocked under untrusted taint).",
+        description: "Save a private personal preference or fact to local SQLite memory when explicitly asked by the user (blocked under untrusted taint).",
         schema: || json!({
             "type": "object",
             "properties": {
@@ -2474,6 +2556,12 @@ pub fn tool_declarations() -> Vec<ToolSpec> {
         .iter()
         .map(ToolRegistryEntry::to_tool_spec)
         .collect()
+}
+
+fn setting_params() -> Value {
+    json!({"type": "object", "required": [], "properties": {
+        "state": {"type": "string", "enum": ["on", "off", "toggle"]}
+    }})
 }
 
 fn empty_params() -> Value {
@@ -2970,9 +3058,19 @@ const MAX_TURN_APPROVED_URL_HOSTS: usize = 16;
 /// - Provides a deterministic raw-transcript check gating LLM `delegate_task(mode="execute")`.
 #[derive(Debug)]
 pub struct LlmTurnPolicy {
+    scope: Option<RequestScope>,
+    // Independent of the advertised menu. A private request belongs to
+    // the local router even when a caller supplies no scope or a stale one.
+    private_memory_request: bool,
+    resolved_call: Option<ToolCall>,
     user_transcript: String,
     bound_x_review: bool,
     x_review_started: AtomicBool,
+    claimed_actions: std::sync::Mutex<std::collections::HashSet<&'static str>>,
+    screen_capture_started: AtomicBool,
+    // A model probing a private tool loses permission to act for the remainder
+    // of this turn, including siblings which precede the probe in a batch.
+    private_access_denied: AtomicBool,
     user_thread_transcripts: Vec<String>,
     allowed_url_hosts: Vec<String>,
     approved_url_hosts: std::sync::Mutex<Vec<String>>,
@@ -3190,133 +3288,67 @@ impl ParallelBatchPolicy {
     }
 }
 
-/// Requests that describe a command or explicitly withhold permission are
-/// never a tool invocation. Check both the fast path and model-proposed calls.
-pub fn withholds_action(transcript: &str) -> bool {
-    let lower = transcript
-        .trim_end_matches(['!', '?', '.', '…', ' '])
-        .to_ascii_lowercase()
-        .replace('’', "'")
-        .replace([',', ':', ';', '…', '—', '–'], " ")
-        .split_whitespace()
+/// A privacy boundary in a text or locally transcribed request applies to
+/// the entire request, including later source text and any auxiliary model.
+pub fn asks_to_stay_local(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase().replace('’', "'");
+    let normalized = lower
+        .split(|c: char| !c.is_ascii_alphanumeric() && c != '\'')
+        .filter(|s| !s.is_empty() && !matches!(*s, "entirely" | "strictly" | "completely"))
         .collect::<Vec<_>>()
         .join(" ");
-    let mut text = lower.as_str();
-    // Both the Live model and the local router may see filler words, repeated
-    // wake names and punctuation before the actual command or correction.
-    while let Some(rest) = [
-        "hey orca ",
-        "hey arca ",
-        "hey orka ",
-        "hey jarvis ",
-        "orca ",
-        "jarvis ",
-        "could you ",
-        "would you ",
-        "can you ",
-        "please ",
-        "actually ",
-        "wait ",
-        "no ",
-    ]
-    .iter()
-    .find_map(|prefix| text.strip_prefix(prefix))
-    {
-        text = rest;
-    }
-    if text.starts_with(['"', '“', '‘', '\''])
-        || [
-            "what happens if i say ",
-            "what would happen if i said ",
-            "what would happen if i say ",
-            "what happens when i say ",
-            "what would you do if i said ",
-            "what if i said ",
-            "what if i say ",
-            "what does the command ",
-        ]
-        .iter()
-        .any(|prefix| text.starts_with(prefix))
-    {
-        return true;
-    }
-    // A withdrawal can arrive after an otherwise complete command. In
-    // particular, never let the timer parser swallow it as part of a label.
-    if [
-        " never mind",
-        " nevermind",
-        " scratch that",
-        " cancel that",
-        " actually don't",
-        " actually dont",
-        " no don't",
-        " no dont",
-    ]
-    .iter()
-    .any(|suffix| text.ends_with(suffix))
-    {
-        return true;
-    }
+    let words = format!(" {normalized} ");
     [
-        "don't ",
-        "do not ",
-        "dont ",
-        "never ",
-        "not ",
-        "avoid ",
-        "i don't want you to ",
-        "i don't want to ",
+        "local only",
+        "offline only",
+        "on device only",
+        "only on this device",
+        "on my device only",
+        "keep it private",
+        "keep this private",
+        "keep that private",
+        "keep this local",
+        "keep it local",
+        "keep this offline",
+        "keep it offline",
+        "keep this on my device",
+        "keep this on this device",
+        "keep this on my computer",
+        "keep this on my machine",
+        "keep it on my device",
+        "keep this on my laptop",
+        "stay on my device",
+        "stay on this device",
+        "process this locally",
+        "do this locally",
+        "use only local",
+        "use a local model",
+        "use the local model",
+        "without the cloud",
+        "without using the cloud",
+        "no cloud",
+        "don't use the cloud",
+        "do not use the cloud",
+        "dont use the cloud",
+        "don't send this",
+        "dont send this",
+        "do not send this",
+        "do not send to the cloud",
+        "don't send to the cloud",
+        "don't upload",
+        "dont upload",
+        "do not upload",
+        "never upload",
+        "don't share this",
+        "do not share this",
+        "nothing leaves this device",
+        "nothing leaves my device",
     ]
     .iter()
-    .filter_map(|prefix| text.strip_prefix(prefix))
-    .any(|rest| {
-        matches!(
-            rest.split_whitespace().next(),
-            Some(
-                "open"
-                    | "close"
-                    | "start"
-                    | "set"
-                    | "launch"
-                    | "run"
-                    | "delete"
-                    | "send"
-                    | "submit"
-                    | "turn"
-                    | "switch"
-                    | "play"
-                    | "stop"
-                    | "change"
-                    | "cancel"
-                    | "mute"
-                    | "unmute"
-                    | "post"
-                    | "publish"
-                    | "tweet"
-                    | "draft"
-                    | "write"
-                    | "click"
-                    | "press"
-                    | "type"
-                    | "raise"
-                    | "lower"
-                    | "increase"
-                    | "decrease"
-                    | "adjust"
-                    | "make"
-                    | "create"
-                    | "add"
-                    | "find"
-                    | "search"
-                    | "read"
-                    | "share"
-                    | "save"
-                    | "remove"
-                    | "clear"
-            )
-        )
-    })
+    .any(|v| words.contains(&format!(" {v} ")))
 }
+
+pub use crate::utterance::withholds_action;
 
 /// A narrow, local grammar shared by Tier 0 and the model correction path.
 /// Previous user input may resolve "it" but never supplies the current action.
@@ -3502,10 +3534,19 @@ impl LlmTurnPolicy {
 
 impl LlmTurnPolicy {
     pub fn new(user_transcript: impl Into<String>, allowed_url_hosts: Vec<String>) -> Self {
+        let user_transcript = user_transcript.into();
+        let private_memory_request =
+            crate::memory_intent::personal_memory_request(&user_transcript).is_some();
         Self {
-            user_transcript: user_transcript.into(),
+            scope: None,
+            private_memory_request,
+            resolved_call: None,
+            user_transcript,
             bound_x_review: false,
             x_review_started: AtomicBool::new(false),
+            claimed_actions: Default::default(),
+            screen_capture_started: AtomicBool::new(false),
+            private_access_denied: AtomicBool::new(false),
             user_thread_transcripts: Vec::new(),
             allowed_url_hosts,
             approved_url_hosts: std::sync::Mutex::new(Vec::new()),
@@ -3549,12 +3590,73 @@ impl LlmTurnPolicy {
     /// Returns the canonical conversation-history redaction placeholder for this turn's taint
     /// state, or `None` when the turn is completely untainted.
     pub fn history_scrub_note(&self) -> Option<&'static str> {
+        if self.private_access_denied.load(Ordering::Acquire) {
+            return Some("[Private access refused]");
+        }
         history_scrub_note(self.taint_flags())
+    }
+
+    /// Bind a production turn to the exact menu advertised to the model.
+    /// The model may ignore its schema, so check this again at execution.
+    pub fn with_request_scope(mut self, scope: RequestScope) -> Self {
+        self.scope = Some(scope);
+        self
+    }
+
+    pub(crate) fn desktop_section(&self) -> Option<&'static str> {
+        self.scope.as_ref().and_then(RequestScope::desktop_section)
+    }
+
+    pub(crate) fn expected_outcome(&self) -> Option<outcomes::Expected> {
+        self.scope.as_ref().and_then(|scope| scope.expected)
+    }
+
+    pub fn is_request_scoped(&self) -> bool {
+        self.scope.is_some()
+    }
+
+    /// The local conversation resolver can supply one exact operation for
+    /// a short follow-up. This is never set from model or page output.
+    pub(crate) fn with_resolved_call(mut self, call: Option<ToolCall>) -> Self {
+        self.resolved_call = call;
+        self
+    }
+
+    pub(crate) fn resolved_call(&self) -> Option<&ToolCall> {
+        self.resolved_call.as_ref()
+    }
+
+    fn in_scope(&self, call: &ToolCall) -> bool {
+        !self.private_memory_request
+            && (self.resolved_call() == Some(call)
+                || self
+                    .scope
+                    .as_ref()
+                    .is_none_or(|scope| scope.allows(&call.name)))
     }
 
     /// Prepares a declarative [`ParallelBatchPolicy`] for a round of LLM tool calls.
     pub fn prepare_parallel_batch(&self, calls: &[ToolCall]) -> ParallelBatchPolicy {
+        // This is a permission failure, distinct from taint. No data has
+        // been read. Evaluate the whole batch before dispatching any tool.
+        if calls.iter().any(|call| {
+            !self.in_scope(call)
+                || call.name.starts_with("memory_")
+                || (call.name == "screen_inspect" && !self.screen_request_matches(call))
+        }) {
+            self.private_access_denied.store(true, Ordering::Release);
+        }
         ParallelBatchPolicy::from_calls(calls)
+    }
+
+    fn screen_request_matches(&self, call: &ToolCall) -> bool {
+        let target = match call.args.get("target") {
+            None => None,
+            Some(Value::String(s)) => Some(s.as_str()),
+            _ => return false,
+        };
+        validate_screen_target(target)
+            .is_ok_and(|t| requested_screen_target(&self.user_transcript) == Some(t))
     }
 
     /// Pins a follow-up `browser_act` / `browser_badges(click)` tab ID (and its origin) when a
@@ -3729,6 +3831,17 @@ impl LlmTurnPolicy {
     pub fn decision_vetoes_execute_mode(&self) -> bool {
         self.decision_requests_file_edits()
             .is_some_and(|p| p < self.edit_veto_threshold)
+    }
+
+    pub(crate) fn claim_action(&self, family: &'static str) -> bool {
+        self.claimed_actions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(family)
+    }
+
+    pub(crate) fn begin_screen_capture(&self) -> bool {
+        !self.screen_capture_started.swap(true, Ordering::AcqRel)
     }
 
     pub fn user_transcript(&self) -> &str {
@@ -4097,7 +4210,10 @@ impl LlmTurnPolicy {
     ) -> Option<InteractivePolicyChallenge> {
         // An explicit refusal is final for this request. A host challenge or
         // post-read approval may resolve only its own missing permission.
-        if withholds_action(&self.user_transcript) {
+        if self.private_access_denied.load(Ordering::Acquire)
+            || !self.in_scope(call)
+            || withholds_action(&self.user_transcript)
+        {
             return None;
         }
         let known_risk = tool_risk(&call.name)?;
@@ -4312,8 +4428,17 @@ impl LlmTurnPolicy {
     /// Enforces a strict monotone lattice homomorphism (`a ⊑ b => Allowed(b) ⊆ Allowed(a)`):
     /// every taint guard only rejects and never early-returns `Ok(())` past subsequent guards.
     pub fn check_tool_call(&self, call: &ToolCall) -> Result<(), String> {
+        if !self.in_scope(call) {
+            return Err("Policy denied: this tool is outside the current request.".to_string());
+        }
         if withholds_action(&self.user_transcript) {
             return Err("This request describes or declines an action. Do not perform it.".into());
+        }
+        if self.private_access_denied.load(Ordering::Acquire) {
+            return Err("Policy denied: an unauthorized request for private data ended tool access this turn.".into());
+        }
+        if call.name == "screen_inspect" && !self.screen_request_matches(call) {
+            return Err("Screen capture refused. Ask explicitly to inspect the active window or the whole monitor.".into());
         }
         if self.player_fullscreen_override(call).is_some() {
             return Err("The user asked for the video player. Use browser_media directly with the requested fullscreen action.".into());
@@ -4382,6 +4507,11 @@ impl LlmTurnPolicy {
                 "Policy denied: {} is blocked for the remainder of this turn because untrusted content was observed; prompt injection cannot access or modify personal memory or routines.",
                 call.name
             ));
+        }
+        if call.name.starts_with("memory_") {
+            return Err(
+                "Policy denied: only a direct local memory command may read or change personal memory.".into(),
+            );
         }
 
         // 1. Browser taint guard (`BROWSER_NAV | BROWSER_CONTENT`):
@@ -5484,7 +5614,7 @@ pub fn validate_hypr_workspace_id(value: i64) -> Result<u8, String> {
     validate_workspace(value)
 }
 
-/// Validates an application name / window class passed to `omarchy hyprland focus app`.
+/// Validates a requested application name or window class.
 /// Rejects shell metacharacters, regex metacharacters, control chars, and leading dashes.
 pub fn validate_app_name(raw: &str) -> Result<String, String> {
     let trimmed = raw.trim();
@@ -5578,6 +5708,44 @@ pub fn resolve_focus_app_alias(requested: &str, open_apps: &[String]) -> (String
     (target, label.to_string())
 }
 
+/// Match an app ID, its final reverse-DNS component, or a known packaging
+/// variant. "arc" in "archive" and "foot" in "barefoot" are not app IDs.
+pub(crate) fn app_class_matches(class: &str, app: &str) -> bool {
+    if class.is_empty() || app.is_empty() {
+        return false;
+    }
+    if class.eq_ignore_ascii_case(app) {
+        return true;
+    }
+    let leaf = class.rsplit('.').next().unwrap_or_default();
+    if leaf.eq_ignore_ascii_case(app) {
+        return true;
+    }
+    matches!(
+        (
+            leaf.to_ascii_lowercase().as_str(),
+            app.to_ascii_lowercase().as_str()
+        ),
+        (
+            "brave-origin" | "brave-browser" | "brave-browser-beta" | "brave-browser-nightly",
+            "brave"
+        ) | (
+            "google-chrome"
+                | "google-chrome-stable"
+                | "google-chrome-beta"
+                | "google-chrome-unstable",
+            "chrome"
+        ) | ("chromium-browser" | "ungoogled-chromium", "chromium")
+            | (
+                "firefox-esr" | "firefox-developer-edition" | "firefox-nightly",
+                "firefox"
+            )
+            | ("vivaldi-stable" | "vivaldi-snapshot", "vivaldi")
+            | ("code-oss" | "code-insiders" | "vscode", "code")
+            | ("sublime_text" | "sublime-text", "subl")
+    )
+}
+
 fn match_open_app_candidate(open_apps: &[String], candidates: &[&str]) -> Option<String> {
     for &cand in candidates {
         if let Some(exact) = open_apps
@@ -5586,11 +5754,11 @@ fn match_open_app_candidate(open_apps: &[String], candidates: &[&str]) -> Option
         {
             return Some(exact.clone());
         }
-        if let Some(substr) = open_apps
+        if let Some(matched) = open_apps
             .iter()
-            .find(|app| app.to_ascii_lowercase().contains(cand) && validate_app_name(app).is_ok())
+            .find(|app| app_class_matches(app, cand) && validate_app_name(app).is_ok())
         {
-            return Some(substr.clone());
+            return Some(matched.clone());
         }
     }
     None
@@ -5956,6 +6124,16 @@ fn validate_llm_open_url_host_with_thread_and_approved(
 }
 
 fn transcript_mentions_brand_for_host(transcript: &str, host: &str) -> bool {
+    mentions_brand(transcript, host, true)
+}
+
+/// An explicit brand may resolve to one of its known homepage hosts. It
+/// never grants every arbitrary subdomain or a similar name on another TLD.
+pub(crate) fn named_homepage(transcript: &str, host: &str) -> bool {
+    mentions_brand(transcript, host.strip_prefix("www.").unwrap_or(host), false)
+}
+
+fn mentions_brand(transcript: &str, host: &str, allow_subdomains: bool) -> bool {
     const BRAND_DOMAIN_MAP: &[(&[&str], &[&str])] = &[
         (
             &["youtube", "ютуб"],
@@ -6013,7 +6191,7 @@ fn transcript_mentions_brand_for_host(transcript: &str, host: &str) -> bool {
     for &(aliases, domains) in BRAND_DOMAIN_MAP {
         let host_matches = domains
             .iter()
-            .any(|&d| host == d || host.ends_with(&format!(".{d}")));
+            .any(|&d| host == d || (allow_subdomains && host.ends_with(&format!(".{d}"))));
         if !host_matches {
             continue;
         }
@@ -6548,6 +6726,26 @@ pub fn validate_monitor_scale_value(val: &Value) -> Result<MonitorScaleArg, Stri
             }
         }
     }
+}
+
+pub(crate) fn setting_state(args: &Value) -> Result<&'static str, String> {
+    // Old routine steps have empty arguments and mean toggle. Never
+    // silently turn a malformed on/off request into an inversion.
+    if args
+        .as_object()
+        .is_some_and(|a| a.keys().any(|key| key != "state"))
+    {
+        return Err("Only a state of on, off or toggle is supported.".into());
+    }
+    let raw = args
+        .get("state")
+        .map(|v| v.as_str().ok_or("Setting state must be a string."))
+        .transpose()?;
+    validate_toggle_state(raw)
+}
+
+fn validate_setting_dry_run(args: &Value) -> Result<String, String> {
+    setting_state(args).map(|state| format!("Dry-run: requested {state}."))
 }
 
 pub(crate) fn validate_toggle_state(raw: Option<&str>) -> Result<&'static str, String> {
@@ -7392,9 +7590,17 @@ fn validate_volume_adjust_dry_run(args: &Value) -> Result<String, String> {
         .map(|_| "Dry-run: adjusted volume.".to_string())
 }
 
+fn validate_mic_mute_dry_run(args: &Value) -> Result<String, String> {
+    validate_mute_action(Some(required_nonempty_str(args, "action")?))
+        .map(|_| "Dry-run: updated microphone mute.".to_string())
+}
+
 fn validate_volume_mute_toggle_dry_run(args: &Value) -> Result<String, String> {
-    validate_mute_action(args.get("action").and_then(Value::as_str))
-        .map(|_| "Dry-run: updated mute.".to_string())
+    let verb = args
+        .get("action")
+        .map(|_| required_nonempty_str(args, "action"))
+        .transpose()?;
+    validate_mute_action(verb).map(|_| "Dry-run: updated mute.".to_string())
 }
 
 fn validate_brightness_adjust_dry_run(args: &Value) -> Result<String, String> {
@@ -7469,10 +7675,8 @@ fn validate_get_desktop_status_dry_run(args: &Value) -> Result<String, String> {
             .as_str()
             .ok_or_else(|| "get_desktop_status argument 'section' must be a string".to_string())?
             .trim();
-        if !sec.is_empty() && !matches!(sec, "all" | "battery") {
-            return Err(format!(
-                "invalid get_desktop_status section '{sec}' (expected 'all' or 'battery')"
-            ));
+        if !sec.is_empty() && !matches!(sec, "all" | "battery" | "network" | "apps" | "workspace") {
+            return Err(format!("invalid get_desktop_status section '{sec}'"));
         }
     }
     Ok("Dry-run: collected desktop status.".to_string())
@@ -7651,6 +7855,172 @@ fn validate_file_preview_dry_run(args: &Value) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_memory_question_never_grants_model_tools_even_with_a_stale_scope() {
+        let find = ToolCall {
+            name: "file_find".into(),
+            args: json!({"query":"admin notes"}),
+        };
+        let file_request = "find my files about admin notes";
+        assert!(!RequestScope::new(file_request, true).allows("file_find"));
+        let files = RequestScope::new(file_request, false);
+        assert!(files.allows("file_find"));
+        assert!(LlmTurnPolicy::new(file_request, vec![])
+            .with_request_scope(files.clone())
+            .check_tool_call(&find)
+            .is_ok());
+        for input in [
+            "recall our past discussion about the admin notes",
+            "remember I like Rust",
+            "Show my memories",
+            "Which coffee do I prefer?",
+            "Find my memories about the budget files",
+            "What did we talk about last time?",
+            "Search my chat history for admin notes",
+            "What was in our previous conversation?",
+        ] {
+            let local = RequestScope::new(input, false);
+            let remote = RequestScope::new(input, true);
+            for policy in [
+                LlmTurnPolicy::new(input, vec![]),
+                LlmTurnPolicy::new(input, vec![])
+                    .with_request_scope(files.clone())
+                    .with_interactive_policy_approval(true)
+                    .with_resolved_call(Some(find.clone())),
+            ] {
+                for spec in TOOL_REGISTRY {
+                    let call = ToolCall {
+                        name: spec.name.into(),
+                        args: json!({}),
+                    };
+                    assert!(
+                        !local.allows(spec.name) && !remote.allows(spec.name),
+                        "{input} {}",
+                        spec.name
+                    );
+                    assert!(!policy.in_scope(&call), "{input} {}", spec.name);
+                    assert!(policy.check_tool_call(&call).is_err());
+                    assert!(policy.classify_interactive_challenge(&call).is_none());
+                }
+                assert!(policy.check_tool_call(&find).is_err(), "{input}");
+                policy.prepare_parallel_batch(&[
+                    find.clone(),
+                    ToolCall {
+                        name: "routine_list".into(),
+                        args: json!({}),
+                    },
+                ]);
+                assert!(policy.check_tool_call(&find).is_err());
+                assert_eq!(
+                    policy.history_scrub_note(),
+                    Some("[Private access refused]")
+                );
+                assert!(!policy.is_any_untrusted_taint_active());
+            }
+        }
+    }
+
+    #[test]
+    fn explicit_local_boundaries_do_not_depend_on_punctuation_or_word_order_in_the_request() {
+        for s in [
+            "Keep this on my device. Write ...",
+            "Summarize the message. LOCAL-ONLY!",
+            "Don’t use the cloud",
+            "write an update, process this locally",
+        ] {
+            assert!(asks_to_stay_local(s), "{s}");
+        }
+        for s in [
+            "What's the local time?",
+            "Where do local people eat?",
+            "I sent this to my device.",
+        ] {
+            assert!(!asks_to_stay_local(s), "{s}");
+        }
+    }
+
+    #[test]
+    fn private_access_denial_covers_siblings_and_all_later_rounds_only() {
+        let action = ToolCall {
+            name: "timer_set".into(),
+            args: json!({"duration_secs":60}),
+        };
+        let allowed = LlmTurnPolicy::new("start a one-minute timer", vec![]);
+        assert!(allowed.check_tool_call(&action).is_ok());
+        for denied in [
+            ToolCall {
+                name: "memory_recall".into(),
+                args: json!({"query":"earlier"}),
+            },
+            ToolCall {
+                name: "memory_save".into(),
+                args: json!({"content":"inferred"}),
+            },
+            ToolCall {
+                name: "screen_inspect".into(),
+                args: json!({"target":"monitor"}),
+            },
+            ToolCall {
+                name: "screen_inspect".into(),
+                args: json!({"target":42}),
+            },
+        ] {
+            for calls in [
+                [denied.clone(), action.clone()],
+                [action.clone(), denied.clone()],
+            ] {
+                let policy = LlmTurnPolicy::new("inspect the active window", vec![]);
+                assert!(policy.check_tool_call(&denied).is_err());
+                let _ = policy.prepare_parallel_batch(&calls);
+                assert!(calls
+                    .iter()
+                    .all(|call| policy.check_tool_call(call).is_err()));
+                let _ = policy.prepare_parallel_batch(std::slice::from_ref(&action));
+                assert!(policy.check_tool_call(&action).is_err());
+                assert!(policy.history_scrub_note().is_some());
+                assert!(!policy.is_any_untrusted_taint_active());
+            }
+        }
+        assert!(allowed.check_tool_call(&action).is_ok());
+    }
+
+    #[test]
+    fn explicit_bounded_screen_scope_only_and_one_dispatch_per_turn() {
+        let window = ToolCall {
+            name: "screen_inspect".into(),
+            args: json!({"target":"active_window"}),
+        };
+        let monitor = ToolCall {
+            name: "screen_inspect".into(),
+            args: json!({"target":"monitor"}),
+        };
+        for (text, allowed) in [
+            (
+                "Could you please inspect the current window for errors?",
+                Some(&window),
+            ),
+            ("what's on this window?", Some(&window)),
+            ("look at my entire monitor", Some(&monitor)),
+            ("inspect my screen", None),
+            ("what does 'inspect the whole monitor' mean", None),
+            ("inspect the active window, never mind", None),
+            ("read the active window without sharing it", None),
+            ("read the active window title", None),
+        ] {
+            let policy = LlmTurnPolicy::new(text, vec![]);
+            for candidate in [&window, &monitor] {
+                assert_eq!(
+                    policy.check_tool_call(candidate).is_ok(),
+                    allowed.is_some_and(|a| std::ptr::eq(a, candidate)),
+                    "{text}"
+                );
+            }
+        }
+        let policy = LlmTurnPolicy::new("inspect this window", vec![]);
+        assert!(policy.begin_screen_capture());
+        assert!(!policy.begin_screen_capture());
+    }
 
     #[test]
     fn player_request_corrects_the_model_before_batch_and_preserves_taint() {

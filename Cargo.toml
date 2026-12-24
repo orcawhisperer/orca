@@ -72,12 +72,14 @@ ort = { version = "=2.0.0-rc.13", default-features = false, features = ["std", "
 regex = "1"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "http2", "stream", "json", "charset"] }
 rusqlite = { version = "0.43", features = ["bundled"] }
+ring = "0.17"
+rustix = { version = "1", features = ["time"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 rustls-pki-types = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"
-tokio = { version = "1", features = [
+tokio = { version = "1.54.1", features = [
     "fs",
     "io-std",
     "io-util",

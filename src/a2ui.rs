@@ -14,7 +14,7 @@
 //!   single-use `nonce`. `SurfaceRegistry::consume_action` / `resolve_action` verifies the
 //!   surface ID, allowed `action_id`, expiry TTL, and constant-time nonce match, then atomically
 //!   consumes the surface so replay and cross-surface forgery are impossible. `copy_button` is
-//!   purely client-side (`wl-copy`) with no daemon nonce roundtrip.
+//!   purely client-side (Wayland clipboard via wl-copy stdin) with no daemon nonce roundtrip.
 
 use std::collections::{HashSet, VecDeque};
 use std::fmt;
@@ -54,23 +54,45 @@ pub const A2UI_GLANCE_TTL_MS: i64 = 12_000;
 /// comfortable time to click Open, Preview, or Reveal).
 pub const A2UI_FILE_RESULTS_TTL_MS: i64 = 20_000;
 
-/// Worktree isolation mode displayed accurately on trusted `ApprovalOverlay` cards.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ApprovalIsolation {
-    /// Clean git repository with a valid `HEAD` commit — edits isolated in a temporary worktree.
-    GitWorktree,
-    /// Git repository without a `HEAD` commit yet (unborn repo) — cannot create worktree, direct edits.
-    DirectUnbornRepo,
-    /// Not a git repository or worktree isolation disabled — sandboxed direct workspace edits.
-    DirectWorkspace,
+pub use crate::worktree::ApprovalIsolation;
+use crate::worktree::ReviewedWorkspace;
+use std::sync::Arc;
+
+/// What the user is agreeing to. A Git worktree alone does not isolate a process.
+#[derive(Clone, Copy)]
+pub struct ApprovalAccess {
+    pub isolation: ApprovalIsolation,
+    pub sandbox: crate::types::WorkerSandboxMode,
+}
+
+impl ApprovalAccess {
+    fn unconfined(self) -> bool {
+        self.sandbox == crate::types::WorkerSandboxMode::Off
+    }
+
+    fn mode(self) -> &'static str {
+        if self.unconfined() {
+            "No OS sandbox. Worker has your file permissions."
+        } else {
+            "Bubblewrap sandbox required"
+        }
+    }
+
+    fn risk(self) -> &'static str {
+        if self.unconfined() {
+            "high"
+        } else {
+            self.isolation.risk_level()
+        }
+    }
 }
 
 impl ApprovalIsolation {
     pub fn display_label(self) -> &'static str {
         match self {
             Self::GitWorktree => "Git worktree (review before apply)",
-            Self::DirectUnbornRepo => "Direct (unborn repo — no git HEAD)",
-            Self::DirectWorkspace => "Sandboxed direct workspace edits",
+            Self::DirectUnbornRepo => "Live folder (unborn repo, edits apply immediately)",
+            Self::DirectWorkspace => "Live folder (edits apply immediately)",
         }
     }
 
@@ -414,9 +436,16 @@ pub enum A2UiError {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SurfacePayload {
     /// Voice-requested `execute` job held pending explicit user approval.
-    ExecuteApproval { request: SubmitJobRequest },
+    ExecuteApproval {
+        request: SubmitJobRequest,
+        workspace: Arc<ReviewedWorkspace>,
+    },
     /// Voice-requested follow-up on a `JobMode::Execute` job held pending explicit user approval.
-    ExecuteFollowupApproval { job_id: String, message: String },
+    ExecuteFollowupApproval {
+        job_id: String,
+        message: String,
+        workspace: Arc<ReviewedWorkspace>,
+    },
     /// High-risk browser automation action held pending explicit user approval.
     BrowserActionApproval {
         pending_id: String,
@@ -426,7 +455,7 @@ pub enum SurfacePayload {
         risk_reason: String,
     },
     /// Completed git-worktree `execute` job awaiting Apply / Open / Discard / Dismiss.
-    JobDiff { job_id: String },
+    JobDiff { job_id: String, review_id: String },
     /// Proactive OS crash triage card awaiting Diagnose (AGY Plan) / Dismiss.
     CrashTriage {
         pid: u32,
@@ -566,6 +595,9 @@ struct RegisteredSurface {
 
 #[derive(Default)]
 struct SurfaceRegistryInner {
+    // Only the approval and its asynchronous submission hold strong references.
+    // After submission, a background job has its own explicit Stop control.
+    starting_jobs: Vec<std::sync::Weak<ReviewedWorkspace>>,
     active_overlay: Option<RegisteredSurface>,
     drawer_surfaces: VecDeque<RegisteredSurface>,
     active_glance: Option<RegisteredSurface>,
@@ -834,6 +866,14 @@ impl SurfaceRegistry {
                 });
             }
             let consumed = inner.active_overlay.take().expect("checked above");
+            if matches!(action_id, "approve_execute" | "run_plan_only") {
+                if let SurfacePayload::ExecuteApproval { workspace, .. }
+                | SurfacePayload::ExecuteFollowupApproval { workspace, .. } = &consumed.payload
+                {
+                    inner.starting_jobs.retain(|w| w.strong_count() > 0);
+                    inner.starting_jobs.push(Arc::downgrade(workspace));
+                }
+            }
             return Ok(ConsumedSurfaceAction {
                 surface_id: consumed.surface.surface_id.clone(),
                 action_id: action_id.to_string(),
@@ -956,6 +996,18 @@ impl SurfaceRegistry {
         }
         entry.surface.subtitle = Some("Voice review ended. Enter publishes, Esc cancels.".into());
         true
+    }
+
+    /// Close the gap between consuming a single-use approval and launching
+    /// the worker. Take the same lock used to consume the overlay nonce.
+    pub fn cancel_starting_jobs(&self) -> bool {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let mut interrupted = false;
+        for workspace in inner.starting_jobs.drain(..).filter_map(|w| w.upgrade()) {
+            workspace.launch.cancel();
+            interrupted = true;
+        }
+        interrupted
     }
 
     /// Removes the active overlay unconditionally (e.g. on shutdown). Returns `true` if one existed.
@@ -1796,7 +1848,7 @@ pub fn build_execute_approval_surface(
     workdir_display: &str,
     harness: &str,
     effort: JobEffort,
-    isolation: ApprovalIsolation,
+    access: ApprovalAccess,
     now_ms: i64,
 ) -> A2UiSurface {
     let clean_goal = sanitize_single_line(goal, MAX_KV_VALUE_CHARS);
@@ -1807,8 +1859,8 @@ pub fn build_execute_approval_surface(
     } else {
         clean_harness
     };
-    let isolation_label = isolation.display_label();
-    let risk = isolation.risk_level();
+    let isolation_label = access.isolation.display_label();
+    let risk = access.risk();
 
     A2UiSurface {
         version: A2UI_VERSION,
@@ -1817,7 +1869,7 @@ pub fn build_execute_approval_surface(
         category: "approval".to_string(),
         nonce: generate_nonce(),
         title: "Approve Background Edits".to_string(),
-        subtitle: Some("Orca wants to run a write-enabled background task.".to_string()),
+        subtitle: Some("The worker can send files to its provider and incur charges.".to_string()),
         risk: Some(risk.to_string()),
         components: vec![A2UiComponent::Column {
             spacing: Some(8),
@@ -1849,7 +1901,7 @@ pub fn build_execute_approval_surface(
                             },
                             A2UiComponent::KeyValue {
                                 key: "Mode".to_string(),
-                                value: "execute (sandboxed)".to_string(),
+                                value: access.mode().to_string(),
                             },
                             A2UiComponent::KeyValue {
                                 key: "Effort".to_string(),
@@ -1864,8 +1916,12 @@ pub fn build_execute_approval_surface(
                 },
                 A2UiComponent::Divider,
                 A2UiComponent::Text {
-                    text: "Press Enter to approve edits, 2 for read-only plan, or Esc to deny."
-                        .to_string(),
+                    text: if access.unconfined() {
+                        "Even a plan can change files. Press Esc to deny."
+                    } else {
+                        "Enter approves edits. Press 2 for a read-only plan or Esc to deny."
+                    }
+                    .to_string(),
                     tone: Some("muted".to_string()),
                     weight: Some("normal".to_string()),
                 },
@@ -1880,7 +1936,12 @@ pub fn build_execute_approval_surface(
                         },
                         A2UiComponent::Button {
                             action_id: "run_plan_only".to_string(),
-                            label: "Run Plan Only".to_string(),
+                            label: if access.unconfined() {
+                                "Request Plan"
+                            } else {
+                                "Run Plan Only"
+                            }
+                            .to_string(),
                             style: Some("secondary".to_string()),
                             hotkey: Some("2".to_string()),
                         },
@@ -1911,7 +1972,7 @@ pub fn build_execute_followup_approval_surface(
     message: &str,
     workdir_display: &str,
     harness: &str,
-    isolation: ApprovalIsolation,
+    access: ApprovalAccess,
     now_ms: i64,
 ) -> A2UiSurface {
     let short_id: String = job_id
@@ -1939,8 +2000,8 @@ pub fn build_execute_followup_approval_surface(
         category: "approval".to_string(),
         nonce: generate_nonce(),
         title: "Approve Follow-up Edits".to_string(),
-        subtitle: Some("Orca wants to send a write-enabled follow-up instruction.".to_string()),
-        risk: Some(isolation.risk_level().to_string()),
+        subtitle: Some("The worker can send files to its provider and incur charges.".to_string()),
+        risk: Some(access.risk().to_string()),
         components: vec![A2UiComponent::Column {
             spacing: Some(8),
             children: vec![
@@ -1983,11 +2044,11 @@ pub fn build_execute_followup_approval_surface(
                             },
                             A2UiComponent::KeyValue {
                                 key: "Mode".to_string(),
-                                value: "execute (follow-up, sandboxed)".to_string(),
+                                value: access.mode().to_string(),
                             },
                             A2UiComponent::KeyValue {
                                 key: "Isolation".to_string(),
-                                value: isolation.display_label().to_string(),
+                                value: access.isolation.display_label().to_string(),
                             },
                         ],
                     }],
@@ -2497,20 +2558,37 @@ pub fn build_job_diff_surface(
         }
     }
 
-    if let Some(preview) = diff_preview {
-        let clean_preview = sanitize_code_block(preview, MAX_CODE_BLOCK_CHARS, 48);
-        if !clean_preview.is_empty() {
-            children.push(A2UiComponent::CodeBlock {
-                text: clean_preview,
-                max_lines: Some(14),
-            });
+    let preview = sanitize_code_block(diff_preview.unwrap_or_default(), MAX_CODE_BLOCK_CHARS, 48);
+    let can_review = !preview.is_empty();
+    children.push(A2UiComponent::Text {
+        text: if can_review {
+            "Partial preview. Inspect the full worktree before applying or discarding."
+        } else if diff_preview.is_some() {
+            "No text preview. Inspect the worktree before discarding."
+        } else {
+            "No current preview. Refresh the review to inspect these edits."
         }
+        .to_string(),
+        tone: Some("muted".to_string()),
+        weight: Some("normal".to_string()),
+    });
+    if can_review {
+        children.push(A2UiComponent::CodeBlock {
+            text: preview,
+            max_lines: Some(14),
+        });
     }
 
     children.push(A2UiComponent::Divider);
     children.push(A2UiComponent::Row {
         spacing: Some(6),
         children: vec![
+            A2UiComponent::Button {
+                action_id: "refresh_review".to_string(),
+                label: "Refresh review".to_string(),
+                style: Some("secondary".to_string()),
+                hotkey: None,
+            },
             A2UiComponent::Button {
                 action_id: "apply_changes".to_string(),
                 label: "Apply Changes".to_string(),
@@ -2535,7 +2613,16 @@ pub fn build_job_diff_surface(
                 style: Some("secondary".to_string()),
                 hotkey: None,
             },
-        ],
+        ]
+        .into_iter()
+        .filter(|button| match button {
+            A2UiComponent::Button { action_id, .. } if action_id == "apply_changes" => can_review,
+            A2UiComponent::Button { action_id, .. } if action_id == "discard_worktree" => {
+                diff_preview.is_some()
+            }
+            _ => true,
+        })
+        .collect(),
     });
 
     let surface_title = sanitize_single_line(
@@ -2782,6 +2869,7 @@ pub struct UsageSurfaceInput {
     pub local_pct: u8,
     pub total_tokens: u64,
     pub est_cost_usd: f64,
+    pub cost_note: Option<crate::types::CostNote>,
     pub p50_ttfa_ms: Option<i64>,
     /// Stage latency rows (e.g. ASR / Route / Exec / TTFA / Total; up to 5 rendered).
     pub stage_latencies: Vec<ListRowInput>,
@@ -3146,8 +3234,19 @@ pub fn build_usage_metrics_surface(input: &UsageSurfaceInput) -> Result<A2UiSurf
             tone: Some(local_tone),
         },
         A2UiComponent::MetricTile {
-            label: "Est. Cost".to_string(),
-            value: format_cost_usd(input.est_cost_usd),
+            label: match input.cost_note {
+                Some(crate::types::CostNote::Partial) => "Partial cost",
+                Some(crate::types::CostNote::LiveAudioRate) => "Est. with audio rate",
+                None => "Est. Cost",
+            }
+            .to_string(),
+            value: if input.cost_note == Some(crate::types::CostNote::Partial)
+                && input.est_cost_usd == 0.0
+            {
+                "Unknown".to_string()
+            } else {
+                format_cost_usd(input.est_cost_usd)
+            },
             sublabel: Some(format_compact_tokens(input.total_tokens)),
             tone: Some(A2UiTone::Accent),
         },
@@ -3303,7 +3402,13 @@ pub fn build_usage_metrics_surface(input: &UsageSurfaceInput) -> Result<A2UiSurf
                 "{} turns · {}% local · {}",
                 input.total_turns,
                 local_pct,
-                format_cost_usd(input.est_cost_usd)
+                if input.cost_note == Some(crate::types::CostNote::Partial)
+                    && input.est_cost_usd == 0.0
+                {
+                    "Unknown".to_string()
+                } else {
+                    format_cost_usd(input.est_cost_usd)
+                }
             ),
             MAX_SURFACE_SUBTITLE_CHARS,
         )),
@@ -4941,7 +5046,10 @@ mod tests {
             "~/Work/orca",
             "agy",
             JobEffort::Medium,
-            ApprovalIsolation::GitWorktree,
+            ApprovalAccess {
+                isolation: ApprovalIsolation::GitWorktree,
+                sandbox: crate::types::WorkerSandboxMode::Bwrap,
+            },
             now,
         );
         let actions = validate_surface(&approval).expect("approval surface must validate");
@@ -4953,12 +5061,40 @@ mod tests {
         assert_eq!(approval.risk.as_deref(), Some("medium"));
         assert_eq!(approval.expires_at_ms, Some(now + A2UI_APPROVAL_TTL_MS));
 
+        let unconfined = ApprovalAccess {
+            isolation: ApprovalIsolation::GitWorktree,
+            sandbox: crate::types::WorkerSandboxMode::Off,
+        };
+        for surface in [
+            build_execute_approval_surface(
+                "Tests",
+                "~/Work",
+                "agy",
+                JobEffort::Low,
+                unconfined,
+                now,
+            ),
+            build_execute_followup_approval_surface(
+                "job-1", "Tests", "More", "~/Work", "agy", unconfined, now,
+            ),
+        ] {
+            validate_surface(&surface).unwrap();
+            assert_eq!(surface.risk.as_deref(), Some("high"));
+            let json = serde_json::to_string(&surface).unwrap();
+            assert!(json.contains("No OS sandbox"));
+            assert!(json.contains("charges"));
+            assert!(!json.contains("read-only"));
+            assert!(!json.contains("sandboxed"));
+        }
         let unborn_approval = build_execute_approval_surface(
             "Init README",
             "~/Work/newrepo",
             "claude",
             JobEffort::Low,
-            ApprovalIsolation::DirectUnbornRepo,
+            ApprovalAccess {
+                isolation: ApprovalIsolation::DirectUnbornRepo,
+                sandbox: crate::types::WorkerSandboxMode::Bwrap,
+            },
             now,
         );
         validate_surface(&unborn_approval).expect("unborn approval must validate");
@@ -4973,7 +5109,10 @@ mod tests {
             "Also run clippy",
             "~/Work/orca",
             "agy",
-            ApprovalIsolation::GitWorktree,
+            ApprovalAccess {
+                isolation: ApprovalIsolation::GitWorktree,
+                sandbox: crate::types::WorkerSandboxMode::Bwrap,
+            },
             now,
         );
         let fu_actions =
@@ -5016,10 +5155,16 @@ mod tests {
         );
         let diff_actions = validate_surface(&diff).expect("job diff surface must validate");
         assert!(diff_actions.contains("apply_changes"));
+        assert!(diff_actions.contains("refresh_review"));
         assert!(diff_actions.contains("open_terminal"));
         assert!(diff_actions.contains("discard_worktree"));
         assert!(diff_actions.contains("dismiss"));
         assert_eq!(diff.placement, A2UiPlacement::Drawer);
+        let stale = build_job_diff_surface("job-1", "Test", "agy", "1 change", None, None, now);
+        let actions = validate_surface(&stale).unwrap();
+        assert!(actions.contains("refresh_review"));
+        assert!(!actions.contains("apply_changes"));
+        assert!(!actions.contains("discard_worktree"));
 
         let crash =
             build_crash_triage_surface(4242, "demo-app", "/usr/bin/demo-app", "SIGSEGV", now);
@@ -5137,13 +5282,20 @@ mod tests {
             "~/Work/orca",
             "auto",
             req.effort,
-            ApprovalIsolation::GitWorktree,
+            ApprovalAccess {
+                isolation: ApprovalIsolation::GitWorktree,
+                sandbox: crate::types::WorkerSandboxMode::Bwrap,
+            },
             now,
         );
+        let workspace =
+            ReviewedWorkspace::capture(&std::env::temp_dir().canonicalize().unwrap(), true, None)
+                .unwrap();
         reg.register_at(
             overlay.clone(),
             SurfacePayload::ExecuteApproval {
                 request: req.clone(),
+                workspace: workspace.clone(),
             },
             None,
             now,
@@ -5156,7 +5308,10 @@ mod tests {
             "~/Work/orca",
             "agy",
             JobEffort::High,
-            ApprovalIsolation::DirectWorkspace,
+            ApprovalAccess {
+                isolation: ApprovalIsolation::DirectWorkspace,
+                sandbox: crate::types::WorkerSandboxMode::Bwrap,
+            },
             now + 50,
         );
         assert!(matches!(
@@ -5204,7 +5359,10 @@ mod tests {
         assert_eq!(consumed.action_id, "approve_execute");
         assert_eq!(
             consumed.payload,
-            SurfacePayload::ExecuteApproval { request: req }
+            SurfacePayload::ExecuteApproval {
+                request: req,
+                workspace
+            }
         );
 
         // Replay of the exact same nonce MUST fail immediately!
@@ -5225,7 +5383,10 @@ mod tests {
             "~/Work/orca",
             "agy",
             JobEffort::Low,
-            ApprovalIsolation::DirectWorkspace,
+            ApprovalAccess {
+                isolation: ApprovalIsolation::DirectWorkspace,
+                sandbox: crate::types::WorkerSandboxMode::Bwrap,
+            },
             now,
         );
         reg.register_at(overlay2.clone(), SurfacePayload::Info, None, now)
@@ -5261,6 +5422,7 @@ mod tests {
             reg.register_at(
                 diff,
                 SurfacePayload::JobDiff {
+                    review_id: String::new(),
                     job_id: format!("job-diff-{i:02}"),
                 },
                 Some(format!("job_diff:job-diff-{i:02}")),
@@ -5345,7 +5507,10 @@ mod tests {
             "~/Work/orca",
             "agy",
             JobEffort::Low,
-            ApprovalIsolation::GitWorktree,
+            ApprovalAccess {
+                isolation: ApprovalIsolation::GitWorktree,
+                sandbox: crate::types::WorkerSandboxMode::Bwrap,
+            },
             1_700_000_000_000,
         );
         let json_str = serde_json::to_string(&surface).unwrap();
@@ -5783,6 +5948,7 @@ mod tests {
             local_pct: 62,
             total_tokens: 142_500,
             est_cost_usd: 0.0234,
+            cost_note: None,
             p50_ttfa_ms: Some(410),
             stage_latencies: vec![
                 ListRowInput {
@@ -6162,6 +6328,7 @@ mod tests {
             reg.register_at(
                 diff,
                 SurfacePayload::JobDiff {
+                    review_id: String::new(),
                     job_id: format!("job-keep-{i}"),
                 },
                 Some(format!("job_diff:job-keep-{i}")),
@@ -6182,6 +6349,7 @@ mod tests {
                 local_pct: 50,
                 total_tokens: 1000,
                 est_cost_usd: 0.01,
+                cost_note: None,
                 p50_ttfa_ms: Some(300),
                 stage_latencies: vec![],
                 top_tools: vec![],
@@ -6284,6 +6452,7 @@ mod tests {
                 .register_at(
                     diff,
                     SurfacePayload::JobDiff {
+                        review_id: String::new(),
                         job_id: format!("job-full-{i}"),
                     },
                     Some(format!("job_diff:job-full-{i}")),
@@ -6320,6 +6489,7 @@ mod tests {
             local_pct: 67,
             total_tokens: 18_500,
             est_cost_usd: 0.004,
+            cost_note: None,
             p50_ttfa_ms: Some(320),
             stage_latencies: vec![],
             top_tools: vec![],

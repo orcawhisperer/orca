@@ -7,8 +7,9 @@
 //!
 //! - **Level 0 — Coarse async serialization gates (`tokio::sync::Mutex`, never acquired while
 //!   holding any Level 1–3 sync lock):**
-//!   - **Strict pair order (`0a -> 0b`):** [`BrainState::turn_mutex`] (`0a`, serializing voice/CLI
-//!     turns, bare-wake prompts, and announcements) may acquire [`DaemonState::config_swap_lock`]
+//!   - **Strict order (`turn_mutex -> ptt -> config_swap_lock`):** [`BrainState::turn_mutex`] (`0a`, serializing voice/CLI
+//!     turns, bare-wake prompts, and announcements) may acquire the PTT session gate, then
+//!     [`DaemonState::config_swap_lock`]
 //!     (`0b`, serializing live brain / glow / runtime-mode swaps and `config.toml` writes) during
 //!     Tier-0 voice mode switching; `config_swap_lock` NEVER acquires `turn_mutex`, `ptt`, or
 //!     `wake_hold`.
@@ -103,7 +104,7 @@ use orca::ui_state::{UiBrainOption, UiStatePublisher, MAX_RECENT_JOBS};
 use orca::wake::{SileroVadSession, WakeController};
 
 use super::bridges::{
-    spawn_background_embed_sync, DaemonBrowserApprovalRequester, EmbedSyncRequest,
+    spawn_background_embed_sync, DaemonBrowserApprovalRequester, EmbedSyncQueue, EmbedSyncRequest,
     PendingBrowserApprovals,
 };
 use super::file_surfaces::RecentFileSearchContext;
@@ -492,6 +493,7 @@ pub(crate) fn reset_in_memory_thread_state(
 }
 
 pub(crate) struct SwapBrainLiveCtx<'a> {
+    pub(crate) on_change: &'a (dyn Fn() + Sync),
     pub(crate) brain_runtime: &'a Arc<RwLock<BrainRuntime>>,
     pub(crate) live_config: &'a Arc<RwLock<Arc<Config>>>,
     pub(crate) startup_brain_cfg: &'a BrainConfig,
@@ -514,6 +516,7 @@ where
     F: Fn(&str) -> Option<String>,
 {
     let SwapBrainLiveCtx {
+        on_change,
         brain_runtime,
         live_config,
         startup_brain_cfg,
@@ -603,6 +606,15 @@ where
                 message: format!("brain persistence task failed: {err}"),
             };
         }
+    }
+
+    let changed = {
+        let rt = brain_runtime.read().unwrap_or_else(|e| e.into_inner());
+        rt.provider.provider_id() != new_provider.provider_id()
+            || rt.provider.model_id() != new_provider.model_id()
+    };
+    if changed {
+        on_change();
     }
 
     // Swap `(provider, orchestrator)` atomically under the single `brain_runtime` write lock so
@@ -805,6 +817,11 @@ where
         }
     }
 
+    // Revoke old work before publishing the replacement. Persistence
+    // failures and no-op selections leave active input untouched.
+    if base_cfg.runtime.mode != target_mode || brain_changed {
+        on_change();
+    }
     // When entering Local mode, flip the atomic runtime_mode gate FIRST so no concurrent task
     // (e.g. crash triage or tool execution) can slip a cloud call through during the swap;
     // when leaving Local mode, install the restored brain/config before lifting the gate.
@@ -823,11 +840,6 @@ where
     }
     if target_mode != RuntimeMode::Local {
         runtime_mode.store(target_mode.to_u8(), Ordering::Release);
-    }
-    // Revoke captured providers before publishing success. Failed and no-op
-    // changes leave the current conversation intact.
-    if base_cfg.runtime.mode != target_mode {
-        on_change();
     }
     if brain_changed {
         reset_in_memory_thread_state(thread_expiry_cancel, session, last_file_results, ui);
@@ -874,6 +886,7 @@ where
         label,
         local_available,
         cloud_live_available,
+        continuing_jobs: Vec::new(),
     }
 }
 
@@ -908,6 +921,7 @@ pub(crate) fn build_daemon_gemini_tools(
 /// Bounded single-slot handle for a background pre-warmed `gemini-4-live` WebSocket session
 /// established while the user speaks after `"Hey Orca"` or PTT press.
 pub(crate) struct PrewarmedLiveSlot {
+    pub(crate) manual_activity: bool,
     pub(crate) cancel: CancellationToken,
     pub(crate) live_model: String,
     pub(crate) live_voice: String,
@@ -937,7 +951,8 @@ pub(crate) struct VoiceState {
     pub(crate) wake_hold: Arc<WakeHoldState>,
     pub(crate) conversation_mode: AtomicBool,
     pub(crate) live_continuity: orca::live::LiveContinuity,
-    pub(crate) live_conversation: Mutex<Option<Arc<ConversationCapture>>>,
+    pub(crate) live_conversation: Arc<Mutex<Option<Arc<ConversationCapture>>>>,
+    pub(crate) conversation_off_epoch: AtomicU64,
     pub(crate) awaiting_followup: Arc<AtomicBool>,
     pub(crate) aec_active: AtomicBool,
     pub(crate) builtin_speaker_active: Arc<AtomicBool>,
@@ -951,7 +966,7 @@ pub(crate) struct VoiceState {
 /// A local timer clarification belongs only to the very next turn.
 pub(crate) struct TimerPrompt {
     pub(crate) number: Option<u64>,
-    pub(crate) recorded_at: Instant,
+    pub(crate) recorded_at: orca::boottime::BootInstant,
 }
 
 /// Only a successful, local, relative speaker adjustment may be continued.
@@ -959,11 +974,14 @@ pub(crate) struct VolumeFollowup {
     pub(crate) sink: String,
     pub(crate) louder: bool,
     pub(crate) window_class: Option<String>,
-    pub(crate) recorded_at: Instant,
+    pub(crate) recorded_at: orca::boottime::BootInstant,
 }
 
 /// Active LLM brain provider/orchestrator, Decisions gates, tool executor, and discourse thread state.
 pub(crate) struct BrainState {
+    pub(crate) draft: Mutex<super::draft::DraftStore>,
+    pub(crate) chat_note: Mutex<super::chat_note::ChatSlot>,
+    pub(crate) memory_review: Mutex<super::memory_review::MemoryReviewSlot>,
     pub(crate) startup_brain_cfg: BrainConfig,
     pub(crate) startup_gemini_api_key: Option<String>,
     pub(crate) custom_startup_brain: Option<(BrainProviderKind, String)>,
@@ -975,6 +993,7 @@ pub(crate) struct BrainState {
     pub(crate) session: Arc<Mutex<SessionService>>,
     pub(crate) thread_expiry_cancel: Arc<Mutex<Option<CancellationToken>>>,
     pub(crate) last_file_results: Arc<Mutex<Option<RecentFileSearchContext>>>,
+    pub(crate) calculation: Mutex<Option<super::calculation::Calculation>>,
     pub(crate) last_volume: Mutex<Option<VolumeFollowup>>,
     pub(crate) timer_prompt: Mutex<Option<TimerPrompt>>,
     pub(crate) turns_this_session: AtomicU64,
@@ -1002,7 +1021,7 @@ pub(crate) struct StorageState {
     pub(crate) reindex_in_flight: Arc<AtomicBool>,
     pub(crate) embedder_onnx: Arc<OnnxEmbedder>,
     pub(crate) embedder: Arc<dyn EmbeddingBackend>,
-    pub(crate) embed_sync_busy: Arc<AtomicBool>,
+    pub(crate) embed_sync_queue: Arc<EmbedSyncQueue>,
 }
 
 /// Background job delegation and native browser bridge control state.
@@ -1078,6 +1097,10 @@ impl DaemonState {
     /// Intended to be invoked inside `tokio::task::spawn_blocking` so ONNX session teardown and
     /// `malloc_trim(0)` never stall a Tokio async worker thread.
     pub(crate) fn run_idle_reap_cycle(&self) {
+        self.expire_draft();
+        self.ui.publisher.result_status();
+        self.expire_memory_review();
+        self.expire_chat_note();
         let _ = self.voice.tts.unload_if_idle();
         let _ = self.voice.asr.unload_if_idle();
         let _ = self.storage.embedder_onnx.unload_if_idle();
@@ -1104,7 +1127,7 @@ impl DaemonState {
         }
         let cfg = self.config_snapshot();
         let _ = spawn_background_embed_sync(
-            Arc::clone(&self.storage.embed_sync_busy),
+            Arc::clone(&self.storage.embed_sync_queue),
             EmbedSyncRequest {
                 embedder: Arc::clone(&self.storage.embedder),
                 shutdown: self.shutdown.clone(),
@@ -1126,7 +1149,7 @@ impl DaemonState {
         }
         let cfg = self.config_snapshot();
         let _ = spawn_background_embed_sync(
-            Arc::clone(&self.storage.embed_sync_busy),
+            Arc::clone(&self.storage.embed_sync_queue),
             EmbedSyncRequest {
                 embedder: Arc::clone(&self.storage.embedder),
                 shutdown: self.shutdown.clone(),
@@ -1172,7 +1195,8 @@ impl DaemonState {
             .values()
             .cloned()
             .collect();
-        let mut cancelled = false;
+        let mut cancelled =
+            orca::guide::cancel(&self.ui.publisher, self.delegation.browser.as_ref());
         for tok in tokens {
             if !tok.is_cancelled() {
                 tok.cancel();
@@ -1183,8 +1207,13 @@ impl DaemonState {
     }
     /// Instantly cancels any active TTS playback and any in-flight LLM/synthesis turn (<2ms).
     pub(crate) fn cancel_active_turn(&self) -> bool {
-        let mut interrupted = false;
-        if let Ok(mut guard) = self.brain.active_turn.lock() {
+        let mut interrupted = self.ui.registry.cancel_starting_jobs();
+        {
+            let mut guard = self
+                .brain
+                .active_turn
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
             if let Some(active) = guard.take() {
                 if !active.cancel.is_cancelled() {
                     active.timing.mark(Stage::Cancel);
@@ -1199,8 +1228,15 @@ impl DaemonState {
     }
 
     pub(crate) fn clear_local_offers(&self) {
+        self.revoke_memory_review(None);
+        self.revoke_note_list();
         self.brain
             .timer_prompt
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        self.brain
+            .calculation
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .take();
@@ -1221,27 +1257,45 @@ impl DaemonState {
     }
 
     pub(crate) fn install_turn_cancel(&self) -> (u64, CancellationToken) {
-        self.install_timed_turn(TurnTiming::default())
+        let (id, token, _) = self.install_timed_turn(TurnTiming::default());
+        (id, token)
     }
 
-    pub(crate) fn install_timed_turn(&self, timing: TurnTiming) -> (u64, CancellationToken) {
+    pub(crate) fn install_timed_turn(&self, timing: TurnTiming) -> (u64, CancellationToken, bool) {
         let id = self.brain.next_turn_seq.fetch_add(1, Ordering::Relaxed) + 1;
         let cancel = CancellationToken::new();
-        if let Ok(mut guard) = self.brain.active_turn.lock() {
-            if let Some(prev) = guard.replace(ActiveTurn {
+        let mut guard = self
+            .brain
+            .active_turn
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        // A deliberate request wins even if a wake capture has already
+        // reached the notification queue. The same lock protects wake
+        // admission, so a stale command cannot replace this turn.
+        let pause = self.voice.wake.pause_detection();
+        self.voice.wake.cancel_active_capture();
+        let interrupted = guard
+            .replace(ActiveTurn {
+                _wake: pause,
                 timing,
                 id,
                 cancel: cancel.clone(),
-            }) {
+            })
+            .is_some_and(|prev| {
                 prev.timing.mark(Stage::Cancel);
                 prev.cancel.cancel();
-            }
-        }
-        (id, cancel)
+                true
+            });
+        (id, cancel, interrupted)
     }
 
     pub(crate) fn clear_turn_cancel(&self, id: u64) {
-        if let Ok(mut guard) = self.brain.active_turn.lock() {
+        {
+            let mut guard = self
+                .brain
+                .active_turn
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
             if guard.as_ref().map(|a| a.id) == Some(id) {
                 *guard = None;
             }
@@ -1387,25 +1441,31 @@ impl DaemonState {
     pub(crate) async fn apply_worktree_job(
         &self,
         job_id: Option<&str>,
+        review_id: Option<String>,
     ) -> Result<JobSummary, String> {
         let jobs = self.delegation.jobs.clone();
         let owned_id = job_id.map(ToOwned::to_owned);
-        tokio::task::spawn_blocking(move || jobs.apply_job_changes(owned_id.as_deref()))
-            .await
-            .map_err(|e| format!("worktree apply task failed: {e}"))?
-            .map_err(|e| e.to_string())
+        tokio::task::spawn_blocking(move || {
+            jobs.apply_job_review(owned_id.as_deref(), review_id.as_deref())
+        })
+        .await
+        .map_err(|e| format!("worktree apply task failed: {e}"))?
+        .map_err(|e| e.to_string())
     }
 
     pub(crate) async fn discard_worktree_job(
         &self,
         job_id: Option<&str>,
+        review_id: Option<String>,
     ) -> Result<JobSummary, String> {
         let jobs = self.delegation.jobs.clone();
         let owned_id = job_id.map(ToOwned::to_owned);
-        tokio::task::spawn_blocking(move || jobs.discard_job_changes(owned_id.as_deref()))
-            .await
-            .map_err(|e| format!("worktree discard task failed: {e}"))?
-            .map_err(|e| e.to_string())
+        tokio::task::spawn_blocking(move || {
+            jobs.discard_job_review(owned_id.as_deref(), review_id.as_deref())
+        })
+        .await
+        .map_err(|e| format!("worktree discard task failed: {e}"))?
+        .map_err(|e| e.to_string())
     }
 
     pub(crate) fn set_last_announced_job(&self, job_id: &str) {
@@ -1520,6 +1580,12 @@ impl DaemonState {
     }
 
     pub(crate) async fn reset_conversation_thread(&self) {
+        orca::guide::cancel(&self.ui.publisher, self.delegation.browser.as_ref());
+        self.dismiss_active_overlay();
+        self.ui.publisher.recent_actions.clear();
+        self.ui.publisher.clear_result();
+        self.clear_chat_note();
+        self.clear_draft();
         self.clear_local_offers();
         self.voice.live_continuity.reset();
         self.cancel_thread_expiry_timer();
@@ -1591,14 +1657,66 @@ impl DaemonState {
         }
     }
 
+    fn revoke_provider_work(&self, interrupt_turn: bool) {
+        self.dismiss_active_overlay();
+        self.ui.publisher.recent_actions.clear();
+        self.ui.publisher.clear_result();
+        self.clear_chat_note();
+        self.clear_draft();
+        self.voice.wake.cancel_active_capture();
+        self.voice.live_continuity.reset();
+        self.clear_live_prewarm();
+        self.clear_local_offers();
+        self.cancel_active_browser_ops();
+        // A spoken mode command already owns the serialized turn.
+        if interrupt_turn && self.cancel_active_turn() {
+            self.ui.publisher.set_idle_if_active();
+        }
+    }
+
+    /// A read fault must also relinquish wake suspension, ducking, and the
+    /// key submap. Release and provider changes use this same serialization.
+    pub(crate) async fn handle_ptt_failure(&self) {
+        let mut capture = self.voice.ptt.lock_for_change().await;
+        let message = self.voice.audio.ptt_failure_message();
+        if self.voice.audio.is_ptt_active() || !capture.mark_discard(&message) {
+            return;
+        }
+        self.voice.ptt.abort_locked(self, &mut capture).await;
+        self.clear_local_offers();
+        self.clear_live_prewarm();
+        self.voice.wake.set_paused(false);
+        self.voice.audio.reset_audio_level();
+        self.ui.publisher.set_error(&message);
+        self.notify_status(&message);
+    }
+
+    async fn discard_changed_capture(
+        &self,
+        mut capture: tokio::sync::MutexGuard<'_, super::input::PttSlot>,
+    ) {
+        if capture.mark_discard("Previous recording discarded. Microphone is off.") {
+            self.voice.ptt.abort_locked(self, &mut capture).await;
+            self.voice.wake.set_paused(false);
+            self.voice.audio.reset_audio_level();
+            self.ui.publisher.set_idle_if_active();
+        }
+    }
+
     pub(crate) async fn handle_set_brain(
         &self,
         provider: BrainProviderKind,
         model: String,
     ) -> IpcResponse {
-        let _swap_guard = self.config_swap_lock.lock().await;
+        let capture = self.voice.ptt.lock_for_change().await;
+        let swap_guard = self.config_swap_lock.lock().await;
+        let changed = AtomicBool::new(false);
         let response = swap_brain_live_with_env(
             SwapBrainLiveCtx {
+                on_change: &|| {
+                    changed.store(true, Ordering::Relaxed);
+                    self.revoke_provider_work(true);
+                },
                 brain_runtime: &self.brain.brain_runtime,
                 live_config: &self.live_config,
                 startup_brain_cfg: &self.brain.startup_brain_cfg,
@@ -1615,9 +1733,9 @@ impl DaemonState {
             |k| std::env::var(k).ok(),
         )
         .await;
-        if matches!(response, IpcResponse::BrainStatus { .. }) {
-            self.clear_local_offers();
-            self.voice.live_continuity.reset();
+        drop(swap_guard);
+        if changed.load(Ordering::Relaxed) {
+            self.discard_changed_capture(capture).await;
         }
         response
     }
@@ -1638,6 +1756,24 @@ impl DaemonState {
         .await
     }
 
+    fn continuing_jobs(&self, mode: RuntimeMode) -> Vec<String> {
+        if mode == RuntimeMode::Local {
+            self.delegation.jobs.active_ids()
+        } else {
+            Vec::new()
+        }
+    }
+
+    pub(crate) fn mode_receipt(mode: RuntimeMode, continuing: usize) -> &'static str {
+        match (mode, continuing) {
+            (RuntimeMode::Local, 0) => "Switched to Local mode.",
+            (RuntimeMode::Local, 1) => "Local mode is on. One background job may still use the network. Say “stop the background job” to cancel it.",
+            (RuntimeMode::Local, _) => "Local mode is on. Background jobs may still use the network. You can cancel them in Activity.",
+            (RuntimeMode::Hybrid, _) => "Switched to Hybrid mode.",
+            (RuntimeMode::Cloud, _) => "Switched to Cloud mode.",
+        }
+    }
+
     pub(crate) fn handle_mode_status(&self) -> IpcResponse {
         let cfg = self.config_snapshot();
         let provider = self.current_brain_provider();
@@ -1655,6 +1791,7 @@ impl DaemonState {
             label,
             local_available,
             cloud_live_available,
+            continuing_jobs: self.continuing_jobs(cfg.runtime.mode),
         }
     }
 
@@ -1675,18 +1812,14 @@ impl DaemonState {
     }
 
     pub(crate) async fn switch_mode(&self, mode: RuntimeMode, interrupt_turn: bool) -> IpcResponse {
-        let _swap_guard = self.config_swap_lock.lock().await;
-        swap_runtime_mode_live_with_env(
+        let capture = self.voice.ptt.lock_for_change().await;
+        let swap_guard = self.config_swap_lock.lock().await;
+        let changed = AtomicBool::new(false);
+        let mut response = swap_runtime_mode_live_with_env(
             SwapRuntimeModeLiveCtx {
                 on_change: &|| {
-                    self.voice.live_continuity.reset();
-                    self.clear_live_prewarm();
-                    self.clear_local_offers();
-                    self.cancel_active_browser_ops();
-                    // A spoken mode command already owns the serialized turn.
-                    if interrupt_turn && self.cancel_active_turn() {
-                        self.ui.publisher.set_idle_if_active();
-                    }
+                    changed.store(true, Ordering::Relaxed);
+                    self.revoke_provider_work(interrupt_turn);
                 },
                 brain_runtime: &self.brain.brain_runtime,
                 live_config: &self.live_config,
@@ -1703,7 +1836,20 @@ impl DaemonState {
             mode,
             |k| std::env::var(k).ok(),
         )
-        .await
+        .await;
+        drop(swap_guard);
+        if changed.load(Ordering::Relaxed) {
+            self.discard_changed_capture(capture).await;
+        }
+        if let IpcResponse::ModeStatus {
+            mode,
+            continuing_jobs,
+            ..
+        } = &mut response
+        {
+            *continuing_jobs = self.continuing_jobs(*mode);
+        }
+        response
     }
 
     pub(crate) fn live_thread_view(&self) -> Option<orca::live::LiveThreadView> {
@@ -1718,7 +1864,12 @@ impl DaemonState {
         let mut wake_note = self.voice.wake.status_note();
         if wake_note.is_none() {
             if let Some(model) = self.voice.wake.active_model_name() {
-                wake_note = Some(format!("model={model}"));
+                let access = if self.voice.wake.full_assistant() {
+                    "full assistant"
+                } else {
+                    "local time and date only"
+                };
+                wake_note = Some(format!("model={model}, access={access}"));
             }
         }
         let tts_engine = match &self.voice.tts_status_note {
@@ -1743,6 +1894,7 @@ impl DaemonState {
         .unwrap_or((0, 0));
         let brain_provider = self.current_brain_provider();
         let asr_status = self.voice.asr.backend_status();
+        let cfg = self.config_snapshot();
         DaemonStatus {
             protocol_version: IPC_PROTOCOL_VERSION,
             running: true,
@@ -1750,6 +1902,19 @@ impl DaemonState {
             uptime_secs: self.started_at.elapsed().as_secs(),
             session_id: self.session_id.clone(),
             ptt_active: self.voice.audio.is_ptt_active(),
+            request_active: self
+                .brain
+                .active_turn
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_some()
+                || self.ui.registry.snapshot().0.is_some()
+                || !self
+                    .delegation
+                    .active_browser_cancels
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .is_empty(),
             speaking: self.voice.audio.is_speaking(),
             wake_enabled: self.voice.wake.is_enabled(),
             wake_available: self.voice.wake.is_available(),
@@ -1783,7 +1948,11 @@ impl DaemonState {
             embeddings_available,
             embeddings_loaded,
             embeddings_vectors_total,
-            runtime_mode: self.config_snapshot().runtime.mode,
+            runtime_mode: cfg.runtime.mode,
+            automatic_memory: Some(orca::types::LocalMemoryScope::effective(
+                &cfg,
+                brain_provider.capabilities().is_local,
+            )),
             asr_backend: Some(asr_status.active_backend.to_string()),
             asr_onnx_installed: asr_status.onnx_installed,
             asr_onnx_loaded: asr_status.onnx_loaded,

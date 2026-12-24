@@ -11,7 +11,40 @@
 //! continue working normally.
 
 use std::ffi::{OsStr, OsString};
+use std::path::{Path, PathBuf};
 use std::sync::{OnceLock, RwLock};
+
+// As with credential environment names, protection lasts for the process
+// lifetime. Changing providers cannot expose the old provider's key to a
+// subsequent search or worker. Only validated, canonical paths are registered.
+static PROVIDER_FILES: OnceLock<RwLock<Vec<PathBuf>>> = OnceLock::new();
+
+pub(crate) fn register_provider_file(path: PathBuf) {
+    let mut files = PROVIDER_FILES
+        .get_or_init(Default::default)
+        .write()
+        .unwrap_or_else(|e| e.into_inner());
+    if !files.contains(&path) {
+        files.push(path);
+    }
+}
+
+pub(crate) fn protected_files() -> Vec<PathBuf> {
+    PROVIDER_FILES
+        .get()
+        .map(|files| files.read().unwrap_or_else(|e| e.into_inner()).clone())
+        .unwrap_or_default()
+}
+
+pub(crate) fn is_provider_file(canonical: &Path) -> bool {
+    PROVIDER_FILES.get().is_some_and(|files| {
+        files
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .any(|file| file == canonical)
+    })
+}
 
 /// Static provider secret environment variable names scrubbed from every child process.
 pub const ORCA_SCRUBBED_ENV_KEYS: &[&str] = &[

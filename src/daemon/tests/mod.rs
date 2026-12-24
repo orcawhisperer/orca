@@ -37,7 +37,7 @@ pub(super) use orca::files::{
 };
 pub(super) use orca::ipc::IpcResponse;
 pub(super) use orca::jobs::JobManager;
-pub(super) use orca::ledger::{validate_export_path, Ledger, MemoryItem};
+pub(super) use orca::ledger::{validate_export_path, Ledger};
 pub(super) use orca::memory::{
     normalize_routine_phrase, ActiveTimer, RoutineStore, TimerManager, VoiceRoutine,
     MAX_HYBRID_MEMORY_PROMPT_CHARS,

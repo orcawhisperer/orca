@@ -21,7 +21,7 @@ fn schema_declares_all_61_tools_with_expected_risks() {
         ("workspace_layout_toggle", RiskClass::Safe),
         ("volume_adjust", RiskClass::Safe),
         ("volume_mute_toggle", RiskClass::Safe),
-        ("mic_mute_toggle", RiskClass::Safe),
+        ("mic_mute_toggle", RiskClass::ExplicitOnly),
         ("brightness_adjust", RiskClass::Safe),
         ("media_control", RiskClass::Safe),
         ("nightlight_toggle", RiskClass::Safe),
@@ -368,6 +368,11 @@ async fn read_only_desktop_status_and_battery_work_gracefully() {
         })
         .await;
     assert!(battery.ok, "battery status failed: {}", battery.summary);
+    let data = battery.data.as_ref().unwrap();
+    assert!(data.get("battery").is_some());
+    for extra in ["desktop", "cpu", "memory", "network"] {
+        assert!(data.get(extra).is_none(), "unexpected field {extra}");
+    }
     assert!(
         battery.summary.to_ascii_lowercase().contains("battery")
             || battery.summary.to_ascii_lowercase().contains("power"),
@@ -434,12 +439,13 @@ fn gemini_tool_declarations_exclude_destructive_and_explicit_only_tools() {
     let all = tool_declarations();
     let gemini = gemini_tool_declarations();
     assert_eq!(all.len(), 61);
-    assert_eq!(gemini.len(), 56);
+    assert_eq!(gemini.len(), 55);
 
     let names: HashSet<&str> = gemini.iter().map(|s| s.name.as_str()).collect();
     assert!(!names.contains("window_close_active"));
     assert!(!names.contains("close_video_player"));
     assert!(!names.contains("window_press_escape"));
+    assert!(!names.contains("mic_mute_toggle"));
     assert!(!names.contains("system_lock"));
     assert!(!names.contains("system_suspend"));
     assert!(names.contains("delegate_task"));
@@ -592,7 +598,7 @@ async fn window_replay(
     let cancel = CancellationToken::new();
     let mut exchanges = exchanges.iter();
     let result = tokio::select! {
-        outcome = command.execute_on(&path, &cancel) => outcome,
+        outcome = command.execute_on(&path, None, &cancel) => outcome,
         _ = async {
             loop {
                 let (mut stream, _) = listener.accept().await.unwrap();
@@ -2504,7 +2510,7 @@ async fn tool_registry_has_unique_names_and_exact_parity_with_declarations_risk_
         );
     }
 
-    // 2. Exact declaration parity: 61 total, 56 LLM-eligible, 55 in privacy mode omitting screen_inspect.
+    // 2. Exact declaration parity: 61 total, 55 LLM-eligible, 54 in privacy mode omitting screen_inspect.
     let all_decls = tool_declarations();
     assert_eq!(all_decls.len(), 61);
     for (entry, spec) in registry.iter().zip(all_decls.iter()) {
@@ -2515,7 +2521,7 @@ async fn tool_registry_has_unique_names_and_exact_parity_with_declarations_risk_
     let gemini_decls = gemini_tool_declarations();
     let brain_non_priv = brain_tool_declarations_for_privacy_mode(false);
     let gemini_non_priv = gemini_tool_declarations_for_privacy_mode(false);
-    assert_eq!(brain_decls.len(), 56);
+    assert_eq!(brain_decls.len(), 55);
     assert_eq!(brain_decls, gemini_decls);
     assert_eq!(brain_decls, brain_non_priv);
     assert_eq!(brain_decls, gemini_non_priv);
@@ -2523,7 +2529,7 @@ async fn tool_registry_has_unique_names_and_exact_parity_with_declarations_risk_
     let brain_priv = brain_tool_declarations_for_privacy_mode(true);
     let gemini_priv = gemini_tool_declarations_for_privacy_mode(true);
     let filtered_priv = filter_tools_for_privacy_mode(brain_decls.clone(), true);
-    assert_eq!(brain_priv.len(), 55);
+    assert_eq!(brain_priv.len(), 54);
     assert_eq!(brain_priv, gemini_priv);
     assert_eq!(brain_priv, filtered_priv);
     assert!(brain_decls.iter().any(|s| s.name == "screen_inspect"));
@@ -2534,6 +2540,7 @@ async fn tool_registry_has_unique_names_and_exact_parity_with_declarations_risk_
         "window_close_active",
         "close_video_player",
         "window_press_escape",
+        "mic_mute_toggle",
         "system_lock",
         "system_suspend",
     ] {
@@ -2618,7 +2625,7 @@ async fn tool_registry_has_unique_names_and_exact_parity_with_declarations_risk_
             json!({ "action": "mute" }),
             json!({ "action": "explode" }),
         ),
-        ("mic_mute_toggle", json!({}), json!("not-an-object")),
+        ("mic_mute_toggle", json!({"action":"mute"}), json!({})),
         (
             "brightness_adjust",
             json!({ "value": "50%" }),

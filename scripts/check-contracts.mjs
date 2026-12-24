@@ -121,6 +121,7 @@ assert.equal(parsedState.total_ms, uiStateFixture.total_ms);
 assert.equal(parsedState.tts_engine, uiStateFixture.tts_engine);
 assert.equal(parsedState.wake_enabled, uiStateFixture.wake_enabled);
 assert.equal(parsedState.wake_available, uiStateFixture.wake_available);
+assert.equal(parsedState.wake_full_assistant, uiStateFixture.wake_full_assistant);
 assert.equal(parsedState.stats_turns_total, uiStateFixture.stats_turns_total);
 assert.equal(parsedState.stats_t0_hit_rate_pct, uiStateFixture.stats_t0_hit_rate_pct);
 assert.equal(parsedState.stats_p50_ttfa_ms, uiStateFixture.stats_p50_ttfa_ms);
@@ -177,8 +178,14 @@ assert.deepEqual(
 // usage_summary & file_index_summary
 assert.deepEqual(
   { ...parsedState.usage_summary },
-  uiStateFixture.usage_summary,
+  { cost_note: null, ...uiStateFixture.usage_summary },
 );
+for (const cost_note of ["partial", "live_audio_rate"]) {
+  const summary = { ...uiStateFixture.usage_summary, cost_note };
+  const updated = modelCtx.parseUsageSummary(summary);
+  assert.deepEqual({ ...updated }, summary);
+  assert.equal(modelCtx.isSameUsageSummary(updated, parsedState.usage_summary), false);
+}
 assert.deepEqual(
   { ...parsedState.file_index_summary },
   uiStateFixture.file_index_summary,

@@ -64,11 +64,17 @@ async fn execute_approval_bridge_gates_execute_jobs_validates_workdir_and_auto_e
         .arg(&unborn_repo)
         .status();
     assert_eq!(
-        inspect_approval_isolation(unborn_repo.clone(), true).await,
+        review_workspace(unborn_repo.clone(), true, None)
+            .await
+            .unwrap()
+            .isolation(),
         ApprovalIsolation::DirectUnbornRepo
     );
     assert_eq!(
-        inspect_approval_isolation(workdir.clone(), true).await,
+        review_workspace(workdir.clone(), true, None)
+            .await
+            .unwrap()
+            .isolation(),
         ApprovalIsolation::DirectWorkspace
     );
 
@@ -150,7 +156,10 @@ async fn execute_approval_bridge_gates_execute_jobs_validates_workdir_and_auto_e
     run_git(&["commit", "-q", "-m", "init"]);
 
     assert_eq!(
-        inspect_approval_isolation(fake_orca.clone(), true).await,
+        review_workspace(fake_orca.clone(), true, None)
+            .await
+            .unwrap()
+            .isolation(),
         ApprovalIsolation::GitWorktree
     );
 
@@ -216,7 +225,7 @@ async fn execute_approval_bridge_gates_execute_jobs_validates_workdir_and_auto_e
         .unwrap();
     assert_eq!(consumed.action_id, "deny");
     match consumed.payload {
-        SurfacePayload::ExecuteApproval { request } => {
+        SurfacePayload::ExecuteApproval { request, .. } => {
             assert_eq!(request.harness.as_deref(), Some("claude"));
         }
         other => panic!("unexpected payload: {other:?}"),
@@ -295,7 +304,10 @@ async fn execute_approval_bridge_gates_execute_jobs_validates_workdir_and_auto_e
         "~/Work/orca",
         "agy",
         JobEffort::Low,
-        ApprovalIsolation::GitWorktree,
+        orca::a2ui::ApprovalAccess {
+            isolation: ApprovalIsolation::GitWorktree,
+            sandbox: orca::types::WorkerSandboxMode::Bwrap,
+        },
         now_ms,
     );
     short_overlay.expires_at_ms = Some(now_ms + 80);
@@ -1008,19 +1020,37 @@ async fn m7b_hybrid_memory_prompt_recall_and_os_graph_wiring() {
 
     // 1. Hybrid prompt builder injects pinned + relevant + OS graph facts, gates graph facts
     //    on `include_graph`, and omits everything under privacy_mode!
-    let prompt = build_hybrid_user_memory_prompt(&ledger, "demo-service rust", false, true, None)
-        .expect("hybrid prompt must be generated");
+    let prompt = build_local_memory_prompt(
+        &ledger,
+        "demo-service rust",
+        orca::types::LocalMemoryScope::Relevant,
+        true,
+        None,
+    )
+    .expect("hybrid prompt must be generated");
     assert!(prompt.contains("Prefer concise terminal output"));
     assert!(prompt.contains("demo-service handles audio routing"));
     assert!(prompt.contains("[graph]"));
     assert!(prompt.contains("demo-service"));
-    let prompt_no_graph =
-        build_hybrid_user_memory_prompt(&ledger, "demo-service rust", false, false, None)
-            .expect("hybrid prompt without graph must still include memories");
+    let prompt_no_graph = build_local_memory_prompt(
+        &ledger,
+        "demo-service rust",
+        orca::types::LocalMemoryScope::Relevant,
+        false,
+        None,
+    )
+    .expect("hybrid prompt without graph must still include memories");
     assert!(prompt_no_graph.contains("Prefer concise terminal output"));
     assert!(!prompt_no_graph.contains("[graph]"));
     assert!(
-        build_hybrid_user_memory_prompt(&ledger, "demo-service rust", true, true, None).is_none(),
+        build_local_memory_prompt(
+            &ledger,
+            "demo-service rust",
+            orca::types::LocalMemoryScope::Off,
+            true,
+            None
+        )
+        .is_none(),
         "privacy_mode MUST suppress hybrid memory prompt injection"
     );
 
@@ -1029,7 +1059,10 @@ async fn m7b_hybrid_memory_prompt_recall_and_os_graph_wiring() {
     let (spoken, data_opt) =
         run_hybrid_memory_recall(&ledger, "demo-service rust", true, 5, false, None)
             .expect("hybrid recall should succeed");
-    assert!(spoken.contains("Recalled"));
+    assert!(spoken.contains("saved memories"));
+    assert!(spoken.contains("project details"));
+    assert!(spoken.contains("1 past turn."));
+    assert!(!spoken.contains(".."));
     let data = data_opt.unwrap();
     assert!(data["memories_count"].as_u64().unwrap() >= 1);
     assert_eq!(data["turns_count"].as_u64().unwrap(), 1);
@@ -1185,10 +1218,10 @@ async fn m7c_embeddings_wiring_hybrid_search_sync_guard_and_bare_wake_helpers() 
     assert_eq!(mem_report.memories_embedded, 1);
     assert_eq!(ledger.embedded_memory_count().unwrap(), 1);
 
-    let hybrid_prompt = build_hybrid_user_memory_prompt(
+    let hybrid_prompt = build_local_memory_prompt(
         &ledger,
         "quantized semantic embeddings",
-        false,
+        orca::types::LocalMemoryScope::Relevant,
         false,
         Some(&mock_emb),
     )
@@ -1506,7 +1539,7 @@ async fn r2_finding_4_untruncated_ambiguity_5_item_card_cap_and_privacy_prompt()
 }
 
 #[test]
-fn r2_finding_13_default_install_user_memory_includes_unpinned_preferences_on_unrelated_query() {
+fn relevant_memory_scope_limits_unrelated_preferences_to_explicitly_pinned_items() {
     let root = std::env::temp_dir().join(format!("orca-r2-f13-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&root).unwrap();
     let ledger = Ledger::open(&root.join("ledger.db")).expect("open temp ledger");
@@ -1519,23 +1552,45 @@ fn r2_finding_13_default_install_user_memory_includes_unpinned_preferences_on_un
         .save_memory("preference", "Use 24-hour clock format", false)
         .unwrap();
 
-    let prompt = build_hybrid_user_memory_prompt(
+    let prompt = build_local_memory_prompt(
         &ledger,
         "what's the weather in Chicago?",
+        orca::types::LocalMemoryScope::Relevant,
         false,
+        None,
+    );
+    assert!(prompt.is_none());
+    let relevant = build_local_memory_prompt(
+        &ledger,
+        "Celsius",
+        orca::types::LocalMemoryScope::Relevant,
         false,
         None,
     )
-    .expect("baseline unpinned preferences must appear in <user_memory> without embeddings");
-    assert!(prompt.contains("I prefer Celsius"));
-    assert!(prompt.contains("Use 24-hour clock format"));
+    .unwrap();
+    assert!(relevant.contains("I prefer Celsius"));
+    assert!(!relevant.contains("Use 24-hour clock format"));
+    ledger
+        .save_memory("preference", "Use metric units", true)
+        .unwrap();
+    let prompt = build_local_memory_prompt(
+        &ledger,
+        "weather",
+        orca::types::LocalMemoryScope::Relevant,
+        false,
+        None,
+    )
+    .unwrap();
+    assert!(prompt.contains("Use metric units"));
+    assert!(!prompt.contains("Celsius"));
+    assert!(!prompt.contains("24-hour"));
     assert!(prompt.chars().count() <= MAX_HYBRID_MEMORY_PROMPT_CHARS);
 
     // Privacy mode still suppresses completely.
-    assert!(build_hybrid_user_memory_prompt(
+    assert!(build_local_memory_prompt(
         &ledger,
         "what's the weather in Chicago?",
-        true,
+        orca::types::LocalMemoryScope::Off,
         false,
         None,
     )

@@ -34,12 +34,17 @@ Item {
   readonly property var totalMs: snapshot.total_ms
   readonly property string ttsEngine: snapshot.tts_engine
   readonly property bool wakeEnabled: snapshot.wake_enabled
+  readonly property bool wakeFullAssistant: snapshot.wake_full_assistant
   readonly property bool wakeAvailable: snapshot.wake_available
+  readonly property string wakePhrase: snapshot.wake_phrase || ""
   readonly property int statsTurnsTotal: snapshot.stats_turns_total
   readonly property real statsT0HitRatePct: snapshot.stats_t0_hit_rate_pct
   readonly property var statsP50TtfaMs: snapshot.stats_p50_ttfa_ms
   readonly property double updatedAtMs: snapshot.updated_at_ms
   readonly property double seq: snapshot.seq
+  readonly property double draftEpoch: snapshot.draft_epoch
+  readonly property var controlGuide: snapshot.control_guide
+  readonly property double memoryEpoch: snapshot.memory_epoch
   readonly property var recentTurns: snapshot.recent_turns
   readonly property var activeJobs: snapshot.active_jobs
   readonly property var recentJobs: snapshot.recent_jobs

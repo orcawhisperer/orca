@@ -5,7 +5,14 @@ use regex::Regex;
 use serde_json::json;
 
 use crate::tool_policy::{player_fullscreen_call, validate_app_name, withholds_action};
-use crate::types::{DesktopContext, RouterDecision, RuntimeMode, ToolCall};
+use crate::types::{action, DesktopContext, RouterDecision, RuntimeMode, ToolCall};
+pub use crate::utterance::{is_bare_wake_transcript, strip_wake_prefix};
+use crate::utterance::{normalize_command, trim_outer_punctuation};
+
+pub use crate::memory_intent::{
+    chat_note_request, excludes_saved_context, history_request, personal_memory_request,
+    ChatNoteRequest, HistoryRequest,
+};
 
 struct CompiledPatterns {
     workspace_switch: Regex,
@@ -56,11 +63,11 @@ fn patterns() -> &'static CompiledPatterns {
         )
         .expect("valid reminder_bare regex"),
         timer_set_prefix: Regex::new(
-            r"^(?:set|start|create|add) (?:me )?(.+?) timer(?: (?:for|called|named) (.+))?$",
+            r"^(?:set|start|create|add) (?:me )?(.+?) timer(?:,? (?:for|called|named|labeled|labelled) (.+))?$",
         )
         .expect("valid timer_set_prefix regex"),
         timer_set_for: Regex::new(
-            r"^(?:(?:set|start|create|add) (?:me )?(?:a |an )?)?timer (?:for|of) (.+?)(?: (?:for|called|named) (.+))?$",
+            r"^(?:(?:(?:set|start|create|add) (?:me )?(?:a |an )?)?(?:timer|countdown) (?:for|of)|count down(?: for)?) (.+?)(?:,? (?:for|called|named|labeled|labelled) (.+))?$",
         )
         .expect("valid timer_set_for regex"),
         timer_cancel_named: Regex::new(
@@ -181,6 +188,9 @@ pub fn route_with_context(transcript: &str, ctx: &DesktopContext) -> RouterDecis
         .is_some_and(is_bridged_browser_window_class)
     {
         let raw_stripped = strip_wake_prefix(transcript);
+        if let Some(decision) = personal_memory_request(raw_stripped) {
+            return decision;
+        }
         let cleaned_original = trim_outer_punctuation(raw_stripped);
         let norm = normalize_command(cleaned_original);
         match norm.as_str() {
@@ -249,7 +259,13 @@ pub fn route_with_context(transcript: &str, ctx: &DesktopContext) -> RouterDecis
                     json!({ "action": "reload_tab" }),
                 );
             }
-            "close this tab" | "close tab" | "close the tab" | "close current tab" => {
+            "close this tab"
+            | "close tab"
+            | "close the tab"
+            | "close current tab"
+            | "close the current tab"
+            | "close the active tab"
+            | "close active tab" => {
                 return action(
                     "browser_close_tab",
                     "browser_tab_control",
@@ -289,6 +305,42 @@ pub fn route_at(transcript: &str, now: DateTime<Local>) -> RouterDecision {
         };
     }
 
+    // Keep the stop path for existing jobs available even offline. "Stop"
+    // alone affects the assistant, never a separate worker.
+    match request {
+        "stop the background job"
+        | "cancel the background job"
+        | "cancel my background job"
+        | "stop my background job"
+        | "cancel the background task"
+        | "stop the background task"
+        | "stop the running job"
+        | "cancel the running job" => {
+            return action(
+                "cancel_background_job",
+                "control_job",
+                json!({"action": "cancel"}),
+            );
+        }
+        "are any jobs running"
+        | "are there any jobs running"
+        | "are there any background jobs"
+        | "are any background jobs running"
+        | "what jobs are running"
+        | "what background jobs are running"
+        | "how many jobs are running"
+        | "how many background jobs are running"
+        | "is the background job still running"
+        | "is my background job still running" => {
+            return action(
+                "active_job_count",
+                "get_job_details",
+                json!({"active_only": true}),
+            );
+        }
+        _ => {}
+    }
+
     // 1b. Explicit conversation thread reset ("new topic", "reset conversation")
     if let Some(rule_id) = match_reset_thread(&norm) {
         return RouterDecision::ResetThread {
@@ -318,86 +370,8 @@ pub fn route_at(transcript: &str, now: DateTime<Local>) -> RouterDecision {
         .iter()
         .find_map(|prefix| request.strip_prefix(prefix))
         .unwrap_or(request);
-    // 2. Local clock & date (instant DirectReply without external subprocess)
-    if matches!(
-        clock
-            .strip_suffix(" right now")
-            .or_else(|| clock.strip_suffix(" now"))
-            .or_else(|| clock.strip_suffix(" here"))
-            .unwrap_or(clock),
-        "what time is it"
-            | "tell me what time it is"
-            | "do you know what time it is"
-            | "do you know the time"
-            | "what's the current time"
-            | "whats the current time"
-            | "what is the current time"
-            | "what's the local time"
-            | "what is the local time"
-            | "tell me the current time"
-            | "give me the time"
-            | "give me the current time"
-            | "what time do you have"
-            | "do you have the time"
-            | "what's the time"
-            | "whats the time"
-            | "what is the time"
-            | "tell me the time"
-            | "current time"
-            | "time"
-    ) {
-        return RouterDecision::DirectReply {
-            rule_id: "time_now".to_string(),
-            reply: format!("It's {}.", now.format("%-I:%M %p")),
-        };
-    }
-
-    if matches!(
-        clock,
-        "what day is it"
-            | "what day is it today"
-            | "what day is today"
-            | "what day today"
-            | "what's the current date"
-            | "what is the current date"
-            | "what's the date today"
-            | "what is the date today"
-            | "what's the date for today"
-            | "what is the date for today"
-            | "give me the date"
-            | "tell me what day it is"
-            | "do you know what day it is"
-            | "what weekday is it"
-            | "what's the day"
-            | "whats the day"
-            | "what is the day"
-            | "what day of the week is it"
-            | "what day of the week is today"
-            | "what day of the week is it today"
-            | "what's the date"
-            | "whats the date"
-            | "what is the date"
-            | "what's today's date"
-            | "what's todays date"
-            | "whats today's date"
-            | "whats todays date"
-            | "what is today's date"
-            | "what is todays date"
-            | "what date is it"
-            | "what date is today"
-            | "what date is it today"
-            | "what date today"
-            | "today's date"
-            | "todays date"
-            | "current date"
-            | "tell me the date"
-            | "tell me today's date"
-            | "tell me todays date"
-    ) {
-        return RouterDecision::DirectReply {
-            rule_id: "date_today".to_string(),
-            reply: format!("Today is {}.", now.format("%A, %B %-d, %Y")),
-        };
+    if let Some(reply) = clock_reply(clock, now).or_else(|| clock_correction(clock, now)) {
+        return reply;
     }
 
     // 3. Battery status (read-only desktop grounding focused on battery)
@@ -432,13 +406,16 @@ pub fn route_at(transcript: &str, now: DateTime<Local>) -> RouterDecision {
     if let Some(call) = player_fullscreen_call(request, false, None) {
         return action("player_fullscreen", &call.name, call.args);
     }
+    if let Some(decision) = named_transport(request) {
+        return decision;
+    }
     if let Some(decision) = match_exact_actions(&norm) {
         return decision;
     }
 
     if request != norm {
         if let Some(action) = match_exact_actions(request) {
-            if matches!(&action, RouterDecision::Action { tool_call, .. } if matches!(tool_call.name.as_str(), "volume_adjust" | "volume_mute_toggle"))
+            if matches!(&action, RouterDecision::Action { tool_call, .. } if matches!(tool_call.name.as_str(), "volume_adjust" | "volume_mute_toggle" | "mic_mute_toggle" | "nightlight_toggle" | "dnd_toggle" | "brightness_adjust" | "media_control"))
             {
                 return action;
             }
@@ -534,9 +511,39 @@ pub fn route_at(transcript: &str, now: DateTime<Local>) -> RouterDecision {
         return RouterDecision::EscalateToLlm;
     }
 
+    // A count needs only the local scheduler. Never send reminder messages
+    // to the planner to answer a simple status question.
+    if matches!(
+        request,
+        "show reminders"
+            | "show my reminders"
+            | "list reminders"
+            | "list my reminders"
+            | "what reminders do i have"
+            | "do i have any reminders"
+            | "how many reminders do i have"
+            | "how many reminders are active"
+            | "how many active reminders do i have"
+    ) {
+        let rule = if request.starts_with("how many ") || request.starts_with("do i ") {
+            "reminder_count"
+        } else {
+            "reminder_list"
+        };
+        return action(rule, "reminder_list", json!({}));
+    }
+
     // 10. Reminder with message ("remind me in 15 minutes to check the oven")
     if let Some(caps) = p.reminder_with_msg.captures(&norm) {
         if let Some(minutes) = parse_duration_minutes(&caps[1], &caps[2]) {
+            if crate::utterance::ambiguous_write_detail(&caps[3]) {
+                return RouterDecision::DirectReply {
+                    rule_id: "reminder_clarify".into(),
+                    reply:
+                        "I haven’t set a reminder. Please give me one time and one short message."
+                            .into(),
+                };
+            }
             // Preserve original casing from cleaned_original when possible.
             let msg = extract_original_reminder_tail(cleaned_original, &caps[3]);
             if !msg.is_empty() && !msg.starts_with('-') && msg.len() <= 240 {
@@ -565,6 +572,8 @@ pub fn route_at(transcript: &str, now: DateTime<Local>) -> RouterDecision {
     if matches!(
         request,
         "set a timer"
+            | "start a countdown"
+            | "set a countdown"
             | "start a timer"
             | "set me a timer"
             | "start me a timer"
@@ -608,12 +617,8 @@ pub fn route_at(transcript: &str, now: DateTime<Local>) -> RouterDecision {
             if let Some(m) = caps.get(2) {
                 // A repair after a label must never schedule the original
                 // duration under a label such as "tea, actually 15 minutes".
-                let label = m.as_str().replace([',', '…', '.'], " ");
-                if [" actually ", " make that ", " i mean ", " sorry "]
-                    .iter()
-                    .any(|marker| label.contains(marker))
-                {
-                    return timer_clarify();
+                if let Some(clarification) = timer_label_clarification(m.as_str()) {
+                    return clarification;
                 }
                 let raw_label = extract_original_reminder_tail(cleaned_original, m.as_str());
                 let trimmed = raw_label.trim();
@@ -621,12 +626,17 @@ pub fn route_at(transcript: &str, now: DateTime<Local>) -> RouterDecision {
                 {
                     args.insert("label".to_string(), json!(trimmed));
                 } else {
-                    return RouterDecision::EscalateToLlm;
+                    return repeat_countdown();
                 }
             }
             return action("timer_set", "timer_set", serde_json::Value::Object(args));
         }
-        return RouterDecision::EscalateToLlm;
+        // The command shape is clear but the duration isn't. Keep it
+        // local for both “timer for …” and “… minute timer”.
+        return repeat_countdown();
+    }
+    if unclear_countdown(request) {
+        return repeat_countdown();
     }
 
     // 11c. Cancel a named countdown timer ("cancel pasta timer", "stop the coffee timer")
@@ -691,17 +701,6 @@ pub fn route_at(transcript: &str, now: DateTime<Local>) -> RouterDecision {
     }
 
     RouterDecision::EscalateToLlm
-}
-
-fn action(rule_id: &str, tool_name: &str, args: serde_json::Value) -> RouterDecision {
-    RouterDecision::Action {
-        rule_id: rule_id.to_string(),
-        tool_call: ToolCall {
-            name: tool_name.to_string(),
-            args,
-        },
-        reply_override: None,
-    }
 }
 
 fn volume_step(up: bool) -> RouterDecision {
@@ -806,6 +805,44 @@ fn match_runtime_mode(norm: &str) -> Option<(&'static str, RuntimeMode)> {
         | "go to cloud mode"
         | "cloud mode" => Some(("runtime_mode_cloud", RuntimeMode::Cloud)),
         _ => None,
+    }
+}
+
+/// An explicit transport command can name a player. Do not treat a song,
+/// a search, a URL, or a request for a specific track as a generic Play.
+pub(crate) fn transport_for(request: &str, player: &str) -> Option<RouterDecision> {
+    let rest = request.strip_suffix(player)?.strip_suffix(' ')?;
+    let transport = [" on", " in", " using", " with"]
+        .iter()
+        .find_map(|preposition| rest.strip_suffix(preposition))
+        .unwrap_or(rest);
+    let mut action = match_exact_actions(transport)?;
+    let RouterDecision::Action { tool_call, .. } = &mut action else {
+        return None;
+    };
+    if tool_call.name != "media_control" {
+        return None;
+    }
+    tool_call.args["player"] = json!(player);
+    Some(action)
+}
+
+fn named_transport(request: &str) -> Option<RouterDecision> {
+    let (_, player) = request.rsplit_once(' ')?;
+    if matches!(
+        player,
+        "spotify"
+            | "vlc"
+            | "mpv"
+            | "elisa"
+            | "rhythmbox"
+            | "audacious"
+            | "strawberry"
+            | "clementine"
+    ) {
+        transport_for(request, player)
+    } else {
+        None
     }
 }
 
@@ -951,6 +988,9 @@ fn match_exact_actions(norm: &str) -> Option<RouterDecision> {
         // asks which sound source to change instead of choosing one.
         "make it louder"
         | "make it a little louder"
+        | "make the sound a little louder"
+        | "make the sound a bit louder"
+        | "turn the sound up"
         | "make it a bit louder"
         | "make it a little bit louder"
         | "a little louder"
@@ -965,6 +1005,9 @@ fn match_exact_actions(norm: &str) -> Option<RouterDecision> {
         "make it quieter"
         | "make it softer"
         | "make it a little quieter"
+        | "make the sound a little quieter"
+        | "make the sound a bit quieter"
+        | "turn the sound down"
         | "make it a bit quieter"
         | "make it a little bit quieter"
         | "a little quieter"
@@ -978,14 +1021,23 @@ fn match_exact_actions(norm: &str) -> Option<RouterDecision> {
         | "softer" => Some(volume_step(false)),
 
         "mute" | "mute audio" | "mute sound" | "mute volume" | "mute speakers"
-        | "mute the audio" | "mute the sound" | "mute the volume" => Some(action(
+        | "mute the audio" | "mute the sound" | "mute the volume" | "mute the speakers"
+        | "mute my speakers" => Some(action(
             "volume_mute",
             "volume_mute_toggle",
             json!({ "action": "mute" }),
         )),
 
-        "unmute" | "unmute audio" | "unmute sound" | "unmute volume" | "unmute speakers"
-        | "unmute the audio" | "unmute the sound" | "unmute the volume" => Some(action(
+        "unmute"
+        | "unmute audio"
+        | "unmute sound"
+        | "unmute volume"
+        | "unmute speakers"
+        | "unmute the audio"
+        | "unmute the sound"
+        | "unmute the volume"
+        | "unmute the speakers"
+        | "unmute my speakers" => Some(action(
             "volume_unmute",
             "volume_mute_toggle",
             json!({ "action": "unmute" }),
@@ -1003,25 +1055,49 @@ fn match_exact_actions(norm: &str) -> Option<RouterDecision> {
         | "mute my mic"
         | "mute microphone"
         | "mute the microphone"
-        | "mute my microphone"
-        | "unmute mic"
+        | "mute my microphone" => Some(action(
+            "mic_mute_toggle",
+            "mic_mute_toggle",
+            json!({"action":"mute"}),
+        )),
+        "unmute mic"
         | "unmute the mic"
         | "unmute my mic"
         | "unmute microphone"
         | "unmute the microphone"
-        | "unmute my microphone"
-        | "toggle mic"
-        | "toggle mic mute"
-        | "toggle microphone"
-        | "toggle microphone mute" => Some(action("mic_mute_toggle", "mic_mute_toggle", json!({}))),
+        | "unmute my microphone" => Some(action(
+            "mic_mute_toggle",
+            "mic_mute_toggle",
+            json!({"action":"unmute"}),
+        )),
+        "toggle mic" | "toggle mic mute" | "toggle microphone" | "toggle microphone mute" => {
+            Some(action(
+                "mic_mute_toggle",
+                "mic_mute_toggle",
+                json!({"action":"toggle"}),
+            ))
+        }
 
         // Media playback (MPRIS)
-        "play" | "resume" | "play music" | "resume music" | "resume playback" => Some(action(
+        "play"
+        | "resume"
+        | "play music"
+        | "resume music"
+        | "resume playback"
+        | "play playback"
+        | "play the music"
+        | "resume the music"
+        | "resume my music"
+        | "play my music"
+        | "play media"
+        | "resume media"
+        | "resume the playback" => Some(action(
             "media_play",
             "media_control",
             json!({ "action": "play" }),
         )),
-        "pause" | "pause music" | "pause media" | "pause playback" => Some(action(
+        "pause" | "pause music" | "pause media" | "pause playback" | "pause the music"
+        | "pause my music" | "pause the playback" => Some(action(
             "media_pause",
             "media_control",
             json!({ "action": "pause" }),
@@ -1031,7 +1107,14 @@ fn match_exact_actions(norm: &str) -> Option<RouterDecision> {
             "media_control",
             json!({ "action": "play_pause" }),
         )),
-        "next track" | "next song" | "skip track" | "skip song" | "next media" => Some(action(
+        "next track"
+        | "next song"
+        | "skip track"
+        | "skip song"
+        | "next media"
+        | "skip to the next track"
+        | "skip this track"
+        | "skip this song" => Some(action(
             "media_next",
             "media_control",
             json!({ "action": "next" }),
@@ -1054,6 +1137,9 @@ fn match_exact_actions(norm: &str) -> Option<RouterDecision> {
         | "raise brightness"
         | "raise the brightness"
         | "brighter"
+        | "make the screen brighter"
+        | "make my screen brighter"
+        | "make the display brighter"
         | "screen brighter" => Some(action(
             "brightness_up",
             "brightness_adjust",
@@ -1069,6 +1155,9 @@ fn match_exact_actions(norm: &str) -> Option<RouterDecision> {
         | "decrease the brightness"
         | "lower brightness"
         | "lower the brightness"
+        | "make the screen dimmer"
+        | "make my screen dimmer"
+        | "make the display dimmer"
         | "dimmer" => Some(action(
             "brightness_down",
             "brightness_adjust",
@@ -1237,32 +1326,75 @@ fn match_exact_actions(norm: &str) -> Option<RouterDecision> {
         | "put the computer to sleep"
         | "put my computer to sleep" => Some(action("system_suspend", "system_suspend", json!({}))),
 
-        // Nightlight
+        // Only explicit toggles invert a setting. Repeating an on/off
+        // request should leave notifications and the display unchanged.
+        "toggle nightlight" | "toggle night light" => {
+            Some(action("nightlight_toggle", "nightlight_toggle", json!({})))
+        }
         "nightlight"
         | "night light"
-        | "toggle nightlight"
-        | "toggle night light"
         | "turn on nightlight"
-        | "turn off nightlight"
         | "turn on night light"
-        | "turn off night light"
+        | "turn on the night light"
+        | "turn on the nightlight"
         | "nightlight on"
-        | "nightlight off"
         | "night light on"
-        | "night light off" => Some(action("nightlight_toggle", "nightlight_toggle", json!({}))),
+        | "turn nightlight on"
+        | "turn night light on"
+        | "enable nightlight"
+        | "enable night light" => Some(action(
+            "nightlight_toggle",
+            "nightlight_toggle",
+            json!({"state":"on"}),
+        )),
+        "turn off nightlight"
+        | "turn off night light"
+        | "turn off the night light"
+        | "turn off the nightlight"
+        | "nightlight off"
+        | "night light off"
+        | "turn nightlight off"
+        | "turn night light off"
+        | "disable nightlight"
+        | "disable night light" => Some(action(
+            "nightlight_toggle",
+            "nightlight_toggle",
+            json!({"state":"off"}),
+        )),
 
-        // Do Not Disturb
+        "toggle do not disturb" | "toggle dnd" | "toggle notifications" => {
+            Some(action("dnd_toggle", "dnd_toggle", json!({})))
+        }
         "do not disturb"
         | "dnd"
-        | "toggle do not disturb"
-        | "toggle dnd"
         | "turn on do not disturb"
-        | "turn off do not disturb"
+        | "turn do not disturb on"
+        | "turn on dnd"
+        | "turn dnd on"
         | "enable do not disturb"
-        | "disable do not disturb"
+        | "enable dnd"
+        | "dnd on"
+        | "do not disturb on"
         | "silence notifications"
         | "mute notifications"
-        | "toggle notifications" => Some(action("dnd_toggle", "dnd_toggle", json!({}))),
+        | "mute my notifications"
+        | "silence my notifications" => {
+            Some(action("dnd_toggle", "dnd_toggle", json!({"state":"on"})))
+        }
+        "turn off do not disturb"
+        | "turn do not disturb off"
+        | "turn off dnd"
+        | "turn dnd off"
+        | "disable do not disturb"
+        | "disable dnd"
+        | "dnd off"
+        | "do not disturb off"
+        | "unsilence notifications"
+        | "unmute notifications"
+        | "unmute my notifications"
+        | "unsilence my notifications" => {
+            Some(action("dnd_toggle", "dnd_toggle", json!({"state":"off"})))
+        }
 
         // Screenshots
         "screenshot"
@@ -1318,6 +1450,10 @@ fn match_exact_actions(norm: &str) -> Option<RouterDecision> {
             ))
         }
 
+        "preview this page" | "show me the page text" | "show this page in orca" => {
+            Some(action("page_preview", "browser_read_page", json!({})))
+        }
+
         "list browser tabs"
         | "list open browser tabs"
         | "what tabs are open"
@@ -1370,14 +1506,9 @@ fn match_exact_actions(norm: &str) -> Option<RouterDecision> {
             json!({ "window": "all" }),
         )),
 
-        "what did i ask you to remember"
-        | "show my memories"
-        | "list my memories"
-        | "show memories"
-        | "list memories"
-        | "my memories"
-        | "what do you remember"
-        | "what do you remember about me" => Some(action("memory_list", "memory_list", json!({}))),
+        _ if crate::memory_intent::list_request(norm) => {
+            Some(action("memory_list", "memory_list", json!({})))
+        }
 
         "show timers"
         | "show my timers"
@@ -1438,118 +1569,6 @@ fn match_exact_actions(norm: &str) -> Option<RouterDecision> {
 
         _ => None,
     }
-}
-
-fn is_wake_boundary_char(c: char) -> bool {
-    c.is_whitespace() || matches!(c, ',' | ':' | ';' | '.' | '!' | '?' | '-' | '—' | '–' | '…')
-}
-
-fn is_greeting_wake_sep(c: char) -> bool {
-    c.is_whitespace() || matches!(c, ',' | ':' | '.' | '!' | '-' | '—' | '–')
-}
-
-fn strip_ascii_prefix_ci<'a>(s: &'a str, ascii_lower_prefix: &str) -> Option<&'a str> {
-    let prefix_len = ascii_lower_prefix.len();
-    if s.len() < prefix_len || !s.is_char_boundary(prefix_len) {
-        return None;
-    }
-    if s.as_bytes()[..prefix_len].eq_ignore_ascii_case(ascii_lower_prefix.as_bytes()) {
-        Some(&s[prefix_len..])
-    } else {
-        None
-    }
-}
-
-fn has_wake_word_boundary(after: &str) -> bool {
-    match after.chars().next() {
-        None => true,
-        Some(c) => is_wake_boundary_char(c),
-    }
-}
-
-fn strip_single_wake_prefix(input: &str) -> Option<&str> {
-    let trimmed = input.trim_start();
-    if trimmed.is_empty() {
-        return None;
-    }
-
-    const GREETINGS: &[&str] = &["hello", "okay", "hey", "ok", "hi", "yo"];
-    // Phonetic/spelling ASR variants paired with an explicit greeting word.
-    const GREETING_NAMES: &[&str] = &["aorca", "aurca", "jarvis", "orca", "orka", "arca"];
-    // Bare wake names without a greeting (omits "arca" so unrelated phrases like "Arca songs"
-    // are never stripped).
-    const BARE_NAMES: &[&str] = &["aorca", "aurca", "jarvis", "orca", "orka"];
-
-    // 1. Try `<greeting><sep><wake_name>` first so `"Hey, Orca"` matches before bare `"Orca"`.
-    for greeting in GREETINGS {
-        if let Some(after_greeting) = strip_ascii_prefix_ci(trimmed, greeting) {
-            let after_sep = after_greeting.trim_start_matches(is_greeting_wake_sep);
-            if after_sep.len() < after_greeting.len() {
-                for name in GREETING_NAMES {
-                    if let Some(after_name) = strip_ascii_prefix_ci(after_sep, name) {
-                        if has_wake_word_boundary(after_name) {
-                            return Some(after_name.trim_start_matches(is_wake_boundary_char));
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    // 2. Try bare `<wake_name>` (e.g. `"Orca, mute the mic"` or `"Orca."`).
-    for name in BARE_NAMES {
-        if let Some(after_name) = strip_ascii_prefix_ci(trimmed, name) {
-            if has_wake_word_boundary(after_name) {
-                return Some(after_name.trim_start_matches(is_wake_boundary_char));
-            }
-        }
-    }
-
-    None
-}
-
-/// Strips one or more leading wake-word addresses (`"hey orca"`, `"hey, orca"`, `"okay orca"`,
-/// `"ok orca"`, `"hi orca"`, `"yo orca"`, `"hello orca"`, phonetic ASR variants `"orka"` /
-/// `"aurca"` / `"arca"` / `"aorca"`, bare `"orca"`, or `"jarvis"`) along with any immediately
-/// following separator punctuation/whitespace.
-pub fn strip_wake_prefix(input: &str) -> &str {
-    let mut current = input.trim_start();
-    while let Some(next) = strip_single_wake_prefix(current) {
-        current = next;
-    }
-    current
-}
-
-/// Returns `true` ONLY when `raw` is non-empty and consists solely of wake-phrase address(es)
-/// plus optional punctuation/whitespace (e.g. `"Hey Orca."`, `"Hey, Orca?"`, `"Okay Orca!"`,
-/// `"Hey Orka"`, `"Orca."`), with zero remaining command text.
-///
-/// Returns `false` for empty strings, normal commands (`"Hey Orca, open Firefox"`), and
-/// unrelated short words (`"hello"`, `"yes"`, `"order"`).
-pub fn is_bare_wake_transcript(raw: &str) -> bool {
-    let cleaned = trim_outer_punctuation(raw);
-    if cleaned.is_empty() {
-        return false;
-    }
-    let mut rest = cleaned;
-    let mut stripped_any = false;
-    while let Some(next) = strip_single_wake_prefix(rest) {
-        stripped_any = true;
-        rest = trim_outer_punctuation(next);
-        if rest.is_empty() {
-            break;
-        }
-    }
-    stripped_any && rest.is_empty()
-}
-
-fn trim_outer_punctuation(s: &str) -> &str {
-    s.trim().trim_matches(|c: char| {
-        matches!(
-            c,
-            '.' | ',' | '!' | '?' | ';' | ':' | '"' | '\'' | '“' | '”' | '‘' | '’' | '…'
-        )
-    })
 }
 
 /// A closed set shared by the local router and Live speech. The target and
@@ -1627,6 +1646,184 @@ pub(crate) fn focused_control(transcript: &str) -> Option<ToolCall> {
         name: name.into(),
         args,
     })
+}
+
+/// Only remove permissions here. Speech can lose quotation marks or
+/// substitute a single letter for a word. The same names remain available
+/// when the user types them explicitly.
+pub fn spoken_clarification(transcript: &str) -> Option<&'static str> {
+    let norm = normalize_command(strip_wake_prefix(transcript));
+    let mut request = norm.as_str();
+    while let Some(rest) = ["please ", "could you ", "would you ", "can you "]
+        .iter()
+        .find_map(|prefix| request.strip_prefix(prefix))
+    {
+        request = rest.trim_start();
+    }
+    if request.contains("timer") || request.contains("countdown") {
+        // Use the actual grammar, including corrections and politeness.
+        // Never infer which word a spoken letter was supposed to be.
+        if let RouterDecision::Action { tool_call, .. } = route(transcript) {
+            if tool_call.name == "timer_set"
+                && tool_call
+                    .args
+                    .get("label")
+                    .and_then(serde_json::Value::as_str)
+                    .is_some_and(|label| {
+                        let name = trim_outer_punctuation(label);
+                        name.len() == 1 && name.as_bytes()[0].is_ascii_alphabetic()
+                    })
+            {
+                return Some("I heard just one letter for the name. I haven’t started a timer. Try the full request with a longer name, or type it.");
+            }
+        }
+    }
+    matches!(
+        request,
+        "close tab" | "close the tab" | "close my tab" | "close that tab"
+    )
+    .then_some("I kept the tab open. To close the active one, say “close this tab.”")
+}
+
+/// The only permissions of a wake listener without full access. Do not
+/// return an action, even if the general router knows how to execute it.
+pub fn hands_free_clock(input: &str) -> RouterDecision {
+    let text = strip_wake_prefix(input);
+    if withholds_action(text) {
+        return RouterDecision::DirectReply {
+            rule_id: "no_action".into(),
+            reply: "Okay, I won’t do that.".into(),
+        };
+    }
+    match route(text) {
+        RouterDecision::DirectReply { rule_id, reply }
+            if matches!(rule_id.as_str(), "time_now" | "date_today") =>
+        {
+            RouterDecision::DirectReply { rule_id, reply }
+        }
+        _ => RouterDecision::DirectReply {
+            rule_id: "wake_clock_only".into(),
+            reply:
+                "Hands-free is set to time and date. Use push-to-talk or type for other requests."
+                    .into(),
+        },
+    }
+}
+
+// Both sides must independently parse as complete, read-only clock
+// questions. Never cut off part of an instruction to make it executable.
+fn clock_correction(request: &str, now: DateTime<Local>) -> Option<RouterDecision> {
+    for marker in ["actually", "i mean", "sorry"] {
+        let Some((before, after)) = request.split_once(marker) else {
+            continue;
+        };
+        if !before.ends_with([' ', ',', '.', '?', '!', '…', '-'])
+            || !after.starts_with([' ', ',', '.', ':', '-'])
+        {
+            continue;
+        }
+        let trim = |c: char| c.is_whitespace() || ",.?!…:-".contains(c);
+        let original = before.trim_end_matches(trim);
+        let revised = after.trim_start_matches(trim);
+        clock_reply(original, now)?;
+        return clock_reply(polite_request(revised), now);
+    }
+    None
+}
+
+fn clock_reply(clock: &str, now: DateTime<Local>) -> Option<RouterDecision> {
+    if matches!(
+        clock
+            .strip_suffix(" right now")
+            .or_else(|| clock.strip_suffix(" now"))
+            .or_else(|| clock.strip_suffix(" here"))
+            .unwrap_or(clock),
+        "what time is it"
+            | "tell me what time it is"
+            | "do you know what time it is"
+            | "do you know the time"
+            | "what's the current time"
+            | "whats the current time"
+            | "what is the current time"
+            | "what's the local time"
+            | "what is the local time"
+            | "tell me the current time"
+            | "give me the time"
+            | "give me the current time"
+            | "what time do you have"
+            | "do you have the time"
+            | "what's the time"
+            | "whats the time"
+            | "what is the time"
+            | "tell me the time"
+            | "current time"
+            | "time"
+    ) {
+        return Some(RouterDecision::DirectReply {
+            rule_id: "time_now".to_string(),
+            reply: format!("It's {}.", now.format("%-I:%M %p")),
+        });
+    }
+
+    // Some recognizers hyphenate “today”. Keep this spelling change
+    // local to date questions so we never alter a name or a timer label.
+    let date;
+    let calendar = if clock.contains("to-day") {
+        date = clock.replace("to-day", "today");
+        date.as_str()
+    } else {
+        clock
+    };
+    if matches!(
+        calendar,
+        "what day is it"
+            | "what today is it"
+            | "what day is it today"
+            | "what day is today"
+            | "what day today"
+            | "what's the current date"
+            | "what is the current date"
+            | "what's the date today"
+            | "what is the date today"
+            | "what's the date for today"
+            | "what is the date for today"
+            | "give me the date"
+            | "tell me what day it is"
+            | "do you know what day it is"
+            | "what weekday is it"
+            | "what's the day"
+            | "whats the day"
+            | "what is the day"
+            | "what day of the week is it"
+            | "what day of the week is today"
+            | "what day of the week is it today"
+            | "what's the date"
+            | "whats the date"
+            | "what is the date"
+            | "what's today's date"
+            | "what's todays date"
+            | "whats today's date"
+            | "whats todays date"
+            | "what is today's date"
+            | "what is todays date"
+            | "what date is it"
+            | "what date is today"
+            | "what date is it today"
+            | "what date today"
+            | "today's date"
+            | "todays date"
+            | "current date"
+            | "tell me the date"
+            | "tell me today's date"
+            | "tell me todays date"
+    ) {
+        return Some(RouterDecision::DirectReply {
+            rule_id: "date_today".to_string(),
+            reply: format!("Today is {}.", now.format("%A, %B %-d, %Y")),
+        });
+    }
+
+    None
 }
 
 fn polite_request(norm: &str) -> &str {
@@ -1711,28 +1908,6 @@ pub fn is_direct_file_pick(transcript: &str) -> bool {
     )
 }
 
-fn normalize_command(input: &str) -> String {
-    let lowered: String = input
-        .chars()
-        .map(|c| match c {
-            '’' | '‘' => '\'',
-            '—' | '–' => '-',
-            other => other.to_ascii_lowercase(),
-        })
-        .collect();
-
-    let collapsed = lowered.split_whitespace().collect::<Vec<_>>().join(" ");
-
-    let stripped = trim_outer_punctuation(&collapsed);
-    let stripped = stripped
-        .strip_prefix("please ")
-        .or_else(|| stripped.strip_prefix("please, "))
-        .unwrap_or(stripped);
-    let stripped = stripped.strip_suffix(" please").unwrap_or(stripped);
-
-    trim_outer_punctuation(stripped).to_string()
-}
-
 fn parse_workspace_token(token: &str) -> Option<u8> {
     // Handle common ASR homophones right after "workspace" ("workspace to" -> 2, "workspace for" -> 4).
     let n = match token {
@@ -1762,6 +1937,88 @@ fn parse_duration_minutes(num_token: &str, unit: &str) -> Option<u32> {
     } else {
         None
     }
+}
+
+// An ASR error can spoil the verb ("said a timer") or the label
+// separator ("cold" for "called"). If a short request still has a
+// countdown and a unit, keep it local. Never fix the words by guessing.
+// Only run this check *after* matching the complete command grammar.
+fn unclear_countdown(request: &str) -> bool {
+    let Some((prefix, tail)) = request.split_once("timer for ") else {
+        return false;
+    };
+    if !prefix.is_empty() && !prefix.ends_with(' ') {
+        return false;
+    }
+    let mut head = prefix.split_whitespace();
+    head.next();
+    matches!(head.next(), None | Some("a" | "the" | "my"))
+        && head.next().is_none()
+        && tail
+            .split_whitespace()
+            .take(7)
+            .any(|word| timer_unit_secs(trim_outer_punctuation(word)).is_some())
+}
+
+// This reply must not arm a duration-only follow-up. A fresh request
+// must supply the permission, the name and the length together.
+fn repeat_countdown() -> RouterDecision {
+    RouterDecision::DirectReply {
+        rule_id: "timer_restate".into(),
+        reply: "I haven’t started a timer. Please ask again with one duration between 5 seconds and 24 hours and an optional short name.".into(),
+    }
+}
+
+// Do not swallow a revision or a second request as an arbitrary name.
+// A title can still include ordinary prose, such as "actually cooking".
+fn timer_label_clarification(raw: &str) -> Option<RouterDecision> {
+    let tokens: Vec<_> = raw
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .collect();
+    let multiple = tokens
+        .iter()
+        .any(|w| matches!(*w, "timer" | "timers" | "countdown"))
+        || tokens.windows(2).any(|pair| {
+            matches!(
+                pair,
+                [
+                    "and" | "then",
+                    "set"
+                        | "add"
+                        | "start"
+                        | "create"
+                        | "stop"
+                        | "cancel"
+                        | "open"
+                        | "close"
+                        | "send"
+                        | "delete"
+                ]
+            )
+        });
+    // Only a correction to a single timer can arm a bare-duration reply.
+    if multiple {
+        return Some(RouterDecision::DirectReply {
+            rule_id: "timer_label_clarify".into(),
+            reply: "I haven’t started anything. Please give one timer name and one duration."
+                .into(),
+        });
+    }
+    let repaired = tokens
+        .iter()
+        .skip(1)
+        .any(|w| matches!(*w, "actually" | "sorry" | "instead" | "wait"))
+        || tokens.windows(2).any(|pair| {
+            matches!(
+                pair,
+                ["make", "it" | "that"] | ["i", "mean"] | ["no", "wait"]
+            ) || (timer_unit_secs(pair[1]).is_some() && cardinal(pair[0]).is_some())
+        });
+    if repaired {
+        return Some(timer_clarify());
+    }
+    crate::utterance::ambiguous_write_detail(raw).then(repeat_countdown)
 }
 
 fn timer_clarify() -> RouterDecision {
@@ -2787,6 +3044,36 @@ mod tests {
     }
 
     #[test]
+    fn named_countdowns_do_not_hide_revisions_or_second_requests() {
+        for text in [
+            "Could you please start a five minute timer, labeled Tea?",
+            "Set a timer for five minutes labelled Tea.",
+            "Set a 5-minute timer labeled Tea.",
+            "Timer for 5 minutes, called Tea.",
+        ] {
+            assert_action(
+                text,
+                "timer_set",
+                json!({"duration_secs":300, "label":"Tea"}),
+            );
+        }
+        for text in [
+            "Set a timer for five minutes, labeled tea, actually ten minutes.",
+            "Set a timer for five minutes labeled Tea; actually, make it ten minutes.",
+            "Set a timer for five minutes called Tea and a timer for ten minutes called Rice.",
+            "Set a timer for five minutes, named Tea, no wait, ten.",
+            "Set a timer for five minutes labeled Tea and open settings.",
+            "Set a timer for five minutes, labeled Tea, cancel.",
+            "Set a timer for five minutes labeled Tea and ten minutes for pasta.",
+        ] {
+            assert!(
+                !matches!(route(text), RouterDecision::Action { .. }),
+                "{text}"
+            );
+        }
+    }
+
+    #[test]
     fn timer_repairs_replace_only_a_duration() {
         for phrase in [
             "Set a timer for ten… actually, five minutes.",
@@ -2823,7 +3110,106 @@ mod tests {
     }
 
     #[test]
+    fn limited_wake_never_escalates_or_runs_an_action() {
+        assert!(!crate::types::WakeConfig::default().full_assistant);
+        for (text, expected) in [
+            ("Hey Jarvis, what time is it?", "time_now"),
+            ("Hey Jarvis what today is it", "date_today"),
+            (
+                "What time is it? Actually, what day is it today?",
+                "date_today",
+            ),
+            ("Don't set a timer for five minutes.", "no_action"),
+            ("Remember that I prefer tea.", "wake_clock_only"),
+            ("Set a timer for five minutes.", "wake_clock_only"),
+            ("Read my draft.", "wake_clock_only"),
+            ("Find my résumé.", "wake_clock_only"),
+            ("What do you think?", "wake_clock_only"),
+            ("Switch to cloud mode.", "wake_clock_only"),
+            ("Show me the Export button.", "wake_clock_only"),
+        ] {
+            assert!(
+                matches!(hands_free_clock(text),
+                RouterDecision::DirectReply {rule_id, ..} if rule_id == expected),
+                "{text}"
+            );
+        }
+    }
+
+    #[test]
+    fn self_correction_can_change_only_a_complete_local_clock_question() {
+        for (phrase, expected) in [
+            (
+                "Hey Jarvis, what time is it? Actually, what day is it today?",
+                "date_today",
+            ),
+            ("Current time… sorry, what's today's date?", "date_today"),
+            ("What day is it, I mean, what time is it?", "time_now"),
+        ] {
+            assert!(
+                matches!(route(phrase),RouterDecision::DirectReply{rule_id,..} if rule_id == expected),
+                "{phrase}"
+            );
+        }
+        for phrase in [
+            "What time is it? Actually close the tab.",
+            "Delete the file, I mean what time is it?",
+            "Tell me the time, actually what time is it in Tokyo?",
+            "What time is it? Actually, don't answer.",
+            "What time is it? Actually, what day is it? Actually, what time is it?",
+        ] {
+            assert!(
+                matches!(route(phrase), RouterDecision::EscalateToLlm),
+                "{phrase}"
+            );
+        }
+    }
+
+    #[test]
+    fn countdowns_use_the_same_duration_and_correction_rules() {
+        for input in [
+            "Count down for two minutes",
+            "Please count down 120 seconds",
+            "Start a countdown for three minutes, make that two minutes",
+            "Could you set a countdown for two minutes?",
+        ] {
+            assert_action(input, "timer_set", json!({"duration_secs":120}));
+        }
+        assert_action(
+            "Count down two minutes for Tea",
+            "timer_set",
+            json!({"duration_secs":120,"label":"Tea"}),
+        );
+        assert_eq!(timer_prompt_number("Start a countdown for six"), Some(6));
+        for input in [
+            "How do you count down for two minutes?",
+            "Do not count down two minutes.",
+            "What is the countdown for two minutes?",
+            "Count down two minutes, actually cancel it.",
+            "Set a countdown for 5 minutes. No cancel that.",
+        ] {
+            assert!(
+                !matches!(route(input), RouterDecision::Action { .. }),
+                "{input}"
+            );
+        }
+        assert_action(
+            "Make the sound a little louder",
+            "volume_adjust",
+            json!({"delta":"raise"}),
+        );
+        assert_action(
+            "Turn the sound down",
+            "volume_adjust",
+            json!({"delta":"lower"}),
+        );
+    }
+
+    #[test]
     fn natural_requests_are_local_and_bounded() {
+        assert!(
+            matches!(route("What's the date to-day?"),RouterDecision::DirectReply{rule_id,..} if rule_id=="date_today")
+        );
         for phrase in [
             "Could you tell me the time?",
             "What’s the time right now?",
@@ -2885,6 +3271,171 @@ mod tests {
             "open the first one then delete it",
         ] {
             assert!(!is_direct_file_pick(phrase), "{phrase}");
+        }
+    }
+
+    #[test]
+    fn a_letter_is_not_a_confident_spoken_timer_name() {
+        for text in [
+            "Set a timer for five minutes called T.",
+            "Start a five-minute timer for b.",
+            "Could you set a timer for 5 minutes labeled “C”?",
+        ] {
+            assert!(spoken_clarification(text).is_some(), "{text}");
+            assert!(
+                matches!(route(text), RouterDecision::Action { .. }),
+                "{text}"
+            );
+        }
+        for text in [
+            "Set a timer for five minutes.",
+            "Set a timer for five minutes called Green Tea.",
+            "Start a five-minute timer named letter T.",
+            "Explain the timer in the novel called T.",
+        ] {
+            assert!(spoken_clarification(text).is_none(), "{text}");
+        }
+    }
+
+    #[test]
+    fn a_misheard_timer_never_falls_through_to_a_planner() {
+        for phrase in [
+            "Said a timer for four minutes called lunch, only if I say yes.",
+            "Set a timer for five minutes cold tea.",
+            "A timer for 6 minutes called blue if I agree.",
+            "Set a timer for ten minutes called Lavender start right there.",
+        ] {
+            assert!(
+                matches!(route(phrase), RouterDecision::DirectReply {
+                rule_id, .. } if rule_id == "timer_restate"),
+                "{phrase}"
+            );
+        }
+        assert_eq!(route("What is a timer for?"), RouterDecision::EscalateToLlm);
+        assert_eq!(
+            route("Explain why people use a timer for ten minutes"),
+            RouterDecision::EscalateToLlm
+        );
+    }
+
+    #[test]
+    fn qualifications_cannot_be_saved_as_part_of_a_label_or_a_fact() {
+        for suffix in [
+            "if I agree",
+            "only after I confirm",
+            "unless I change my mind",
+            "when I get home",
+            "but ask me first",
+            "once I tell you",
+        ] {
+            for sep in [", ", " ", ". "] {
+                let detail = format!("Lavender{sep}{suffix}.");
+                for request in [
+                    format!("Set a timer for ten minutes called {detail}"),
+                    format!("Remind me in ten minutes to water {detail}"),
+                ] {
+                    assert!(
+                        matches!(route(&request), RouterDecision::DirectReply { .. }),
+                        "{request}"
+                    );
+                }
+                for request in [
+                    format!("Remember that my label is {detail}"),
+                    format!("Forget the saved memory about {detail}"),
+                    format!("For this chat, remember that my label is {detail}"),
+                ] {
+                    assert!(chat_note_request(&request).is_none(), "{request}");
+                    assert!(
+                        matches!(
+                            personal_memory_request(&request),
+                            Some(RouterDecision::DirectReply { .. })
+                        ),
+                        "{request}"
+                    );
+                }
+            }
+        }
+        for suffix in [
+            "till tomorrow",
+            "only while we're talking",
+            "only as long as I'm online",
+            "for a couple of days",
+            "for another two hours at most",
+            "without storing it",
+            "for the moment",
+            "but not permanently",
+            "until noon",
+        ] {
+            let request = format!("Remember that I work in Brighton {suffix}");
+            assert!(
+                matches!(
+                    personal_memory_request(&request),
+                    Some(RouterDecision::DirectReply { .. })
+                ),
+                "{request}"
+            );
+        }
+        assert_action(
+            "Start a ten minute timer called Blue-green Tea",
+            "timer_set",
+            json!({"duration_secs":600, "label":"Blue-green Tea"}),
+        );
+        assert_action(
+            "Remind me in five minutes to stop the recording",
+            "reminder_set",
+            json!({"minutes":5, "message":"stop the recording"}),
+        );
+    }
+
+    #[test]
+    fn a_free_form_name_or_fact_cannot_swallow_a_withdrawal() {
+        for ending in [
+            "I take that back!",
+            "I’ve changed my mind.",
+            "Oh, wait!",
+            "Don’t set it, thanks.",
+            "Don't do anything just yet.",
+            "actually wait a second",
+            "No, stop.",
+            "please don't, thank you",
+            "never mind…",
+            "Disregard that.",
+            "No, thank you.",
+            "Stop right there.",
+            "Stop now.",
+            "On second thought, don't bother.",
+            "Actually I'd rather you didn't.",
+            "I didn't mean that.",
+            "Hang on a moment.",
+            "Stop, wait, I'm thinking.",
+            "Drop that request.",
+        ] {
+            let fact = format!("Remember that I live in Brighton. {ending}");
+            let label = format!("Set a timer for ten minutes called biscuits, {ending}");
+            for request in [&fact, &label] {
+                assert!(withholds_action(request), "{request}");
+                assert!(crate::endpointing::ends_in_withdrawal(request), "{request}");
+                assert!(personal_memory_request(request).is_none(), "{request}");
+                assert!(
+                    !matches!(route(request), RouterDecision::Action { .. }),
+                    "{request}"
+                );
+            }
+        }
+        for fact in [
+            "I don’t like coffee",
+            "I never drink tea",
+            "I do not use Windows",
+            "I call my train stop Brixton",
+            "my cat is named Don",
+        ] {
+            let input = format!("Remember that {fact}.");
+            assert!(
+                matches!(personal_memory_request(&input),
+                Some(RouterDecision::Action { tool_call, .. }) if tool_call.name == "memory_save"
+                  && tool_call.args["content"] == format!("{fact}.")),
+                "{input}"
+            );
         }
     }
 
@@ -3174,9 +3725,41 @@ mod tests {
             "volume_mute_toggle",
             json!({ "action": "unmute" }),
         );
-        assert_action("mute the mic", "mic_mute_toggle", json!({}));
+        for (phrase, verb) in [
+            ("mute the mic", "mute"),
+            ("mute my microphone", "mute"),
+            ("unmute my mic", "unmute"),
+            ("toggle microphone mute", "toggle"),
+        ] {
+            assert_action(phrase, "mic_mute_toggle", json!({"action":verb}));
+        }
         assert_action("play", "media_control", json!({ "action": "play" }));
+        assert_action(
+            "Can you pause playback on Spotify?",
+            "media_control",
+            json!({"action":"pause", "player":"spotify"}),
+        );
+        assert_action(
+            "Resume VLC",
+            "media_control",
+            json!({"action":"play", "player":"vlc"}),
+        );
         assert_action("pause", "media_control", json!({ "action": "pause" }));
+        assert_action(
+            "Please pause the music on Spotify.",
+            "media_control",
+            json!({"action":"pause","player":"spotify"}),
+        );
+        assert_action(
+            "Resume playback in mpv.",
+            "media_control",
+            json!({"action":"play","player":"mpv"}),
+        );
+        assert_action(
+            "Skip to the next track",
+            "media_control",
+            json!({"action":"next"}),
+        );
         assert_action("next track", "media_control", json!({ "action": "next" }));
         assert_action(
             "previous track",
@@ -3211,7 +3794,17 @@ mod tests {
         );
 
         assert_action("toggle nightlight", "nightlight_toggle", json!({}));
-        assert_action("do not disturb", "dnd_toggle", json!({}));
+        assert_action("toggle do not disturb", "dnd_toggle", json!({}));
+        for (input, tool, state) in [
+            ("do not disturb", "dnd_toggle", "on"),
+            ("silence notifications", "dnd_toggle", "on"),
+            ("unmute my notifications", "dnd_toggle", "off"),
+            ("turn off do not disturb", "dnd_toggle", "off"),
+            ("turn on nightlight", "nightlight_toggle", "on"),
+            ("night light off", "nightlight_toggle", "off"),
+        ] {
+            assert_action(input, tool, json!({"state":state}));
+        }
         assert_action(
             "take a screenshot",
             "screenshot_take",
@@ -3227,6 +3820,16 @@ mod tests {
 
     #[test]
     fn matches_reminders_time_and_battery() {
+        for query in [
+            "What reminders do I have?",
+            "List my reminders",
+            "How many active reminders do I have?",
+        ] {
+            assert!(
+                matches!(route(query), RouterDecision::Action { rule_id, tool_call, .. }
+                if matches!(rule_id.as_str(), "reminder_list" | "reminder_count") && tool_call.name == "reminder_list" && tool_call.args == json!({}))
+            );
+        }
         assert_action(
             "Hey Orca, remind me in 15 minutes to check the oven.",
             "reminder_set",
@@ -3303,7 +3906,7 @@ mod tests {
             "switch theme to Tokyo Night",
             "open https://github.com",
             "launch spotify",
-            "what reminders do I have?",
+            "how do reminders work?",
             "summarize my clipboard",
             "explain how PipeWire echo cancellation works",
             "workspace 15",
@@ -3907,8 +4510,12 @@ mod tests {
             "timer_cancel",
             json!({ "target": "pasta" }),
         );
-        // Out-of-bounds timer (<5s) escalates cleanly.
-        assert_eq!(route("set a 2 second timer"), RouterDecision::EscalateToLlm);
+        // The local countdown limits also apply when the duration comes first.
+        assert!(
+            matches!(route("set a 2 second timer"), RouterDecision::DirectReply {
+            rule_id, reply
+        } if rule_id == "timer_restate" && reply.contains("5 seconds") && reply.contains("24 hours"))
+        );
 
         // 4. Routines list
         assert_action("list my routines", "routine_list", json!({}));

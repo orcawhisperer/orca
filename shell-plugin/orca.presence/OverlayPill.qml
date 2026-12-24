@@ -42,7 +42,7 @@ Item {
   readonly property bool browserForeground: isBrowserActivity && (isProcessing || display.state === "idle") && !isAwaitingFollowup
   readonly property bool canCancel: !display.preview && (Model.isBusyState(display.state) || isAwaitingFollowup || browserForeground)
   readonly property bool canInterrupt: display.trigger_mode !== "cli" && display.conversation_mode && display.duplex_barge_in_armed
-    && (display.runtime_mode !== "cloud" || display.live_mic_open)
+    && display.live_mic_open
 
   function syncDisplaySnapshot() {
     if (!store) return
@@ -66,6 +66,16 @@ Item {
   }
 
   Timer { id: previewTimer; interval: 3000 }
+
+  property double captureClock: Date.now()
+  readonly property int captureSeconds: Model.manualCaptureSeconds(display, captureClock)
+  Timer {
+    interval: 250
+    repeat: true
+    triggeredOnStart: true
+    running: root.visualShown && root.captureSeconds >= 0
+    onTriggered: root.captureClock = Date.now()
+  }
 
   Connections {
     target: root.store
@@ -92,7 +102,10 @@ Item {
     if (display.preview) return strings.t("pill.preview")
     if (isJobDone) return strings.t(isError ? "pill.jobFailed" : "pill.jobDone")
     if (isAwaitingFollowup) return strings.t("pill.awaitingFollowup")
+    if (captureSeconds > 0 && captureSeconds <= 10)
+      return strings.t("pill.remaining").arg(captureSeconds)
     if (isSpeaking && canInterrupt) return strings.t("pill.interruptible")
+    if (isSpeaking && display.live_mic_open) return strings.t("pill.micOpen")
     if (browserForeground) return strings.t(Model.voiceBrowserKey(display.browser_activity))
     if (isProcessing && display.tool_name) return strings.t(Model.voiceActionKey(display.tool_name))
     if (isDone && display.reply && display.reply.length <= 48) return display.reply

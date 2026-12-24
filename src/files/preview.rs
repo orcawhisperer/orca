@@ -209,6 +209,11 @@ fn validate_confined_path_inner(
         ))
     })?;
 
+    if crate::proc::is_provider_file(&canon_path) {
+        return Err(FileError::PathRejected(
+            "provider credential file is private".into(),
+        ));
+    }
     if !is_root_confined_inner(&canon_path, allow_temp_roots) {
         return Err(FileError::PathRejected(format!(
             "path '{}' escapes confined user boundary",

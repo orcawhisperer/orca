@@ -13,6 +13,18 @@ use serde_json::Value;
 use std::fs;
 use uuid::Uuid;
 
+// Old databases can contain labelled credentials that are no longer
+// accepted by the write API. Preserve both the indexed text and row IDs.
+fn set_legacy_memory_text(ledger: &Ledger, id: &str, text: &str) {
+    let conn = ledger.writer.lock().unwrap();
+    for sql in [
+        "UPDATE memories SET content=?1 WHERE id=?2",
+        "UPDATE memories_fts SET content=?1 WHERE id=?2",
+    ] {
+        assert_eq!(conn.execute(sql, [text, id]).unwrap(), 1);
+    }
+}
+
 fn sample_turn(
     id: &str,
     ts_utc: &str,
@@ -124,6 +136,7 @@ fn schema_matches_all_28_spec_columns_and_enables_wal() {
         "cache_read_tokens",
         "cache_creation_tokens",
         "web_search_requests",
+        "live_token_counts",
     ];
     assert_eq!(cols, expected);
     drop(stmt);
@@ -1407,6 +1420,73 @@ fn memories_save_dedup_order_search_forget_and_enforce_limits() {
         fresh_ledger.save_memory("notes", "201st distinct fact", false),
         Err(LedgerError::InvalidInput(_))
     ));
+}
+
+#[test]
+fn migrate_v1_and_reopen_live_counts_without_repricing_text_as_speech() {
+    let dir = std::env::temp_dir().join(format!("orca-live-cost-{}", Uuid::new_v4()));
+    fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("ledger.db");
+    let mut turn = sample_turn(
+        "v1",
+        "2026-12-01T10:00:00Z",
+        RouteKind::Brain,
+        700,
+        Some(100),
+    );
+    turn.completion_tokens = Some(20);
+    turn.model_id = Some("gemini-4-live".into());
+    let pricing = crate::types::UsagePricing::default();
+    {
+        let old = Ledger::open(&path).unwrap();
+        old.insert_turn(&turn).unwrap();
+    }
+    {
+        let db = Connection::open(&path).unwrap();
+        db.execute_batch("ALTER TABLE turns DROP COLUMN live_token_counts; PRAGMA user_version=1;")
+            .unwrap();
+    }
+    let counts = crate::types::LiveTokenBreakdown {
+        input_text: 60,
+        input_audio: 35,
+        input_visual: 5,
+        output_audio: 15,
+        output_text: 5,
+    };
+    {
+        let ledger = Ledger::open(&path).unwrap();
+        assert_eq!(ledger.schema_version().unwrap(), LEDGER_SCHEMA_VERSION);
+        turn.id = "v2".into();
+        turn.ts_utc = "2026-12-02T10:00:00Z".into();
+        ledger
+            .insert_turn_with_usage(&turn, false, Default::default(), Some(counts))
+            .unwrap();
+    }
+    {
+        let restored = Ledger::open(&path).unwrap();
+        let all = restored.query_usage_snapshot(None).unwrap();
+        assert_eq!(all.total_turns, 2);
+        assert_eq!(all.live_tokens["gemini-4-live"], counts);
+        let report = crate::metrics::build_usage_report(&all, "All time", None, &pricing);
+        assert_eq!(
+            report.cost_note,
+            Some(crate::types::CostNote::LiveAudioRate)
+        );
+        let fresh = restored
+            .query_usage_snapshot(Some("2026-12-02T00:00:00Z"))
+            .unwrap();
+        assert_eq!(fresh.total_turns, 1);
+        let report = crate::metrics::build_usage_report(&fresh, "Today", None, &pricing);
+        assert_eq!(report.cost_note, None);
+        assert!(
+            (report.est_cost_usd
+                - (60.0 * 0.75 + 35.0 * 3.0 + 5.0 + 15.0 * 12.0 + 5.0 * 4.5) / 1e6)
+                .abs()
+                < 1e-12
+        );
+        assert!((pricing.estimate_cost_usd(&all) - report.est_cost_usd - 0.00054).abs() < 1e-12);
+    }
+    fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]
@@ -2904,14 +2984,10 @@ fn hybrid_memory_and_turn_recall_surfaces_semantic_matches_and_falls_back_to_fts
             false,
         )
         .unwrap();
-    let _mem_garage = ledger
-        .save_memory_at(
-            "2026-11-29T10:45:00Z",
-            "home",
-            "Garage door code is 4815",
-            false,
-        )
+    let garage = ledger
+        .save_memory_at("2026-11-29T10:45:00Z", "home", "Legacy fixture", false)
         .unwrap();
+    set_legacy_memory_text(&ledger, &garage.id, "Garage door code is 4815");
 
     // Seed turns: zero lexical overlap between "build failure" and "Cargo clippy failed on unused import".
     let mut turn_clippy = sample_turn(
@@ -3367,10 +3443,29 @@ fn raw_disk_bytes_scrubbed_after_forget_memory_purge_older_and_purge_all() {
         assert_eq!(turn_fts_sd, 1, "turns_fts secure-delete must be 1");
     }
 
-    // 2. Insert a memory AND turns containing the unique secret token.
+    // 2. New writes reject labelled credentials, even in a category.
+    let labelled = format!("My secret token is {secret}");
+    for rejected in [
+        ledger.save_memory("secrets", &labelled, false),
+        ledger.save_memory_at(&now.to_rfc3339(), "secrets", &labelled, false),
+        ledger.save_memory("api key = mock", "Harmless fact", false),
+    ] {
+        assert!(matches!(rejected, Err(LedgerError::InvalidInput(_))));
+    }
+    // Reproduce a row from before that guard. Exercise the same original
+    // content in both storage and search, including the FTS rowid mapping.
     let secret_mem = ledger
-        .save_memory("secrets", &format!("My secret token is {secret}"), false)
+        .save_memory("secrets", "Legacy fixture", false)
         .unwrap();
+    assert!(matches!(
+        ledger.edit_memory(&secret_mem.id, Some(&labelled), None, None),
+        Err(LedgerError::InvalidInput(_))
+    ));
+    set_legacy_memory_text(&ledger, &secret_mem.id, &labelled);
+    assert_eq!(
+        ledger.search_memories_ranked(secret, 5).unwrap()[0].id,
+        secret_mem.id
+    );
     let keep_mem = ledger
         .save_memory("prefs", "Keep this innocent memory around", false)
         .unwrap();
@@ -3413,6 +3508,7 @@ fn raw_disk_bytes_scrubbed_after_forget_memory_purge_older_and_purge_all() {
     // 3. Forget the secret memory, purge the old turn (triggers VACUUM + checkpoint),
     //    then purge all remaining turns!
     assert!(ledger.forget_memory(&secret_mem.id).unwrap().is_some());
+    assert!(ledger.search_memories_ranked(secret, 5).unwrap().is_empty());
     assert_eq!(ledger.purge_older_than_at(7, now).unwrap(), 1);
     assert_eq!(ledger.purge_at(None, now).unwrap(), 1);
 
@@ -4815,4 +4911,135 @@ fn poisoned_ledger_mutexes_fail_cleanly_with_lock_poisoned() {
 
     drop(ledger);
     let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn corrections_are_private_versioned_and_immediately_searchable() {
+    let ledger = Ledger::open_in_memory().unwrap();
+    let old = ledger
+        .save_memory("home", "The stove is topaz.", true)
+        .unwrap();
+    let second = ledger
+        .save_memory("home", "The couch is yellow.", false)
+        .unwrap();
+    let short = &old.id[..8];
+    assert_eq!(ledger.selected_memory(short, None).unwrap(), old);
+    assert!(ledger
+        .edit_memory("topaz", None, Some(false), None)
+        .is_err());
+    assert!(ledger
+        .edit_memory(&old.id[..7], None, Some(false), None)
+        .is_err());
+    assert!(ledger
+        .edit_memory(short, Some("THE COUCH IS YELLOW."), None, None)
+        .is_err());
+    assert!(ledger
+        .edit_memory(
+            short,
+            Some(&"a".repeat(MAX_MEMORY_CONTENT_CHARS + 1)),
+            None,
+            None
+        )
+        .is_err());
+    assert!(ledger
+        .edit_memory(short, Some(" "), Some(false), None)
+        .is_err());
+    assert_eq!(ledger.selected_memory(short, None).unwrap(), old);
+    let edited = ledger
+        .edit_memory(
+            short,
+            Some("The stove is magenta."),
+            Some(false),
+            Some(&old.updated_ts_utc),
+        )
+        .unwrap();
+    assert_eq!(edited.id, old.id);
+    assert!(!edited.pinned);
+    assert_eq!(edited.ts_utc, old.ts_utc);
+    assert_ne!(edited.updated_ts_utc, old.updated_ts_utc);
+    assert_eq!(edited.category, old.category);
+    assert!(ledger
+        .search_memories_ranked("topaz", 3)
+        .unwrap()
+        .is_empty());
+    assert_eq!(
+        ledger.search_memories_ranked("magenta", 3).unwrap(),
+        std::slice::from_ref(&edited)
+    );
+    assert!(ledger
+        .selected_memory(short, Some(&old.updated_ts_utc))
+        .is_err());
+    assert!(ledger
+        .edit_memory(short, Some("unwanted"), None, Some(&old.updated_ts_utc))
+        .is_err());
+    assert!(ledger
+        .forget_selected_memory(short, &old.updated_ts_utc)
+        .is_err());
+    let repinned = ledger
+        .edit_memory(short, None, Some(true), Some(&edited.updated_ts_utc))
+        .unwrap();
+    assert_eq!(repinned.content, edited.content);
+    assert!(repinned.pinned);
+    ledger
+        .forget_selected_memory(short, &repinned.updated_ts_utc)
+        .unwrap();
+    assert!(ledger.selected_memory(short, None).is_err());
+    assert!(ledger
+        .search_memories_ranked("magenta", 3)
+        .unwrap()
+        .is_empty());
+    assert_eq!(ledger.list_memories(3).unwrap(), [second]);
+}
+
+#[test]
+fn flash_rates_follow_request_dates_and_standalone_calls_are_additive() {
+    use crate::types::{ModelPricing, UsagePricing};
+    let ledger = Ledger::open_in_memory().unwrap();
+    let id = "gemini-3.8-flash";
+    let early = "2027-01-01T05:29:59+05:30";
+    let late = "2027-01-01T00:00:00Z";
+    ledger
+        .insert_turn_with_cache(
+            &sample_turn("at-midnight", early, RouteKind::Brain, 20, Some(1_000_000)),
+            false,
+            TurnCacheUsage {
+                cache_read_tokens: Some(400_000),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    // A second record of this turn is not another model call.
+    ledger
+        .record_api_usage_at(early, API_USAGE_KIND_BRAIN, id, 1_000_000, 250_000, None)
+        .unwrap();
+    ledger
+        .record_api_usage_at(late, API_USAGE_KIND_ASSISTANT, id, 1_000_000, 100_000, None)
+        .unwrap();
+    let snap = ledger.query_usage_snapshot(None).unwrap();
+    assert_eq!(snap.total_turns, 1);
+    assert_eq!(snap.tokens_by_model.len(), 1);
+    assert_eq!(snap.tokens_by_model[0].prompt_tokens, 2_000_000);
+    assert_eq!(snap.discounted_tokens[id].prompt_tokens, 1_000_000);
+    let mut pricing = UsagePricing::default();
+    // First generation costs $1.4175 with cache and the second costs $2.25.
+    assert!((pricing.estimate_cost_usd(&snap) - 3.6675).abs() < 1e-10);
+    pricing.pricing_overrides.insert(
+        id.into(),
+        ModelPricing {
+            input_per_1m: 1.,
+            cache_read_per_1m: 1.,
+            output_per_1m: 1.,
+            ..Default::default()
+        },
+    );
+    assert!((pricing.estimate_cost_usd(&snap) - 2.35).abs() < 1e-10);
+    ledger
+        .record_api_usage(API_USAGE_KIND_ASSISTANT, id, 0, 0, None)
+        .unwrap();
+    assert!(
+        ledger
+            .query_usage_snapshot(None)
+            .unwrap()
+            .missing_cloud_usage
+    );
 }

@@ -83,6 +83,52 @@ where
         })
 }
 
+/// Only the dedicated draft endpoint uses this text. It is never an action request.
+pub const MAX_DRAFT_BYTES: usize = 8192;
+pub const MAX_DRAFT_LINES: u8 = 12;
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
+pub enum DraftAction {
+    /// Metadata only. Opening the drawer must not reveal private text.
+    Status,
+    /// Read an item from the last delivered file list on this device.
+    Select {
+        item: u8,
+        lines: u8,
+    },
+    /// Match an exact display path in the same numbered list, locally.
+    SelectNamed {
+        path: String,
+        lines: u8,
+    },
+    /// Return the exact excerpt and destination for a local review surface.
+    Preview,
+    /// Only a reference to an existing one-use approval. No replacement data.
+    Approve {
+        approval: String,
+    },
+    Dismiss {
+        approval: String,
+    },
+    Receipt,
+    Create {
+        source: String,
+        lines: u8,
+    },
+    Revise {
+        instruction: String,
+        lines: Option<u8>,
+    },
+    Replace {
+        text: String,
+    },
+    Show,
+    /// Restore the version immediately preceding the latest model edit.
+    Undo,
+    Clear,
+}
+
 /// Unix domain socket request protocol (`orca-ctl` -> `orcad`).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "cmd", rename_all = "snake_case")]
@@ -92,6 +138,17 @@ pub enum IpcRequest {
     PttToggle,
     Wake {
         action: WakeAction,
+    },
+    /// Read or dismiss a transient local result. The revision prevents
+    /// an old view from opening a different result after a race.
+    Result {
+        if_revision: Option<String>,
+        #[serde(default)]
+        discard: bool,
+    },
+    Draft {
+        request: DraftAction,
+        if_revision: Option<String>,
     },
     Ask {
         text: String,
@@ -162,6 +219,10 @@ pub enum IpcRequest {
         action_id: String,
         nonce: String,
     },
+    /// Snapshot the selected job's current changes for a new review.
+    JobReview {
+        job_id: String,
+    },
     /// Apply pending isolated git worktree changes from a completed `execute` job.
     JobApply {
         #[serde(default)]
@@ -227,6 +288,10 @@ pub enum IpcRequest {
         #[serde(default = "default_memory_limit")]
         limit: usize,
     },
+    /// Explicit local search across saved facts. No past chat or graph.
+    MemorySearch {
+        query: String,
+    },
     /// Save or update a private personal memory.
     MemoryAdd {
         content: String,
@@ -234,6 +299,36 @@ pub enum IpcRequest {
         category: Option<String>,
         #[serde(default)]
         pinned: bool,
+    },
+    /// Show exactly one saved fact and the active inference destination.
+    MemoryReview {
+        id: String,
+        #[serde(default)]
+        if_updated: Option<String>,
+    },
+    /// Ask a single tool-free question about the reviewed fact.
+    MemoryAsk {
+        approval: String,
+        question: String,
+    },
+    /// Dismiss a specific private preview without invalidating a newer one.
+    MemoryDismiss {
+        approval: String,
+    },
+    /// Correct a memory by ID, optionally checking the version shown in the editor.
+    MemoryEdit {
+        id: String,
+        #[serde(default)]
+        content: Option<String>,
+        #[serde(default)]
+        pinned: Option<bool>,
+        #[serde(default)]
+        if_updated: Option<String>,
+    },
+    /// Delete exactly the reviewed memory version. Never match a content substring.
+    MemoryDelete {
+        id: String,
+        if_updated: String,
     },
     /// Forget a personal memory by ID prefix or substring query.
     MemoryForget {
@@ -333,6 +428,9 @@ pub struct DaemonStatus {
     pub uptime_secs: u64,
     pub session_id: String,
     pub ptt_active: bool,
+    /// An active turn, browser operation or approval would be lost on restart.
+    #[serde(default)]
+    pub request_active: bool,
     pub speaking: bool,
     pub wake_enabled: bool,
     pub wake_available: bool,
@@ -369,6 +467,9 @@ pub struct DaemonStatus {
     pub embeddings_vectors_total: usize,
     #[serde(default)]
     pub runtime_mode: RuntimeMode,
+    /// Absent on older daemons. No stored memory content or identifiers.
+    #[serde(default)]
+    pub automatic_memory: Option<crate::types::LocalMemoryScope>,
     #[serde(default)]
     pub asr_backend: Option<String>,
     #[serde(default)]
@@ -399,6 +500,78 @@ impl DaemonStatus {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum IpcResponse {
+    MemoryReview {
+        item: crate::ledger::MemoryItem,
+        approval: String,
+        provider: String,
+        model: String,
+        origin: String,
+        local: bool,
+        remaining_ms: u64,
+    },
+    MemoryAnswer {
+        text: String,
+        provider: String,
+        model: String,
+        prompt_tokens: Option<i64>,
+        completion_tokens: Option<i64>,
+    },
+    LocalResult {
+        revision: String,
+        label: String,
+        text: String,
+        remaining_ms: u64,
+    },
+    DraftStatus {
+        #[serde(default)]
+        chat_revision: Option<String>,
+        #[serde(default)]
+        chat_note_ms: u64,
+        #[serde(default)]
+        automatic_memory: Option<crate::types::LocalMemoryScope>,
+        #[serde(default)]
+        result_id: Option<String>,
+        #[serde(default)]
+        result_ms: u64,
+        #[serde(default)]
+        origin: Option<String>,
+        review_id: Option<String>,
+        #[serde(default)]
+        review_edit: bool,
+        revision: String,
+        draft_ms: u64,
+        #[serde(default)]
+        undo_ms: u64,
+        review_ms: u64,
+        model: String,
+        provider: String,
+        local: bool,
+        configured: bool,
+    },
+    DraftPreview {
+        #[serde(default)]
+        origin: Option<String>,
+        review_id: String,
+        approval: String,
+        item: Option<u8>,
+        path: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        edit_instruction: Option<String>,
+        excerpt: String,
+        truncated: bool,
+        provider: String,
+        model: String,
+        local: bool,
+        lines: u8,
+        remaining_ms: u64,
+    },
+    Draft {
+        revision: String,
+        text: Option<String>,
+        model: Option<String>,
+        prompt_tokens: Option<i64>,
+        completion_tokens: Option<i64>,
+    },
     Ok {
         message: String,
     },
@@ -511,6 +684,9 @@ pub enum IpcResponse {
         label: String,
         local_available: bool,
         cloud_live_available: bool,
+        /// Work started before switching to Local may still use a remote service.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        continuing_jobs: Vec<String>,
     },
 }
 
@@ -954,6 +1130,7 @@ mod tests {
             uptime_secs: 360,
             session_id: "sess-test-01".to_string(),
             ptt_active: false,
+            request_active: false,
             speaking: false,
             wake_enabled: true,
             wake_available: true,
@@ -975,6 +1152,7 @@ mod tests {
             embeddings_loaded: false,
             embeddings_vectors_total: 128,
             runtime_mode: RuntimeMode::Hybrid,
+            automatic_memory: Some(crate::types::LocalMemoryScope::Off),
             asr_backend: Some("onnx".to_string()),
             asr_onnx_installed: true,
             asr_onnx_loaded: false,
@@ -1030,6 +1208,7 @@ mod tests {
             screen_inspect_calls: 0,
             crash_triage_calls: 0,
             est_cost_usd: 0.0042,
+            cost_note: None,
             stage_asr: StagePercentiles {
                 count: 20,
                 p50_ms: Some(180),
@@ -3473,12 +3652,14 @@ mod tests {
                             label: "Hybrid · Claude Haiku 5.5".to_string(),
                             local_available: true,
                             cloud_live_available: true,
+                            continuing_jobs: Vec::new(),
                         },
                         IpcRequest::SetMode { mode } => IpcResponse::ModeStatus {
                             mode,
                             label: format!("{} · Test", mode.display_label()),
                             local_available: true,
                             cloud_live_available: false,
+                            continuing_jobs: Vec::new(),
                         },
                         other => IpcResponse::Error {
                             message: format!("unexpected: {other:?}"),
@@ -3496,6 +3677,7 @@ mod tests {
                 label,
                 local_available,
                 cloud_live_available,
+                ..
             } => {
                 assert_eq!(mode, RuntimeMode::Hybrid);
                 assert_eq!(label, "Hybrid · Claude Haiku 5.5");
@@ -3517,6 +3699,7 @@ mod tests {
                 label,
                 local_available,
                 cloud_live_available,
+                ..
             } => {
                 assert_eq!(mode, RuntimeMode::Local);
                 assert_eq!(label, "Local · Test");

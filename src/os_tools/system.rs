@@ -429,10 +429,7 @@ pub async fn exec_omarchy_utility(args: &Value) -> ActionOutcome {
                 }
             }
         }
-        "reminder_clear" => {
-            run_omarchy_checked(&["reminder", "clear"], CMD_TIMEOUT).await?;
-            Ok(("Cleared all active reminders.".to_string(), None))
-        }
+        "reminder_clear" => super::reminders::clear_reminders().await,
         "system_suspend" => Err(
             "system_suspend is not allowed via omarchy_utility; use the explicit system_suspend tool."
                 .to_string(),
@@ -1762,6 +1759,9 @@ pub fn collect_recent_files(
                 continue;
             }
             let path = item.path();
+            if crate::proc::is_provider_file(&path) {
+                continue;
+            }
             let Ok(sym_meta) = fs::symlink_metadata(&path) else {
                 continue;
             };

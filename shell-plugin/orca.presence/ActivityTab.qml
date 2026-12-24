@@ -270,13 +270,22 @@ Item {
     expandedTurnKey = (expandedTurnKey === key) ? "" : key
   }
 
+  ClipboardWriter {
+    id: clipboard
+    onFinished: function(key, success) {
+      if (success) {
+        root.copiedTurnKey = key
+        copiedResetTimer.restart()
+      } else {
+        askAgainRunner.showError(root.strings.t("thread.copyFailed"))
+      }
+    }
+  }
+
   function copyTurnText(turn, index) {
-    if (!turn) return
-    var argv = Model.buildCopyArgv(Model.copyTextForTurn(turn))
-    if (!argv) return
-    Quickshell.execDetached(argv)
-    copiedTurnKey = Model.turnCardKey(turn, index)
-    copiedResetTimer.restart()
+    if (!turn || clipboard.busy) return
+    copiedTurnKey = ""
+    clipboard.copy(Model.copyTextForTurn(turn), Model.turnCardKey(turn, index))
   }
 
   function askTurnAgain(turn, index) {

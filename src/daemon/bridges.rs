@@ -16,7 +16,8 @@ use uuid::Uuid;
 use orca::a2ui::{
     build_browser_approval_surface, build_execute_approval_surface,
     build_execute_followup_approval_surface, build_post_review_surface, build_url_approval_surface,
-    A2UiSurface, SurfacePayload, SurfaceRegistry, UrlApprovalSurfaceKind, A2UI_APPROVAL_TTL_MS,
+    A2UiSurface, ApprovalAccess, SurfacePayload, SurfaceRegistry, UrlApprovalSurfaceKind,
+    A2UI_APPROVAL_TTL_MS,
 };
 use orca::actions::{
     origin_from_url, resolve_focus_app_alias, validate_app_name, wrap_untrusted_file_content,
@@ -47,9 +48,8 @@ use orca::harness::SandboxConfig;
 use orca::jobs::{resolve_delegate_workdir_with_home, validate_workdir_with_home, JobManager};
 use orca::ledger::{Ledger, MemoryItem};
 use orca::memory::{
-    format_query_conditioned_memory_with_baseline_for_prompt, normalize_routine_phrase,
-    ActiveTimer, RoutineStore, TimerCompletion, TimerManager, VoiceRoutine,
-    MAX_HYBRID_MEMORY_PROMPT_CHARS,
+    format_query_conditioned_memory_for_prompt, ActiveTimer, RoutineStore, TimerCompletion,
+    TimerManager, VoiceRoutine, MAX_HYBRID_MEMORY_PROMPT_CHARS,
 };
 use orca::metrics::{
     build_usage_report_with_privacy, window_label_for_days, window_since_utc, UsagePricing,
@@ -70,10 +70,9 @@ use super::file_surfaces::{
 use super::input::ActiveTurn;
 use super::state::BrainRuntime;
 use super::surfaces::{
-    cancel_overlay_expiry, execute_validated_routine, inspect_approval_isolation,
-    is_cancel_all_timers_target, load_routines_from_disk, propagate_routine_privacy_and_taint,
-    refresh_usage_summary_for, schedule_overlay_expiry, shorten_home_for_display,
-    sync_surfaces_to_ui,
+    cancel_overlay_expiry, execute_validated_routine, is_cancel_all_timers_target,
+    load_routines_from_disk, propagate_routine_privacy_and_taint, refresh_usage_summary_for,
+    review_workspace, schedule_overlay_expiry, shorten_home_for_display, sync_surfaces_to_ui,
 };
 
 pub(crate) fn build_onnx_embedder_config(cfg: &EmbeddingsConfig) -> OnnxEmbedderConfig {
@@ -297,8 +296,59 @@ pub(crate) async fn drain_background_embeddings(req: EmbedSyncRequest) -> (usize
     (total_files_embedded, total_ledger_embedded)
 }
 
+/// One active embedding worker, with at most one pending pass. A request
+/// triggers a rescan of the underlying store, so file and memory updates
+/// can be merged without retaining content or spawning a task per change.
+#[derive(Default)]
+pub(crate) struct EmbedSyncQueue {
+    running: Arc<AtomicBool>,
+    pending: Mutex<Option<EmbedSyncRequest>>,
+}
+
+impl EmbedSyncQueue {
+    pub(crate) fn is_busy(&self) -> bool {
+        self.running.load(Ordering::Acquire)
+    }
+
+    fn enqueue(&self, req: EmbedSyncRequest) -> Option<EmbedSyncBusyGuard> {
+        let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(pass) = pending.as_mut() {
+            if req.file_index.is_some() {
+                pass.file_index = req.file_index;
+                pass.file_batch_limit = req.file_batch_limit;
+                pass.max_embedded_files = req.max_embedded_files;
+            }
+            if req.ledger.is_some() {
+                pass.ledger = req.ledger;
+                pass.ledger_batch_limit = req.ledger_batch_limit;
+                pass.max_embedded_memories = req.max_embedded_memories;
+            }
+            pass.log_unchanged_as_info |= req.log_unchanged_as_info;
+        } else {
+            *pending = Some(req);
+        }
+        EmbedSyncBusyGuard::try_acquire(&self.running)
+    }
+
+    async fn run(&self, guard: EmbedSyncBusyGuard) {
+        loop {
+            let next = {
+                let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+                let Some(request) = pending.take() else {
+                    // Release under the same lock as enqueue. A writer either
+                    // joins this pass or observes that it owns the next one.
+                    drop(guard);
+                    return;
+                };
+                request
+            };
+            drain_background_embeddings(next).await;
+        }
+    }
+}
+
 pub(crate) fn spawn_background_embed_sync(
-    busy_flag: Arc<AtomicBool>,
+    queue: Arc<EmbedSyncQueue>,
     req: EmbedSyncRequest,
 ) -> bool {
     if req.shutdown.is_cancelled()
@@ -307,14 +357,11 @@ pub(crate) fn spawn_background_embed_sync(
     {
         return false;
     }
-    let Some(busy_guard) = EmbedSyncBusyGuard::try_acquire(&busy_flag) else {
-        debug!("Skipping background embedding backfill: another sync pass is already running");
-        return false;
-    };
-    tokio::spawn(async move {
-        let _guard = busy_guard;
-        let _ = drain_background_embeddings(req).await;
-    });
+    if let Some(worker) = queue.enqueue(req) {
+        tokio::spawn(async move {
+            queue.run(worker).await;
+        });
+    }
     true
 }
 
@@ -330,7 +377,7 @@ pub(crate) struct DaemonAssistantBridge {
     pub(crate) ui: Arc<UiStatePublisher>,
     pub(crate) embedder: Arc<dyn EmbeddingBackend>,
     pub(crate) max_embedded_memories: usize,
-    pub(crate) embed_sync_busy: Arc<AtomicBool>,
+    pub(crate) embed_sync_queue: Arc<EmbedSyncQueue>,
     pub(crate) shutdown: CancellationToken,
     pub(crate) shutdown_cancel: Arc<AtomicBool>,
 }
@@ -380,9 +427,10 @@ impl AssistantMoatBackend for DaemonAssistantBridge {
         .await
         .map_err(|e| format!("memory_save task failed: {e}"))?
         .map_err(|e| e.to_string())?;
+        self.ui.invalidate_memories();
         if self.embedder.is_available() {
             let _ = spawn_background_embed_sync(
-                Arc::clone(&self.embed_sync_busy),
+                Arc::clone(&self.embed_sync_queue),
                 EmbedSyncRequest {
                     embedder: Arc::clone(&self.embedder),
                     shutdown: self.shutdown.clone(),
@@ -442,10 +490,14 @@ impl AssistantMoatBackend for DaemonAssistantBridge {
     async fn memory_forget(&self, query: &str) -> Result<Option<MemoryItem>, String> {
         let ledger = self.ledger.clone();
         let query_owned = query.to_string();
-        tokio::task::spawn_blocking(move || ledger.forget_memory(&query_owned))
+        let removed = tokio::task::spawn_blocking(move || ledger.forget_exact_fact(&query_owned))
             .await
             .map_err(|e| format!("memory_forget task failed: {e}"))?
-            .map_err(|e| e.to_string())
+            .map_err(|e| e.to_string())?;
+        if removed.is_some() {
+            self.ui.invalidate_memories();
+        }
+        Ok(removed)
     }
 
     async fn timer_set(
@@ -471,12 +523,12 @@ impl AssistantMoatBackend for DaemonAssistantBridge {
     }
 
     async fn timer_list(&self) -> Result<Vec<ActiveTimer>, String> {
-        Ok(self.timers.list_timers())
+        self.timers.try_list_timers()
     }
 
     async fn timer_cancel(&self, target: Option<&str>) -> Result<Vec<ActiveTimer>, String> {
         let cancelled = if is_cancel_all_timers_target(target) {
-            self.timers.cancel_all_timers()
+            self.timers.try_cancel_all_timers()?
         } else {
             let t = self.timers.cancel_timer(target)?;
             vec![t]
@@ -500,17 +552,7 @@ impl AssistantMoatBackend for DaemonAssistantBridge {
 
     async fn routine_run(&self, name: &str) -> Result<(String, Vec<ToolResult>), String> {
         let store = load_routines_from_disk(&self.routines_path, &self.routines_cache);
-        let trimmed = name.trim();
-        let norm = normalize_routine_phrase(trimmed);
-        let routine = store
-            .routines()
-            .iter()
-            .find(|r| r.name.eq_ignore_ascii_case(trimmed))
-            .or_else(|| store.match_trigger(&norm))
-            .cloned()
-            .ok_or_else(|| {
-                format!("No saved voice routine named '{trimmed}' found in routines.toml.")
-            })?;
+        let routine = store.select(name)?.clone();
         let (reply, step_results) =
             execute_validated_routine(&routine, &self.routine_actions).await?;
         Ok(propagate_routine_privacy_and_taint(
@@ -522,46 +564,55 @@ impl AssistantMoatBackend for DaemonAssistantBridge {
     }
 }
 
-pub(crate) fn build_hybrid_user_memory_prompt(
+pub(crate) fn build_local_memory_prompt(
     ledger: &Ledger,
     query: &str,
-    privacy_mode: bool,
+    scope: orca::types::LocalMemoryScope,
     include_graph: bool,
     embedder: Option<&Arc<dyn EmbeddingBackend>>,
 ) -> Option<String> {
-    if privacy_mode {
+    use orca::types::LocalMemoryScope;
+    if scope == LocalMemoryScope::Off || orca::router_t0::excludes_saved_context(query) {
         return None;
     }
-    let all_memories: Vec<MemoryItem> = ledger.list_memories(50).unwrap_or_default();
-    let mut pinned: Vec<MemoryItem> = Vec::new();
-    let mut recent_unpinned: Vec<MemoryItem> = Vec::new();
-    for m in all_memories {
-        if m.pinned {
-            pinned.push(m);
-        } else {
-            recent_unpinned.push(m);
-        }
+    let pinned: Vec<_> = ledger
+        .list_memories(50)
+        .ok()?
+        .into_iter()
+        .filter(|m| m.pinned)
+        .collect();
+    if scope == LocalMemoryScope::Pinned {
+        return format_query_conditioned_memory_for_prompt(
+            &pinned,
+            &[],
+            &[],
+            MAX_HYBRID_MEMORY_PROMPT_CHARS,
+            false,
+        );
     }
     let relevant: Vec<MemoryItem> = ledger
         .search_memories_hybrid(query, 8, embedder)
-        .unwrap_or_default();
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|item| orca::ledger::memory_matches_prompt(query, &item.content))
+        .collect();
     let graph_lines: Vec<String> = if include_graph {
         ledger
             .query_graph_facts(Some(query), 4)
             .unwrap_or_default()
             .into_iter()
             .map(|f| format!("{} {} {}", f.subject, f.relation, f.object))
+            .filter(|fact| orca::ledger::memory_matches_prompt(query, fact))
             .collect()
     } else {
         Vec::new()
     };
-    format_query_conditioned_memory_with_baseline_for_prompt(
+    format_query_conditioned_memory_for_prompt(
         &pinned,
         &relevant,
-        &recent_unpinned,
         &graph_lines,
         MAX_HYBRID_MEMORY_PROMPT_CHARS,
-        privacy_mode,
+        false,
     )
 }
 
@@ -579,37 +630,53 @@ pub(crate) fn run_hybrid_memory_recall(
     }
     let eff_limit = limit.clamp(1, 20);
     let memories = ledger
-        .search_memories_hybrid(&clean_query, eff_limit, embedder)
+        .search_memory_answers(&clean_query, eff_limit, embedder)
         .map_err(|e| e.to_string())?;
-    let turns = if include_turns && !privacy_mode {
+    let personal = orca::ledger::personal_subject(&clean_query);
+    let turns = if include_turns && !privacy_mode && !personal {
         ledger
             .search_past_turns_hybrid(&clean_query, eff_limit, embedder)
             .map_err(|e| e.to_string())?
     } else {
         Vec::new()
     };
-    let graph_facts = ledger
-        .query_graph_facts(Some(&clean_query), eff_limit)
-        .map_err(|e| e.to_string())?;
+    let graph_facts = if personal {
+        Vec::new()
+    } else {
+        ledger
+            .query_graph_facts(Some(&clean_query), eff_limit)
+            .map_err(|e| e.to_string())?
+    };
 
     let summary = if memories.is_empty() && turns.is_empty() && graph_facts.is_empty() {
-        format!(
-            "I didn't find any saved memories, past turns, or project facts matching '{clean_query}'."
-        )
+        if personal {
+            "I couldn’t find a match in your saved memories.".into()
+        } else if include_turns && !privacy_mode {
+            "I couldn’t find a match in your saved memories, project details or past turns."
+                .to_owned()
+        } else {
+            "I couldn’t find a match in your saved memories or project details.".to_owned()
+        }
     } else {
         let mut parts: Vec<String> = Vec::new();
         if !memories.is_empty() {
             let top: Vec<String> = memories
                 .iter()
                 .take(2)
-                .map(|m| sanitize_file_spoken_label(&m.content))
+                .map(|m| format!("“{}”", sanitize_file_spoken_label(&m.content)))
                 .collect();
-            let noun = if memories.len() == 1 {
-                "memory"
+            let lead = if personal && top.len() == 1 {
+                "You saved this."
+            } else if personal && clean_query == "my preferences" {
+                "Here are two preferences you saved."
+            } else if personal {
+                "More than one saved note matches. Here are two."
+            } else if top.len() == 1 {
+                "I found a possible match in your saved memories."
             } else {
-                "memories"
+                "Here are two possible matches from your saved memories."
             };
-            parts.push(format!("{} {noun}: {}", memories.len(), top.join("; ")));
+            parts.push(format!("{lead} {}", top.join(" ")));
         }
         if !graph_facts.is_empty() {
             let top: Vec<String> = graph_facts
@@ -624,7 +691,10 @@ pub(crate) fn run_hybrid_memory_recall(
                     ))
                 })
                 .collect();
-            parts.push(format!("project graph: {}", top.join("; ")));
+            parts.push(format!(
+                "Related project details include {}.",
+                top.join(" and ")
+            ));
         }
         if !turns.is_empty() {
             let noun = if turns.len() == 1 {
@@ -634,15 +704,15 @@ pub(crate) fn run_hybrid_memory_recall(
             };
             if memories.is_empty() {
                 parts.push(format!(
-                    "{} {noun} (latest: {})",
+                    "I found {} {noun}. The latest was {}.",
                     turns.len(),
                     wrap_untrusted_recalled_turn(&turns[0].reply, 240)
                 ));
             } else {
-                parts.push(format!("{} {noun}", turns.len()));
+                parts.push(format!("I also found {} {noun}.", turns.len()));
             }
         }
-        format!("Recalled {}.", parts.join(". "))
+        parts.join(" ")
     };
 
     let memories_json: Vec<serde_json::Value> = memories
@@ -711,7 +781,7 @@ pub(crate) fn format_memory_recall_ipc_text(
     }
     let eff_limit = limit.clamp(1, 20);
     let memories = ledger
-        .search_memories_hybrid(trimmed, eff_limit, embedder)
+        .search_requested_memories(trimmed, eff_limit, embedder)
         .map_err(|e| e.to_string())?;
     let turns = if include_turns && !privacy_mode {
         ledger
@@ -1409,7 +1479,9 @@ impl UrlApprovalRequester for DaemonBrowserApprovalRequester {
 /// Bridges `ActionExecutor`'s `BrowserToolBackend` trait to `BrowserManager`,
 /// `AuxiliaryDecisionGate`, `BrainRuntime`, A2UI `ApprovalOverlay`, and the active turn's
 /// `CancellationToken`.
+#[derive(Clone)]
 pub(crate) struct DaemonBrowserBridge {
+    pub(crate) input_cancel: Option<CancellationToken>,
     pub(crate) browser: BrowserManager,
     pub(crate) aux_decisions: Arc<dyn AuxiliaryDecisionGate>,
     pub(crate) brain_runtime: Arc<RwLock<BrainRuntime>>,
@@ -1421,6 +1493,9 @@ pub(crate) struct DaemonBrowserBridge {
 
 impl DaemonBrowserBridge {
     pub(crate) fn current_cancel(&self) -> CancellationToken {
+        if let Some(cancel) = &self.input_cancel {
+            return cancel.clone();
+        }
         self.active_turn
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -1432,12 +1507,31 @@ impl DaemonBrowserBridge {
 
 #[async_trait]
 impl BrowserToolBackend for DaemonBrowserBridge {
+    fn for_input(
+        &self,
+        active_since_ms: Option<i64>,
+        cancel: &CancellationToken,
+    ) -> Option<Arc<dyn BrowserToolBackend>> {
+        let mut scoped = self.clone();
+        if let Some(started_ms) = active_since_ms {
+            scoped.browser = self.browser.for_active_input(started_ms);
+        }
+        scoped.input_cancel = Some(cancel.clone());
+        Some(Arc::new(scoped))
+    }
+
+    async fn active_origin(&self) -> Option<String> {
+        self.browser
+            .active_tab_origin_fast(Duration::from_millis(120), &self.current_cancel())
+            .await
+    }
+
     async fn list_tabs(&self) -> Result<Vec<BrowserTab>, String> {
         let cancel = self.current_cancel();
         self.browser
             .list_tabs(true, &cancel)
             .await
-            .map_err(|e| e.to_string())
+            .map_err(browser_error_for_user)
     }
 
     async fn read_page(&self, tab_id: Option<i64>) -> Result<BrowserSnapshot, String> {
@@ -1451,7 +1545,7 @@ impl BrowserToolBackend for DaemonBrowserBridge {
                 &cancel,
             )
             .await
-            .map_err(|e| e.to_string())
+            .map_err(browser_error_for_user)
     }
 
     async fn navigate(&self, url: &str, tab_id: Option<i64>) -> Result<NavigateResult, String> {
@@ -1459,7 +1553,7 @@ impl BrowserToolBackend for DaemonBrowserBridge {
         self.browser
             .navigate(tab_id, url, DEFAULT_NAVIGATE_WAIT_MS, &cancel)
             .await
-            .map_err(|e| e.to_string())
+            .map_err(browser_error_for_user)
     }
 
     async fn run_goal(
@@ -1494,11 +1588,12 @@ impl BrowserToolBackend for DaemonBrowserBridge {
                     .browser
                     .scroll_quick_kind(tab_id, kind, &cancel)
                     .await
-                    .map_err(|e| e.to_string())?;
+                    .map_err(browser_error_for_user)?;
                 return Ok(BrowserGoalOutcome {
                     status: "done".to_string(),
                     summary: summary.to_string(),
                     steps: 1,
+                    confirmed_actions: vec![orca::browser::ConfirmedBrowserAction::Scroll],
                     decisions_made: 0,
                     final_url: (!res.url.is_empty()).then_some(res.url),
                     final_title: (!res.title.is_empty()).then_some(res.title),
@@ -1540,7 +1635,7 @@ impl BrowserToolBackend for DaemonBrowserBridge {
                 &cancel,
             )
             .await
-            .map_err(|e| e.to_string())
+            .map_err(browser_error_for_user)
     }
 
     async fn show_badges(&self, tab_id: Option<i64>) -> Result<ShowBadgesResult, String> {
@@ -1548,7 +1643,7 @@ impl BrowserToolBackend for DaemonBrowserBridge {
         self.browser
             .show_badges(tab_id, DEFAULT_MAX_ELEMENTS, &cancel)
             .await
-            .map_err(|e| e.to_string())
+            .map_err(browser_error_for_user)
     }
 
     async fn hide_badges(&self, tab_id: Option<i64>) -> Result<HideBadgesResult, String> {
@@ -1556,7 +1651,7 @@ impl BrowserToolBackend for DaemonBrowserBridge {
         self.browser
             .hide_badges(tab_id, &cancel)
             .await
-            .map_err(|e| e.to_string())
+            .map_err(browser_error_for_user)
     }
 
     async fn click_badge(&self, num: u32, tab_id: Option<i64>) -> Result<ClickBadgeResult, String> {
@@ -1564,7 +1659,7 @@ impl BrowserToolBackend for DaemonBrowserBridge {
         self.browser
             .click_badge(tab_id, num, Some(&self.approver), &cancel)
             .await
-            .map_err(|e| e.to_string())
+            .map_err(browser_error_for_user)
     }
 
     async fn copy_page(&self, tab_id: Option<i64>) -> Result<CopyPageResult, String> {
@@ -1572,7 +1667,7 @@ impl BrowserToolBackend for DaemonBrowserBridge {
         self.browser
             .copy_page_to_clipboard(tab_id, &cancel)
             .await
-            .map_err(|e| e.to_string())
+            .map_err(browser_error_for_user)
     }
 
     async fn switch_tab(
@@ -1585,7 +1680,7 @@ impl BrowserToolBackend for DaemonBrowserBridge {
             .browser
             .switch_tab(tab_id, query, &cancel)
             .await
-            .map_err(|e| e.to_string())?;
+            .map_err(browser_error_for_user)?;
         focus_browser_window_best_effort(&self.sandbox_config).await;
         Ok(switched)
     }
@@ -1601,7 +1696,7 @@ impl BrowserToolBackend for DaemonBrowserBridge {
         self.browser
             .media_control(tab_id, tab_query, action, value, &cancel)
             .await
-            .map_err(|e| e.to_string())
+            .map_err(browser_error_for_user)
     }
 
     async fn tab_control(
@@ -1620,8 +1715,19 @@ impl BrowserToolBackend for DaemonBrowserBridge {
                 BrowserError::Rpc { ref code, .. } if code == "pinned_tab" => {
                     "Tab is pinned (pinned_tab): ask the user for confirmation before closing a pinned tab with force_pinned=true.".to_string()
                 }
-                other => other.to_string(),
+                other => browser_error_for_user(other),
             })
+    }
+}
+
+fn browser_error_for_user(err: BrowserError) -> String {
+    match err {
+        BrowserError::Rpc { code, message, .. }
+            if matches!(code.as_str(), "user_takeover" | "ambiguous_tab") =>
+        {
+            message
+        }
+        other => other.to_string(),
     }
 }
 
@@ -1731,9 +1837,13 @@ impl JobToolBackend for DaemonJobBridge {
             };
 
             let workdir_display = shorten_home_for_display(&validated_workdir, &home);
-            let isolation =
-                inspect_approval_isolation(validated_workdir, self.jobs_cfg.isolate_git_worktree)
-                    .await;
+            let workspace =
+                review_workspace(validated_workdir, self.jobs_cfg.isolate_git_worktree, None)
+                    .await?;
+            let isolation = ApprovalAccess {
+                isolation: workspace.isolation(),
+                sandbox: self.jobs.worker_sandbox(),
+            };
             let now_ms = Utc::now().timestamp_millis();
             let surface = build_execute_approval_surface(
                 &req.goal,
@@ -1750,7 +1860,10 @@ impl JobToolBackend for DaemonJobBridge {
             self.surfaces
                 .register(
                     surface,
-                    SurfacePayload::ExecuteApproval { request: req },
+                    SurfacePayload::ExecuteApproval {
+                        request: req,
+                        workspace,
+                    },
                     None,
                 )
                 .map_err(|e| e.to_string())?;
@@ -1878,11 +1991,26 @@ impl JobToolBackend for DaemonJobBridge {
                 )
                 .map_err(|e| e.to_string())?;
                 let workdir_display = shorten_home_for_display(&validated_workdir, &home);
-                let isolation = inspect_approval_isolation(
+                let pending = if target.job.worktree_state.as_deref() == Some("pending_review") {
+                    Some(std::path::PathBuf::from(
+                        target
+                            .worktree_path
+                            .as_deref()
+                            .ok_or("The previous edit is missing its worktree.")?,
+                    ))
+                } else {
+                    None
+                };
+                let workspace = review_workspace(
                     validated_workdir,
                     self.jobs_cfg.isolate_git_worktree,
+                    pending,
                 )
-                .await;
+                .await?;
+                let isolation = ApprovalAccess {
+                    isolation: workspace.isolation(),
+                    sandbox: self.jobs.worker_sandbox(),
+                };
                 let now_ms = Utc::now().timestamp_millis();
                 let surface = build_execute_followup_approval_surface(
                     &target.job.id,
@@ -1901,6 +2029,7 @@ impl JobToolBackend for DaemonJobBridge {
                     .register(
                         surface,
                         SurfacePayload::ExecuteFollowupApproval {
+                            workspace,
                             job_id: target.job.id.clone(),
                             message: message.to_string(),
                         },
@@ -1932,5 +2061,59 @@ impl JobToolBackend for DaemonJobBridge {
             .await
             .map_err(|e| e.to_string())?;
         Ok(SubmitJobOutcome::Started(Box::new(job)))
+    }
+}
+
+#[cfg(test)]
+mod embed_queue_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_save_during_indexing_runs_in_a_bounded_follow_up_pass() {
+        let root = std::env::temp_dir().join(format!("orca-queue-{}", Uuid::new_v4()));
+        std::fs::create_dir(&root).unwrap();
+        let ledger = Ledger::open(&root.join("ledger.db")).unwrap();
+        let queue = Arc::new(EmbedSyncQueue::default());
+        let embedder: Arc<dyn EmbeddingBackend> = Arc::new(orca::embed::HashMockEmbedder::new(32));
+        let stop = CancellationToken::new();
+        let request = |with_ledger: bool| EmbedSyncRequest {
+            embedder: embedder.clone(),
+            shutdown: stop.clone(),
+            shutdown_cancel: Arc::new(AtomicBool::new(false)),
+            file_index: None,
+            max_embedded_files: 0,
+            file_batch_limit: 0,
+            ledger: with_ledger.then(|| ledger.clone()),
+            max_embedded_memories: 64,
+            ledger_batch_limit: 8,
+            log_unchanged_as_info: false,
+        };
+        // Freeze the first worker between dequeuing and finishing its pass.
+        let worker = queue.enqueue(request(false)).unwrap();
+        assert!(queue.pending.lock().unwrap().take().is_some());
+        for i in 0..20 {
+            ledger
+                .save_memory("preference", &format!("Local preference number {i}"), false)
+                .unwrap();
+            assert!(spawn_background_embed_sync(queue.clone(), request(true)));
+        }
+        // A subsequent file-only update cannot drop the pending ledger.
+        assert!(queue.enqueue(request(false)).is_none());
+        assert!(queue
+            .pending
+            .lock()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .ledger
+            .is_some());
+        assert!(queue.is_busy());
+        queue.run(worker).await;
+        assert!(!queue.is_busy());
+        assert_eq!(ledger.embedded_memory_count().unwrap(), 20);
+        stop.cancel();
+        assert!(!spawn_background_embed_sync(queue, request(true)));
+        drop(ledger);
+        std::fs::remove_dir_all(&root).unwrap();
     }
 }

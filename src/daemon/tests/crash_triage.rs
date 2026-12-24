@@ -105,7 +105,10 @@ async fn crash_triage_decision_scoring_suppresses_noise_surfaces_high_severity_a
     let (noise_url, noise_hits, noise_stop) =
         spawn_mock_crash_decisions_server("HTTP/1.1 200 OK", noise_body).await;
     let noise_client = DecisionClient::with_base_url(
-        orca::types::DecisionsConfig::default(),
+        orca::types::DecisionsConfig {
+            enabled: true,
+            ..Default::default()
+        },
         Some("test-key-noise".to_string()),
         noise_url,
     )
@@ -209,7 +212,10 @@ async fn crash_triage_decision_scoring_suppresses_noise_surfaces_high_severity_a
     let (high_url, high_hits, high_stop) =
         spawn_mock_crash_decisions_server("HTTP/1.1 200 OK", high_body).await;
     let high_client = DecisionClient::with_base_url(
-        orca::types::DecisionsConfig::default(),
+        orca::types::DecisionsConfig {
+            enabled: true,
+            ..Default::default()
+        },
         Some("test-key-high".to_string()),
         high_url,
     )
@@ -264,7 +270,10 @@ async fn crash_triage_decision_scoring_suppresses_noise_surfaces_high_severity_a
     )
     .await;
     let err_client = DecisionClient::with_base_url(
-        orca::types::DecisionsConfig::default(),
+        orca::types::DecisionsConfig {
+            enabled: true,
+            ..Default::default()
+        },
         Some("test-key-err".to_string()),
         err_url,
     )
@@ -340,6 +349,7 @@ async fn crash_triage_concurrent_in_flight_cap_and_drawer_full_rollback() {
             .register(
                 diff,
                 SurfacePayload::JobDiff {
+                    review_id: String::new(),
                     job_id: format!("job-{i}"),
                 },
                 Some(format!("job_diff:job-{i}")),
@@ -367,7 +377,10 @@ async fn crash_triage_concurrent_in_flight_cap_and_drawer_full_rollback() {
     .to_string();
     let (url, hits, stop) = spawn_mock_crash_decisions_server("HTTP/1.1 200 OK", high_body).await;
     let client = DecisionClient::with_base_url(
-        orca::types::DecisionsConfig::default(),
+        orca::types::DecisionsConfig {
+            enabled: true,
+            ..Default::default()
+        },
         Some("test-key-race".to_string()),
         url,
     )
@@ -430,6 +443,7 @@ async fn crash_triage_concurrent_in_flight_cap_and_drawer_full_rollback() {
                 s.register(
                     diff,
                     SurfacePayload::JobDiff {
+                        review_id: String::new(),
                         job_id: "job-0-readded".to_string(),
                     },
                     Some("job_diff:job-0-readded".to_string()),

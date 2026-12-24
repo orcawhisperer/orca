@@ -11,11 +11,11 @@ depends=('pipewire' 'pipewire-audio' 'wireplumber' 'libpulse' 'bubblewrap' 'pass
 makedepends=('cargo' 'jq')
 optdepends=(
   'superwhisper: local automatic speech recognition (ASR) CLI for voice transcription'
-  'espeak-ng: phonemization support for Kokoro-82M neural TTS'
+  'espeak-ng: basic offline speech and Kokoro-82M phonemization'
   'onnxruntime: local neural speech, wake-word, TTS, and semantic embedding inference'
   'python: compressed (.npz) Kokoro voice pack extraction fallback'
   'poppler: sandboxed PDF text extraction (pdftotext) for local file search'
-  'wl-clipboard: clipboard read/write tools and A2UI copy buttons'
+  'wl-clipboard: clipboard read/write tools and Copy buttons'
   'grim: Wayland screenshot capture for screen_inspect vision tool'
   'brightnessctl: display and keyboard backlight control'
   'hyprland: window/workspace management and dynamic orca_active submap'

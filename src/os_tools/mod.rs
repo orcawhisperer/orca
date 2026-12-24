@@ -31,6 +31,9 @@ pub use crate::tool_policy::{
 mod audio;
 mod bluetooth;
 mod hyprland;
+mod reminders;
+pub use reminders::local_reminder_preview;
+pub(crate) use reminders::{exec_reminder_list, exec_reminder_set};
 mod system;
 #[cfg(test)]
 mod tests;

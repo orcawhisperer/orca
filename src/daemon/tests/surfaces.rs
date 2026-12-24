@@ -396,7 +396,7 @@ fn m5_a2ui_auto_card_generation_and_privacy_mode_suppression() {
     assert!(!is_cancel_all_timers_target(None));
 
     // 4. Sensitive cards (`web_search`, `screen_inspect`, `browser_read_page`, `write_clipboard`,
-    //    `memory_list`) render when privacy_mode=false and MUST be suppressed when privacy_mode=true!
+    //    etc.) require privacy mode off. Memory must never enter either snapshot.
     let sensitive_cases = [
         ToolResult {
             name: "web_search".into(),
@@ -457,6 +457,24 @@ fn m5_a2ui_auto_card_generation_and_privacy_mode_suppression() {
     ];
 
     for case in &sensitive_cases {
+        if case.name == "memory_list" {
+            for name in [
+                "memory_list",
+                "memory_save",
+                "memory_forget",
+                "memory_recall",
+            ] {
+                let mut result = case.clone();
+                result.name = name.into();
+                for privacy in [false, true] {
+                    assert!(
+                        build_a2ui_card_for_tool_result(&result, "private", privacy, &home)
+                            .is_none()
+                    );
+                }
+            }
+            continue;
+        }
         assert!(
             build_a2ui_card_for_tool_result(case, "Safe reply text", false, &home).is_some(),
             "expected card for '{}' when privacy_mode=false",
@@ -627,17 +645,15 @@ fn v021_surface_row_helpers_preserve_counts_beyond_eight_and_timer_done_subtitle
         SurfacePayload::TimerList { timer_ids } if timer_ids.len() == 8
     ));
 
-    let memories: Vec<MemoryItem> = (1..=11)
-        .map(|i| MemoryItem {
+    // Retain compatibility checks for the standalone legacy renderer.
+    let mem_rows: Vec<_> = (1..=11)
+        .map(|i| orca::a2ui::MemorySurfaceRow {
             id: format!("mem-{i}"),
-            category: "general".to_string(),
-            content: format!("Saved fact number {i}"),
-            pinned: i == 1,
-            ts_utc: "2026-12-01T12:00:00Z".to_string(),
-            updated_ts_utc: "2026-12-01T12:00:00Z".to_string(),
+            category: "general".into(),
+            content: format!("Sample {i}"),
+            created_label: Some("2026-12-01".to_string()),
         })
         .collect();
-    let mem_rows = memories_to_surface_rows(&memories);
     assert_eq!(mem_rows.len(), 11);
     let mem_surface = build_memory_list_surface(&mem_rows).expect("memory list surface");
     let mem_json = serde_json::to_string(&mem_surface).unwrap();
@@ -787,7 +803,7 @@ args = { action = "status" }
         ui,
         embedder: Arc::new(orca::embed::HashMockEmbedder::unavailable(32)),
         max_embedded_memories: 100,
-        embed_sync_busy: Arc::new(AtomicBool::new(false)),
+        embed_sync_queue: Arc::new(EmbedSyncQueue::default()),
         shutdown: CancellationToken::new(),
         shutdown_cancel: Arc::new(AtomicBool::new(false)),
     });

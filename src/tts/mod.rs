@@ -1,8 +1,11 @@
 //! Local neural TTS abstraction, sentence-boundary stream chunker, instant barge-in
-//! streaming playback pipeline, and engine factory (`Kokoro-82M` -> `Piper` -> `Noop`).
+//! streaming playback pipeline, and engine factory (`Kokoro-82M` -> `Piper` -> `eSpeak NG` -> `Noop`).
 
+mod espeak;
 pub mod kokoro;
 pub mod piper;
+mod preview;
+pub use preview::SpeechPreview;
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -46,13 +49,13 @@ pub fn compute_heard_sentences(
 struct QueuedSentence {
     text: String,
     end_offset_ms: u64,
-    has_audio: bool,
 }
 
 /// Telemetry returned after speaking a stream or full reply.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SpeakOutcome {
-    /// Time to first audio (ms) from stream start until first PCM samples began playing.
+    /// Time to the first successful playback write, measured at its start.
+    /// This excludes the unknown delay through the physical output device.
     pub latency_ttfa_ms: Option<i64>,
     /// Number of sentences synthesized and played.
     pub sentences_spoken: usize,
@@ -92,22 +95,30 @@ pub fn tts_model_specs() -> Vec<ModelDownloadSpec> {
     vec![
         ModelDownloadSpec {
             filename: "kokoro-v1.0.onnx",
+            bytes: 325_532_387,
+            sha256: "7d5df8ecf7d4b1878015a32686053fd0eebe2bc377234608764cc0ef3636a6c5",
             url: "https://github.com/thewh1teagle/kokoro-onnx/releases/download/model-files-v1.0/kokoro-v1.0.onnx",
             description: "Kokoro-82M FP32 ONNX model (~310 MB, ~250ms short / ~560ms med on M1 Pro ARM64)",
         },
         ModelDownloadSpec {
             filename: "voices-v1.0.bin",
+            bytes: 28_214_398,
+            sha256: "bca610b8308e8d99f32e6fe4197e7ec01679264efed0cac9140fe9c29f1fbf7d",
             url: "https://github.com/thewh1teagle/kokoro-onnx/releases/download/model-files-v1.0/voices-v1.0.bin",
             description: "Kokoro v1.0 voice embeddings pack (~28 MB)",
         },
         ModelDownloadSpec {
             filename: "en_US-lessac-medium.onnx",
-            url: "https://huggingface.co/rhasspy/piper-voices/resolve/main/en/en_US/lessac/medium/en_US-lessac-medium.onnx",
+            bytes: 63_201_294,
+            sha256: "5efe09e69902187827af646e1a6e9d269dee769f9877d17b16b1b46eeaaf019f",
+            url: "https://huggingface.co/rhasspy/piper-voices/resolve/97f2183611472245675bc257b5849a85ad0e853e/en/en_US/lessac/medium/en_US-lessac-medium.onnx",
             description: "Piper US English Lessac medium ONNX fallback (~63 MB, ~30-50ms TTFA)",
         },
         ModelDownloadSpec {
             filename: "en_US-lessac-medium.onnx.json",
-            url: "https://huggingface.co/rhasspy/piper-voices/resolve/main/en/en_US/lessac/medium/en_US-lessac-medium.onnx.json",
+            bytes: 4_885,
+            sha256: "efe19c417bed055f2d69908248c6ba650fa135bc868b0e6abb3da181dab690a0",
+            url: "https://huggingface.co/rhasspy/piper-voices/resolve/97f2183611472245675bc257b5849a85ad0e853e/en/en_US/lessac/medium/en_US-lessac-medium.onnx.json",
             description: "Piper US English Lessac config JSON",
         },
     ]
@@ -119,12 +130,6 @@ pub async fn download_models(
     models_dir: &Path,
     only_engine: Option<&str>,
 ) -> Result<Vec<PathBuf>, TtsError> {
-    tokio::fs::create_dir_all(models_dir).await?;
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(300))
-        .build()
-        .map_err(|e| TtsError::SynthesisFailed(format!("http client init failed: {e}")))?;
-
     let specs: Vec<ModelDownloadSpec> = tts_model_specs()
         .into_iter()
         .filter(|s| match only_engine {
@@ -134,35 +139,7 @@ pub async fn download_models(
         })
         .collect();
 
-    let mut downloaded = Vec::new();
-    for spec in specs {
-        let dest = models_dir.join(spec.filename);
-        if dest.is_file() {
-            downloaded.push(dest);
-            continue;
-        }
-        info!(
-            file = spec.filename,
-            url = spec.url,
-            "downloading TTS model"
-        );
-        let resp = client
-            .get(spec.url)
-            .send()
-            .await
-            .map_err(|e| TtsError::SynthesisFailed(format!("{}: {e}", spec.filename)))?
-            .error_for_status()
-            .map_err(|e| TtsError::SynthesisFailed(format!("{}: {e}", spec.filename)))?;
-        let bytes = resp
-            .bytes()
-            .await
-            .map_err(|e| TtsError::SynthesisFailed(format!("{}: {e}", spec.filename)))?;
-        let tmp = dest.with_extension("part");
-        tokio::fs::write(&tmp, &bytes).await?;
-        tokio::fs::rename(&tmp, &dest).await?;
-        downloaded.push(dest);
-    }
-    Ok(downloaded)
+    Ok(crate::ort_runtime::download::install(models_dir, &specs).await?)
 }
 
 /// Spawns a non-blocking background warmup (`"Ready."`) so ORT thread pools, memory arenas,
@@ -198,7 +175,7 @@ pub fn spawn_warmup(engine: Arc<dyn TtsEngine>) -> Option<tokio::task::JoinHandl
 }
 
 /// Instantiates the configured TTS engine with automatic graceful degradation:
-/// `kokoro` -> `piper` -> `noop` (never crashes `orcad` when models aren't downloaded yet).
+/// `kokoro` -> `piper` -> `espeak-ng` -> `noop` (never crashes `orcad` when models aren't downloaded yet).
 ///
 /// In non-test builds running under Tokio, automatically triggers [`spawn_warmup`] in the
 /// background when Kokoro loads with `idle_unload_secs == 0` (always-resident mode) so the first
@@ -208,16 +185,10 @@ pub fn create_tts_engine(config: &TtsConfig) -> (Arc<dyn TtsEngine>, Option<Stri
     let preferred = config.engine.trim().to_ascii_lowercase();
     match preferred.as_str() {
         "noop" | "none" | "disabled" => (Arc::new(NoopTtsEngine::new()), None),
+        "espeak-ng" => basic_voice(None),
         "piper" => match PiperEngine::load(config) {
             Ok(engine) => (Arc::new(engine), None),
-            Err(piper_err) => {
-                let note = format!(
-                    "TTS falling back to noop (piper unavailable: {piper_err}). Download models to {}.",
-                    config.models_dir.display()
-                );
-                warn!("{note}");
-                (Arc::new(NoopTtsEngine::new()), Some(note))
-            }
+            Err(err) => basic_voice(Some(format!("Piper unavailable: {err}"))),
         },
         _ => match KokoroEngine::load(config) {
             Ok(engine) => {
@@ -237,17 +208,29 @@ pub fn create_tts_engine(config: &TtsConfig) -> (Arc<dyn TtsEngine>, Option<Stri
                         info!("{note}");
                         (Arc::new(engine), Some(note))
                     }
-                    Err(piper_err) => {
-                        let note = format!(
-                            "Speech output unavailable (Kokoro: {kokoro_err}; Piper: {piper_err}). Download Kokoro/Piper models into {}.",
-                            config.models_dir.display()
-                        );
-                        warn!("{note}");
-                        (Arc::new(NoopTtsEngine::new()), Some(note))
-                    }
+                    Err(piper_err) => basic_voice(Some(format!(
+                        "Kokoro unavailable: {kokoro_err}. Piper unavailable: {piper_err}"
+                    ))),
                 }
             }
         },
+    }
+}
+
+fn basic_voice(reason: Option<String>) -> (Arc<dyn TtsEngine>, Option<String>) {
+    if let Some(engine) = espeak::Espeak::find() {
+        let note = reason.map(|r| format!("Using basic eSpeak NG voice. {r}"));
+        if let Some(message) = &note {
+            info!("{message}");
+        }
+        (Arc::new(engine), note)
+    } else {
+        let reason = reason.unwrap_or_default();
+        let note = format!(
+            "Speech output unavailable. Install espeak-ng or download voice models. {reason}"
+        );
+        warn!("{note}");
+        (Arc::new(NoopTtsEngine::new()), Some(note))
     }
 }
 
@@ -523,6 +506,21 @@ pub async fn speak_stream(
     .await
 }
 
+/// Kokoro can prepend a quarter second of near-silence. Keep at least
+/// 40 ms before the first sample above 12 / 32768, never touch the body
+/// of a reply, and never remove more than 250 ms. No copy or second player.
+fn playback_samples<'a>(engine: &str, first: bool, rate: u32, samples: &'a [i16]) -> &'a [i16] {
+    if !first || engine != "kokoro" || rate != 24_000 {
+        return samples;
+    }
+    const KEEP: usize = 40 * 24;
+    const MAX_CUT: usize = 250 * 24;
+    let Some(onset) = samples.iter().position(|s| s.unsigned_abs() > 12) else {
+        return samples;
+    };
+    &samples[onset.saturating_sub(KEEP).min(MAX_CUT)..]
+}
+
 async fn speak_stream_with_sink_factory<F>(
     engine: Arc<dyn TtsEngine>,
     audio: Arc<AudioManager>,
@@ -577,6 +575,7 @@ where
     let synth_engine = Arc::clone(&engine);
     let synth_cancel = playback_token.clone();
 
+    let mut preview = SpeechPreview::take();
     let mut synth_task = tokio::spawn(async move {
         while !synth_cancel.is_cancelled() {
             let maybe_sentence = tokio::select! {
@@ -594,7 +593,7 @@ where
             let res = tokio::select! {
                 biased;
                 _ = synth_cancel.cancelled() => break,
-                r = synth_engine.synthesize(&clean) => r,
+                r = preview::synthesize(preview.take(), &synth_engine, &clean) => r,
             };
             let is_err = res.is_err();
             let sent = tokio::select! {
@@ -644,26 +643,23 @@ where
             }
         };
 
-        if audio_chunk.pcm_i16.is_empty() {
-            outcome.sentences_spoken += 1;
-            queued.push(QueuedSentence {
-                text: clean_sentence,
-                end_offset_ms: cumulative_audio_ms,
-                has_audio: false,
-            });
+        if audio_chunk.pcm_i16.is_empty() || audio_chunk.pcm_i16.iter().all(|s| *s == 0) {
+            // A disabled engine can still return the written answer. It
+            // must not become a spoken sentence in interruption history.
             continue;
         }
-
-        if outcome.latency_ttfa_ms.is_none() {
-            outcome.latency_ttfa_ms = Some(now_ms().saturating_sub(started_ms) as i64);
-        }
-
         let chunk_sr = if audio_chunk.sample_rate_hz > 0 {
             audio_chunk.sample_rate_hz
         } else {
             sample_rate
         };
 
+        let samples = playback_samples(
+            engine.name(),
+            player.is_none(),
+            chunk_sr,
+            &audio_chunk.pcm_i16,
+        );
         if player.is_none() {
             match make_sink(chunk_sr, playback_token.clone()) {
                 Ok(sink) => player = Some(sink),
@@ -685,10 +681,12 @@ where
             let now = now_ms();
             let start_ms = *playback_started_ms.get_or_insert(now);
             let write_start_ms = now.saturating_sub(start_ms);
-            match p.write_pcm(&audio_chunk.pcm_i16).await {
+            match p.write_pcm(samples).await {
                 Ok(true) => {
-                    let sentence_ms =
-                        (audio_chunk.pcm_i16.len() as u64 * 1000) / u64::from(chunk_sr.max(1));
+                    outcome
+                        .latency_ttfa_ms
+                        .get_or_insert(now.saturating_sub(started_ms) as i64);
+                    let sentence_ms = (samples.len() as u64 * 1000) / u64::from(chunk_sr.max(1));
                     cumulative_audio_ms = cumulative_audio_ms
                         .max(write_start_ms)
                         .saturating_add(sentence_ms.max(1));
@@ -696,7 +694,6 @@ where
                     queued.push(QueuedSentence {
                         text: clean_sentence,
                         end_offset_ms: cumulative_audio_ms,
-                        has_audio: true,
                     });
                 }
                 Ok(false) => {
@@ -762,7 +759,6 @@ where
             .unwrap_or(0);
         let audible_queued: Vec<(String, u64)> = queued
             .into_iter()
-            .filter(|q| q.has_audio)
             .map(|q| (q.text, q.end_offset_ms))
             .collect();
         outcome.spoken_sentences =
@@ -966,6 +962,25 @@ mod tests {
         );
     }
 
+    #[test]
+    fn quiet_prefix_is_bounded_preserves_soft_speech_and_leaves_later_audio_intact() {
+        let mut samples = vec![12; 24 * 400];
+        for onset in [0, 1, 24 * 20, 24 * 40, 24 * 41, 24 * 220, 24 * 330] {
+            samples[onset] = i16::MIN;
+            let played = playback_samples("kokoro", true, 24_000, &samples);
+            let cut = onset.saturating_sub(40 * 24).min(250 * 24);
+            assert_eq!(played, &samples[cut..]);
+            assert_eq!(played[onset - cut], i16::MIN);
+            assert_eq!(playback_samples("kokoro", false, 24_000, &samples), samples);
+            assert_eq!(playback_samples("piper", true, 24_000, &samples), samples);
+            assert_eq!(playback_samples("kokoro", true, 16_000, &samples), samples);
+            samples[onset] = 12;
+        }
+        assert_eq!(playback_samples("kokoro", true, 24_000, &samples), samples);
+        samples[5] = -13;
+        assert_eq!(playback_samples("kokoro", true, 24_000, &samples), samples);
+    }
+
     #[tokio::test]
     async fn speak_stream_works_with_noop_and_respects_cancel() {
         let engine: Arc<dyn TtsEngine> = Arc::new(NoopTtsEngine::new());
@@ -980,14 +995,9 @@ mod tests {
         )
         .await
         .unwrap();
-        assert_eq!(outcome.sentences_spoken, 2);
-        assert_eq!(
-            outcome.spoken_sentences,
-            vec![
-                "Switched to workspace 2.".to_string(),
-                "Ready for your next command.".to_string(),
-            ]
-        );
+        assert_eq!(outcome.sentences_spoken, 0);
+        assert!(outcome.spoken_sentences.is_empty());
+        assert!(outcome.latency_ttfa_ms.is_none());
         assert!(!outcome.interrupted);
 
         // Pre-cancelled token exits immediately without speaking.
@@ -1291,7 +1301,7 @@ mod tests {
     }
 
     #[test]
-    fn factory_degrades_to_noop_when_models_missing() {
+    fn factory_uses_installed_basic_voice_unless_disabled() {
         let tmp = std::env::temp_dir().join(format!("orca-tts-missing-{}", uuid::Uuid::new_v4()));
         let cfg = TtsConfig {
             engine: "kokoro".into(),
@@ -1299,8 +1309,19 @@ mod tests {
             ..TtsConfig::default()
         };
         let (engine, note) = create_tts_engine(&cfg);
-        assert_eq!(engine.name(), "noop");
+        let expected = if espeak::Espeak::find().is_some() {
+            "espeak-ng"
+        } else {
+            "noop"
+        };
+        assert_eq!(engine.name(), expected);
         assert!(note.is_some());
+        let (disabled, note) = create_tts_engine(&TtsConfig {
+            engine: "noop".into(),
+            ..cfg
+        });
+        assert_eq!(disabled.name(), "noop");
+        assert!(note.is_none());
     }
 
     #[test]

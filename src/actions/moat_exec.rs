@@ -26,7 +26,7 @@ use crate::types::{
     ToolCall, ToolOrigin, ToolResult,
 };
 use crate::vision::{
-    exec_screen_inspect, exec_screen_inspect_with_provider, exec_web_search,
+    exec_screen_inspect_bound, exec_screen_inspect_with_provider_bound, exec_web_search,
     exec_web_search_with_provider,
 };
 
@@ -136,7 +136,9 @@ pub(super) async fn exec_assistant_moat_tool(
             name: call.name.clone(),
             args: safe_args,
             risk,
-            ok: true,
+            // Preserve partial results and their privacy flags without
+            // presenting a failed step as a successful routine.
+            ok: call.name != "routine_run" || data.as_ref().is_some_and(|v| v["all_ok"] == true),
             exec_ms,
             summary,
             data,
@@ -185,7 +187,8 @@ fn redact_memory_tool_error(tool_name: &str, origin: ToolOrigin, err: String) ->
             if err.to_ascii_lowercase().contains("ambiguous") {
                 "Multiple saved memories matched; specify a more specific phrase or ID (redacted in privacy mode).".to_string()
             } else if err.contains("couldn't find") {
-                "I couldn't find a saved memory matching that.".to_string()
+                "I couldn't find one exact match. Open Memories in Now to choose what to forget."
+                    .to_string()
             } else {
                 "Failed to forget personal memory (redacted in privacy mode).".to_string()
             }
@@ -215,7 +218,7 @@ async fn exec_memory_save_tool(
     let summary = if privacy_mode {
         "Saved personal memory (redacted in privacy mode).".to_string()
     } else {
-        format!("Remembered: {}.", item.content)
+        format!("Remembered: {}.", item.content.trim_end_matches('.'))
     };
     let data = if privacy_mode {
         Some(json!({ "saved": true, "redacted": true }))
@@ -258,18 +261,18 @@ async fn exec_memory_list_tool(
             Some(json!({ "count": 0, "items": [] })),
         ))
     } else {
-        let preview: Vec<String> = items.iter().take(3).map(|m| m.content.clone()).collect();
-        let more = if count > 3 {
-            format!(" (and {} more)", count - 3)
-        } else {
-            String::new()
+        let preview: Vec<String> = items
+            .iter()
+            .take(3)
+            .map(|m| format!("“{}”", m.content))
+            .collect();
+        let lead = match count {
+            1 => "You have one saved memory.".to_string(),
+            2 | 3 => format!("You have {count} saved memories."),
+            _ => "Here are three of your saved memories.".to_string(),
         };
-        let noun = if count == 1 { "memory" } else { "memories" };
         Ok((
-            format!(
-                "You have {count} saved {noun}: {}{more}.",
-                preview.join("; ")
-            ),
+            format!("{} {}", lead, preview.join(" ")),
             Some(json!({ "count": count, "items": items })),
         ))
     }
@@ -312,7 +315,7 @@ async fn exec_memory_forget_tool(
             let summary = if privacy_mode {
                 "Forgot matching personal memory (redacted in privacy mode).".to_string()
             } else {
-                format!("Forgot: {}.", removed.content)
+                format!("Forgot: {}.", removed.content.trim_end_matches('.'))
             };
             let data = if privacy_mode {
                 Some(json!({ "forgotten": true, "redacted": true }))
@@ -321,20 +324,36 @@ async fn exec_memory_forget_tool(
             };
             Ok((summary, data))
         }
-        None => Err("I couldn't find a saved memory matching that.".to_string()),
+        None => Err(
+            "I couldn't find one exact match. Open Memories in Now to choose what to forget."
+                .to_string(),
+        ),
     }
 }
 
 async fn exec_timer_set_tool(args: &Value, backend: &dyn AssistantMoatBackend) -> ActionOutcome {
     let (duration_secs, label) = validate_timer_set_args(args)?;
     let timer = backend.timer_set(duration_secs, label.as_deref()).await?;
-    let dur_text = format_timer_duration_spoken(timer.duration_secs);
-    let summary = if timer.label.eq_ignore_ascii_case("Timer") {
+    let summary = timer_set_receipt(timer.duration_secs, &timer.label);
+    Ok((summary, Some(json!({ "timer": timer }))))
+}
+
+fn timer_set_receipt(duration_secs: u64, label: &str) -> String {
+    let dur_text = format_timer_duration_spoken(duration_secs);
+    if label.eq_ignore_ascii_case("Timer") {
         format!("Timer set for {dur_text}.")
     } else {
-        format!("{} timer set for {dur_text}.", timer.label)
-    };
-    Ok((summary, Some(json!({ "timer": timer }))))
+        format!("{label} timer set for {dur_text}.")
+    }
+}
+
+/// Text only, for local synthesis during a pause. Never used as the
+/// operation result. Arbitrary label text is excluded.
+pub fn preview_timer_sentence(args: &Value) -> Option<String> {
+    let (duration, label) = validate_timer_set_args(args).ok()?;
+    label
+        .is_none()
+        .then(|| timer_set_receipt(duration, "Timer"))
 }
 
 async fn exec_timer_list_tool(backend: &dyn AssistantMoatBackend) -> ActionOutcome {
@@ -717,6 +736,15 @@ async fn exec_delegate_task(
 }
 
 async fn exec_get_job_details(args: &Value, backend: &dyn JobToolBackend) -> ActionOutcome {
+    if args["active_only"].as_bool() == Some(true) {
+        let count = backend.active_jobs().await?.len();
+        let summary = match count {
+            0 => "No background jobs are running.".into(),
+            1 => "One background job is running. You can stop it in Activity.".into(),
+            n => format!("{n} background jobs are running. You can manage them in Activity."),
+        };
+        return Ok((summary, Some(json!({"active_jobs": count}))));
+    }
     let job_id = args
         .get("job_id")
         .and_then(Value::as_str)
@@ -813,6 +841,12 @@ async fn exec_control_job(
                     return Err("There are no active background jobs to cancel.".to_string());
                 }
                 if active.len() > 1 {
+                    if origin == ToolOrigin::T0Exact {
+                        return Err(
+                            "Several jobs are running. Choose which one to stop in Activity."
+                                .to_string(),
+                        );
+                    }
                     let list = active
                         .iter()
                         .map(|j| format!("\"{}\" ({})", j.title, &j.id[..j.id.len().min(8)]))
@@ -826,6 +860,17 @@ async fn exec_control_job(
             };
 
             let job = backend.cancel_job(resolved_id.as_deref()).await?;
+            if job.status != crate::types::JobStatus::Cancelled {
+                return Err("Cancellation hasn't been confirmed. Check Activity.".into());
+            }
+            if origin == ToolOrigin::T0Exact {
+                let summary = if job.worktree_state.as_deref() == Some("pending_review") {
+                    "I stopped the background job. Its changes are ready for review."
+                } else {
+                    "I stopped the background job."
+                };
+                return Ok((summary.into(), Some(json!({"status": "cancelled"}))));
+            }
             Ok((
                 format!("Cancelled background job \"{}\".", job.title),
                 Some(json!({
@@ -901,6 +946,7 @@ pub(super) async fn exec_screen_inspect_tool(
     privacy_mode: bool,
     runtime_mode: RuntimeMode,
     cancel: &CancellationToken,
+    focus: Option<&crate::context::FocusTarget>,
 ) -> ActionOutcome {
     if privacy_mode {
         return Err("Screen inspection is disabled while privacy mode is enabled.".to_string());
@@ -912,10 +958,10 @@ pub(super) async fn exec_screen_inspect_tool(
         );
     }
     if let Some(provider) = brain_provider {
-        exec_screen_inspect_with_provider(args, provider, privacy_mode, cancel).await
+        exec_screen_inspect_with_provider_bound(args, provider, privacy_mode, cancel, focus).await
     } else {
         match gemini_cfg {
-            Some(cfg) => exec_screen_inspect(args, cfg, privacy_mode).await,
+            Some(cfg) => exec_screen_inspect_bound(args, cfg, privacy_mode, cancel, focus).await,
             None => Err("Gemini configuration is unavailable for screen_inspect.".to_string()),
         }
     }

@@ -13,6 +13,7 @@ use std::collections::{BTreeMap, HashMap};
 
 use crate::decisions::{BrowserStepDecisionInput, BrowserStepVerdict};
 
+use super::click_request::ClickRequest;
 use super::composer::{self, Composer};
 use super::guard::{
     best_compose_text_target, evaluate_approval_policy, field_context_hash,
@@ -24,7 +25,7 @@ use super::guard::{
 };
 use super::protocol::{
     format_preview_text, ActRequest, ActResult, BrowserApprovalRequest, BrowserGoalOutcome,
-    BrowserSnapshot, PostReview, SnapshotAction,
+    BrowserSnapshot, ConfirmedBrowserAction, PostReview, SnapshotAction,
 };
 
 /// Maximum consecutive stale-snapshot retries before aborting as `blocked`.
@@ -250,8 +251,49 @@ struct PendingApprovalContext {
     post_review: Option<PostReview>,
 }
 
+/// One receipt per acknowledged click in this goal. Node IDs are stable in
+/// one document. A rerender can replace the node without changing the control.
+/// Neither a new snapshot epoch, page text nor title creates permission to retry.
+#[derive(Debug, Clone)]
+struct ClickTarget {
+    tab: i64,
+    origin: String,
+    document: u64,
+    url: String,
+    node: Option<u64>,
+    semantic: String,
+    in_dialog: bool,
+}
+
+impl ClickTarget {
+    fn new(snap: &BrowserSnapshot, action: &SnapshotAction) -> Self {
+        Self {
+            tab: snap.tab_id,
+            origin: snap.origin.clone(),
+            document: snap.time_origin.to_bits(),
+            url: snap.url.split('#').next().unwrap_or_default().to_owned(),
+            node: action.node_id,
+            semantic: canonical_action_target_key("click", action),
+            in_dialog: action
+                .context
+                .as_deref()
+                .is_some_and(|v| v.trim().to_ascii_lowercase().starts_with("in dialog")),
+        }
+    }
+
+    fn repeats(&self, next: &Self) -> bool {
+        self.tab == next.tab
+            && self.origin == next.origin
+            && ((self.node.is_some() && self.node == next.node && self.document == next.document)
+                || (self.url == next.url
+                    && self.semantic == next.semantic
+                    && self.in_dialog == next.in_dialog))
+    }
+}
+
 #[derive(Debug, Clone)]
 struct PendingActContext {
+    click: Option<ClickTarget>,
     snap_origin: String,
     fp: String,
     op: String,
@@ -297,6 +339,7 @@ pub struct GoalMachine {
     config: GoalMachineConfig,
     phase: GoalPhase,
     steps_executed: usize,
+    confirmed_actions: Vec<ConfirmedBrowserAction>,
     decisions_made: usize,
     recent_actions: Vec<String>,
     last_fingerprint: Option<String>,
@@ -315,6 +358,8 @@ pub struct GoalMachine {
     stall_vision_emitted_for_cycle: bool,
     vision_stall_hints_emitted: usize,
     clicked_primary_search_button: bool,
+    clicks: Vec<ClickTarget>,
+    requested_clicks: Option<Vec<ClickRequest>>,
     premature_done_guard_fired: bool,
     retried_text_target: bool,
     /// The exact text we inserted is kept in memory only, never in action logs.
@@ -338,11 +383,13 @@ impl GoalMachine {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_string);
+        let requested_clicks = ClickRequest::sequence(&config.goal);
         let active_tab_id = config.initial_tab_id;
         Self {
             config,
             phase: GoalPhase::Initial,
             steps_executed: 0,
+            confirmed_actions: Vec::new(),
             decisions_made: 0,
             recent_actions: Vec::new(),
             last_fingerprint: None,
@@ -361,6 +408,8 @@ impl GoalMachine {
             stall_vision_emitted_for_cycle: false,
             vision_stall_hints_emitted: 0,
             clicked_primary_search_button: false,
+            clicks: Vec::new(),
+            requested_clicks,
             premature_done_guard_fired: false,
             retried_text_target: false,
             x_draft: None,
@@ -533,6 +582,9 @@ impl GoalMachine {
                 self.finish("blocked", "The X page changed after review. I stopped before posting. Check the draft before trying again.".into(), false)
             }
             (GoalPhase::AwaitingAct(_), GoalEvent::PostUnverified) => self.post_unverified(),
+            (GoalPhase::AwaitingAct(pending), GoalEvent::ActStale) if pending.click.is_some() => {
+                self.finish("blocked", "The click target changed. I stopped without retrying. Check the page before trying again.".into(), false)
+            }
             (GoalPhase::AwaitingAct(_), GoalEvent::ActStale) => self.handle_act_stale(),
             (GoalPhase::AwaitingGoBack { fp }, GoalEvent::GoBackSucceeded { url, title }) => {
                 self.handle_go_back_succeeded(fp, url, title)
@@ -560,6 +612,7 @@ impl GoalMachine {
             status: status.to_string(),
             summary,
             steps: self.steps_executed,
+            confirmed_actions: self.confirmed_actions.clone(),
             decisions_made: self.decisions_made,
             final_url: self.final_url.clone(),
             final_title: self.final_title.clone(),
@@ -576,6 +629,16 @@ impl GoalMachine {
             return self.finish(
                 "blocked",
                 "Browser goal cannot be empty.".to_string(),
+                false,
+            );
+        }
+        if crate::tool_policy::withholds_action(&self.config.goal) {
+            return self.finish("blocked", "I left the browser unchanged.".into(), false);
+        }
+        if self.config.open_in_new_tab && self.config.start_url.is_none() {
+            return self.finish(
+                "blocked",
+                "I need the destination for the new tab.".into(),
                 false,
             );
         }
@@ -604,6 +667,8 @@ impl GoalMachine {
         if !title.is_empty() {
             self.final_title = Some(title);
         }
+        self.confirmed_actions
+            .push(ConfirmedBrowserAction::SelectedPage);
         self.recent_actions.push(action_note);
         self.next_snapshot_or_budget_exhausted()
     }
@@ -977,10 +1042,11 @@ impl GoalMachine {
         {
             return self.finish(
                 "injection_aborted",
-                format!(
-                    "Aborted for safety: detected possible prompt-injection instructions on {}. No browser action was taken.",
-                    active.snap.origin
-                ),
+                if self.confirmed_actions.is_empty() {
+                    format!("I stopped before acting because the page on {} contained suspicious instructions.",active.snap.origin)
+                } else {
+                    "I stopped because the page contained suspicious instructions. Earlier actions may still have taken effect.".into()
+                },
                 true,
             );
         }
@@ -1043,24 +1109,57 @@ impl GoalMachine {
             {
                 return self.post_unverified();
             }
+            "done"
+                if self
+                    .requested_clicks
+                    .as_ref()
+                    .is_some_and(|plan| self.clicks.len() != plan.len()) =>
+            {
+                return self.finish(
+                    "blocked",
+                    "I couldn't confirm every requested click.".into(),
+                    false,
+                );
+            }
+            "done"
+                if self.clicks.is_empty()
+                    && self
+                        .config
+                        .goal
+                        .split(|ch: char| !ch.is_alphabetic())
+                        .any(|word| word.eq_ignore_ascii_case("click")) =>
+            {
+                return self.finish(
+                    "blocked",
+                    "I couldn't confirm a click on the requested control.".into(),
+                    false,
+                );
+            }
             "done" => {
-                let title_desc = if active.snap.title.trim().is_empty() {
-                    active.snap.origin.clone()
-                } else {
-                    active.snap.title.trim().to_string()
-                };
-                let summary = if self.steps_executed == 0 {
-                    format!("Already done on {title_desc}.")
-                } else {
-                    let step_word = if self.steps_executed == 1 {
-                        "step"
-                    } else {
-                        "steps"
-                    };
-                    format!(
-                        "Completed in {} {step_word} on {title_desc}.",
-                        self.steps_executed
-                    )
+                let summary = match self.confirmed_actions.as_slice() {
+                    [] => "No browser action was confirmed.".to_owned(),
+                    [ConfirmedBrowserAction::SelectedPage] => {
+                        "I selected the page. No further action was confirmed.".to_owned()
+                    }
+                    [ConfirmedBrowserAction::Click] => {
+                        "The browser confirmed one click.".to_owned()
+                    }
+                    [ConfirmedBrowserAction::TypeText] => {
+                        "The browser confirmed text entry.".to_owned()
+                    }
+                    [ConfirmedBrowserAction::Select] => {
+                        "The browser confirmed a selection.".to_owned()
+                    }
+                    [ConfirmedBrowserAction::Scroll] => {
+                        "The browser confirmed a scroll.".to_owned()
+                    }
+                    [ConfirmedBrowserAction::GoBack] => {
+                        "The browser confirmed going back.".to_owned()
+                    }
+                    actions => format!(
+                        "The browser confirmed {} actions. Check the page for the result.",
+                        actions.len()
+                    ),
                 };
                 return self.finish("done", summary, false);
             }
@@ -1087,6 +1186,13 @@ impl GoalMachine {
                     ),
                 };
                 return self.finish("blocked", summary, false);
+            }
+            "go_back" if self.requested_clicks.is_some() => {
+                return self.finish(
+                    "blocked",
+                    "I stopped before going back. Your request only covered clicks.".into(),
+                    false,
+                );
             }
             "go_back" => {
                 self.approved_destructive_scope = None;
@@ -1224,6 +1330,13 @@ impl GoalMachine {
             );
         };
 
+        if self.requested_clicks.is_some() && matches!(op.as_str(), "type_text" | "select") {
+            return self.finish(
+                "blocked",
+                "I stopped before changing a form. Your request only covered clicks.".into(),
+                false,
+            );
+        }
         if op == "type_text" {
             if composer::on_x(&active.snap.origin)
                 && active.is_compose_goal
@@ -1362,6 +1475,19 @@ impl GoalMachine {
         text_to_type: Option<String>,
         model_approval_prob: f64,
     ) -> GoalTransition {
+        if op == "click" {
+            let next = ClickTarget::new(&snap, &chosen);
+            if self.clicks.iter().any(|previous| previous.repeats(&next)) {
+                return self.finish("blocked", "The browser already clicked this control once. I stopped before clicking it again. Please check the result.".into(),false);
+            }
+            if self.requested_clicks.as_ref().is_some_and(|plan| {
+                !plan
+                    .get(self.clicks.len())
+                    .is_some_and(|step| step.matches_unique(&snap.actions, &chosen))
+            }) {
+                return self.finish("blocked", "I couldn't match the requested label to one button or link. Try showing numbered badges.".into(), false);
+            }
+        }
         let mut assessment = evaluate_approval_policy(
             &op,
             &chosen,
@@ -1673,6 +1799,7 @@ impl GoalMachine {
         } else {
             None
         };
+        let click = (op == "click").then(|| ClickTarget::new(&snap, &chosen));
         let act_req = ActRequest {
             tab_id: snap.tab_id,
             snapshot_epoch: snap.snapshot_epoch,
@@ -1692,6 +1819,7 @@ impl GoalMachine {
         };
         let tab_id = snap.tab_id;
         self.phase = GoalPhase::AwaitingAct(Box::new(PendingActContext {
+            click,
             composer,
             snap_origin: snap.origin,
             fp,
@@ -1718,6 +1846,29 @@ impl GoalMachine {
     ) -> GoalTransition {
         self.consecutive_stale_retries = 0;
         self.type_text_cache.clear();
+        if let Some(click) = pending.click {
+            if act_res.executed_kind != "click"
+                || click.node.is_none()
+                || act_res.node_id != click.node
+            {
+                if matches!(pending.composer, Some(Composer::Submit(..))) {
+                    return self.post_unverified();
+                }
+                return self.finish("blocked","The browser didn't confirm the requested click. Check the page before trying again.".into(),false);
+            }
+            self.clicks.push(click);
+        }
+        match pending.op.as_str() {
+            "click" => self.confirmed_actions.push(ConfirmedBrowserAction::Click),
+            "type_text" => self
+                .confirmed_actions
+                .push(ConfirmedBrowserAction::TypeText),
+            "select" => self.confirmed_actions.push(ConfirmedBrowserAction::Select),
+            op if op.starts_with("scroll_") => {
+                self.confirmed_actions.push(ConfirmedBrowserAction::Scroll)
+            }
+            _ => {}
+        }
         if let Some(Composer::Submit(review, _)) = &pending.composer {
             self.post_dispatched = true;
             self.steps_executed += 1;
@@ -1864,6 +2015,7 @@ impl GoalMachine {
         if let Some(t) = title.filter(|s| !s.trim().is_empty()) {
             self.final_title = Some(t);
         }
+        self.confirmed_actions.push(ConfirmedBrowserAction::GoBack);
         self.recent_actions
             .push(format!("step {}: go_back", self.steps_executed + 1));
         self.pending_page_change_annotation = true;
@@ -2130,6 +2282,13 @@ mod tests {
         }
     }
 
+    fn click_receipt(node: u64, url: &str, title: &str) -> ActResult {
+        ActResult {
+            node_id: Some(node),
+            ..make_act_result("click", url, title)
+        }
+    }
+
     fn make_act_result(kind: &str, url: &str, title: &str) -> ActResult {
         ActResult {
             post_url: None,
@@ -2340,6 +2499,254 @@ mod tests {
         }
     }
 
+    fn copper_snapshot(epoch: u64, node: u64, label: &str) -> BrowserSnapshot {
+        make_snapshot(
+            "https://example.com",
+            "https://example.com/projects",
+            if epoch == 1 { "Desk" } else { "Copper" },
+            "Project notes",
+            epoch,
+            vec![make_action(
+                "c1",
+                "click",
+                Some(node),
+                Some("button"),
+                label,
+            )],
+        )
+    }
+    fn copper_machine() -> GoalMachine {
+        let mut machine = GoalMachine::new(GoalMachineConfig::new("Click View Copper", 8));
+        machine.step(GoalEvent::Start);
+        machine.step(GoalEvent::SnapshotCaptured(Box::new(copper_snapshot(
+            1,
+            1,
+            "View Copper",
+        ))));
+        machine
+    }
+    fn verdict_for(op: &str) -> GoalEvent {
+        let mut verdict = make_verdict(op);
+        if op == "click" {
+            verdict.click_target = Some("1".into());
+        }
+        GoalEvent::DecisionReady {
+            verdict: Box::new(verdict),
+            fallback_reason: None,
+            used_json_fallback: false,
+        }
+    }
+
+    #[test]
+    fn a_named_click_requires_an_unambiguous_matching_action() {
+        for (goal, other, allowed) in [
+            (
+                "Click View Copper to open the Copper note.",
+                "View Indigo",
+                true,
+            ),
+            (
+                "Could you please click the “View Copper” button on this page?",
+                "View Indigo",
+                true,
+            ),
+            ("Tap on View Copper", "View Copper", false),
+            ("Click the View Copper link", "View Indigo", false),
+            ("Click View Indigo", "View Indigo", false),
+            ("Click View", "View Indigo", false),
+            ("Click View Copper then submit", "View Indigo", false),
+            ("Click something", "View Indigo", false),
+            ("Hey Orca, please, click View Indigo", "View Indigo", false),
+            ("On this page, click View Indigo", "View Indigo", false),
+            ("Scroll down then click View Indigo", "View Indigo", false),
+            ("Click: View Indigo", "View Indigo", false),
+            ("I want you to click View Copper", "View Indigo", true),
+        ] {
+            let mut machine = GoalMachine::new(GoalMachineConfig::new(goal, 5));
+            machine.step(GoalEvent::Start);
+            let mut snap = copper_snapshot(1, 1, "View Copper");
+            snap.actions
+                .push(make_action("c2", "click", Some(2), Some("button"), other));
+            machine.step(GoalEvent::SnapshotCaptured(Box::new(snap)));
+            let next = machine.step(verdict_for("click"));
+            if allowed {
+                assert!(matches!(next, GoalTransition::ExecuteAct { .. }), "{goal}");
+            } else {
+                assert!(
+                    matches!(next, GoalTransition::Finish(out) if out.status == "blocked" && out.steps == 0),
+                    "{goal}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn named_click_cannot_navigate_back_and_withdrawal_precedes_all_navigation() {
+        let mut machine = copper_machine();
+        assert!(
+            matches!(machine.step(verdict_for("go_back")),GoalTransition::Finish(out)
+            if out.status=="blocked" && out.confirmed_actions.is_empty())
+        );
+        for input in [
+            "Do not click View Copper",
+            "Don't tap the button",
+            "Reload this tab. Never mind.",
+        ] {
+            let mut config = GoalMachineConfig::new(input, 5);
+            config.start_url = Some("https://example.com".into());
+            let mut machine = GoalMachine::new(config);
+            assert!(
+                matches!(machine.step(GoalEvent::Start),GoalTransition::Finish(out)
+                if out.status=="blocked" && out.confirmed_actions.is_empty())
+            );
+        }
+        let mut config = GoalMachineConfig::new("Open in a new tab", 5);
+        config.open_in_new_tab = true;
+        assert!(
+            matches!(GoalMachine::new(config).step(GoalEvent::Start),GoalTransition::Finish(out)
+            if out.status=="blocked" && out.confirmed_actions.is_empty())
+        );
+    }
+
+    #[test]
+    fn waiting_consumes_budget_but_is_not_reported_as_an_action() {
+        let mut machine =
+            GoalMachine::new(GoalMachineConfig::new("Wait until the page is ready", 5));
+        machine.step(GoalEvent::Start);
+        machine.step(GoalEvent::SnapshotCaptured(Box::new(copper_snapshot(
+            1,
+            1,
+            "View Copper",
+        ))));
+        assert!(matches!(
+            machine.step(verdict_for("wait")),
+            GoalTransition::Wait { .. }
+        ));
+        machine.step(GoalEvent::WaitCompleted);
+        machine.step(GoalEvent::SnapshotCaptured(Box::new(copper_snapshot(
+            2,
+            1,
+            "View Copper",
+        ))));
+        assert!(
+            matches!(machine.step(verdict_for("done")),GoalTransition::Finish(out)
+            if out.steps==1 && out.confirmed_actions.is_empty() && out.summary.contains("No browser action"))
+        );
+    }
+
+    #[test]
+    fn a_later_injection_warning_does_not_disown_an_earlier_click() {
+        let mut machine = copper_machine();
+        assert!(matches!(
+            machine.step(verdict_for("click")),
+            GoalTransition::ExecuteAct { .. }
+        ));
+        machine.step(GoalEvent::ActSucceeded(click_receipt(
+            1,
+            "https://example.com/projects",
+            "Copper",
+        )));
+        machine.step(GoalEvent::SnapshotCaptured(Box::new(copper_snapshot(
+            2, 2, "Next",
+        ))));
+        let mut verdict = make_verdict("click");
+        verdict.is_prompt_injection = 1.0;
+        let event = GoalEvent::DecisionReady {
+            verdict: Box::new(verdict),
+            fallback_reason: None,
+            used_json_fallback: false,
+        };
+        assert!(matches!(machine.step(event),GoalTransition::Finish(out)
+            if out.aborted_injection && out.confirmed_actions==[ConfirmedBrowserAction::Click]
+                && out.summary.contains("Earlier actions")));
+    }
+
+    #[test]
+    fn a_second_distinct_click_needs_a_second_instruction() {
+        let mut machine = GoalMachine::new(GoalMachineConfig::new(
+            "Click View Copper, then click Details",
+            6,
+        ));
+        machine.step(GoalEvent::Start);
+        for (node, label) in [(1, "View Copper"), (2, "Details")] {
+            machine.step(GoalEvent::SnapshotCaptured(Box::new(copper_snapshot(
+                node, node, label,
+            ))));
+            assert!(matches!(
+                machine.step(verdict_for("click")),
+                GoalTransition::ExecuteAct { .. }
+            ));
+            machine.step(GoalEvent::ActSucceeded(click_receipt(
+                node,
+                "https://example.com/projects",
+                "Copper",
+            )));
+        }
+    }
+
+    #[test]
+    fn no_receipt_stale_or_mismatched_click_cannot_be_reported_done() {
+        let mut machine = copper_machine();
+        assert!(
+            matches!(machine.step(verdict_for("done")),GoalTransition::Finish(out) if out.status=="blocked" && out.steps==0)
+        );
+        let mut wrong = make_act_result("click", "https://example.com/projects", "Desk");
+        wrong.node_id = Some(987);
+        for event in [
+            GoalEvent::ActStale,
+            GoalEvent::ActSucceeded(wrong),
+            GoalEvent::ActSucceeded(make_act_result(
+                "select",
+                "https://example.com/projects",
+                "Desk",
+            )),
+        ] {
+            let mut machine = copper_machine();
+            assert!(matches!(
+                machine.step(verdict_for("click")),
+                GoalTransition::ExecuteAct { .. }
+            ));
+            assert!(
+                matches!(machine.step(event),GoalTransition::Finish(out) if out.status=="blocked" && out.steps==0)
+            );
+            assert!(
+                matches!(machine.step(verdict_for("done")),GoalTransition::Finish(out) if out.status=="blocked")
+            );
+        }
+    }
+
+    #[test]
+    fn changed_title_same_node_or_replaced_control_cannot_repeat_click() {
+        for (node, label, allowed) in [
+            (1, "View Copper", false),
+            (1, "View Copper (active)", false),
+            (2, "View   COPPER", false),
+            (2, "Details", false),
+        ] {
+            let mut machine = copper_machine();
+            assert!(matches!(
+                machine.step(verdict_for("click")),
+                GoalTransition::ExecuteAct { .. }
+            ));
+            machine.step(GoalEvent::ActSucceeded(make_act_result(
+                "click",
+                "https://example.com/projects",
+                "Copper",
+            )));
+            machine.step(GoalEvent::SnapshotCaptured(Box::new(copper_snapshot(
+                2, node, label,
+            ))));
+            let next = machine.step(verdict_for("click"));
+            if allowed {
+                assert!(matches!(next, GoalTransition::ExecuteAct { .. }));
+            } else {
+                assert!(
+                    matches!(next,GoalTransition::Finish(out) if out.status=="blocked" && out.steps==1)
+                );
+            }
+        }
+    }
+
     #[test]
     fn sansio_goal_terminates_cleanly_on_done_and_empty_goal() {
         let mut empty = GoalMachine::new(GoalMachineConfig::new("   ", 5));
@@ -2428,7 +2835,7 @@ mod tests {
     #[test]
     fn sansio_loop_guard_aborts_after_three_unchanged_actions_and_three_unchanged_waits() {
         // 1. Non-wait unchanged loop guard (<= 3 unchanged steps).
-        let mut machine = GoalMachine::new(GoalMachineConfig::new("Click broken button", 10));
+        let mut machine = GoalMachine::new(GoalMachineConfig::new("Try each option", 10));
         assert!(matches!(
             machine.step(GoalEvent::Start),
             GoalTransition::TakeSnapshot { .. }
@@ -2441,14 +2848,24 @@ mod tests {
                 "Stuck",
                 "Same text",
                 step_idx,
-                vec![make_action("c1", "click", Some(1), Some("button"), "Retry")],
+                (1..=3)
+                    .map(|n| {
+                        make_action(
+                            &format!("c{n}"),
+                            "click",
+                            Some(n),
+                            Some("button"),
+                            &format!("Option {n}"),
+                        )
+                    })
+                    .collect(),
             );
             assert!(matches!(
                 machine.step(GoalEvent::SnapshotCaptured(Box::new(snap))),
                 GoalTransition::DecideNextStep { .. }
             ));
             let mut v = make_verdict("click");
-            v.click_target = Some("1".to_string());
+            v.click_target = Some(step_idx.to_string());
             assert!(matches!(
                 machine.step(GoalEvent::DecisionReady {
                     verdict: Box::new(v),
@@ -2458,8 +2875,8 @@ mod tests {
                 GoalTransition::ExecuteAct { .. }
             ));
             assert!(matches!(
-                machine.step(GoalEvent::ActSucceeded(make_act_result(
-                    "click",
+                machine.step(GoalEvent::ActSucceeded(click_receipt(
+                    step_idx,
                     "https://example.com/",
                     "Stuck",
                 ))),
@@ -2473,7 +2890,17 @@ mod tests {
             "Stuck",
             "Same text",
             4,
-            vec![make_action("c1", "click", Some(1), Some("button"), "Retry")],
+            (1..=3)
+                .map(|n| {
+                    make_action(
+                        &format!("c{n}"),
+                        "click",
+                        Some(n),
+                        Some("button"),
+                        &format!("Option {n}"),
+                    )
+                })
+                .collect(),
         );
         let GoalTransition::Finish(outcome) =
             machine.step(GoalEvent::SnapshotCaptured(Box::new(snap4)))
@@ -2716,8 +3143,8 @@ mod tests {
             GoalTransition::ExecuteAct { .. }
         ));
         assert!(matches!(
-            ok_machine.step(GoalEvent::ActSucceeded(make_act_result(
-                "click",
+            ok_machine.step(GoalEvent::ActSucceeded(click_receipt(
+                3,
                 "https://social.example/posts/1",
                 "Confirm Delete",
             ))),
@@ -2753,8 +3180,8 @@ mod tests {
             ),
             "immediate same-origin Confirm dialog button must consume scoped 1-confirmation"
         );
-        let _ = ok_machine.step(GoalEvent::ActSucceeded(make_act_result(
-            "click",
+        let _ = ok_machine.step(GoalEvent::ActSucceeded(click_receipt(
+            4,
             "https://social.example/posts",
             "Posts",
         )));
@@ -3006,9 +3433,10 @@ mod tests {
         let mut no_change_machine =
             GoalMachine::new(GoalMachineConfig::new("Advance form wizard", 10));
         let _ = no_change_machine.step(GoalEvent::Start);
-        let two_btns = vec![
+        let options = vec![
             make_action("c1", "click", Some(1), Some("button"), "Option A"),
             make_action("c2", "click", Some(2), Some("button"), "Option B"),
+            make_action("c3", "click", Some(3), Some("button"), "Option C"),
         ];
         for (idx, target) in ["1", "2"].into_iter().enumerate() {
             let snap = make_snapshot(
@@ -3017,7 +3445,7 @@ mod tests {
                 "Wizard",
                 "Unchanged body",
                 (idx + 1) as u64,
-                two_btns.clone(),
+                options.clone(),
             );
             let GoalTransition::DecideNextStep {
                 attach_screenshot_hint,
@@ -3037,8 +3465,8 @@ mod tests {
                 fallback_reason: None,
                 used_json_fallback: true,
             });
-            let _ = no_change_machine.step(GoalEvent::ActSucceeded(make_act_result(
-                "click",
+            let _ = no_change_machine.step(GoalEvent::ActSucceeded(click_receipt(
+                idx as u64 + 1,
                 "https://example-travel.example/wizard",
                 "Wizard",
             )));
@@ -3050,7 +3478,7 @@ mod tests {
             "Wizard",
             "Unchanged body",
             3,
-            two_btns.clone(),
+            options.clone(),
         );
         let GoalTransition::DecideNextStep {
             attach_screenshot_hint: nc_hint,
@@ -3067,14 +3495,14 @@ mod tests {
 
         // 3rd unchanged action still hits MAX_UNCHANGED_STREAK (3) and terminates cleanly!
         let mut v3 = make_verdict("click");
-        v3.click_target = Some("1".to_string());
+        v3.click_target = Some("3".to_string());
         let _ = no_change_machine.step(GoalEvent::DecisionReady {
             verdict: Box::new(v3),
             fallback_reason: None,
             used_json_fallback: true,
         });
-        let _ = no_change_machine.step(GoalEvent::ActSucceeded(make_act_result(
-            "click",
+        let _ = no_change_machine.step(GoalEvent::ActSucceeded(click_receipt(
+            3,
             "https://example-travel.example/wizard",
             "Wizard",
         )));
@@ -3084,7 +3512,7 @@ mod tests {
             "Wizard",
             "Unchanged body",
             4,
-            two_btns,
+            options,
         );
         let GoalTransition::Finish(abort_out) =
             no_change_machine.step(GoalEvent::SnapshotCaptured(Box::new(snap_nc4)))
@@ -3258,8 +3686,8 @@ mod tests {
             fallback_reason: None,
             used_json_fallback: true,
         });
-        let _ = m_clicked.step(GoalEvent::ActSucceeded(make_act_result(
-            "click",
+        let _ = m_clicked.step(GoalEvent::ActSucceeded(click_receipt(
+            5,
             "https://example-travel.example/flights",
             "Flights",
         )));

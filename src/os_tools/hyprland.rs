@@ -1470,6 +1470,9 @@ pub struct HyprWorkspaceRefInfo {
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct HyprClientInfo {
+    /// Local matching only. Never include the process ID in a tool reply.
+    #[serde(default, skip_serializing)]
+    pub pid: i64,
     #[serde(default)]
     pub address: String,
     #[serde(default)]
@@ -1607,40 +1610,21 @@ fn match_client_in_pool<'a>(
             return Some(c);
         }
     }
-    // Pass 2: class / initial_class substring match
+    // Resolve only application identities. A page or document can set a
+    // title like "Firefox" without belonging to that application.
     for term in &terms {
         if let Some(&c) = eligible.iter().find(|c| {
-            c.class.to_ascii_lowercase().contains(term)
-                || c.initial_class.to_ascii_lowercase().contains(term)
+            crate::tool_policy::app_class_matches(&c.class, term)
+                || crate::tool_policy::app_class_matches(&c.initial_class, term)
         }) {
             return Some(c);
         }
     }
-    // Pass 3: org.omarchy.agent initialTitle match (matches `omarchy-hyprland-focus-app`)
-    for term in &terms {
-        if let Some(&c) = eligible.iter().find(|c| {
-            c.initial_class == "org.omarchy.agent"
-                && c.initial_title.to_ascii_lowercase().contains(term)
-        }) {
-            return Some(c);
-        }
-    }
-    // Pass 4: title substring fallback
-    for term in &terms {
-        if let Some(&c) = eligible
-            .iter()
-            .find(|c| c.title.to_ascii_lowercase().contains(term))
-        {
-            return Some(c);
-        }
-    }
-
     None
 }
 
-/// Resolves an open mapped Hyprland window matching `requested` (app class, alias such as
-/// `"browser"` / `"terminal"`, `org.omarchy.agent` `initialTitle`, or title fallback), preferring
-/// the most recently focused match (`focus_history_id` ascending).
+/// Match an application ID or known alias and prefer the most recently
+/// focused client (lowest focus_history_id) within that application.
 ///
 /// Searches normal non-pinned regular-workspace windows first; if none match, falls back to
 /// popped-out (`pinned`) windows and minimized (`special:minimized`) windows so callers can

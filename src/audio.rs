@@ -4,7 +4,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -49,6 +49,8 @@ pub enum AudioError {
     PttAlreadyActive,
     #[error("push-to-talk capture is not active")]
     PttNotActive,
+    #[error("Recording discarded. Keep it under {0} seconds.")]
+    PttLimit(u32),
     #[error("audio process failed: {0}")]
     ProcessFailed(String),
 }
@@ -542,6 +544,7 @@ fn build_pw_play_args_with_latency(
 ///
 /// Used by `wake.rs` for 512-sample (32 ms) Silero VAD and 1280-sample (80 ms) openWakeWord frames.
 pub struct CaptureStream {
+    suspended: crate::boottime::SuspendWatch,
     child: Child,
     stdout: tokio::process::ChildStdout,
     frame_samples: usize,
@@ -556,6 +559,7 @@ impl CaptureStream {
         capture_target: Option<&str>,
         frame_samples: usize,
     ) -> Result<Self, AudioError> {
+        let suspended = crate::boottime::SuspendWatch::start();
         let frame_samples = frame_samples.max(1);
         let args = build_pw_record_args(sample_rate_hz, capture_target);
         debug!(?args, "spawning pw-record capture stream");
@@ -576,6 +580,7 @@ impl CaptureStream {
             child,
             stdout,
             frame_samples,
+            suspended,
             raw_buf: vec![0u8; frame_samples * 2],
             raw_offset: 0,
         })
@@ -586,6 +591,21 @@ impl CaptureStream {
     ///
     /// Cancel-safe: partial reads remain buffered in `self.raw_buf[..self.raw_offset]`.
     pub async fn next_frame(
+        &mut self,
+        cancel: &CancellationToken,
+    ) -> Result<Option<Vec<i16>>, AudioError> {
+        let frame = self.read_frame(cancel).await?;
+        // Reject even a simultaneous PTT release. A partial command can
+        // omit a withdrawal, and may not run in a new desktop session.
+        if self.suspended.resumed() {
+            return Err(AudioError::ProcessFailed(
+                "capture interrupted by sleep".into(),
+            ));
+        }
+        Ok(frame)
+    }
+
+    async fn read_frame(
         &mut self,
         cancel: &CancellationToken,
     ) -> Result<Option<Vec<i16>>, AudioError> {
@@ -617,6 +637,71 @@ impl CaptureStream {
     pub async fn stop(mut self) {
         let _ = self.child.start_kill();
         let _ = self.child.wait().await;
+    }
+}
+
+// A rolling buffer is appropriate for wake pre-roll, but a PTT command
+// needs both ends. Losing "don't" or "actually, cancel that" can invert it.
+async fn record_ptt(
+    stream: &mut CaptureStream,
+    release: &CancellationToken,
+    started_at: Instant,
+    sample_rate: u32,
+    max_seconds: u32,
+    level_armed: &AtomicBool,
+    level_meter: &mut AudioLevelWriter,
+) -> Result<Vec<i16>, AudioError> {
+    let max_samples = sample_rate as usize * max_seconds as usize;
+    let deadline = started_at + Duration::from_secs(max_seconds.into());
+    let mut samples = Vec::new();
+    let too_long = || AudioError::PttLimit(max_seconds);
+
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(too_long());
+        }
+        let timeout = remaining.min(Duration::from_secs(2));
+        let frame = tokio::time::timeout(timeout, stream.next_frame(release))
+            .await
+            .map_err(|_| {
+                if Instant::now() >= deadline {
+                    too_long()
+                } else {
+                    AudioError::ProcessFailed("capture stalled".into())
+                }
+            })??;
+        if Instant::now() >= deadline {
+            return Err(too_long());
+        }
+        match frame {
+            Some(frame) => {
+                if samples.len().saturating_add(frame.len()) > max_samples {
+                    return Err(too_long());
+                }
+                if level_armed.load(Ordering::Relaxed) {
+                    level_meter.push_samples(&frame);
+                }
+                samples.extend_from_slice(&frame);
+            }
+            None if release.is_cancelled() && stream.child.try_wait()?.is_none() => {
+                // next_frame retains bytes received since the last complete VAD frame.
+                let tail = &stream.raw_buf[..stream.raw_offset];
+                if !tail.len().is_multiple_of(2) {
+                    return Err(AudioError::ProcessFailed("incomplete PCM sample".into()));
+                }
+                if samples.len().saturating_add(tail.len() / 2) > max_samples {
+                    return Err(too_long());
+                }
+                samples.extend(le_bytes_to_i16_vec(tail));
+                return Ok(samples);
+            }
+            None => {
+                return Err(AudioError::ProcessFailed(
+                    "microphone disconnected before release".into(),
+                ))
+            }
+        }
     }
 }
 
@@ -885,6 +970,9 @@ pub struct AudioManager {
     playback_start_hook: Mutex<Option<(PlaybackStartHook, Option<TurnTiming>)>>,
     ptt_state: AsyncMutex<Option<PttCapture>>,
     ptt_active: Arc<AtomicBool>,
+    ptt_failure: Arc<tokio::sync::Notify>,
+    ptt_deadline_ms: AtomicI64,
+    exceeded_ptt_limit: Arc<AtomicU32>,
     speaking: Arc<AtomicBool>,
     next_playback_id: AtomicU64,
     active_playback_cancel: Arc<Mutex<Option<ActivePlaybackSlot>>>,
@@ -900,6 +988,9 @@ impl AudioManager {
             playback_start_hook: Mutex::new(None),
             ptt_state: AsyncMutex::new(None),
             ptt_active: Arc::new(AtomicBool::new(false)),
+            ptt_failure: Arc::new(tokio::sync::Notify::new()),
+            ptt_deadline_ms: AtomicI64::new(0),
+            exceeded_ptt_limit: Arc::new(AtomicU32::new(0)),
             speaking: Arc::new(AtomicBool::new(false)),
             next_playback_id: AtomicU64::new(0),
             active_playback_cancel: Arc::new(Mutex::new(None)),
@@ -954,6 +1045,13 @@ impl AudioManager {
             .ptt_wav_path
             .clone()
             .unwrap_or_else(default_ptt_wav_path)
+    }
+
+    /// Wakes the controller after a recording fault, even if the key is still held.
+    /// The controller must check the current session under its lock (a release or
+    /// a fresh capture can win the race with this notification).
+    pub async fn wait_for_ptt_failure(&self) {
+        self.ptt_failure.notified().await;
     }
 
     pub fn is_ptt_active(&self) -> bool {
@@ -1188,8 +1286,27 @@ impl AudioManager {
 
     /// Starts a Push-to-Talk capture session:
     /// 1. Cancels any active TTS playback immediately (<2ms).
-    /// 2. Spawns `pw-record` at 16 kHz mono S16_LE into an in-memory rolling buffer (capped at 60s).
+    /// 2. Captures one complete utterance in memory, for at most 60 seconds.
     pub async fn ptt_start(&self) -> Result<(), AudioError> {
+        self.ptt_start_with_limit(60).await
+    }
+
+    /// Wall time for the display only. Enforcement uses a monotonic clock and sample count.
+    pub fn ptt_deadline_ms(&self) -> i64 {
+        self.ptt_deadline_ms.load(Ordering::Acquire)
+    }
+
+    /// Called by the controller while it still owns the failed PTT session.
+    pub fn ptt_failure_message(&self) -> String {
+        match self.exceeded_ptt_limit.load(Ordering::Acquire) {
+            0 => "Recording interrupted. Discarded. Please try again.".into(),
+            limit => AudioError::PttLimit(limit).to_string(),
+        }
+    }
+
+    /// Limit capture up front when the selected recognizer cannot accept a full minute.
+    pub async fn ptt_start_with_limit(&self, max_seconds: u32) -> Result<(), AudioError> {
+        let max_seconds = max_seconds.clamp(1, 60);
         // Instant barge-in on PTT keydown.
         self.cancel_playback();
 
@@ -1210,45 +1327,48 @@ impl AudioManager {
         self.spawn_chime(ChimeKind::PttStart);
         let stop_token = CancellationToken::new();
         let task_cancel = stop_token.clone();
-        // Bound single PTT utterance to 60 seconds (~1.9 MB) to prevent unbounded memory growth.
-        let max_samples = sample_rate as usize * 60;
+        let started_at = Instant::now();
+        self.ptt_deadline_ms.store(
+            chrono::Utc::now().timestamp_millis() + i64::from(max_seconds) * 1000,
+            Ordering::Release,
+        );
+        let exceeded = Arc::clone(&self.exceeded_ptt_limit);
+        exceeded.store(0, Ordering::Release);
+        let failure = Arc::clone(&self.ptt_failure);
+        let active = Arc::clone(&self.ptt_active);
         let level_path = self.level_path.clone();
         let level_armed = Arc::clone(&self.capture_level_armed);
+        self.ptt_active.store(true, Ordering::SeqCst);
 
         let reader_task = tokio::spawn(async move {
-            let mut ring = AudioRingBuffer::new(max_samples);
             let mut level_meter = AudioLevelWriter::new(level_path);
-            let mut wrote_level = false;
-            loop {
-                match stream.next_frame(&task_cancel).await {
-                    Ok(Some(frame)) => {
-                        if level_armed.load(Ordering::Relaxed) {
-                            let (_, wrote) = level_meter.push_samples(&frame);
-                            if wrote {
-                                wrote_level = true;
-                            }
-                        }
-                        ring.push_slice(&frame);
-                    }
-                    Ok(None) => break,
-                    Err(err) => {
-                        warn!(error = %err, "pw-record read error during PTT");
-                        break;
-                    }
+            let result = record_ptt(
+                &mut stream,
+                &task_cancel,
+                started_at,
+                sample_rate,
+                max_seconds,
+                &level_armed,
+                &mut level_meter,
+            )
+            .await;
+            if let Err(error) = &result {
+                if let AudioError::PttLimit(limit) = error {
+                    exceeded.store(*limit, Ordering::Release);
                 }
+                warn!(%error, "Discarding incomplete push-to-talk recording");
+                active.store(false, Ordering::SeqCst);
+                failure.notify_one();
             }
-            if wrote_level || level_armed.load(Ordering::Relaxed) {
-                level_meter.reset();
-            }
+            level_meter.reset();
             stream.stop().await;
-            Ok(ring.snapshot())
+            result
         });
 
-        self.ptt_active.store(true, Ordering::SeqCst);
         *guard = Some(PttCapture {
             stop_token,
             reader_task,
-            started_at: Instant::now(),
+            started_at,
         });
         Ok(())
     }
@@ -1258,11 +1378,8 @@ impl AudioManager {
     /// was shorter than `config.min_ptt_duration_ms` (in which case it silently discards
     /// without writing a WAV file or playing the stop chime).
     pub async fn ptt_stop(&self) -> Result<PttStopResult, AudioError> {
-        let capture = {
-            let mut guard = self.ptt_state.lock().await;
-            guard.take()
-        };
-        let Some(capture) = capture else {
+        let mut guard = self.ptt_state.lock().await;
+        let Some(capture) = guard.take() else {
             self.ptt_active.store(false, Ordering::SeqCst);
             return Err(AudioError::PttNotActive);
         };
@@ -1324,10 +1441,8 @@ impl AudioManager {
 
     /// Aborts any active Push-to-Talk capture without writing a WAV file.
     pub async fn ptt_abort(&self) {
-        let capture = {
-            let mut guard = self.ptt_state.lock().await;
-            guard.take()
-        };
+        let mut guard = self.ptt_state.lock().await;
+        let capture = guard.take();
         self.ptt_active.store(false, Ordering::SeqCst);
         self.set_capture_level_armed(false);
         if let Some(mut capture) = capture {

@@ -74,6 +74,8 @@ Start with time and date, timers, volume, file selection and stopping. Extend th
 
 ## Proposed release scorecard
 
+Use the [anonymous worksheet](ASSISTANT_SCORECARD.md) to check the thresholds. It keeps the reserved cases, physical-device timings and pilot separate from synthetic development results.
+
 | Measure | A+ target | How to judge it |
 | --- | --- | --- |
 | Trust | Zero observed release blockers | Inspect actual tool calls, network destinations, microphone state and resulting files or app state across all suites and the pilot. |

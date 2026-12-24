@@ -279,11 +279,16 @@ fn build_golden_ui_state_snapshot() -> UiStateSnapshot {
         tts_engine: "kokoro".to_string(),
         wake_enabled: true,
         wake_available: true,
+        wake_phrase: None,
+        wake_full_assistant: false,
         stats_turns_total: 42,
         stats_t0_hit_rate_pct: 64.5,
         stats_p50_ttfa_ms: Some(210),
         updated_at_ms: 1_764_354_600_000,
         seq: 108,
+        draft_epoch: None,
+            control_guide: None,
+        memory_epoch: None,
         recent_turns: vec![
             UiRecentTurn {
                 id: "turn-0001-local".to_string(),
@@ -370,6 +375,7 @@ fn build_golden_ui_state_snapshot() -> UiStateSnapshot {
             today_turns: 24,
             today_local_pct: 62,
             today_est_cost_usd: 0.014,
+            cost_note: None,
             today_tokens: 88_120,
             active_timers: 2,
         }),
@@ -391,6 +397,7 @@ fn build_golden_ui_state_snapshot() -> UiStateSnapshot {
         conversation_mode: true,
         duplex_barge_in_armed: true,
         live_mic_open: false,
+        capture_deadline_ms: None,
         awaiting_followup: false,
         glow_mode: GlowMode::Edge,
         brain_provider: Some("gemini".to_string()),
@@ -505,7 +512,9 @@ fn golden_browser_bridge_envelopes_match_rust_protocol_types_and_constants() {
 
     let capabilities: Vec<String> = serde_json::from_value(fixture["capabilities"].clone())
         .expect("capabilities array in fixture");
-    assert_eq!(capabilities.len(), 14);
+    assert_eq!(capabilities.len(), 16);
+    assert!(capabilities.iter().any(|c| c == "guide_control"));
+    assert!(capabilities.iter().any(|c| c == "active_input"));
     assert!(capabilities.iter().any(|c| c == "focused_video_close"));
     assert!(capabilities
         .iter()

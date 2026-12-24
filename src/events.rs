@@ -719,7 +719,10 @@ mod tests {
             CrashTriageDecision::Disabled
         );
 
-        let enabled = CrashTriageTracker::new(&EventsConfig::default());
+        let enabled = CrashTriageTracker::new(&EventsConfig {
+            crash_triage_enabled: true,
+            ..EventsConfig::default()
+        });
         let self_ev =
             sanitize_crash_event(99, "orcad", "/home/orca/.local/bin/orcad", "SIGABRT").unwrap();
         assert!(matches!(

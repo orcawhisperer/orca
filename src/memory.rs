@@ -12,6 +12,12 @@
 //! - Countdown timers enforce `<= 16` concurrent timers, `5s..=86400s` durations, sanitized `<= 80`
 //!   char labels, and race-free cancellation via Tokio `CancellationToken`.
 
+mod timer_store;
+mod update_format;
+pub use update_format::UpdateFormat;
+
+pub use crate::utterance::credential_assignment;
+
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, OpenOptions};
 use std::io::{ErrorKind, Read, Write};
@@ -20,12 +26,12 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use crate::boottime::BootInstant;
 use chrono::{Duration as ChronoDuration, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use thiserror::Error;
 use tokio::sync::mpsc;
-use tokio::time::Instant as TokioInstant;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
@@ -284,18 +290,43 @@ impl RoutineStore {
         self.routines.len()
     }
 
-    /// O(N) exact normalized phrase lookup for instant `<10 ms`, `$0` multi-step routine matching.
-    pub fn match_trigger(&self, normalized_utterance: &str) -> Option<&VoiceRoutine> {
-        let needle = normalize_routine_phrase(normalized_utterance);
+    /// A trigger must identify exactly one routine, regardless of file order.
+    pub fn resolve_trigger(&self, phrase: &str) -> Result<Option<&VoiceRoutine>, &'static str> {
+        let needle = normalize_routine_phrase(phrase);
         if needle.is_empty() {
-            return None;
+            return Ok(None);
         }
-        for (idx, triggers) in self.normalized_triggers.iter().enumerate() {
-            if triggers.iter().any(|t| t == &needle) {
-                return self.routines.get(idx);
-            }
+        let mut matches = self
+            .normalized_triggers
+            .iter()
+            .zip(&self.routines)
+            .filter(|(triggers, _)| triggers.contains(&needle))
+            .map(|(_, routine)| routine);
+        let first = matches.next();
+        if matches.next().is_some() {
+            return Err("That phrase matches more than one routine. Use a unique trigger or run one by name.");
         }
-        None
+        Ok(first)
+    }
+
+    /// Exact normalized phrase lookup. Ambiguous phrases never pick a winner.
+    pub fn match_trigger(&self, phrase: &str) -> Option<&VoiceRoutine> {
+        self.resolve_trigger(phrase).ok().flatten()
+    }
+
+    /// Explicitly named runs may use the routine's unique name or an
+    /// unambiguous trigger. A missing name must not become a model prompt.
+    pub fn select(&self, name: &str) -> Result<&VoiceRoutine, String> {
+        let name = name.trim();
+        if let Some(routine) = self
+            .routines
+            .iter()
+            .find(|r| r.name.eq_ignore_ascii_case(name))
+        {
+            return Ok(routine);
+        }
+        self.resolve_trigger(name)?
+            .ok_or_else(|| "I couldn’t find that saved routine.".into())
     }
 }
 
@@ -790,6 +821,9 @@ pub fn format_query_conditioned_memory_with_baseline_for_prompt(
     for raw_fact in graph_facts {
         let cleaned = sanitize_single_line(raw_fact, 240);
         let body = strip_graph_prefix(&cleaned);
+        if credential_assignment(body) {
+            continue;
+        }
         let escaped = escape_angle_brackets(body);
         if escaped.is_empty() {
             continue;
@@ -858,7 +892,7 @@ pub fn format_query_conditioned_memory_with_baseline_for_prompt(
 fn sanitize_memory_entry(item: &MemoryItem) -> Option<(String, String)> {
     let cat = escape_angle_brackets(&sanitize_single_line(&item.category, 32));
     let content = escape_angle_brackets(&sanitize_single_line(&item.content, 400));
-    if content.is_empty() {
+    if content.is_empty() || credential_assignment(&content) || credential_assignment(&cat) {
         return None;
     }
     let cat_label = if cat.is_empty() { "general" } else { &cat };
@@ -952,8 +986,7 @@ struct TimerEntry {
     id: String,
     label: String,
     duration_secs: u64,
-    started_at: TokioInstant,
-    deadline: TokioInstant,
+    deadline: BootInstant,
     started_at_utc: String,
     expires_at_utc: String,
     cancel: CancellationToken,
@@ -961,11 +994,11 @@ struct TimerEntry {
 }
 
 impl TimerEntry {
-    fn snapshot_at(&self, now: TokioInstant) -> ActiveTimer {
+    fn snapshot_at(&self, now: BootInstant) -> ActiveTimer {
         let total_ms = self.duration_secs.saturating_mul(1000).max(1);
         let rem_ms = self.deadline.saturating_duration_since(now).as_millis() as u64;
         let remaining_secs = rem_ms.div_ceil(1000).min(self.duration_secs);
-        let elapsed_ms = now.saturating_duration_since(self.started_at).as_millis() as u64;
+        let elapsed_ms = total_ms.saturating_sub(rem_ms);
         let progress_pct = ((elapsed_ms.min(total_ms) * 100) / total_ms).min(100) as u8;
 
         ActiveTimer {
@@ -982,6 +1015,8 @@ impl TimerEntry {
 
 #[derive(Default)]
 struct TimerManagerInner {
+    store: Option<timer_store::Store>,
+    suspended: bool,
     next_seq: u64,
     timers: HashMap<String, TimerEntry>,
 }
@@ -1007,7 +1042,7 @@ impl TimerManager {
     ///
     /// - Enforces `duration_secs` in `5..=86400`, max `16` concurrent timers, and sanitized label
     ///   capped to `<= 80` chars.
-    /// - Spawns a Tokio sleep task that removes itself atomically and sends [`TimerCompletion`]
+    /// - Spawns a suspend-aware countdown task that removes itself atomically and sends [`TimerCompletion`]
     ///   to `on_fire_tx` when elapsed.
     pub fn start_timer(
         &self,
@@ -1021,12 +1056,14 @@ impl TimerManager {
             ));
         }
 
-        self.start_timer_with_sleep(
-            Duration::from_secs(duration_secs),
-            duration_secs,
-            label,
-            on_fire_tx,
-        )
+        timer_store::commit(|| {
+            self.start_timer_with_sleep(
+                Duration::from_secs(duration_secs),
+                duration_secs,
+                label,
+                on_fire_tx,
+            )
+        })
     }
 
     fn start_timer_with_sleep(
@@ -1043,7 +1080,7 @@ impl TimerManager {
             clean_label
         };
 
-        let now = TokioInstant::now();
+        let now = BootInstant::now();
         let deadline = now + sleep_duration;
         let now_utc = Utc::now();
         let expires_utc = now_utc + ChronoDuration::seconds(duration_secs as i64);
@@ -1052,6 +1089,7 @@ impl TimerManager {
 
         let snapshot = {
             let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            guard.ensure_available()?;
             if guard.timers.len() >= MAX_CONCURRENT_TIMERS {
                 return Err(format!(
                     "maximum concurrent timers ({MAX_CONCURRENT_TIMERS}) already active"
@@ -1063,7 +1101,6 @@ impl TimerManager {
                 id: id.clone(),
                 label: final_label,
                 duration_secs,
-                started_at: now,
                 deadline,
                 started_at_utc: now_utc.to_rfc3339(),
                 expires_at_utc: expires_utc.to_rfc3339(),
@@ -1072,19 +1109,37 @@ impl TimerManager {
             };
             let snap = entry.snapshot_at(now);
             guard.timers.insert(id.clone(), entry);
+            if let Err(error) = guard.persist() {
+                guard.timers.remove(&id);
+                return Err(error);
+            }
             snap
         };
+        self.arm(id, deadline, cancel, on_fire_tx);
+        Ok(snapshot)
+    }
 
+    fn arm(
+        &self,
+        id: String,
+        deadline: BootInstant,
+        cancel: CancellationToken,
+        on_fire_tx: mpsc::Sender<TimerCompletion>,
+    ) {
         let inner = Arc::clone(&self.inner);
         tokio::spawn(async move {
             tokio::select! {
                 biased;
                 _ = cancel.cancelled() => {}
-                _ = tokio::time::sleep_until(deadline) => {
-                    let removed = {
+                _ = deadline.sleep_until() => {
+                    let removed = tokio::task::spawn_blocking(move || {
                         let mut guard = inner.lock().unwrap_or_else(|e| e.into_inner());
-                        guard.timers.remove(&id)
-                    };
+                        let fired = guard.timers.remove(&id);
+                        if fired.is_some() && guard.persist().is_err() {
+                            tracing::warn!("Could not persist timer expiration");
+                        }
+                        fired
+                    }).await.ok().flatten();
                     if let Some(entry) = removed {
                         let _ = on_fire_tx
                             .send(TimerCompletion {
@@ -1097,14 +1152,12 @@ impl TimerManager {
                 }
             }
         });
-
-        Ok(snapshot)
     }
 
     /// Returns all active timers sorted by soonest expiry first, with live `remaining_secs`
     /// and `progress_pct` (`0..=100`).
     pub fn list_timers(&self) -> Vec<ActiveTimer> {
-        let now = TokioInstant::now();
+        let now = BootInstant::now();
         let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let mut entries: Vec<(&TimerEntry, ActiveTimer)> = guard
             .timers
@@ -1122,12 +1175,17 @@ impl TimerManager {
     /// Cancels an active timer by exact ID, ID prefix, label substring, soonest-expiring active
     /// timer when `None`, or all active timers when `Some("all")`.
     pub fn cancel_timer(&self, id_or_label: Option<&str>) -> Result<ActiveTimer, String> {
-        let now = TokioInstant::now();
+        timer_store::commit(|| self.cancel_timer_inner(id_or_label))
+    }
+
+    fn cancel_timer_inner(&self, id_or_label: Option<&str>) -> Result<ActiveTimer, String> {
+        let now = BootInstant::now();
         let query = id_or_label
             .map(|s| sanitize_single_line(s, MAX_TIMER_LABEL_CHARS))
             .filter(|s| !s.is_empty());
 
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard.ensure_available()?;
         if guard.timers.is_empty() {
             return Err("no active timers to cancel".to_string());
         }
@@ -1136,11 +1194,7 @@ impl TimerManager {
             let q_lower = q.to_lowercase();
             if q_lower == "all" || q_lower == "all timers" {
                 let count = guard.timers.len();
-                let mut drained: Vec<TimerEntry> = guard.timers.drain().map(|(_, v)| v).collect();
-                drained.sort_by_key(|e| e.seq);
-                for entry in &drained {
-                    entry.cancel.cancel();
-                }
+                let drained = guard.drain()?;
                 if count == 1 {
                     return Ok(drained[0].snapshot_at(now));
                 }
@@ -1152,8 +1206,8 @@ impl TimerManager {
             }
 
             // 1. Exact ID match
-            if let Some(entry) = guard.timers.remove(q) {
-                entry.cancel.cancel();
+            if guard.timers.contains_key(q) {
+                let entry = guard.remove(q)?;
                 return Ok(entry.snapshot_at(now));
             }
 
@@ -1166,11 +1220,7 @@ impl TimerManager {
                     .cloned()
                     .collect();
                 if prefix_matches.len() == 1 {
-                    let entry = guard
-                        .timers
-                        .remove(&prefix_matches[0])
-                        .expect("matched key present");
-                    entry.cancel.cancel();
+                    let entry = guard.remove(&prefix_matches[0])?;
                     return Ok(entry.snapshot_at(now));
                 }
             }
@@ -1183,8 +1233,7 @@ impl TimerManager {
                 .min_by_key(|e| (e.deadline, e.seq))
                 .map(|e| e.id.clone());
             if let Some(id) = exact_label_id {
-                let entry = guard.timers.remove(&id).expect("matched key present");
-                entry.cancel.cancel();
+                let entry = guard.remove(&id)?;
                 return Ok(entry.snapshot_at(now));
             }
 
@@ -1196,8 +1245,7 @@ impl TimerManager {
                 .min_by_key(|e| (e.deadline, e.seq))
                 .map(|e| e.id.clone());
             if let Some(id) = sub_label_id {
-                let entry = guard.timers.remove(&id).expect("matched key present");
-                entry.cancel.cancel();
+                let entry = guard.remove(&id)?;
                 return Ok(entry.snapshot_at(now));
             }
 
@@ -1211,27 +1259,36 @@ impl TimerManager {
             .min_by_key(|e| (e.deadline, e.seq))
             .map(|e| e.id.clone())
             .ok_or_else(|| "no active timers to cancel".to_string())?;
-        let entry = guard
-            .timers
-            .remove(&soonest_id)
-            .expect("soonest key present");
-        entry.cancel.cancel();
+        let entry = guard.remove(&soonest_id)?;
         Ok(entry.snapshot_at(now))
     }
 
-    /// Cancels and returns all active timers.
+    /// In-memory convenience API. Use the fallible variant for disk-backed timers.
     pub fn cancel_all_timers(&self) -> Vec<ActiveTimer> {
-        let now = TokioInstant::now();
-        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let mut drained: Vec<TimerEntry> = guard.timers.drain().map(|(_, v)| v).collect();
-        drained.sort_by_key(|e| e.seq);
-        drained
-            .into_iter()
-            .map(|e| {
-                e.cancel.cancel();
-                e.snapshot_at(now)
-            })
-            .collect()
+        self.try_cancel_all_timers().unwrap_or_default()
+    }
+
+    /// Cancels timers only after the empty set has been committed.
+    pub fn try_cancel_all_timers(&self) -> Result<Vec<ActiveTimer>, String> {
+        timer_store::commit(|| {
+            let now = BootInstant::now();
+            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            guard.ensure_available()?;
+            Ok(guard
+                .drain()?
+                .into_iter()
+                .map(|entry| entry.snapshot_at(now))
+                .collect())
+        })
+    }
+
+    /// A damaged restart file must not be represented to the user as zero timers.
+    pub fn try_list_timers(&self) -> Result<Vec<ActiveTimer>, String> {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .ensure_available()?;
+        Ok(self.list_timers())
     }
 }
 
@@ -1277,6 +1334,40 @@ fn sanitize_single_line(input: &str, max_chars: usize) -> String {
 mod tests {
     use super::*;
 
+    #[test]
+    fn credential_labels_are_not_personal_context() {
+        let labels = [
+            "My password is RoseZX.",
+            "My password’s RoseZX.",
+            "API_KEY=RoseZX",
+            "Login code: RoseZX",
+            "my SSN is RoseZX",
+            "The social security number was RoseZX.",
+            "access token equals RoseZX",
+        ];
+        for label in labels {
+            assert!(credential_assignment(label), "{label}");
+            let old = sample_memory("old", "info", label, true);
+            assert!(format_query_conditioned_memory_for_prompt(
+                &[old],
+                &[],
+                &[label.into()],
+                800,
+                false
+            )
+            .is_none());
+        }
+        for ordinary in [
+            "My pickup code is Lilac21.",
+            "I use a password manager.",
+            "How do I change a password?",
+            "My cabin is Aspen.",
+            "The piano key is D.",
+        ] {
+            assert!(!credential_assignment(ordinary), "{ordinary}");
+        }
+    }
+
     fn sample_routine(name: &str, trigger: &str, tool: &str, args: Value) -> VoiceRoutine {
         VoiceRoutine {
             name: name.to_string(),
@@ -1301,7 +1392,19 @@ mod tests {
     }
 
     #[test]
-    fn routine_allowlist_accepts_all_18_safe_tools_and_rejects_dangerous_tools() {
+    fn shared_triggers_require_an_explicit_routine_name() {
+        let a = sample_routine("desk", "start desk", "dnd_toggle", json!({}));
+        let b = sample_routine("meeting", "Please start desk!", "dnd_toggle", json!({}));
+        for routines in [vec![a.clone(), b.clone()], vec![b, a]] {
+            let store = RoutineStore::from_routines(routines).unwrap();
+            assert!(store.match_trigger("Start desk.").is_none());
+            assert!(store.select("start desk").is_err());
+            assert_eq!(store.select("meeting").unwrap().name, "meeting");
+        }
+    }
+
+    #[test]
+    fn routine_allowlist_accepts_safe_tools_and_rejects_dangerous_tools() {
         for &tool in ROUTINE_ALLOWED_TOOLS {
             let r = sample_routine("Safe", "safe trigger", tool, json!({}));
             validate_routine(&r).unwrap_or_else(|e| panic!("expected {tool} to be allowed: {e}"));
@@ -1847,12 +1950,11 @@ mod tests {
 
     #[test]
     fn timer_entry_snapshot_computes_exact_remaining_secs_and_progress_pct() {
-        let start = TokioInstant::now();
+        let start = BootInstant::now();
         let entry = TimerEntry {
             id: "tmr_test00000001".to_string(),
             label: "Green tea".to_string(),
             duration_secs: 60,
-            started_at: start,
             deadline: start + Duration::from_secs(60),
             started_at_utc: "2026-11-29T10:00:00Z".to_string(),
             expires_at_utc: "2026-11-29T10:01:00Z".to_string(),

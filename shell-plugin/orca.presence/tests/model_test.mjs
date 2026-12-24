@@ -11,6 +11,31 @@ const modelSrc = fs
 const ctx = vm.createContext({});
 vm.runInContext(modelSrc, ctx);
 
+{
+  const marker = {id: 5, screen: "HEADLESS-1", screen_width: 1280, screen_height: 900,
+    x:110, y:105, width:144, height:40, expires_at_ms:Date.now()+7000};
+  const state = patch => ctx.parseUiState(JSON.stringify({...ctx.defaultState(),
+    control_guide: {...marker, ...patch}})).control_guide;
+  assert.deepEqual(JSON.parse(JSON.stringify(state({label:"Private label"}))),marker);
+  for (const invalid of [{x:-1},{width:1200},{height:0},{screen:"wrong/name"},
+                         {expires_at_ms:10},{expires_at_ms:Date.now()+12000},{id:0}]) {
+    assert.equal(state(invalid),null);
+  }
+}
+
+for (const trigger_mode of ["ptt", "toggle"]) {
+  const manual = ctx.parseUiState(JSON.stringify({
+    ...ctx.defaultState(), state: "listening", trigger_mode, capture_deadline_ms: 32001
+  }));
+  assert.equal(ctx.manualCaptureSeconds(manual, 23001), 9);
+  assert.equal(ctx.manualCaptureSeconds(manual, 31100), 1);
+  assert.equal(ctx.manualCaptureSeconds(manual, 32100), 0);
+  for (const next of [{ state: "speaking" }, { trigger_mode: "wake" }, { live_mic_open: true },
+      { capture_deadline_ms: 0 }, { awaiting_followup: true }]) {
+    assert.equal(ctx.manualCaptureSeconds({ ...manual, ...next }, 2000), -1);
+  }
+}
+
 const draft = "Beta on Friday 👋\nTwo lines, one draft.";
 const threadWire = (post_draft, remaining_ms = 60000) =>
   JSON.stringify({kind: "thread", post_draft, remaining_ms, turns: 2});
@@ -291,6 +316,16 @@ const payload = JSON.stringify({
 
 const parsed = ctx.parseUiState(payload);
 assert.equal(parsed.state, "job_done");
+assert.equal(parsed.wake_phrase, null);
+assert.equal(parsed.wake_full_assistant, false);
+for (const wake_full_assistant of [true, false, "true", 1, null]) {
+  const state = ctx.parseUiState(JSON.stringify({ ...JSON.parse(payload), wake_full_assistant }));
+  assert.equal(state.wake_full_assistant, wake_full_assistant === true);
+}
+for (const wake_phrase of ["hey_orca", "hey_jarvis", malicious, "../secret", 3]) {
+  const snapshot = ctx.parseUiState(JSON.stringify({ ...JSON.parse(payload), wake_phrase }));
+  assert.equal(snapshot.wake_phrase, ["hey_orca", "hey_jarvis"].includes(wake_phrase) ? wake_phrase : null);
+}
 assert.equal(parsed.seq, 42);
 assert.equal(parsed.trigger_mode, "toggle");
 assert.equal(parsed.locality, "local");
@@ -647,12 +682,11 @@ const cbFallback = v11Surface.components[7];
 assert.equal(cbFallback.type, "copy_button");
 assert.equal(cbFallback.style, "secondary", "copy_button rejects non-secondary/ghost style and clamps to secondary");
 
-const copyArgv = ctx.buildCopyArgv("--leading-flag\n\x00\u202Esecond");
-assert.deepEqual(
-  Array.from(copyArgv),
-  ["wl-copy", "--type", "text/plain;charset=utf-8", "--", "--leading-flag\nsecond"],
-);
-assert.equal(ctx.buildCopyArgv("  \n\t "), null);
+const visibleText = "--leading-flag\n€30\t• 🐋\n" + "π".repeat(4097);
+assert.equal(ctx.validCopyText(visibleText), true);
+for (const bad of ["  \n\t ", "x\0y", "x\u202Ey", "\ud800", "\udc00", "a".repeat(65537), null]) {
+  assert.equal(ctx.validCopyText(bad), false);
+}
 
 // All A2UI v1.1 categories accepted cleanly
 for (const cat of [
@@ -737,6 +771,13 @@ assert.equal(stateWithGlanceAndUsage.active_glance.category, "info_card");
 assert.equal(stateWithGlanceAndUsage.usage_summary.today_turns, 24);
 assert.equal(stateWithGlanceAndUsage.usage_summary.today_local_pct, 42);
 assert.equal(stateWithGlanceAndUsage.usage_summary.today_est_cost_usd, 0.014);
+assert.equal(stateWithGlanceAndUsage.usage_summary.cost_note, null);
+for (const cost_note of ["partial", "live_audio_rate"]) {
+  const withNote = ctx.parseUsageSummary({cost_note});
+  assert.equal(withNote.cost_note, cost_note);
+  assert.equal(ctx.isSameUsageSummary(withNote, ctx.defaultUsageSummary()), false);
+}
+assert.equal(ctx.parseUsageSummary({cost_note: malicious}).cost_note, null);
 assert.equal(stateWithGlanceAndUsage.usage_summary.today_tokens, 88120);
 assert.equal(stateWithGlanceAndUsage.usage_summary.active_timers, 2);
 
@@ -1213,11 +1254,14 @@ assert.equal(rendererSrc.includes('nodeType === "metric_tile"'), true, "SurfaceR
 assert.equal(rendererSrc.includes('nodeType === "list_row"'), true, "SurfaceRenderer must render list_row");
 assert.equal(rendererSrc.includes('nodeType === "copy_button"'), true, "SurfaceRenderer must render copy_button");
 assert.equal(rendererSrc.includes("Ui.Button"), true, "SurfaceRenderer copy_button must use themed Ui.Button");
-assert.equal(
-  rendererSrc.includes('Quickshell.execDetached(["wl-copy", "--type", "text/plain;charset=utf-8", "--",'),
-  true,
-  "SurfaceRenderer copy_button must invoke client-side wl-copy with -- separator",
-);
+const writerSrc = fs.readFileSync(path.join(pluginDir, "ClipboardWriter.qml"), "utf8");
+assert.match(writerSrc, /command: \["wl-copy", "--type", "text\/plain;charset=utf-8"\]\s*stdinEnabled: true/);
+assert.match(writerSrc, /write\(worker[.]job[.]text\)/);
+assert.match(writerSrc, /code === 0/);
+assert.match(writerSrc, /interval: 3000/);
+assert.doesNotMatch(writerSrc, /execDetached|execArgv|console[.]/);
+assert.match(rendererSrc, /writer[.]copy\(copyWrap[.]copyText, "surface"\)/);
+assert.doesNotMatch(rendererSrc, /wl-copy|execDetached/);
 assert.match(rendererSrc, /component ReviewText: TextEdit\s*\{\s*textFormat: TextEdit.PlainText\s*readOnly: true/);
 assert.match(rendererSrc, /selectByMouse: root.reviewing/);
 assert.match(rendererSrc, /Keys.forwardTo: root.reviewKeys/, "selection keeps hotkeys and Escape active");
@@ -1326,7 +1370,14 @@ const runnerSrc = fs.readFileSync(path.join(pluginDir, "OrcaCtlRunner.qml"), "ut
 const nowTabSrc = fs.readFileSync(path.join(pluginDir, "NowTab.qml"), "utf8");
 const activityTabSrc = fs.readFileSync(path.join(pluginDir, "ActivityTab.qml"), "utf8");
 const systemTabSrc = fs.readFileSync(path.join(pluginDir, "SystemTab.qml"), "utf8");
+const assistantDesk = fs.readFileSync(path.join(pluginDir, "AssistantDesk.qml"), "utf8");
+const memoryDesk = fs.readFileSync(path.join(pluginDir, "MemoryDesk.qml"), "utf8");
+const privateRequest = fs.readFileSync(path.join(pluginDir, "PrivateRequest.qml"), "utf8");
+const privateEditors = new Set(["AssistantDesk.qml", "MemoryDesk.qml"]);
 const drawerModules = [
+  ["AssistantDesk.qml", assistantDesk],
+  ["MemoryDesk.qml", memoryDesk],
+  ["PrivateRequest.qml", privateRequest],
   ["Panel.qml", panelSrc],
   ["OrcaCtlRunner.qml", runnerSrc],
   ["NowTab.qml", nowTabSrc],
@@ -1582,6 +1633,16 @@ assert.equal(storeSrc.includes("property var fileIndexSummary: null"), true, "St
 assert.equal(storeSrc.includes("Model.isSameFileIndexSummary"), true, "StateStore must diff fileIndexSummary cleanly");
 
 // Ensure modular Drawer files wire the compact File Index status strip cleanly with Quickshell safety invariants
+assert.ok(privateRequest.includes('["orca-ctl", "--json"].concat(job.pending ? job.pending.args : [])'));
+assert.ok(privateRequest.includes("write(job.pending.input)"));
+assert.doesNotMatch(privateRequest, /console\.|clipboardText|execArgv/);
+assert.ok(assistantDesk.includes('["ask", "--no-tts", "--stdin"], prompt.text'));
+assert.ok(memoryDesk.includes('["memory", "ask", review.approval], question.text'));
+assert.ok(memoryDesk.includes('["memory", "forget", selected.id, "--if-updated", selected.updated_ts_utc]'));
+assert.ok(memoryDesk.includes("if (!confirming)"));
+assert.ok(memoryDesk.includes("onEpochChanged"));
+assert.ok(assistantDesk.includes("active: root.memoryOpen"));
+assert.ok(panelSrc.includes("blocked: nowTab.typing"));
 for (const [modName, modSrc] of drawerModules) {
   assert.equal(modSrc.includes("#34d399"), false, `${modName} must use theme color tokens instead of hardcoded #34d399`);
   assert.equal(/#[0-9A-Fa-f]{3,8}\b/.test(modSrc), false, `${modName} must contain zero hardcoded hex colors`);
@@ -1869,6 +1930,9 @@ assert.equal(ctx.canAskTurnAgain(k26State.recent_turns[1]), false);
 assert.equal(ctx.replayTranscriptForTurn(k26State.recent_turns[2]), "", "must refuse to replay privacy-redacted transcript");
 assert.equal(ctx.canAskTurnAgain(k26State.recent_turns[2]), false);
 assert.equal(ctx.buildAskAgainArgv("[redacted in privacy mode]"), null);
+assert.equal(ctx.buildAskAgainArgv("[private request]"), null);
+assert.equal(ctx.canAskTurnAgain({transcript: "[private request]"}), false);
+assert.equal(ctx.copyTextForTurn({transcript: "[private request]"}), "");
 
 assert.equal(ctx.replayTranscriptForTurn(k26State.recent_turns[3]), "What time is it?");
 assert.equal(ctx.canAskTurnAgain(k26State.recent_turns[3]), true);
@@ -1962,7 +2026,7 @@ assert.equal(sanitizedCopyBtnLabel.includes("\u009b"), false, "copy_button Ui.Bu
 assert.equal(sanitizedCopyBtnLabel, "Copy \u2039b\u203Abold\u2039/b\u203A31m");
 assert.equal(
   rendererSrc.includes(
-    "text: Model.sanitizeForSharedUi(copyWrap.copied ? root.copiedLabel : copyWrap.btnLabel, Model.MAX_A2UI_BUTTON_LABEL)",
+    "text: Model.sanitizeForSharedUi(copyWrap.copied ? root.copiedLabel : copyWrap.failed ? root.copyFailedLabel : copyWrap.btnLabel, Model.MAX_A2UI_BUTTON_LABEL)",
   ),
   true,
   "SurfaceRenderer.qml copy_button must pass Ui.Button.text through Model.sanitizeForSharedUi",
@@ -2511,7 +2575,20 @@ assert.equal(systemTabSrc.includes("Model.isSafeGlowMode(mode)"), true, "SystemT
 for (const [modName, modSrc] of drawerModules) {
   assert.equal(modSrc.includes("sh -c"), false, `${modName} must NEVER invoke sh -c`);
   assert.equal(modSrc.includes("bash -c"), false, `${modName} must NEVER invoke bash -c`);
-  assert.equal(/\b(TextInput|TextField|TextEdit|TextArea)\b/.test(modSrc), false, `${modName} must contain ZERO free-text input controls`);
+  assert.doesNotMatch(modSrc, /wl-copy|buildCopyArgv/);
+  if (modName === "MemoryDesk.qml") assert.doesNotMatch(modSrc, /ClipboardWriter|clipboard[.]copy/);
+  if (modName === "AssistantDesk.qml") {
+    assert.equal((modSrc.match(/clipboard[.]copy/g) || []).length, 1);
+    assert.match(modSrc, /onClicked: root[.]copyVisibleText\(\)/);
+    assert.match(modSrc, /!editing && !reading/);
+  }
+  if (privateEditors.has(modName)) {
+    assert.match(modSrc, /textFormat: TextEdit\.PlainText/);
+    assert.doesNotMatch(modSrc, /Process\s*\{|execArgv|console\.|Qt\.openUrlExternally|[.]clipboardText/);
+    assert.match(modSrc, /PrivateRequest/);
+  } else {
+    assert.equal(/\b(TextInput|TextField|TextEdit|TextArea)\b/.test(modSrc), false, `${modName} must contain ZERO free-text input controls`);
+  }
   assert.equal(/\b(api_key|apiKey|API_KEY|GEMINI_API_KEY|OPENAI_API_KEY|ANTHROPIC_API_KEY)\b/.test(modSrc), false, `${modName} must contain ZERO API key fields`);
   assert.equal(/https?:\/\//.test(modSrc), false, `${modName} must contain ZERO hardcoded URLs`);
   assert.equal(modSrc.includes("Text.RichText"), false, `${modName} must NEVER use Text.RichText`);

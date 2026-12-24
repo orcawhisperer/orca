@@ -446,6 +446,46 @@ export function createRpcDispatcher(chromeApi, options = {}) {
   );
   const CONTROLLABLE_WINDOW_TYPES = new Set(["normal", "app"]);
 
+  // Local invalidation times only. No passive tab or URL data is sent to
+  // the daemon. A worker restart, switch back, or a same-millisecond race
+  // must not silently rebind "this page" to the currently visible tab.
+  const clock = options.clock ?? Date.now;
+  let activation = clock();
+  let navigation = activation;
+  let lastWindow;
+  function changedTab() {
+    activation = Math.max(activation, clock());
+  }
+  chromeApi.tabs?.onActivated?.addListener(changedTab);
+  chromeApi.tabs?.onReplaced?.addListener(changedTab);
+  chromeApi.tabs?.onAttached?.addListener(changedTab);
+  chromeApi.windows?.onFocusChanged?.addListener((id) => {
+    // Chromium may emit WINDOW_ID_NONE between windows on Linux.
+    if (id >= 0 && lastWindow !== id) {
+      lastWindow = id;
+      changedTab();
+    }
+  });
+  chromeApi.tabs?.onUpdated?.addListener((_id, changes, tab) => {
+    if (tab?.active && (changes.url !== undefined || changes.status === "loading")) {
+      navigation = Math.max(navigation, clock());
+    }
+  });
+
+  function assertActiveInput(msg, tab) {
+    const since = msg.active_since_ms;
+    if (since === undefined) return;
+    const page = msg.page_since_ms ?? since;
+    if (!Number.isSafeInteger(since) || !Number.isSafeInteger(page) ||
+        since <= activation || page <= navigation || page < since || page > clock() ||
+        (tab && (!tab.active || tab.pendingUrl || (msg.tab_id != null && msg.tab_id !== tab.id)))) {
+      throw new RpcError(
+        ERROR_CODES.user_takeover,
+        "The active tab or page changed. Focus the intended tab and ask again.",
+      );
+    }
+  }
+
   async function resolveTab(tabId) {
     if (tabId !== null && tabId !== undefined) {
       if (!Number.isInteger(tabId) || tabId < 0) {
@@ -1139,6 +1179,17 @@ export function createRpcDispatcher(chromeApi, options = {}) {
     }
 
     try {
+      // Resolve once inside this request. Recheck events after the async
+      // lookup, including a switch away and straight back to the same ID.
+      const guarded = msg.active_since_ms !== undefined;
+      assertActiveInput(msg);
+      const original = guarded ? await resolveTabForControl(null) : null;
+      assertActiveInput(msg, original);
+      const target = async (control = false) => {
+        if (!guarded) return control ? resolveTabForControl(msg.tab_id) : resolveTab(msg.tab_id);
+        assertActiveInput(msg, original);
+        return original;
+      };
       switch (msg.type) {
         case "list_tabs": {
           let tabs = await chromeApi.tabs.query(
@@ -1155,7 +1206,7 @@ export function createRpcDispatcher(chromeApi, options = {}) {
         }
 
         case "get_active_tab": {
-          const tab = await resolveTab(null);
+          const tab = await target();
           return makeOkResponse(id, { tab: serializeTab(tab) });
         }
 
@@ -1197,7 +1248,7 @@ export function createRpcDispatcher(chromeApi, options = {}) {
         }
 
         case "focus_tab": {
-          const tab = await resolveTab(msg.tab_id);
+          const tab = await target();
           const updated = await chromeApi.tabs.update(tab.id, { active: true });
           if (typeof chromeApi.windows?.update === "function") {
             await chromeApi.windows.update(updated.windowId, { focused: true });
@@ -1224,7 +1275,7 @@ export function createRpcDispatcher(chromeApi, options = {}) {
 
         case "navigate": {
           assertAllowedUrl(msg.url, "navigate URL");
-          const tab = await resolveTab(msg.tab_id);
+          const tab = await target();
           const waited = await waitForTabNavigation(tab, msg.url, msg.wait_complete_ms);
           const finalTab = await chromeApi.tabs.get(tab.id);
           const finalUrl = String(finalTab?.url || msg.url);
@@ -1239,7 +1290,7 @@ export function createRpcDispatcher(chromeApi, options = {}) {
         }
 
         case "snapshot": {
-          const tab = await resolveTab(msg.tab_id);
+          const tab = await target();
           const pageData = await runInTab(tab, "snapshot", {
             max_elements: msg.max_elements ?? 200,
             max_text_chars: msg.max_text_chars ?? 6000,
@@ -1272,7 +1323,7 @@ export function createRpcDispatcher(chromeApi, options = {}) {
         }
 
         case "check_fresh": {
-          const tab = await resolveTab(msg.tab_id);
+          const tab = await target();
           const result = await runInTab(tab, "check_fresh", {
             snapshot_epoch: msg.snapshot_epoch,
             origin: msg.origin,
@@ -1287,7 +1338,7 @@ export function createRpcDispatcher(chromeApi, options = {}) {
         }
 
         case "act": {
-          const tab = await resolveTab(msg.tab_id);
+          const tab = await target();
           const out = await runInTab(tab, "act", {
             snapshot_epoch: msg.snapshot_epoch,
             origin: msg.origin,
@@ -1311,8 +1362,24 @@ export function createRpcDispatcher(chromeApi, options = {}) {
           return makeOkResponse(id, out.result);
         }
 
+        case "guide_control": {
+          if (!guarded || !Number.isSafeInteger(msg.tab_id)) {
+            throw new RpcError(ERROR_CODES.invalid_request, "Guide requires the original active tab");
+          }
+          const tab = await target();
+          const result = await runInTab(tab, "guide_control", {
+            guide_id: msg.guide_id, label: msg.label, role: msg.role,
+          });
+          assertActiveInput(msg, tab);
+          return makeOkResponse(id, { ...result, tab_id: Number(tab.id) });
+        }
+        case "clear_guide": {
+          const tab = await target();
+          return makeOkResponse(id, await runInTab(tab, "clear_guide", { guide_id: msg.guide_id }));
+        }
+
         case "show_badges": {
-          const tab = await resolveTab(msg.tab_id);
+          const tab = await target();
           const result = await runInTab(tab, "show_badges", {
             tab_id: Number(tab.id),
             max_elements: msg.max_elements ?? 200,
@@ -1324,13 +1391,13 @@ export function createRpcDispatcher(chromeApi, options = {}) {
         }
 
         case "hide_badges": {
-          const tab = await resolveTab(msg.tab_id);
+          const tab = await target();
           const result = await runInTab(tab, "hide_badges", {});
           return makeOkResponse(id, result);
         }
 
         case "inspect_badge": {
-          const tab = await resolveTab(msg.tab_id);
+          const tab = await target();
           const badgeNum = msg.num ?? msg.badge_num;
           const out = await runInTab(tab, "inspect_badge", {
             tab_id: Number(tab.id),
@@ -1351,7 +1418,7 @@ export function createRpcDispatcher(chromeApi, options = {}) {
         }
 
         case "click_badge": {
-          const tab = await resolveTab(msg.tab_id);
+          const tab = await target();
           const badgeNum = msg.num ?? msg.badge_num;
           const out = await runInTab(tab, "click_badge", {
             num: badgeNum,
@@ -1372,7 +1439,7 @@ export function createRpcDispatcher(chromeApi, options = {}) {
         }
 
         case "set_indicator": {
-          const tab = await resolveTab(msg.tab_id);
+          const tab = await target();
           const result = await runInTab(tab, "set_indicator", {
             active: Boolean(msg.active),
             label: typeof msg.label === "string" ? msg.label : null,
@@ -1396,7 +1463,7 @@ export function createRpcDispatcher(chromeApi, options = {}) {
         }
 
         case "extract_text": {
-          const tab = await resolveTab(msg.tab_id);
+          const tab = await target();
           const rawMaxChars = msg.max_chars;
           let maxChars = 180000;
           if (rawMaxChars !== null && rawMaxChars !== undefined) {
@@ -1448,7 +1515,7 @@ export function createRpcDispatcher(chromeApi, options = {}) {
             safeValue = msg.value;
           }
 
-          const tab = await resolveTab(msg.tab_id);
+          const tab = await target();
           const tabUrl = String(tab.url || "");
           assertAllowedUrl(tabUrl, "tab URL");
           const parsedTabUrl = new URL(tabUrl);
@@ -1608,7 +1675,7 @@ export function createRpcDispatcher(chromeApi, options = {}) {
             );
           }
 
-          const tab = await resolveTabForControl(msg.tab_id);
+          const tab = await target(true);
           const tabUrl = String(tab.url || "");
 
           switch (action) {
@@ -1661,6 +1728,7 @@ export function createRpcDispatcher(chromeApi, options = {}) {
                 );
               }
               const closedOrigin = safeTabOrigin(effectiveUrl);
+              assertActiveInput(msg, tab);
               await chromeApi.tabs.remove(tab.id);
               let remainingTabs = 0;
               try {
@@ -1704,6 +1772,7 @@ export function createRpcDispatcher(chromeApi, options = {}) {
                   `chrome.tabs.${apiName} API is unavailable`,
                 );
               }
+              assertActiveInput(msg, tab);
               const nav = await waitForHistoryNavigation(tab, action, (tid) =>
                 chromeApi.tabs[apiName](tid),
               );

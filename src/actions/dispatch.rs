@@ -10,7 +10,8 @@ use tracing::warn;
 use crate::brain::BrainProvider;
 use crate::os_tools::{
     exec_audio_device, exec_bluetooth_control, exec_monitor_control, exec_omarchy_utility,
-    exec_system_inspect, exec_system_suspend, exec_window_arrange, exec_write_clipboard,
+    exec_reminder_list, exec_reminder_set, exec_system_inspect, exec_system_suspend,
+    exec_window_arrange, exec_write_clipboard,
 };
 use crate::tool_policy::{
     is_risk_allowed_for_origin, lookup_tool, tool_risk, ActionError, InteractivePolicyChallenge,
@@ -21,10 +22,9 @@ use crate::types::{GeminiConfig, RiskClass, RuntimeMode, ToolCall, ToolOrigin, T
 use super::browser_exec::{exec_browser_tool, BrowserExecContext};
 use super::desktop::{
     exec_brightness_adjust, exec_close_video_player, exec_dnd_toggle, exec_get_desktop_status,
-    exec_launch_app, exec_media_control, exec_mic_mute_toggle, exec_nightlight_toggle,
-    exec_open_url, exec_read_clipboard, exec_reminder_list, exec_reminder_set,
-    exec_screenshot_take, exec_system_lock, exec_theme_set, exec_volume_adjust,
-    exec_volume_mute_toggle, exec_window_close_active, exec_window_focus_app,
+    exec_launch_app, exec_media_control, exec_mute, exec_nightlight_toggle, exec_open_url,
+    exec_read_clipboard, exec_screenshot_take, exec_system_lock, exec_theme_set,
+    exec_volume_adjust, exec_window_close_active, exec_window_focus_app,
     exec_window_move_workspace, exec_window_press_escape, exec_window_toggle_fullscreen,
     exec_workspace_layout_toggle, exec_workspace_switch,
 };
@@ -42,6 +42,8 @@ pub(super) struct DesktopStatusPrivacy {
 }
 
 struct DesktopExecCtx<'a> {
+    focus: Option<&'a crate::context::FocusTarget>,
+    output_sink: Option<&'a str>,
     browser: Option<&'a dyn super::BrowserToolBackend>,
     jobs: Option<&'a crate::types::JobsConfig>,
     privacy_mode: bool,
@@ -141,7 +143,46 @@ impl ActionExecutor {
             };
         }
 
+        if origin == ToolOrigin::Llm && call.name.starts_with("memory_") {
+            return ToolResult {
+                name: call.name.clone(),
+                args: json!({"redacted":true}),
+                risk,
+                ok: false,
+                exec_ms: 0,
+                data: None,
+                summary: if self.memory_privacy_mode {
+                    "Personal memory is unavailable to models in privacy mode."
+                } else {
+                    "Personal memory is managed directly by the user. No change was made."
+                }
+                .into(),
+            };
+        }
+
+        let bound;
+        let call = match llm_policy.filter(|p| origin == ToolOrigin::Llm && p.is_request_scoped()) {
+            Some(policy) => {
+                bound = match super::intent::bind(call, policy) {
+                    Ok(value) => value,
+                    Err(reason) => {
+                        return ToolResult {
+                            name: call.name.clone(),
+                            args: json!({"redacted":true}),
+                            risk,
+                            ok: false,
+                            exec_ms: 0,
+                            summary: reason.to_string(),
+                            data: Some(json!({"refused":"intent"})),
+                        }
+                    }
+                };
+                &bound
+            }
+            None => call,
+        };
         let mut post_read_approved_tab_id: Option<i64> = None;
+        let mut approved_browser_step = false;
         if origin == ToolOrigin::Llm {
             if let Some(policy) = llm_policy {
                 if let Err(reason) = policy.check_tool_call(call) {
@@ -239,6 +280,7 @@ impl ActionExecutor {
                                     };
                                 }
                                 policy.record_post_content_browser_approval();
+                                approved_browser_step = true;
                                 post_read_approved_tab_id = tab_id;
                             }
                         },
@@ -304,6 +346,90 @@ impl ActionExecutor {
         if cancel.is_cancelled() {
             return cancelled();
         }
+        // A fresh, exact approval is itself one new authorization. Never
+        // infer permission from a remembered host or an earlier approval.
+        if origin == ToolOrigin::Llm
+            && !approved_browser_step
+            && (!self.dry_run || llm_policy.is_some_and(LlmTurnPolicy::is_request_scoped))
+        {
+            if let Err(reason) = super::intent::claim(call, llm_policy) {
+                return ToolResult {
+                    name: call.name.clone(),
+                    args: json!({"redacted":true}),
+                    risk,
+                    ok: false,
+                    exec_ms: 0,
+                    summary: reason.to_string(),
+                    data: Some(
+                        json!({"refused":if reason==super::intent::DUPLICATE {"duplicate"}else{"intent"}}),
+                    ),
+                };
+            }
+        }
+        // The policy may be checked more than once by planners. Consume the
+        // single image allowance only at dispatch, including parallel calls.
+        if call.name == "screen_inspect"
+            && origin == ToolOrigin::Llm
+            && !self.screen_inspect_privacy_mode
+            && self.current_runtime_mode() != RuntimeMode::Local
+            && (!llm_policy.is_some_and(LlmTurnPolicy::begin_screen_capture)
+                || self.focus.is_none())
+        {
+            return ToolResult {
+                name: call.name.clone(),
+                args: call.args.clone(),
+                risk,
+                ok: false,
+                exec_ms: 0,
+                summary: "Screen capture requires a fresh request and a verified target.".into(),
+                data: None,
+            };
+        }
+        // Even when a model pins the result of a read, "this tab" must
+        // still be the one that was active when input began. Only direct,
+        // user-selected destinations are independent of that focus.
+        let targeted_browser =
+            entry.backend == ToolBackend::Browser || call.name == "close_video_player";
+        let independent = match call.name.as_str() {
+            "browser_list_tabs" | "browser_switch_tab" => true,
+            "browser_act" => call.args["new_tab"] == true,
+            "browser_media" => call.args["tab_query"]
+                .as_str()
+                .is_some_and(|s| !s.trim().is_empty()),
+            _ => false,
+        };
+        if !self.dry_run && entry.backend == ToolBackend::Browser && !independent {
+            if let Some(focus) = &self.focus {
+                if !focus.browser_current().await {
+                    return ToolResult {
+                        name: call.name.clone(),
+                        args: call.args.clone(),
+                        risk,
+                        ok: false,
+                        exec_ms: 0,
+                        summary: crate::context::BROWSER_CHANGED.into(),
+                        data: None,
+                    };
+                }
+            }
+        }
+        let scoped_browser = self
+            .browser_backend
+            .as_ref()
+            .filter(|_| targeted_browser)
+            .and_then(|backend| {
+                backend.for_input(
+                    if independent {
+                        None
+                    } else {
+                        self.input_started_ms()
+                    },
+                    cancel,
+                )
+            });
+        let browser = scoped_browser
+            .as_deref()
+            .or(self.browser_backend.as_deref());
         let res = if self.dry_run {
             execute_tool_dry_run(call, entry)
         } else {
@@ -323,7 +449,7 @@ impl ActionExecutor {
                     exec_browser_tool(
                         call,
                         entry,
-                        self.browser_backend.as_deref(),
+                        browser,
                         BrowserExecContext {
                             origin,
                             llm_policy,
@@ -353,8 +479,8 @@ impl ActionExecutor {
                             wrap_untrusted_title: false,
                         },
                         ToolOrigin::Llm => DesktopStatusPrivacy {
-                            send_window_title: self.send_window_title,
-                            send_open_apps: self.send_open_apps,
+                            send_window_title: !self.privacy_mode && self.send_window_title,
+                            send_open_apps: !self.privacy_mode && self.send_open_apps,
                             wrap_untrusted_title: true,
                         },
                     };
@@ -366,7 +492,9 @@ impl ActionExecutor {
                         .map(|lock| Arc::clone(&*lock.read().unwrap_or_else(|e| e.into_inner())));
 
                     let exec_ctx = DesktopExecCtx {
-                        browser: self.browser_backend.as_deref(),
+                        focus: self.focus.as_ref(),
+                        output_sink: self.output_sink.as_deref(),
+                        browser,
                         jobs: self.jobs_cfg.as_ref(),
                         privacy_mode: self.privacy_mode,
                         screen_inspect_privacy_mode: self.screen_inspect_privacy_mode,
@@ -375,7 +503,7 @@ impl ActionExecutor {
                         brain_provider: active_brain.as_deref(),
                         ctx_privacy,
                     };
-                    execute_tool_internal(call, &exec_ctx, cancel).await
+                    Box::pin(execute_tool_internal(call, &exec_ctx, cancel)).await
                 }
             }
         };
@@ -421,6 +549,8 @@ pub async fn execute_tool(call: &ToolCall) -> ToolResult {
 pub async fn execute_tool_with_privacy(call: &ToolCall, privacy_mode: bool) -> ToolResult {
     let cancel = CancellationToken::new();
     let exec_ctx = DesktopExecCtx {
+        focus: None,
+        output_sink: None,
         browser: None,
         jobs: None,
         privacy_mode,
@@ -467,12 +597,42 @@ async fn execute_tool_internal(
         };
     }
 
+    if matches!(
+        entry.name,
+        "close_video_player" | "screen_inspect" | "screenshot_take"
+    ) {
+        if let Some(focus) = ctx.focus {
+            if !focus.current().await {
+                return ToolResult {
+                    name: call.name.clone(),
+                    args: call.args.clone(),
+                    risk,
+                    ok: false,
+                    exec_ms: start.elapsed().as_millis() as i64,
+                    summary: crate::context::FOCUS_CHANGED.into(),
+                    data: None,
+                };
+            }
+        }
+    }
+    if cancel.is_cancelled() {
+        return ToolResult {
+            name: call.name.clone(),
+            args: call.args.clone(),
+            risk,
+            ok: false,
+            exec_ms: start.elapsed().as_millis() as i64,
+            summary: "Cancelled.".into(),
+            data: None,
+        };
+    }
+
     let outcome = match entry.name {
-        "workspace_switch" => exec_workspace_switch(&call.args).await,
-        "window_move_workspace" => exec_window_move_workspace(&call.args).await,
-        "window_focus_app" => exec_window_focus_app(&call.args).await,
-        "window_close_active" => exec_window_close_active(cancel).await,
-        "window_press_escape" => exec_window_press_escape(cancel).await,
+        "workspace_switch" => exec_workspace_switch(&call.args, cancel).await,
+        "window_move_workspace" => exec_window_move_workspace(&call.args, ctx.focus, cancel).await,
+        "window_focus_app" => exec_window_focus_app(&call.args, cancel).await,
+        "window_close_active" => exec_window_close_active(ctx.focus, cancel).await,
+        "window_press_escape" => exec_window_press_escape(ctx.focus, cancel).await,
         "close_video_player" => {
             let focused = crate::context::read_desktop_context().await;
             let class = focused.active_window_class.as_deref().unwrap_or_default();
@@ -488,26 +648,28 @@ async fn execute_tool_internal(
             } else if youtube || call.args["tab"] == true {
                 Err("Bring the video tab to the front first.".into())
             } else {
-                exec_close_video_player(cancel).await
+                exec_close_video_player(ctx.focus, cancel).await
             }
         }
-        "window_toggle_fullscreen" => exec_window_toggle_fullscreen(&call.args).await,
-        "workspace_layout_toggle" => exec_workspace_layout_toggle().await,
-        "volume_adjust" => exec_volume_adjust(&call.args).await,
-        "volume_mute_toggle" => exec_volume_mute_toggle(&call.args).await,
-        "mic_mute_toggle" => exec_mic_mute_toggle().await,
-        "brightness_adjust" => exec_brightness_adjust(&call.args).await,
-        "media_control" => exec_media_control(&call.args).await,
-        "nightlight_toggle" => exec_nightlight_toggle().await,
-        "dnd_toggle" => exec_dnd_toggle().await,
-        "theme_set" => exec_theme_set(&call.args).await,
-        "reminder_set" => exec_reminder_set(&call.args).await,
+        "window_toggle_fullscreen" => {
+            exec_window_toggle_fullscreen(&call.args, ctx.focus, cancel).await
+        }
+        "workspace_layout_toggle" => exec_workspace_layout_toggle(ctx.focus, cancel).await,
+        "volume_adjust" => exec_volume_adjust(&call.args, ctx.output_sink, cancel).await,
+        "volume_mute_toggle" => exec_mute(&call.args, false, cancel).await,
+        "mic_mute_toggle" => exec_mute(&call.args, true, cancel).await,
+        "brightness_adjust" => exec_brightness_adjust(&call.args, ctx.focus, cancel).await,
+        "media_control" => exec_media_control(&call.args, cancel).await,
+        "nightlight_toggle" => exec_nightlight_toggle(&call.args, cancel).await,
+        "dnd_toggle" => exec_dnd_toggle(&call.args, cancel).await,
+        "theme_set" => exec_theme_set(&call.args, cancel).await,
+        "reminder_set" => exec_reminder_set(&call.args, cancel).await,
         "reminder_list" => exec_reminder_list().await,
         "screenshot_take" => exec_screenshot_take(&call.args).await,
         "launch_app" => exec_launch_app(&call.args).await,
         "project_open" => super::desktop::exec_project_open(&call.args, ctx.jobs).await,
         "open_url" => exec_open_url(&call.args).await,
-        "system_lock" => exec_system_lock().await,
+        "system_lock" => exec_system_lock(cancel).await,
         "get_desktop_status" => exec_get_desktop_status(&call.args, ctx.ctx_privacy).await,
         "read_clipboard" => exec_read_clipboard(ctx.privacy_mode).await,
         "monitor_control" => exec_monitor_control(&call.args).await,
@@ -519,14 +681,15 @@ async fn execute_tool_internal(
         "write_clipboard" => exec_write_clipboard(&call.args).await,
         "system_inspect" => exec_system_inspect(&call.args).await,
         "screen_inspect" => {
-            exec_screen_inspect_tool(
+            Box::pin(exec_screen_inspect_tool(
                 &call.args,
                 ctx.brain_provider,
                 ctx.gemini_cfg,
                 ctx.screen_inspect_privacy_mode,
                 ctx.runtime_mode,
                 cancel,
-            )
+                ctx.focus,
+            ))
             .await
         }
         "web_search" => {
@@ -590,6 +753,17 @@ pub fn redact_tool_result_for_ledger(result: &ToolResult) -> ToolResult {
         // Note: `file_index_status` exposes strictly aggregate counts & progress (zero filenames)
         // and is intentionally safe without redaction under `privacy_mode`.
         "file_find" | "file_open" | "file_preview" => redact_file_tool_result(result),
+        "reminder_set" => ToolResult {
+            args: json!({"redacted": true}),
+            summary: if result.ok {
+                "Reminder scheduled."
+            } else {
+                "Reminder unconfirmed."
+            }
+            .into(),
+            data: None,
+            ..result.clone()
+        },
         "routine_run" => redact_routine_run_result(result),
         _ => result.clone(),
     }

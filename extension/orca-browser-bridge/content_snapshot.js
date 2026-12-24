@@ -31,6 +31,7 @@ export async function executeOrcaPageCommand(command, payload = {}, targetDocume
   };
 
   const BADGE_ROOT_ID = "orca-voice-badges-root";
+  const GUIDE_ROOT_ID = "orca-page-guide";
   const INDICATOR_ROOT_ID = "orca-active-indicator-root";
   const INDICATOR_WATCHDOG_MS = 15000;
   const MAX_SHADOW_DEPTH = 8;
@@ -203,7 +204,7 @@ export async function executeOrcaPageCommand(command, payload = {}, targetDocume
     if (typeof id !== "string" || !id || id.length > 64) return;
     if (state.watch?.id === id && state.watch.taken) return;
     state.watch?.stop();
-    const types = ["pointerdown", "keydown", "wheel"];
+    const types = ["pointermove", "pointerdown", "keydown", "wheel"];
     const watch = { id, taken: false, stop };
     state.watch = watch;
     const timer = setTimeout(takeover, 120000);
@@ -346,7 +347,7 @@ export async function executeOrcaPageCommand(command, payload = {}, targetDocume
 
   function isOrcaOverlayHost(el) {
     if (!el || el.nodeType !== 1) return false;
-    return el.id === BADGE_ROOT_ID || el.id === INDICATOR_ROOT_ID;
+    return el.id === BADGE_ROOT_ID || el.id === INDICATOR_ROOT_ID || el.id === GUIDE_ROOT_ID;
   }
 
   function parentElementDeep(el) {
@@ -4182,6 +4183,101 @@ export async function executeOrcaPageCommand(command, payload = {}, targetDocume
 
   if (command === "media_control") {
     return mediaControlInternal(payload);
+  }
+
+  // Guide mode returns a status only. It never moves the cursor, scrolls,
+  // reads a field value, or dispatches an input event. Keep the marker
+  // independent of the handles used for actions and numbered badges.
+  function guideControl({ guide_id, label, role }) {
+    const result = (status) => ({ guide_id, status });
+    if (typeof guide_id !== "string" || !/^[0-9a-f-]{36}$/.test(guide_id) ||
+        typeof label !== "string" || !label.trim() || label.length > 192 ||
+        (role != null && !INTERACTIVE_ROLES.has(role))) {
+      return result("blocked");
+    }
+    state.guide?.stop();
+    if (doc.hidden || !doc.hasFocus?.()) return result("blocked");
+
+    const scope = collectElements(doc, MAX_SHADOW_DEPTH, 12001);
+    if (scope.length > 12000) return result("blocked");
+    const normalize = (s) => normWs(s).replace(/’/g, "'").toLowerCase();
+    const expected = normalize(label);
+    const view = () => ({ w: win.innerWidth, h: win.innerHeight });
+    const matches = (el, kind) => {
+      if (!kind || !safe(el) || !isVisibleElement(el)) return false;
+      if (role && role !== kind && !(role === "textbox" && kind === "searchbox")) return false;
+      return normalize(accessibleName(el, kind)) === expected;
+    };
+    let found;
+    for (const el of scope) {
+      const kind = getRole(el);
+      if (!matches(el, kind)) continue;
+      const box = getRectMetrics(el);
+      if (!isCenterInViewport(box, view())) continue;
+      if (found) return result("multiple");
+      found = { el, kind, box };
+    }
+    if (!found) return result("missing");
+    const { el, kind, box } = found;
+    if (isDisabled(el) || !checkOcclusion(el, box)) return result("blocked");
+    const url = loc.href;
+    const host = doc.createElement("div");
+    host.id = GUIDE_ROOT_ID;
+    host.setAttribute("aria-hidden", "true");
+    const css = {
+      all: "initial", position: "fixed", "pointer-events": "none",
+      "z-index": "2147483647", display: "block", visibility: "visible",
+      left: box.x - 5 + "px", top: box.y - 5 + "px",
+      width: box.w + 10 + "px", height: box.h + 10 + "px",
+    };
+    for (const [prop, value] of Object.entries(css)) host.style.setProperty(prop, value, "important");
+    const shadow = host.attachShadow({ mode: "closed" });
+    const ring = doc.createElement("div");
+    ring.style.cssText = "position:absolute;inset:0;box-sizing:border-box;pointer-events:none;" +
+      "border:3px solid #41efcb;border-radius:10px;box-shadow:0 0 0 2px #102923,0 3px 14px #06251d55";
+    shadow.appendChild(ring);
+
+    // A redraw, changed accessible name or occluding dialog invalidates the
+    // pointer. Don't chase a replacement across a moving page.
+    const events = ["keydown", "pointerdown", "wheel", "scroll", "resize", "blur", "pagehide"];
+    let expiry, poll;
+    function stop() {
+      if (state.guide?.id !== guide_id) return;
+      state.guide = null;
+      clearTimeout(expiry);
+      clearInterval(poll);
+      for (const name of events) win.removeEventListener(name, stop, true);
+      doc.removeEventListener("visibilitychange", stop, true);
+      host.remove();
+    }
+    function current() {
+      const live = getRectMetrics(el);
+      const marker = getRectMetrics(host);
+      return loc.href === url && host.isConnected && doc.hasFocus() &&
+        getRole(el) === kind && matches(el, kind) && !isDisabled(el) &&
+        isCenterInViewport(live, view()) && checkOcclusion(el, live) &&
+        ["x","y","w","h"].every(k => Math.abs(live[k] - box[k]) < 1) &&
+        marker && Math.abs(marker.cx - box.cx) < 1 && Math.abs(marker.cy - box.cy) < 1;
+    }
+    state.guide = { id: guide_id, stop };
+    expiry = setTimeout(stop, 8000);
+    (doc.body ?? doc.documentElement).appendChild(host);
+    for (const name of events) win.addEventListener(name, stop, true);
+    doc.addEventListener("visibilitychange", stop, true);
+    if (!current()) {
+      stop();
+      return result("blocked");
+    }
+    poll = setInterval(() => { if (!current()) stop(); }, 100);
+    return result("shown");
+  }
+
+  if (command === "guide_control") {
+    return guideControl(payload);
+  }
+  if (command === "clear_guide") {
+    if (state.guide?.id === payload?.guide_id) state.guide?.stop();
+    return { cleared: true };
   }
 
   if (command === "show_badges") {

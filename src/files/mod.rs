@@ -687,6 +687,15 @@ impl FileIndex {
         configure_sqlite_connection(&writer)?;
         writer.execute_batch(FILE_INDEX_SCHEMA)?;
         migrate_file_index_schema(&mut writer)?;
+        // A file indexed on a previous run may now hold a provider key.
+        // Drop cached rows and their dependent snippets/embeddings before
+        // serving any queries, even if background reconciliation is off.
+        for path in crate::proc::protected_files() {
+            writer.execute(
+                "DELETE FROM files WHERE path = ?1",
+                [path.to_string_lossy().as_ref()],
+            )?;
+        }
         if !config.index_document_text {
             let tx = writer.transaction()?;
             tx.execute("DELETE FROM file_snippets", [])?;

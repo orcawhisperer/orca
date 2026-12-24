@@ -21,7 +21,7 @@ use crate::types::{RuntimeMode, ToolResult};
 use super::protocol::{
     BidiClientMessage, BidiContextUpdate, BidiFunctionResponse, BidiRealtimeInput,
     BidiServerContent, BidiServerMessage, BidiToolResponse, FunctionResponseScheduling,
-    LiveFunctionCall, LiveThinkingLevel,
+    LiveFunctionCall, LiveThinkingLevel, LiveUsageMetadata,
 };
 
 /// Lifecycle state of a [`LiveSessionMachine`].
@@ -62,8 +62,7 @@ pub struct CompletedLiveTurn {
     pub user_transcript: String,
     pub assistant_transcript: String,
     pub tool_results: Vec<ToolResult>,
-    pub prompt_tokens: Option<i64>,
-    pub completion_tokens: Option<i64>,
+    pub usage: LiveUsageMetadata,
     pub interrupted: bool,
 }
 
@@ -136,8 +135,7 @@ pub struct LiveSessionMachine {
     assistant_transcript_buf: String,
     model_text_fallback_buf: String,
     tools_used_this_turn: Vec<ToolResult>,
-    turn_prompt_tokens: Option<i64>,
-    turn_completion_tokens: Option<i64>,
+    turn_usage: LiveUsageMetadata,
     last_activity_at: Instant,
     last_context_summary: Option<String>,
     turns_completed: u32,
@@ -167,8 +165,7 @@ impl LiveSessionMachine {
             assistant_transcript_buf: String::new(),
             model_text_fallback_buf: String::new(),
             tools_used_this_turn: Vec::new(),
-            turn_prompt_tokens: None,
-            turn_completion_tokens: None,
+            turn_usage: LiveUsageMetadata::default(),
             last_activity_at: now,
             last_context_summary: None,
             turns_completed: 0,
@@ -326,12 +323,7 @@ impl LiveSessionMachine {
                 self.begin_close(LiveCloseReason::GoAway { time_left }, true)
             }
             BidiServerMessage::UsageMetadata(usage) => {
-                if usage.prompt_tokens.is_some() {
-                    self.turn_prompt_tokens = usage.prompt_tokens;
-                }
-                if usage.completion_tokens.is_some() {
-                    self.turn_completion_tokens = usage.completion_tokens;
-                }
+                self.turn_usage.update(usage);
                 Vec::new()
             }
         }
@@ -427,8 +419,7 @@ impl LiveSessionMachine {
                 fallback_tx
             };
             let mut tool_results = std::mem::take(&mut self.tools_used_this_turn);
-            let mut prompt_tokens = self.turn_prompt_tokens.take();
-            let mut completion_tokens = self.turn_completion_tokens.take();
+            let mut usage = std::mem::take(&mut self.turn_usage);
 
             // Live may report input, tool completions and the spoken answer
             // in separate turnComplete messages. Never close on the input alone.
@@ -446,8 +437,8 @@ impl LiveSessionMachine {
                     }
                     previous.tool_results.append(&mut tool_results);
                     tool_results = previous.tool_results;
-                    prompt_tokens = prompt_tokens.or(previous.prompt_tokens);
-                    completion_tokens = completion_tokens.or(previous.completion_tokens);
+                    previous.usage.include_generation(usage);
+                    usage = previous.usage;
                 }
             }
             if !user_transcript.is_empty() {
@@ -481,8 +472,7 @@ impl LiveSessionMachine {
                     user_transcript: user_transcript.clone(),
                     assistant_transcript,
                     tool_results,
-                    prompt_tokens,
-                    completion_tokens,
+                    usage,
                     interrupted,
                 };
                 if !answered && !interrupted && switch.is_none() && !disable && !exit {

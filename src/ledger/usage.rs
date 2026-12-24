@@ -12,10 +12,10 @@ use crate::codec::scrub_text_for_training;
 
 use super::{
     sanitize_ledger_text, ts_is_at_or_after, ApiUsageRecord, HarnessUsageRow, Ledger, LedgerError,
-    ModelTokenUsage, RawUsageSnapshot, ReflexCandidate, API_USAGE_KIND_BRAIN,
-    API_USAGE_KIND_CRASH_TRIAGE, API_USAGE_KIND_GEMINI_DECISION, API_USAGE_KIND_GEMINI_FLASH,
-    API_USAGE_KIND_SCREEN_INSPECT, API_USAGE_KIND_WEB_SEARCH, REFLEX_CANDIDATE_MIN_COUNT,
-    VALID_API_USAGE_KINDS,
+    ModelTokenUsage, RawUsageSnapshot, ReflexCandidate, API_USAGE_KIND_ASSISTANT,
+    API_USAGE_KIND_BRAIN, API_USAGE_KIND_CRASH_TRIAGE, API_USAGE_KIND_GEMINI_DECISION,
+    API_USAGE_KIND_GEMINI_FLASH, API_USAGE_KIND_SCREEN_INSPECT, API_USAGE_KIND_WEB_SEARCH,
+    REFLEX_CANDIDATE_MIN_COUNT, VALID_API_USAGE_KINDS,
 };
 
 struct UsageWindow<'a> {
@@ -45,6 +45,19 @@ impl<'a> UsageWindow<'a> {
     }
 }
 
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct ModelPeriod {
+    id: String,
+    discounted: bool,
+}
+
+impl ModelPeriod {
+    fn new(id: String, timestamp: &str) -> Self {
+        let discounted = crate::types::discounted_flash_rate(&id, timestamp);
+        Self { id, discounted }
+    }
+}
+
 #[derive(Clone, Copy, Default)]
 struct ModelUsageAccum {
     prompt_tokens: u64,
@@ -64,8 +77,8 @@ struct ReflexAccum {
 
 #[derive(Default)]
 struct TurnsUsageAccum {
-    turns_flash_tokens: HashMap<String, ModelUsageAccum>,
-    turns_decision_tokens: HashMap<String, ModelUsageAccum>,
+    turns_flash_tokens: HashMap<ModelPeriod, ModelUsageAccum>,
+    turns_decision_tokens: HashMap<ModelPeriod, ModelUsageAccum>,
     tool_map: HashMap<String, u64>,
     turns_with_decision: u64,
     turns_effective_web_searches: u64,
@@ -75,22 +88,22 @@ struct TurnsUsageAccum {
 
 #[derive(Default)]
 struct ApiUsageAccum {
-    api_flash_tokens: HashMap<String, (u64, u64)>,
-    api_decision_tokens: HashMap<String, (u64, u64)>,
-    extra_api_tokens: HashMap<String, (u64, u64)>,
+    api_flash_tokens: HashMap<ModelPeriod, (u64, u64)>,
+    api_decision_tokens: HashMap<ModelPeriod, (u64, u64)>,
+    extra_api_tokens: HashMap<ModelPeriod, (u64, u64)>,
     api_decision_calls: u64,
     api_web_search_calls: u64,
     api_screen_inspect_calls: u64,
     api_crash_triage_calls: u64,
     has_screen_inspect_tokens: bool,
+    missing_assistant_usage: bool,
     api_decision_latencies: Vec<i64>,
 }
 
 impl Ledger {
     /// Records a single cloud API usage event in the `api_usage` table using the current UTC time.
     ///
-    /// Valid `kind` values: `"brain"`, `"gemini_flash"`, `"gemini_decision"`, `"web_search"`,
-    /// `"screen_inspect"`, `"crash_triage"`.
+    /// Supported categories are listed in [`super::VALID_API_USAGE_KINDS`].
     pub fn record_api_usage(
         &self,
         kind: &str,
@@ -221,6 +234,7 @@ impl Ledger {
             .max(turns_acc.tool_screen_inspect_calls);
         snap.crash_triage_calls = api_acc.api_crash_triage_calls;
         snap.has_screen_inspect_tokens = api_acc.has_screen_inspect_tokens;
+        snap.missing_cloud_usage |= api_acc.missing_assistant_usage;
         if snap.decision_ms.is_empty() && !api_acc.api_decision_latencies.is_empty() {
             snap.decision_ms = api_acc.api_decision_latencies;
         }
@@ -230,6 +244,7 @@ impl Ledger {
             &api_acc.api_flash_tokens,
             &api_acc.api_decision_tokens,
             api_acc.extra_api_tokens,
+            &mut snap.discounted_tokens,
         );
         snap.tokens_by_model = tokens_by_model;
         snap.has_decision_tokens = has_decision_tokens;
@@ -264,7 +279,7 @@ fn aggregate_turns_usage(
             tool_calls_json, transcript_raw, reply_text,
             latency_asr_ms, latency_route_ms, latency_exec_ms, latency_ttfa_ms, latency_total_ms,
             barge_in_interrupted, user_feedback, decision_json, decision_ms,
-            COALESCE(cache_read_tokens, 0), COALESCE(cache_creation_tokens, 0), COALESCE(web_search_requests, 0)
+            COALESCE(cache_read_tokens, 0), COALESCE(cache_creation_tokens, 0), COALESCE(web_search_requests, 0), live_token_counts
         FROM turns
         WHERE ts_utc >= ?1
         "#
@@ -275,7 +290,7 @@ fn aggregate_turns_usage(
             tool_calls_json, transcript_raw, reply_text,
             latency_asr_ms, latency_route_ms, latency_exec_ms, latency_ttfa_ms, latency_total_ms,
             barge_in_interrupted, user_feedback, decision_json, decision_ms,
-            COALESCE(cache_read_tokens, 0), COALESCE(cache_creation_tokens, 0), COALESCE(web_search_requests, 0)
+            COALESCE(cache_read_tokens, 0), COALESCE(cache_creation_tokens, 0), COALESCE(web_search_requests, 0), live_token_counts
         FROM turns
         "#
     };
@@ -310,6 +325,11 @@ fn aggregate_turns_usage(
         let model_opt: Option<String> = row.get(2)?;
         let prompt_opt: Option<i64> = row.get(3)?;
         let comp_opt: Option<i64> = row.get(4)?;
+        if matches!(route.as_str(), "brain" | "gemini_flash")
+            && (prompt_opt.is_none() || comp_opt.is_none())
+        {
+            snap.missing_cloud_usage = true;
+        }
         let pt = prompt_opt.unwrap_or(0).max(0) as u64;
         let ct = comp_opt.unwrap_or(0).max(0) as u64;
         let cr = row.get::<_, i64>(17)?.max(0);
@@ -336,12 +356,26 @@ fn aggregate_turns_usage(
             } else {
                 model_key
             };
+            if let Some(counts) = row.get::<_, Option<String>>(20)? {
+                if let Ok(breakdown) =
+                    serde_json::from_str::<crate::types::LiveTokenBreakdown>(&counts)
+                {
+                    if breakdown.input_count() <= pt && breakdown.output_count() <= ct {
+                        snap.live_tokens
+                            .entry(model_key.clone())
+                            .or_default()
+                            .accumulate(breakdown);
+                    }
+                }
+            }
             let target_map = if is_t0_5_decision {
                 &mut acc.turns_decision_tokens
             } else {
                 &mut acc.turns_flash_tokens
             };
-            let entry = target_map.entry(model_key).or_default();
+            let entry = target_map
+                .entry(ModelPeriod::new(model_key, &ts_raw))
+                .or_default();
             entry.prompt_tokens = entry.prompt_tokens.saturating_add(pt);
             entry.completion_tokens = entry.completion_tokens.saturating_add(ct);
             entry.cache_read_tokens = entry.cache_read_tokens.saturating_add(cr);
@@ -454,9 +488,10 @@ fn aggregate_api_usage(api_rows: Vec<ApiUsageRecord>) -> ApiUsageAccum {
     for row in api_rows {
         let pt = row.prompt_tokens.max(0) as u64;
         let ct = row.completion_tokens.max(0) as u64;
+        let model = ModelPeriod::new(row.model_id, &row.ts_utc);
         match row.kind.as_str() {
             API_USAGE_KIND_BRAIN | API_USAGE_KIND_GEMINI_FLASH => {
-                let entry = acc.api_flash_tokens.entry(row.model_id).or_insert((0, 0));
+                let entry = acc.api_flash_tokens.entry(model).or_insert((0, 0));
                 entry.0 = entry.0.saturating_add(pt);
                 entry.1 = entry.1.saturating_add(ct);
             }
@@ -466,18 +501,21 @@ fn aggregate_api_usage(api_rows: Vec<ApiUsageRecord>) -> ApiUsageAccum {
                     acc.api_decision_latencies.push(ms);
                 }
                 if pt > 0 || ct > 0 {
-                    let entry = acc
-                        .api_decision_tokens
-                        .entry(row.model_id)
-                        .or_insert((0, 0));
+                    let entry = acc.api_decision_tokens.entry(model).or_insert((0, 0));
                     entry.0 = entry.0.saturating_add(pt);
                     entry.1 = entry.1.saturating_add(ct);
                 }
             }
+            API_USAGE_KIND_ASSISTANT => {
+                acc.missing_assistant_usage |= pt == 0 || ct == 0;
+                let entry = acc.extra_api_tokens.entry(model).or_default();
+                entry.0 = entry.0.saturating_add(pt);
+                entry.1 = entry.1.saturating_add(ct);
+            }
             API_USAGE_KIND_WEB_SEARCH => {
                 acc.api_web_search_calls += 1;
                 if pt > 0 || ct > 0 {
-                    let entry = acc.extra_api_tokens.entry(row.model_id).or_insert((0, 0));
+                    let entry = acc.extra_api_tokens.entry(model).or_insert((0, 0));
                     entry.0 = entry.0.saturating_add(pt);
                     entry.1 = entry.1.saturating_add(ct);
                 }
@@ -486,7 +524,7 @@ fn aggregate_api_usage(api_rows: Vec<ApiUsageRecord>) -> ApiUsageAccum {
                 acc.api_screen_inspect_calls += 1;
                 if pt > 0 || ct > 0 {
                     acc.has_screen_inspect_tokens = true;
-                    let entry = acc.extra_api_tokens.entry(row.model_id).or_insert((0, 0));
+                    let entry = acc.extra_api_tokens.entry(model).or_insert((0, 0));
                     entry.0 = entry.0.saturating_add(pt);
                     entry.1 = entry.1.saturating_add(ct);
                 }
@@ -494,7 +532,7 @@ fn aggregate_api_usage(api_rows: Vec<ApiUsageRecord>) -> ApiUsageAccum {
             API_USAGE_KIND_CRASH_TRIAGE => {
                 acc.api_crash_triage_calls += 1;
                 if pt > 0 || ct > 0 {
-                    let entry = acc.extra_api_tokens.entry(row.model_id).or_insert((0, 0));
+                    let entry = acc.extra_api_tokens.entry(model).or_insert((0, 0));
                     entry.0 = entry.0.saturating_add(pt);
                     entry.1 = entry.1.saturating_add(ct);
                 }
@@ -510,12 +548,12 @@ fn aggregate_api_usage(api_rows: Vec<ApiUsageRecord>) -> ApiUsageAccum {
 /// are never double-counted while out-of-band `api_usage` calls are captured. Returns `true` if
 /// any merged model row recorded non-zero token counts.
 fn merge_token_bucket(
-    turns_tokens: &HashMap<String, ModelUsageAccum>,
-    api_tokens: &HashMap<String, (u64, u64)>,
-    combined_tokens: &mut HashMap<String, ModelUsageAccum>,
+    turns_tokens: &HashMap<ModelPeriod, ModelUsageAccum>,
+    api_tokens: &HashMap<ModelPeriod, (u64, u64)>,
+    combined_tokens: &mut HashMap<ModelPeriod, ModelUsageAccum>,
 ) -> bool {
     let mut saw_nonzero_tokens = false;
-    let models: HashSet<String> = turns_tokens
+    let models: HashSet<ModelPeriod> = turns_tokens
         .keys()
         .chain(api_tokens.keys())
         .cloned()
@@ -555,11 +593,12 @@ fn merge_token_bucket(
 
 fn merge_model_token_usage(
     turns_acc: &TurnsUsageAccum,
-    api_flash_tokens: &HashMap<String, (u64, u64)>,
-    api_decision_tokens: &HashMap<String, (u64, u64)>,
-    extra_api_tokens: HashMap<String, (u64, u64)>,
+    api_flash_tokens: &HashMap<ModelPeriod, (u64, u64)>,
+    api_decision_tokens: &HashMap<ModelPeriod, (u64, u64)>,
+    extra_api_tokens: HashMap<ModelPeriod, (u64, u64)>,
+    discounted: &mut std::collections::BTreeMap<String, ModelTokenUsage>,
 ) -> (Vec<ModelTokenUsage>, bool) {
-    let mut combined_tokens: HashMap<String, ModelUsageAccum> = HashMap::new();
+    let mut combined_tokens: HashMap<ModelPeriod, ModelUsageAccum> = HashMap::new();
     let _ = merge_token_bucket(
         &turns_acc.turns_flash_tokens,
         api_flash_tokens,
@@ -577,17 +616,38 @@ fn merge_model_token_usage(
         entry.completion_tokens = entry.completion_tokens.saturating_add(ec);
     }
 
-    let mut tokens_by_model: Vec<ModelTokenUsage> = combined_tokens
-        .into_iter()
-        .map(|(model_id, acc)| ModelTokenUsage {
-            model_id,
-            prompt_tokens: acc.prompt_tokens,
-            completion_tokens: acc.completion_tokens,
-            cache_read_tokens: acc.cache_read_tokens,
-            cache_creation_tokens: acc.cache_creation_tokens,
-            web_search_requests: acc.web_search_requests,
-        })
-        .collect();
+    let mut by_model: HashMap<String, ModelTokenUsage> = HashMap::new();
+    for (period, acc) in combined_tokens {
+        let row = by_model
+            .entry(period.id.clone())
+            .or_insert_with(|| ModelTokenUsage {
+                model_id: period.id.clone(),
+                ..Default::default()
+            });
+        row.prompt_tokens = row.prompt_tokens.saturating_add(acc.prompt_tokens);
+        row.completion_tokens = row.completion_tokens.saturating_add(acc.completion_tokens);
+        row.cache_read_tokens = row.cache_read_tokens.saturating_add(acc.cache_read_tokens);
+        row.cache_creation_tokens = row
+            .cache_creation_tokens
+            .saturating_add(acc.cache_creation_tokens);
+        row.web_search_requests = row
+            .web_search_requests
+            .saturating_add(acc.web_search_requests);
+        if period.discounted {
+            discounted.insert(
+                period.id.clone(),
+                ModelTokenUsage {
+                    model_id: period.id,
+                    prompt_tokens: acc.prompt_tokens,
+                    completion_tokens: acc.completion_tokens,
+                    cache_read_tokens: acc.cache_read_tokens,
+                    cache_creation_tokens: acc.cache_creation_tokens,
+                    ..Default::default()
+                },
+            );
+        }
+    }
+    let mut tokens_by_model: Vec<_> = by_model.into_values().collect();
     tokens_by_model.sort_by(|a, b| {
         let a_total = a
             .prompt_tokens

@@ -14,7 +14,7 @@ pub mod onnx;
 pub mod tokenizer;
 
 use std::ffi::OsString;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -58,6 +58,10 @@ pub enum AsrError {
     RemoteError(String),
     #[error("ASR produced an empty transcript")]
     EmptyTranscript,
+    #[error("I stopped without acting. Please keep local voice requests under 30 seconds.")]
+    RecordingTooLong,
+    #[error("I couldn't recognize the whole request. Please repeat it in a shorter phrase.")]
+    IncompleteTranscript,
     #[error("local ONNX ASR model unavailable: {0}")]
     MissingModel(String),
     #[error("symlink rejected: {0}")]
@@ -174,6 +178,15 @@ pub fn build_read_args() -> Vec<OsString> {
     vec![OsString::from("read")]
 }
 
+/// A wake command has no filesystem representation unless the configured
+/// external recognizer actually needs one. Keep both inputs on the same
+/// routing, error and cancellation paths.
+#[derive(Clone)]
+enum CommandAudio {
+    Wav(PathBuf),
+    Memory { samples: Arc<[i16]>, base: PathBuf },
+}
+
 /// Unified ASR engine routing between warm resident local Moonshine ONNX STT and the
 /// external `superwhisper` CLI (never `--insert`).
 #[derive(Debug, Clone)]
@@ -218,6 +231,39 @@ impl AsrEngine {
 
     pub fn config(&self) -> &AsrConfig {
         &self.config
+    }
+
+    /// Wake phrase checks never fall through to an external recognizer.
+    pub(crate) fn local_recognizer(&self) -> Arc<OnnxAsrEngine> {
+        Arc::clone(&self.onnx)
+    }
+
+    /// Load local model weights while the user speaks. This cannot launch an
+    /// external recognizer, upload audio, or change the backend selection.
+    pub fn spawn_prewarm(&self) {
+        if self.config.backend == AsrBackendKind::Superwhisper {
+            return;
+        }
+        let onnx = Arc::clone(&self.onnx);
+        tokio::task::spawn_blocking(move || {
+            // Initialization failures are logged and use the normal cooldown.
+            let _ = onnx.prewarm();
+        });
+    }
+
+    /// Tentative recognition for local speech preparation only. Unlike a
+    /// final turn, never create a file or fall back to another recognizer.
+    pub async fn local_preview(&self, samples: Arc<[i16]>) -> Option<String> {
+        if self.config.backend == AsrBackendKind::Superwhisper || !self.onnx.is_installed() {
+            return None;
+        }
+        self.transcribe_onnx(&CommandAudio::Memory {
+            samples,
+            base: PathBuf::new(),
+        })
+        .await
+        .ok()
+        .map(|result| result.transcript_raw)
     }
 
     /// Returns a live snapshot of active ASR backend routing and local ONNX session state.
@@ -266,8 +312,46 @@ impl AsrEngine {
             return Err(AsrError::MissingAudioFile(wav_path.display().to_string()));
         }
 
+        self.transcribe_command(CommandAudio::Wav(wav_path.to_path_buf()))
+            .await
+    }
+
+    /// Strict on-device recognition. Never start an external recognizer or
+    /// consult the general ASR fallback policy for a restricted wake turn.
+    pub async fn local_command(&self, samples: Arc<[i16]>) -> Result<AsrResult, AsrError> {
+        if samples.len() < onnx::MIN_AUDIO_SAMPLES || samples.iter().all(|&s| s == 0) {
+            return Err(AsrError::EmptyTranscript);
+        }
+        self.transcribe_onnx(&CommandAudio::Memory {
+            samples,
+            base: PathBuf::new(),
+        })
+        .await
+    }
+
+    /// Transcribe a follow-up without allowing any external fallback.
+    pub async fn local_command_file(&self, wav: &Path) -> Result<AsrResult, AsrError> {
+        self.transcribe_onnx(&CommandAudio::Wav(wav.to_owned()))
+            .await
+    }
+
+    /// Transcribe an entire 16 kHz mono command. `base` is only used to
+    /// generate a private temporary filename for the external CLI.
+    pub async fn transcribe_pcm(
+        &self,
+        samples: Arc<[i16]>,
+        base: PathBuf,
+    ) -> Result<AsrResult, AsrError> {
+        if samples.len() < onnx::MIN_AUDIO_SAMPLES || samples.iter().all(|&s| s == 0) {
+            return Err(AsrError::EmptyTranscript);
+        }
+        self.transcribe_command(CommandAudio::Memory { samples, base })
+            .await
+    }
+
+    async fn transcribe_command(&self, audio: CommandAudio) -> Result<AsrResult, AsrError> {
         match self.config.backend {
-            AsrBackendKind::Superwhisper => self.transcribe_superwhisper(wav_path).await,
+            AsrBackendKind::Superwhisper => self.external_command(audio).await,
             AsrBackendKind::Onnx => {
                 if !self.onnx.is_installed() {
                     return Err(AsrError::MissingModel(format!(
@@ -275,38 +359,69 @@ impl AsrEngine {
                         self.config.models_dir.display()
                     )));
                 }
-                self.transcribe_onnx(wav_path).await
+                self.transcribe_onnx(&audio).await
             }
             AsrBackendKind::Auto => {
                 if self.onnx.is_installed() {
-                    match self.transcribe_onnx(wav_path).await {
+                    match self.transcribe_onnx(&audio).await {
                         Ok(res) => Ok(res),
-                        Err(AsrError::EmptyTranscript) => Err(AsrError::EmptyTranscript),
+                        // A partial transcription may omit the user's correction.
+                        // Never send the recording to another recognizer on this path.
+                        Err(
+                            err @ (AsrError::EmptyTranscript
+                            | AsrError::IncompleteTranscript
+                            | AsrError::RecordingTooLong
+                            | AsrError::InvalidAudio(_)),
+                        ) => Err(err),
                         Err(AsrError::SymlinkRejected(msg)) => Err(AsrError::SymlinkRejected(msg)),
                         Err(err) => {
                             warn!(
                                 error = %err,
-                                wav = %wav_path.display(),
                                 "local ONNX ASR failed; falling back to superwhisper CLI"
                             );
-                            self.transcribe_superwhisper(wav_path).await
+                            self.external_command(audio).await
                         }
                     }
                 } else {
-                    self.transcribe_superwhisper(wav_path).await
+                    self.external_command(audio).await
                 }
             }
         }
     }
 
-    async fn transcribe_onnx(&self, wav_path: &Path) -> Result<AsrResult, AsrError> {
+    async fn external_command(&self, audio: CommandAudio) -> Result<AsrResult, AsrError> {
+        match audio {
+            CommandAudio::Wav(path) => self.transcribe_superwhisper(&path).await,
+            CommandAudio::Memory { samples, base } => {
+                let recording = tokio::task::spawn_blocking(move || {
+                    crate::audio::PttRecording::write(&base, &samples, onnx::TARGET_SAMPLE_RATE_HZ)
+                })
+                .await
+                .map_err(|_| {
+                    AsrError::Inference("External recognizer input worker stopped".into())
+                })?
+                .map_err(|_| {
+                    AsrError::InvalidAudio("Could not create a private voice file".into())
+                })?;
+                self.transcribe_superwhisper(recording.wav_path()).await
+            }
+        }
+    }
+
+    async fn transcribe_onnx(&self, audio: &CommandAudio) -> Result<AsrResult, AsrError> {
         let onnx = Arc::clone(&self.onnx);
-        let wav_owned = wav_path.to_path_buf();
+        let input = audio.clone();
         let timeout_secs = self.config.timeout_secs.max(1);
         let deadline = Instant::now() + Duration::from_secs(timeout_secs);
 
-        let handle = tokio::task::spawn_blocking(move || {
-            onnx.transcribe_blocking_with_deadline(&wav_owned, deadline, timeout_secs)
+        let (run, _cancel_on_drop) = crate::ort_runtime::InferenceRun::owned();
+        let handle = tokio::task::spawn_blocking(move || match input {
+            CommandAudio::Wav(path) => {
+                onnx.transcribe_blocking_inner(&path, Some((deadline, timeout_secs)), &run)
+            }
+            CommandAudio::Memory { samples, .. } => {
+                onnx.transcribe_command_samples(&samples, (deadline, timeout_secs), &run)
+            }
         });
         match tokio::time::timeout(Duration::from_secs(timeout_secs), handle).await {
             Ok(Ok(res)) => res,
@@ -314,11 +429,7 @@ impl AsrEngine {
                 "local ONNX ASR worker task panicked: {join_err}"
             ))),
             Err(_) => {
-                warn!(
-                    timeout_secs,
-                    wav = %wav_path.display(),
-                    "local ONNX ASR timed out"
-                );
+                warn!(timeout_secs, "local ONNX ASR timed out");
                 Err(AsrError::Timeout(timeout_secs))
             }
         }
@@ -1372,6 +1483,53 @@ mod tests {
 
         let logged = std::fs::read_to_string(&args_log).unwrap();
         assert!(!logged.contains("--insert"));
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn memory_command_only_creates_a_private_file_for_external_asr() {
+        let tmp = make_temp_dir("orca-asr-private");
+        let base = tmp.join("ptt.wav");
+        std::fs::write(&base, b"untouched").unwrap();
+        let script = write_mock_script(
+            &tmp,
+            r#"#!/bin/sh
+[ "$1" = "transcribe" ] || exit 1
+[ "$(stat -c %a "$2")" = 600 ] || exit 1
+echo '{"text":"local test"}'
+"#,
+        );
+        let mut cfg = AsrConfig {
+            models_dir: tmp.join("empty-models"),
+            backend: AsrBackendKind::Onnx,
+            superwhisper_bin: script.to_string_lossy().into_owned(),
+            ..AsrConfig::default()
+        };
+        let original = std::fs::read_dir(&tmp).unwrap().count();
+        let pcm: Arc<[i16]> = vec![42; 1600].into();
+        let onnx = AsrEngine::new(cfg.clone());
+        assert!(matches!(
+            onnx.transcribe_pcm(Arc::clone(&pcm), base.clone()).await,
+            Err(AsrError::MissingModel(_))
+        ));
+        for backend in [AsrBackendKind::Auto, AsrBackendKind::Superwhisper] {
+            cfg.backend = backend;
+            let engine = AsrEngine::new(cfg.clone());
+            let result = engine
+                .transcribe_pcm(Arc::clone(&pcm), base.clone())
+                .await
+                .unwrap();
+            assert_eq!(result.transcript_raw, "local test");
+            assert_eq!(result.audio_duration_ms, Some(100));
+            assert_eq!(std::fs::read_dir(&tmp).unwrap().count(), original);
+            assert!(matches!(
+                engine
+                    .transcribe_pcm(vec![0; 1600].into(), base.clone())
+                    .await,
+                Err(AsrError::EmptyTranscript)
+            ));
+        }
+        assert_eq!(std::fs::read(base).unwrap(), b"untouched");
         let _ = std::fs::remove_dir_all(&tmp);
     }
 

@@ -5,7 +5,7 @@
 //! dependencies). It NEVER imports any other `crate::*` module.
 
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use tracing::info;
 
@@ -17,12 +17,82 @@ pub const DEFAULT_ORT_DYLIB_PATH: &str = "/opt/superwhisper/lib/libonnxruntime.s
 
 static ORT_INIT_RESULT: OnceLock<Result<PathBuf, String>> = OnceLock::new();
 
+/// One blocking speech task and its async owner. Dropping a JoinHandle
+/// alone cannot interrupt a running ONNX graph. Create options lazily,
+/// after the worker has resolved the dynamic runtime. No session lock is
+/// held by the cancelling thread and options are never reused across turns.
+#[derive(Default)]
+pub(crate) struct InferenceRun {
+    state: Mutex<RunState>,
+}
+
+#[derive(Default)]
+struct RunState {
+    cancelled: bool,
+    active: Weak<ort::session::RunOptions>,
+}
+
+pub(crate) struct CancelOnDrop(Arc<InferenceRun>);
+
+impl InferenceRun {
+    pub(crate) fn owned() -> (Arc<Self>, CancelOnDrop) {
+        let run = Arc::new(Self::default());
+        (Arc::clone(&run), CancelOnDrop(run))
+    }
+
+    pub(crate) fn cancelled(&self) -> bool {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .cancelled
+    }
+
+    pub(crate) fn options(&self) -> Result<Arc<ort::session::RunOptions>, String> {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.cancelled {
+            return Err("Speech processing stopped.".into());
+        }
+        let options = Arc::new(ort::session::RunOptions::new().map_err(|e| e.to_string())?);
+        state.active = Arc::downgrade(&options);
+        Ok(options)
+    }
+}
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        let active = {
+            let mut state = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
+            state.cancelled = true;
+            state.active.upgrade()
+        };
+        if let Some(run) = active {
+            if let Err(err) = run.terminate() {
+                tracing::warn!(error=%err, "Could not interrupt the active speech graph");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_cancelled_worker_cannot_start_late_or_affect_the_next_turn() {
+    let (first, one) = InferenceRun::owned();
+    let (second, _two) = InferenceRun::owned();
+    drop(one);
+    assert!(first.cancelled());
+    assert!(first.options().is_err());
+    assert!(!second.cancelled());
+}
+
+pub(crate) mod download;
+
 /// Metadata for downloading an ONNX model file on user command.
 #[derive(Debug, Clone, Copy)]
 pub struct ModelDownloadSpec {
     pub filename: &'static str,
     pub url: &'static str,
     pub description: &'static str,
+    pub bytes: u64,
+    pub sha256: &'static str,
 }
 
 /// Initializes ONNX Runtime dynamically once per process.

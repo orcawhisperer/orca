@@ -236,6 +236,29 @@ impl Ledger {
         limit: usize,
         embedder: Option<&Arc<dyn EmbeddingBackend>>,
     ) -> Result<Vec<MemoryItem>, LedgerError> {
+        self.search_memories_impl(query, limit, embedder, false)
+    }
+
+    /// Only for a person explicitly searching their saved facts. A possible
+    /// paraphrase may be listed to the user but is never injected into a model,
+    /// used to identify a fact to delete or used to authorize an action.
+    pub fn search_requested_memories(
+        &self,
+        query: &str,
+        limit: usize,
+        embedder: Option<&Arc<dyn EmbeddingBackend>>,
+    ) -> Result<Vec<MemoryItem>, LedgerError> {
+        let natural_query = query.split_whitespace().take(3).count() >= 3;
+        self.search_memories_impl(query, limit, embedder, natural_query)
+    }
+
+    fn search_memories_impl(
+        &self,
+        query: &str,
+        limit: usize,
+        embedder: Option<&Arc<dyn EmbeddingBackend>>,
+        suggest: bool,
+    ) -> Result<Vec<MemoryItem>, LedgerError> {
         if limit == 0 {
             return Ok(Vec::new());
         }
@@ -275,18 +298,26 @@ impl Ledger {
             MEMORY_EMBED_KIND_MEMORY,
             emb.model_version(),
             &query_vec,
-            HYBRID_SEMANTIC_MIN_SCORE,
+            if suggest {
+                SUGGEST_MIN_SCORE
+            } else {
+                HYBRID_SEMANTIC_MIN_SCORE
+            },
             candidate_limit,
         )?;
-        let semantic_ids =
-            filter_semantic_candidates(scan.scored, &lexical_ids, scan.corpus_median);
+        let semantic_ids = memory_candidates(scan, &lexical_ids, suggest);
 
         if semantic_ids.is_empty() {
             return Ok(lexical_hits.into_iter().take(limit).collect());
         }
 
         let fused = rrf_fuse(
-            &[(&lexical_ids, 1.0), (&semantic_ids, 1.0)],
+            // Break single-signal ties in favor of meaning for a whole
+            // sentence. A shared noun or verb need not be its subject.
+            &[
+                (&lexical_ids, 1.0),
+                (&semantic_ids, if suggest { 1.01 } else { 1.0 }),
+            ],
             RRF_DEFAULT_K,
             candidate_limit,
         );
@@ -798,7 +829,7 @@ fn persist_computed_embeddings(
         )?;
     }
     {
-        let mut check_mem = tx.prepare("SELECT EXISTS(SELECT 1 FROM memories WHERE id = ?1)")?;
+        let mut check_mem = tx.prepare("SELECT category,content FROM memories WHERE id = ?1")?;
         let mut check_turn = tx.prepare(
             r#"
             SELECT EXISTS(
@@ -827,12 +858,22 @@ fn persist_computed_embeddings(
         )?;
 
         for item in computed {
-            let parent_exists: i64 = if item.kind == MEMORY_EMBED_KIND_MEMORY {
-                check_mem.query_row(params![item.item_id], |r| r.get(0))?
-            } else {
-                check_turn.query_row(params![item.item_id], |r| r.get(0))?
-            };
-            if parent_exists == 0 {
+            if item.kind == MEMORY_EMBED_KIND_MEMORY {
+                // The worker spends most of its time outside the lock. A correction
+                // may have replaced this fact even when its ID is still valid.
+                let current = check_mem
+                    .query_row(params![item.item_id], |row| {
+                        let category: String = row.get(0)?;
+                        let content: String = row.get(1)?;
+                        Ok(content_hash_hex(&format_memory_embed_text(
+                            &category, &content,
+                        )))
+                    })
+                    .optional()?;
+                if current.as_deref() != Some(item.content_hash.as_str()) {
+                    continue;
+                }
+            } else if !check_turn.query_row(params![item.item_id], |r| r.get::<_, bool>(0))? {
                 continue;
             }
             upsert_stmt.execute(params![
@@ -909,6 +950,49 @@ fn compute_median_score(scores: &mut [f32]) -> Option<f32> {
 struct SemanticScanResult {
     scored: Vec<(String, f32)>,
     corpus_median: Option<f32>,
+}
+
+// For manual search we can show a single possible match below the normal
+// threshold if it stands out from a sufficiently large corpus. These cutoffs
+// are similarity scores, not calibrated probabilities.
+const SUGGEST_MIN_SCORE: f32 = 0.56;
+const SUGGEST_MIN_LIFT: f32 = 0.13;
+
+fn memory_candidates(
+    scan: SemanticScanResult,
+    lexical_ids: &[String],
+    suggest: bool,
+) -> Vec<String> {
+    let suggestion = if suggest {
+        scan.scored
+            .first()
+            .zip(scan.corpus_median)
+            .and_then(|((id, score), median)| {
+                (*score >= SUGGEST_MIN_SCORE && *score - median >= SUGGEST_MIN_LIFT)
+                    .then(|| id.clone())
+            })
+    } else {
+        None
+    };
+    let mut candidates = filter_semantic_candidates(scan.scored, lexical_ids, scan.corpus_median);
+    if let Some(id) = suggestion {
+        if !candidates.contains(&id) {
+            candidates.insert(0, id);
+        }
+    }
+    candidates
+}
+
+#[test]
+fn only_explicit_recall_can_offer_one_weaker_match_above_the_background() {
+    let values = |corpus_median| SemanticScanResult {
+        scored: vec![("a".into(), 0.59), ("b".into(), 0.58)],
+        corpus_median,
+    };
+    assert_eq!(memory_candidates(values(Some(0.42)), &[], true), vec!["a"]);
+    assert!(memory_candidates(values(Some(0.42)), &[], false).is_empty());
+    assert!(memory_candidates(values(Some(0.55)), &[], true).is_empty());
+    assert!(memory_candidates(values(None), &[], true).is_empty());
 }
 
 fn scan_semantic_embeddings(
@@ -1010,4 +1094,35 @@ pub(super) fn filter_semantic_candidates(
             .map(|(id, _)| id)
             .collect()
     }
+}
+
+#[test]
+fn late_embedding_cannot_restore_an_edited_or_removed_fact() {
+    let ledger = Ledger::open_in_memory().unwrap();
+    let mem = ledger
+        .save_memory("home", "The scarf is in the attic.", false)
+        .unwrap();
+    let computed = [ComputedEmbedding {
+        kind: MEMORY_EMBED_KIND_MEMORY,
+        item_id: mem.id.clone(),
+        dims: 1,
+        vec_f16: vec![0, 0],
+        content_hash: content_hash_hex(&format_memory_embed_text(&mem.category, &mem.content)),
+    }];
+    let commit = || {
+        persist_computed_embeddings(&mut ledger.lock_writer().unwrap(), "v", "v", &computed)
+            .unwrap()
+            .memories_embedded
+    };
+    assert_eq!(commit(), 1);
+    let edited = ledger
+        .edit_memory(&mem.id, Some("The scarf is in the trunk."), None, None)
+        .unwrap();
+    assert_eq!(ledger.embedded_memory_count().unwrap(), 0);
+    assert_eq!(commit(), 0);
+    ledger
+        .forget_selected_memory(&edited.id, &edited.updated_ts_utc)
+        .unwrap();
+    assert_eq!(commit(), 0);
+    assert_eq!(ledger.embedded_memory_count().unwrap(), 0);
 }

@@ -26,6 +26,8 @@ use crate::types::{
 mod browser_exec;
 mod desktop;
 mod dispatch;
+mod intent;
+pub(crate) use intent::expected_action;
 mod moat_exec;
 #[cfg(test)]
 mod tests;
@@ -35,7 +37,7 @@ pub use desktop::{
     select_mpris_player, ActiveWindowFullscreenState, FullscreenOp, MprisPlayerInfo,
 };
 pub use dispatch::{execute_tool, execute_tool_with_privacy, redact_tool_result_for_ledger};
-pub use moat_exec::is_assistant_moat_tool_name;
+pub use moat_exec::{is_assistant_moat_tool_name, preview_timer_sentence};
 
 /// Interactive Polkit-style approval request minted at the [`ActionExecutor`] boundary
 /// when a narrowly-scoped browser or URL policy gate requires explicit human confirmation.
@@ -85,6 +87,22 @@ pub trait UrlApprovalRequester: Send + Sync {
 /// `browser_act`, `browser_badges`, `browser_copy_page`, `browser_switch_tab`, `browser_media`).
 #[async_trait]
 pub trait BrowserToolBackend: Send + Sync {
+    /// Create a short-lived view for this operation. In-process mocks have
+    /// no external active tab or transport to bind.
+    fn for_input(
+        &self,
+        _active_since_ms: Option<i64>,
+        _cancel: &CancellationToken,
+    ) -> Option<Arc<dyn BrowserToolBackend>> {
+        None
+    }
+
+    /// Read only a validated origin, for local authorization on a browser
+    /// request. Never fall back to listing tabs or reading a page.
+    async fn active_origin(&self) -> Option<String> {
+        None
+    }
+
     async fn list_tabs(&self) -> Result<Vec<BrowserTab>, String>;
     async fn read_page(&self, tab_id: Option<i64>) -> Result<BrowserSnapshot, String>;
     async fn navigate(&self, url: &str, tab_id: Option<i64>) -> Result<NavigateResult, String>;
@@ -333,6 +351,8 @@ pub fn wrap_untrusted_recalled_turn(text: &str, max_chars: usize) -> String {
 /// `RiskClass` enforcement, and argv-only process spawning.
 #[derive(Clone)]
 pub struct ActionExecutor {
+    pub(super) focus: Option<crate::context::FocusTarget>,
+    pub(super) output_sink: Option<String>,
     pub(super) privacy_mode: bool,
     pub(super) screen_inspect_privacy_mode: bool,
     pub(super) memory_privacy_mode: bool,
@@ -384,12 +404,14 @@ impl Default for ActionExecutor {
 impl ActionExecutor {
     pub fn new(privacy_mode: bool) -> Self {
         Self {
+            focus: None,
+            output_sink: None,
             privacy_mode,
             screen_inspect_privacy_mode: privacy_mode,
             memory_privacy_mode: privacy_mode,
             runtime_mode: Arc::new(AtomicU8::new(RuntimeMode::Hybrid.to_u8())),
             send_window_title: false,
-            send_open_apps: true,
+            send_open_apps: false,
             dry_run: false,
             gemini_cfg: None,
             brain_provider: None,
@@ -404,6 +426,8 @@ impl ActionExecutor {
 
     pub fn from_config(config: &Config) -> Self {
         Self {
+            focus: None,
+            output_sink: None,
             privacy_mode: config.ledger.privacy_mode,
             screen_inspect_privacy_mode: config.ledger.privacy_mode,
             memory_privacy_mode: config.ledger.privacy_mode,
@@ -420,6 +444,39 @@ impl ActionExecutor {
             assistant_backend: None,
             file_backend: None,
         }
+    }
+
+    /// Keep a relative follow-up on the original output, outside tool
+    /// arguments, provider requests and the ledger.
+    pub fn with_output_sink(mut self, sink: Option<&str>) -> Self {
+        self.output_sink = sink.map(str::to_owned);
+        self
+    }
+
+    /// Bind only the executor clone for this utterance. A missing or stale
+    /// identity must never be replaced by the window focused after ASR.
+    pub fn with_focus(mut self, focus: crate::context::FocusTarget) -> Self {
+        self.focus = Some(focus);
+        self
+    }
+
+    pub async fn requested_browser_origin(&self, cancel: &CancellationToken) -> Option<String> {
+        let focus = self.focus.as_ref()?;
+        let backend = self.browser_backend.as_ref()?;
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => None,
+            origin = async {
+                if !focus.browser_current().await { return None; }
+                backend.for_input(Some(focus.started_ms()), cancel)?.active_origin().await
+            } => origin,
+        }
+    }
+
+    fn input_started_ms(&self) -> Option<i64> {
+        self.focus
+            .as_ref()
+            .map(crate::context::FocusTarget::started_ms)
     }
 
     /// Attaches [`GeminiConfig`] for `screen_inspect` and `web_search` REST calls.

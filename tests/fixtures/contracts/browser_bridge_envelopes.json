@@ -12,11 +12,13 @@
     "badges",
     "inspect_badge",
     "indicator",
+    "guide_control",
     "extract_text",
     "media",
     "youtube_player_fullscreen",
     "focused_video_close",
-    "tab_ops"
+    "tab_ops",
+    "active_input"
   ],
   "error_codes": [
     "internal_error",
@@ -50,11 +52,13 @@
         "badges",
         "inspect_badge",
         "indicator",
+        "guide_control",
         "extract_text",
         "media",
         "youtube_player_fullscreen",
         "focused_video_close",
-        "tab_ops"
+        "tab_ops",
+        "active_input"
       ]
     },
     "pong": {

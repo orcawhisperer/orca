@@ -433,6 +433,12 @@ pub trait BrainProvider: Send + Sync {
     /// Static provider identifier (e.g. `"gemini"`, `"anthropic"`, `"openai"`, `"ollama"`).
     fn provider_id(&self) -> &'static str;
 
+    /// Origin displayed before an explicit disclosure. Never includes credentials,
+    /// URL paths, query parameters or fragments. Unknown destinations fail closed.
+    fn endpoint_origin(&self) -> Option<String> {
+        None
+    }
+
     /// Normalized configured model identifier.
     fn model_id(&self) -> &str;
 
@@ -613,8 +619,8 @@ pub fn build_brain_for_runtime_mode(
             "runtime.local_base_url",
         )?;
         let defaults = OpenAiCompatConfig::default();
-        let provider: Arc<dyn BrainProvider> =
-            Arc::new(OpenAiCompatProvider::new(OpenAiCompatConfig {
+        let provider: Arc<dyn BrainProvider> = Arc::new(
+            OpenAiCompatProvider::new(OpenAiCompatConfig {
                 api_key: None,
                 model: cfg.runtime.local_model.trim().to_string(),
                 api_base_url: local_base_url,
@@ -624,7 +630,9 @@ pub fn build_brain_for_runtime_mode(
                     .max_output_tokens
                     .unwrap_or(defaults.max_output_tokens),
                 vision: false,
-            })?);
+            })?
+            .with_local_fast_answers(cfg.runtime.local_fast_answers),
+        );
         let orchestrator_cfg = OrchestratorConfig {
             max_history_turns: cfg.effective_brain_max_history_turns(),
             history_idle_reset_secs: cfg.effective_brain_history_idle_reset_secs(),

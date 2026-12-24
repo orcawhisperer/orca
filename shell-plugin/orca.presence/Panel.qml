@@ -349,6 +349,7 @@ Ui.KeyboardPanel {
 
   content: Ui.PanelKeyCatcher {
     id: keyCatcher
+    blocked: nowTab.typing
     property alias scrollArea: scrollArea
     property alias nowTab: nowTab
     property alias activityTab: activityTab
@@ -358,12 +359,23 @@ Ui.KeyboardPanel {
 
     onMoveRequested: function(dx, dy) { root.moveCursor(dx, dy) }
     onActivateRequested: root.activateCursor()
-    onCloseRequested: root.close()
+    onCloseRequested: {
+      if (nowTab.memoryOpen) nowTab.toggleMemories()
+      else root.close()
+    }
     onTabRequested: function(direction) {
       if (root.hostPanel && typeof root.hostPanel.switchPanel === "function")
         root.hostPanel.switchPanel(direction)
     }
     onTextKey: function(t) {
+      if (root.activeTab === "now" && (t === "m" || t === "M")) {
+        nowTab.toggleMemories()
+        return
+      }
+      if (root.activeTab === "now" && t === "/") {
+        nowTab.startTyping()
+        return
+      }
       var turnAction = Model.activityTurnActionForKey(
         t,
         root.activeTab,
@@ -712,6 +724,7 @@ Ui.KeyboardPanel {
 
         NowTab {
           id: nowTab
+          onReleaseKeyboard: keyCatcher.forceActiveFocus()
           visible: root.activeTab === "now"
           width: parent.width
           store: root.store

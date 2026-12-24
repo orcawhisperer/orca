@@ -22,7 +22,7 @@ use ort::session::Session;
 use ort::value::Tensor;
 use thiserror::Error;
 use tokio_util::sync::CancellationToken;
-use tracing::{debug, info, warn};
+use tracing::{info, warn};
 
 pub use crate::codec::sha256_hex;
 use crate::codec::Sha256;
@@ -1335,12 +1335,16 @@ pub fn embed_model_specs() -> Vec<ModelDownloadSpec> {
     vec![
         ModelDownloadSpec {
             filename: DEFAULT_EMBED_MODEL_FILENAME,
-            url: "https://huggingface.co/Xenova/bge-small-en-v1.5/resolve/main/onnx/model_quantized.onnx",
+            bytes: 34_014_426,
+            sha256: DEFAULT_EMBED_MODEL_SHA256,
+            url: "https://huggingface.co/Xenova/bge-small-en-v1.5/resolve/ea104dacec62c0de699686887e3f920caeb4f3e3/onnx/model_quantized.onnx",
             description: "BGE-small-en-v1.5 INT8 quantized ONNX text embedding model (~33 MB)",
         },
         ModelDownloadSpec {
             filename: DEFAULT_EMBED_VOCAB_FILENAME,
-            url: "https://huggingface.co/Xenova/bge-small-en-v1.5/resolve/main/vocab.txt",
+            bytes: 231_508,
+            sha256: DEFAULT_EMBED_VOCAB_SHA256,
+            url: "https://huggingface.co/Xenova/bge-small-en-v1.5/resolve/ea104dacec62c0de699686887e3f920caeb4f3e3/vocab.txt",
             description: "BGE-small-en-v1.5 BERT WordPiece vocabulary (~230 KB)",
         },
     ]
@@ -1366,6 +1370,7 @@ impl TempFileGuard {
         Self { path, armed: true }
     }
 
+    #[cfg(test)]
     fn disarm(&mut self) {
         self.armed = false;
     }
@@ -1393,19 +1398,6 @@ async fn download_verified_artifact(
     let dest = models_dir.join(filename);
     reject_symlink_ancestors_and_leaf(&dest)?;
 
-    if let Ok(meta) = std::fs::symlink_metadata(&dest) {
-        if meta.file_type().is_symlink() {
-            return Err(EmbedError::SymlinkRejected(format!(
-                "refusing symlink destination '{}'",
-                dest.display()
-            )));
-        }
-        if meta.is_file() && meta.len() > 0 {
-            debug!(path = %dest.display(), "embedding artifact already present; skipping");
-            return Ok(dest);
-        }
-    }
-
     info!(file = filename, url = url, "downloading embedding artifact");
     let mut resp = client
         .get(url)
@@ -1424,7 +1416,7 @@ async fn download_verified_artifact(
     }
 
     let (tmp_path, mut tmp_file) = create_secure_temp_file(models_dir, filename)?;
-    let mut tmp_guard = TempFileGuard::new(tmp_path.clone());
+    let _tmp_guard = TempFileGuard::new(tmp_path.clone());
     let mut total_bytes: u64 = 0;
     let mut hasher = Sha256::new();
 
@@ -1465,8 +1457,7 @@ async fn download_verified_artifact(
     }
 
     reject_symlink_ancestors_and_leaf(&dest)?;
-    std::fs::rename(&tmp_path, &dest)?;
-    tmp_guard.disarm();
+    crate::ort_runtime::download::publish(&tmp_path, &dest)?;
     Ok(dest)
 }
 
@@ -1480,7 +1471,7 @@ async fn download_verified_artifact(
 ///   and removed via RAII cleanup.
 /// - Streams chunks directly into an exclusive `0o600` temp file with RAII cleanup on error,
 ///   then atomically renames into place.
-/// - Skips files that already exist as regular non-empty non-symlink files.
+/// - Reuses cached files only when the pinned SHA-256 and size agree.
 pub async fn download_embed_models(models_dir: &Path) -> Result<Vec<PathBuf>, EmbedError> {
     reject_symlink_ancestors_and_leaf(models_dir)?;
     tokio::fs::create_dir_all(models_dir).await?;
@@ -1494,7 +1485,13 @@ pub async fn download_embed_models(models_dir: &Path) -> Result<Vec<PathBuf>, Em
 
     let mut paths = Vec::new();
     for spec in embed_model_specs() {
-        let max_bytes = max_download_bytes_for_spec(&spec);
+        let dest = models_dir.join(spec.filename);
+        reject_symlink_ancestors_and_leaf(&dest)?;
+        if spec.check_cached(&dest).await? {
+            paths.push(dest);
+            continue;
+        }
+        let max_bytes = max_download_bytes_for_spec(&spec).min(spec.bytes);
         let expected_sha256 = expected_embed_sha256(spec.filename).ok_or_else(|| {
             EmbedError::Http(format!("{}: missing pinned SHA-256 digest", spec.filename))
         })?;
@@ -2107,17 +2104,17 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn download_embed_models_skips_existing_regular_files() {
+    async fn existing_embedding_files_must_match_both_pins() {
         let dir = unique_temp_dir("dl-skip");
         let model_path = dir.join(DEFAULT_EMBED_MODEL_FILENAME);
         let vocab_path = dir.join(DEFAULT_EMBED_VOCAB_FILENAME);
         std::fs::write(&model_path, b"already-present-model").unwrap();
         std::fs::write(&vocab_path, sample_vocab()).unwrap();
 
-        let paths = download_embed_models(&dir)
-            .await
-            .expect("existing files should skip network");
-        assert_eq!(paths, vec![model_path, vocab_path]);
+        let err = download_embed_models(&dir).await.unwrap_err();
+        assert!(matches!(err, EmbedError::Io(ref e) if e.kind()==std::io::ErrorKind::InvalidData));
+        assert_eq!(std::fs::read(model_path).unwrap(), b"already-present-model");
+        assert_eq!(std::fs::read_to_string(vocab_path).unwrap(), sample_vocab());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

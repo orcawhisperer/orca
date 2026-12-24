@@ -13,7 +13,9 @@
 //!   optional low-res screenshot safety verification, and Polkit-style A2UI `ApprovalOverlay` gating.
 
 pub mod bridge;
+mod click_request;
 mod composer;
+pub mod guide;
 pub(crate) use composer::{with_post_context, PostOutcome};
 pub mod goal_machine;
 pub mod goal_runner;
@@ -61,11 +63,11 @@ pub use protocol::{
     BrowserApprovalRequester, BrowserError, BrowserGoalOptions, BrowserGoalOutcome, BrowserHello,
     BrowserIndicatorState, BrowserMediaResult, BrowserSnapshot, BrowserStatusInfo, BrowserTab,
     BrowserTabControlResult, CheckFreshRequest, CheckFreshResult, ClickBadgeResult, CloseTabResult,
-    CopyPageResult, ExtractTextResult, FocusTabResult, HideBadgesResult, IncomingBridgeMessage,
-    InspectBadgeResult, InstallNativeHostReport, ListTabsResult, NavigateResult,
-    OutgoingRpcEnvelope, PostReview, RpcErrorPayload, RpcRequestPayload, SetIndicatorResult,
-    ShowBadgesResult, SingleTabResult, SnapshotAction, SwitchTabResult, ViewportInfo,
-    CANONICAL_EXTENSION_ID, DEFAULT_EXTRACT_TEXT_MAX_CHARS, DEFAULT_MAX_ELEMENTS,
+    ConfirmedBrowserAction, CopyPageResult, ExtractTextResult, FocusTabResult, HideBadgesResult,
+    IncomingBridgeMessage, InspectBadgeResult, InstallNativeHostReport, ListTabsResult,
+    NavigateResult, OutgoingRpcEnvelope, PostReview, RpcErrorPayload, RpcRequestPayload,
+    SetIndicatorResult, ShowBadgesResult, SingleTabResult, SnapshotAction, SwitchTabResult,
+    ViewportInfo, CANONICAL_EXTENSION_ID, DEFAULT_EXTRACT_TEXT_MAX_CHARS, DEFAULT_MAX_ELEMENTS,
     DEFAULT_MAX_TEXT_CHARS, DEFAULT_NAVIGATE_WAIT_MS, MAX_SOCKET_LINE_BYTES, NATIVE_HOST_NAME,
     ORCA_EXPECTED_EXTENSION_ID, PROTOCOL_VERSION,
 };
@@ -76,6 +78,69 @@ use protocol::{
     validate_optional_tab_origin, INDICATOR_RPC_TIMEOUT_MS, NAVIGATE_RPC_HEADROOM_MS,
     WL_COPY_TIMEOUT,
 };
+
+// Invalid responses are ambiguous, never stale snapshots. The operation
+// might already have run, so they must not trigger an automatic retry.
+fn unconfirmed() -> BrowserError {
+    BrowserError::Rpc {
+        code: "invalid_response".to_string(),
+        message: "The browser didn't confirm the requested target and action. Check the tab before retrying.".to_string(),
+        stale: false,
+    }
+}
+
+pub(crate) fn named_service(name: &str) -> bool {
+    !brand_query_domains(&name.to_lowercase()).is_empty()
+}
+
+fn ambiguous_tab() -> BrowserError {
+    BrowserError::Rpc {
+        code: "ambiguous_tab".into(),
+        message: "Several tabs match. Give me the full title or focus the intended tab.".into(),
+        stale: false,
+    }
+}
+
+fn named_tab(
+    tabs: Vec<BrowserTab>,
+    query: &str,
+    preference: impl Fn(&BrowserTab) -> (bool, bool),
+) -> Result<BrowserTab, BrowserError> {
+    let needle = query.to_lowercase();
+    let extra_hosts = brand_query_domains(&needle);
+    let mut best = None;
+    let mut tied = false;
+    for tab in tabs {
+        let score = tab_query_match_score(&tab, &needle, extra_hosts);
+        if score == 0 || is_allowed_http_url(&tab.url).is_err() {
+            continue;
+        }
+        let rank = (score, preference(&tab));
+        match &best {
+            Some((top, _)) if *top > rank => continue,
+            Some((top, _)) if *top == rank => tied = true,
+            _ => {
+                best = Some((rank, tab));
+                tied = false;
+            }
+        }
+    }
+    if tied {
+        return Err(ambiguous_tab());
+    }
+    best.map(|(_, tab)| tab).ok_or_else(|| BrowserError::Rpc {
+        code: "tab_not_found".into(),
+        message: format!("No open browser tab matched '{query}'."),
+        stale: false,
+    })
+}
+
+fn verify_tab(expected: Option<i64>, actual: i64) -> Result<(), BrowserError> {
+    if actual <= 0 || expected.is_some_and(|expected| expected != actual) {
+        return Err(unconfirmed());
+    }
+    Ok(())
+}
 
 /// RAII drop guard ensuring live browser activity (`ui_state.json`) AND the in-page
 /// extension indicator overlay (`set_indicator(active: false)`) are ALWAYS torn down on
@@ -173,9 +238,27 @@ pub struct BrowserManager {
     on_activity_change: Arc<Mutex<Option<ActivityCallback>>>,
     privacy_mode: Arc<AtomicBool>,
     post_attempts: composer::PostAttempts,
+    active_input: Option<Arc<ActiveInput>>,
+    guide: Arc<Mutex<Option<std::sync::Weak<CancellationToken>>>>,
+}
+
+// Per-operation. Clones of the main manager never inherit a prior turn.
+struct ActiveInput {
+    started_ms: i64,
+    page_since_ms: std::sync::atomic::AtomicI64,
 }
 
 impl BrowserManager {
+    /// Require continuity of the last focused browser tab since user input.
+    pub fn for_active_input(&self, started_ms: i64) -> Self {
+        let mut scoped = self.clone();
+        scoped.active_input = Some(Arc::new(ActiveInput {
+            started_ms,
+            page_since_ms: std::sync::atomic::AtomicI64::new(started_ms),
+        }));
+        scoped
+    }
+
     /// Creates an unbound `BrowserManager` (attach a [`BrowserBridgeServer`] via `server.serve(...)`).
     pub fn new_unbound(
         config: BrowserConfig,
@@ -199,6 +282,8 @@ impl BrowserManager {
             on_activity_change: Arc::new(Mutex::new(None)),
             privacy_mode: Arc::new(AtomicBool::new(false)),
             post_attempts: composer::PostAttempts::default(),
+            active_input: None,
+            guide: Default::default(),
         }
     }
 
@@ -384,7 +469,9 @@ impl BrowserManager {
         let val = self
             .send_rpc(RpcRequestPayload::FocusTab { tab_id }, cancel)
             .await?;
-        Ok(serde_json::from_value(val)?)
+        let result: FocusTabResult = serde_json::from_value(val)?;
+        verify_tab(Some(tab_id), result.tab_id)?;
+        Ok(result)
     }
 
     pub async fn close_tab(
@@ -395,7 +482,12 @@ impl BrowserManager {
         let val = self
             .send_rpc(RpcRequestPayload::CloseTab { tab_id }, cancel)
             .await?;
-        Ok(serde_json::from_value(val)?)
+        let result: CloseTabResult = serde_json::from_value(val)?;
+        verify_tab(Some(tab_id), result.tab_id)?;
+        if !result.closed {
+            return Err(unconfirmed());
+        }
+        Ok(result)
     }
 
     pub async fn navigate(
@@ -427,7 +519,13 @@ impl BrowserManager {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .cached_badges_count = 0;
-        Ok(serde_json::from_value(val)?)
+        let result: NavigateResult = serde_json::from_value(val)?;
+        verify_tab(tab_id, result.tab_id)?;
+        if !matches!(result.status.as_str(), "complete" | "loading") {
+            return Err(unconfirmed());
+        }
+        is_allowed_http_url(&result.url).map_err(BrowserError::RestrictedUrl)?;
+        Ok(result)
     }
 
     pub async fn snapshot(
@@ -471,6 +569,7 @@ impl BrowserManager {
             )
             .await?;
         let snap: BrowserSnapshot = serde_json::from_value(val)?;
+        verify_tab(tab_id, snap.tab_id)?;
         if !snap.url.is_empty() {
             is_allowed_http_url(&snap.url).map_err(BrowserError::RestrictedUrl)?;
         }
@@ -512,7 +611,7 @@ impl BrowserManager {
                     tab_id: req.tab_id,
                     snapshot_epoch: req.snapshot_epoch,
                     origin: req.origin,
-                    kind: req.kind,
+                    kind: req.kind.clone(),
                     node_id: req.node_id,
                     text: req.text,
                     option_value: req.option_value,
@@ -524,7 +623,11 @@ impl BrowserManager {
                 cancel,
             )
             .await?;
-        Ok(serde_json::from_value(val)?)
+        let result: ActResult = serde_json::from_value(val)?;
+        if result.executed_kind != req.kind || result.node_id != req.node_id {
+            return Err(unconfirmed());
+        }
+        Ok(result)
     }
 
     /// Renders numbered voice badges on interactive elements in the active tab and caches the
@@ -545,7 +648,11 @@ impl BrowserManager {
             )
             .await?;
         let res: ShowBadgesResult = serde_json::from_value(val)?;
+        verify_tab(tab_id, res.tab_id)?;
         {
+            if res.count != res.badges.len() || res.count > max_elements.clamp(1, 200) {
+                return Err(unconfirmed());
+            }
             let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             guard.cached_badges_count = res.badges.len();
         }
@@ -562,6 +669,9 @@ impl BrowserManager {
             .send_rpc(RpcRequestPayload::HideBadges { tab_id }, cancel)
             .await?;
         let res: HideBadgesResult = serde_json::from_value(val)?;
+        if !res.hidden {
+            return Err(unconfirmed());
+        }
         self.inner
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -589,6 +699,10 @@ impl BrowserManager {
             .send_rpc(RpcRequestPayload::InspectBadge { tab_id, num }, cancel)
             .await?;
         let res: InspectBadgeResult = serde_json::from_value(val)?;
+        verify_tab(tab_id, res.tab_id)?;
+        if res.num != num {
+            return Err(unconfirmed());
+        }
         if !res.href.is_empty() {
             is_allowed_http_url(&res.href).map_err(BrowserError::RestrictedUrl)?;
         } else if !res.origin.is_empty() {
@@ -674,6 +788,9 @@ impl BrowserManager {
             )
             .await?;
         let res: ClickBadgeResult = serde_json::from_value(val)?;
+        if !res.clicked || res.num != num || res.node_id != Some(inspected.node_id) {
+            return Err(unconfirmed());
+        }
         self.inner
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -756,6 +873,7 @@ impl BrowserManager {
             )
             .await?;
         let res: ExtractTextResult = serde_json::from_value(val)?;
+        verify_tab(tab_id, res.tab_id)?;
         if !res.url.is_empty() {
             is_allowed_http_url(&res.url).map_err(BrowserError::RestrictedUrl)?;
         }
@@ -870,21 +988,7 @@ impl BrowserManager {
                     stale: false,
                 })?
         } else if let Some(raw_q) = query.map(str::trim).filter(|s| !s.is_empty()) {
-            let needle = raw_q.to_lowercase();
-            let extra_hosts = brand_query_domains(&needle);
-            let mut best: Option<(u8, BrowserTab)> = None;
-            for tab in tabs {
-                let score = tab_query_match_score(&tab, &needle, extra_hosts);
-
-                if score > 0 && best.as_ref().is_none_or(|(s, _)| score > *s) {
-                    best = Some((score, tab));
-                }
-            }
-            best.map(|(_, t)| t).ok_or_else(|| BrowserError::Rpc {
-                code: "tab_not_found".to_string(),
-                message: format!("No open browser tab matched '{raw_q}'."),
-                stale: false,
-            })?
+            named_tab(tabs, raw_q, |_| (false, false))?
         } else {
             return Err(BrowserError::Rpc {
                 code: "invalid_request".to_string(),
@@ -920,6 +1024,7 @@ impl BrowserManager {
             )
             .await?;
         let mut res: BrowserMediaResult = serde_json::from_value(val)?;
+        verify_tab(tab_id, res.tab_id)?;
         if res.action != action {
             let preview: String = res
                 .action
@@ -936,6 +1041,12 @@ impl BrowserManager {
             });
         }
         res.origin = validate_media_result_origin(&res.origin)?;
+        if matches!(
+            (action, res.paused, res.muted),
+            ("pause", false, _) | ("play", true, _) | ("mute", _, false) | ("unmute", _, true)
+        ) {
+            return Err(unconfirmed());
+        }
         res.volume_pct = res.volume_pct.min(100);
         res.playback_rate = if res.playback_rate.is_finite() {
             res.playback_rate.clamp(0.0625, 16.0)
@@ -1008,23 +1119,28 @@ impl BrowserManager {
             let tabs = self.list_tabs(false, cancel).await?;
             let needle = raw_q.to_lowercase();
             let extra_hosts = brand_query_domains(&needle);
-            let mut candidates: Vec<((u8, bool, bool), BrowserTab)> = Vec::new();
+            let mut candidates = Vec::new();
             for tab in tabs {
                 if is_allowed_http_url(&tab.url).is_err() {
                     continue;
                 }
                 let match_score = tab_query_match_score(&tab, &needle, extra_hosts);
 
-                // A title or URL mentioning a video site must never steal focus.
-                if video_display && !extra_hosts.is_empty() && match_score != 4 {
+                // A scoped assistant action gets either a service (matched
+                // to known hosts) or a complete user-supplied title. Keep
+                // substring search for the general browser API.
+                if self.active_input.is_some()
+                    && extra_hosts.is_empty()
+                    && tab.title.trim().to_lowercase() != needle
+                {
                     continue;
                 }
                 if match_score > 0 {
                     // Rank strictly by match_score first; break ties by audible, then active.
                     let rank = if video_display {
-                        (match_score, tab.active, tab.audible)
+                        (match_score, tab.active, tab.audible, !tab.pinned)
                     } else {
-                        (match_score, tab.audible, tab.active)
+                        (match_score, tab.audible, tab.active, !tab.pinned)
                     };
                     candidates.push((rank, tab));
                 }
@@ -1038,7 +1154,13 @@ impl BrowserManager {
             }
             candidates.sort_by_key(|a| std::cmp::Reverse(a.0));
             let mut last_not_found: Option<BrowserError> = None;
-            for (_, target) in candidates.into_iter().take(4) {
+            for (index, (rank, target)) in candidates.iter().take(4).enumerate() {
+                if candidates
+                    .get(index + 1)
+                    .is_some_and(|(next, _)| next == rank)
+                {
+                    return Err(ambiguous_tab());
+                }
                 match self
                     .send_media_control_rpc(Some(target.tab_id), canon_action, clean_value, cancel)
                     .await
@@ -1059,7 +1181,7 @@ impl BrowserManager {
         }
 
         // Don't switch to an arbitrary audible tab for "make this video fullscreen".
-        if video_display {
+        if video_display || self.active_input.is_some() {
             return self
                 .send_media_control_rpc(None, canon_action, clean_value, cancel)
                 .await;
@@ -1168,34 +1290,10 @@ impl BrowserManager {
             Some(tid)
         } else if let Some(raw_q) = tab_query.map(str::trim).filter(|s| !s.is_empty()) {
             let tabs = self.list_tabs(false, cancel).await?;
-            let needle = raw_q.to_lowercase();
-            let extra_hosts = brand_query_domains(&needle);
-            let is_mute_op = matches!(canon_action, "mute_tab" | "unmute_tab");
-            let is_close_op = canon_action == "close_tab";
-
-            let mut best: Option<((u8, bool, bool), BrowserTab)> = None;
-            for tab in tabs {
-                let score = tab_query_match_score(&tab, &needle, extra_hosts);
-
-                if score > 0 {
-                    // Rank strictly by match score first so title/host matches ALWAYS beat
-                    // an active tab whose URL happens to mention the query.
-                    let rank = if is_mute_op {
-                        (score, tab.audible, tab.active)
-                    } else if is_close_op {
-                        (score, !tab.pinned, tab.active)
-                    } else {
-                        (score, tab.active, false)
-                    };
-                    if best.as_ref().is_none_or(|(best_rank, _)| rank > *best_rank) {
-                        best = Some((rank, tab));
-                    }
-                }
-            }
-            let target = best.map(|(_, t)| t).ok_or_else(|| BrowserError::Rpc {
-                code: "tab_not_found".to_string(),
-                message: format!("No open browser tab matched '{raw_q}'."),
-                stale: false,
+            let target = named_tab(tabs, raw_q, |tab| match canon_action {
+                "mute_tab" | "unmute_tab" => (tab.audible, tab.active),
+                "close_tab" => (!tab.pinned, false),
+                _ => (tab.active, false),
             })?;
             Some(target.tab_id)
         } else {
@@ -1236,6 +1334,7 @@ impl BrowserManager {
             .await?;
 
         let mut res: BrowserTabControlResult = serde_json::from_value(val)?;
+        verify_tab(resolved_tab_id, res.tab_id)?;
         if res.action != canon_action {
             let preview: String = res
                 .action
@@ -1250,6 +1349,18 @@ impl BrowserManager {
                 ),
                 stale: false,
             });
+        }
+        match canon_action {
+            "pin_tab" | "unpin_tab" if res.pinned != Some(canon_action == "pin_tab") => {
+                return Err(unconfirmed())
+            }
+            "mute_tab" | "unmute_tab" if res.muted != Some(canon_action == "mute_tab") => {
+                return Err(unconfirmed())
+            }
+            "duplicate_tab" if !res.new_tab_id.is_some_and(|id| id > 0 && id != res.tab_id) => {
+                return Err(unconfirmed())
+            }
+            _ => {}
         }
         res.origin = validate_optional_tab_origin(&res.origin)?;
         if let Some(ref co) = res.closed_origin {

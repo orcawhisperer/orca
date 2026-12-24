@@ -701,6 +701,15 @@ impl BrainProvider for OpenAiResponsesProvider {
         "openai"
     }
 
+    fn endpoint_origin(&self) -> Option<String> {
+        Some(
+            url::Url::parse(&self.api_base_url)
+                .ok()?
+                .origin()
+                .ascii_serialization(),
+        )
+    }
+
     fn model_id(&self) -> &str {
         &self.normalized_model
     }
@@ -2083,6 +2092,79 @@ pub struct OpenAiCompatProvider {
     normalized_model: String,
     api_base_url: String,
     is_local: bool,
+    fast_local_chat: bool,
+}
+
+// On Qwen3:8b, skipping thinking can repeat an old total instead of
+// applying a correction. Preserve the server default for quantitative
+// dialogue, tools and their results. Ignore only the host clock header.
+fn fast_chat_candidate(req: &BrainRoundRequest) -> bool {
+    req.tools.is_empty()
+        && req.messages.iter().all(|message| {
+            let text = match message {
+                BrainRoundMessage::User { text } => text
+                    .strip_prefix("Local time: ")
+                    .and_then(|t| t.split_once('\n'))
+                    .map(|(_, question)| question)
+                    .unwrap_or(text),
+                BrainRoundMessage::Assistant {
+                    text, tool_calls, ..
+                } if tool_calls.is_empty() => text,
+                _ => return false,
+            };
+            // An excerpt number inserted by Orca is not a calculation.
+            // Translating quoted numbers also does not require reasoning.
+            if text.starts_with('{')
+                && serde_json::from_str::<Value>(text).is_ok_and(|body| {
+                    body.get("excerpts").is_some_and(Value::is_array)
+                        && body
+                            .get("instruction")
+                            .and_then(Value::as_str)
+                            .is_some_and(|s| {
+                                s.trim_start()
+                                    .to_ascii_lowercase()
+                                    .starts_with("translate ")
+                            })
+                })
+            {
+                return true;
+            }
+            // A spoken word problem can contain neither digits nor
+            // arithmetic operators ("seven boxes of six pencils each").
+            let mut words = text
+                .split(|c: char| !c.is_alphabetic())
+                .filter(|w| !w.is_empty());
+            let multiple_numbers = words
+                .clone()
+                .filter(|w| crate::router_t0::parse_spoken_number(w).is_some())
+                .nth(1)
+                .is_some();
+            !text.chars().any(char::is_numeric)
+                && !multiple_numbers
+                && !words.any(|w| {
+                    matches!(
+                        w.to_ascii_lowercase().as_str(),
+                        "calculate"
+                            | "times"
+                            | "total"
+                            | "sum"
+                            | "average"
+                            | "add"
+                            | "double"
+                            | "half"
+                            | "divided"
+                            | "multiplied"
+                            | "difference"
+                            | "remainder"
+                            | "multiply"
+                            | "divide"
+                            | "subtract"
+                            | "plus"
+                            | "minus"
+                            | "percent"
+                    )
+                })
+        })
 }
 
 impl fmt::Debug for OpenAiCompatProvider {
@@ -2112,7 +2194,16 @@ impl OpenAiCompatProvider {
             normalized_model,
             api_base_url,
             is_local,
+            fast_local_chat: false,
         })
+    }
+
+    // Scope the Ollama option to the known local preset. A different model
+    // or a generic compatible gateway may reject even an unset effort.
+    pub(super) fn with_local_fast_answers(mut self, enabled: bool) -> Self {
+        self.fast_local_chat =
+            enabled && self.is_local && self.normalized_model == "ollama/qwen3:8b";
+        self
     }
 
     fn wire_model_id_for<'a>(&self, model_id: &'a str) -> &'a str {
@@ -2245,6 +2336,15 @@ impl BrainProvider for OpenAiCompatProvider {
         "openai_compatible"
     }
 
+    fn endpoint_origin(&self) -> Option<String> {
+        Some(
+            url::Url::parse(&self.api_base_url)
+                .ok()?
+                .origin()
+                .ascii_serialization(),
+        )
+    }
+
     fn model_id(&self) -> &str {
         &self.normalized_model
     }
@@ -2292,6 +2392,8 @@ impl BrainProvider for OpenAiCompatProvider {
         self.insert_token_limit(&mut body, wire_model, self.effective_max_tokens(None));
         if let Some(tools_json) = tool_decls_to_chat_tools(&req.tools) {
             body.insert("tools".to_string(), tools_json);
+        } else if self.fast_local_chat && fast_chat_candidate(req) {
+            body.insert("reasoning_effort".to_string(), json!("none"));
         }
         body.insert("stream".to_string(), Value::Bool(true));
         body.insert(
@@ -2460,6 +2562,9 @@ impl BrainProvider for OpenAiCompatProvider {
             self.effective_max_tokens(max_output_tokens),
         );
 
+        if self.fast_local_chat {
+            body.insert("reasoning_effort".to_string(), json!("none"));
+        }
         let resp_json = self
             .send_non_streaming_chat(auth.as_ref(), &Value::Object(body), cancel)
             .await?;
@@ -2529,6 +2634,9 @@ impl BrainProvider for OpenAiCompatProvider {
             }
         }
 
+        if self.fast_local_chat {
+            body.insert("reasoning_effort".to_string(), json!("none"));
+        }
         let resp_json = self
             .send_non_streaming_chat(auth.as_ref(), &Value::Object(body), cancel)
             .await?;
@@ -4333,10 +4441,10 @@ mod tests {
             json!({ "type": "json_object" })
         );
 
-        // Verify all 56 Orca tools convert cleanly to Responses flat format!
+        // Verify all 55 Orca tools convert cleanly to Responses flat format!
         let all_tools = tool_decls_to_responses_tools(&tool_declarations()).unwrap();
         let arr = all_tools.as_array().unwrap();
-        assert_eq!(arr.len(), 56);
+        assert_eq!(arr.len(), 55);
         for t in arr {
             assert_eq!(t["type"], "function");
             assert_eq!(t["parameters"]["type"], "object");
@@ -4834,10 +4942,10 @@ mod tests {
         let j1_body: Value = serde_json::from_str(&caps[1].1).unwrap();
         assert_eq!(j1_body["response_format"], json!({ "type": "json_object" }));
 
-        // Verify all 56 Orca tools convert cleanly to nested Chat Completions tools format!
+        // Verify all 55 Orca tools convert cleanly to nested Chat Completions tools format!
         let all_tools = tool_decls_to_chat_tools(&tool_declarations()).unwrap();
         let arr = all_tools.as_array().unwrap();
-        assert_eq!(arr.len(), 56);
+        assert_eq!(arr.len(), 55);
         for t in arr {
             assert_eq!(t["type"], "function");
             assert_eq!(t["function"]["parameters"]["type"], "object");

@@ -16,6 +16,7 @@ Options:
   -h, --help            Show this help message and exit
 
 Environment overrides:
+  CARGO_TARGET_DIR      Cargo output root (default: target under the checkout)
   XDG_BIN_HOME          Binary install directory (default: ~/.local/bin)
   XDG_CONFIG_HOME       Config root directory    (default: ~/.config)
   XDG_STATE_HOME        State root directory     (default: ~/.local/state)
@@ -128,136 +129,150 @@ PLUGIN_DST="$PLUGIN_PARENT/orca.presence"
 UNIT_SRC="$SCRIPT_DIR/systemd/orcad.service"
 UNIT_DST="$CONFIG_HOME/systemd/user/orcad.service"
 
-TMP_BIN=""
-TMP_PLUGIN=""
-OLD_PLUGIN_DIR=""
-TMP_UNIT=""
-
-cleanup() {
-  if [[ -n "$TMP_BIN" && -e "$TMP_BIN" ]]; then
-    rm -f -- "$TMP_BIN"
-  fi
-  if [[ -n "$TMP_PLUGIN" && -d "$TMP_PLUGIN" ]]; then
-    rm -rf -- "$TMP_PLUGIN"
-  fi
-  if [[ -n "$OLD_PLUGIN_DIR" && -d "$OLD_PLUGIN_DIR" ]]; then
-    if [[ ! -e "$PLUGIN_DST" && -e "$OLD_PLUGIN_DIR/orca.presence" ]]; then
-      mv -- "$OLD_PLUGIN_DIR/orca.presence" "$PLUGIN_DST" 2>/dev/null || true
-    fi
-    rm -rf -- "$OLD_PLUGIN_DIR"
-  fi
-  if [[ -n "$TMP_UNIT" && -f "$TMP_UNIT" ]]; then
-    rm -f -- "$TMP_UNIT"
-  fi
-}
-trap cleanup EXIT
-trap 'exit 130' INT
-trap 'exit 143' TERM
+UNIT_PARENT="$CONFIG_HOME/systemd/user"
+CONFIG_FILE="$ORCA_CONFIG_DIR/config.toml"
+TARGET_ROOT="${CARGO_TARGET_DIR:-$SCRIPT_DIR/target}"
+BINS=(orcad orca-ctl orca-browser-host)
 
 if [[ "$SKIP_BUILD" -eq 0 ]]; then
   if ! command -v cargo >/dev/null 2>&1; then
     printf 'Error: cargo not found in PATH. Install Rust or pass --skip-build.\n' >&2
     exit 1
   fi
-  printf '==> Building release binaries (cargo build --release)...\n'
-  cargo build --release --manifest-path "$SCRIPT_DIR/Cargo.toml"
+  printf '==> Building release binaries in %s...\n' "$TARGET_ROOT"
+  cargo build --locked --release --workspace --bins --manifest-path "$SCRIPT_DIR/Cargo.toml" \
+    --target-dir "$TARGET_ROOT"
 fi
 
-for bin in orcad orca-ctl orca-browser-host; do
-  src_bin="$SCRIPT_DIR/target/release/$bin"
-  if [[ ! -f "$src_bin" ]]; then
-    printf 'Error: missing binary %s (run without --skip-build first).\n' "$src_bin" >&2
+# Check all sources and destinations before replacing anything. Never
+# let mv interpret a directory at a binary path as a parent directory.
+for bin in "${BINS[@]}"; do
+  if [[ ! -s "$TARGET_ROOT/release/$bin" || ! -f "$TARGET_ROOT/release/$bin" ]]; then
+    printf 'Error: missing binary %s/release/%s (run without --skip-build first).\n' "$TARGET_ROOT" "$bin" >&2
+    exit 1
+  fi
+done
+for src in "$PLUGIN_SRC/manifest.json" "$UNIT_SRC" "$SCRIPT_DIR/config.example.toml"; do
+  [[ -s "$src" && -f "$src" ]] || { printf 'Error: missing file %s.\n' "$src" >&2; exit 1; }
+done
+for dir in "$PLUGIN_DST" "$ORCA_CONFIG_DIR" "$ORCA_STATE_DIR" "$ORCA_DATA_DIR" "$ORCA_MODELS_DIR"; do
+  if [[ -L "$dir" || ( -e "$dir" && ! -d "$dir" ) ]]; then
+    printf 'Error: refusing symlink or non-directory %s.\n' "$dir" >&2
+    exit 1
+  fi
+done
+for dst in "$CONFIG_FILE" "$UNIT_DST" "${BINS[@]/#/"$BIN_DIR"/}"; do
+  if [[ -L "$dst" || ( -e "$dst" && ! -f "$dst" ) ]]; then
+    printf 'Error: refusing symlink or non-file %s.\n' "$dst" >&2
     exit 1
   fi
 done
 
-if [[ ! -f "$PLUGIN_SRC/manifest.json" ]]; then
-  printf 'Error: shell plugin source missing at %s.\n' "$PLUGIN_SRC" >&2
-  exit 1
-fi
-if [[ -L "$PLUGIN_DST" ]]; then
-  printf 'Error: refusing to overwrite symlinked plugin path %s.\n' "$PLUGIN_DST" >&2
-  exit 1
-fi
+install -dm700 "$ORCA_CONFIG_DIR" "$ORCA_STATE_DIR"
+exec {lock_fd}<"$ORCA_CONFIG_DIR"
+flock -n "$lock_fd" || { printf 'Error: another installation is in progress.\n' >&2; exit 1; }
+mkdir -p -- "$ORCA_MODELS_DIR" "$UNIT_PARENT" "$PLUGIN_PARENT" "$BIN_DIR"
 
-printf '==> Syncing omarchy-shell plugin to %s...\n' "$PLUGIN_DST"
-install -dm755 "$PLUGIN_PARENT"
-TMP_PLUGIN="$(mktemp -d "$PLUGIN_PARENT/.orca.presence.staging.XXXXXX")"
-bash "$SCRIPT_DIR/scripts/package-presence.sh" "$TMP_PLUGIN"
-
-printf '==> Installing binaries to %s...\n' "$BIN_DIR"
-install -dm755 "$BIN_DIR"
-for bin in orcad orca-ctl orca-browser-host; do
-  src_bin="$SCRIPT_DIR/target/release/$bin"
-  TMP_BIN="$(mktemp "$BIN_DIR/.${bin}.staging.XXXXXX")"
-  install -m755 "$src_bin" "$TMP_BIN"
-  mv -f -- "$TMP_BIN" "$BIN_DIR/$bin"
-  TMP_BIN=""
-done
-
-if [[ -e "$PLUGIN_DST" ]]; then
-  OLD_PLUGIN_DIR="$(mktemp -d "$PLUGIN_PARENT/.orca.presence.previous.XXXXXX")"
-  mv -- "$PLUGIN_DST" "$OLD_PLUGIN_DIR/orca.presence"
-  if mv -- "$TMP_PLUGIN" "$PLUGIN_DST"; then
-    TMP_PLUGIN=""
-    rm -rf -- "$OLD_PLUGIN_DIR"
-    OLD_PLUGIN_DIR=""
-  else
-    mv -- "$OLD_PLUGIN_DIR/orca.presence" "$PLUGIN_DST" 2>/dev/null || true
-    exit 1
+# Keep replacements and temporary backups beside the installed files.
+# Restore in reverse order if a rename, copy, or signal interrupts the swap.
+BIN_STAGE="" PLUGIN_STAGE="" UNIT_STAGE="" TMP_CONFIG=""
+STAGED=() INSTALLED=()
+COMMITTED=0
+cleanup() {
+  local i staged dst failed=0
+  trap '' INT TERM
+  if (( ! COMMITTED )); then
+    for ((i=${#INSTALLED[@]} - 1; i >= 0; i--)); do
+      staged=${STAGED[i]}
+      dst=${INSTALLED[i]}
+      if [[ ! -e "$staged" && -e "$dst" ]]; then
+        mv -T -- "$dst" "$staged" || failed=1
+      fi
+      if [[ -e "$staged.previous" && ! "$staged.previous" -ef "$dst" ]]; then
+        mv -T -- "$staged.previous" "$dst" || failed=1
+      fi
+    done
   fi
-else
-  mv -- "$TMP_PLUGIN" "$PLUGIN_DST"
-  TMP_PLUGIN=""
-fi
+  if [[ -n "$TMP_CONFIG" ]]; then rm -f -- "$TMP_CONFIG"; fi
+  for dir in "$BIN_STAGE" "$PLUGIN_STAGE" "$UNIT_STAGE"; do
+    [[ -n "$dir" ]] || continue
+    if (( failed )); then
+      printf 'Error: rollback incomplete. Preserved staged files at %s.\n' "$dir" >&2
+    else
+      rm -rf -- "$dir"
+    fi
+  done
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
-if [[ ! -f "$UNIT_SRC" ]]; then
-  printf 'Error: systemd unit template missing at %s.\n' "$UNIT_SRC" >&2
-  exit 1
-fi
-if [[ -L "$UNIT_DST" ]]; then
-  printf 'Error: refusing to overwrite symlinked systemd unit path %s.\n' "$UNIT_DST" >&2
-  exit 1
-fi
-
-printf '==> Installing systemd user service to %s...\n' "$UNIT_DST"
+BIN_STAGE="$(mktemp -d "$BIN_DIR/.orca-bin.XXXXXX")"
+PLUGIN_STAGE="$(mktemp -d "$PLUGIN_PARENT/.orca.presence.XXXXXX")"
+UNIT_STAGE="$(mktemp -d "$UNIT_PARENT/.orcad.XXXXXX")"
+for bin in "${BINS[@]}"; do
+  install -m755 "$TARGET_ROOT/release/$bin" "$BIN_STAGE/$bin"
+done
+bash "$SCRIPT_DIR/scripts/package-presence.sh" "$PLUGIN_STAGE/orca.presence"
 if [[ "$BIN_DIR" == "$HOME_DIR/.local/bin" ]]; then
-  install -Dm644 "$UNIT_SRC" "$UNIT_DST"
+  install -m644 "$UNIT_SRC" "$UNIT_STAGE/orcad.service"
 else
-  TMP_UNIT="$(mktemp "${TMPDIR:-/tmp}/orcad.service.XXXXXX")"
   while IFS= read -r line || [[ -n "$line" ]]; do
     if [[ "$line" == ExecStart=* ]]; then
       printf 'ExecStart=%s/orcad\n' "$BIN_DIR"
     else
       printf '%s\n' "$line"
     fi
-  done < "$UNIT_SRC" > "$TMP_UNIT"
-  install -Dm644 "$TMP_UNIT" "$UNIT_DST"
-  rm -f -- "$TMP_UNIT"
-  TMP_UNIT=""
+  done < "$UNIT_SRC" > "$UNIT_STAGE/orcad.service"
 fi
 
-printf '==> Preparing private config, state, and model directories...\n'
-for dir in "$ORCA_CONFIG_DIR" "$ORCA_STATE_DIR" "$ORCA_DATA_DIR" "$ORCA_MODELS_DIR"; do
-  if [[ -L "$dir" ]]; then
-    printf 'Error: refusing to use symlinked directory %s.\n' "$dir" >&2
-    exit 1
+replace_install_path() {
+  local staged=$1 dst=$2
+  STAGED+=("$staged")
+  INSTALLED+=("$dst")
+  if [[ -d "$dst" ]]; then
+    mv -T -- "$dst" "$staged.previous"
+  elif [[ -e "$dst" ]]; then
+    # Keep the old executable available to concurrent clients until rename.
+    ln -- "$dst" "$staged.previous"
   fi
-done
-install -dm700 "$ORCA_CONFIG_DIR" "$ORCA_STATE_DIR"
-install -dm755 "$ORCA_DATA_DIR" "$ORCA_MODELS_DIR"
+  mv -fT -- "$staged" "$dst"
+}
 
-CONFIG_FILE="$ORCA_CONFIG_DIR/config.toml"
-if [[ ! -e "$CONFIG_FILE" && ! -L "$CONFIG_FILE" ]]; then
-  if [[ ! -f "$SCRIPT_DIR/config.example.toml" ]]; then
-    printf 'Error: default config template missing at %s/config.example.toml.\n' "$SCRIPT_DIR" >&2
+# Legacy daemons only hold timers in memory. Query the running version
+# immediately before swapping files. Do not restart through active work or
+# publish a mixed install when the old service cannot report its state.
+if [[ "$NO_ENABLE" -eq 0 && -x "$BIN_DIR/orca-ctl" ]] && command -v systemctl >/dev/null &&
+   systemctl --user is-active --quiet orcad.service 2>/dev/null; then
+  if ! timeout 6s "$BIN_DIR/orca-ctl" --json status 2>/dev/null |
+     jq -e '.running == true and (.active_jobs // 0) == 0 and
+       ([.ptt_active,.speaking,.awaiting_followup,.request_active] | any) == false' >/dev/null; then
+    printf 'Upgrade deferred. Finish active voice requests and jobs, then retry. If idle, check orca-ctl status.\n' >&2
     exit 1
   fi
-  install -m600 "$SCRIPT_DIR/config.example.toml" "$CONFIG_FILE"
+  if ! timeout 6s "$BIN_DIR/orca-ctl" --json timers list 2>/dev/null |
+     jq -e '.timers == []' >/dev/null; then
+    printf 'Upgrade deferred. Check orca-ctl timers list and retry when timers finish. Older versions lose countdowns on restart.\n' >&2
+    exit 1
+  fi
+fi
+
+printf '==> Installing binaries, desktop plugin and service...\n'
+for bin in "${BINS[@]}"; do
+  replace_install_path "$BIN_STAGE/$bin" "$BIN_DIR/$bin"
+done
+replace_install_path "$PLUGIN_STAGE/orca.presence" "$PLUGIN_DST"
+replace_install_path "$UNIT_STAGE/orcad.service" "$UNIT_DST"
+
+if [[ ! -e "$CONFIG_FILE" ]]; then
+  TMP_CONFIG="$(mktemp "$ORCA_CONFIG_DIR/.config.toml.XXXXXX")"
+  install -m600 "$SCRIPT_DIR/config.example.toml" "$TMP_CONFIG"
+  ln -- "$TMP_CONFIG" "$CONFIG_FILE"
   printf 'Created default config: %s\n' "$CONFIG_FILE"
 else
   printf 'Preserving existing config: %s\n' "$CONFIG_FILE"
 fi
+COMMITTED=1
 
 if [[ "$WITH_BROWSER_HOST" -eq 1 ]]; then
   printf '==> Installing Brave/Chromium Native Messaging host manifest...\n'

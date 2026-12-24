@@ -94,7 +94,8 @@ CREATE TABLE IF NOT EXISTS jobs (
   diff_stat         TEXT,
   diff_preview      TEXT,
   worktree_state    TEXT DEFAULT 'none',
-  diff_tree_sha     TEXT
+  diff_tree_sha     TEXT,
+  review_id         TEXT
 );
 
 CREATE INDEX IF NOT EXISTS idx_jobs_created_at_utc ON jobs(created_at_utc);
@@ -125,12 +126,15 @@ const WORKTREE_MIGRATION_COLUMNS: &[(&str, &str)] = &[
         "diff_tree_sha",
         "ALTER TABLE jobs ADD COLUMN diff_tree_sha TEXT",
     ),
+    ("review_id", "ALTER TABLE jobs ADD COLUMN review_id TEXT"),
 ];
 
 #[derive(Debug, Error)]
 pub enum JobError {
     #[error("background job delegation is disabled in config")]
     Disabled,
+    #[error("Job cancelled before launch.")]
+    LaunchCancelled,
     #[error("invalid job request: {0}")]
     InvalidRequest(String),
     #[error("invalid workdir: {0}")]
@@ -292,6 +296,14 @@ impl JobManager {
     pub fn with_shared_runtime_mode(mut self, mode: Arc<AtomicU8>) -> Self {
         self.runtime_mode = Some(mode);
         self
+    }
+
+    /// Includes reservations in setup. Never disclose task text to the mode picker.
+    pub fn active_ids(&self) -> Vec<String> {
+        let active = self.inner.active.lock().unwrap_or_else(|e| e.into_inner());
+        let mut ids: Vec<_> = active.running.keys().cloned().collect();
+        ids.sort_unstable();
+        ids
     }
 
     /// Current harnesses can contact remote providers. Keep status and cancellation
@@ -510,7 +522,7 @@ impl JobManager {
     }
 
     /// Configures the kernel worker sandbox mode (`auto`, `bwrap`, or `off`) for spawned
-    /// harness runs (default: [`WorkerSandboxMode::Auto`]).
+    /// harness runs (default: [`WorkerSandboxMode::Bwrap`]).
     pub fn with_worker_sandbox(self, mode: WorkerSandboxMode) -> Self {
         self.set_worker_sandbox(mode);
         self
@@ -579,6 +591,15 @@ impl JobManager {
     /// Submits a new async delegated job, persists it in SQLite, spawns the harness worker,
     /// and returns its initial [`JobSummary`] immediately (`<50ms`).
     pub async fn submit_job(&self, req: SubmitJobRequest) -> Result<JobSummary, JobError> {
+        self.submit_reviewed_job(req, None).await
+    }
+
+    /// Submit after an approval overlay, preserving the identity shown to the user.
+    pub async fn submit_reviewed_job(
+        &self,
+        req: SubmitJobRequest,
+        reviewed: Option<Arc<worktree::ReviewedWorkspace>>,
+    ) -> Result<JobSummary, JobError> {
         self.check_delegation_mode()?;
         if !self.inner.cfg.enabled {
             return Err(JobError::Disabled);
@@ -590,6 +611,11 @@ impl JobManager {
 
         let (selected_harness, fallback_note) =
             self.select_harness_preview(req.harness.as_deref())?;
+        if reviewed.is_some() && req.harness.as_deref() != Some(selected_harness.as_str()) {
+            return Err(JobError::InvalidRequest(
+                "The approved agent changed. Request a fresh review.".into(),
+            ));
+        }
         if let Some(ref note) = fallback_note {
             info!(harness = %selected_harness, reason = %note, "quota-aware harness selection fallback");
         }
@@ -612,6 +638,7 @@ impl JobManager {
 
         let title = derive_job_title(goal);
         self.start_job_execution(JobExecutionSpec {
+            reviewed,
             adapter,
             title,
             goal: goal.to_string(),
@@ -638,6 +665,16 @@ impl JobManager {
         &self,
         job_id: Option<&str>,
         message: &str,
+    ) -> Result<JobSummary, JobError> {
+        self.submit_reviewed_followup(job_id, message, None).await
+    }
+
+    /// A pending follow-up cannot outlive the reviewed parent workspace.
+    pub async fn submit_reviewed_followup(
+        &self,
+        job_id: Option<&str>,
+        message: &str,
+        reviewed: Option<Arc<worktree::ReviewedWorkspace>>,
     ) -> Result<JobSummary, JobError> {
         self.check_delegation_mode()?;
         if !self.inner.cfg.enabled {
@@ -715,6 +752,7 @@ impl JobManager {
 
         let title = derive_followup_title(&target.job.title, msg);
         self.start_job_execution(JobExecutionSpec {
+            reviewed,
             adapter,
             title,
             goal: msg.to_string(),
@@ -730,6 +768,7 @@ impl JobManager {
 
     async fn start_job_execution(&self, spec: JobExecutionSpec) -> Result<JobSummary, JobError> {
         let JobExecutionSpec {
+            reviewed,
             adapter,
             title,
             goal,
@@ -740,9 +779,32 @@ impl JobManager {
             fallback_note,
             parent_worktree_transfer,
         } = spec;
+
+        if let Some(workspace) = reviewed.clone() {
+            let dir = workdir.clone();
+            let isolate = self.inner.cfg.isolate_git_worktree;
+            let pending = parent_worktree_transfer
+                .as_ref()
+                .map(|t| t.handle.worktree_path.clone());
+            tokio::task::spawn_blocking(move || {
+                workspace.validate(&dir, isolate, pending.as_deref())
+            })
+            .await
+            .map_err(|_| {
+                JobError::InvalidRequest("Could not recheck the approved project.".into())
+            })??;
+            self.check_delegation_mode()?;
+        }
+
         let max_concurrent = self.inner.cfg.max_concurrent.max(1);
         let job_id = uuid::Uuid::new_v4().to_string();
-        let cancel = CancellationToken::new();
+        let cancel = reviewed
+            .as_ref()
+            .map(|w| w.launch.clone())
+            .unwrap_or_default();
+        if cancel.is_cancelled() {
+            return Err(JobError::LaunchCancelled);
+        }
         let (done_tx, done_rx) = watch::channel(false);
         let preserve_worktree_for_terminal = Arc::new(AtomicBool::new(false));
 
@@ -816,7 +878,25 @@ impl JobManager {
             let wd_clone = workdir.clone();
             let jid_clone = job_id.clone();
             let wt_root_clone = worktrees_root.clone();
+            let allowed = self.inner.cfg.allowed_workdirs.clone();
+            let home = self.effective_home_dir();
             let create_res = tokio::task::spawn_blocking(move || {
+                // A subdirectory may be allowed even though its parent repo is
+                // not. Never copy a larger checkout into the worker by accident.
+                if let Some(root) = worktree::detect_repo_root(&wd_clone) {
+                    validate_workdir_with_home(
+                        Some(&root),
+                        None,
+                        &allowed,
+                        JobMode::Execute,
+                        &home,
+                    )
+                    .map_err(|_| {
+                        WorktreeError::UnsafePath(
+                            "The repository root is outside the allowed work folders.".into(),
+                        )
+                    })?;
+                }
                 worktree::create_worktree_in_root(&wd_clone, &jid_clone, &wt_root_clone)
             })
             .await
@@ -867,7 +947,24 @@ impl JobManager {
             diff_stat: None,
         };
 
-        let insert_res = if let Some(ref parent_id) = transfer_parent_id {
+        // Recheck after asynchronous setup. In particular, a reviewed
+        // worktree must never degrade to direct edits if HEAD vanished.
+        let readiness = self.check_delegation_mode().and_then(|()| {
+            if cancel.is_cancelled() {
+                return Err(JobError::LaunchCancelled);
+            }
+            if let Some(workspace) = &reviewed {
+                if mode == JobMode::Execute {
+                    workspace.check_execution(worktree_handle.as_ref())?;
+                } else {
+                    workspace.check_directory()?;
+                }
+            }
+            Ok(())
+        });
+        let insert_res = if let Err(err) = readiness {
+            Err(err)
+        } else if let Some(ref parent_id) = transfer_parent_id {
             self.insert_job_row_with_worktree_transfer(
                 &summary,
                 worktree_handle.as_ref(),
@@ -936,7 +1033,12 @@ impl JobManager {
             effort,
             resume_conversation_id,
             timeout,
-            worker_sandbox: self.worker_sandbox(),
+            // "Run Plan Only" promises a read-only directory. Auto can
+            // normally fall back to a direct process for non-reviewed plans.
+            worker_sandbox: match self.worker_sandbox() {
+                WorkerSandboxMode::Auto if reviewed.is_some() => WorkerSandboxMode::Bwrap,
+                policy => policy,
+            },
             worktree_path,
             worktree_git_admin_dir,
         };
@@ -974,7 +1076,7 @@ impl JobManager {
             )
         })
         .await
-        .unwrap_or_else(|_| Ok(WorktreeFinalization::none(true)))
+        .unwrap_or_else(|_| Ok(WorktreeFinalization::unavailable()))
     }
 
     async fn run_job_task(
@@ -1036,7 +1138,10 @@ impl JobManager {
             (steps, latest_conv_id)
         });
 
-        let run_result = if let Err(err) = self.check_delegation_mode() {
+        let run_result = if cancel.is_cancelled() {
+            drop(progress_tx);
+            Err(HarnessError::Cancelled)
+        } else if let Err(err) = self.check_delegation_mode() {
             drop(progress_tx);
             Err(HarnessError::SpawnFailed(err.to_string()))
         } else {
@@ -1297,7 +1402,22 @@ impl JobManager {
         )
         .await;
 
-        Ok(self.get_job(Some(&target_id))?.job)
+        let job = self.get_job(Some(&target_id))?.job;
+        match job.status {
+            JobStatus::Cancelled => Ok(job),
+            JobStatus::Queued | JobStatus::Running => Err(JobError::InvalidRequest(
+                "I requested a stop. The job hasn't confirmed cancellation yet. Check Activity."
+                    .into(),
+            )),
+            JobStatus::Completed => Err(JobError::InvalidRequest(
+                "The job finished before it could be stopped. Check Activity for the result."
+                    .into(),
+            )),
+            JobStatus::Failed => Err(JobError::InvalidRequest(
+                "The job failed before it confirmed cancellation. Check Activity for details."
+                    .into(),
+            )),
+        }
     }
 
     /// Opens an interactive terminal for a job in its target directory (confined `pending_review`
@@ -1569,6 +1689,51 @@ impl JobManager {
         Ok(detail.job)
     }
 
+    /// Replace the review only on an explicit request. The Git work itself
+    /// stays in place. Older UI cards cannot authorize this new snapshot.
+    pub fn refresh_job_review(&self, job_id: &str) -> Result<JobDetail, JobError> {
+        let _guard = self
+            .inner
+            .worktree_op_lock
+            .lock()
+            .map_err(|_| JobError::LockPoisoned)?;
+        let id = self.resolve_job_id(job_id)?;
+        let row = self.load_worktree_row(&id)?;
+        if row.status.is_active() || row.worktree_state.as_deref() != Some("pending_review") {
+            return Err(JobError::InvalidRequest(
+                "This job has no pending review.".into(),
+            ));
+        }
+        let (repo, wt, branch) = row.require_paths(&id)?;
+        let path = worktree::verify_worktree_path_confined(&wt, &self.effective_worktrees_root())?;
+        let diff = worktree::compute_worktree_diff(&repo, &path, &branch)?;
+        let conn = self.inner.conn.lock().map_err(|_| JobError::LockPoisoned)?;
+        let updated = conn.execute(
+            "UPDATE jobs SET diff_stat = ?1, diff_preview = ?2, diff_tree_sha = ?3, review_id = ?4
+             WHERE id = ?5 AND worktree_state = 'pending_review'",
+            params![
+                if diff.has_changes {
+                    diff.stat_summary.as_str()
+                } else {
+                    "No changes yet"
+                },
+                diff.has_changes.then_some(diff.diff_preview),
+                diff.has_changes.then_some(diff.diff_tree_sha),
+                diff.review_id,
+                id
+            ],
+        )?;
+        if updated != 1 {
+            return Err(JobError::InvalidRequest(
+                "This job changed during review.".into(),
+            ));
+        }
+        let detail = query_job_detail(&conn, &id)?;
+        drop(conn);
+        self.emit_progress_event(JobEvent::Updated(detail.job.clone()));
+        Ok(detail)
+    }
+
     /// Cleanly applies pending changes from a completed job's isolated git worktree onto the
     /// target repository, then removes the temporary worktree & branch and transitions
     /// `worktree_state` to `"applied"`.
@@ -1578,6 +1743,14 @@ impl JobManager {
     /// without modifying the repository and leaves `worktree_state == "pending_review"` with the
     /// worktree intact on disk.
     pub fn apply_job_changes(&self, job_id: Option<&str>) -> Result<JobSummary, JobError> {
+        self.apply_job_review(job_id, None)
+    }
+
+    pub fn apply_job_review(
+        &self,
+        job_id: Option<&str>,
+        expected: Option<&str>,
+    ) -> Result<JobSummary, JobError> {
         let _op_guard = self
             .inner
             .worktree_op_lock
@@ -1599,12 +1772,19 @@ impl JobManager {
         }
 
         let (repo_root, wt_path, branch) = wt_row.require_paths(&resolved_id)?;
-        worktree::apply_worktree_tree_in_root(
+        let review = wt_row.review(expected)?;
+        let tree = wt_row.diff_tree_sha.as_deref().ok_or_else(|| {
+            JobError::InvalidRequest(
+                "No changes to apply. Refresh the review after editing.".into(),
+            )
+        })?;
+        worktree::apply_reviewed_job(
             &repo_root,
             &wt_path,
             &branch,
-            wt_row.diff_tree_sha.as_deref(),
             &self.effective_worktrees_root(),
+            tree,
+            review,
         )?;
 
         let updated = self.update_worktree_state(&resolved_id, "applied")?;
@@ -1617,6 +1797,14 @@ impl JobManager {
     /// the temporary worktree (strictly under `~/.local/state/orca/worktrees/`) and branch, and
     /// transitions `worktree_state` to `"discarded"`.
     pub fn discard_job_changes(&self, job_id: Option<&str>) -> Result<JobSummary, JobError> {
+        self.discard_job_review(job_id, None)
+    }
+
+    pub fn discard_job_review(
+        &self,
+        job_id: Option<&str>,
+        expected: Option<&str>,
+    ) -> Result<JobSummary, JobError> {
         let _op_guard = self
             .inner
             .worktree_op_lock
@@ -1638,6 +1826,13 @@ impl JobManager {
         }
 
         let (repo_root, wt_path, branch) = wt_row.require_paths(&resolved_id)?;
+        worktree::verify_pending_review(
+            &repo_root,
+            &wt_path,
+            &branch,
+            &self.effective_worktrees_root(),
+            wt_row.review(expected)?,
+        )?;
         worktree::discard_worktree_in_root(
             &repo_root,
             &wt_path,
@@ -1758,7 +1953,7 @@ impl JobManager {
                 id, harness, conversation_id, title, goal, workdir, mode, effort, status,
                 current_step, steps_json, summary, full_response, error_text,
                 created_at_utc, started_at_utc, finished_at_utc, duration_ms,
-                worktree_state, diff_stat, diff_preview, worktree_path, worktree_branch
+                worktree_state, diff_stat, diff_preview, worktree_path, worktree_branch, review_id
             FROM jobs
             WHERE id = ?1
             "#,
@@ -1768,7 +1963,7 @@ impl JobManager {
             .ok_or_else(|| JobError::NotFound(resolved_id))
     }
 
-    /// Deletes terminal jobs strictly older than `days` days (`0` = keep forever, returns `Ok(0)`).
+    /// Deletes settled jobs strictly older than `days` days (zero means keep forever).
     pub fn prune_older_than(&self, days: u32) -> Result<usize, JobError> {
         self.prune_older_than_at(days, Utc::now())
     }
@@ -1778,140 +1973,65 @@ impl JobManager {
         if days == 0 {
             return Ok(0);
         }
-        self.purge_older_than_at(days, now)
+        self.purge_at(Some(days), now)
     }
 
-    /// Purges terminal jobs from SQLite.
-    ///
-    /// - `older_than_days = Some(days)`: deletes terminal jobs strictly older than `days` days.
-    /// - `older_than_days = None`: deletes ALL terminal jobs (never deletes active running jobs).
+    /// Remove old job history, preserving all unfinished work. A completed,
+    /// failed or cancelled worker may still have a review awaiting a decision.
     pub fn purge(&self, older_than_days: Option<u32>) -> Result<usize, JobError> {
         self.purge_at(older_than_days, Utc::now())
     }
 
-    /// Deterministic variant of [`Self::purge`] parameterized by `now` (for tests).
+    /// Record retention never grants permission to discard edits. Only
+    /// an explicit review can resolve a pending worktree. Keep unrecognized
+    /// states as well so an older client cannot orphan work it cannot read.
     pub fn purge_at(
         &self,
         older_than_days: Option<u32>,
         now: DateTime<Utc>,
     ) -> Result<usize, JobError> {
-        let wt_root = self.effective_worktrees_root();
-        match older_than_days {
-            Some(days) => self.purge_older_than_at(days, now),
-            None => {
-                let pending_wts: Vec<(String, String, String)> = {
-                    let conn = self.inner.conn.lock().map_err(|_| JobError::LockPoisoned)?;
-                    let mut stmt = conn.prepare(
-                        "SELECT repo_root, worktree_path, worktree_branch FROM jobs \
-                         WHERE status NOT IN ('queued', 'running') \
-                           AND worktree_state = 'pending_review' \
-                           AND repo_root IS NOT NULL AND worktree_path IS NOT NULL AND worktree_branch IS NOT NULL",
-                    )?;
-                    let rows = stmt.query_map([], |r| {
-                        Ok((
-                            r.get::<_, String>(0)?,
-                            r.get::<_, String>(1)?,
-                            r.get::<_, String>(2)?,
+        const SETTLED: &str = "status IN ('completed','failed','cancelled')
+            AND (worktree_state IN ('none','applied','discarded')
+                 OR (worktree_state IS NULL AND worktree_path IS NULL))";
+        let cutoff = older_than_days
+            .map(|days| {
+                chrono::Duration::try_days(i64::from(days))
+                    .and_then(|d| now.checked_sub_signed(d))
+                    .ok_or_else(|| {
+                        JobError::InvalidRequest(format!(
+                            "older_than_days value {days} is out of representable date range"
                         ))
-                    })?;
-                    rows.collect::<Result<Vec<_>, _>>()?
-                };
-                for (repo, wt, branch) in pending_wts {
-                    let _ = worktree::discard_worktree_in_root(
-                        Path::new(&repo),
-                        Path::new(&wt),
-                        &branch,
-                        &wt_root,
-                    );
-                }
-
-                let conn = self.inner.conn.lock().map_err(|_| JobError::LockPoisoned)?;
-                let deleted = conn.execute(
-                    "DELETE FROM jobs WHERE status NOT IN ('queued', 'running')",
-                    [],
-                )?;
-                if deleted > 0 && self.inner.db_path.is_some() {
-                    if let Err(err) = conn.execute_batch("VACUUM;") {
-                        warn!(error = %err, "SQLite VACUUM after jobs purge failed");
-                    }
-                    if let Err(err) = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);") {
-                        warn!(error = %err, "SQLite WAL truncate checkpoint after jobs purge failed");
-                    }
-                }
-                Ok(deleted)
-            }
-        }
-    }
-
-    fn purge_older_than_at(&self, days: u32, now: DateTime<Utc>) -> Result<usize, JobError> {
-        let cutoff = chrono::Duration::try_days(i64::from(days))
-            .and_then(|d| now.checked_sub_signed(d))
-            .ok_or_else(|| {
-                JobError::InvalidRequest(format!(
-                    "older_than_days value {days} is out of representable date range"
-                ))
-            })?;
-        let cutoff_str = cutoff.to_rfc3339();
-        let wt_root = self.effective_worktrees_root();
-
-        let (expired_ids, pending_wts): (Vec<String>, Vec<(String, String, String)>) = {
-            let conn = self.inner.conn.lock().map_err(|_| JobError::LockPoisoned)?;
-            let mut stmt = conn.prepare(
-                "SELECT id, created_at_utc, worktree_state, repo_root, worktree_path, worktree_branch \
-                 FROM jobs WHERE status NOT IN ('queued', 'running')",
-            )?;
-            let rows = stmt.query_map([], |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, Option<String>>(2)?,
-                    r.get::<_, Option<String>>(3)?,
-                    r.get::<_, Option<String>>(4)?,
-                    r.get::<_, Option<String>>(5)?,
-                ))
-            })?;
-            let mut ids = Vec::new();
-            let mut wts = Vec::new();
-            for row in rows {
-                let (id, ts_raw, wt_state, repo, wt_path, branch) = row?;
-                let is_expired = match DateTime::parse_from_rfc3339(&ts_raw) {
-                    Ok(dt) => dt.with_timezone(&Utc) < cutoff,
-                    Err(_) => ts_raw < cutoff_str,
-                };
-                if is_expired {
-                    ids.push(id);
-                    if wt_state.as_deref() == Some("pending_review") {
-                        if let (Some(r), Some(p), Some(b)) = (repo, wt_path, branch) {
-                            wts.push((r, p, b));
-                        }
-                    }
-                }
-            }
-            (ids, wts)
-        };
-
-        if expired_ids.is_empty() {
-            return Ok(0);
-        }
-
-        for (repo, wt, branch) in pending_wts {
-            let _ = worktree::discard_worktree_in_root(
-                Path::new(&repo),
-                Path::new(&wt),
-                &branch,
-                &wt_root,
-            );
-        }
-
+                    })
+            })
+            .transpose()?;
         let mut conn = self.inner.conn.lock().map_err(|_| JobError::LockPoisoned)?;
+        // Keep selection and deletion together, including for another
+        // process using the same database. Never visit a filesystem path.
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let mut deleted = 0usize;
-        {
-            let mut del_stmt = tx.prepare("DELETE FROM jobs WHERE id = ?1")?;
-            for id in &expired_ids {
-                deleted += del_stmt.execute(params![id])?;
+        let deleted = if let Some(before) = cutoff {
+            let ids = {
+                let mut query = tx.prepare(&format!(
+                    "SELECT id, created_at_utc FROM jobs WHERE {SETTLED}"
+                ))?;
+                let mut rows = query.query([])?;
+                let mut ids = Vec::new();
+                while let Some(row) = rows.next()? {
+                    let ts: String = row.get(1)?;
+                    if DateTime::parse_from_rfc3339(&ts).is_ok_and(|at| at < before) {
+                        ids.push(row.get::<_, String>(0)?);
+                    }
+                }
+                ids
+            };
+            let mut delete = tx.prepare("DELETE FROM jobs WHERE id = ?1")?;
+            let mut count = 0;
+            for id in ids {
+                count += delete.execute([id])?;
             }
-        }
+            count
+        } else {
+            tx.execute(&format!("DELETE FROM jobs WHERE {SETTLED}"), [])?
+        };
         tx.commit()?;
 
         if deleted > 0 && self.inner.db_path.is_some() {
@@ -1998,26 +2118,28 @@ impl JobManager {
             return self.resolve_job_id(raw);
         }
         let conn = self.inner.conn.lock().map_err(|_| JobError::LockPoisoned)?;
-        if let Some(pending_id) = conn
-            .query_row(
-                "SELECT id FROM jobs WHERE worktree_state = 'pending_review' \
-                 ORDER BY COALESCE(finished_at_utc, created_at_utc) DESC, rowid DESC LIMIT 1",
-                [],
-                |r| r.get::<_, String>(0),
-            )
-            .optional()?
-        {
-            return Ok(pending_id);
+        let mut query =
+            conn.prepare("SELECT id FROM jobs WHERE worktree_state = 'pending_review' LIMIT 2")?;
+        let ids = query
+            .query_map([], |row| row.get::<_, String>(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        match ids.as_slice() {
+            [id] => Ok(id.clone()),
+            [] => Err(JobError::InvalidRequest(
+                "There are no pending edits.".into(),
+            )),
+            _ => Err(JobError::InvalidRequest(
+                "Several jobs have pending edits. Choose a job in Activity or specify its ID."
+                    .into(),
+            )),
         }
-        drop(conn);
-        self.latest_job_id()
     }
 
     fn load_worktree_row(&self, job_id: &str) -> Result<WorktreeRow, JobError> {
         let conn = self.inner.conn.lock().map_err(|_| JobError::LockPoisoned)?;
         conn.query_row(
             r#"
-            SELECT status, repo_root, worktree_path, worktree_branch, worktree_state, diff_tree_sha
+            SELECT status, repo_root, worktree_path, worktree_branch, worktree_state, diff_tree_sha, review_id
             FROM jobs
             WHERE id = ?1
             "#,
@@ -2031,6 +2153,7 @@ impl JobManager {
                     worktree_branch: r.get(3)?,
                     worktree_state: r.get(4)?,
                     diff_tree_sha: r.get(5)?,
+                    review_id: r.get(6)?,
                 })
             },
         )
@@ -2134,7 +2257,7 @@ impl JobManager {
                 worktree_path = NULL,
                 worktree_branch = NULL,
                 repo_root = NULL,
-                diff_tree_sha = NULL
+                review_id = NULL, diff_tree_sha = NULL
             WHERE id = ?1
             "#,
             params![parent_job_id],
@@ -2321,7 +2444,7 @@ impl JobManager {
                     diff_stat = ?9,
                     diff_preview = ?10,
                     worktree_state = ?11,
-                    diff_tree_sha = NULL
+                    review_id = NULL, diff_tree_sha = NULL
                 WHERE id = ?12
                 "#,
                 params![
@@ -2355,8 +2478,9 @@ impl JobManager {
                     diff_stat = ?9,
                     diff_preview = ?10,
                     worktree_state = ?11,
-                    diff_tree_sha = ?12
-                WHERE id = ?13
+                    diff_tree_sha = ?12,
+                    review_id = ?13
+                WHERE id = ?14
                 "#,
                 params![
                     status.as_str(),
@@ -2371,6 +2495,7 @@ impl JobManager {
                     wt.diff_preview,
                     wt.worktree_state,
                     wt.diff_tree_sha,
+                    wt.review_id,
                     job_id,
                 ],
             )?;
@@ -2396,6 +2521,7 @@ struct JobManagerOptions {
 }
 
 struct JobExecutionSpec {
+    reviewed: Option<Arc<worktree::ReviewedWorkspace>>,
     adapter: Arc<dyn HarnessAdapter>,
     title: String,
     goal: String,
@@ -2424,16 +2550,26 @@ struct WorktreeFinalization {
     diff_stat: Option<String>,
     diff_preview: Option<String>,
     diff_tree_sha: Option<String>,
+    review_id: Option<String>,
     clear_worktree_refs: bool,
 }
 
 impl WorktreeFinalization {
+    fn unavailable() -> Self {
+        Self {
+            worktree_state: "pending_review".into(),
+            diff_stat: Some("Review unavailable. Inspect the worktree and refresh.".into()),
+            ..Self::none(false)
+        }
+    }
+
     fn none(clear_worktree_refs: bool) -> Self {
         Self {
             worktree_state: "none".to_string(),
             diff_stat: None,
             diff_preview: None,
             diff_tree_sha: None,
+            review_id: None,
             clear_worktree_refs,
         }
     }
@@ -2446,9 +2582,21 @@ struct WorktreeRow {
     worktree_branch: Option<String>,
     worktree_state: Option<String>,
     diff_tree_sha: Option<String>,
+    review_id: Option<String>,
 }
 
 impl WorktreeRow {
+    fn review(&self, expected: Option<&str>) -> Result<&str, JobError> {
+        let id = self.review_id.as_deref().filter(|id| !id.is_empty())
+            .ok_or_else(|| JobError::InvalidRequest("This job needs a fresh review. Use Refresh review or orca-ctl job-review <id>.".into()))?;
+        if expected.is_some_and(|value| id != value) {
+            return Err(JobError::InvalidRequest(
+                "This review changed. Check the latest changes first.".into(),
+            ));
+        }
+        Ok(id)
+    }
+
     fn require_paths(&self, job_id: &str) -> Result<(PathBuf, PathBuf, String), JobError> {
         let repo = self.repo_root.as_deref().ok_or_else(|| {
             JobError::InvalidRequest(format!("job '{job_id}' is missing repo_root metadata"))
@@ -2922,6 +3070,15 @@ pub fn validate_workdir_with_home(
         ));
     }
 
+    if crate::proc::protected_files()
+        .iter()
+        .any(|key| key.starts_with(&canon_path))
+    {
+        return Err(JobError::InvalidWorkdir(
+            "The selected folder contains a provider key file.".into(),
+        ));
+    }
+
     // Hard denylist check (never overridable by config or mode).
     // Bidirectional overlap blocks BOTH sensitive directories themselves AND any ancestor
     // (such as `~/.config`, `~/.local`, `~/.local/state`) whose RW bind would shadow child masks.
@@ -3115,13 +3272,15 @@ fn inspect_or_discard_worktree(
             diff_stat: Some(diff.stat_summary),
             diff_preview: Some(diff.diff_preview),
             diff_tree_sha: Some(diff.diff_tree_sha),
+            review_id: Some(diff.review_id),
             clear_worktree_refs: false,
         }),
-        Ok(_) if preserve_even_if_empty => Ok(WorktreeFinalization {
+        Ok(diff) if preserve_even_if_empty => Ok(WorktreeFinalization {
             worktree_state: "pending_review".to_string(),
             diff_stat: Some("No changes yet".to_string()),
             diff_preview: None,
             diff_tree_sha: None,
+            review_id: Some(diff.review_id),
             clear_worktree_refs: false,
         }),
         Ok(_) => {
@@ -3153,15 +3312,9 @@ fn inspect_or_discard_worktree(
             warn!(
                 worktree = %worktree_path.display(),
                 error = %err,
-                "failed to compute git worktree diff — cleaning up temporary worktree"
+                "failed to compute git worktree diff, keeping edits for manual review"
             );
-            let _ = worktree::discard_worktree_in_root(
-                repo_root,
-                worktree_path,
-                branch,
-                worktrees_root,
-            );
-            Ok(WorktreeFinalization::none(true))
+            Ok(WorktreeFinalization::unavailable())
         }
     }
 }
@@ -3220,14 +3373,16 @@ fn recover_orphaned_jobs(conn: &Connection, worktrees_root: &Path) -> Result<usi
                             diff_stat = ?2,
                             diff_preview = ?3,
                             worktree_state = 'pending_review',
-                            diff_tree_sha = ?4
-                        WHERE id = ?5 AND status IN ('queued', 'running')
+                            diff_tree_sha = ?4,
+                            review_id = ?5
+                        WHERE id = ?6 AND status IN ('queued', 'running')
                         "#,
                         params![
                             now_utc,
                             outcome.diff_stat,
                             outcome.diff_preview,
                             outcome.diff_tree_sha,
+                            outcome.review_id,
                             job_id,
                         ],
                     )?;
@@ -3250,7 +3405,7 @@ fn recover_orphaned_jobs(conn: &Connection, worktrees_root: &Path) -> Result<usi
                             repo_root = NULL,
                             diff_stat = NULL,
                             diff_preview = NULL,
-                            diff_tree_sha = NULL,
+                            review_id = NULL, diff_tree_sha = NULL,
                             worktree_state = 'none'
                         WHERE id = ?3 AND status IN ('queued', 'running')
                         "#,
@@ -3276,7 +3431,7 @@ fn recover_orphaned_jobs(conn: &Connection, worktrees_root: &Path) -> Result<usi
             repo_root = NULL,
             diff_stat = NULL,
             diff_preview = NULL,
-            diff_tree_sha = NULL,
+            review_id = NULL, diff_tree_sha = NULL,
             worktree_state = 'none'
         WHERE status IN ('queued', 'running')
         "#,
@@ -3310,7 +3465,7 @@ fn query_job_detail(conn: &Connection, job_id: &str) -> Result<JobDetail, JobErr
             id, harness, conversation_id, title, goal, workdir, mode, effort, status,
             current_step, steps_json, summary, full_response, error_text,
             created_at_utc, started_at_utc, finished_at_utc, duration_ms,
-            worktree_state, diff_stat, diff_preview, worktree_path, worktree_branch
+            worktree_state, diff_stat, diff_preview, worktree_path, worktree_branch, review_id
         FROM jobs
         WHERE id = ?1
         "#,
@@ -3381,6 +3536,7 @@ fn row_to_job_detail(row: &rusqlite::Row<'_>) -> rusqlite::Result<JobDetail> {
         diff_preview: row.get(20)?,
         worktree_path: row.get(21)?,
         worktree_branch: row.get(22)?,
+        review_id: row.get(23)?,
     })
 }
 
@@ -4408,6 +4564,7 @@ mod tests {
                     "diff_preview",
                     "worktree_state",
                     "diff_tree_sha",
+                    "review_id",
                 ]
             );
         }
@@ -4416,6 +4573,7 @@ mod tests {
         assert_eq!(legacy_done.job.status, JobStatus::Completed);
         assert_eq!(legacy_done.job.worktree_state.as_deref(), Some("none"));
         assert!(legacy_done.diff_preview.is_none());
+        assert!(legacy_done.review_id.is_none());
 
         let orphan = mgr2.get_job(Some("orphan-1")).unwrap();
         assert_eq!(orphan.job.status, JobStatus::Failed);
@@ -4929,9 +5087,15 @@ mod tests {
             assert_eq!(reqs[0].workdir, reqs[1].workdir);
         }
 
-        // M4 TOCTOU check: mutate worktree AFTER Turn 2 finished; apply MUST ignore the mutation
-        // and apply ONLY the exact reviewed `diff_tree_sha`!
-        fs::write(Path::new(&wt1_path).join("sneaky.txt"), "unreviewed\n").unwrap();
+        // A late edit must neither reach the destination nor be silently
+        // discarded by cleanup. Only the original reviewed tree is accepted.
+        let late = Path::new(&wt1_path).join("sneaky.txt");
+        fs::write(&late, "unreviewed\n").unwrap();
+        assert!(mgr_h3.apply_job_changes(Some(&j2.id)).is_err());
+        assert!(mgr_h3.discard_job_changes(Some(&j2.id)).is_err());
+        assert!(late.is_file());
+        assert!(!repo.join("sneaky.txt").exists());
+        fs::remove_file(late).unwrap();
         let applied = mgr_h3.apply_job_changes(Some(&j2.id)).unwrap();
         assert_eq!(applied.worktree_state.as_deref(), Some("applied"));
         assert_eq!(
@@ -5680,6 +5844,53 @@ mod tests {
         assert!(plain_plan.inject_gemini_api_key.is_none());
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn retention_deletes_only_settled_history_and_preserves_every_pending_review() {
+        let root =
+            std::env::temp_dir().join(format!("orca-jobs-retention-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&root).unwrap();
+        let db = root.join("jobs.db");
+        let (manager, _rx) = JobManager::open(&db, JobsConfig::default(), 0).unwrap();
+        let now = DateTime::parse_from_rfc3339("2026-06-01T00:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let old = "2026-01-01T00:00:00Z";
+        let boundary = "2026-05-02T00:00:00Z";
+        {
+            let conn = manager.inner.conn.lock().unwrap();
+            for (id, status, state, stamp) in [
+                ("keep-edit", "completed", "pending_review", old),
+                ("keep-partial", "failed", "pending_review", old),
+                ("keep-stopped", "cancelled", "pending_review", old),
+                ("keep-unknown", "completed", "newer_state", old),
+                ("keep-active", "running", "none", old),
+                ("keep-queue", "queued", "none", old),
+                ("old-project", "completed", "applied", old),
+                ("old-declined", "failed", "discarded", old),
+                ("old-record", "cancelled", "none", old),
+                ("at-boundary", "completed", "none", boundary),
+            ] {
+                conn.execute(
+                    "INSERT INTO jobs (id, harness, title, goal, workdir, mode, effort,
+                    status, steps_json, created_at_utc, worktree_state)
+                    VALUES (?1, 'agy','Example','edit','/tmp','execute','low',?2,'[]',?3,?4)",
+                    params![id, status, stamp, state],
+                )
+                .unwrap();
+            }
+        }
+        assert_eq!(manager.prune_older_than_at(0, now).unwrap(), 0);
+        assert_eq!(manager.prune_older_than_at(30, now).unwrap(), 3);
+        assert!(manager.get_job(Some("at-boundary")).is_ok());
+        assert_eq!(manager.purge_at(Some(30), now).unwrap(), 0);
+        assert_eq!(manager.purge(None).unwrap(), 1);
+        let survivors = manager.list_jobs(20).unwrap();
+        assert_eq!(survivors.len(), 6);
+        assert!(survivors.iter().all(|job| job.id.starts_with("keep-")));
+        drop(manager);
+        let _ = fs::remove_dir_all(root);
     }
 
     #[test]

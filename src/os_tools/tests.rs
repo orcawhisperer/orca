@@ -2421,3 +2421,54 @@ async fn m4_k35_n12_hardened_git_probe_runs_clean_repo_and_blocks_real_filter_rc
 
     let _ = fs::remove_dir_all(&base);
 }
+
+#[test]
+fn app_selection_never_uses_titles_or_partial_words_as_app_names() {
+    let mut cases = vec![];
+    for (class, request) in [
+        ("archive", "browser"),
+        ("org.omarchy.agent", "browser"),
+        ("decoder", "editor"),
+        ("barefoot", "terminal"),
+        ("footnotes", "foot"),
+        ("my.notepad", "firefox"),
+    ] {
+        let raw = serde_json::json!([{"class":class,"title":"Firefox","initialTitle":"firefox",
+            "pid":27,"mapped":true,"workspace":{"id":1},"address":"0xabc"}]);
+        let clients = parse_hypr_clients_json(&raw.to_string()).unwrap();
+        assert!(
+            find_client_for_app(&clients, request, None).is_none(),
+            "{class} as {request}"
+        );
+        assert!(serde_json::to_value(&clients[0])
+            .unwrap()
+            .get("pid")
+            .is_none());
+        cases.push(clients[0].clone());
+    }
+    for (class, request) in [
+        ("org.mozilla.firefox", "firefox"),
+        ("google-chrome", "browser"),
+        ("code-oss", "editor"),
+        ("org.gnome.Nautilus", "file manager"),
+        ("com.mitchellh.ghostty", "ghostty"),
+    ] {
+        let mut clients = cases.clone();
+        clients.push(HyprClientInfo {
+            address: "0x2".into(),
+            class: class.into(),
+            mapped: true,
+            workspace: HyprWorkspaceRefInfo {
+                id: 1,
+                name: "1".into(),
+            },
+            ..Default::default()
+        });
+        assert_eq!(
+            find_client_for_app(&clients, request, None)
+                .unwrap()
+                .address,
+            "0x2"
+        );
+    }
+}

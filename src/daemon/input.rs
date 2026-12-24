@@ -4,23 +4,22 @@ use std::future::Future;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use tokio::sync::{mpsc, oneshot, Mutex as AsyncMutex};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, warn};
 
-use orca::audio::{
-    AudioDuckLease, AudioDucker, AudioError, AudioManager, PttRecording, PttStopResult,
-};
-use orca::context::{hyprland_reset_submap, hyprland_set_submap};
+use orca::audio::{AudioDuckLease, AudioDucker, AudioError, PttRecording, PttStopResult};
+use orca::context::{hyprland_escape_submap, FocusTarget};
 use orca::timing::{Stage, TurnTiming};
 use orca::ui_state::UiStatePublisher;
 
 pub(crate) const BARE_WAKE_PROMPT: &str = "Okay, I'm listening — what should I do?";
 
 pub(crate) struct ActiveTurn {
+    pub(crate) _wake: orca::wake::DetectionPause,
     pub(crate) timing: TurnTiming,
     pub(crate) id: u64,
     pub(crate) cancel: CancellationToken,
@@ -45,24 +44,26 @@ pub(crate) struct SubmapInner {
 /// Bounded capacity for serialized Hyprland submap transition commands.
 pub(crate) const SUBMAP_CHANNEL_CAPACITY: usize = 32;
 
-/// Ref-counted Hyprland submap controller ensuring `orca_active` is active ONLY while
-/// Orca is listening or speaking and ALWAYS resets back to `default` (on turn completion,
-/// error, cancel, drop, or daemon shutdown).
+/// Ref-counted escape binding. Enter only from the default submap and
+/// release only our own binding, including after a cancel or shutdown.
 pub(crate) struct SubmapController {
     submap_name: Option<String>,
     inner: Mutex<SubmapInner>,
     tx: Option<mpsc::Sender<SubmapRequest>>,
+    overflow: Arc<Mutex<Option<SubmapCommand>>>,
 }
 
 impl SubmapController {
     pub(crate) fn new(submap_name: Option<&str>) -> Arc<Self> {
-        Self::with_dispatcher(submap_name, |cmd| async move {
-            let res = match cmd {
-                SubmapCommand::Enter(name) => hyprland_set_submap(&name).await,
-                SubmapCommand::Reset => hyprland_reset_submap().await,
-            };
-            if let Err(err) = res {
-                debug!(error = %err, "Hyprland submap dispatch skipped/failed");
+        let owned = submap_name.unwrap_or_default().trim().to_owned();
+        Self::with_dispatcher(submap_name, move |cmd| {
+            let owned = owned.clone();
+            async move {
+                if let Err(err) =
+                    hyprland_escape_submap(&owned, matches!(cmd, SubmapCommand::Enter(_))).await
+                {
+                    debug!(error = %err, "Hyprland submap dispatch skipped/failed");
+                }
             }
         })
     }
@@ -77,11 +78,26 @@ impl SubmapController {
             .filter(|s| !s.is_empty())
             .map(ToOwned::to_owned);
 
+        let overflow = Arc::new(Mutex::new(None));
         let tx = if cleaned.is_some() {
+            let pending = Arc::clone(&overflow);
             let (tx, mut rx) = mpsc::channel::<SubmapRequest>(SUBMAP_CHANNEL_CAPACITY);
             tokio::spawn(async move {
                 while let Some(req) = rx.recv().await {
-                    dispatch(req.cmd).await;
+                    dispatch(req.cmd.clone()).await;
+                    // Retain the final transition during back pressure. In
+                    // particular, a dropped release must not strand Escape.
+                    let final_state = {
+                        let mut last = pending.lock().unwrap_or_else(|e| e.into_inner());
+                        if rx.is_empty() {
+                            last.take()
+                        } else {
+                            None
+                        }
+                    };
+                    if let Some(cmd) = final_state.filter(|cmd| *cmd != req.cmd) {
+                        dispatch(cmd).await;
+                    }
                     if let Some(ack) = req.ack {
                         let _ = ack.send(());
                     }
@@ -99,6 +115,7 @@ impl SubmapController {
                 in_submap: false,
             }),
             tx,
+            overflow,
         })
     }
 
@@ -126,36 +143,29 @@ impl SubmapController {
         wait: bool,
     ) -> Option<oneshot::Receiver<()>> {
         let tx = self.tx.as_ref()?;
-        if wait {
-            let (ack_tx, ack_rx) = oneshot::channel();
-            match tx.try_send(SubmapRequest {
-                cmd,
-                ack: Some(ack_tx),
-            }) {
-                Ok(()) => Some(ack_rx),
-                Err(mpsc::error::TrySendError::Full(req)) => {
-                    warn!(
-                        cmd = ?req.cmd,
-                        capacity = SUBMAP_CHANNEL_CAPACITY,
-                        "Hyprland submap command queue full; dropping request"
-                    );
-                    None
-                }
-                Err(mpsc::error::TrySendError::Closed(_)) => None,
-            }
+        let mut pending = self.overflow.lock().unwrap_or_else(|e| e.into_inner());
+        let (ack, wait_for) = if wait {
+            let (ack, rx) = oneshot::channel();
+            (Some(ack), Some(rx))
         } else {
-            match tx.try_send(SubmapRequest { cmd, ack: None }) {
-                Ok(()) => {}
-                Err(mpsc::error::TrySendError::Full(req)) => {
+            (None, None)
+        };
+        match tx.try_send(SubmapRequest { cmd, ack }) {
+            Ok(()) => {
+                *pending = None;
+                wait_for
+            }
+            Err(mpsc::error::TrySendError::Full(req)) => {
+                if pending.is_none() {
                     warn!(
-                        cmd = ?req.cmd,
                         capacity = SUBMAP_CHANNEL_CAPACITY,
-                        "Hyprland submap command queue full; dropping request"
+                        "Combining pending Hyprland submap changes"
                     );
                 }
-                Err(mpsc::error::TrySendError::Closed(_)) => {}
+                *pending = Some(req.cmd);
+                None
             }
-            None
+            Err(mpsc::error::TrySendError::Closed(_)) => None,
         }
     }
 
@@ -203,7 +213,7 @@ impl SubmapController {
         }
     }
 
-    /// Unconditionally resets Hyprland to the `default` submap (used on cancel & shutdown).
+    /// Request cleanup of our own submap on cancel and shutdown.
     pub(crate) async fn force_reset(&self) {
         let ack_rx = {
             let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
@@ -250,6 +260,7 @@ pub(crate) enum PttSource {
 }
 
 pub(crate) struct ActivePttSession {
+    focus: FocusTarget,
     timing: TurnTiming,
     id: u64,
     source: PttSource,
@@ -267,21 +278,34 @@ pub(crate) trait CaptureBackend: Send + Sync {
 }
 
 #[async_trait]
-impl CaptureBackend for AudioManager {
+impl CaptureBackend for super::state::DaemonState {
     async fn start(&self) -> Result<(), AudioError> {
-        self.ptt_start().await
+        // The session lock already excludes provider changes here. Cloud
+        // Live receives the full recording even when Moonshine is installed.
+        let cfg = self.config_snapshot();
+        if self.voice.asr.backend_status().active_backend == "onnx"
+            && !(cfg.runtime.mode == orca::types::RuntimeMode::Cloud
+                && self.resolve_cloud_live_api_key(&cfg).is_some())
+        {
+            self.voice
+                .audio
+                .ptt_start_with_limit(orca::asr::onnx::MAX_AUDIO_SECONDS)
+                .await
+        } else {
+            self.voice.audio.ptt_start().await
+        }
     }
 
     async fn stop(&self) -> Result<PttStopResult, AudioError> {
-        self.ptt_stop().await
+        self.voice.audio.ptt_stop().await
     }
 
     async fn abort(&self) {
-        self.ptt_abort().await
+        self.voice.audio.ptt_abort().await
     }
 
     fn is_active(&self) -> bool {
-        self.is_ptt_active()
+        self.voice.audio.is_ptt_active()
     }
 }
 
@@ -298,20 +322,43 @@ pub(crate) enum PttStartOutcome {
 pub(crate) enum PttStopAction<T> {
     NotActive,
     IgnoredToggleActive,
+    Discarded(String),
     TooShort { duration_ms: i64 },
     Recorded(PttRecording, Option<AudioDuckLease>, T),
 }
 
 pub(crate) enum PttToggleAction<T> {
     Started,
+    Discarded(String),
     TooShort { duration_ms: i64 },
     Recorded(PttRecording, Option<AudioDuckLease>, T),
+}
+
+#[derive(Default)]
+pub(crate) struct PttSlot {
+    active: Option<ActivePttSession>,
+    discarded_hold: Option<String>,
+    discarded_toggle: Option<(Instant, String)>,
+}
+
+impl PttSlot {
+    pub(crate) fn mark_discard(&mut self, message: &str) -> bool {
+        let Some(active) = &self.active else {
+            return false;
+        };
+        if active.source == PttSource::Toggle {
+            self.discarded_toggle = Some((Instant::now(), message.into()));
+        } else {
+            self.discarded_hold = Some(message.into());
+        }
+        true
+    }
 }
 
 /// Coordinates Push-to-Talk hold (`PttStart`/`PttStop`), Toggle-Listen (`PttToggle`),
 /// clean `Cancel` abort, minimum duration filtering, PipeWire audio ducking, and Listening submap lifetime.
 pub(crate) struct PttSessionManager {
-    session: Arc<AsyncMutex<Option<ActivePttSession>>>,
+    session: Arc<AsyncMutex<PttSlot>>,
     active_flag: AtomicBool,
     next_session_id: AtomicU64,
     submap: Arc<SubmapController>,
@@ -331,7 +378,7 @@ impl PttSessionManager {
         min_ptt_duration_ms: u64,
     ) -> Self {
         Self {
-            session: Arc::new(AsyncMutex::new(None)),
+            session: Arc::new(AsyncMutex::new(PttSlot::default())),
             active_flag: AtomicBool::new(false),
             next_session_id: AtomicU64::new(0),
             submap,
@@ -358,7 +405,9 @@ impl PttSessionManager {
         F3: FnOnce() + Send + 'static,
     {
         let mut guard = self.session.lock().await;
-        if guard.is_some() {
+        guard.discarded_toggle = None;
+        guard.discarded_hold = None;
+        if guard.active.is_some() {
             return Ok(PttStartOutcome::AlreadyActive);
         }
 
@@ -383,7 +432,8 @@ impl PttSessionManager {
 
         let timing = TurnTiming::default();
         timing.mark(Stage::CaptureStart);
-        match backend.start().await {
+        let (started, focus) = tokio::join!(backend.start(), FocusTarget::capture());
+        match started {
             Ok(()) => {
                 self.active_flag.store(true, Ordering::SeqCst);
                 let session_id = self.next_session_id.fetch_add(1, Ordering::Relaxed) + 1;
@@ -394,7 +444,8 @@ impl PttSessionManager {
                     let delay = Duration::from_millis(self.min_ptt_duration_ms);
                     let task_cancel = cancel.clone();
 
-                    *guard = Some(ActivePttSession {
+                    guard.active = Some(ActivePttSession {
+                        focus,
                         timing,
                         id: session_id,
                         source: PttSource::Hold,
@@ -412,7 +463,7 @@ impl PttSessionManager {
                         {
                             let guard = session_arc.lock().await;
                             if task_cancel.is_cancelled()
-                                || guard.as_ref().map(|s| s.id) != Some(session_id)
+                                || guard.active.as_ref().map(|s| s.id) != Some(session_id)
                             {
                                 return;
                             }
@@ -423,11 +474,14 @@ impl PttSessionManager {
                         let attached = {
                             let mut guard = session_arc.lock().await;
                             if !task_cancel.is_cancelled()
-                                && guard.as_ref().map(|s| s.id) == Some(session_id)
+                                && guard.active.as_ref().map(|s| s.id) == Some(session_id)
                             {
-                                if let Some(active) = guard.as_mut() {
+                                if let Some(active) = guard.active.as_mut() {
                                     active.submap_guard = maybe_guard.take();
                                     active.deferred_submap_cancel = None;
+                                    // Publish under the lock so a stop or reader failure
+                                    // cannot be overwritten by a late listening state.
+                                    on_deferred_listening();
                                     true
                                 } else {
                                     false
@@ -437,17 +491,18 @@ impl PttSessionManager {
                             }
                         };
 
-                        if attached {
-                            on_deferred_listening();
-                        } else if let Some(stale_guard) = maybe_guard {
-                            // Session ended while `submap.enter()` was in flight: release immediately.
-                            stale_guard.release().await;
+                        if !attached {
+                            if let Some(stale_guard) = maybe_guard {
+                                // Session ended while `submap.enter()` was in flight: release immediately.
+                                stale_guard.release().await;
+                            }
                         }
                     });
 
                     Ok(PttStartOutcome::StartedDeferred)
                 } else {
-                    *guard = Some(ActivePttSession {
+                    guard.active = Some(ActivePttSession {
+                        focus,
                         timing,
                         id: session_id,
                         source: PttSource::Hold,
@@ -476,20 +531,24 @@ impl PttSessionManager {
         &self,
         backend: &B,
         mut active: ActivePttSession,
-        on_recorded: impl FnOnce(&mut Option<SubmapGuard>, TurnTiming) -> T,
+        on_recorded: impl FnOnce(&mut Option<SubmapGuard>, TurnTiming, FocusTarget) -> T,
     ) -> Result<PttToggleAction<T>, AudioError> {
         self.active_flag.store(false, Ordering::SeqCst);
         if let Some(cancel) = active.deferred_submap_cancel.take() {
             cancel.cancel();
         }
         active.timing.mark(Stage::Release);
-        let stopped = backend.stop().await;
+        let (stopped, released) = tokio::join!(backend.stop(), FocusTarget::capture());
         active.timing.mark(Stage::CaptureStopped);
         let result = match stopped {
             Ok(PttStopResult::Recorded(rec))
                 if rec.duration_ms.max(0) as u64 >= self.min_ptt_duration_ms =>
             {
-                let turn = on_recorded(&mut active.submap_guard, active.timing);
+                let turn = on_recorded(
+                    &mut active.submap_guard,
+                    active.timing,
+                    active.focus.through(released),
+                );
                 Ok(PttToggleAction::Recorded(
                     rec,
                     active.duck_lease.take(),
@@ -513,17 +572,21 @@ impl PttSessionManager {
     pub(crate) async fn stop_hold<B: CaptureBackend + ?Sized, T>(
         &self,
         backend: &B,
-        on_recorded: impl FnOnce(&mut Option<SubmapGuard>, TurnTiming) -> T,
+        on_recorded: impl FnOnce(&mut Option<SubmapGuard>, TurnTiming, FocusTarget) -> T,
     ) -> Result<PttStopAction<T>, AudioError> {
         let mut guard = self.session.lock().await;
         if guard
+            .active
             .as_ref()
             .is_some_and(|active| active.source == PttSource::Toggle)
         {
             return Ok(PttStopAction::IgnoredToggleActive);
         }
-        let Some(active) = guard.take() else {
-            return Ok(PttStopAction::NotActive);
+        let Some(active) = guard.active.take() else {
+            return Ok(match guard.discarded_hold.take() {
+                Some(message) => PttStopAction::Discarded(message),
+                None => PttStopAction::NotActive,
+            });
         };
         match self.finish_capture(backend, active, on_recorded).await? {
             PttToggleAction::Recorded(rec, lease, turn) => {
@@ -532,7 +595,9 @@ impl PttSessionManager {
             PttToggleAction::TooShort { duration_ms } => {
                 Ok(PttStopAction::TooShort { duration_ms })
             }
-            PttToggleAction::Started => unreachable!("finish_capture cannot start a session"),
+            PttToggleAction::Started | PttToggleAction::Discarded(_) => {
+                unreachable!("finish_capture cannot start a session")
+            }
         }
     }
 
@@ -541,7 +606,7 @@ impl PttSessionManager {
         backend: &B,
         on_barge_in: F1,
         on_wake_pause: F2,
-        on_recorded: impl FnOnce(&mut Option<SubmapGuard>, TurnTiming) -> T,
+        on_recorded: impl FnOnce(&mut Option<SubmapGuard>, TurnTiming, FocusTarget) -> T,
     ) -> Result<PttToggleAction<T>, AudioError>
     where
         B: CaptureBackend + ?Sized,
@@ -549,8 +614,18 @@ impl PttSessionManager {
         F2: Fn(bool),
     {
         let mut guard = self.session.lock().await;
-        if let Some(active) = guard.take() {
+        if let Some(active) = guard.active.take() {
             return self.finish_capture(backend, active, on_recorded).await;
+        }
+        // A stop toggle already in transit when the provider changed must
+        // not silently reopen the microphone under the new provider.
+        guard.discarded_hold = None;
+        if let Some((_, message)) = guard
+            .discarded_toggle
+            .take()
+            .filter(|(at, _)| at.elapsed() < Duration::from_secs(2))
+        {
+            return Ok(PttToggleAction::Discarded(message));
         }
         // Idle (or currently speaking): enter Listening immediately (0ms) with <2ms barge-in cancel.
         let submap_guard = self.submap.enter().await;
@@ -560,11 +635,13 @@ impl PttSessionManager {
 
         let timing = TurnTiming::default();
         timing.mark(Stage::CaptureStart);
-        match backend.start().await {
+        let (started, focus) = tokio::join!(backend.start(), FocusTarget::capture());
+        match started {
             Ok(()) => {
                 self.active_flag.store(true, Ordering::SeqCst);
                 let session_id = self.next_session_id.fetch_add(1, Ordering::Relaxed) + 1;
-                *guard = Some(ActivePttSession {
+                guard.active = Some(ActivePttSession {
+                    focus,
                     timing,
                     id: session_id,
                     source: PttSource::Toggle,
@@ -591,9 +668,23 @@ impl PttSessionManager {
     where
         B: CaptureBackend + ?Sized,
     {
+        let mut guard = self.session.lock().await;
+        self.abort_locked(backend, &mut guard).await
+    }
+
+    // PTT release transfers ownership to the active turn under this same
+    // lock. A successful provider change must invalidate one or the other.
+    pub(crate) async fn lock_for_change(&self) -> tokio::sync::MutexGuard<'_, PttSlot> {
+        self.session.lock().await
+    }
+
+    pub(crate) async fn abort_locked<B: CaptureBackend + ?Sized>(
+        &self,
+        backend: &B,
+        guard: &mut PttSlot,
+    ) -> bool {
         let (active, had_capture) = {
-            let mut guard = self.session.lock().await;
-            let mut active = guard.take();
+            let mut active = guard.active.take();
             self.active_flag.store(false, Ordering::SeqCst);
             if let Some(ref mut sess) = active {
                 sess.timing.mark(Stage::Cancel);

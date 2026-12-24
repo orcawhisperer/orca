@@ -27,6 +27,18 @@ Item {
 
   signal cursorFocused(int row, int col)
   signal closeRequested()
+  signal releaseKeyboard()
+  readonly property bool memoryOpen: !!desk.item && desk.item.memoryOpen
+  readonly property bool privateView: memoryOpen || (!!desk.item && (desk.item.editing || desk.item.reviewing))
+  function toggleMemories() {
+    if (!desk.item) return
+    if (memoryOpen) desk.item.closeMemories()
+    else desk.item.openMemories()
+  }
+  readonly property bool typing: desk.item ? desk.item.typing : false
+  function startTyping() {
+    if (desk.item) desk.item.startTyping()
+  }
   signal selectTabRequested(string tab)
 
   readonly property string currentState: store ? store.state : "idle"
@@ -38,26 +50,35 @@ Item {
   readonly property bool wakeAvailable: store ? store.wakeAvailable : false
   readonly property bool conversationMode: store ? store.conversationMode : false
   readonly property var activeJobs: store ? store.activeJobs : []
-  readonly property bool hasActiveJobs: activeJobs.length > 0
-  readonly property var drawerSurfaces: store ? store.drawerSurfaces : []
+  readonly property bool hasActiveJobs: !privateView && activeJobs.length > 0
+  readonly property var drawerSurfaces: store && !privateView ? store.drawerSurfaces : []
   readonly property bool hasDrawerSurfaces: drawerSurfaces.length > 0
   readonly property int activeThreadTurns: store ? store.activeThreadTurns : 0
   readonly property bool liveAvailable: !!store && store.stateLoaded && store.runtimeMode === "cloud"
   readonly property int liveSeconds: liveReader.item ? liveReader.item.seconds : 0
   readonly property string draft: liveReader.item ? liveReader.item.draft : ""
-  readonly property bool hasActiveThread: liveSeconds > 0 || activeThreadTurns > 0
-  onDraftChanged: copied.stop()
+  readonly property bool hasActiveThread: !privateView && (liveSeconds > 0 || activeThreadTurns > 0)
+  onDraftChanged: { liveClipboard.request = null; copied.stop(); copyFailure.stop() }
+  ClipboardWriter {
+    id: liveClipboard
+    onFinished: function(key, success) {
+      if (success) copied.restart()
+      else copyFailure.restart()
+    }
+  }
+  Timer { id: copyFailure; interval: 3000 }
 
   Loader {
     id: liveReader
-    active: root.liveAvailable && root.panelOpen && root.tabActive && !root.resettingTopic
+    active: !root.privateView && root.liveAvailable && root.panelOpen && root.tabActive && !root.resettingTopic
     sourceComponent: LiveThread { phase: root.currentState }
   }
   Timer { id: copied; interval: 1800 }
   function copyDraft() {
     if (!liveReader.item || !liveReader.item.view || !draft || Date.now() >= liveReader.item.view.until) return
-    Quickshell.clipboardText = draft
-    copied.restart()
+    copied.stop()
+    copyFailure.stop()
+    liveClipboard.copy(draft, "live")
   }
   readonly property var discourseMode: store ? store.discourseMode : null
   readonly property bool resettingTopic: newTopicRunner.busy
@@ -209,10 +230,51 @@ Item {
       ? strings.t("whisper.conversationOn")
       : strings.t("whisper.conversationOff")
     if (wakeAvailable) {
-      var wakeLabel = wakeEnabled ? strings.t("action.wakeOn") : strings.t("action.wakeOff")
+      var wakeLabel = wakeEnabled ? strings.t(store.wakeFullAssistant ? "action.wakeFull" : "action.wakeClock") : strings.t("action.wakeOff")
       return strings.t("whisper.triple").arg(stateLabel).arg(wakeLabel).arg(convLabel)
     }
     return strings.t("whisper.pair").arg(stateLabel).arg(convLabel)
+  }
+
+  // The editor is destroyed on drawer close or tab change. Keep only a
+  // user's unfinished edit, never a preview, prompt, result or share token.
+  // This buffer is per panel. It has no serialization or clipboard path.
+  QtObject {
+    id: edits
+    property var pending: null
+    readonly property double epoch: root.store ? root.store.draftEpoch : 0
+    function matches(revision) {
+      return !!pending && pending.revision === revision && pending.until > Date.now()
+    }
+    function keep(revision, text, until) {
+      if (!revision || until <= Date.now()) return
+      pending = { revision: revision, text: text, until: until }
+      editExpiry.interval = Math.max(1, Math.ceil(until - Date.now()))
+      editExpiry.restart()
+    }
+    function discard() {
+      pending = null
+      editExpiry.stop()
+    }
+    function validate(status) {
+      if (pending && (!status.draft_ms || !matches(status.revision))) discard()
+    }
+    onEpochChanged: if (pending && (!root.panelOpen || !root.tabActive)) checkEdit.restart()
+  }
+  Timer { id: editExpiry; onTriggered: edits.discard() }
+  Timer {
+    id: checkEdit
+    interval: 150
+    onTriggered: {
+      if (!edits.pending || (root.panelOpen && root.tabActive)) return
+      if (!hiddenStatus.run(edits.pending.revision, ["draft", "status"])) restart()
+    }
+  }
+  PrivateRequest {
+    id: hiddenStatus
+    onFinished: function(revision, reply, success, started) {
+      if (success && reply.kind === "draft_status" && edits.matches(revision)) edits.validate(reply)
+    }
   }
 
   Column {
@@ -220,9 +282,28 @@ Item {
     width: root.width
     spacing: Style.space(10)
 
+    Loader {
+      id: desk
+      active: root.panelOpen && root.tabActive
+      width: parent.width
+      sourceComponent: AssistantDesk {
+        editBuffer: edits
+        strings: root.strings
+        foreground: root.foregroundColor
+        warning: root.urgentColor
+        family: root.fontFamily
+        phase: root.currentState
+        mode: root.store && root.store.stateLoaded ? root.store.runtimeMode : ""
+        epoch: root.store ? root.store.draftEpoch : 0
+        memoryEpoch: root.store ? root.store.memoryEpoch : 0
+        onReleaseKeyboard: root.releaseKeyboard()
+      }
+    }
+
     // Live Turn / Announcement Banner (when active)
     Ui.BorderSurface {
-      visible: root.currentState !== "idle"
+      visible: !root.privateView && root.currentState !== "idle" && !(root.currentState === "done" && desk.item
+          && (desk.item.expanded || desk.item.canReview || desk.item.canEdit))
       width: parent.width
       implicitHeight: liveCol.implicitHeight + Style.space(16)
       radius: Style.cornerRadius
@@ -658,7 +739,7 @@ Item {
             anchors.right: parent.right
             anchors.verticalCenter: parent.verticalCenter
             bordered: true
-            enabled: root.draft !== ""
+            enabled: root.draft !== "" && !liveClipboard.busy
             hasCursor: root.tabActive && root.cursorActive && root.cursorRow === root.draftRow
             horizontalPadding: Style.space(8)
             verticalPadding: Style.space(3)
@@ -666,7 +747,7 @@ Item {
             fontSize: Style.font.caption
             foreground: root.foregroundColor
             accent: Commons.Color.accent
-            text: root.strings.t(copied.running ? "thread.copied" : "thread.copy")
+            text: root.strings.t(copied.running ? "thread.copied" : copyFailure.running ? "thread.copyFailed" : "thread.copy")
             onClicked: root.copyDraft()
             onHovered: function(on) {
               if (on && root.tabActive && root.draftRow >= 0) root.cursorFocused(root.draftRow, 0)
@@ -775,7 +856,7 @@ Item {
 
           PlainText {
             width: Math.max(0, activeJobsGlanceRow.width - activeJobsGlanceDot.width - activeJobsGlanceRow.spacing)
-            text: root.strings.tn("now.activeJobsGlance", root.activeJobs.length)
+            text: root.strings.tn(root.store && root.store.runtimeMode === "local" ? "now.continuingJobs" : "now.activeJobsGlance", root.activeJobs.length)
               .arg(Commons.I18n.formatNumber(root.activeJobs.length))
             color: root.foregroundColor
             font.family: root.fontFamily
@@ -800,10 +881,11 @@ Item {
       }
     }
 
-    // Serene Empty State when idle with no cards, active thread, or active jobs
+    // Idle guidance never writes over a question or invokes a command.
     Item {
       id: nowEmptyState
       visible: root.currentState === "idle" && !root.hasDrawerSurfaces && !root.hasActiveThread && !root.hasActiveJobs
+        && (!desk.item || (!desk.item.expanded && !desk.item.canEdit && !desk.item.canReview))
       width: parent.width
       implicitHeight: nowEmptyCol.implicitHeight + Style.space(44)
 
@@ -848,7 +930,14 @@ Item {
 
           PlainText {
             width: parent.width
-            text: root.strings.t(root.wakeEnabled && root.wakeAvailable ? "empty.wake" : "empty.recentTurns")
+            text: {
+              if (!root.wakeEnabled || !root.wakeAvailable) return root.strings.t("empty.recentTurns")
+              if (!root.store.wakeFullAssistant) return root.strings.t("empty.wakeClock")
+              var phrase = root.store ? root.store.wakePhrase : ""
+              if (phrase === "hey_orca") return root.strings.t("empty.wakeOrca")
+              if (phrase === "hey_jarvis") return root.strings.t("empty.wakeJarvis")
+              return root.strings.t("empty.wake")
+            }
             color: root.foregroundColor
             font.family: root.fontFamily
             font.pixelSize: Style.font.bodySmall
@@ -865,6 +954,58 @@ Item {
             horizontalAlignment: Text.AlignHCenter
             elide: Text.ElideRight
             maximumLineCount: 1
+          }
+        }
+
+        Column {
+          id: examples
+          width: parent.width
+          visible: !!desk.item && !!desk.item.info && !!desk.item.mode && !desk.item.canRead
+          spacing: Style.space(6)
+          readonly property bool configured: !!desk.item && !!desk.item.info && !!desk.item.info.configured
+
+          PlainText {
+            width: parent.width
+            visible: examples.configured
+            text: root.strings.t(!desk.item || desk.item.mode === "hybrid" ? "desk.voiceHybrid"
+                : desk.item.mode === "cloud" ? "desk.voiceCloud" : "desk.voiceLocal")
+            color: root.dimColor
+            font.family: root.fontFamily
+            font.pixelSize: Style.font.bodySmall
+            horizontalAlignment: Text.AlignHCenter
+            wrapMode: Text.Wrap
+          }
+
+          Item { width: 1; height: Style.space(9) }
+          PlainText {
+            width: parent.width
+            text: root.strings.t("desk.examples")
+            color: root.dimColor
+            font.family: root.fontFamily
+            font.pixelSize: Style.font.caption
+            wrapMode: Text.Wrap
+          }
+          Repeater {
+            id: suggestions
+            model: Model.asList(["desk.exampleTime", "desk.exampleTimer", "desk.exampleGuide",
+              examples.configured ? "desk.exampleIdea" : "desk.exampleRecap"])
+            Ui.Button {
+              required property string modelData
+              width: examples.width
+              focusable: true
+              bordered: true
+              leftAlign: true
+              horizontalPadding: Style.space(10)
+              verticalPadding: Style.space(8)
+              fontFamily: root.fontFamily
+              fontSize: Style.font.bodySmall
+              foreground: root.foregroundColor
+              enabled: !!desk.item && desk.item.canSuggest
+              opacity: enabled ? 1 : 0.5
+              text: root.strings.t(modelData)
+              Accessible.name: text
+              onClicked: if (desk.item) desk.item.stageExample(text)
+            }
           }
         }
       }

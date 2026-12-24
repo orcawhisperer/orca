@@ -29,12 +29,12 @@ use orca::decisions::{
 use orca::discourse::{
     extract_assistant_question, reply_ends_with_question, DiscourseMode, PriorJobHint, ThreadState,
 };
-use orca::ipc::IpcResponse;
+use orca::ipc::{DraftAction, IpcResponse};
 use orca::jobs::format_workdirs_context_hint;
 use orca::ledger::{
     API_USAGE_KIND_GEMINI_DECISION, API_USAGE_KIND_SCREEN_INSPECT, API_USAGE_KIND_WEB_SEARCH,
 };
-use orca::memory::{normalize_routine_phrase, VoiceRoutine};
+use orca::memory::VoiceRoutine;
 use orca::router_t0::{route_with_context, strip_wake_prefix};
 use orca::tts::{speak_stream, SpeakOutcome};
 use orca::types::{
@@ -43,7 +43,7 @@ use orca::types::{
 };
 use orca::ui_state::{SpeakingUpdate, UiRoute, UiTriggerMode, PRIVACY_REDACTED_REPLY};
 
-use super::bridges::build_hybrid_user_memory_prompt;
+use super::bridges::build_local_memory_prompt;
 use super::file_surfaces::{
     apply_recent_file_search_context_for_llm_turn, build_recent_file_search_context_at,
     gate_t0_file_decision, record_t0_file_find_context_at, take_file_pick_at,
@@ -129,6 +129,7 @@ pub(crate) fn spoken_brain_error(err: &BrainError, provider_id: &str) -> String 
 }
 
 struct TurnRunContext<'a> {
+    actions: &'a orca::actions::ActionExecutor,
     timing: TurnTiming,
     cfg: &'a Config,
     turn_gen: u64,
@@ -148,6 +149,7 @@ struct TurnMutableState {
     barge_in_capture: Option<BargeInCapture>,
     reply_asks_question: bool,
     turn_tainted: bool,
+    used_private_memory: bool,
     allow_followup: bool,
     force_followup: bool,
 }
@@ -167,6 +169,10 @@ struct StreamingTtsSetup {
 }
 
 pub(crate) struct TurnInput {
+    /// Snapshot of an explicitly selected local routine. Never interpret
+    /// its name or trigger as a new request to the model.
+    pub(crate) selected_routine: Option<Box<VoiceRoutine>>,
+    pub(crate) focus: orca::context::FocusTarget,
     pub(crate) trigger_mode: TriggerMode,
     pub(crate) ui_trigger: UiTriggerMode,
     pub(crate) wake_score: Option<f64>,
@@ -234,6 +240,25 @@ fn clarify_volume() -> RouterDecision {
     }
 }
 
+fn history_unavailable(cfg: &Config) -> Option<&'static str> {
+    if cfg.ledger.privacy_mode {
+        Some("Chat search is unavailable in privacy mode.")
+    } else if !cfg.ledger.save_turn_text {
+        Some("Chat text history is off. You can still ask about saved memories or recent actions.")
+    } else {
+        None
+    }
+}
+
+enum PrivateRequest {
+    History(orca::router_t0::HistoryRequest),
+    ChatNote(orca::router_t0::ChatNoteRequest),
+    Guide(orca::guide::Guide, Box<orca::context::FocusTarget>),
+    Followup(super::draft::Followup),
+    Draft(Result<DraftAction, &'static str>, Option<String>),
+    Recap,
+}
+
 impl DaemonState {
     pub(crate) async fn process_single_turn_locked(
         self: &Arc<Self>,
@@ -243,6 +268,8 @@ impl DaemonState {
         timing: TurnTiming,
     ) -> SingleTurnExecution {
         let TurnInput {
+            selected_routine,
+            focus,
             trigger_mode,
             ui_trigger,
             wake_score,
@@ -254,22 +281,161 @@ impl DaemonState {
         } = input;
         let cfg = self.config_snapshot();
         let turn_start = Instant::now();
+        // A wake phrase does not identify a person. Unless the listener
+        // was started with full access, keep the words out of the UI,
+        // context, file references, classifiers, routines and tools.
+        let clock_only = trigger_mode == TriggerMode::WakeWord && !self.voice.wake.full_assistant();
+        let clock_reply = clock_only.then(|| orca::router_t0::hands_free_clock(&transcript_raw));
+        let transcript_raw = if clock_only {
+            "[Hands-free clock]".to_owned()
+        } else {
+            transcript_raw
+        };
+        if !clock_only {
+            // An explicit request supersedes any earlier unapproved action. Keep
+            // separate drawer reviews for changes that have already been made.
+            if self
+                .ui
+                .registry
+                .snapshot()
+                .0
+                .is_some_and(|s| s.category == "approval")
+            {
+                self.dismiss_active_overlay();
+            }
+            self.ui.registry.cancel_starting_jobs();
+        }
+        // Recognise a dedicated document request before ordinary context,
+        // memory, routines or model tools can see the excerpt.
+        let clarification = match trigger_mode {
+            TriggerMode::CliText => None,
+            _ => orca::router_t0::spoken_clarification(&transcript_raw),
+        };
+        let withheld = clarification.is_some()
+            || orca::tool_policy::withholds_action(strip_wake_prefix(&transcript_raw));
+        // Preserve a no-send constraint while allowing the user to look
+        // at the selected note locally. This can only return Select.
+        let preview = if withheld && clarification.is_none() {
+            super::draft::preview_with_delivery_veto(&transcript_raw)
+        } else {
+            None
+        };
+        let revocation = !clock_only && orca::endpointing::ends_in_withdrawal(&transcript_raw);
+        let withdrawn = withheld && preview.is_none() && revocation;
+        if revocation {
+            // Typed and spoken withdrawals revoke old one-use invitations
+            // just like Escape. Keep the document and any manual edits.
+            self.revoke_note_list();
+            self.revoke_memory_review(None);
+        }
+        // A local-only request must not reach a remote planner or classifier.
+        // In Local mode the normal runtime gate already enforces this.
+        let stay_local = cfg.runtime.mode != RuntimeMode::Local
+            && orca::tool_policy::asks_to_stay_local(&transcript_raw);
+        let draft_command = if !clock_only && !stay_local && !withheld {
+            super::draft::parse_draft_command(&transcript_raw)
+        } else {
+            None
+        };
+        let continuation = if clock_only {
+            None
+        } else {
+            self.draft_followup(
+                &transcript_raw,
+                withheld || stay_local || revocation,
+                preview.is_some() || matches!(draft_command, Some(Ok(_))),
+            )
+        };
+        let private_request = if clock_only || stay_local {
+            None
+        } else if let Some(work) = continuation {
+            Some(PrivateRequest::Followup(work))
+        } else if let Some(selection) = preview {
+            Some(PrivateRequest::Draft(
+                Ok(selection),
+                Some(self.draft_revision()),
+            ))
+        } else if withheld {
+            None
+        } else if let Some(note) = orca::router_t0::chat_note_request(&transcript_raw) {
+            Some(PrivateRequest::ChatNote(note))
+        } else if let Some(request) = orca::router_t0::history_request(&transcript_raw) {
+            Some(PrivateRequest::History(request))
+        } else if let Some(guide) = orca::guide::request(&transcript_raw) {
+            Some(PrivateRequest::Guide(guide, Box::new(focus.clone())))
+        } else if orca::activity::requested(&transcript_raw) {
+            Some(PrivateRequest::Recap)
+        } else {
+            draft_command
+                .map(|request| PrivateRequest::Draft(request, Some(self.draft_revision())))
+                .or_else(|| {
+                    if trigger_mode != TriggerMode::Ptt {
+                        return None;
+                    }
+                    let (request, revision) = self.spoken_draft_edit(&transcript_raw)?;
+                    Some(PrivateRequest::Draft(request, Some(revision)))
+                })
+        };
+        if !clock_only
+            && !matches!(
+                private_request,
+                Some(PrivateRequest::Guide(orca::guide::Guide::Clear, _))
+            )
+        {
+            orca::guide::cancel(&self.ui.publisher, self.delegation.browser.as_ref());
+        }
+        let private = private_request.is_some();
+        let memory = orca::router_t0::personal_memory_request(&transcript_raw);
+        let personal = memory.is_some();
+        // A withdrawn request is no longer context for a later turn,
+        // including when the user has explicitly enabled text history.
+        let transcript_raw = if withdrawn {
+            "[Withdrawn request]".to_owned()
+        } else if stay_local {
+            "[Local-only request]".to_owned()
+        } else if matches!(private_request, Some(PrivateRequest::Guide(..))) {
+            "[Control guide request]".to_owned()
+        } else if matches!(private_request, Some(PrivateRequest::ChatNote(_))) {
+            "[Temporary chat note]".to_owned()
+        } else if matches!(private_request, Some(PrivateRequest::History(_))) {
+            "[Chat history search]".to_owned()
+        } else if matches!(private_request, Some(PrivateRequest::Recap)) {
+            "[Recent activity request]".to_owned()
+        } else if private {
+            "[Unsent draft request]".to_owned()
+        } else if personal {
+            "[Personal memory request]".to_owned()
+        } else {
+            transcript_raw
+        };
         let turn_gen = self.ui.publisher.begin_turn(ui_trigger, &transcript_raw);
         timing.mark(Stage::ContextStart);
-        let desktop_ctx = read_desktop_context().await;
+        let desktop_ctx = if clock_only || private || personal || stay_local || withdrawn {
+            DesktopContext::default()
+        } else {
+            read_desktop_context().await
+        };
 
         timing.mark(Stage::RouteStart);
         let t0_start = Instant::now();
         // Any intervening turn consumes a previous invitation, including a
         // routine, a negation or an unrelated local command.
+        let explicit_pick = orca::router_t0::is_direct_file_pick(&transcript_raw);
         let offered = self
             .brain
             .last_file_results
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .as_mut()
-            .and_then(|recent| recent.offer.take());
-        let ordinal = orca::router_t0::file_ordinal_reply(&transcript_raw);
+            .and_then(|recent| {
+                let invited = std::mem::take(&mut recent.invited);
+                recent.offer.take().filter(|_| invited || explicit_pick)
+            });
+        let ordinal = if explicit_pick {
+            Some(transcript_raw.clone())
+        } else {
+            orca::router_t0::file_ordinal_reply(&transcript_raw).map(|text| format!("open {text}"))
+        };
         let volume = self
             .brain
             .last_volume
@@ -279,7 +445,6 @@ impl DaemonState {
         let more = orca::router_t0::is_more_request(&transcript_raw);
         let browser =
             orca::router_t0::is_browser_window_class(desktop_ctx.active_window_class.as_deref());
-        let withheld = orca::tool_policy::withholds_action(strip_wake_prefix(&transcript_raw));
         let timer_duration = self
             .brain
             .timer_prompt
@@ -290,16 +455,37 @@ impl DaemonState {
             .and_then(|prompt| {
                 orca::router_t0::timer_duration_reply(&transcript_raw, prompt.number)
             });
-        let matched_routine = if withheld || more || ordinal.is_some() || timer_duration.is_some() {
-            None
-        } else {
-            self.match_local_routine(&transcript_raw)
-        };
-        let mut decision = if withheld {
-            let reply = if transcript_raw
-                .to_ascii_lowercase()
-                .contains("close the tab")
-            {
+        let mut matched_routine = selected_routine.map(|selected| *selected);
+        let mut decision = if let Some(answer) = clock_reply {
+            answer
+        } else if withdrawn {
+            RouterDecision::DirectReply {
+                rule_id: "no_action".into(),
+                reply: "Okay, I won’t do that.".into(),
+            }
+        } else if stay_local {
+            RouterDecision::DirectReply{
+                rule_id:"local_only".into(),
+                reply:"I kept that request on this device. Switch to Local mode and repeat it for on-device processing.".into(),
+            }
+        } else if let Some(local) = memory {
+            local
+        } else if withheld || private {
+            let lower = transcript_raw.to_ascii_lowercase();
+            let explaining = lower.contains("what does the command")
+                || lower.contains("what happens if")
+                || lower.contains("what would happen")
+                || lower.contains("what if i say")
+                || lower.contains("what would you do if");
+            let reply = if let Some(prompt) = clarification {
+                prompt
+            } else if explaining && lower.contains("timer") {
+                "A timer counts down for the duration you choose and alerts you at zero. I haven’t changed your timers."
+            } else if explaining && lower.contains("volume") {
+                "That command adjusts the sound level. I haven’t changed it."
+            } else if explaining && lower.contains("remember") {
+                "That command saves a personal memory. I haven’t saved anything."
+            } else if lower.contains("close the tab") {
                 "That command would close the active tab in a connected browser."
             } else {
                 "Okay, I won’t do that."
@@ -339,22 +525,84 @@ impl DaemonState {
         } else if matched_routine.is_some() {
             RouterDecision::EscalateToLlm
         } else {
-            let mut route = route_with_context(&transcript_raw, &desktop_ctx);
-            if matches!(route, RouterDecision::EscalateToLlm) && !turn_cancel.is_cancelled() {
-                let session = self.brain.session.lock().unwrap_or_else(|e| e.into_inner());
-                let mut cache = self
-                    .brain
-                    .last_file_results
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner());
-                if let Some(selection) =
-                    take_file_pick_at(&session, &mut cache, &transcript_raw, Instant::now())
+            let route = route_with_context(&transcript_raw, &desktop_ctx);
+            // A configurable phrase must never shadow Stop, new topic,
+            // mode changes or another built-in command. Resolve only an
+            // otherwise unhandled request and never guess between matches.
+            if matches!(route, RouterDecision::EscalateToLlm) {
+                match self
+                    .load_routines_cached()
+                    .resolve_trigger(strip_wake_prefix(&transcript_raw))
                 {
-                    route = selection;
+                    Ok(routine) => {
+                        matched_routine = routine.cloned();
+                        route
+                    }
+                    Err(message) => RouterDecision::DirectReply {
+                        rule_id: "routine_ambiguous".into(),
+                        reply: message.into(),
+                    },
                 }
+            } else {
+                gate_t0_file_decision(route, cfg.files.enabled, self.storage.file_index.is_some())
             }
-            gate_t0_file_decision(route, cfg.files.enabled, self.storage.file_index.is_some())
         };
+        // A clock check leaves the last exact result available briefly. A
+        // command, routine, private request or veto always takes precedence.
+        {
+            let mut slot = self
+                .brain
+                .calculation
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if matches!(decision, RouterDecision::EscalateToLlm)
+                && matched_routine.is_none()
+                && !private
+                && !turn_cancel.is_cancelled()
+            {
+                if let Some(reply) = super::calculation::respond(
+                    &mut slot,
+                    strip_wake_prefix(&transcript_raw),
+                    cfg.gemini.thread_idle_secs,
+                    trigger_mode != TriggerMode::CliText,
+                ) {
+                    decision = RouterDecision::DirectReply {
+                        rule_id: "calculation".into(),
+                        reply,
+                    };
+                }
+            } else if !matches!(&decision, RouterDecision::DirectReply {rule_id, ..}
+                if matches!(rule_id.as_str(), "time_now" | "date_today"))
+            {
+                *slot = None;
+            }
+        }
+        // A lost browser window can cause a direct command to miss the
+        // local router. Never escalate that same command to a planner.
+        if focus.began_in_browser()
+            && matches!(decision, RouterDecision::EscalateToLlm)
+            && matched_routine.is_none()
+            && !private
+        {
+            let scope =
+                orca::tool_policy::RequestScope::new(strip_wake_prefix(&transcript_raw), true);
+            let current_page = [
+                "browser_tab_control",
+                "browser_read_page",
+                "browser_copy_page",
+                "browser_badges",
+                "browser_act",
+            ]
+            .iter()
+            .any(|tool| scope.allows(tool));
+            if current_page && !scope.allows("browser_switch_tab") && !focus.browser_current().await
+            {
+                decision = RouterDecision::DirectReply {
+                    rule_id: "browser_focus_changed".into(),
+                    reply: orca::context::BROWSER_CHANGED.into(),
+                };
+            }
+        }
         let mut volume_target = None;
         if let RouterDecision::Action { tool_call, .. } = &decision {
             if tool_call.name == "volume_adjust"
@@ -415,11 +663,19 @@ impl DaemonState {
             barge_in_capture: None,
             reply_asks_question: false,
             turn_tainted: false,
-            allow_followup: true,
+            used_private_memory: false,
+            allow_followup: !clock_only && !withdrawn,
             force_followup: false,
         };
 
+        let actions = self
+            .brain
+            .actions
+            .clone()
+            .with_focus(focus)
+            .with_output_sink(volume_target.as_ref().map(|(s, _)| s.as_str()));
         let ctx = TurnRunContext {
+            actions: &actions,
             timing,
             cfg: cfg.as_ref(),
             turn_gen,
@@ -427,7 +683,7 @@ impl DaemonState {
             ui_trigger,
             transcript_raw: &transcript_raw,
             speak,
-            duplex_enabled,
+            duplex_enabled: duplex_enabled && !clock_only && !withdrawn,
             privacy_mode: cfg.ledger.privacy_mode,
             turn_cancel,
             prev_interrupted,
@@ -436,12 +692,16 @@ impl DaemonState {
         if turn_cancel.is_cancelled() || self.shutdown.is_cancelled() {
             turn_state.record.route = RouteKind::Cancelled;
             turn_state.allow_followup = false;
+        } else if let Some(request) = private_request {
+            self.run_private_turn(&ctx, request, &mut turn_state).await;
         } else if let Some(routine) = matched_routine {
             self.run_routine_turn(&ctx, &routine, &mut turn_state).await;
         } else {
             match decision {
                 RouterDecision::EscalateToLlm => {
-                    self.run_llm_turn(&ctx, &desktop_ctx, &mut turn_state).await;
+                    // Keep large provider/tool futures off the worker's poll stack,
+                    // especially when a debug build also runs image processing.
+                    Box::pin(self.run_llm_turn(&ctx, &desktop_ctx, &mut turn_state)).await;
                 }
                 other => {
                     self.run_t0_decision_turn(&ctx, other, &mut turn_state)
@@ -467,13 +727,30 @@ impl DaemonState {
                     sink,
                     louder,
                     window_class: desktop_ctx.active_window_class,
-                    recorded_at: Instant::now(),
+                    recorded_at: orca::boottime::BootInstant::now(),
                 });
             }
         }
 
+        // Store the receipt and usage only. The originating IPC client may
+        // read the draft, but it must never enter FTS, embeddings or history.
+        let private_reply = if private {
+            turn_state.turn_tainted = true;
+            if turn_state.record.matched_rule.as_deref() == Some("control_guide") {
+                // These fixed directions contain neither the label nor
+                // the title. Show them on the pill for the current turn.
+                turn_state.record.reply_text.clone()
+            } else {
+                turn_state.record.reply_text.take()
+            }
+        } else {
+            None
+        };
         self.persist_completed_turn(&ctx, latency_asr_ms, &mut turn_state)
             .await;
+        if private {
+            turn_state.record.reply_text = private_reply;
+        }
 
         timing.mark(Stage::Complete);
         SingleTurnExecution {
@@ -484,6 +761,250 @@ impl DaemonState {
             allow_followup: turn_state.allow_followup,
             force_followup: turn_state.force_followup,
         }
+    }
+
+    async fn run_private_turn(
+        self: &Arc<Self>,
+        ctx: &TurnRunContext<'_>,
+        request: PrivateRequest,
+        state: &mut TurnMutableState,
+    ) {
+        let start = Instant::now();
+        let clear = matches!(request, PrivateRequest::Draft(Ok(DraftAction::Clear), _));
+        let read_back = matches!(request, PrivateRequest::Draft(Ok(DraftAction::Show), _));
+        let mut brief = None;
+        let (rule, result) = match request {
+            PrivateRequest::Guide(guide, focus) => {
+                let reply = orca::guide::present(
+                    guide,
+                    *focus,
+                    &self.ui.publisher,
+                    self.delegation.browser.as_ref(),
+                    ctx.turn_cancel,
+                )
+                .await;
+                (
+                    "control_guide",
+                    Ok(IpcResponse::Ok {
+                        message: reply.into(),
+                    }),
+                )
+            }
+            PrivateRequest::History(request) => {
+                use orca::router_t0::HistoryRequest;
+                state.used_private_memory = true;
+                let rule = match request {
+                    HistoryRequest::Search(_) => "chat_history_search",
+                    HistoryRequest::Help(_) => "memory_clarify",
+                };
+                let message = self
+                    .history_search(ctx, state.record.trigger_mode, request)
+                    .await;
+                (
+                    rule,
+                    Ok(IpcResponse::Ok {
+                        message: message.into(),
+                    }),
+                )
+            }
+            PrivateRequest::ChatNote(command) => {
+                use orca::router_t0::ChatNoteRequest;
+                let rule = match &command {
+                    ChatNoteRequest::Keep(_) => "chat_note_keep",
+                    ChatNoteRequest::Forget => "chat_note_forget",
+                    ChatNoteRequest::Read | ChatNoteRequest::Subject(_) => "chat_note_read",
+                };
+                state.used_private_memory = true;
+                let result =
+                    self.chat_note(command, ctx.cfg.gemini.thread_idle_secs, ctx.turn_cancel);
+                (rule, result.map(|message| IpcResponse::Ok { message }))
+            }
+            PrivateRequest::Recap => {
+                let (message, speech) = self.recent_activity();
+                brief = Some(speech);
+                ("recent_activity", Ok(IpcResponse::Ok { message }))
+            }
+            PrivateRequest::Followup(request) => {
+                use super::draft::Followup;
+                let result = match request {
+                    Followup::Reply(message) => Ok(IpcResponse::Ok { message }),
+                    Followup::Select(selection) => {
+                        self.finish_selection(selection, Some(ctx.turn_cancel))
+                            .await
+                    }
+                    Followup::Format(revision) => {
+                        state.used_private_memory = true;
+                        self.format_from_memory(revision, ctx.turn_cancel).await
+                    }
+                    Followup::Shorten(revision) => self.shorten_local(revision, ctx.turn_cancel),
+                };
+                self.ui.publisher.invalidate_draft();
+                ("unsent_draft", result)
+            }
+            PrivateRequest::Draft(command, revision) => {
+                let result = match command {
+                    Ok(action) => {
+                        self.draft_request(action, revision.as_deref(), Some(ctx.turn_cancel))
+                            .await
+                    }
+                    Err(message) => Err(message),
+                };
+                self.ui.publisher.invalidate_draft();
+                ("unsent_draft", result)
+            }
+        };
+        state.allow_followup = false;
+        state.record.latency_exec_ms = Some(start.elapsed().as_millis() as i64);
+        state.record.matched_rule = Some(rule.into());
+        state.record.discourse_mode = Some(DiscourseMode::EphemeralT0.as_str().into());
+        if ctx.turn_cancel.is_cancelled() || self.shutdown.is_cancelled() {
+            state.record.route = RouteKind::Cancelled;
+            return;
+        }
+        let (reply, spoken) = match result {
+            Ok(IpcResponse::Draft {
+                text,
+                model,
+                prompt_tokens,
+                completion_tokens,
+                ..
+            }) => {
+                state.record.route = if model.is_none() {
+                    RouteKind::T0Fixed
+                } else if self.current_brain_provider().capabilities().is_local {
+                    RouteKind::LocalBrain
+                } else {
+                    RouteKind::Brain
+                };
+                state.record.model_id = model;
+                state.record.prompt_tokens = prompt_tokens;
+                state.record.completion_tokens = completion_tokens;
+                if let Some(text) = text {
+                    let spoken = if read_back {
+                        text.clone()
+                    } else {
+                        "Your unsent draft is ready. Say “read my draft” to hear it.".to_owned()
+                    };
+                    (text, spoken)
+                } else {
+                    let message = if clear {
+                        "Draft cleared."
+                    } else {
+                        "There’s no active draft."
+                    };
+                    (message.to_owned(), message.to_owned())
+                }
+            }
+            Ok(IpcResponse::DraftPreview {
+                item, local, model, ..
+            }) => {
+                state.record.route = RouteKind::T0Fixed;
+                let location = if local {
+                    "on this device"
+                } else {
+                    "in the cloud"
+                };
+                let spoken = if let Some(item) = item {
+                    format!("I previewed result {item} on this device. Open Now to review it before I draft {location}.")
+                } else {
+                    "Your edits are still on this device. Open Now to review what the cloud model would receive.".into()
+                };
+                let reply = format!("{spoken} You can also use orca-ctl draft preview to check the text for {model}.");
+                (reply, spoken)
+            }
+            Ok(IpcResponse::Ok { message }) => {
+                state.record.route = RouteKind::T0Fixed;
+                (message.clone(), brief.unwrap_or(message))
+            }
+            other => {
+                let message = other.err().unwrap_or("Draft unavailable.");
+                state.record.route = RouteKind::Error;
+                state.record.error_text = Some(message.into());
+                (message.into(), message.into())
+            }
+        };
+        state.record.reply_text = Some(reply);
+        if ctx.speak {
+            let route = UiRoute::from_route_kind(&state.record.route).unwrap_or(UiRoute::T0Fixed);
+            let model = state.record.model_id.clone();
+            state.barge_in_capture = self
+                .speak_turn_reply_with_barge_in(
+                    ctx,
+                    &spoken,
+                    SpokenReplyMeta {
+                        route,
+                        model_id: model.as_deref(),
+                        tool_name: None,
+                        redact_reply: true,
+                    },
+                    &mut state.record,
+                )
+                .await;
+        }
+    }
+
+    /// Past chats are a separate opt-in source, never a fallback for
+    /// saved facts. Only the local view can access the returned content.
+    async fn history_search(
+        &self,
+        ctx: &TurnRunContext<'_>,
+        trigger: TriggerMode,
+        request: orca::router_t0::HistoryRequest,
+    ) -> &'static str {
+        if trigger == TriggerMode::WakeWord {
+            return "Use push-to-talk or type in Now to search past chats.";
+        }
+        let ui = &self.ui.publisher;
+        ui.clear_result();
+        if let Some(reason) = history_unavailable(ctx.cfg) {
+            return reason;
+        }
+        let query = match request {
+            orca::router_t0::HistoryRequest::Search(query) => query,
+            orca::router_t0::HistoryRequest::Help(message) => return message,
+        };
+        let epoch = ui.memory_epoch();
+        let ledger = self.storage.ledger.clone();
+        let topic = query.clone();
+        let lookup = tokio::task::spawn_blocking(move || ledger.search_past_turns(&topic, 12));
+        tokio::select! {
+            biased;
+            _ = ctx.turn_cancel.cancelled() => "Cancelled.",
+            _ = self.shutdown.cancelled() => "Cancelled.",
+            result = lookup => match result {
+                Ok(Ok(hits)) => ui.present_history(&hits, &query, epoch, ctx.turn_cancel),
+                _ => "I couldn’t search retained chats on this device.",
+            },
+        }
+    }
+
+    /// Only an explicit list command can load private labels. The planner,
+    /// activity history and the spoken answer receive aggregate status only.
+    async fn reminder_status(
+        &self,
+        result: &ToolResult,
+        details: bool,
+        cancel: &CancellationToken,
+    ) -> String {
+        self.ui.publisher.clear_result();
+        let mut receipt = result.summary.clone();
+        let Some(data) = result.data.as_ref().filter(|_| details && result.ok) else {
+            return receipt;
+        };
+        let (Some(count), Some(next)) = (data["count"].as_u64(), data["next_at"].as_u64()) else {
+            return receipt;
+        };
+        let rows = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return receipt,
+            rows = orca::os_tools::local_reminder_preview(count, next) => rows,
+        };
+        if rows.is_some_and(|items| self.ui.publisher.present_reminders(items, count, cancel)) {
+            receipt.push_str(" Open Now to see the list. It expires in two minutes.");
+        } else {
+            receipt.push_str(" I couldn't verify the labels. Check Omarchy.");
+        }
+        receipt
     }
 
     fn current_file_card_nonce(&self) -> Option<String> {
@@ -556,26 +1077,10 @@ impl DaemonState {
         let Ok(Some(recent)) = checked else {
             return retry();
         };
-        // Only this explicitly invited, revalidated reply may supply the verb.
-        // The model's independent ordinal policy still requires an explicit verb.
+        // The exact same revalidation applies whether the user supplied the
+        // verb explicitly or answered a recent invitation with an ordinal.
         let session = self.brain.session.lock().unwrap_or_else(|e| e.into_inner());
-        take_file_pick_at(
-            &session,
-            &mut Some(recent),
-            &format!("open {text}"),
-            Instant::now(),
-        )
-        .unwrap_or_else(retry)
-    }
-
-    fn match_local_routine(&self, transcript_raw: &str) -> Option<VoiceRoutine> {
-        let norm_routine_phrase = normalize_routine_phrase(strip_wake_prefix(transcript_raw));
-        if norm_routine_phrase.is_empty() {
-            return None;
-        }
-        self.load_routines_cached()
-            .match_trigger(&norm_routine_phrase)
-            .cloned()
+        take_file_pick_at(&session, &mut Some(recent), text, Instant::now()).unwrap_or_else(retry)
     }
 
     async fn speak_turn_reply_with_barge_in(
@@ -614,7 +1119,13 @@ impl DaemonState {
         );
         let speaking_guard = self.voice.submap.enter().await;
         let (outcome, cap) = self
-            .speak_with_barge_in(spoken, ctx.duplex_enabled, ctx.ui_trigger, ctx.turn_cancel)
+            .speak_with_barge_in(
+                spoken,
+                ctx.duplex_enabled,
+                ctx.ui_trigger,
+                ctx.turn_gen,
+                ctx.turn_cancel,
+            )
             .await;
         if let Some(outcome) = outcome {
             record.latency_ttfa_ms = outcome.latency_ttfa_ms;
@@ -657,7 +1168,10 @@ impl DaemonState {
             None,
         );
         let exec_started = Instant::now();
-        match execute_routine_cancellable(routine, &self.brain.actions, ctx.turn_cancel).await {
+        ctx.timing.mark(Stage::ToolStart);
+        let outcome = execute_routine_cancellable(routine, ctx.actions, ctx.turn_cancel).await;
+        ctx.timing.mark(Stage::ToolEnd);
+        match outcome {
             Ok((spoken, results)) => {
                 state.record.latency_exec_ms = Some(exec_started.elapsed().as_millis() as i64);
                 self.handle_speaker_cache_refresh_for_results(&results);
@@ -738,6 +1252,11 @@ impl DaemonState {
                 self.notify_status("Cancelled");
             }
             RouterDecision::ResetThread { rule_id } => {
+                // A typed "new topic" can arrive while PTT is still recording.
+                if self.voice.ptt.abort_for_cancel(self.as_ref()).await {
+                    self.voice.wake.set_paused(false);
+                    self.clear_live_prewarm();
+                }
                 self.reset_conversation_thread().await;
                 let reply = "Started a new conversation topic.".to_string();
                 state.record.route = RouteKind::T0Fixed;
@@ -804,14 +1323,16 @@ impl DaemonState {
                 state.record.matched_rule = Some(rule_id);
                 state.record.discourse_mode = Some(DiscourseMode::EphemeralT0.as_str().to_string());
                 let (reply, error_text) = match resp {
-                    IpcResponse::ModeStatus { mode: active, .. } => {
+                    IpcResponse::ModeStatus {
+                        mode,
+                        continuing_jobs,
+                        ..
+                    } => {
                         state.record.route = RouteKind::T0Fixed;
-                        let spoken = match active {
-                            RuntimeMode::Local => "Switched to Local mode.",
-                            RuntimeMode::Hybrid => "Switched to Hybrid mode.",
-                            RuntimeMode::Cloud => "Switched to Cloud mode.",
-                        };
-                        (spoken.to_string(), None)
+                        (
+                            Self::mode_receipt(mode, continuing_jobs.len()).to_string(),
+                            None,
+                        )
                     }
                     IpcResponse::Error { message } => {
                         state.record.route = RouteKind::Error;
@@ -854,7 +1375,7 @@ impl DaemonState {
                     if !ctx.turn_cancel.is_cancelled() {
                         *pending = Some(super::state::TimerPrompt {
                             number: orca::router_t0::timer_prompt_number(ctx.transcript_raw),
-                            recorded_at: Instant::now(),
+                            recorded_at: orca::boottime::BootInstant::now(),
                         });
                         state.reply_asks_question = true;
                     }
@@ -913,9 +1434,11 @@ impl DaemonState {
                     Some(UiRoute::T0Fixed),
                     None,
                 );
+                if tool_call.name == "file_find" {
+                    self.revoke_note_list();
+                }
                 ctx.timing.mark(Stage::ToolStart);
-                let result = self
-                    .brain
+                let result = ctx
                     .actions
                     .execute_with_policy_cancellable(
                         &tool_call,
@@ -925,30 +1448,81 @@ impl DaemonState {
                     )
                     .await;
                 ctx.timing.mark(Stage::ToolEnd);
+                if tool_call.name == "file_open" && result.ok {
+                    if let Some(path) = tool_call.args["path"].as_str() {
+                        self.record_note_open_request(path);
+                    }
+                }
                 self.handle_speaker_cache_refresh_for_results(std::slice::from_ref(&result));
                 state.record.latency_exec_ms = Some(result.exec_ms);
                 if ctx.turn_cancel.is_cancelled() {
                     state.record.route = RouteKind::Cancelled;
                     state.allow_followup = false;
-                    state.record.tool_calls.push(if ctx.privacy_mode {
-                        redact_tool_result_for_ledger(&result)
-                    } else {
-                        result
-                    });
+                    state.record.tool_calls.push(
+                        if matches!(
+                            tool_call.name.as_str(),
+                            "browser_read_page" | "browser_list_tabs"
+                        ) {
+                            ToolResult {
+                                summary: "Cancelled.".into(),
+                                data: None,
+                                ..result
+                            }
+                        } else if ctx.privacy_mode {
+                            redact_tool_result_for_ledger(&result)
+                        } else {
+                            result
+                        },
+                    );
                     return;
                 }
 
-                let spoken = if result.ok {
+                let local_read = if tool_call.name == "reminder_list" {
+                    let details = !ctx.privacy_mode
+                        && state.record.matched_rule.as_deref() == Some("reminder_list");
+                    let receipt = self
+                        .reminder_status(&result, details, ctx.turn_cancel)
+                        .await;
+                    if ctx.turn_cancel.is_cancelled() {
+                        state.record.route = RouteKind::Cancelled;
+                        state.allow_followup = false;
+                        return;
+                    }
+                    Some(receipt)
+                } else {
+                    self.ui
+                        .publisher
+                        .present_read(&result, ctx.privacy_mode, ctx.turn_cancel)
+                };
+                let private_result = local_read.is_some();
+                let spoken = if let Some(receipt) = local_read {
+                    receipt
+                } else if result.ok {
                     reply_override.unwrap_or_else(|| result.summary.clone())
                 } else {
                     result.summary.clone()
                 };
-                let redact_reply = ctx.privacy_mode && is_privacy_sensitive_tool_result(&result);
+                // These two local commands construct their own receipts from a
+                // count or final state. The tool record is still redacted below.
+                let public_job_receipt =
+                    match state.record.matched_rule.as_deref() {
+                        Some("active_job_count") => result.ok,
+                        Some("cancel_background_job") => {
+                            result.ok
+                                || matches!(spoken.as_str(),
+                        "Several jobs are running. Choose which one to stop in Activity."
+                        | "There are no active background jobs to cancel.")
+                        }
+                        _ => false,
+                    };
+                let redact_reply = ctx.privacy_mode
+                    && !public_job_receipt
+                    && is_privacy_sensitive_tool_result(&result);
                 if !result.ok {
                     state.record.error_text = Some(if redact_reply {
                         PRIVACY_REDACTED_REPLY.to_string()
                     } else {
-                        result.summary.clone()
+                        spoken.clone()
                     });
                 }
                 if result.ok && tool_result_is_tainting(&result) {
@@ -981,17 +1555,24 @@ impl DaemonState {
                         self.schedule_thread_expiry();
                     }
                 }
-                let offer = if tool_call.name == "file_find"
-                    && result.ok
-                    && spoken.ends_with("Which one should I open?")
-                {
+                let offer = if tool_call.name == "file_find" && result.ok {
                     self.prepare_file_offer(ctx.privacy_mode).await
                 } else {
                     None
                 };
-                self.publish_cards_for_turn_tools(std::slice::from_ref(&result), &spoken)
-                    .await;
-                let ledger_res = if ctx.privacy_mode {
+                if !private_result {
+                    self.publish_cards_for_turn_tools(std::slice::from_ref(&result), &spoken)
+                        .await;
+                }
+                let ledger_res = if private_result {
+                    // Keep only the operation and local receipt. Even the page
+                    // origin and tab titles must be absent from durable UI data.
+                    ToolResult {
+                        summary: spoken.clone(),
+                        data: None,
+                        ..result
+                    }
+                } else if ctx.privacy_mode {
                     redact_tool_result_for_ledger(&result)
                 } else {
                     result
@@ -1002,7 +1583,9 @@ impl DaemonState {
                     self.notify_status(PRIVACY_REDACTED_REPLY);
                 } else {
                     state.record.reply_text = Some(spoken.clone());
-                    self.notify_status(&spoken);
+                    if !tool_call.name.starts_with("memory_") {
+                        self.notify_status(&spoken);
+                    }
                 }
 
                 if ctx.speak && !spoken.is_empty() {
@@ -1014,7 +1597,7 @@ impl DaemonState {
                                 route: UiRoute::T0Fixed,
                                 model_id: None,
                                 tool_name: Some(&tool_call.name),
-                                redact_reply,
+                                redact_reply: redact_reply || tool_call.name.starts_with("memory_"),
                             },
                             &mut state.record,
                         )
@@ -1024,13 +1607,21 @@ impl DaemonState {
                     let delivered = (!redact_reply && ctx.ui_trigger == UiTriggerMode::Cli)
                         || (state.record.latency_ttfa_ms.is_some()
                             && !state.record.barge_in_interrupted);
-                    if delivered && !ctx.turn_cancel.is_cancelled() {
+                    if !ctx.turn_cancel.is_cancelled() {
                         let mut cache = self
                             .brain
                             .last_file_results
                             .lock()
                             .unwrap_or_else(|e| e.into_inner());
                         if let Some(recent) = cache.as_mut().filter(|c| c.thread_id == thread) {
+                            recent.invited =
+                                delivered && spoken.ends_with("Which one should I open?");
+                            // An unredacted PTT result also has a verified,
+                            // numbered card even if speech is disabled. It can
+                            // propose a preview, never approve a transfer.
+                            if delivered || !redact_reply {
+                                self.remember_note_list(recent, &offer, ctx.turn_cancel);
+                            }
                             recent.offer = Some(offer);
                         }
                     }
@@ -1057,7 +1648,36 @@ impl DaemonState {
         }
 
         let configured_model = turn_brain.model_id().to_string();
-        let recent_hints = self.recent_prior_job_hints_async().await;
+        // A loopback compatibility endpoint in a cloud mode can forward to
+        // an external service. Only explicitly Local mode opts into local data.
+        let remote = ctx.cfg.runtime.mode != RuntimeMode::Local
+            || !turn_brain_provider.capabilities().is_local;
+        let mut scope =
+            orca::tool_policy::RequestScope::new(strip_wake_prefix(ctx.transcript_raw), remote);
+        let mut turn_tools = filter_tools_for_runtime_mode(
+            filter_tools_for_privacy_mode(self.brain.tools.clone(), ctx.privacy_mode),
+            ctx.cfg.runtime.mode,
+        );
+        turn_tools.retain(|tool| scope.allows(&tool.name));
+        scope.restrict_to(&turn_tools);
+        // Workdirs, sibling applications and file names are not ambient
+        // background for the cloud model. Opt-ins also need a related task.
+        let job_context = scope.uses_job_context() && ctx.cfg.jobs.enabled && !ctx.privacy_mode;
+        let recent_hints = if job_context {
+            self.recent_prior_job_hints_async().await
+        } else {
+            Vec::new()
+        };
+        let empty_desktop = DesktopContext::default();
+        let desktop_ctx = if !remote
+            || (scope.uses_desktop_context()
+                && !ctx.privacy_mode
+                && (ctx.cfg.gemini.send_open_apps || ctx.cfg.effective_brain_send_window_title()))
+        {
+            desktop_ctx
+        } else {
+            &empty_desktop
+        };
         let active_thread_snapshot = self
             .brain
             .session
@@ -1069,20 +1689,22 @@ impl DaemonState {
         // Hard zero-cloud enforcement: never invoke cloud Decisions API in Local mode.
         let decisions_available =
             ctx.cfg.runtime.mode != RuntimeMode::Local && self.brain.turn_gate.is_available();
-        let recent_file_snapshot = self
-            .brain
-            .last_file_results
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
+        let recent_file_snapshot = if remote || ctx.privacy_mode {
+            None
+        } else {
+            self.brain
+                .last_file_results
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone()
+        };
         let now_turn = Instant::now();
         let is_active_file_followup = match (&active_thread_snapshot, &recent_file_snapshot) {
             (Some(ref thread), Some(ref recent)) => {
                 thread.thread_id == recent.thread_id
-                    && now_turn
-                        .saturating_duration_since(recent.recorded_at)
-                        .as_secs()
-                        <= ctx.cfg.gemini.thread_idle_secs
+                    && recent
+                        .age(now_turn)
+                        .is_some_and(|age| age.as_secs() <= ctx.cfg.gemini.thread_idle_secs)
                     && transcript_looks_like_file_results_followup(ctx.transcript_raw)
             }
             _ => false,
@@ -1153,6 +1775,41 @@ impl DaemonState {
             .map(|g| g.flash_cancel())
             .unwrap_or_else(|| tts_turn_cancel.clone());
 
+        let active_browser_origin = if scope.uses_browser() {
+            ctx.actions.requested_browser_origin(&flash_cancel).await
+        } else {
+            None
+        };
+
+        // Explicit memory commands stay local. Never attach a user's saved
+        // facts or project graph to a remote provider by default.
+        let memory_scope = orca::types::LocalMemoryScope::effective(
+            ctx.cfg,
+            turn_brain_provider.capabilities().is_local,
+        );
+        let user_memory =
+            if memory_scope == orca::types::LocalMemoryScope::Off || !turn_tools.is_empty() {
+                None
+            } else {
+                let mem_ledger = self.storage.ledger.clone();
+                let mem_query = ctx.transcript_raw.to_string();
+                let include_graph = ctx.cfg.jobs.enabled;
+                let embedder = self.active_embedder().cloned();
+                tokio::task::spawn_blocking(move || {
+                    build_local_memory_prompt(
+                        &mem_ledger,
+                        &mem_query,
+                        memory_scope,
+                        include_graph,
+                        embedder.as_ref(),
+                    )
+                })
+                .await
+                .ok()
+                .flatten()
+            };
+
+        state.used_private_memory = user_memory.is_some();
         let tts_setup = self
             .setup_streaming_tts_pipeline(
                 ctx,
@@ -1160,37 +1817,9 @@ impl DaemonState {
                 &tts_turn_cancel,
                 &flash_cancel,
                 race_gate.clone(),
+                state.used_private_memory,
             )
             .await;
-
-        let active_browser_origin = if let Some(ref browser) = self.delegation.browser {
-            browser
-                .active_tab_origin_fast(Duration::from_millis(120), &flash_cancel)
-                .await
-        } else {
-            None
-        };
-
-        let user_memory = if ctx.privacy_mode {
-            None
-        } else {
-            let mem_ledger = self.storage.ledger.clone();
-            let mem_query = ctx.transcript_raw.to_string();
-            let include_graph = ctx.cfg.jobs.enabled;
-            let embedder = self.active_embedder().cloned();
-            tokio::task::spawn_blocking(move || {
-                build_hybrid_user_memory_prompt(
-                    &mem_ledger,
-                    &mem_query,
-                    false,
-                    include_graph,
-                    embedder.as_ref(),
-                )
-            })
-            .await
-            .ok()
-            .flatten()
-        };
 
         let mut prior_context_hint = prepared.prior_context_hint.clone();
         let overlay_before = self.ui.registry.snapshot().0.map(|s| s.surface_id);
@@ -1205,6 +1834,7 @@ impl DaemonState {
                 ctx.transcript_raw.to_string(),
                 ctx.cfg.gemini.allowed_url_hosts.clone(),
             )
+            .with_request_scope(scope)
             .with_user_thread_transcripts(prepared.prior_user_transcripts.clone())
             .with_approved_url_hosts(prepared.approved_url_hosts.clone())
             .with_interactive_policy_approval(self.brain.actions.has_url_approval_requester())
@@ -1212,6 +1842,11 @@ impl DaemonState {
             .with_prior_turn_refused_pinned_tab(prior_turn_refused_pinned_tab)
             .with_edit_veto_threshold(ctx.cfg.decisions.edit_veto_threshold),
         );
+        if state.used_private_memory {
+            // Also prevents a generated answer being replayed into a later turn
+            // after its originating memory has been corrected or deleted.
+            turn_policy.mark_local_content_read();
+        }
         if let Some(ref v) = path_a_verdict {
             turn_policy.set_decision_requests_file_edits(v.requests_file_edits);
         }
@@ -1230,7 +1865,7 @@ impl DaemonState {
             tts_setup.saw_sensitive_tool.store(true, Ordering::Relaxed);
         }
         let prompt_extras = TurnPromptContext {
-            workdirs_hint: if ctx.cfg.jobs.enabled {
+            workdirs_hint: if job_context && !remote {
                 format_workdirs_context_hint(&ctx.cfg.jobs)
             } else {
                 None
@@ -1240,14 +1875,8 @@ impl DaemonState {
             active_browser_origin,
             user_memory,
         };
-        let turn_tools = filter_tools_for_runtime_mode(
-            filter_tools_for_privacy_mode(self.brain.tools.clone(), ctx.privacy_mode),
-            ctx.cfg.runtime.mode,
-        );
-
-        // Cloud mode live-audio hook: when `ctx.cfg.runtime.mode == RuntimeMode::Cloud`, turns
-        // continue cleanly through the active BrainOrchestrator until native `gemini-4-live`
-        // WebSocket transport plugs in here.
+        // Cloud-native microphone turns use the separate Live bridge.
+        // Typed input stays on this text path in all three modes.
         let race_outcome = self
             .execute_brain_or_parallel_race(
                 ctx,
@@ -1497,6 +2126,7 @@ impl DaemonState {
         tts_turn_cancel: &CancellationToken,
         flash_cancel: &CancellationToken,
         race_gate: Option<Arc<SpeculativeRaceGate>>,
+        private_memory: bool,
     ) -> StreamingTtsSetup {
         self.ui
             .publisher
@@ -1511,6 +2141,7 @@ impl DaemonState {
             self.maybe_arm_barge_in(
                 ctx.duplex_enabled,
                 ctx.ui_trigger,
+                ctx.turn_gen,
                 tts_turn_cancel.clone(),
                 ctx.turn_cancel.clone(),
             )
@@ -1546,7 +2177,8 @@ impl DaemonState {
                         buf.push_str(sentence.trim());
                         buf.clone()
                     };
-                    let redact = privacy_mode && sensitive_tee.load(Ordering::Relaxed);
+                    let redact =
+                        private_memory || (privacy_mode && sensitive_tee.load(Ordering::Relaxed));
                     ui_tee.set_speaking(
                         turn_gen,
                         SpeakingUpdate {
@@ -1571,7 +2203,8 @@ impl DaemonState {
                 ctx.timing,
                 Arc::new(move || {
                     let ttfa_ms = turn_start.elapsed().as_millis() as i64;
-                    let redact = privacy_mode && sensitive_hook.load(Ordering::Relaxed);
+                    let redact =
+                        private_memory || (privacy_mode && sensitive_hook.load(Ordering::Relaxed));
                     let preview = if redact {
                         None
                     } else {
@@ -1623,7 +2256,7 @@ impl DaemonState {
             race_gate,
             saw_sensitive_tool,
         } = race;
-        let executor = self.brain.actions.clone();
+        let executor = ctx.actions.clone();
         let policy_for_exec = Arc::clone(turn_policy);
         let ui_tool = Arc::clone(&self.ui.publisher);
         let model_tool = configured_model.to_string();
@@ -1636,7 +2269,7 @@ impl DaemonState {
         let turn_gen = ctx.turn_gen;
 
         let timing = ctx.timing;
-        let flash_fut = turn_brain.run_turn_with_policy(
+        let flash_fut = Box::pin(turn_brain.run_turn_with_policy(
             TurnExecutionInput {
                 user_text: ctx.transcript_raw,
                 desktop_context: desktop_ctx,
@@ -1676,14 +2309,13 @@ impl DaemonState {
                     }
                     ui.set_tool_running(turn_gen, &call.name, Some(UiRoute::Brain), Some(&model));
                     timing.mark(Stage::ToolStart);
-                    let res = exec
-                        .execute_with_policy_cancellable(
-                            &call,
-                            ToolOrigin::Llm,
-                            Some(&policy),
-                            &tool_cancel,
-                        )
-                        .await;
+                    let res = Box::pin(exec.execute_with_policy_cancellable(
+                        &call,
+                        ToolOrigin::Llm,
+                        Some(&policy),
+                        &tool_cancel,
+                    ))
+                    .await;
                     timing.mark(Stage::ToolEnd);
                     if is_privacy_sensitive_tool_result(&res) {
                         sensitive.store(true, Ordering::Relaxed);
@@ -1735,7 +2367,7 @@ impl DaemonState {
                     res
                 }
             },
-        );
+        ));
 
         let mut winning_reflex: Option<(TurnGateVerdict, OsReflexAction)> = None;
         let mut path_b_verdict: Option<TurnGateVerdict> = None;
@@ -1755,7 +2387,7 @@ impl DaemonState {
                     .evaluate_turn_cancellable(&gate_input, &decision_cancel),
             );
             let mut decision_done = false;
-            let mut flash_fut = Box::pin(flash_fut);
+            let mut flash_fut = flash_fut;
             let mut flash_out = None;
 
             loop {
@@ -1942,7 +2574,9 @@ impl DaemonState {
                 self.notify_status(PRIVACY_REDACTED_REPLY);
                 state.record.reply_text = Some(PRIVACY_REDACTED_REPLY.to_string());
             } else {
-                self.notify_status(&fallback);
+                if !state.used_private_memory {
+                    self.notify_status(&fallback);
+                }
                 state.record.reply_text = Some(fallback.clone());
             }
             if ctx.speak && !ctx.turn_cancel.is_cancelled() && state.barge_in_capture.is_none() {
@@ -1954,14 +2588,14 @@ impl DaemonState {
                         model_id: Some(&out.model_id),
                         tool_name: last_tool.as_deref(),
                         ttfa_ms: state.record.latency_ttfa_ms,
-                        redact_reply: redact_sensitive_reply,
+                        redact_reply: redact_sensitive_reply || state.used_private_memory,
                     },
                 );
                 self.install_first_audio_hook(
                     ctx.turn_gen,
                     ctx.turn_start,
                     ctx.timing,
-                    if redact_sensitive_reply {
+                    if redact_sensitive_reply || state.used_private_memory {
                         None
                     } else {
                         Some(fallback.clone())
@@ -1972,6 +2606,7 @@ impl DaemonState {
                         &fallback,
                         ctx.duplex_enabled,
                         ctx.ui_trigger,
+                        ctx.turn_gen,
                         ctx.turn_cancel,
                     )
                     .await;
@@ -1995,7 +2630,9 @@ impl DaemonState {
                 self.notify_status(PRIVACY_REDACTED_REPLY);
                 state.record.reply_text = Some(PRIVACY_REDACTED_REPLY.to_string());
             } else {
-                self.notify_status(&out.reply_text);
+                if !state.used_private_memory {
+                    self.notify_status(&out.reply_text);
+                }
                 state.record.reply_text = Some(out.reply_text);
             }
         }
@@ -2317,8 +2954,7 @@ impl DaemonState {
         );
 
         ctx.timing.mark(Stage::ToolStart);
-        let result = self
-            .brain
+        let result = ctx
             .actions
             .execute_with_policy_cancellable(&tool_call, ToolOrigin::Llm, None, ctx.turn_cancel)
             .await;
@@ -2379,15 +3015,29 @@ impl DaemonState {
             .turns_this_session
             .fetch_add(1, Ordering::Relaxed);
 
-        let index_in_fts = !state.turn_tainted
-            && !(ctx.privacy_mode
-                && state
-                    .record
-                    .tool_calls
-                    .iter()
-                    .any(is_privacy_sensitive_tool_result));
+        self.ui
+            .publisher
+            .recent_actions
+            .record(&state.record.tool_calls);
+        let omit_text = ctx.privacy_mode
+            || state.used_private_memory
+            || state
+                .record
+                .tool_calls
+                .iter()
+                .any(|result| result.name.starts_with("memory_"));
+        // Only the active display needs the answer. The history preference
+        // applies equally to SQLite, search and the drawer's recent list.
+        let save_text = ctx.cfg.ledger.save_turn_text
+            && !omit_text
+            && state.record.matched_rule.as_deref() != Some("control_guide");
+        let index_in_fts = !state.turn_tainted && save_text;
         let ledger_for_db = self.storage.ledger.clone();
-        let record_for_db = state.record.clone();
+        let mut record_for_db = state.record.clone();
+        let active_display = (!save_text && !omit_text).then(|| state.record.clone());
+        if !save_text {
+            record_for_db.omit_private_content();
+        }
         let ui_for_db = Arc::clone(&self.ui.publisher);
         let timers_for_db = self.ui.timers.clone();
         let pricing_for_db = ctx.cfg.usage.clone();
@@ -2404,7 +3054,7 @@ impl DaemonState {
             );
             ui_for_db.finish_turn(
                 turn_gen,
-                &record_for_db,
+                active_display.as_ref().unwrap_or(&record_for_db),
                 &ledger_for_db,
                 wake_enabled,
                 wake_available,

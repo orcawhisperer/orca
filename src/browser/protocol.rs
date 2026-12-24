@@ -211,6 +211,10 @@ pub enum IncomingBridgeMessage {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct OutgoingRpcEnvelope {
     pub v: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_since_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub page_since_ms: Option<i64>,
     pub id: String,
     #[serde(flatten)]
     pub payload: RpcRequestPayload,
@@ -274,6 +278,16 @@ pub enum RpcRequestPayload {
         page_key: Option<Value>,
         node_guard: Option<Value>,
         marker: Option<Value>,
+    },
+    GuideControl {
+        tab_id: i64,
+        guide_id: String,
+        label: String,
+        role: Option<String>,
+    },
+    ClearGuide {
+        tab_id: i64,
+        guide_id: String,
     },
     ShowBadges {
         tab_id: Option<i64>,
@@ -768,7 +782,11 @@ pub struct BrowserGoalOutcome {
     /// `"done"` | `"blocked"` | `"denied"` | `"injection_aborted"` | `"cancelled"`
     pub status: String,
     pub summary: String,
+    /// Budget consumed, including waits and retries.
     pub steps: usize,
+    /// Confirmed operations only. A selected page may have been open already.
+    #[serde(default)]
+    pub confirmed_actions: Vec<ConfirmedBrowserAction>,
     pub decisions_made: usize,
     #[serde(default)]
     pub final_url: Option<String>,
@@ -778,6 +796,18 @@ pub struct BrowserGoalOutcome {
     pub aborted_injection: bool,
     #[serde(default)]
     pub action_log: Vec<String>,
+}
+
+/// A browser acknowledgement does not prove an external business outcome.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ConfirmedBrowserAction {
+    SelectedPage,
+    Click,
+    TypeText,
+    Select,
+    Scroll,
+    GoBack,
 }
 
 /// In-page active-control indicator state sent via [`super::BrowserManager::set_indicator`].
@@ -1032,29 +1062,30 @@ pub(super) fn brand_query_domains(query_lower: &str) -> &'static [&'static str] 
 /// - `4`: exact host, subdomain, or known brand domain match
 /// - `3`: exact case-insensitive title match
 /// - `2`: title contains query
-/// - `1`: URL contains query
+/// - Ignore URL path/query substrings. A known service requires its host.
 /// - `0`: no match
 pub(super) fn tab_query_match_score(tab: &BrowserTab, needle: &str, extra_hosts: &[&str]) -> u8 {
     let title_lower = tab.title.trim().to_lowercase();
-    let url_lower = tab.url.to_lowercase();
     let host_lower = Url::parse(&tab.url)
         .ok()
         .and_then(|u| u.host_str().map(str::to_ascii_lowercase))
         .unwrap_or_default();
 
-    if host_lower == needle
-        || host_lower.ends_with(&format!(".{needle}"))
+    if (extra_hosts.is_empty()
+        && (host_lower == needle || host_lower.ends_with(&format!(".{needle}"))))
         || extra_hosts
             .iter()
             .any(|d| host_lower == *d || host_lower.ends_with(&format!(".{d}")))
     {
         4
+    } else if !extra_hosts.is_empty() || (needle.contains('.') && !needle.contains(' ')) {
+        // Titles are content controlled by a site. "YouTube" in a headline
+        // is not a destination, even if the real service is closed.
+        0
     } else if title_lower == needle {
         3
     } else if title_lower.contains(needle) {
         2
-    } else if url_lower.contains(needle) {
-        1
     } else {
         0
     }

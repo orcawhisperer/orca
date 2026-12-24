@@ -22,16 +22,8 @@ pub const MAX_REPORT_TOP_TOOLS: usize = 8;
 /// Maximum number of reflex promotion candidates retained in [`UsageReport::reflex_candidates`].
 pub const MAX_REPORT_REFLEX_CANDIDATES: usize = 6;
 
+use crate::types::{strip_provider_prefix, CostNote, LiveTokenBreakdown};
 pub use crate::types::{ModelPricing, UsagePricing};
-
-fn strip_provider_prefix(model_lower: &str) -> &str {
-    model_lower
-        .strip_prefix("anthropic/")
-        .or_else(|| model_lower.strip_prefix("openai/"))
-        .or_else(|| model_lower.strip_prefix("google/"))
-        .or_else(|| model_lower.strip_prefix("models/"))
-        .unwrap_or(model_lower)
-}
 
 /// Strict exact or snapshot-family model matcher (`exact`, `<family>-*`, or `<family>@*`),
 /// after stripping an optional known provider prefix (`anthropic/`, `openai/`, `google/`, `models/`).
@@ -60,7 +52,36 @@ fn warn_unknown_model_pricing_once(model_id: &str) {
     }
 }
 
+// Standard Gemini 4 Live rates per million tokens.
+// https://aistudio.google.com/docs/pricing#gemini-4-live (24 Dec 2026)
+// Missing details are common in older ledgers. Conservatively apply the
+// audio rate to only those tokens, and identify the approximation in the UI.
+const LIVE_INPUT_TEXT: f64 = 0.75;
+const LIVE_INPUT_VISUAL: f64 = 1.00;
+const LIVE_INPUT_AUDIO: f64 = 3.00;
+const LIVE_OUTPUT_TEXT: f64 = 4.50;
+const LIVE_OUTPUT_AUDIO: f64 = 12.00;
+
+fn live_cost(row: &ModelTokenUsage, details: LiveTokenBreakdown) -> (f64, bool) {
+    let unknown_input = row.prompt_tokens.saturating_sub(details.input_count());
+    let unknown_output = row.completion_tokens.saturating_sub(details.output_count());
+    let cost = details.input_text as f64 * LIVE_INPUT_TEXT
+        + details.input_visual as f64 * LIVE_INPUT_VISUAL
+        + details.input_audio.saturating_add(unknown_input) as f64 * LIVE_INPUT_AUDIO
+        + details.output_text as f64 * LIVE_OUTPUT_TEXT
+        + details.output_audio.saturating_add(unknown_output) as f64 * LIVE_OUTPUT_AUDIO;
+    (cost / 1_000_000.0, unknown_input > 0 || unknown_output > 0)
+}
+
 impl UsagePricing {
+    fn use_live_rates(&self, id: &str) -> bool {
+        strip_provider_prefix(&id.trim().to_ascii_lowercase()) == "gemini-4-live"
+            && !self
+                .pricing_overrides
+                .keys()
+                .any(|key| key.trim().eq_ignore_ascii_case(id.trim()))
+    }
+
     /// Resolves cache-aware per-model pricing for `model_id`, returning `None` for unrecognized
     /// models instead of silently billing them at unrelated built-in rates.
     ///
@@ -157,6 +178,15 @@ impl UsagePricing {
         }
 
         let bare = strip_provider_prefix(&model_lower);
+        if bare == "gemini-4-live" {
+            return Some(ModelPricing {
+                input_per_1m: LIVE_INPUT_AUDIO,
+                output_per_1m: LIVE_OUTPUT_AUDIO,
+                cache_read_per_1m: LIVE_INPUT_AUDIO,
+                web_search_per_call_usd: sanitize_rate(self.web_search_per_call_usd),
+                ..Default::default()
+            });
+        }
         if bare == "gemini-helium" {
             return Some(ModelPricing {
                 input_per_1m: 1.50,
@@ -167,27 +197,36 @@ impl UsagePricing {
                 input_excludes_cache: false,
             });
         }
-        if bare.starts_with("gemini-") {
-            let (input_rate, output_rate) = if bare.contains("decision") {
-                (self.decision_prompt_per_1m, self.decision_completion_per_1m)
-            } else if bare.contains("lite") {
-                (
-                    self.gemini_flash_lite_prompt_per_1m,
-                    self.gemini_flash_lite_completion_per_1m,
-                )
-            } else {
-                (
-                    self.gemini_flash_prompt_per_1m,
-                    self.gemini_flash_completion_per_1m,
-                )
-            };
+        // Exact IDs matter. In particular a TTS, image or experimental model
+        // cannot inherit a text model's rate by containing "flash" or "lite".
+        let rates = match bare {
+            "gemini-3.5-flash-lite" => Some((
+                self.gemini_flash_lite_prompt_per_1m,
+                self.gemini_flash_lite_completion_per_1m,
+            )),
+            "gemini-3.8-flash" => Some((
+                self.gemini_flash_prompt_per_1m,
+                self.gemini_flash_completion_per_1m,
+            )),
+            "gemini-decision-1" | "gemini-decision-2" => {
+                Some((self.decision_prompt_per_1m, self.decision_completion_per_1m))
+            }
+            "gemini-2.5-flash-lite" => Some((0.10, 0.40)),
+            "gemini-3.1-flash-lite" => Some((0.25, 1.50)),
+            _ => None,
+        };
+        if let Some((input_rate, output_rate)) = rates {
             let clean_in = sanitize_rate(input_rate);
             return Some(ModelPricing {
                 input_per_1m: clean_in,
                 output_per_1m: sanitize_rate(output_rate),
                 cache_read_per_1m: 0.10 * clean_in,
                 cache_write_per_1m: 0.0,
-                web_search_per_call_usd: sanitize_rate(self.web_search_per_call_usd),
+                web_search_per_call_usd: if bare == "gemini-2.5-flash-lite" {
+                    0.035
+                } else {
+                    sanitize_rate(self.web_search_per_call_usd)
+                },
                 input_excludes_cache: false,
             });
         }
@@ -204,7 +243,12 @@ impl UsagePricing {
 
     /// Estimates total USD cost for a [`RawUsageSnapshot`] with cache-aware per-model pricing.
     pub fn estimate_cost_usd(&self, raw: &RawUsageSnapshot) -> f64 {
+        self.estimate_with_note(raw).0
+    }
+
+    fn estimate_with_note(&self, raw: &RawUsageSnapshot) -> (f64, Option<CostNote>) {
         let mut total = 0.0_f64;
+        let mut note = raw.missing_cloud_usage.then_some(CostNote::Partial);
         let mut saw_decision_model_tokens = false;
         let mut total_model_web_searches = 0u64;
 
@@ -219,7 +263,12 @@ impl UsagePricing {
                 saw_decision_model_tokens = true;
             }
 
-            let mp = self.pricing_for_model(&entry.model_id);
+            let mp = self
+                .try_pricing_for_model(&entry.model_id)
+                .unwrap_or_else(|| {
+                    note = Some(CostNote::Partial);
+                    ModelPricing::default()
+                });
             let cache_read = entry.cache_read_tokens.max(0) as u64;
             let cache_write = entry.cache_creation_tokens.max(0) as u64;
             let uncached_input = if mp.input_excludes_cache {
@@ -237,7 +286,41 @@ impl UsagePricing {
                 (cache_write as f64 / 1_000_000.0) * sanitize_rate(mp.cache_write_per_1m);
             let output_cost =
                 (entry.completion_tokens as f64 / 1_000_000.0) * sanitize_rate(mp.output_per_1m);
-            total += input_cost + cache_read_cost + cache_write_cost + output_cost;
+            if self.use_live_rates(&entry.model_id) {
+                let (estimate, inferred) = live_cost(
+                    entry,
+                    raw.live_tokens
+                        .get(&entry.model_id)
+                        .copied()
+                        .unwrap_or_default(),
+                );
+                total += estimate;
+                if inferred && note.is_none() {
+                    note = Some(CostNote::LiveAudioRate);
+                }
+            } else {
+                total += input_cost + cache_read_cost + cache_write_cost + output_cost;
+                if let Some(early) = raw.discounted_tokens.get(&entry.model_id) {
+                    // Use the promotional rates only with the built-in tariff.
+                    // Custom rates and exact overrides are already final.
+                    if strip_provider_prefix(&model_lower) == "gemini-3.8-flash"
+                        && self.gemini_flash_prompt_per_1m == 1.5
+                        && self.gemini_flash_completion_per_1m == 7.5
+                        && !self
+                            .pricing_overrides
+                            .keys()
+                            .any(|key| key.trim().eq_ignore_ascii_case(entry.model_id.trim()))
+                    {
+                        let read = (early.cache_read_tokens.max(0) as u64).min(cache_read);
+                        let input = early.prompt_tokens.saturating_sub(read).min(uncached_input);
+                        let output = early.completion_tokens.min(entry.completion_tokens);
+                        total -= (input as f64 * mp.input_per_1m
+                            + read as f64 * mp.cache_read_per_1m
+                            + output as f64 * mp.output_per_1m)
+                            / 2_000_000.0;
+                    }
+                }
+            }
 
             if entry.web_search_requests > 0 {
                 total_model_web_searches =
@@ -263,11 +346,10 @@ impl UsagePricing {
                 raw.screen_inspect_calls as f64 * sanitize_rate(self.screen_inspect_per_call_usd);
         }
 
-        if total.is_finite() && total > 0.0 {
-            total
-        } else {
-            0.0
+        if !total.is_finite() {
+            return (0.0, Some(CostNote::Partial));
         }
+        (total.max(0.0), note)
     }
 }
 
@@ -332,6 +414,8 @@ pub struct UsageReport {
     #[serde(default)]
     pub crash_triage_calls: u64,
     pub est_cost_usd: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cost_note: Option<CostNote>,
     pub stage_asr: StagePercentiles,
     pub stage_route: StagePercentiles,
     pub stage_exec: StagePercentiles,
@@ -352,6 +436,8 @@ pub struct UiUsageSummary {
     pub today_turns: u64,
     pub today_local_pct: u8,
     pub today_est_cost_usd: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cost_note: Option<CostNote>,
     pub today_tokens: u64,
     pub active_timers: u32,
 }
@@ -368,6 +454,7 @@ impl UiUsageSummary {
             today_turns: report.total_turns,
             today_local_pct: report.local_pct,
             today_est_cost_usd: est,
+            cost_note: report.cost_note,
             today_tokens: report
                 .prompt_tokens
                 .saturating_add(report.completion_tokens),
@@ -450,7 +537,7 @@ pub fn build_usage_report_with_privacy(
         completion_tokens = completion_tokens.saturating_add(row.completion_tokens);
     }
 
-    let est_cost_usd = pricing.estimate_cost_usd(raw);
+    let (est_cost_usd, cost_note) = pricing.estimate_with_note(raw);
 
     let mut top_tools = raw.tool_counts.clone();
     top_tools.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
@@ -505,6 +592,7 @@ pub fn build_usage_report_with_privacy(
         screen_inspect_calls: raw.screen_inspect_calls,
         crash_triage_calls: raw.crash_triage_calls,
         est_cost_usd,
+        cost_note,
         stage_asr: compute_percentiles(&raw.asr_ms),
         stage_route: compute_percentiles(&raw.route_ms),
         stage_exec: compute_percentiles(&raw.exec_ms),
@@ -541,7 +629,19 @@ pub fn format_usage_spoken_summary(report: &UsageReport) -> String {
         .prompt_tokens
         .saturating_add(report.completion_tokens);
 
-    let first_sentence = if total_tokens == 0 && report.est_cost_usd <= 0.0 {
+    let first_sentence = if let Some(note) = report.cost_note {
+        let amount = if report.est_cost_usd > 0.0 {
+            format!(" I can account for {}.", format_usd(report.est_cost_usd))
+        } else {
+            String::new()
+        };
+        format!(
+            "{prefix} you've run {} {turn_word}, {} percent handled locally. {}{amount}",
+            report.total_turns,
+            report.local_pct,
+            note.explanation()
+        )
+    } else if total_tokens == 0 && report.est_cost_usd <= 0.0 {
         format!(
             "{prefix} you've run {} {turn_word}, {} percent handled locally, at no cloud cost.",
             report.total_turns, report.local_pct
@@ -744,8 +844,16 @@ pub fn format_usage_cli_table(report: &UsageReport) -> String {
         "Total tokens:",
         format_compact_count(total_tokens),
         "Est. cost (USD):",
-        format_usd(report.est_cost_usd)
+        if report.cost_note.is_some() && report.est_cost_usd == 0.0 {
+            "Unknown".to_string()
+        } else {
+            format_usd(report.est_cost_usd)
+        }
     ));
+    if let Some(note) = report.cost_note {
+        out.push_str(note.explanation());
+        out.push('\n');
+    }
     out.push_str(&format!(
         "{:<22} {:>10}   {:<20} {:>8}\n",
         "Decision API calls:",
@@ -893,6 +1001,9 @@ mod tests {
     fn sample_raw_snapshot() -> RawUsageSnapshot {
         RawUsageSnapshot {
             total_turns: 24,
+            live_tokens: Default::default(),
+            discounted_tokens: Default::default(),
+            missing_cloud_usage: false,
             local_turns: 10,
             decision_turns: 4,
             cloud_turns: 9,
@@ -969,6 +1080,30 @@ mod tests {
     }
 
     #[test]
+    fn standard_text_prices_and_uncounted_cloud_calls_are_distinguished() {
+        let pricing = UsagePricing::default();
+        let mut raw = RawUsageSnapshot {
+            total_turns: 1,
+            cloud_turns: 1,
+            tokens_by_model: vec![ModelTokenUsage {
+                model_id: "gemini-3.5-flash-lite".into(),
+                prompt_tokens: 650148,
+                cache_read_tokens: 399950,
+                completion_tokens: 1053,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        assert!((pricing.estimate_cost_usd(&raw) - 0.0896904).abs() < 1e-12);
+        raw.tokens_by_model.clear();
+        raw.missing_cloud_usage = true;
+        let report = build_usage_report(&raw, "Today", Some(1), &pricing);
+        assert_eq!(report.cost_note, Some(CostNote::Partial));
+        assert!(format_usage_cli_table(&report).contains("Unknown"));
+        assert!(format_usage_spoken_summary(&report).contains("incomplete"));
+    }
+
+    #[test]
     fn pricing_estimates_flash_lite_flash_decision_search_and_vision_deterministically() {
         let pricing = UsagePricing::default();
         let raw = RawUsageSnapshot {
@@ -992,14 +1127,14 @@ mod tests {
             ..Default::default()
         };
 
-        // Flash-Lite: 0.10 + 0.20 = 0.30
-        // Flash: 0.30 + 0.25 = 0.55
+        // Flash-Lite: 0.30 + 1.25 = 1.55
+        // Flash (standard): 1.50 + 0.75 = 2.25
         // Decisions fallback (no decision model tokens): 10 * 0.00005 = 0.0005
-        // Search: 2 * 0.0035 = 0.0070
+        // Search: 2 * 0.014 = 0.028
         // Vision: 1 * 0.0004 = 0.0004
-        // Total = 0.8579
+        // Total = 3.8289
         let est = pricing.estimate_cost_usd(&raw);
-        assert!((est - 0.8579).abs() < 1e-9, "got {est}");
+        assert!((est - 3.8289).abs() < 1e-9, "got {est}");
 
         // If decision model tokens ARE present, fallback per-call charge is not double-applied.
         let mut raw_with_dec = raw.clone();
@@ -1011,8 +1146,8 @@ mod tests {
             ..Default::default()
         });
         let est_dec = pricing.estimate_cost_usd(&raw_with_dec);
-        // 0.30 + 0.55 + (0.01 + 0.004) + 0.007 + 0.0004 = 0.8714
-        assert!((est_dec - 0.8714).abs() < 1e-9, "got {est_dec}");
+        // 1.55 + 2.25 + 0.01 + 0.028 + 0.0004 = 3.8384
+        assert!((est_dec - 3.8384).abs() < 1e-9, "got {est_dec}");
 
         // Custom Gemini decision model name (without "decision" substring) + recorded screen_inspect
         // tokens must suppress BOTH per-call fallback surcharges cleanly.
@@ -1030,8 +1165,12 @@ mod tests {
             ..Default::default()
         };
         let est_custom = pricing.estimate_cost_usd(&custom);
-        // Only the 1M prompt tokens at flash_prompt_per_1m ($0.30); zero fallback surcharges.
-        assert!((est_custom - 0.30).abs() < 1e-9, "got {est_custom}");
+        // A custom model requires an explicit tariff. Neither fallback applies.
+        assert_eq!(est_custom, 0.);
+        assert_eq!(
+            pricing.estimate_with_note(&custom).1,
+            Some(CostNote::Partial)
+        );
     }
 
     #[test]
@@ -1068,7 +1207,7 @@ mod tests {
             "unexpected spoken tokens: {spoken}"
         );
         assert!(
-            spoken.contains("roughly one cent"),
+            spoken.contains("roughly 7 cents"),
             "unexpected spoken cost: {spoken}"
         );
 
@@ -1138,7 +1277,7 @@ mod tests {
         let spoken_big = format_usage_spoken_summary(&big_report);
         assert!(spoken_big.contains("Over the last 30 days you've run 120 turns"));
         assert!(spoken_big.contains("about 1.9 million tokens"));
-        assert!(spoken_big.contains("about $1.45"));
+        assert!(spoken_big.contains("about $5.25"));
     }
 
     #[test]
@@ -1418,14 +1557,14 @@ mod tests {
             }],
             ..Default::default()
         };
-        // Uncached: 0.4 * 0.10 = 0.040
-        // Cache read: 0.6 * 0.01 = 0.006
-        // Output: 0.1 * 0.40 = 0.040
-        // Total = 0.086
+        // Uncached: 0.4 * 0.30 = 0.120
+        // Cache read: 0.6 * 0.03 = 0.018
+        // Output: 0.1 * 2.50 = 0.250
+        // Total = 0.388
         let est = pricing.estimate_cost_usd(&gemini_cached);
-        assert!((est - 0.086).abs() < 1e-9, "got {est}");
+        assert!((est - 0.388).abs() < 1e-9, "got {est}");
 
-        // Mixed window: 2 Anthropic native searches ($0.01 each) + 1 legacy Gemini search ($0.0035).
+        // Mixed window: 2 Anthropic native searches ($0.01 each) + 1 Gemini search ($0.014).
         let mixed = RawUsageSnapshot {
             tokens_by_model: vec![
                 ModelTokenUsage {
@@ -1449,7 +1588,7 @@ mod tests {
             ..Default::default()
         };
         let mixed_cost = pricing.estimate_cost_usd(&mixed);
-        assert!((mixed_cost - 0.0235).abs() < 1e-9, "got {mixed_cost}");
+        assert!((mixed_cost - 0.034).abs() < 1e-9, "got {mixed_cost}");
     }
 
     #[test]

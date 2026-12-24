@@ -139,6 +139,26 @@ fn everyday_text_matrix() {
 }
 
 #[test]
+fn closing_by_voice_needs_an_active_target() {
+    use orca::router_t0::spoken_clarification;
+    for ambiguous in [
+        "Close the tab.",
+        "Close tab",
+        "Could you please close my tab?",
+        "Orca, close that tab please",
+    ] {
+        assert!(spoken_clarification(ambiguous).is_some(), "{ambiguous}");
+    }
+    for direct in [
+        "Close this tab.",
+        "close current tab",
+        "please close the active tab",
+    ] {
+        assert!(spoken_clarification(direct).is_none());
+    }
+}
+
+#[test]
 fn declining_or_mentioning_an_action_denies_model_dispatch() {
     for phrase in [
         "Don’t open it.",
@@ -146,6 +166,15 @@ fn declining_or_mentioning_an_action_denies_model_dispatch() {
         "Could you not set a timer for 5 minutes?",
         "What happens if I say ‘close the tab’?",
         "“close the tab”",
+        "Quote, close this tab. End quote.",
+        "Hey Orca, open quote, set a timer for an hour, close quote.",
+        "The command is turn up the volume.",
+        "Okay, please don’t open the first one.",
+        "Hey, Archa, don't raise the volume.",
+        "Do not remember that I prefer yellow.",
+        "Set a timer for two minutes. No, cancel net.",
+        "Set a countdown for 10 minutes, no cancel that.",
+        "Could you read the words close this tab?",
         "do not change the volume",
         "Please, don't publish that.",
         "Hey Arca, don't raise the volume.",
@@ -259,7 +288,13 @@ fn everyday_paraphrases_and_boundaries() {
         "Timer for 24 hours and a minute",
         "Timer for one minute minus ten seconds",
     ] {
-        assert_eq!(route(count(text)), RouterDecision::EscalateToLlm, "{text}");
+        // Ambiguity must not delegate the choice of duration or arm a
+        // one-word follow-up. Only a fresh complete request can act.
+        assert!(
+            matches!(route(count(text)), RouterDecision::DirectReply {rule_id, ..}
+                if rule_id == "timer_restate"),
+            "{text}"
+        );
     }
 
     for (text, delta) in [

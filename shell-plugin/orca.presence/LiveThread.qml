@@ -41,7 +41,7 @@ Item {
   Timer {
     running: root.view !== null
     repeat: true
-    interval: 1000
+    interval: root.view ? Math.max(1, Math.min(1000, root.view.until - root.now)) : 1000
     onTriggered: {
       root.now = Date.now()
       if (!root.seconds) root.view = null

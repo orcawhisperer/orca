@@ -545,10 +545,19 @@ function sanitizeCopyText(value, maxLen) {
   return clean
 }
 
-function buildCopyArgv(copyText) {
-  var clean = sanitizeCopyText(copyText, MAX_A2UI_COPY_TEXT)
-  if (clean.trim() === "") return null
-  return ["wl-copy", "--type", "text/plain;charset=utf-8", "--", clean]
+// Called only by a user-initiated copy. Never place the text in a process
+// argument. Reject truncated or ambiguous Unicode as a unit.
+function validCopyText(value) {
+  if (typeof value !== "string" || value.length > 65536 || !value.trim()) return false
+  if (sanitizeCopyText(value, 65536) !== value || /[\u2028\u2029]/.test(value)) return false
+  for (var i = 0; i < value.length; i++) {
+    var code = value.charCodeAt(i)
+    if (code < 0xD800 || code > 0xDFFF) continue
+    if (code >= 0xDC00 || i + 1 >= value.length) return false
+    var low = value.charCodeAt(++i)
+    if (low < 0xDC00 || low > 0xDFFF) return false
+  }
+  return true
 }
 
 // Neutralize HTML/Qt-RichText markup characters before passing any dynamic
@@ -599,7 +608,7 @@ function buildUiActionArgv(surfaceId, actionId, nonce) {
 function isPrivacyRedactedText(value) {
   if (typeof value !== "string") return false
   var clean = stripControlChars(value).toLowerCase()
-  return clean === PRIVACY_REDACTED_SENTINEL || clean === "[redacted]"
+  return clean === PRIVACY_REDACTED_SENTINEL || clean === "[redacted]" || clean === "[private request]"
 }
 
 function replayTranscriptForTurn(turn) {
@@ -625,7 +634,7 @@ function canAskTurnAgain(turn) {
 }
 
 function copyTextForTurn(turn) {
-  if (!turn || typeof turn !== "object") return ""
+  if (!turn || typeof turn !== "object" || turn.transcript === "[private request]") return ""
   if (typeof turn.reply === "string" && turn.reply.trim() !== "") return turn.reply
   var rawFull = (typeof turn.full_transcript === "string" && turn.full_transcript !== "")
     ? turn.full_transcript
@@ -733,6 +742,7 @@ function defaultUsageSummary() {
     today_turns: 0,
     today_local_pct: 0,
     today_est_cost_usd: 0.0,
+    cost_note: null,
     today_tokens: 0,
     active_timers: 0
   }
@@ -750,6 +760,7 @@ function parseUsageSummary(raw) {
     today_est_cost_usd: typeof raw.today_est_cost_usd === "number"
       ? clampNumber(raw.today_est_cost_usd, 0.0, 100000.0, 0.0)
       : 0.0,
+    cost_note: raw.cost_note === "partial" || raw.cost_note === "live_audio_rate" ? raw.cost_note : null,
     today_tokens: typeof raw.today_tokens === "number"
       ? Math.round(clampNumber(raw.today_tokens, 0, 1000000000000, 0))
       : 0,
@@ -765,6 +776,7 @@ function isSameUsageSummary(a, b) {
   return a.today_turns === b.today_turns
     && a.today_local_pct === b.today_local_pct
     && a.today_est_cost_usd === b.today_est_cost_usd
+    && a.cost_note === b.cost_note
     && a.today_tokens === b.today_tokens
     && a.active_timers === b.active_timers
 }
@@ -914,6 +926,24 @@ function formatFileIndexSummary(summary, strings, formatNumber) {
   return hasT ? strings.t(parts.key) : "Idle"
 }
 
+// Accept geometry only. Avoid retaining arbitrary text, unknown fields or
+// off-screen rectangles in the non-interactive control marker.
+function parseControlGuide(value) {
+  if (!value || typeof value.screen !== "string" ||
+      !/^[a-zA-Z0-9._-]{1,100}$/.test(value.screen)) return null;
+  const keys = ["id", "screen_width", "screen_height", "x", "y", "width", "height", "expires_at_ms"];
+  const item = { screen: value.screen };
+  for (const key of keys) {
+    if (!Number.isSafeInteger(value[key]) || value[key] < 0) return null;
+    item[key] = value[key];
+  }
+  if (item.id === 0 || item.width < 1 || item.height < 1 ||
+      item.screen_width > 65536 || item.screen_height > 65536 ||
+      item.x + item.width > item.screen_width || item.y + item.height > item.screen_height ||
+      item.expires_at_ms <= Date.now() || item.expires_at_ms > Date.now() + 8000) return null;
+  return item;
+}
+
 function defaultState() {
   return {
     version: 1,
@@ -931,11 +961,16 @@ function defaultState() {
     tts_engine: "",
     wake_enabled: false,
     wake_available: false,
+    wake_phrase: null,
+    wake_full_assistant: false,
     stats_turns_total: 0,
     stats_t0_hit_rate_pct: 0.0,
     stats_p50_ttfa_ms: null,
     updated_at_ms: 0,
     seq: 0,
+    draft_epoch: 0,
+    control_guide: null,
+    memory_epoch: 0,
     recent_turns: [],
     active_jobs: [],
     recent_jobs: [],
@@ -952,6 +987,7 @@ function defaultState() {
     conversation_mode: false,
     duplex_barge_in_armed: false,
     live_mic_open: false,
+    capture_deadline_ms: 0,
     awaiting_followup: false,
     brain_provider: "",
     brain_model: "",
@@ -1529,12 +1565,17 @@ function parseUiState(rawText) {
     total_ms: clampNullableInt(obj.total_ms, 0, 600000),
     tts_engine: boundedString(obj.tts_engine, MAX_TTS_ENGINE),
     wake_enabled: obj.wake_enabled === true,
+    wake_full_assistant: obj.wake_full_assistant === true,
     wake_available: obj.wake_available === true,
+    wake_phrase: obj.wake_phrase === "hey_orca" || obj.wake_phrase === "hey_jarvis" ? obj.wake_phrase : null,
     stats_turns_total: Math.round(clampNumber(obj.stats_turns_total, 0, 100000000, 0)),
     stats_t0_hit_rate_pct: clampNumber(obj.stats_t0_hit_rate_pct, 0.0, 100.0, 0.0),
     stats_p50_ttfa_ms: clampNullableInt(obj.stats_p50_ttfa_ms, 0, 600000),
     updated_at_ms: Math.round(clampNumber(obj.updated_at_ms, 0, 9999999999999, 0)),
     seq: Math.round(clampNumber(obj.seq, 0, 9007199254740991, 0)),
+    memory_epoch: Math.round(clampNumber(obj.memory_epoch, 0, 9007199254740991, 0)),
+    control_guide: parseControlGuide(obj.control_guide),
+    draft_epoch: Math.round(clampNumber(obj.draft_epoch, 0, 9007199254740991, 0)),
     recent_turns: recent,
     active_jobs: activeJobs,
     recent_jobs: recentJobs,
@@ -1551,6 +1592,7 @@ function parseUiState(rawText) {
     conversation_mode: obj.conversation_mode === true,
     duplex_barge_in_armed: obj.duplex_barge_in_armed === true,
     live_mic_open: obj.live_mic_open === true,
+    capture_deadline_ms: Math.round(clampNumber(obj.capture_deadline_ms, 0, 9999999999999, 0)),
     awaiting_followup: obj.awaiting_followup === true,
     brain_provider: parseBrainProviderField(obj.brain_provider),
     brain_model: parseBrainModelField(obj.brain_model),
@@ -1592,6 +1634,15 @@ function isProcessingState(state) {
 function isBrowserActive(state) {
   if (!state || typeof state !== "object") return false
   return typeof state.browser_activity === "string" && state.browser_activity.trim().length > 0
+}
+
+// Keep wake listening and an open Live microphone free of the PTT countdown.
+// The recorder uses monotonic time. A stale display never opens or closes it.
+function manualCaptureSeconds(state, now) {
+  if (!state || state.state !== "listening" || !state.capture_deadline_ms
+    || state.awaiting_followup || state.live_mic_open
+    || (state.trigger_mode !== "ptt" && state.trigger_mode !== "toggle")) return -1
+  return Math.max(0, Math.ceil((state.capture_deadline_ms - now) / 1000))
 }
 
 function pillVisible(state) {

@@ -1,0 +1,53 @@
+# Disposable, text-only engineering test. See ASSISTANT_CLOUD.md.
+# The offline preflight supplies its own loopback URLs and fake credentials.
+# Loading this on a normal machine with a key can contact a paid service.
+# Neither privacy mode nor this file disables all tools or all history.
+[runtime]
+mode = "hybrid"
+duplex_preview = false
+
+[brain]
+provider = "gemini"
+model = "gemini-3.5-flash-lite"
+
+[gemini]
+send_window_title = false
+send_open_apps = false
+max_tool_rounds = 1
+
+[decisions]
+enabled = false
+
+[ledger]
+privacy_mode = true
+retention_days = 1
+
+[tts]
+engine = "noop"
+
+[wake]
+enabled = false
+
+[duplex]
+auto_followup_on_question = false
+conversation_mode_default = false
+barge_in_enabled = false
+
+[jobs]
+enabled = false
+
+[events]
+crash_triage_enabled = false
+
+[browser]
+enabled = false
+
+[files]
+enabled = false
+watch_enabled = false
+
+[embeddings]
+enabled = false
+
+[notifications]
+enabled = false

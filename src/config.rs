@@ -72,6 +72,8 @@ const KNOWN_CONFIG_SECTIONS: &[(&str, &[&str])] = &[
             "mode",
             "local_base_url",
             "local_model",
+            "local_fast_answers",
+            "local_memory",
             "live_model",
             "live_voice",
             "live_thinking_level",
@@ -84,6 +86,7 @@ const KNOWN_CONFIG_SECTIONS: &[(&str, &[&str])] = &[
         "gemini",
         &[
             "api_key",
+            "api_key_file",
             "model",
             "thinking_level",
             "max_history_turns",
@@ -140,6 +143,7 @@ const KNOWN_CONFIG_SECTIONS: &[(&str, &[&str])] = &[
         "wake",
         &[
             "enabled",
+            "full_assistant",
             "models_dir",
             "ort_dylib_path",
             "wake_model",
@@ -168,7 +172,15 @@ const KNOWN_CONFIG_SECTIONS: &[(&str, &[&str])] = &[
         ],
     ),
     ("ipc", &["socket_path"]),
-    ("ledger", &["db_path", "privacy_mode", "retention_days"]),
+    (
+        "ledger",
+        &[
+            "db_path",
+            "privacy_mode",
+            "save_turn_text",
+            "retention_days",
+        ],
+    ),
     (
         "notifications",
         &[
@@ -404,12 +416,19 @@ fn load_config_inner(
         Config::default()
     };
 
+    load_gemini_key_file(&mut cfg).map_err(|reason| ConfigError::Validation {
+        path: config_path.clone(),
+        reason: reason.into(),
+    })?;
     apply_env_overrides(&mut cfg, |k| std::env::var(k).ok());
     expand_config_paths(&mut cfg);
     validate_config(&mut cfg).map_err(|reason| ConfigError::Validation {
         path: config_path.clone(),
         reason,
     })?;
+    if let Some(path) = &cfg.gemini.api_key_file {
+        crate::proc::register_provider_file(path.clone());
+    }
     Ok(cfg)
 }
 
@@ -525,6 +544,96 @@ pub fn is_local_runtime_configured(cfg: &Config) -> bool {
         && validate_openai_compat_model_id(cfg.runtime.local_model.trim()).is_ok()
 }
 
+/// Read an opt-in key through a private file descriptor. Keep paths, bytes,
+/// and OS error details out of diagnostics. Never scan the home directory.
+fn read_gemini_key_file(path: &Path) -> Result<String, &'static str> {
+    use std::io::Read;
+
+    const ACCESS: &str = "gemini.api_key_file must be a readable, owner-only regular file (mode 0600 or 0400) without symlinks";
+    const CONTENT: &str = "gemini.api_key_file must contain one key on a single line";
+    if !path.is_absolute() {
+        return Err("gemini.api_key_file requires an absolute path or ~/path");
+    }
+    fs_safe::reject_symlink_ancestors(path).map_err(|_| ACCESS)?;
+    let file = fs_safe::open_file_nofollow(path).map_err(|_| ACCESS)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let meta = file.metadata().map_err(|_| ACCESS)?;
+        if meta.uid() != fs_safe::current_euid()
+            || !matches!(meta.mode() & 0o7777, 0o400 | 0o600)
+            || meta.nlink() != 1
+        {
+            return Err(ACCESS);
+        }
+    }
+    let mut key = String::new();
+    file.take(515)
+        .read_to_string(&mut key)
+        .map_err(|_| CONTENT)?;
+    if key.ends_with('\n') {
+        key.pop();
+        if key.ends_with('\r') {
+            key.pop();
+        }
+    }
+    if key.is_empty()
+        || key.len() > 512
+        || !key
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
+    {
+        return Err(CONTENT);
+    }
+    Ok(key)
+}
+
+fn load_gemini_key_file(cfg: &mut Config) -> Result<(), &'static str> {
+    if let Some(path) = cfg.gemini.api_key_file.as_deref() {
+        if !cfg.gemini.targets_google() {
+            return Err("gemini.api_key_file requires Google's Gemini endpoint. Configure brain.api_key_env for a gateway.");
+        }
+        let expanded = expand_tilde(path);
+        cfg.gemini.api_key = Some(read_gemini_key_file(&expanded)?);
+        cfg.gemini.api_key_file = Some(
+            std::fs::canonicalize(&expanded)
+                .map_err(|_| "gemini.api_key_file disappeared while reading it")?,
+        );
+    }
+    Ok(())
+}
+
+/// Only credentials associated with Google may reach the separate Live
+/// endpoint. A proxy's own key belongs to the proxy even in Cloud mode.
+pub fn google_live_key<F>(
+    cfg: &Config,
+    startup_gemini_api_key: Option<&str>,
+    get_env: F,
+) -> Option<String>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    if let Some(key) = get_env("GEMINI_API_KEY").filter(|key| !key.trim().is_empty()) {
+        return Some(key.trim().to_string());
+    }
+    if cfg.gemini.targets_google() {
+        if let Some(key) = [cfg.gemini.api_key.as_deref(), startup_gemini_api_key]
+            .into_iter()
+            .flatten()
+            .map(str::trim)
+            .find(|key| !key.is_empty())
+        {
+            return Some(key.to_string());
+        }
+    }
+    if cfg.effective_brain_provider() == BrainProviderKind::Gemini
+        && cfg.brain_base_url_allows_default_key()
+    {
+        return cfg.effective_brain_api_key();
+    }
+    None
+}
+
 /// Returns `true` when a Gemini API key is configured (via `GEMINI_API_KEY`, `[gemini].api_key`,
 /// startup config key, or Gemini `[brain].api_key`) and `[runtime].live_model` is valid for
 /// [`RuntimeMode::Cloud`].
@@ -536,27 +645,8 @@ pub fn is_cloud_live_configured_with_env<F>(
 where
     F: Fn(&str) -> Option<String>,
 {
-    if validate_runtime_live_model_id(&cfg.runtime.live_model).is_err() {
-        return false;
-    }
-    if get_env("GEMINI_API_KEY").is_some_and(|v| !v.trim().is_empty()) {
-        return true;
-    }
-    if cfg
-        .gemini
-        .api_key
-        .as_deref()
-        .is_some_and(|v| !v.trim().is_empty())
-    {
-        return true;
-    }
-    if startup_gemini_api_key.is_some_and(|v| !v.trim().is_empty()) {
-        return true;
-    }
-    cfg.effective_brain_provider() == BrainProviderKind::Gemini
-        && cfg
-            .effective_brain_api_key()
-            .is_some_and(|v| !v.trim().is_empty())
+    validate_runtime_live_model_id(&cfg.runtime.live_model).is_ok()
+        && google_live_key(cfg, startup_gemini_api_key, get_env).is_some()
 }
 
 /// Process-environment convenience wrapper around [`is_cloud_live_configured_with_env`].
@@ -633,8 +723,10 @@ fn apply_brain_env_overrides<F>(cfg: &mut Config, get_env: F)
 where
     F: Fn(&str) -> Option<String>,
 {
-    if let Some(key) = get_env("GEMINI_API_KEY").filter(|v| !v.trim().is_empty()) {
-        cfg.gemini.api_key = Some(key.trim().to_string());
+    if cfg.gemini.targets_google() {
+        if let Some(key) = get_env("GEMINI_API_KEY").filter(|v| !v.trim().is_empty()) {
+            cfg.gemini.api_key = Some(key.trim().to_string());
+        }
     }
     if let Some(raw_brain_key) = cfg.brain.api_key.take() {
         let trimmed = raw_brain_key.trim();
@@ -643,16 +735,9 @@ where
         }
     }
     if cfg.brain.api_key.is_none() {
-        let explicit_env = cfg.brain.validated_api_key_env();
-        let allow_default_env = cfg.effective_brain_provider()
-            != crate::types::BrainProviderKind::OpenaiCompatible
-            || explicit_env.is_some()
-            || cfg.brain_base_url_allows_default_openai_key();
-        if allow_default_env {
-            if let Some(env_name) = cfg.effective_brain_api_key_env() {
-                if let Some(key) = get_env(&env_name).filter(|v| !v.trim().is_empty()) {
-                    cfg.brain.api_key = Some(key.trim().to_string());
-                }
+        if let Some(env_name) = cfg.effective_brain_api_key_env() {
+            if let Some(key) = get_env(&env_name).filter(|v| !v.trim().is_empty()) {
+                cfg.brain.api_key = Some(key.trim().to_string());
             }
         }
     }
@@ -662,7 +747,10 @@ where
             cfg.brain.anthropic_workspace_id = Some(trimmed.to_string());
         }
     }
-    if cfg.brain.anthropic_workspace_id.is_none() {
+    if cfg.brain.anthropic_workspace_id.is_none()
+        && cfg.effective_brain_provider() == BrainProviderKind::Anthropic
+        && cfg.brain_base_url_allows_default_key()
+    {
         if let Some(ws) = get_env("ANTHROPIC_WORKSPACE_ID").filter(|v| !v.trim().is_empty()) {
             cfg.brain.anthropic_workspace_id = Some(ws.trim().to_string());
         }
@@ -864,6 +952,12 @@ pub const CURATED_BRAIN_PRESETS: &[(&str, &str, &str, &str)] = &[
     ),
     ("openai", "gpt-6-luna", "GPT-6 Luna", "GPT-6 Luna"),
     ("gemini", "gemini-helium", "Gemini Helium", "Helium"),
+    (
+        "gemini",
+        "gemini-3.8-flash",
+        "Gemini 3.8 Flash",
+        "Gemini 3.8",
+    ),
 ];
 
 /// Validates a brain model identifier (`1..=128` bytes, ASCII printable, no whitespace,
@@ -901,9 +995,6 @@ pub fn brain_model_display_label(provider: &str, model: &str) -> (String, String
     }
     match (prov.as_str(), trimmed_model) {
         ("anthropic", "claude-opus-5-5") => ("Claude Opus 5.5".to_string(), "Opus 5.5".to_string()),
-        ("gemini", "gemini-3.8-flash") => {
-            ("Gemini 3.8 Flash".to_string(), "Gemini 3.8".to_string())
-        }
         _ => {
             let label = sanitize_bounded(trimmed_model, 64);
             let label = if label.is_empty() {
@@ -961,10 +1052,13 @@ where
 
     if let Some(sb) = startup_brain_cfg {
         let startup_provider = sb.provider.unwrap_or_default();
-        candidate.gemini.api_key = startup_gemini_api_key
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string);
+        // The file is read at startup, never on every model-menu refresh.
+        if candidate.gemini.api_key_file.is_none() {
+            candidate.gemini.api_key = startup_gemini_api_key
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+        }
         candidate.brain.anthropic_workspace_id = sb.anthropic_workspace_id.clone();
         if provider == startup_provider {
             candidate.brain.api_key = sb.api_key.clone();
@@ -1797,6 +1891,131 @@ mod tests {
     use super::*;
     use std::collections::HashMap;
 
+    #[cfg(unix)]
+    #[test]
+    fn private_key_file_is_bounded_redacted_and_survives_provider_switches() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        let dir = std::env::temp_dir().join(format!("orca-key-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("private.key");
+        let secret = "Synthetic.key-_32";
+        fs_safe::write_atomic_0600(&path, format!("{secret}\r\n").as_bytes()).unwrap();
+        let raw = format!("[gemini]\napi_key_file = '{}'\n", path.display());
+        assert!(find_unknown_config_keys(&raw).is_empty());
+        let mut cfg: Config = toml::from_str(&raw).unwrap();
+        load_gemini_key_file(&mut cfg).unwrap();
+        apply_env_overrides(&mut cfg, |_| None);
+        assert_eq!(cfg.effective_brain_api_key().as_deref(), Some(secret));
+        assert_eq!(
+            google_live_key(&cfg, None, |_| None).as_deref(),
+            Some(secret)
+        );
+        assert!(!format!("{cfg:?}").contains(secret));
+        assert!(!serde_json::to_string(&cfg).unwrap().contains(secret));
+        let brain = cfg.brain.clone();
+        let other = build_candidate_brain_config(
+            &cfg,
+            Some(&brain),
+            None,
+            BrainProviderKind::Anthropic,
+            "claude-haiku-5-5",
+            |_| None,
+        )
+        .unwrap();
+        assert_eq!(other.effective_brain_api_key(), None);
+        let restored = build_candidate_brain_config(
+            &other,
+            Some(&brain),
+            None,
+            BrainProviderKind::Gemini,
+            "gemini-3.5-flash-lite",
+            |_| None,
+        )
+        .unwrap();
+        assert_eq!(restored.effective_brain_api_key().as_deref(), Some(secret));
+        apply_env_overrides(&mut cfg, |k| {
+            (k == "GEMINI_API_KEY").then(|| "preferred".into())
+        });
+        assert_eq!(cfg.effective_brain_api_key().as_deref(), Some("preferred"));
+        assert!(!serde_json::to_string(&cfg).unwrap().contains("preferred"));
+        let alias = dir.join("link.key");
+        symlink(&path, &alias).unwrap();
+        assert!(read_gemini_key_file(&alias).is_err());
+        std::fs::remove_file(&alias).unwrap();
+        std::fs::hard_link(&path, &alias).unwrap();
+        assert!(read_gemini_key_file(&alias).is_err());
+        std::fs::remove_file(&alias).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(read_gemini_key_file(&path).is_err());
+        assert!(read_gemini_key_file(Path::new("relative.key")).is_err());
+        for invalid in [
+            "".into(),
+            "A".repeat(513),
+            format!("export GEMINI_API_KEY={secret}"),
+            format!("{secret}\nsecond-key"),
+            format!("{secret}\0"),
+        ] {
+            fs_safe::write_atomic_0600(&path, invalid.as_bytes()).unwrap();
+            let error = read_gemini_key_file(&path).unwrap_err();
+            assert!(!error.contains(secret));
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn default_provider_credentials_require_the_matching_official_origin() {
+        for (provider, host) in [
+            (
+                BrainProviderKind::Gemini,
+                "generativelanguage.googleapis.com",
+            ),
+            (BrainProviderKind::Anthropic, "api.anthropic.com"),
+            (BrainProviderKind::Openai, "api.openai.com"),
+            (BrainProviderKind::OpenaiCompatible, "api.openai.com"),
+        ] {
+            let env = |key: &str| match key {
+                "GATEWAY_KEY" => Some("gateway".to_string()),
+                "ANTHROPIC_WORKSPACE_ID" => Some("private-scope".to_string()),
+                _ => Some("official".to_string()),
+            };
+            for base in [
+                format!("https://{host}.invalid"),
+                format!("https://{host}:444"),
+                format!("http://{host}"),
+                format!("https://username@{host}"),
+                "http://127.0.0.1:4000".into(),
+            ] {
+                let mut cfg = Config::default();
+                cfg.brain.provider = Some(provider);
+                cfg.brain.base_url = Some(base);
+                apply_env_overrides(&mut cfg, env);
+                assert!(cfg.effective_brain_api_key_env().is_none());
+                assert!(cfg.effective_brain_api_key().is_none());
+                assert!(cfg.brain.anthropic_workspace_id.is_none());
+                cfg.brain.api_key_env = Some("GATEWAY_KEY".into());
+                apply_env_overrides(&mut cfg, env);
+                assert_eq!(cfg.effective_brain_api_key().as_deref(), Some("gateway"));
+                cfg.gemini.api_key = None;
+                assert_eq!(google_live_key(&cfg, None, |_| None), None);
+            }
+            let mut cfg = Config::default();
+            cfg.brain.provider = Some(provider);
+            cfg.brain.base_url = Some(format!("https://{host}:443/v1"));
+            apply_env_overrides(&mut cfg, env);
+            assert_eq!(cfg.effective_brain_api_key().as_deref(), Some("official"));
+        }
+        let mut cfg = Config::default();
+        cfg.gemini.api_base_url = "https://example.test".into();
+        cfg.gemini.api_key = Some("gateway".into());
+        apply_env_overrides(&mut cfg, |_| Some("official".into()));
+        assert_eq!(cfg.effective_brain_api_key().as_deref(), Some("gateway"));
+        assert_eq!(google_live_key(&cfg, Some("gateway"), |_| None), None);
+        cfg.gemini.api_key_file = Some("/home/never-read".into());
+        assert!(load_gemini_key_file(&mut cfg)
+            .unwrap_err()
+            .contains("endpoint"));
+    }
+
     #[test]
     fn partial_toml_merges_with_defaults() {
         let dir = std::env::temp_dir().join(format!("orca-cfg-{}", uuid::Uuid::new_v4()));
@@ -1832,9 +2051,9 @@ models_dir = "~/custom-models"
         assert_eq!(cfg.gemini.max_history_turns, 6);
         assert_eq!(cfg.gemini.thread_idle_secs, 120);
         assert!(!cfg.gemini.send_window_title);
-        assert!(cfg.gemini.send_open_apps);
+        assert!(!cfg.gemini.send_open_apps);
         assert!(cfg.gemini.allowed_url_hosts.is_empty());
-        assert!(cfg.decisions.enabled);
+        assert!(!cfg.decisions.enabled);
         assert_eq!(cfg.decisions.model, "gemini-decision-1");
         assert_eq!(cfg.decisions.timeout_ms, 1200);
         assert!((cfg.decisions.reflex_noul_threshold - 0.70).abs() < 1e-6);
@@ -1853,13 +2072,19 @@ models_dir = "~/custom-models"
         assert_eq!(cfg.asr.superwhisper_bin, "superwhisper");
         assert_eq!(cfg.asr.timeout_secs, 15);
         assert!(!cfg.wake.enabled);
+        assert!(!cfg.wake.full_assistant);
         assert_eq!(cfg.wake.wake_model, "hey_orca.onnx");
         assert_eq!(cfg.wake.fallback_wake_model, None);
         assert_eq!(cfg.tts.engine, "piper");
         assert_eq!(cfg.tts.kokoro_model, "kokoro-v1.0.onnx");
-        assert_eq!(cfg.tts.intra_threads, 8);
+        assert_eq!(
+            cfg.tts.intra_threads,
+            crate::types::DEFAULT_TTS_INTRA_THREADS
+        );
         assert!(!cfg.tts.models_dir.to_string_lossy().starts_with("~/"));
         assert_eq!(cfg.ledger.retention_days, 30);
+        assert!(!cfg.ledger.save_turn_text);
+        assert!(!cfg.events.crash_triage_enabled);
         assert!(cfg.browser.enabled);
         assert_eq!(cfg.browser.socket_path, None);
         assert_eq!(cfg.browser.rpc_timeout_ms, 10_000);
@@ -1868,7 +2093,7 @@ models_dir = "~/custom-models"
         assert!((cfg.browser.approval_threshold - 0.50).abs() < 1e-6);
         assert!((cfg.browser.injection_threshold - 0.60).abs() < 1e-6);
         assert!(cfg.browser.screenshot_on_high_risk);
-        assert!(cfg.duplex.auto_followup_on_question);
+        assert!(!cfg.duplex.auto_followup_on_question);
         assert!(!cfg.duplex.conversation_mode_default);
         assert_eq!(cfg.duplex.followup_listen_timeout_ms, 8_000);
         assert_eq!(cfg.duplex.speech_end_silence_ms, 1_050);
@@ -1968,9 +2193,9 @@ models_dir = "~/custom-models"
         assert_eq!(cfg.gemini.thinking_level, "MINIMAL");
         assert_eq!(cfg.gemini.thread_idle_secs, 120);
         assert!(!cfg.gemini.send_window_title);
-        assert!(cfg.gemini.send_open_apps);
+        assert!(!cfg.gemini.send_open_apps);
         assert!(cfg.gemini.allowed_url_hosts.is_empty());
-        assert!(cfg.decisions.enabled);
+        assert!(!cfg.decisions.enabled);
         assert_eq!(cfg.decisions.model, "gemini-decision-1");
         assert_eq!(cfg.decisions.timeout_ms, 1200);
         assert!((cfg.decisions.reflex_noul_threshold - 0.70).abs() < 1e-6);
@@ -1989,13 +2214,19 @@ models_dir = "~/custom-models"
         assert_eq!(cfg.asr.superwhisper_bin, "superwhisper");
         assert_eq!(cfg.asr.timeout_secs, 15);
         assert!(!cfg.wake.enabled);
+        assert!(!cfg.wake.full_assistant);
         assert_eq!(cfg.wake.wake_model, "hey_orca.onnx");
         assert_eq!(cfg.wake.fallback_wake_model, None);
         assert!(cfg.wake.ort_dylib_path.as_os_str().is_empty());
         assert!(cfg.tts.ort_dylib_path.as_os_str().is_empty());
         assert_eq!(cfg.tts.kokoro_model, "kokoro-v1.0.onnx");
-        assert_eq!(cfg.tts.intra_threads, 8);
+        assert_eq!(
+            cfg.tts.intra_threads,
+            crate::types::DEFAULT_TTS_INTRA_THREADS
+        );
         assert_eq!(cfg.ledger.retention_days, 30);
+        assert!(!cfg.ledger.save_turn_text);
+        assert!(!cfg.events.crash_triage_enabled);
         assert!(cfg.notifications.suppress_toasts_when_plugin_present);
         assert!(cfg.jobs.enabled);
         assert_eq!(cfg.jobs.default_harness, "agy");
@@ -2008,14 +2239,13 @@ models_dir = "~/custom-models"
         assert_eq!(cfg.jobs.usage_dir, None);
         assert_eq!(
             cfg.jobs.worker_sandbox,
-            crate::harness::WorkerSandboxMode::Auto
+            crate::harness::WorkerSandboxMode::Bwrap
         );
         assert!(!cfg.jobs.agy_pass_gemini_api_key);
         assert_eq!(cfg.jobs.agy_gemini_api_key_env, None);
         assert!(!cfg.jobs.claude_pass_anthropic_api_key);
         assert!(!cfg.jobs.codex_pass_openai_api_key);
         assert!(cfg.jobs.isolate_worker_loopback);
-        assert!(cfg.events.crash_triage_enabled);
         assert_eq!(cfg.events.crash_cooldown_secs, 300);
         assert!(cfg.browser.enabled);
         assert_eq!(cfg.browser.socket_path, None);
@@ -2025,7 +2255,7 @@ models_dir = "~/custom-models"
         assert!((cfg.browser.approval_threshold - 0.50).abs() < 1e-6);
         assert!((cfg.browser.injection_threshold - 0.60).abs() < 1e-6);
         assert!(cfg.browser.screenshot_on_high_risk);
-        assert!(cfg.duplex.auto_followup_on_question);
+        assert!(!cfg.duplex.auto_followup_on_question);
         assert!(!cfg.duplex.conversation_mode_default);
         assert_eq!(cfg.duplex.followup_listen_timeout_ms, 8_000);
         assert_eq!(cfg.duplex.speech_end_silence_ms, 1_050);
@@ -2162,11 +2392,11 @@ min_ptt_duration_ms = 300
         let dir = std::env::temp_dir().join(format!("orca-cfg-sandbox-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
 
-        // 1. Omitted `[jobs]` / `worker_sandbox` -> backward-compatible default `Auto`.
+        // 1. Omitted `[jobs]` / `worker_sandbox` -> fail closed for plans as well as edits.
         let p_default = dir.join("default.toml");
         std::fs::write(&p_default, "[jobs]\nmax_concurrent = 2\n").unwrap();
         let cfg_default = load_config_read_only(Some(&p_default)).unwrap();
-        assert_eq!(cfg_default.jobs.worker_sandbox, WorkerSandboxMode::Auto);
+        assert_eq!(cfg_default.jobs.worker_sandbox, WorkerSandboxMode::Bwrap);
 
         // 2. Explicit `"auto"`.
         let p_auto = dir.join("auto.toml");
@@ -3785,7 +4015,7 @@ glow_mode = "edge"
             |k| env.get(k).cloned(),
         );
 
-        assert_eq!(opts.len(), 6);
+        assert_eq!(opts.len(), 7);
         assert_eq!(opts[0].provider, "gemini");
         assert_eq!(opts[0].model, "gemini-3.5-flash-lite");
         assert_eq!(opts[0].label, "Gemini 3.5 Flash-Lite");
@@ -3811,11 +4041,13 @@ glow_mode = "edge"
 
         assert_eq!(opts[4].model, "gemini-helium");
         assert!(opts[4].available);
-        assert_eq!(opts[5].provider, "openai_compatible");
-        assert_eq!(opts[5].model, "ollama/qwen3:8b");
-        assert_eq!(opts[5].short_label, "qwen3:8b");
+        assert_eq!(opts[5].model, "gemini-3.8-flash");
+        assert!(opts[5].available);
+        assert_eq!(opts[6].provider, "openai_compatible");
+        assert_eq!(opts[6].model, "ollama/qwen3:8b");
+        assert_eq!(opts[6].short_label, "qwen3:8b");
         assert!(
-            opts[5].available,
+            opts[6].available,
             "local loopback Ollama should be available"
         );
 

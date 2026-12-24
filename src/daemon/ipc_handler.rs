@@ -11,7 +11,6 @@ use orca::config::expand_tilde;
 use orca::files::{expand_tilde_path, format_size_label, FileKind, FileSearchQuery};
 use orca::ipc::{IpcRequest, IpcResponse};
 use orca::ledger::{validate_export_path, ExportDatasetOptions, ExportFormat};
-use orca::memory::normalize_routine_phrase;
 use orca::types::{
     BrainProviderKind, BrowserBadgesAction, GlowMode, JobEffort, JobMode, RuntimeMode,
     SubmitJobRequest, TriggerMode, UsageTimeframe, WakeAction,
@@ -25,9 +24,7 @@ use super::file_surfaces::{
     publish_file_results_surface_shared, sanitize_terminal_single_line,
 };
 use super::state::DaemonState;
-use super::surfaces::{
-    execute_validated_routine, is_cancel_all_timers_target, propagate_routine_privacy_and_taint,
-};
+use super::surfaces::is_cancel_all_timers_target;
 use super::turn::TurnInput;
 
 enum StatusAndVoiceReq {
@@ -36,6 +33,7 @@ enum StatusAndVoiceReq {
     PttToggle,
     Wake { action: WakeAction },
     Ask { text: String, speak: bool },
+    RoutineRun { name: String },
     Cancel,
     Status,
     ResetThread,
@@ -67,6 +65,9 @@ enum JobsReq {
         job_id: Option<String>,
         message: String,
     },
+    Review {
+        job_id: String,
+    },
     Apply {
         job_id: Option<String>,
     },
@@ -85,6 +86,16 @@ enum FilesAndMemoryReq {
         category: Option<String>,
         pinned: bool,
     },
+    MemoryEdit {
+        id: String,
+        content: Option<String>,
+        pinned: Option<bool>,
+        if_updated: Option<String>,
+    },
+    MemoryDelete {
+        id: String,
+        if_updated: String,
+    },
     MemoryForget {
         id_or_query: String,
     },
@@ -98,9 +109,6 @@ enum FilesAndMemoryReq {
         limit: Option<usize>,
     },
     RoutineList,
-    RoutineRun {
-        name: String,
-    },
     TimerList,
     TimerCancel {
         target: Option<String>,
@@ -192,144 +200,156 @@ enum ConfigAndUsageReq {
 
 impl DaemonState {
     pub(crate) async fn handle_ipc(self: Arc<Self>, req: IpcRequest) -> IpcResponse {
-        match req {
+        // Route first so that each handler has one await site. Repeating an
+        // await per variant reserved nearly 1 MiB in a debug worker frame.
+        enum Route {
+            Voice(StatusAndVoiceReq),
+            Jobs(JobsReq),
+            Files(FilesAndMemoryReq),
+            Browser(BrowserAndUiReq),
+            Config(ConfigAndUsageReq),
+        }
+
+        let route = match req {
             // --- Voice, PTT, Wake, Duplex & Status ---
-            IpcRequest::PttStart => {
-                self.handle_ipc_status_and_voice(StatusAndVoiceReq::PttStart)
-                    .await
+            IpcRequest::PttStart => Route::Voice(StatusAndVoiceReq::PttStart),
+            IpcRequest::PttStop => Route::Voice(StatusAndVoiceReq::PttStop),
+            IpcRequest::PttToggle => Route::Voice(StatusAndVoiceReq::PttToggle),
+            IpcRequest::Wake { action } => Route::Voice(StatusAndVoiceReq::Wake { action }),
+            IpcRequest::Result {
+                if_revision,
+                discard,
+            } => {
+                return self
+                    .ui
+                    .publisher
+                    .read_result(if_revision.as_deref(), discard)
             }
-            IpcRequest::PttStop => {
-                self.handle_ipc_status_and_voice(StatusAndVoiceReq::PttStop)
-                    .await
-            }
-            IpcRequest::PttToggle => {
-                self.handle_ipc_status_and_voice(StatusAndVoiceReq::PttToggle)
-                    .await
-            }
-            IpcRequest::Wake { action } => {
-                self.handle_ipc_status_and_voice(StatusAndVoiceReq::Wake { action })
-                    .await
-            }
-            IpcRequest::Ask { text, speak } => {
-                self.handle_ipc_status_and_voice(StatusAndVoiceReq::Ask { text, speak })
-                    .await
-            }
-            IpcRequest::Cancel => {
-                self.handle_ipc_status_and_voice(StatusAndVoiceReq::Cancel)
-                    .await
-            }
-            IpcRequest::Status => {
-                self.handle_ipc_status_and_voice(StatusAndVoiceReq::Status)
-                    .await
-            }
-            IpcRequest::TestVoice => self.test_local_voice().await,
+            IpcRequest::Draft {
+                request,
+                if_revision,
+            } => return self.handle_draft(request, if_revision).await,
+            IpcRequest::Ask { text, speak } => Route::Voice(StatusAndVoiceReq::Ask { text, speak }),
+            IpcRequest::Cancel => Route::Voice(StatusAndVoiceReq::Cancel),
+            IpcRequest::Status => Route::Voice(StatusAndVoiceReq::Status),
+            IpcRequest::TestVoice => return self.test_local_voice().await,
             IpcRequest::Thread => {
                 let view = self.live_thread_view();
-                IpcResponse::Thread {
+                return IpcResponse::Thread {
                     turns: view.as_ref().map_or(0, |v| v.turns),
                     remaining_ms: view.as_ref().map_or(0, |v| v.remaining_ms),
                     post_draft: view.and_then(|v| v.post_draft),
-                }
+                };
             }
-            IpcRequest::ResetThread => {
-                self.handle_ipc_status_and_voice(StatusAndVoiceReq::ResetThread)
-                    .await
-            }
+            IpcRequest::ResetThread => Route::Voice(StatusAndVoiceReq::ResetThread),
             IpcRequest::SetConversationMode { enabled } => {
-                self.handle_ipc_status_and_voice(StatusAndVoiceReq::SetConversationMode { enabled })
-                    .await
+                Route::Voice(StatusAndVoiceReq::SetConversationMode { enabled })
             }
-            IpcRequest::DuplexStatus => {
-                self.handle_ipc_status_and_voice(StatusAndVoiceReq::DuplexStatus)
-                    .await
-            }
+            IpcRequest::DuplexStatus => Route::Voice(StatusAndVoiceReq::DuplexStatus),
 
             // --- Delegated Background Jobs ---
-            IpcRequest::JobList { limit } => self.handle_ipc_jobs(JobsReq::List { limit }).await,
+            IpcRequest::JobList { limit } => Route::Jobs(JobsReq::List { limit }),
             IpcRequest::JobRun {
                 goal,
                 workdir,
                 mode,
                 effort,
                 harness,
-            } => {
-                self.handle_ipc_jobs(JobsReq::Run {
-                    goal,
-                    workdir,
-                    mode,
-                    effort,
-                    harness,
-                })
-                .await
-            }
-            IpcRequest::JobShow { job_id } => self.handle_ipc_jobs(JobsReq::Show { job_id }).await,
-            IpcRequest::JobCancel { job_id } => {
-                self.handle_ipc_jobs(JobsReq::Cancel { job_id }).await
-            }
-            IpcRequest::JobOpen { job_id } => self.handle_ipc_jobs(JobsReq::Open { job_id }).await,
+            } => Route::Jobs(JobsReq::Run {
+                goal,
+                workdir,
+                mode,
+                effort,
+                harness,
+            }),
+            IpcRequest::JobShow { job_id } => Route::Jobs(JobsReq::Show { job_id }),
+            IpcRequest::JobCancel { job_id } => Route::Jobs(JobsReq::Cancel { job_id }),
+            IpcRequest::JobOpen { job_id } => Route::Jobs(JobsReq::Open { job_id }),
             IpcRequest::JobFollowup { job_id, message } => {
-                self.handle_ipc_jobs(JobsReq::Followup { job_id, message })
-                    .await
+                Route::Jobs(JobsReq::Followup { job_id, message })
             }
-            IpcRequest::JobApply { job_id } => {
-                self.handle_ipc_jobs(JobsReq::Apply { job_id }).await
-            }
-            IpcRequest::JobDiscard { job_id } => {
-                self.handle_ipc_jobs(JobsReq::Discard { job_id }).await
-            }
+            IpcRequest::JobReview { job_id } => Route::Jobs(JobsReq::Review { job_id }),
+            IpcRequest::JobApply { job_id } => Route::Jobs(JobsReq::Apply { job_id }),
+            IpcRequest::JobDiscard { job_id } => Route::Jobs(JobsReq::Discard { job_id }),
 
             // --- Files, Memory, Routines & Timers ---
+            IpcRequest::MemoryReview { id, if_updated } => {
+                return self.review_memory(id, if_updated).await
+            }
+            IpcRequest::MemoryAsk { approval, question } => {
+                return self.ask_with_memory(approval, question).await
+            }
+            IpcRequest::MemoryDismiss { approval } => {
+                self.revoke_memory_review(Some(&approval));
+                return IpcResponse::Ok {
+                    message: "Memory review closed.".into(),
+                };
+            }
+            IpcRequest::MemorySearch { query } => {
+                if !orca::ledger::valid_memory_search(&query) {
+                    return IpcResponse::Error {
+                        message: "Enter a search of 1 to 400 characters on one line.".into(),
+                    };
+                }
+                let ledger = self.storage.ledger.clone();
+                let embedder = self.active_embedder().cloned();
+                return match tokio::task::spawn_blocking(move || {
+                    ledger.search_requested_memories(query.trim(), 20, embedder.as_ref())
+                })
+                .await
+                {
+                    Ok(Ok(items)) => IpcResponse::Memories { items },
+                    _ => IpcResponse::Error {
+                        message: "I couldn't search saved memories.".into(),
+                    },
+                };
+            }
             IpcRequest::MemoryList { query, limit } => {
-                self.handle_ipc_files_and_memory(FilesAndMemoryReq::MemoryList { query, limit })
-                    .await
+                Route::Files(FilesAndMemoryReq::MemoryList { query, limit })
             }
             IpcRequest::MemoryAdd {
                 content,
                 category,
                 pinned,
-            } => {
-                self.handle_ipc_files_and_memory(FilesAndMemoryReq::MemoryAdd {
-                    content,
-                    category,
-                    pinned,
-                })
-                .await
+            } => Route::Files(FilesAndMemoryReq::MemoryAdd {
+                content,
+                category,
+                pinned,
+            }),
+            IpcRequest::MemoryEdit {
+                id,
+                content,
+                pinned,
+                if_updated,
+            } => Route::Files(FilesAndMemoryReq::MemoryEdit {
+                id,
+                content,
+                pinned,
+                if_updated,
+            }),
+            IpcRequest::MemoryDelete { id, if_updated } => {
+                Route::Files(FilesAndMemoryReq::MemoryDelete { id, if_updated })
             }
             IpcRequest::MemoryForget { id_or_query } => {
-                self.handle_ipc_files_and_memory(FilesAndMemoryReq::MemoryForget { id_or_query })
-                    .await
+                Route::Files(FilesAndMemoryReq::MemoryForget { id_or_query })
             }
             IpcRequest::MemoryRecall {
                 query,
                 include_turns,
                 limit,
-            } => {
-                self.handle_ipc_files_and_memory(FilesAndMemoryReq::MemoryRecall {
-                    query,
-                    include_turns,
-                    limit,
-                })
-                .await
-            }
+            } => Route::Files(FilesAndMemoryReq::MemoryRecall {
+                query,
+                include_turns,
+                limit,
+            }),
             IpcRequest::MemoryGraph { query, limit } => {
-                self.handle_ipc_files_and_memory(FilesAndMemoryReq::MemoryGraph { query, limit })
-                    .await
+                Route::Files(FilesAndMemoryReq::MemoryGraph { query, limit })
             }
-            IpcRequest::RoutineList => {
-                self.handle_ipc_files_and_memory(FilesAndMemoryReq::RoutineList)
-                    .await
-            }
-            IpcRequest::RoutineRun { name } => {
-                self.handle_ipc_files_and_memory(FilesAndMemoryReq::RoutineRun { name })
-                    .await
-            }
-            IpcRequest::TimerList => {
-                self.handle_ipc_files_and_memory(FilesAndMemoryReq::TimerList)
-                    .await
-            }
+            IpcRequest::RoutineList => Route::Files(FilesAndMemoryReq::RoutineList),
+            IpcRequest::RoutineRun { name } => Route::Voice(StatusAndVoiceReq::RoutineRun { name }),
+            IpcRequest::TimerList => Route::Files(FilesAndMemoryReq::TimerList),
             IpcRequest::TimerCancel { target } => {
-                self.handle_ipc_files_and_memory(FilesAndMemoryReq::TimerCancel { target })
-                    .await
+                Route::Files(FilesAndMemoryReq::TimerCancel { target })
             }
             IpcRequest::FilesFind {
                 query,
@@ -338,94 +358,57 @@ impl DaemonState {
                 search_content,
                 limit,
                 card,
-            } => {
-                self.handle_ipc_files_and_memory(FilesAndMemoryReq::FilesFind {
-                    query,
-                    kind,
-                    folder,
-                    search_content,
-                    limit,
-                    card,
-                })
-                .await
-            }
+            } => Route::Files(FilesAndMemoryReq::FilesFind {
+                query,
+                kind,
+                folder,
+                search_content,
+                limit,
+                card,
+            }),
             IpcRequest::FilesOpen { path, reveal } => {
-                self.handle_ipc_files_and_memory(FilesAndMemoryReq::FilesOpen { path, reveal })
-                    .await
+                Route::Files(FilesAndMemoryReq::FilesOpen { path, reveal })
             }
             IpcRequest::FilesPreview { path, card } => {
-                self.handle_ipc_files_and_memory(FilesAndMemoryReq::FilesPreview { path, card })
-                    .await
+                Route::Files(FilesAndMemoryReq::FilesPreview { path, card })
             }
-            IpcRequest::FilesReindex => {
-                self.handle_ipc_files_and_memory(FilesAndMemoryReq::FilesReindex)
-                    .await
-            }
-            IpcRequest::FilesStats { card } => {
-                self.handle_ipc_files_and_memory(FilesAndMemoryReq::FilesStats { card })
-                    .await
-            }
+            IpcRequest::FilesReindex => Route::Files(FilesAndMemoryReq::FilesReindex),
+            IpcRequest::FilesStats { card } => Route::Files(FilesAndMemoryReq::FilesStats { card }),
 
             // --- Browser Bridge, UI Actions & Crash Events ---
             IpcRequest::UiAction {
                 surface_id,
                 action_id,
                 nonce,
-            } => {
-                self.handle_ipc_browser_and_ui(BrowserAndUiReq::UiAction {
-                    surface_id,
-                    action_id,
-                    nonce,
-                })
-                .await
-            }
+            } => Route::Browser(BrowserAndUiReq::UiAction {
+                surface_id,
+                action_id,
+                nonce,
+            }),
             IpcRequest::NotifyCrash {
                 pid,
                 comm,
                 exe,
                 signal,
-            } => {
-                self.handle_ipc_browser_and_ui(BrowserAndUiReq::NotifyCrash {
-                    pid,
-                    comm,
-                    exe,
-                    signal,
-                })
-                .await
-            }
-            IpcRequest::BrowserStatus => {
-                self.handle_ipc_browser_and_ui(BrowserAndUiReq::BrowserStatus)
-                    .await
-            }
-            IpcRequest::BrowserTabs => {
-                self.handle_ipc_browser_and_ui(BrowserAndUiReq::BrowserTabs)
-                    .await
-            }
-            IpcRequest::BrowserSnapshot => {
-                self.handle_ipc_browser_and_ui(BrowserAndUiReq::BrowserSnapshot)
-                    .await
-            }
-            IpcRequest::BrowserRun { goal } => {
-                self.handle_ipc_browser_and_ui(BrowserAndUiReq::BrowserRun { goal })
-                    .await
-            }
+            } => Route::Browser(BrowserAndUiReq::NotifyCrash {
+                pid,
+                comm,
+                exe,
+                signal,
+            }),
+            IpcRequest::BrowserStatus => Route::Browser(BrowserAndUiReq::BrowserStatus),
+            IpcRequest::BrowserTabs => Route::Browser(BrowserAndUiReq::BrowserTabs),
+            IpcRequest::BrowserSnapshot => Route::Browser(BrowserAndUiReq::BrowserSnapshot),
+            IpcRequest::BrowserRun { goal } => Route::Browser(BrowserAndUiReq::BrowserRun { goal }),
             IpcRequest::BrowserBadges { action, num } => {
-                self.handle_ipc_browser_and_ui(BrowserAndUiReq::BrowserBadges { action, num })
-                    .await
+                Route::Browser(BrowserAndUiReq::BrowserBadges { action, num })
             }
 
             // --- Ledger, Usage & Live Brain/Glow Config ---
-            IpcRequest::Stats => {
-                self.handle_ipc_config_and_usage(ConfigAndUsageReq::Stats)
-                    .await
-            }
-            IpcRequest::Tail { limit } => {
-                self.handle_ipc_config_and_usage(ConfigAndUsageReq::Tail { limit })
-                    .await
-            }
+            IpcRequest::Stats => Route::Config(ConfigAndUsageReq::Stats),
+            IpcRequest::Tail { limit } => Route::Config(ConfigAndUsageReq::Tail { limit }),
             IpcRequest::MarkBad { id, reason } => {
-                self.handle_ipc_config_and_usage(ConfigAndUsageReq::MarkBad { id, reason })
-                    .await
+                Route::Config(ConfigAndUsageReq::MarkBad { id, reason })
             }
             IpcRequest::ExportDataset {
                 out_path,
@@ -433,60 +416,46 @@ impl DaemonState {
                 since_days,
                 only_with_decisions,
                 exclude_errors,
-            } => {
-                self.handle_ipc_config_and_usage(ConfigAndUsageReq::ExportDataset {
-                    out_path,
-                    format,
-                    since_days,
-                    only_with_decisions,
-                    exclude_errors,
-                })
-                .await
-            }
+            } => Route::Config(ConfigAndUsageReq::ExportDataset {
+                out_path,
+                format,
+                since_days,
+                only_with_decisions,
+                exclude_errors,
+            }),
             IpcRequest::Purge { older_than_days } => {
-                self.handle_ipc_config_and_usage(ConfigAndUsageReq::Purge { older_than_days })
-                    .await
+                Route::Config(ConfigAndUsageReq::Purge { older_than_days })
             }
             IpcRequest::Usage {
                 window_days,
                 timeframe,
                 publish_card,
-            } => {
-                self.handle_ipc_config_and_usage(ConfigAndUsageReq::Usage {
-                    window_days,
-                    timeframe,
-                    publish_card,
-                })
-                .await
-            }
-            IpcRequest::BrainStatus => {
-                self.handle_ipc_config_and_usage(ConfigAndUsageReq::BrainStatus)
-                    .await
-            }
+            } => Route::Config(ConfigAndUsageReq::Usage {
+                window_days,
+                timeframe,
+                publish_card,
+            }),
+            IpcRequest::BrainStatus => Route::Config(ConfigAndUsageReq::BrainStatus),
             IpcRequest::SetBrain { provider, model } => {
-                self.handle_ipc_config_and_usage(ConfigAndUsageReq::SetBrain { provider, model })
-                    .await
+                Route::Config(ConfigAndUsageReq::SetBrain { provider, model })
             }
-            IpcRequest::GlowStatus => {
-                self.handle_ipc_config_and_usage(ConfigAndUsageReq::GlowStatus)
-                    .await
-            }
+            IpcRequest::GlowStatus => Route::Config(ConfigAndUsageReq::GlowStatus),
             IpcRequest::SetGlowMode { mode } => {
-                self.handle_ipc_config_and_usage(ConfigAndUsageReq::SetGlowMode { mode })
-                    .await
+                Route::Config(ConfigAndUsageReq::SetGlowMode { mode })
             }
-            IpcRequest::ModeStatus => {
-                self.handle_ipc_config_and_usage(ConfigAndUsageReq::ModeStatus)
-                    .await
-            }
-            IpcRequest::SetMode { mode } => {
-                self.handle_ipc_config_and_usage(ConfigAndUsageReq::SetMode { mode })
-                    .await
-            }
+            IpcRequest::ModeStatus => Route::Config(ConfigAndUsageReq::ModeStatus),
+            IpcRequest::SetMode { mode } => Route::Config(ConfigAndUsageReq::SetMode { mode }),
+        };
+        match route {
+            Route::Voice(req) => Box::pin(self.dispatch_status_and_voice(req)).await,
+            Route::Jobs(req) => self.handle_ipc_jobs(req).await,
+            Route::Files(req) => self.handle_ipc_files_and_memory(req).await,
+            Route::Browser(req) => self.handle_ipc_browser_and_ui(req).await,
+            Route::Config(req) => self.handle_ipc_config_and_usage(req).await,
         }
     }
 
-    async fn handle_ipc_status_and_voice(self: Arc<Self>, req: StatusAndVoiceReq) -> IpcResponse {
+    async fn dispatch_status_and_voice(self: Arc<Self>, req: StatusAndVoiceReq) -> IpcResponse {
         match req {
             StatusAndVoiceReq::PttStart => self.handle_ptt_start().await,
             StatusAndVoiceReq::PttStop => self.handle_ptt_stop().await,
@@ -497,7 +466,13 @@ impl DaemonState {
                         self.release_wake_submap().await;
                     }
                     self.refresh_ui_metadata_async().await;
-                    let state_str = if enabled { "on" } else { "off" };
+                    let state_str = if !enabled {
+                        "off"
+                    } else if self.voice.wake.full_assistant() {
+                        "on with full assistant access"
+                    } else {
+                        "on for local time and date only"
+                    };
                     self.notify_status(&format!("Wake word {state_str}"));
                     IpcResponse::Ok {
                         message: format!("Wake word is now {state_str}."),
@@ -520,6 +495,8 @@ impl DaemonState {
                 let turn = self
                     .run_turn_and_duplex_followups_returning_first(
                         TurnInput {
+                            selected_routine: None,
+                            focus: Default::default(),
                             trigger_mode: TriggerMode::CliText,
                             ui_trigger: UiTriggerMode::Cli,
                             wake_score: None,
@@ -527,7 +504,8 @@ impl DaemonState {
                             latency_asr_ms: None,
                             audio_duration_ms: None,
                             speak,
-                            duplex_enabled: speak,
+                            // Reading a typed response aloud does not authorize recording.
+                            duplex_enabled: false,
                         },
                         None,
                         None,
@@ -535,17 +513,57 @@ impl DaemonState {
                     .await;
                 IpcResponse::Turn(Box::new(turn))
             }
+            StatusAndVoiceReq::RoutineRun { name } => {
+                let store = self.load_routines_cached();
+                let routine = match store.select(&name) {
+                    Ok(routine) => routine.clone(),
+                    Err(message) => return IpcResponse::Error { message },
+                };
+                // Use the same cancellation owner, focus snapshot, turn
+                // lock, activity record and mode-change handling as Ask.
+                let expected = routine.steps.len();
+                let turn = self
+                    .run_turn_and_duplex_followups_returning_first(
+                        TurnInput {
+                            selected_routine: Some(Box::new(routine)),
+                            focus: Default::default(),
+                            trigger_mode: TriggerMode::CliText,
+                            ui_trigger: UiTriggerMode::Cli,
+                            wake_score: None,
+                            transcript_raw: "[Saved routine]".into(),
+                            latency_asr_ms: None,
+                            audio_duration_ms: None,
+                            speak: false,
+                            duplex_enabled: false,
+                        },
+                        None,
+                        None,
+                    )
+                    .await;
+                if matches!(turn.route, orca::types::RouteKind::Cancelled) {
+                    return IpcResponse::Error {
+                        message: "Routine cancelled. Check Recent for earlier steps.".into(),
+                    };
+                }
+                let message = turn
+                    .reply_text
+                    .or(turn.error_text)
+                    .unwrap_or_else(|| "I couldn’t confirm the routine.".into());
+                if matches!(turn.route, orca::types::RouteKind::T0Fixed)
+                    && turn.tool_calls.len() == expected
+                    && turn.tool_calls.iter().all(|step| step.ok)
+                {
+                    IpcResponse::Ok { message }
+                } else {
+                    IpcResponse::Error { message }
+                }
+            }
             StatusAndVoiceReq::Cancel => self.handle_cancel().await,
             StatusAndVoiceReq::Status => {
                 let _ = self.refresh_builtin_speaker_status(false).await;
                 IpcResponse::Status(self.status_async().await)
             }
-            StatusAndVoiceReq::ResetThread => {
-                self.reset_conversation_thread().await;
-                IpcResponse::Ok {
-                    message: "Started a new conversation topic.".to_string(),
-                }
-            }
+            StatusAndVoiceReq::ResetThread => self.handle_new_topic().await,
             StatusAndVoiceReq::SetConversationMode { enabled } => {
                 // Select the owner atomically with the switch. Never cancel
                 // a new PTT or conversation that started after this request.
@@ -563,6 +581,11 @@ impl DaemonState {
                         }
                         None => !mode.fetch_xor(true, Ordering::SeqCst),
                     };
+                    if !new_mode {
+                        self.voice
+                            .conversation_off_epoch
+                            .fetch_add(1, Ordering::SeqCst);
+                    }
                     (new_mode, if new_mode { None } else { live.clone() })
                 };
                 if let Some(capture) = closing {
@@ -787,28 +810,34 @@ impl DaemonState {
                     },
                 }
             }
-            JobsReq::Apply { job_id } => match self.apply_worktree_job(job_id.as_deref()).await {
-                Ok(job) => {
-                    let removed = self
-                        .ui
-                        .registry
-                        .remove_by_dedup_key(&format!("job_diff:{}", job.id));
-                    if removed {
-                        self.sync_ui_surfaces();
-                    }
-                    self.refresh_ui_jobs_async().await;
-                    IpcResponse::Ok {
-                        message: format!(
-                            "Applied changes from job {} ({}).",
-                            &job.id[..job.id.len().min(8)],
-                            job.title
-                        ),
-                    }
-                }
-                Err(err) => IpcResponse::Error { message: err },
+            JobsReq::Review { job_id } => match self.refresh_job_review(job_id).await {
+                Ok(detail) => IpcResponse::JobDetail(Box::new(detail)),
+                Err(message) => IpcResponse::Error { message },
             },
+            JobsReq::Apply { job_id } => {
+                match self.apply_worktree_job(job_id.as_deref(), None).await {
+                    Ok(job) => {
+                        let removed = self
+                            .ui
+                            .registry
+                            .remove_by_dedup_key(&format!("job_diff:{}", job.id));
+                        if removed {
+                            self.sync_ui_surfaces();
+                        }
+                        self.refresh_ui_jobs_async().await;
+                        IpcResponse::Ok {
+                            message: format!(
+                                "Applied changes from job {} ({}).",
+                                &job.id[..job.id.len().min(8)],
+                                job.title
+                            ),
+                        }
+                    }
+                    Err(err) => IpcResponse::Error { message: err },
+                }
+            }
             JobsReq::Discard { job_id } => {
-                match self.discard_worktree_job(job_id.as_deref()).await {
+                match self.discard_worktree_job(job_id.as_deref(), None).await {
                     Ok(job) => {
                         let removed = self
                             .ui
@@ -871,6 +900,7 @@ impl DaemonState {
                 {
                     Ok(Ok(item)) => {
                         self.spawn_ledger_embed_sync(8, false);
+                        self.ui.publisher.invalidate_memories();
                         IpcResponse::MemoryItem(item)
                     }
                     Ok(Err(err)) => IpcResponse::Error {
@@ -881,14 +911,63 @@ impl DaemonState {
                     },
                 }
             }
+            FilesAndMemoryReq::MemoryEdit {
+                id,
+                content,
+                pinned,
+                if_updated,
+            } => {
+                let ledger = self.storage.ledger.clone();
+                match tokio::task::spawn_blocking(move || {
+                    ledger.edit_memory(&id, content.as_deref(), pinned, if_updated.as_deref())
+                })
+                .await
+                {
+                    Ok(Ok(item)) => {
+                        self.spawn_ledger_embed_sync(8, false);
+                        self.ui.publisher.invalidate_memories();
+                        IpcResponse::MemoryItem(item)
+                    }
+                    Ok(Err(err)) => IpcResponse::Error {
+                        message: err.to_string(),
+                    },
+                    Err(_) => IpcResponse::Error {
+                        message: "Could not finish editing the memory.".into(),
+                    },
+                }
+            }
+            FilesAndMemoryReq::MemoryDelete { id, if_updated } => {
+                let ledger = self.storage.ledger.clone();
+                match tokio::task::spawn_blocking(move || {
+                    ledger.forget_selected_memory(&id, &if_updated)
+                })
+                .await
+                {
+                    Ok(Ok(())) => {
+                        self.ui.publisher.invalidate_memories();
+                        IpcResponse::Ok {
+                            message: "Memory forgotten.".into(),
+                        }
+                    }
+                    Ok(Err(err)) => IpcResponse::Error {
+                        message: err.to_string(),
+                    },
+                    Err(_) => IpcResponse::Error {
+                        message: "Could not finish removing the memory.".into(),
+                    },
+                }
+            }
             FilesAndMemoryReq::MemoryForget { id_or_query } => {
                 let ledger = self.storage.ledger.clone();
                 let query_for_err = id_or_query.clone();
                 match tokio::task::spawn_blocking(move || ledger.forget_memory(&id_or_query)).await
                 {
-                    Ok(Ok(Some(removed))) => IpcResponse::Ok {
-                        message: format!("Forgot memory: {}", removed.content),
-                    },
+                    Ok(Ok(Some(_))) => {
+                        self.ui.publisher.invalidate_memories();
+                        IpcResponse::Ok {
+                            message: "Memory forgotten.".into(),
+                        }
+                    }
                     Ok(Ok(None)) => IpcResponse::Error {
                         message: format!("No saved memory matched '{query_for_err}'."),
                     },
@@ -946,44 +1025,16 @@ impl DaemonState {
             FilesAndMemoryReq::RoutineList => IpcResponse::Routines {
                 routines: self.load_routines_cached().routines().to_vec(),
             },
-            FilesAndMemoryReq::RoutineRun { name } => {
-                let store = self.load_routines_cached();
-                let trimmed = name.trim();
-                let norm = normalize_routine_phrase(trimmed);
-                let Some(routine) = store
-                    .routines()
-                    .iter()
-                    .find(|r| r.name.eq_ignore_ascii_case(trimmed))
-                    .or_else(|| store.match_trigger(&norm))
-                    .cloned()
-                else {
-                    return IpcResponse::Error {
-                        message: format!("No saved voice routine named '{trimmed}' found."),
-                    };
-                };
-                match execute_validated_routine(&routine, &self.brain.actions).await {
-                    Ok((reply, results)) => {
-                        let (safe_reply, safe_results) = propagate_routine_privacy_and_taint(
-                            &routine.name,
-                            reply,
-                            results,
-                            self.config_snapshot().ledger.privacy_mode,
-                        );
-                        self.publish_cards_for_turn_tools(&safe_results, &safe_reply)
-                            .await;
-                        IpcResponse::Ok {
-                            message: safe_reply,
-                        }
-                    }
-                    Err(message) => IpcResponse::Error { message },
-                }
-            }
-            FilesAndMemoryReq::TimerList => IpcResponse::Timers {
-                timers: self.ui.timers.list_timers(),
+            FilesAndMemoryReq::TimerList => match self.ui.timers.try_list_timers() {
+                Ok(timers) => IpcResponse::Timers { timers },
+                Err(message) => IpcResponse::Error { message },
             },
             FilesAndMemoryReq::TimerCancel { target } => {
                 if is_cancel_all_timers_target(target.as_deref()) {
-                    let cancelled = self.ui.timers.cancel_all_timers();
+                    let cancelled = match self.ui.timers.try_cancel_all_timers() {
+                        Ok(timers) => timers,
+                        Err(message) => return IpcResponse::Error { message },
+                    };
                     self.refresh_usage_summary().await;
                     if cancelled.is_empty() {
                         IpcResponse::Ok {
@@ -1200,6 +1251,7 @@ impl DaemonState {
     }
 
     async fn handle_ipc_browser_and_ui(&self, req: BrowserAndUiReq) -> IpcResponse {
+        let input_ms = chrono::Utc::now().timestamp_millis();
         match req {
             BrowserAndUiReq::UiAction {
                 surface_id,
@@ -1268,6 +1320,7 @@ impl DaemonState {
                         message: "Browser control is disabled or unavailable.".to_string(),
                     };
                 };
+                let browser = browser.for_active_input(input_ms);
                 let (cancel, _cancel_guard) = self.register_ipc_browser_cancel();
                 match browser
                     .snapshot(
@@ -1293,6 +1346,7 @@ impl DaemonState {
                         message: "Browser control is disabled or unavailable.".to_string(),
                     };
                 };
+                let browser = browser.for_active_input(input_ms);
                 let (cancel, _cancel_guard) = self.register_ipc_browser_cancel();
                 let brain_provider = self.current_brain_provider();
                 let is_local_mode = RuntimeMode::from_u8(self.runtime_mode.load(Ordering::Acquire))
@@ -1332,6 +1386,7 @@ impl DaemonState {
                         message: "Browser control is disabled or unavailable.".to_string(),
                     };
                 };
+                let browser = browser.for_active_input(input_ms);
                 let (cancel, _cancel_guard) = self.register_ipc_browser_cancel();
                 match action {
                     BrowserBadgesAction::Show => {
@@ -1500,21 +1555,23 @@ impl DaemonState {
                     .await
                 {
                     Ok(Ok(deleted)) => {
-                        // Run job purge (which may discard git worktrees) inside spawn_blocking.
+                        // Invalidate displayed and in-flight history reads.
+                        self.ui.publisher.invalidate_memories();
+                        // Only settled job records are eligible for history cleanup.
                         let jobs_for_purge = self.delegation.jobs.clone();
                         let deleted_jobs = match tokio::task::spawn_blocking(move || {
                             jobs_for_purge.purge(older_than_days)
                         })
                         .await
                         {
-                            Ok(Ok(n)) => n,
+                            Ok(Ok(n)) => Some(n),
                             Ok(Err(err)) => {
                                 warn!(error = %err, "failed to purge jobs table during purge");
-                                0
+                                None
                             }
                             Err(err) => {
                                 warn!(error = %err, "jobs purge task panicked");
-                                0
+                                None
                             }
                         };
                         self.refresh_ui_metadata_async().await;
@@ -1522,9 +1579,11 @@ impl DaemonState {
                         self.refresh_usage_summary().await;
                         // Prune stale job_diff drawer cards for purged/discarded jobs.
                         self.prune_stale_job_diff_surfaces_async().await;
-                        IpcResponse::Purged {
-                            deleted,
-                            deleted_jobs,
+                        match deleted_jobs {
+                            Some(deleted_jobs) => IpcResponse::Purged { deleted, deleted_jobs },
+                            None => IpcResponse::Error {
+                                message: format!("Deleted {deleted} turn records. Couldn’t clear settled job history."),
+                            },
                         }
                     }
                     Ok(Err(err)) => IpcResponse::Error {
@@ -1562,4 +1621,17 @@ impl DaemonState {
             ConfigAndUsageReq::SetMode { mode } => self.handle_set_mode(mode).await,
         }
     }
+}
+
+#[test]
+fn ipc_future_stays_small_on_worker_threads() {
+    fn future_size<F: std::future::Future>(
+        _: impl FnOnce(Arc<DaemonState>, IpcRequest) -> F,
+    ) -> usize {
+        std::mem::size_of::<F>()
+    }
+    // Tokio's automatic boxing threshold is 16 KiB in optimized builds.
+    // A large future is also copied into multiple debug poll stack frames.
+    let bytes = future_size(DaemonState::handle_ipc);
+    assert!(bytes < 16 * 1024, "IPC future grew to {bytes} bytes");
 }

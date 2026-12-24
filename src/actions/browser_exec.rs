@@ -610,6 +610,7 @@ async fn exec_browser_act(
                 "status": out.status,
                 "summary": wrapped_summary,
                 "steps": out.steps,
+                "confirmed_actions": out.confirmed_actions,
                 "decisions_made": out.decisions_made,
                 "final_origin": act_origin,
                 "final_url": wrapped_final_url,
@@ -671,6 +672,9 @@ async fn exec_browser_badges(
         "show" => exec_browser_badges_show(backend, tab_id, ctx).await,
         "hide" => {
             let res = backend.hide_badges(tab_id).await?;
+            if !res.hidden {
+                return Err("I couldn't verify that the numbers were hidden.".into());
+            }
             Ok((
                 "Hid browser numbers.".to_string(),
                 Some(serde_json::to_value(&res).unwrap_or(Value::Null)),
@@ -760,6 +764,9 @@ async fn exec_browser_badges_click(
         return Err(format!("badge number must be between 1 and 200, got {n}"));
     }
     let res = backend.click_badge(n as u32, effective_tab_id).await?;
+    if !res.clicked || res.num != n as u32 {
+        return Err("The browser didn't confirm that click.".into());
+    }
     let click_origin = origin_from_url(&res.url);
     let wrapped_label = wrap_untrusted_web_content(&click_origin, &res.label, 256).0;
     let wrapped_url = wrap_untrusted_web_content(&click_origin, &res.url, 2048).0;
@@ -798,6 +805,9 @@ async fn exec_browser_copy_page(
     tab_id: Option<i64>,
 ) -> ActionOutcome {
     let res = backend.copy_page(tab_id).await?;
+    if !res.copied || tab_id.is_some_and(|id| id != res.tab_id) || res.char_count == 0 {
+        return Err("I couldn't verify the page copy.".into());
+    }
     let safe_origin = sanitize_origin_label(&res.origin, &res.origin);
     let host_display = Url::parse(&safe_origin)
         .ok()

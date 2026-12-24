@@ -1,8 +1,11 @@
 //! Thread-safe SQLite WAL telemetry, personal memory, temporal entity graph, and
 //! hybrid semantic recall ledger (`~/.local/state/orca/ledger.db`).
 
+mod answers;
+pub use answers::personal_subject;
 mod embeddings;
 mod memory;
+pub use memory::memory_matches_prompt;
 mod schema;
 mod turns;
 mod usage;
@@ -55,7 +58,7 @@ pub const TRAINING_SCHEMA_VERSION: u32 = 1;
 /// Bump this constant whenever introducing a new column migration or one-shot FTS/index backfill
 /// so already-migrated databases skip redundant `PRAGMA table_info` / `ALTER TABLE` and full-table
 /// FTS reconciliation scans on startup.
-pub const LEDGER_SCHEMA_VERSION: u32 = 1;
+pub const LEDGER_SCHEMA_VERSION: u32 = 2;
 
 /// Maximum number of personal memories stored in the `memories` table.
 pub const MAX_STORED_MEMORIES: usize = 200;
@@ -93,6 +96,8 @@ pub const REFLEX_CANDIDATE_MIN_COUNT: u64 = 3;
 
 /// Valid `kind` values recorded in the `api_usage` table.
 pub const API_USAGE_KIND_BRAIN: &str = "brain";
+/// Standalone assistant calls have no corresponding row in turns.
+pub const API_USAGE_KIND_ASSISTANT: &str = "assistant";
 pub const API_USAGE_KIND_GEMINI_FLASH: &str = "gemini_flash";
 pub const API_USAGE_KIND_GEMINI_DECISION: &str = "gemini_decision";
 pub const API_USAGE_KIND_WEB_SEARCH: &str = "web_search";
@@ -101,6 +106,7 @@ pub const API_USAGE_KIND_CRASH_TRIAGE: &str = "crash_triage";
 
 pub const VALID_API_USAGE_KINDS: &[&str] = &[
     API_USAGE_KIND_BRAIN,
+    API_USAGE_KIND_ASSISTANT,
     API_USAGE_KIND_GEMINI_FLASH,
     API_USAGE_KIND_GEMINI_DECISION,
     API_USAGE_KIND_WEB_SEARCH,
@@ -235,6 +241,15 @@ pub struct RawUsageSnapshot {
     pub bad_feedback_turns: u64,
     pub barge_in_interrupted_turns: u64,
     pub tokens_by_model: Vec<ModelTokenUsage>,
+    /// Provider-reported Live media counts grouped by the same model ID.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub live_tokens: std::collections::BTreeMap<String, crate::types::LiveTokenBreakdown>,
+    /// Subset of tokens_by_model eligible for a time-limited rate. The public
+    /// per-model total is still a single row across the pricing transition.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub discounted_tokens: std::collections::BTreeMap<String, ModelTokenUsage>,
+    #[serde(default)]
+    pub missing_cloud_usage: bool,
     pub decision_calls: u64,
     pub web_search_calls: u64,
     pub screen_inspect_calls: u64,
@@ -592,6 +607,15 @@ impl Ledger {
         }
         Ok(deleted)
     }
+}
+
+/// A structured memory search must not turn an empty or sanitized query into
+/// list-all. Restrict this input to one line, as in the desktop search box.
+pub fn valid_memory_search(query: &str) -> bool {
+    !query.trim().is_empty()
+        && query.chars().count() <= 400
+        && !query.chars().any(char::is_control)
+        && !sanitize_ledger_text(query, MAX_MEMORY_CONTENT_CHARS).is_empty()
 }
 
 pub(super) fn sanitize_ledger_text(input: &str, max_chars: usize) -> String {

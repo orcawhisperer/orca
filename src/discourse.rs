@@ -5,6 +5,8 @@
 //! strict T0 isolation, idle thread expiration (default `120s`), and compact 1-line
 //! `<prior_context>` hints on topic shifts.
 
+mod followup;
+
 use std::fmt;
 use std::str::FromStr;
 use std::time::Instant;
@@ -246,6 +248,16 @@ pub fn classify_turn_detailed_at(
     if has_job_cue {
         return TurnClassification {
             mode: DiscourseMode::JobFollowup,
+            carry_prior_context_hint: false,
+            explicit_reset: false,
+        };
+    }
+
+    // "Why?" can refer to a reply even when that reply did not
+    // end in a question. Never infer an unrelated job from this alone.
+    if followup::answer(&tokens) {
+        return TurnClassification {
+            mode: DiscourseMode::ContinueThread,
             carry_prior_context_hint: false,
             explicit_reset: false,
         };
@@ -830,6 +842,16 @@ fn has_job_followup_cue(norm: &str, _tokens: &[&str]) -> bool {
         .any(|phrase| contains_word_phrase(norm, phrase))
 }
 
+pub(crate) fn changes_language(text: &str) -> bool {
+    let norm = normalize_for_discourse(text);
+    followup::changes_language(&norm.split_whitespace().collect::<Vec<_>>())
+}
+
+pub(crate) fn answer_followup(text: &str) -> bool {
+    let norm = normalize_for_discourse(text);
+    followup::answer(&norm.split_whitespace().collect::<Vec<_>>())
+}
+
 fn has_followup_or_anaphora_cue(norm: &str, tokens: &[&str]) -> bool {
     // Explicit multi-word continuation & anaphora phrases.
     const FOLLOWUP_PHRASES: &[&str] = &[
@@ -1153,6 +1175,88 @@ mod tests {
             ),
             DiscourseMode::ContinueThread
         );
+    }
+
+    #[test]
+    fn a_change_of_app_or_format_is_not_a_translation() {
+        for text in [
+            "In French.",
+            "Now in Hindi.",
+            "Could you translate to Icelandic?",
+        ] {
+            assert!(changes_language(text));
+            assert!(answer_followup(text));
+        }
+        for text in [
+            "In Chrome.",
+            "In Markdown.",
+            "In detail.",
+            "In theory.",
+            "Say hi in Spanish.",
+        ] {
+            assert!(!changes_language(text));
+        }
+        assert!(answer_followup("In Markdown."));
+        assert!(!answer_followup("In Chrome."));
+    }
+
+    #[test]
+    fn short_followups_have_no_tools_or_context_after_expiry() {
+        let now = Instant::now();
+        let active = sample_thread(now, false);
+        for question in [
+            "Why?",
+            "Could you give me an example?",
+            "Please go on.",
+            "Can you clarify your first point?",
+            "In six words.",
+            "Shorter, please.",
+            "Now subtract nineteen.",
+            "Times 13.",
+            "Add another twenty-three.",
+            "Now in Spanish.",
+            "Please show your working.",
+            "How exactly?",
+        ] {
+            assert!(answer_followup(question), "{question}");
+            let classify = |age| {
+                classify_turn_at(
+                    question,
+                    Some(&active),
+                    None,
+                    120,
+                    now + Duration::from_secs(age),
+                )
+            };
+            assert_eq!(classify(12), DiscourseMode::ContinueThread, "{question}");
+            assert_eq!(classify(121), DiscourseMode::NewTopic, "{question}");
+            for remote in [true, false] {
+                let scope = crate::tool_policy::RequestScope::new(question, remote);
+                assert!(
+                    !scope.uses_browser()
+                        && !scope.uses_desktop_context()
+                        && !scope.uses_job_context()
+                );
+                assert!(!scope.allows("timer_set") && !scope.allows("file_find"));
+            }
+        }
+        for complete in [
+            "Why are apples red?",
+            "Please give me an example of a palindrome.",
+            "Now add nineteen and six.",
+            "In what country is Peru?",
+            "Now in Spanish, explain the water cycle.",
+            "Add another timer for five minutes.",
+            "What does four times five mean?",
+            "Show me my files.",
+        ] {
+            assert!(!answer_followup(complete), "{complete}");
+            assert_eq!(
+                classify_turn_at(complete, Some(&active), None, 120, now),
+                DiscourseMode::NewTopic,
+                "{complete}"
+            );
+        }
     }
 
     #[test]

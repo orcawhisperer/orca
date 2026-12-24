@@ -30,6 +30,20 @@ fn check(name: &str, status: DoctorStatus, summary: &str, tip: &str) -> Check {
     }
 }
 
+// An installed filename is not a verified model. Read only distribution
+// files for the active engine on this explicit check, never on each turn.
+async fn verified_models(dir: &Path, specs: Vec<orca::ort_runtime::ModelDownloadSpec>) -> bool {
+    let dir = dir.to_path_buf();
+    tokio::task::spawn_blocking(move || {
+        !specs.is_empty()
+            && specs
+                .iter()
+                .all(|spec| spec.verify_file(&dir.join(spec.filename)).is_ok())
+    })
+    .await
+    .unwrap_or(false)
+}
+
 fn executable(name: &str) -> bool {
     let path = Path::new(name);
     if path.is_absolute() {
@@ -252,9 +266,40 @@ pub(super) async fn run(cli: &Cli) -> ExitCode {
                 ),
             });
         }
+        checks.push(match (status.wake_available, status.wake_enabled) {
+            (true, true) => check(
+                "Wake word",
+                Pass,
+                "Listening enabled",
+                "Use orca-ctl wake off to disable.",
+            ),
+            (true, false) => check("Wake word", Info, "Available and off", ""),
+            (false, _) if cfg.wake.enabled => check(
+                "Wake word",
+                Warn,
+                "Requested but unavailable",
+                "Check orca-ctl status for model or runtime errors. Push-to-talk still works.",
+            ),
+            _ => check(
+                "Wake word",
+                Info,
+                "Off",
+                "Optional. Push-to-talk works without wake models.",
+            ),
+        });
         checks.push(match status.asr_backend.as_deref() {
             Some("onnx") if status.asr_onnx_installed => {
-                check("Local recognition", Pass, "Moonshine files installed", "")
+                if verified_models(&cfg.asr.models_dir, orca::asr::asr_model_specs().to_vec()).await
+                {
+                    check("Local recognition", Pass, "Moonshine files verified", "")
+                } else {
+                    check(
+                        "Local recognition",
+                        Warn,
+                        "Moonshine files unverified",
+                        "Check custom models or run orca-ctl download-models --verify --asr.",
+                    )
+                }
             }
             Some("superwhisper") if executable(&cfg.asr.superwhisper_bin) => {
                 check("Local recognition", Pass, "Superwhisper installed", "")
@@ -272,15 +317,26 @@ pub(super) async fn run(cli: &Cli) -> ExitCode {
                     "Voice output",
                     Warn,
                     "Local playback unavailable",
-                    "Check PipeWire and the configured speech engine.",
+                    "Check pw-play and install espeak-ng or a voice model. Restart Orca.",
                 )
-            } else {
+            } else if status.tts_engine.starts_with("espeak-ng") {
                 check(
                     "Voice output",
                     Pass,
-                    "Local engine and player configured",
-                    "",
+                    "Basic eSpeak NG voice configured",
+                    "Try Hear the time. For a neural voice run orca-ctl download-models --kokoro, then restart Orca.",
                 )
+            } else {
+                let kokoro=status.tts_engine.starts_with("kokoro");
+                let specs = orca::tts::tts_model_specs().into_iter()
+                    .filter(|spec| if kokoro { !spec.filename.contains("lessac") }
+                        else {status.tts_engine.starts_with("piper") && spec.filename.contains("lessac")})
+                    .collect();
+                if verified_models(&cfg.tts.models_dir,specs).await {
+                    check("Voice output", Pass, "Voice files verified. Player installed.", "Try Hear the time to check playback.")
+                } else {
+                    check("Voice output", Warn, "Voice files unverified", "Check custom models or run orca-ctl download-models --verify.")
+                }
             },
         );
     } else {

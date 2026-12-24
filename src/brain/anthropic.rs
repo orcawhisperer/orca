@@ -366,6 +366,15 @@ impl BrainProvider for AnthropicProvider {
         "anthropic"
     }
 
+    fn endpoint_origin(&self) -> Option<String> {
+        Some(
+            url::Url::parse(&self.api_base_url)
+                .ok()?
+                .origin()
+                .ascii_serialization(),
+        )
+    }
+
     fn model_id(&self) -> &str {
         &self.normalized_model
     }
@@ -2916,11 +2925,11 @@ mod tests {
             json!([{ "type": "web_search_20250305", "name": "web_search", "max_uses": 3 }])
         );
 
-        // Ensure all 56 Orca tool declarations preserve valid `input_schema` with `properties: {}`
+        // Ensure all 55 Orca tool declarations preserve valid `input_schema` with `properties: {}`
         // on zero-arg tools and `cache_control: ephemeral` on ONLY the last declaration.
         let all_tools_json = tool_decls_to_anthropic_tools(&tool_declarations()).unwrap();
         let arr = all_tools_json.as_array().unwrap();
-        assert_eq!(arr.len(), 56);
+        assert_eq!(arr.len(), 55);
         for (idx, t) in arr.iter().enumerate() {
             assert_eq!(t["input_schema"]["type"], "object");
             assert!(t["input_schema"]["properties"].is_object());

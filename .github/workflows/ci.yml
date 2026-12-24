@@ -24,6 +24,7 @@ jobs:
       - name: Install system packages
         run: |
           sudo apt-get update
+          sudo apt-get install -y --no-install-recommends dbus-daemon python3-dbus python3-gi
           sudo apt-get install -y --no-install-recommends bubblewrap passt || sudo apt-get install -y --no-install-recommends bubblewrap
 
       - name: Install Rust toolchain
@@ -155,7 +156,33 @@ jobs:
         timeout-minutes: 5
         run: |
           cargo build --locked --bins
-          python3 review/replay.py
+          python3 -B review/replay.py
+
+      - name: Verify assistant consent, cancellation and receipts
+        timeout-minutes: 5
+        run: |
+          python3 -B review/assistant_checks.py --strict
+          python3 -B review/assistant_draft.py
+          python3 -B review/assistant_pilot.py
+          python3 -B review/assistant_guide.py
+          python3 -B review/assistant_reminders.py
+          python3 -B review/assistant_history.py
+          python3 -B review/assistant_memory_control.py
+          python3 -B review/assistant_routines.py
+          /usr/bin/python3 -B review/assistant_media.py
+
+      - name: Check provider privacy, effects and recovery without API keys
+        timeout-minutes: 5
+        run: |
+          if bwrap --unshare-all --die-with-parent --ro-bind / / -- /usr/bin/true >/dev/null 2>&1; then
+            export ORCA_REPLAY_BIN="$PWD/target/debug"
+            python3 -B review/assistant_providers.py --strict
+            for suite in metadata preflight notes outages; do
+              python3 -B review/assistant_providers.py --strict "--$suite"
+            done
+          else
+            echo "::notice::Provider tests need a private network namespace. Rerun them on a supported Linux host before release."
+          fi
 
   frontend-and-scripts:
     name: Browser Bridge, QML Model, Governance & Scripts
@@ -182,6 +209,11 @@ jobs:
 
       - name: Run omarchy-shell plugin model tests
         run: node shell-plugin/orca.presence/tests/model_test.mjs
+
+      - name: Check release thresholds, signal timing and incomplete results
+        run: |
+          python3 -B review/test_assistant_scorecard.py
+          python3 -B review/test_assistant_timing.py
 
       - name: Check first install, upgrade and stale shell recovery
         run: python3 scripts/check-install.py

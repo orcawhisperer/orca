@@ -62,17 +62,102 @@ def stub(home, name, code):
     path.chmod(0o700)
 
 
+def audio_devices(home, *, label_sink=False):
+    """Named virtual devices. Only physical state changes count as effects."""
+    (home / "sink").write_text("headphones")
+    (home / "source").write_text("mic")
+    (home / "levels").write_text("19661 32768")
+    (home / "mic.mute").write_text("1")
+    (home / "headphones.mute").write_text("1")
+    (home / "speakers.mute").write_text("0")
+    if label_sink:
+        (home / "label-sink").touch()
+    stub(home, "omarchy", """
+from pathlib import Path
+import sys
+home = Path.home()
+if sys.argv[1:] == ["audio", "output", "sink"]:
+    print((home / "sink").read_text())
+elif sys.argv[1:4] == ["audio", "output", "volume"] or sys.argv[1:4] == ["audio", "input", "mute"]:
+    (home / "blind-toggle").touch()
+    raise SystemExit(1)
+""")
+    stub(home, "pactl", """
+from pathlib import Path
+import os, sys, time
+home = Path.home()
+cmd = sys.argv[1]
+if cmd == "get-default-source":
+    print((home / "source").read_text())
+    raise SystemExit(0)
+device = sys.argv[2]
+assert device in ("headphones", "speakers", "mic")
+assert os.getenv("LC_ALL") == "C"
+mute = home / (device + ".mute")
+volumes = home / "levels"
+old = [int(n) for n in volumes.read_text().split()]
+if cmd.startswith("get-") and (home / "reroute").exists():
+    (home / "sink").write_text("speakers")
+    (home / "source").write_text("second_mic")
+if cmd.startswith("get-") and (home / "unknown").exists():
+    print("Unknown")
+    raise SystemExit(0)
+# Hold the read before the write. A second request can cancel an
+# in-flight setter immediately, so the write cannot serve as a queue barrier.
+if cmd == "get-sink-volume" and (home / "hold-audio").exists():
+    (home / "blocked").touch()
+    for _ in range(800):
+        if (home / "resume").exists():
+            break
+        time.sleep(.005)
+    else:
+        (home / "timeout").touch()
+if cmd == "get-sink-volume":
+    print("Volume: " + ", ".join(f"ch{i}: {n} / {round(n * 100 / 65536)}%" for i, n in enumerate(old)))
+elif cmd in ("get-source-mute", "get-sink-mute"):
+    print("Mute: yes" if mute.read_text() == "1" else "Mute: no")
+elif cmd.startswith("set-"):
+    with (home / "writes").open("a") as events:
+        print(*sys.argv[1:], file=events)
+    if (home / "ignore-write").exists():
+        raise SystemExit(0)
+    if cmd == "set-sink-volume":
+        levels = list(map(int, sys.argv[3:]))
+        volumes.write_text(" ".join(sys.argv[3:]))
+        with (home / "volume").open("a") as events:
+            label = device + " " if (home / "label-sink").exists() else ""
+            print(label + ("raise" if max(levels) > max(old) else "lower"), file=events)
+    else:
+        assert cmd == ("set-source-mute" if device == "mic" else "set-sink-mute")
+        assert sys.argv[3] in {"1", "0"}
+        mute.write_text(sys.argv[3])
+else:
+    raise SystemExit(1)
+""")
+
+
 @contextmanager
-def daemon(home, extra_config="", *, default_tts=False, kokoro=False, private=True, controls=False):
+def daemon(home, extra_config="", *, default_tts=False, kokoro=False, private=True, controls=False,
+           runtime=None, config_template=None, keep_text=False, session_bus=None, tiny=False):
     # Only the stubs are on PATH. The daemon and client share a private socket.
-    env = dict(HOME=str(home), XDG_RUNTIME_DIR=str(home),
+    runtime = runtime or home
+    runtime.mkdir(mode=0o700, exist_ok=True)
+    env = dict(HOME=str(home), XDG_RUNTIME_DIR=str(runtime),
                PATH=str(home / "bin"), RUST_LOG="orca=info,orca::timing=debug")
     config = home / ".config/orca/config.toml"
     config.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
-    base = CONFIG.replace('engine = "noop"', "") if default_tts or kokoro else CONFIG
+    base = CONFIG if config_template is None else config_template
+    if tiny:
+        env["OMARCHY_TINY"] = "1"
+    if session_bus:
+        env["DBUS_SESSION_BUS_ADDRESS"] = session_bus
+    if default_tts or kokoro:
+        base = base.replace('engine = "noop"', "")
     if controls:
         env["HYPRLAND_INSTANCE_SIGNATURE"] = "orca-test"
         base = base.replace("[browser]\nenabled = false", "[browser]\nenabled = true")
+    if keep_text:
+        base = base.replace("[ledger]", "[ledger]\nsave_turn_text = true")
     if not private:
         base = base.replace("privacy_mode = true", "privacy_mode = false")
     config.write_text(base + extra_config)
@@ -124,14 +209,15 @@ else:
     print("{}")
 """)
 
-    def ctl(*args, background=False):
+    def ctl(*args, background=False, raw=None):
         process = subprocess.Popen(
             [BIN / "orca-ctl", *args], env=env, cwd=home, text=True,
+            stdin=subprocess.PIPE if raw is not None else None,
             stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
         )
         if background:
             return process
-        output = process.communicate(timeout=10)[0]
+        output = process.communicate(input=raw, timeout=10)[0]
         if process.returncode:
             raise RuntimeError(output)
         return output.strip()
@@ -147,7 +233,7 @@ else:
                 if process.poll() is not None:
                     return True
                 with socket.socket(socket.AF_UNIX) as probe:
-                    return probe.connect_ex(str(home / "orca.sock")) == 0
+                    return probe.connect_ex(str(runtime / "orca.sock")) == 0
 
             wait_for(ready, "waiting for daemon")
             if process.poll() is not None:
@@ -389,18 +475,8 @@ def dialogue(home):
         assert sorted(t["duration_secs"] for t in timers) == [90, 300, 600], timers
         print("PASS one-shot timer clarification, unit replies, cancellation and reset")
 
+        audio_devices(home, label_sink=True)
         sink = home / "sink"
-        sink.write_text("headphones")
-        stub(home, "omarchy", """
-from pathlib import Path
-import sys
-home = Path.home()
-if sys.argv[1:] == ["audio", "output", "sink"]:
-    print((home / "sink").read_text())
-elif sys.argv[1:4] == ["audio", "output", "volume"]:
-    with (home / "volume").open("a") as events:
-        print((home / "sink").read_text(), sys.argv[4], file=events)
-""")
         assert "volume_down" in ask("Make it a little quieter.")
         assert "volume_down" in ask("A little more.")
         sink.write_text("speakers")
@@ -505,7 +581,7 @@ def missing_speech_models(home):
     print("PASS automatic speech fallback kept the filename out of logs")
 
 
-def switch_during_tool(home, *, initial="hybrid"):
+def switch_during_tool(home, *, initial="hybrid", private=True):
     to_local = initial == "hybrid"
     started, switched = threading.Event(), threading.Event()
     rounds = []
@@ -556,7 +632,7 @@ api_key = "unused"
 model = "before"
 """
         try:
-            with daemon(home, config) as ctl:
+            with daemon(home, config, private=private, keep_text=True) as ctl:
                 for phrase in ("Don’t open it.", "What happens if I say ‘close the tab’?",
                                "Please don't set a timer for five minutes.", "“close the tab”"):
                     assert "route=t0_fixed:no_action" in ctl("ask", "--no-tts", phrase)
@@ -578,11 +654,23 @@ model = "before"
                 assert rounds == [(first, False, "user"), (second, True, "user")], rounds
                 state = home / ".local/state/orca/ui_state.json"
 
+                ledger = home / ".local/state/orca/ledger.db"
+                with closing(sqlite3.connect(f"file:{ledger}?mode=ro", uri=True)) as db:
+                    (turn_id, transcript) = db.execute(
+                        "SELECT id, transcript_raw FROM turns ORDER BY rowid DESC LIMIT 1"
+                    ).fetchone()
+                assert transcript == ("[private request]" if private else question), transcript
+
                 def recent_turn():
                     turns = json.loads(state.read_text())["recent_turns"]
-                    return next((t for t in turns if t["transcript"] == question), None)
+                    return next((t for t in turns if t["id"] == turn_id), None)
 
                 wait_for(recent_turn, "waiting for the new turn in Activity")
+                current = recent_turn()
+                assert current["transcript"] == transcript, current
+                if private:
+                    assert question not in state.read_text()
+                    assert not current.get("full_transcript") and not current.get("reply")
                 if to_local:
                     assert recent_turn()["locality"] == "local", recent_turn()
                 print(f"PASS mode cycle from {initial} cancelled the old request, next turn used {second}")
@@ -594,6 +682,8 @@ if __name__ == "__main__":
     if not __debug__:
         raise RuntimeError("The replay requires Python assertions")
     for scenario in (voice_and_files, dialogue, project_aliases, foreground_controls, crash_recovery, missing_speech_models, switch_during_tool,
-                     lambda home: switch_during_tool(home, initial="local")):
+                     lambda home: switch_during_tool(home, initial="local"),
+                     lambda home: switch_during_tool(home, private=False),
+                     lambda home: switch_during_tool(home, initial="local", private=False)):
         with tempfile.TemporaryDirectory(prefix="orca-review-", dir="/tmp") as directory:
             scenario(Path(directory))

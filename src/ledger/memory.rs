@@ -37,7 +37,194 @@ const MAX_ENTITY_METADATA_CHARS: usize = 1024;
 const MAX_EDGE_REL_CHARS: usize = 64;
 const MAX_EDGE_SOURCE_CHARS: usize = 64;
 
+/// A shared adjective or noun in a longer general question is too little
+/// evidence to inject a personal fact. Keep short lookups, personal questions
+/// and multi-term matches. Pinned facts are handled by the caller.
+pub fn memory_matches_prompt(query: &str, fact: &str) -> bool {
+    let tokens = extract_fts_tokens(query);
+    if tokens.len() <= 2
+        || tokens
+            .iter()
+            .any(|t| matches!(t.as_str(), "my" | "mine" | "our" | "i" | "remember"))
+    {
+        return true;
+    }
+    let terms = extract_fts_tokens(fact);
+    tokens
+        .iter()
+        .filter(|t| !is_fts_stopword(t) && terms.contains(t))
+        .take(2)
+        .count()
+        == 2
+}
+
+#[test]
+fn automatic_context_avoids_incidental_terms() {
+    let fact = "The spare key is in a blue vase.";
+    assert!(!memory_matches_prompt("Why does the sky look blue?", fact));
+    assert!(!memory_matches_prompt(
+        "Tell me a fact about blue whales",
+        fact
+    ));
+    assert!(memory_matches_prompt("Where is the spare key?", fact));
+    assert!(memory_matches_prompt("Do you remember the vase?", fact));
+    assert!(memory_matches_prompt("vase", fact));
+}
+
+/// Never apply an edit, delete or one-time disclosure to an approximate text match.
+fn selected_memory<'a>(
+    items: &'a [MemoryItem],
+    id: &str,
+    if_updated: Option<&str>,
+) -> Result<&'a MemoryItem, LedgerError> {
+    let id = id.trim().to_ascii_lowercase();
+    if !(8..=36).contains(&id.len()) || !id.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-') {
+        return Err(LedgerError::InvalidInput(
+            "Use the first 8 or more characters of a memory ID.".into(),
+        ));
+    }
+    let mut matches = items.iter().filter(|m| m.id.starts_with(&id));
+    let item = matches.next().ok_or_else(|| {
+        LedgerError::InvalidInput("That memory is no longer available. Refresh the list.".into())
+    })?;
+    if matches.next().is_some() {
+        return Err(LedgerError::InvalidInput(
+            "Several memories share that prefix. Use the full memory ID.".into(),
+        ));
+    }
+    if if_updated.is_some_and(|ts| ts != item.updated_ts_utc) {
+        return Err(LedgerError::InvalidInput(
+            "That memory changed. Refresh the list and review the new text.".into(),
+        ));
+    }
+    Ok(item)
+}
+
+fn checked_content(content: &str) -> Result<String, LedgerError> {
+    let clean = sanitize_ledger_text(content, MAX_MEMORY_CONTENT_CHARS + 1);
+    if clean.is_empty() || clean.chars().count() > MAX_MEMORY_CONTENT_CHARS {
+        return Err(LedgerError::InvalidInput(format!(
+            "A memory needs 1 to {MAX_MEMORY_CONTENT_CHARS} characters."
+        )));
+    }
+    Ok(clean)
+}
+
+fn reject_credential(text: &str) -> Result<(), LedgerError> {
+    if crate::utterance::credential_assignment(text) {
+        return Err(LedgerError::InvalidInput(
+            "Keep passwords and access codes out of saved memories.".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn index_memory_tx(tx: &Connection, item: &MemoryItem) -> Result<(), LedgerError> {
+    tx.execute(
+        "INSERT INTO memories_fts (id, category, content) VALUES (?1, ?2, ?3)",
+        params![item.id, item.category, item.content],
+    )?;
+    let rowid = tx.last_insert_rowid();
+    tx.execute(
+        "INSERT OR REPLACE INTO fts_rowid_map (table_name, item_id, fts_rowid) VALUES (?1, ?2, ?3)",
+        params![FTS_MAP_TABLE_MEMORIES, item.id, rowid],
+    )?;
+    Ok(())
+}
+
+fn replace_memory_tx(
+    tx: &Connection,
+    before: &MemoryItem,
+    after: &MemoryItem,
+) -> Result<(), LedgerError> {
+    tx.execute(
+        "UPDATE memories SET updated_ts_utc = ?1, category = ?2, content = ?3, pinned = ?4 WHERE id = ?5",
+        params![after.updated_ts_utc, after.category, after.content, i32::from(after.pinned), after.id],
+    )?;
+    if before.content != after.content || before.category != after.category {
+        delete_memory_fts_row_tx(tx, &after.id)?;
+        index_memory_tx(tx, after)?;
+        tx.execute(
+            "DELETE FROM memory_embeddings WHERE kind = 'memory' AND item_id = ?1",
+            params![after.id],
+        )?;
+    }
+    Ok(())
+}
+
 impl Ledger {
+    /// Resolve a single current version. No substring fallback or fuzzy recall.
+    pub fn selected_memory(
+        &self,
+        id: &str,
+        if_updated: Option<&str>,
+    ) -> Result<MemoryItem, LedgerError> {
+        let conn = self.lock_reader()?;
+        let items = fetch_all_memories_ordered(&conn)?;
+        selected_memory(&items, id, if_updated).cloned()
+    }
+
+    /// Update one fact by ID without changing its creation time or creating a second memory.
+    pub fn edit_memory(
+        &self,
+        id: &str,
+        content: Option<&str>,
+        pinned: Option<bool>,
+        if_updated: Option<&str>,
+    ) -> Result<MemoryItem, LedgerError> {
+        if content.is_none() && pinned.is_none() {
+            return Err(LedgerError::InvalidInput(
+                "Supply new text or change the pin.".into(),
+            ));
+        }
+        let clean = content.map(checked_content).transpose()?;
+        if let Some(text) = &clean {
+            reject_credential(text)?;
+        }
+        let mut conn = self.lock_writer()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let items = fetch_all_memories_ordered(&tx)?;
+        let old = selected_memory(&items, id, if_updated)?;
+        let mut item = old.clone();
+        if let Some(text) = clean {
+            let key = normalize_memory_content(&text);
+            if items
+                .iter()
+                .any(|m| m.id != old.id && normalize_memory_content(&m.content) == key)
+            {
+                return Err(LedgerError::InvalidInput(
+                    "Another memory already contains this text.".into(),
+                ));
+            }
+            item.content = text;
+        }
+        if let Some(value) = pinned {
+            item.pinned = value;
+        }
+        if item == *old {
+            return Ok(item);
+        }
+        item.updated_ts_utc = Utc::now().to_rfc3339();
+        replace_memory_tx(&tx, old, &item)?;
+        tx.commit()?;
+        if old.content != item.content {
+            scrub_and_compact_after_delete(&conn, self.path.is_some());
+        }
+        Ok(item)
+    }
+
+    /// Compare and delete one version shown in the memory editor.
+    pub fn forget_selected_memory(&self, id: &str, if_updated: &str) -> Result<(), LedgerError> {
+        let mut conn = self.lock_writer()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let items = fetch_all_memories_ordered(&tx)?;
+        let selected = selected_memory(&items, id, Some(if_updated))?;
+        delete_memory_by_id_tx(&tx, &selected.id)?;
+        tx.commit()?;
+        scrub_and_compact_after_delete(&conn, self.path.is_some());
+        Ok(())
+    }
+
     /// Saves or refreshes a private personal memory in the `memories` table.
     ///
     /// - Strips control/bidi characters, caps `content <= 400` chars and `category <= 32` chars.
@@ -49,7 +236,12 @@ impl Ledger {
         content: &str,
         pinned: bool,
     ) -> Result<MemoryItem, LedgerError> {
-        self.save_memory_at(&Utc::now().to_rfc3339(), category, content, pinned)
+        self.save_memory_at(
+            &Utc::now().to_rfc3339(),
+            category,
+            &checked_content(content)?,
+            pinned,
+        )
     }
 
     /// Deterministic-timestamp variant of [`Self::save_memory`] for unit tests.
@@ -69,6 +261,8 @@ impl Ledger {
 
         let raw_cat =
             sanitize_ledger_text(category, MAX_MEMORY_CATEGORY_CHARS).to_ascii_lowercase();
+        reject_credential(&clean_content)?;
+        reject_credential(&raw_cat)?;
         let has_explicit_cat = !raw_cat.is_empty();
         let clean_category = if has_explicit_cat {
             raw_cat
@@ -98,35 +292,17 @@ impl Ledger {
             } else {
                 existing.category.clone()
             };
-            tx.execute(
-                "UPDATE memories SET updated_ts_utc = ?1, category = ?2, content = ?3, pinned = ?4 WHERE id = ?5",
-                params![
-                    now_ts,
-                    next_category,
-                    clean_content,
-                    i32::from(next_pinned),
-                    existing.id,
-                ],
-            )?;
-            delete_memory_fts_row_tx(&tx, &existing.id)?;
-            tx.execute(
-                "INSERT INTO memories_fts (id, category, content) VALUES (?1, ?2, ?3)",
-                params![existing.id, next_category, clean_content],
-            )?;
-            let fts_rowid = tx.last_insert_rowid();
-            tx.execute(
-                "INSERT OR REPLACE INTO fts_rowid_map (table_name, item_id, fts_rowid) VALUES (?1, ?2, ?3)",
-                params![FTS_MAP_TABLE_MEMORIES, existing.id, fts_rowid],
-            )?;
-            tx.commit()?;
-            return Ok(MemoryItem {
+            let item = MemoryItem {
                 id: existing.id.clone(),
                 ts_utc: existing.ts_utc.clone(),
                 updated_ts_utc: now_ts,
                 category: next_category,
                 content: clean_content,
                 pinned: next_pinned,
-            });
+            };
+            replace_memory_tx(&tx, existing, &item)?;
+            tx.commit()?;
+            return Ok(item);
         }
 
         if existing_all.len() >= MAX_STORED_MEMORIES {
@@ -157,15 +333,7 @@ impl Ledger {
                 i32::from(item.pinned),
             ],
         )?;
-        tx.execute(
-            "INSERT INTO memories_fts (id, category, content) VALUES (?1, ?2, ?3)",
-            params![item.id, item.category, item.content],
-        )?;
-        let fts_rowid = tx.last_insert_rowid();
-        tx.execute(
-            "INSERT OR REPLACE INTO fts_rowid_map (table_name, item_id, fts_rowid) VALUES (?1, ?2, ?3)",
-            params![FTS_MAP_TABLE_MEMORIES, item.id, fts_rowid],
-        )?;
+        index_memory_tx(&tx, &item)?;
         tx.commit()?;
         Ok(item)
     }
@@ -953,6 +1121,23 @@ impl Ledger {
     /// Rejects ambiguous multi-match queries with [`LedgerError::AmbiguousMemoryQuery`] and
     /// short (`< 3` chars) non-exact substring queries with [`LedgerError::InvalidInput`].
     pub fn forget_memory(&self, id_or_query: &str) -> Result<Option<MemoryItem>, LedgerError> {
+        self.delete_matching_memory(id_or_query, false)
+    }
+
+    /// Conversation input may be a partial transcript. Never accept a
+    /// substring, an ID prefix or a fuzzy search result as deletion authority.
+    pub fn forget_exact_fact(&self, content: &str) -> Result<Option<MemoryItem>, LedgerError> {
+        self.delete_matching_memory(content, true)
+    }
+
+    fn delete_matching_memory(
+        &self,
+        id_or_query: &str,
+        exact_fact: bool,
+    ) -> Result<Option<MemoryItem>, LedgerError> {
+        if id_or_query.chars().count() > MAX_MEMORY_CONTENT_CHARS {
+            return Err(LedgerError::InvalidInput("Memory query too long.".into()));
+        }
         let query = sanitize_ledger_text(id_or_query, MAX_MEMORY_CONTENT_CHARS);
         if query.is_empty() {
             return Ok(None);
@@ -966,7 +1151,21 @@ impl Ledger {
             return Ok(None);
         }
 
-        let found: MemoryItem = if let Some(found) = all.iter().find(|m| m.id == query).cloned() {
+        let found: MemoryItem = if exact_fact {
+            // Bind selection and removal to the same write transaction.
+            // Ignore sentence-ending punctuation supplied by transcription.
+            let key =
+                |s: &str| normalize_memory_content(s.trim_end_matches(['.', '!', '?', '…', ' ']));
+            let requested = key(&query);
+            let mut matches = all.iter().filter(|m| key(&m.content) == requested);
+            let Some(one) = matches.next() else {
+                return Ok(None);
+            };
+            if requested.is_empty() || matches.next().is_some() {
+                return Ok(None);
+            }
+            one.clone()
+        } else if let Some(found) = all.iter().find(|m| m.id == query).cloned() {
             // 1. Exact ID match.
             found
         } else if query.len() >= 6 {
@@ -998,6 +1197,30 @@ impl Ledger {
         scrub_and_compact_after_delete(&conn, is_file_backed);
         Ok(Some(found))
     }
+}
+
+#[test]
+fn conversational_forget_requires_one_whole_fact() {
+    let ledger = Ledger::open_in_memory().unwrap();
+    let fact = ledger
+        .save_memory("fact", "I like oat milk.", false)
+        .unwrap();
+    for input in ["oat", "I like oat", &fact.id[..8], fact.id.as_str()] {
+        assert!(
+            ledger.forget_exact_fact(input).unwrap().is_none(),
+            "{input}"
+        );
+    }
+    assert!(ledger.forget_memory(&"x".repeat(401)).is_err());
+    assert_eq!(
+        ledger
+            .forget_exact_fact("I LIKE  OAT MILK!")
+            .unwrap()
+            .unwrap()
+            .id,
+        fact.id
+    );
+    assert!(ledger.list_memories(5).unwrap().is_empty());
 }
 
 fn fetch_all_memories_ordered(conn: &Connection) -> Result<Vec<MemoryItem>, LedgerError> {

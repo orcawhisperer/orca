@@ -1,5 +1,4 @@
-//! Kokoro-82M FP32 ONNX TTS backend via `ort` (24 kHz mono, `intra_threads = 8` for
-//! M1 Pro Firestorm performance cores, ~252 ms short / ~561 ms medium, RTF ~0.13) with
+//! Kokoro-82M FP32 ONNX TTS backend via `ort` (24 kHz mono) with
 //! persistent low-latency `espeak-ng` phonemization and an expanded pure-Rust English
 //! verbalizer + G2P fallback when `espeak-ng` is not installed.
 
@@ -1506,7 +1505,7 @@ impl KokoroEngine {
 
         let voice_table = load_voice_style(&voices_path, &config.voice)?;
         let phonemizer = Phonemizer::detect();
-        let intra_threads = config.intra_threads.max(1);
+        let intra_threads = config.effective_intra_threads();
 
         info!(
             model = %model_path.display(),
@@ -1608,7 +1607,11 @@ impl TtsEngine for KokoroEngine {
         let speed = self.speed;
         let store = Arc::clone(&self.store);
 
+        let (run, _cancel_on_drop) = crate::ort_runtime::InferenceRun::owned();
         let pcm_i16 = tokio::task::spawn_blocking(move || -> Result<Vec<i16>, TtsError> {
+            if run.cancelled() {
+                return Err(TtsError::Cancelled);
+            }
             let token_tensor = Tensor::from_array(([1usize, tokens.len()], tokens))
                 .map_err(|e| TtsError::SynthesisFailed(e.to_string()))?;
             let style_tensor = Tensor::from_array(([1usize, KOKORO_STYLE_DIM], style))
@@ -1620,7 +1623,11 @@ impl TtsEngine for KokoroEngine {
                 .state
                 .lock()
                 .map_err(|_| TtsError::SynthesisFailed("Kokoro session mutex poisoned".into()))?;
+            if run.cancelled() {
+                return Err(TtsError::Cancelled);
+            }
             store.ensure_loaded_locked(&mut guard)?;
+            let options = run.options().map_err(TtsError::SynthesisFailed)?;
 
             let tokens_input_name = guard.tokens_input_name.clone();
             let pcm = {
@@ -1631,11 +1638,14 @@ impl TtsEngine for KokoroEngine {
                 };
 
                 let outputs = session
-                    .run(ort::inputs![
-                        tokens_input_name.as_str() => token_tensor,
-                        "style" => style_tensor,
-                        "speed" => speed_tensor,
-                    ])
+                    .run_with_options(
+                        ort::inputs![
+                            tokens_input_name.as_str() => token_tensor,
+                            "style" => style_tensor,
+                            "speed" => speed_tensor,
+                        ],
+                        &options,
+                    )
                     .map_err(|e| {
                         TtsError::SynthesisFailed(format!("Kokoro ORT inference failed: {e}"))
                     })?;

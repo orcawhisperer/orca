@@ -1,8 +1,10 @@
 pub mod a2ui;
 pub mod actions;
+pub mod activity;
 pub mod asr;
 pub mod audio;
 pub mod audio_level;
+pub mod boottime;
 pub mod brain;
 pub mod browser;
 pub mod codec;
@@ -21,12 +23,14 @@ pub mod fs_safe;
     note = "Use `orca::brain` directly; legacy `orca::gemini` compatibility shim is scheduled for removal in v0.6.0."
 )]
 pub mod gemini;
+pub mod guide;
 pub mod harness;
 pub mod ipc;
 pub mod jobs;
 pub mod ledger;
 pub mod live;
 pub mod memory;
+mod memory_intent;
 pub mod metrics;
 pub mod ort_runtime;
 pub mod os_tools;
@@ -39,6 +43,7 @@ pub mod tool_policy;
 pub mod tts;
 pub mod types;
 pub mod ui_state;
+mod utterance;
 pub mod vision;
 pub mod wake;
 pub mod worktree;

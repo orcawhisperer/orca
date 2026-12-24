@@ -21,7 +21,7 @@ import "Model.js" as Model
 //   Model.isSafeSurfaceId / isSafeActionId / isSafeNonce and execute argv-only
 //   ["orca-ctl", "ui-action", surfaceId, actionId, nonce] with a single-flight
 //   double-click guard that resets immediately on non-zero exit or timeout.
-// - copy_button executes purely client-side wl-copy with -- separator and
+// - copy_button executes purely client-side clipboard access with
 //   sanitized text (zero daemon roundtrip, zero nonce required).
 Item {
   id: root
@@ -35,6 +35,7 @@ Item {
   property string fontFamily: Style.font.family
   property string monoFontFamily: Style.font.family
   property string copiedLabel: "Copied!"
+  property string copyFailedLabel: "Copy failed"
   property bool compact: false
   property bool interactive: true
   property Item reviewKeys: null
@@ -1079,7 +1080,7 @@ Item {
   }
 
   // ------------------------------------------------------------------
-  // 13. copy_button (themed Ui.Button, client-side wl-copy, 1.8s Copied!)
+  // 13. copy_button (themed Ui.Button, local clipboard, 1.8s Copied!)
   // ------------------------------------------------------------------
   Component {
     id: copyButtonComp
@@ -1093,6 +1094,16 @@ Item {
       readonly property string btnStyle: node ? node.style : "secondary"
       readonly property bool isGhost: btnStyle === "ghost"
       property bool copied: false
+      property bool failed: false
+      onCopyTextChanged: { writer.request = null; copied = false; failed = false }
+      ClipboardWriter {
+        id: writer
+        onFinished: function(key, success) {
+          copyWrap.copied = success
+          copyWrap.failed = !success
+          copiedTimer.restart()
+        }
+      }
 
       implicitWidth: Math.min(copyBtn.implicitWidth, Math.max(Style.space(40), hostWidth))
       implicitHeight: copyBtn.implicitHeight
@@ -1101,7 +1112,7 @@ Item {
         id: copiedTimer
         interval: 1800
         repeat: false
-        onTriggered: copyWrap.copied = false
+        onTriggered: { copyWrap.copied = false; copyWrap.failed = false }
       }
 
       Ui.Button {
@@ -1111,7 +1122,7 @@ Item {
         width: copyWrap.implicitWidth
         bordered: !copyWrap.isGhost
         selected: copyWrap.copied
-        enabled: root.interactive && copyWrap.copyText !== ""
+        enabled: root.interactive && !writer.busy && copyWrap.copyText !== ""
         opacity: enabled ? 1.0 : 0.45
         horizontalPadding: root.compact ? Style.space(8) : Style.space(10)
         verticalPadding: root.compact ? Style.space(4) : Style.space(6)
@@ -1121,13 +1132,11 @@ Item {
         foreground: copyWrap.copied ? root.accentColor : root.foregroundColor
         accent: root.accentColor
         iconText: copyWrap.copied ? "󰄬" : "󰆏"
-        text: Model.sanitizeForSharedUi(copyWrap.copied ? root.copiedLabel : copyWrap.btnLabel, Model.MAX_A2UI_BUTTON_LABEL)
+        text: Model.sanitizeForSharedUi(copyWrap.copied ? root.copiedLabel : copyWrap.failed ? root.copyFailedLabel : copyWrap.btnLabel, Model.MAX_A2UI_BUTTON_LABEL)
         onClicked: {
-          var argv = Model.buildCopyArgv(copyWrap.copyText)
-          if (!argv) return
-          Quickshell.execDetached(["wl-copy", "--type", "text/plain;charset=utf-8", "--", argv[4]])
-          copyWrap.copied = true
-          copiedTimer.restart()
+          copyWrap.copied = false
+          copyWrap.failed = false
+          writer.copy(copyWrap.copyText, "surface")
         }
       }
     }

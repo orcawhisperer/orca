@@ -12,66 +12,52 @@
   <a href="https://orcawhisperer.github.io/orca/"><img src="https://img.shields.io/badge/Docs-Interactive%20Showcase-22c55e.svg" alt="Interactive Showcase"></a>
 </p>
 
-**Orca** is an open-source voice assistant for **Omarchy** (Arch Linux + Hyprland + `omarchy-shell` + PipeWire). Hold `Super + Alt + Space`, say what you want, and it moves windows, opens files, works in your browser, or hands coding jobs to Claude Code, Codex, or `agy`. Built-in commands, routines, file search, speech-to-text, and Orca's voice (Kokoro) all run on your machine.
+**Orca** is an open-source assistant for **Omarchy** on Arch Linux with Hyprland, `omarchy-shell` and PipeWire. Open **Now** to type, or hold **Super + Alt + Space** to speak. Ask for the time, find a file, prepare an unsent draft or ask which control to click. Press **Escape** to interrupt an active interaction. Check **Activity** and the affected app before repeating an interrupted action.
 
 See the live interactive showcase at **[orcawhisperer.github.io/orca](https://orcawhisperer.github.io/orca/)**, ask setup questions or share tips in **[GitHub Discussions](https://github.com/orcawhisperer/orca/discussions)**, and report bugs in **[Issues](https://github.com/orcawhisperer/orca/issues)**.
 
 ---
 
+**[Try Orca in this checkout](review/ASSISTANT_GUIDE.md)** · Hear a local answer, try Hybrid with Gemini, review one note, correct a memory and point to a control. This checkout is a supervised alpha based on 0.6.0. Read the [engineering review](review/ASSISTANT_IMPLEMENTATION.md) and [release criteria](review/A_PLUS_PLAN.md) before relying on it with personal accounts.
+
 ## What you need
 
-1. **Omarchy Linux** — Arch Linux with Hyprland, PipeWire, and `omarchy-shell`. Built and used daily on Apple Silicon (Asahi Linux); also builds and passes tests on `x86_64`.
-2. **Local Speech-to-Text (built-in or Superwhisper)** — Choose either Orca's built-in warm resident **Moonshine Base INT8 ONNX** STT (`orca-ctl download-models --asr`, ~76 MB, `0 MiB` idle RAM, zero external STT daemon required) or **Superwhisper for Linux** from Omarchy's package repository (free tier includes unlimited offline transcription; `[asr].backend = "auto"` prefers local Moonshine ONNX when installed and falls back automatically to `superwhisper`).
-3. **Your choice of brain API key** (or a local OpenAI-compatible server):
-   - **Gemini (default):** `GEMINI_API_KEY` (`gemini-3.5-flash-lite` — fast and **~$0.06/day** in real use: a week of 337 daily requests cost $0.39). Use a paid key with billing enabled so your requests aren't used to train Google's models. Also powers Orca's optional 230 ms Tier-0.5 turn gate (`gemini-decision-1`).
-   - **Anthropic Claude 5.5:** `ANTHROPIC_API_KEY` (`claude-haiku-5-5` fast voice default, `claude-sonnet-5-5` with live-verified `between_tools` thinking replay, and `claude-opus-5-5` adaptive low effort — all with ephemeral prompt caching and built-in web search; use a **workspace-scoped** Anthropic API key for least privilege — never an org-level key — or set optional `ANTHROPIC_WORKSPACE_ID` / `anthropic_workspace_id` explicitly if required).
-   - **OpenAI or OpenAI-compatible:** `OPENAI_API_KEY` (`gpt-6-luna` via the stateless Responses API with `store: false`, automatic prompt caching, and built-in web search), or any `openai_compatible` endpoint (such as Ollama, LM Studio, or OpenRouter).
+1. **An Omarchy session.** Start with a disposable profile and invented data. The [installation instructions](#quickstart) list the dependencies.
+2. **A speech recognizer for Hybrid or Local voice.** Install ONNX Runtime and Moonshine with `orca-ctl download-models --asr`, or configure Superwhisper. The automatic backend prefers the built-in recognizer when available. You can type before setting up speech.
+3. **A speech player.** Install `pw-play` and `espeak-ng` for basic local speech. Install Kokoro for a more natural voice.
+4. **A model for open questions.** Start in **Hybrid**. Local commands and Hear the time work without a provider key. Gemini is the default for general questions. You can also configure Anthropic, OpenAI or a compatible server. Check provider eligibility, data terms and current rates before use. For Gemini, read [Google's usage restrictions](https://aistudio.google.com/docs/terms#use-restrictions) first.
 
-   Because wake word, speech-to-text, Kokoro TTS, embeddings, routines, and built-in commands all run locally, cloud usage stays tiny. Check your own spend anytime with `orca-ctl usage`.
+**The browser extension is optional.** You can ask questions, make drafts, set timers, manage memories and open a URL without it. For page content, buttons and forms, install the [browser bridge](extension/orca-browser-bridge/) and register its native host. That gives Orca access to supported browser pages. There is no general-purpose clicker for arbitrary desktop apps.
 
 ---
 
 ## Highlights & Capabilities
 
-- **`Local | Hybrid | Cloud` Live Runtime Modes & Native `gemini-4-live` Voice (`[runtime]`, `src/live/`):**
-  - Say “local mode”, “hybrid mode” or “cloud mode”, use the **System** tab, or run `orca-ctl mode cycle`. Cycling skips modes missing required configuration. A configured local server may still be offline.
-  - **Local** uses a loopback model and blocks new background agent runs. **Hybrid** handles commands locally first and sends remaining requests to your configured model. **Cloud** streams voice to Gemini Live. Switching modes interrupts the active request. Already running background jobs continue until they finish or you cancel them.
-- **Warm Resident Local Moonshine ONNX STT (`src/asr/`):**
-  - Built-in quantized **Moonshine Base INT8 ONNX** speech-to-text (`orca-ctl download-models --asr`, ~76 MB, pure-Rust HuggingFace tokenizer, merged KV-cache greedy decoding) keeps voice capture warm during active sessions and auto-unloads back to **`0 MiB` RAM** after `idle_unload_secs = 300`, with automatic fallback to the `superwhisper` CLI (`[asr].backend = "auto"`).
-- **Cognitive Cascade (`<20 ms` Local First -> Cloud -> Sandboxed Agents):**
-  1. **Local `$0` Voice Routines (`~/.config/orca/routines.toml`, `<20 ms`):** User-defined multi-step voice macros (up to 6 steps from 18 strictly allowlisted safe local tools, hot-reloaded on mtime, zero `sh -c`, zero cloud calls).
-  2. **Tier-0 Fixed Command Router (`<2 ms`, `$0`):** Deterministic parser for instant desktop, display brightness, fullscreen/floating/tiling window modes, monitor swap, audio output, weather, screen recording, browser tab actions, usage metrics, personal memory listing, routine listing, countdown timers, local file index status, and explicit-only lock/suspend.
-  3. **Tier-0.5 Fast Reflex & Safety Gate (`gemini-decision-1`, optional):** When `GEMINI_API_KEY` is configured, a calibrated ~230 ms zero-output-token classifier handles natural phrasing reflex routing, discourse thread refinement, execution edit-veto, and scrubbed crash triage. When no Gemini key is set, Orca skips this tier cleanly and falls back to strict-JSON browser step selection on your configured brain.
-  4. **Multi-Provider Brain (Gemini, Claude, OpenAI, or OpenAI-Compatible) + 56 Typed Tools (`59` Total Tools):** Strictly typed, zero-`sudo`, zero-`sh -c` allowlist across desktop, multi-monitor Hyprland (`window_arrange` with `move_to_monitor`/`move_app`), PipeWire, Bluetooth, Omarchy utilities, read-only system/git inspection, local file discovery/preview/open/index-status (`file_find`, `file_open`, `file_preview`, `file_index_status`), hybrid memory & entity recall (`memory_recall`), live screen vision (`grim`), built-in web search, clipboard, native browser automation, async delegation, usage analytics, timers, and routines. Destructive/explicit-only tools (`window_close_active`, `system_lock`, `system_suspend`) are excluded from the LLM completely.
-  5. **Async Multi-Harness Delegation (`agy`, `claude`, `codex`) in `bwrap` + `passt` + Transient Cgroups + Git Worktrees:** Quota-aware `harness: "auto"` routing, kernel-enforced `bubblewrap` worker sandboxing wrapped in `/usr/bin/pasta` (`passt`) host-loopback network isolation and transient `systemd-run --user --scope` OOM-isolated cgroups (`ManagedOOMSwap=kill`, `ManagedOOMMemoryPressure=kill`, `OOMPolicy=kill`), unconditional secret/env scrubbing (`GEMINI_API_KEY`, `ANTHROPIC_API_KEY`, and `OPENAI_API_KEY` are scrubbed by default unless explicitly opted in under `[jobs]`), read-only `plan` mode, isolated `execute` git worktrees (`~/.local/state/orca/worktrees/<job-id>`), 1-click Apply/Discard diff review, and `"Open in Terminal"` handoff.
-- **Allowlist-First Local File Index (`src/files/`) & Safe Native Open:**
-  - Indexes high-signal user artifacts (PDFs, office/text docs, media, archives, repo landmarks) across configurable `[files].roots` (`~/Documents`, `~/Downloads`, `~/Desktop`, `~/Videos`, `~/Music`, `~/Pictures`, `~/Work`) into an owner-only `0600` SQLite WAL + FTS5 (`unicode61`, `PRAGMA secure_delete = ON`) database (`~/.local/state/orca/file_index.db`).
-  - Automatically stops at SDK/repo boundaries (`node_modules`, `target`, `.git`, `google-cloud-sdk`), honors `.orcaignore` / `CACHEDIR.TAG`, skips hidden dotfiles, symlinks (`O_NOFOLLOW | O_NONBLOCK`), and FUSE/network mounts, extracts PDF text strictly inside `bwrap` `pdftotext` (`--unshare-net --unshare-pid`, `512 MiB` `RLIMIT_AS`, `2 s` timeout), and stays live via scoped `inotify` directory watches.
-  - Supports deterministic Rust ordinal `file_open` pinning (e.g., `"play the first one"`) on metadata-only results with at-most-once consumption, rejects executables/scripts/`.desktop`/`+x`/ELF/`#!` files from opening, and guards against hallucinated `"Opening..."` replies when a policy check denies opening.
-- **Hybrid Memory, Temporal OS Entity Graph & Optional Local ONNX Embeddings (`src/ledger/`, `src/embed.rs`):**
-  - Combines saved personal memories (`memories_fts`), episodic past-turn recall (`turns_fts`, skipping `[REDACTED]` and ephemeral `t0_fixed` turns), and a deterministic temporal OS project entity graph (`entities`/`edges` with `valid_from`/`valid_to` superseding) via `memory_recall` and query-conditioned `<user_memory>` prompt budgeting.
-  - Optional quantized **`bge-small-en-v1.5` INT8 ONNX** semantic embeddings (`orca-ctl download-models --embed`) using a zero-dependency pure-Rust BERT WordPiece tokenizer, IEEE-754 `f16` SQLite BLOB storage, and Reciprocal Rank Fusion (RRF). Consumes **`0 MiB` RAM when idle** (lazy-loads on first query/index pass and auto-unloads after `idle_unload_secs = 300`), falling back seamlessly to pure FTS5 when absent.
-- **Clean 3-Tab `omarchy-shell` Drawer & A2UI v1.1 Surface Engine (`shell-plugin/orca.presence/`):**
-  - Strictly declarative **13-component catalog** (`card`, `column`, `row`, `text`, `badge`, `key_value`, `code_block`, `divider`, `button`, `progress_bar`, `metric_tile`, `list_row`, `copy_button`) — `"Data, Not Code"`, plain-text rendering only, authenticated with single-use 128-bit cryptographic nonces over `SO_PEERCRED`-verified `orca.sock`.
-  - Clean 3-tab Drawer organized into **`Now`** (`1` — live voice state, interactive `FileResults`/`FileIndexStatus`/`MemoryList`/`UsageMetrics`/Timer cards, active thread & job glance chips), **`Activity`** (`2` — background delegated jobs & recent turns), and **`System`** (`3` — Wake/Conversation toggles, live secret-free **Brain Switcher** & 3-way **Presence Glow** `Pill | Edge | Off` controls, Local File Index status card, Usage & Telemetry KPIs), paired with configurable presence indicators (`[ui].glow_mode`: `"pill"` default, `"edge"` screen-edge glow, or `"off"`), floating `GlanceCard`, and keyboard-first Polkit-style `ApprovalOverlay` (`Enter` / `2` / `Esc`).
-- **Full-Duplex Conversation Mode, 5-Second Post-Wake Wait & Resilient PipeWire Ducking (`[duplex]`):**
-  - 5-second silent post-wake wait window drops the 1 s `"Hey Orca"` rolling pre-buffer and emits zero-ASR `WakeNotification::BareWake` for an instant local prompt and follow-up listening window when no command follows.
-  - Auto-follow-up after clarifying questions and continuous Conversation Mode (`orca-ctl duplex toggle`) with adaptive acoustic + live-mic semantic end-of-turn continuation (`0 ms` added latency on complete turns, automatic pause extension for incomplete clauses/fillers/codes). Responsive dual-profile speaking-time barge-in uses plosive-dip hangover with automatic switching between a crisp headset profile and an AEC3-hardened built-in speaker profile (or `barge_in_headset_only = true` lockout), while playback-time heard-only barge-in history retains only the sentences that actually played with executed tool records preserved and zero bracket markers.
-  - Ref-counted RAII PipeWire playback ducking lowers external media streams during voice turns while preserving Asahi's `audio_effect.j316-convolver` DSP and automatically recovering volumes across restarts/drops, alongside warm harmonic start/stop/`Cancel`/`ApprovalPrompt` chimes (`25 ms` convolver anti-clip lead-in, configurable via `[audio].chime_volume`, `0.0..=1.0`, default `0.65`).
-- **Zero-CDP SPA-Resilient MV3 Browser Bridge (`orca-browser-host` + `extension/orca-browser-bridge/`):**
-  - Bridges Brave/Chromium to `orcad` over `$XDG_RUNTIME_DIR/orca/browser.sock` (`0600` + `SO_PEERCRED` UID verified) with deterministic extension ID `impkpchfibifmcehmadlbcgchiaccean` and crisp bundled PNG toolbar/extension icons.
-  - Preserves Gmail/SPA modal compose dialogs on 200+ row pages, resolves committed SPA navigations cleanly, renders closed Shadow DOM numbered voice badges (with post-read `ApprovalOverlay` gating), controls YouTube/HTML5 playback (`browser_media`), and drives autonomous goals via the active-brain strict-JSON planner (`[browser].planner = "auto" | "brain" | "decision"`) with bounded Vision-on-Stall screenshot recovery (`<untrusted_page_visual>` confinement), search-form anti-premature-done guard, `ApprovalOverlay` gating, and prompt-injection hard-abort.
+| What you want to do | Where to start | What to check |
+| --- | --- | --- |
+| Get a quick answer | **Now** accepts a question or a spoken request. Hybrid handles supported commands locally and can send other requests to your text model. | Check the current mode and provider before sharing anything sensitive. |
+| Work with a note | Ask for a file by name. Select a result, inspect the excerpt and approve one draft. Edit, copy, undo the last AI edit or clear it. | A draft is temporary. Copying can put text in clipboard history. Keep an independent copy of work you need. |
+| Remember a detail | Use “For this chat, remember…” for a short-lived note. Use **Memories** to correct, pin, remove or share one saved fact for one answer. | [Retention settings](#what-orca-keeps) separately control history, saved facts and automatic local context. |
+| Navigate the desktop | Ask to point to a named control in a supported native app. Use the optional browser bridge for page controls, numbered badges and supported media. | Check the target before clicking. A click receipt can confirm activation without proving the site's final state. |
+| Automate a familiar task | Configure a local routine or try one of the supported desktop commands. | Review the arguments and the outcome of each step. A partial result may need manual recovery. |
+| Work on code | Follow a delegated task in **Activity**. Inspect the proposed diff and decide whether to apply it. | Jobs can continue through a mode change. Cancel the job separately. Use test repositories and review the [worker isolation settings](SECURITY.md). |
+
+Switch modes in **System**, say “Hybrid mode,” “Local mode” or “Cloud mode,” or run `orca-ctl mode cycle`. The cycle skips modes missing required configuration. A configured server can still be offline. **Cloud** sends voice to Gemini Live. **Local** can use a loopback model for questions. [Check where data goes](#local-vs-cloud-data-boundary), including optional services, active jobs and network tools.
+
+[Wake listening](#optional-hands-free-listening) starts off. Its default permission when first enabled covers the local time and date. Keep **Conversation** off until you have verified the microphone indicator and interruption on your device. The [architecture](ARCHITECTURE.md) describes routing, the file index, memory, the desktop UI, worker isolation and the browser bridge.
 
 ---
 
 ## Real-Hardware Benchmarks
 
-Measured on live daily-driver hardware (**Apple M1 Pro, 15 GiB RAM, Omarchy Arch Linux ARM64, Hyprland + PipeWire**):
+For this alpha, see the [release evidence](review/ASSISTANT_IMPLEMENTATION.md). Its voice measurements use virtual devices. A fast cancellation acknowledgement can precede actual silence.
+
+The figures below are historical results from a previous build on (**Apple M1 Pro, 15 GiB RAM, Omarchy Arch Linux ARM64, Hyprland + PipeWire**):
 
 | Metric | Measured Result | Notes |
 | --- | --- | --- |
 | **Combined Live Stack RSS** | **`677.5 MiB`** (`~825 MiB` live budget) | `orcad` `320.0 MiB` + `quickshell` `312.9 MiB` + `superwhisper` `44.6 MiB` |
-| **Optional ONNX Embeddings** | **`0 MiB` idle** | `bge-small-en-v1.5` INT8 lazy-loads & auto-unloads after `300 s` idle |
+| **Optional ONNX Embeddings** | Session unloaded | `bge-small-en-v1.5` INT8 lazy-loads & auto-unloads after `300 s` idle |
 | **IPC CLI & Barge-In Cancel** | **`<2 ms`** | `orca-ctl` over `$XDG_RUNTIME_DIR/orca.sock` (`SO_PEERCRED`) |
 | **Local File FTS5 & Tier-0** | **`<5 ms` FTS5 / `<20 ms` Routines** | 100% local execution, `$0` API cost, zero cloud roundtrips |
 | **Kokoro-82M Neural TTS (FP32)** | **`~254 ms`** (short) / **`~563 ms`** (medium) | Local ONNX Runtime (`intra_threads = 8`), ~4x faster than INT8 on M1 Pro |
@@ -85,16 +71,17 @@ Measured on live daily-driver hardware (**Apple M1 Pro, 15 GiB RAM, Omarchy Arch
 
 - **OS:** Arch Linux / Omarchy Linux (Hyprland + PipeWire + `omarchy-shell`)
 - **Build toolchain:** Rust (`cargo`, edition 2021)
-- **Runtime:** `pipewire` (`pw-record`, `pw-play`), `superwhisper` (free offline Linux tier for speech-to-text), `bubblewrap` (`bwrap`) for kernel worker & PDF sandboxing
+- **Runtime:** `pipewire` (`pw-record`, `pw-play`), Moonshine with ONNX Runtime or `superwhisper` for local recognition, `bubblewrap` (`bwrap`) for kernel worker & PDF sandboxing
 - **Recommended optional tools:** `passt` (`/usr/bin/pasta` for worker host-loopback network isolation), `poppler` (`pdftotext` for sandboxed PDF snippet indexing), `espeak-ng` (Kokoro phonemization), `wl-clipboard`, `grim`, `brightnessctl`, `nodejs` (JS/QML test suites)
 
-The installer uses `jq` and `sha256sum` to package the shell plugin.
+The installer uses `jq`, `sha256sum` and `flock`. Install the Arch packages `jq`, `coreutils`, `util-linux` and `espeak-ng` alongside the build and audio dependencies.
 
 ### Option 1: Automated Installer (`./install.sh`)
 
 ```bash
-git clone https://github.com/orcawhisperer/orca.git
-cd orca
+# Start in the root of this checkout or the extracted candidate source.
+# A fresh clone of the public repository may contain different code.
+test -f review/ASSISTANT_IMPLEMENTATION.md && test -f Cargo.lock
 
 # Build release binaries, install to ~/.local/bin, sync the 3-tab Omarchy shell plugin,
 # scaffold ~/.config/orca/config.toml (without overwriting existing config),
@@ -107,6 +94,12 @@ cd orca
 #   ./install.sh --no-enable           # Skip service activation and desktop refresh
 ```
 
+After installation, run `orca-ctl doctor --live`, then `orca-ctl test-voice`. You should hear the time through the selected output device. These checks require no microphone input or paid request. If you have eSpeak NG, Orca can speak before the neural voice files arrive. For local recognition and a higher quality voice, install ONNX Runtime and run `orca-ctl download-models --asr --kokoro`. Restart the service with `systemctl --user restart orcad.service` when idle.
+
+**Upgrades.** `CARGO_TARGET_DIR` controls both the build and `--skip-build` source. The installer preserves existing configuration. Review new defaults in [config.example.toml](config.example.toml), particularly recording and storage options. During an automatic update, the installer checks a running systemd service for work or timers before replacing files. Finish outstanding work and retry if deferred. Keep Orca idle throughout the swap. `--no-enable` skips service checks and activation, so choose a safe restart time yourself. Earlier releases lose countdowns on exit.
+
+**Rollback.** Keep the previous checkout and its matching build. When idle, back up your settings and state with the daemon stopped. To revert, install from that checkout with the corresponding binaries, reload the service manager and start Orca. A failed file swap attempts to restore the old installation. Later failures in browser registration or service activation require separate repair. An older daemon may ignore new settings and stored timers.
+
 On an active Hyprland desktop the installer checks which UI the shell loaded. If the installed version is missing, it asks the shell to reload plugins once and checks again. Run `orca-ctl doctor --live` to verify the daemon, voice glow and browser connection.
 
 To remove Orca cleanly while preserving `~/.config/orca` and `~/.local/state/orca` (add `--purge-data` to delete user config/state as well):
@@ -118,7 +111,7 @@ To remove Orca cleanly while preserving `~/.config/orca` and `~/.local/state/orc
 ### Option 2: Manual Build & Install
 
 ```bash
-cargo build --release
+CARGO_TARGET_DIR=target cargo build --release --workspace --bins --locked
 install -Dm755 target/release/orcad ~/.local/bin/orcad
 install -Dm755 target/release/orca-ctl ~/.local/bin/orca-ctl
 install -Dm755 target/release/orca-browser-host ~/.local/bin/orca-browser-host
@@ -144,33 +137,25 @@ On first setup, enable Orca in the Omarchy bar settings or run `omarchy bar put 
 
 ### Option 3: Arch Linux / Omarchy Package (`PKGBUILD`)
 
-An Arch Linux `PKGBUILD` is included at [`packaging/PKGBUILD`](packaging/PKGBUILD) (`aarch64` and `x86_64`, installs binaries to `/usr/bin/`, systemd user unit to `/usr/lib/systemd/user/orcad.service`, and plugin/config templates to `/usr/share/orca/`).
+The [package recipe](packaging/PKGBUILD) fetches a published tag. For this unpublished candidate, build from the checkout as above. Before producing a package, point the recipe at a matching source archive and replace `SKIP` with its verified checksum. Keep the binaries, shell plugin, host and browser extension from the same build.
 
 ---
 
 ## Configuration
 
-Create private (`0700`) directories and put your chosen brain API key(s) in a `0600` environment file (never committed or passed in URLs). Write **one plain `KEY=value` per line with NO `export` prefix** (`systemd EnvironmentFile` rejects `export` lines and writes the rejected line, including the key, to the system journal):
+For eligible Gemini development, keep the key in a file that only your account can read. Add this line **inside your existing** `[gemini]` section in `~/.config/orca/config.toml`.
 
-```bash
-mkdir -p -m 700 ~/.config/orca ~/.local/state/orca
-mkdir -p ~/.local/share/orca/models
-cp config.example.toml ~/.config/orca/config.toml
-
-# Plain KEY=value only (NO `export` prefix; use `>>` so existing keys are preserved):
-# Set GEMINI_API_KEY (default brain, also powers the fast Decisions turn gate):
-printf 'GEMINI_API_KEY=your-key-here\n' >> ~/.config/orca/env
-# Append Anthropic Claude with `>>` so GEMINI_API_KEY is preserved
-# (use a workspace-scoped API key for least privilege — never an org-level key):
-# printf 'ANTHROPIC_API_KEY=your-workspace-scoped-key\n' >> ~/.config/orca/env
-# Append OpenAI with `>>` so GEMINI_API_KEY is preserved:
-# printf 'OPENAI_API_KEY=your-key-here\n' >> ~/.config/orca/env
-chmod 600 ~/.config/orca/env
+```toml
+api_key_file = "~/.config/orca/gemini.key"
 ```
+
+Use one key on a single line with no variable name. Use permission `0600` or `0400` on a regular file and `0700` on the directory. Symlinks are refused. A `GEMINI_API_KEY` environment variable takes precedence. Restart the daemon after a key change. Leave the key off the command line and out of source control.
+
+For environment-based configuration, use a private `~/.config/orca/env` file (`0600`). Edit it directly. Use one plain `KEY=value` per line with no `export` prefix. The service manager may log a rejected line, including the secret. Configure only the providers you plan to use.
 
 ### Choosing Your Brain Provider (`[brain]`)
 
-By default Orca uses **Gemini** (`gemini-3.5-flash-lite`) and inherits `[gemini]` settings automatically. To switch brains, add a `[brain]` section to `~/.config/orca/config.toml`:
+By default Orca uses **Gemini** (`gemini-3.5-flash-lite`) and inherits `[gemini]` settings automatically. To switch providers, edit or add a single `[brain]` section in `~/.config/orca/config.toml`:
 
 ```toml
 # Anthropic Claude 5.5 (reads ANTHROPIC_API_KEY; use a workspace-scoped API key for least privilege):
@@ -192,7 +177,7 @@ model = "claude-haiku-5-5"          # fast voice default; also "claude-sonnet-5-
 # api_key = "ollama"
 ```
 
-Keep `GEMINI_API_KEY` in `~/.config/orca/env` alongside Claude or OpenAI (append additional keys with `>>` rather than `>`) so Orca's optional 230 ms `gemini-decision-1` turn gate stays active. You can also switch brains live without restarting `orcad` from the Drawer's **System** tab or with `orca-ctl brain status|list|set <provider> <model>` (zero API keys are exposed to QML, and `[brain]` is persisted atomically). Run `orca-ctl doctor` anytime to validate your config and `~/.config/orca/env` formatting/permissions safely without printing secrets.
+Switch models in **System** or with `orca-ctl brain set <provider> <model>`. Use `orca-ctl brain status` to inspect the selection. `orca-ctl doctor` checks configuration and permissions. A configured key alone does not verify a provider request.
 
 ### Presence & Audio Preferences
 
@@ -228,7 +213,19 @@ orca-ctl usage --card
 
 In Hybrid or Local mode, hold the talk key and ask “Could you tell me the time?” Release the key to hear the answer. Try “Set a five-minute timer” and “Cancel the timer”. These commands work without a model key. Press Escape to interrupt a request, including while Orca is transcribing it.
 
+By default, press again for each reply. To go hands-free, turn **Conversation** on in the drawer or run `orca-ctl duplex on` and start a voice turn. **Speak to interrupt** means the interruption microphone is active. If the pill says **Speaking · Mic on**, use Escape or a new press to interrupt. Run `orca-ctl duplex off` to end continuous listening. Wake-word detection has a separate switch.
+
+To allow a short listening window after questions with Conversation off, explicitly set `auto_followup_on_question = true` in `[duplex]` and restart Orca. Existing installations may already have this enabled. Look for **Your turn**. Escape closes the window. Cloud push-to-talk stays single-turn when Conversation is off. Typed `orca-ctl ask` responses can play aloud without starting a microphone.
+
 With files indexed, try “Find my resume”. If several files match, say “Open the second one” within 20 seconds. Orca checks the selection against the same list, opens at most one file and clears the selection. If the list expires, search again.
+
+### Try a follow-up
+
+With Hybrid push-to-talk, ask “Which color is more common in a bag with nine blue beads and four green ones? Just the color.” Ask for the time, then “Why?” and “In Spanish.” The clock check leaves the conversation in place. A short language switch refers to the most recent eligible answer. Results based on private data or untrusted tools may be omitted. Use `orca-ctl new-topic` for a clean start.
+
+For two whole numbers, try “What is seven times six?”, “Plus eight” and “Show your work.” These examples run on the device in Hybrid, Local and typed chat. The calculator keeps one result for up to a minute, including exact fractions. A clock check preserves it. Escape, a missed recording, another topic or a mode switch clears it. Word problems and unsupported expressions can go to the configured model. Voice in Cloud mode goes to Live first.
+
+The Local preset for `ollama/qwen3:8b` asks for a faster response on ordinary chat. Quantitative dialogue and tool requests can still take considerably longer. To use the server’s default reasoning settings for all questions, set `local_fast_answers = false` under `[runtime]`.
 
 ### Stay with one task
 
@@ -276,7 +273,7 @@ The [local test guide](review/LOCAL_TEST.md) covers microphone interruption, cop
 
 ### Local `$0` Voice Routines (`~/.config/orca/routines.toml`)
 
-Define instant multi-step voice macros in `~/.config/orca/routines.toml` (`chmod 600`). Orca watches the file by mtime and executes validated safe steps sequentially in `<20 ms` at `$0` before Tier-0 or your cloud brain:
+Save local routines in `~/.config/orca/routines.toml` and set permissions with `chmod 600 ~/.config/orca/routines.toml`. Built-in commands such as Stop and mode changes take priority. Give each routine a unique trigger. If two routines share a phrase, Orca waits for a more specific request. Use `orca-ctl routines list` to inspect them or `orca-ctl routines run focus_mode` to choose one by name.
 
 ```toml
 [[routines]]
@@ -286,14 +283,19 @@ reply = "Focus mode ready."
 
 [[routines.steps]]
 tool = "dnd_toggle"
-args = {}
+args = { state = "on" }
 
 [[routines.steps]]
 tool = "brightness_adjust"
 args = { value = "70%" }
 ```
 
-Only 18 allowlisted safe local desktop tools (`ROUTINE_ALLOWED_TOOLS`, up to 6 steps, zero `sh -c`, zero destructive/cloud/clipboard/browser/memory/delegation actions) are accepted; symlinked or invalid routine files are rejected fail-closed.
+Orca validates all steps first, then runs them in order. A failure stops later steps. Stop or a mode change cancels the remaining work, including for a routine started from the CLI. Completed changes stay in place. Check **Recent** before retrying. A custom reply runs only after all steps succeed. App launch commands confirm the launch request, so avoid replies that promise an app is ready.
+
+Each routine can have up to six steps selected from the 17 entries in `ROUTINE_ALLOWED_TOOLS`. Orca rejects invalid files and symlinks. Routines cannot run shell commands, send requests to a model, use the clipboard, control a browser, edit memories or start remote jobs.
+
+**Upgrading routines** · Remove `mic_mute_toggle` from old routines. Microphone changes need a direct request. For Do Not Disturb and Night Light, set `state` to `"on"` or `"off"` if repeated requests should leave the setting in place. Existing steps with `args = {}` still toggle.
+
 
 ---
 
@@ -308,9 +310,9 @@ hyprctl reload && hyprctl configerrors
 Conflict-free voice controls configured by `hypr/bindings.snippet.lua`:
 
 - **Hold `Super + Alt + Space`** — Push-to-Talk (hold to talk, release to send; starts capture at `t = 0 ms`, leaves `Super` + window shortcuts, `Ctrl + Space`, and Superwhisper bindings untouched; accidental taps `< 120 ms` [`audio.min_ptt_duration_ms`] are silently discarded).
-- **Press `Super + Shift + Alt + Space`** — Toggle Listen (starts listening with `<2 ms` barge-in if Orca is speaking; press again to stop and send).
+- **Press `Super + Shift + Alt + Space`** to interrupt playback and start listening. Press again to stop and send.
 - **Press `Escape`** — Dynamic `orca_active` submap cancel (bound **only** while Orca is actively listening or speaking via `hyprland_escape_submap = "orca_active"`). Aborts recording without transcribing or cancels speech/LLM turns immediately; when Orca is idle, `Escape` is 100% untouched in Vim and apps.
-- **Press `Super + Shift + Alt + O`** — Toggle local `"Hey Orca"` wake-word listener.
+- **Press `Super + Shift + Alt + O`** — Toggle the configured local [wake listener](#optional-hands-free-listening).
 
 ---
 
@@ -343,6 +345,8 @@ orca-ctl files reindex
 
 # Personal memory, hybrid episodic recall, OS entity graph, routines & timers
 orca-ctl memory list [--query <text>]
+printf '%s\n' 'Which device do I use at work?' | orca-ctl memory search
+# The search stays local. View possible matches before using a fact in one answer.
 orca-ctl memory add [--category <cat>] [--pin] "<fact or preference>"
 orca-ctl memory forget <id-or-query>
 orca-ctl memory recall [--no-turns] [-n <limit>] "<query>"
@@ -380,22 +384,28 @@ For the complete threat model, security invariants, and vulnerability disclosure
 ### Local vs. Cloud Data Boundary
 
 - **On-device processing** includes PipeWire capture, Superwhisper offline ASR, Silero VAD / openWakeWord inference, Kokoro-82M / Piper neural TTS, Local `$0` Routines, Tier-0 exact commands, SQLite WAL telemetry & file index (`ledger.db`, `file_index.db`), `bwrap` `pdftotext` extraction, temporal OS entity graph, personal memory storage, and optional `bge-small-en-v1.5` INT8 ONNX embeddings.
-- **Cloud voice** sends microphone audio to Gemini Live, including commands that could run locally in another mode. Connection setup can begin while you speak. The background connection sends the system prompt and tool declarations. Orca attaches live desktop context and audio when the session starts. With Conversation off, a wake request can open a brief reply window when Orca asks a question or you request help planning something. The pill shows **Your turn**. The default window is eight seconds. Press Escape to close it, or set `[duplex].auto_followup_on_question = false` to disable automatic wake follow-ups. Push-to-talk in Cloud remains single-turn with Conversation off.
+- **Cloud voice** sends push-to-talk, Conversation and full-access wake audio to Gemini Live, including commands that could run locally in another mode. Connection setup can begin while you speak. The background connection sends the system prompt and tool declarations. Orca attaches live desktop context and audio when the session starts. If you enable `[duplex].auto_followup_on_question`, a full-access wake request can open a brief reply window after a question or a request for help planning something. The default window lasts eight seconds. Press Escape to close it.
 - **Hybrid** sends the following information to your configured model when no local command or routine matches.
   1. Your spoken/typed transcript and bounded active discourse thread window (`max_history_turns`, auto-expired after `thread_idle_secs = 120`).
-  2. Minimal desktop context by default: `active_workspace`, `active_window_class`, and deduplicated `open_apps` class names (never window titles unless you opt into `send_window_title = true`, which wraps titles in `<untrusted_window_title>` delimiters).
-  3. Grounding tool outputs only when explicitly requested during a turn.
-- **Provider privacy posture:** OpenAI runs through the stateless Responses API with `store: false`; Anthropic commercial API requests are not used for model training by default; and local `openai_compatible` servers (such as Ollama or LM Studio) keep prompts on your machine. If you use **Gemini**, choose a Paid Tier key (see below).
-- **Proactive crash triage (opt-out via `[events].crash_triage_enabled = false`):** Scrubs host/user/command-line metadata before scoring `systemd-coredump` events with `gemini-decision-1` (when configured) and never launches paid diagnosis jobs automatically.
+  2. Requested tool outputs. For desktop tasks, the app and workspace context is opt-in via `send_open_apps`. Window titles have a separate `send_window_title` switch. A delegation request can include recent job context.
+- **Local** uses a loopback inference endpoint. Check how that server is configured. Switching modes blocks new delegated runs. A previously started job may still use the network. Stop it in Activity or say “Stop the background job” if only one is active.
+- **Crash triage** is opt-in with `[events].crash_triage_enabled = true`. Enabling Decisions as well can send sanitized crash details to Gemini.
 
-### Gemini API Free Tier vs. Paid Tier Terms
+### What Orca keeps
 
-| Tier | Billing | Data Retention & Model Improvement / Human Review |
-| --- | --- | --- |
-| **Free Tier** (Google AI Studio without billing) | Free | Google may log prompts, desktop metadata, tool outputs, and responses, and may use them — including human review — to improve Google products and models. |
-| **Paid Tier** (billing-enabled Google Cloud / Gemini API project) | Pay-as-you-go | Under Google's Paid Services terms, API prompts and responses are **not** used to train or improve Google models and are only retained transiently for abuse monitoring. |
+A fresh install keeps turn receipts for 30 days, including route, outcome, tool names, usage and latency. The live pill can show your current question and answer. Set `[ledger].save_turn_text = true` to keep ordinary requests, replies and tool details in local history and search. `privacy_mode = true` overrides this preference, limits the details shown and disables screen inspection and automatic memory context. Changing those settings leaves existing records subject to their retention period. `orca-ctl purge` removes eligible turns and settled job records. It keeps saved facts, active jobs and work awaiting review. With retained text, type “Search my chat history for Copper” and choose **View result** in **Now**. See [chat search and reminders](review/ASSISTANT_GUIDE.md#look-up-an-earlier-conversation) for the limits.
 
-For a desktop voice assistant, **use a Paid Tier Gemini API key** and enable `[ledger].privacy_mode = true` (which redacts clipboard payloads in SQLite, blocks `screen_inspect`, suppresses `<user_memory>` and episodic turn recall injection and sensitive Glance/Drawer cards, and strips sensitive reflex candidates) when handling sensitive data.
+**One temporary note.** Type “For this chat, remember that my pickup label is JuniperSC.” Read or forget it from **Now**. The buttons fill the request box for review. In Hybrid or Local, you can also say “Read my chat note” or “Forget my chat note.” This is an explicit local lookup. The note is excluded from automatic context. It expires after at most two minutes, even if read. A new topic, restart or mode change clears it. Choose Hybrid or Local before dictating private material. Live transmits audio before it can classify the request.
+
+**Saved memories are separate.** Ask “Remember that I prefer short answers”, then review or correct the saved fact in **Now**. Saved facts can inform a local model. Sharing a fact for a remote answer requires reviewing the selected text and question. A new topic clears temporary conversation context. It does not delete saved facts. Timers, jobs, the file index and files you create have their own storage.
+
+**Automatic context in Local.** Under `[runtime]`, `local_memory = "pinned"` allows pinned facts to accompany ordinary questions sent to your local model even when the subject differs. Choose `"off"` for explicit requests only. Choose `"relevant"` to add matching unpinned facts and, when enabled, project information. Hybrid, Cloud and privacy mode disable automatic saved memory. Check the effective setting in `orca-ctl status`. Make sure you trust the local model server with that data. Credential labels can be detected in some memory commands. Never rely on this filter to protect secrets in ordinary speech or free text.
+
+**Temporary drafts.** Use **Open draft** to check names, quantities and deadlines. After a successful model edit, **Undo AI edit** can restore the previous draft while it is still available. A manual edit, a new source or expiry can remove that option. Copying may leave a separate copy in your clipboard history. See the [walkthrough](review/ASSISTANT_GUIDE.md#draft-from-a-note).
+
+### Gemini use and data handling
+
+Check [Google's current terms](https://aistudio.google.com/docs/terms) before connecting a desktop. Google restricts this API to eligible adult developers for professional or business use. Regional restrictions apply. Check both the intended audience and the project billing status. Unpaid data can be used for product improvement and reviewed by people. Paid service terms limit that use, with some logging for abuse prevention. Do not assume that using an API key establishes billing or permits consumer distribution.
 
 ### Core Defense-in-Depth Controls
 
@@ -410,11 +420,34 @@ For a desktop voice assistant, **use a Paid Tier Gemini API key** and enable `[l
 
 `orcad` starts cleanly and runs push-to-talk + Tier-0 + local FTS5 file search + your configured brain even before ONNX models are downloaded. Place models in `~/.local/share/orca/models/` or install via `orca-ctl download-models`. ONNX Runtime (`libonnxruntime.so`) is auto-discovered in priority order: `ORT_DYLIB_PATH` / explicit `ort_dylib_path` -> `/usr/lib/libonnxruntime.so` -> `~/.local/share/orca/lib/libonnxruntime.so` -> `/opt/superwhisper/lib/libonnxruntime.so`.
 
-- **Local Speech-to-Text (opt-in, `0 MiB` idle RAM):** `orca-ctl download-models --asr` downloads `encoder_model_quantized.onnx`, `decoder_model_merged_quantized.onnx`, and `tokenizer.json` (Moonshine Base INT8 ONNX, ~76 MB) into `~/.local/share/orca/models/asr/` for fast resident local STT with automatic `idle_unload_secs = 300` unloading and `superwhisper` fallback.
-- **Semantic Embeddings (opt-in, `0 MiB` idle RAM):** `orca-ctl download-models --embed` downloads `bge-small-en-v1.5-int8.onnx` + `bge-small-en-v1.5-vocab.txt` for hybrid FTS5 + dense cosine Reciprocal Rank Fusion over indexed files and memories. Auto-unloads after `idle_unload_secs = 300`.
-- **Wake Word (opt-in, off by default):** `silero_vad.onnx`, `melspectrogram.onnx`, `embedding_model.onnx`, and `hey_orca.onnx` (no silent fallback unless `fallback_wake_model` is explicitly set).
+- **Local Speech-to-Text (opt-in):** `orca-ctl download-models --asr` downloads `encoder_model_quantized.onnx`, `decoder_model_merged_quantized.onnx`, and `tokenizer.json` (Moonshine Base INT8 ONNX, ~64 MiB) into `~/.local/share/orca/models/asr/` for fast resident local STT with automatic `idle_unload_secs = 300` unloading and `superwhisper` fallback.
+- **Semantic Embeddings (opt-in):** `orca-ctl download-models --embed` downloads `bge-small-en-v1.5-int8.onnx` + `bge-small-en-v1.5-vocab.txt` for hybrid FTS5 + dense cosine Reciprocal Rank Fusion over indexed files and memories. Auto-unloads after `idle_unload_secs = 300`.
+- **Wake word** is off by default. See [Optional hands-free listening](#optional-hands-free-listening) before enabling it.
 - **Kokoro-82M TTS:** `kokoro-v1.0.onnx` (FP32 recommended; auto-falls back to `kokoro-v1.0.int8.onnx`) + `voices-v1.0.bin`. Install `espeak-ng` for best phonemization.
 - **Piper Fallback TTS:** Install `piper` and place `en_US-lessac-medium.onnx` (+ `.json`) in `~/.local/share/orca/models/`.
+
+Session unloading releases the engine. The allocator and runtime can retain memory. To check installed model files against the pinned sizes and SHA-256 digests, use `orca-ctl download-models --verify`. Add model flags to require specific groups. Custom models can appear as unverified. The downloader preserves existing files on failure.
+
+### Optional hands-free listening
+
+Start with push-to-talk. Wake words can be triggered by nearby people or playback. Anyone within earshot can say the phrase. Keep wake off in shared spaces and for sensitive work.
+
+1. Check the [upstream pretrained model license](https://github.com/dscripka/openWakeWord#license) before using the downloadable “Hey Jarvis” classifier. The pretrained models are licensed under CC BY-NC-SA 4.0. Run `orca-ctl download-models --wake --asr` and then `orca-ctl download-models --verify --wake --asr`. This installs the classifier, its supporting models and Moonshine. It leaves the microphone setting unchanged.
+2. Edit the existing `[wake]` section in `~/.config/orca/config.toml`. Choose `wake_model = "hey_jarvis_v0.1.onnx"` and `threshold = 0.50` as a starting point. Keep `enabled = false` to opt in each session. The default name `hey_orca.onnx` refers to a custom classifier you must supply. There is no automatic switch to a different wake phrase.
+3. When idle, run `systemctl --user restart orcad`, check `orca-ctl status`, then run `orca-ctl wake on`. Try “Hey Jarvis, what time is it?” and check the answer. Use `orca-ctl wake off` to stop listening. Escape cancels the current request.
+
+**Choose what the wake phrase can do.** This also applies when upgrading an existing installation.
+
+| Setting under `[wake]` | After you turn on listening |
+| --- | --- |
+| `full_assistant = false` (default) | Moonshine handles time and date questions locally in every mode. Other requests get a reminder to use the talk key or type. This path skips the external recognizer, model provider, screen context, routines, saved facts and actions. |
+| `full_assistant = true` | A wake command has the assistant capabilities of the current mode. Hybrid can send text and tool results to the configured provider. Cloud can send recorded audio, including part of the phrase, to Gemini Live. Anyone or anything that triggers the mic could initiate actions. |
+
+For full hands-free use in a private room, set `full_assistant = true`, restart `orcad` while idle, verify the access label in **System** and turn on listening. Try a five-minute timer, check it with `orca-ctl timers list` and cancel it. Set the flag back to `false` and restart to return to clock access. Turning the listener off immediately stops waiting for new requests. Use Escape to stop a request already in progress. Changing runtime mode or toggling listening cannot grant full access.
+
+Wake detection pauses during an active request. To interrupt, use Escape or the talk key, or speak when the Conversation indicator invites it. A bare wake can still collect one question. The optional automatic follow-up setting applies to full access.
+
+The downloadable classifier checks the phrase using local Moonshine. It uses up to 1.6 seconds of preceding audio and a short continuation to recheck ambiguous names or earlier speech. The extra context for this check stays in memory. Custom classifiers rely on their own detection and voice activity checks. Similar names, nearby people, TV audio and recordings can still trigger a chime, a listening indicator or a reply. A wake phrase cannot prove who is speaking.
 
 ---
 

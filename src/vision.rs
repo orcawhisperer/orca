@@ -15,6 +15,8 @@
 //!   `<untrusted_web_content source="google_search">...</untrusted_web_content>` delimiters with
 //!   `<`/`>` escaped to prevent tag breakout.
 
+pub(crate) mod visibility;
+
 use std::fs::{self, File};
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -35,6 +37,7 @@ use crate::brain::{
     BrainProvider, BrainVisionRequest, BrainWebSearchRequest, MAX_HTTP_RESPONSE_BYTES,
 };
 pub use crate::codec::encode_base64;
+use crate::context::{FocusTarget, FOCUS_CHANGED};
 use crate::fs_safe;
 use crate::tool_policy::is_valid_monitor_connector;
 pub use crate::tool_policy::{
@@ -326,7 +329,13 @@ pub fn parse_active_window_geometry(raw_json: &str) -> Option<WindowGeometry> {
     let w = size[0].as_i64()?;
     let h = size[1].as_i64()?;
 
-    if w <= 0 || h <= 0 || w > 16_384 || h > 16_384 || x.abs() > 65_536 || y.abs() > 65_536 {
+    if w <= 0
+        || h <= 0
+        || w > 16_384
+        || h > 16_384
+        || x.unsigned_abs() > 65_536
+        || y.unsigned_abs() > 65_536
+    {
         return None;
     }
 
@@ -559,7 +568,26 @@ async fn run_cmd(
     ))
 }
 
-async fn capture_screen_png_bytes(target: ScreenTarget) -> Result<(Vec<u8>, &'static str), String> {
+async fn capture_screen_png_bytes(
+    target: ScreenTarget,
+    focus: Option<&FocusTarget>,
+    cancel: &CancellationToken,
+) -> Result<(Vec<u8>, &'static str), String> {
+    if cancel.is_cancelled() {
+        return Err("Cancelled.".into());
+    }
+    let initial;
+    let focus = match focus {
+        Some(bound) => bound,
+        None => {
+            initial = FocusTarget::capture().await;
+            &initial
+        }
+    };
+    if !focus.current().await {
+        return Err(FOCUS_CHANGED.into());
+    }
+
     let dir = runtime_orca_dir();
     let capture_id = uuid::Uuid::new_v4();
     let raw_guard =
@@ -581,19 +609,10 @@ async fn capture_screen_png_bytes(target: ScreenTarget) -> Result<(Vec<u8>, &'st
 
     let effective_target = match target {
         ScreenTarget::ActiveWindow => {
-            let (win_ok, win_json, _) =
-                run_cmd("hyprctl", &["activewindow", "-j"], HYPR_PROBE_TIMEOUT).await?;
-            let geom = if win_ok {
-                parse_active_window_geometry(&win_json)
-            } else {
-                None
-            };
-            let Some(geom) = geom else {
-                return Err(
-                    "No active window is focused to inspect. Ask to inspect the full monitor if you want a full-screen capture."
-                        .to_string(),
-                );
-            };
+            let geom = visibility::checked_crop(focus).await?;
+            if cancel.is_cancelled() {
+                return Err("Cancelled.".into());
+            }
             let geom_arg = geom.to_grim_arg();
             let (ok, stdout, stderr) = run_cmd(
                 "grim",
@@ -614,19 +633,26 @@ async fn capture_screen_png_bytes(target: ScreenTarget) -> Result<(Vec<u8>, &'st
             "active_window"
         }
         ScreenTarget::Monitor => {
-            let focused_monitor = run_cmd("hyprctl", &["monitors", "-j"], HYPR_PROBE_TIMEOUT)
-                .await
-                .ok()
-                .filter(|(ok, _, _)| *ok)
-                .and_then(|(_, stdout, _)| parse_focused_monitor_name(&stdout))
-                .filter(|m| is_valid_monitor_connector(m))
-                .ok_or_else(|| {
-                    "Could not determine a valid focused monitor to capture.".to_string()
-                })?;
+            let (ok, raw, _) = run_cmd("hyprctl", &["monitors", "-j"], HYPR_PROBE_TIMEOUT).await?;
+            let monitor = focus.monitor().ok_or(FOCUS_CHANGED)?;
+            let displays: Vec<Value> = serde_json::from_str(&raw).map_err(|_| FOCUS_CHANGED)?;
+            let focused_monitor = displays
+                .iter()
+                .find(|m| {
+                    ok && m["focused"].as_bool() == Some(true)
+                        && m["disabled"].as_bool() != Some(true)
+                        && m["id"].as_i64() == Some(monitor)
+                })
+                .and_then(|m| m["name"].as_str())
+                .filter(|name| is_valid_monitor_connector(name))
+                .ok_or(FOCUS_CHANGED)?;
+            if cancel.is_cancelled() {
+                return Err("Cancelled.".into());
+            }
 
             let (ok, stdout, stderr) = run_cmd(
                 "grim",
-                &["-o", &focused_monitor, raw_path_str],
+                &["-o", focused_monitor, raw_path_str],
                 CAPTURE_CMD_TIMEOUT,
             )
             .await?;
@@ -688,6 +714,13 @@ async fn capture_screen_png_bytes(target: ScreenTarget) -> Result<(Vec<u8>, &'st
         ));
     }
 
+    if target == ScreenTarget::ActiveWindow {
+        visibility::checked_crop(focus).await?;
+    }
+    // Drop private files and bytes rather than disclosing a stale crop.
+    if !focus.current().await || cancel.is_cancelled() {
+        return Err(FOCUS_CHANGED.into());
+    }
     Ok((png_bytes, effective_target))
 }
 
@@ -775,6 +808,23 @@ pub async fn exec_screen_inspect(
     gemini_cfg: &GeminiConfig,
     privacy_mode: bool,
 ) -> ActionOutcome {
+    exec_screen_inspect_bound(
+        args,
+        gemini_cfg,
+        privacy_mode,
+        &CancellationToken::new(),
+        None,
+    )
+    .await
+}
+
+pub(crate) async fn exec_screen_inspect_bound(
+    args: &Value,
+    gemini_cfg: &GeminiConfig,
+    privacy_mode: bool,
+    cancel: &CancellationToken,
+    focus: Option<&FocusTarget>,
+) -> ActionOutcome {
     if privacy_mode {
         return Err("Screen inspection is disabled while privacy mode is enabled.".to_string());
     }
@@ -785,7 +835,7 @@ pub async fn exec_screen_inspect(
     // Verify API key is present BEFORE capturing pixels to disk.
     let _ = api_key_header_from_config(gemini_cfg)?;
 
-    let (png_bytes, effective_target) = capture_screen_png_bytes(target).await?;
+    let (png_bytes, effective_target) = capture_screen_png_bytes(target, focus, cancel).await?;
     inspect_png_bytes_with_gemini(
         &png_bytes,
         effective_target,
@@ -874,6 +924,16 @@ pub async fn exec_screen_inspect_with_provider(
     privacy_mode: bool,
     cancel: &CancellationToken,
 ) -> ActionOutcome {
+    exec_screen_inspect_with_provider_bound(args, brain, privacy_mode, cancel, None).await
+}
+
+pub(crate) async fn exec_screen_inspect_with_provider_bound(
+    args: &Value,
+    brain: &dyn BrainProvider,
+    privacy_mode: bool,
+    cancel: &CancellationToken,
+    focus: Option<&FocusTarget>,
+) -> ActionOutcome {
     if privacy_mode {
         return Err("Screen inspection is disabled while privacy mode is enabled.".to_string());
     }
@@ -889,7 +949,7 @@ pub async fn exec_screen_inspect_with_provider(
         return Err(BrainError::MissingApiKey.to_string());
     }
 
-    let (png_bytes, effective_target) = capture_screen_png_bytes(target).await?;
+    let (png_bytes, effective_target) = capture_screen_png_bytes(target, focus, cancel).await?;
     inspect_png_bytes_with_provider(
         &png_bytes,
         effective_target,

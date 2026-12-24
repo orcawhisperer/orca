@@ -299,7 +299,9 @@ pub enum EndpointStep {
     Continue,
     /// Silence exceeded `followup_listen_timeout_ms` before speech onset.
     TimedOut,
-    /// Utterance finished (trailing silence reached or max utterance duration capped).
+    /// Utterance exceeded the recording budget before trailing silence.
+    LimitReached,
+    /// Utterance finished with a trailing silence endpoint.
     Complete(Vec<i16>),
 }
 
@@ -459,14 +461,15 @@ impl FollowupEndpointMachine {
                 self.recorded_samples.extend_from_slice(frame);
                 self.budget.observe_frame(vad_prob >= self.vad_threshold);
 
-                if self.budget.should_endpoint()
-                    || self.recorded_samples.len() >= self.max_recording_samples
-                {
+                if self.budget.should_endpoint() {
                     self.last_completed_speech_ms = self.budget.active_speech_ms();
                     self.last_completed_pauses = self.budget.internal_pause_count();
                     self.last_completed_sample_count = self.recorded_samples.len();
                     let samples = std::mem::take(&mut self.recorded_samples);
                     EndpointStep::Complete(samples)
+                } else if self.recorded_samples.len() >= self.max_recording_samples {
+                    self.recorded_samples.clear();
+                    EndpointStep::LimitReached
                 } else {
                     EndpointStep::Continue
                 }
@@ -934,6 +937,7 @@ async fn run_live_continuation_task(
             _ = tokio::time::sleep_until(active_deadline) => {
                 match state {
                     ContState::Recording { .. } => {
+                        stop_token.cancel();
                         warn!("Live continuation capture stalled or hit max wall cap; aborting cleanly");
                         if let Some(reply) = pending_reply.take() {
                             let _ = reply.send(ContinuationOutcome::Cancelled);
@@ -945,6 +949,7 @@ async fn run_live_continuation_task(
                         }
                     }
                     ContState::ReadyToDeliver { .. } => {
+                        stop_token.cancel();
                         if let Some(reply) = pending_reply.take() {
                             let _ = reply.send(ContinuationOutcome::Cancelled);
                         }
@@ -974,9 +979,10 @@ async fn run_live_continuation_task(
                                 if is_speech {
                                     *consecutive_speech = consecutive_speech.saturating_add(1);
                                     if *consecutive_speech >= onset_frames {
-                                        let mut recorded = pre_roll.snapshot();
-                                        if recorded.len() > remaining_max_samples {
-                                            recorded.truncate(remaining_max_samples);
+                                        let recorded = pre_roll.snapshot();
+                                        if recorded.len() >= remaining_max_samples {
+                                            stop_token.cancel();
+                                            break;
                                         }
                                         let mut budget =
                                             AdaptiveSilenceBudget::new(speech_end_silence_ms)
@@ -1009,13 +1015,12 @@ async fn run_live_continuation_task(
                                 if is_speech {
                                     *speech_frames = speech_frames.saturating_add(1);
                                 }
-                                if budget.should_endpoint()
-                                    || recorded.len() >= remaining_max_samples
-                                {
-                                    let mut completed_pcm = std::mem::take(recorded);
-                                    if completed_pcm.len() > remaining_max_samples {
-                                        completed_pcm.truncate(remaining_max_samples);
-                                    }
+                                if recorded.len() >= remaining_max_samples && !budget.should_endpoint() {
+                                    stop_token.cancel();
+                                    break;
+                                }
+                                if budget.should_endpoint() {
+                                    let completed_pcm = std::mem::take(recorded);
                                     let extra_speech_ms =
                                         (*speech_frames as u64) * VAD_FRAME_MS;
                                     if let Some(reply) = pending_reply.take() {
@@ -1073,8 +1078,9 @@ async fn run_live_continuation_task(
                                     if *next_consecutive_speech >= onset_frames {
                                         let mut merged = std::mem::take(completed_pcm);
                                         merged.extend_from_slice(&next_pre_roll.snapshot());
-                                        if merged.len() > remaining_max_samples {
-                                            merged.truncate(remaining_max_samples);
+                                        if merged.len() >= remaining_max_samples {
+                                            stop_token.cancel();
+                                            break;
                                         }
                                         let prev_frames =
                                             (*extra_speech_ms / VAD_FRAME_MS) as usize;
@@ -1113,28 +1119,14 @@ async fn run_live_continuation_task(
                             }
                             break;
                         }
-                        match &mut state {
-                            ContState::Recording {
-                                recorded,
-                                speech_frames,
-                                ..
-                            } if !recorded.is_empty() && *speech_frames > 0 => {
-                                let completed_pcm = std::mem::take(recorded);
-                                let extra_speech_ms = (*speech_frames as u64) * VAD_FRAME_MS;
-                                if let Some(reply) = pending_reply.take() {
-                                    let _ = reply.send(ContinuationOutcome::Resumed {
-                                        new_pcm: completed_pcm,
-                                        extra_speech_ms,
-                                        can_continue_more: false,
-                                    });
-                                    break;
-                                }
-                                state = ContState::ReadyToDeliver {
-                                    completed_pcm,
-                                    extra_speech_ms,
-                                    next_pre_roll: AudioRingBuffer::new(1),
-                                    next_consecutive_speech: 0,
-                                };
+                        match &state {
+                            // A closed stream is never evidence of trailing silence.
+                            // Persist the fault for ASR even when nobody is waiting yet.
+                            ContState::Recording { .. }
+                            | ContState::Waiting { consecutive_speech: 1.., .. }
+                            | ContState::ReadyToDeliver { next_consecutive_speech: 1.., .. } => {
+                                stop_token.cancel();
+                                break;
                             }
                             ContState::ReadyToDeliver { .. } => {
                                 // Keep completed continuation deliverable until caller polls/closes.
@@ -1392,6 +1384,7 @@ async fn capture_followup_session_inner(
                 }
             }
             EndpointStep::TimedOut => break Ok(FollowupSessionCapture::TimedOut),
+            EndpointStep::LimitReached => break Ok(FollowupSessionCapture::Cancelled),
             EndpointStep::Complete(samples) => {
                 if cancel.is_cancelled() {
                     break Ok(FollowupSessionCapture::Cancelled);
@@ -1762,7 +1755,11 @@ where
             break Ok(BargeInSessionOutcome::Cancelled);
         }
 
-        if let EndpointStep::Complete(samples) = endpoint.push_frame(&frame, vad_prob) {
+        let step = endpoint.push_frame(&frame, vad_prob);
+        if matches!(step, EndpointStep::LimitReached) {
+            break Ok(BargeInSessionOutcome::Cancelled);
+        }
+        if let EndpointStep::Complete(samples) = step {
             if outer_cancel.is_cancelled() || is_blocked() {
                 break Ok(BargeInSessionOutcome::Cancelled);
             }
@@ -2342,9 +2339,57 @@ mod tests {
     }
 
     #[test]
+    fn speech_at_the_capture_limit_is_never_returned_as_complete() {
+        let mut machine =
+            FollowupEndpointMachine::start_already_speaking(tagged_frame(7), 0.5, 300, 64);
+        assert_eq!(
+            machine.push_frame(&tagged_frame(5), 0.9),
+            EndpointStep::Continue
+        );
+        assert_eq!(
+            machine.push_frame(&tagged_frame(5), 0.9),
+            EndpointStep::LimitReached
+        );
+    }
+
+    #[tokio::test]
+    async fn continued_speech_needs_a_real_endpoint_even_if_asr_finishes_late() {
+        let root = std::env::temp_dir().join(format!("orca-cont-{}", Uuid::new_v4()));
+        for count in [6, 60] {
+            let stopped = Arc::new(AtomicBool::new(false));
+            let mut cont = LiveMicContinuation::spawn(ContinuationTaskParams {
+                stream: Box::new(VecFrameSource::new(
+                    vec![speech_frame(12_000.0); count],
+                    Duration::ZERO,
+                    Arc::clone(&stopped),
+                )),
+                detector: VadDetector::rms_fallback(),
+                level_meter: AudioLevelWriter::new(root.join("level")),
+                vad_threshold: 0.5,
+                speech_end_silence_ms: 320,
+                prior_speech_ms: 400,
+                prior_pauses: 0,
+                remaining_max_samples: VAD_FRAME_SAMPLES * 20,
+                stop_token: CancellationToken::new(),
+                is_blocked: Arc::new(|| false),
+                speech_resumed: Arc::new(AtomicBool::new(false)),
+            });
+            tokio::time::timeout(Duration::from_secs(2), cont.finish_task())
+                .await
+                .unwrap();
+            assert!(stopped.load(Ordering::SeqCst));
+            assert!(matches!(
+                cont.wait_or_finish(0).await,
+                ContinuationOutcome::Cancelled
+            ));
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn duplex_config_defaults_match_spec() {
         let cfg = DuplexConfig::default();
-        assert!(cfg.auto_followup_on_question);
+        assert!(!cfg.auto_followup_on_question);
         assert!(!cfg.conversation_mode_default);
         assert_eq!(cfg.followup_listen_timeout_ms, 8_000);
         assert_eq!(cfg.speech_end_silence_ms, 1_050);
@@ -2495,7 +2540,9 @@ mod tests {
                     assert_eq!(idx, 25);
                     completed = Some(samples);
                 }
-                EndpointStep::TimedOut => panic!("unexpected timeout while recording"),
+                EndpointStep::LimitReached | EndpointStep::TimedOut => {
+                    panic!("unexpected timeout while recording")
+                }
             }
         }
         let samples = completed.expect("must emit Complete");

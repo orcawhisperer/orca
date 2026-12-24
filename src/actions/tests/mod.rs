@@ -237,6 +237,7 @@ impl BrowserToolBackend for MockBrowserBackend {
             status: "done".to_string(),
             summary: format!("Completed goal: {goal}"),
             steps: 1,
+            confirmed_actions: vec![crate::browser::ConfirmedBrowserAction::Click],
             decisions_made: 2,
             final_url: Some("https://example.com/next".to_string()),
             final_title: Some("Next".to_string()),

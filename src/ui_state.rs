@@ -2,6 +2,8 @@
 //! RAM-backed audio level RMS meter (`$XDG_RUNTIME_DIR/orca/level`) for Orca's
 //! native `omarchy-shell` presence plugin (`orca.presence`).
 
+pub(crate) mod results;
+
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::Duration;
@@ -68,6 +70,9 @@ pub const MAX_JOB_SUMMARY_CHARS: usize = 240;
 /// invoked sensitive grounding (`read_clipboard`).
 pub const PRIVACY_REDACTED_REPLY: &str = "[redacted in privacy mode]";
 
+/// Fixed retry instruction with no recording content, safe in privacy mode.
+pub const MISSED_SPEECH: &str = "I didn’t catch that. Please repeat the full request.";
+
 /// Default hold duration before `Done` transitions back to `Idle`.
 pub const DONE_HOLD_DURATION: Duration = Duration::from_millis(2500);
 
@@ -94,6 +99,14 @@ pub enum UiPresenceState {
     JobDone,
     Cancelled,
     Error,
+}
+
+/// Only known phrases can reach the shell. Never publish a custom model path.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UiWakePhrase {
+    HeyOrca,
+    HeyJarvis,
 }
 
 /// How the active or recent turn was triggered (UI-facing wire values).
@@ -245,6 +258,20 @@ pub struct UiBrainOption {
     pub available: bool,
 }
 
+/// The only information sent to the passive shell overlay.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub struct UiControlGuide {
+    pub(crate) id: u64,
+    pub(crate) screen: String,
+    pub(crate) screen_width: i32,
+    pub(crate) screen_height: i32,
+    pub(crate) x: i32,
+    pub(crate) y: i32,
+    pub(crate) width: i32,
+    pub(crate) height: i32,
+    pub(crate) expires_at_ms: i64,
+}
+
 /// Full JSON snapshot written atomically to `~/.local/state/orca/ui_state.json` (`0o600`).
 ///
 /// Every field is always serialized (using `null` when absent) so QML consumers can bind
@@ -266,12 +293,25 @@ pub struct UiStateSnapshot {
     pub tts_engine: String,
     pub wake_enabled: bool,
     pub wake_available: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wake_phrase: Option<UiWakePhrase>,
+    #[serde(default)]
+    pub wake_full_assistant: bool,
     pub stats_turns_total: u64,
     pub stats_t0_hit_rate_pct: f64,
     pub stats_p50_ttfa_ms: Option<i64>,
     pub updated_at_ms: i64,
     #[serde(default)]
     pub seq: u64,
+    /// Opaque refresh signal for transient private views. No text, identifiers or approvals.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub draft_epoch: Option<u64>,
+    /// Local, short-lived geometry. No window names, text or accessibility IDs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub control_guide: Option<UiControlGuide>,
+    /// Notify an open memory editor of changes without publishing the list.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_epoch: Option<u64>,
     pub recent_turns: Vec<UiRecentTurn>,
     #[serde(default)]
     pub active_jobs: Vec<UiJobItem>,
@@ -301,10 +341,13 @@ pub struct UiStateSnapshot {
     pub conversation_mode: bool,
     #[serde(default)]
     pub duplex_barge_in_armed: bool,
-    /// This listening or speaking state is backed by a live Cloud input stream.
+    /// This listening or speaking state is backed by a live local or Cloud input stream.
     /// The original trigger alone cannot tell us whether the PTT key is still held.
     #[serde(default)]
     pub live_mic_open: bool,
+    /// Manual capture only. The shell can count down without per-second daemon writes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capture_deadline_ms: Option<i64>,
     #[serde(default)]
     pub awaiting_followup: bool,
     #[serde(default)]
@@ -732,6 +775,9 @@ fn write_snapshot_if_newer(path: &Path, io_lock: &Mutex<u64>, snapshot: &UiState
 /// multi-threaded Tokio runtime (or when opted in via [`Self::with_async_writer`]), bursts
 /// coalesce onto a dedicated `orca-ui-state` writer thread so Tokio worker threads never block.
 pub struct UiStatePublisher {
+    /// Volatile status shared by Live and ordinary turns. Never serialized.
+    pub recent_actions: crate::activity::RecentActions,
+    local_result: results::Results,
     path: PathBuf,
     privacy_mode: bool,
     inner: Mutex<UiStateInner>,
@@ -833,11 +879,16 @@ impl UiStatePublisher {
             },
             wake_enabled,
             wake_available,
+            wake_phrase: None,
+            wake_full_assistant: false,
             stats_turns_total: stats.total_turns,
             stats_t0_hit_rate_pct: hit_rate_pct(&stats),
             stats_p50_ttfa_ms: stats.p50_ttfa_ms,
             updated_at_ms: Utc::now().timestamp_millis(),
             seq: 0,
+            draft_epoch: None,
+            control_guide: None,
+            memory_epoch: None,
             recent_turns,
             active_jobs: Vec::new(),
             recent_jobs: Vec::new(),
@@ -854,6 +905,7 @@ impl UiStatePublisher {
             conversation_mode: false,
             duplex_barge_in_armed: false,
             live_mic_open: false,
+            capture_deadline_ms: None,
             awaiting_followup: false,
             glow_mode,
             brain_provider: None,
@@ -873,6 +925,8 @@ impl UiStatePublisher {
         }
 
         let publisher = Arc::new(Self {
+            recent_actions: Default::default(),
+            local_result: Default::default(),
             path,
             privacy_mode,
             inner: Mutex::new(UiStateInner {
@@ -932,6 +986,31 @@ impl UiStatePublisher {
         } else {
             write_snapshot_if_newer(&self.path, &self.io_lock, &snapshot);
         }
+    }
+
+    /// Mirror the actual resolved classifier, including an explicit fallback.
+    pub fn set_wake_model(&self, active_model: Option<&str>) {
+        self.set_wake_access(active_model, false);
+    }
+
+    pub fn set_wake_access(&self, active_model: Option<&str>, full_assistant: bool) {
+        let phrase = match active_model {
+            Some("hey_orca.onnx") => Some(UiWakePhrase::HeyOrca),
+            Some("hey_jarvis_v0.1.onnx") => Some(UiWakePhrase::HeyJarvis),
+            _ => None,
+        };
+        let snapshot = {
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if inner.snapshot.wake_phrase == phrase
+                && inner.snapshot.wake_full_assistant == full_assistant
+            {
+                return;
+            }
+            inner.snapshot.wake_phrase = phrase;
+            inner.snapshot.wake_full_assistant = full_assistant;
+            commit_snapshot(&mut inner)
+        };
+        self.dispatch_persist(snapshot);
     }
 
     /// Updates `glow_mode` in `ui_state.json` without disturbing the live presence state,
@@ -1117,21 +1196,48 @@ impl UiStatePublisher {
 
     /// Transitions to `Listening` and claims a new generation.
     pub fn set_listening(&self, trigger_mode: UiTriggerMode) -> u64 {
-        self.listen(trigger_mode, None, false)
+        self.listen(trigger_mode, None, false, None, None)
+    }
+
+    /// Starts a press-to-talk or toggle countdown. The actual deadline is enforced by AudioManager.
+    pub fn set_manual_listening(&self, trigger_mode: UiTriggerMode, deadline_ms: i64) -> u64 {
+        self.listen(trigger_mode, None, false, Some(deadline_ms), None)
     }
 
     pub(crate) fn live_listening(&self, trigger_mode: UiTriggerMode, receipt: Option<&str>) -> u64 {
-        self.listen(trigger_mode, receipt, true)
+        self.listen(trigger_mode, receipt, true, None, None)
     }
 
-    fn listen(&self, trigger_mode: UiTriggerMode, receipt: Option<&str>, live: bool) -> u64 {
+    /// A spoken interruption may only replace the speaking turn it heard.
+    /// Zero means that a newer press, cancel or teardown won the race.
+    pub fn interruption_listening(&self, trigger_mode: UiTriggerMode, speaking_gen: u64) -> u64 {
+        self.listen(trigger_mode, None, true, None, Some(speaking_gen))
+    }
+
+    fn listen(
+        &self,
+        trigger_mode: UiTriggerMode,
+        receipt: Option<&str>,
+        live: bool,
+        deadline_ms: Option<i64>,
+        interrupted: Option<u64>,
+    ) -> u64 {
         let (gen, snapshot) = {
             let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(expected) = interrupted {
+                if inner.generation != expected
+                    || inner.snapshot.state != UiPresenceState::Speaking
+                    || !inner.snapshot.live_mic_open
+                {
+                    return 0;
+                }
+            }
             cancel_idle_timer(&mut inner);
             inner.generation += 1;
             clear_transient_fields(&mut inner);
             inner.snapshot.state = UiPresenceState::Listening;
             inner.snapshot.live_mic_open = live;
+            inner.snapshot.capture_deadline_ms = deadline_ms;
             inner.snapshot.reply = sanitize_optional(receipt, MAX_TRANSCRIPT_CHARS);
             inner.snapshot.trigger_mode = Some(trigger_mode);
             let gen = inner.generation;
@@ -1240,7 +1346,8 @@ impl UiStatePublisher {
 
     /// Transitions to (or updates) `Speaking` if `turn_gen` still owns the live UI state.
     pub fn set_speaking(&self, turn_gen: u64, update: SpeakingUpdate<'_>) {
-        self.speaking_with_input(turn_gen, update, false);
+        // Subsequent sentences must not clear a local interruption mic.
+        self.update_speaking(turn_gen, update, None);
     }
 
     pub(crate) fn speaking_with_input(
@@ -1249,6 +1356,10 @@ impl UiStatePublisher {
         update: SpeakingUpdate<'_>,
         live_mic: bool,
     ) {
+        self.update_speaking(turn_gen, update, Some(live_mic));
+    }
+
+    fn update_speaking(&self, turn_gen: u64, update: SpeakingUpdate<'_>, live_mic: Option<bool>) {
         let SpeakingUpdate {
             reply,
             route,
@@ -1263,9 +1374,11 @@ impl UiStatePublisher {
                 return;
             }
             cancel_idle_timer(&mut inner);
+            inner.snapshot.live_mic_open = live_mic.unwrap_or_else(|| {
+                inner.snapshot.state == UiPresenceState::Speaking && inner.snapshot.live_mic_open
+            });
             inner.snapshot.state = UiPresenceState::Speaking;
-            inner.snapshot.live_mic_open = live_mic;
-            if redact_reply && self.privacy_mode {
+            if redact_reply {
                 inner.snapshot.reply = Some(PRIVACY_REDACTED_REPLY.to_string());
             } else if let Some(clean) = sanitize_optional(reply, MAX_REPLY_CHARS) {
                 inner.snapshot.reply = Some(clean);
@@ -1287,6 +1400,33 @@ impl UiStatePublisher {
             commit_snapshot(&mut inner)
         };
         self.dispatch_persist(snapshot);
+    }
+
+    /// None when a newer turn owns the UI. A queued sentence or armed
+    /// player is insufficient to start listening for a spoken interruption.
+    pub fn playback_started(&self, generation: u64) -> Option<bool> {
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        (inner.generation == generation).then_some(
+            inner.snapshot.state == UiPresenceState::Speaking && inner.snapshot.ttfa_ms.is_some(),
+        )
+    }
+
+    /// Publish actual microphone activity for a local playback monitor.
+    /// Stale EOF from an older monitor must never disarm a newer turn.
+    pub fn playback_mic(&self, generation: u64, open: bool) -> bool {
+        let snapshot = {
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if inner.generation != generation || inner.snapshot.state != UiPresenceState::Speaking {
+                return false;
+            }
+            if inner.snapshot.live_mic_open == open {
+                return true;
+            }
+            inner.snapshot.live_mic_open = open;
+            commit_snapshot(&mut inner)
+        };
+        self.dispatch_persist(snapshot);
+        true
     }
 
     /// Updates `ttfa_ms` while `turn_gen` is actively speaking (called on first audio playback).
@@ -1463,12 +1603,27 @@ impl UiStatePublisher {
         gen
     }
 
-    /// Resets to `Idle` ONLY if currently in `Listening` or `Transcribing` (used for short taps
-    /// or empty ASR results so an already-idle pill avoids unnecessary disk writes).
+    /// Discard a wake capture without clearing a newer explicit request
+    /// or its progress and result indicators.
+    pub fn clear_wake_capture(&self) {
+        self.reset_if(|snapshot| {
+            snapshot.trigger_mode == Some(UiTriggerMode::Wake)
+                && matches!(
+                    snapshot.state,
+                    UiPresenceState::Listening | UiPresenceState::Transcribing
+                )
+        });
+    }
+
+    /// Reset an active pill. Caller owns the foreground request.
     pub fn set_idle_if_active(&self) {
+        self.reset_if(|snapshot| snapshot.state != UiPresenceState::Idle);
+    }
+
+    fn reset_if(&self, predicate: impl FnOnce(&UiStateSnapshot) -> bool) {
         let snapshot = {
             let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            if inner.snapshot.state == UiPresenceState::Idle {
+            if !predicate(&inner.snapshot) {
                 return;
             }
             cancel_idle_timer(&mut inner);
@@ -1584,6 +1739,67 @@ impl UiStatePublisher {
                 return;
             }
             inner.snapshot.file_index_summary = clean;
+            commit_snapshot(&mut inner)
+        };
+        self.dispatch_persist(snapshot);
+    }
+
+    /// Invalidate a transient memory view, never including the fact or its ID.
+    pub fn invalidate_memories(&self) {
+        let snapshot = {
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            inner.snapshot.memory_epoch = Some(inner.snapshot.seq.saturating_add(1));
+            commit_snapshot(&mut inner)
+        };
+        self.dispatch_persist(snapshot);
+        self.clear_changed_memory_view();
+    }
+
+    pub(crate) fn show_guide(&self, mut marker: UiControlGuide) -> u64 {
+        let (id, snapshot) = {
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let id = inner.snapshot.seq.saturating_add(1);
+            marker.id = id;
+            inner.snapshot.control_guide = Some(marker);
+            (id, commit_snapshot(&mut inner))
+        };
+        self.dispatch_persist(snapshot);
+        id
+    }
+
+    pub(crate) fn guide_current(&self, id: u64) -> bool {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .snapshot
+            .control_guide
+            .as_ref()
+            .is_some_and(|g| g.id == id)
+    }
+
+    pub(crate) fn clear_guide(&self, expected: Option<u64>) -> bool {
+        let snapshot = {
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if !inner
+                .snapshot
+                .control_guide
+                .as_ref()
+                .is_some_and(|g| expected.is_none_or(|id| id == g.id))
+            {
+                return false;
+            }
+            inner.snapshot.control_guide = None;
+            commit_snapshot(&mut inner)
+        };
+        self.dispatch_persist(snapshot);
+        true
+    }
+
+    /// Ask open drawers to refresh local result and draft metadata.
+    pub fn invalidate_draft(&self) {
+        let snapshot = {
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            inner.snapshot.draft_epoch = Some(inner.snapshot.seq.saturating_add(1));
             commit_snapshot(&mut inner)
         };
         self.dispatch_persist(snapshot);
@@ -1779,7 +1995,23 @@ impl UiStatePublisher {
         self.dispatch_persist(snapshot);
     }
 
-    fn dispatch_persist(&self, snapshot: UiStateSnapshot) {
+    fn dispatch_persist(&self, mut snapshot: UiStateSnapshot) {
+        // The shell reads this JSON file even during partial recognition and
+        // playback. Apply the same policy to transient and completed turns.
+        if self.privacy_mode {
+            snapshot.transcript = snapshot.transcript.map(|_| "[private request]".to_owned());
+            snapshot.reply = snapshot.reply.map(|_| PRIVACY_REDACTED_REPLY.to_owned());
+            if let Some(message) = &mut snapshot.error_message {
+                if message != MISSED_SPEECH {
+                    *message = "Private request failed.".to_owned();
+                }
+            }
+            for turn in &mut snapshot.recent_turns {
+                turn.transcript = "[private request]".into();
+                turn.full_transcript = None;
+                turn.reply = None;
+            }
+        }
         if let Some(writer) = self.async_writer.get() {
             writer.enqueue(snapshot);
         } else {
@@ -1789,6 +2021,9 @@ impl UiStatePublisher {
 }
 
 fn commit_snapshot(inner: &mut UiStateInner) -> UiStateSnapshot {
+    if inner.snapshot.state != UiPresenceState::Listening || inner.snapshot.live_mic_open {
+        inner.snapshot.capture_deadline_ms = None;
+    }
     if !matches!(
         inner.snapshot.state,
         UiPresenceState::Listening | UiPresenceState::Speaking
@@ -1811,6 +2046,7 @@ fn clear_transient_fields(inner: &mut UiStateInner) {
     let snapshot = &mut inner.snapshot;
     snapshot.trigger_mode = None;
     snapshot.live_mic_open = false;
+    snapshot.capture_deadline_ms = None;
     snapshot.transcript = None;
     snapshot.reply = None;
     snapshot.route = None;
@@ -2127,8 +2363,15 @@ mod tests {
         assert_eq!(recent[1]["id"], "turn-08");
         assert_eq!(recent[1]["locality"], "local");
 
+        let manual = pub_arc.set_manual_listening(UiTriggerMode::Toggle, 12345);
+        assert_eq!(pub_arc.snapshot().capture_deadline_ms, Some(12345));
+        pub_arc.speaking_with_input(manual, SpeakingUpdate::default(), false);
+        assert_eq!(pub_arc.snapshot().capture_deadline_ms, None);
+        pub_arc.set_manual_listening(UiTriggerMode::Ptt, 67890);
+
         // A PTT-started Live conversation keeps recording hands-free after release.
         let live = pub_arc.live_listening(UiTriggerMode::Ptt, None);
+        assert_eq!(pub_arc.snapshot().capture_deadline_ms, None);
         assert!(pub_arc.snapshot().live_mic_open);
         pub_arc.speaking_with_input(live, SpeakingUpdate::default(), true);
         assert!(pub_arc.snapshot().live_mic_open);
@@ -2137,6 +2380,33 @@ mod tests {
         pub_arc.set_listening(UiTriggerMode::Ptt);
         pub_arc.speaking_with_input(live, SpeakingUpdate::default(), true);
         assert!(!pub_arc.snapshot().live_mic_open);
+
+        let playing = pub_arc.begin_turn(UiTriggerMode::Ptt, "time please");
+        pub_arc.set_speaking(playing, SpeakingUpdate::default());
+        assert_eq!(pub_arc.playback_started(playing), Some(false));
+        pub_arc.record_first_audio(playing, 20, None);
+        assert_eq!(pub_arc.playback_started(playing), Some(true));
+        assert!(pub_arc.playback_mic(playing, true));
+        pub_arc.set_speaking(playing, SpeakingUpdate::default());
+        assert!(pub_arc.snapshot().live_mic_open);
+        assert!(pub_arc.playback_mic(playing, false));
+        assert!(!pub_arc.snapshot().live_mic_open);
+        assert_eq!(
+            pub_arc.interruption_listening(UiTriggerMode::Ptt, playing),
+            0
+        );
+        assert!(pub_arc.playback_mic(playing, true));
+        let newer = pub_arc.interruption_listening(UiTriggerMode::Ptt, playing);
+        assert_ne!(newer, 0);
+        assert_eq!(
+            pub_arc.interruption_listening(UiTriggerMode::Ptt, playing),
+            0
+        );
+        assert_eq!(pub_arc.current_generation(), newer);
+        assert_eq!(pub_arc.playback_started(playing), None);
+        assert!(!pub_arc.playback_mic(playing, false));
+        assert!(pub_arc.snapshot().live_mic_open);
+        pub_arc.transition_to_idle_if_gen(newer);
 
         // Turn lifecycle + barge-in generation protection.
         let turn_gen = pub_arc.begin_turn(UiTriggerMode::Cli, "what time is it");
@@ -2334,7 +2604,10 @@ mod tests {
             "~/Work/orca",
             "agy",
             JobEffort::Low,
-            crate::a2ui::ApprovalIsolation::GitWorktree,
+            crate::a2ui::ApprovalAccess {
+                isolation: crate::a2ui::ApprovalIsolation::GitWorktree,
+                sandbox: crate::types::WorkerSandboxMode::Bwrap,
+            },
             1_700_000_000_000,
         );
         let crash_card = crate::a2ui::build_crash_triage_surface(
@@ -2415,6 +2688,7 @@ mod tests {
             today_turns: 14,
             today_local_pct: 71,
             today_est_cost_usd: 0.0012,
+            cost_note: None,
             today_tokens: 4200,
             active_timers: 2,
         });
@@ -3056,6 +3330,47 @@ mod tests {
 
         // Subsequent `wait_until_completed` calls also return immediately without blocking.
         writer.wait_until_completed(99);
+    }
+
+    #[test]
+    fn late_wake_cleanup_preserves_foreground_tasks() {
+        let root = std::env::temp_dir().join(format!("orca-wake-cleanup-{}", uuid::Uuid::new_v4()));
+        let publisher =
+            UiStatePublisher::new(root.join("ui.json"), None, "noop", false, true, false, None);
+        publisher.set_listening(UiTriggerMode::Wake);
+        publisher.clear_wake_capture();
+        assert_eq!(publisher.current_state(), UiPresenceState::Idle);
+        publisher.set_listening(UiTriggerMode::Ptt);
+        publisher.clear_wake_capture();
+        assert_eq!(publisher.current_state(), UiPresenceState::Listening);
+        for trigger in [UiTriggerMode::Cli, UiTriggerMode::Wake] {
+            let gen = publisher.begin_turn(trigger, "Synthetic task");
+            publisher.set_thinking(gen, None, None);
+            publisher.clear_wake_capture();
+            assert_eq!(publisher.current_generation(), gen);
+            assert_eq!(publisher.current_state(), UiPresenceState::Thinking);
+        }
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn wake_label_uses_the_resolved_model_without_exposing_filenames() {
+        let root = std::env::temp_dir().join(format!("orca-wake-ui-{}", uuid::Uuid::new_v4()));
+        let publisher =
+            UiStatePublisher::new(root.join("ui.json"), None, "noop", false, true, false, None);
+        for (filename, expected) in [
+            ("hey_orca.onnx", Some(UiWakePhrase::HeyOrca)),
+            ("hey_jarvis_v0.1.onnx", Some(UiWakePhrase::HeyJarvis)),
+            ("private/secret.onnx", None),
+        ] {
+            publisher.set_wake_model(Some(filename));
+            let snapshot = publisher.snapshot();
+            assert_eq!(snapshot.wake_phrase, expected);
+            assert!(!serde_json::to_string(&snapshot).unwrap().contains(filename));
+            publisher.set_wake_model(Some(filename));
+            assert_eq!(snapshot.seq, publisher.snapshot().seq);
+        }
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]

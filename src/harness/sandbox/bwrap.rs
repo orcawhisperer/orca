@@ -46,6 +46,14 @@ const SENSITIVE_HOME_DIRS: &[&str] = &[
 /// Sensitive individual files under `$HOME` masked unconditionally with `--ro-bind /dev/null`.
 const SENSITIVE_HOME_FILES: &[&str] = &[
     "API_KEYS",
+    "API_KEY",
+    "API KEY",
+    "GEMINI_API_KEY",
+    "GOOGLE_API_KEY",
+    "ANTHROPIC_API_KEY",
+    "OPENAI_API_KEY",
+    "OPENROUTER_API_KEY",
+    "OLLAMA_API_KEY",
     ".netrc",
     ".git-credentials",
     ".cargo/credentials.toml",
@@ -1300,6 +1308,19 @@ pub(super) fn build_bwrap_argv_inner<S: AsRef<OsStr>>(
             &mut sensitive_paths,
             home.join(rel_file),
         );
+    }
+
+    // A credential file can have an innocuous name anywhere. Also keep
+    // its path in the overlap set so a later workdir bind cannot reveal it.
+    for path in crate::proc::protected_files() {
+        if !mounted_masks.iter().any(|masked| path.starts_with(masked)) {
+            push_mask_file(
+                &mut bwrap_args,
+                &mut mounted_masks,
+                &mut sensitive_paths,
+                path,
+            );
+        }
     }
 
     // Cross-harness isolation: mask the OTHER two harnesses' state directories/files.

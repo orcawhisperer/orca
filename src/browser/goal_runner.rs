@@ -110,6 +110,7 @@ impl BrowserManager {
                 status: "blocked".to_string(),
                 summary: "Browser goal cannot be empty.".to_string(),
                 steps: 0,
+                confirmed_actions: Vec::new(),
                 decisions_made: 0,
                 final_url: None,
                 final_title: None,
@@ -681,9 +682,9 @@ impl BrowserManager {
                     }
                     return Err(err);
                 }
-                Err(err) => {
-                    debug!(tab_id = tid, error = %err, "Explicit tab navigate failed; falling back to open_tab");
-                }
+                // The explicit target is binding even when its response is
+                // ambiguous. An extra tab could repeat the navigation.
+                Err(err) => return Err(err),
             }
         } else if let Ok(tabs) = self.list_tabs(false, cancel).await {
             preexisting_tab_ids = Some(tabs.iter().map(|t| t.tab_id).collect());

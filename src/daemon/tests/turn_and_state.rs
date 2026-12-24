@@ -852,6 +852,7 @@ async fn live_brain_and_glow_swap_updates_runtime_proxy_ui_state_and_config_atom
     assert_eq!(session.lock().unwrap().active_thread_turns(), 1);
     let last_file_results = Arc::new(Mutex::new(Some(RecentFileSearchContext {
         offer: None,
+        invited: false,
         thread_id: "thread-before-swap".to_string(),
         query: "notes".to_string(),
         kind: None,
@@ -872,12 +873,14 @@ async fn live_brain_and_glow_swap_updates_runtime_proxy_ui_state_and_config_atom
             data: None,
         },
         recorded_at: Instant::now(),
+        offered_at: orca::boottime::BootInstant::now(),
     })));
     ui.update_thread_state(1, Some("continue_thread"));
 
     // 0. Failed swap MUST leave existing session thread, file results, and UI thread state untouched.
     let pre_err = swap_brain_live_with_env(
         SwapBrainLiveCtx {
+            on_change: &|| {},
             brain_runtime: &brain_runtime,
             live_config: &live_config,
             startup_brain_cfg: &startup_brain_cfg,
@@ -905,6 +908,7 @@ async fn live_brain_and_glow_swap_updates_runtime_proxy_ui_state_and_config_atom
     //    effort, and resets in-memory thread/session state.
     let resp = swap_brain_live_with_env(
         SwapBrainLiveCtx {
+            on_change: &|| {},
             brain_runtime: &brain_runtime,
             live_config: &live_config,
             startup_brain_cfg: &startup_brain_cfg,
@@ -933,7 +937,7 @@ async fn live_brain_and_glow_swap_updates_runtime_proxy_ui_state_and_config_atom
             assert_eq!(model, "claude-haiku-5-5");
             assert_eq!(label, "Claude Haiku 5.5");
             assert!(configured);
-            assert_eq!(options.len(), 5);
+            assert_eq!(options.len(), 6);
             assert!(options[0].available); // Gemini
             assert!(options[1].available); // Haiku
             assert!(options[2].available); // Sonnet
@@ -974,7 +978,7 @@ async fn live_brain_and_glow_swap_updates_runtime_proxy_ui_state_and_config_atom
     assert_eq!(snap.brain_label.as_deref(), Some("Claude Haiku 5.5"));
     assert_eq!(snap.runtime_mode_label, "Hybrid · Claude Haiku 5.5");
     assert_eq!(snap.model_id.as_deref(), Some("claude-haiku-5-5"));
-    assert_eq!(snap.brain_options.len(), 5);
+    assert_eq!(snap.brain_options.len(), 6);
     assert_eq!(snap.active_thread_turns, 0);
     assert_eq!(snap.discourse_mode, None);
 
@@ -999,6 +1003,7 @@ async fn live_brain_and_glow_swap_updates_runtime_proxy_ui_state_and_config_atom
     // 2. Switching to OpenAI (missing OPENAI_API_KEY) returns clean Error WITHOUT mutating active brain!
     let err_resp = swap_brain_live_with_env(
         SwapBrainLiveCtx {
+            on_change: &|| {},
             brain_runtime: &brain_runtime,
             live_config: &live_config,
             startup_brain_cfg: &startup_brain_cfg,
@@ -1034,6 +1039,7 @@ async fn live_brain_and_glow_swap_updates_runtime_proxy_ui_state_and_config_atom
     // 3. Invalid provider / unsafe model fail closed.
     let bad_prov = swap_brain_live_with_env(
         SwapBrainLiveCtx {
+            on_change: &|| {},
             brain_runtime: &brain_runtime,
             live_config: &live_config,
             startup_brain_cfg: &startup_brain_cfg,
@@ -1054,6 +1060,7 @@ async fn live_brain_and_glow_swap_updates_runtime_proxy_ui_state_and_config_atom
 
     let bad_model = swap_brain_live_with_env(
         SwapBrainLiveCtx {
+            on_change: &|| {},
             brain_runtime: &brain_runtime,
             live_config: &live_config,
             startup_brain_cfg: &startup_brain_cfg,
@@ -1090,9 +1097,9 @@ async fn live_brain_and_glow_swap_updates_runtime_proxy_ui_state_and_config_atom
         GlowMode::Edge
     );
 
-    // 5. `build_brain_options` exposes all 5 curated presets in stable order.
+    // 5. `build_brain_options` exposes all curated presets in stable order.
     let default_opts = build_brain_options(&Config::default());
-    assert_eq!(default_opts.len(), 5);
+    assert_eq!(default_opts.len(), 6);
     assert_eq!(
         default_opts
             .iter()
@@ -1104,6 +1111,7 @@ async fn live_brain_and_glow_swap_updates_runtime_proxy_ui_state_and_config_atom
             ("anthropic", "claude-sonnet-5-5"),
             ("openai", "gpt-6-luna"),
             ("gemini", "gemini-helium"),
+            ("gemini", "gemini-3.8-flash"),
         ]
     );
 
@@ -1156,7 +1164,10 @@ async fn live_runtime_mode_swap_enforces_zero_cloud_in_local_mode_and_persists_a
     // Wrap a configured DecisionClient behind RuntimeModeDecisionGate.
     let raw_decisions = Arc::new(
         DecisionClient::new(
-            orca::types::DecisionsConfig::default(),
+            orca::types::DecisionsConfig {
+                enabled: true,
+                ..Default::default()
+            },
             Some("test-gem-secret-no-leak".to_string()),
         )
         .unwrap(),
@@ -1215,7 +1226,9 @@ async fn live_runtime_mode_swap_enforces_zero_cloud_in_local_mode_and_persists_a
             label,
             local_available,
             cloud_live_available,
+            continuing_jobs,
         } => {
+            assert!(continuing_jobs.is_empty());
             assert_eq!(mode, RuntimeMode::Local);
             assert_eq!(label, "Local · Ollama");
             assert!(local_available);
@@ -1301,6 +1314,7 @@ async fn live_runtime_mode_swap_enforces_zero_cloud_in_local_mode_and_persists_a
     // Attempting to swap to a cloud brain while in Local mode MUST fail closed!
     let blocked_brain = swap_brain_live_with_env(
         SwapBrainLiveCtx {
+            on_change: &|| {},
             brain_runtime: &brain_runtime,
             live_config: &live_config,
             startup_brain_cfg: &startup_brain_cfg,

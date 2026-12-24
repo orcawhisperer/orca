@@ -32,7 +32,7 @@ use orca::router_t0::strip_wake_prefix;
 use orca::types::{FilesConfig, RouterDecision, ToolCall, ToolResult};
 use orca::ui_state::{UiFileIndexSummary, UiStatePublisher};
 
-use super::bridges::{spawn_background_embed_sync, EmbedSyncRequest};
+use super::bridges::{spawn_background_embed_sync, EmbedSyncQueue, EmbedSyncRequest};
 use super::surfaces::{schedule_glance_expiry, sync_surfaces_to_ui};
 
 pub(crate) fn to_ui_file_index_summary(st: &FileIndexStatus) -> UiFileIndexSummary {
@@ -450,9 +450,9 @@ pub(crate) fn format_file_open_spoken(
         .filter(|s| !s.is_empty())
         .unwrap_or(display_path);
     if reveal {
-        format!("Revealed {label} in folder.")
+        format!("Asked the file manager to show {label}.")
     } else {
-        format!("Opened {label}.")
+        format!("Requested opening {label}.")
     }
 }
 
@@ -594,7 +594,7 @@ impl Drop for ReindexInFlightGuard {
 
 pub(crate) type ReindexEmbedOnComplete = (
     Arc<dyn EmbeddingBackend>,
-    Arc<AtomicBool>,
+    Arc<EmbedSyncQueue>,
     CancellationToken,
     Arc<AtomicBool>,
     usize,
@@ -985,6 +985,7 @@ pub(crate) struct RecentFileSearchEntry {
 #[derive(Debug, Clone)]
 pub(crate) struct RecentFileSearchContext {
     pub(crate) offer: Option<FileOffer>,
+    pub(crate) invited: bool,
     pub(crate) thread_id: String,
     pub(crate) query: String,
     pub(crate) kind: Option<String>,
@@ -994,6 +995,18 @@ pub(crate) struct RecentFileSearchContext {
     pub(crate) tool_call: ToolCall,
     pub(crate) tool_result: ToolResult,
     pub(crate) recorded_at: Instant,
+    pub(crate) offered_at: orca::boottime::BootInstant,
+}
+
+impl RecentFileSearchContext {
+    /// Preserve the session's monotonic ordering while also expiring old
+    /// offers across system sleep. Reject out-of-order observations.
+    pub(crate) fn age(&self, now: Instant) -> Option<std::time::Duration> {
+        Some(
+            now.checked_duration_since(self.recorded_at)?
+                .max(self.offered_at.elapsed()),
+        )
+    }
 }
 
 pub(crate) fn unwrap_file_metadata_tag(raw: &str) -> &str {
@@ -1136,6 +1149,7 @@ pub(crate) fn build_recent_file_search_context_at(
 
     Some(RecentFileSearchContext {
         offer: None,
+        invited: false,
         thread_id,
         query,
         kind,
@@ -1145,6 +1159,7 @@ pub(crate) fn build_recent_file_search_context_at(
         tool_call: sanitized_tool_call,
         tool_result: sanitized_tool_result,
         recorded_at: now,
+        offered_at: orca::boottime::BootInstant::now(),
     })
 }
 
@@ -1196,8 +1211,8 @@ pub(crate) fn record_t0_file_find_context_at(
     Some(active_turns)
 }
 
-/// A bare ordinal is only meaningful in response to the preceding local
-/// question. Keep identities in memory and outside the model's tool arguments.
+/// Explicit and bare ordinals share the same identity checks. The separate
+/// invitation flag permits a bare answer only after a delivered question.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct FileOffer {
     card_nonce: Option<String>,
@@ -1211,7 +1226,7 @@ impl FileOffer {
         card_nonce: Option<String>,
     ) -> Option<Self> {
         use std::os::unix::fs::MetadataExt;
-        if entries.len() < 2 {
+        if entries.is_empty() {
             return None;
         }
         let mut identities = Vec::new();
@@ -1239,6 +1254,25 @@ impl FileOffer {
         embedder: Option<&Arc<dyn EmbeddingBackend>>,
         card_nonce: Option<String>,
     ) -> bool {
+        self.card_nonce == card_nonce && self.matches_list(recent, index, embedder)
+    }
+
+    /// Reuse identity evidence for a locally reviewed excerpt. This check
+    /// never authorizes opening a file or interacting with an expired card.
+    pub(super) fn matches_files(
+        &self,
+        recent: &RecentFileSearchContext,
+        index: &FileIndex,
+    ) -> bool {
+        Self::capture(&recent.entries, index, self.card_nonce.clone()).as_ref() == Some(self)
+    }
+
+    pub(super) fn matches_list(
+        &self,
+        recent: &RecentFileSearchContext,
+        index: &FileIndex,
+        embedder: Option<&Arc<dyn EmbeddingBackend>>,
+    ) -> bool {
         use orca::files::{FileKind, FileSearchQuery};
         let kind = match recent.kind.as_deref() {
             None => None,
@@ -1260,7 +1294,7 @@ impl FileOffer {
             && hits.iter().zip(&recent.entries).all(|(hit, entry)| {
                 !hit.is_dir && hit.path == expand_tilde_path(&entry.display_path)
             })
-            && Self::capture(&recent.entries, index, card_nonce).as_ref() == Some(self)
+            && self.matches_files(recent, index)
     }
 }
 
@@ -1279,7 +1313,7 @@ pub(crate) fn take_file_pick_at(
     let current = session
         .active_thread_at(now)
         .is_some_and(|thread| thread.thread_id == recent.thread_id);
-    let age = now.checked_duration_since(recent.recorded_at);
+    let age = recent.age(now);
     if !current
         || !age.is_some_and(|elapsed| elapsed.as_millis() <= A2UI_FILE_RESULTS_TTL_MS as u128)
     {
@@ -1508,7 +1542,10 @@ pub(crate) fn apply_recent_file_search_context_for_llm_turn(
     if ctx.thread_id != prepared_thread_id {
         return false;
     }
-    if now.saturating_duration_since(ctx.recorded_at).as_secs() > thread_idle_secs {
+    if ctx
+        .age(now)
+        .is_none_or(|age| age.as_secs() > thread_idle_secs)
+    {
         return false;
     }
     if !transcript_looks_like_file_results_followup(transcript_raw) {

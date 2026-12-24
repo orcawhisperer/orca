@@ -1,5 +1,13 @@
 # Orca engineering and interaction review
 
+**Current checkout · Supervised alpha** — [What changed and what still fails](ASSISTANT_IMPLEMENTATION.md) · [Try the assistant](ASSISTANT_GUIDE.md) · [What we test](ASSISTANT_COVERAGE.md) · [Check a candidate](ASSISTANT_SCORECARD.md).
+
+Start with push-to-talk in Hybrid and a disposable desktop profile. The extension is optional for ordinary questions, drafts, timers, saved facts and native guidance. Page interaction needs the [browser bridge](../extension/orca-browser-bridge/).
+
+## Earlier measurements
+
+**23 December 2026** · [System-wide assistant review and release decision](ASSISTANT_READINESS.md) · [Browser extension decision](ASSISTANT_READINESS.md#should-the-browser-extension-be-required) · [Cloud-first evaluation](ASSISTANT_CLOUD.md) · [Reproduction notes and measurements](ASSISTANT_EVIDENCE.md) · [First pilot and implementation order](ASSISTANT_PILOT.md). This later review of `b0592a11b3e2` covers focus changes during speech, queued requests, provider changes during capture, memory scope and partial success. The dated results below describe earlier builds.
+
 The [execution report](PROGRESS.md) tracks the subsequent work against the [A+ plan](A_PLUS_PLAN.md).
 
 [Native voice card and post review](native-voice.png) · [Voice, memory and computer use plan](VOICE_FIRST.md) · [Gemini evaluation](GEMINI.md) · [Try the offline interaction preview](voice-preview.html)
